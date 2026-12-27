@@ -1,8 +1,10 @@
-# pVisor Session scenarios and regression examples
+<span id="pvisor-session-scenarios-and-regression-examples"></span>
 
-Start with a simple Session, add limits, staging, VM, container and networking, then complete review, branching and trajectory replay. Each case explains purpose, preparation and expected results before executable commands. IDs allow individual regressions.
+# Task scenarios and regression examples
 
-`spawn` creates a Session; `status`, `inspect --files`, `apply`, `drop`, `fork` and `kill --session` operate on it directly. `replay` creates a Session from a trajectory. Labels such as A01 identify regressions and reports.
+Start with a simple task, add limits, staging, VM, container and networking, then complete review, branching and trajectory replay. Each case explains purpose, preparation and expected results before executable commands. IDs allow individual regressions.
+
+`spawn` creates a task; `status`, `inspect --files`, `apply`, `drop`, `fork` and `kill --session` operate on it directly. `replay` creates a task from a trajectory. Labels such as A01 identify regressions and reports.
 
 ## Choose by need
 
@@ -45,7 +47,7 @@ SUBJECT_BIN="$PWD/target/release/pvisor" mise run scrut -- test tests/spec/sessi
 
 `mise run cases` builds release pVisor, discovers the 52 active DOC specifications described here and [six VM control and RAM backing cases](cases-vm.md) and writes native Scrut JSON to `target/pvisor-case-report.json`. Select by S-DOC ID: A01 is S-DOC-001, C01 is S-DOC-012. Headings retain each original label. Use an existing binary with `mise run cases -- --subject-bin PATH`. L01/L02 and S-DOC-053/S-DOC-054 were removed with `env`; their IDs are retired and never reused.
 
-Each native specification retains the original commands, expected exits and all assertions. Expected nonzero exits must actually occur and satisfy the original assertions; they are not XFAIL. Shared functions in `tests/spec/fixtures/` read this case's Run Bundle, run record and command logs. Configuration, Sessions and fixtures live in independent temporary CASE_ROOT directories. Failures retain their resources; `--keep` also retains successes. Missing prerequisites are still labelled SKIP but return failure, so CI cannot count them as passing coverage.
+Each native specification retains the original commands, expected exits and all assertions. Expected nonzero exits must actually occur and satisfy the original assertions; they are not XFAIL. Shared functions in `tests/spec/fixtures/` read this case's Run Bundle, run record and command logs. Configuration, tasks and fixtures live in independent temporary CASE_ROOT directories. Failures retain their resources; `--keep` also retains successes. Missing prerequisites are still labelled SKIP but return failure, so CI cannot count them as passing coverage.
 
 These specifications and fixtures still await human review; passing checks are not approval. Historical ledgers remain unchanged. Maintainers have not yet decided the digest-review policy for Scrut. `--require-reviewed` explicitly refuses execution rather than bypassing the review requirement.
 
@@ -63,14 +65,14 @@ Host staging requires Linux, user/mount namespaces and FUSE. These VM cases requ
 
 ## A. Basic invocation and identity
 
-Start with A01. Use subsequent examples only when you need a fixed display name, captured output or explicit environment projection.
+**Migration note:** A01, A02 and A07 below describe the previous host behavior and still await specification review. For current commands, `pvisor -- COMMAND` uses the [offline `@root` VM](cli.md#run-host-tools) with staged writes. Use `pvisor spawn -- COMMAND` for a native task with direct host writes by default.
 
 ### S-DOC-001: A01 Minimal invocation without run
 
 
-Suggested use: First use: verify commands and Session identity.
+Suggested use: First use: verify commands and task ID.
 
-**Semantics**: Print the absolute current workspace path and exit successfully. Default executor is host, without staging; networking is ambient when no policy is configured.
+**Previous contract**: Print the absolute current workspace path and exit successfully on the host, without staging; networking is ambient when no policy is configured.
 
 **Rationale**: Run in the current directory without explicitly writing `run`. Everything after `--` is the agent command and arguments.
 
@@ -81,9 +83,9 @@ Execution and assertions: [Scrut S-DOC-001](https://github.com/DeepLinkNext/pVis
 ### S-DOC-002: A02 Explicit run equals the short form
 
 
-Suggested use: First use: verify commands and Session identity.
+Suggested use: First use: verify commands and task ID.
 
-**Semantics**: Both output files contain the same current working directory. Each execution has a separate record; Session IDs and times may differ.
+**Previous contract**: Both output files contain the same current working directory. Each execution has a separate record; task IDs and times may differ.
 
 **Rationale**: Compare explicit/implicit `run`, saving agent stdout separately.
 
@@ -91,12 +93,14 @@ Suggested use: First use: verify commands and Session identity.
 
 Execution and assertions: [Scrut S-DOC-002](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-002.md).
 
-### S-DOC-003: A03 Session name and stdio capture
+<span id="s-doc-003-a03-session-name-and-stdio-capture"></span>
+
+### S-DOC-003: A03 Task name and stdio capture
 
 
-Suggested use: First use: verify commands and Session identity.
+Suggested use: First use: verify commands and task ID.
 
-**Semantics**: Session name is `smoke`, result stdout is `hello` and is not truncated.
+**Semantics**: task name is `smoke`, result stdout is `hello` and is not truncated.
 
 **Rationale**: Name the Run with `--name smoke` and retain output with `--stdio capture`.
 
@@ -107,7 +111,7 @@ Execution and assertions: [Scrut S-DOC-003](https://github.com/DeepLinkNext/pVis
 ### S-DOC-004: A04 Timeout
 
 
-Suggested use: First use: verify commands and Session identity.
+Suggested use: First use: verify commands and task ID.
 
 **Semantics**: pVisor exits nonzero and records failure type `deadline_exceeded`.
 
@@ -120,7 +124,7 @@ Execution and assertions: [Scrut S-DOC-004](https://github.com/DeepLinkNext/pVis
 ### S-DOC-005: A05 Strict mode rejects best-effort boundaries
 
 
-Suggested use: First use: verify commands and Session identity.
+Suggested use: First use: verify commands and task ID.
 
 Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
@@ -135,7 +139,7 @@ Execution and assertions: [Scrut S-DOC-005](https://github.com/DeepLinkNext/pVis
 ### S-DOC-006: A06 Explicit environment projection
 
 
-Suggested use: First use: verify commands and Session identity.
+Suggested use: First use: verify commands and task ID.
 
 **Semantics**: The child sees `TEST_PVISOR_VALUE=visible`; records list the variable without claiming full host environment inheritance.
 
@@ -148,9 +152,9 @@ Execution and assertions: [Scrut S-DOC-006](https://github.com/DeepLinkNext/pVis
 ### S-DOC-007: A07 Default writes reach the workspace
 
 
-**Semantics**: After exit, `direct.txt` exists in the original workspace and records contain no OverlayFS stage.
+**Previous contract**: After exit, `direct.txt` exists in the original workspace and records contain no OverlayFS stage.
 
-**Rationale**: Verify the ordinary host Session default writable lower without selecting another executor/stage.
+**Rationale**: Verify the ordinary host task default writable lower without selecting another executor/stage.
 
 **Violation example**: A host write without a staging request does not reach the workspace.
 
@@ -242,7 +246,7 @@ Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Semantics**: The command succeeds; the logged storage directory/Bundle remain and the new file is absent from the original workspace.
 
-**Rationale**: Without `--stage`, `--safe` uses persistent Session storage and retains changes after exit.
+**Rationale**: Without `--stage`, `--safe` uses persistent task storage and retains changes after exit.
 
 **Violation example**: The logged Bundle disappears after exit or result.txt reaches the original workspace.
 
@@ -701,11 +705,11 @@ Suggested use: Execute TOML/JSON configuration or RunSpec through a control plan
 
 Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
-**Semantics**: Name is case-i02 and run-result.json is nonempty. Delegation currently supports host only and does not apply ordinary Session rootless safe profiles; this is not an isolation-mode example.
+**Semantics**: Name is case-i02 and run-result.json is nonempty. Delegation currently supports host only and does not apply ordinary task rootless safe profiles; this is not an isolation-mode example.
 
 **Rationale**: Execute prepared JSON RunSpec and atomically write its result. Manually supply run_id, agent and process invocation; fixtures use /bin/true named case-i02.
 
-**Violation example**: Omit the result or misrepresent delegation as an isolated ordinary Session.
+**Violation example**: Omit the result or misrepresent delegation as an isolated ordinary task.
 
 Execution and assertions: [Scrut S-DOC-044](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/config/S-DOC-044.md).
 
@@ -771,9 +775,11 @@ Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script
 
 Execution and assertions: [Scrut S-DOC-048](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-048.md).
 
-## K. Session review and lifecycle
+<span id="k-session-review-and-lifecycle"></span>
 
-Session is the user-facing object. These commands use its stage path directly as selector without another session subcommand.
+## K. Task review and lifecycle
+
+These native task commands take a stage directory directly.
 
 ### S-DOC-049: K01 Review and inspect staged files read-only
 
@@ -801,12 +807,14 @@ Preparation: Linux user/mount namespaces available.
 
 Execution and assertions: [Scrut S-DOC-050](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-050.md).
 
-### S-DOC-051: K03 Fork a stopped Session
+<span id="s-doc-051-k03-fork-a-stopped-session"></span>
+
+### S-DOC-051: K03 Fork a stopped task
 
 
 Preparation: Linux user/mount namespaces available.
 
-**Semantics**: Child reads inherited; neither Session writes changes directly to original workspace.
+**Semantics**: Child reads inherited; neither task writes changes directly to original workspace.
 
 **Rationale**: Start a child from the source staged view, reading its changes and creating independent ones.
 
@@ -814,14 +822,16 @@ Preparation: Linux user/mount namespaces available.
 
 Execution and assertions: [Scrut S-DOC-051](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/checkpoint/S-DOC-051.md).
 
-### S-DOC-052: K04 Terminate a running Session
+<span id="s-doc-052-k04-terminate-a-running-session"></span>
+
+### S-DOC-052: K04 Terminate a running task
 
 
 Preparation: Linux user/mount namespaces available.
 
-**Semantics**: Session exits before sleep completes; status --json reports cancelled and no live state.
+**Semantics**: task exits before sleep completes; status --json reports cancelled and no live state.
 
-**Rationale**: Background a long Session and request normal termination by stage path.
+**Rationale**: Background a long task and request normal termination by stage path.
 
 **Violation example**: Remain live after kill or report a different terminal state.
 

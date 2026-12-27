@@ -32,26 +32,27 @@ brew install DeepLink-org/formula/pvisor</code></pre>
         <input class="pc-home-example-radio" type="radio" name="pc-home-example" id="pc-home-docker" aria-controls="pc-home-docker-example" checked>
         <label class="pc-home-example-label" for="pc-home-docker">{% if zh %}容器命令{% else %}Container commands{% endif %}</label>
         <input class="pc-home-example-radio" type="radio" name="pc-home-example" id="pc-home-session" aria-controls="pc-home-session-example">
-        <label class="pc-home-example-label" for="pc-home-session">{% if zh %}Agent 任务命令{% else %}Agent task commands{% endif %}</label>
+        <label class="pc-home-example-label" for="pc-home-session">{% if zh %}审查暂存改动{% else %}Review staged edits{% endif %}</label>
         <div class="pc-home-session-example" id="pc-home-session-example">
         <div class="pc-home-terminal" data-ui>
           <div class="pc-home-terminal-bar">{% if zh %}改动先暂存，成果由你选{% else %}Changes stay staged. You decide what to keep.{% endif %}</div>
-          <pre class="pc-home-terminal-body"><code><span class="pc-home-comment"># {% if zh %}运行 Agent，文件写入暂存区{% else %}Run your agent with staged writes{% endif %}</span>
-pvisor spawn --safe \
-  --pass-env ANTHROPIC_API_KEY -- claude
+          <pre class="pc-home-terminal-body"><code><span class="pc-home-comment"># {% if zh %}在 Linux 上暂存本机工具的改动{% else %}Stage edits from local tools on Linux{% endif %}</span>
+pvisor run --name edit --network none \
+  @host sh -c 'echo hello &gt; hello.txt'
 
 <span class="pc-home-comment"># {% if zh %}查看候选改动{% else %}Review the file changes{% endif %}</span>
-pvisor review last --diff
+pvisor review edit --diff
 
 <span class="pc-home-comment"># {% if zh %}只合入选中的路径{% else %}Keep the paths you choose{% endif %}</span>
-pvisor apply last --path src</code></pre>
+pvisor apply edit --path hello.txt
+pvisor rm edit</code></pre>
           <p class="pc-home-terminal-note">{% if zh %}Agent 自主尝试 → 你审查改动 → 只接收选中的文件{% else %}Agent experiments → You review → Accept selected files{% endif %}</p>
         </div>
-        <p class="pc-home-requirement"><a href="start/first-run/#agent-style">{% if zh %}先试离线文件暂存{% else %}Try the offline staging demo{% endif %}</a>{% if zh %}，无需模型账号。运行上面的命令需要配置 Claude Code 认证与平台暂存支持。{% else %} (no model account required). The commands above need Claude Code authentication and platform staging support.{% endif %} <a href="guides/agents/claude-code/#repair-task">{% if zh %}完整任务教程{% else %}Complete task tutorial{% endif %}</a></p>
+        <p class="pc-home-requirement"><a href="start/first-run/#agent-style">{% if zh %}离线暂存教程{% else %}Offline staging tutorial{% endif %}</a>{% if zh %}：在空目录中运行。@host 使用宿主内核，需要 Linux FUSE 和用户命名空间，无需 VM 或模型账号。{% else %}: run in an empty directory. @host uses the host kernel and requires Linux FUSE and user namespaces. No VM or model account needed.{% endif %} <a href="guides/agents/claude-code/#repair-task">{% if zh %}完整任务教程{% else %}Complete task tutorial{% endif %}</a></p>
         </div>
         <div class="pc-home-docker-example" id="pc-home-docker-example">
           <div class="pc-home-terminal" data-ui>
-            <div class="pc-home-terminal-bar">{% if zh %}熟悉的容器命令，每个容器一个 VM{% else %}Familiar container commands, one VM per container{% endif %}</div>
+            <div class="pc-home-terminal-bar">{% if zh %}每个镜像容器一个 VM{% else %}One VM per image container{% endif %}</div>
             <pre class="pc-home-terminal-body"><code><span class="pc-home-comment"># {% if zh %}拉取镜像，启动独立 VM{% else %}Pull an image and start a separate VM{% endif %}</span>
 pvisor pull alpine:3.20
 pvisor run -d --name demo \
@@ -95,11 +96,11 @@ pvisor rm demo</code></pre>
     <div class="pc-home-mode-grid">
       <a class="pc-home-mode" href="reference/cli/#container-commands">
         <strong>{% if zh %}容器命令{% else %}Container commands{% endif %}</strong>
-        <span>{% if zh %}熟悉的镜像与容器命令，每个容器对应独立 Linux VM。使用 run、exec、stop、rm 管理环境，获得 VM 执行隔离。{% else %}Familiar image and container commands, with a separate Linux VM for each container. Manage environments with run, exec, stop, and rm, backed by VM isolation.{% endif %}</span>
+        <span>{% if zh %}使用 run、exec、stop、rm 管理从镜像启动的容器，每个镜像容器使用独立 Linux VM。{% else %}Manage image containers with run, exec, stop and rm. Each runs in a separate Linux VM.{% endif %}</span>
       </a>
-      <a class="pc-home-mode" href="guides/">
-        <strong>{% if zh %}Agent 任务命令{% else %}Agent task commands{% endif %}</strong>
-        <span>{% if zh %}Agent 在预设边界内尝试，原生 Session 保存候选文件，你审查后只接收需要的成果。执行隔离由所选执行器提供。{% else %}Let agents experiment within defined boundaries, retain candidate files in a native Session, then review and accept selected results. The chosen executor provides isolation.{% endif %}</span>
+      <a class="pc-home-mode" href="reference/cli/#container-staged-binds">
+        <strong>{% if zh %}暂存改动{% else %}Staged changes{% endif %}</strong>
+        <span>{% if zh %}在 Linux 上用 :stage 挂载项目。容器退出后，按容器名 review、apply 或 drop，处理完改动再 rm。{% else %}Mount your project with :stage on Linux. After exit, review, apply or drop changes by container name before removing the container.{% endif %}</span>
       </a>
     </div>
   <aside class="pc-home-preview">

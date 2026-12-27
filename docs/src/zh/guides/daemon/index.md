@@ -2,7 +2,7 @@
 
 用 OpenSandbox 1.1.0 或 E2B Python SDK 2.59.0 驱动本机 Linux VM 沙箱。daemon 负责资源准入、持久归属、生命周期与过期清理；每个沙箱由独立 supervisor 持有，API 重启后可重新连接。
 
-需要工作区改动审查与合入时，使用原生 Session 的 `pvisor spawn`。daemon 提供已测试的核心 SDK 子集，不提供 Session 的 stage/apply 或 checkpoint/fork API。跨节点放置、工作流与业务重试由调用方管理。
+需要工作区改动审查与合入时，使用原生任务的 `pvisor spawn`。daemon 提供已测试的核心 SDK 子集，不提供任务的 stage/apply 或 checkpoint/fork API。跨节点放置、工作流与业务重试由调用方管理。
 
 ## 前提条件 {#prerequisites}
 
@@ -206,11 +206,11 @@ JSON 快照包含 `pool` 占用、`gc` 运行/回收/配额状态，以及启用
 
 宿主账户、daemon/firmware 和预制镜像必须可信。私有状态与同 UID IPC 无法阻止敌对同 UID 或 root 代码。其他本机用户可能访问 loopback 发布，应配置服务鉴权与宿主访问控制。工作负载和生命周期秘密不进入 supervisor argv 或 guest 环境。supervisor 只继承远端 lazy 读取所需的存储/TLS/代理配置（`AWS_*`、`GOOGLE_*`、`GCS_*`、`CLOUDSDK_*`、`SSL_CERT_*`、代理变量和 `HOME`）；这些是可信宿主配置，不会进入 guest。目前没有安全审计结果；敌对多用户隔离不在保护范围内。
 
-## 原生 Session、缓存与压力调度 {#native}
+## 原生任务、缓存与压力调度 {#native}
 
-daemon sandbox ID 不是 Session ID，不要传给 `pvisor checkpoint`、`fork`、`apply` 或 `drop`。daemon pause 是同一 live Execution 上已确认的 vCPU pause，不是封存 RAM/CPU/设备/文件系统快照。原生 Session 的文件审查、检查点与模型捕获继续走 `pvisor spawn` 路径：执行步骤见 [VM 指南](../executors/vm.md)，本机 Session 文件检查点见[检查点与分叉](../fork-checkpoint.md)，模型请求路由和捕获见 [Gateway 指南](../capture.md)。兼容的独立 rootfs、无网络 VM Session 可以使用 execution checkpoint；通过 `pvisor status --json` 检查 capability 与 blockers。
+daemon sandbox ID 不是任务 ID，不要传给 `pvisor checkpoint`、`fork`、`apply` 或 `drop`。daemon pause 是同一 live Execution 上已确认的 vCPU pause，不是封存 RAM/CPU/设备/文件系统快照。原生任务的文件审查、检查点与模型捕获继续走 `pvisor spawn` 路径：执行步骤见 [VM 指南](../executors/vm.md)，本机任务文件检查点见[检查点与分叉](../fork-checkpoint.md)，模型请求路由和捕获见 [Gateway 指南](../capture.md)。兼容的独立 rootfs、无网络 VM 任务可以使用 execution checkpoint；通过 `pvisor status --json` 检查 capability 与 blockers。
 
-镜像用 `pvisor push` 发布，缓存诊断使用 Rust 客户端。发布、后端、认证和访问见[共享镜像缓存参考](../../reference/shared-image-cache.md)。Daemon 状态与原生 Session 和缓存存储分开保存；Daemon API key 不授权独立缓存或 node 运行时 IPC。
+镜像用 `pvisor push` 发布，缓存诊断使用 Rust 客户端。发布、后端、认证和访问见[共享镜像缓存参考](../../reference/shared-image-cache.md)。Daemon 状态与原生任务和缓存存储分开保存；Daemon API key 不授权独立缓存或 node 运行时 IPC。
 
 Linux 压力服务接收普通 OCI 容器 VM 的 owner 显式登记。cgroup v2 前置条件与派发许可见 [VM 内存工作流](../infrastructure/lifecycle.md#container-memory)。
 

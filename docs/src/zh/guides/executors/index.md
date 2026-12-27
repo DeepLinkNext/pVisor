@@ -1,28 +1,23 @@
 # 选择执行环境
 
-`pvisor run IMAGE` 从镜像启动容器，每个容器有独立的 Linux VM。在 Linux 上，`run @host` 使用宿主内核并暂存工作区改动。在 Linux x86_64/KVM 上，`run @root` 在 VM 内使用宿主工具。`spawn` 保留高级 Session 配置，默认在 Host 上直接执行。它的 `--executor container` 选项将执行转发给使用宿主 Linux 内核的外部 OCI runtime。
+`pvisor run` 默认使用 VM，只有显式指定 `@host` 才使用宿主内核。根据工具来源和需要读取的宿主文件选择运行方式。VM 启动失败时不会回退到宿主执行。
 
-| Executor | 执行环境 | 前提 | 指南 |
+| 命令 | 工具与内核 | 工作区写入 | 运行条件 |
 | --- | --- | --- | --- |
-| `host`（`spawn` 默认） | 宿主内核和已安装工具 | `run @host` 和 Host 暂存需要 Linux FUSE | [host](host.md) |
-| `container` | Linux 宿主内核上的 OCI 镜像用户空间 | 原生 OCI runtime（`crun` 或 `runc`）及匹配的 Linux pVisor 二进制 | [container](container.md) |
-| `vm` | libkrun 提供的 Linux 客户机内核 | Linux KVM 或 Apple Silicon HVF，以及匹配宿主架构的 Linux rootfs | [VM](vm.md) |
-
-命令必须安装在选定环境中；使用容器或 VM 时，在其镜像内安装所需 Agent。
+| `pvisor run IMAGE` | 镜像内的工具，独立 Linux 内核 | 默认不挂载项目。Linux 上可用 [`:stage`](../../reference/cli.md#container-staged-binds) 暂存待审查的改动。 | [平台和镜像支持](../../reference/platforms.md) |
+| `pvisor -- COMMAND` 或 `pvisor run @root COMMAND` | VM 中的本机工具，独立 Linux 内核 | 暂存写入，默认 `apply` 仅覆盖项目范围。 | [Linux x86_64/KVM](../../reference/cli.md#run-host-tools) |
+| `pvisor run @host COMMAND` | 本机工具，宿主内核 | 自动暂存工作区改动。 | [支持 FUSE 和用户命名空间的 Linux](host.md) |
 
 ## 怎么选
 
-- 使用本机 Linux 工具链且需要审查文件改动时，选 `run @host`。
-- 需要强制网络边界时，选 VM（`--overlaynet auto`），或 host 加 `--overlaynet-deny-all`。
-- 需要固定的 Linux 用户空间时，选 container 或 VM 加 OCI 镜像。
-- 需要独立内核时，选 VM。
+要限制可见的宿主目录，优先选择镜像。`@root` 默认断网，但仍可读取实时宿主文件系统，包括可读凭据。需要交互式 Shell 时用 `pvisor run -it @root /bin/sh`。要在虚拟机外使用本机工具并禁止出站连接，用 `pvisor run --network none @host COMMAND`。
 
-用 `--executor` 选择执行器。`--safe` 要求文件和网络隔离，无法落实时拒绝启动。当前 container 不支持 `--safe`；暂存与网络配置见[容器执行器指南](container.md)。
+高级原生任务 `spawn` 默认在宿主上直写。用 `spawn --vm` [自定义 VM 配置](vm.md)，或用 `spawn --executor container` 通过 `runc` 或 `crun` 在宿主内核上运行[原生 OCI 容器](container.md)。原生 OCI 不支持 `--safe`。在支持的平台上，`--safe` 无法安装所需文件和网络控制时拒绝启动。
 
 <a id="_3"></a>
 
 ## 配置与验证 {#configuration-and-verification}
 
-确定执行器后，按上表中的指南准备环境。挂载、路径访问与暂存参数见 [CLI 文件系统参数](../../reference/cli.md#文件系统参数)；需要限定具体文件时，按[文件策略](../policies/files.md)配置。
+挂载、路径访问与暂存参数见 [CLI 文件系统参数](../../reference/cli.md#文件系统参数)；需要限定具体文件时，按[文件策略](../policies/files.md)配置。
 
 运行后查看 `pvisor status --review`，核对 Run Bundle 中实际安装的控制与警告。各执行器的隔离范围和平台限制见[执行器边界](../../security/executor-boundaries.md)。

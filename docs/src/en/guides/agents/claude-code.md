@@ -100,7 +100,7 @@ Use Claude Code to fix a Python function that mishandles whitespace. After testi
     python3 -B -m unittest -v
     ```
 
-    Expect 4 passing tests afterward. If the agent created no notes and all candidates were accepted, skip drop. Review unexpected files before deciding. For command failure or cancellation, inspect Session status and retain available records before following [troubleshooting](../troubleshooting.md).
+    Expect 4 passing tests afterward. If the agent created no notes and all candidates were accepted, skip drop. Review unexpected files before deciding. For command failure or cancellation, inspect task status and retain available records before following [troubleshooting](../troubleshooting.md).
 
 </div>
 
@@ -111,7 +111,7 @@ Use Claude Code to fix a Python function that mishandles whitespace. After testi
 | Real-client tool loop | Existing records use Claude Code 2.1.128 with local deterministic model responses; see [end-to-end tasks](../../benchmarks/agent-tasks.md) for configuration and scope. |
 | This tutorial's cloud-model repair task | A cloud-model run of this task using a release artifact still needs end-to-end verification. |
 | Operation without repeated approvals | A verified version/configuration matrix is not yet established; tool-loop tests do not establish this behavior. |
-| Reproduction record | Keep OS, pVisor/Claude versions, launch command, before/after test results, Session identity, and actual approval prompts; omit keys. |
+| Reproduction record | Keep OS, pVisor/Claude versions, launch command, before/after test results, task ID, and actual approval prompts; omit keys. |
 
 This tutorial retains Claude's own approval settings. Initial authentication, tool permissions, or other confirmations may still appear. File review/apply does not undo model charges or remote operations. Source and tests are the intended deliverables; notes are explicitly designated experiment records in this task. The product does not automatically classify or certify files as safe.
 

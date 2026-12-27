@@ -16,7 +16,7 @@ pvisor spawn --executor container \
 
 ## 工作方式
 
-pVisor 在宿主准备工作区和代理，并把任务参数写入 OCI bundle。OCI 运行时直接启动任务。超时、输出、结果和可供审查的暂存改动都由同一个宿主 Session 管理。
+pVisor 在宿主准备工作区和代理，并把任务参数写入 OCI bundle。OCI 运行时直接启动任务。超时、输出、结果和可供审查的暂存改动都由同一个宿主任务管理。
 
 ```bash
 pvisor spawn --executor container \

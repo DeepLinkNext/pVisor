@@ -1,4 +1,4 @@
-//! External stage CLI contracts; native coverage is opt-in and never applies rootfs changes.
+//! Foreground container contracts; native coverage is opt-in and never applies rootfs changes.
 #![cfg(unix)]
 
 use std::{
@@ -44,6 +44,11 @@ impl Fixture {
 
     fn path(&self, name: &str) -> PathBuf {
         self.root.path().join(name)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn root_volume(&self, name: &str) -> String {
+        format!("{}:/:stage", self.path(name).display())
     }
 
     fn command(&self) -> Command {
@@ -148,7 +153,7 @@ impl Drop for Fixture {
         if std::env::var_os("PVISOR_TEST_KEEP_ARTIFACTS").is_some() {
             self.root.disable_cleanup(true);
             eprintln!(
-                "stage CLI artifacts retained: {}",
+                "foreground container CLI artifacts retained: {}",
                 self.root.path().display()
             );
         }
@@ -168,44 +173,93 @@ fn success(output: &Output) {
 }
 
 #[test]
-fn help_lists_stage_after_spawn_and_is_inert() {
+fn retired_stage_refuses_launch_and_help_without_creating_storage() {
     let fixture = Fixture::new();
     let output = fixture.run(fixture.command().arg("--help"));
     success(&output);
     assert!(output.stderr.is_empty());
     let help = String::from_utf8(output.stdout).unwrap();
-    let (docker, commands) = help.split_once("Agent Commands:\n").unwrap();
-    assert!(!docker.contains("\n  stage "));
-    let names: Vec<_> = commands
-        .lines()
-        .take_while(|line| !line.is_empty())
-        .map(|line| line.split_whitespace().next().unwrap())
-        .collect();
-    assert_eq!(names.iter().filter(|&&name| name == "stage").count(), 1);
-    assert!(names.windows(2).any(|pair| pair == ["spawn", "stage"]));
-    for args in [vec!["stage", "--help"], vec!["help", "stage"]] {
+    assert!(!help.contains("\n  stage "));
+    for args in [
+        vec!["stage"],
+        vec!["stage", "--help"],
+        vec!["help", "stage"],
+        vec!["stage", "--stage", "../stage", "--", "touch", "unexpected"],
+        vec![
+            "--feature=workload-aware-memory-offloading",
+            "stage",
+            "true",
+        ],
+    ] {
         let output = fixture.run(fixture.command().args(args));
-        success(&output);
-        assert!(output.stderr.is_empty());
-        let help = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let message = String::from_utf8(output.stderr).unwrap();
         for text in [
-            "COMMAND",
-            "--env",
-            "--workdir",
-            "--memory",
-            "--cpus",
-            "--network",
-            "--stage",
-            "Linux",
-            "drop",
+            "retired",
+            "pvisor run",
+            "@root",
+            "-v PATH:/:stage",
+            "--network bridge",
         ] {
-            assert!(help.contains(text), "missing {text}: {help}");
+            assert!(message.contains(text), "missing {text}: {message}");
         }
-        assert!(!help.contains("<IMAGE>"), "stage must not require an image");
+        fixture.assert_inert();
     }
+    let output = fixture.run(fixture.command().args(["run", "--help"]));
+    success(&output);
+    let help = String::from_utf8(output.stdout).unwrap();
+    for text in [
+        "COMMAND",
+        "--env",
+        "--workdir",
+        "--memory",
+        "--cpus",
+        "--network",
+        "@root",
+        "Linux",
+    ] {
+        assert!(help.contains(text), "missing {text}: {help}");
+    }
+    assert!(!help.contains("<IMAGE>"), "@root must not require an image");
     fixture.assert_inert();
 }
 
+#[test]
+fn empty_command_separator_never_opens_a_shell() {
+    let fixture = Fixture::new();
+    for args in [
+        vec!["--"],
+        vec!["--feature=workload-aware-memory-offloading", "--"],
+    ] {
+        let result = fixture.run(fixture.command().args(args));
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("requires a command"));
+        fixture.assert_inert();
+    }
+}
+
+#[test]
+fn container_features_are_limited_to_root_and_never_start_other_targets() {
+    let fixture = Fixture::new();
+    for args in [
+        vec!["run", "@host", "true"],
+        vec!["container", "run", "alpine", "true"],
+        vec!["ps"],
+    ] {
+        let output = fixture.run(
+            fixture
+                .command()
+                .arg("--feature=workload-aware-memory-offloading")
+                .args(args),
+        );
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("run @root"));
+        fixture.assert_inert();
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn invalid_options_and_resource_boundaries_have_no_side_effects() {
     let fixture = Fixture::new();
@@ -228,20 +282,9 @@ fn invalid_options_and_resource_boundaries_have_no_side_effects() {
         vec!["-e"],
         vec!["-w"],
     ] {
-        let output = fixture.run(
-            fixture
-                .command()
-                .arg("stage")
-                .arg("--stage")
-                .arg(fixture.path("stage"))
-                .args(&args),
-        );
-        let expected = match args[0] {
-            "-v" | "--volume" | "-d" | "--detach" | "--rm" | "--rootfs" => 125,
-            _ => 2,
-        };
-        assert_eq!(output.status.code(), Some(expected), "{args:?}: {output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr).contains("error:"));
+        let output = fixture.run(fixture.command().arg("run").args(&args).arg("@root"));
+        assert_eq!(output.status.code(), Some(125), "{args:?}: {output:?}");
+        assert!(!output.stderr.is_empty());
         fixture.assert_inert();
     }
     for (cpus, memory, network) in [
@@ -250,7 +293,7 @@ fn invalid_options_and_resource_boundaries_have_no_side_effects() {
         ("2", "536870912", "none"),
     ] {
         let output = fixture.run(fixture.command().args([
-            "stage",
+            "run",
             "--cpus",
             cpus,
             "-m",
@@ -264,23 +307,27 @@ fn invalid_options_and_resource_boundaries_have_no_side_effects() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn validation_and_literal_workload_options_do_not_start_a_session() {
     let fixture = Fixture::new();
     for (args, error) in [
-        (vec!["-w", "relative"], "--workdir must be an absolute path"),
-        (vec!["-e", "=bad"], "invalid environment name"),
         (
-            vec!["--env-file", "missing.env"],
+            vec!["-w", "relative", "@root"],
+            "--workdir must be an absolute path",
+        ),
+        (vec!["-e", "=bad", "@root"], "invalid environment name"),
+        (
+            vec!["--env-file", "missing.env", "@root"],
             "No such file or directory",
         ),
-        (vec!["-it"], "requires an interactive terminal"),
-        // After COMMAND, even --help and invalid stage flags belong to the guest.
+        (vec!["-it", "@root"], "requires an interactive terminal"),
+        // After @root even --help and invalid run flags belong to the guest.
         (
             vec![
                 "-w",
                 "relative",
+                "@root",
                 "/bin/echo",
                 "--help",
                 "--cpus",
@@ -290,18 +337,26 @@ fn validation_and_literal_workload_options_do_not_start_a_session() {
             "--workdir must be an absolute path",
         ),
         (
-            vec!["-w", "relative", "--", "/bin/echo", "--network", "host"],
+            vec![
+                "-w",
+                "relative",
+                "--",
+                "@root",
+                "/bin/echo",
+                "--network",
+                "host",
+            ],
             "--workdir must be an absolute path",
         ),
     ] {
         let output = fixture.run(
             fixture
                 .command()
-                .args(["stage", "--stage"])
-                .arg(fixture.path("stage"))
+                .args(["run", "-v"])
+                .arg(fixture.root_volume("stage"))
                 .args(&args),
         );
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert_eq!(output.status.code(), Some(125), "{args:?}: {output:?}");
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(error),
             "{output:?}"
@@ -366,6 +421,13 @@ fn root_run_rejects_unsupported_options_without_creating_storage() {
     let fixture = Fixture::new();
     for (options, expected) in [
         (&["--stage", "../stage"][..], "--stage"),
+        (
+            &[
+                "--feature=workload-aware-memory-offloading",
+                "--network=host",
+            ],
+            "@root --network must be bridge or none",
+        ),
         (&["--rm"], "--rm is unsupported with @root"),
         (&["-d"], "--detach is unsupported with @root"),
         (&["--restart=always"], "--restart is unsupported with @root"),
@@ -413,10 +475,15 @@ fn root_run_rejects_unsupported_options_without_creating_storage() {
 #[test]
 fn root_run_rejects_unsupported_platform_without_opening_container_store() {
     let fixture = Fixture::new();
-    let output = fixture.run(fixture.command().args(["run", "@root", "/bin/true"]));
-    assert_eq!(output.status.code(), Some(125), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("@root requires Linux x86_64"));
-    fixture.assert_inert();
+    for args in [
+        vec!["run", "@root", "/bin/true"],
+        vec!["--", "/bin/sh", "-c", "touch unexpected"],
+    ] {
+        let output = fixture.run(fixture.command().args(args));
+        assert_eq!(output.status.code(), Some(125), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("@root requires Linux x86_64"));
+        fixture.assert_inert();
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -545,6 +612,10 @@ fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_proj
             .as_str()
             .unwrap()
             .to_owned();
+    assert!(stderr.contains(&format!("pvisor review {id} --diff")));
+    assert!(stderr.contains(&format!("pvisor apply {id}")));
+    assert!(stderr.contains(&format!("pvisor drop {id}")));
+    assert!(stderr.contains(&format!("pvisor rm {id}")));
     let inspect = fixture.run(fixture.command().args(["container", "inspect", &id[..12]]));
     success(&inspect);
     let rows: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
@@ -595,27 +666,28 @@ fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_proj
 #[test]
 #[ignore = "real Linux KVM host-root VM; GNU builds need PVISOR_TEST_LIBRARY_DIR"]
 fn native_root_run_without_volume_retains_changes_in_default_store() {
-    let fixture = native_fixture();
-    let output = fixture.run_with_timeout(
-        fixture.command().args([
-            "container",
-            "run",
-            "@root",
-            "/bin/sh",
-            "-c",
-            "echo guest > result.txt",
-        ]),
-        Duration::from_secs(45),
-    );
-    success(&output);
-    let review = fixture.run(fixture.command().args(["review", "last", "--diff"]));
-    success(&review);
-    assert!(
-        String::from_utf8_lossy(&review.stdout).contains("+guest"),
-        "{review:?}"
-    );
-    assert!(!fixture.path("workspace/result.txt").exists());
-    success(&fixture.run(fixture.command().args(["drop", "last"])));
+    for prefix in [&["container", "run", "@root"][..], &["--"]] {
+        let fixture = native_fixture();
+        let output = fixture.run_with_timeout(
+            fixture.command().args(prefix).args([
+                "/bin/sh",
+                "-c",
+                "echo guest > result.txt; printf explicit-workload",
+            ]),
+            Duration::from_secs(45),
+        );
+        success(&output);
+        assert_eq!(output.stdout, b"explicit-workload");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("offline (no guest NIC)"));
+        let review = fixture.run(fixture.command().args(["review", "last", "--diff"]));
+        success(&review);
+        assert!(
+            String::from_utf8_lossy(&review.stdout).contains("+guest"),
+            "{review:?}"
+        );
+        assert!(!fixture.path("workspace/result.txt").exists());
+        success(&fixture.run(fixture.command().args(["drop", "last"])));
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -661,17 +733,17 @@ print("stage-identity-ok")
         fixture
             .command()
             .args([
-                "stage",
+                "run",
                 "--cpus",
                 "1",
                 "-m",
                 "256m",
                 "--network",
                 "none",
-                "--stage",
+                "-v",
             ])
-            .arg(fixture.path("stage"))
-            .args(["--", "/usr/bin/python3", "-I", "-S", "-c", script])
+            .arg(fixture.root_volume("stage"))
+            .args(["@root", "/usr/bin/python3", "-I", "-S", "-c", script])
             .arg(&source)
             .arg(&target),
         Duration::from_secs(30),
@@ -711,12 +783,12 @@ fn native_host_root_stage_preserves_host_and_supports_review_and_drop() {
                     "--no-agent-defaults",
                 ],
             ),
-            ("stage-true", vec!["stage", "--network", "none"]),
+            ("stage-true", vec!["run", "--network", "none"]),
             // Diagnostic only: explicit TMPDIR suppresses automatic scratch setup.
             // The acceptance workload below deliberately retains the default path.
             (
                 "stage-no-scratch",
-                vec!["stage", "--network", "none", "-e", "TMPDIR=/tmp"],
+                vec!["run", "--network", "none", "-e", "TMPDIR=/tmp"],
             ),
         ] {
             let mut command = fixture.command();
@@ -725,9 +797,14 @@ fn native_host_root_stage_preserves_host_and_supports_review_and_drop() {
                 .env("PVISOR_FS_PROFILE", "1")
                 .args(args);
             if name.starts_with("stage-") {
-                command.arg("--stage").arg(fixture.path(name));
+                command
+                    .arg("-v")
+                    .arg(fixture.root_volume(name))
+                    .arg("@root");
+            } else {
+                command.arg("--");
             }
-            let output = fixture.run(command.args(["--", "/bin/true"]));
+            let output = fixture.run(command.arg("/bin/true"));
             eprintln!("diagnostic {name}: exit={:?}", output.status.code());
             for line in String::from_utf8_lossy(&output.stderr).lines() {
                 if line.contains("\"role\":\"guest\"") || line.starts_with("pvisor guest:") {
@@ -768,7 +845,7 @@ exit 23
         fixture
             .command()
             .args([
-                "stage",
+                "run",
                 "-i",
                 "--network",
                 "none",
@@ -779,8 +856,8 @@ exit 23
                 "-w",
             ])
             .arg(&workspace)
-            .arg("--stage")
-            .arg(fixture.path("stage"))
+            .arg("-v")
+            .arg(fixture.root_volume("stage"))
             .args(["-e", "STAGE_ENV=value with spaces", "-e"])
             .arg(format!("EXPECTED_CWD={}", workspace.display()))
             .arg("-e")
@@ -788,6 +865,7 @@ exit 23
             .arg("-e")
             .arg(format!("GUEST_ONLY={}", guest_only.display()))
             .args([
+                "@root",
                 "/bin/sh",
                 "-c",
                 script,
@@ -1016,10 +1094,10 @@ fn guest_environment(
     }
     let output = fixture.run(
         command
-            .args(["stage", "--network", "none", "--stage"])
-            .arg(fixture.path(name))
+            .args(["run", "--network", "none", "-v"])
+            .arg(fixture.root_volume(name))
             .args(args)
-            .args(["--", "/usr/bin/env", "-0"]),
+            .args(["@root", "/usr/bin/env", "-0"]),
     );
     success(&output);
     let env = output
@@ -1165,11 +1243,11 @@ fi
     let mut command = fixture.command();
     command
         .env("TERM", "xterm")
-        .args(["stage", "--network", "none", "--stage"])
-        .arg(fixture.path("stage"))
+        .args(["run", "--network", "none", "-v"])
+        .arg(fixture.root_volume("stage"))
         .args(flags)
         .args([
-            "--",
+            "@root",
             "/bin/sh",
             "-c",
             script,

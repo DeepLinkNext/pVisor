@@ -46,7 +46,7 @@ fn fork_pressure_controls_require_delegation_and_exclude_manual_control() {
 }
 
 #[test]
-fn export_help_is_listed_and_inert_and_stage_explains_both_network_choices() {
+fn export_help_is_listed_and_inert_and_root_explains_both_network_choices() {
     let root = tempfile::tempdir().unwrap();
     let text = help(root.path(), &["--help"]);
     let (_, commands) = text.split_once("Docker-compatible Commands:\n").unwrap();
@@ -57,7 +57,7 @@ fn export_help_is_listed_and_inert_and_stage_explains_both_network_choices() {
     let direct = help(root.path(), &["export", "--help"]);
     assert_eq!(direct, help(root.path(), &["help", "export"]));
     for text in [
-        "[SESSION]",
+        "[SOURCE]",
         "--output",
         "--storage",
         "--path",
@@ -72,21 +72,21 @@ fn export_help_is_listed_and_inert_and_stage_explains_both_network_choices() {
         assert!(direct.contains(text), "missing {text}: {direct}");
     }
     assert!(direct.contains("-o,"));
-    let stage = help(root.path(), &["stage", "--help"]);
+    let run = help(root.path(), &["run", "--help"]);
     for text in [
-        "staged agent task",
-        "Networked Agent:",
-        "Offline script:",
+        "@root",
+        "live host root",
+        "PATH:/:stage",
         "--network bridge",
         "--network none",
         "credentials",
         "approval settings",
         "--cpus",
         "--memory",
-        "Advanced only:",
+        "root-owned stage",
         "non-root",
     ] {
-        assert!(stage.contains(text), "missing {text}: {stage}");
+        assert!(run.contains(text), "missing {text}: {run}");
     }
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }
@@ -118,7 +118,7 @@ fn spawn_help_describes_static_policies_and_plain_stdio() {
         "--safe",
         "--stdio",
         "PATH-GLOB:deny|warn",
-        "outside Session storage",
+        "outside task storage",
     ] {
         assert!(text.contains(option), "missing {option}: {text}");
     }
@@ -136,13 +136,13 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
     for (command, digest) in [
         (
             "run",
-            // Includes target defaults and discovery via ps, inspect and wait.
-            "3564cbed3628fcb9c28541016325aaefc3d03d50a1758d5dad0a95e2e1c800d3",
+            // Includes @root network defaults, host visibility and writeback boundaries.
+            "ebf2e8cc14fdc7500654827508f28179f61d3c07b29fc117e257bfe3efcaf43c",
         ),
         (
             "spawn",
             // Includes explicit executor selection, listener defaults and the stage completion limit.
-            "34c2482ec8f0c292f0526b1056f5a02bc84d433bfab3ee82946ffd1ef81af4c0",
+            "b39fb0a24b4bc53d983d1e756410e9573de1daccc1c8cd3521b65455c357b2de",
         ),
     ] {
         let text = help(root.path(), &[command, "--help"]);

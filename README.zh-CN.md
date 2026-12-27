@@ -18,7 +18,7 @@
 
 pVisor 兼容一组常用 Docker CLI 命令，并提供审查和接收 Agent 改动的命令。
 
-- **更好的隔离性**：每个容器使用[独立的 Linux 内核](docs/src/zh/security/executor-boundaries.md)，减少 Agent 运行工具时对宿主和其他任务的影响。
+- **更好的隔离性**：每个从镜像启动的容器使用[独立的 Linux 内核](docs/src/zh/security/executor-boundaries.md)，减少 Agent 运行工具时对宿主和其他任务的影响。
 - **更节约资源**：启用[内存页共享](docs/src/zh/benchmarks/vm-memory/index.md)后，多个 Agent 使用相同的工具和库时，宿主只需为共享页保留一份副本。
 - **提速智能体应用**：[惰性镜像](docs/src/zh/benchmarks/lazy-image-startup.md)按需加载内容，Agent 不必等整个镜像下载完就能开始运行工具。
 
@@ -62,35 +62,41 @@ pvisor run --rm alpine:3.20 echo hello
 [`pvisor compose`](apps/cli/README.md#compose-command-profile-experimental)；
 不提供 Docker Engine API，也不支持完整的 Compose 规范。
 
-在支持的 Unix 命令范围内，`alias docker=pvisor` 使用同一套 Session 运行时：
+在支持的 Unix 命令范围内，`alias docker=pvisor` 可以沿用熟悉的容器命令：
 `inspect` 查询容器或镜像元数据，`kill` 只向容器发送信号，`export` 导出已停止容器的
-rootfs tar。未知命令直接报错，不会作为主机任务执行。原生任务使用显式的 `spawn`
-或 `pvisor [SESSION_OPTIONS] -- COMMAND`，也保留仅含选项的 `--config` / `--spec`
+rootfs tar。未知命令直接报错，不会作为主机任务执行。原生任务使用显式的 `spawn`，
+也保留仅含选项的 `--config` / `--spec`
 文件执行入口。使用 `inspect --files` 查看任务文件，`kill --session` 终止任务。
 Docker 资源查找失败时不会回退到原生任务。
 Shell alias 不会重定向 Docker SDK 的 socket，也不会替换子进程查找的可执行文件。
+
+在 Linux x86_64/KVM 上，**`pvisor -- COMMAND` 现在等价于 `pvisor run @root COMMAND`**。
+命令在 VM 中执行，默认断网，写入暂存待审查。VM 可以读取宿主上可读的文件，包括凭据。
+启动失败不会回退到宿主执行。需要交互式 Shell 时用 `run -it @root`。
+要沿用原来的宿主直写行为，请显式使用 `pvisor spawn -- COMMAND`。
 
 #### 在 Linux 上审查本机工具的改动
 
 Linux x86_64 上，`pvisor run @host` 使用本机工具并暂存工作区写入，不经过 VM，
 需要 FUSE 和 user namespace。Apple Silicon macOS 上请用 [VM 工作区](docs/src/zh/guides/executors/vm.md)暂存。
-使用 `main` 构建的 CLI 运行：
+使用 `main` 构建的 CLI，选择一个未占用的容器名（这里用 `edit-demo`）：
 
 ```bash
 mkdir pvisor-demo
 cd pvisor-demo
-pvisor run --network none @host sh -c '
+pvisor run --name edit-demo --network none @host sh -c '
   echo "Hello from pVisor" > hello.txt
   echo "Temporary notes" > scratch.txt
 '
-pvisor review last --diff
-pvisor apply last --path hello.txt
-pvisor drop last
+pvisor review edit-demo --diff
+pvisor apply edit-demo --path hello.txt
+pvisor drop edit-demo
+pvisor rm edit-demo
 cat hello.txt
 ```
 
 预期输出 `Hello from pVisor`。问候文件已进入项目，临时笔记已丢弃。
-`last` 选择当前工作区最近一次登记的 Session。
+用 `pvisor ps -a` 可以找到已退出的容器。`drop` 丢弃待处理改动，`rm` 释放容器名。
 [文件暂存教程](https://deeplinknext.github.io/pVisor/zh/start/first-run/#agent-style)
 会逐步检查原目录、暂存视图和最终文件状态。这个 Host 示例不需要模型账号或 VM 镜像。
 
@@ -103,7 +109,7 @@ cat hello.txt
 > 开发者预览：Agent 免审批运行仍需验证云模型和审批行为，
 > 已有的受控客户端测试见 Agent 指南。pVisor 不会自动关闭 Agent 或 IDE 的审批。
 
-`@host` 使用 `spawn --safe` 预设，无法落实所需控制时会拒绝启动。普通 `spawn` 的 Host Session 默认直接写入工作区。
+`@host` 使用 `spawn --safe` 预设，无法落实所需控制时会拒绝启动。普通 `spawn` 任务默认在宿主上直接写入工作区。
 接收或丢弃文件不会撤销远端 API 调用、数据库写入、费用，也不会撤销已经合入的文件。
 详见[安全边界](https://deeplinknext.github.io/pVisor/zh/security/)。
 
@@ -137,13 +143,13 @@ pvisor rm edit
 pVisor 也为 Agent 推理、评测和 RL 后训练提供执行环境。资源共享和空闲内存回收用于管理机器容量，
 执行记录和暂存改动用于检查结果。具体能力取决于接口、执行器和平台。
 
-- 原生 Session：`pvisor spawn` 保留 Host 和 VM 高级选项。`--executor container` 将原生 OCI 执行转发给 `runc` 或 `crun`。
+- 自定义任务：`pvisor spawn` 提供 Host 和 VM 高级选项。`--executor container` 将原生 OCI 执行转发给 `runc` 或 `crun`。
 - Agent 插件：[Pi、DSH 和 Codex 任务适配器](docs/src/zh/guides/agents/plugins.md)沿用原生 `spawn → review → apply/drop`；不接管 Agent 内置工具。
 - 嵌入式运行时：集成 [Rust runtime](crates/pvisor/README.md)。
 - 平台 API：使用[本地 daemon](apps/cli/DAEMON.md)接入 Linux/KVM 上部分 OpenSandbox/E2B SDK profile，或使用 [containerd shim](apps/shim/README.md)。
-- 容器工作流：实验性的 [Docker 风格 CLI](apps/cli/README.md#docker-command-profile-experimental)为每个容器运行一个 VM。
+- 容器工作流：实验性的 [Docker 风格 CLI](apps/cli/README.md#docker-command-profile-experimental)为每个从镜像启动的容器运行一个 VM。
 
-这些接口分别定义生命周期和能力范围。Daemon 不提供原生 Session 的 stage/apply 语义；容器暂存挂载有独立的 review/apply/drop 契约。
+这些接口分别定义生命周期和能力范围。Daemon 不提供暂存文件的审查和写回；容器暂存挂载有独立的 review/apply/drop 契约。
 需要调用脚本示例时，从 [VM 工具执行教程](https://deeplinknext.github.io/pVisor/zh/start/infrastructure/)开始；
 各接口的区别见[接入矩阵](https://deeplinknext.github.io/pVisor/zh/guides/infrastructure/integration/)。
 

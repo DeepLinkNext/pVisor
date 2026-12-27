@@ -35,7 +35,7 @@ Trajectory capture and replay also apply to [local Agent workflows](../index.md#
 
 ## Deliver samples for evaluation and RL {#rl}
 
-Use the [single-rollout example](../rl-rollouts.md) to validate “execute → read candidates → score → save the sample → clean up.” It collects results through native Sessions and can connect to an existing evaluator on one machine.
+Use the [single-rollout example](../rl-rollouts.md) to validate “execute → read candidates → score → save the sample → clean up.” It collects results through native tasks and can connect to an existing evaluator on one machine.
 
 As sample volume grows, keep a separate workspace and identity for every execution. Associate task ID, execution identity, input versions, trajectory locations, and score. Record execution failure, access denial, recording failure, and task score separately so environment failures do not become model-capability judgments.
 
@@ -51,6 +51,6 @@ Capacity evaluation should cover valid completions, tool latency, total host and
 
 ## Start from a current interface {#start}
 
-For file results and native Session records, validate the CLI or Rust Runtime first. For HTTP sandbox lifecycle, prepare the service according to the [daemon deployment prerequisites](../daemon/index.md). For an existing containerd call chain, check the [shim's interface scope](integration.md#containerd).
+For file results and native task records, validate the CLI or Rust Runtime first. For HTTP sandbox lifecycle, prepare the service according to the [daemon deployment prerequisites](../daemon/index.md). For an existing containerd call chain, check the [shim's interface scope](integration.md#containerd).
 
 The [integration matrix](integration.md#capabilities) lists daemon bootstrap, end-to-end SDK validation, and capability gaps. Full RL training throughput, reward, and cross-host scaling benefits still require upstream workload experiments; see [RL scenario comparisons](../../benchmarks/compare-rl-infra.md) for existing cost analysis.

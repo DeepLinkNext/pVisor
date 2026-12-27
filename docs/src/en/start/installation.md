@@ -90,7 +90,7 @@ Success produces no output and exits 0. For `Operation not permitted`, `setgroup
 
 #### Apple Silicon macOS {#macos-setup}
 
-Use a [VM workspace](../guides/executors/vm.md) to stage changes. Host staging is unsupported; no filesystem extension is needed. Ordinary Host Sessions write directly to the workspace. Removing `--safe` is not an equivalent replacement.
+Use a [VM workspace](../guides/executors/vm.md) to stage changes. Host staging is unsupported; no filesystem extension is needed. Ordinary host tasks write directly to the workspace. Removing `--safe` is not an equivalent replacement.
 
 ??? note "Optional: Linux VM tool execution setup"
 
@@ -150,7 +150,7 @@ python -m pip install --upgrade pvisor-sandbox
 python -m pip uninstall pvisor-sandbox
 ```
 
-Uninstalling leaves Session state and user caches in place.
+Uninstalling leaves task state and user caches in place.
 
 ### Install with `sh` {#shell-installer}
 
@@ -190,7 +190,7 @@ to pin or roll back stable. Nightly always installs from the rolling nightly
 release. Each install switches the complete CLI and companion set and
 keeps previously installed versions. Use `--install-dir /absolute/path`
 to choose another private install directory. To uninstall, remove only
-the selected install directory and its `PATH` entry; Session state and
+the selected install directory and its `PATH` entry; task state and
 user caches stay in place.
 
 <a id="homebrew-and-native-downloads"></a>
@@ -210,7 +210,7 @@ To install without Python, download the native archive for your platform and `SH
 
 See the [release guide](../community/releasing.md#one-time-setup) for Homebrew tap publication requirements and configuration.
 
-Session startup requires the executable and its ancestor directories to be owned by
+Task startup requires the executable and its ancestor directories to be owned by
 you or root and not writable by other users; root-owned sticky directories such
 as `/tmp` are allowed. Homebrew may create its Cellar with group write permission.
 If startup reports `unsafe owner executable ancestor`, inspect the named directory.

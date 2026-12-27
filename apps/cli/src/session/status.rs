@@ -19,7 +19,7 @@ pub(crate) struct StatusCommandArgs {
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StatusArgs {
-    /// Container name/ID, Session ID, stage directory, upper directory, or workspace path.
+    /// Container name/ID, task ID, stage directory, upper directory or workspace path.
     pub selector: Option<PathBuf>,
     #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
     pub output_dir: PathBuf,
@@ -29,7 +29,7 @@ pub(crate) struct StatusArgs {
     #[arg(long, requires = "json", conflicts_with_all = ["review", "diff"])]
     #[serde(default)]
     pub lifecycle: bool,
-    /// Show the Session's Run Bundle, safety evidence, and staged changes.
+    /// Show the Run Bundle, safety evidence and staged changes.
     #[arg(long)]
     pub review: bool,
     /// Include bounded unified diffs in the review view.
@@ -44,7 +44,7 @@ pub(crate) struct StatusArgs {
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct KillArgs {
-    /// Live Session id, stage directory, or workspace path.
+    /// Live task ID, stage directory or workspace path.
     pub selector: PathBuf,
     #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
     pub output_dir: PathBuf,
@@ -55,7 +55,7 @@ pub(crate) struct KillArgs {
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InspectArgs {
-    /// Session id, stage directory, upper directory, or workspace path.
+    /// Task ID, stage directory, upper directory or workspace path.
     pub selector: Option<PathBuf>,
     #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
     pub output_dir: PathBuf,
@@ -70,9 +70,9 @@ pub(crate) struct InspectArgs {
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SelectArgs {
-    /// Session id, stage directory, workspace path, or container name/id.
+    /// Container name/ID, task ID, stage directory or workspace path.
     pub selector: PathBuf,
-    /// Select a container's exact staged bind guest path (never a Session selector).
+    /// Select a staged bind by its exact path inside the container.
     #[arg(long, value_name = "GUEST_PATH")]
     #[serde(default)]
     pub mount: Option<PathBuf>,
@@ -122,8 +122,7 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
         return Ok(());
     }
     let record = &response.record;
-    println!("session: {}", record.run_id);
-    println!("session: {}", record.session_id);
+    println!("id: {}", record.run_id);
     println!("state: {}", response.state.as_str());
     if let Some(execution) = &response.live_execution {
         println!("execution: {:?}", execution.state);

@@ -6,9 +6,9 @@
 
 1. ### 准备一个可检查的任务 {#prepare}
 
-    先完成[安装与平台准备](../start/installation.md)，再用[第一次运行](../start/first-run.md)中的离线任务验证暂存和审查。演示不需要模型账号，可以直接比较宿主工作区与 Session 中的候选文件。
+    先完成[安装与平台准备](../start/installation.md)，再用[第一次运行](../start/first-run.md)中的离线任务验证暂存和审查。演示不需要模型账号，可以直接比较宿主工作区与任务中的候选文件。
 
-    以下步骤用 `pvisor spawn` 启动原生 Session。如果工具已经装在容器镜像里，在 Linux 上也可以用 `pvisor run` [暂存项目挂载](../reference/cli.md#container-staged-binds)。容器退出后按挂载来源接收文件，不会把整个容器写回宿主。
+    以下步骤用 `pvisor spawn` 启动原生任务。如果工具已经装在容器镜像里，在 Linux 上也可以用 `pvisor run` [暂存项目挂载](../reference/cli.md#container-staged-binds)。容器退出后按挂载来源接收文件，不会把整个容器写回宿主。
 
 1. ### 选择执行边界 {#boundaries}
 
@@ -16,7 +16,7 @@
 
     需要事后接受文件改动时，显式选择暂存：`--safe` 请求预设控制并暂存工作区，`--stage PATH` 指定暂存位置。普通 host 执行默认直写。各位置的写入与清理规则见[CLI 暂存与存储](../reference/cli.md#暂存与存储)。
 
-    使用自定义 stage 时，为每次任务选项目外的新目录。后续命令通过该路径或明确的 Session 身份定位结果；`last` 的查找范围见[Session 与存储](../concepts/sessions.md)。
+    使用自定义 stage 时，为每次任务选项目外的新目录。后续命令通过该路径或明确的任务 ID 定位结果；`last` 的查找范围见[容器与任务的查找和存储](../reference/sessions.md)。
 
 1. ### 运行一个有明确验收条件的任务 {#run-task}
 
@@ -79,7 +79,7 @@
 
 ## 扩展到并行任务与 CI {#automation}
 
-并行任务分别使用独立工作区、stage 和 Session 身份。按[并行 Agent 流程](parallel-agents.md#batch)收集各任务结果，再协调合入同一个目标树；任务数增加后，接受条件仍由你或评审流程确定。
+并行任务分别使用独立工作区、stage 和任务 ID。按[并行 Agent 流程](parallel-agents.md#batch)收集各任务结果，再协调合入同一个目标树；任务数增加后，接受条件仍由你或评审流程确定。
 
 [CI 工作流](ci.md)把运行结果、产物上传和接受改动分开处理。保留失败与超时的证据，使评审步骤能判断是否重跑、修复或丢弃。
 

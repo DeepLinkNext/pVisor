@@ -1,6 +1,6 @@
 # Bounded seeded native stage correctness driver
 
-`stage_chaos.py` drives **real native Linux/KVM** stage/apply/drop commands. It
+`stage_chaos.py` drives **real native Linux/KVM** `run @root`, `apply` and `drop` commands. It
 never creates a synthetic ledger, fake stage, product failpoint or approved
 snapshot. It checks stage correctness under bounded fault injection.
 

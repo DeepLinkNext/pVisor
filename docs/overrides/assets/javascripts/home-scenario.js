@@ -25,14 +25,14 @@ export const SESSIONS = [
   { id: 'price', code: 'P1', lane: -1, color: '#81b8ff', title: pair('金额精度', 'Money precision'), agent: 'Ada', task: pair('用十进制定点计算，保留接口。', 'Use decimal arithmetic; keep the API.') },
   { id: 'stock', code: 'I1', lane: 1, color: '#80dac0', title: pair('库存边界', 'Stock limits'), agent: 'Lin', task: pair('拒绝超卖与负数数量。', 'Reject overselling and negative quantities.') },
   { id: 'coupon', code: 'C1', lane: -2, color: '#c1a0f5', title: pair('优惠券', 'Coupons'), agent: 'Sam', task: pair('折扣不能让金额小于零。', 'Keep discounted totals nonnegative.') },
-  { id: 'round', code: 'P2', lane: -3, color: '#dfb36f', title: pair('另一种舍入', 'Try rounding'), agent: 'Kai', parent: 'price', task: pair('从已停止任务的文件状态尝试 round。', 'Try round from a stopped Session’s file checkpoint.') },
+  { id: 'round', code: 'P2', lane: -3, color: '#dfb36f', title: pair('另一种舍入', 'Try rounding'), agent: 'Kai', parent: 'price', task: pair('从已停止任务的文件状态尝试 round。', 'Try round from a stopped task’s file checkpoint.') },
   { id: 'retry', code: 'P3', lane: 2, color: '#79c9eb', title: pair('保留用户修改', 'Keep your edit'), agent: 'Ada', task: pair('读当前项目，重做金额修复。', 'Redo the money fix from the current project.') },
   { id: 'integration', code: 'T1', lane: 3, color: '#f1a38e', title: pair('集成验证', 'Integration'), agent: 'Jo', task: pair('检查金额、优惠券与运费一起工作。', 'Check totals, discounts, and shipping together.') },
   { id: 'shipping', code: 'S1', lane: 4, color: '#c1a0f5', title: pair('运费规则', 'Shipping rule'), agent: 'Lin', task: pair('满额包邮使用折扣前金额。', 'Use the pre-discount total for free shipping.') },
   { id: 'docs', code: 'D1', lane: -4, color: '#80dac0', title: pair('补齐交付说明', 'Delivery notes'), agent: 'Sam', task: pair('记录边界用例，保留 README 草稿。', 'Document edge cases; preserve the README draft.') },
 ];
 export const CHAPTERS = [
-  { t: 0, title: pair('开始', 'Start'), note: pair('订单服务有三个问题。分别开任务，读现有项目，修改先留在各自的暂存区。', 'Three issues in the order service. Start separate Sessions against the existing project; retain their edits in private stages.') },
+  { t: 0, title: pair('开始', 'Start'), note: pair('订单服务有三个问题。分别开任务，读现有项目，修改先留在各自的暂存区。', 'Three issues in the order service. Start separate tasks against the existing project; retain their edits in private stages.') },
   { t: 18, title: pair('并行尝试', 'Explore'), note: pair('金额、库存、优惠券同时推进。Agent 在各自的文件视图里修改和测试，原项目继续可用。', 'Money, stock, and coupons progress together. Each agent edits and tests its own file view while the original project stays available.') },
   { t: 44, title: pair('遇到冲突', 'Conflict'), note: pair('你补了金额单位说明。旧修复基于更早的文件，接收时被拒绝；候选仍留着，可以检查或重试。', 'You added a currency note. The old fix used an earlier file, so apply refuses to overwrite it. The proposal remains available for review or retry.') },
   { t: 64, title: pair('选择接收', 'Select'), note: pair('先接收库存和优惠券的源码与测试。实验笔记留在暂存区，金额修复从你的新版本重新开始。', 'Accept stock and coupon source and tests. Leave experiment notes staged while the money fix starts again from your edit.') },
@@ -133,7 +133,7 @@ export function reduceEvent(state, event) {
     message = pair(`示例测试 ${event.passed}/${event.total} · ${event.detail}`, `Example tests ${event.passed}/${event.total} · ${event.detail}`);
   } else if (type === 'stop') {
     session.end = t; session.status = session.tests && session.tests.passed < session.tests.total ? 'failed' : 'review';
-    message = pair('任务停止 · 候选文件可审查', 'Session stopped · proposal ready for review');
+    message = pair('任务停止 · 候选文件可审查', 'Task stopped · proposal ready for review');
   } else if (type === 'apply') {
     if (session.end === null) throw new Error('Stop writers before apply');
     if (paths.some(p => !Object.hasOwn(session.upper, p))) throw new Error('Apply selects existing proposals');

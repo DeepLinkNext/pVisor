@@ -439,10 +439,8 @@ mod tests {
             );
             let mut command = crate::cli::Cli::command();
             command.build();
-            let args = crate::cli::normalize_default_spawn(
-                args.into_iter().map(Into::into).collect(),
-                &command,
-            );
+            let args =
+                crate::cli::normalize_command(args.into_iter().map(Into::into).collect(), &command);
             assert!(
                 crate::cli::Cli::try_parse_from(args).is_err(),
                 "normalized {flag}"

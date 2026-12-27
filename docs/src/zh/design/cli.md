@@ -6,12 +6,14 @@
 
 ## 使用 `spawn` 启动
 
-短写法与完整写法等价：
+在 Linux x86_64/KVM 上，无目标简写与 `run @root` 共用默认断网、暂存写入的 VM 路径。两者都使用实时宿主根目录，能读取其中可读的凭据，均不回退到宿主执行：
 
 ```bash
-pvisor -- codex
-pvisor spawn -- codex
+pvisor -- /bin/pwd
+pvisor run @root /bin/pwd
 ```
+
+原生任务请用 `pvisor spawn -- COMMAND`。兼容入口中，`--` 前带有原生任务参数时仍选择 `spawn`，仅指定全局 `--feature` 不会切换到原生任务。
 
 `--stage PATH` 将 changeset 保留在指定目录。普通 host Session 省略时直接写入工作区；
 `--safe` 默认保留工作区暂存改动，生命周期见 [暂存与存储](../reference/cli.md#暂存与存储)。选中的 host、container 或 VM Provider 会在

@@ -1,28 +1,39 @@
-# Session 用法与存储 {#session-storage}
+# 容器与任务的查找和存储 {#session-storage}
 
-Session 是 pVisor 里一项持久的工作：一次受管理的命令、它的执行证据和暂存改动。
+用 `pvisor ps -a --no-trunc` 找到容器名和完整 ID，包括已退出但尚未删除的容器。`run IMAGE`、`run @host` 和 `run @root` 都使用这套命令。`@host` 和 `@root` 仅限 Linux。
+
+| 你要做什么 | 使用哪个标识 |
+| --- | --- |
+| 查看容器元数据或日志 | 给 `inspect` 或 `logs` 传容器名或 ID |
+| 审查、接受或丢弃暂存改动 | 给 `review`、`apply`、`drop` 传同一个容器名或完整 ID。镜像容器有多个暂存挂载时，加 [`--mount` 指定容器内路径](cli.md#container-staged-binds) |
+| 清理已退出的容器 | 先处理待接受改动，再给 `rm` 传容器名或 ID |
+
+审查命令优先识别已有本地路径和 `last`。如果容器名与它们冲突，改用完整容器 ID。
+
+## 查找原生任务 {#selectors}
+
+`spawn` 的 `--name` 是任务标签，不保证唯一。普通宿主任务不一定出现在 `ps` 里。请用任务 ID 或暂存目录定位。例如，在已配置 Codex 且支持 `--safe` 暂存的环境中，选择项目外的新目录：
 
 ```bash
 pvisor spawn --safe --stage ../stage-001 -- codex
-pvisor status --review ../stage-001
+pvisor status ../stage-001
+pvisor review ../stage-001 --diff
 ```
 
-`pvisor spawn` 创建 Session；`status`、`kill --session`、`inspect --files`、`fork`、`apply`、`drop` 都直接操作它，没有 `session` 子命令。磁盘上的目录与 Run Bundle 沿用 `run-*` 名称。
+`status` 输出的 `id:` 是任务 ID，`stage:` 是暂存目录。脚本可从 `status --json` 读取 `run.run_id` 和 `run.stage`。运行时和旧版输出中的 Session 指这项工作的持久身份，不需要额外创建。
 
-## 之后怎么再找到它 {#selectors}
+在暂存目录中，`last` 指向所属任务。在项目中，它选择最近一级已注册工作区里启动时间最新的任务，包括显式指定 `--stage` 后注册的任务。它不代表 `ps -a` 里的最后一个容器。
 
-后续命令都接受一个 selector：Session ID、暂存目录、`run.json`，或视图内的路径。
-
-`last` 是便利写法，只在**默认存储**里按当前工作区查找。用 `--stage PATH` 时 Session 存在暂存目录中，不在默认存储里，这时显式给出路径或 ID：
+每条命令都会重新查找 `last`。如果你审查了 A，随后在同一工作区启动了 B，`apply last` 就可能选中 B。要继续处理 A，请沿用 A 的暂存目录或完整 ID：
 
 ```bash
 pvisor status --review ../stage-001      # stage path
-pvisor status --review run-20260102-abc  # or the Session ID
+pvisor status --review run-20260102-abc  # or the task ID
 ```
 
-找不到当前工作区的 Session 时，pVisor 会报错，而不是拿别的项目的 Session 顶上。
+找不到匹配的任务时，`last` 会报错。查看文件时能用的内部路径不一定能用于写回；可接受的来源见 [`apply` 参考](cli.md#apply)。
 
-## 存储位置 {#storage}
+## 原生任务的存储位置 {#storage}
 
 | 调用方式 | 存储 |
 | --- | --- |

@@ -12,7 +12,7 @@ description: 用原生任务命令接入现有 Agent，配置凭据和网络，�
 
 1. ### 确认 Agent 和认证方式 {#prepare-agent}
 
-    在准备启动 Session 的终端检查命令，例如 Claude Code：
+    在准备启动任务的终端检查命令，例如 Claude Code：
 
     ```bash title="Shell"
     command -v claude
@@ -20,7 +20,7 @@ description: 用原生任务命令接入现有 Agent，配置凭据和网络，�
 
     应输出可执行文件路径。使用 Host 时命令须已安装在本机；使用 VM 或 OCI 时则必须安装在镜像内，宿主安装不会自动带入镜像。
 
-    按 [Claude Code](claude-code.md) 或 [Codex CLI](codex.md) 指南选择模型认证。使用 API Key 时，在当前终端通过你已有的凭据管理方式设置变量，再显式传入；不要把真实 Key 写进项目文件或示例命令。HOME 隔离可能使宿主登录状态不可见，需要检查 Agent 在 Session 内能否完成认证。
+    按 [Claude Code](claude-code.md) 或 [Codex CLI](codex.md) 指南选择模型认证。使用 API Key 时，在当前终端通过你已有的凭据管理方式设置变量，再显式传入；不要把真实 Key 写进项目文件或示例命令。HOME 隔离可能使宿主登录状态不可见，需要检查 Agent 在任务内能否完成认证。
 
 1. ### 从项目目录启动 {#launch-agent}
 
@@ -30,7 +30,7 @@ description: 用原生任务命令接入现有 Agent，配置凭据和网络，�
     pvisor spawn --safe --pass-env ANTHROPIC_API_KEY -- claude
     ```
 
-    给出明确目标、允许修改的文件范围和测试要求。等待 Agent 完成任务并退出，回到启动时的终端。若模型连接或依赖下载失败，按下方网络表检查目标与凭据；保留错误和 Session 记录，再调整配置重试。
+    给出明确目标、允许修改的文件范围和测试要求。等待 Agent 完成任务并退出，回到启动时的终端。若模型连接或依赖下载失败，按下方网络表检查目标与凭据；保留错误和任务记录，再调整配置重试。
 
 1. ### 审查并接收结果 {#accept-results}
 

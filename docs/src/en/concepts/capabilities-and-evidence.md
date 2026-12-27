@@ -1,10 +1,10 @@
 # Capabilities, evidence, and guarantees
 
-To assess a Session's guarantees, check its requested permissions, admission plan, installed controls and observed outcomes separately. `--safe`, a stage directory, or an executor name alone does not prove that every capability is enforced.
+To assess a task's guarantees, check its requested permissions, admission plan, installed controls and observed outcomes separately. `--safe`, a stage directory, or an executor name alone does not prove that every capability is enforced.
 
 ## Policy layering rules {#layering}
 
-Policies narrow layer by layer: a later `allow` cannot override an earlier explicit `deny`. A layer that declares rules but omits `default_action` denies by default. An ordinary Host Session without filesystem or network controls retains the host's ambient access. Check [executor boundaries](../security/executor-boundaries.md) for each selected control. `--safe` requires isolation to be installed and rejects sensitive paths; `--strict` validates every requested dimension and refuses to run without evidence. For fields and presets, see the [policy fields reference](../reference/policy.md).
+Policies narrow layer by layer: a later `allow` cannot override an earlier explicit `deny`. A layer that declares rules but omits `default_action` denies by default. An ordinary host task without filesystem or network controls retains the host's ambient access. Check [executor boundaries](../security/executor-boundaries.md) for each selected control. `--safe` requires isolation to be installed and rejects sensitive paths; `--strict` validates every requested dimension and refuses to run without evidence. For fields and presets, see the [policy fields reference](../reference/policy.md).
 
 ## Check each dimension
 
@@ -47,7 +47,7 @@ Requested permissions → admission plan → installed controls → execution an
 
 `status --review` displays the Run Bundle's controls, warnings and staged changes. File observations cover only operations that reach OverlayFS; network observations cover only traffic that reaches OverlayNet. `null` means unobserved; zero means observed with no hits. Operation counts are not a substitute for the final file diff.
 
-Optional Event Journals record lifecycle and facts actually published by Gateway, linked by identity and causal references. They do not contain the full Bundle's file changes, outputs, artifacts, and control inventory. Event order is not a global ordering of external side effects across Sessions. See [Operation and Event](../design/operations-events.md).
+Optional Event Journals record lifecycle and facts actually published by Gateway, linked by identity and causal references. They do not contain the full Bundle's file changes, outputs, artifacts, and control inventory. Event order is not a global ordering of external side effects across tasks. See [Operation and Event](../design/operations-events.md).
 
 ## Guarantee scope
 

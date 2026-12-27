@@ -114,7 +114,10 @@ fn decorate(command: Command) -> Command {
         .collect();
     names.sort_unstable();
     let path = name.strip_prefix("pvisor ").unwrap_or(&name);
-    let show_feature = matches!(path, "pvisor" | "feature" | "spawn" | "stage");
+    let show_feature = matches!(
+        path,
+        "pvisor" | "feature" | "spawn" | "run" | "container run"
+    );
     let grouped_inspect = matches!(path, "image inspect" | "container inspect");
     let aliases = command.get_visible_aliases().collect::<Vec<_>>();
     let mut extra = command
@@ -139,7 +142,7 @@ fn decorate(command: Command) -> Command {
             command.override_usage(format!("{name} [OPTIONS] <IMAGE> --to <URI>")),
         "image inspect" => command.override_usage("pvisor image inspect [OPTIONS] <IMAGE>..."),
         "container inspect" => command.override_usage("pvisor container inspect [OPTIONS] <CONTAINER>..."),
-        "inspect" => command.override_usage("pvisor inspect [OPTIONS] [--] NAME...\n  pvisor inspect --files [OPTIONS] [SESSION] [-- COMMAND...]"),
+        "inspect" => command.override_usage("pvisor inspect [OPTIONS] [--] NAME...\n  pvisor inspect --files [OPTIONS] [SOURCE] [-- COMMAND...]"),
         _ => command,
     };
     let command = command
@@ -305,7 +308,6 @@ fn examples(path: &str) -> &'static [&'static str] {
         ],
         #[cfg(not(target_os = "macos"))]
         "spawn" => &["-- echo hello", "--safe --stage ../stage-review -- claude"],
-        "stage" => &["--network none --stage ../stage-review -- echo hello"],
         "status" => &["last", "last --lifecycle --json"],
         _ => &[],
     }

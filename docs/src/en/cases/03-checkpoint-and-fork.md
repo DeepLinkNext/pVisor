@@ -16,7 +16,7 @@ Execution and assertions: [Scrut S-USE-009](https://github.com/DeepLinkNext/pVis
 
 Create a checkpoint before accepting a proposal so you can review the saved view later.
 
-**Contract**: After apply, current changes are empty; checkpoint review still lists report.txt and drop refuses the fully applied Session and preserves its checkpoint.
+**Contract**: After apply, current changes are empty; checkpoint review still lists report.txt and drop refuses the fully applied task and preserves its checkpoint.
 
 **Violation**: apply or drop rewrites the immutable savepoint.
 
@@ -24,7 +24,7 @@ Execution and assertions: [Scrut S-USE-010](https://github.com/DeepLinkNext/pVis
 
 ### S-USE-011: Start two branches from one proposal
 
-Compare implementations by forking twice from one checkpoint. Keep the source proposal and both child Sessions separate.
+Compare implementations by forking twice from one checkpoint. Keep the source proposal and both child tasks separate.
 
 **Contract**: Both branches read seed and independently write branch-a/branch-b; the source retains seed and the host has no report.txt. Deleting the referenced checkpoint fails.
 

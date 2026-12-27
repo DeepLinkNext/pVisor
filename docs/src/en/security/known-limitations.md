@@ -30,7 +30,7 @@ Known gaps are listed with their impact, source, and mitigation. Report new find
 | Selective proxying on host and container is cooperative | Clients that ignore the proxy, add `NO_PROXY`, or open raw sockets can bypass it | VM `auto`, host `--overlaynet-deny-all`, or container offline mode |
 | Network observations cover only requests that pass through the proxy | A destination absent from the records was not necessarily never reached | Use a mandatory boundary when you need a complete conclusion |
 | Domain rules cannot distinguish inference, telemetry, and upload APIs on the same domain | An authorized destination may be used to exfiltrate | Use a Gateway and restrict routes |
-| Native VM Session egress on the `auto` path supports IPv4 TCP and DNS | Tools that need other protocols require another execution profile | Check the [network boundaries](../guides/policies/network.md#网络边界). Docker-style peer traffic and TCP port publishing have [separate rules](../reference/cli.md#container-networks). |
+| Native VM task egress on the `auto` path supports IPv4 TCP and DNS | Tools that need other protocols require another execution profile | Check the [network boundaries](../guides/policies/network.md#网络边界). Docker-style peer traffic and TCP port publishing have [separate rules](../reference/cli.md#container-networks). |
 
 ## Processes and executors
 

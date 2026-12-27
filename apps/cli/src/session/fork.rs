@@ -21,18 +21,18 @@ use std::{
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ForkArgs {
-    /// Source Session id, workspace, run.json, or path inside the source Session.
+    /// Source task ID, workspace, run.json or path inside the source stage.
     source: PathBuf,
     /// Workspace starts a new command; execution continues saved CPU/RAM state.
     #[arg(long, value_enum, default_value = "workspace")]
     state: crate::session::checkpoint::Kind,
-    /// Existing logical checkpoint id; when omitted, snapshot the stopped source Session now.
+    /// Existing logical checkpoint ID; when omitted, snapshot the stopped source task now.
     #[arg(long, value_name = "ID")]
     checkpoint: Option<String>,
-    /// Empty or new directory for the child Session's independent stage.
+    /// Empty or new directory for the child task's independent stage.
     #[arg(long)]
     stage: Option<PathBuf>,
-    /// Human-readable child Session name.
+    /// Human-readable child task name.
     #[arg(long)]
     name: Option<String>,
     /// Encoding for a newly captured execution checkpoint only.
@@ -46,7 +46,7 @@ pub(crate) struct ForkArgs {
     request_id: Option<String>,
     #[arg(long, short = 'o', default_value = super::DEFAULT_STORAGE)]
     output_dir: PathBuf,
-    /// Agent command; defaults to the source Session command.
+    /// Agent command; defaults to the source task's command.
     #[arg(last = true, allow_hyphen_values = true)]
     command: Vec<String>,
 }
@@ -351,7 +351,7 @@ async fn execute_restored(
     run_log!("Run Bundle: {}", RunBundle::path(&stage).display());
     if let Some(failure) = &result.failure {
         run_log!(
-            "pVisor Session failed: {:?}: {}",
+            "pVisor task failed: {:?}: {}",
             failure.kind,
             failure.message
         );

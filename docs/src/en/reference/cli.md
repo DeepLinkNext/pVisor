@@ -1,22 +1,24 @@
 # `pvisor` command reference
 
-`pvisor run IMAGE` creates a container-profile Session in its own Linux VM on Unix.
-Linux also supports explicit foreground targets: `@host` for a staged Host
-process and `@root` for host tools in a VM. Neither is a fallback for the other.
-Windows has a [separate WHP profile](platforms.md). `pvisor spawn` creates a task Session. You can also use `pvisor -- COMMAND`. Session lifecycle and
-change-review commands operate directly on Sessions without a `session` subcommand, and
-`replay` creates a Session from a trajectory. See the
-[execution model](../design/execution-model.md) for how Session, Run and Execution
-relate; existing Session IDs and on-disk records keep their `run-*`
-and `Run Bundle` names.
-Full command examples for Host, OCI VM and transparent host-rootfs VM
-are in
-[Run workloads with pVisor](../guides/executors/index.md).
+Start a container with `pvisor run`. Use its name or ID to check the result and review staged changes. On Unix, `spawn` is an advanced entry point for tasks that need custom execution settings.
+
+| Goal | Launch command | Where writes go |
+| --- | --- | --- |
+| Review edits from local Linux tools before applying them | [`pvisor run @host COMMAND`](#run-host-process) | Workspace changes are staged automatically. Startup fails if required controls are unavailable. |
+| Run an image in its own Linux VM | `pvisor run IMAGE [COMMAND]` | No project is mounted by default. On Linux, use [`:stage`](#container-staged-binds) to review bind changes; `:rw` writes directly to the host directory. |
+| Use host tools inside a VM (Linux x86_64/KVM) | [`pvisor run @root COMMAND`](#run-host-tools) | Writes are staged. Default apply covers only the project. The VM can read accessible host files, including credentials. |
+| Configure a task | `pvisor spawn [OPTIONS] -- COMMAND` | Defaults to direct Host workspace writes. On Linux Host, use [`--safe` or `--stage PATH`](#暂存与存储) to enable staging. |
+
+**`pvisor -- COMMAND` now runs as [`pvisor run @root COMMAND`](#run-host-tools)** on Linux x86_64/KVM. The VM starts offline, stages writes and can read accessible host files, including credentials. Without VM support the command fails; it never retries on the host. Use `run IMAGE` on other platforms.
+
+Everything after `--` is literal workload input. For network access, a terminal or a container name, use the full form, for example `pvisor run -it --name dev @root /bin/sh`. Global `--feature` options preserve the shorthand. Native task options before `--` (such as `--name` or `--timeout`) still select `spawn` for compatibility and can write directly to the host. Use `pvisor spawn -- COMMAND` explicitly for the previous native behavior.
+
+Use `pvisor ps -a` to [find a stopped container](sessions.md). Native tasks can also be addressed by stage directory. See the [executor guides](../guides/executors/index.md) for environment limits and [platform support](platforms.md) for Windows.
 
 On Unix, `pvisor`, `pvisor --help`, `pvisor -h` and `pvisor help` show two
 groups, each sorted alphabetically. **Docker-compatible Commands** lists
 container and image commands such as `run` and `inspect`. **Agent Commands**
-lists Session workflows such as `spawn` and `review`, along with pVisor tools
+lists task workflows such as `spawn` and `review`, along with pVisor tools
 such as `vm-check` and the built-in `daemon` command and installed `replay` companion.
 Examples after the options show how to run a container and review staged changes.
 
@@ -27,10 +29,9 @@ for nested commands such as `pvisor help daemon registry list`.
 An unknown CLI option returns [exit code 125](exit-codes.md).
 
 ```bash
-pvisor spawn --safe -- claude
-pvisor review last
-pvisor apply last --path src
-pvisor help suspend
+pvisor help run
+pvisor help review
+pvisor help apply
 ```
 
 Help, version and feature queries emit no startup logs. Execution commands emit
@@ -42,7 +43,7 @@ not measure the complete process-entry or argument-parsing overhead.
 `run`, `exec`, `ps`, `start`, `stop`, `restart`, `wait`, `cp`, `rm`, `logs`,
 `build`, `pull`, `inspect`, `kill`, `images`, `rmi`, `network`, `volume` and `builder`
 use a Docker-style option subset with one VM per image container and no central daemon.
-Use `pvisor COMMAND --help` for supported options. Session options such
+Use `pvisor COMMAND --help` for supported options. Task options such
 as `--safe`, `--stage` and `--executor` belong to `spawn`, not container `run`.
 
 `inspect [--] NAME...` queries only container and image metadata. `--` ends
@@ -80,12 +81,12 @@ or `~/.docker/config.json` are used when present. Credential helpers and the
 Docker Engine API are unsupported.
 
 `run IMAGE`, `run @host` and `run @root` share `ps`, `inspect` and `wait`.
-Select by name, Session ID or unique ID prefix. Use `ps -a` after exit.
+Select by name, container ID or unique ID prefix. Use `ps -a` after exit.
 Keep `PVISOR_RUN_HOME` and `PVISOR_DOCKER_HOME` stable: names must be unique
 across the selected stores. New foreground targets default to their ID.
-Legacy `stage` and staged safe Host launches through `spawn` also register by
+Staged safe Host launches through `spawn` also register by
 ID. Their `--name` remains a repeatable Agent label. Ordinary direct Host runs
-and historical Sessions are not promoted.
+and historical tasks are not promoted.
 
 `status`, `inspect --files`, `review`, `apply`, `drop` and project export use
 the same stage selector. For `@host` and `@root`, pass a container name or ID.
@@ -107,7 +108,7 @@ avoid a colliding local path. For image containers select a staged bind.
   and stderr and retain up to 1 MiB per stream by default for `logs` and
   `logs -f`. Logs can contain secrets. Interactive streams are not recorded.
 * `rm` releases a stopped foreground container's name but retains the stage
-  directory, checkpoints and evidence accessible by Session ID. Resolve pending
+  directory, checkpoints and evidence accessible by full ID. Resolve pending
   changes first. `rm -f` can stop the workload but cannot bypass review.
   `drop` discards changes without removing the container. Foreground targets
   do not support `start` or `restart`.
@@ -119,9 +120,10 @@ An already-absent full ID succeeds, so the command can be repeated.
 ### Run a staged Host process with `@host` {#run-host-process}
 
 ```bash
-pvisor run --network none @host sh -c 'echo hello > hello.txt'
-pvisor review last --diff
-pvisor apply last --path hello.txt
+pvisor run --name edit-demo --network none @host sh -c 'echo hello > hello.txt'
+pvisor review edit-demo --diff
+pvisor apply edit-demo --path hello.txt
+pvisor rm edit-demo
 ```
 
 `pvisor run [OPTIONS] @host COMMAND [ARG...]` and `pvisor container run`
@@ -148,15 +150,17 @@ as a read-only base and retains writes for review, even after a nonzero exit.
 Run from the project whose files you may want to accept:
 
 ```bash
-pvisor run -v ../experiment:/:stage @root /bin/sh -c 'echo changed > example.txt'
-pvisor review ../experiment --diff
-pvisor apply ../experiment --path example.txt --dry-run --diff
-pvisor apply ../experiment --path example.txt
-pvisor drop ../experiment
+pvisor run --name experiment @root /bin/sh -c 'echo changed > example.txt'
+pvisor review experiment --diff
+pvisor apply experiment --path example.txt --dry-run --diff
+pvisor apply experiment --path example.txt
+pvisor rm experiment
 ```
 
+If other changes remain, review them and use `pvisor drop experiment` to discard unwanted files before `rm`.
+
 With `@root`, `-v PATH:/:stage` selects one unused host directory for storing
-changes, not a bind source. Omit it to use the default Session store and the path
+changes, not a bind source. Omit it to use the default task store and the path
 printed at exit. With an ordinary image, [`-v HOST:GUEST:stage`](#container-staged-binds)
 still stages edits to an existing bind source. Ordinary `apply` accepts changes
 only under the project recorded when `@root` was launched.
@@ -164,8 +168,14 @@ only under the project recorded when `@root` was launched.
 Guest networking is off unless you pass `--network bridge`. Readable host files,
 including credentials, are still visible. `@root` runs in the foreground
 and rejects `-d`, `--rm`, port forwarding and
-additional mounts. macOS and Windows do not support it. The legacy `pvisor stage`
-command still accepts `--stage PATH` and keeps its `bridge` default.
+additional mounts. macOS and Windows do not support it.
+
+**Migrating from `pvisor stage`:** The old command now exits without starting a workload.
+Replace `stage --stage PATH -- COMMAND` with `run -v PATH:/:stage @root COMMAND`.
+Put options before `@root`; everything after it belongs to the workload.
+Add `--network bridge` before `@root` only if you need the old network default.
+Choose an unused `--name` or omit it for an automatic ID. Existing changes remain
+accessible by their original path. `spawn --stage PATH` and image `:stage` binds are unchanged.
 
 ### Compose projects (experimental) {#compose}
 
@@ -366,10 +376,10 @@ catalog tags and container-pinned revisions; the default grace is 24 hours and
 `pvisor image stats --endpoint tcp://127.0.0.1:PORT` reads process-local cache
 server counters; without `--endpoint` it reports local store usage.
 
-## Session owners and durable operations {#host-agentctl}
+## Task owners and durable operations {#host-agentctl}
 
-`pvisor spawn` starts a frontend and a private Session owner. Live status, kill, VM
-controls and execution capture connect to the owner recorded in the Session;
+`pvisor spawn` starts a frontend and a private task owner. Live status, kill, VM
+controls and execution capture connect to the owner recorded in the task;
 ordinary commands need no socket arguments. Stopped status, review, apply, drop
 and inspect run directly in the caller under `session.lock`. Apply/drop refuse a live
 owner still holding stage. Interactive execution keeps the original terminal,
@@ -379,9 +389,9 @@ The instance protocol is `pvisor-instance-control-3`; same-UID private sockets u
 JSON and never accept terminal descriptors or Guest AgentCtl tokens. Lost replies,
 timeouts and cancellation can follow effects and are never automatically retried.
 
-For a newly started, filesystem-isolated Linux Host Session, use
+For a newly started, filesystem-isolated Linux host task, use
 `pvisor exec --session -it SELECTOR /bin/sh` to attach a shell. It inherits the
-sandbox and ends when the main workload exits. Paused Sessions and the
+sandbox and ends when the main workload exits. Paused tasks and the
 Landlock-only Host path reject attachment. Use
 `pvisor status SELECTOR --lifecycle --json` for lightweight lifecycle polling.
 
@@ -391,7 +401,7 @@ for persistent state.
 
 ## Experimental features {#features}
 
-Query runtime features in the caller without starting a Session or connecting to an owner:
+Query runtime features in the caller without starting a task or connecting to an owner:
 
 ```bash
 pvisor feature
@@ -399,7 +409,7 @@ pvisor feature list --json
 pvisor --feature workload-aware-memory-offloading feature --json
 ```
 
-Each entry includes `name`, `stage`, `default`, `enabled` and `description`. `default` is the registered default; `enabled` reflects that default plus this query's `--feature` options. The query does not load a Run configuration or inspect a live Session. An enabled flag does not certify platform availability or runtime success.
+Each entry includes `name`, `stage`, `default`, `enabled` and `description`. `default` is the registered default; `enabled` reflects that default plus this query's `--feature` options. The query does not load a Run configuration or inspect a live task. An enabled flag does not certify platform availability or runtime success.
 
 Use the repeatable global `--feature NAME` option before or after `spawn`; comma-separated names are also accepted. Unknown names reject. Arguments after `--` belong to the workload.
 
@@ -413,11 +423,11 @@ pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sl
 
 `workload-aware-memory-offloading` requires the final executor to be VM and a Linux x86_64/KVM or Apple Silicon macOS/HVF build. It does not replace an executor selection. HVF runtime validation remains outstanding. Observation is enabled through the native runner; no live Host observation query is exposed yet.
 
-Feature enables apply to `spawn` and feature queries. Other lifecycle commands reject them; execution resume/fork retain the saved configuration. `[features]` in an explicit Run configuration can also enable features; CLI enables override `false`, omission preserves the configuration. There is no CLI disable option or persistent `feature enable` action. See [feature configuration](config.md#features). Runtime features are separate from Cargo build features and do not change existing VM memory flags.
+Feature enables apply to `spawn`, `run --feature NAME @root` and feature queries. Other lifecycle commands reject them; execution resume/fork retain the saved configuration. `[features]` in an explicit Run configuration can also enable features; CLI enables override `false`, omission preserves the configuration. There is no CLI disable option or persistent `feature enable` action. See [feature configuration](config.md#features). Runtime features are separate from Cargo build features and do not change existing VM memory flags.
 
 ## Daemon and cache commands {#service}
 
-`pvisor spawn` and subsequent Session commands provide native execution and review; container commands such as `pvisor run` manage independent VMs. Invoke `pvisor daemon` directly to prepare templates and serve partial OpenSandbox/E2B profiles, or enable cache/pool components independently.
+`run` and `spawn` do not require a sandbox daemon. Invoke `pvisor daemon` directly to prepare templates and serve partial OpenSandbox/E2B profiles, or enable cache/pool components independently.
 
 ```bash
 pvisor daemon prepare-image --help
@@ -427,24 +437,19 @@ pvisor daemon memory-pool --help
 
 Add `--memory-pool` to `pvisor daemon serve --sandbox` to enable its default-off detached pool component. `pvisor daemon serve --cache` runs the optional cache service. Use the Rust client for file queries. Node runtime protocols serve native callers, without a daemon acquire/release adapter. NativeRuntime embeds VM execution; checkpoint/fork and stage/apply APIs are absent. See the [daemon guide](../guides/daemon/index.md) for ownership, installation and deployment boundaries.
 
-Other unknown names follow default execution rules. The `ctrl` name
-is an explicit exception: `pvisor ctrl`, `pvisor ctrl --help` and
-`pvisor help ctrl` reject with migration guidance before Session admission, rather
-than default-running a program named `ctrl`. Use the live VM commands below.
-`pvisor spawn -- ctrl` still expresses explicit workload intent; it does not
-invoke a control API. Use `pvisor -- COMMAND` for explicit default
-execution.
+Unknown subcommands never launch host programs. The retired commands `ctrl` and
+`service` print migration guidance. To run a program named `ctrl` explicitly,
+use `pvisor spawn -- ctrl`.
 
 ## Find the command you need
 
-- **Run a command:** start with [`pvisor spawn`](../start/first-run.md), then use
-  `status --review`, `inspect --files` and `apply` to decide which changes reach the project.
+- **Review staged changes:** use `review` to see the diff, `apply` to accept selected changes, or `drop` to discard the rest.
 - **Understand the execution boundary:** use `status` and `inspect --files`, then read the
   [executor guides](../guides/executors/index.md).
 - **Continue a trajectory:** use `replay` only when you already have a supported
   trajectory, after reading the [replay guide](../guides/replay.md).
 
-To get started, run and review a Session:
+For example, on a Linux Host with Codex installed and `--safe` available:
 
 ```bash
 pvisor spawn --safe -- codex
@@ -452,9 +457,8 @@ pvisor status --review last
 pvisor apply last --path src
 ```
 
-`last` resolves only Sessions that belong to the current workspace in default
-storage. With `--stage PATH`, pass that path or the Session ID to later commands;
-see [Sessions and storage](../concepts/sessions.md).
+`last` can change when you switch directories or start another task.
+To keep targeting the same work, use the [full task ID or stage directory](sessions.md#selectors).
 
 ### Staging and storage {#暂存与存储}
 
@@ -464,14 +468,14 @@ writable shares and application-compatibility policies can change where writes g
 | Mode or directory | Write destination | After exit |
 | --- | --- | --- |
 | Ordinary host, no staging | Original workspace | Written to the host; `drop` cannot undo it |
-| `--safe` workspace | Copy-on-write stage in Session storage | Retained for `status --review`, `apply` and `drop` |
+| `--safe` workspace | Copy-on-write stage in task storage | Retained for `status --review`, `apply` and `drop` |
 | Workspace with explicit `--stage PATH` | The named stage | Retained; the option also enables staging |
-| VM workspace | The named stage or default Session storage | Retained |
+| VM workspace | The named stage or default task storage | Retained |
 | Other writes to the VM root | Private temporary upper | Discarded when the VM exits |
 | Linux Host `--safe` HOME / XDG state | Separate private stage | Discarded at exit; not part of the workspace Run Bundle |
 | Explicit `--mount SOURCE:write` | Host SOURCE | Written directly and persistently; bypasses workspace apply/drop |
 
-Session records and the Run Bundle are stored in run storage. `--stage PATH` chooses
+Task records and the Run Bundle are stored in run storage. `--stage PATH` chooses
 the location; it is not a prerequisite for `--safe` to retain workspace
 changes. File review does not undo remote side effects that already happened.
 
@@ -481,8 +485,8 @@ Host staging, mounted inspection and Host lazy image mounts require Linux FUSE.
 On macOS, Host `--safe` and `--stage` are refused. Seatbelt restricts access
 but does not stage writes. Use [VM staging](../guides/executors/vm.md) instead.
 
-An ordinary host Session writes workspace changes through to the lower by default.
-`--safe` retains workspace changes in Session storage by default, to be
+An ordinary host task writes workspace changes through to the lower by default.
+`--safe` retains workspace changes in task storage by default, to be
 handled later with `status --review`, `apply` or `drop`. `--stage PATH` only
 chooses the storage location and is not a prerequisite for retaining
 changes.
@@ -497,7 +501,7 @@ pvisor spawn --access '.env:deny' -- codex
 `--mount SOURCE:read` grants a host executor read-only access at the original
 absolute path and requires `--safe`; `SOURCE:write` modifies host
 storage directly. Neither rewrites TARGET, and neither may overlap the
-workspace, Session storage or writable runtime paths; a read-only share cannot live
+workspace, task storage or writable runtime paths; a read-only share cannot live
 under Linux's private `/tmp`. Do not share directories containing secrets.
 `--mount SOURCE[:TARGET]:stage` instead adds SOURCE as a lower layer of the
 workspace copy-on-write view; it is not an independent directory mount.
@@ -523,9 +527,9 @@ Host execution preserves the host filesystem view by default; only
 `--filesystem sandbox` enables pVisor's synthetic-root/Landlock or Seatbelt
 filesystem access policy. `--safe` stages the workspace and gives HOME
 (including Codex launched from a shell) a separate copy-on-write view. Without
-`--stage`, the changeset and Run Bundle are retained in Session storage by default
+`--stage`, the changeset and Run Bundle are retained in task storage by default
 and can be reviewed, applied or dropped after exit. An explicit
-`--stage <PATH>` retains the Session and a writable stage, keeps the changes
+`--stage <PATH>` retains the task and a writable stage, keeps the changes
 available for human review, and writes `run-bundle.json` with mode `0600`.
 
 `--strict` requires non-bypassable enforcement evidence for every requested
@@ -553,17 +557,17 @@ pvisor fork last -- codex
 pvisor apply last --all # or: pvisor drop last
 ```
 
-`fork` snapshots the stopped Session's staged filesystem before launching the child.
+`fork` snapshots the stopped task's staged filesystem before launching the child.
 Pass `--checkpoint ID` to reuse an existing logical checkpoint. Embedded hosts
 can call `RunHandle::checkpoint`: pVisor publishes an AgentCtl quiesce
-directive, requires every Session frozen into the checkpoint to report the
+directive, requires every task frozen into the checkpoint to report the
 matching quiesced state, snapshots the raw upper, then publishes `continue`.
 Logical checkpoints preserve filesystem and cooperative client safe-point
 boundaries, not process memory.
 
-To stop a running Session, use `pvisor kill --session SESSION_ID`. It requests graceful termination
-from the Session supervisor; check `pvisor status SESSION_ID` for the final state. A
-stopped Session can still be reviewed and applied or dropped.
+To stop a running task, use `pvisor kill --session SESSION_ID`. It requests graceful termination
+from the task supervisor; check `pvisor status SESSION_ID` for the final state. A
+stopped task can still be reviewed and applied or dropped.
 
 ## Apply staged project changes {#apply}
 
@@ -576,16 +580,16 @@ pvisor apply last --all --exclude 'build/**'
 pvisor apply last --include 'src/**' --dry-run --json
 ```
 
-`SOURCE` is required: a Session ID, stage directory, workspace selector such as
+`SOURCE` is required: a task ID, stage directory, workspace selector such as
 `last`, or a [staged-bind instance name/ID](#container-staged-binds) (with
 `--mount` when needed). Upper directories and internal stage paths, including paths inside the
 upper, are refused as apply sources. Shared status/inspect upper selectors are
-unchanged. Apply requires a stopped Session, valid completion evidence and an
+unchanged. Apply requires a stopped task, valid completion evidence and an
 apply-capable stage. The default scope is the recorded project; paths and globs
 are relative to that scope. Outside-project changes remain staged.
 
 Writeback cannot be redirected to an arbitrary directory. `apply` rejects
-`--target`, `-o` and `--output-dir`. Use `--store` for Session lookup.
+`--target`, `-o` and `--output-dir`. Use `--store` for task lookup.
 `SessionService::apply_command` takes an `ApplyCommandRequest` and returns a schema-1 result.
 
 ### Selection and output {#apply-options}
@@ -600,7 +604,7 @@ Writeback cannot be redirected to an arbitrary directory. `apply` rejects
 | `--dry-run` | Read-only preflight: selected changes, required dependencies, blockers and remaining counts. Does not consume staged changes. |
 | `--diff` | Bounded text diffs, skipping binary content. Requires `--dry-run`; conflicts with `--json`. |
 | `--json` | One schema-version-1 result object on stdout; requires `--path`, `--include` or `--all`, and never opens a picker. Diagnostics go to stderr. |
-| `--store DIR` | Session lookup storage, default `.pvisor/capture`. |
+| `--store DIR` | task lookup storage, default `.pvisor/capture`. |
 | `--mount GUEST` | Select the exact staged-bind guest target for a container name/ID; optional for one staged bind, required for multiple. |
 | `--rootfs` | Advanced, privileged writeback to the recorded `/` target; refused for container staged binds. |
 
@@ -630,7 +634,7 @@ and requires confirmation again.
 state. It performs no implicit recovery and creates no target directory or
 missing lock files. Preview uses strict read-only observation locks and leases;
 preview requires `session.lock` and the applicable lease files.
-The `stage` command creates them during startup.
+`run @root` creates them during startup.
 
 ### Project authority and recorded targets {#apply-scope}
 
@@ -654,7 +658,7 @@ permissions. New directories must be caller-owned and owner-readable/searchable.
 Private backing permissions do not bypass logical metadata validation. These
 restrictions do not redefine ordinary workspace apply.
 
-Advanced `--rootfs` retains its effective-UID-0, same-UID Session-lock and storage
+Advanced `--rootfs` retains its effective-UID-0, same-UID task-lock and storage
 requirements: a root-created stage in canonical root-owned storage with
 root-owned, non-group/world-writable ancestors. It does not elevate/import a
 user-created stage; `/tmp` storage is ineligible. Paths then are relative to `/`.
@@ -667,7 +671,7 @@ validate package consistency, services and boot behavior.
 The JSON result has `schema_version: 1`, `operation: "apply"`, `mode`
 (`preview` or `execute`), `status`, `source`, `scope`, `selected`, `required`,
 `blockers`, `remaining`, `execution`, `candidates` and `plan`. Source identifies
-the pinned Session/stage/Execution/generation; scope identifies project or rootfs and
+the pinned task/stage/Execution/generation; scope identifies project or rootfs and
 the target. `plan` is an opaque confirmation token, not a CLI option.
 `remaining.in_scope` and `remaining.outside_scope` are null when unknown, never
 invented zeroes. Execution evidence reports `apply_id`, `applied`,
@@ -694,9 +698,11 @@ An execution error may leave partial target writes; inspect the execution
 evidence and reconcile before retrying or dropping the stage. Successful apply
 does not run tests automatically; validate your project separately.
 
-## Session checkpoint management
+<span id="session-checkpoint-management"></span>
 
-`spawn` retains its existing options and defaults. These interfaces support workspace checkpoints for stopped Sessions:
+## Task checkpoint management {#task-checkpoints}
+
+`spawn` retains its existing options and defaults. These interfaces support workspace checkpoints for stopped tasks:
 
 ```bash
 pvisor checkpoint create ./stage/task --request-id before-refactor --json
@@ -709,20 +715,20 @@ pvisor checkpoint delete ./stage/task CHECKPOINT_ID --json
 pvisor checkpoint gc ./stage/task --json
 ```
 
-Checkpoints belong to the selected Session. The default kind is workspace, preserving
+Checkpoints belong to the selected task. The default kind is workspace, preserving
 the staged upper, preimages, policy and source Execution. Lower layers remain external
 path references; this does not save process memory or guarantee that external
 lowers remain unchanged. Unique ID prefixes resolve; ambiguous prefixes fail.
 Creation requests can be retried with `--request-id`; a deleted result cannot be
 captured again by reusing the same key. Forks retain hard-link references to the
 source manifest, requiring parent and child stages on the same filesystem;
-deletion is refused while references exist. `drop SESSION` preserves the Session,
-checkpoints and branch references. `apply/drop` require an explicit Session and records
+deletion is refused while references exist. `drop SESSION` preserves the task,
+checkpoints and branch references. `apply/drop` require an explicit task and records
 confirming it has stopped. `review` JSON distinguishes recorded execution
 evidence from the currently selected file view; successful apply/drop advances
 the workspace generation.
 
-Reading or forking saved workspace checkpoints requires the source Session lease and refuses a running source.
+Reading or forking saved workspace checkpoints requires the source task lease and refuses a running source.
 
 ### Full VM execution checkpoints {#full-vm-execution-checkpoints}
 
@@ -738,17 +744,17 @@ pvisor checkpoint verify ./stage/task CHECKPOINT_ID --json
 pvisor checkpoint gc ./stage/task --kind execution --json
 ```
 
-`create --kind execution` captures and continues the source. `suspend` succeeds only after publication and confirmed native VM termination; timeout only ends the client's wait and is not termination evidence. Retrying the same `--request-id` does not repeat capture. `resume` restores only the current suspended head, retaining the Session ID and creating a new Execution while preserving previous records and Bundles. The original stage remains a selector for the current Execution. Restoration retains the captured guest environment instead of inheriting the shell issuing resume.
+`create --kind execution` captures and continues the source. `suspend` succeeds only after publication and confirmed native VM termination; timeout only ends the client's wait and is not termination evidence. Retrying the same `--request-id` does not repeat capture. `resume` restores only the current suspended head, retaining the task ID and creating a new Execution while preserving previous records and Bundles. The original stage remains a selector for the current Execution. Restoration retains the captured guest environment instead of inheriting the shell issuing resume.
 
 Execution forks reject replacement commands. Selecting a historical checkpoint can leave the parent running; without one, a running parent is captured and continued, while a suspended parent supplies its head. The child owns private RAM and filesystem upper layers. `--ram-storage raw|compressed` applies only to new capture and defaults to compressed. `resume` and execution `fork` accept `--eager-ram` to read all RAM before startup. Local Linux restores default to lazy loading. Local macOS restores always materialize RAM and reuse that file for eager startup.
 
 The current native profile supports Linux x86_64 and macOS ARM64 with no network devices and private RAM. Host root `/`, networking devices, shared memory pools, writable RAM backing and cold-page compression are outside this restore contract. `spawn` does not disable networking or DAX or change rootfs to enable capture; `status SESSION --json` reports capability and blockers. Restore requires the same host boot, pVisor binary and firmware.
 
-When the stage is inside the workspace, capture storage is placed outside guest backing roots and recorded as Session-owned. When necessary, restored file copies also use an independent directory, with their paths retained in the Execution record for review/apply. Capture retains the guest-visible projection, excluding stage management directories already hidden from the guest. Visible content, metadata and hard-link audits remain complete.
+When the stage is inside the workspace, capture storage is placed outside guest backing roots and recorded as task-owned. When necessary, restored file copies also use an independent directory, with their paths retained in the Execution record for review/apply. Capture retains the guest-visible projection, excluding stage management directories already hidden from the guest. Visible content, metadata and hard-link audits remain complete.
 
-Suspended Sessions refuse apply/drop and workspace capture. `kill --session SESSION` withdraws continuation rights while retaining checkpoint history, allowing subsequent workspace decisions. Execution checkpoints share list/show/delete entries with workspace checkpoints; deletion checks the suspended head, branch references and storage leases. Branch references are retained conservatively; Session deletion/archiving has no release interface yet. GC collects unpublished transactions, tombstones and unreferenced RAM content in this Session's stores, never published checkpoints. It is not cross-Session store-wide collection and does not clean daemon sandbox state.
+Suspended tasks refuse apply/drop and workspace capture. `kill --session SESSION` withdraws continuation rights while retaining checkpoint history, allowing subsequent workspace decisions. Execution checkpoints share list/show/delete entries with workspace checkpoints; deletion checks the suspended head, branch references and storage leases. Branch references are retained conservatively; task deletion/archiving has no release interface yet. GC collects unpublished transactions, tombstones and unreferenced RAM content in this task's stores, never published checkpoints. It is not cross-task store-wide collection and does not clean daemon sandbox state.
 
-Immutable base management uses `checkpoint import-base SESSION ROOTFS --json` and `checkpoint verify-base SESSION BASE_ID --json`. Import returns an owned rootfs path usable by subsequent ordinary `spawn --vm --rootfs`. See [Session checkpoint design](../design/session-checkpoint-cli.md#10-当前实现与验收边界) for implementation and acceptance.
+Immutable base management uses `checkpoint import-base SESSION ROOTFS --json` and `checkpoint verify-base SESSION BASE_ID --json`. Import returns an owned rootfs path usable by subsequent ordinary `spawn --vm --rootfs`. See [task checkpoint design](../design/session-checkpoint-cli.md#10-当前实现与验收边界) for implementation and acceptance.
 
 ## `--safe` parameter preset {#safe-参数预设}
 
@@ -1128,20 +1134,20 @@ entries. The serialized `[overlayfs]` fields `stage`, `mount`, `access` and
 `max_size` map to `--stage`, `--mount`, `--access` and
 `--overlayfs-max-size`. The command after `--` replaces `run.command`.
 Before publishing success, the runtime sums the logical sizes of regular files
-in the final changeset, once per path. This excludes Session logs and metadata
-and does not bound peak disk use. Exceeding the limit fails the Session and
+in the final changeset, once per path. This excludes task logs and metadata
+and does not bound peak disk use. Exceeding the limit fails the task and
 returns a nonzero CLI status without discarding changes or replacing the
 child's exit code. Workspace fork refuses a stage with this limit.
 
 `spawn` uses `--executor` (`--vm` is short for `--executor vm`), then
 `run.executor`, otherwise `host`. Executor-specific flags never switch backends.
 `--rootfs` requires VM or container; `--cpu` and `--image-store` require VM.
-Session proxy and Gateway admin addresses default to `127.0.0.1:0`. Port `0`
+Task proxy and Gateway admin addresses default to `127.0.0.1:0`. Port `0`
 lets the OS choose; a fixed port is used as supplied or binding fails.
 
 Select `--executor container` to use `--container-image IMAGE`. pVisor
 prepares an OCI bundle whose `process.args` runs the workload directly.
-The host Session owns the result and provides the OverlayFS workspace and
+The host task owns the result and provides the OverlayFS workspace and
 Gateway configuration without running pVisor inside the container.
 `--container-rootfs PATH` supplies an existing rootfs directly; otherwise pVisor
 prepares `--container-image` from its bundled OCI image store. The runtime
@@ -1223,12 +1229,12 @@ capture/restore, the snapshot filesystem pool and whole-VM offload. Dedup
 conflicts with either compression mode and external pools. These conflicts are
 checked after config/CLI merging, so use explicit `=false` overrides as needed.
 The filesystem pool must be host-owned, outside VM-writable roots and snapshot
-stores, and on the Session's volume; setting a node socket does not grant transparent
+stores, and on the task's volume; setting a node socket does not grant transparent
 recovery if the service fails.
 
 ### Live VM Execution controls {#vm-instance-control}
 
-Normal controls read the canonical private owner address from the Session record:
+Normal controls read the canonical private owner address from the task record:
 
 ```bash
 pvisor status last --json
@@ -1238,7 +1244,7 @@ pvisor suspend last --vm-offload --vm-ram-file /private/vm-ram/offloaded.ram
 pvisor resume last --vm-load
 ```
 
-`status` reports Session state. `suspend --vm-pause` pauses vCPUs;
+`status` reports task state. `suspend --vm-pause` pauses vCPUs;
 `--vm-offload` uses stronger CPU/device quiescence and optionally writes a
 host-only RAM file on the same filesystem. Pause and offload conflict;
 `--vm-ram-file` requires offload. Live `resume`, including `--vm-load`, continues
@@ -1247,7 +1253,7 @@ execution checkpoint and stops the Execution. Stopped resume restores that seale
 checkpoint. Live transition replies contain JSON `status` and `value`.
 
 `--vm-socket PATH` is a debug override, requiring `--vm-session-id ID` and
-`--vm-execution-id ID`; any positional selector must match the explicit Session ID.
+`--vm-execution-id ID`; any positional selector must match the explicit task ID.
 These flags are command-local on status/suspend/resume. `--vm-control-socket`
 chooses the path at VM creation. Both CLI and embedded custom endpoints must be
 inside canonical `/tmp/pvisor-host-<UID>` (usually `/private/tmp` on macOS), with
@@ -1326,7 +1332,7 @@ the three are mutually exclusive, and host rootfs is rejected on macOS. This is
 the unified rootfs syntax; `--mount SOURCE[:TARGET]:stage` composes extra lower
 layers for the guest workspace, and the current workspace is the implicit bottom
 layer. Read/write explicit host shares are currently supported only by the host
-executor. Workspace changes enter the named stage or default Session storage and are
+executor. Workspace changes enter the named stage or default task storage and are
 retained after exit; other writes to the VM root use a temporary upper and are
 discarded when the VM exits.
 
@@ -1377,7 +1383,7 @@ pvisor spawn --vm --rootfs-base-store /srv/pvisor-bases --rootfs-base BASE_ID --
 
 Initial preparation copies and verifies contents and metadata, then commits a
 persistent pin. Later ordinary CLI runs have
-the Session owner authenticate the object, acquire a lifetime lease and attach
+the task owner authenticate the object, acquire a lifetime lease and attach
 the Immutable physical lower without sealing it again. The workspace remains
 live by default; an explicit [sealed workspace](#prepared-workspace) can select
 a fixed generation.
@@ -1419,7 +1425,7 @@ pvisor spawn --vm --rootfs-base-store /srv/pvisor-bases --rootfs-base ROOTFS_ID 
 
 Initial preparation copies
 and verifies contents and metadata. A persistent pin survives process exit and
-GC; later Session owners authenticate the workspace catalog again and acquire a
+GC; later task owners authenticate the workspace catalog again and acquire a
 lifetime lease without sealing the source again.
 
 Reads use the selected fixed generation; subsequent host project edits do not
@@ -1472,7 +1478,7 @@ project/                         # reusable workspace / default base
 
 Shared lifecycle selectors used by `status` and `inspect --files` accept a Run id,
 Run directory, project workspace, `run.json`, upper, or merged path. `apply`
-accepts only a Session ID, stage directory or workspace selector (including `last`),
+accepts only a task ID, stage directory or workspace selector (including `last`),
 not upper or internal stage paths. A project workspace selects its latest Run;
 apply writes to that Run's recorded target or bound project scope, never an
 override. `--store` selects lookup storage, not the writeback destination:

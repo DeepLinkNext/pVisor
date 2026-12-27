@@ -95,7 +95,7 @@ pub(super) fn validate_result_file_destination(path: &Path, storage: &Path) -> a
     destination.extend(suffix.into_iter().rev());
     anyhow::ensure!(
         !destination.starts_with(storage),
-        "--result-file must be outside Session storage: {} is inside {}",
+        "--result-file must be outside task storage: {} is inside {}",
         path.display(),
         storage.display()
     );
@@ -127,10 +127,10 @@ pub(super) fn resolve_execution_workspace(
 
 pub(super) fn resolve_run_storage(storage: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(storage)
-        .with_context(|| format!("create pVisor Session storage {}", storage.display()))?;
+        .with_context(|| format!("create pVisor task storage {}", storage.display()))?;
     storage
         .canonicalize()
-        .with_context(|| format!("resolve pVisor Session storage {}", storage.display()))
+        .with_context(|| format!("resolve pVisor task storage {}", storage.display()))
 }
 
 pub(super) fn default_storage(lower_dirs: &[PathBuf], run_id: &str) -> anyhow::Result<PathBuf> {
@@ -494,7 +494,7 @@ mod tests {
                 validate_result_file_destination(&storage.join("run-bundle.json"), &storage)
                     .unwrap_err()
                     .to_string()
-                    .contains("--result-file must be outside Session storage")
+                    .contains("--result-file must be outside task storage")
             );
             validate_result_file_destination(
                 &root.join("runs/run-implicit2/result.json"),
@@ -570,7 +570,7 @@ mod tests {
                 validate_result_file_destination(&path, &storage)
                     .unwrap_err()
                     .to_string()
-                    .contains("--result-file must be outside Session storage")
+                    .contains("--result-file must be outside task storage")
             );
         }
         for path in [

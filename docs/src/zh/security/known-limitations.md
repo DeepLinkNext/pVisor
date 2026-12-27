@@ -30,7 +30,7 @@
 | host/container 的选择性代理是协作式的 | 忽略代理、加入 `NO_PROXY` 或直接建 socket 的客户端可以绕过 | VM `auto`、host `--overlaynet-deny-all` 或容器离线模式 |
 | 网络观察只覆盖经过代理的请求 | 记录中没有出现的目标，不代表从未访问 | 需要完整结论时使用强制边界 |
 | 域名规则无法区分同一域名下的推理、遥测与上传 API | 授权目标可能被用于外传 | 使用 Gateway 并限制路由 |
-| 原生 VM Session 的 `auto` 出口支持 IPv4 TCP 与 DNS | 依赖其他协议的工具需要选择其他执行 profile | 见[网络边界](../guides/policies/network.md#网络边界)。Docker 风格的同网互访和 TCP 端口发布有[独立规则](../reference/cli.md#container-networks)。 |
+| 原生 VM 任务的 `auto` 出口支持 IPv4 TCP 与 DNS | 依赖其他协议的工具需要选择其他执行 profile | 见[网络边界](../guides/policies/network.md#网络边界)。Docker 风格的同网互访和 TCP 端口发布有[独立规则](../reference/cli.md#container-networks)。 |
 
 ## 进程与执行器
 

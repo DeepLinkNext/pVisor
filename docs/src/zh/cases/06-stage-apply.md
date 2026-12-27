@@ -2,17 +2,21 @@
 
 这些规格表达设计承诺；测试通过不等于经过人工批准。
 
-### S-STAGE-001：暂存 Session 不改变工作区
+<span id="s-stage-001-session"></span>
 
-**语义**：Session 成功、非零退出或被信号终止后，apply 前的路径、类型、完整内容、权限位和链接目标均与开始前一致。
+### S-STAGE-001：暂存改动不改变工作区
+
+**语义**：任务成功、非零退出或被信号终止后，apply 前的路径、类型、完整内容、权限位和链接目标均与开始前一致。
 
 **违反示例**：删除穿透 lower，或异常清理把 upper 自动合并到工作区。
 
 运行与断言：[Scrut S-STAGE-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-STAGE-001.md)。
 
-### S-STAGE-002：Session 读取自己的变更
+<span id="s-stage-002session"></span>
 
-**语义**：Session 内读取看到自己的写入、删除和重命名；apply 前宿主工作区不变。
+### S-STAGE-002：任务读取自己的变更
+
+**语义**：任务内读取看到自己的写入、删除和重命名；apply 前宿主工作区不变。
 
 **违反示例**：写完读取旧内容，删除后仍可见，或重命名后找不到新路径。
 

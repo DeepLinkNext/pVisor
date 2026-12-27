@@ -721,16 +721,16 @@ class Driver:
         )
         result = self.command(
             [
-                "stage",
-                "--stage",
-                self.stage,
+                "run",
+                "-v",
+                f"{self.stage}:/:stage",
                 "--cpus",
                 "1",
                 "--memory",
                 self.options.memory,
                 "--network",
                 "none",
-                "--",
+                "@root",
                 "/bin/sh",
                 "-c",
                 script,
@@ -884,16 +884,16 @@ class Driver:
         script += f"printf '%s\\n' {shlex.quote(marker)}\n"
         script += "sleep 120\n" if self.scenario == "live_cancel" else "exit 23\n"
         args = [
-            "stage",
-            "--stage",
-            self.stage,
+            "run",
+            "-v",
+            f"{self.stage}:/:stage",
             "--cpus",
             "1",
             "--memory",
             self.options.memory,
             "--network",
             "none",
-            "--",
+            "@root",
             "/bin/sh",
             "-c",
             script,

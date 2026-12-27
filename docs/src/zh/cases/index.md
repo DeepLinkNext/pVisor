@@ -36,10 +36,10 @@ cat report.txt
 | 为真实模型请求路由、捕获轨迹 | `pvisor spawn --gateway-mode capture --gateway-route ...` | [捕获指南](../guides/capture.md)，以及 `mise run examples -- 04-gateway-llm-control` 的本地 mock 请求测试 |
 | 从原生 Agent 轨迹准备恢复 | `pvisor replay`，派发到同目录的 `pvisor-replay` | [第五章](05-tools-and-restoration.md)、[回放指南](../guides/replay.md) |
 | 选择 OCI 容器或 VM 执行 | `pvisor spawn --executor container` / `--executor vm` | [容器](../guides/executors/container.md)、[VM](../guides/executors/vm.md)；需要对应 runtime/rootfs |
-| 保存 CPU、RAM、设备和完整文件树 | 原生 VM execution checkpoint / 快照存储 SDK | [Execution checkpoint 契约](../reference/cli.md#full-vm-execution-checkpoints)；要求兼容的独立 rootfs、无网络 Session，不是 daemon 能力 |
+| 保存 CPU、RAM、设备和完整文件树 | 原生 VM execution checkpoint / 快照存储 SDK | [Execution checkpoint 契约](../reference/cli.md#full-vm-execution-checkpoints)；要求兼容的独立 rootfs、无网络任务，不是 daemon 能力 |
 | 管理 OCI 文件缓存或共享冷页池 | `pvisor daemon serve --cache` / `pvisor daemon serve --sandbox --memory-pool` | [共享镜像缓存](../reference/shared-image-cache.md)、[daemon 池](../guides/daemon/index.md#memory-pool) |
 
-Gateway 捕获需要启用 `gateway` feature 的构建；wheel 和 `mise run build -- release` 包含该能力。没有安装伴随二进制时，核心 Session 命令仍能使用；`pvisor --help` 按操作对象列出已安装的可选命令。完整 VM 快照需要 KVM 或 Apple Silicon Hypervisor 和可用 FUSE 后端；普通 VM Session 在兼容的独立 rootfs、无网络 profile 下支持 execution checkpoint；用 `status --json` 检查能力和拒绝原因。
+Gateway 捕获需要启用 `gateway` feature 的构建；wheel 和 `mise run build -- release` 包含该能力。没有安装伴随二进制时，核心任务命令仍能使用；`pvisor --help` 按操作对象列出已安装的可选命令。完整 VM 快照需要 KVM 或 Apple Silicon Hypervisor 和可用 FUSE 后端；普通 VM 任务在兼容的独立 rootfs、无网络 profile 下支持 execution checkpoint；用 `status --json` 检查能力和拒绝原因。
 
 ## 同一份文档，执行同一套检查
 
@@ -53,7 +53,7 @@ mise run cases -- --suite use --case S-USE-005,S-USE-007 --keep
 mise run cases -- --suite use --output target/pvisor-learning-report.json
 ```
 
-`mise run cases -- --suite use` 构建 release 产品及伴随工具，在独立临时工作区、HOME、XDG 和 Session 数据目录执行全部 16 条场景。Linux CI 预先检查 FUSE 和 user/mount/network namespace。缺少前提会使门禁失败，不算通过。输出 Scrut 原生 JSON 到 `target/pvisor-learning-report.json`；失败保留现场，`--keep` 也保留成功现场。入口按文件名选择 ID，校验原生报告中的源文件集合恰好等于选定集合；空报告、漏项、重复结果、SKIP、XFAIL 和其他非 PASS 不能通过 USE 门禁。合法选择后先清理旧报告，再原子发布本次结果。`--feature stage` 等功能选择会包含该功能下所有历史域的场景。
+`mise run cases -- --suite use` 构建 release 产品及伴随工具，在独立临时工作区、HOME、XDG 和任务数据目录执行全部 16 条场景。Linux CI 预先检查 FUSE 和 user/mount/network namespace。缺少前提会使门禁失败，不算通过。输出 Scrut 原生 JSON 到 `target/pvisor-learning-report.json`；失败保留现场，`--keep` 也保留成功现场。入口按文件名选择 ID，校验原生报告中的源文件集合恰好等于选定集合；空报告、漏项、重复结果、SKIP、XFAIL 和其他非 PASS 不能通过 USE 门禁。合法选择后先清理旧报告，再原子发布本次结果。`--feature stage` 等功能选择会包含该功能下所有历史域的场景。
 
 这些规格与 fixture 仍待人工语义审核；Scrut 通过不等于批准。历史审核台账保持原样。Scrut 没有原生摘要审核机制，审核策略尚待维护者决定；`--require-reviewed` 当前明确拒绝执行，不能悄悄跳过这一门禁。测试不会写入批准记录。
 
@@ -63,6 +63,6 @@ mise run cases -- --suite use --output target/pvisor-learning-report.json
 
 ## 准备步骤与检查函数
 
-产品 fixture 为每条场景创建独立的 `CASE_ROOT`、`WS`、HOME、XDG 和 Session 数据目录。检查在新的 `bash -euo pipefail` 中执行，不继承前一条 Scrut 检查的 shell 状态。`--subject-bin` 选择已有待测二进制；直接运行 Scrut 时可通过 `SUBJECT_BIN` 传入绝对路径，否则 USE 场景从 PATH 查找 `pvisor`。
+产品 fixture 为每条场景创建独立的 `CASE_ROOT`、`WS`、HOME、XDG 和任务数据目录。检查在新的 `bash -euo pipefail` 中执行，不继承前一条 Scrut 检查的 shell 状态。`--subject-bin` 选择已有待测二进制；直接运行 Scrut 时可通过 `SUBJECT_BIN` 传入绝对路径，否则 USE 场景从 PATH 查找 `pvisor`。
 
 准备与断言源码：[fixtures/use.bash](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/fixtures/use.bash)。

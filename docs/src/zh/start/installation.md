@@ -90,7 +90,7 @@ unshare --user --map-root-user true
 
 #### Apple Silicon macOS {#macos-setup}
 
-请用 [VM 工作区](../guides/executors/vm.md)暂存改动。macOS 不支持 Host 暂存，无需安装文件系统扩展。普通 Host Session 默认直接写入工作区，删掉 `--safe` 不是等价替代。
+请用 [VM 工作区](../guides/executors/vm.md)暂存改动。macOS 不支持 Host 暂存，无需安装文件系统扩展。普通宿主任务默认直接写入工作区，删掉 `--safe` 不是等价替代。
 
 ??? note "可选：Linux VM 工具执行环境"
 
@@ -150,7 +150,7 @@ python -m pip install --upgrade pvisor-sandbox
 python -m pip uninstall pvisor-sandbox
 ```
 
-卸载不会清理 Session 状态与用户缓存。
+卸载不会清理任务状态与用户缓存。
 
 ### 用 `sh` 安装 {#shell-installer}
 
@@ -185,7 +185,7 @@ curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/in
 重新运行对应渠道的命令即可升级。给 `sh -s --` 传入 `--version 0.4.0`
 可固定或回退稳定版，Nightly 始终使用滚动发布。脚本会一起切换 CLI 与配套工具，
 并保留已安装过的版本。用 `--install-dir /absolute/path` 可指定其他私有安装目录。
-卸载时只移除该渠道的安装目录和对应的 `PATH` 配置，保留 Session 状态与用户缓存。
+卸载时只移除该渠道的安装目录和对应的 `PATH` 配置，保留任务状态与用户缓存。
 
 <a id="homebrew"></a>
 
@@ -204,7 +204,7 @@ tap 仓库名为 `Formula`，而不是 `homebrew-formula`，因此添加时需�
 
 Homebrew tap 的发布条件与配置见[发布指南](../community/releasing.md#one-time-setup)。
 
-Session 启动要求可执行文件及其祖先目录属于当前用户或 root，且其他用户不能写入；
+启动任务要求可执行文件及其祖先目录属于当前用户或 root，且其他用户不能写入；
 root 拥有、带 sticky bit 的目录（如 `/tmp`）除外。Homebrew 的 Cellar 可能带有
 组写权限。如果启动报 `unsafe owner executable ancestor`，先检查错误中指明的目录。
 对于当前用户独占、Cellar 允许组写入的 Homebrew 安装，可先去掉组和其他用户的写权限：

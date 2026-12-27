@@ -2,7 +2,7 @@
 
 Use OpenSandbox 1.1.0 or E2B Python SDK 2.59.0 to drive local Linux VM sandboxes. The daemon owns resource admission, persistent ownership, lifecycle and expiration cleanup. Each sandbox has an independent supervisor that clients can reconnect to after an API restart.
 
-Use native Sessions through `pvisor spawn` when you need workspace review and merging. The daemon provides a tested core SDK subset without Session stage/apply or checkpoint/fork APIs. Callers own cross-node placement, workflows and business retries.
+Use native tasks through `pvisor spawn` when you need workspace review and merging. The daemon provides a tested core SDK subset without task stage/apply or checkpoint/fork APIs. Callers own cross-node placement, workflows and business retries.
 
 ## Prerequisites {#prerequisites}
 
@@ -218,11 +218,11 @@ Native OverlayNet provides VM egress networking. OpenSandbox network-policy requ
 
 The host account, daemon/firmware and prepared images must be trusted. Private state and same-UID IPC do not stop hostile same-UID or root code. Other local users may reach loopback publications; configure service authentication and host access controls. Workload and lifecycle secrets stay out of supervisor argv and guest environment. The supervisor inherits only storage/TLS/proxy configuration (`AWS_*`, `GOOGLE_*`, `GCS_*`, `CLOUDSDK_*`, `SSL_CERT_*`, proxy variables and `HOME`) needed by remote lazy readers; those values are trusted host configuration, not guest-visible. No security-audit results exist; hostile multi-user isolation is out of scope.
 
-## Native Sessions, cache and pressure scheduling {#native}
+## Native tasks, cache and pressure scheduling {#native}
 
-A daemon sandbox ID is not a Session ID; do not pass it to `pvisor checkpoint`, `fork`, `apply` or `drop`. A daemon pause is a confirmed vCPU pause on the same live Execution, not a sealed RAM/CPU/device/filesystem snapshot. Native Session file review, checkpoints and model capture continue through the `pvisor spawn` path: execution steps are in the [VM guide](../executors/vm.md), node-local Session file checkpoints in [checkpoints and forks](../fork-checkpoint.md), and model-request routing/capture in the [Gateway guide](../capture.md). A compatible standalone-rootfs, network-free VM Session can use execution checkpoints; check capability and blockers with `pvisor status --json`.
+A daemon sandbox ID is not a task ID; do not pass it to `pvisor checkpoint`, `fork`, `apply` or `drop`. A daemon pause is a confirmed vCPU pause on the same live Execution, not a sealed RAM/CPU/device/filesystem snapshot. Native task file review, checkpoints and model capture continue through the `pvisor spawn` path: execution steps are in the [VM guide](../executors/vm.md), node-local task file checkpoints in [checkpoints and forks](../fork-checkpoint.md), and model-request routing/capture in the [Gateway guide](../capture.md). A compatible standalone-rootfs, network-free VM task can use execution checkpoints; check capability and blockers with `pvisor status --json`.
 
-Use `pvisor push` for publication and the Rust client for cache diagnostics. See the [shared image cache reference](../../reference/shared-image-cache.md) for publication, backends, authentication and access. Daemon state is stored separately from native Sessions and cache stores; the Daemon API key authorizes neither the standalone cache nor node-runtime IPC.
+Use `pvisor push` for publication and the Rust client for cache diagnostics. See the [shared image cache reference](../../reference/shared-image-cache.md) for publication, backends, authentication and access. Daemon state is stored separately from native tasks and cache stores; the Daemon API key authorizes neither the standalone cache nor node-runtime IPC.
 
 The Linux pressure service accepts explicit enrollment from owners of ordinary OCI container VMs. Follow the [VM memory workflow](../infrastructure/lifecycle.md#container-memory) for cgroup v2 prerequisites and dispatch permits.
 

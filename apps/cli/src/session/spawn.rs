@@ -16,8 +16,9 @@ use anyhow::{Context, bail};
 use pvisor::session_service::policy::PolicySource;
 use pvisor::session_service::{ConfiguredLaunch, LaunchFilesystem, SessionService, StageLaunch};
 use pvisor::{
-    FilesystemMode, OverlayNetMode, OverlayNetPolicy, ProcessExecutor, RunBundle, RunConfig,
-    RunExecutor, RunExecutorKind, RunLineage, default_run_home, resolve_run,
+    FilesystemMode, OverlayFsCommit, OverlayFsSettings, OverlayNetMode, OverlayNetPolicy,
+    ProcessExecutor, RunBundle, RunConfig, RunExecutor, RunExecutorKind, RunLineage,
+    default_run_home, resolve_run,
 };
 use pvisor_core::RunState;
 use std::path::{Path, PathBuf};
@@ -45,7 +46,7 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
         let staged_host = config.run.executor == RunExecutorKind::Host
             && config.run.profile == pvisor_core::RunProfile::Safe
             && config.overlayfs.is_some();
-        (stage_launch.is_some() || staged_host).then_some(ContainerLaunch {
+        staged_host.then_some(ContainerLaunch {
             name: None,
             logs: false,
         })
@@ -55,7 +56,7 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
     }
     pvisor::startup_mark_run("cli.config_ready", &run_id);
     if stage_launch.is_some() {
-        super::stage::configure_root(&mut config, &run_id);
+        configure_root(&mut config, &run_id);
     }
     execute_config(
         config,
@@ -68,6 +69,38 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
         }),
     )
     .await
+}
+
+fn configure_root(config: &mut RunConfig, run_id: &str) {
+    let stage = config.overlayfs.take().and_then(|overlay| overlay.stage);
+    config.overlayfs = Some(OverlayFsSettings {
+        base: Some(PathBuf::from("/")),
+        stage: Some(stage.unwrap_or_else(|| default_run_home().join(run_id))),
+        commit: OverlayFsCommit::Manual,
+        ..Default::default()
+    });
+    run_log!(
+        "pVisor @root container — {run_id}: file changes stay staged; choose project results after review."
+    );
+    run_log!(
+        "Read boundary: the live host-root view uses your host permissions and path exclusions; readable files may include HOME, credentials and project .env files. It is not a frozen system snapshot."
+    );
+    run_log!(
+        "Credentials: inherited environment uses VM credential scrubbing; explicit -e values and readable credential files can still reach the agent/model."
+    );
+    run_log!(
+        "Network: {}; resources: {} vCPUs / {} MiB guest RAM.",
+        if config.overlaynet.mode == OverlayNetMode::Off {
+            "offline (no guest NIC)"
+        } else {
+            "controlled IPv4 TCP/DNS egress; external effects cannot be undone by drop"
+        },
+        config.vm.cpus,
+        config.vm.memory_mib
+    );
+    run_log!(
+        "Agent approvals remain the agent's own configuration; staging does not disable them."
+    );
 }
 
 #[derive(Default)]
@@ -324,30 +357,27 @@ fn report_result(
     let bundle_path = RunBundle::path(&record.stage_dir());
     let stage_argument = crate::terminal::shell::quote_path(&record.stage_dir());
     run_log!("Run Bundle: {}", bundle_path.display());
-    run_log!("Review: pvisor status --review {}", stage_argument);
+    if !whole_root {
+        run_log!("Review: pvisor status --review {}", stage_argument);
+    }
     if bundle.filesystem.is_some() {
         if whole_root {
+            run_log!("Review: pvisor review {run_id} --diff");
             run_log!(
-                "Stage retained: {} (Session {})",
-                record.stage_dir().display(),
-                record.run_id
-            );
-            run_log!("Results: pvisor review {} --diff", stage_argument);
-            run_log!(
-                "Accept: pvisor apply {} — choose project results interactively; scripts use --path <project-relative-path> or --all",
-                stage_argument
+                "Accept: pvisor apply {run_id} — choose project results interactively; scripts use --path <project-relative-path> or --all"
             );
             run_log!(
                 "Preview: add --path <project-relative-path> --dry-run --diff. Unselected project and environment changes stay staged; apply does not run tests or restart services."
             );
             run_log!(
-                "Cleanup: pvisor drop {} — discards pending files, not already applied files or remote effects.",
-                stage_argument
+                "Discard: pvisor drop {run_id} — discards pending files, not already applied files or remote effects."
             );
+            run_log!("Remove after resolving changes: pvisor rm {run_id}");
+            run_log!("Review by storage path: pvisor review {stage_argument} --diff");
             if result.state != RunState::Completed || result.exit_code.is_some_and(|code| code != 0)
             {
                 run_log!(
-                    "Partial results: this command did not finish successfully; inspect the retained stage before any handoff."
+                    "Partial results: this command did not finish successfully; review changes before any handoff."
                 );
             }
         } else {
@@ -362,13 +392,13 @@ fn report_result(
     if result.state != RunState::Completed {
         if let Some(failure) = &result.failure {
             run_log!(
-                "pVisor Session failed: {:?}: {}",
+                "pVisor task failed: {:?}: {}",
                 failure.kind,
                 failure.message
             );
         }
         for warning in &result.warnings {
-            run_log!("pVisor Session warning: {warning}");
+            run_log!("pVisor task warning: {warning}");
         }
     }
     Ok(super::exit_code(result.state, result.exit_code))
@@ -412,7 +442,7 @@ fn report_boundaries(
     };
     run_log!("pVisor safe profile: {filesystem_boundary} + {staging} + {network_boundary}");
     run_log!("workspace: {}", workspace.display());
-    run_log!("Session storage: {}", storage.display());
+    run_log!("Task storage: {}", storage.display());
     match config.run.executor {
         RunExecutorKind::Host => {
             #[cfg(target_os = "linux")]

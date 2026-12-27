@@ -35,7 +35,7 @@ pVisor 在执行节点上运行工具，把退出状态、文件和执行记录�
 
 ## 为评测与 RL 交付样本 {#rl}
 
-从[单次 rollout 示例](../rl-rollouts.md)验证“执行 → 读取候选 → 评分 → 保存样本 → 清理”。它通过原生 Session 收集结果，可以先在一台机器上接入现有 evaluator。
+从[单次 rollout 示例](../rl-rollouts.md)验证“执行 → 读取候选 → 评分 → 保存样本 → 清理”。它通过原生任务收集结果，可以先在一台机器上接入现有 evaluator。
 
 扩展样本数时，为每次尝试保留独立工作区和身份，将任务 ID、执行身份、输入版本、轨迹位置与评分关联起来。分别记录执行失败、访问拒绝、记录失败和任务得分，避免把运行环境故障当作模型能力判断。
 
@@ -51,6 +51,6 @@ pVisor 在执行节点上运行工具，把退出状态、文件和执行记录�
 
 ## 从当前接口开始 {#start}
 
-需要文件结果与原生 Session 记录时，先验证 CLI 或 Rust Runtime；需要 HTTP 沙箱生命周期时，按[daemon 部署条件](../daemon/index.md)准备服务。已有 containerd 调用链则检查[shim 的接口范围](integration.md#containerd)。
+需要文件结果与原生任务记录时，先验证 CLI 或 Rust Runtime；需要 HTTP 沙箱生命周期时，按[daemon 部署条件](../daemon/index.md)准备服务。已有 containerd 调用链则检查[shim 的接口范围](integration.md#containerd)。
 
 daemon 的 bootstrap、端到端 SDK 验证及能力缺口在[接入矩阵](integration.md#capabilities)中单列。完整 RL 训练吞吐、reward 和跨主机规模收益仍需上层工作负载实验；已有成本分析见[RL 场景比较](../../benchmarks/compare-rl-infra.md)。

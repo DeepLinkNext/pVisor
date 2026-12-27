@@ -67,5 +67,5 @@ export function historySVG(state, { width = 500, left = 0, fit = false, selected
     parts.push(path(`M${nowX} 34V433`, '#a8cefa55', '', 'stroke-dasharray="2 5"'));
     parts.push(text(nowX, 451, t('现在', 'now'), 'pv-axis', 'text-anchor="middle"'));
   }
-  return `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${t('任务历史：私有尝试、用户修改和选择性接收', 'Session history: private executions, your edits, and selective apply')}"><desc>${t('点击任务编号查看。菱形表示写入或测试，叉号表示失败或冲突，虚线回到主线表示接收文件。', 'Select a Session to inspect it. Diamonds mark edits or tests, crosses mark failure or conflict, and dashed returns accept files.')}</desc>${parts.join('')}</svg>`;
+  return `<svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${t('任务历史：私有尝试、用户修改和选择性接收', 'Task history: private executions, your edits, and selective apply')}"><desc>${t('点击任务编号查看。菱形表示写入或测试，叉号表示失败或冲突，虚线回到主线表示接收文件。', 'Select a task to inspect it. Diamonds mark edits or tests, crosses mark failure or conflict, and dashed returns accept files.')}</desc>${parts.join('')}</svg>`;
 }

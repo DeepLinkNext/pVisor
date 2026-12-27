@@ -6,7 +6,11 @@ Use **PolicyVisor** for the product name, **pVisor** for its short name, and
 Lead with three short points, each pairing a mechanism with its benefit: a guest kernel per container for isolation, shared pages to avoid duplicate RAM across VMs, and lazy images so tools can start before a full download. Use CLI examples for container management and agent file review.
 Compatibility is at the command line, not the Docker Engine API or full Compose specification.
 Use sandbox / 沙箱 for execution isolation and stage / 暂存区 for candidate file changes.
-A container has its own VM; native Sessions can select Host, OCI or VM execution.
+Lead user workflows with containers and staged changes. Use a container name or
+ID across `run`, `review`, `apply`, `drop` and `rm`. Image containers have their
+own VM; Linux `@host` uses the host kernel. Call `spawn` workloads native tasks:
+not every task is registered as a container. Reserve Session for runtime design,
+protocol fields and compatibility references.
 Container staged binds have a separate review/apply/drop contract, including
 mount selection; daemon identities do not inherit Session apply semantics. Keep package and CLI names.
 
@@ -20,7 +24,7 @@ Never invent a bypass flag, agent certification, benchmark, or release capabilit
 Use `pvisor run @root` for the Linux host-root preview and `-v PATH:/:stage`
 to select its storage. Distinguish that storage path from the existing host
 source in an image-based `-v HOST:GUEST:stage` bind. `--stage PATH` still selects
-storage for `spawn` and the legacy `stage` command. Keep the corresponding
+storage for `spawn`. The retired `stage` command belongs only in migration guidance. Keep the corresponding
 host-read visibility, apply scope, writeback restrictions, and platform limits.
 The CLI reference owns these contracts.
 
@@ -286,7 +290,7 @@ The canonical Chinese documentation uses these sections:
 - `why/`: product scope, the two workflows, independent supervision and scale axes, and fit checks with comparisons.
 - `start/`: installation and the first reproducible Session, ending with where to go next.
 - `guides/`: the local workflow overview and task guides; `infrastructure/` owns the platform overview and integration matrix, with shared policies and executors linked from both routes.
-- `concepts/`: the user mental model — sessions, staging, evidence and policy layering.
+- `concepts/`: the user mental model — containers, staging, evidence and policy layering.
 - `benchmarks/`: reproducible measurements and dated comparisons.
 - `security/`: what is protected, what is not, and how to report issues.
 - `reference/`: CLI, configuration, schemas and platform support matrices.

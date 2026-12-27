@@ -159,7 +159,7 @@ pub(super) fn inspect(mut args: Inspect, forced: Option<&str>) -> anyhow::Result
     if args.files {
         ensure!(
             forced.is_none() && args.selectors.len() <= 1,
-            "use pvisor inspect --files [SESSION] [-- COMMAND] for a Session view"
+            "use pvisor inspect --files [SOURCE] [-- COMMAND] for a read-only file view"
         );
         return Frontend::new()?.call(SessionCommand::Inspect(
             crate::session::status::InspectArgs {

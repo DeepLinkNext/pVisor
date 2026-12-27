@@ -15,7 +15,7 @@ Expect a completed task, exit code zero, and a staged `answer.txt`. Have the eva
 
 ## How to assemble one rollout today
 
-An evaluation sample today can be one command execution, its model traffic capture, and the native agent trajectory. Prepare a clean workspace for the sample, then run the command and keep the Session ID, Run Bundle, Event Journal, and native agent trajectory. Reward computation, the task queue, model training, and cross-node scheduling stay with your existing framework.
+An evaluation sample today can be one command execution, its model traffic capture, and the native agent trajectory. Prepare a clean workspace for the sample, then run the command and keep the task ID, Run Bundle, Event Journal, and native agent trajectory. Reward computation, the task queue, model training, and cross-node scheduling stay with your existing framework.
 
 | Artifact | Purpose | Does not replace |
 | --- | --- | --- |

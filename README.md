@@ -18,7 +18,7 @@
 
 pVisor supports a subset of Docker CLI commands and adds commands to review and accept an agent's changes.
 
-- **Stronger isolation**: Each container has [its own Linux kernel](docs/src/en/security/executor-boundaries.md), keeping the agent's tools separate from host processes and other containers.
+- **Stronger isolation**: Each image-based container has [its own Linux kernel](docs/src/en/security/executor-boundaries.md), keeping the agent's tools separate from host processes and other containers.
 - **Lower memory use**: With [page sharing](docs/src/en/benchmarks/vm-memory/index.md) enabled, agents using the same tools and libraries can share one copy of identical pages across VMs.
 - **Faster tool startup**: [Lazy images](docs/src/en/benchmarks/lazy-image-startup.md) load content on demand, so an agent can start a tool before the whole image downloads.
 
@@ -64,37 +64,45 @@ The experimental command subset includes image-based
 [`pvisor compose`](apps/cli/README.md#compose-command-profile-experimental);
 it does not implement the Docker Engine API or the full Compose specification.
 
-For the supported Unix command profile, `alias docker=pvisor` uses the same
-Session runtime: `inspect` queries container or image metadata, `kill` signals
+For the supported Unix command profile, `alias docker=pvisor` lets you use
+familiar commands: `inspect` queries container or image metadata, `kill` signals
 containers, and `export` writes a stopped container rootfs tar. Unknown commands
-fail rather than executing a host workload. Native tasks use explicit `spawn`
-or `pvisor [SESSION_OPTIONS] -- COMMAND`; options-only `--config` / `--spec`
+fail rather than executing a host workload. Native tasks use explicit `spawn`;
+options-only `--config` / `--spec`
 invocations remain supported. Use `inspect --files` for a task filesystem view
 and `kill --session` to stop a task. Docker lookups never fall back to tasks.
 A shell alias does not redirect SDK Docker sockets or subprocess executable lookup.
+
+On Linux x86_64/KVM, **`pvisor -- COMMAND` now means `pvisor run @root COMMAND`**.
+It runs in a VM with guest networking off and writes staged for review. The VM
+can read accessible host files, including credentials. If it cannot start,
+pVisor does not retry on the host. Use `run -it @root` for an interactive shell.
+For the previous direct-write behavior, use `pvisor spawn -- COMMAND` explicitly.
 
 #### Review local changes on Linux
 
 On Linux x86_64, `pvisor run @host` uses installed tools and stages workspace
 writes without a VM. It requires FUSE and user namespaces. On Apple Silicon
 macOS, use a [VM workspace](docs/src/en/guides/executors/vm.md) for staging.
-With a build from `main`, run:
+With a build from `main`, choose an unused container name (`edit-demo` here):
 
 ```bash
 mkdir pvisor-demo
 cd pvisor-demo
-pvisor run --network none @host sh -c '
+pvisor run --name edit-demo --network none @host sh -c '
   echo "Hello from pVisor" > hello.txt
   echo "Temporary notes" > scratch.txt
 '
-pvisor review last --diff
-pvisor apply last --path hello.txt
-pvisor drop last
+pvisor review edit-demo --diff
+pvisor apply edit-demo --path hello.txt
+pvisor drop edit-demo
+pvisor rm edit-demo
 cat hello.txt
 ```
 
 Expect `Hello from pVisor`. The greeting is now in your project; the notes were discarded.
-`last` selects the latest Session in this workspace. The
+Use `pvisor ps -a` to find stopped containers. `drop` discards pending changes;
+`rm` releases the container name. The
 [staged task walkthrough](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style)
 checks the original directory, staged view, and final file state at each step.
 No model account or VM image is needed for this Host example.
@@ -111,7 +119,7 @@ files you want or discard the stage. For a practice project, follow the
 > controlled-client tests. pVisor does not automatically disable agent or IDE approvals.
 
 `@host` uses the `spawn --safe` preset and refuses to start if required controls
-cannot be installed. Ordinary `spawn` Host Sessions write
+cannot be installed. Ordinary `spawn` tasks on the host write
 through by default. File acceptance does not undo remote API calls, database
 writes, charges, or previously applied files. See
 [security boundaries](https://deeplinknext.github.io/pVisor/security/).
@@ -151,13 +159,13 @@ and RL post-training. Resource sharing and idle-memory reclamation help manage
 machine capacity; execution records and staged changes help you review results.
 Capabilities depend on the interface, executor, and platform.
 
-- Native Sessions: `pvisor spawn` retains advanced Host and VM options. `--executor container` forwards native OCI execution to `runc` or `crun`.
+- Custom tasks: `pvisor spawn` provides advanced Host and VM options. `--executor container` forwards native OCI execution to `runc` or `crun`.
 - Agent plugins: [Pi, DSH and Codex task adapters](plugins/README.md) use native `spawn → review → apply/drop`; built-in Agent tools remain separate.
 - Embedded runtime: integrate the [Rust runtime](crates/pvisor/README.md).
 - Platform APIs: use the [local daemon](apps/cli/DAEMON.md) for partial OpenSandbox/E2B SDK profiles on Linux/KVM, or the [containerd shim](apps/shim/README.md).
-- Container workflows: the experimental [Docker-style CLI](apps/cli/README.md#docker-command-profile-experimental) runs one VM per container.
+- Container workflows: the experimental [Docker-style CLI](apps/cli/README.md#docker-command-profile-experimental) runs one VM per image-based container.
 
-These interfaces have separate lifecycle and capability contracts. Daemon APIs do not expose native Session stage/apply semantics. Container staged
+These interfaces have separate lifecycle and capability contracts. Daemon APIs do not expose staged file acceptance. Container staged
 binds have their own review/apply/drop contract. Start with the
 [VM tool-execution tutorial](https://deeplinknext.github.io/pVisor/start/infrastructure/)
 for a caller-script example, or consult the

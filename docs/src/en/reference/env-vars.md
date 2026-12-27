@@ -14,7 +14,7 @@ The task prints its own Run ID. For network credentials, use `--pass-env` as des
 | Variable | Current behavior |
 | --- | --- |
 | `PVISOR_RUN_HOME` | Default Run root; otherwise `~/.pvisor/runs`, or system temporary storage without HOME |
-| `PVISOR_IMAGE_STORE` | Common local image directory; explicit Session/cache image-store options win; see [path precedence](shared-image-cache.md#local-image-store) |
+| `PVISOR_IMAGE_STORE` | Common local image directory; explicit task/cache image-store options win; see [path precedence](shared-image-cache.md#local-image-store) |
 | `PVISOR_IMAGE_BLOB_TARGET_MIB` | Host writer's Image Pack pool target: `32` (default for new pools) or `64`; see [pool policy](../design/experimental/image-pack/index.md#packing) |
 | `PVISOR_GCS_ENDPOINT` | Host-side GCS API endpoint override for OpenDAL; HTTPS required outside loopback. Repositories still use `gs://BUCKET/PREFIX` |
 | `PVISOR_OCI_INSECURE_BLOB_HOSTS` | Comma-separated `host[:port]` allowlist for plain-HTTP OCI blob redirects; empty denies every plaintext redirect. HTTPS redirects need no entry |
@@ -30,11 +30,11 @@ See [shared cache](shared-image-cache.md) for endpoint grammar, security, and fa
 
 `OPEN_SANDBOX_API_KEY` supplies the standalone `pvisor daemon serve` lifecycle key. Use a protected random secret of at least 32 bytes; do not pass it in argv or project it to workloads. Clients send it as the `OPEN-SANDBOX-API-KEY` HTTP header. The environment name uses underscores; the HTTP name uses hyphens.
 
-Default daemon endpoints return a sandbox-scoped `X-PVISOR-SANDBOX-TOKEN` in endpoint headers; clients must preserve it. It is not a host environment setting or a lifecycle credential. See [endpoint authentication](../guides/daemon/index.md#endpoints). Native cache/pool credentials and Session environment projection remain separate.
+Default daemon endpoints return a sandbox-scoped `X-PVISOR-SANDBOX-TOKEN` in endpoint headers; clients must preserve it. It is not a host environment setting or a lifecycle credential. See [endpoint authentication](../guides/daemon/index.md#endpoints). Native cache/pool credentials and task environment projection remain separate.
 
 ## Runtime injection
 
-`PVISOR_RUN_ID`, `PVISOR_RUNTIME`, `PVISOR_STORAGE`, `PVISOR_AGENT`, and `PVISOR_ROLE` identify runtime context. `PVISOR_AGENTCTL_ENDPOINT`, `PVISOR_AGENTCTL_TOKEN`, `PVISOR_AGENTCTL_TRANSPORT`, and `PVISOR_AGENTCTL_VERSION` support the optional cooperative Guest AgentCtl channel. The token is a Guest-only credential: it cannot authorize Host Session, VM or daemon-supervisor operations and should not be logged.
+`PVISOR_RUN_ID`, `PVISOR_RUNTIME`, `PVISOR_STORAGE`, `PVISOR_AGENT`, and `PVISOR_ROLE` identify runtime context. `PVISOR_AGENTCTL_ENDPOINT`, `PVISOR_AGENTCTL_TOKEN`, `PVISOR_AGENTCTL_TRANSPORT`, and `PVISOR_AGENTCTL_VERSION` support the optional cooperative Guest AgentCtl channel. The token is a Guest-only credential: it cannot authorize host task, VM or daemon-supervisor operations and should not be logged.
 
 Proxy mode also injects upper/lowercase `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`. These direct cooperating clients; they do not establish mandatory isolation alone. The Bundle `environment` field lists the actual projected names.
 

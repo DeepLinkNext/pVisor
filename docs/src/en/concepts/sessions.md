@@ -1,13 +1,23 @@
-# Core concepts {#session}
+# Containers and staged changes {#session}
 
-pVisor adds management capabilities tailored to Agent tasks to sandboxes, managing access boundaries, execution lifecycles, task state, and resources on the Host. Agent commands and tools execute inside the sandbox; file and network interfaces connect interactions within and outside the environment; task records associate execution with its results; and state and resource management supports continued execution and multiple executions.
+**Run programs in a container and stage file changes for review.** After `pvisor run --name edit …` exits, `pvisor ps -a` lists the container until you remove it. Use the same name `edit` or the full container ID to check results and handle staged changes.
 
+## Where do changes go when a container exits? {#session-lifecycle}
 
-## Session lifecycle {#session-lifecycle}
+An image-based container uses its own Linux VM and mounts no project by default. On Linux, [mount the project with `:stage`](../reference/cli.md#container-staged-binds) to review edits before writing them back. A `:rw` mount writes directly to the host directory. For local tools on Linux, `run @host` uses the host kernel and stages workspace edits automatically, without a VM.
 
-Session is the public management object for persistent work. It retains policy, workspace changes, checkpoints and execution history after the workload stops. Starting or restoring execution selects a new `execution_id`; this internal identity prevents delayed messages or receipts from a previous execution from controlling its successor.
+In [First run](../start/first-run.md#agent-style), `edit-demo` creates two files. Neither is in your original directory when the container exits:
 
-In Rust, `Session` stores durable continuation state and `SessionService` coordinates lifecycle and workspace operations. `SessionRun` retains completion ownership during a managed execution. Executors receive an `ExecutionContext` for the current execution; it is not another persistent session. Process, VM, proxy and mount resources are released at execution teardown while retained staged files remain available for review, apply or drop.
+| Container command | Original workspace | Pending changes |
+| --- | --- | --- |
+| `pvisor review edit-demo --diff` | Neither file | Both files |
+| `pvisor apply edit-demo --path hello.txt` | Only `hello.txt` | `scratch.txt` |
+| `pvisor drop edit-demo` | Still only `hello.txt` | None |
+| `pvisor rm edit-demo` | Still only `hello.txt` | None; container name released |
+
+`drop` discards only pending changes. It leaves the container in place and cannot undo applied files or remote requests. Resolve staged changes before removing the container with `rm`.
+
+Give each container a distinct name when trying alternatives in parallel. For custom execution policies, `spawn` starts a [native task](../reference/sessions.md#selectors). Ordinary host tasks write directly to the workspace by default and may not appear in `ps`.
 
 ## System architecture {#objects}
 
@@ -69,13 +79,10 @@ Access outside the file view still depends on executor boundaries. See [Security
 
 ## Tasks, executions, and records {#task-records}
 
-- **Session**: A unit of work managed persistently in pVisor's native workflow, associating a command and execution records with candidate changes when staging is enabled. After the command finishes, the same Session can still be used to query results, review file changes, and decide how to handle them.
-- **Execution**: One concrete execution of a Session, distinguishing separate executions. A single Execution can run an Agent program that makes multiple rounds of tool calls.
+- **Execution**: One run of a container or native task. An Agent can make many tool calls during one Execution.
 - **Run Bundle**: A record package combining task and execution identities, exit status, output, evidence of controls actually in effect, and file changes when staging is enabled, for review, diagnosis, and consumption by higher-level systems.
 
-A Session identifies the work, an Execution distinguishes a particular execution, and a Run Bundle brings together execution information for inspection. Restoring a supported full execution checkpoint preserves the Session identity and creates a new Execution; forking to explore an alternative creates a new Session and preserves its lineage.
-
-Completing execution does not mean accepting file changes: the caller decides whether to Apply them after review.
+When `resume` restores a supported suspended checkpoint, the task keeps its ID. With `fork`, the child gets its own ID. See the [execution model](../design/execution-model.md) for how the runtime stores identities and execution history.
 
 <span id="session-storage"></span>
 <span id="_1"></span>
@@ -86,11 +93,11 @@ Completing execution does not mean accepting file changes: the caller decides wh
 <span id="retention-and-cleanup"></span>
 <span id="storage-location"></span>
 
-See [Session usage and storage](../reference/sessions.md) for usage and [Run Bundle format](../reference/run-bundle.md) for record fields.
+See [Finding containers and tasks](../reference/sessions.md) for usage and [Run Bundle format](../reference/run-bundle.md) for record fields.
 
 <span id="interfaces"></span>
 
-These concepts describe the native Session workflow. Standalone containers and daemon sandboxes have their own identities and interfaces; see the [integration matrix](../guides/infrastructure/integration.md) for supported capabilities.
+A daemon sandbox ID cannot serve as a local container or task ID. See the [integration matrix](../guides/infrastructure/integration.md) for supported capabilities.
 
 ## State and resources {#state-resources}
 

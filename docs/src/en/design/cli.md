@@ -4,12 +4,14 @@ On Unix, `pvisor run IMAGE` creates a container-profile Session with its own VM 
 
 ## Start with spawn
 
-Short and full forms are equivalent:
+The bare command form selects the same offline, staged VM as `run @root` on Linux x86_64/KVM. Both use a live host root, including readable credentials. Neither falls back to host execution:
 
 ```bash
-pvisor -- codex
-pvisor spawn -- codex
+pvisor -- /bin/pwd
+pvisor run @root /bin/pwd
 ```
+
+Use `pvisor spawn -- COMMAND` for a native task. The legacy form with native task options before `--` still selects `spawn`. Global `--feature` alone does not select a native task.
 
 `--stage PATH` retains the changeset in that directory. An ordinary host Session without staging writes directly to the workspace. `--safe` retains staged workspace changes by default; see [Staging and storage](../reference/cli.md#暂存与存储). The selected host, container or VM provider records actual capabilities and limits in the Run Bundle.
 
