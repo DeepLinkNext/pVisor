@@ -1,0 +1,116 @@
+{
+  "id": "openswe-sweagent-pyjwt-875",
+  "collection": "open-swe-traces",
+  "image": "aweaiteam/scaleswe:jpadilla_pyjwt_pr875",
+  "cwd": "/testbed",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "chatcmpl-tool-81c1e9962a316920",
+      "kind": "bash",
+      "command": "find /testbed -type f -name \"*.py\" | head -50 && echo \"---\" && ls /testbed"
+    },
+    {
+      "id": "chatcmpl-tool-8f5c7f46c0eb8749",
+      "kind": "skip",
+      "reason": "editor-view"
+    },
+    {
+      "id": "chatcmpl-tool-b740950b3297b723",
+      "kind": "skip",
+      "reason": "editor-view"
+    },
+    {
+      "id": "chatcmpl-tool-b99fb3a6aef0047e",
+      "kind": "bash",
+      "command": "cd /testbed && python --version && python -c \"import socket; print(issubclass(socket.timeout, TimeoutError)); print(socket.timeout is TimeoutError)\" && grep -rn \"jwks\" docs/ --include=\"*.rst\" -l"
+    },
+    {
+      "id": "chatcmpl-tool-8d80ff0acb6637c2",
+      "kind": "bash",
+      "command": "cd /testbed && grep -n \"jwks\\|JWKClient\\|lifespan\" docs/usage.rst | head -30"
+    },
+    {
+      "id": "chatcmpl-tool-b391899f9ab91afc",
+      "kind": "edit",
+      "path": "/testbed/jwt/jwks_client.py",
+      "old": "class PyJWKClient:\n    def __init__(\n        self,\n        uri: str,\n        cache_keys: bool = False,\n        max_cached_keys: int = 16,\n        cache_jwk_set: bool = True,\n        lifespan: int = 300,\n        headers: Optional[Dict[str, Any]] = None,\n    ):\n        if headers is None:\n            headers = {}\n        self.uri = uri\n        self.jwk_set_cache: Optional[JWKSetCache] = None\n        self.headers = headers",
+      "new": "class PyJWKClient:\n    def __init__(\n        self,\n        uri: str,\n        cache_keys: bool = False,\n        max_cached_keys: int = 16,\n        cache_jwk_set: bool = True,\n        lifespan: int = 300,\n        headers: Optional[Dict[str, Any]] = None,\n        timeout: int = 30,\n    ):\n        if headers is None:\n            headers = {}\n        self.uri = uri\n        self.jwk_set_cache: Optional[JWKSetCache] = None\n        self.headers = headers\n        self.timeout = timeout",
+      "replace_all": false
+    },
+    {
+      "id": "chatcmpl-tool-bf91da14fad1a539",
+      "kind": "edit",
+      "path": "/testbed/jwt/jwks_client.py",
+      "old": "    def fetch_data(self) -> Any:\n        jwk_set: Any = None\n        try:\n            r = urllib.request.Request(url=self.uri, headers=self.headers)\n            with urllib.request.urlopen(r) as response:\n                jwk_set = json.load(response)\n        except URLError as e:\n            raise PyJWKClientError(f'Fail to fetch data from the url, err: \"{e}\"')",
+      "new": "    def fetch_data(self) -> Any:\n        jwk_set: Any = None\n        try:\n            r = urllib.request.Request(url=self.uri, headers=self.headers)\n            with urllib.request.urlopen(\n                r, timeout=self.timeout\n            ) as response:\n                jwk_set = json.load(response)\n        except (URLError, TimeoutError) as e:\n            raise PyJWKClientError(f'Fail to fetch data from the url, err: \"{e}\"')",
+      "replace_all": false
+    },
+    {
+      "id": "chatcmpl-tool-9be0e60ffaa57bfb",
+      "kind": "edit",
+      "path": "/testbed/jwt/jwks_client.py",
+      "old": "            with urllib.request.urlopen(\n                r, timeout=self.timeout\n            ) as response:\n                jwk_set = json.load(response)",
+      "new": "            with urllib.request.urlopen(r, timeout=self.timeout) as response:\n                jwk_set = json.load(response)",
+      "replace_all": false
+    },
+    {
+      "id": "chatcmpl-tool-9fa783289d876513",
+      "kind": "bash",
+      "command": "cd /testbed && python - <<'EOF'\nimport json\nfrom unittest import mock\nfrom jwt import PyJWKClient\nfrom jwt.exceptions import PyJWKClientError\n\nurl = \"https://example.com/.well-known/jwks.json\"\n\n# 1. Default timeout == 30, forwarded to urlopen\nclient = PyJWKClient(url)\nassert client.timeout == 30, client.timeout\n\nwith mock.patch(\"urllib.request.urlopen\") as m:\n    resp = mock.Mock()\n    resp.__enter__ = mock.Mock(return_value=resp)\n    resp.__exit__ = mock.Mock()\n    resp.read.side_effect = [json.dumps({\"keys\": []})]\n    m.return_value = resp\n    client.fetch_data()\n    assert m.call_args.kwargs.get(\"timeout\") == 30, m.call_args\n\n# 2. Custom timeout forwarded\nclient2 = PyJWKClient(url, timeout=10, cache_jwk_set=False)\nassert client2.timeout == 10\nwith mock.patch(\"urllib.request.urlopen\") as m:\n    resp = mock.Mock()\n    resp.__enter__ = mock.Mock(return_value=resp)\n    resp.__exit__ = mock.Mock()\n    resp.read.side_effect = [json.dumps({\"keys\": []})]\n    m.return_value = resp\n    client2.fetch_data()\n    assert m.call_args.kwargs.get(\"timeout\") == 10, m.call_args\n\n# 3. TimeoutError -> PyJWKClientError\nwith mock.patch(\"urllib.request.urlopen\", side_effect=TimeoutError(\"timed out\")):\n    try:\n        client2.fetch_data()\n    except PyJWKClientError as e:\n        print(\"TimeoutError converted:\", e)\n    else:\n        raise AssertionError(\"expected PyJWKClientError\")\n\n# 4. socket.timeout (identical to TimeoutError on 3.10+) also handled\nimport socket\nwith mock.patch(\"urllib.request.urlopen\", side_effect=socket.timeout(\"timed out\")):\n    try:\n        client2.fetch_data()\n    except PyJWKClientError as e:\n        print(\"socket.timeout converted:\", e)\n    else:\n        raise AssertionError(\"expected PyJWKClientError\")\n\nprint(\"ALL CHECKS PASSED\")\nEOF"
+    },
+    {
+      "id": "chatcmpl-tool-adcbe45337b0e9da",
+      "kind": "bash",
+      "command": "cd /testbed && python -m pytest tests/test_jwks_client.py -q 2>&1 | tail -5"
+    },
+    {
+      "id": "chatcmpl-tool-888c86441e433070",
+      "kind": "bash",
+      "command": "cd /testbed && python -m pytest tests/ -q 2>&1 | tail -3 && git status --short"
+    },
+    {
+      "id": "chatcmpl-tool-a1f833c248a0794b",
+      "kind": "bash",
+      "command": "cd /testbed && python -m pytest tests/ -q -rs 2>&1 | grep -A5 \"SKIPPED\" | head -10 && python -m pytest tests/test_jwks_client.py -v 2>&1 | tail -20"
+    },
+    {
+      "id": "chatcmpl-tool-83cd502b4bda1275",
+      "kind": "skip",
+      "reason": "editor-view"
+    },
+    {
+      "id": "chatcmpl-tool-8ccc9e34a9903d92",
+      "kind": "edit",
+      "path": "/testbed/docs/usage.rst",
+      "old": "    >>> print(data)\n    {'iss': 'https://dev-87evx9ru.auth0.com/', 'sub': 'aW4Cca79xReLWUz0aE2H6kD0O3cXBVtC@clients', 'aud': 'https://expenses-api', 'iat': 1572006954, 'exp': 1572006964, 'azp': 'aW4Cca79xReLWUz0aE2H6kD0O3cXBVtC', 'gty': 'client-credentials'}",
+      "new": "    >>> print(data)\n    {'iss': 'https://dev-87evx9ru.auth0.com/', 'sub': 'aW4Cca79xReLWUz0aE2H6kD0O3cXBVtC@clients', 'aud': 'https://expenses-api', 'iat': 1572006954, 'exp': 1572006964, 'azp': 'aW4Cca79xReLWUz0aE2H6kD0O3cXBVtC', 'gty': 'client-credentials'}\n\nThe default timeout for the JWKS requests is 30 seconds, it can be customized\nusing the ``timeout`` argument. If the request times out, a\n``PyJWKClientError`` is raised instead of hanging indefinitely:\n\n.. code-block:: pycon\n\n    >>> jwks_client = PyJWKClient(url, timeout=10)",
+      "replace_all": false
+    },
+    {
+      "id": "chatcmpl-tool-b7bb284e6eccef1d",
+      "kind": "bash",
+      "command": "cd /testbed && git diff && python -m pytest tests/test_jwks_client.py -q 2>&1 | tail -2"
+    },
+    {
+      "id": "chatcmpl-tool-948cda2f42fcbb0f",
+      "kind": "bash",
+      "command": "cd /testbed && (python -m black --check jwt/jwks_client.py 2>/dev/null || echo \"black not installed - skipping\") ; (python -m flake8 jwt/jwks_client.py 2>/dev/null && echo \"flake8 clean\" || echo \"flake8 not installed - skipping\")"
+    },
+    {
+      "id": "chatcmpl-tool-914bcceac3d1469d",
+      "kind": "skip",
+      "reason": "tool-submit"
+    },
+    {
+      "id": "chatcmpl-tool-b04b1367245dd25f",
+      "kind": "bash",
+      "command": "cd /testbed && git status --short && python -m pytest tests/test_jwks_client.py -q 2>&1 | tail -2"
+    },
+    {
+      "id": "chatcmpl-tool-989d85b2dd154f03",
+      "kind": "skip",
+      "reason": "tool-submit"
+    }
+  ]
+}

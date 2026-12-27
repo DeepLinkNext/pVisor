@@ -1,0 +1,87 @@
+{
+  "id": "openswe-opencode-odxtools-50",
+  "collection": "open-swe-traces",
+  "image": "aweaiteam/scaleswe:mercedes-benz_odxtools_pr50",
+  "cwd": "/testbed",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "chatcmpl-tool-b57367743706efa9",
+      "kind": "bash",
+      "command": "ls /testbed"
+    },
+    {
+      "id": "chatcmpl-tool-98c7a7c234f56f8e",
+      "kind": "skip",
+      "reason": "tool-grep"
+    },
+    {
+      "id": "chatcmpl-tool-8c22b67fc8bd55b7",
+      "kind": "skip",
+      "reason": "tool-read"
+    },
+    {
+      "id": "chatcmpl-tool-84b62afa6296a525",
+      "kind": "bash",
+      "command": "ls /testbed/odxtools/compumethods"
+    },
+    {
+      "id": "chatcmpl-tool-a10197bd6a08163b",
+      "kind": "skip",
+      "reason": "tool-read"
+    },
+    {
+      "id": "chatcmpl-tool-96e65d56cdfbd012",
+      "kind": "skip",
+      "reason": "tool-read"
+    },
+    {
+      "id": "chatcmpl-tool-a6e1cc0191e9f66c",
+      "kind": "skip",
+      "reason": "tool-read"
+    },
+    {
+      "id": "chatcmpl-tool-86fdb78b3943e9a1",
+      "kind": "skip",
+      "reason": "tool-grep"
+    },
+    {
+      "id": "chatcmpl-tool-969db988be1fc7c1",
+      "kind": "skip",
+      "reason": "tool-grep"
+    },
+    {
+      "id": "chatcmpl-tool-9a7bb6ccf766ac1c",
+      "kind": "skip",
+      "reason": "tool-read"
+    },
+    {
+      "id": "chatcmpl-tool-b19ca0d03dc1221f",
+      "kind": "bash",
+      "command": "sed -n 280,320p /testbed/examples/somersaultecu.py; sed -n 50,75p /testbed/tests/test_singleecujob.py; sed -n 55,75p /testbed/odxtools/parameter_info.py"
+    },
+    {
+      "id": "chatcmpl-tool-bf291d673017a9ec",
+      "kind": "edit",
+      "path": "/testbed/odxtools/compumethods/texttablecompumethod.py",
+      "old": "",
+      "new": "",
+      "replace_all": false
+    },
+    {
+      "id": "chatcmpl-tool-9a2cbf62d364e59c",
+      "kind": "bash",
+      "command": "python -c \"\nfrom odxtools.compumethods import CompuScale, TexttableCompuMethod\nfrom odxtools.compumethods.limit import Limit, IntervalType\nfrom odxtools.odxtypes import DataType\nfrom odxtools.exceptions import DecodeError\n\ncm = TexttableCompuMethod(\n    internal_type=DataType.A_UINT32,\n    internal_to_phys=[\n        CompuScale(compu_const='low', lower_limit=Limit(1), upper_limit=Limit(3), compu_inverse_value=2),\n        CompuScale(compu_const='exact', lower_limit=Limit(5), upper_limit=Limit(5)),\n        CompuScale(compu_const='open', lower_limit=Limit(10, IntervalType.OPEN), upper_limit=Limit(20, IntervalType.OPEN), compu_inverse_value=15),\n        CompuScale(compu_const='inf', lower_limit=Limit(float('inf'), IntervalType.INFINITE), compu_inverse_value=100),\n        CompuScale(compu_const='only_lower', lower_limit=Limit(200)),\n    ])\nassert cm.convert_internal_to_physical(1) == 'low'\nassert cm.convert_internal_to_physical(2) == 'low'\nassert cm.convert_internal_to_physical(3) == 'low'\nassert cm.convert_internal_to_physical(5) == 'exact'\nassert cm.convert_internal_to_physical(11) == 'open'\nassert cm.convert_internal_to_physical(-999999) == 'inf'\nassert cm.convert_internal_to_physical(250) == 'only_lower'\ntry:\n    cm.convert_internal_to_physical(4)\n    raise AssertionError('expected DecodeError')\nexcept DecodeError:\n    pass\ntry:\n    cm.convert_internal_to_physical(10)\n    raise AssertionError('expected DecodeError (open lower)')\nexcept DecodeError:\n    pass\ntry:\n    cm.convert_internal_to_physical(20)\n    raise AssertionError('expected DecodeError (open upper)')\nexcept DecodeError:\n    pass\nassert cm.is_valid_internal_value(2) and not cm.is_valid_internal_value(4)\nassert cm.convert_physical_to_internal('low') == 2\nassert cm.convert_physical_to_internal('exact') == 5\nprint('all checks passed')\n\""
+    },
+    {
+      "id": "chatcmpl-tool-8093984efee8a78c",
+      "kind": "bash",
+      "command": "python -c \"\nfrom odxtools.compumethods import CompuScale, TexttableCompuMethod\nfrom odxtools.compumethods.limit import Limit, IntervalType\nfrom odxtools.odxtypes import DataType\nfrom odxtools.exceptions import DecodeError\n\ncm = TexttableCompuMethod(\n    internal_type=DataType.A_UINT32,\n    internal_to_phys=[\n        CompuScale(compu_const='low', lower_limit=Limit(1), upper_limit=Limit(3), compu_inverse_value=2),\n        CompuScale(compu_const='exact', lower_limit=Limit(5), upper_limit=Limit(5)),\n        CompuScale(compu_const='open', lower_limit=Limit(10, IntervalType.OPEN), upper_limit=Limit(20, IntervalType.OPEN), compu_inverse_value=15),\n        CompuScale(compu_const='only_lower', lower_limit=Limit(200)),\n        CompuScale(compu_const='catchall', lower_limit=Limit(float('-inf'), IntervalType.INFINITE), compu_inverse_value=0),\n    ])\nassert cm.convert_internal_to_physical(1) == 'low'\nassert cm.convert_internal_to_physical(2) == 'low'\nassert cm.convert_internal_to_physical(3) == 'low'\nassert cm.convert_internal_to_physical(5) == 'exact'\nassert cm.convert_internal_to_physical(11) == 'open'\nassert cm.convert_internal_to_physical(250) == 'only_lower'\nassert cm.convert_internal_to_physical(7) == 'catchall'\ntry:\n    cm.convert_internal_to_physical(4); raise AssertionError('expected DecodeError')\nexcept DecodeError: pass\ntry:\n    cm.convert_internal_to_physical(10); raise AssertionError('expected DecodeError (open lower)')\nexcept DecodeError: pass\ntry:\n    cm.convert_internal_to_physical(20); raise AssertionError('expected DecodeError (open upper)')\nexcept DecodeError: pass\nassert cm.is_valid_internal_value(2) and not cm.is_valid_internal_value(4)\nassert cm.convert_physical_to_internal('low') == 2\nassert cm.convert_physical_to_internal('exact') == 5\nassert cm.convert_physical_to_internal('catchall') == 0\nprint('all checks passed')\n\""
+    },
+    {
+      "id": "chatcmpl-tool-920d84d40ee4d0de",
+      "kind": "bash",
+      "command": "python -c \"\nfrom odxtools.compumethods import CompuScale, TexttableCompuMethod\nfrom odxtools.compumethods.limit import Limit, IntervalType\nfrom odxtools.odxtypes import DataType\nfrom odxtools.exceptions import DecodeError\n\ncm = TexttableCompuMethod(\n    internal_type=DataType.A_UINT32,\n    internal_to_phys=[\n        CompuScale(compu_const='low', lower_limit=Limit(1), upper_limit=Limit(3), compu_inverse_value=2),\n        CompuScale(compu_const='exact', lower_limit=Limit(5), upper_limit=Limit(5)),\n        CompuScale(compu_const='open', lower_limit=Limit(10, IntervalType.OPEN), upper_limit=Limit(20, IntervalType.OPEN), compu_inverse_value=15),\n        CompuScale(compu_const='only_lower', lower_limit=Limit(200)),\n    ])\nassert cm.convert_internal_to_physical(1) == 'low'\nassert cm.convert_internal_to_physical(2) == 'low'\nassert cm.convert_internal_to_physical(3) == 'low'\nassert cm.convert_internal_to_physical(5) == 'exact'\nassert cm.convert_internal_to_physical(11) == 'open'\nassert cm.convert_internal_to_physical(250) == 'only_lower'\nfor v in (4, 10, 20):\n    try:\n        cm.convert_internal_to_physical(v); raise AssertionError(f'expected DecodeError for {v}')\n    except DecodeError: pass\nassert cm.is_valid_internal_value(2) and not cm.is_valid_internal_value(4)\nassert cm.convert_physical_to_internal('low') == 2\nassert cm.convert_physical_to_internal('exact') == 5\n\ninf_cm = TexttableCompuMethod(\n    internal_type=DataType.A_UINT32,\n    internal_to_phys=[\n        CompuScale(compu_const='above', lower_limit=Limit(100), upper_limit=Limit(float('inf'), IntervalType.INFINITE), compu_inverse_value=200),\n        CompuScale(compu_const='catchall', lower_limit=Limit(float('-inf'), IntervalType.INFINITE), compu_inverse_value=0),\n    ])\nassert inf_cm.convert_internal_to_physical(1000000) == 'above'\nassert inf_cm.convert_internal_to_physical(0) == 'catchall'\nassert inf_cm.convert_physical_to_internal('above') == 200\nprint('all checks passed')\n\" && python -m pytest tests/ -q 2>&1 | tail -5"
+    }
+  ]
+}

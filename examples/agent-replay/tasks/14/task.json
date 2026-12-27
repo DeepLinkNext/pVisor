@@ -1,0 +1,12 @@
+{
+  "number": 14,
+  "id": "openswe-miniswe-pyjwt-552",
+  "collection": "open-swe-traces",
+  "instance": "jpadilla_pyjwt_pr552",
+  "image": "docker.io/aweaiteam/scaleswe@sha256:da38c9593f4961651ebb156a7e529f5a410fbec1b52680f7fa170483602021aa",
+  "cwd": "/testbed",
+  "actions": 15,
+  "source": "source.json",
+  "replay_sha256": "8e70f685dded34dbb8e5383d9abec53400282ca3d58cde996df180c1e87b4617",
+  "source_sha256": "a3d18aef87d9d97a6052a6ce26fe6058c0121e16143b01a84cc19db20dafd7ec"
+}

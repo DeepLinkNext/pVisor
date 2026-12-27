@@ -1,0 +1,12 @@
+{
+  "number": 13,
+  "id": "openswe-sweagent-pyjwt-875",
+  "collection": "open-swe-traces",
+  "instance": "jpadilla_pyjwt_pr875",
+  "image": "docker.io/aweaiteam/scaleswe@sha256:192ea5c43e4027df5b9789c5aeca1046eef75c0fccfa8825f81ae44717ea9a3b",
+  "cwd": "/testbed",
+  "actions": 19,
+  "source": "source.json",
+  "replay_sha256": "93f34e0f3eb0f41ff7646b985a76446bffd0a39f6304910145a527138534f42a",
+  "source_sha256": "c364661baa6e05434e908bcf079e41ad73e694270b3e8d6f232d42a3aeb3ad48"
+}

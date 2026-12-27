@@ -1,0 +1,12 @@
+{
+  "number": 8,
+  "id": "rebench-java-arcadedb-4281",
+  "collection": "swe-rebench-leaderboard",
+  "instance": "ArcadeData__arcadedb-4281",
+  "image": "docker.io/swerebenchv2/arcadedata__arcadedb-4281@sha256:2e31248b05dbb851cd4054b346eaf7d180e08319108187c6aaf709477dc8dad2",
+  "cwd": "/arcadedb",
+  "actions": 15,
+  "source": "source.json",
+  "replay_sha256": "870ed766a50b925555d1fcad4d7c1c8ce2e5113e72e77627046b9d3c5f8013be",
+  "source_sha256": "e170bab4910cf11ffbe155ffc4fc36af02f703fb50cb926ca9ff6014398d389a"
+}

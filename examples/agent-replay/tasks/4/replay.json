@@ -1,0 +1,76 @@
+{
+  "id": "rebench-claude-qwenpaw-3278",
+  "collection": "swe-rebench-leaderboard",
+  "image": "swerebench/sweb.eval.x86_64.agentscope-ai_1776_qwenpaw-3278",
+  "cwd": "/QwenPaw",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "2",
+      "kind": "bash",
+      "command": "find /QwenPaw -type f -name \"*.py\" | head -50 && echo \"---\" && ls /QwenPaw"
+    },
+    {
+      "id": "4",
+      "kind": "bash",
+      "command": "grep -r \"SafeJSONSession\" /QwenPaw --include=\"*.py\" -l"
+    },
+    {
+      "id": "6",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "9",
+      "kind": "edit",
+      "path": "/QwenPaw/src/qwenpaw/app/runner/session.py",
+      "old": "def sanitize_filename(name: str) -> str:\n    \"\"\"Replace characters that are illegal in Windows filenames with ``--``.\n\n    >>> sanitize_filename('discord:dm:12345')\n    'discord--dm--12345'\n    >>> sanitize_filename('normal-name')\n    'normal-name'\n    \"\"\"\n    return _UNSAFE_FILENAME_RE.sub(\"--\", name)",
+      "new": "def sanitize_filename(name: str) -> str:\n    \"\"\"Replace characters that are illegal in Windows filenames with ``--``.\n\n    >>> sanitize_filename('discord:dm:12345')\n    'discord--dm--12345'\n    >>> sanitize_filename('normal-name')\n    'normal-name'\n    \"\"\"\n    return _UNSAFE_FILENAME_RE.sub(\"--\", name)\n\n\ndef _safe_json_loads(content: str, source: str = \"<session>\") -> dict:\n    \"\"\"Parse JSON content, tolerating ``Extra data`` corruption.\n\n    Session state files can become corrupted when concurrent writers\n    interleave their output (see ``save_session_state`` /\n    ``update_session_state`` using synchronous ``open(\"w\")`` while other\n    coroutines also touch the same file). The result is typically one\n    valid JSON object followed by a fragment of a second write, which\n    causes :class:`json.JSONDecodeError` with the message\n    ``Extra data: line 1 column N (char N-1)``.\n\n    Rather than crashing every subsequent request to the affected\n    session, this helper falls back to :meth:`json.JSONDecoder.raw_decode`\n    to recover the first valid JSON object and logs a warning so the\n    issue is still visible.\n\n    Args:\n        content (`str`):\n            The raw text read from the session JSON file.\n        source (`str`):\n            A label identifying the source of ``content`` (typically the\n            file path) for use in log messages.\n\n    Returns:\n        `dict`:\n            The decoded JSON object. If ``content`` is empty, an empty\n            dict is returned.\n    \"\"\"\n    if not content:\n        return {}\n    try:\n        return json.loads(content)\n    except json.JSONDecodeError as exc:\n        # Only attempt recovery for the well-known \"Extra data\" case\n        # produced by interleaved concurrent writes. Other decode errors\n        # (truncation, totally invalid JSON, ...) should still surface.\n        if \"Extra data\" not in str(exc):\n            raise\n        try:\n            decoder = json.JSONDecoder()\n            obj, end = decoder.raw_decode(content)\n        except json.JSONDecodeError:\n            raise exc  # pylint: disable=raise-missing-from\n        trailing = content[end:]\n        logger.warning(\n            \"Detected corrupted session JSON in %s: %d trailing bytes \"\n            \"after first valid object (likely concurrent-write race). \"\n            \"Recovered first object; discarding trailing fragment: %r\",\n            source,\n            len(trailing),\n            trailing[:64] + (\"...\" if len(trailing) > 64 else \"\"),\n        )\n        if not isinstance(obj, dict):\n            # The session schema is always an object at the top level.\n            logger.warning(\n                \"Recovered JSON from %s is not an object (type=%s); \"\n                \"treating as empty state.\",\n                source,\n                type(obj).__name__,\n            )\n            return {}\n        return obj",
+      "replace_all": false
+    },
+    {
+      "id": "12",
+      "kind": "edit",
+      "path": "/QwenPaw/src/qwenpaw/app/runner/session.py",
+      "old": "            async with aiofiles.open(\n                session_save_path,\n                \"r\",\n                encoding=\"utf-8\",\n                errors=\"surrogatepass\",\n            ) as f:\n                content = await f.read()\n                states = json.loads(content)\n\n            for name, state_module in state_modules_mapping.items():\n                if name in states:\n                    state_module.load_state_dict(states[name])\n            logger.info(\n                \"Load session state from %s successfully.\",\n                session_save_path,\n            )",
+      "new": "            async with aiofiles.open(\n                session_save_path,\n                \"r\",\n                encoding=\"utf-8\",\n                errors=\"surrogatepass\",\n            ) as f:\n                content = await f.read()\n                states = _safe_json_loads(content, source=session_save_path)\n\n            for name, state_module in state_modules_mapping.items():\n                if name in states:\n                    state_module.load_state_dict(states[name])\n            logger.info(\n                \"Load session state from %s successfully.\",\n                session_save_path,\n            )",
+      "replace_all": false
+    },
+    {
+      "id": "14",
+      "kind": "edit",
+      "path": "/QwenPaw/src/qwenpaw/app/runner/session.py",
+      "old": "        if os.path.exists(session_save_path):\n            async with aiofiles.open(\n                session_save_path,\n                \"r\",\n                encoding=\"utf-8\",\n                errors=\"surrogatepass\",\n            ) as f:\n                content = await f.read()\n                states = json.loads(content)\n\n        else:\n            if not create_if_not_exist:",
+      "new": "        if os.path.exists(session_save_path):\n            async with aiofiles.open(\n                session_save_path,\n                \"r\",\n                encoding=\"utf-8\",\n                errors=\"surrogatepass\",\n            ) as f:\n                content = await f.read()\n                states = _safe_json_loads(content, source=session_save_path)\n\n        else:\n            if not create_if_not_exist:",
+      "replace_all": false
+    },
+    {
+      "id": "16",
+      "kind": "edit",
+      "path": "/QwenPaw/src/qwenpaw/app/runner/session.py",
+      "old": "            async with aiofiles.open(\n                session_save_path,\n                \"r\",\n                encoding=\"utf-8\",\n                errors=\"surrogatepass\",\n            ) as file:\n                content = await file.read()\n                states = json.loads(content)\n\n            logger.info(\n                \"Get session state dict from %s successfully.\",\n                session_save_path,\n            )\n            return states",
+      "new": "            async with aiofiles.open(\n                session_save_path,\n                \"r\",\n                encoding=\"utf-8\",\n                errors=\"surrogatepass\",\n            ) as file:\n                content = await file.read()\n                states = _safe_json_loads(content, source=session_save_path)\n\n            logger.info(\n                \"Get session state dict from %s successfully.\",\n                session_save_path,\n            )\n            return states",
+      "replace_all": false
+    },
+    {
+      "id": "19",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "22",
+      "kind": "bash",
+      "command": "python -c \"\nimport sys, logging\nsys.path.insert(0, 'src')\nlogging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(message)s')\n\n# Stub out heavy deps that the module imports but we don't need for unit-testing\n# the pure JSON helper.\nimport types\nfake_as = types.ModuleType('agentscope'); fake_as.session = types.ModuleType('agentscope.session')\nclass _SB: pass\nfake_as.session.SessionBase = _SB\nsys.modules['agentscope'] = fake_as\nsys.modules['agentscope.session'] = fake_as.session\n\nfake_asr = types.ModuleType('agentscope_runtime')\nfake_asr_e = types.ModuleType('agentscope_runtime.engine')\nfake_asr_es = types.ModuleType('agentscope_runtime.engine.schemas')\nfake_asr_ese = types.ModuleType('agentscope_runtime.engine.schemas.exception')\nclass _CE(Exception):\n    def __init__(self, message=''): super().__init__(message)\nfake_asr_ese.ConfigurationException = _CE\nsys.modules['agentscope_runtime'] = fake_asr\nsys.modules['agentscope_runtime.engine'] = fake_asr_e\nsys.modules['agentscope_runtime.engine.schemas'] = fake_asr_es\nsys.modules['agentscope_runtime.engine.schemas.exception'] = fake_asr_ese\n\n# Stub the relative ...exceptions\nfake_exc = types.ModuleType('qwenpaw.exceptions')\nclass _AGE(Exception):\n    def __init__(self, session_id='', message=''): super().__init__(message)\nfake_exc.AgentStateError = _AGE\nsys.modules['qwenpaw'] = types.ModuleType('qwenpaw')\nsys.modules['qwenpaw'].__path__ = []\nsys.modules['qwenpaw.exceptions'] = fake_exc\n# Also need qwenpaw.app.runner package path\nimport importlib.util, pathlib\ndef _load(name, path):\n    pkg = types.ModuleType(name); pkg.__path__=[str(pathlib.Path(path).parent)]; sys.modules[name]=pkg\n_load('qwenpaw.app', 'src/qwenpaw/app')\n_load('qwenpaw.app.runner', 'src/qwenpaw/app/runner')\n\nspec = importlib.util.spec_from_file_location('qwenpaw.app.runner.session', 'src/qwenpaw/app/runner/session.py')\nmod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n\n# Test 1: clean JSON\nassert mod._safe_json_loads('{\\\"a\\\":1}') == {'a': 1}\nprint('OK: clean JSON parses')\n\n# Test 2: empty string\nassert mod._safe_json_loads('') == {}\nprint('OK: empty string -> {}')\n\n# Test 3: the exact pattern from the bug report\nvalid = '{\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"hello world ==============\\\"}]}'\ngarbage = '==============\\\"}}'\ncorrupted = valid + garbage\nresult = mod._safe_json_loads(corrupted, source='/tmp/sessions/foo.json')\nimport json\nassert result == json.loads(valid), result\nprint('OK: Extra-data corruption recovered to first valid object')\n\n# Test 4: truly invalid JSON still raises\ntry:\n    mod._safe_json_loads('not json at all')\n    print('FAIL: should have raised')\nexcept Exception as e:\n    print(f'OK: invalid JSON still raises: {type(e).__name__}: {e}')\n\n# Test 5: recovered top-level non-object falls back to empty\nresult = mod._safe_json_loads('123 garbage', source='/tmp/foo.json')\nassert result == {}, result\nprint('OK: non-object recovery -> {}')\n\"\n"
+    },
+    {
+      "id": "24",
+      "kind": "bash",
+      "command": "pip install aiofiles -q 2>&1 | tail -5"
+    },
+    {
+      "id": "26",
+      "kind": "bash",
+      "command": "python -c \"\nimport sys, logging, types, importlib.util, pathlib, json\nsys.path.insert(0, 'src')\nlogging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(message)s')\n\nfake_as = types.ModuleType('agentscope'); fake_as.session = types.ModuleType('agentscope.session')\nclass _SB: pass\nfake_as.session.SessionBase = _SB\nsys.modules['agentscope'] = fake_as\nsys.modules['agentscope.session'] = fake_as.session\n\nfake_asr = types.ModuleType('agentscope_runtime')\nfake_asr_e = types.ModuleType('agentscope_runtime.engine')\nfake_asr_es = types.ModuleType('agentscope_runtime.engine.schemas')\nfake_asr_ese = types.ModuleType('agentscope_runtime.engine.schemas.exception')\nclass _CE(Exception):\n    def __init__(self, message=''): super().__init__(message)\nfake_asr_ese.ConfigurationException = _CE\nsys.modules['agentscope_runtime'] = fake_asr\nsys.modules['agentscope_runtime.engine'] = fake_asr_e\nsys.modules['agentscope_runtime.engine.schemas'] = fake_asr_es\nsys.modules['agentscope_runtime.engine.schemas.exception'] = fake_asr_ese\n\nfake_exc = types.ModuleType('qwenpaw.exceptions')\nclass _AGE(Exception):\n    def __init__(self, session_id='', message=''): super().__init__(message)\nfake_exc.AgentStateError = _AGE\nsys.modules['qwenpaw'] = types.ModuleType('qwenpaw'); sys.modules['qwenpaw'].__path__=[]\nsys.modules['qwenpaw.exceptions'] = fake_exc\ndef _load(name, path):\n    pkg = types.ModuleType(name); pkg.__path__=[str(pathlib.Path(path))]; sys.modules[name]=pkg\n_load('qwenpaw.app', 'src/qwenpaw/app')\n_load('qwenpaw.app.runner', 'src/qwenpaw/app/runner')\n\nspec = importlib.util.spec_from_file_location('qwenpaw.app.runner.session', 'src/qwenpaw/app/runner/session.py')\nmod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n\nassert mod._safe_json_loads('{\\\"a\\\":1}') == {'a': 1}\nprint('OK: clean JSON parses')\n\nassert mod._safe_json_loads('') == {}\nprint('OK: empty string -> {}')\n\nvalid = '{\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"hello world ==============\\\"}]}'\ngarbage = '==============\\\"}}'\ncorrupted = valid + garbage\nresult = mod._safe_json_loads(corrupted, source='/tmp/sessions/foo.json')\nassert result == json.loads(valid), result\nprint('OK: Extra-data corruption recovered to first valid object')\n\ntry:\n    mod._safe_json_loads('not json at all')\n    print('FAIL: should have raised')\nexcept Exception as e:\n    print(f'OK: invalid JSON still raises: {type(e).__name__}: {e}')\n\nresult = mod._safe_json_loads('123 garbage', source='/tmp/foo.json')\nassert result == {}, result\nprint('OK: non-object recovery -> {}')\n\n# Large-scale simulation matching the bug report's char counts\nbig_obj = {'messages': [{'role':'user','content':'x'*300000, 'tag':'=============='}]}\nbig_text = json.dumps(big_obj, ensure_ascii=False)\nprint(f'big_text len = {len(big_text)}')\ncorrupted_big = big_text + '==============\\\"}}'\nresult = mod._safe_json_loads(corrupted_big, source='/tmp/sessions/big.json')\nassert result == big_obj\nprint('OK: recovers 300KB+ corrupted file matching bug report scenario')\n\"\n"
+    }
+  ]
+}

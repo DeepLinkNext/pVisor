@@ -1,0 +1,12 @@
+{
+  "number": 10,
+  "id": "openswe-claude-h5netcdf-218",
+  "collection": "open-swe-traces",
+  "instance": "h5netcdf_h5netcdf_pr218",
+  "image": "docker.io/aweaiteam/scaleswe@sha256:ed5640ed505a0c513e5b6b9900b75b8763c113cc66adae8e36567982950cda33",
+  "cwd": "/testbed",
+  "actions": 15,
+  "source": "source.json",
+  "replay_sha256": "ed986891a9dadd9f6f70a7ab7d22c8887ce17a53c11e0eacd83677d4ec099d8c",
+  "source_sha256": "0b31b6c8226b5a01581a0018db54c9f303327313746b6fcef36be1fb8d0b7449"
+}

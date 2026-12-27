@@ -1,0 +1,12 @@
+{
+  "number": 12,
+  "id": "openswe-openhands-tappy-69",
+  "collection": "open-swe-traces",
+  "instance": "python-tap_tappy_pr69",
+  "image": "docker.io/aweaiteam/scaleswe@sha256:0b067f4616c8b13ac88acf83205cae82ef2e50699d6c85e7640848113b1fc1cc",
+  "cwd": "/workspace/python-tap__tappy__1.0",
+  "actions": 14,
+  "source": "source.json",
+  "replay_sha256": "adf66ac653f3ab96f0f7ed090f65ddd6263385dc86667d77084988468e8ca622",
+  "source_sha256": "4b06f38b2e4d66bd3d9b47c7db57ecb8ebcb6d0f90cedb6b8c2126403f0052aa"
+}

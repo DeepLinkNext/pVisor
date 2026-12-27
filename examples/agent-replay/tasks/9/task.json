@@ -1,0 +1,12 @@
+{
+  "number": 9,
+  "id": "rebench-python-nanobot-4048",
+  "collection": "swe-rebench-leaderboard",
+  "instance": "HKUDS__nanobot-4048",
+  "image": "docker.io/swerebenchv2/hkuds__nanobot-4048@sha256:10b147fe809bb48deda19f27e4b358167d61e1461f0692f45bf5c10f1d694641",
+  "cwd": "/nanobot",
+  "actions": 27,
+  "source": "source.json",
+  "replay_sha256": "9d09375d402a224f038d3d51442b56f35000e6056083b34b6df62d17dd90a085",
+  "source_sha256": "f038391e7d818fdd1557a4a5ed5f7c23fa6ec87767fb786d949c3abf200e107c"
+}

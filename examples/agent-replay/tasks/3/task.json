@@ -1,0 +1,12 @@
+{
+  "number": 3,
+  "id": "brane-pi-django-11815",
+  "collection": "agentbrane-swebench-lite",
+  "instance": "django__django-11815",
+  "image": "docker.io/swebench/sweb.eval.x86_64.django_1776_django-11815@sha256:19b66392c9872e6d07b331b0ed59466c3e6c3588bc4cdd89f56f8767dc774f8a",
+  "cwd": "/testbed",
+  "actions": 3,
+  "source": "source.jsonl",
+  "replay_sha256": "d3bffc3d97e98fa8cc2bdd8d037f2e6eec58fbd7410e9b022d265be0a97c5db3",
+  "source_sha256": "521c22c9bcbc1b31ad1a6188674b014f7240dffdb64071004ccbc9094286700b"
+}

@@ -1,0 +1,12 @@
+{
+  "number": 7,
+  "id": "rebench-go-gentle-ai-595",
+  "collection": "swe-rebench-leaderboard",
+  "instance": "Gentleman-Programming__gentle-ai-595",
+  "image": "docker.io/swerebenchv2/gentleman-programming__gentle-ai-595@sha256:9f535ff196936422eaad2df405b89587b96254ae9b8b27a813f63eb096b5cdfc",
+  "cwd": "/gentle-ai",
+  "actions": 21,
+  "source": "source.json",
+  "replay_sha256": "edb37492d1363bffba9402a99f779f5712369e9cf3525b03317ee4f9d1f75c1d",
+  "source_sha256": "f8f99480211309f4bb44a8613856058dd3ffbc9a2b7dab35979621885c3179dc"
+}

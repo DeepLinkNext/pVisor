@@ -1,0 +1,12 @@
+{
+  "number": 11,
+  "id": "openswe-opencode-odxtools-50",
+  "collection": "open-swe-traces",
+  "instance": "mercedes-benz_odxtools_pr50",
+  "image": "docker.io/aweaiteam/scaleswe@sha256:9b3ccaf0adc808289b5751aa9d3a5aa66281583edfb0e15513c878c377b88aea",
+  "cwd": "/testbed",
+  "actions": 15,
+  "source": "source.json",
+  "replay_sha256": "9b9dd20a73427e876e38bd144679c462490b5368c30d09f8bc19ce1e7e1132e2",
+  "source_sha256": "cd8a49202896f1f465bf343d5b414de63dc4d1405158a8e8d74e1c6532305c43"
+}
