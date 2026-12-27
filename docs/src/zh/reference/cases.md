@@ -563,7 +563,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **语义**：容器成功退出。`read_only=false` 使绑定目录可写，即使 rootfs 只读；`--container-workdir` 在 Run 没有 cwd 时才作为回退。此例仅检查组合启动，未分别检查用户身份和读写行为。
 
-**理由**：显式选择 runc，声明平台、uid/gid、工作目录、只读 rootfs，并把宿主目录绑定到 `/workspace`。用例也传入旧版 binary 选项，该选项仍可接受，但不再生效。
+**理由**：显式选择 runc，声明平台、uid/gid、工作目录、只读 rootfs，并把宿主目录绑定到 `/workspace`。宿主直接启动工作负载，不向容器注入 pVisor。
 
 **违反示例**：高级 OCI 参数被接受但容器失败，或被错误记为其他 executor。
 

@@ -142,12 +142,12 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
         (
             "run",
             // Includes staged cleanup restrictions and non-overwriting result files.
-            "8cc989359a272803d09633a56f770b89b9c22507401cabe322106c7e5c04bf5d",
+            "34a4aaa3408bdc2c98fee09dc1aee6b820dc4ea9eaac0eb71e29494b6465d898",
         ),
         (
             "spawn",
             // Includes explicit executor selection, listener defaults and the stage completion limit.
-            "7ad291d8018626d34212642fe1f2f6c777834ec2ca311340fc78f7f9964e15b0",
+            "024542e12aa75b8bc3b2073e6cf0ba10ce819a502c3edabd8c2a1819c1af3b4d",
         ),
     ] {
         let text = help(root.path(), &[command, "--help"]);

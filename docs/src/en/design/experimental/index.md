@@ -11,19 +11,9 @@ Register implementable, verifiable capabilities that support higher execution de
 | EXP-003 | [Agent asynchronous I/O and completion queues](agent-io-completion/index.md) | **Restricted PoC** (M0 and host write-buffer foundation implemented; complete IOCP pending) | Host-owned downloads, model calls and pending write bytes overlap backend I/O with guest RAM offload; the Execution owner restores and delivers results |
 | EXP-004 | [pVisor Image Pack V1](image-pack/index.md) | **Initial implementation** | Select the reader from the data; aggregate canonically with one blob target per pool |
 
-## CLI feature entry points
+## VM wait observation
 
-```bash
-pvisor feature
-pvisor feature list --json
-pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sleep 10
-```
-
-The runtime registry in `crates/pvisor/src/features.rs` defines stable names, stages, defaults and descriptions. `--feature NAME` accepts repeated or comma-separated values. Features are disabled by default; unknown names are rejected. Arguments after `--` belong to the workload. Query output `enabled` reflects registry defaults plus CLI selections; it does not load Run configuration or validate execution.
-
-`workload-aware-memory-offloading` is experimental and defaults to `false`. It enables EXP-001 M0 observation, not automatic offload. The executor must be VM. Integration targets are Linux x86_64/KVM and Apple Silicon macOS/HVF; HVF runtime validation is outstanding. Set `workload-aware-memory-offloading = true` under `[features]` or enable it on the CLI. The CLI overrides a configured `false`; omitting the flag preserves configuration. The CLI cannot disable the feature or persist the selection. Cold RAM settings are independent.
-
-Feature selection travels explicitly through Host requests, RunConfig and runner spec. The native runner calls `VcpuObservationControl`. New experimental features enter the registry after real integration and support checks; empty switches are not registered. See the [CLI reference](../../reference/cli.md#features).
+Set [`vm.observe_vcpu_waits`](../../reference/config.md#features) to enable EXP-001 M0. The native runner calls `VcpuObservationControl` only when requested. This does not enable automatic offload or change cold RAM settings.
 
 ## Stages and promotion
 

@@ -34,7 +34,7 @@ fn check_name(name: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn start(args: Run, features: Vec<pvisor::features::Feature>) -> anyhow::Result<i32> {
+pub(super) fn start(args: Run) -> anyhow::Result<i32> {
     match args.invocation[0].as_str() {
         HOST_PROCESS_SELECTOR | HOST_ROOT_SELECTOR => {
             let container = crate::session::args::ContainerLaunch {
@@ -47,7 +47,6 @@ pub(super) fn start(args: Run, features: Vec<pvisor::features::Feature>) -> anyh
                 args.into_root_run()?
             };
             check_name(container.name.as_deref())?;
-            run.features = features;
             run.container_launch = Some(container);
             Frontend::new()?.call(SessionCommand::Run(Box::new(run)))
         }

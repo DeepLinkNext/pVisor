@@ -11,12 +11,12 @@ Start a container with `pvisor run`. Use its name or ID to check the result and 
 
 **`pvisor -- COMMAND` now runs as [`pvisor run @root COMMAND`](#run-host-tools)** on Linux x86_64/KVM. The VM starts offline, stages writes and can read accessible host files, including credentials. Without VM support the command fails; it never retries on the host. Use `run IMAGE` on other platforms.
 
-Everything after `--` is literal workload input. For network access, a terminal or a container name, use the full form, for example `pvisor run -it --name dev @root /bin/sh`. Global `--feature` options preserve the shorthand. Native task options before `--` (such as `--name` or `--timeout`) still select `spawn` for compatibility and can write directly to the host. Use `pvisor spawn -- COMMAND` explicitly for the previous native behavior.
+Everything after `--` is literal workload input. For network access, a terminal or a container name, use the full form, for example `pvisor run -it --name dev @root /bin/sh`. Native task options before `--` (such as `--name` or `--timeout`) still select `spawn` for compatibility and can write directly to the host. Use `pvisor spawn -- COMMAND` explicitly for the previous native behavior.
 
 Use `pvisor ps -a` to [find a stopped container](sessions.md). Native tasks can also be addressed by stage directory. See the [executor guides](../guides/executors/index.md) for environment limits and [platform support](platforms.md) for Windows.
 
 On Unix, `pvisor --help` groups commands by task. Look under **Infrastructure**
-for [`doctor`](#doctor) and [`vm-check`](#vm-check), **Core changes** for
+for [`doctor`](#doctor), **Core changes** for
 `review`, `apply` and `drop`, and **Legacy entry points** for `spawn`.
 
 Use `pvisor container --help` to list commands and aliases. Both
@@ -31,7 +31,7 @@ pvisor help review
 pvisor help apply
 ```
 
-Help, version and feature queries emit no startup logs. Execution commands emit
+Help, version and doctor queries emit no startup logs. Execution commands emit
 `process.entry` and `cli.parsed` only after command parsing. These markers do
 not measure the complete process-entry or argument-parsing overhead.
 
@@ -438,31 +438,11 @@ See [Host and Guest AgentCtl](../design/architecture.md#host-agentctl) for
 control ownership and the [record matrix](../design/records-and-versions.md)
 for persistent state.
 
-## Experimental features {#features}
+## Migrating runtime experiments {#features}
 
-Query runtime features in the caller without starting a task or connecting to an owner:
-
-```bash
-pvisor feature
-pvisor feature list --json
-pvisor --feature workload-aware-memory-offloading feature --json
-```
-
-Each entry includes `name`, `stage`, `default`, `enabled` and `description`. `default` is the registered default; `enabled` reflects that default plus this query's `--feature` options. The query does not load a Run configuration or inspect a live task. An enabled flag does not certify platform availability or runtime success.
-
-Use the repeatable global `--feature NAME` option before or after `spawn`; comma-separated names are also accepted. Unknown names reject. Arguments after `--` belong to the workload.
-
-```bash
-pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sleep 10
-```
-
-| Feature | Stage | Default | Scope |
-|---|---|---|---|
-| `workload-aware-memory-offloading` | `experimental` | `false` | EXP-001 M0 native VM vCPU observation; automatic offload is not implemented |
-
-`workload-aware-memory-offloading` requires the final executor to be VM and a Linux x86_64/KVM or Apple Silicon macOS/HVF build. It does not replace an executor selection. HVF runtime validation remains outstanding. Observation is enabled through the native runner; no live Host observation query is exposed yet.
-
-Feature enables apply to `spawn`, `run --feature NAME @root` and feature queries. Other lifecycle commands reject them; execution resume/fork retain the saved configuration. `[features]` in an explicit Run configuration can also enable features; CLI enables override `false`, omission preserves the configuration. There is no CLI disable option or persistent `feature enable` action. See [feature configuration](config.md#features). Runtime features are separate from Cargo build features and do not change existing VM memory flags.
+`pvisor feature` and `--feature` are retired. For native VM wait observation,
+set [`vm.observe_vcpu_waits`](config.md#features) in the Run configuration.
+This does not change Cargo build features or VM memory options.
 
 ## Daemon and cache commands {#service}
 
@@ -1308,7 +1288,7 @@ The example above assumes Linux x86_64. `--container-platform linux/amd64`
 or `linux/arm64` asserts the native host architecture; a matching value is
 accepted and a cross-architecture value is rejected, even with a prepared
 `--container-rootfs`. Host and VM configurations reject this option. It does
-not select emulation. The legacy `--container-pvisor-binary` is accepted but ignored.
+not select emulation. Remove `--container-pvisor-binary` from old scripts.
 See [container setup](../guides/executors/container.md) and
 [configuration values](config.md#settings).
 
@@ -1463,10 +1443,11 @@ four Host checks to be `available`, independent of VM availability.
 ### VM availability preflight {#vm-check}
 
 ```bash
-pvisor vm-check --json
+pvisor doctor --json
 ```
 
-This source-build command returns schema version 1 with `operation: "vm-check"`,
+Read the `vm` object instead of calling the retired `pvisor vm-check`.
+It contains schema version 1 with `operation: "vm-check"`,
 `platform`, `architecture`, `backend`, `can_create_vm`, `reason`, `firmware`,
 `boot_verified` and `scope`. Linux opens `/dev/kvm`, requires KVM API 12 and
 creates/closes an empty VM. Apple Silicon attempts HVF VM creation/destruction.

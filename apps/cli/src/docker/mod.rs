@@ -234,7 +234,7 @@ impl DockerCommand {
 /// --network none is the default. --network bridge allows controlled IPv4 TCP/DNS
 /// egress, not just model APIs. Review -e and --env-file inputs before connecting.
 /// Guest resources do not limit API costs. Staging does not change approval settings
-/// or undo external effects. Only @root accepts --feature among run targets.
+/// or undo external effects.
 /// Use -v PATH:/:stage for custom storage. After exit, review by name or ID;
 /// non-root export with --path writes project artifacts and a deletion manifest,
 /// not a complete patch. System apply requires a root-owned stage and effective
@@ -737,16 +737,8 @@ fn port(value: &str) -> anyhow::Result<docker::Port> {
     docker::parse_port_mapping(value)
 }
 
-pub(super) fn run(
-    command: DockerCommand,
-    features: Vec<pvisor::features::Feature>,
-) -> anyhow::Result<i32> {
+pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
     let command = command.ungroup()?;
-    ensure!(
-        features.is_empty()
-            || matches!(&command, DockerCommand::Run(args) if args.invocation[0] == HOST_ROOT_SELECTOR),
-        "--feature enables apply only to spawn, run @root or feature queries"
-    );
     match command {
         DockerCommand::Build(args) => build::run(args),
         DockerCommand::Network(args) => network::run(args),
@@ -813,7 +805,7 @@ pub(super) fn run(
         }
         DockerCommand::Kill(args) => container::kill(args),
         DockerCommand::Ps(args) => query::containers(args),
-        DockerCommand::Run(args) => run::start(*args, features),
+        DockerCommand::Run(args) => run::start(*args),
         DockerCommand::Exec(args) => container::exec(args),
         DockerCommand::Rmi(args) => image::rmi(Store::discover()?, args),
         DockerCommand::Start(args) => container::start(args),
@@ -988,7 +980,6 @@ mod tests {
                 panic!()
             };
             let run = args.into_root_run().unwrap();
-            assert!(run.features.is_empty());
             let value = serde_json::to_value(run).unwrap();
             let restored: crate::session::args::RunArgs =
                 serde_json::from_value(value.clone()).unwrap();

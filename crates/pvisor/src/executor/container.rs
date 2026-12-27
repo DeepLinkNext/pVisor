@@ -882,7 +882,6 @@ mod tests {
         fs::write(&capture, b"{}").unwrap();
         let executor = ContainerExecutor::new(ContainerSettings {
             rootfs: Some(rootfs.clone()),
-            pvisor_binary: Some("/not-used".into()),
             network: ContainerNetwork::Host,
             ..ContainerSettings::default()
         })
@@ -987,7 +986,6 @@ mod tests {
                     image: "example/agent:latest".into(),
                     rootfs,
                     platform: Some(platform),
-                    pvisor_binary: Some(PathBuf::from("/custom-pvisor")),
                     ..Default::default()
                 });
                 let native = matches!(

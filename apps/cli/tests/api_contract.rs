@@ -13,10 +13,7 @@ fn entries_have_uniform_process_signatures() {
 #[cfg(unix)]
 fn executable_entries_preserve_help_and_parser_exit_codes() -> anyhow::Result<()> {
     for (binary, usage) in [
-        (
-            env!("CARGO_BIN_EXE_pvisor"),
-            "Usage:\n  pvisor [OPTIONS] <COMMAND>",
-        ),
+        (env!("CARGO_BIN_EXE_pvisor"), "Usage:\n  pvisor <COMMAND>"),
         (env!("CARGO_BIN_EXE_pvisor-replay"), "Usage: pvisor-replay"),
     ] {
         let output = Command::new(binary).arg("--help").output()?;

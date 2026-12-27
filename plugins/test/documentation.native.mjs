@@ -43,9 +43,9 @@ async function absent(project, name) {
 
 test("native VM preflight does not claim boot or choose Host without operator authorization", async (t) => {
   const f = await fixture(t);
-  const probe = await execute(f.binary, ["vm-check", "--json"], { cwd: f.project });
+  const probe = await execute(f.binary, ["doctor", "--json"], { cwd: f.project });
   assert.equal(probe.exit_code, 0, JSON.stringify(probe));
-  const capability = JSON.parse(probe.stdout);
+  const { vm: capability } = JSON.parse(probe.stdout);
   assert.equal(capability.operation, "vm-check");
   assert.equal(capability.boot_verified, false);
   assert.equal(typeof capability.can_create_vm, "boolean");

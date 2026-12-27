@@ -29,7 +29,6 @@ pub mod diagnostics;
 pub mod docker;
 mod env;
 mod executor;
-pub mod features;
 mod image;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 pub mod node;

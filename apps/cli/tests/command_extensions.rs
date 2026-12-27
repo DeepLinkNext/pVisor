@@ -891,10 +891,7 @@ fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
     if help.contains("Optional integrations:") {
         assert_eq!(command_names(&help, "Optional integrations"), ["replay"]);
     }
-    assert_eq!(
-        command_names(&help, "Infrastructure"),
-        ["daemon", "doctor", "feature", "vm-check"]
-    );
+    assert_eq!(command_names(&help, "Infrastructure"), ["daemon", "doctor"]);
     assert_eq!(command_names(&help, "Legacy entry points"), ["spawn"]);
     let positions = [
         "Docker-compatible Commands:",
@@ -1016,23 +1013,16 @@ fn retired_services_have_no_aliases_or_help_forwarding() {
         retired.push(vec!["help", "service", name, "submit"]);
     }
     for args in retired {
-        for prefix in [
-            vec![],
-            vec!["--feature", "workload-aware-memory-offloading"],
-        ] {
-            let output = Command::new(&kernel)
-                .args(prefix)
-                .args(&args)
-                .env("PATH", temporary.path())
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(1), "{args:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("`pvisor service` has been retired")
-            );
-            assert!(output.stdout.is_empty(), "{args:?}");
-        }
+        let output = Command::new(&kernel)
+            .args(&args)
+            .env("PATH", temporary.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("`pvisor service` has been retired")
+        );
+        assert!(output.stdout.is_empty(), "{args:?}");
     }
     for name in ["memory-pool"] {
         for args in [vec!["help", name], vec![name, "--help"]] {

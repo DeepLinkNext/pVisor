@@ -336,10 +336,10 @@ pub(super) fn apply_run_options(config: &mut RunConfig, args: RunArgs) -> anyhow
     if let Some(value) = args.record.record_destination {
         config.record.destination = Some(value);
     }
-    for feature in args.features {
-        config.features.enable(feature);
-    }
-    config.features.validate(config.run.executor)?;
+    anyhow::ensure!(
+        !config.vm.observe_vcpu_waits || config.run.executor == RunExecutorKind::Vm,
+        "vm.observe_vcpu_waits requires --executor vm"
+    );
     validate_prepared_workspace_request(config)?;
     reject_ask_config(config)?;
     apply_command_defaults(config);
@@ -480,9 +480,6 @@ fn apply_container(config: &mut RunConfig, container: ContainerOverrides) {
     }
     if let Some(value) = container.container_rootfs {
         config.container.rootfs = Some(value);
-    }
-    if let Some(value) = container.container_pvisor_binary {
-        config.container.pvisor_binary = Some(value);
     }
     if let Some(value) = container.container_platform {
         config.container.platform = Some(value);
@@ -1021,28 +1018,21 @@ mod tests {
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     #[test]
-    fn safe_patch_does_not_validate_features_before_explicit_vm_override() {
+    fn safe_patch_validates_observation_after_explicit_vm_override() {
         let mut config = RunConfig::default();
-        config.features.workload_aware_memory_offloading = true;
+        config.vm.observe_vcpu_waits = true;
         let args = preset_args(&["--safe", "--executor", "vm", "--", "true"]);
         apply_run_options(&mut config, args).unwrap();
-        assert!(config.features.workload_aware_memory_offloading);
+        assert!(config.vm.observe_vcpu_waits);
         assert_eq!(config.run.executor, RunExecutorKind::Vm);
     }
 
     #[test]
-    fn feature_config_cli_precedence_and_executor_validation() {
-        use pvisor::features::Feature;
-        let mut config: RunConfig = toml::from_str(
-            "[run]\nexecutor = 'vm'\n[features]\nworkload-aware-memory-offloading = false",
-        )
-        .unwrap();
-        let mut args = preset_args(&["--", "true"]);
-        args.features = vec![Feature::WorkloadAwareMemoryOffloading];
-        apply_run_options(&mut config, args).unwrap();
-        assert!(config.features.workload_aware_memory_offloading);
+    fn observation_requires_a_vm_after_option_resolution() {
+        let mut config: RunConfig =
+            toml::from_str("[run]\nexecutor = 'vm'\n[vm]\nobserve_vcpu_waits = true").unwrap();
         apply_run_options(&mut config, preset_args(&["--", "true"])).unwrap();
-        assert!(config.features.workload_aware_memory_offloading);
+        assert!(config.vm.observe_vcpu_waits);
         for executor in ["host", "container"] {
             assert!(
                 apply_run_options(
@@ -1054,9 +1044,6 @@ mod tests {
                 .contains("requires --executor vm")
             );
         }
-        let mut args = preset_args(&["--", "true"]);
-        args.features = vec![Feature::WorkloadAwareMemoryOffloading];
-        assert!(apply_run_options(&mut RunConfig::default(), args).is_err());
     }
 
     #[test]
@@ -1128,7 +1115,6 @@ mod tests {
     fn executor_specific_options_never_select_or_replace_an_executor() {
         for flags in [
             &["--container-image", "example"][..],
-            &["--container-pvisor-binary", "/unused"],
             &["--executor", "host", "--rootfs", "/guest"],
             &["--executor", "host", "--vm-ram-backing", "file"],
             &["--executor", "container", "--vm-ram-dedup=false"],
@@ -1861,8 +1847,6 @@ sandbox = "required""#
             "podman",
             "--container-image",
             "example/agent:latest",
-            "--container-pvisor-binary",
-            "/opt/artifacts/pvisor-linux-amd64",
             "--container-network",
             "none",
             "--container-read-only-rootfs",
@@ -1876,10 +1860,6 @@ sandbox = "required""#
         assert_eq!(config.run.executor, RunExecutorKind::Container);
         assert_eq!(config.container.runtime, Path::new("podman"));
         assert_eq!(config.container.image, "example/agent:latest");
-        assert_eq!(
-            config.container.pvisor_binary.as_deref(),
-            Some(Path::new("/opt/artifacts/pvisor-linux-amd64"))
-        );
         assert_eq!(config.container.platform, None);
         assert_eq!(config.container.network, ContainerNetwork::None);
         assert!(config.container.read_only_rootfs);

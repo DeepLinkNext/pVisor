@@ -31,7 +31,7 @@ pub(crate) fn exit(error: clap::Error) -> ! {
 }
 
 // Only command names can introduce help. A guest may receive literal "help --help".
-pub(crate) fn normalize(command: &Command, args: &mut Vec<OsString>, offset: usize) {
+pub(crate) fn normalize(command: &Command, args: &mut Vec<OsString>) {
     if !args
         .last()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
@@ -39,7 +39,7 @@ pub(crate) fn normalize(command: &Command, args: &mut Vec<OsString>, offset: usi
         return;
     }
     let mut group = command;
-    for index in offset..args.len() {
+    for index in 1..args.len() {
         if args[index] == "help" && group.has_subcommands() {
             if args.len() == index + 2 {
                 args[index + 1] = "help".into();
@@ -121,10 +121,6 @@ fn decorate(command: Command) -> Command {
         .collect();
     names.sort_unstable();
     let path = name.strip_prefix("pvisor ").unwrap_or(&name);
-    let show_feature = matches!(
-        path,
-        "pvisor" | "feature" | "spawn" | "run" | "container run"
-    );
     let grouped_inspect = matches!(path, "image inspect" | "container inspect");
     let aliases = command.get_visible_aliases().collect::<Vec<_>>();
     let mut extra = command
@@ -154,9 +150,6 @@ fn decorate(command: Command) -> Command {
     };
     let command = command
         .mut_args(|arg| {
-            if arg.get_long() == Some("feature") && !show_feature {
-                return arg.hide(true);
-            }
             if grouped_inspect
                 && matches!(
                     arg.get_id().as_str(),
@@ -247,7 +240,7 @@ fn examples(path: &str) -> &'static [&'static str] {
         "cp" | "container cp" => &["web:/etc/hosts ./hosts", "./app.conf web:/tmp/app.conf"],
         "exec" | "container exec" => &["-it web sh", "web printenv PATH"],
         "export" => &["-o web.tar web", "last --output ./results --path src"],
-        "doctor" | "image df" | "image verify" | "vm-check" => &["", "--json"],
+        "doctor" | "image df" | "image verify" => &["", "--json"],
         "image stats" => &["--json", "--endpoint tcp://127.0.0.1:8081"],
         "image inspect" => &["alpine:3.20", "--format '{{.Pvisor.Source}}' alpine:lazy"],
         "image prune" => &["--dry-run", "--until 24h --dry-run"],
@@ -306,7 +299,6 @@ fn examples(path: &str) -> &'static [&'static str] {
             "edit --interactive",
             "edit --reviewed REMAINING_REVIEW_ID --json",
         ],
-        "feature" => &["list", "--json"],
         "fork" => &["last --name experiment -- sh"],
         "pvisor-replay" => &["--config replay.toml", "--request request.json"],
         "resume" | "suspend" => &["last"],

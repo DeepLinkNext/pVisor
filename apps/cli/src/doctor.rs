@@ -120,9 +120,9 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
     } else if vm.backend == "unsupported" {
         "Use Linux x86_64/KVM or Apple Silicon macOS/HVF for run IMAGE."
     } else if !vm.can_create_vm {
-        "For run IMAGE, check hypervisor access and install matching packaged firmware if missing; repeat pvisor vm-check --json."
+        "For run IMAGE, check hypervisor access and install matching packaged firmware if missing; repeat pvisor doctor --json."
     } else if vm.firmware == "missing" {
-        "For run IMAGE, check PVISOR_GUEST_KERNEL and install matching packaged firmware or a build with an embedded kernel; repeat pvisor vm-check --json."
+        "For run IMAGE, check PVISOR_GUEST_KERNEL and install matching packaged firmware or a build with an embedded kernel; repeat pvisor doctor --json."
     } else {
         "Test guest boot with pvisor run --rm --network none IMAGE using a trusted local image and a harmless command."
     };

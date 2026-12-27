@@ -43,7 +43,7 @@ return `1`, invalid operands `2` and unknown options `125`.
   synthetic root and user/mount/network namespaces with private loopback.
   Failure does not identify which step failed. Neither probe tests the
   combined `@host` workflow, FUSE helpers or writeback.
-- `vm` uses the `vm-check` report below. On Windows the empty VM probe is
+- `vm` contains the preflight report below. On Windows the empty VM probe is
   unsupported; this leaves WHP access unknown. Firmware discovery does not
   verify guest boot.
 - `next_steps` gives guidance for `host` (`@host`), `root` (`@root`),
@@ -52,7 +52,7 @@ return `1`, invalid operands `2` and unknown options `125`.
 
 ## Inspect VM availability
 
-`pvisor vm-check --json` is a separate current-process VM preflight. It opens
+Read `vm` in `pvisor doctor --json` for the current-process VM preflight. It opens
 KVM, validates API version 12 and creates an empty VM on Linux; Apple Silicon
 tries an empty HVF VM and destroys it. It reports device/entitlement failures
 without changing permissions. Firmware discovery is separate; bundled firmware
@@ -198,7 +198,7 @@ alphabetically within each group:
 | Core changes | `apply`, `drop`, `review` |
 | State management | `checkpoint`, `fork`, `resume`, `status`, `suspend` |
 | Optional integrations | `replay` when the trusted companion is installed; otherwise this group is omitted |
-| Infrastructure | Built-in `daemon`, `doctor`, `feature`, `vm-check` |
+| Infrastructure | Built-in `daemon`, `doctor` |
 | Legacy entry points | `spawn` |
 
 Use `pvisor container --help` to list commands and aliases. Both
@@ -431,7 +431,7 @@ The explicit `--vm-socket` debug override still uses the older SDK exchange;
 its response wait currently ignores CLI cancellation. Runtime Overlay and native
 capture sockets also remain in use. See [internal channels and cleanup order](../../docs/src/en/design/architecture.md#owner-internal-control).
 
-Help, version and feature queries emit no startup logs. Execution startup markers
+Help, version and doctor queries emit no startup logs. Execution startup markers
 are disabled by default; set `PVISOR_STARTUP_TIMING=1` to enable checkpoints,
 persistence timings and frontend/owner correlation records. This changes diagnostics
 only; workload output, boundary/staging notices, warnings, errors and Run Bundle/review
@@ -537,8 +537,7 @@ HOME, PATH and TMPDIR.
 Move launch options before `@root`, replace `--stage PATH` with `-v PATH:/:stage`,
 and put the command directly after `@root` without a separating `--`.
 Use `--network bridge` explicitly to retain the old network default. `--name`
-now reserves a unique container name. `--feature` is supported for `@root`
-only among `run` targets. `spawn --stage PATH` and image `:stage` binds
+now reserves a unique container name. `spawn --stage PATH` and image `:stage` binds
 are unchanged.
 
 Accepted `spawn`, `run @host` and `run @root` launches register discovery in the
@@ -719,8 +718,7 @@ stage selection. `rm` releases the name after confirmed exit and resolution of
 pending changes, preserving the stage and evidence by Session ID. `rm -f`
 cannot bypass review. Neither foreground profile supports `start` or `restart`.
 
-Unknown command names fail closed. A bare `--` requires a command. Global
-`--feature` options do not change the `@root` shorthand. Native tasks use
+Unknown command names fail closed. A bare `--` requires a command. Native tasks use
 explicit `spawn` or the legacy `pvisor SESSION_OPTIONS -- COMMAND` form
 with at least one task option; options-only file-backed `--config` /
 `--spec` invocations remain supported. Leading options are parsed using spawn's
@@ -1588,8 +1586,6 @@ semantics. These interface changes do not establish a performance result.
   identity, signals, process cleanup and daemon discovery for memory pools.
   `protocol.rs` pins workspace and container selectors before owner dispatch.
 - `src/terminal/`: platform terminal control, shell quoting and bounded diffs.
-- `src/features.rs`: runtime feature listing frontend; registry/settings
-  remain in `pvisor::features`.
 - `src/companions.rs`: trusted same-installation companion discovery/dispatch.
 - `src/daemon/`: service commands, sandbox lifecycle,
   cache workers, pressure scheduling and detached memory pools.
@@ -1677,8 +1673,8 @@ test binaries or independent test runners sharing the host mount namespace.
 
 Native OCI Sessions use `spawn --executor container`. `runc` launches the
 workload directly; the host Session owns the staged workspace, cooperative
-network proxy and completion. `--container-pvisor-binary` is accepted for
-compatibility but ignored. This does not change Docker-style `run`, which
+network proxy and completion. Remove the retired `--container-pvisor-binary`
+option from scripts. This does not change Docker-style `run`, which
 continues to launch a VM. CLI regressions cover direct argv and captured
 streams, nonzero workload exits, and host deadline cleanup of the runtime.
 The native regression uses real `runc`, rootless namespaces, FUSE and a static

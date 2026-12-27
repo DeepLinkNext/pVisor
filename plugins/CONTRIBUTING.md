@@ -178,7 +178,7 @@ VM-required `vm`, explicit safe `host`. Only literal fallback authorization
 permits `auto` to choose Host after a valid negative native preflight.
 Invalid configuration/probe output and post-launch failures never trigger
 downgrade. Keep image/firmware installation and host permission changes outside
-the adapter. `vm-check` creates an empty platform VM and reports firmware
+the adapter. `doctor --json` reports the empty platform VM probe under `vm` and firmware
 discovery separately; neither is guest boot or workflow certification.
 Rootfs must be explicit and disjoint from project/state. Host Rust shares and
 Host workspace forks must not silently cross this execution policy.

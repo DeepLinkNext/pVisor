@@ -227,7 +227,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
         std::process::exit(125);
     }
     let command = Cli::command();
-    crate::help::normalize(&command, &mut args, 1);
+    crate::help::normalize(&command, &mut args);
     let command = crate::help::prepare(command);
     let matches = command
         .try_get_matches_from(args)

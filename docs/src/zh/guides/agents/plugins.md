@@ -302,10 +302,10 @@ DSH 的 `pvisor_apply` 要求提供非空 `summary` 字符串（1–512 字节�
 
 ### VM 优先策略 {#execution-policy}
 
-启动 Agent 宿主前，运行 `vm-check --json` 并配置准备好的 Linux rootfs：
+启动 Agent 宿主前，检查 `pvisor doctor --json` 的 `vm` 字段，并配置准备好的 Linux rootfs：
 
 ```sh
-pvisor vm-check --json
+pvisor doctor --json
 env PVISOR_PLUGIN_VM_ROOTFS=/absolute/prepared-linux-rootfs dsh web
 ```
 

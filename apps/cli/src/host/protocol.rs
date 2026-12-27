@@ -428,7 +428,7 @@ mod tests {
                 "review",
                 "fork",
                 "checkpoint",
-                "feature",
+                "doctor",
             ] {
                 let mut args = vec!["pvisor", command, flag];
                 args.extend(value);
@@ -597,7 +597,7 @@ mod tests {
             "review",
             "fork",
             "checkpoint",
-            "feature",
+            "doctor",
         ] {
             let help = root
                 .find_subcommand_mut(command)

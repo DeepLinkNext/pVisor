@@ -32,10 +32,10 @@ curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/in
 ## 2. 确认 pVisor 能创建 VM {#check-vm}
 
 ```sh
-"$HOME/.local/share/pvisor/cli/current/bin/pvisor" vm-check --json
+"$HOME/.local/share/pvisor/cli/current/bin/pvisor" doctor --json
 ```
 
-预期看到 `"can_create_vm": true` 和 `"firmware": "embedded"`。此时只创建了一个空 VM，
+预期 `vm.can_create_vm` 为 `true`，`vm.firmware` 为 `embedded`。此时只创建了一个空 VM，
 还没有启动容器。
 
 如果任一值不符，请检查 [VM 前置条件](installation.md#docker-prerequisites)。

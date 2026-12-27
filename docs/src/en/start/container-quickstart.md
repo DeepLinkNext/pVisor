@@ -35,10 +35,10 @@ No installation message? Check access to GitHub or see the
 ## 2. Check that pVisor can create a VM {#check-vm}
 
 ```sh
-"$HOME/.local/share/pvisor/cli/current/bin/pvisor" vm-check --json
+"$HOME/.local/share/pvisor/cli/current/bin/pvisor" doctor --json
 ```
 
-Expect `"can_create_vm": true` and `"firmware": "embedded"`. The check creates
+Look for `vm.can_create_vm` set to `true` and `vm.firmware` set to `embedded`. The check creates
 an empty VM; it doesn't boot the container yet.
 
 If either value differs, check the [VM prerequisites](installation.md#docker-prerequisites).
