@@ -3572,9 +3572,11 @@ mod tests {
             );
             assert!(verified.get());
         }
-        for pair in server.await.unwrap().chunks_exact_mut(2) {
+        let mut paths = server.await.unwrap();
+        assert_eq!(paths.len(), 4);
+        for pair in paths.as_chunks_mut::<2>().0 {
             pair.sort();
-            assert_eq!(pair, ["GET /healthz HTTP/1.1", "GET /ready HTTP/1.1"]);
+            assert_eq!(*pair, ["GET /healthz HTTP/1.1", "GET /ready HTTP/1.1"]);
         }
         assert!(!directory.join("observation.json").exists());
     }
