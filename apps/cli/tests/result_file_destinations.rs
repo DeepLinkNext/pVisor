@@ -193,6 +193,87 @@ fn rejected_then_retry(artifact: &str, relative: bool) {
 }
 
 #[test]
+fn existing_result_file_refuses_launch_across_frontends() {
+    for kind in ["sentinel", "symlink", "dangling", "directory"] {
+        let root = fixture(true);
+        let workspace = root.join("w");
+        std::os::unix::fs::symlink("sentinel", workspace.join("symlink")).unwrap();
+        std::os::unix::fs::symlink("missing", workspace.join("dangling")).unwrap();
+        fs::create_dir(workspace.join("directory")).unwrap();
+        for args in [
+            &["run", "--result-file", kind, "@host", "touch", "effects"][..],
+            &["run", "--result-file", kind, "@root", "touch", "effects"],
+            &["spawn", "--result-file", kind, "--", "touch", "effects"],
+            &["--spec", "../spec.json", "--result-file", kind],
+        ] {
+            let output = command(&root, &workspace).args(args).output().unwrap();
+            assert!(!output.status.success(), "{args:?} {kind}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("--result-file {kind} already exists")),
+                "{args:?} {kind}: {output:?}"
+            );
+            assert!(!workspace.join("effects").exists());
+            assert!(!root.join("runs").exists());
+            assert_eq!(
+                fs::read(workspace.join("sentinel")).unwrap(),
+                b"host unchanged"
+            );
+            assert!(!workspace.join("missing").exists());
+            assert!(workspace.join("symlink").is_symlink());
+            assert!(workspace.join("dangling").is_symlink());
+            assert!(workspace.join("directory").is_dir());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn result_file_created_by_workload_wins_publication_race() {
+    for prepared in [false, true] {
+        let root = fixture(prepared);
+        let workspace = root.join("w");
+        let receipt = workspace.join("effects");
+        let output = if prepared {
+            spawn(&root, &receipt, true)
+        } else {
+            command(&root, &workspace)
+                .args(["spawn", "--no-agent-defaults", "--filesystem", "host"])
+                .arg("--result-file")
+                .arg(&receipt)
+                .args(["--", "/bin/sh", "-c", "ln -s missing effects"])
+                .output()
+                .unwrap()
+        };
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--result-file"),
+            "{output:?}"
+        );
+        let stage = if prepared {
+            root.join("stage")
+        } else {
+            fs::read_dir(root.join("runs"))
+                .unwrap()
+                .find_map(|entry| {
+                    let path = entry.unwrap().path();
+                    path.join("run-bundle.json").exists().then_some(path)
+                })
+                .unwrap()
+        };
+        assert_eq!(RunBundle::read(&stage).unwrap().run.exit_code, Some(0));
+        if prepared {
+            assert_eq!(fs::read(&receipt).unwrap(), b"once");
+        } else {
+            assert_eq!(fs::read_link(&receipt).unwrap(), Path::new("missing"));
+            assert!(!workspace.join("missing").exists());
+        }
+        assert_eq!(fs::read_dir(&workspace).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn rejects_absolute_bundle_export_before_execution() {
     rejected_then_retry("run-bundle.json", false);
 }

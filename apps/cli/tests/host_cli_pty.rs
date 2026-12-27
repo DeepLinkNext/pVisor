@@ -83,6 +83,28 @@ if pid == 0:
         assert background.returncode != 0, background.stderr
         assert b'frontend foreground process group' in background.stderr, background.stderr
         assert os.tcgetpgrp(0) == original
+        if sys.platform == 'linux':
+            workspace = os.path.join(root, 'project')
+            os.mkdir(workspace)
+            host = [binary, 'run', '--network', 'none', '--no-agent-defaults', '--name', 'demo']
+            host_env = dict(HOME=root, PATH='/usr/bin:/bin', PVISOR_RUN_HOME=env['PVISOR_RUN_HOME'],
+                            PVISOR_DOCKER_HOME=os.path.join(root, 'docker'))
+            def invoke_host(opts, script, **extra):
+                return subprocess.run(host + opts + ['@host', '/bin/sh', '-c', script],
+                                      cwd=workspace, process_group=0, env=host_env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      timeout=12, **extra)
+            interactive = invoke_host(['-i'], 'exit 1')
+            assert b'frontend foreground process group' in interactive.stderr, interactive.stderr
+            detached = invoke_host([], 'if read x; then exit 1; fi; echo OK')
+            assert detached.returncode == 0 and detached.stdout == b'OK\n', detached.stderr
+            assert b'Review: pvisor review demo --diff' in detached.stderr
+            assert b'network=none' in detached.stderr and b'network=Proxy' not in detached.stderr
+            assert b'common parent' in detached.stderr
+            host[-1] = 'pipe'
+            piped = invoke_host([], 'read x; echo "$x"', input=b'pipe-input\n')
+            assert piped.returncode == 0 and piped.stdout == b'pipe-input\n', piped.stderr
+            assert os.tcgetpgrp(0) == original
         os.write(1, b'BACKGROUND_OK\n'); os._exit(0)
     except BaseException as e:
         os.write(2, ('BACKGROUND_ERROR:%r\n' % (e,)).encode()); os._exit(33)

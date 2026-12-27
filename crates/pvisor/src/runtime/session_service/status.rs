@@ -20,6 +20,9 @@ pub struct LifecycleStatus {
     pub detail: String,
     /// Effective execution phase, independent of file inventory.
     pub state: crate::StatusState,
+    /// Always false for this projection; use full status to check apply batches.
+    #[serde(default)]
+    pub writeback_checked: bool,
     /// A current owner confirms this Execution.
     pub live: bool,
     /// This live owner can start additional processes in its existing sandbox.
@@ -203,13 +206,44 @@ pub(crate) struct Activity {
     pub network: Option<NetworkActivity>,
 }
 
-/// Schema 2 is a bounded summary, deliberately excluding historical records.
+/// Bounded ledger observation, separate from the workload's lifecycle state.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ApplySummary {
+    /// Batches whose ledger decision is committed, not a current target check.
+    pub committed: usize,
+    /// Batches still awaiting reconciliation or cleanup.
+    pub pending: usize,
+    /// Most recent unfinished batch, otherwise latest recorded batch.
+    pub batch_id: Option<String>,
+    /// Durable phase of `batch_id`.
+    pub phase: Option<pvisor_core::overlay::ApplyRecordState>,
+}
+
+impl ApplySummary {
+    pub(super) fn from_ledger(records: &[pvisor_core::overlay::ApplyRecord]) -> Self {
+        use pvisor_core::overlay::ApplyRecordState::Committed;
+        let committed = records.iter().filter(|r| r.state == Committed).count();
+        let batch = records
+            .iter()
+            .rev()
+            .find(|r| r.state != Committed)
+            .or_else(|| records.last());
+        Self {
+            committed,
+            pending: records.len() - committed,
+            batch_id: batch.map(|r| excerpt(&r.apply_id, MAX_SAMPLE_BYTES).0),
+            phase: batch.map(|r| r.state),
+        }
+    }
+}
+
+/// Schema 3 is a bounded summary, deliberately excluding historical records.
 /// Offline completion remains receipt-validated under the existing leases.
 #[derive(Serialize, Deserialize)]
 pub struct StatusResponse {
     /// Effective phase projected from one live snapshot or validated completion evidence.
     pub state: crate::StatusState,
-    /// Summary contract version; currently 2.
+    /// Summary contract version; currently 3.
     pub schema_version: u16,
     /// Display-only projection, never a full RunRecord or writeback authority.
     pub record: StatusRun,
@@ -225,6 +259,9 @@ pub struct StatusResponse {
     pub workspace_checkpoint_count: usize,
     /// Number of retained apply ledger batches.
     pub apply_batch_count: usize,
+    /// Absent for older live owners. Absence is not proof of no pending work.
+    #[serde(default)]
+    pub apply_summary: Option<ApplySummary>,
     /// Current workspace counts, absent without staging.
     pub filesystem: Option<FilesystemSummary>,
     /// Available filesystem counters; absence does not mean zero.
@@ -375,6 +412,7 @@ impl SessionService {
         let response = LifecycleStatus {
             schema_version: 1,
             detail: "lifecycle".into(),
+            writeback_checked: false,
             state,
             live: owner.is_some(),
             exec_supported,
@@ -392,7 +430,7 @@ impl SessionService {
     }
 
     /// Resolve and validate one Session, route live queries to its owner, or reconcile
-    /// offline completion under existing leases. Return a schema-2 bounded view;
+    /// offline completion under existing leases. Return a schema-3 bounded view;
     /// missing optional observations remain absent, while corrupt authority is an error.
     pub fn status(
         context: &ServiceContext<'_>,
@@ -458,7 +496,10 @@ impl SessionService {
         };
         let workspace_checkpoint_count =
             crate::runtime::checkpoint::list_checkpoints(&record)?.len();
-        let apply_batch_count = load_apply_records(&record.stage_dir())?.len();
+        let ledger = load_apply_records(&record.stage_dir())?;
+        let apply_batch_count = ledger.len();
+        let apply_summary = Some(ApplySummary::from_ledger(&ledger));
+        drop(ledger);
         let filesystem = record
             .overlay
             .as_ref()
@@ -544,6 +585,7 @@ impl SessionService {
             execution_blocker,
             workspace_checkpoint_count,
             apply_batch_count,
+            apply_summary,
             filesystem,
             filesystem_observation,
             network_observation,

@@ -25,7 +25,7 @@ pub(crate) struct StatusArgs {
     pub output_dir: PathBuf,
     #[arg(long)]
     pub json: bool,
-    /// Lifecycle only: do not enumerate stage files, checkpoints or apply batches.
+    /// Execution only. Completed does not confirm writeback; use full status or review --history.
     #[arg(long, requires = "json", conflicts_with_all = ["review", "diff"])]
     #[serde(default)]
     pub lifecycle: bool,
@@ -70,12 +70,30 @@ pub(crate) struct InspectArgs {
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SelectArgs {
+    #[arg(skip)]
+    #[serde(skip)]
+    pub release: Option<(String, String)>,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub container: Option<super::stage_source::ContainerHint>,
     /// Container name/ID, task ID, stage directory or workspace path.
     pub selector: PathBuf,
     /// Select a staged bind by its exact path inside the container.
     #[arg(long, value_name = "GUEST_PATH")]
     #[serde(default)]
     pub mount: Option<PathBuf>,
+    /// Require the complete remaining inventory from the latest review, including changes outside the project.
+    #[arg(long, value_name = "ID")]
+    #[serde(default)]
+    pub reviewed: Option<String>,
+    /// List all remaining changes and ask before discarding. Requires a terminal.
+    #[arg(short = 'i', long, conflicts_with_all = ["json", "reviewed"])]
+    #[serde(default)]
+    pub interactive: bool,
+    /// Print a JSON receipt after a successful discard.
+    #[arg(long)]
+    #[serde(default)]
+    pub json: bool,
     #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
     pub output_dir: PathBuf,
 }
@@ -84,6 +102,7 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
         return crate::session::review::review(
             context,
             crate::session::review::ReviewArgs {
+                container: None,
                 selector: args.selector,
                 output_dir: args.output_dir,
                 json: args.json,
@@ -92,6 +111,9 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
                 max_diff_file_bytes: args.max_diff_file_bytes,
                 checkpoint: None,
                 mount: None,
+                history: false,
+                details: !args.json,
+                files: false,
             },
         );
     }
@@ -167,6 +189,18 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
     }
     if response.apply_batch_count > 0 {
         println!("apply batches: {}", response.apply_batch_count);
+        if let Some(summary) = &response.apply_summary {
+            println!(
+                "writeback: {} committed, {} pending",
+                summary.committed, summary.pending
+            );
+            if summary.pending > 0 {
+                println!(
+                    "RECOVERY REQUIRED: do not retry, drop or remove. Inspect: pvisor review {} --history",
+                    crate::terminal::shell::quote_path(&record.stage)
+                );
+            }
+        }
     }
     println!("net: {}", record.network);
     println!(
@@ -247,6 +281,7 @@ fn status_json(response: &pvisor::session_service::StatusResponse) -> serde_json
         "execution": response.execution, "workspace_checkpoint_count": response.workspace_checkpoint_count,
         "workspace_generation": record.overlay.as_ref().map(|o| o.generation),
         "apply_batch_count": response.apply_batch_count,
+        "apply_summary": response.apply_summary,
         "observations": {"filesystem": response.filesystem_observation, "network": response.network_observation},
         "filesystem": response.filesystem,
     })
@@ -538,19 +573,40 @@ pub(crate) fn drop_overlay(context: &ServiceContext<'_>, args: SelectArgs) -> an
         args.mount.is_none(),
         "drop source must be pinned before dispatch"
     );
-    let response = SessionService::drop(
-        context,
-        DropRequest {
-            session: pvisor::session_service::SessionSelection {
-                selector: Some(args.selector),
-                storage: args.output_dir,
-            },
+    let request = DropRequest {
+        session: pvisor::session_service::SessionSelection {
+            selector: Some(args.selector),
+            storage: args.output_dir,
         },
-    )?;
-    render_drop(response);
+    };
+    let response = match args.reviewed {
+        Some(id) => SessionService::drop_reviewed(context, request, &id)?,
+        None if args.interactive => anyhow::bail!("interactive discard requires confirmation"),
+        None => SessionService::drop(context, request)?,
+    };
+    if args.json {
+        use pvisor::session_service::MutationOutcome;
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema_version": 1,
+                "operation": "drop",
+                "session_id": response.session_id,
+                "status": match response.outcome {
+                    MutationOutcome::Dropped => "dropped",
+                    MutationOutcome::AlreadyDropped => "already_dropped",
+                }
+            })
+        );
+    } else if args.release.is_none() {
+        render_drop(response, args.container.as_ref());
+    }
     Ok(())
 }
-fn render_drop(response: pvisor::session_service::MutationResponse) {
+fn render_drop(
+    response: pvisor::session_service::MutationResponse,
+    container: Option<&super::stage_source::ContainerHint>,
+) {
     use pvisor::session_service::MutationOutcome;
     match response.outcome {
         MutationOutcome::AlreadyDropped => println!(
@@ -563,6 +619,16 @@ fn render_drop(response: pvisor::session_service::MutationResponse) {
                 response.session_id
             )
         }
+    }
+    if let Some(hint) = container.filter(|hint| !hint.mounted) {
+        println!(
+            "Already applied files remain. To release the name: pvisor rm {}",
+            hint.argument
+        );
+    } else {
+        println!(
+            "Already applied files remain. To reuse a container name, check pvisor ps -a --no-trunc and run pvisor rm ID after resolving all mounts."
+        );
     }
 }
 

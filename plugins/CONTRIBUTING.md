@@ -219,10 +219,13 @@ Do not clean or retry uncertain artifacts, consume source candidates or silently
 broaden policy for unsupported backends. Native manifests are returned as-is.
 
 `presentation.mjs` formats native apply plans; it never invents changes or test
-results. Preview reads JSON and scoped text through separate dry runs, then
-compares native plan identities before presenting confirmation. Pass the JSON
-`plan` as `--reviewed` on both the text dry run and confirmed apply. The plan
-binds the inventory, not the selection; retain the exact selector and paths
+results. If `apply --help` advertises `--json-diff`, require the bounded `diff`
+string in the ready JSON preview. Never retry a failed combined preview.
+Only when that flag is absent, bracket the scoped text dry run with JSON
+previews and compare their plan identities before confirmation. Pass the JSON
+`plan` as `--reviewed` on any separate text dry run. On confirmed apply use
+`--approved` with the preview `approval_id` when supported; never downgrade.
+Legacy `--reviewed` binds the inventory, not the selection; retain the exact selector and paths
 outside Agent control. This is not a reservation or atomic apply guarantee. Keep native
 JSON available to callers, bound display excerpts, fail closed on malformed or
 changed plans, and keep Agent explanation separate from verified facts. DSH

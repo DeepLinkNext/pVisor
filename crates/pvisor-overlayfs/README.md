@@ -572,8 +572,10 @@ or logger dependencies.
 `opendir` snapshots merged names and types, including whiteout/opaque and denied
 hardlink filtering. Plain `readdir` uses those stable entries and index-based
 cookies without eagerly loading child attributes or allocating new inodes.
-Unknown inode numbers are returned as zero until lookup or `readdirplus` needs
-an object-aware inode. Backends returning an unknown directory-entry type still
+Unmaterialized entries keep zero internally. Plain `readdir` reports libfuse's
+nonzero `FUSE_UNKNOWN_INO` placeholder so shell globs do not skip them as deleted.
+Lookup and `readdirplus` still determine the actual object identity.
+Backends returning an unknown directory-entry type still
 require metadata to determine its type; protected views retain their security
 metadata checks.
 

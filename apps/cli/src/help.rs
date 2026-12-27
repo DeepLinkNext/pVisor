@@ -247,7 +247,7 @@ fn examples(path: &str) -> &'static [&'static str] {
         "cp" | "container cp" => &["web:/etc/hosts ./hosts", "./app.conf web:/tmp/app.conf"],
         "exec" | "container exec" => &["-it web sh", "web printenv PATH"],
         "export" => &["-o web.tar web", "last --output ./results --path src"],
-        "image df" | "image verify" | "vm-check" => &["", "--json"],
+        "doctor" | "image df" | "image verify" | "vm-check" => &["", "--json"],
         "image stats" => &["--json", "--endpoint tcp://127.0.0.1:8081"],
         "image inspect" => &["alpine:3.20", "--format '{{.Pvisor.Source}}' alpine:lazy"],
         "image prune" => &["--dry-run", "--until 24h --dry-run"],
@@ -274,7 +274,7 @@ fn examples(path: &str) -> &'static [&'static str] {
             "myapp:dev --to s3://my-bucket/releases",
         ],
         "restart" | "container restart" => &["web", "-t 30 web db"],
-        "rm" | "container rm" => &["web", "web db"],
+        "rm" | "container rm" => &["web", "web db", "-i build"],
         "rmi" | "image rm" => &["myapp:dev"],
         #[cfg(target_os = "linux")]
         "run" | "container run" => &[
@@ -290,7 +290,11 @@ fn examples(path: &str) -> &'static [&'static str] {
         "volume" => &["create app-data", "ls"],
         "volume create" | "volume inspect" | "volume rm" => &["app-data"],
         "wait" | "container wait" => &["web", "web db"],
-        "apply" => &["last --path src --dry-run", "last --interactive"],
+        "apply" => &[
+            "edit --interactive",
+            "edit --reviewed REVIEW_ID --path src --dry-run --json --json-diff",
+            "edit --approved APPROVAL_ID --path src --json",
+        ],
         "checkpoint" => &["list last", "create last --kind workspace"],
         "checkpoint create" => &["last --kind workspace", "last --kind execution"],
         "checkpoint delete" | "checkpoint show" | "checkpoint verify" => &["last CHECKPOINT_ID"],
@@ -298,12 +302,21 @@ fn examples(path: &str) -> &'static [&'static str] {
         "checkpoint import-base" => &["last ./rootfs"],
         "checkpoint list" => &["last", "last --kind execution --json"],
         "checkpoint verify-base" => &["last BASE_ID"],
-        "drop" => &["../stage-review"],
+        "drop" => &[
+            "edit --interactive",
+            "edit --reviewed REMAINING_REVIEW_ID --json",
+        ],
         "feature" => &["list", "--json"],
         "fork" => &["last --name experiment -- sh"],
         "pvisor-replay" => &["--config replay.toml", "--request request.json"],
         "resume" | "suspend" => &["last"],
-        "review" => &["last --diff", "../stage-review --json"],
+        "review" => &[
+            "edit --diff",
+            "edit --files",
+            "edit --details",
+            "edit --history",
+            "../stage-review --json",
+        ],
         #[cfg(target_os = "macos")]
         "spawn" => &[
             "-- echo hello",

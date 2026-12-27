@@ -591,7 +591,16 @@ mod linux {
         // only within this call, not against an unavailable historical identity.
         same_directory(&_project, &project)?;
         same_directory(&pending.parent, &parent_path)?;
-        pending.publish(output_name)?;
+        pending.publish(output_name).map_err(|error| {
+            if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists) {
+                error.context(format!(
+                    "export destination {:?} already exists; nothing was replaced. Choose a new directory with --output",
+                    response.destination
+                ))
+            } else {
+                error
+            }
+        })?;
         Ok(response)
     }
 

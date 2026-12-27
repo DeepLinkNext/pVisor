@@ -16,38 +16,134 @@
 
 </div>
 
-pVisor supports a subset of Docker CLI commands and adds commands to review and accept an agent's changes.
+pVisor lets you run a tool or agent first, then decide which file changes to keep.
+On Linux use `run @host` for a local script or mount a project with `:stage` in
+an image container. Staging controls writeback, not reads or external effects.
 
 - **Stronger isolation**: Each image-based container has [its own Linux kernel](docs/src/en/security/executor-boundaries.md), keeping the agent's tools separate from host processes and other containers.
 - **Lower memory use**: With [page sharing](docs/src/en/benchmarks/vm-memory/index.md) enabled, agents using the same tools and libraries can share one copy of identical pages across VMs.
 - **Faster tool startup**: [Lazy images](docs/src/en/benchmarks/lazy-image-startup.md) load content on demand, so an agent can start a tool before the whole image downloads.
 
-On Linux, mount a project with `:stage` to keep file changes out of your working tree. After the container exits, use `review` to see the diff, `apply` to keep selected paths, and `drop` to discard the rest.
-
 ## Getting started
 
-Choose what to try:
+**Coming from Docker?** [Run a familiar image command](#run-a-container).
+On Linux, try [`-v ./project:/work:stage`](docs/src/en/start/first-run.md#docker-stage)
+next. Keep your image and script, then choose which edits reach the project after exit.
 
-- [Review staged edits](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style): use a local shell to create two candidate files and keep one. No model account or VM image is needed.
-- [Run a container](https://deeplinknext.github.io/pVisor/start/first-run/#docker-style): start a separate Linux VM from an image and run a command.
+Already installed? [Try a local script](#review-local-changes-on-linux) or
+[run a container](#run-a-container). Otherwise [install the CLI](docs/src/en/start/installation.md).
+For the default [source build](docs/src/en/start/installation.md#nightly-source),
+run `export PATH="$PWD/target/debug:$PATH"` at the repository root and stay in this terminal.
 
-### 1. Install the CLI
+<details>
+<summary>Have the source and a built CLI? Try review without FUSE or a VM</summary>
 
-With Python 3.10+:
+From the checkout with a current Unix CLI, Python 3.10+ and `diff`, run this
+preview (replace the binary path if needed):
+
+```bash
+python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
+```
+
+You should see a proposed deletion and a refused broader selection. No VM,
+FUSE, account or workload is needed. [Try accepting it](examples/pvisor/02-changeset-management/README.md)
+in the disposable project.
+
+</details>
+
+### Review local changes on Linux
+
+Let a shell write two files, then keep just the greeting. Use an interactive
+terminal on Linux x86_64 with [FUSE and user namespaces](docs/src/en/start/installation.md#linux-setup).
+No VM image or model account is needed. On Apple Silicon, [try a container](#run-a-container).
+
+Check Host prerequisites in the terminal where you will run the task:
+
+```bash
+pvisor doctor
+```
+
+If you see `Host checks passed`, try the demo below. VM firmware is not required.
+Otherwise resolve failed checks first. No `doctor`? [Check the installation path
+and build capabilities](docs/src/en/start/installation.md#verify-installation).
+The `v0.4.0` tag lacks `@host`; version numbers alone are not enough.
+
+Use an unused container name (`edit-demo`) and a fresh directory. Run each block
+separately in the same terminal. Stop on any error or unexpected result.
+
+```bash
+mkdir pvisor-demo && cd pvisor-demo && pwd
+```
+
+Note the project path. `@host` stages writes in this workspace. For tasks
+spanning sibling directories, start in their common parent:
+
+```bash
+pvisor run --name edit-demo --network none @host sh -c '
+  echo "Hello from pVisor" > hello.txt
+  echo "Temporary notes" > scratch.txt
+'
+```
+
+Stop other writers. Verify that neither file reached the project and review both additions:
+
+```bash
+test ! -e hello.txt && test ! -e scratch.txt && echo 'Workspace unchanged'
+pvisor review edit-demo --diff
+```
+
+Expect `Workspace unchanged` and exactly the two files and lines above.
+Open the picker with only `hello.txt` checked:
+
+```bash
+pvisor apply edit-demo --interactive --path hello.txt
+```
+
+Press `d` for the diff. **Only in the preview**, press `y` if the target
+matches `pwd` and the only change adds `hello.txt` with `Hello from pVisor`.
+Otherwise press `q` and stop. In the picker, `a` selects all.
+
+After success, verify the project and review what remains:
+
+```bash
+cat hello.txt
+test ! -e scratch.txt && echo 'scratch.txt: absent'
+pvisor review edit-demo --diff
+```
+
+Expect `Hello from pVisor`, `scratch.txt: absent` and only `scratch.txt` in
+the diff. **Keep `-i`** to see the full list before discarding:
+
+```bash
+pvisor drop -i edit-demo
+```
+
+Type `y` and press Enter only if the directory is right, the only file is
+`scratch.txt` and you see `0 environment; 0 unclassified`. Enter alone cancels.
+If anything changes or the command fails, keep the stage. Never retry without
+`-i`. Only after a successful discard, release the name:
+
+```bash
+pvisor rm edit-demo
+```
+
+The greeting stays in your project. See the [walkthrough](docs/src/en/start/first-run.md#agent-style)
+for recovery and [optional automation with `--reviewed`](docs/src/en/start/first-run.md#automation).
+
+### Run a container
+
+For the image example, install the released CLI with Python 3.10+ if needed:
 
 ```bash
 python3 -m venv ~/.venvs/pvisor
 source ~/.venvs/pvisor/bin/activate
 python -m pip install pvisor-sandbox
+command -v pvisor
 pvisor --version
 ```
 
 [Installation](https://deeplinknext.github.io/pVisor/start/installation/) covers
 Homebrew, native packages, and the platform checks for each example.
-
-### 2. Try the CLI
-
-#### Run a container
 
 Prepare KVM on Linux x86_64 or
 Hypervisor.framework on Apple Silicon macOS, then run:
@@ -60,9 +156,30 @@ Expect `hello`. The command runs in a separate Linux VM and removes its containe
 after exit. First use downloads the image. Follow the
 [Docker walkthrough](https://deeplinknext.github.io/pVisor/start/first-run/#docker-style)
 to keep a sandbox running, execute another command, inspect it, and clean up.
+
+| Goal | Bind mode | When writes reach the host project |
+| --- | --- | --- |
+| Read source only | `:ro` | No writes through this mount |
+| Generate files directly | `:rw` | Immediately |
+| Review before accepting | `:stage` (Linux) | Only on `apply`; use `--name`, not `--rm` |
+
 The experimental command subset includes image-based
 [`pvisor compose`](apps/cli/README.md#compose-command-profile-experimental);
 it does not implement the Docker Engine API or the full Compose specification.
+
+### Choose where to run your tools
+
+| Goal | Use | What to check |
+| --- | --- | --- |
+| Review a local script's edits offline on Linux | [`run @host`](docs/src/en/start/first-run.md#agent-style) | Uses the host kernel and stages workspace edits. Only `--network none` is supported; startup fails if required controls are unavailable. |
+| Give tools a separate kernel and limit host files they can see | `run IMAGE` | Install tools in the image. Mount only what they need; on Linux use [`:stage`](docs/src/en/reference/cli.md#container-staged-binds) for review, not `:rw`. Use `--network none` for offline guest execution. |
+| Reuse host tools inside a VM without an image | [`run @root`](docs/src/en/reference/cli.md#run-host-tools) (Linux x86_64/KVM) | Guest networking defaults off. Writes are staged, but the VM can read live host files, including accessible credentials. |
+
+Staging controls writeback, not reads or network access. For a remote model,
+[choose credentials and network policy](docs/src/en/guides/agents/index.md#controls)
+before launch. `drop` cannot undo API calls, database writes, charges or applied files.
+
+### Command shortcuts in this source tree
 
 For the supported Unix command profile, `alias docker=pvisor` lets you use
 familiar commands: `inspect` queries container or image metadata, `kill` signals
@@ -73,59 +190,14 @@ invocations remain supported. Use `inspect --files` for a task filesystem view
 and `kill --session` to stop a task. Docker lookups never fall back to tasks.
 A shell alias does not redirect SDK Docker sockets or subprocess executable lookup.
 
-On Linux x86_64/KVM, **`pvisor -- COMMAND` now means `pvisor run @root COMMAND`**.
-It runs in a VM with guest networking off and writes staged for review. The VM
-can read accessible host files, including credentials. If it cannot start,
-pVisor does not retry on the host. Use `run -it @root` for an interactive shell.
-For the previous direct-write behavior, use `pvisor spawn -- COMMAND` explicitly.
+Check `pvisor --help` before using shortcuts: older builds can run bare
+commands directly on the host. In this checkout on Linux x86_64/KVM,
+**`pvisor -- COMMAND` means `pvisor run @root COMMAND`**.
+Startup failure never falls back to the host. Native options such as `--timeout`
+before `--` select `spawn` instead. Plain host `spawn` writes directly by default;
+`spawn --safe` stages workspace edits but can allow model APIs by program name.
 
-#### Review local changes on Linux
-
-On Linux x86_64, `pvisor run @host` uses installed tools and stages workspace
-writes without a VM. It requires FUSE and user namespaces. On Apple Silicon
-macOS, use a [VM workspace](docs/src/en/guides/executors/vm.md) for staging.
-With a build from `main`, choose a new directory and an unused container name (`edit-demo` here).
-Run each block separately in the same terminal. Stop if a command fails.
-
-```bash
-mkdir pvisor-demo
-cd pvisor-demo
-pvisor run --name edit-demo --network none @host sh -c '
-  echo "Hello from pVisor" > hello.txt
-  echo "Temporary notes" > scratch.txt
-'
-pvisor review edit-demo --diff
-```
-
-Check both additions. Stop other writers, then open the picker with only `hello.txt`
-checked. Press `d` to preview the diff. **In the preview**, press `a` to accept
-only the greeting, or `q` to cancel.
-
-```bash
-pvisor apply edit-demo --interactive --path hello.txt
-```
-
-After a successful apply, verify the greeting and review what remains:
-
-```bash
-cat hello.txt
-pvisor review edit-demo --diff
-```
-
-Expect `Hello from pVisor`. Only if `scratch.txt` is the sole remaining change
-and you do not need it, discard it and release the name:
-
-```bash
-pvisor drop edit-demo && pvisor rm edit-demo
-```
-
-Use `pvisor ps -a` to find stopped containers. `drop` discards pending changes;
-`rm` releases the container name. The
-[staged task walkthrough](https://deeplinknext.github.io/pVisor/start/first-run/#agent-style)
-checks the original directory, staged view, and final file state at each step.
-No model account or VM image is needed for this Host example.
-
-### 3. Complete a task with your agent
+### Complete a task with your agent
 
 After the staged-edit demo, [connect the agent or script you already use](https://deeplinknext.github.io/pVisor/guides/agents/).
 Start with a small task in your own project, review the diff, then apply the
@@ -135,12 +207,6 @@ files you want or discard the stage. For a practice project, follow the
 > Developer preview: approval-free agent operation still needs validation
 > for cloud models and approval behavior. The agent guide lists the recorded
 > controlled-client tests. pVisor does not automatically disable agent or IDE approvals.
-
-`@host` uses the `spawn --safe` preset and refuses to start if required controls
-cannot be installed. Ordinary `spawn` tasks on the host write
-through by default. File acceptance does not undo remote API calls, database
-writes, charges, or previously applied files. See
-[security boundaries](https://deeplinknext.github.io/pVisor/security/).
 
 <a id="linux-preview-host-tools-and-staged-container-binds"></a>
 
@@ -155,13 +221,14 @@ pvisor run --name edit -v ./project:/workspace:stage alpine:3.20 \
 pvisor review edit --diff
 ```
 
-If the run and review succeeded and only `hello.txt` was added, open the picker:
+If the run and review succeeded and the only addition is `hello.txt`
+containing `Hello from a VM`, open the picker:
 
 ```bash
 pvisor apply edit --interactive --path hello.txt
 ```
 
-Press `d` to preview the selected file. In the preview, press `a` only if
+Press `d` to preview the selected file. In the preview, press `y` only if
 the target and diff match your review. After success, verify the file before cleanup:
 
 ```bash
@@ -174,11 +241,6 @@ instance rootfs. Review after exit; multiple staged binds require `--mount`.
 Staged binds cannot use `--rm` or mix with direct-writable mounts. Use drop for
 remaining candidates when needed before removing the instance. See
 [mount selection and lifecycle](docs/src/en/reference/cli.md#container-staged-binds).
-
-On Linux x86_64/KVM, a build from `main` can also
-[run host-installed tools with `pvisor run @root`](docs/src/en/reference/cli.md#run-host-tools)
-without pulling an image. It can read the live host filesystem, including readable
-credentials. Use `-v ../experiment:/:stage` to choose where to retain changes.
 
 ## Execution and integration
 

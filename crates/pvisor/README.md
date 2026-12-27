@@ -371,6 +371,11 @@ Project selection maps paths and globs separately into root-overlay coordinates.
 An included directory does not implicitly select descendants; an explicit path
 does. Exclusions remain in force through dependency closure. Hardlink or
 other dependencies cannot enlarge project authority or revive excluded paths.
+Direct project execution refuses ambiguous path selections matching both the
+project root and caller subdirectory, unless an exact selection ID is confirmed.
+Missing comparison roots block preview, execution and reviewed discard. Review
+reports `file_view: target_unavailable` without a current filesystem manifest
+or approval source. Lifecycle-only status sets `writeback_checked: false`.
 
 Apply sources are Session IDs, stage directories or registered workspaces (including
 the normal-workspace owning target). `last` and omitted selectors keep their
@@ -390,7 +395,8 @@ The schema-1 `ApplyCommandResponse` is serializable JSON:
 
 - `operation = "apply"`, `mode = "preview" | "execute"`, and
   `status = "ready" | "applied" | "no_changes" | "blocked" | "error"`;
-  successful previews, including picker and zero-match previews, are `ready`;
+  successful previews are `ready` except zero-match explicit path previews
+  (`no_changes`, no approval ID);
 - `source { session_id, stage, execution_id, generation }` pins the resolved Execution;
 - `scope { kind, target }` identifies the `project` or `rootfs` authority (target
   may be null when authorization failed);
@@ -407,10 +413,24 @@ The schema-1 `ApplyCommandResponse` is serializable JSON:
   A typed apply failure retains its attempt ID and requires stage reconciliation
   even after Committed when backup cleanup remains. `ledger_confirmed` requires
   reading the matching record, never just the error's last-confirmed phase;
-- `plan: Option<String>` is a confirmation token bound to source, generation,
-  target identity, candidate inventory and upper contents. Preview a candidate
-  universe, then submit explicit picker paths with its token. A changed plan
-  returns blocked with the new preview rather than expanding the selection.
+- `plan` binds the inventory, not the chosen subset. Nonempty ready previews
+  also return `approval_id`, a selection-bound token. Pass it as `expected_plan`
+  with the same scope and selection after approval. Changed paths, exclusions,
+  required dependencies or inventory block the operation. Neither token
+  authenticates the approver.
+
+`SessionService::apply_history` reads a stopped stage's batches under the
+execution lease. History is ledger evidence, not a current target verification.
+Status schema 3 includes bounded `apply_summary` counts; an older owner may
+omit them. Unreadable evidence blocks history and yields no review ID.
+`Store::find_image_metadata` distinguishes a local catalog miss from a lookup
+error so mixed container/image queries do not mask errors.
+
+`SessionService::drop_reviewed` verifies the current complete `review_id`
+under the execution lease before discarding the remainder. Review again after
+any partial apply. A pending apply prevents discard. If discard already
+committed, retrying resumes cleanup and reports `AlreadyDropped` rather than
+authorizing another decision. The existing `drop` API remains unguarded by ID.
 
 Rootstage project apply requires explicit launch-time opt-in: capture
 `ProjectApplyScope::capture(root)` and serialize it into RunSpec metadata key
@@ -2018,8 +2038,19 @@ Neither guest rootfs writes nor bind staging authorizes writeback to host `/`;
 `Store::staged_mount_stage` resolves an instance name/ID and an optional exact
 absolute guest target (`--mount` in the CLI). Omission requires exactly one
 staged bind; direct binds and managed volumes are not review/apply/drop sources.
+For ambiguous or unmatched staged binds, `MountSelectionError` supplies the
+resolved ID and guest targets for command-specific frontend guidance.
 Resolution and shared Session operations recheck the generation binding, leases and
 completion evidence; a live instance refuses review/apply/drop.
+
+For image containers with staged binds, `Store::inspect_container` lists them
+in configuration order under `Pvisor.Changes.Mounts`. Each entry contains only
+the guest `Destination` and its `State`. `StageCount` counts these entries,
+including `unknown` states before a confirmed exit or when evidence is missing.
+The aggregate `State` uses the same observations: `recovery_required` takes
+priority over `unknown`, then differing known states yield `mixed`. Inspection
+does not scan file trees or recover pending applies. Containers without staged
+binds and foreground `@host`/`@root` Sessions omit this array.
 
 Admission rejects `--rm` with staging, any mixture of staged and direct-writable
 mounts, and overlapping host sources or guest targets involving staged mounts.
@@ -2027,6 +2058,13 @@ Apparently disjoint writable paths do not establish source independence;
 disjoint read-only mounts are permitted. Host `/` and aliases with its filesystem
 identity cannot be staged sources. `stop` neither applies nor drops changes.
 Restart requires every staged bind's changes resolved and starts a new generation.
+An unresolved inventory blocks removal or restart with `docker::PendingStage`,
+which identifies the container and blocking guest mount for follow-up review.
+Foreground removal returns the same error without a mount. Pending writeback
+and unreadable evidence remain separate failures, not prompts to discard.
+After a reviewed foreground discard, `Store::release_discarded` rechecks the
+original ID, name, stage and execution before releasing the binding. Failure
+does not roll back discard or authorize removing a replacement by name.
 Unaccepted changes, pending apply or unknown completion/recovery evidence block cleanup, including
 force removal; retain records for explicit reconciliation rather than deleting
 them. Partial apply keeps remaining candidates; drop does not undo applied files.

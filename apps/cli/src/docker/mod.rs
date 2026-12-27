@@ -257,7 +257,7 @@ pub(super) struct Run {
     /// Run in the background and print the container ID.
     #[arg(short, long)]
     detach: bool,
-    /// Remove the container and anonymous volumes on exit.
+    /// Remove an image container and anonymous volumes on exit. Not for @host, @root or :stage; review changes before rm.
     #[arg(long)]
     rm: bool,
     /// Keep standard input open.
@@ -340,10 +340,14 @@ impl Run {
     }
 
     fn validate_session_options(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.rm,
+            "--rm is unsupported with {}; staged changes are retained for review. Use an unused --name, then pvisor review NAME --diff. Apply or discard reviewed changes before pvisor rm NAME.",
+            self.invocation[0]
+        );
         for (flag, given) in [
             ("--platform", self.platform.is_some()),
             ("--detach", self.detach),
-            ("--rm", self.rm),
             ("--user", self.user.is_some()),
             ("--entrypoint", self.entrypoint.is_some()),
             ("--publish", !self.ports.is_empty()),
@@ -498,6 +502,9 @@ pub(super) struct Stop {
 /// Remove one or more containers.
 #[derive(Debug, Args)]
 pub(super) struct Remove {
+    /// Confirm discarding remaining changes and releasing one stopped @host or @root name.
+    #[arg(short, long, conflicts_with_all = ["retired", "force", "volumes"])]
+    interactive: bool,
     /// Finish an interrupted directory cleanup by full container ID.
     #[arg(long, conflicts_with_all = ["force", "volumes"])]
     retired: bool,
@@ -524,7 +531,7 @@ pub(super) struct RemoveImages {
 /// List containers.
 #[derive(Debug, Args)]
 pub(super) struct List {
-    /// Include stopped containers.
+    /// Include stopped containers. The terminal CHANGES column shows stage state, not file counts.
     #[arg(short, long)]
     all: bool,
     /// Print only container IDs.
@@ -632,6 +639,9 @@ pub(super) struct Restart {
 }
 
 /// Copy files or directories between a container and the host.
+///
+/// For staged results, review NAME --files after exit, then use
+/// pvisor export NAME --path PROJECT_RELATIVE_PATH -o NEW_DIRECTORY.
 #[derive(Debug, Args)]
 pub(super) struct Copy {
     /// Host path or CONTAINER:PATH.

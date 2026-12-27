@@ -12,12 +12,196 @@ description: 逐步运行离线命令、检查暂存文件、选择性合入并�
 <a id="6"></a>
 <a id="7"></a>
 
-# 运行容器与审查 Agent 任务 {#local-workflow}
+# 审查暂存改动或运行容器 {#local-workflow}
 
-先选要验证的任务。两个示例彼此独立，都不需要模型账号。
+没有 FUSE 或 VM？先试[离线审查练习](../guides/ci.md#approval)。它使用临时示例，
+不启动真实任务，也不能用来验证隔离。
 
-- [离线审查暂存改动](#agent-style)：用本机 Shell 生成两个文件，审查后只写回一个。
-- [容器命令](#docker-style)：拉取镜像、启动独立 VM、执行命令，再停止并删除容器。
+要实际运行程序，无需模型账号，按工具安装的位置选择：
+
+- [Linux 本机工具（`run @host`）](#agent-style)：在宿主内核上离线运行 Shell，审查两个文件，只写回一个。
+- [镜像内的工具（`run IMAGE`）](#docker-style)：在宿主拉取镜像，再用 VM 运行，关闭 guest 网络，不挂载宿主目录。
+
+需要在 VM 里用宿主工具？Linux x86_64/KVM 上的 [`run @root`](../reference/cli.md#run-host-tools) 会暂存写入，但也能看到宿主上可读的文件，包括凭据。若要隐藏这些文件，请用镜像并只挂载必要目录。
+
+## 审查本地脚本的改动 {#agent-style}
+
+用本机 Shell 创建两个候选文件。最终原目录只留下 `hello.txt`，`scratch.txt` 被丢弃。不需要模型账号、VM 镜像或运行中的 Daemon。以下步骤在同一个终端、同一个目录依次执行。
+
+### 开始前 {#before-you-start}
+
+本演示需要 Linux x86_64、FUSE 和 user namespace。请先完成 [Host 暂存准备](installation.md#local-prerequisites)。Apple Silicon macOS 上请改用 [VM 工作区](../guides/executors/vm.md)。
+
+使用交互式终端（标准输入和输出均连接终端），全程使用同一个 CLI。
+启动前先检查 Host 条件：
+
+```bash
+pvisor doctor
+```
+
+在[预检报告](../reference/cli.md#doctor)中查找 `Host checks passed`。预检不代表已成功运行，
+本练习也不需要 VM 固件。没有 `doctor` 时先[核对安装的构建](installation.md#verify-installation)；
+`v0.4.0` 标签没有 `@host`。分段执行，遇到错误或结果不符就停止。
+
+<a id="prepare-demo"></a>
+
+### 1. 创建演示目录 {#prepare-workspace}
+
+在你希望存放演示文件的位置打开终端，创建一个空目录：
+
+```bash
+mkdir pvisor-demo && cd pvisor-demo && pwd
+```
+
+记下项目路径以便预览时核对，后续命令都在这里运行。跨目录任务要从目标文件的共同父目录启动，
+不要从子目录启动。若目录已存在，换个新名称。无需 Git 仓库。
+
+### 2. 在暂存工作区中创建文件 {#run-and-stage}
+
+使用未占用的容器名（这里用 `edit-demo`）。不确定时先用 `pvisor ps -a` 检查。
+
+```bash
+pvisor run --name edit-demo --network none @host sh -c '
+  echo "Hello from pVisor" > hello.txt
+  echo "Temporary notes" > scratch.txt
+'
+```
+
+`@host` 自动暂存工作区改动。唯一支持的网络模式 `--network none` 阻断对外 IP 通信并关闭 Gateway 捕获。若名称已占用，请换一个新名字，后续命令也用新名字。
+
+命令将内容写入文件，没有终端输出。两个文件应留在暂存区。检查它们是否都没有出现在原目录：
+
+```bash
+test ! -e hello.txt && test ! -e scratch.txt && echo 'Workspace unchanged'
+```
+
+预期输出：
+
+```text
+Workspace unchanged
+```
+
+如果没有这行输出，请先停止后续合入操作，确认容器成功启动，并检查当前目录。启动失败时见下方[常见问题](#troubleshooting)。
+
+### 3. 审查暂存改动 {#review-changes}
+
+停止其他写入进程，清理完成前不要恢复。按名称查看文件差异：
+
+```bash
+pvisor review edit-demo --diff
+```
+
+应只有 `hello.txt` 和 `scratch.txt` 两项新增，内容分别为 `Hello from pVisor`
+和 `Temporary notes`。若差异缺失、不完整或有其他改动，立即停止。
+
+### 4. 只合入一个文件 {#apply-changes}
+
+打开选择器。保留 `--interactive`，单独使用 `--path` 可能不经确认就写回。
+
+```bash
+pvisor apply edit-demo --interactive --path hello.txt
+```
+
+应只选中 `hello.txt`。按 `d` 预览所选差异。选择器中的 `a` 表示全选。
+**仅在预览中**，确认项目目标与 `pwd` 一致，且唯一改动是新增内容完全相符的问候文件
+`hello.txt` 后才按 `y`。若内容不符、操作受阻或预览刷新，按 `q` 退出并停止，重新审查后再决定。
+
+写回失败时保留暂存区。若有冲突或恢复提示，请先按[失败处理](../reference/cli.md#apply-results)
+核对，再决定是否重试或丢弃。写回成功后，检查原目录：
+
+```bash
+cat hello.txt
+test ! -e scratch.txt && echo 'scratch.txt: absent'
+```
+
+预期输出包含：
+
+```text
+Hello from pVisor
+scratch.txt: absent
+```
+
+现在 `hello.txt` 已进入原目录，`scratch.txt` 仍留在暂存区。本次写回后，首次审查的 ID 已失效。
+
+### 5. 丢弃剩余改动 {#discard-changes}
+
+重新审查剩余改动：
+
+```bash
+pvisor review edit-demo --diff
+```
+
+预期只剩内容为 `Temporary notes` 的 `scratch.txt`。只想核对全部路径、不看文件内容和日志时，
+用 `pvisor review edit-demo --files`。要丢弃**所有**剩余改动，请保留 `-i` 以便确认：
+
+```bash
+pvisor drop -i edit-demo
+```
+
+确认项目根目录正确、只列出 `scratch.txt`，且显示 `0 environment; 0 unclassified`。
+输入 `y` 回车丢弃，直接回车取消。执行前会再次校验确认界面中的清单；若内容有变化或校验失败，
+停止操作并重新审查。不要去掉 `-i` 重试。
+
+丢弃成功后才释放容器名并检查项目：
+
+```bash
+pvisor rm edit-demo
+cat hello.txt
+test ! -e scratch.txt && echo 'scratch.txt: absent'
+```
+
+应再次看到相同的两行结果。`drop` 丢弃剩余改动，`rm` 释放容器名。两者都不会删除已经合入的 `hello.txt`。
+
+### 刚才发生了什么？ {#what-happened}
+
+| 操作 | 暂存区中的文件 | 原目录中的文件 |
+| --- | --- | --- |
+| `run @host` 完成 | 两个文件均为候选改动 | 两个文件均不存在 |
+| `apply --interactive --path hello.txt` 完成 | 临时笔记仍待处理 | 只有 `hello.txt` |
+| `drop` 完成 | 剩余候选改动已丢弃 | 仍只有 `hello.txt` |
+
+`Workspace unchanged` 只验证了写回情况。脚本仍能读取 `.env` 这类仅触发 [warn 规则](../guides/policies/files.md)的文件。`drop` 无法撤销已合入的文件，也无法撤销联网任务发出的 API 请求等外部操作。
+
+### 遇到问题时 {#troubleshooting}
+
+| 现象 | 检查与下一步 |
+| --- | --- |
+| `--rm` 被拒绝或名称已占用 | `@host` 保留改动供审查。换用新名称，或用 `pvisor ps -a --no-trunc` 找到旧 ID。按 ID 审查已停止的任务，处理全部暂存改动后再 `pvisor rm ID`。仅导出不会清除暂存。 |
+| `frontend foreground process group` | 在前台终端运行选择器，仅有 PTY 还不够。无需输入的 CI 命令可去掉 `-it` 并从 `/dev/null` 重定向标准输入。 |
+| `unsafe owner executable ancestor` | 核对报错中的程序路径、所有者 UID 和权限。检查受管 runner 的 UID 映射或改用可信安装目录。不要放宽共享目录权限。此时还没有启动新任务或生成日志。 |
+| `recovery_required` 或缺少审查 ID | 停止写入，保留暂存区和目标，运行 `pvisor review edit-demo --history`。预览成功不保证实际写入权限。 |
+| `pvisor: command not found` | 激活安装环境，或检查原生包的 `bin` 是否在 `PATH`；见[安装检查](installation.md#verify-installation)。 |
+| FUSE 或挂载失败 | 按[平台准备](installation.md#local-prerequisites)检查 Linux 设备与挂载工具。 |
+| `setgroups`、`uid_map` 或 user namespace 权限错误 | 检查系统的 user namespace 与 AppArmor 策略；见 [Host 执行器](../guides/executors/host.md)。 |
+| 容器名与本地路径冲突 | 用 `pvisor ps -a --no-trunc` 查找[完整容器 ID](../reference/sessions.md)，用它代替名称。 |
+| `apply` 拒绝执行 | 确认容器已停止，并检查冲突或未完成的记录；见[审查与合入](../guides/review-apply.md)。 |
+
+`@host` 无法落实所需控制时会拒绝启动。不要改用普通 `spawn`：它默认在宿主上直接写入原工作区。
+
+### 可选：分开预览和确认 {#automation}
+
+无人值守任务请用[带独立审批关卡的 Bash 和 jq 示例](../guides/ci.md#unattended)。
+以下命令则由人在终端确认。
+
+**另起一次演示**，仅当 `pvisor apply --help` 列出 `--reviewed` 和 `--approved` 时才可用以下 Bash
+命令替代第 4 步的交互写回。第 3 步改用 `pvisor review edit-demo --details --diff`
+查看带校验的命令。核对差异后，将 `apply` 建议命令中 `--reviewed` 后的 ID
+赋给 `REVIEW_ID`。没有 ID 就停止。先预览，不写回：
+
+```bash
+pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt --dry-run --diff
+```
+
+仅当预览成功且项目、路径和问候内容都与上文一致时，复制预览中的 **Selection ID**，使用相同选择执行：
+
+```bash
+read -r -p 'Selection ID: ' APPROVAL_ID
+pvisor apply edit-demo --approved "${APPROVAL_ID:?}" --path hello.txt
+```
+
+若被拒绝或执行失败，立即停止并保留暂存区。不要去掉 `--approved` 或自动刷新 ID。
+先[处理恢复提示](../reference/cli.md#apply-results)，重新审查后再决定是否重试。
+成功后按[第 4 步](#apply-changes)检查项目，再单独[审查剩余改动](#discard-changes)。
 
 ## 容器命令 {#docker-style}
 
@@ -40,6 +224,8 @@ pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
 预期输出包含 `hello`。`--network none` 关闭 guest 网络；镜像下载在宿主完成。命令退出后 `--rm` 删除这次容器，镜像缓存保留。
+
+已经熟悉 `exec` 和 `stop`？Linux 用户可以直接[试用暂存挂载](#docker-stage)。
 
 ### 3. 保持运行并执行工具 {#docker-exec}
 
@@ -75,164 +261,54 @@ pvisor ps -a
 
 需要一起运行多个服务时，可使用[实验性 Compose](../reference/cli.md#compose)。
 
-## Agent 任务 {#agent-style}
+### 在 Linux 上用同一个镜像试用 `:stage` {#docker-stage}
 
-用本机 Shell 创建两个候选文件。最终原目录只留下 `hello.txt`，`scratch.txt` 被丢弃。不需要模型账号、VM 镜像或运行中的 Daemon。以下步骤在同一个终端、同一个目录依次执行。
-
-### 开始前 {#before-you-start}
-
-本演示需要 Linux x86_64、FUSE 和 user namespace。请先完成 [Host 暂存准备](installation.md#local-prerequisites)。Apple Silicon macOS 上请改用 [VM 工作区](../guides/executors/vm.md)。
-
-如果用 pip 安装，先激活安装时使用的虚拟环境。使用安装指南中的专用环境时，运行：
+普通 `:rw` 挂载直接写入项目，`:ro` 禁止写入。换成 `:stage`，容器仍能读写挂载目录，
+但你可以等它退出后再决定保留什么。这里用 `--name` 代替 `--rm`，让结果留到审查结束。
+在交互终端使用支持 `:stage`、`review --files` 和 `drop -i` 的[当前构建](installation.md#verify-installation)。
+使用新目录和未占用的名称，分段执行，遇到错误就停止。
 
 ```bash
-source ~/.venvs/pvisor/bin/activate
-pvisor --version
+mkdir stage-demo && pvisor run --name edit --network none \
+  -v ./stage-demo:/work:stage alpine:3.20 \
+  sh -ec 'echo useful > /work/result.txt; echo temporary > /work/scratch.txt'
 ```
 
-应看到版本号。通过 Homebrew 或原生包安装时，跳过 `source`。如果提示找不到命令，先按[安装检查](installation.md#verify-installation)修复，再继续。
-
-<a id="prepare-demo"></a>
-
-### 1. 创建演示目录 {#prepare-workspace}
-
-在你希望存放演示文件的位置打开终端，创建一个空目录：
+确认宿主目录仍为空，检查两个新增文件：
 
 ```bash
-mkdir pvisor-demo
-cd pvisor-demo
-pwd
-```
-
-后续命令都在这个目录运行。若目录已存在，换个新名称，避免上次留下的文件影响结果。无需克隆 pVisor 仓库或初始化 Git。
-
-### 2. 在暂存工作区中创建文件 {#run-and-stage}
-
-运行下面的命令：
-
-```bash
-pvisor run --name edit-demo --network none @host sh -c '
-  echo "Hello from pVisor" > hello.txt
-  echo "Temporary notes" > scratch.txt
-'
-```
-
-`edit-demo` 是容器名。`@host` 直接使用 Linux 宿主内核和本机工具，自动暂存工作区改动，不启动 VM。`--network none` 拒绝出站网络并关闭 Gateway 捕获。若名称已占用，请换一个新名字，后续命令也用新名字。版本不支持 `@host` 时，请先[更新 CLI](installation.md#install-cli)。
-
-命令将内容写入文件，没有终端输出。两个文件应留在暂存区。检查它们是否都没有出现在原目录：
-
-```bash
-test ! -e hello.txt && test ! -e scratch.txt && echo 'Workspace unchanged'
-```
-
-预期输出：
-
-```text
-Workspace unchanged
-```
-
-如果没有这行输出，请先停止后续合入操作，确认容器成功启动，并检查当前目录。启动失败时见下方[常见问题](#troubleshooting)。
-
-### 3. 审查暂存改动 {#review-changes}
-
-找到已退出的容器，按名称查看文件差异：
-
-```bash
+ls -A stage-demo
 pvisor ps -a
-pvisor review edit-demo --diff
+pvisor review edit --diff
 ```
 
-`ps -a` 应列出已退出的 `edit-demo`；`review` 应列出 `hello.txt` 和 `scratch.txt` 两项新增，内容分别为 `Hello from pVisor` 和 `Temporary notes`。输出中的 ID、路径和时间会随运行变化。
+`ls` 不应输出任何内容。终端列表中的 `CHANGES` 表示暂存状态，不是文件数。
+`staged` 表示可审查的暂存区，可能为空；`partial` 表示部分已接收；`unknown` 不能当作空。
+若见 `recovery_required`，先用 `pvisor review edit --history` 核对记录，不要丢弃或删除。
 
-也可以在暂存区的只读视图中查看文件：
+只想取回产物？暂存容器不用 `cp`，用 `pvisor export edit --path result.txt -o ./artifacts`
+导出到新目录，检查 `artifacts/files/result.txt`。导出不清除暂存。若要写回项目，用：
 
 ```bash
-pvisor inspect --files edit-demo -- cat hello.txt
+pvisor apply edit --interactive --path result.txt
 ```
 
-预期输出 `Hello from pVisor`。直接在原目录执行 `cat hello.txt` 仍应提示文件不存在。
-
-停止其他写入进程。在 Bash 中执行下一行，从刚才核对过的 diff 输出中找到
-`apply` 建议命令，**只粘贴 `--reviewed` 后面的 ID**。若没有 ID，先停下来
-[检查暂存区](../reference/cli.md#apply-results)。
+按 `d`，确认目标是 `stage-demo`，且只新增内容为 `useful` 的 `result.txt` 后才按 `y`。
+检查宿主和剩余提案：
 
 ```bash
-read -r -p 'Review ID: ' REVIEW_ID
+cat stage-demo/result.txt
+pvisor drop -i edit
 ```
 
-使用同一个 ID 预览所选路径：
+看到 `useful` 且只剩 `scratch.txt` 才输入 `y` 回车；否则回车取消并停止。
+丢弃成功后释放名称：
 
 ```bash
-pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt --dry-run --diff
+pvisor rm edit && ls -A stage-demo
 ```
 
-预览应只包含 `hello.txt`，两个文件仍留在暂存区。如果 ID 校验失败，请重新审查并核对新的差异。
-不要去掉 `--reviewed`，也不要在未核对改动时直接换用新 ID。
-
-### 4. 只合入一个文件 {#apply-changes}
-
-仅在预览成功后，核对写回目标目录并接收问候文件：
-
-```bash
-pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt
-```
-
-写回失败时保留暂存区。若有冲突或恢复提示，请先按[失败处理](../reference/cli.md#apply-results)
-核对，再决定是否重试或丢弃。写回成功后，检查原目录：
-
-```bash
-cat hello.txt
-test ! -e scratch.txt && echo 'scratch.txt: absent'
-```
-
-预期输出包含：
-
-```text
-Hello from pVisor
-scratch.txt: absent
-```
-
-现在 `hello.txt` 已进入原目录，`scratch.txt` 仍留在暂存区。本次写回后，首次审查的 ID 已失效。
-
-### 5. 丢弃剩余改动 {#discard-changes}
-
-重新审查剩余改动：
-
-```bash
-pvisor review edit-demo --diff
-```
-
-`drop` 会丢弃这个暂存区内的**所有**剩余改动。仅当只剩 `scratch.txt` 且确定不需要它时再继续：
-
-```bash
-pvisor drop edit-demo && pvisor rm edit-demo
-cat hello.txt
-test ! -e scratch.txt && echo 'scratch.txt: absent'
-```
-
-应再次看到相同的两行结果。`drop` 丢弃剩余改动，`rm` 释放容器名。两者都不会删除已经合入的 `hello.txt`。
-
-### 刚才发生了什么？ {#what-happened}
-
-| 操作 | 暂存区中的文件 | 原目录中的文件 |
-| --- | --- | --- |
-| `run @host` 完成 | 两个文件均为候选改动 | 两个文件均不存在 |
-| `apply --path hello.txt` 完成 | 临时笔记仍待处理 | 只有 `hello.txt` |
-| `drop` 完成 | 剩余候选改动已丢弃 | 仍只有 `hello.txt` |
-
-文件暂存控制的是文件改动的接受过程。`drop` 不会撤销已合入的文件或外部 API 调用；网络和读取限制取决于执行器与实际安装的控制，详见[安全边界](../security/index.md)。
-
-### 遇到问题时 {#troubleshooting}
-
-| 现象 | 检查与下一步 |
-| --- | --- |
-| `pvisor: command not found` | 激活安装环境，或检查原生包的 `bin` 是否在 `PATH`；见[安装检查](installation.md#verify-installation)。 |
-| FUSE 或挂载失败 | 按[平台准备](installation.md#local-prerequisites)检查 Linux 设备与挂载工具。 |
-| `setgroups`、`uid_map` 或 user namespace 权限错误 | 检查系统的 user namespace 与 AppArmor 策略；见 [Host 执行器](../guides/executors/host.md)。 |
-| 容器名与本地路径冲突 | 用 `pvisor ps -a --no-trunc` 查找[完整容器 ID](../reference/sessions.md)，用它代替名称。 |
-| `apply` 拒绝执行 | 确认容器已停止，并检查冲突或未完成的记录；见[审查与合入](../guides/review-apply.md)。 |
-
-`@host` 无法落实所需控制时会拒绝启动。不要改用普通 `spawn`：它默认在宿主上直接写入原工作区。
+目录中应只剩 `result.txt`。有多个暂存挂载时，先[按挂载分别审查](../reference/cli.md#container-staged-binds)。
 
 ## 下一步 {#next-steps}
 

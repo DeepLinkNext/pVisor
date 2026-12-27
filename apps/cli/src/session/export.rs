@@ -46,22 +46,31 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
             let mut destination = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(output)?;
+                .open(&output)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        anyhow::anyhow!("export destination {output:?} already exists; nothing was replaced. Choose a new file with --output")
+                    } else {
+                        error.into()
+                    }
+                })?;
             std::io::copy(&mut spool, &mut destination)?;
         } else {
             store.export_rootfs(selector, &mut std::io::stdout())?;
         }
         return Ok(());
     }
+    let source = super::stage_source::resolve(
+        args.selector.as_deref(),
+        &args.storage,
+        None,
+        super::stage_source::MountHint::Unsupported("export"),
+    )?;
     let response = SessionService::export(
         &Default::default(),
         ExportRequest {
             session: SessionSelection {
-                selector: super::stage_source::resolve(
-                    args.selector.as_deref(),
-                    &args.storage,
-                    None,
-                )?,
+                selector: source.path,
                 storage: args.storage,
             },
             output: args
@@ -100,6 +109,23 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
         println!(
             "Next: inspect manifest.json, files/ and the deletions. Review the stage again before accepting any paths with apply."
         );
+        if let Some(hint) = source.container {
+            let name = hint.argument;
+            println!(
+                "Export is a copy. Plain rm will refuse pending changes. Review all paths: pvisor review {name} --files"
+            );
+            if let Ok(Some(container @ pvisor::docker::Container::Staged(_))) =
+                pvisor::docker::Store::find_existing_container(&name)
+                && container.id() == response.session_id
+            {
+                println!(
+                    "Finished? Confirm discarding ALL remaining changes and releasing the name: pvisor rm -i {name}"
+                );
+            }
+            println!(
+                "Without a terminal, review with --details and use its guarded drop --reviewed command before rm."
+            );
+        }
     }
     Ok(())
 }
