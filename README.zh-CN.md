@@ -26,14 +26,77 @@ pVisor 兼容一组常用 Docker CLI 命令，并提供审查和接收 Agent 改
 
 ## 快速开始
 
-先选要试用的任务：
+### 在 Linux 上审查本机工具的改动
 
-- [审查暂存改动](https://deeplinknext.github.io/pVisor/zh/start/first-run/#agent-style)：用本机 Shell 生成两个候选文件，只保留一个。不需要模型账号或 VM 镜像。
-- [运行容器](https://deeplinknext.github.io/pVisor/zh/start/first-run/#docker-style)：从镜像启动独立 Linux VM 并运行命令。
+让 Shell 写两个文件，最后只保留问候文件。请在具备 [FUSE 和用户命名空间](docs/src/zh/start/installation.md#linux-setup)
+的 Linux x86_64 上使用交互式终端。无需 VM 镜像或模型账号。Apple Silicon 用户可以[运行容器](#运行容器)。
 
-### 1. 安装 CLI
+使用[源码构建](docs/src/zh/start/installation.md#nightly-source)，或先检查现有 CLI。
+`v0.4.0` 发布源码没有 `@host`，仅凭 pip 安装成功无法确定是否支持。
 
-使用 Python 3.10 或更新版本：
+```bash
+pvisor run --help
+pvisor apply --help
+pvisor drop --help
+```
+
+完整演示要求 `run` 帮助中有 `@host`、`apply` 中有 `--interactive`、`drop` 中有 `--reviewed`。
+使用未占用的容器名（这里用 `edit-demo`）和新目录。在同一终端分段执行，遇到错误或结果不符就停止。
+
+```bash
+mkdir pvisor-demo && cd pvisor-demo && pwd
+```
+
+记下项目路径。`@host` 使用本机工具并暂存工作区写入：
+
+```bash
+pvisor run --name edit-demo --network none @host sh -c '
+  echo "Hello from pVisor" > hello.txt
+  echo "Temporary notes" > scratch.txt
+'
+```
+
+停止其他写入进程。确认两个文件都没进入项目，再审查两项新增改动：
+
+```bash
+test ! -e hello.txt && test ! -e scratch.txt && echo 'Workspace unchanged'
+pvisor review edit-demo --diff
+```
+
+预期看到 `Workspace unchanged`，且只有上面两个文件和对应内容。
+打开只预选了 `hello.txt` 的选择器：
+
+```bash
+pvisor apply edit-demo --interactive --path hello.txt
+```
+
+按 `d` 查看差异。**仅在预览中**，确认目标与 `pwd` 一致，且唯一改动是新增内容为
+`Hello from pVisor` 的 `hello.txt` 后才按 `a`。否则按 `q` 退出并停止。
+选择器中的 `a` 表示全选。
+
+写回成功后，检查项目并审查剩余改动：
+
+```bash
+cat hello.txt
+test ! -e scratch.txt && echo 'scratch.txt: absent'
+pvisor review edit-demo --diff
+```
+
+预期输出 `Hello from pVisor` 和 `scratch.txt: absent`。核对全部审查结果，包括项目差异之外的改动。
+仅当剩余改动只有 `scratch.txt`
+且确定不需要它时，执行**本次审查建议的整条带 `--reviewed` 的 `pvisor drop` 命令**。
+写回前的 ID 已失效。没有建议命令或执行失败就停下并保留暂存区。丢弃成功后才释放容器名：
+
+```bash
+pvisor rm edit-demo
+```
+
+问候文件会留在项目中。故障处理和[可选的 `--reviewed` 自动化流程](docs/src/zh/start/first-run.md#automation)
+见[文件暂存教程](docs/src/zh/start/first-run.md#agent-style)。
+
+### 运行容器
+
+如需为镜像示例安装发行版 CLI，使用 Python 3.10 或更新版本：
 
 ```bash
 python3 -m venv ~/.venvs/pvisor
@@ -44,10 +107,6 @@ pvisor --version
 
 [安装指南](https://deeplinknext.github.io/pVisor/zh/start/installation/)还包含 Homebrew、
 原生安装包，以及运行各示例所需的平台检查步骤。
-
-### 2. 试用 CLI
-
-#### 运行容器
 
 Linux x86_64 上准备 KVM，Apple Silicon macOS 上准备 Hypervisor.framework，然后运行：
 
@@ -62,6 +121,8 @@ pvisor run --rm alpine:3.20 echo hello
 [`pvisor compose`](apps/cli/README.md#compose-command-profile-experimental)；
 不提供 Docker Engine API，也不支持完整的 Compose 规范。
 
+### 当前源码中的命令简写
+
 在支持的 Unix 命令范围内，`alias docker=pvisor` 可以沿用熟悉的容器命令：
 `inspect` 查询容器或镜像元数据，`kill` 只向容器发送信号，`export` 导出已停止容器的
 rootfs tar。未知命令直接报错，不会作为主机任务执行。原生任务使用显式的 `spawn`，
@@ -70,54 +131,13 @@ rootfs tar。未知命令直接报错，不会作为主机任务执行。原生�
 Docker 资源查找失败时不会回退到原生任务。
 Shell alias 不会重定向 Docker SDK 的 socket，也不会替换子进程查找的可执行文件。
 
-在 Linux x86_64/KVM 上，**`pvisor -- COMMAND` 现在等价于 `pvisor run @root COMMAND`**。
+使用简写前先看 `pvisor --help`，旧构建可能直接在宿主上执行命令。
+当前 `devel` 源码在 Linux x86_64/KVM 上将 **`pvisor -- COMMAND` 解释为 `pvisor run @root COMMAND`**。
 命令在 VM 中执行，默认断网，写入暂存待审查。VM 可以读取宿主上可读的文件，包括凭据。
 启动失败不会回退到宿主执行。需要交互式 Shell 时用 `run -it @root`。
 要沿用原来的宿主直写行为，请显式使用 `pvisor spawn -- COMMAND`。
 
-#### 在 Linux 上审查本机工具的改动
-
-Linux x86_64 上，`pvisor run @host` 使用本机工具并暂存工作区写入，不经过 VM，
-需要 FUSE 和 user namespace。Apple Silicon macOS 上请用 [VM 工作区](docs/src/zh/guides/executors/vm.md)暂存。
-使用 `main` 构建的 CLI，选择一个新目录和未占用的容器名（这里用 `edit-demo`）。
-在同一终端分段执行，任一命令失败就停下来。
-
-```bash
-mkdir pvisor-demo
-cd pvisor-demo
-pvisor run --name edit-demo --network none @host sh -c '
-  echo "Hello from pVisor" > hello.txt
-  echo "Temporary notes" > scratch.txt
-'
-pvisor review edit-demo --diff
-```
-
-核对两项新增改动。停止其他写入进程，再打开只预选了 `hello.txt` 的选择器。
-按 `d` 预览差异。**进入预览后**，按 `a` 只接收问候文件，或按 `q` 取消。
-
-```bash
-pvisor apply edit-demo --interactive --path hello.txt
-```
-
-写回成功后，验证问候文件并审查剩余改动：
-
-```bash
-cat hello.txt
-pvisor review edit-demo --diff
-```
-
-预期输出 `Hello from pVisor`。仅当剩余改动只有 `scratch.txt` 且确定不需要它时，
-再丢弃笔记并释放容器名：
-
-```bash
-pvisor drop edit-demo && pvisor rm edit-demo
-```
-
-用 `pvisor ps -a` 可以找到已退出的容器。`drop` 丢弃待处理改动，`rm` 释放容器名。
-[文件暂存教程](https://deeplinknext.github.io/pVisor/zh/start/first-run/#agent-style)
-会逐步检查原目录、暂存视图和最终文件状态。这个 Host 示例不需要模型账号或 VM 镜像。
-
-### 3. 用 Agent 完成一个任务
+### 用 Agent 完成一个任务
 
 跑通暂存演示后，[接入你已经在用的 Agent 或脚本](https://deeplinknext.github.io/pVisor/zh/guides/agents/)。
 先在自己的项目里试一个小任务，检查 diff，再写回选中的文件或丢弃提案。
@@ -143,7 +163,7 @@ pvisor run --name edit -v ./project:/workspace:stage alpine:3.20 \
 pvisor review edit --diff
 ```
 
-运行和审查均成功，且只新增了 `hello.txt` 时，打开选择器：
+运行和审查均成功，且只新增了内容为 `Hello from a VM` 的 `hello.txt` 时，打开选择器：
 
 ```bash
 pvisor apply edit --interactive --path hello.txt
@@ -186,12 +206,13 @@ pVisor 也为 Agent 推理、评测和 RL 后训练提供执行环境。资源�
 从当前源码执行 `mise run build` 即可构建。下面只为这次运行切换固件：
 
 ```bash
-PVISOR_GUEST_KERNEL=rust-native pvisor run --rm --cpus 2 --memory 512m alpine:3.20 echo hello
+PVISOR_GUEST_KERNEL=rust-native pvisor run --rm --cpus 2 --memory 16m alpine:3.20 echo hello
 ```
 
 预期输出 `hello`。Linux 固件仍是默认值；如果之前用 `export` 设置了变量，
 执行 `unset PVISOR_GUEST_KERNEL` 切回 Linux。x86_64 上的 Rust 固件支持
-1–2 个 vCPU、至少 256 MiB guest 内存，目前不支持快照和恢复。详见
+1–64 个 vCPU，内存下限为 16 MiB 与每个 vCPU 1.5 MiB（总量向上取整）中的较大值。
+实际负载可能需要更多内存。目前不支持快照和恢复。详见
 [Rust guest kernel README](pvisor-kernel/README.md#experimental-selection)。
 
 ## 文档

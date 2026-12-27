@@ -6,7 +6,7 @@ description: Install pVisor and prepare VM support for the container example or 
 
 Choose a task before preparing your machine:
 
-- **Review staged edits:** [install the CLI](#install-cli) and prepare [Host file staging](#local-prerequisites). The offline demo uses your shell, not a VM image or model account.
+- **Review staged edits:** [check your CLI](#verify-installation) or [build from source](#nightly-source), then prepare [Host file staging](#local-prerequisites). The offline demo uses your shell, not a VM image or model account.
 - **Run a container:** [install the CLI](#install-cli) and prepare [VM support](#docker-prerequisites). The first run downloads an image.
 
 Release packages support Linux x86_64 and Apple Silicon macOS. Python installation needs 3.10+; no Rust toolchain or Docker Daemon is needed.
@@ -16,6 +16,10 @@ Windows x86_64 users can build the experimental WHP container CLI from source. S
 <a id="1-install-the-tools"></a>
 
 ## 1. Install the CLI {#install-cli}
+
+Use pip for the released CLI and the image example. The `v0.4.0` source tag
+has `spawn --safe` and interactive apply, but no `run @host`. Installing
+`pvisor-sandbox` does not build the checkout you are reading.
 
 Use a regular user terminal. Check Python first:
 
@@ -54,7 +58,8 @@ Expect `x86_64` and `KVM accessible`. If the device is missing or inaccessible, 
 
 On Apple Silicon macOS, `uname -m` should print `arm64`. Use a release package with the Hypervisor entitlement; source builds need signing as described in [VM platform setup](../guides/executors/vm.md). VM workspaces use virtio-fs directly.
 
-Check whether the current process can create a VM:
+If `pvisor --help` lists `vm-check`, check whether the current process can
+create a VM. Otherwise proceed to the image test below.
 
 ```bash
 pvisor vm-check --json
@@ -66,7 +71,8 @@ First use needs Docker Hub access and image-cache space. Start a VM with the [Do
 
 ### Agent tasks: Host file staging {#local-prerequisites}
 
-Host staging (`run @host` or `spawn --safe --executor host`) requires Linux. [Install the CLI](#install-cli), then check the prerequisites before [trying the offline demo](first-run.md#before-you-start).
+Host staging requires Linux. [Check the CLI](#verify-installation) and use an
+interactive terminal for the [offline demo](first-run.md#before-you-start).
 
 #### Linux x86_64 {#linux-setup}
 
@@ -74,11 +80,11 @@ Check the architecture, FUSE device, and mount helper:
 
 ```bash
 uname -m
-ls -l /dev/fuse
+test -r /dev/fuse && test -w /dev/fuse && echo 'FUSE accessible'
 command -v fusermount3 || command -v fusermount
 ```
 
-Expect `x86_64`, an existing device, and a helper path from the final command. On Debian/Ubuntu, install `fuse3` if the helper is missing; use the equivalent package on other distributions. Ask the administrator to configure FUSE if the device is missing or inaccessible. Containers and managed servers must also allow device access and mounting.
+Expect `x86_64`, `FUSE accessible`, and a helper path from the final command. On Debian/Ubuntu, install `fuse3` if the helper is missing; use the equivalent package on other distributions. Ask the administrator to configure FUSE if the device is missing or inaccessible. Containers and managed servers must also allow device access and mounting.
 
 Check basic user namespace availability:
 
@@ -118,10 +124,22 @@ In the terminal with your installation environment activated, run:
 command -v pvisor
 pvisor --version
 pvisor run --help
-pvisor spawn --help
+pvisor apply --help
+pvisor drop --help
 ```
 
-Expect the CLI path, version number, and help for both entry points. The selected tutorial then verifies VM execution or staging with an actual run.
+Check the path first. Release and development binaries can print the same
+version. For the image example, check that `run` accepts an image. For the
+Linux staged demo, look for `@host` in `run`, `--interactive` in `apply`,
+and `--reviewed` in `drop` for guarded cleanup. The optional automation
+also needs `--reviewed` in `apply`.
+
+For example, `main` at `672f6884` supports `@host` and the picker but lacks
+`apply --reviewed`. `devel` at `509cbe62` has that guard but lacks
+`drop --reviewed`. If a required option is missing, [build a revision that
+includes it](#nightly-source) and recheck, or use the image example.
+Do not substitute bare `pvisor -- COMMAND`: older builds can write directly
+on the host, while newer builds may start a VM.
 
 | Problem | Action |
 | --- | --- |
@@ -243,7 +261,19 @@ The installer checks the downloaded wheel against `SHA256SUMS` from the same
 release before passing the local file to pip. If verification fails, it stops
 without changing the Python environment.
 
-To modify or build the native programs, follow the [development instructions](../community/development.md) to obtain the source, prepare the toolchain and build the CLI.
+For the staged demo, use a `devel` revision with the required options.
+Follow the [development instructions](../community/development.md) to prepare the
+toolchain. From the repository root with the default target directory:
+
+```bash
+mise run build &&
+export PATH="$PWD/target/debug:$PATH" &&
+command -v pvisor
+```
+
+After a successful build, expect the path to end in `target/debug/pvisor`.
+Repeat the [capability checks](#verify-installation) in this shell before
+changing to a fresh project directory.
 
 ### Single-node Daemon {#daemon}
 
