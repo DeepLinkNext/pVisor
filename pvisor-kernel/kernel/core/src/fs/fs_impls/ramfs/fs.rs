@@ -802,11 +802,19 @@ impl RamInode {
         self_meta.set_mtime(now);
         self_meta.set_ctime(now);
         drop(self_meta);
-        let mut target_meta = target.metadata.lock();
-        target_meta.dec_nlinks();
-        target_meta.set_ctime(now);
+        target.remove_name(now);
 
         Ok(true)
+    }
+
+    fn remove_name(&self, now: Duration) {
+        let mut meta = self.metadata.lock();
+        meta.dec_nlinks();
+        if self.typ == InodeType::Dir {
+            // The removed directory also loses its "." link.
+            meta.dec_nlinks();
+        }
+        meta.set_ctime(now);
     }
 
     /// Removes directory entry `name` if `predicate` returns true for the target inode.
@@ -871,9 +879,7 @@ impl RamInode {
         self_meta.set_mtime(now);
         self_meta.set_ctime(now);
         drop(self_meta);
-        let mut target_meta = target.metadata.lock();
-        target_meta.dec_nlinks();
-        target_meta.dec_nlinks();
+        target.remove_name(now);
 
         Ok(true)
     }
@@ -1339,7 +1345,7 @@ impl Inode for RamInode {
                 let now = now();
                 DirChange::del(&src_inode).apply(self, now);
                 src_inode.metadata.lock().set_ctime(now);
-                dst_inode.metadata.lock().set_ctime(now);
+                dst_inode.remove_name(now);
             } else {
                 self_dir.substitute_entry(
                     src_idx,
@@ -1398,7 +1404,7 @@ impl Inode for RamInode {
                 let now = now();
                 DirChange::del(&src_inode).apply(self, now);
                 DirChange::exchange(&dst_inode, &src_inode).apply(new_dir_inode, now);
-                dst_inode.metadata.lock().set_ctime(now);
+                dst_inode.remove_name(now);
                 src_inode.metadata.lock().set_ctime(now);
             } else {
                 self_dir.remove_entry(src_idx);

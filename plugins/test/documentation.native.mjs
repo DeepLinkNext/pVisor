@@ -463,7 +463,7 @@ test("captured output round-trips through native tasks, including nonzero exit a
   assert.equal(run.stdout, "stdout bytes\n");
   assert.equal(run.stderr, "stderr bytes\n");
   assert.equal(run.output_status, "complete");
-  assert.match(run.cli.stderr, /Session storage/);
+  assert.match(run.cli.stderr, /^Task storage: .+$/m);
   const read = await f.backend.output({ selector: run.selector });
   assert.equal(read.stdout, run.stdout);
   assert.equal(read.task_state, "failed");
