@@ -1,11 +1,11 @@
 # `pvisor` command reference
 
-Start a container with `pvisor run`. Use its name or ID to check the result and review staged changes. The legacy Unix command [`spawn` is planned for retirement](#spawn-migration).
+Use `pvisor run IMAGE` to run an OCI image in its own VM. Use `exec` to run more commands in that container and `ps -a` to find it after exit. See the [Docker-style command subset](#container-commands) or [migrate a native `spawn` workflow](#spawn-migration).
 
 | Goal | Launch command | Where writes go |
 | --- | --- | --- |
-| Review edits from local Linux tools before applying them | [`pvisor run @host COMMAND`](#run-host-process) | Workspace changes are staged automatically. Startup fails if required controls are unavailable. |
 | Run an image in its own Linux VM | `pvisor run IMAGE [COMMAND]` | No project is mounted by default. On Linux, use [`:stage`](#container-staged-binds) to review bind changes; `:rw` writes directly to the host directory. |
+| Review local Linux edits using the host kernel | [`pvisor run @host COMMAND`](#run-host-process) | Workspace changes are staged automatically. Startup fails if required controls are unavailable. |
 | Use host tools inside a VM (Linux x86_64/KVM) | [`pvisor run @root COMMAND`](#run-host-tools) | Writes are staged. Default apply covers only the project. The VM can read accessible host files, including credentials. |
 | Configure a task | `pvisor spawn [OPTIONS] -- COMMAND` | Defaults to direct Host workspace writes. On Linux Host, use [`--safe` or `--stage PATH`](#暂存与存储) to enable staging. |
 
@@ -759,7 +759,12 @@ paths, direct project writeback stops. Use `--interactive` or preview the intend
 project-relative selection and repeat it with `--approved`. `--reviewed` alone
 does not confirm the selection.
 
-An execution with no matches succeeds without broadening the selection.
+For CI, `--require-changes` makes an empty selection `blocked` (exit 3)
+on preview or execution, without writes or an approval ID. Use it with
+`--path`, `--include` or `--all`, not the picker. It checks for at least one
+change across the selection, not every path or the contents of an artifact.
+
+By default, an execution with no matches succeeds without broadening the selection.
 An empty `--path` preview returns `no_changes` (exit 0); other empty previews
 remain `ready`. Neither issues an approval ID. A skipped or truncated text
 diff has `diff_summary.complete: false`, even when the plan can be approved.
@@ -1430,7 +1435,7 @@ does not run your workload, boot a guest or prove isolation. Verify staging with
 the [first-run exercise](../start/first-run.md#agent-style).
 
 Exit 0 means the report was produced, **not** that all checks passed. In
-schema 1, `operation` is `doctor`. Read `checks.owner_executable`, `checks.fuse`,
+schema 1, `operation` is `doctor`. Read `checks.owner_executable`, `checks.sandbox_scratch`, `checks.fuse`,
 `checks.filesystem_namespaces` and `checks.network_namespaces`. Each has a
 `status` (`available`, `unavailable`, `unknown` or `unsupported`) and `reason`.
 `unknown` is not a pass; `unsupported` can mean the probe itself is not
@@ -1438,7 +1443,9 @@ implemented on this platform. The FUSE check opens the device without mounting.
 `vm` contains the [VM report](#vm-check); `next_steps` gives guidance for
 `host`, `root`, `image` and `staged_bind`.
 `cli_version` identifies the build version. `host_checks_passed` requires all
-four Host checks to be `available`, independent of VM availability.
+five Host checks to be `available`, independent of VM availability.
+The scratch check tests private launcher storage outside projected state.
+If it fails, set `TMPDIR` to a writable directory outside `HOME` and the XDG state directories.
 
 ### VM availability preflight {#vm-check}
 

@@ -1,4 +1,6 @@
-# Release PolicyVisor
+<a id="release-policyvisor"></a>
+
+# Release pVisor
 
 The current stable-release workflow builds native components from version tags in GitHub Actions, packages them as Python wheels and uploads them to PyPI using Trusted Publishing. See [installation](../start/installation.md) for user commands. Wheels contain no PyO3 extensions and do not use Maturin.
 

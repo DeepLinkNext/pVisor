@@ -1,10 +1,10 @@
 # Learn pVisor through tasks
 
-Start with a trusted script, then stage files, inspect execution evidence, save proposals, and explore branches before setting boundaries for untrusted work. Each chapter explains when to use a capability, which command to run, and what result to expect.
+For everyday container commands, start with [an OCI image in a VM](../start/first-run.md#docker-style). This learning path covers native tasks: run a trusted script, stage files, inspect execution evidence and explore branches. Ordinary host `spawn` writes directly unless you request staging.
 
 | Order | Your question | Commands | Executable cases |
 |---|---|---|---|
-| [1. First task](01-first-session.md) | How do I record scripts, failures, and deadlines? | `run`, `status`, `--config` | S-USE-001–004 |
+| [1. First task](01-first-session.md) | How do I record scripts, failures, and deadlines? | `spawn`, `status`, `--config` | S-USE-001–004 |
 | [2. Review and decide](02-review-and-decide.md) | What did the Agent change, and what should I accept? | `review`, `inspect --files`, `apply`, `drop`, `kill --session` | S-USE-005–008 |
 | [3. Save and branch](03-checkpoint-and-fork.md) | How do I retain a proposal and compare independent executions? | `checkpoint create/list/show`, `fork` | S-USE-009–011 |
 | [4. Set boundaries](04-boundaries.md) | How do I restrict file access and network connections? | `--safe`, `--access`, `--overlaynet-deny-all` | S-USE-012–014 |

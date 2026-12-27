@@ -6,9 +6,9 @@ description: Measured startup, review, filesystem, network, and capacity results
 
 ## Motivation {#motivation}
 
-Evaluate stage for sparse changes in large workspaces; small workspaces or tool-only execution may suit native workflows. First choose executors that meet your isolation needs, then compare the total cost of producing the same result. If you need an independent guest kernel, budget for VM startup and tool execution separately. Capacity depends on task success and consistent resource accounting, not idle environment counts alone.
+For short jobs on fresh cloud workers, evaluate on-demand image loading when a tool reads only part of the image. With a warm cache, compare VM startup and tool execution separately. For parallel agents, measure memory and completed tasks together. If the job also edits a project, include review and writeback in the total cost.
 
-Changing twenty of 10,000 files and retaining ten takes 141 ms in stage, 248 ms with Git worktree and 343 ms with btrfs reflink; native workflows are faster on small workspaces. Startup, tool execution, application and resource occupancy answer different questions and cannot substitute for one another.
+With an empty cache, a shell in the Python image returned its first output in 253 ms with pVisor Linux using a prepublished Image Pack versus 1,437 ms with a full Docker pull. In the separate local Alpine pilot, the medians were 124 ms for pVisor Linux and 94 ms for Docker.
 
 <!-- measurement-status:start -->
 
@@ -43,6 +43,8 @@ Layered filesystem tasks use retests from 2026-10-25, based on main `92a4ce4e`. 
 | [Network](network.md) | Eight-thread small requests: native 0.69 ms; host proxy 10.09 ms; VM 2.10 ms |
 | [Active capacity](density.md) | 2 GiB: stage/Podman pass all five rounds at 32; VM at 16 |
 | [Lazy loading](lazy-image-startup.md) | Median cold start for a shell in the Python image: 1437 ms for Docker with a full pull, 253 ms for pVisor Linux and 171 ms for RNGK on demand |
+
+For repeated workloads, compare [page sharing and readback time](vm-memory/index.md) before estimating how many active tasks fit. For sparse edits to a large project, compare [staging and Git worktrees](supervision-cost.md) separately.
 
 Network has 510 valid batches. Capacity retains all 320 batches, including 57 failures. These experiments remain separate and do not form one capacity or speed ranking. Daemon throughput, density and history costs are unmeasured.
 

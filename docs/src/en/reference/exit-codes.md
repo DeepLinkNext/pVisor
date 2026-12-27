@@ -17,6 +17,7 @@ A workload can return `1`, `2`, or `125` itself, so a number alone is insufficie
 | Other argument parsing errors | Usually 2. On Unix, `run` and `container run` return 125 |
 | Successful `status`/`apply`/`drop`/`kill --session` | 0 |
 | Apply returns `blocked` during preflight or plan validation | 3; inspect blockers before retrying |
+| `apply --require-changes` matches no changes | 3, including with `--dry-run`; no writeback |
 | Quit the interactive apply picker | 130 |
 | Runtime/service error in those commands | 1; inspect stderr and retained recovery evidence |
 | Command under `inspect --files` | Returns the inspected command's exit code |

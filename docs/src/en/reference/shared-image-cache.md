@@ -1,6 +1,8 @@
 # Shared image cache and storage backends
 
-Use `pvisor push` to distribute a local image, and use the Rust cache client to inspect immutable image contents. `pvisor daemon start --cache-server` prepares OCI images for VM clients and stores their indexes and content in the local Image Pack pool. File queries select a pinned `image_handle` and do not contact an OCI registry.
+An ordinary `pvisor pull` downloads an OCI image. To let a fresh worker start before downloading all file contents, [publish an Image Pack](#publish-a-local-image) and import its pinned source with `pvisor image pull --from`. The worker must still reach the source when it reads uncached data.
+
+For VM clients using a cache service, `pvisor daemon start --cache-server` prepares OCI images and stores their indexes and content in the local Image Pack pool. Rust client file queries select a pinned `image_handle` and do not contact an OCI registry.
 
 ## Local image directory {#local-image-store}
 

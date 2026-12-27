@@ -1,10 +1,10 @@
 # 按任务学习 pVisor
 
-从运行一个可信脚本开始，逐步让 pVisor 暂存文件、记录执行证据、保存提案和探索分支，再为不可信任务声明边界。每一章回答一个具体问题：现在为什么需要这个能力、用哪条命令、执行后应该看到什么。
+学习常用容器命令，请先[在 VM 中运行 OCI 镜像](../start/first-run.md#docker-style)。本路线针对原生任务：先运行可信脚本，再练习文件暂存、检查执行记录和探索分支。普通宿主 `spawn` 未请求暂存时会直接写入。
 
 | 顺序 | 你遇到的问题 | 使用的命令 | 可执行场景 |
 |---|---|---|---|
-| [1. 首次运行](01-first-session.md) | 如何记录脚本、处理失败和超时？ | `run`、`status`、`--config` | S-USE-001–004 |
+| [1. 首次运行](01-first-session.md) | 如何记录脚本、处理失败和超时？ | `spawn`、`status`、`--config` | S-USE-001–004 |
 | [2. 审查与决定](02-review-and-decide.md) | Agent 改了哪些文件，哪些可以接受？ | `review`、`inspect --files`、`apply`、`drop`、`kill --session` | S-USE-005–008 |
 | [3. 保存与分支](03-checkpoint-and-fork.md) | 如何保留方案，比较两个独立尝试？ | `checkpoint create/list/show`、`fork` | S-USE-009–011 |
 | [4. 声明边界](04-boundaries.md) | 如何限制文件访问和网络连接？ | `--safe`、`--access`、`--overlaynet-deny-all` | S-USE-012–014 |

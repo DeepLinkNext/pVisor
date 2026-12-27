@@ -1,6 +1,8 @@
 # 容器与暂存改动 {#session}
 
-**用容器运行程序，用暂存区保留待审查的文件改动。** 用 `pvisor run --name edit …` 启动容器后，`pvisor ps -a` 可以找到已退出但未删除的容器。后续用同一个容器名 `edit` 或完整容器 ID 查看结果和处理改动。
+`pvisor run IMAGE` 启动新的 VM。`pvisor exec` 在同一台运行中的 VM 里继续执行命令。再次 `run` 可以复用镜像缓存，但不会共用第一个容器的进程或写层。
+
+一次性镜像容器可用 `--rm`。若要保留结果供审查，改用 `--name edit` 配合暂存挂载。退出后，`pvisor ps -a` 会列出 `edit`，直到你删除它。后续命令使用同一个名称或完整容器 ID。
 
 ## 容器退出后，改动去哪了？ {#session-lifecycle}
 

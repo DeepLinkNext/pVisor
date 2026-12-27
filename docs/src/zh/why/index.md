@@ -1,14 +1,16 @@
 ---
-description: 容器命令、Agent 任务命令及各自的隔离与写回边界。
+description: pVisor 如何在独立 VM 中运行 OCI 镜像，为新节点按需提供镜像数据，并为相似负载共享内存。
 ---
 
-# 简介 {#overview}
+# 为什么选择 pVisor？ {#overview}
 
 <span id="policyvisor"></span>
 
-PolicyVisor（pVisor）为每个从镜像启动的容器提供独立的 Linux VM。Agent 的工具能访问哪些宿主目录和网络服务，取决于挂载和网络配置。
+一个测试失败了，Agent 提出了两种修复方案。你可以在同一台 CI 节点上用同一个 Python 镜像跑两次 `pvisor run IMAGE`。每次都会启动一台有[独立内核](../security/executor-boundaries.md)的虚拟机。给两次测试分别挂载工作目录，否则它们仍可能改到同一批宿主文件。
 
-当多个 Agent 加载相同的库时，[内存页共享](../benchmarks/vm-memory/index.md)让不同 VM 读取同一份物理页，写入时仍各自保留修改。冷启动时，[惰性镜像](../benchmarks/lazy-image-startup.md)优先取回工具实际读取的内容，未用到的文件无需下载。如果工具遍历整个镜像，仍需承担相应的读取开销。
+如果节点已经缓存了镜像，或者镜像很小，普通拉取就够了。如果每次都在新节点上跑测试，又只用到大型镜像里的一小部分文件，可以[发布 Image Pack](../reference/shared-image-cache.md#publish-a-local-image)，让节点按需下载。[冷缓存和热缓存的实测结果](../benchmarks/lazy-image-startup.md)差别很大。
+
+两台虚拟机都加载了同一套 Python 库时，可以试试[共享页池](../benchmarks/vm-memory/index.md)。它们可以读取同一份内存页，写入时各自保留私有副本。比较两种配置时，除了看省了多少内存，也要看测试跑了多久。
 
 ## 容器与暂存改动 {#modes}
 
@@ -20,7 +22,7 @@ PolicyVisor（pVisor）为每个从镜像启动的容器提供独立的 Linux VM
 | Linux 本机工具 | `pvisor run --name edit @host COMMAND` | 使用宿主内核，不启动 VM，自动暂存工作区改动。 |
 | 选择保留的文件 | `pvisor review edit --diff`、`apply`、`drop` | 始终使用同一容器名。先处理待接受的改动，再 `rm`。 |
 
-CLI 支持 [Docker 命令子集](../reference/cli.md#container-commands)和实验性的 [Compose 项目](../reference/cli.md#compose)。Docker Engine API 客户端需要单独的 Engine。先完成[离线首跑](../start/first-run.md)，再按 [Agent 指南](../guides/agents/index.md)配置认证和网络。
+CLI 支持 [Docker 命令子集](../reference/cli.md#container-commands)和实验性的 [Compose 项目](../reference/cli.md#compose)，不提供 Docker Engine API。先[运行一个镜像容器](../start/container-quickstart.md)，再[接入 Agent](../guides/agents/index.md)。
 
 运行时还管理 VM 生命周期、镜像和内存资源，可接入推理、评测与 RL 后训练流程。具体能力取决于接口、执行器和平台；容量收益以对应工作负载的测量为准。
 
@@ -28,11 +30,11 @@ CLI 支持 [Docker 命令子集](../reference/cli.md#container-commands)和实�
 
 ## pVisor 在 Agent 系统中的位置 {#system-role}
 
-pVisor 将面向 Agent 的管理能力接入沙箱执行体系，在 Host 侧监管文件与网络交互、协调沙箱生命周期，并优化镜像与内存资源。下图以 VM 执行器为例，展示 pVisor 在沙箱执行框架中的集成位置。
+Agent 决定下一步调用哪个工具。使用 VM 执行器时，工具在虚拟机里运行，pVisor 在宿主机上管理虚拟机的启停、镜像和内存。
 
 ![上层 Agent、包含 pVisor 管理模块和运行时的 Host 沙箱执行框架、下层 guest VM](../assets/diagrams/pvisor/agent-host-guest-zh.svg)
 
-沙箱运行时 / VMM 承担 VM 的运行与设备执行；pVisor 通过生命周期与资源管理接点协调运行时，通过 Host 侧的 [OverlayCore](../design/overlayfs.md)、[OverlayNet](../design/overlaynet.md) 管理 guest 的文件与网络 I/O。图中的模块关系表示需要相应运行时接点的集成，自动等待管理的支持范围见[实验记录](../design/experimental/vcpu-idle-offload/index.md)。Agent 或上层系统负责决策、结果接受、奖励计算及跨节点调度。
+虚拟机监控器（VMM）运行虚拟机及其设备。运行时接入 [OverlayCore](../design/overlayfs.md) 和 [OverlayNet](../design/overlaynet.md) 后，pVisor 就能在宿主机上管理经过它们的文件读写和网络连接。哪些配置能在等待期间自动管理资源，见[实验记录](../design/experimental/vcpu-idle-offload/index.md)。是否接受结果、如何计算奖励、任务分配到哪台机器，仍由 Agent 或上层系统决定。
 
 <span id="_2"></span>
 <span id="_1"></span>
@@ -55,9 +57,9 @@ daemon 沙箱 ID 不能用作容器名或任务 ID。选择入口和平台见[CL
 
 当你需要为推理、评测或后训练管理多个执行环境，并降低模型等待与分支探索中的资源占用时，从[基础设施总览](../guides/infrastructure/index.md)开始，选择接入方式与运行配置。
 
-## 今天，以及之后 {#trust-ladder}
+## 哪些操作可以自动化？ {#trust-ladder}
 
-监督方式与运行规模是两个独立维度：多个任务可以并发运行，SDK 也可以管理多个沙箱；这不自动建立免审、批量合入或分布式调度合同。
+你可以并行运行多个任务，也可以用 SDK 管理多个沙箱。每份改动是否需要人工审查、能否批量合入，要另外决定。跨节点调度仍由外部系统负责。
 
 | 级别 | 人怎么介入 | 当前状态 |
 | --- | --- | --- |

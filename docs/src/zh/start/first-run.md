@@ -1,5 +1,5 @@
 ---
-description: 逐步运行离线命令、检查暂存文件、选择性合入并丢弃剩余改动。
+description: 在同一台 VM 内运行命令，检查容器退出状态，再用 Linux 暂存挂载审查 Agent 的改动。
 ---
 
 <a id="_1"></a>
@@ -12,17 +12,105 @@ description: 逐步运行离线命令、检查暂存文件、选择性合入并�
 <a id="6"></a>
 <a id="7"></a>
 
-# 审查暂存改动或运行容器 {#local-workflow}
+# 管理容器与审查改动 {#local-workflow}
 
-没有 FUSE 或 VM？先试[离线审查练习](../guides/ci.md#approval)。它使用临时示例，
-不启动真实任务，也不能用来验证隔离。
+先运行一个不挂载项目的容器，再给工具挂载项目目录，决定哪些文件值得保留。两个练习都不需要模型账号。
 
-要实际运行程序，无需模型账号，按工具安装的位置选择：
+- [用 Alpine 镜像在同一台 VM 里运行多条命令](#docker-style)。
+- [用同一个镜像审查 Linux 项目挂载中的改动](#docker-stage)。
+- Linux 有 FUSE 但没有 VM 时，[运行本机工具](#agent-style)。也可以[不启动任务，预览审批](../guides/ci.md#approval)。
 
-- [Linux 本机工具（`run @host`）](#agent-style)：在宿主内核上离线运行 Shell，审查两个文件，只写回一个。
-- [镜像内的工具（`run IMAGE`）](#docker-style)：在宿主拉取镜像，再用 VM 运行，关闭 guest 网络，不挂载宿主目录。
+## 容器命令 {#docker-style}
 
-需要在 VM 里用宿主工具？Linux x86_64/KVM 上的 [`run @root`](../reference/cli.md#run-host-tools) 会暂存写入，但也能看到宿主上可读的文件，包括凭据。若要隐藏这些文件，请用镜像并只挂载必要目录。
+请先[运行第一个容器](container-quickstart.md)，并[把 `pvisor` 加入 `PATH`](installation.md#shell-installer)。使用具备 KVM 的 Linux x86_64 或支持 Hypervisor.framework 的 Apple Silicon macOS。
+
+### 1. 准备镜像 {#docker-image}
+
+```bash
+pvisor pull alpine:3.20
+```
+
+宿主需要访问镜像仓库并有足够的缓存空间。拉取失败时先检查网络和磁盘空间。这是普通 OCI 拉取。若执行节点经常从空缓存启动，可以比较[从 Image Pack 按需加载](../reference/shared-image-cache.md#publish-a-local-image)的方式。
+
+### 2. 执行一次命令 {#docker-run}
+
+```bash
+pvisor run --rm --network none alpine:3.20 echo hello
+```
+
+预期输出 `hello`。客户机离线运行，`--rm` 在退出后删除容器，保留镜像缓存。
+
+### 3. 保持运行并执行工具 {#docker-exec}
+
+选择未占用的名称，在 `sleep` 退出前的十分钟内执行：
+
+```bash
+pvisor run -d --name pvisor-demo --network none alpine:3.20 sleep 600
+pvisor ps
+pvisor exec pvisor-demo sh -c 'echo "inside the VM" > /tmp/result.txt'
+pvisor exec pvisor-demo cat /tmp/result.txt
+```
+
+`ps` 应列出 `pvisor-demo`。两次 `exec` 使用同一容器，因此第二次会输出 `inside the VM`。文件在客户机内，不在宿主项目中。
+
+### 4. 停止并清理 {#docker-cleanup}
+
+```bash
+pvisor stop pvisor-demo
+pvisor rm pvisor-demo
+pvisor ps -a
+```
+
+最后的列表不应再包含 `pvisor-demo`。若容器已停止，跳过 `stop`。删除容器写层时会一起删除 `/tmp/result.txt`。[卷和绑定挂载](../reference/cli.md#container-commands)有各自的保留规则。
+
+| 问题 | 下一步 |
+| --- | --- |
+| KVM 权限或虚拟化不可用 | 检查 [VM 前置条件](installation.md#docker-prerequisites)，云主机还需开放嵌套虚拟化。 |
+| 镜像架构不匹配 | 使用宿主原生架构镜像；当前不提供 CPU 模拟。 |
+| 名称已占用或 `exec` 找不到容器 | 用 `pvisor ps -a` 检查名称和状态，确认是否超过 `sleep` 时限。只清理你认识的容器。 |
+
+### 在 Linux 上用同一个镜像试用 `:stage` {#docker-stage}
+
+使用支持 `:stage`、`review --files` 和 `drop -i` 的[当前构建](installation.md#verify-installation)。选择新目录和未占用的名称，在交互终端分段执行，遇到意外结果就停止。
+
+`:ro` 禁止写入，`:rw` 直接写入项目。使用 `:stage` 时，工具能立即看到两个文件，原项目仍保持不变。不加 `--rm`，让提案保留到审查结束：
+
+```bash
+mkdir stage-demo && pvisor run --name edit --network none \
+  -v ./stage-demo:/work:stage alpine:3.20 \
+  sh -ec 'echo useful > /work/result.txt; echo temporary > /work/scratch.txt'
+```
+
+```bash
+ls -A stage-demo
+pvisor ps -a
+pvisor review edit --diff
+```
+
+`ls` 不应有输出，差异里应有两个新增文件。`CHANGES` 表示暂存状态，不是文件数。`staged` 可能为空；`partial` 表示部分已接收；`unknown` 不能当作空。若见 `recovery_required`，先用 `pvisor review edit --history` 核对记录，不要丢弃或删除。
+
+只想取回副本？用 `pvisor export edit --path result.txt -o ./artifacts` 导出到 `stage-demo` 外的新目录，清理前检查 `artifacts/files/result.txt`。导出失败时停止。导出不会清除暂存提案。
+
+要把一个文件写回项目，先停止其他写入进程，再打开选择器：
+
+```bash
+pvisor apply edit --interactive --path result.txt
+```
+
+按 `d`，确认目标是 `stage-demo`，且只新增内容为 `useful` 的 `result.txt` 后才按 `y`。否则按 `q` 退出并停止。
+
+```bash
+cat stage-demo/result.txt
+pvisor drop -i edit
+```
+
+看到 `useful` 且只剩 `scratch.txt` 才输入 `y` 回车；否则回车取消并停止。丢弃成功后：
+
+```bash
+pvisor rm edit && ls -A stage-demo
+```
+
+目录中应只剩 `result.txt`。有多个暂存挂载时，请[按挂载分别审查](../reference/cli.md#container-staged-binds)。接下来可以[接入云端执行节点](#next-steps)，或继续试跑下面的本地脚本。
 
 ## 审查本地脚本的改动 {#agent-style}
 
@@ -203,115 +291,8 @@ pvisor apply edit-demo --approved "${APPROVAL_ID:?}" --path hello.txt
 先[处理恢复提示](../reference/cli.md#apply-results)，重新审查后再决定是否重试。
 成功后按[第 4 步](#apply-changes)检查项目，再单独[审查剩余改动](#discard-changes)。
 
-## 容器命令 {#docker-style}
-
-在 Apple Silicon 上第一次用 pVisor？先[运行第一个容器](container-quickstart.md)，再继续本节的演练。
-
-在本机终端[安装 CLI](installation.md#install-cli)，并完成 [VM 平台准备](installation.md#docker-prerequisites)。Linux x86_64 需要可读写的 `/dev/kvm`；Apple Silicon macOS 需要具备 Hypervisor entitlement 的发布包。无需 Docker Daemon 或模型账号，这里也不挂载宿主目录。
-
-### 1. 准备镜像 {#docker-image}
-
-```bash
-pvisor pull alpine:3.20
-```
-
-等待下载完成。首次运行需要访问镜像仓库和足够缓存空间；后续可复用缓存。镜像拉取失败时先检查网络和磁盘空间，不继续启动步骤。
-
-### 2. 执行一次命令 {#docker-run}
-
-```bash
-pvisor run --rm --network none alpine:3.20 echo hello
-```
-
-预期输出包含 `hello`。`--network none` 关闭 guest 网络；镜像下载在宿主完成。命令退出后 `--rm` 删除这次容器，镜像缓存保留。
-
-已经熟悉 `exec` 和 `stop`？Linux 用户可以直接[试用暂存挂载](#docker-stage)。
-
-### 3. 保持运行并执行工具 {#docker-exec}
-
-使用一个尚未占用的名字；若 `pvisor-demo` 已存在，换名并同步替换后续命令：
-
-```bash
-pvisor run -d --name pvisor-demo --network none alpine:3.20 sleep 600
-pvisor ps
-pvisor exec pvisor-demo sh -c 'echo "inside the VM" > /tmp/result.txt'
-pvisor exec pvisor-demo cat /tmp/result.txt
-```
-
-`ps` 应列出运行中的 `pvisor-demo`；最后一条命令应输出 `inside the VM`。两次 `exec` 使用同一容器，文件位于 VM 内的 `/tmp`，不会创建到宿主当前目录。`sleep 600` 让它最多运行十分钟，请在到期前完成后续步骤。
-
-### 4. 停止并清理 {#docker-cleanup}
-
-```bash
-pvisor stop pvisor-demo
-pvisor rm pvisor-demo
-pvisor ps -a
-```
-
-最后的列表不应再包含 `pvisor-demo`。若十分钟已过、容器已停止，跳过 `stop`，直接 `rm`。删除容器会清理该容器写层及其中的 `/tmp/result.txt`；镜像缓存保留供重用。
-
-| 问题 | 下一步 |
-| --- | --- |
-| KVM 权限或虚拟化不可用 | 检查[VM 前置条件](installation.md#docker-prerequisites)，虚拟化服务器还需开放嵌套虚拟化。 |
-| 镜像架构不匹配 | 使用宿主原生架构镜像；当前不提供 CPU 模拟。 |
-| 名称已存在 | 用 `pvisor ps -a` 检查，选新名称；只清理确认属于本次演示的容器。 |
-| `exec` 找不到运行实例 | 用 `pvisor ps -a` 核对状态和名称，确认没有超过 `sleep` 时限。 |
-
-这些命令管理由 VM 隔离的镜像容器；参数与卷的持久化规则见[容器参考](../reference/cli.md#container-commands)。这里没有暂存挂载，无需处理文件改动。
-
-需要一起运行多个服务时，可使用[实验性 Compose](../reference/cli.md#compose)。
-
-### 在 Linux 上用同一个镜像试用 `:stage` {#docker-stage}
-
-普通 `:rw` 挂载直接写入项目，`:ro` 禁止写入。换成 `:stage`，容器仍能读写挂载目录，
-但你可以等它退出后再决定保留什么。这里用 `--name` 代替 `--rm`，让结果留到审查结束。
-在交互终端使用支持 `:stage`、`review --files` 和 `drop -i` 的[当前构建](installation.md#verify-installation)。
-使用新目录和未占用的名称，分段执行，遇到错误就停止。
-
-```bash
-mkdir stage-demo && pvisor run --name edit --network none \
-  -v ./stage-demo:/work:stage alpine:3.20 \
-  sh -ec 'echo useful > /work/result.txt; echo temporary > /work/scratch.txt'
-```
-
-确认宿主目录仍为空，检查两个新增文件：
-
-```bash
-ls -A stage-demo
-pvisor ps -a
-pvisor review edit --diff
-```
-
-`ls` 不应输出任何内容。终端列表中的 `CHANGES` 表示暂存状态，不是文件数。
-`staged` 表示可审查的暂存区，可能为空；`partial` 表示部分已接收；`unknown` 不能当作空。
-若见 `recovery_required`，先用 `pvisor review edit --history` 核对记录，不要丢弃或删除。
-
-只想取回产物？暂存容器不用 `cp`，用 `pvisor export edit --path result.txt -o ./artifacts`
-导出到新目录，检查 `artifacts/files/result.txt`。导出不清除暂存。若要写回项目，用：
-
-```bash
-pvisor apply edit --interactive --path result.txt
-```
-
-按 `d`，确认目标是 `stage-demo`，且只新增内容为 `useful` 的 `result.txt` 后才按 `y`。
-检查宿主和剩余提案：
-
-```bash
-cat stage-demo/result.txt
-pvisor drop -i edit
-```
-
-看到 `useful` 且只剩 `scratch.txt` 才输入 `y` 回车；否则回车取消并停止。
-丢弃成功后释放名称：
-
-```bash
-pvisor rm edit && ls -A stage-demo
-```
-
-目录中应只剩 `result.txt`。有多个暂存挂载时，先[按挂载分别审查](../reference/cli.md#container-staged-binds)。
-
 ## 下一步 {#next-steps}
 
-离线演示跑通后，[接入你已经在用的 Agent 或脚本](../guides/agents/index.md)。在自己的项目里试一个小任务：先检查 diff，再写回选中的文件或丢弃提案。遇到冲突时，参照[审查与应用指南](../guides/review-apply.md)。
-
-如果先试了镜像容器，可以继续做 [VM 工具执行示例](infrastructure.md)，用调用脚本收集结构化结果。命令参数、容器查找和存储规则见 [CLI 参考](../reference/cli.md)。
+- [在 VM 中运行 Agent 工具](infrastructure.md)，把结果交给评测器或 CI 节点。
+- [接入编程 Agent](../guides/agents/index.md)，学习[处理文件冲突](../guides/review-apply.md)。
+- [用实验性 Compose 运行多项服务](../reference/cli.md#compose)，或在开放宿主工具前[比较执行环境](../guides/executors/index.md)。

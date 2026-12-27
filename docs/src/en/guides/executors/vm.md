@@ -1,6 +1,8 @@
 # pVisor VM
 
-The VM executor boots a minimal Linux guest through `pvisor-vm`, giving it an independent guest kernel, a workspace served over virtio-fs, and networking handled by the pVisor smoltcp data plane. Linux uses KVM; Apple Silicon macOS uses HVF.
+For a standard OCI image, start with [`pvisor run IMAGE`](../../start/first-run.md#docker-style). Each image container boots its own guest kernel through `pvisor-vm`. Linux uses KVM and Apple Silicon macOS uses HVF. The VM accesses files through virtio-fs and networking through the pVisor smoltcp data plane.
+
+The native VM executor below is for existing `spawn` workflows with explicit rootfs and stage storage. Its mount syntax differs from [container binds](../../reference/cli.md#container-staged-binds).
 
 ```bash
 pvisor spawn --executor vm --rootfs image=ubuntu:24.04 \

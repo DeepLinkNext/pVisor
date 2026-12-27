@@ -1,6 +1,8 @@
 # Containers and staged changes {#session}
 
-**Run programs in a container and stage file changes for review.** After `pvisor run --name edit …` exits, `pvisor ps -a` lists the container until you remove it. Use the same name `edit` or the full container ID to check results and handle staged changes.
+`pvisor run IMAGE` starts a new VM. `pvisor exec` runs another command in that same running VM. A second `run` can reuse cached image data without sharing the first container's processes or writable layer.
+
+Use `--rm` for disposable image containers. To keep results for review, use `--name edit` with a staged mount instead. After exit, `pvisor ps -a` lists `edit` until you remove it. The name or full container ID identifies the same result across commands.
 
 ## Where do changes go when a container exits? {#session-lifecycle}
 

@@ -1,4 +1,11 @@
-# PolicyVisor (pVisor)
+# pVisor runtime library
+
+This crate provides the execution layer behind pVisor's container runtime for
+AI agents and cloud workloads. The [CLI](../../apps/cli/README.md) starts each
+`run IMAGE` container in its own VM. Embedded callers can also select host
+and native OCI executors, which have [different isolation boundaries](../../docs/src/en/security/executor-boundaries.md).
+
+## Image access and execution state
 
 OCI registry requests and token realms require HTTPS. A plain-HTTP blob
 redirect is denied unless the target host and optional port are listed in
@@ -30,14 +37,9 @@ workload limitations are documented in `../../pvisor-kernel/README.md`.
 Network data-plane callers use `pvisor_overlaynet::api` and its declared traits;
 policy records remain owned by `pvisor_core::network`.
 
-**Run a coding agent in a staged workspace, review its file changes, and apply
-only what you keep.**
+## Runtime responsibilities
 
-PolicyVisor (pVisor) manages execution for Agent CLIs, scripts, and automation
-commands. The **p** stands for **Policy**: connect requested capabilities,
-effective runtime controls, and reviewable results.
-
-Owns one Session, its internal Run record and Executions, capability admission,
+The runtime owns one Session, its internal Run record and Executions, capability admission,
 filesystem Effects, and execution placement. It is an embeddable library, not
 an application frontend. The host CLI (`pvisor`) lives in
 [`pvisor-cli`](../../apps/cli/README.md). The runtime can
@@ -83,6 +85,12 @@ network namespace. Requests requiring network isolation (including deny-all)
 are rejected before workload launch, including in audit mode. Ambient or
 cooperative proxy traffic retains host network access; use the full rootless
 or VM backend for non-bypassable network controls.
+
+On Linux, `check_host_scratch` probes private launcher scratch creation for
+the current environment. Staged launches use the workload's projected roots:
+if the temporary directory is inside one of them, try `XDG_RUNTIME_DIR` and
+then `/tmp` outside those roots. This avoids creating a nested mount under
+the staged lower without allowing inherited submounts.
 
 ### Host process-group cleanup
 
@@ -2488,7 +2496,7 @@ one connection after starting the adapter; the connection is only a wakeup.
 
 - [Operation and Event](../../docs/src/zh/design/operations-events.md): operation requests, actual rewrites,
   VM/Overlay placement, execution facts and boundary observations.
-- [The PolicyVisor model](../../docs/src/zh/why/index.md)
+- [The pVisor model](../../docs/src/zh/why/index.md)
 - [Get started](../../docs/src/en/start/first-run.md)
 - [Isolation architecture](../../docs/src/zh/design/isolation.md)
 - [Gateway architecture](../../docs/src/zh/design/gateway.md)

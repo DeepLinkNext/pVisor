@@ -1,5 +1,5 @@
 ---
-description: Run an offline command, inspect staged files, selectively apply changes, and discard the rest, step by step.
+description: Run commands in one VM, inspect a container after exit and review agent edits with a staged Linux bind.
 ---
 
 <a id="your-first-run"></a>
@@ -12,17 +12,105 @@ description: Run an offline command, inspect staged files, selectively apply cha
 <a id="6-use-your-own-command"></a>
 <a id="7-after-switching-to-a-real-task"></a>
 
-# Review staged edits or run a container {#local-workflow}
+# Manage containers and review edits {#local-workflow}
 
-No FUSE or VM? Start with the [offline review exercise](../guides/ci.md#approval).
-It uses a temporary example, not a real workload or a test of isolation.
+Start with a container that has no access to your project. Then give a tool a project mount and decide which files to keep. Neither exercise needs a model account.
 
-For a real run without a model account, choose by where your tools are installed:
+- [Run commands in the same VM](#docker-style) using an Alpine image.
+- [Review writes to a Linux project mount](#docker-stage) using the same image.
+- [Use local tools without a VM](#agent-style) on Linux with FUSE, or [preview approval without launching a workload](../guides/ci.md#approval).
 
-- [Local Linux tools (`run @host`)](#agent-style): run a shell offline on the host kernel, review two files and write back just one.
-- [Tools in an image (`run IMAGE`)](#docker-style): pull an image on the host, then run it in a VM with guest networking off and no host directories mounted.
+## Container commands {#docker-style}
 
-Need a VM with your host tools? On Linux x86_64/KVM, [`run @root`](../reference/cli.md#run-host-tools) stages writes but exposes readable host files, including credentials. Use an image with only the necessary mounts if those files must stay private.
+Finish the [first container](container-quickstart.md) and [put `pvisor` on `PATH`](installation.md#shell-installer). Use Linux x86_64 with KVM or Apple Silicon macOS with Hypervisor.framework.
+
+### 1. Prepare an image {#docker-image}
+
+```bash
+pvisor pull alpine:3.20
+```
+
+The host needs registry access and cache space. If the pull fails, check connectivity and free space before continuing. This is an ordinary OCI pull. For workers that start with empty caches, compare [on-demand loading from an Image Pack](../reference/shared-image-cache.md#publish-a-local-image).
+
+### 2. Execute one command {#docker-run}
+
+```bash
+pvisor run --rm --network none alpine:3.20 echo hello
+```
+
+Expect `hello`. The guest runs offline. `--rm` removes the container after exit but leaves the image cached.
+
+### 3. Keep it running and execute tools {#docker-exec}
+
+Choose an unused name. Run these commands within ten minutes, before `sleep` exits:
+
+```bash
+pvisor run -d --name pvisor-demo --network none alpine:3.20 sleep 600
+pvisor ps
+pvisor exec pvisor-demo sh -c 'echo "inside the VM" > /tmp/result.txt'
+pvisor exec pvisor-demo cat /tmp/result.txt
+```
+
+`ps` should list `pvisor-demo`. The second `exec` prints `inside the VM` because both commands use the same running container. The file lives in the guest, not in your host project.
+
+### 4. Stop and clean up {#docker-cleanup}
+
+```bash
+pvisor stop pvisor-demo
+pvisor rm pvisor-demo
+pvisor ps -a
+```
+
+The final list should no longer contain `pvisor-demo`. If it already stopped, skip `stop`. Removing its writable layer removes `/tmp/result.txt`. [Volumes and bind mounts](../reference/cli.md#container-commands) have different lifetimes.
+
+| Problem | Next action |
+| --- | --- |
+| KVM or virtualization unavailable | Check [VM prerequisites](installation.md#docker-prerequisites), including nested virtualization on cloud VMs. |
+| Image architecture mismatch | Use a native-architecture image; CPU emulation is not provided. |
+| Name in use or `exec` cannot find the container | Check `pvisor ps -a` and the sleep deadline. Remove only containers you recognize. |
+
+### Try `:stage` with the same image on Linux {#docker-stage}
+
+Use a [current CLI](installation.md#verify-installation) with `:stage`, `review --files` and `drop -i`. Choose a fresh directory and unused name. Run each block separately in an interactive terminal and stop on unexpected results.
+
+A `:ro` bind prevents writes and `:rw` writes directly to the project. With `:stage` the tool sees both files immediately, but the project stays unchanged. Omit `--rm` to keep the proposals:
+
+```bash
+mkdir stage-demo && pvisor run --name edit --network none \
+  -v ./stage-demo:/work:stage alpine:3.20 \
+  sh -ec 'echo useful > /work/result.txt; echo temporary > /work/scratch.txt'
+```
+
+```bash
+ls -A stage-demo
+pvisor ps -a
+pvisor review edit --diff
+```
+
+Expect no output from `ls` and two additions in the diff. `CHANGES` shows stage state, not a count. `staged` can be empty; `partial` means some changes were accepted. Never assume `unknown` means empty. For `recovery_required`, inspect `pvisor review edit --history`; do not discard or remove.
+
+For a copy instead of writeback, use `pvisor export edit --path result.txt -o ./artifacts` with a new directory outside `stage-demo`. Check `artifacts/files/result.txt` before cleanup. If export fails, stop. Export leaves the proposals staged.
+
+To accept one file, stop other writers and open the picker:
+
+```bash
+pvisor apply edit --interactive --path result.txt
+```
+
+Press `d`. Press `y` only if the target is `stage-demo` and the only addition is `result.txt` containing `useful`. Otherwise press `q` and stop.
+
+```bash
+cat stage-demo/result.txt
+pvisor drop -i edit
+```
+
+Type `y` and press Enter only if you saw `useful` and only `scratch.txt` remains. Otherwise press Enter to cancel and stop. After successful discard:
+
+```bash
+pvisor rm edit && ls -A stage-demo
+```
+
+Only `result.txt` should remain. With multiple staged binds, [review each mount separately](../reference/cli.md#container-staged-binds). Continue to [cloud workers](#next-steps) or try a local script below.
 
 ## Review a local script's edits {#agent-style}
 
@@ -215,118 +303,8 @@ or refresh the ID automatically. [Resolve any recovery warning](../reference/cli
 and review again before retrying. On success, verify the project as in
 [step 4](#apply-changes), then [review the remainder](#discard-changes) separately.
 
-## Container commands {#docker-style}
-
-New to pVisor on Apple Silicon? [Run your first container](container-quickstart.md) before trying this walkthrough.
-
-In a local terminal, [install the CLI](installation.md#install-cli) and complete [VM platform setup](installation.md#docker-prerequisites). Linux x86_64 needs read/write access to `/dev/kvm`; Apple Silicon macOS needs a release package with the Hypervisor entitlement. No Docker Daemon or model account is needed, and this example mounts no host directory.
-
-### 1. Prepare an image {#docker-image}
-
-```bash
-pvisor pull alpine:3.20
-```
-
-Wait for the download to complete. First use needs registry access and enough cache space; later runs can reuse the cache. Resolve download failures by checking connectivity and disk space before starting a container.
-
-### 2. Execute one command {#docker-run}
-
-```bash
-pvisor run --rm --network none alpine:3.20 echo hello
-```
-
-Expect output containing `hello`. `--network none` disables guest networking; image download happens on the host. After exit, `--rm` removes this container while retaining the image cache.
-
-Already familiar with `exec` and `stop`? On Linux, [try a staged mount](#docker-stage) next.
-
-### 3. Keep it running and execute tools {#docker-exec}
-
-Choose an unused name. If `pvisor-demo` exists, replace it throughout the following commands:
-
-```bash
-pvisor run -d --name pvisor-demo --network none alpine:3.20 sleep 600
-pvisor ps
-pvisor exec pvisor-demo sh -c 'echo "inside the VM" > /tmp/result.txt'
-pvisor exec pvisor-demo cat /tmp/result.txt
-```
-
-`ps` should list a running `pvisor-demo`; the last command should print `inside the VM`. Both `exec` calls use the same container. The file lives in the VM's `/tmp`, outside your current host directory. `sleep 600` keeps it running for up to ten minutes; finish the remaining steps before it expires.
-
-### 4. Stop and clean up {#docker-cleanup}
-
-```bash
-pvisor stop pvisor-demo
-pvisor rm pvisor-demo
-pvisor ps -a
-```
-
-The final list should no longer contain `pvisor-demo`. If ten minutes have elapsed and it has stopped, skip `stop` and run `rm` directly. Removal clears the container's writable layer, including `/tmp/result.txt`, while keeping cached images for reuse.
-
-| Problem | Next action |
-| --- | --- |
-| KVM permissions or virtualization unavailable | Check [VM prerequisites](installation.md#docker-prerequisites); virtualized servers also need nested virtualization. |
-| Image architecture mismatch | Use a native-architecture image; CPU emulation is not provided. |
-| Name already exists | Inspect `pvisor ps -a` and choose another name; remove only containers you know belong to this demo. |
-| `exec` cannot find a running instance | Check status and name with `pvisor ps -a`, including whether the sleep deadline elapsed. |
-
-These commands manage a VM-backed image container. See the [container reference](../reference/cli.md#container-commands) for flags and volume persistence. This demo has no staged mounts, so there are no pending edits to resolve.
-
-To run several services together, try [experimental Compose](../reference/cli.md#compose).
-
-### Try `:stage` with the same image on Linux {#docker-stage}
-
-A `:rw` bind writes directly into your project; `:ro` prevents writes. With `:stage`
-the container can read and write, but you decide what to keep after exit. Use
-`--name` instead of `--rm` so the results survive for review. Use a terminal and a
-[current build](installation.md#verify-installation) supporting `:stage`, `review --files`
-and `drop -i`. Use a fresh directory and unused name. Run each block separately and stop on errors.
-
-```bash
-mkdir stage-demo && pvisor run --name edit --network none \
-  -v ./stage-demo:/work:stage alpine:3.20 \
-  sh -ec 'echo useful > /work/result.txt; echo temporary > /work/scratch.txt'
-```
-
-Check that the host directory is empty and review both additions:
-
-```bash
-ls -A stage-demo
-pvisor ps -a
-pvisor review edit --diff
-```
-
-Expect no output from `ls`. The terminal's `CHANGES` column shows stage state,
-not a file count. `staged` can be empty; `partial` means some changes were accepted.
-Never assume `unknown` means empty. For `recovery_required`, inspect
-`pvisor review edit --history` before proceeding. Do not discard or remove.
-
-Just want a copy? For staged containers, use `pvisor export edit --path result.txt -o ./artifacts`
-instead of `cp`. Check `artifacts/files/result.txt` in the new directory. Export
-does not clear staged changes. To write back to the project instead:
-
-```bash
-pvisor apply edit --interactive --path result.txt
-```
-
-Press `d`. Press `y` only if the target is `stage-demo` and the only addition
-is `result.txt` containing `useful`. Check the host and remaining proposals:
-
-```bash
-cat stage-demo/result.txt
-pvisor drop -i edit
-```
-
-Type `y` and press Enter only if you saw `useful` and only `scratch.txt` remains.
-Otherwise press Enter to cancel and stop. After successful discard, release the name:
-
-```bash
-pvisor rm edit && ls -A stage-demo
-```
-
-Only `result.txt` should remain. With multiple staged binds, [review each mount separately](../reference/cli.md#container-staged-binds).
-
 ## Next steps {#next-steps}
 
-After the offline demo, [connect the agent or script you already use](../guides/agents/index.md). Try one small task in your own project: review the diff, then apply the files you want or discard the stage. Use the [review and apply guide](../guides/review-apply.md) if you need to handle conflicts.
-
-If you started with an image container, try the [VM tool execution example](infrastructure.md) to collect structured results in a caller script. Look up flags, container selection, and storage rules in the [CLI reference](../reference/cli.md).
+- [Run agent tools in a VM](infrastructure.md) and return results to an evaluator or CI worker.
+- [Connect a coding agent](../guides/agents/index.md) and [handle conflicting edits](../guides/review-apply.md).
+- [Run services together with experimental Compose](../reference/cli.md#compose) or [compare execution modes](../guides/executors/index.md) before exposing host tools.

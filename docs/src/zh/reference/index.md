@@ -1,8 +1,18 @@
 # 命令与场景参考
 
-用 `run` 启动容器，用 `ps -a` 找到已退出的容器，用 `review` 查看暂存改动。Linux 上，镜像容器可用 [`:stage` 挂载项目](cli.md#container-staged-binds)，本机工具可用 `@host`。
+用 `pvisor run IMAGE` 启动 VM 隔离的容器。根据任务需要保留的内容选择命令：
+
+| 目标 | 命令与规则 |
+| --- | --- |
+| 执行一次性任务 | [`run --rm`、镜像与网络选项](cli.md#container-commands) |
+| 复用运行中的 VM | [`run -d`、`exec`、`logs`、`stop`、`rm`](../start/first-run.md#docker-exec) |
+| 查找已停止的容器 | [`ps -a`、名称和 ID](sessions.md) |
+| 按需获取镜像内容 | [`image pull --from` 和 Image Pack 来源](shared-image-cache.md#publish-a-local-image) |
+| 选择写回项目的改动 | [Linux `:stage` 挂载](cli.md#container-staged-binds)、[`review`、`apply` 和 `drop`](../guides/review-apply.md) |
 
 ## 从运行到接受文件
+
+Linux 上的本机工具可用 `@host` 暂存写入，**不启动 VM**。在新目录里逐条执行以下命令，写回前先核对文件和目标。
 
 ```bash
 pvisor run --name report-demo --network none @host sh -c 'printf proposal > report.txt'

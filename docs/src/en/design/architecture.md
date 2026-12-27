@@ -1,6 +1,8 @@
 # Core architecture
 
-pVisor organizes Agent CLIs, scripts and automation commands into manageable Sessions: it resolves policy and execution boundaries before launch, manages file, network and machine resources during execution, and retains reviewable results afterward. Operations describe requests; Events describe facts observed while processing them.
+When a worker starts an OCI image with `pvisor run`, the guest kernel executes the tool while the host supplies image data, memory and virtual devices. Separate containers can reuse read-only content without sharing their kernels. A staged bind adds a separate decision about which file changes reach the project.
+
+Internally, Sessions organize execution state. Operations describe requests; Events describe facts observed while processing them. Native host tasks can use the same review machinery without a guest kernel.
 
 There are two responsibilities: **core provides definitions; pvisor provides implementation.** External callers submit execution requests, control execution through a run handle and observe progress and results through Events.
 

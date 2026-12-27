@@ -1,6 +1,6 @@
 # Native OCI containers
 
-The container executor runs the userspace of an OCI image on the Linux host kernel. It calls `runc` or `crun` directly and does not need Docker or Podman.
+For VM isolation, use [`pvisor run IMAGE`](../../start/first-run.md#docker-style). This page covers a different path: the native `spawn --executor container` executor calls `runc` or `crun` directly and runs OCI userspace on the Linux **host kernel**. It does not need Docker or Podman.
 
 ```bash
 pvisor spawn --executor container \

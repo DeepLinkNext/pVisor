@@ -1,15 +1,15 @@
 ---
 template: home.html
-title: A container runtime optimized for agent workloads
-description: Run image containers in separate Linux VMs, share memory across VMs and review staged file changes by container name.
+title: Containers for AI agents and cloud workloads
+description: A lightweight container runtime for AI agents and cloud workloads, combining Docker simplicity with VM isolation.
 hide:
   - navigation
   - toc
 ---
-## A container runtime optimized for agent workloads
+## A lightweight container runtime for AI agents and cloud workloads, combining Docker simplicity with VM isolation.
 
-Run containers with familiar Docker CLI commands. On Linux, add `:stage` to a project mount, then use the container name to review edits and keep selected files.
+Start an OCI image with `run`. pVisor creates a VM for that container. Use `exec` to run tests inside it and `logs` to see what the main process printed. You don't need a Docker daemon.
 
-- [Stronger isolation](security/executor-boundaries.md): Each image-based container has its own Linux kernel, keeping the agent's tools separate from host processes and other containers.
-- [Lower memory use](benchmarks/vm-memory/index.md): With page sharing enabled, VMs running the same tools can use one copy of identical pages.
-- [Faster tool startup](benchmarks/lazy-image-startup.md): Lazy images load content on demand, so an agent can start a tool before the whole image downloads.
+- With a published Image Pack, a new worker can [fetch chunks as tools read them](benchmarks/lazy-image-startup.md) without waiting for a full pull.
+- If several VMs load the same libraries, you can [share identical memory pages](benchmarks/vm-memory/index.md).
+- On Linux, mount your project with `:stage`. After the agent runs its tests, [choose which edits to keep](start/first-run.md#docker-stage).

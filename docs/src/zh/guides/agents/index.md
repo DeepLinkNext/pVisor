@@ -1,10 +1,12 @@
 ---
-description: 用原生任务命令接入现有 Agent，配置凭据和网络，审查并选择性接收结果。
+description: 在独立 VM 中运行 Agent 工具、委派单条命令，或为本机 CLI Agent 配置凭据和网络权限。
 ---
 
 # 接入你的 Agent
 
-先选要交给 pVisor 运行的进程：
+Agent 可以继续在 IDE 里工作，把测试放进独立 VM 执行。传递凭据前，先确定哪些进程需要隔离：
+
+- **工具已装在 OCI 镜像内**：[在容器里运行测试命令](../../start/first-run.md#docker-style)，只挂载必要的输入。Linux 上需要工具修改文件但不直接写回项目时，[使用 `:stage`](../../start/first-run.md#docker-stage)。并行任务请[分别准备工作区](../parallel-agents.md)。
 
 - **严格离线的本地脚本**：用 [Linux `run @host`](../../start/first-run.md#agent-style)，或保留[原生脚本示例](custom-scripts.md)中的 `--overlaynet-deny-all`。单用 `--safe` 连 Shell 都可能获得联网权限。
 - **已有 IDE 或 Agent 会话**：把个别命令交给 pVisor，或使用 [Pi、DSH 和 Codex 任务插件](plugins.md)。只有交给 pVisor 的任务受其控制，IDE 和内置工具仍使用原有权限。

@@ -2,10 +2,12 @@
 
 <span id="should-you-use-pvisor"></span>
 
-Use pVisor for local controlled execution, reviewable changes, or SDK-driven local VM sandboxes. Choose by the interface you need:
+Consider pVisor when your tools already ship as OCI images and each job needs a separate kernel. Check how you invoke Docker and where your workloads spend time:
 
-- **Review workspace changes before merging:** use native task staging, conflict checks and selective apply.
-- **Reuse Docker command scripts:** check the experimental CLI subset and per-container VM differences.
+- **Docker scripts:** check the [CLI subset](../reference/cli.md#container-commands). A workflow that needs the Docker socket cannot migrate by replacing the executable alone.
+- **Short jobs on fresh workers:** compare [cold and warm starts](../benchmarks/lazy-image-startup.md). On-demand loading needs a published Image Pack. Cached tools can start faster with Docker.
+- **Parallel jobs:** measure [memory sharing](../benchmarks/vm-memory/index.md) with representative data and compare throughput at a fixed resource budget.
+- **Coding agents:** use [Linux staged binds](../start/first-run.md#docker-stage) to review project edits before accepting them.
 - **Reuse OpenSandbox/E2B SDK applications:** check the daemon's tested core profile, Linux/KVM prerequisites and unsupported APIs.
 - **Require a managed cloud service or hostile multi-tenant assurance:** assess service operations, security audits and isolation separately; the local interfaces do not provide those guarantees.
 

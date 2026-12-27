@@ -1,5 +1,13 @@
 # pVisor application frontends
 
+Start with [`pvisor run IMAGE`](../../docs/src/en/start/container-quickstart.md)
+for an OCI container in its own VM. The [Docker-style CLI](#docker-command-profile-experimental)
+manages that VM by container name. Linux `:stage` binds add reviewable edits;
+`run @host` is a separate, host-kernel path for offline tools. For CI and
+evaluation workers, see the [integration matrix](../../docs/src/en/guides/infrastructure/integration.md).
+
+## Frontend implementation
+
 Implementation guards scan every Rust source recursively and exempt only the
 crate-root `api.rs` and `lib.rs`. Negative fixtures verify that nested files
 with those names and newly added adapters cannot add public inherent methods.
@@ -28,12 +36,12 @@ and create an empty VM. It does not change installation or device permissions.
 
 `pvisor doctor --json` writes one schema-1 object (`operation: "doctor"`,
 `cli_version`, `platform`, `architecture`, `scope`, `checks`, `host_checks_passed`,
-`vm`, `next_steps`). `host_checks_passed` requires all four local checks to be
+`vm`, `next_steps`). `host_checks_passed` requires all five local checks to be
 available; it is independent of VM firmware and does not certify a launch. Exit `0`
 means the report was written, not that a launch will succeed. Output errors
 return `1`, invalid operands `2` and unknown options `125`.
 
-- `checks` maps `owner_executable`, `fuse`, `filesystem_namespaces` and
+- `checks` maps `owner_executable`, `sandbox_scratch`, `fuse`, `filesystem_namespaces` and
   `network_namespaces` to `status` and `reason`. `available` applies only to
   the stated check; `unavailable` records a failed prerequisite, `unknown`
   an inconclusive or skipped probe, and `unsupported` a platform mismatch.
@@ -235,6 +243,11 @@ back with `--approved` and exactly the same source, scope and selection.
 This binds the selected entries and required dependencies, not just the
 inventory. The picker uses the same binding. These IDs detect drift; they
 do not authenticate the approver. See the [offline exercise](../../examples/pvisor/02-changeset-management/README.md).
+
+For non-interactive preview or execution, `--require-changes` turns an
+empty explicit selection into `blocked` (exit 3) without writing. It requires
+at least one match overall, not one per path. Check `selected` and `required`
+for stricter policies. Without the option, empty selections remain successful.
 
 Text dry runs print a copyable `--approved` command for a ready selection
 with shell-safe arguments. A skipped or truncated `--diff` suppresses the

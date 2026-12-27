@@ -1,8 +1,18 @@
 # Commands and scenarios
 
-Use `run` to start a container, `ps -a` to find it after exit and `review` to inspect staged edits. On Linux, [mount a project with `:stage`](cli.md#container-staged-binds) for an image container or use `@host` for local tools.
+Start with `pvisor run IMAGE` for a VM-backed container. Choose the command by what you need to keep:
+
+| Goal | Commands and contracts |
+| --- | --- |
+| Run a disposable job | [`run --rm`, image and network options](cli.md#container-commands) |
+| Reuse a running VM | [`run -d`, `exec`, `logs`, `stop`, `rm`](../start/first-run.md#docker-exec) |
+| Identify a stopped container | [`ps -a`, names and IDs](sessions.md) |
+| Fetch image content on demand | [`image pull --from` and Image Pack sources](shared-image-cache.md#publish-a-local-image) |
+| Decide which edits reach the project | [Linux `:stage` binds](cli.md#container-staged-binds), [`review`, `apply` and `drop`](../guides/review-apply.md) |
 
 ## From try to file acceptance
+
+For a local tool on Linux, `@host` stages writes **without a VM**. In a fresh directory, run the following steps separately. Check the proposed file and target before applying.
 
 ```bash
 pvisor run --name report-demo --network none @host sh -c 'printf proposal > report.txt'

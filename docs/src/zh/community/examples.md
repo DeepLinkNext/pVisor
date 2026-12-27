@@ -1,8 +1,7 @@
 # 复现 Run 生命周期
 
-[`examples/`](https://github.com/DeepLinkNext/pVisor/tree/main/examples)
-按 pVisor CLI 组织。每个 `run.sh` 管理自己的 `.work/`，并报告持久输出。
-它们按文档顺序覆盖：先执行，再治理 Effect。
+需要 VM 示例时，先试[镜像容器](../start/container-quickstart.md)或[评测任务](../start/infrastructure.md)。
+下列 [`examples/`](https://github.com/DeepLinkNext/pVisor/tree/main/examples) 脚本分别验证文件、网络和模型调用行为。每个 `run.sh` 管理自己的 `.work/` 目录，并报告保留的产物。
 
 ```bash
 mise run examples

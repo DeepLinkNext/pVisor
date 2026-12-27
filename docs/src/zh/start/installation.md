@@ -1,13 +1,12 @@
 ---
-description: 安装 pVisor，并为容器示例准备 VM 支持，或为本机 Agent 任务准备文件暂存支持。
+description: 在 Linux 或 Apple Silicon macOS 上安装 pVisor CLI，检查镜像容器所需的虚拟化支持。
 ---
 
 # 安装指南
 
-先选要试用的任务，再准备环境：
+要在独立 VM 中运行 OCI 镜像，先[安装 CLI](#install-cli)，再[检查虚拟化支持](#docker-prerequisites)。首次运行时由宿主下载镜像。无需 Docker 或模型账号。
 
-- **审查暂存改动**：[检查 CLI](#verify-installation) 或[从源码构建](#nightly-source)，再准备 [Host 文件暂存](#local-prerequisites)。离线演示使用本机 Shell，无需 VM 镜像或模型账号。
-- **运行容器**：[安装 CLI](#install-cli)并准备 [VM 支持](#docker-prerequisites)。首次运行会下载镜像。
+在 Linux 上审查 Agent 的改动，可在同一台 VM 里[用 `:stage` 挂载项目](first-run.md#docker-stage)。如果工具已经装在 Linux 本机，且允许共用宿主内核，则改为[核对构建](#verify-installation)并准备 [Host 文件暂存](#local-prerequisites)。
 
 发布包支持 Linux x86_64 和 Apple Silicon macOS。Python 安装需要 3.10+，无需 Rust 工具链或 Docker Daemon。
 
@@ -125,6 +124,7 @@ pvisor run --help
 pvisor review --help
 pvisor apply --help
 pvisor drop --help
+pvisor rm --help
 ```
 
 先核对 CLI 路径。按上面的 pip 命令安装后，路径应为 `$HOME/.venvs/pvisor/bin/pvisor`。
@@ -135,6 +135,7 @@ pvisor drop --help
 `--name` 和 `--network`，`review` 中有 `--diff` 和 `--files`，`apply` 中有 `--interactive`
 和 `--path`，`drop` 中有 `--interactive` 和 `--reviewed` 以便按审查结果清理。
 [可选的自动化](first-run.md#automation)还需要 `apply` 支持 `--reviewed` 和 `--approved`。
+CI 指南要求 `apply` 支持 `--require-changes`；一步清理前台任务要求 `rm` 支持 `--interactive`。
 
 所有安装渠道（包括 Nightly）都要检查。若有所需选项缺失，
 请[构建包含该选项的版本](#nightly-source)并重新检查，或改用镜像示例。

@@ -1,6 +1,12 @@
 # Image and memory optimization
 
-A lazy image only needs to supply the content a tool reads to start. A tool that scans the whole image still has to perform those reads. Once tools are running, memory becomes a separate question: VMs that load the same library can share identical pages when page sharing is enabled. Distinct data that goes unused for long periods may be a better candidate for cold compression.
+Image loading changes how long a new worker waits. Memory sharing changes how much RAM a group of running VMs needs. You can use either independently.
+
+| Observation | Try | Check the trade-off |
+| --- | --- | --- |
+| A short command waits for a large image | Import a [published Image Pack](../reference/shared-image-cache.md#publish-a-local-image) with `pvisor image pull --from`. | A full scan still reads the whole image. Compare [cold and cached runs](../benchmarks/lazy-image-startup.md). |
+| Several VMs load the same libraries | Opt into the shared pool with `pvisor run -M` on supported hosts. | Writes separate shared pages. Compare [group PSS and readback time](../benchmarks/vm-memory/index.md), and assess cross-workload sharing risks. |
+| A VM waits for the next model response | Consider [idle memory offload](lifecycle.md) where supported. | Measure how long it takes to resume useful work. |
 
 ## The Host manages content; the guest executes tasks {#resource-layers}
 

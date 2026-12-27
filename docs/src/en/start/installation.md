@@ -1,13 +1,12 @@
 ---
-description: Install pVisor and prepare VM support for the container example or file staging for a local agent task.
+description: Install the pVisor CLI on Linux or Apple Silicon macOS and check VM support for image containers.
 ---
 
 # Installation
 
-Choose a task before preparing your machine:
+To run an OCI image in its own VM, [install the CLI](#install-cli) and [check virtualization](#docker-prerequisites). The host downloads the image on first use. You don't need Docker or a model account.
 
-- **Review staged edits:** [check your CLI](#verify-installation) or [build from source](#nightly-source), then prepare [Host file staging](#local-prerequisites). The offline demo uses your shell, not a VM image or model account.
-- **Run a container:** [install the CLI](#install-cli) and prepare [VM support](#docker-prerequisites). The first run downloads an image.
+For Linux agent edits, [mount the project with `:stage`](first-run.md#docker-stage) inside that VM. If you need tools already installed on Linux and can share the host kernel, [check your build](#verify-installation) and prepare [Host staging](#local-prerequisites) instead.
 
 Release packages support Linux x86_64 and Apple Silicon macOS. Python installation needs 3.10+; no Rust toolchain or Docker Daemon is needed.
 
@@ -129,6 +128,7 @@ pvisor run --help
 pvisor review --help
 pvisor apply --help
 pvisor drop --help
+pvisor rm --help
 ```
 
 Check the path first. For the pip commands above, expect
@@ -140,7 +140,8 @@ For the image example, check that `run` accepts an image. For the Linux
 staged demo, look for `@host`, `--name` and `--network` in `run`, `--diff`
 and `--files` in `review`, `--interactive` and `--path` in `apply`, and `--interactive` and `--reviewed` in
 `drop` for guarded cleanup. The [optional automation](first-run.md#automation)
-also needs `--reviewed` and `--approved` in `apply`.
+also needs `--reviewed` and `--approved` in `apply`. The CI guide uses
+`apply --require-changes`; combined foreground cleanup uses `rm --interactive`.
 
 Check every channel, including nightly. If a required option is missing, [build a revision that
 includes it](#nightly-source) and recheck, or use the image example.

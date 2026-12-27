@@ -1,6 +1,8 @@
 # 共享镜像缓存与存储后端
 
-用 `pvisor push` 分发本地镜像，用 Rust 缓存客户端查询不可变镜像中的文件。`pvisor daemon start --cache-server` 为 VM 客户端准备 OCI 镜像，并将索引和内容写入本地镜像包池。文件查询使用固定的 `image_handle`，不会访问 OCI registry。
+普通 `pvisor pull` 会下载 OCI 镜像。若希望新节点不必等所有文件下载完就能启动，先[发布 Image Pack](#publish-a-local-image)，再用 `pvisor image pull --from` 导入固定来源。读取尚未缓存的数据时，节点仍需能访问来源。
+
+使用缓存服务时，`pvisor daemon start --cache-server` 为 VM 客户端准备 OCI 镜像，并将索引和内容写入本地镜像包池。Rust 客户端按固定的 `image_handle` 查询文件，不会访问 OCI registry。
 
 ## 本地镜像目录 {#local-image-store}
 
