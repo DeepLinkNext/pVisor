@@ -114,7 +114,11 @@ fn clap_requires_destination_and_exclusive_explicit_selection_before_io() {
 fn spawn_help_describes_static_policies_and_plain_stdio() {
     let root = tempfile::tempdir().unwrap();
     let text = help(root.path(), &["spawn", "--help"]);
+    assert!(help(root.path(), &["--help"]).contains("planned for retirement"));
+    assert_eq!(text, help(root.path(), &["help", "spawn"]));
     for option in [
+        "Planned for retirement",
+        "Prefer pvisor run",
         "--safe",
         "--stdio",
         "PATH-GLOB:deny|warn",
@@ -136,13 +140,13 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
     for (command, digest) in [
         (
             "run",
-            // Includes @root network defaults, host visibility and writeback boundaries.
-            "ebf2e8cc14fdc7500654827508f28179f61d3c07b29fc117e257bfe3efcaf43c",
+            // Includes per-target network defaults, host visibility and writeback boundaries.
+            "a64e1ebe36ad7b8fdf5f032195b0d0d12f806bdd2e3c888b2835676afed9c8f9",
         ),
         (
             "spawn",
             // Includes explicit executor selection, listener defaults and the stage completion limit.
-            "b39fb0a24b4bc53d983d1e756410e9573de1daccc1c8cd3521b65455c357b2de",
+            "3cffe17623cd47946c4b9cf71d972687478f50d64a3fa9a7c10a146a5572d9d3",
         ),
     ] {
         let text = help(root.path(), &[command, "--help"]);

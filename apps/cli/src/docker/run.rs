@@ -22,6 +22,7 @@ pub(super) fn start(args: Run, features: Vec<pvisor::features::Feature>) -> anyh
 }
 
 fn start_image(args: Run) -> anyhow::Result<i32> {
+    args.foreground.reject_for_image()?;
     let labels = query::labels(&args.labels)?;
     let stop_signal = args
         .stop_signal

@@ -143,7 +143,7 @@ pvisor rm edit
 pVisor 也为 Agent 推理、评测和 RL 后训练提供执行环境。资源共享和空闲内存回收用于管理机器容量，
 执行记录和暂存改动用于检查结果。具体能力取决于接口、执行器和平台。
 
-- 自定义任务：`pvisor spawn` 提供 Host 和 VM 高级选项。`--executor container` 将原生 OCI 执行转发给 `runc` 或 `crun`。
+- 现有实验：`pvisor spawn` **计划退役**，尚未设定移除日期。已有脚本可继续使用；新工作负载优先用 `pvisor run`，迁移前请核对[参数兼容范围](docs/src/zh/reference/cli.md#spawn-migration)。
 - Agent 插件：[Pi、DSH 和 Codex 任务适配器](docs/src/zh/guides/agents/plugins.md)沿用原生 `spawn → review → apply/drop`；不接管 Agent 内置工具。
 - 嵌入式运行时：集成 [Rust runtime](crates/pvisor/README.md)。
 - 平台 API：使用[本地 daemon](apps/cli/DAEMON.md)接入 Linux/KVM 上部分 OpenSandbox/E2B SDK profile，或使用 [containerd shim](apps/shim/README.md)。

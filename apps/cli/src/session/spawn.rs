@@ -41,6 +41,7 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
     let result_file = args.result_file.take();
     apply_run_options(&mut config, args)?;
     normalize_filesystem_config(&mut config)?;
+    let offline_host = container.is_some() && config.run.executor == RunExecutorKind::Host;
     // Legacy --name is a repeatable Agent label, not a container reservation.
     let container = container.or_else(|| {
         let staged_host = config.run.executor == RunExecutorKind::Host
@@ -52,7 +53,7 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
         })
     });
     if config.run.profile == pvisor_core::RunProfile::Safe {
-        warn_safe_preset(&config, explicit_grants);
+        warn_safe_preset(&config, explicit_grants, offline_host);
     }
     pvisor::startup_mark_run("cli.config_ready", &run_id);
     if stage_launch.is_some() {
@@ -64,6 +65,7 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
         Launch::Fresh(LaunchOptions {
             stage: stage_launch,
             container,
+            offline_host,
             result_file,
             agent_defaults,
         }),
@@ -107,6 +109,7 @@ fn configure_root(config: &mut RunConfig, run_id: &str) {
 pub(super) struct LaunchOptions {
     stage: Option<StageLaunch>,
     container: Option<ContainerLaunch>,
+    offline_host: bool,
     result_file: Option<PathBuf>,
     agent_defaults: bool,
 }
@@ -142,6 +145,17 @@ pub(super) async fn execute_config(
     // policy defaults. Overlay bases can select a workspace different from cwd.
     let workspace = resolve_execution_workspace(&config, whole_root)?;
     policy_source.load_defaults(&mut config, &workspace, personal_config_root().as_deref())?;
+    // Scoped capabilities select cooperative proxying instead of a private namespace.
+    if options.offline_host {
+        anyhow::ensure!(
+            config
+                .policies
+                .scopes()
+                .into_iter()
+                .all(|(_, layer)| layer.network.is_none()),
+            "@host --network none conflicts with scoped network policy"
+        );
+    }
     reject_ask_config(&config)?;
     if config.run.executor == RunExecutorKind::Vm {
         config.vm.memory_pool = config
@@ -404,6 +418,23 @@ fn report_result(
     Ok(super::exit_code(result.state, result.exit_code))
 }
 
+fn launch_summary(config: &RunConfig, overlay_enabled: bool) -> String {
+    let staging = if overlay_enabled {
+        "staged workspace"
+    } else {
+        "workspace writes are direct"
+    };
+    let network = match (config.run.executor, config.overlaynet.mode) {
+        (RunExecutorKind::Vm, OverlayNetMode::Off) => "offline (no guest NIC)".to_owned(),
+        (_, OverlayNetMode::Off) => "OverlayNet off".to_owned(),
+        (_, mode) => format!("{mode:?}, policy={:?}", config.overlaynet.policy),
+    };
+    format!(
+        "pVisor launch request: profile={:?}, filesystem={:?}, {staging}, network={network}",
+        config.run.profile, config.filesystem
+    )
+}
+
 fn report_boundaries(
     config: &RunConfig,
     workspace: &Path,
@@ -414,33 +445,7 @@ fn report_boundaries(
     let filesystem_isolated = config.filesystem == FilesystemMode::Sandbox;
     let network_namespace_required = config.run.executor == RunExecutorKind::Host
         && config.overlaynet.policy == OverlayNetPolicy::Deny;
-    let network_boundary = if config.run.executor == RunExecutorKind::Vm
-        && config.overlaynet.mode == OverlayNetMode::Auto
-    {
-        "non-bypassable smoltcp IPv4 TCP/DNS"
-    } else if cfg!(any(target_os = "linux", target_os = "macos"))
-        && config.run.executor == RunExecutorKind::Host
-        && config.overlaynet.policy == OverlayNetPolicy::Deny
-    {
-        if cfg!(target_os = "linux") {
-            "private deny-all network namespace"
-        } else {
-            "Seatbelt deny-all socket policy"
-        }
-    } else {
-        "cooperative network review"
-    };
-    let filesystem_boundary = if filesystem_isolated {
-        "restricted filesystem access"
-    } else {
-        "host filesystem access"
-    };
-    let staging = if overlay_enabled {
-        "staged workspace"
-    } else {
-        "workspace writes are direct"
-    };
-    run_log!("pVisor safe profile: {filesystem_boundary} + {staging} + {network_boundary}");
+    run_log!("{}", launch_summary(config, overlay_enabled));
     run_log!("workspace: {}", workspace.display());
     run_log!("Task storage: {}", storage.display());
     match config.run.executor {
@@ -480,6 +485,9 @@ fn report_boundaries(
         RunExecutorKind::Container => run_log!(
             "boundary: OCI container process; direct sockets remain outside proxy enforcement"
         ),
+        RunExecutorKind::Vm if config.overlaynet.mode == OverlayNetMode::Off => {
+            run_log!("boundary: pvisor-vm Linux guest without a network interface")
+        }
         RunExecutorKind::Vm => {
             run_log!(
                 "boundary: pvisor-vm Linux guest (KVM on Linux, HVF on macOS); virtio-net is owned by pVisor smoltcp and Gateway capture uses a virtual guest route"
@@ -508,7 +516,7 @@ fn host_executor(
                     }
                     Err(error) => {
                         run_log!(
-                            "pVisor safe-best-effort: rootless launcher unavailable ({error}); falling back to host process"
+                            "pVisor best-effort: rootless launcher unavailable ({error}); falling back to host process"
                         );
                         ProcessExecutor::default()
                     }
@@ -522,7 +530,7 @@ fn host_executor(
                     Ok(executor) => executor,
                     Err(error) => {
                         run_log!(
-                            "pVisor safe-best-effort: Landlock launcher unavailable ({error}); falling back to host process"
+                            "pVisor best-effort: Landlock launcher unavailable ({error}); falling back to host process"
                         );
                         ProcessExecutor::default()
                     }
@@ -531,7 +539,7 @@ fn host_executor(
                 bail!("required sandbox unavailable: Linux rootless namespaces must be enabled");
             } else {
                 run_log!(
-                    "pVisor safe-best-effort: user/mount/PID namespaces unavailable; falling back to host process"
+                    "pVisor best-effort: user/mount/PID namespaces unavailable; falling back to host process"
                 );
                 ProcessExecutor::default()
             }
@@ -546,7 +554,7 @@ fn host_executor(
                 }
                 Err(error) => {
                     run_log!(
-                        "pVisor safe-best-effort: Seatbelt unavailable ({error}); falling back to host process"
+                        "pVisor best-effort: Seatbelt unavailable ({error}); falling back to host process"
                     );
                     ProcessExecutor::default()
                 }
@@ -631,22 +639,70 @@ mod tests {
     }
 
     #[test]
-    fn host_target_pins_the_safe_host_and_honors_model_configuration() {
+    fn launch_summary_distinguishes_profile_staging_and_network() {
         let mut config = RunConfig::default();
+        apply_run_options(
+            &mut config,
+            preset_args(&["--overlaynet", "off", "--", "sh"]),
+        )
+        .unwrap();
+        let direct = launch_summary(&config, false);
+        assert!(direct.contains("profile=Default"));
+        assert!(direct.contains("workspace writes are direct"));
+        assert!(direct.contains("network=OverlayNet off"));
+
         config.run.executor = RunExecutorKind::Vm;
-        config.gateway.mode = pvisor::GatewayMode::Capture;
-        let request = RunArgs::safe_host(vec!["claude".into()], None, false, false);
-        apply_run_options(&mut config, request).unwrap();
-        assert_eq!(config.run.executor, RunExecutorKind::Host);
-        assert_eq!(config.run.profile, pvisor_core::RunProfile::Safe);
-        assert_eq!(config.filesystem, FilesystemMode::Sandbox);
-        assert!(config.overlayfs.is_some());
-        assert_eq!(config.gateway.mode, pvisor::GatewayMode::Capture);
-        let offline = RunArgs::safe_host(vec!["claude".into()], None, true, false);
-        apply_run_options(&mut config, offline).unwrap();
-        assert_eq!(config.overlaynet.policy, OverlayNetPolicy::Deny);
-        assert_eq!(config.gateway.mode, pvisor::GatewayMode::Off);
-        assert!(config.overlaynet.rules.is_empty());
+        let offline = launch_summary(&config, true);
+        assert!(offline.contains("profile=Default"));
+        assert!(offline.contains("staged workspace"));
+        assert!(offline.contains("network=offline (no guest NIC)"));
+
+        let mut config = RunConfig::default();
+        let host = RunArgs::safe_host(vec!["sh".into()], None, false);
+        apply_run_options(&mut config, host).unwrap();
+        let host = launch_summary(&config, true);
+        assert!(host.contains("profile=Safe"));
+        assert!(host.contains("policy=Deny"));
+    }
+
+    #[test]
+    fn host_target_pins_the_safe_host_and_disables_model_networking() {
+        for program in ["claude", "bash", "true"] {
+            let mut config = RunConfig::default();
+            config.run.executor = RunExecutorKind::Vm;
+            config.gateway.mode = pvisor::GatewayMode::Capture;
+            let request = RunArgs::safe_host(vec![program.into()], None, false);
+            apply_run_options(&mut config, request).unwrap();
+            assert_eq!(config.run.executor, RunExecutorKind::Host);
+            assert_eq!(config.run.profile, pvisor_core::RunProfile::Safe);
+            assert_eq!(config.filesystem, FilesystemMode::Sandbox);
+            assert!(config.overlayfs.is_some());
+            assert_eq!(config.overlaynet.policy, OverlayNetPolicy::Deny);
+            assert_eq!(config.gateway.mode, pvisor::GatewayMode::Off);
+            assert!(config.overlaynet.rules.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_host_rejects_scoped_network_before_launch() {
+        let mut config = RunConfig::default();
+        config.policies.workspace.network = Some(Default::default());
+        apply_run_options(
+            &mut config,
+            RunArgs::safe_host(vec!["true".into()], None, false),
+        )
+        .unwrap();
+        let error = execute_config(
+            config,
+            "offline-host".into(),
+            Launch::Fresh(LaunchOptions {
+                offline_host: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("--network none conflicts"));
     }
 
     #[test]

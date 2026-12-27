@@ -240,6 +240,24 @@ fn empty_command_separator_never_opens_a_shell() {
 }
 
 #[test]
+fn foreground_only_options_fail_before_image_lookup() {
+    let fixture = Fixture::new();
+    for option in [
+        "--timeout=10s",
+        "--no-agent-defaults",
+        "--result-file=out.json",
+    ] {
+        for prefix in [&["run"][..], &["container", "run"]] {
+            let output = fixture.run(fixture.command().args(prefix).args([option, "alpine"]));
+            assert_eq!(output.status.code(), Some(125), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("requires @host or @root"), "{stderr}");
+            fixture.assert_inert();
+        }
+    }
+}
+
+#[test]
 fn container_features_are_limited_to_root_and_never_start_other_targets() {
     let fixture = Fixture::new();
     for args in [
@@ -267,6 +285,10 @@ fn invalid_options_and_resource_boundaries_have_no_side_effects() {
         vec!["--cpus", "0"],
         vec!["--cpus", "9"],
         vec!["--cpus", "1.5"],
+        vec!["--timeout", "bad"],
+        vec!["--timeout", "18446744073709551615h"],
+        vec!["--memory", "15MiB"],
+        vec!["--memory", "18446744073709551615GiB"],
         vec!["-m", "15m"],
         vec!["-m", "bogus"],
         vec!["--network", "host"],
@@ -586,6 +608,10 @@ fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_proj
             .command()
             .args([
                 "run",
+                "--timeout",
+                "30s",
+                "--result-file",
+                "../run-result.json",
                 "-v",
                 "../my changes:/:stage",
                 "@root",
@@ -598,6 +624,9 @@ fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_proj
         Duration::from_secs(45),
     );
     assert_eq!(run.status.code(), Some(7), "{run:?}");
+    let result: pvisor_core::RunResult =
+        serde_json::from_slice(&fs::read(fixture.path("run-result.json")).unwrap()).unwrap();
+    assert_eq!(result.exit_code, Some(7));
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
         stderr.contains(&format!("pvisor review '{}' --diff", stage.display())),
@@ -612,6 +641,7 @@ fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_proj
             .as_str()
             .unwrap()
             .to_owned();
+    assert_eq!(result.run_id.as_str(), id);
     assert!(stderr.contains(&format!("pvisor review {id} --diff")));
     assert!(stderr.contains(&format!("pvisor apply {id}")));
     assert!(stderr.contains(&format!("pvisor drop {id}")));

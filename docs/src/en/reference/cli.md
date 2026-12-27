@@ -1,6 +1,6 @@
 # `pvisor` command reference
 
-Start a container with `pvisor run`. Use its name or ID to check the result and review staged changes. On Unix, `spawn` is an advanced entry point for tasks that need custom execution settings.
+Start a container with `pvisor run`. Use its name or ID to check the result and review staged changes. The legacy Unix command [`spawn` is planned for retirement](#spawn-migration).
 
 | Goal | Launch command | Where writes go |
 | --- | --- | --- |
@@ -37,6 +37,28 @@ pvisor help apply
 Help, version and feature queries emit no startup logs. Execution commands emit
 `process.entry` and `cli.parsed` only after command parsing. These markers do
 not measure the complete process-entry or argument-parsing overhead.
+
+## Migrating experiments from `spawn` {#spawn-migration}
+
+Existing experiments, plugins and replay can keep using `spawn`. No removal date is set. The notice appears in help, without adding warnings to experiment output. For new workloads, use `run` or `container run` and put options **before** the target.
+
+| Option | Supported targets | Behavior |
+| --- | --- | --- |
+| `--cpu N` | Image, `@root` | Alias for `--cpus N`. Use one spelling and a whole vCPU count. |
+| `--memory SIZE` | Image, `@root` | Accepts `KiB`, `MiB`, `GiB` as well as Docker sizes. Prefer `MiB` or `GiB` when migrating: `run` treats `MB` and `GB` as binary units, `spawn` as decimal. |
+| `--timeout DURATION` | `@host`, `@root` | Workload deadline, distinct from `--stop-timeout`. Use `ms`, `s`, `m` or `h`; bare numbers mean milliseconds. |
+| `--result-file FILE` | `@host`, `@root` | Writes the final `RunResult` JSON directly on the host, outside task storage, even for a nonzero workload exit. This file is not staged. |
+| `--no-agent-defaults` | `@host`, `@root` | Skip personal Agent configuration and presets. Already enabled on `@root`. Use `--network none` to explicitly disable egress. |
+
+For a Linux x86_64/KVM experiment that needs host tools in an offline VM, choose an unused name and result path:
+
+```bash
+pvisor run --name trial --cpu 2 --memory 512MiB --timeout 30s \
+  --result-file ../trial-result.json @root /bin/pwd
+pvisor review trial --diff
+```
+
+Do not mechanically replace `spawn` with `run`. `@root` can read accessible host files and retains changes beyond the workspace. `@host` stages workspace writes, unlike plain host `spawn`. Keep `spawn` for prepared root filesystems, `--config`, `--spec`, custom policy or capture settings that `run` cannot reproduce. Image targets reject the three foreground-only options above before image lookup.
 
 ## Container commands {#container-commands}
 
@@ -134,10 +156,12 @@ and the required sandbox controls must be available. Failure never retries
 with direct workspace writes.
 
 `--name` sets the container name. `-i` and `-t` request inherited stdio; `-t`
-requires an existing terminal. The default uses Agent network presets and
-personal Agent configuration, including Gateway routes. Selective proxy
-rules do not prevent direct sockets. `--network none` denies egress and turns
-off Gateway capture; incompatible profiles and routes are rejected. Guest
+requires an existing terminal. `@host` now defaults to `--network none`, its
+only supported mode. A private network namespace blocks external IP traffic.
+Program names grant no network access. Gateway capture is off; configured
+Gateway routes and scoped network policies cause startup to fail. Existing
+experiments needing the old Agent presets can use `pvisor spawn --safe --executor host -- COMMAND`.
+That selective proxy does not block direct sockets. Guest
 resources, mounts, environment overrides, `-d` and `--rm` are unsupported.
 Use `spawn` for advanced configuration. Ordinary `spawn` retains its direct
 Host write default.
@@ -288,7 +312,15 @@ Remote API calls and other external side effects are outside apply/drop.
 
 ### Same-host container networks {#container-networks}
 
-`network create/ls/inspect/rm` manages logical networks in the current `PVISOR_DOCKER_HOME`. The default `bridge` supports IP-based communication; user-defined networks also provide container-name DNS. `--network none` omits the NIC, and `--ip` requires a user-defined network.
+`run --network` (alias `--net`) selects a pVisor network, not a Docker daemon network.
+
+| Target | Default | Other choices |
+| --- | --- | --- |
+| Image | `bridge`: peers by IP and OverlayNet egress | `none` omits the NIC; a named bridge adds container-name DNS |
+| `@root` | `none`: no guest NIC | `bridge` enables OverlayNet IPv4 TCP/DNS egress without joining the image bridge |
+| `@host` | `none`: private network namespace | None |
+
+`network create/ls/inspect/rm` manages image networks in the current `PVISOR_DOCKER_HOME`. `--ip` requires a user-defined network.
 
 ```bash
 pvisor network create --subnet 172.20.0.0/24 dev
@@ -756,7 +788,11 @@ Suspended tasks refuse apply/drop and workspace capture. `kill --session SESSION
 
 Immutable base management uses `checkpoint import-base SESSION ROOTFS --json` and `checkpoint verify-base SESSION BASE_ID --json`. Import returns an owned rootfs path usable by subsequent ordinary `spawn --vm --rootfs`. See [task checkpoint design](../design/session-checkpoint-cli.md#10-当前实现与验收边界) for implementation and acceptance.
 
-## `--safe` parameter preset {#safe-参数预设}
+## What `--safe` controls {#safe-参数预设}
+
+`run @host` requests the safe profile and independently selects `--network none`. The profile alone does not mean offline. `run @root` stages writes in an offline VM by default, but it can read accessible host credentials. An image container's `:stage` mount controls writeback only.
+
+For existing `spawn` experiments, `--safe` and TOML `[run] profile = "safe"` request the same profile. Neither selects a VM. Prepared JSON `--spec` requests do not accept `--safe`.
 
 ```bash
 pvisor spawn --safe -- claude
@@ -764,19 +800,14 @@ pvisor spawn --safe --vm --rootfs image=my-agent-image:latest -- codex
 pvisor spawn --safe --overlaynet-allow inference.example.com:443 -- zcode
 ```
 
-`--safe` generates a command-line argument patch, applies it through the same
-CLI parser, and then applies explicit user arguments. The preset matches agents
-by executable name and automatically grants the corresponding API's HTTPS
-destinations. `--safe` requires the selected executor to enforce isolation; it
-never selects an executor. Precedence is **explicit CLI > safe preset >
-configuration file > ordinary defaults**. It supports ordinary commands and
-TOML `--config`; a prepared JSON `--spec` rejects the preset.
+| Control | Default or requirement |
+| --- | --- |
+| Required isolation | Startup fails if required sandbox controls cannot be installed. `--filesystem host`, `--overlaynet off` and native OCI are incompatible. |
+| Workspace and file access | Request staging and apply [file rules](policy.md#presets). A warning, for example on `.env`, does not block a read. |
+| Environment | Clear configured `run.pass_env`; explicit `--pass-env NAME` can grant individual variables. |
+| Network | Use the program name to set default destinations. `--no-agent-defaults` removes those grants without turning off isolation. |
 
-`--safe` requires sandbox admission and refuses an ordinary unsandboxed
-Host fallback. Linux Host selective egress can remain cooperative, as described below.
-It adds no separate sandbox command-line option or configuration setting.
-`--strict` remains a check over all requested capabilities, including resource
-limits, and is distinct from this isolation requirement.
+For defaults, precedence is **explicit CLI > preset > configuration file > ordinary defaults**. The final configuration must still meet the isolation requirements. `--strict` separately checks all requested capabilities, including resource limits.
 
 - macOS host: Seatbelt installs the requested filesystem controls and limits
   sockets to the assigned proxy and allowed local IPC. The agent uses a
@@ -833,7 +864,7 @@ layers are retained, and the project base, rootfs and executor are unchanged.
 Deliver credentials to the Agent with an explicit `--pass-env`, or let a
 configured Gateway hold the upstream key on the trusted side.
 
-Startup prints the effective policy and override notices:
+Startup summarizes the requested settings. Check [execution evidence](../security/executor-boundaries.md) for the controls actually installed. Keep these limits in mind:
 
 - Without `--safe`, host/container selective proxies remain bypassable.
 - Hostname rules cannot distinguish inference, telemetry and upload APIs under

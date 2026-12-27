@@ -43,7 +43,11 @@ pub(crate) enum Command {
     Daemon(Box<crate::daemon::Args>),
     /// List runtime experiments.
     Feature(crate::features::FeatureArgs),
-    #[command(about = args::RUN_COMMAND_ABOUT, long_about = args::RUN_COMMAND_LONG_ABOUT)]
+    #[command(
+        about = args::RUN_COMMAND_ABOUT,
+        long_about = args::RUN_COMMAND_LONG_ABOUT,
+        before_help = "Planned for retirement. Existing experiments can keep using spawn. Prefer pvisor run for new workloads."
+    )]
     Spawn(Box<args::RunArgs>),
     /// Preview or apply selected staged changes.
     #[command(

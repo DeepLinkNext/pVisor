@@ -143,6 +143,11 @@ pvisor review last
 pvisor apply last --path src
 ```
 
+`spawn` is planned for retirement, with no removal date set. Keep it available
+for experiments, replay and plugin capability probes. The notice appears in
+help only, not in workload output. Prefer `run` for new workloads; see the
+[migration table](../../docs/src/en/reference/cli.md#spawn-migration).
+
 `spawn` selects the executor once: `--executor` (`--vm` means `--executor vm`),
 then `run.executor`, otherwise Host. Executor-specific flags never select a
 backend. Use `--rootfs` only with VM or native OCI. Session proxy and Gateway
@@ -322,13 +327,17 @@ pvisor apply last --path hello.txt
 
 `run @host COMMAND ...` and `container run @host COMMAND ...` select a foreground
 Host process, not a VM. Both reuse `spawn --safe
---executor host`: Linux FUSE staging, required sandbox controls and personal
-Agent defaults, including Gateway. Selective proxy policies remain cooperative.
-`--network none` denies ordinary egress and turns off Gateway capture; incompatible
-configured routes or profiles are errors. `--name` names the container; `-i` and
+--executor host` for Linux FUSE staging and required sandbox controls.
+The default and only network is `none`: a private network namespace, no
+command-derived grants and no Gateway capture. Scoped network policies and
+configured Gateway routes conflict with this mode. Existing experiments needing
+the cooperative proxy can still use `spawn --safe --executor host`.
+`--name` names the container; `-i` and
 `-t` request inherited stdio (`-t` requires an existing terminal). Other container
 options, including bind mounts, detached operation and guest limits, are rejected.
-Use `spawn` for advanced options. No VM failure selects `@host`.
+Both `@host` and `@root` accept `--timeout`, `--result-file` and
+`--no-agent-defaults` through the native task launch path. Image targets
+reject these flags before image lookup. No VM failure selects `@host`.
 
 On macOS, Host writes are direct; `--filesystem sandbox` can restrict writes
 with Seatbelt but does not stage them. Use a VM image or prepared Linux rootfs
