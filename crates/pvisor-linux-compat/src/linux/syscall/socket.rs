@@ -5,10 +5,12 @@ use libc::{AF_INET, AF_UNIX, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STR
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
 mod inet;
+mod lifecycle;
 mod unix;
 
 pub(super) fn register(s: &mut Suite) {
     inet::register(s);
+    lifecycle::register(s);
     unix::register(s);
     for (item, first, second) in [
         ("wildcard-first", Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST),

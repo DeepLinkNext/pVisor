@@ -214,6 +214,7 @@ impl PerOpenFileOps for PtyMaster {
                 let new_mode = cmd.read()? != 0;
 
                 self.slave.driver().packet_ctrl().set_mode(new_mode);
+                self.slave.driver().pollee().invalidate();
             }
             cmd @ GetPktMode => {
                 let packet_mode = if self.slave.driver().packet_ctrl().mode() {

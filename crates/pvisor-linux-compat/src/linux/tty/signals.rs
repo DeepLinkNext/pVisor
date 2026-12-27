@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use super::*;
-use libc::{SIGCONT, SIGINT, SIGTTIN, SIGTTOU, SIGWINCH};
+use libc::{SIGCONT, SIGINT, SIGTSTP, SIGTTIN, SIGTTOU, SIGWINCH};
 
 pub(super) fn register(s: &mut Suite) {
     for item in ["last-close", "detach-before-resume", "blocked-read"] {
@@ -14,6 +14,17 @@ pub(super) fn register(s: &mut Suite) {
     s.contract("devfs/ptmx/background-job", Scope::Portable, background);
     s.contract("devfs/ptmx/interrupt-flush", Scope::Portable, interrupt);
     s.contract("devfs/ptmx/winsize-signal", Scope::Portable, resize);
+    for (name, sig) in [
+        ("interrupt", SIGINT),
+        ("suspend", SIGTSTP),
+        ("resize", SIGWINCH),
+    ] {
+        s.contract(
+            format!("devfs/ptmx/foreground-{name}"),
+            Scope::Portable,
+            move || foreground(sig),
+        );
+    }
 }
 
 fn hangup(item: &str) -> Result<()> {
@@ -154,6 +165,40 @@ fn resize() -> Result<()> {
         ok(libc::ioctl(p.slave.as_raw_fd(), libc::TIOCSWINSZ, &size))?;
         ensure!(signal(&mask, 20) == -i64::from(libc::EAGAIN));
     }
+    Ok(())
+}
+
+fn foreground(expected: i32) -> Result<()> {
+    let mut p = controlling()?;
+    let mask = block(&[SIGINT, SIGTSTP, SIGWINCH])?;
+    let pid = child(|| {
+        let got = signal(&mask, 2000);
+        ensure!(
+            got == i64::from(expected),
+            "foreground got {got}, expected {expected}"
+        );
+        Ok(())
+    })?;
+    // SAFETY: the child inherits the blocked mask. The parent hands off
+    // this private controlling terminal before generating the event.
+    unsafe {
+        ok(libc::setpgid(pid, pid))?;
+        ok(libc::tcsetpgrp(p.slave.as_raw_fd(), pid))?;
+        ensure!(libc::tcgetpgrp(p.slave.as_raw_fd()) == pid);
+        match expected {
+            SIGINT => p.master.write_all(b"\x03")?,
+            SIGTSTP => p.master.write_all(b"\x1a")?,
+            SIGWINCH => {
+                let mut size: libc::winsize = mem::zeroed();
+                size.ws_row = 42;
+                size.ws_col = 100;
+                ok(libc::ioctl(p.master.as_raw_fd(), libc::TIOCSWINSZ, &size))?;
+            }
+            _ => unreachable!(),
+        }
+    }
+    ensure!(wait(pid, 0)? == 0);
+    ensure!(signal(&mask, 0) == -i64::from(libc::EAGAIN));
     Ok(())
 }
 

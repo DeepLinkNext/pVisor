@@ -7,7 +7,7 @@ use aster_softirq::BottomHalfDisabled;
 use ostd::sync::SpinLock;
 use smoltcp::{
     iface::Context,
-    socket::udp::UdpMetadata,
+    socket::{PollAt, udp::UdpMetadata},
     wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpRepr, UdpRepr},
 };
 
@@ -116,7 +116,7 @@ impl<E: Ext> UdpSocketBg<E> {
 
         self.inner
             .need_dispatch
-            .store(socket.send_queue() > 0, Ordering::Relaxed);
+            .store(matches!(socket.poll_at(cx), PollAt::Now), Ordering::Relaxed);
     }
 
     /// Returns whether the socket _may_ generate an outgoing packet.
@@ -213,10 +213,8 @@ impl<E: Ext> UdpSocket<E> {
         let buffer = socket.send(size, meta)?;
         let result = f(buffer);
 
-        self.0
-            .inner
-            .need_dispatch
-            .store(socket.send_queue() > 0, Ordering::Relaxed);
+        // A zero-length datagram queues a packet even when send_queue() is zero.
+        self.0.inner.need_dispatch.store(true, Ordering::Relaxed);
 
         Ok(result)
     }

@@ -74,6 +74,13 @@ pub(super) fn read_once(file: &File, len: usize) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+pub(super) fn available(file: &impl AsRawFd) -> io::Result<i32> {
+    let mut bytes = 99i32;
+    // SAFETY: FIONREAD fills one integer.
+    ok(unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &mut bytes) })?;
+    Ok(bytes)
+}
+
 pub(super) fn poll(file: &impl AsRawFd, events: i16, ms: i32) -> io::Result<i16> {
     let mut fd = libc::pollfd {
         fd: file.as_raw_fd(),

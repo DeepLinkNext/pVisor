@@ -449,6 +449,9 @@ TCP connections inherit `SO_REUSEADDR` when they enter the listener backlog.
 After the listener closes, a new reusable bind can coexist with reusable
 accepted connections, including those in TIME_WAIT. Address reuse does not
 allow a second bind over a live listener or overlapping listeners.
+An empty UDP datagram is a queued packet even when no payload bytes are
+pending. It is readable without a subsequent send. See the
+[socket lifecycle probes](../crates/pvisor-linux-compat/src/linux/syscall/socket/lifecycle.rs).
 TCP and UDP port zero request an ephemeral port without requiring
 `CAP_NET_BIND_SERVICE`. Explicit privileged ports still require it.
 If local unicast delivery finds no receiver for a connected UDP peer, the
@@ -495,7 +498,10 @@ background jobs stopped by terminal reads or `stty tostop` writes.
 For byte-level PTY comparisons run `mise run linux-compat -- check --filter devfs/ptmx`.
 Each case creates its
 own PTY and checks bytes in both directions, canonical editing and EOF,
-mode changes, nonblocking reads, `SIGINT`, `SIGWINCH`, `SIGTTIN` and `SIGTTOU`.
+mode changes, nonblocking reads, `SIGINT`, `SIGTSTP`, `SIGWINCH`, `SIGTTIN`
+and `SIGTTOU`. In packet mode a slave `TCSAFLUSH` reports `TIOCPKT_FLUSHREAD`
+to the master, including when no settings change. See the
+[terminal lifecycle probes](../crates/pvisor-linux-compat/src/linux/tty/lifecycle.rs).
 It checks that stopped reads and writes resume without lost or duplicated
 bytes and that blocked or ignored job-control signals do not stop the job.
 It covers nonzero `VTIME` deadlines but not host CLI forwarding.
@@ -1727,11 +1733,13 @@ on hosts with fewer physical CPUs.
 
 `syscall/sched_setaffinity` checks that `fork` and `pthread_create` inherit a singleton
 CPU mask, run on that CPU, and keep the inherited mask after the creator
-changes its own. It also checks self-migration, repeated remote mask
-changes, empty-mask rejection, and waking a fair peer on an idle CPU.
+changes its own. It also checks exec inheritance, partial input words,
+failed updates, repeated remote mask changes and waking a fair peer on
+an idle CPU. See the [scheduling probes](../crates/pvisor-linux-compat/src/linux/scheduler.rs).
 Run `mise run linux-compat -- check --cpus 2 --filter syscall/sched_setaffinity`.
 
-The `syscall/fork` and `syscall/madvise` probes need at least three vCPUs. They check
+The `syscall/fork/concurrent-cow` and `syscall/madvise/remote-discard`
+probes need at least three vCPUs. They check
 parent/child private writes with active sibling threads, remote visibility
 after `MADV_DONTNEED` across 96 alternating protection ranges, and partial
 discard across a hole. `tests/rcu_idle.c` checks anonymous memory

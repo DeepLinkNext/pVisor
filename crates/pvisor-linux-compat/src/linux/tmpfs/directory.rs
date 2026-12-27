@@ -10,6 +10,7 @@ pub(super) fn register(s: &mut Suite) {
     s.contract("tmpfs/getdents64/cursor", Scope::Rngk, cursor);
     s.contract("tmpfs/getdents64/batch-fault", Scope::Rngk, batch);
     s.contract("tmpfs/lookup/negative-cache", Scope::Portable, cached_names);
+    s.contract("tmpfs/lookup/replace-open", Scope::Portable, replace_open);
     for len in [1, 7, 127, 128, 129, 255, libc::PATH_MAX as usize] {
         s.contract(
             format!("tmpfs/lookup/guard-{len}"),
@@ -188,6 +189,28 @@ fn path_copy(len: usize) -> Result<()> {
             ensure!(rc(libc::access(name.cast(), 0).into()) == -i64::from(libc::EFAULT));
         }
     }
+    Ok(())
+}
+
+fn replace_open() -> Result<()> {
+    let dir = scratch()?;
+    let target = dir.path().join("target");
+    let incoming = dir.path().join("incoming");
+    let old = File::create_new(&target)?;
+    old.write_all_at(b"old", 0)?;
+    let new = File::create_new(&incoming)?;
+    new.write_all_at(b"new", 0)?;
+    fs::rename(&incoming, &target)?;
+    ensure!(!incoming.try_exists()? && fs::metadata(&target)?.ino() == new.metadata()?.ino());
+    ensure!(old.metadata()?.nlink() == 0 && new.metadata()?.nlink() == 1);
+    let mut bytes = [0; 3];
+    old.read_exact_at(&mut bytes, 0)?;
+    ensure!(&bytes == b"old");
+    old.write_all_at(b"OLD", 0)?;
+    old.read_exact_at(&mut bytes, 0)?;
+    ensure!(&bytes == b"OLD" && fs::read(&target)? == b"new");
+    new.write_all_at(b"NEW", 0)?;
+    ensure!(fs::read(&target)? == b"NEW");
     Ok(())
 }
 

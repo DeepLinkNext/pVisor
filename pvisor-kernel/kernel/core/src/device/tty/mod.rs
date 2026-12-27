@@ -291,15 +291,17 @@ impl<D: TtyDriver> Tty<D> {
     ) {
         let mut ldisc = self.ldisc.lock();
         // Drivers currently hand off output synchronously, so drain has no queue to wait for.
-        if matches!(action, TermiosAction::Flush) {
+        let input_flushed = matches!(action, TermiosAction::Flush);
+        if input_flushed {
             ldisc.drain_input();
         }
         let speeds = speeds
             .unwrap_or_else(|| CTermiosSpeeds::from_termios(&termios, *ldisc.termios().speeds()));
-        self.driver().on_termios_change(ldisc.termios(), &termios);
+        self.driver()
+            .on_termios_change(ldisc.termios(), &termios, input_flushed);
         ldisc.set_termios(CTermios2::new(termios, speeds));
         drop(ldisc);
-        if matches!(action, TermiosAction::Flush) {
+        if input_flushed {
             self.driver.notify_input();
         }
         self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);

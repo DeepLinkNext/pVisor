@@ -4,9 +4,10 @@ use super::{support::*, *};
 use std::{
     ffi::CStr,
     fs::File,
+    io::{Seek, SeekFrom, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, PermissionsExt},
+        unix::fs::{FileExt, MetadataExt, PermissionsExt},
     },
     ptr,
 };
@@ -69,12 +70,22 @@ pub(super) fn register(s: &mut Suite) {
         Scope::GuestPair,
         || prefix(page(), true),
     );
+    for (name, cut) in [
+        ("before-page", page() - 1),
+        ("at-page", page()),
+        ("after-page", page() + 1),
+    ] {
+        s.contract(
+            format!("tmpfs/truncate/regrow-{name}"),
+            Scope::Portable,
+            move || regrow(cut),
+        );
+    }
     for len in [0, 1, 7, 8, 9, 63, 64, page() - 1, page(), page() + 1] {
         s.contract(
             format!("tmpfs/copy/alignment-{len}"),
             Scope::Portable,
             move || {
-                use std::os::unix::fs::FileExt;
                 let f = tempfile::tempfile_in("/dev/shm")?;
                 let src: Vec<u8> = (0..page() + 16).map(|i| 1 + (i % 127) as u8).collect();
                 let mut dst = vec![0xa6; src.len()];
@@ -161,6 +172,7 @@ fn sticky() -> Result<()> {
         Ok(())
     })?;
     ensure!(wait(pid, 0)? == 0 && root.join("other").is_file() && root.join("other-dir").is_dir());
+    ensure!(!root.join("moved").try_exists()? && !owned.join("other").try_exists()?);
     dir.close()?;
     Ok(())
 }
@@ -252,6 +264,27 @@ fn memfd() -> Result<()> {
     Ok(())
 }
 
+fn regrow(cut: usize) -> Result<()> {
+    let mut file = tempfile::tempfile_in("/dev/shm")?;
+    let mut alias = file.try_clone()?;
+    let mut expected: Vec<u8> = (0..2 * page()).map(|i| (i % 251 + 1) as u8).collect();
+    file.write_all(&expected)?;
+    let end = expected.len() as u64;
+    alias.set_len(cut as u64)?;
+    ensure!(file.metadata()?.len() == cut as u64 && file.stream_position()? == end);
+    let mut actual = vec![0xff; expected.len()];
+    ensure!(file.read_at(&mut actual, cut as u64)? == 0);
+    file.set_len(end)?;
+    ensure!(alias.metadata()?.len() == end && alias.stream_position()? == end);
+    alias.read_exact_at(&mut actual, 0)?;
+    expected[cut..].fill(0);
+    ensure!(
+        actual == expected,
+        "incorrect prefix or regrown tail at {cut}"
+    );
+    Ok(())
+}
+
 fn prefix(n: usize, check_hole: bool) -> Result<()> {
     let len = page();
     let region = Guard::new()?;
@@ -270,11 +303,16 @@ fn prefix(n: usize, check_hole: bool) -> Result<()> {
         if n < len {
             let bytes: Vec<u8> = (0..128).map(|i| 1 + i % 127).collect();
             ensure!(libc::pwrite(fd, bytes.as_ptr().cast(), 128, 0) == 128);
+            let mut alias = f.try_clone()?;
+            alias.seek(SeekFrom::Start(93))?;
             base.cast::<u8>().write_bytes(0xa6, len);
             ensure!(rc(libc::pread(fd, start.cast(), n + 16, 0) as i64) == expected);
+            ensure!(alias.stream_position()? == 93, "pread moved shared offset");
             ensure!(std::slice::from_raw_parts(start, n) == &bytes[..n] && *start.sub(1) == 0xa6);
             start.write_bytes(0xe1, n);
             ensure!(rc(libc::pwrite(fd, start.cast(), n + 16, 0) as i64) == expected);
+            ensure!(alias.stream_position()? == 93, "pwrite moved shared offset");
+            ensure!(f.metadata()?.len() == 128);
             let mut dst = [0u8; 128];
             ensure!(libc::pread(fd, dst.as_mut_ptr().cast(), 128, 0) == 128);
             ensure!(dst[..n].iter().all(|b| *b == 0xe1) && dst[n..] == bytes[n..]);

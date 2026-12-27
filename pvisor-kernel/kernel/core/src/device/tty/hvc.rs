@@ -48,8 +48,6 @@ impl TtyDriver for HvcDriver {
     }
 
     fn notify_input(&self) {}
-
-    fn on_termios_change(&self, _old_termios: &CTermios, _new_termios: &CTermios) {}
 }
 
 static HVC0: Once<Arc<Tty<HvcDriver>>> = Once::new();

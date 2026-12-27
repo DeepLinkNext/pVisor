@@ -5,6 +5,26 @@ use libc::{SCHED_FIFO as FIFO, SCHED_OTHER as NORMAL, SCHED_RR as RR};
 use std::sync::Arc;
 
 pub(super) fn register(s: &mut Suite) {
+    s.contract(
+        "syscall/sched_setscheduler/failed-transition",
+        Scope::Portable,
+        || {
+            set(0, FIFO, 42)?;
+            for (policy, n) in [(NORMAL, 1), (RR, 0), (RR, 100)] {
+                let result = set_result(0, policy, n);
+                ensure!(
+                    result == -i64::from(libc::EINVAL),
+                    "policy={policy} priority={n}: {result}"
+                );
+                ensure!(
+                    unsafe { libc::syscall(libc::SYS_sched_getscheduler, 0) } == i64::from(FIFO)
+                );
+                check(42)?;
+            }
+            set(0, NORMAL, 0)?;
+            check(0)
+        },
+    );
     for (name, policy) in [("fifo", FIFO), ("rr", RR)] {
         for reset in [0, 0x40000000] {
             s.contract(
@@ -82,15 +102,18 @@ fn param(n: i32) -> libc::sched_param {
     p.sched_priority = n;
     p
 }
-fn set(tid: i32, policy: i32, n: i32) -> Result<()> {
-    let r = unsafe {
+fn set_result(tid: i32, policy: i32, n: i32) -> i64 {
+    unsafe {
         rc(libc::syscall(
             libc::SYS_sched_setscheduler,
             tid,
             policy,
             &param(n),
         ))
-    };
+    }
+}
+fn set(tid: i32, policy: i32, n: i32) -> Result<()> {
+    let r = set_result(tid, policy, n);
     ensure!(r == 0, "policy={policy} priority={n} rc={r}");
     Ok(())
 }
