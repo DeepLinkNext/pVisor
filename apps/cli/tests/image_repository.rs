@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-#[path = "../src/daemon/catalog.rs"]
+#[path = "../src/templates/catalog.rs"]
 #[allow(dead_code)]
 mod catalog;
 use catalog::{PreparedCatalog, PreparedImage};
@@ -162,7 +162,7 @@ impl Fixture {
     fn registry(&self, server: &Server, images: &Path, args: &[&str]) -> Output {
         let mut command = self.environment(server, images, env!("CARGO_BIN_EXE_pvisor"));
         command
-            .args(["daemon", "registry"])
+            .args(["image", "registry"])
             .arg("--images-dir")
             .arg(images)
             .args(args);
@@ -723,14 +723,25 @@ fn invalid_template_refresh_leaves_the_installed_record_unchanged() {
     let mut template: PreparedImage =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert!(template.native_guest);
-    template.native_opensandbox = true;
-    std::fs::write(path, serde_json::to_vec(&template).unwrap()).unwrap();
-    let invalid = success(fixture.publish(&server));
-    assert_ne!(invalid["source"], good["source"]);
-    let rejected = fixture.pull(&server, &receiver, invalid["source"].as_str(), true);
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("exclusive pooled engine profile"));
-    assert_eq!(std::fs::read(installed).unwrap(), before);
+    for (native, execd, envd) in [
+        (true, true, false),
+        (false, true, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        template.native_guest = native;
+        template.native_opensandbox = execd;
+        template.native_e2b = envd;
+        std::fs::write(&path, serde_json::to_vec(&template).unwrap()).unwrap();
+        let invalid = success(fixture.publish(&server));
+        assert_ne!(invalid["source"], good["source"]);
+        let rejected = fixture.pull(&server, &receiver, invalid["source"].as_str(), true);
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("exclusive pooled engine profile")
+        );
+        assert_eq!(std::fs::read(&installed).unwrap(), before);
+    }
 }
 
 #[test]
@@ -1301,7 +1312,7 @@ fn concurrent_registry_configuration_changes_do_not_lose_updates() {
     for (name, location) in [("one", "s3://images/one"), ("two", "s3://images/two")] {
         let mut command = fixture.environment(&server, &images, env!("CARGO_BIN_EXE_pvisor"));
         command
-            .args(["daemon", "registry"])
+            .args(["image", "registry"])
             .arg("--images-dir")
             .arg(&images)
             .args(["add", name, location]);

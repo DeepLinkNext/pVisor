@@ -147,7 +147,7 @@ RAM 基底，各自保留私有写入与文件系统状态。回收内存需要�
 
 对普通 Linux x86_64 OCI 容器 VM，`pvisor run --managed-memory` 选用原始文件
 支撑的 RAM，并提供 offload/resume 控制。调用方可将 VM 显式登记到
-`pvisor daemon pressure-serve`，使用委派的 cgroup v2 子树。调用方报告安全等待点，
+`pvisor daemon start --pressure-server --pressure-config FILE`，使用委派的 cgroup v2 子树。调用方报告安全等待点，
 并在派发工作前等待许可就绪。等待期间禁止直接 exec 或在 guest 中继续后台工作。
 服务仅管理已登记的 VM，并保留原 Execution 身份。OpenSandbox/E2B SDK 的
 生命周期调用有独立入口。

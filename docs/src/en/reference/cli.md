@@ -25,7 +25,7 @@ Examples after the options show how to run a container and review staged changes
 Use `pvisor container --help` to list commands and aliases. Both
 `pvisor help container run` and `pvisor container run --help` show examples
 and options sorted by long name within each section. The same lookup works
-for nested commands such as `pvisor help daemon registry list`.
+for nested commands such as `pvisor help image registry list`.
 An unknown CLI option returns [exit code 125](exit-codes.md).
 
 ```bash
@@ -465,12 +465,16 @@ Feature enables apply to `spawn`, `run --feature NAME @root` and feature queries
 `run` and `spawn` do not require a sandbox daemon. Invoke `pvisor daemon` directly to prepare templates and serve partial OpenSandbox/E2B profiles, or enable cache/pool components independently.
 
 ```bash
-pvisor daemon prepare-image --help
-pvisor daemon serve --help
-pvisor daemon memory-pool --help
+pvisor image prepare --help
+pvisor daemon start --help
+pvisor daemon start --cache-server --memory-pool
+pvisor daemon status
+pvisor daemon stop
 ```
 
-Add `--memory-pool` to `pvisor daemon serve --sandbox` to enable its default-off detached pool component. `pvisor daemon serve --cache` runs the optional cache service. Use the Rust client for file queries. Node runtime protocols serve native callers, without a daemon acquire/release adapter. NativeRuntime embeds VM execution; checkpoint/fork and stage/apply APIs are absent. See the [daemon guide](../guides/daemon/index.md) for ownership, installation and deployment boundaries.
+`start` runs in the background. Combine `--cache-server`, `--memory-pool`, `--sandbox-server --cgroup-root DIR` and `--pressure-server --pressure-config FILE` at startup. Without flags it enables only the control endpoint. Repeating `start` reuses a compatible instance; stop and restart to change its services.
+
+Use the same absolute `--state DIR` with all three commands for a custom instance. `status` reports enabled endpoints. Release pressure reservations before `stop`; the detached memory pool and live sandbox VMs survive. See the [daemon guide](../guides/daemon/index.md) for deployment prerequisites. Use `pvisor image prepare` and `pvisor image registry` for template administration.
 
 Unknown subcommands never launch host programs. The retired commands `ctrl` and
 `service` print migration guidance. To run a program named `ctrl` explicitly,
@@ -1590,7 +1594,7 @@ retains compact Run/Overlay metadata, the apply ledger and capture artifacts.
 
 ### Shared image file cache
 
-`pvisor daemon serve --cache` serves OCI image files on a Unix socket at
+`pvisor daemon start --cache-server` serves OCI image files on a Unix socket at
 `pvisor/cache.sock` in the user cache directory by default. Use
 `--cache-image-store DIR` for an existing OCI store. The Rust cache client uses
 `PVISOR_CACHE_SERVER` and verifies bounded reads with SHA-256. Publish portable
@@ -1612,6 +1616,6 @@ and the native container executor keep their current behavior. See the
 limits and SSH remote access.
 
 
-Enable the daemon-owned experimental pool with `pvisor daemon serve --sandbox --memory-pool`; its detached `memory-pool --directory DIR` component uses daemon-provisioned private configuration. Native `pvisor spawn --vm --vm-memory-pool SOCKET` remains an explicit runtime option with platform/protocol limits, not a service launcher.
+Use `pvisor daemon start --memory-pool` for local runs, or add `--memory-pool` to a sandbox deployment. The daemon manages the detached pool worker. Native `pvisor spawn --vm --vm-memory-pool SOCKET` remains an explicit runtime option with platform/protocol limits, not a service launcher.
 
 Physical/legacy pool loss fails dependent VMs; Linux sealed-compressed clients retain local recovery and stop new publication. Select it with daemon `--memory-pool-mode compressed`. See [daemon pool activation and budgets](../guides/daemon/index.md#memory-pool); historical macOS compressed-pool results retain their [version scope](../design/memory-optimization/proof-of-concept.md#v1-integration).

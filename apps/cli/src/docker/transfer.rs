@@ -1,6 +1,6 @@
 //! Image transfers for ordinary images and prepared templates.
 use super::*;
-use crate::daemon::contracts::PreparedCatalog;
+use crate::templates::PreparedCatalog;
 
 /// OCI push unsupported; --to opts into lazy image publication.
 #[derive(Debug, Args)]

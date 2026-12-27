@@ -102,14 +102,18 @@ fn decorate(command: Command) -> Command {
             "pvisor" => "container run",
             "pvisor builder" => "prune",
             "pvisor checkpoint" => "list",
-            "pvisor daemon" => "registry list",
+            "pvisor daemon" => "start",
             "pvisor compose" => "up",
             _ => "ls",
         };
         let text = format!(
             "Show help for a command\n\nUsage: {name} [COMMAND...]\n\nExamples:\n  {name} {example}\n"
         );
-        return command.about("Show help for a command").override_help(text);
+        let internal = parent == "pvisor daemon";
+        return command
+            .hide(internal)
+            .about("Show help for a command")
+            .override_help(text);
     }
     let mut names: Vec<_> = command
         .get_arguments()
@@ -217,17 +221,19 @@ fn examples(path: &str) -> &'static [&'static str] {
         _ => {}
     }
     match path {
-        "daemon" => &["status"],
-        "daemon start" | "daemon stop" | "daemon status" => &["--state .pvisor/daemon"],
-        "daemon serve" => &["--cache --cache-listen unix:///tmp/pvisor-cache.sock"],
-        "daemon protocol" | "daemon registry list" => &[""],
-        "daemon prepare-image" => &["--name ubuntu --image ubuntu:24.04"],
-        "daemon pressure-serve" => &["--state ./pressure --config pressure.json"],
-        "daemon pressure-request" => &["--socket ./pressure/pressure.sock --request request.json"],
-        "daemon registry" => &["list"],
-        "daemon registry add" => &["mirror https://mirror.example/pvisor --download-only"],
-        "daemon registry move" => &["mirror 1"],
-        "daemon registry remove" => &["mirror"],
+        "daemon" => &["start --cache-server --memory-pool", "status", "stop"],
+        "daemon start" => &[
+            "--cache-server --memory-pool",
+            "--pressure-server --pressure-config pressure.json",
+            "--sandbox-server --images-dir /srv/pvi --cgroup-root /sys/fs/cgroup/pvd",
+        ],
+        "daemon stop" | "daemon status" => &[""],
+        "image registry list" => &[""],
+        "image prepare" => &["--name ubuntu --image ubuntu:24.04"],
+        "image registry" => &["list"],
+        "image registry add" => &["mirror https://mirror.example/pvisor --download-only"],
+        "image registry move" => &["mirror 1"],
+        "image registry remove" => &["mirror"],
         "build" | "image build" => &["-t myapp:dev .", "-f Dockerfile.prod -t myapp:prod ."],
         "builder" => &["prune --filter until=24h"],
         "builder prune" => &["--filter until=24h", "--keep-storage 2GB"],

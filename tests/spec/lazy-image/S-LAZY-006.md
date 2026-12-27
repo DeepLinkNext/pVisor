@@ -14,8 +14,8 @@ Python 3 and Bash. No workload or network service is started.
 ```scrut {output_stream: combined, timeout: 40s}
 $ python3 "$TESTDIR/../fixture.py" use S-LAZY-006 --timeout 30 <<'CASE'
 > source "$PVISOR_PROJECT_ROOT/tests/spec/lazy-image/regression/fixtures.bash"
-> "$SUBJECT_BIN" daemon serve --help > service-help
-> grep -F -- '--cache' service-help
+> "$SUBJECT_BIN" daemon start --help > service-help
+> grep -F -- '--cache-server' service-help
 > expect_refused "$SUBJECT_BIN" daemon image missing --images-dir "$CASE_ROOT/legacy" > old.stdout 2> old.stderr
 > test ! -s old.stdout
 > grep -F 'pvisor image' old.stderr
@@ -34,15 +34,18 @@ $ python3 "$TESTDIR/../fixture.py" use S-LAZY-006 --timeout 30 <<'CASE'
 > assert_absent "$CASE_ROOT/legacy"
 > "$SUBJECT_BIN" daemon --help > daemon-help
 > ! grep -Eq '^[[:space:]]+image[[:space:]]' daemon-help
-> "$SUBJECT_BIN" daemon serve --help > service-help
-> grep -F -- '--cache' service-help
+> "$SUBJECT_BIN" daemon start --help > service-help
+> grep -F -- '--cache-server' service-help
 > ! grep -F -- '--ipfs' service-help
-> expect_refused "$SUBJECT_BIN" daemon serve --cache --ipfs --cache-listen "unix://$CASE_ROOT/cache.sock" > old.stdout 2> old.stderr
+> expect_refused "$SUBJECT_BIN" daemon start --cache-server --ipfs --cache-listen "unix://$CASE_ROOT/cache.sock" > old.stdout 2> old.stderr
 > test ! -s old.stdout
 > grep -F -- '--ipfs' old.stderr
 > assert_absent "$CASE_ROOT/cache.sock"
-> "$SUBJECT_BIN" daemon prepare-image --help
-> "$SUBJECT_BIN" daemon registry --help
+> "$SUBJECT_BIN" image prepare --help
+> "$SUBJECT_BIN" image registry --help
+> for old in prepare-image registry serve protocol pressure-serve pressure-request; do
+>   expect_refused "$SUBJECT_BIN" daemon "$old" --help
+> done
 > for path in "$PVISOR_IMAGE_STORE" "$PVISOR_DOCKER_HOME" "$PVISOR_DAEMON_HOME" "$WS/.pvisor"; do assert_absent "$path"; done
 > test -z "$(find "$PVISOR_RUN_HOME" -mindepth 1 -print)"
 > CASE

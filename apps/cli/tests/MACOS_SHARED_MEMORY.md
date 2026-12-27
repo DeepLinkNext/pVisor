@@ -5,7 +5,7 @@
 开启运行期共享：
 
 ```sh
-pvisor daemon serve --memory-pool --memory-pool-mode physical-pages --state /tmp/pvisor-physical
+pvisor daemon start --memory-pool --memory-pool-mode physical-pages --state /private/tmp/pvisor-physical
 # 使用 readiness 输出的规范 socket 路径：
 pvisor run -d -m 512m --cpus 1 --memory-pool /private/tmp/pvisor-physical/memory-pool/pool.sock alpine sleep 3600
 ```

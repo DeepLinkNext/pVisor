@@ -39,7 +39,7 @@ pub(crate) enum Command {
     },
     #[command(flatten)]
     Container(docker::DockerCommand),
-    /// Manage same-user shared services and native sandboxes.
+    /// Manage optional node-local services and serve VM sandboxes.
     Daemon(Box<crate::daemon::Args>),
     /// List runtime experiments.
     Feature(crate::features::FeatureArgs),
@@ -327,8 +327,22 @@ fn report_parse_error(error: clap::Error, args: &[OsString]) -> anyhow::Result<(
     }
     let unknown = crate::help::unknown_option(&error);
     let options = crate::help::options(args);
-    if matches!(options, [group, child, ..] if group == "daemon" && child == "image") {
-        eprintln!("Use pvisor image --help for image commands.");
+    if let [group, child, ..] = options
+        && group == "daemon"
+    {
+        let replacement = match child.to_str() {
+            Some("image") => Some("pvisor image --help"),
+            Some("prepare-image") => Some("pvisor image prepare"),
+            Some("registry") => Some("pvisor image registry"),
+            Some("serve" | "protocol") => Some("pvisor daemon start --help"),
+            Some("pressure-serve") => {
+                Some("pvisor daemon start --pressure-server --pressure-config FILE")
+            }
+            _ => None,
+        };
+        if let Some(command) = replacement {
+            eprintln!("Use {command} instead.");
+        }
     }
     if options.first().is_some_and(|name| name == "apply")
         && options.iter().any(|arg| arg == "--json")

@@ -126,7 +126,13 @@ impl Campaign {
         let log = self.root.path().join(format!("{phase}.stderr"));
         let child = Command::new(env!("CARGO_BIN_EXE_pvisor"))
             .arg("daemon")
-            .args(["serve", "--sandbox", "--listen", "127.0.0.1:0"])
+            .args([
+                "start",
+                "--foreground",
+                "--sandbox-server",
+                "--listen",
+                "127.0.0.1:0",
+            ])
             .args(["--max-sandboxes", "1"])
             .arg("--images-dir")
             .arg(self.root.path().join("images"))

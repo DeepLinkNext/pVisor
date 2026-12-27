@@ -211,7 +211,7 @@ printf '%s\\n' {version}
                 self.assert_installed(self.install_dir, version)
                 self.assertEqual(
                     subprocess.check_output(
-                        [self.install_dir / "current/bin/pvisor", "daemon", "protocol"],
+                        [self.install_dir / "current/bin/pvisor", "--version"],
                         text=True,
                         timeout=3,
                     ).strip(),

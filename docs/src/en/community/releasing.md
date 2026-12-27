@@ -143,8 +143,7 @@ existing filenames. Corresponding firmware sources are published on GitHub befor
 PyPI wheels. A configured gate is not evidence that acceptance has passed.
 
 The Linux x86_64 daemon uses native `pvisor-vm` with KVM and delegated cgroup v2.
-New templates use the shared Rust guest engine and host protocol adapters;
-explicit execd/envd binaries retain their upstream backend. Wheel acceptance
+Templates use the shared Rust guest engine and host protocol adapters. Wheel acceptance
 covers native Sessions; daemon SDK conformance, containerd integration and density
 require their own acceptance evidence. See [daemon setup](../guides/daemon/index.md).
 

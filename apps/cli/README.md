@@ -92,10 +92,15 @@ snapshot-store reader fences even while the Session runs; suspended heads and ch
 references remain protected. Workspace checkpoint deletion still requires a
 stopped source and its Execution lease.
 
-The built-in [`pvisor daemon`](DAEMON.md) command manages shared services in separate processes.
-Run `mise run setup` before building on Unix to install the guest adapter's Linux musl target.
+[`pvisor daemon`](DAEMON.md#choose-a-service) is optional. Ordinary `run`
+does not require a central manager. Use `-M` for same-user memory sharing,
+or `daemon start --cache-server` for an image cache. Combine `--memory-pool`,
+`--cache-server`, `--sandbox-server` and `--pressure-server` at startup.
+`daemon status` and `daemon stop` address the selected same-user instance.
+`pvisor image prepare` uses the shared native guest engine for both SDK profiles.
+Rebuild older execd/envd templates from their base images before launching new sandboxes.
 Use `pvisor image publish IMAGE --to URI` for lazy images and the Rust cache client to query files.
-`pvisor daemon serve --cache` serves the shared pool. Replay is the only
+`pvisor daemon start --cache-server` serves image data, not VM memory. Replay is the only
 companion. `pvisor -- COMMAND` selects `run @root COMMAND` on Linux x86_64/KVM:
 guest networking is off, writes stay staged and readable host files remain visible.
 There is no fallback to a host process. Use an explicit image on other platforms.
@@ -167,7 +172,7 @@ alphabetically within each group:
 Use `pvisor container --help` to list commands and aliases. Both
 `pvisor help container run` and `pvisor container run --help` show the
 same options and examples. The same applies to nested built-in commands
-such as `pvisor help daemon registry list`. Each option section is sorted by
+such as `pvisor help image registry list`. Each option section is sorted by
 long name. Unknown CLI options exit with 125. Missing arguments and invalid
 values retain their command-specific exit codes. Options following the
 workload boundary are passed to the workload.
@@ -591,7 +596,7 @@ On Linux x86-64, `pvisor run --managed-memory IMAGE ...` opts the ordinary
 container VM into host-only native offload/resume controls with private raw RAM
 backing. This does not start a pressure scheduler, import templates, change OCI
 cache lookup, or trigger offload merely because a VM is idle. A cooperative
-replay owner reserves/binds it through `pvisor daemon pressure-serve`, reports
+replay owner reserves/binds it through the `daemon start --pressure-server` socket, reports
 safe waits and obtains a request permit before using the existing guest exec
 channel. Do not mix direct interactive/exec/background access with those waits.
 The flag conflicts with `--memory-pool`, `-M` and `--shared-kernel-base`; omission
@@ -658,11 +663,11 @@ pvisor daemon start --memory-pool
 pvisor run -d -M --name redis redis:7
 pvisor spawn --vm -M --rootfs image=alpine:3.20 -- /bin/echo hello
 pvisor daemon status
-pvisor daemon stop # Stops only the manager; retains the pool and live VMs.
+pvisor daemon stop # Retains the pool and live VMs.
 
 # Explicit instances/sockets remain supported:
-pvisor daemon serve --memory-pool --state /tmp/pvisor-pool
-# In another terminal, using the socket printed by the daemon:
+pvisor daemon start --memory-pool --state /tmp/pvisor-pool
+# Using the socket printed by the daemon:
 pvisor run -d --memory-pool /tmp/pvisor-pool/memory-pool/pool.sock --name redis redis:7
 ```
 

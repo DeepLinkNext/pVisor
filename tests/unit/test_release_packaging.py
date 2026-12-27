@@ -1291,8 +1291,8 @@ class ReleasePackagingTests(unittest.TestCase):
                         assert ["pvisor", "image", command, "--help"] in commands
                     for command in ("run", "spawn", "replay"):
                         assert ["pvisor", command, "--help"] in commands
-                    assert ["pvisor", "daemon", "serve", "--help"] in commands
-                    assert ["pvisor", "daemon", "protocol"] in commands
+                    assert ["pvisor", "daemon", "start", "--help"] in commands
+                    assert ["pvisor", "image", "prepare", "--help"] in commands
                     assert not any(
                         "cache" in command
                         or "service" in command

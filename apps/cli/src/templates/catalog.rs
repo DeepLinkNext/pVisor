@@ -36,20 +36,19 @@ pub(crate) struct E2bTemplate {
     pub cpu_millis: u64,
     /// Hard supervisor/VM memory limit in bytes, including host overhead.
     pub memory_bytes: u64,
-    /// Exact version of the real envd binary initialized by the trusted bootstrap.
+    /// Protocol version advertised to the E2B SDK.
     /// A three-component numeric version of at least 0.1.0 is required.
     pub envd_version: String,
 }
 
 /// Local manifest schema. `image` is a key, NOT a registry reference or path.
-/// Entrypoint is a long-lived guest bootstrap, followed by requested workload
-/// argv (or cmd when the request is empty). No executable runs on the host.
+/// Only native guest templates can be launched. Legacy identities remain readable for cleanup.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PreparedImage {
     /// Private Docker image-store directory owning the pinned V2 pool.
     pub rootfs: PathBuf,
-    /// Trusted long-lived guest bootstrap argv; must not execute on the host.
+    /// Historical bootstrap argv; native workloads use the request or `cmd`.
     pub entrypoint: Vec<String>,
     /// Default workload argv appended when the launch request supplies none.
     #[serde(default)]
@@ -60,20 +59,16 @@ pub(crate) struct PreparedImage {
     /// Optional absolute firmware directory, retained for the lifetime of native state.
     #[serde(default)]
     pub library_dir: Option<PathBuf>,
-    /// E2B-only image profile. Its bootstrap must initialize real envd with
-    /// `PVISOR_ENVD_ACCESS_TOKEN` and publish it over guest vsock port 49983.
-    /// Omission retains the OpenSandbox execd/egress bootstrap contract.
+    /// E2B resource profile. Omission selects OpenSandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub e2b: Option<E2bTemplate>,
     /// Pinned shared-pool image. Its projection owner lives until VM teardown;
     /// mutable registry tags are never resolved during sandbox creation.
     pub pooled_image: pvisor::docker::Image,
-    /// Managed execd/vsock bootstrap with pVisor's explicit unsupported-policy
-    /// adapter, rather than a guest upstream egress process. Requires pooled_image.
+    /// Retired execd marker. Never reinterpret a legacy identity as native.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_opensandbox: bool,
-    /// Managed real E2B envd, initialized privately by the supervisor.
-    /// Requires a pooled image and an E2B resource/version profile.
+    /// Retired envd marker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_e2b: bool,
     /// Use the shared pvisor-guest process/file engine and host protocol adapters.
@@ -142,20 +137,11 @@ pub(crate) fn validate_argv_env(argv: &[String], env: &BTreeMap<String, String>)
 
 pub(crate) fn validate_image_profile(image: &PreparedImage) -> Result<()> {
     ensure!(
-        !image.native_guest || (!image.native_opensandbox && !image.native_e2b),
-        "native guest requires an exclusive pooled engine profile"
+        image.native_guest && !image.native_opensandbox && !image.native_e2b,
+        "native guest requires an exclusive pooled engine profile; rebuild legacy templates with pvisor image prepare"
     );
     ensure!(
-        !image.native_e2b || (image.e2b.is_some() && !image.native_opensandbox),
-        "managed E2B requires a pooled E2B-only image"
-    );
-    ensure!(
-        !image.native_opensandbox || image.e2b.is_none(),
-        "managed OpenSandbox requires a pooled non-E2B image"
-    );
-    ensure!(
-        (image.native_guest && image.entrypoint.is_empty())
-            || (!image.entrypoint.is_empty() && image.entrypoint[0].starts_with('/')),
+        image.entrypoint.is_empty() || image.entrypoint[0].starts_with('/'),
         "prepared guest bootstrap must be absolute"
     );
     if let Some(template) = &image.e2b {

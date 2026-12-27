@@ -9,7 +9,7 @@
 | `pvisor run` CLI | 容器用户与多服务工具负载 | 容器名和 ID，实验性 Compose 管理项目资源 | [镜像容器](../../reference/cli.md#container-commands)需要 VM 支持和兼容镜像。Linux `@host` 使用本机工具，不启动 VM。 |
 | `pvisor spawn` CLI | 开发者、脚本、CI、通过子进程集成的 evaluator | 用任务 ID 和暂存目录管理运行、审查和检查点 | 按所选 host、OCI 或 VM 执行器准备环境；用机器可读输出关联任务 |
 | Rust `pvisor` Runtime | 需要直接控制执行与清理的 Rust 应用 | `PVisor`、`RunHandle` 与 Session service；应用持有运行时并完成等待与清理 | 固定 crate 版本，配置 executor/drivers，并遵守生命周期与持久化合同 |
-| `pvisor daemon serve --sandbox` | 使用 HTTP 生命周期 API 的平台服务 | daemon sandbox ID；本机准入、TTL、supervisor 与持久状态 | Linux x86_64、KVM、委派 cgroup v2、可信 prepared image 与受支持的 guest 执行引擎 |
+| `pvisor daemon start --sandbox-server` | 使用 HTTP 生命周期 API 的平台服务 | daemon sandbox ID；本机准入、TTL、supervisor 与持久状态 | Linux x86_64、KVM、委派 cgroup v2、可信 prepared image 与受支持的 guest 执行引擎 |
 | `containerd-shim-pvisor-v2` | containerd / CRI 调用链 | containerd task / exec 身份及相应任务生命周期 | Linux 与 containerd 配置；VM 路径另需 `vm` 构建特性及 KVM |
 
 下表的 CLI 列指 `pvisor spawn` 创建的原生任务。容器操作见 [CLI 参考](../../reference/cli.md)。daemon 沙箱 ID 和 containerd task ID 不能替代本地容器或任务 ID。
@@ -29,7 +29,7 @@
 
 原生 execution checkpoint 当前限定于支持的无网络、私有 RAM VM profile，恢复要求相同宿主启动、二进制与固件；共享池等配置有独立限制。完整条件及能力查询见[CLI 参考](../../reference/cli.md#full-vm-execution-checkpoints)。
 
-daemon 实现部分 OpenSandbox 1.1.0 和 E2B Python SDK 2.59.0 profile。`prepare-image` 默认使用共享原生 guest 引擎；显式提供 execd/envd 时保留 upstream 后端。官方 SDK 的核心生命周期、命令和文件流程已在 Linux x86_64/KVM 与委派 cgroup v2 环境验证；完整 SDK 兼容性和 daemon 密度仍缺少完整证据。已有底层 VM/内存池测试不替代这些验证。接口与交付要求以[daemon 指南](../daemon/index.md#profile)为准。
+daemon 实现部分 OpenSandbox 1.1.0 和 E2B Python SDK 2.59.0 profile。`image prepare` 使用共享原生 guest 引擎。官方 SDK 的核心生命周期、命令和文件流程已在 Linux x86_64/KVM 与委派 cgroup v2 环境验证；完整 SDK 兼容性和 daemon 密度仍缺少完整证据。已有底层 VM/内存池测试不替代这些验证。接口与交付要求以[daemon 指南](../daemon/index.md#profile)为准。
 
 ## 原生任务与嵌入式应用 {#native}
 
@@ -52,7 +52,7 @@ VM shim 的 CPU/RAM 注解配置 VM 形状；部分宿主 OCI 约束被接受为
 
 ## 镜像缓存是共享服务 {#cache}
 
-镜像用 `pvisor push` 发布，缓存诊断使用 Rust CacheClient；服务入口为 `pvisor daemon serve --cache`，可以与 `--sandbox` 同时启用。缓存服务支持 Linux x86_64 与 macOS ARM64；单独启用缓存不要求 KVM 或 sandbox cgroup 条件。
+镜像用 `pvisor push` 发布，缓存诊断使用 Rust CacheClient；服务入口为 `pvisor daemon start --cache-server`，可以与 `--sandbox-server` 同时启用。缓存服务支持 Linux x86_64 与 macOS ARM64；单独启用缓存不要求 KVM 或 sandbox cgroup 条件。
 
 缓存端点、存储与认证独立于 sandbox API。准备了缓存镜像并不等于生成了 daemon 所需的 prepared-image manifest 和 guest bootstrap。配置与后端合同见[共享镜像缓存参考](../../reference/shared-image-cache.md)。
 

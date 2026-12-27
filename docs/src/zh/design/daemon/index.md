@@ -11,14 +11,14 @@
 | 调用方 | 工作负载、预制镜像、输入版本、重试与业务副作用 | 从超时推断执行没有发生 |
 | Daemon | 本机准入、归属、意图、运行时对账、TTL、鉴权端点 | 跨主机调度或训练事务 |
 | 原生 supervisor | 嵌入 pVisor/VM、RunHandle、vCPU 控制、cgroup 身份与 guest 协议适配 | Stage/apply/checkpoint API 或自动 node 共享 |
-| 预制镜像 | 固定用户空间与后端选择；显式上游模板提供 execd/envd | 替代生命周期 API 授权 |
+| 预制镜像 | 固定用户空间并选择 SDK 协议 | 替代生命周期 API 授权 |
 | `pvisor-guest` | 统一 PID 1、进程启动／回收、文件与控制协议 | 宿主 HTTP 鉴权或 SDK 协议适配 |
 | 原生 pVisor | Supervisor 嵌入 VM 执行；公开 Session 工作流仍独立 | 自动暴露 stage/checkpoint API |
 | 原生 node 运行时 | 独立不可变 backing 协议 | 自动 daemon 获取／共享 |
-| Daemon 池组件 | `serve --sandbox --memory-pool` 启用的可选独立池 | 池进程／宿主重启恢复；node acquire/release |
-| Rust CacheClient / `pvisor daemon serve --cache` | OCI 准备／发布／读取与缓存服务 | Sandbox 生命周期 |
+| Daemon 池组件 | `start --sandbox-server --memory-pool` 启用的可选独立池 | 池进程／宿主重启恢复；node acquire/release |
+| Rust CacheClient / `pvisor daemon start --cache-server` | OCI 准备／发布／读取与缓存服务 | Sandbox 生命周期 |
 
-Runtime trait 只有一个实现：VM-only NativeRuntime。独立 supervisor 嵌入 `pvisor::PVisor`，只配置 VmExecutor，跨 daemon 重启保留 RunHandle。执行经 `SessionService` 启动；live status/pause/resume/termination 复用进程内 `Execution`，supervisor 另行校验归属、就绪与确认删除。没有 host/OCI/pull 降级。可执行程序的 `serve` 命令使用必需的 `--images-dir`/`--cgroup-root` 构造 NativeRuntime；同步内部 VM 派发先于 Tokio，隐藏 supervisor 命令负责 supervisor 派发。见[运维](operations.md#deployment)。
+Runtime trait 只有一个实现：VM-only NativeRuntime。独立 supervisor 嵌入 `pvisor::PVisor`，只配置 VmExecutor，跨 daemon 重启保留 RunHandle。执行经 `SessionService` 启动；live status/pause/resume/termination 复用进程内 `Execution`，supervisor 另行校验归属、就绪与确认删除。没有 host/OCI/pull 降级。可执行程序的 `start --sandbox-server` 命令使用必需的 `--images-dir`/`--cgroup-root` 构造 NativeRuntime；同步内部 VM 派发先于 Tokio，隐藏 supervisor 命令负责 supervisor 派发。见[运维](operations.md#deployment)。
 
 Sandbox 生命周期、不可变 backing 和活动 RAM 分别由各自的所有者管理，具有不同的故障边界。接入新路径时，需要明确获取、取消、终止与 pin 释放的合同，并通过固定预算测量评估。统一打包、启动入口或端口本身不会补齐 runtime 适配器；接管 live VM、仲裁共享 cold-pool 和自动获取 node 资源都需要各自的适配器与验证，启动、内存与密度收益也需单独测量。
 
@@ -89,7 +89,7 @@ E2B 的正数 timeout 与 OpenSandbox 的 RFC3339 续期是两套合同：E2B �
 
 OpenSandbox 发布 44772/18080 两个逻辑端点，E2B 发布 49983。它们均经过 daemon 路由与沙箱范围鉴权，不直接暴露私有 guest 控制。每次数据请求先认证 live supervisor、确认 Running 与删除屏障，再建立连接；create、Inspect 和 resume 仍执行完整配置/就绪校验。连接建立与生命周期操作共用逐沙箱锁。
 
-默认模板由主机适配 HTTP/SSE 或 JSON/Connect，并在 guest 中执行命令和文件操作。输出、进程与上传均有界；OpenSandbox 前台流取消终止对应进程，E2B 与显式后台命令按留存限额继续可连接。显式上游模板保留服务代理路径。完整差异见[镜像合同](operations.md#image-contract)。
+主机适配 HTTP/SSE 或 JSON/Connect，并在 guest 中执行命令和文件操作。输出、进程与上传均有界；OpenSandbox 前台流取消终止对应进程，E2B 与显式后台命令按留存限额继续可连接。见[镜像合同](operations.md#image-contract)。
 
 ## 并发与故障边界 {#documents}
 
@@ -107,7 +107,7 @@ OpenSandbox 发布 44772/18080 两个逻辑端点，E2B 发布 49983。它们均
 
 ## 验证范围 {#invariants}
 
-部分协议固定为 OpenSandbox 1.1.0 与 E2B Python SDK 2.59.0。默认 guest 引擎、显式上游模板、SDK 核心流程和 API 重启检查具有不同验收入口，见[证据范围](operations.md#validation)。已验证的核心流程不等于完整服务兼容。
+部分协议固定为 OpenSandbox 1.1.0 与 E2B Python SDK 2.59.0。原生 guest 引擎、SDK 核心流程和 API 重启检查具有不同验收入口，见[证据范围](operations.md#validation)。已验证的核心流程不等于完整服务兼容。
 
 压力服务有独立的验证范围，当前没有全节点内存收益保证。
 

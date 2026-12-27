@@ -55,7 +55,7 @@ workload-aware-memory-offloading = true
 
 ## Daemon configuration {#daemon}
 
-`pvisor daemon serve` accepts command-line settings, not this native `RunConfig` TOML or resolved `RunSpec`. Set `OPEN_SANDBOX_API_KEY` to a protected secret of at least 32 bytes. See [daemon startup](../guides/daemon/index.md#install).
+`pvisor daemon start --sandbox-server` accepts command-line settings, not this native `RunConfig` TOML or resolved `RunSpec`. Set `OPEN_SANDBOX_API_KEY` to a protected secret of at least 32 bytes. See [daemon startup](../guides/daemon/index.md#install).
 
 | Option | Default / meaning |
 | --- | --- |
@@ -73,7 +73,7 @@ workload-aware-memory-offloading = true
 
 Old `[controller]`, `[[workers]]`, Worker profiles and Cluster task JSON are not daemon inputs. The Rust cache client remains independent; node runtime protocols have no daemon acquire/release adapter. NativeRuntime is VM-only; checkpoint/fork, stage/apply, global DAG and distributed lease APIs are absent.
 
-`serve` constructs NativeRuntime with the required `--images-dir` and `--cgroup-root` options. Cargo links `pvisor`/`pvisor-core`, and synchronous internal VM dispatch runs before argument parsing or Tokio. The hidden supervisor command is implemented. Images/cgroup paths are canonicalized; relative state resolves against the startup working directory and runtime state is canonicalized. Use short absolute paths in deployments and keep them unchanged on restart.
+`start --sandbox-server` requires a delegated `--cgroup-root`. The images directory defaults to `.pvisor/images`. Use a short absolute `--state` path and keep the same directories across restarts.
 
 Keep all runtime paths absolute and unchanged on daemon restart. Per-sandbox `control.sock` must be shorter than 104 bytes; vsock Unix sockets also have path limits. `/run/user/1000/pvd` is a short state example, not a promise of persistence across logout/reboot. VMs cannot survive host reboot.
 

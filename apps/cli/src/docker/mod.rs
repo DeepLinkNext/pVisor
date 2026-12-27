@@ -155,6 +155,10 @@ pub(super) enum ContainerCommand {
     help_template = crate::cli::COMMAND_HELP
 )]
 pub(super) enum ImageCommand {
+    /// Prepare a local VM template for the sandbox server.
+    Prepare(crate::templates::PrepareImage),
+    /// Manage ordered sources for prepared images.
+    Registry(crate::templates::Registry),
     Build(Box<build::Build>),
     Pull(transfer::Pull),
     Push(transfer::Push),
@@ -211,6 +215,8 @@ impl DockerCommand {
                 ImageCommand::Ls(args) => Self::Images(args),
                 ImageCommand::Rm(args) => Self::Rmi(args),
                 command @ (ImageCommand::Inspect(_)
+                | ImageCommand::Prepare(_)
+                | ImageCommand::Registry(_)
                 | ImageCommand::PruneStaging
                 | ImageCommand::Prune(_)
                 | ImageCommand::Df(_)
@@ -777,6 +783,12 @@ pub(super) fn run(
         } => Store::discover()?
             .set_branch_offloaded(&child, false)
             .map(|()| 0),
+        DockerCommand::Image {
+            command: ImageCommand::Prepare(args),
+        } => args.run().map(|()| 0),
+        DockerCommand::Image {
+            command: ImageCommand::Registry(args),
+        } => args.run().map(|()| 0),
         DockerCommand::Image {
             command: ImageCommand::Prune(args),
         } => maintenance::prune(args),

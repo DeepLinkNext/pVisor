@@ -24,7 +24,7 @@
 用 `pvisor container --help` 查看容器子命令和别名。
 用 `pvisor help container run` 或 `pvisor container run --help` 查看示例和选项。
 每个分区内的选项按长名称的字母顺序排列。多级命令也支持这种查询方式，
-例如 `pvisor help daemon registry list`。未知的 CLI 选项返回[退出码 125](exit-codes.md)。
+例如 `pvisor help image registry list`。未知的 CLI 选项返回[退出码 125](exit-codes.md)。
 
 ```bash
 pvisor help run
@@ -406,12 +406,16 @@ pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sl
 `run` 和 `spawn` 无需沙箱守护进程。直接调用 `pvisor daemon` 准备模板并运行部分 OpenSandbox/E2B profile，或单独启用缓存/池组件。
 
 ```bash
-pvisor daemon prepare-image --help
-pvisor daemon serve --help
-pvisor daemon memory-pool --help
+pvisor image prepare --help
+pvisor daemon start --help
+pvisor daemon start --cache-server --memory-pool
+pvisor daemon status
+pvisor daemon stop
 ```
 
-为 `pvisor daemon serve --sandbox` 添加 `--memory-pool`，启用默认关闭的独立池组件。`pvisor daemon serve --cache` 提供缓存服务。文件查询使用 Rust 缓存客户端。Node 运行时协议供原生调用方使用，没有 daemon acquire/release 适配器。NativeRuntime 嵌入 VM 执行；checkpoint/fork 与 stage/apply API 未实现。所有权、安装与部署边界见 [daemon 指南](../guides/daemon/index.md)。
+`start` 在后台启动。可在启动时组合 `--cache-server`、`--memory-pool`、`--sandbox-server --cgroup-root DIR` 和 `--pressure-server --pressure-config FILE`。不带服务参数时只启用控制端点。重复执行 `start` 会复用配置兼容的实例；更改服务组合需要先停止再启动。
+
+自定义实例时，三个命令都使用同一绝对路径 `--state DIR`。`status` 显示启用的端点。执行 `stop` 前先释放压力调度预留；独立内存池与运行中的沙箱 VM 会保留。部署前提见 [daemon 指南](../guides/daemon/index.md)。模板管理使用 `pvisor image prepare` 和 `pvisor image registry`。
 
 未知子命令不会启动同名宿主程序。已移除的 `ctrl` 和 `service` 命令会给出迁移提示。要明确运行名为 `ctrl` 的程序，请使用 `pvisor spawn -- ctrl`。
 
@@ -1354,7 +1358,7 @@ staging 数据，但保留紧凑的 Run/Overlay 元数据、apply ledger 和 cap
 
 ### 共享镜像文件缓存
 
-`pvisor daemon serve --cache` 提供 OCI 镜像文件服务，默认使用用户缓存目录下的
+`pvisor daemon start --cache-server` 提供 OCI 镜像文件服务，默认使用用户缓存目录下的
 `pvisor/cache.sock`。服务端可用 `--cache-image-store DIR` 指定已有 OCI store。
 Rust 缓存客户端可通过 `PVISOR_CACHE_SERVER` 连接，并对分段读取进行 SHA-256 校验。
 可移植镜像通过 `pvisor image publish IMAGE --to URI` 发布。
@@ -1370,6 +1374,6 @@ VM 镜像启动会自动探测默认 socket；服务可用时，将远程镜像�
 完整协议、限制和 SSH 远程访问方式见 [共享镜像缓存协议](shared-image-cache.md)。
 
 
-通过 `pvisor daemon serve --sandbox --memory-pool` 启用 daemon 自有实验池；独立 `memory-pool --directory DIR` 组件使用 daemon 准备的私有配置。原生 `pvisor spawn --vm --vm-memory-pool SOCKET` 仍是带有平台／协议限制的显式运行时选项，不是服务启动器。
+本地运行用 `pvisor daemon start --memory-pool`，沙箱部署时可附加 `--memory-pool`。独立内存池进程由 daemon 管理。原生 `pvisor spawn --vm --vm-memory-pool SOCKET` 仍是带有平台／协议限制的显式运行时选项，不是服务启动器。
 
 物理/legacy 池丢失会使依赖 VM 失败；Linux sealed 压缩客户端保留本地恢复，停止新发布，通过 daemon `--memory-pool-mode compressed` 选择。启用与预算见 [daemon 池](../guides/daemon/index.md#memory-pool)；历史 macOS 压缩池结果保留其[版本范围](../design/memory-optimization/proof-of-concept.md#v1-integration)。

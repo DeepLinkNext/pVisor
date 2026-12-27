@@ -5,10 +5,10 @@
 //! The trusted owner must serialize every tool request through this scheduler,
 //! keep automatic guest-idle controls disabled, and retain cleanup ownership.
 //! A lost control acknowledgement retains both memory and writeback reservations.
+pub(super) mod contracts;
 mod policy;
 mod reclaim;
-mod service;
-pub(super) use service::{exchange, serve};
+pub(super) mod service;
 
 #[cfg(test)]
 #[path = "../../tests/daemon/pressure_tests.rs"]

@@ -169,7 +169,7 @@ executable-adjacent Linux firmware; do not pass a template firmware override.
 Prepare the inputs and compile the harness before starting the delegated scope:
 
 ```sh
-/prepared/pvisor daemon prepare-image --name ubuntu --image ubuntu:24.04 \
+/prepared/pvisor image prepare --name ubuntu --image ubuntu:24.04 \
   --images-dir /prepared/images
 cargo build --locked --release --manifest-path benchmark/criterion/Cargo.toml \
   --bin pvisor-benchmarks

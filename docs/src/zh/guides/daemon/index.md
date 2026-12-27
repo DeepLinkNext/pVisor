@@ -10,9 +10,9 @@
 
 前置检查会实际写入 controller 并调用 KVM API。没有 host、OCI 命令或 registry-pull 降级。
 
-创建请求使用本机 `images_dir/<key>.json` 中的模板 key，创建期间不从 registry 拉取或整体解压镜像。先用 `prepare-image` 准备可信镜像并固定 revision；实际部署优先使用 digest。私有 registry 使用 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）。基础镜像应包含 `/bin/sh`、`/bin/sleep` 和工作负载所需工具；E2B shell 命令还需要 `/bin/bash`。
+创建请求使用本机 `images_dir/<key>.json` 中的模板 key，创建期间不从 registry 拉取或整体解压镜像。先用 `pvisor image prepare` 准备可信镜像并固定 revision；实际部署优先使用 digest。私有 registry 使用 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）。基础镜像应包含 `/bin/sh`、`/bin/sleep` 和工作负载所需工具；E2B shell 命令还需要 `/bin/bash`。
 
-新模板默认使用 `pvisor-guest` 的 Rust 进程/文件引擎。主机 supervisor 将 SDK 协议转换为仅主机可访问的 guest 控制请求，不需要自行编写 vsock bootstrap。显式 `--execd`/`--envd` 选择上游服务后端；每个模板都必须带固定的 V2 池 binding；独立 rootfs manifest 会被拒绝，见[镜像合同](../../design/daemon/operations.md#image-contract)。
+新模板使用 `pvisor-guest` 的 Rust 进程/文件引擎。主机 supervisor 将 SDK 协议转换为仅主机可访问的 guest 控制请求，不需要自行编写 vsock bootstrap。旧版 execd/envd 模板请用 `pvisor image prepare` 重新准备（E2B 加 `--e2b`）；每个模板都必须带固定的 V2 池 binding；独立 rootfs manifest 会被拒绝，见[镜像合同](../../design/daemon/operations.md#image-contract)。
 
 ## 安装与启动 {#install}
 
@@ -21,21 +21,21 @@ Linux x86_64 和 macOS ARM64 wheel 都会在 `pvisor` 中内置 `daemon` 子命�
 ```bash
 pip install pvisor-sandbox
 pvisor daemon --help
-pvisor daemon protocol
+pvisor daemon start --help
 ```
 
 需要最新构建时使用 [nightly wheel 安装器](../../start/installation.md)；源码构建用 `mise run build -- performance product`。将 daemon revision、SDK 版本与镜像内容一并固定。准备两个独立协议模板：
 
 ```bash
-pvisor daemon prepare-image --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
-pvisor daemon prepare-image --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
+pvisor image prepare --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
+pvisor image prepare --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
 ```
 
-`serve` 使用已实现且必需的 `--images-dir` 与 `--cgroup-root` 构造 `NativeRuntime`：
+在后台启动沙箱 API。查询状态和停止时使用相同的 `--state`：
 
 ```bash
 export OPEN_SANDBOX_API_KEY="$(openssl rand -hex 32)"
-pvisor daemon serve --sandbox \
+pvisor daemon start --sandbox-server \
   --images-dir /srv/pvi \
   --cgroup-root /sys/fs/cgroup/pvd \
   --listen 127.0.0.1:8080 \
@@ -44,6 +44,7 @@ pvisor daemon serve --sandbox \
   --cpu-millis 4000 \
   --memory-bytes 8589934592 \
   --max-timeout-seconds 86400
+pvisor daemon status --state /run/user/1000/pvd
 ```
 
 运行时路径使用绝对路径，daemon 重启时保持不变。状态路径保持短，例如 `/run/user/1000/pvd`：逐 sandbox 的 `control.sock` 必须短于 104 字节，vsock Unix socket 也有路径长度限制。保留状态；此 `/run` 示例不保证跨注销／重启持久化，VM 不能跨宿主重启存活。`/sys/fs/cgroup/pvd` 必须是真实委派层级，不能是普通目录。
@@ -71,7 +72,7 @@ EOF
 | Pause / resume | 同一 Execution 上已确认的 live vCPU pause/resume，不是 checkpoint |
 | 续期 | 未来 RFC3339 时间，必须延长已有 TTL |
 | 端点 | 仅 daemon 路由的 execd 44772 与 egress 18080 |
-| 命令、文件、health、metrics | 默认原生 guest 引擎；显式上游模板使用服务代理 |
+| 命令、文件、health、metrics | 原生 guest 引擎 |
 | 快照、templates/pools、metadata 修改、hooks | 不支持 |
 | 网络策略、credential proxy、secure access、volumes、image auth | 不支持的创建选项被拒绝 |
 | 任意应用端口、签名端点、WebSocket、CONNECT | 不支持 |
@@ -152,13 +153,13 @@ E2B 支持同步/异步生命周期、命令、stdin、后台进程、文件和 
 - 默认模式在端点 `headers` 中提供随机、沙箱范围的 `X-PVISOR-SANDBOX-TOKEN`。客户端必须保留这些 header；该 token 不授权生命周期操作或访问其他沙箱。
 - 转发到 guest 前会移除控制凭据。调用方提供的 guest execd access token 不会被生命周期 key 替换。
 
-OpenSandbox 不支持签名端点过期、任意应用端口、WebSocket 或 CONNECT。默认原生后端按沙箱限制响应流、进程数、输出留存和上传大小，超限明确失败；显式上游后端保留其服务配额。边界值见[原生引擎合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates)。
+OpenSandbox 不支持签名端点过期、任意应用端口、WebSocket 或 CONNECT。默认原生后端按沙箱限制响应流、进程数、输出留存和上传大小，超限明确失败。边界值见[原生引擎合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates)。
 
 默认拒绝非 loopback 监听；推荐在可信反向代理终止 TLS，daemon 后端保留 loopback，并用 `--public-endpoint HOST:PORT` 指定外部 authority。显式 `--allow-insecure-listen` 允许远程明文监听，但不安装 TLS。通配地址必须提供 public endpoint；loopback `127.0.0.1:0` 会公布实际分配端口。
 
 ## 可选缓存与内存池 {#memory-pool}
 
-添加 `--cache` 启用独立缓存服务，用 `--cache-listen` 与 `--cache-image-store` 配置其端点和存储。也可单独运行 `pvisor daemon serve --cache`。缓存 worker 由 daemon 监督，异常退出使 daemon 失败；daemon 关闭/崩溃会停止 worker，进行中的请求可能失败，不能据此判定准备操作未发生。HTTP 关闭最多等待十秒。
+启动时添加 `--cache-server` 启用独立缓存服务，用 `--cache-listen` 与 `--cache-image-store` 配置其端点和存储。也可单独运行 `pvisor daemon start --cache-server`。缓存 worker 由 daemon 监督，异常退出使 daemon 失败；daemon 关闭/崩溃会停止 worker，进行中的请求可能失败，不能据此判定准备操作未发生。HTTP 关闭最多等待十秒。
 
 ## 自动镜像维护 {#image-maintenance}
 
@@ -174,9 +175,9 @@ curl --fail-with-body \
   http://127.0.0.1:8080/v1/image-metrics
 ```
 
-JSON 快照包含 `pool` 占用、`gc` 运行/回收/配额状态，以及启用 `--cache` 时的 `cache` worker 计数。该端点使用生命周期密钥认证，快照不包含凭据。仅 cache 服务没有 sandbox HTTP 监听；请使用 `pvisor image stats --endpoint ...` 查询其计数。
+JSON 快照包含 `pool` 占用、`gc` 运行/回收/配额状态，以及启用 `--cache-server` 时的 `cache` worker 计数。该端点使用生命周期密钥认证，快照不包含凭据。仅 cache 服务没有 sandbox HTTP 监听；请使用 `pvisor image stats --endpoint ...` 查询其计数。
 
-在 `serve` 命令中添加 `--memory-pool`，即可让新沙箱接入 daemon 持有的物理共享页池；默认关闭。运行时扫描已驻留的 4 KiB 页面，优先收纳跨实例重复内容，daemon 保存一份物理页。VM 读取时保持共享，写入时由内核 COW 生成私有页。这个 Linux 路径不需要 userfaultfd，也不压缩独有页。实际占用与重复程度、扫描和写入有关，见[内存 benchmark](../../benchmarks/vm-memory/index.md#linux-lifecycle)。
+在 `start --sandbox-server` 命令中添加 `--memory-pool`，即可让新沙箱接入 daemon 持有的物理共享页池；默认关闭。运行时扫描已驻留的 4 KiB 页面，优先收纳跨实例重复内容，daemon 保存一份物理页。VM 读取时保持共享，写入时由内核 COW 生成私有页。这个 Linux 路径不需要 userfaultfd，也不压缩独有页。实际占用与重复程度、扫描和写入有关，见[内存 benchmark](../../benchmarks/vm-memory/index.md#linux-lifecycle)。
 
 池组件独立于 API 进程，可跨 API 重启保留页面。连接断开后，用 pidfd 确认 VM 进程退出才释放映射引用。池进程丢失会使依赖 VM 失败，不会自动替换活动池。默认上限为 512 MiB 页面数据、32,768 个对象、32 个连接，每个连接 32,768 个引用：4 KiB 对象数限制使默认池最多保存 128 MiB 不同页面，每 VM 最多引用 128 MiB。索引、映射、线程和分配器另有开销；池在单个沙箱 cgroup 与准入额度之外，需预留宿主余量。升级旧压缩池时先排空旧 VM，再使用新状态目录。
 
@@ -222,8 +223,8 @@ Linux 压力服务接收普通 OCI 容器 VM 的 owner 显式登记。cgroup v2 
 | 已有记录的 v1 registry 缺原生 `owner.json` | 保留旧状态／容器；使用全新原生状态，或通过旧 Podman daemon 清理全部 sandbox 后切换 |
 | v2 header 缺原生 `owner.json`，即使 map 为空 | 恢复原始归属状态；不要删除 `records/`、预留或伪造 marker |
 | 状态目录忙 | 其他 daemon 持有独占锁；不要删锁或状态绕过 |
-| 镜像不可用 | 先在本机准备镜像；创建时不支持自动 pull。`prepare-image` 从 Docker config 读取私有 registry 凭据。 |
-| SDK 创建无法就绪 | 确认模板后端、guest 绑定与主进程状态；显式上游模板另查 execd/envd 初始化和 bridge |
+| 镜像不可用 | 先在本机准备镜像；创建时不支持自动 pull。`image prepare` 从 Docker config 读取私有 registry 凭据。 |
+| SDK 创建无法就绪 | 确认原生模板、guest 绑定与主进程状态 |
 | 外部端点不可达 | TLS 代理路由、domain/protocol、`--public-endpoint` 与端点提供的 headers |
 | 失败/pause 后准入仍满 | Failed/uncertain/paused 保留硬预留；查询并确认删除 |
 | 过期沙箱仍存在 | 清理是 best effort；检查 daemon 在线时间、生命周期锁与原生清理错误 |

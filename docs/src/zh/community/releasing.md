@@ -155,7 +155,7 @@ Linux Homebrew 安装及升级／回退仍缺少原生验收。
 PyPI 发布 wheel。配置了门禁不等于验收已经通过。
 
 Linux x86_64 daemon 使用原生 `pvisor-vm`，需要 KVM 和委派 cgroup v2。新模板
-使用共享 Rust guest 引擎与宿主协议适配，显式提供 execd/envd 时保留上游后端。
+使用共享 Rust guest 引擎与宿主协议适配。
 wheel 验收覆盖原生 Session；daemon SDK 兼容性、containerd 集成和密度仍需各自的
 验收证据。见 [daemon 准备](../guides/daemon/index.md)。
 
