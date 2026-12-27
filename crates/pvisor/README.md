@@ -2030,6 +2030,15 @@ staged bind; direct binds and managed volumes are not review/apply/drop sources.
 Resolution and shared Session operations recheck the generation binding, leases and
 completion evidence; a live instance refuses review/apply/drop.
 
+For image containers with staged binds, `Store::inspect_container` lists them
+in configuration order under `Pvisor.Changes.Mounts`. Each entry contains only
+the guest `Destination` and its `State`. `StageCount` counts these entries,
+including `unknown` states before a confirmed exit or when evidence is missing.
+The aggregate `State` uses the same observations: `recovery_required` takes
+priority over `unknown`, then differing known states yield `mixed`. Inspection
+does not scan file trees or recover pending applies. Containers without staged
+binds and foreground `@host`/`@root` Sessions omit this array.
+
 Admission rejects `--rm` with staging, any mixture of staged and direct-writable
 mounts, and overlapping host sources or guest targets involving staged mounts.
 Apparently disjoint writable paths do not establish source independence;
