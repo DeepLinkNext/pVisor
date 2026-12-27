@@ -15,7 +15,7 @@ struct Fixture {
     target: PathBuf,
 }
 impl Fixture {
-    fn new() -> Self {
+    fn stopped() -> Self {
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let stage = root.path().join("stage");
         let target = root.path().join("project");
@@ -46,29 +46,41 @@ impl Fixture {
                 0o600
             );
         }
+        Self {
+            root,
+            stage,
+            target,
+        }
+    }
+    fn new() -> Self {
+        let fixture = Self::stopped();
+        fixture.observe(&["keep.txt", "skip.txt"]);
+        let stage = &fixture.stage;
+        fs::write(stage.join("upper/keep.txt"), b"kept\n").unwrap();
+        fs::write(stage.join("upper/skip.txt"), b"skipped\n").unwrap();
+        fixture.seal();
+        fixture
+    }
+    fn observe(&self, paths: &[&str]) {
+        let stage = &self.stage;
         let journal = stage.join("preimages");
         pvisor_overlay_core::stage::begin(&journal, pvisor_core::overlay::StageDurability::Strict)
             .unwrap();
         let core = pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
-            vec![target.clone()],
+            vec![self.target.clone()],
             stage.join("upper"),
             Some(stage.join("work")),
             vec![],
             Some(journal.clone()),
         )
         .unwrap();
-        for name in ["keep.txt", "skip.txt"] {
+        for name in paths {
             core.observe_read(Path::new(name)).unwrap();
         }
-        drop(core);
-        fs::write(stage.join("upper/keep.txt"), b"kept\n").unwrap();
-        fs::write(stage.join("upper/skip.txt"), b"skipped\n").unwrap();
-        pvisor_overlay_core::stage::seal(&stage.join("upper"), &journal).unwrap();
-        Self {
-            root,
-            stage,
-            target,
-        }
+    }
+    fn seal(&self) {
+        pvisor_overlay_core::stage::seal(&self.stage.join("upper"), &self.stage.join("preimages"))
+            .unwrap();
     }
     fn run(&self, options: &[&str]) -> Output {
         cli(self.root.path(), &self.stage, options)
@@ -1416,6 +1428,8 @@ if pid == 0:
     if mode == 'exclude': args += ['-i', '--all', '--exclude', 'keep.*']
     if mode == 'exclude_conflict': args += ['-i', '--exclude', 'skip.*']
     if mode == 'apply_excluding_conflict': args += ['-i', '--exclude', 'keep.*']
+    if mode.startswith('tree_'): args += ['--interactive', '--all']
+    if mode == 'tree_exclude': args += ['--exclude', 'src/b']
     child = subprocess.Popen(args)
     code = child.wait()
     actual = terminal_state()
@@ -1427,7 +1441,7 @@ if pid == 0:
                        if before != after]
         os.write(1, ('TERMIOS DIFF (field, saved, actual): %r\n' % differences).encode())
     os.write(1, ('RESTORED:%s EXIT:%s\n' % (int(restored), code)).encode())
-    os._exit(0 if restored and code == (0 if mode in ('apply', 'apply_excluding_conflict') else 130) else 41)
+    os._exit(0 if restored and code == (0 if mode in ('apply', 'apply_excluding_conflict', 'tree_apply') else 130) else 41)
 output = bytearray()
 state = 0
 deadline = time.monotonic() + 20
@@ -1437,6 +1451,7 @@ def picker_ready():
     title = b'Enter preview, q quit'
     if title not in output: return False
     rows = output.rsplit(title, 1)[1]
+    if mode.startswith('tree_'): return b'"src/b"' in rows
     return b'"keep.txt"' in rows and b'"skip.txt"' in rows
 try:
     while time.monotonic() < deadline:
@@ -1451,7 +1466,15 @@ try:
             # lines, not arbitrary read boundaries (including one-byte reads).
             if not output.endswith(b'\n'): continue
             if state == 0 and picker_ready():
-                if mode == 'quit': os.write(master, b'q'); state = 5
+                if mode == 'tree_exclude':
+                    assert b'[-] "src/b" (excluded)' in output, bytes(output)
+                    output.clear(); os.write(master, b'n \x1b[B\x1b[B d'); state = 15
+                elif mode == 'tree_changed':
+                    output.clear(); os.write(master, b'\r'); state = 13
+                elif mode.startswith('tree_'):
+                    assert output.count(b'[x]') == 3, bytes(output)
+                    output.clear(); os.write(master, b'\x1b[B\x1b[B \r'); state = 10
+                elif mode == 'quit': os.write(master, b'q'); state = 5
                 elif mode == 'exclude':
                     output.clear(); os.write(master, b'n \r'); state = 4
                 elif mode == 'escape':
@@ -1462,6 +1485,37 @@ try:
                 else:
                     assert b'[x]' not in output, bytes(output)
                     os.write(master, b'an\x1b[B\x1b[A \r'); state = 1
+            if state == 10 and b'[a] apply' in output:
+                rows, preview = output.rsplit(b'Enter preview, q quit', 1)[1].split(b'apply: ready', 1)
+                assert b'[~] "src"' in rows and b'[x] "src/a"' in rows and b'> [ ] "src/b"' in rows, bytes(output)
+                assert b'selected: 1' in preview and b'Added "src/a"' in preview, bytes(output)
+                assert b'required: 1' in preview and b'Added "src"' in preview.split(b'required: 1')[1], bytes(output)
+                assert b'"src/b"' not in preview and b'Would remain staged: 1' in preview, bytes(output)
+                if mode == 'tree_apply':
+                    os.write(master, b'a'); state = 5
+                else:
+                    output.clear(); os.write(master, b'b'); state = 11
+            if state == 11 and picker_ready():
+                assert b'> [~] "src"' in output and b'[ ] "src/b"' in output, bytes(output)
+                output.clear(); os.write(master, b'  \r'); state = 12
+            if state == 12 and b'Select at least one path.' in output:
+                assert output.count(b'[x]') == 3, bytes(output)
+                os.write(master, b'q'); state = 5
+            if state == 13 and b'[a] apply' in output:
+                assert b'selected: 3' in output, bytes(output)
+                with open(os.path.join(stage, 'upper', 'src', 'c'), 'wb') as f: f.write(b'fresh\n')
+                output.clear(); os.write(master, b'a'); state = 14
+            if state == 14 and b'[a] apply' in output:
+                assert b'plan changed' in output and b'[ ] "src/c"' in output, bytes(output)
+                preview = output.rsplit(b'apply: ready', 1)[1]
+                assert b'selected: 2' in preview and b'required: 1' in preview, bytes(output)
+                assert b'"src/c"' not in preview, bytes(output)
+                os.write(master, b'q'); state = 5
+            if state == 15 and b'[a] apply' in output:
+                preview = output.split(b'apply: ready', 1)[1]
+                assert b'selected: 2' in preview and b'required: 0' in preview, bytes(output)
+                assert b'"src/a"' in preview and b'src/b' not in preview, bytes(output)
+                os.write(master, b'q'); state = 5
             if state == 1 and b'[a] apply' in output:
                 if mode == 'exclude_conflict':
                     assert b'blocker:' in output and b'(apply blocked)' in output, bytes(output)
@@ -1520,6 +1574,65 @@ fn real_pty_fragmented_output_preserves_apply_contracts() {
     run_pty_modes(1);
 }
 
+fn write_tree(f: &Fixture) {
+    let src = f.stage.join("upper/src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a"), b"kept\n").unwrap();
+    fs::write(src.join("b"), b"pending\n").unwrap();
+}
+
+#[test]
+fn real_pty_picker_partial_directory_and_recursive_script_path() {
+    let f = Fixture::stopped();
+    write_tree(&f);
+    let recursive = object(&f.run(&["--path", "src", "--dry-run", "--json"]), 0);
+    assert_eq!(recursive["selected"].as_array().unwrap().len(), 3);
+    for size in [65536, 1] {
+        run_pty(&f, "tree_preview", size);
+        run_pty(&f, "tree_exclude", size);
+    }
+    assert!(!f.target.join("src").exists());
+    assert!(!f.stage.join("apply-ledger.json").exists());
+}
+
+#[test]
+fn real_pty_picker_stale_subtree_requires_fresh_confirmation() {
+    let f = Fixture::stopped();
+    write_tree(&f);
+    run_pty(&f, "tree_changed", 1);
+    assert!(!f.target.join("src").exists());
+    assert!(!f.stage.join("apply-ledger.json").exists());
+}
+
+#[test]
+fn real_pty_picker_partial_directory_apply_leaves_unchecked_child() {
+    let f = Fixture::stopped();
+    f.observe(&["src", "src/a", "src/b"]);
+    write_tree(&f);
+    f.seal();
+    let output = run_pty(&f, "tree_apply", 65536);
+    assert!(output.contains("Remaining staged: 1"), "{output}");
+    assert_eq!(fs::read(f.target.join("src/a")).unwrap(), b"kept\n");
+    assert!(!f.target.join("src/b").exists());
+    assert_eq!(fs::read(f.stage.join("upper/src/b")).unwrap(), b"pending\n");
+    let remaining = object(&f.run(&["--all", "--dry-run", "--json"]), 0);
+    assert_eq!(remaining["selected"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["selected"][0]["path"], "src/b");
+}
+
+fn run_pty(f: &Fixture, mode: &str, read_size: usize) -> String {
+    let output = Command::new("python3")
+        .args(["-c", PTY, env!("CARGO_BIN_EXE_pvisor")])
+        .arg(f.root.path())
+        .arg(&f.stage)
+        .arg(mode)
+        .arg(read_size.to_string())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{mode}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
 fn run_pty_modes(read_size: usize) {
     for mode in [
         "quit",
@@ -1536,15 +1649,7 @@ fn run_pty_modes(read_size: usize) {
         if matches!(mode, "exclude_conflict" | "apply_excluding_conflict") {
             fs::write(f.target.join("keep.txt"), b"concurrent\n").unwrap();
         }
-        let output = Command::new("python3")
-            .args(["-c", PTY, env!("CARGO_BIN_EXE_pvisor")])
-            .arg(f.root.path())
-            .arg(&f.stage)
-            .arg(mode)
-            .arg(read_size.to_string())
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{mode}: {output:?}");
+        run_pty(&f, mode, read_size);
         if mode == "apply" {
             assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
             assert!(!f.target.join("skip.txt").exists());

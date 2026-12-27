@@ -7,7 +7,9 @@ use pvisor::session_service::{
     SessionService,
 };
 use pvisor::{ApplySelection, RunRecord};
-use pvisor_core::overlay::{ChangeEntry, ChangeEntryType};
+use pvisor_core::overlay::ChangeEntryType;
+use pvisor_overlay_core::apply::CompiledApplySelection;
+use std::collections::HashSet;
 use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -381,17 +383,70 @@ fn sequence_key() -> anyhow::Result<Option<u8>> {
     key().map(Some)
 }
 
-fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
-    'refresh: loop {
-        let explicit = args.all || !args.paths.is_empty() || !args.include.is_empty();
-        let initial = if explicit {
-            Some(request(args, true, None)?)
-        } else {
-            None
-        };
-        if let Some(response) = &initial {
-            args.selector = response.source.stage.clone();
+#[derive(Default)]
+struct PickerSelection {
+    checked: HashSet<PathBuf>,
+    partial: HashSet<PathBuf>,
+}
+
+impl PickerSelection {
+    fn update(&mut self, eligible: &HashSet<PathBuf>) {
+        self.checked.retain(|path| eligible.contains(path));
+        // Runtime paths are recursive. Never submit an ancestor of an unchecked row.
+        for path in eligible {
+            if !self.checked.contains(path) {
+                for parent in path.ancestors().skip(1) {
+                    self.checked.remove(parent);
+                }
+            }
         }
+        self.partial.clear();
+        for path in &self.checked {
+            for parent in path.ancestors().skip(1) {
+                if eligible.contains(parent) && !self.checked.contains(parent) {
+                    self.partial.insert(parent.to_owned());
+                }
+            }
+        }
+    }
+
+    fn toggle(&mut self, eligible: &HashSet<PathBuf>, root: &Path) {
+        let select = !self.checked.contains(root);
+        for path in eligible {
+            if path.starts_with(root) {
+                if select {
+                    self.checked.insert(path.clone());
+                } else {
+                    self.checked.remove(path);
+                }
+            }
+        }
+        self.update(eligible);
+    }
+
+    fn paths(&self) -> Vec<PathBuf> {
+        self.checked
+            .iter()
+            .filter(|path| !path.ancestors().skip(1).any(|p| self.checked.contains(p)))
+            .map(|path| {
+                if path.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    path.clone()
+                }
+            })
+            .collect()
+    }
+}
+
+fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
+    let explicit = args.all || !args.paths.is_empty() || !args.include.is_empty();
+    let mut initial = explicit
+        .then(|| CompiledApplySelection::compile(&apply_request(args, true, None).selection))
+        .transpose()?;
+    let mut selection = PickerSelection::default();
+    let mut refresh_preview = false;
+    'refresh: loop {
         let mut inventory_args = args.clone();
         inventory_args.all = true;
         inventory_args.paths.clear();
@@ -412,74 +467,90 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
         for blocker in &inventory.blockers {
             println!("inventory blocker: {blocker}");
         }
-        let excluded: std::collections::HashSet<_> = picker.excluded.iter().copied().collect();
-        let enabled: Vec<_> = inventory
+        let excluded: HashSet<_> = picker.excluded.iter().copied().collect();
+        let paths: Vec<_> = inventory
             .candidates
             .iter()
-            .enumerate()
-            .map(|(index, _)| !excluded.contains(&index))
+            .map(|change| change.relative_path())
             .collect();
-        let candidates = inventory.candidates;
-        let mut selected: Vec<bool> = candidates
+        let eligible: HashSet<_> = paths
             .iter()
             .enumerate()
-            .map(|(index, c)| {
-                enabled[index]
-                    && initial.as_ref().is_some_and(|p| {
-                        p.selected
-                            .iter()
-                            .any(|s| s.relative_path() == c.relative_path())
-                    })
-            })
+            .filter(|(i, _)| !excluded.contains(i))
+            .map(|(_, path)| path.clone())
             .collect();
+        if let Some(initial) = initial.take() {
+            selection.checked.extend(
+                eligible
+                    .iter()
+                    .filter(|path| initial.requested(path))
+                    .cloned(),
+            );
+        }
+        selection.update(&eligible);
         let _terminal = Terminal::acquire()?;
         let mut cursor = 0usize;
         loop {
             println!(
-                "\nChoose paths: ↑/↓ move, space toggle, a all, n none, d diff, Enter preview, q quit"
+                "\nChoose paths: ↑/↓ move, space toggle subtree, [~] partial, a all, n none, d diff, Enter preview, q quit"
             );
-            for (i, change) in candidates.iter().enumerate() {
+            for (i, path) in paths.iter().enumerate() {
                 println!(
                     "{} [{}] {:?}{}",
                     if i == cursor { ">" } else { " " },
-                    if !enabled[i] {
+                    if excluded.contains(&i) {
                         "-"
-                    } else if selected[i] {
+                    } else if selection.checked.contains(path) {
                         "x"
+                    } else if selection.partial.contains(path) {
+                        "~"
                     } else {
                         " "
                     },
-                    change.path,
-                    if enabled[i] { "" } else { " (excluded)" }
+                    path,
+                    if excluded.contains(&i) {
+                        " (excluded)"
+                    } else {
+                        ""
+                    }
                 );
             }
-            let input = key()?;
+            let input = if std::mem::take(&mut refresh_preview) {
+                b'\r'
+            } else {
+                key()?
+            };
             match input {
                 b'q' | 3 | 4 => return Ok(130),
                 27 => {
                     if sequence_key()? == Some(b'[') {
                         match sequence_key()? {
                             Some(b'A') => cursor = cursor.saturating_sub(1),
-                            Some(b'B') if cursor + 1 < candidates.len() => cursor += 1,
+                            Some(b'B') if cursor + 1 < paths.len() => cursor += 1,
                             _ => {}
                         }
                     }
                 }
-                b' ' if cursor < candidates.len() && enabled[cursor] => {
-                    selected[cursor] = !selected[cursor]
+                b' ' if !excluded.contains(&cursor) => {
+                    selection.toggle(&eligible, &paths[cursor]);
                 }
-                b'a' => selected.clone_from(&enabled),
-                b'n' => selected.fill(false),
+                b'a' => {
+                    selection.checked.clone_from(&eligible);
+                    selection.partial.clear();
+                }
+                b'n' => selection = PickerSelection::default(),
                 b'd' | b'\r' | b'\n' => {
-                    let pressed = key_selection(args, &candidates, &selected);
-                    if !pressed {
+                    if selection.checked.is_empty() {
                         println!("Select at least one path.");
                         continue;
                     }
+                    args.all = false;
+                    args.include.clear();
+                    args.paths = selection.paths();
                     let mut preview = if input == b'd' {
-                        preview_diff(args, None)?
+                        preview_diff(args, inventory.plan.clone())?
                     } else {
-                        let preview = request(args, true, None)?;
+                        let preview = request(args, true, inventory.plan.clone())?;
                         render(&preview, false)?;
                         preview
                     };
@@ -502,10 +573,9 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
                                 let execution = request(args, false, preview.plan.clone())?;
                                 render(&execution, false)?;
                                 if execution.status == "blocked" {
-                                    // Never execute a changed plan without showing a fresh preview
-                                    // and requiring another explicit keypress.
-                                    preview = request(args, true, None)?;
-                                    render(&preview, false)?;
+                                    // Reconcile exact checks before previewing a changed tree.
+                                    refresh_preview = true;
+                                    continue 'refresh;
                                 } else {
                                     return Ok(exit_code(&execution));
                                 }
@@ -518,17 +588,6 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
             }
         }
     }
-}
-fn key_selection(args: &mut ApplyArgs, candidates: &[ChangeEntry], selected: &[bool]) -> bool {
-    args.all = false;
-    args.include.clear();
-    args.paths = candidates
-        .iter()
-        .zip(selected)
-        .filter(|(_, yes)| **yes)
-        .map(|(c, _)| c.relative_path())
-        .collect();
-    !args.paths.is_empty()
 }
 
 fn collect_diff(
@@ -618,6 +677,47 @@ fn collect_diff(
 mod tests {
     use super::*;
     use pvisor::session_service::{ApplyCommandExecution, ApplyCommandScope, ApplyCommandSource};
+
+    #[test]
+    fn picker_refresh_never_expands_checked_directories_to_new_children() {
+        let mut eligible = ["src", "src/sub", "src/sub/a", "src/empty", "src2"]
+            .map(PathBuf::from)
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let mut selection = PickerSelection::default();
+        selection.toggle(&eligible, Path::new("src"));
+        assert_eq!(selection.paths(), [Path::new("src")]);
+        eligible.insert("src/sub/b".into());
+        selection.update(&eligible);
+        assert_eq!(
+            selection.partial,
+            HashSet::from([PathBuf::from("src"), PathBuf::from("src/sub")])
+        );
+        let mut paths = selection.paths();
+        paths.sort();
+        assert_eq!(paths, [Path::new("src/empty"), Path::new("src/sub/a")]);
+        selection.toggle(&eligible, Path::new("src/sub"));
+        assert!(selection.checked.contains(Path::new("src/sub/b")));
+        selection.toggle(&eligible, Path::new("src/sub"));
+        assert_eq!(selection.paths(), [Path::new("src/empty")]);
+        eligible.remove(Path::new("src/empty"));
+        selection.update(&eligible);
+        assert!(selection.paths().is_empty());
+        assert!(selection.partial.is_empty());
+    }
+
+    #[test]
+    fn picker_distinguishes_byte_paths_with_identical_lossy_display() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = Path::new(std::ffi::OsStr::from_bytes(b"src/\xff"));
+        let display = Path::new("src/�");
+        let eligible = HashSet::from([PathBuf::from("src"), raw.into(), display.into()]);
+        let mut selection = PickerSelection::default();
+        selection.toggle(&eligible, Path::new("src"));
+        selection.toggle(&eligible, display);
+        assert_eq!(selection.paths(), [raw]);
+        assert!(selection.partial.contains(Path::new("src")));
+    }
 
     fn partial_apply() -> ApplyCommandResponse {
         ApplyCommandResponse {
