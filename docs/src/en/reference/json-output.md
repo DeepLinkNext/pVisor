@@ -31,6 +31,16 @@ The experimental `Pvisor.Changes` object contains `State` and `StageCount`.
 `Changes`; the default columns stay the same. A failed command can leave edits,
 and a successful exit does not accept them.
 
+For image containers with staged binds, `Pvisor.Changes.Mounts` lists those
+binds in configuration order. Each entry contains only `Destination` (the
+exact guest path for `review --mount`) and `State`. Before a confirmed exit,
+each state is `unknown`. The array is absent for `@host`, `@root` and images
+without staged binds. For example, to find which bind needs recovery:
+
+```bash
+pvisor inspect edit | jq -r '.[0].Pvisor.Changes.Mounts[]? | select(.State == "recovery_required") | .Destination'
+```
+
 | `State` | Meaning |
 | --- | --- |
 | `not_staged` | No staged binds. Direct writes and image rootfs changes are outside this summary. |

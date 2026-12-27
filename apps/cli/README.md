@@ -929,7 +929,7 @@ except all label predicates must match. Unsupported filters fail before storage.
 Formatting supports `json`, `{{.Field}}`/nested paths, `{{json .Field}}`,
 `{{index .Config.Labels "key"}}`, literal text/`\t`/`\n`, and the `table ` prefix.
 List JSON is one object per row. Common container row fields are ID, Image, Command,
-State, Status, Names, Ports, Labels, Mounts, Networks and CreatedAt; image rows
+State, Status, Names, Ports, Labels, Mounts, Networks, Changes and CreatedAt; image rows
 provide ID, Repository, Tag, Digest and CreatedAt. `-q` takes precedence over format.
 Without `--format`, terminal output is aligned; `ps` also shows creation age and
 running time, when known. Redirected default output retains the original TSV
@@ -1280,7 +1280,9 @@ pvisor rm edit
 
 `review`, `apply` and `drop` accept the instance name or ID. `--mount` is an
 exact absolute guest-target selector, not a host path or prefix. Omit it only
-when the instance has exactly one staged bind. With existing, disjoint
+when the instance has exactly one staged bind. `inspect` lists the guest
+`Destination` and `State` of each staged bind in `Pvisor.Changes.Mounts`;
+`ps --format '{{.Changes}}'` shows only the aggregate state. With existing, disjoint
 `./project` and `./notes` directories:
 
 ```bash

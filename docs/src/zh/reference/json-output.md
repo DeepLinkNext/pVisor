@@ -30,6 +30,15 @@ pvisor ps -a --format '{{.Names}} {{.Status}} {{.Changes}}'
 `:stage` 绑定挂载各有一个。`ps --format` 的 `Changes` 字段提供状态字符串，默认列不变。
 命令失败也可能留下编辑，成功退出也不会自动接受变更。
 
+如果镜像容器配置了暂存绑定挂载，`Pvisor.Changes.Mounts` 按配置顺序列出这些挂载。
+每项只包含 `Destination`（传给 `review --mount` 的完整客户机路径）和 `State`。
+确认退出前，各挂载状态均为 `unknown`。`@host`、`@root` 和没有暂存绑定挂载的镜像容器
+不返回这个数组。例如，查找需要恢复的挂载：
+
+```bash
+pvisor inspect edit | jq -r '.[0].Pvisor.Changes.Mounts[]? | select(.State == "recovery_required") | .Destination'
+```
+
 | `State` | 含义 |
 | --- | --- |
 | `not_staged` | 没有暂存绑定挂载。直接写入和镜像 rootfs 变更不在摘要范围内。 |

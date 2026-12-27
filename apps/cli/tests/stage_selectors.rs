@@ -290,6 +290,28 @@ fn image_collision_is_distinct_from_mount_selection_and_admission() {
     let file = dir.join("session.json");
     fs::write(&file, session.to_string()).unwrap();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let inspected = run(&root, &["inspect", "edit"]);
+    assert!(inspected.status.success(), "{inspected:?}");
+    let metadata: Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    let changes = &metadata[0]["Pvisor"]["Changes"];
+    assert_eq!(changes["StageCount"], 2);
+    assert_eq!(changes["State"], "unknown");
+    assert_eq!(
+        changes["Mounts"],
+        json!([
+            {"Destination":"/project","State":"unknown"},
+            {"Destination":"/notes","State":"unknown"}
+        ])
+    );
+    for mount in changes["Mounts"].as_array().unwrap() {
+        let target = mount["Destination"].as_str().unwrap();
+        let review = run(&root, &["review", "edit", "--mount", target]);
+        assert!(!review.status.success());
+        assert!(
+            String::from_utf8_lossy(&review.stderr).contains("no staged generation"),
+            "{target}: {review:?}"
+        );
+    }
     for args in [
         &["checkpoint", "create", "edit"][..],
         &["fork", &id],
