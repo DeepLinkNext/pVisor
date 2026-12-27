@@ -605,12 +605,18 @@ stopped task can still be reviewed and applied or dropped.
 
 ```bash
 pvisor apply SOURCE [OPTIONS]
-pvisor apply last
-pvisor apply last --path src --dry-run --diff
-pvisor apply last --path src
-pvisor apply last --all --exclude 'build/**'
-pvisor apply last --include 'src/**' --dry-run --json
+pvisor review edit --diff
+pvisor apply edit --reviewed "$REVIEW_ID" --path src --dry-run --diff
+pvisor apply edit --reviewed "$REVIEW_ID" --path src
 ```
+
+Use the ID printed in the `apply` suggestion from that review as `REVIEW_ID`.
+For automation, read `review_context.review_id` from the same `review --json`
+result you inspected. If absent, stop rather than retrying without the check.
+The ID covers the source, scope and **all staged changes**, including binary
+files, unselected paths and contents omitted from the bounded diff. A mismatch
+blocks the operation (exit 3). Review again after partial acceptance. This
+does not lock the stage across commands: keep external writers out of it.
 
 `SOURCE` is required: a task ID, stage directory, workspace selector such as
 `last`, or a [staged-bind instance name/ID](#container-staged-binds) (with
@@ -629,6 +635,7 @@ Writeback cannot be redirected to an arbitrary directory. `apply` rejects
 | Argument | Contract |
 | --- | --- |
 | `--path RELATIVE_PATH` | Select this path and descendants; repeatable. |
+| `--reviewed ID` | Require the reviewed plan for preview or execution. Without it, the command resolves the current source independently. |
 | `--include GLOB` | Select paths using git-style globs; repeatable. Quote globs against shell expansion. |
 | `--exclude GLOB` | Exclude matching paths; repeatable. Exclusions take precedence. Alone, requires `--interactive`. |
 | `--all` | Select every change in the current scope. Allows `--exclude`; conflicts with `--path` and `--include`. |

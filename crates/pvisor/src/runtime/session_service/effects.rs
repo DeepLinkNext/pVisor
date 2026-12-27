@@ -41,34 +41,32 @@ impl SessionService {
                 record.run_id
             );
         }
-        match overlay.state {
-            OverlayState::Discarded => {
-                return Ok(MutationResponse {
-                    session_id: record.run_id,
-                    target: overlay.target,
-                    outcome: MutationOutcome::AlreadyDropped,
-                });
-            }
+        let (generation, outcome) = match overlay.state {
+            OverlayState::Discarded => (overlay.generation, MutationOutcome::AlreadyDropped),
             OverlayState::Applied => bail!(
                 "Session {} was already applied; drop cannot undo changes written to {}",
                 record.run_id,
                 overlay.target.display()
             ),
-            _ => {}
-        }
-        let generation = overlay
-            .generation
-            .checked_add(1)
-            .context("workspace generation exhausted")?;
+            OverlayState::Active | OverlayState::Staged => (
+                overlay
+                    .generation
+                    .checked_add(1)
+                    .context("workspace generation exhausted")?,
+                MutationOutcome::Dropped,
+            ),
+        };
         discard_overlay(&mut overlay)?;
         overlay.generation = generation;
         let target = overlay.target.clone();
         record.overlay = Some(overlay);
-        record.write()?;
+        record
+            .write()
+            .context("discard committed; retry drop to publish the Run record")?;
         Ok(MutationResponse {
             session_id: record.run_id,
             target,
-            outcome: MutationOutcome::Dropped,
+            outcome,
         })
     }
 }
@@ -348,6 +346,115 @@ mod tests {
             std::fs::read(root.path().join("target/change")).unwrap(),
             b"staged"
         );
+    }
+
+    #[test]
+    fn process_death_at_run_publication_preserves_terminal_decisions() {
+        use crate::runtime::registry::crash_process;
+        use std::fs;
+
+        if let Some(step) = crash_process::child() {
+            let root = std::env::current_dir().unwrap();
+            let record = RunRecord::read(&root).unwrap();
+            if root.join("drop-request").exists() {
+                SessionService::drop(
+                    &ServiceContext::default(),
+                    DropRequest {
+                        session: session(&record),
+                    },
+                )
+                .unwrap();
+            } else {
+                let result = apply(&record, false);
+                if step == "retry" {
+                    assert_eq!(result.status, "no_changes", "{:?}", result.blockers);
+                } else {
+                    panic!(
+                        "apply returned before the crash point: {:?}",
+                        result.blockers
+                    );
+                }
+            }
+            return;
+        }
+        for dropping in [false, true] {
+            for step in ["before-run", "after-run"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                fixture(&root);
+                fs::write(root.join("upper/change"), b"candidate").unwrap();
+                if dropping {
+                    fs::write(root.join("drop-request"), b"").unwrap();
+                }
+                crash_process::run(&root, step, true);
+                let raw: RunRecord =
+                    serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
+                assert_eq!(
+                    raw.overlay.unwrap().generation,
+                    if step == "before-run" { 7 } else { 8 }
+                );
+                let target = root.join("target/change");
+                if dropping {
+                    assert!(!target.exists());
+                } else {
+                    assert_eq!(fs::read(&target).unwrap(), b"candidate");
+                }
+                fs::write(&target, b"later host edit").unwrap();
+                for _ in 0..2 {
+                    crash_process::run(&root, "retry", false);
+                    let current = RunRecord::read(&root).unwrap().overlay.unwrap();
+                    assert_eq!(current.generation, 8);
+                    assert_eq!(
+                        current.state,
+                        if dropping {
+                            OverlayState::Discarded
+                        } else {
+                            OverlayState::Applied
+                        }
+                    );
+                    assert_eq!(fs::read(&target).unwrap(), b"later host edit");
+                    assert!(!current.upper.path().exists());
+                    let ledger = pvisor_overlay_core::apply::load_apply_records(&root).unwrap();
+                    assert_eq!(ledger.len(), usize::from(!dropping));
+                    assert!(!pvisor_overlay_core::apply::has_pending_applies(&current).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drop_resumes_after_core_publication_without_advancing_twice() {
+        let root = tempfile::tempdir().unwrap();
+        let record = fixture(root.path());
+        std::fs::write(root.path().join("target/accepted"), b"host edit").unwrap();
+        std::fs::write(root.path().join("upper/change"), b"discarded").unwrap();
+        let mut decision = record.overlay.clone().unwrap();
+        decision.state = OverlayState::Discarded;
+        pvisor_overlay_core::apply::write_overlay_record(&decision).unwrap();
+
+        assert_eq!(apply(&record, false).status, "blocked");
+        assert!(!root.path().join("target/change").exists());
+        for _ in 0..2 {
+            let response = SessionService::drop(
+                &ServiceContext::default(),
+                DropRequest {
+                    session: session(&record),
+                },
+            )
+            .unwrap();
+            assert!(matches!(response.outcome, MutationOutcome::AlreadyDropped));
+            let saved: RunRecord =
+                serde_json::from_slice(&std::fs::read(root.path().join("run.json")).unwrap())
+                    .unwrap();
+            let overlay = saved.overlay.unwrap();
+            assert_eq!(overlay.generation, 8);
+            assert_eq!(overlay.state, OverlayState::Discarded);
+            assert!(!overlay.upper.upper_dir.exists() && !overlay.upper.work_dir.exists());
+            assert_eq!(
+                std::fs::read(root.path().join("target/accepted")).unwrap(),
+                b"host edit"
+            );
+        }
     }
 
     #[test]

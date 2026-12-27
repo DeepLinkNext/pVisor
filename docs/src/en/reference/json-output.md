@@ -81,6 +81,10 @@ Base summaries are limited to 256 KiB. Each path/destination sample is limited t
 
 Review outputs add `review_context` to the Bundle: `session_id`, `execution_id`, nullable `checkpoint_id`, `workspace_generation`, `file_view`, and `execution_evidence`. Execution evidence remains historical; the selected filesystem view is refreshed at review time, including after apply/drop. Reviewing a checkpoint selects its saved files without rerunning its workload.
 
+`review_context.review_id` is optional. Pass it to [`apply --reviewed`](cli.md#apply)
+to check the same staged contents. Checkpoints, terminal stages and inventories
+that cannot be confirmed (for example, pending apply recovery) omit this field.
+
 All checkpoint success envelopes include `schema_version = 1`, `operation`, and `session_id`:
 
 | Operation | Additional fields |

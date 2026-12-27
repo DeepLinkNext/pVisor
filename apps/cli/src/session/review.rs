@@ -102,6 +102,7 @@ pub(crate) fn review(
         }
     };
     let (record, bundle, context) = response.view();
+    let reviewed = context.review_id.as_deref();
     let context = serde_json::to_value(context)?;
     let handoff = Handoff::new(record, bundle);
     if args.json {
@@ -373,14 +374,18 @@ pub(crate) fn review(
                     .is_some_and(|filesystem| filesystem.target == Path::new("/"))
                 && record.project_apply_scope.is_some())
         {
-            println!(
-                "  pvisor apply {} --path <project-relative-path> --dry-run  # preview; omit --dry-run to accept",
-                stage_argument
-            );
-            println!(
-                "  pvisor apply {}  # interactive project picker; unselected environment changes stay staged",
-                stage_argument
-            );
+            if let Some(id) = reviewed {
+                println!(
+                    "  pvisor apply {stage_argument} --reviewed {id} --path <project-relative-path> --dry-run  # preview; omit --dry-run to accept"
+                );
+                println!(
+                    "  pvisor apply {stage_argument} --reviewed {id}  # interactive project picker; unselected environment changes stay staged"
+                );
+            } else if record.overlay.is_none() {
+                println!(
+                    "  Historical evidence only. Both pvisor apply SOURCE --path <project-relative-path> --dry-run and the interactive project picker require a retained stage."
+                );
+            }
         }
         println!(
             "  Selection does not include dependency closure; stop concurrent writers before accepting changes. Rootfs system publication is a separate advanced operation."

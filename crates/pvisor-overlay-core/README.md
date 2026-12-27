@@ -636,6 +636,21 @@ lease and target lock, then publishes the new runtime fence only after ledger
 commit. Recovery failures are errors, not `AlreadyApplied`. This does not make
 `run.json` and the core ledger an atomic publication.
 
+Drop refuses pending apply intents. It publishes `Discarded` in `overlay.json`
+before removing upper or work data. A cleanup failure after that decision
+does not restore the proposal: review excludes leftovers and apply refuses
+them. Repeat drop on the same stage to finish cleanup and publish the Run
+projection without advancing its generation again. A retry must not clean
+a replacement workspace or undo already accepted target files.
+
+Run the process-death matrix with
+`mise run test -- pvisor-overlay-core pvisor-journal pvisor -- --lib -E 'test(process_death)'`.
+It kills test children at atomic file publication, apply ledger, target,
+pruning, discard and Run publication boundaries. Fresh processes reopen
+the stage and repeat recovery; confirmed targets must retain later edits.
+This tests process loss on a live filesystem, not power loss or a device
+that ignores sync requests.
+
 Private backup helpers require a named leaf and an explicit nonempty parent;
 bare relative names are rejected before initialization. Generated apply backups
 already use canonical parents. Receipt names and backup parents are checked before

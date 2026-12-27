@@ -2,6 +2,9 @@
 use super::execution::RunRecordState;
 
 use super::overlay::{OverlayRecord, load_overlay_record};
+#[cfg(test)]
+#[path = "../../../../tests/crash_process.rs"]
+pub(super) mod crash_process;
 use anyhow::Context;
 use pvisor_journal::api::{DurableFiles, Persistence};
 use serde::{Deserialize, Serialize};
@@ -337,7 +340,11 @@ impl RunRecord {
         self.validate_schema()?;
         let stage = self.stage_dir();
         let path = stage.join(RUN_META_FILENAME);
+        #[cfg(test)]
+        crash_process::interrupt("before-run");
         crate::util::write_run_json(&path, self, &self.run_id, "run_record")?;
+        #[cfg(test)]
+        crash_process::interrupt("after-run");
 
         let index_path = run_index_path(&self.storage, &self.run_id);
         let index_dir = index_path.parent().expect("Run index has a parent");

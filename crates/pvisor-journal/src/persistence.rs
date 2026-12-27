@@ -157,8 +157,46 @@ fn create_dir_all_durable_using(
 }
 
 #[cfg(test)]
+#[path = "../../../tests/crash_process.rs"]
+mod crash_process;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_death_exposes_only_a_complete_record() {
+        if crash_process::child().is_some() {
+            atomic_write_using(
+                Path::new("record"),
+                b"complete new decision",
+                0o600,
+                |_, _, _| {},
+                |step| {
+                    crash_process::interrupt(step);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            crash_process::interrupt("published");
+            return;
+        }
+        // The callback fires before each operation, with the preceding one complete.
+        for step in ["file_sync", "rename", "directory_sync", "published"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("record");
+            Persistence::atomic_write(&path, b"old", 0o600).unwrap();
+            crash_process::run(tmp.path(), step, true);
+            let expected = match step {
+                "file_sync" | "rename" => "old",
+                _ => "complete new decision",
+            };
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{step}");
+            Persistence::atomic_write(&path, b"complete new decision", 0o600).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"complete new decision");
+        }
+    }
+
     #[test]
     fn atomic_publication_faults_preserve_old_or_complete_new_bytes() {
         for phase in ["file_sync", "rename", "directory_sync"] {
