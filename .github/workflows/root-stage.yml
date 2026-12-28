@@ -32,13 +32,12 @@ jobs:
         with:
           name: linux-input-kernel
           path: ${{ runner.temp }}/guest
-      - name: Prepare KVM and build product entry points
+      - uses: ./.github/actions/setup-rootless-kvm
+      - name: Build product entry points
         env:
           SHARED: ${{ inputs.shared_kernel }}
         run: |
           test "$(uname -sm)" = "Linux x86_64"
-          sudo chown "$(id -u):$(id -g)" /dev/kvm
-          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm
           if [[ "$SHARED" == true ]]; then
             native="$(realpath "$RUNNER_TEMP"/guest/pvisor-kernel/*/bundle)"
           else
@@ -59,19 +58,8 @@ jobs:
           for cpus in 1 2; do
             python3 tests/hardware/root_wal_fork.py target/debug/pvisor "$RUNNER_TEMP/fork-probe" --cpus "$cpus"
           done
-      - name: Prepare rootless executor namespaces
-        id: namespaces
-        if: success() || steps.docker.outcome == 'failure'
-        run: |
-          if sysctl kernel.unprivileged_userns_clone >/dev/null 2>&1; then
-            sudo sysctl -w kernel.unprivileged_userns_clone=1
-          fi
-          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          unshare --user --map-root-user --mount --net /bin/true
       - name: VM executor checkpoint, remount and workspace stage isolation
-        if: "!cancelled() && steps.namespaces.outcome == 'success'"
+        if: success() || (!cancelled() && steps.docker.outcome == 'failure')
         run: python3 tests/hardware/root_stage.py executor target/debug/examples/vm_root_stage "$RUNNER_TEMP/probe"
       - name: Docker image permissions and forced stop on a WAL root
         env:

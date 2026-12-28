@@ -14,6 +14,25 @@ def dependencies(job):
 
 
 class CiWorkflowTests(unittest.TestCase):
+    def test_image_vm_jobs_require_rootless_kvm_before_launch(self):
+        for workflow, job, launch in [
+            ("ci-product", "podman-contracts", "test-feature-contracts"),
+            ("root-stage", "kvm", "root_stage.py"),
+            ("wal-cold-scan", "scan", '"$SCAN_DOCKER" build'),
+        ]:
+            with self.subTest(workflow=workflow, job=job):
+                path = ROOT / f".github/workflows/{workflow}.yml"
+                steps = yaml.safe_load(path.read_text())["jobs"][job]["steps"]
+                first_launch = next(
+                    i for i, step in enumerate(steps) if launch in step.get("run", "")
+                )
+                required = [
+                    step.get("uses")
+                    for step in steps[:first_launch]
+                    if "if" not in step and not step.get("continue-on-error")
+                ]
+                self.assertIn("./.github/actions/setup-rootless-kvm", required)
+
     def test_nightly_linux_replays_and_chaos_do_not_wait_for_macos(self):
         root_stage = (ROOT / ".github/workflows/root-stage.yml").read_text()
         self.assertNotIn("root_stage.py chaos", root_stage)
