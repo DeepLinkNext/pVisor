@@ -6,6 +6,10 @@ needs no original task data or model access. It exercises Git edits, a sparse
 file modified through a shared mapping, a copy and a UDP receive into a cold
 page. It combines two commands from the corpus with five small controls.
 
+For the 192-VM experiment in #329, see the [nine late traces](late/README.md).
+The offline report uses recorded waits and a 60-second tool deadline. Its
+optional guest probe accepts the private v1 pack described below.
+
 ## Quick check
 
 From the repository root, Python 3.10+ can verify the seven commands and run

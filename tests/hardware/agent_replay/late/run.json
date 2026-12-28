@@ -1,0 +1,89 @@
+{
+  "leaf_s": 1198.86127812,
+  "r101": {
+    "sample_s": 1198.585272656,
+    "memory_current_bytes": 129689739264
+  },
+  "ae": {
+    "sample_s": 1198.852474323,
+    "memory_current_bytes": 84772696064
+  },
+  "traces": {
+    "41": {
+      "project": "eicrud",
+      "candidate": 1,
+      "base": "68dafce",
+      "steps": 93,
+      "terminal_wait_s": 18.261401126161218,
+      "commands_sha256": "51737c819b10be358168797b02383a5d9f4811b08bc5e60de6ff910625c3c080"
+    },
+    "43": {
+      "project": "eicrud",
+      "candidate": 3,
+      "base": "68dafce",
+      "steps": 91,
+      "terminal_wait_s": 9.217190809547901,
+      "commands_sha256": "a47aa171c882092557ebbdab7f8042e44041372569c513a39260843fe3c7c583"
+    },
+    "45": {
+      "project": "happy-dom",
+      "candidate": 1,
+      "base": "82a0888cb2c87a6123e05424b528f8e8c9b3e426",
+      "steps": 88,
+      "terminal_wait_s": 19.66660625860095,
+      "commands_sha256": "bb0835007ee17255e7c5660b8eb7ea3e3aff0ee8a84f7ecaeb1e52bc047b89e8"
+    },
+    "47": {
+      "project": "happy-dom",
+      "candidate": 3,
+      "base": "82a0888cb2c87a6123e05424b528f8e8c9b3e426",
+      "steps": 96,
+      "terminal_wait_s": 0,
+      "commands_sha256": "1c66d3cc5468628a170a0287f969a50d584093fcab911835e144006404a4441c"
+    },
+    "68": {
+      "project": "ink",
+      "candidate": 4,
+      "base": "0cea59169ef0f3f83e4aa7fbedbff9d165646472",
+      "steps": 88,
+      "terminal_wait_s": 14.23493753746152,
+      "commands_sha256": "2aca0b23271a899051fad2038ba4afbda38d521c7da9a7fefc3b501bc46644cf"
+    },
+    "85": {
+      "project": "prometheus",
+      "candidate": 1,
+      "base": "24a057bbf9089677b4c49eac4ae1f28287ac8bb9",
+      "steps": 89,
+      "terminal_wait_s": 59.81818255409598,
+      "commands_sha256": "61a8a4c54b7d05cf991f0b599dc20e966bf1109f056845a0477c942eb7adc214"
+    },
+    "89": {
+      "project": "goreleaser",
+      "candidate": 1,
+      "base": "399ef141161f212f4e81b5d7497b84633fc712d9",
+      "steps": 96,
+      "terminal_wait_s": 0,
+      "commands_sha256": "775e7d78422c00506d8f2f2ce5c2cec1602d59738c27eb5f4eaa216deffd45fe"
+    },
+    "92": {
+      "project": "goreleaser",
+      "candidate": 4,
+      "base": "399ef141161f212f4e81b5d7497b84633fc712d9",
+      "steps": 96,
+      "terminal_wait_s": 0,
+      "commands_sha256": "9bfa2db7e76dd7d80da82997a3f19b9ecb2152ef6e9feac1a304416b93564eab"
+    },
+    "169": {
+      "project": "boa",
+      "candidate": 1,
+      "base": "70409a5052984325dccfdc5f6520818568a81f39",
+      "steps": 96,
+      "terminal_wait_s": 0,
+      "commands_sha256": "5d8bc9f63d29a6835e9e216b650b7af1996a40cb651ac02cfe0b46d3d29978e5"
+    }
+  },
+  "sha256": {
+    "cohort.csv": "7d4c82c91b1e922fd2fcd36eeaa7cee6391b44e7333084b04e71b154e7bc5f3a",
+    "steps.csv": "a59173100bf15282c05d653557faf16b68579caddc2ed1cb06acb7f3c04d40fd"
+  }
+}
