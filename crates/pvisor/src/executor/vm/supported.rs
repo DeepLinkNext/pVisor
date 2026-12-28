@@ -1,6 +1,6 @@
-//! libkrun VM process isolation over a pVisor-provided root OverlayFS.
+//! Session VM process isolation over a pVisor-provided root OverlayFS.
 
-use super::launcher::{Boot, Filesystem, Firmware, LaunchPlan, Root};
+use super::launcher::{Boot, Filesystem, Firmware, FreshProfile, LaunchPlan, Root};
 use crate::config::VmSettings;
 use crate::env::{
     self,
@@ -247,6 +247,10 @@ impl RunnerSpec {
     }
 
     fn validate_ram(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.guest_idle || (self.checkpoint.is_none() && self.restore.is_none()),
+            "guest idle handoff cannot snapshot or restore"
+        );
         anyhow::ensure!(
             !matches!(self.ram_pager, RamPager::Local)
                 || cfg!(all(target_os = "linux", target_arch = "x86_64")),
@@ -1400,7 +1404,7 @@ impl RunExecutor for VmExecutor {
             guest_cwd,
             workspace_target.clone(),
             &spec.runtime.resource_limits,
-            vm_network_enabled,
+            network_config,
         );
         // Publishing the reserved host-only control port explicitly selects the
         // shared guest process/file engine. Ordinary Sessions retain omission.
@@ -1420,11 +1424,6 @@ impl RunExecutor for VmExecutor {
             // An explicit process contract preserves an absent HOME even when
             // callers request environment removal without stage attachment.
             guest.process.get_or_insert_with(Default::default);
-        }
-        if let Some(network) = guest.network.as_mut()
-            && let Some(config) = &network_config
-        {
-            *network = config.clone();
         }
         let requested_memory_mib = spec
             .runtime
@@ -2679,7 +2678,7 @@ fn run_runner(spec: RunnerSpec) -> anyhow::Result<()> {
             pager: spec.ram_pager.requested(),
         }
     };
-    run_linked_krun(
+    run_session_vm(
         spec,
         attestation,
         &baseline_indexes,
@@ -2748,7 +2747,7 @@ fn lease_overlay_baseline(
     Ok(Some(base))
 }
 
-fn run_linked_krun(
+fn run_session_vm(
     spec: RunnerSpec,
     mut attestation: std::fs::File,
     baseline_indexes: &[Option<pvisor_vm::api::BaselineContentIndex>],
@@ -2788,10 +2787,21 @@ fn run_linked_krun(
         )))]
         anyhow::bail!("native restore unavailable on this platform")
     } else {
+        let profile = if spec.guest_idle {
+            FreshProfile::Idle {
+                disable_compaction: spec.disable_proactive_compaction,
+                minimum: spec.idle_offload_minimum,
+            }
+        } else if spec.checkpoint.is_some() {
+            FreshProfile::Snapshot
+        } else {
+            FreshProfile::Standard
+        };
         Boot::Fresh(
             (!cold_pager && !spec.private_ram)
                 .then(inherited_ram_file)
                 .transpose()?,
+            profile,
         )
     };
     let signal = if guest.workload_signals {
@@ -2838,11 +2848,6 @@ fn run_linked_krun(
         },
         firmware: Firmware::Selected(spec.firmware_path.clone()),
         boot,
-        shared_kernel_base: None,
-        snapshot: spec.checkpoint.is_some(),
-        idle: spec
-            .guest_idle
-            .then_some((spec.disable_proactive_compaction, spec.idle_offload_minimum)),
         signal,
         stdin: (std::env::var("PVISOR_GUEST_KERNEL").as_deref() == Ok("rust-native")).then_some(0),
         guest,
@@ -2923,11 +2928,7 @@ fn run_linked_krun(
 
         }
         #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))]
-        {
-            super::pager::start_diagnostics(&handle)?;
-            pager.start(handle.clone())
-                .inspect_err(|error| eprintln!("cold RAM pager startup failed: {error}"))?;
-        }
+        super::pager::start(&handle, pager)?;
         std::thread::Builder::new()
             .name("pvisor-vm-control".into())
             .spawn(move || {
@@ -3437,7 +3438,7 @@ fn guest_config(
     cwd: PathBuf,
     workspace: Option<PathBuf>,
     limits: &ResourceLimits,
-    network: bool,
+    network: Option<pvisor_guest::api::NetworkConfig>,
 ) -> pvisor_guest::api::GuestConfig {
     let mut rlimits = BTreeMap::new();
     // The memory budget sizes guest RAM in the runner specification. It is an
@@ -3465,10 +3466,7 @@ fn guest_config(
         cwd,
         workspace,
         limits: rlimits,
-        network: network.then(|| pvisor_guest::api::NetworkConfig {
-            address: pvisor_overlaynet::api::GUEST_IPV4.octets(),
-            gateway: pvisor_overlaynet::api::ROUTER_IPV4.octets(),
-        }),
+        network,
         agent: None,
         sidecars: Vec::new(),
         bridges: Vec::new(),
@@ -4274,6 +4272,14 @@ mod tests {
             Some("/private/firmware/libkrunfw.so.5.5.0".into())
         );
         assert!(encoded.get("library_dir").is_none());
+        spec.validate_ram().unwrap();
+        spec.guest_idle = true;
+        assert!(
+            spec.validate_ram()
+                .unwrap_err()
+                .to_string()
+                .contains("guest idle")
+        );
     }
 
     #[test]
@@ -4756,11 +4762,14 @@ mod tests {
                 cpu_time_ms: Some(1001),
                 ..ResourceLimits::default()
             },
-            true,
+            Some(pvisor_guest::api::NetworkConfig {
+                address: [192, 0, 2, 11],
+                gateway: [192, 0, 2, 1],
+            }),
         );
         assert_eq!(config.limits["RLIMIT_NOFILE"], (32, 32));
         assert!(!config.limits.contains_key("RLIMIT_AS"));
         assert_eq!(config.limits["RLIMIT_CPU"], (2, 2));
-        assert!(config.network.is_some());
+        assert_eq!(config.network.unwrap().address, [192, 0, 2, 11]);
     }
 }

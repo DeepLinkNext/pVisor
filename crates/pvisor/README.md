@@ -1316,8 +1316,12 @@ Image containers, Dockerfile `RUN` and native VM Sessions share the Unix
 launcher in `src/executor/vm/launcher.rs`. On Linux the VMM must enter private
 user, mount and network namespaces, install Landlock and drop capabilities
 before it creates VM workers. Startup fails if confinement cannot be installed.
-The owner keeps the host network backend and passes a socket to the VMM.
-Lazy remote image reads use a separate host bridge. On macOS the launcher
+The owner keeps a `VmNetworkAttachment` and passes its socket and guest
+addresses to the VMM. The NIC, resolver and Session metadata use that same
+address selection. On Linux the owner pins a pooled image projection; the VMM
+verifies its identity and attaches the reader without taking over directory
+cleanup. A live fork retains the projection until the last reference is
+removed. Lazy remote reads use a separate host bridge. On macOS the launcher
 does not provide Linux namespace or Landlock isolation.
 
 The launcher does not own restart decisions or completion. Image containers

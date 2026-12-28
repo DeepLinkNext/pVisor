@@ -20,6 +20,12 @@ fn only_the_launcher_can_enter_the_vmm() {
                     "VM construction outside launcher: {}",
                     path.display()
                 );
+                assert_eq!(
+                    source.matches("VmNetwork::start_with_io(").count(),
+                    usize::from(path.ends_with("runtime/drivers.rs")),
+                    "VM network startup must belong to VmNetworkAttachment: {}",
+                    path.display()
+                );
             }
         }
     }
@@ -28,6 +34,6 @@ fn only_the_launcher_can_enter_the_vmm() {
     let launcher = src.join("executor/vm/launcher.rs");
     let source = fs::read_to_string(&launcher).unwrap();
     assert_eq!(source.matches("VmBuilder::from_config(").count(), 1);
-    assert_eq!(source.matches("restrict_krun_runner(").count(), 1);
+    assert_eq!(source.matches("restrict_vm_runner(").count(), 1);
     check(&src, &launcher);
 }

@@ -69,7 +69,7 @@ struct Projection {
     reuse_resolved_nodes: bool,
     stream_reads: bool,
     direct_copy: bool,
-    snapshot_owner: Arc<Mutex<Option<RetainedImage>>>,
+    snapshot_owner: Option<RetainedImage>,
 }
 
 fn io_error(error: anyhow::Error) -> io::Error {
@@ -393,11 +393,7 @@ impl ReadOnlyBackend for Projection {
     }
 
     fn snapshot_binding(&self) -> io::Result<Option<String>> {
-        let owner = self
-            .snapshot_owner
-            .lock()
-            .map_err(|_| io::Error::other("snapshot owner lock poisoned"))?;
-        let Some(owner) = owner.as_ref() else {
+        let Some(owner) = &self.snapshot_owner else {
             return Ok(None);
         };
         owner.verify().map_err(io_error)?;
@@ -451,11 +447,6 @@ impl ReadOnlyBackend for Projection {
 
 pub struct DirectImage {
     attachment: BackendAttachment,
-    #[cfg(target_os = "linux")]
-    pub(crate) read_only: Vec<PathBuf>,
-    #[cfg(target_os = "linux")]
-    pub(crate) read_write: Vec<PathBuf>,
-    snapshot_owner: Arc<Mutex<Option<RetainedImage>>>,
     _directory: Option<tempfile::TempDir>,
     _lease: Option<std::fs::File>,
     _network: Vec<super::network::NetworkAccess>,
@@ -521,31 +512,14 @@ impl RetainedImage {
         Ok(())
     }
 
-    pub(crate) fn open(&self) -> anyhow::Result<DirectImage> {
+    pub(crate) fn attach(&self) -> anyhow::Result<RunnerLowers> {
         self.verify()?;
-        let mut owners = attach_runner_lowers(std::iter::once(&self.root))?;
+        let owners = attach_lowers(std::iter::once(&self.root), Attachment::Retained(self))?;
         ensure!(
             owners._attachments.len() == 1,
             "retained image backend missing"
         );
-        let snapshot_owner = owners
-            .snapshot_owners
-            .pop()
-            .context("snapshot owner missing")?;
-        *snapshot_owner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("snapshot owner lock poisoned"))? = Some(self.clone());
-        Ok(DirectImage {
-            snapshot_owner,
-            attachment: owners._attachments.pop().unwrap(),
-            #[cfg(target_os = "linux")]
-            read_only: owners.read_only,
-            #[cfg(target_os = "linux")]
-            read_write: owners.read_write,
-            _directory: None,
-            _lease: None,
-            _network: owners._network,
-        })
+        Ok(owners)
     }
 }
 
@@ -574,14 +548,8 @@ impl DirectImage {
         };
         let descriptor = directory.path().join(DESCRIPTOR);
         Persistence::atomic_write(&descriptor, &serde_json::to_vec(&binding)?, 0o600)?;
-        let (attachment, snapshot_owner) = attach(&root, source)?;
         Ok(Self {
-            attachment,
-            snapshot_owner,
-            #[cfg(target_os = "linux")]
-            read_only: Vec::new(),
-            #[cfg(target_os = "linux")]
-            read_write: Vec::new(),
+            attachment: attach(&root, source, None)?,
             _directory: Some(directory),
             _lease: Some(lease),
             _network: Vec::new(),
@@ -603,6 +571,7 @@ impl DirectImage {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn runner_binding(&self) -> anyhow::Result<RetainedImage> {
         let root = self.root().canonicalize()?;
         let descriptor = private_owner(&root)
@@ -624,24 +593,20 @@ impl DirectImage {
         Ok(retained)
     }
 
-    /// Transfer only directory lifetime to a branch baseline; keep this process's
-    /// backend attachment until its VM exits. Ordinary images still auto-remove.
-    /// Call only on an image opened against the pinned OCI digest/platform.
-    pub(crate) fn retain_for_branch(&mut self) -> anyhow::Result<RetainedImage> {
-        let retained = self.runner_binding()?;
+    // The owner transfers directory lifetime only after the runner handoff succeeds.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retain_for_branch(&mut self) {
         if let Some(directory) = self._directory.take() {
             let _retained_directory = directory.keep();
         }
-        *self
-            .snapshot_owner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("snapshot owner lock poisoned"))? = Some(retained.clone());
-        Ok(retained)
     }
 }
 
-type SnapshotOwner = Arc<Mutex<Option<RetainedImage>>>;
-fn attach(root: &Path, source: RemoteFs) -> anyhow::Result<(BackendAttachment, SnapshotOwner)> {
+fn attach(
+    root: &Path,
+    source: RemoteFs,
+    snapshot_owner: Option<RetainedImage>,
+) -> anyhow::Result<BackendAttachment> {
     let stable_namespace = super::portable::immutable_handle(&source.digest);
     let reuse_resolved_nodes = experiment_setting(
         REUSE_LAZY_NODES_ENV,
@@ -660,7 +625,6 @@ fn attach(root: &Path, source: RemoteFs) -> anyhow::Result<(BackendAttachment, S
         .context("direct lower has no owner")?
         .join("objects");
     fs::create_dir_all(&objects)?;
-    let snapshot_owner = Arc::new(Mutex::new(None));
     let projection = Arc::new(Projection {
         root: root.to_owned(),
         objects,
@@ -671,7 +635,7 @@ fn attach(root: &Path, source: RemoteFs) -> anyhow::Result<(BackendAttachment, S
         reuse_resolved_nodes,
         stream_reads,
         direct_copy,
-        snapshot_owner: snapshot_owner.clone(),
+        snapshot_owner,
     });
     projection.prepare_metadata(Path::new(""))?;
     let attachment = if stable_namespace {
@@ -679,12 +643,11 @@ fn attach(root: &Path, source: RemoteFs) -> anyhow::Result<(BackendAttachment, S
     } else {
         BackendAttachment::new(root, projection)?
     };
-    Ok((attachment, snapshot_owner))
+    Ok(attachment)
 }
 
 pub(crate) struct RunnerLowers {
     _attachments: Vec<BackendAttachment>,
-    snapshot_owners: Vec<SnapshotOwner>,
     _network: Vec<super::network::NetworkAccess>,
     pub(crate) read_only: Vec<PathBuf>,
     pub(crate) read_write: Vec<PathBuf>,
@@ -694,11 +657,11 @@ pub(crate) struct RunnerLowers {
 pub(crate) fn attach_runner_lowers<'a>(
     roots: impl Iterator<Item = &'a PathBuf>,
 ) -> anyhow::Result<RunnerLowers> {
-    attach_lowers(roots, false)
+    attach_lowers(roots, Attachment::Runner)
 }
 
 pub(crate) fn attach_warm_lower(root: &PathBuf) -> anyhow::Result<RunnerLowers> {
-    let owners = attach_lowers(std::iter::once(root), true)?;
+    let owners = attach_lowers(std::iter::once(root), Attachment::Warm)?;
     ensure!(
         owners._attachments.len() == 1,
         "warm root is not a pinned image projection"
@@ -706,13 +669,18 @@ pub(crate) fn attach_warm_lower(root: &PathBuf) -> anyhow::Result<RunnerLowers> 
     Ok(owners)
 }
 
+enum Attachment<'a> {
+    Runner,
+    Warm,
+    Retained(&'a RetainedImage),
+}
+
 fn attach_lowers<'a>(
     roots: impl Iterator<Item = &'a PathBuf>,
-    brokered: bool,
+    mode: Attachment<'_>,
 ) -> anyhow::Result<RunnerLowers> {
     let mut owners = RunnerLowers {
         _attachments: vec![],
-        snapshot_owners: vec![],
         _network: vec![],
         read_only: vec![],
         read_write: vec![],
@@ -750,7 +718,7 @@ fn attach_lowers<'a>(
         let mut client_binding = binding.client;
         // Linux namespace setup must precede opening network I/O workers.
         let needs_read_bridge = client_binding.needs_read_bridge()?;
-        if brokered {
+        if matches!(mode, Attachment::Warm) {
             ensure!(
                 !needs_read_bridge
                     && matches!(
@@ -788,9 +756,11 @@ fn attach_lowers<'a>(
             binding.metadata_pages,
         )?;
         source.guest_index = binding.guest_index;
-        let (attachment, snapshot_owner) = attach(&root, source)?;
-        owners._attachments.push(attachment);
-        owners.snapshot_owners.push(snapshot_owner);
+        let snapshot = match mode {
+            Attachment::Retained(image) => Some(image.clone()),
+            _ => None,
+        };
+        owners._attachments.push(attach(&root, source, snapshot)?);
     }
     Ok(owners)
 }
