@@ -1655,8 +1655,8 @@ history and leaves existing children on their original history.
 
 Capture requires a synced WAL with no history reclamation. If the host has
 already reclaimed WAL blocks, start a fresh source. Children share one
-read-only filesystem checkpoint per capture. Each child builds a private
-directory tree and replays only later changes. Nonempty tracked regular
+read-only filesystem checkpoint per capture. By default each child builds
+a private directory tree and replays only later changes. Nonempty tracked regular
 files share checkpoint inodes until a data or metadata change. Linux then
 tries a native reflink into a private ordinary file. On filesystems without
 clone support, budget for a whole-file sparse copy in each replica,
@@ -1683,6 +1683,30 @@ of private pages across children in the same trust domain. The parent has
 no pool. The scanner excludes the WAL window and any page already owned by
 the child delta. The owner must budget for the shared pool and the sparse
 delta files. Nested branches and durable snapshots are unsupported.
+
+#### Private fork redo
+
+For disposable Linux x86-64 KVM children, create a fresh mode-0700 directory
+owned by the runner on the same ext4 filesystem as the store. Use a canonical
+absolute path outside both the store and the image. Keep the Rust root WAL
+settings above and set these options on the branch command.
+
+```sh
+PVISOR_WAL_SYNC=tree PVISOR_EXPERIMENTAL_FORK_REDO_DIR="$store" \
+PVISOR_FORK_REDO_TRACE=1 pvisor container branch source --names child1 child2
+```
+
+The source keeps its publication path. Each marked child leaves its upper
+at the fork point and commits private changes to a retained archive.
+Use live `cp` while the guest is running. Stopped `cp`, rootfs export and
+further capture are rejected. Keep the archive, matching image and observed
+commit offsets for [offline reconstruction](../pvisor-vm/README.md#private-fork-redo-experimental).
+A 4 GiB history limit per child and 64 GiB shared limit can cause sync
+errors even with free disk space. Use a separate archive store per run.
+Omit `PVISOR_EXPERIMENTAL_FORK_REDO_DIR` when creating new children to restore
+the default behavior. Existing children retain their mode.
+
+#### OCI import and prefix reuse
 
 On Linux x86-64, set `PVISOR_OCI_EPHEMERAL=1` on `pvisor run` for a
 one-shot cold OCI import. The worker admits an eligible verified root and

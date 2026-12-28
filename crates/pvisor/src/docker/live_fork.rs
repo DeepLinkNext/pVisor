@@ -799,6 +799,20 @@ impl Store {
         let deadline = StartupDeadline::from_env()?;
         let source = self.resolve(selector)?;
         validate(&source.config)?;
+        let redo_store = std::env::var_os("PVISOR_EXPERIMENTAL_FORK_REDO_DIR").map(PathBuf::from);
+        if let Some(path) = &redo_store {
+            ensure!(
+                cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                    && rust_native()
+                    && std::env::var_os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|v| v == "1")
+                    && std::env::var_os("PVISOR_WAL_SYNC").is_some_and(|v| v == "tree")
+                    && path.is_absolute()
+                    && path.canonicalize()? == *path
+                    && !path.starts_with(self.root.canonicalize()?)
+                    && !self.root.canonicalize()?.starts_with(path),
+                "fork redo requires Linux x86-64, Rust root WAL, tree sync and a canonical archive outside the store"
+            );
+        }
         ensure!(
             source.state == "running" && self.active(&source)?,
             "source must be running"
@@ -832,6 +846,21 @@ impl Store {
             saved.root_wal == rust_native(),
             "fork guest kernel selection changed"
         );
+        if let Some(path) = &redo_store {
+            let lower = saved.image.root().canonicalize()?;
+            let m = path.symlink_metadata()?;
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            ensure!(
+                !path.starts_with(&lower)
+                    && !lower.starts_with(path)
+                    && m.is_dir()
+                    && m.uid() == uid
+                    && m.mode() & 0o077 == 0
+                    && m.dev() == stage.path().metadata()?.dev(),
+                "fork redo archive must be private, separate from the image and on the branch filesystem"
+            );
+        }
         let mut children = Vec::new();
         let mut staged = Vec::new();
         for name in names {
@@ -879,6 +908,12 @@ impl Store {
                 }
             }
             fs::hard_link(stage.path().join("fork.json"), dir.join("fork.json"))?;
+            if let Some(path) = &redo_store {
+                let mut mode = File::create_new(dir.join("fork-redo"))?;
+                mode.write_all(path.as_os_str().as_encoded_bytes())?;
+                mode.sync_all()?;
+                File::open(&dir)?.sync_all()?;
+            }
             if !placements.is_empty() {
                 fs::write(dir.join("pressure-managed"), serde_json::to_vec(&pool)?)?;
             } else if offload {

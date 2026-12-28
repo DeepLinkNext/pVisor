@@ -288,6 +288,99 @@ submitted, publication returns `ENOENT` before consuming the spare replica.
 Retry after restoring the upper can still apply just the missing suffix.
 The atomic exchange remains authoritative if the upper disappears during replay.
 
+### Private fork redo (experimental)
+
+**Which state does a successful SYNCFS make durable?** The default path
+replays a batch into an unpublished replica, exchanges the upper, finishes
+the barrier and refreshes the spare. This gives host tools a directory
+tree they can traverse after the VM stops. An isolated, one-shot Rust
+native fork already has a verified starting point and a live guest
+namespace. The guest can resolve a name and refault data by WAL offset.
+Rebuilding the directory on every sync makes the application wait for
+host inode updates that its next read can skip.
+
+The [opt-in branch mode](../pvisor/README.md#private-fork-redo) keeps the
+initial upper frozen. The host owns validation, the durable log, readback
+and reconstruction. The guest kernel, root WAL ABI, OCI lower and parent
+capture protocol stay unchanged. Each child pins the verified checkpoint
+and immutable objects with hard links in its own archive before resuming.
+
+```text
+                           live guest
+                      namespace + WAL offsets
+                               |
+        +----------------------+---------------------+
+        |                      |                     |
+   inherited WAL          confirmed delta        staged tail
+   shared history         indexed segments       sparse memfd
+                               ^                     |
+                               +-- validate and sync-+
+
+   checkpoint + pinned objects + verified records --> offline upper
+```
+
+For example, a child renames a file and overwrites 4 KiB. The guest sees
+the new name immediately. The fork-time upper still has the old name.
+On SYNCFS, the host checks the published end against the staged bytes and
+the append allowance. It replays frames into a private validation namespace
+while writing one record. Each record begins on a 4 KiB boundary.
+
+| Record field | Purpose |
+| --- | --- |
+| Length and its bitwise complement | Bound and check the payload length |
+| Original WAL frames | Supply bytes for refaults and operations for replay |
+| Segment number and logical end | Bind the record to its position |
+| SHA-256 chain | Cover the preceding digest and all fields above, seeded by the manifest |
+
+The host calls `sync_data()` on the segment, installs the read mapping,
+reclaims complete staging pages beyond the mapped window and advances
+append credit before replying. A reader holds a shared lock across the
+index and pending tail. An exclusive lock protects the switch, including
+a partial page that may also contain the next transaction. A repeated
+sync at the confirmed end does no additional work. Creating or rotating a
+segment and extending the shared reservation require extra metadata
+barriers. This count applies to host calls. Device flush counts can differ.
+
+A private block released by the guest reads as zero. The original record
+remains available for replay. Consequently **overwriting a fixed-size file
+can exhaust the archive**. Accounting charges aligned history, with 4 GiB
+per child and 64 GiB per store, reserved in 8 MiB increments. Reservations
+survive exit. Pinned objects, indexes and staging consume additional space.
+The 256 MiB unconfirmed allowance per VM can put pressure on shared memory.
+A failed archive append or sync freezes further commits and releases at
+the last confirmed prefix. The caller must handle the error.
+
+#### Offline reconstruction
+
+Use the same build on a trusted, quiescent archive. The test-only runner
+requires a fresh destination under a private, canonical parent outside
+the archive, and a positive minimum end recorded separately for this child.
+With `PVISOR_FORK_REDO_TRACE=1`, the live runner emits `confirmed=` positions to
+stderr. Capture those messages separately. They are best-effort diagnostics
+and may be incomplete after a crash.
+
+```sh
+PVISOR_FORK_REDO_ARCHIVE="$store/branch-$child_id" \
+PVISOR_FORK_REDO_MIN_END="$observed_end" \
+PVISOR_FORK_REDO_DEST="$private_parent/recovered" \
+cargo test --locked -p pvisor-vm --lib offline_fork_restore -- --ignored --nocapture
+```
+
+Recovery takes the exclusive lock, verifies the checkpoint and record chain,
+then reconstructs `recovered/upper` by replaying the valid prefix. A short
+final append can be skipped only after reaching the supplied minimum.
+Missing interior segments, checksum errors and a prefix below that minimum
+fail reconstruction. Losing a whole suffix can go undetected if the
+external minimum is stale. A complete record can survive even if its reply
+never reached the guest. Retain the matching OCI image to interpret the
+upper. Recovery restores neither VM memory nor running processes.
+
+**架构边界。** 父机仍生成分叉所需的文件树和检查点。实验子机由 Guest
+维护运行中的路径和文件语义，Host 校验并持久化新增 WAL，按偏移提供回读。
+例如子机重命名并覆盖文件后，宿主分叉目录仍保留旧名字，最新名字和内容可通过
+运行中的 Guest 访问，也可以在停机后用检查点和日志重建。反复覆盖同一文件
+仍会消耗历史配额。归档写入失败后，必须检查同步错误和最后确认位置。
+
 ### Guest checkpoint handoff (experimental)
 
 Set `PVISOR_WAL_HANDOFF=1` on the host before a fresh independent Linux
