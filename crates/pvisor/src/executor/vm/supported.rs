@@ -1,5 +1,6 @@
 //! libkrun VM process isolation over a pVisor-provided root OverlayFS.
 
+use super::launcher::{Boot, Filesystem, Firmware, LaunchPlan, Root};
 use crate::config::VmSettings;
 use crate::env::{
     self,
@@ -20,9 +21,8 @@ use pvisor_core::{
 };
 use pvisor_guest::api::GuestValidation;
 use pvisor_journal::api::{DurableFiles, Persistence};
-use pvisor_overlaynet::api::VmNetworkConfiguration;
+use pvisor_vm::api::RuntimeSupport;
 use pvisor_vm::api::{RamDedupControl, SnapshotControl, VmControl};
-use pvisor_vm::api::{RuntimeSupport, VmConfiguration, VmRuntime};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -1014,47 +1014,6 @@ fn resolve_firmware(settings: &VmSettings) -> anyhow::Result<Option<PathBuf>> {
         })
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn firmware_read_only_paths(firmware: Option<&Path>) -> Vec<PathBuf> {
-    // Grant the resolved target's parent, not the directory containing a packaging
-    // symlink. The exact file is also explicit in the runner's read-only policy.
-    firmware
-        .into_iter()
-        .flat_map(|file| {
-            file.parent()
-                .into_iter()
-                .chain(std::iter::once(file))
-                .map(Path::to_owned)
-        })
-        .collect()
-}
-
-fn configure_runner_firmware(
-    vm: &mut impl VmConfiguration,
-    firmware: Option<&Path>,
-) -> anyhow::Result<()> {
-    if let Some(path) = firmware {
-        anyhow::ensure!(
-            path.is_absolute(),
-            "selected VM firmware path must be absolute"
-        );
-        anyhow::ensure!(
-            path.canonicalize()
-                .context("resolve selected VM firmware file")?
-                == path,
-            "selected VM firmware path must be canonical"
-        );
-        vm.set_firmware_path(path.to_owned())
-            .context("configure selected VM firmware")?;
-    } else {
-        anyhow::ensure!(
-            pvisor_vm::api::VmPlatform::embedded_kernel().is_some(),
-            "VM runner requires an explicitly selected local firmware file"
-        );
-    }
-    Ok(())
-}
-
 fn scrub_runner_loader_environment(command: &mut Command) {
     // Firmware selection travels only in RunnerSpec, never through the host's
     // dynamic-loader search paths (including inherited values).
@@ -1880,7 +1839,7 @@ impl RunExecutor for VmExecutor {
             env::os(READONLY_FLUSH_ENV).as_deref(),
         );
         // Policy is carried in RunnerSpec, never inherited as an alias.
-        command.env_remove(POOL_ENV);
+        command.env_remove(POOL_ENV).env_remove(NETWORK_FD_ENV);
         let diagnostic_runner =
             crate::diagnostics::runner_output().and_then(|file| runner_fd(file.as_raw_fd()).ok());
         let diagnostic_source_fd = diagnostic_runner.as_ref().map(AsRawFd::as_raw_fd);
@@ -2697,30 +2656,9 @@ fn run_runner(spec: RunnerSpec) -> anyhow::Result<()> {
     let attestation = std::fs::OpenOptions::new()
         .write(true)
         .open(&spec.setup_attestation)?;
-    #[cfg(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    let restore = if spec.restore.is_some() {
-        Some(super::checkpoint::native::machine_restore(
-            &spec,
-            inherited_ram_file()?,
-        )?)
-    } else {
-        None
-    };
     #[cfg(target_os = "linux")]
-    {
-        let mut read_only = spec.root.lowers.clone();
-        read_only.extend(_direct_lowers.read_only.iter().cloned());
-        read_only.extend(
-            baseline_indexes
-                .iter()
-                .flatten()
-                .map(|index| index.file.clone()),
-        );
-        let mut read_write = vec![spec.root.upper.clone()];
-        read_write.extend(_direct_lowers.read_write.iter().cloned());
+    let access = {
+        let mut read_write = _direct_lowers.read_write.clone();
         if spec.warm_root {
             read_write.extend(spec.root.lowers.last().cloned());
         }
@@ -2732,44 +2670,21 @@ fn run_runner(spec: RunnerSpec) -> anyhow::Result<()> {
                 read_write.push(owned);
             }
         }
-        read_write.extend(spec.root.work.iter().cloned());
-        read_write.extend(spec.root.preimages.iter().cloned());
-        // Published sockets have their own private directory; grant only those
-        // parents rather than the embedder's entire control/state directory.
-        read_write.extend(
-            spec.vsock_ports
-                .values()
-                .chain(spec.control_ready.iter())
-                .filter_map(|path| path.parent().map(Path::to_owned)),
-        );
         if let Some(binding) = &spec.checkpoint {
             read_write.push(binding.store.clone());
         }
-        if let Some(workspace) = &spec.workspace {
-            read_only.extend(workspace.lowers.iter().cloned());
-            read_write.push(workspace.upper.clone());
-            read_write.extend(workspace.work.iter().cloned());
-            read_write.extend(workspace.preimages.iter().cloned());
+        super::launcher::Access {
+            read_only: _direct_lowers.read_only.clone(),
+            read_write,
+            pager: spec.ram_pager.requested(),
         }
-        // Only explicitly opted-in runners may open the host-authorized fault
-        // device. Landlock does not replace its administrator-granted ACL.
-        if spec.ram_pager.requested() && Path::new("/dev/userfaultfd").exists() {
-            read_write.push(PathBuf::from("/dev/userfaultfd"));
-        }
-        read_only.extend(firmware_read_only_paths(spec.firmware_path.as_deref()));
-        let mut sandbox = crate::startup_profile::Span::start("runner.sandbox");
-        crate::executor::sandbox::restrict_krun_runner(read_only, read_write, None)?;
-        sandbox.success(None);
-    }
+    };
     run_linked_krun(
         spec,
         attestation,
         &baseline_indexes,
-        #[cfg(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
-        ))]
-        restore,
+        #[cfg(target_os = "linux")]
+        access,
     )
 }
 
@@ -2837,16 +2752,9 @@ fn run_linked_krun(
     spec: RunnerSpec,
     mut attestation: std::fs::File,
     baseline_indexes: &[Option<pvisor_vm::api::BaselineContentIndex>],
-    #[cfg(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    mut restore: Option<pvisor_vm::api::MachineRestore>,
+    #[cfg(target_os = "linux")] access: super::launcher::Access,
 ) -> anyhow::Result<()> {
     use std::io::Write;
-    if std::env::var_os("PVISOR_KRUN_LOG").is_some() {
-        pvisor_vm::api::VmPlatform::init_logging("trace");
-    }
     let mut guest = spec.guest.clone();
     // Host profiling also instruments PID 1 when ordinary environment projection
     // omits host variables. This diagnostic bit carries no guest authority.
@@ -2862,124 +2770,93 @@ fn run_linked_krun(
         unsafe { libc::isatty(fd as libc::c_int) != 1 }
     }));
     crate::util::startup_mark_run("runner.context_begin", &spec.run_id);
-    #[cfg(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    ))]
-    let mut vm = if let Some(restore) = restore.take() {
-        pvisor_vm::api::VmBuilder::from_restore(
-            pvisor_vm::api::VmConfig {
-                cpus: spec.cpus,
-                memory_mib: spec.memory_mib,
-            },
-            restore,
-        )?
+    let cold_pager = spec.ram_pager.requested();
+    let boot = if spec.restore.is_some() {
+        #[cfg(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
+        {
+            Boot::Restore(super::checkpoint::native::machine_restore(
+                &spec,
+                inherited_ram_file()?,
+            )?)
+        }
+        #[cfg(not(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )))]
+        anyhow::bail!("native restore unavailable on this platform")
     } else {
-        pvisor_vm::api::VmBuilder::new(spec.cpus, spec.memory_mib)?
+        Boot::Fresh(
+            (!cold_pager && !spec.private_ram)
+                .then(inherited_ram_file)
+                .transpose()?,
+        )
     };
-    #[cfg(not(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "macos", target_arch = "aarch64")
-    )))]
-    let mut vm = pvisor_vm::api::VmBuilder::new(spec.cpus, spec.memory_mib)?;
-
-    configure_runner_firmware(&mut vm, spec.firmware_path.as_deref())?;
-    if guest.workload_signals {
+    let signal = if guest.workload_signals {
         // Only staged runners inherit this fixed descriptor from pre_exec.
         if unsafe { libc::fcntl(SIGNAL_CHILD_FD, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        vm.workload_signal_port(unsafe {
-            std::os::unix::net::UnixStream::from_raw_fd(SIGNAL_CHILD_FD)
-        })?;
-    }
-    if std::env::var("PVISOR_GUEST_KERNEL").as_deref() == Ok("rust-native") {
-        vm.task_stdio(0, 1, 2)?;
-    }
-    if spec.guest_idle {
-        vm.guest_idle_handoff_with_policy(
-            spec.disable_proactive_compaction,
-            spec.idle_offload_minimum,
-        )?;
-    }
-    crate::util::startup_mark_run("runner.context_ready", &spec.run_id);
-    let cold_pager = spec.ram_pager.requested();
-    if spec.restore.is_none() && !cold_pager && !spec.private_ram {
-        vm.ram_backing(inherited_ram_file()?)?;
-    }
-    if spec.checkpoint.is_some() {
-        vm.snapshot_profile()?;
-    }
-    // Both cold launch and restore configure the same built-in supervisor.
-    // Restore verifies its virtual inode and restores the saved consumed state;
-    // disabling it would change the captured device configuration.
-
-    // OverlayFs cannot service FUSE_SETUPMAPPING; keep DAX disabled.
-    let root = spec
-        .root
-        .vm_config(baseline_indexes.first().cloned().flatten());
-    let late_lower = std::sync::Arc::new(std::sync::OnceLock::new());
-    if spec.warm_root {
-        let gate = take_root_gate()?;
-        let mut launch = pvisor_vm::api::DeferredRoot {
-            overlay: root,
-            guest: guest.clone(),
-        };
-        let owner = late_lower.clone();
-        vm.deferred_root(move || {
-            assign_warm_root(gate, &mut launch, &owner).map_err(std::io::Error::other)?;
-            Ok(launch)
-        })?;
+        Some(unsafe { std::os::unix::net::UnixStream::from_raw_fd(SIGNAL_CHILD_FD) })
     } else {
-        if spec.immutable_root_stage {
-            vm.stage_rootfs(root)?;
-        } else {
-            vm.overlay("/dev/root", root, 0)?;
-        }
-        vm.virtual_file(
-            "/dev/root",
-            pvisor_guest::api::CONFIG_PATH,
-            serde_json::to_vec(&guest)?,
-            0o400,
-            true,
-        )?;
-    }
-    if let Some(workspace) = &spec.workspace {
-        add_vm_overlay(
-            &mut vm,
-            WORKSPACE_TAG,
-            workspace,
-            baseline_indexes.get(1).cloned().flatten(),
-        )?;
-    }
-    if let Some(fd) = env::os(NETWORK_FD_ENV) {
-        let fd = fd
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("invalid {NETWORK_FD_ENV}"))?
-            .parse::<RawFd>()
-            .with_context(|| format!("parse {NETWORK_FD_ENV}"))?;
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        vm.network(
-            unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) },
-            pvisor_overlaynet::api::VmNetworkConfig::guest_mac(std::net::Ipv4Addr::from(
-                guest
-                    .network
-                    .as_ref()
-                    .context("network device requires guest network configuration")?
-                    .address,
-            )),
-        )?;
-    }
-    // Explicit AF_VSOCK listeners preserve zero-feature vsock: no implicit TSI.
-    for (port, path) in &spec.vsock_ports {
-        vm.vsock_port(*port, path.clone(), true)?;
-    }
+        None
+    };
+    crate::util::startup_mark_run("runner.context_ready", &spec.run_id);
+    let late_lower = std::sync::Arc::new(std::sync::OnceLock::new());
+    let root_mode = if spec.warm_root {
+        let gate = take_root_gate()?;
+        let owner = late_lower.clone();
+        Root::Deferred(Box::new(move |launch| {
+            assign_warm_root(gate, launch, &owner)
+        }))
+    } else if spec.immutable_root_stage {
+        Root::Stage
+    } else {
+        Root::Overlay
+    };
     if let Some(path) = &spec.control_ready {
         validate_control_ready(&spec.vsock_ports, path)?;
-        vm.vsock_port(pvisor_guest::api::CONTROL_READY_PORT, path.clone(), false)?;
     }
+    let filesystems = spec
+        .workspace
+        .iter()
+        .map(|workspace| {
+            (
+                WORKSPACE_TAG.into(),
+                Filesystem::Overlay(Box::new(
+                    workspace.vm_config(baseline_indexes.get(1).cloned().flatten()),
+                )),
+            )
+        })
+        .collect();
+    let vm = LaunchPlan {
+        config: pvisor_vm::api::VmConfig {
+            cpus: spec.cpus,
+            memory_mib: spec.memory_mib,
+        },
+        firmware: Firmware::Selected(spec.firmware_path.clone()),
+        boot,
+        shared_kernel_base: None,
+        snapshot: spec.checkpoint.is_some(),
+        idle: spec
+            .guest_idle
+            .then_some((spec.disable_proactive_compaction, spec.idle_offload_minimum)),
+        signal,
+        stdin: (std::env::var("PVISOR_GUEST_KERNEL").as_deref() == Ok("rust-native")).then_some(0),
+        guest,
+        root: spec
+            .root
+            .vm_config(baseline_indexes.first().cloned().flatten()),
+        root_mode,
+        filesystems,
+        vsock_ports: spec.vsock_ports.clone(),
+        control_ready: spec.control_ready.clone(),
+        #[cfg(target_os = "linux")]
+        access,
+    }
+    .assemble()?;
 
     crate::util::startup_mark_run("runner.devices_configured", &spec.run_id);
     // Private parent/runner IPC: write visibility is sufficient. The parent
@@ -3412,16 +3289,6 @@ fn prepare_network_resolver(
     Ok(())
 }
 
-fn add_vm_overlay(
-    vm: &mut pvisor_vm::api::VmBuilder,
-    tag: &str,
-    overlay: &OverlayDeviceSpec,
-    baseline_content_index: Option<pvisor_vm::api::BaselineContentIndex>,
-) -> anyhow::Result<()> {
-    vm.overlay(tag, overlay.vm_config(baseline_content_index), 0)?;
-    Ok(())
-}
-
 fn take_root_gate() -> std::io::Result<std::os::unix::net::UnixStream> {
     // This FD is installed by the runner's pre-exec callback only for gated launches.
     let fd = ROOT_GATE_CHILD_FD;
@@ -3673,6 +3540,9 @@ fn guest_path_in_root(root: &Path, target: &Path) -> anyhow::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::launcher::{
+        configure_runner_firmware, firmware_read_only_paths, test_builder,
+    };
     #[rstest::rstest]
     #[case::assignment(
         Some("{\"root\":\"/image/root\",\"argv\":[\"/bin/true\"],\"env\":{}}\n"),
@@ -3790,9 +3660,9 @@ mod tests {
     }
 
     mod network_resolver {
-        use super::super::{OverlayDeviceSpec, add_vm_overlay, prepare_network_resolver};
+        use super::super::{OverlayDeviceSpec, prepare_network_resolver};
         use pvisor_overlay_core::LayerMutability::{self, Immutable, Mutable};
-        use pvisor_vm::api::{VmBuilder, VmConfiguration};
+        use pvisor_vm::api::VmConfiguration;
 
         fn check_preparation(
             enabled: bool,
@@ -3823,9 +3693,9 @@ mod tests {
             };
             // Exercise the actual handoff contract before and after preparation.
             // No VM boot, firmware, networking or model API is needed.
-            let mut before = VmBuilder::new(1, 128).unwrap();
+            let mut before = super::test_builder();
             assert_eq!(
-                add_vm_overlay(&mut before, "root", &overlay, None).is_ok(),
+                before.overlay("root", overlay.vm_config(None), 0).is_ok(),
                 valid
             );
             prepare_network_resolver(
@@ -3835,8 +3705,8 @@ mod tests {
                 pvisor_overlaynet::api::ROUTER_IPV4,
             )
             .unwrap();
-            let mut after = VmBuilder::new(1, 128).unwrap();
-            let result = add_vm_overlay(&mut after, "root", &overlay, None);
+            let mut after = super::test_builder();
+            let result = after.overlay("root", overlay.vm_config(None), 0);
             assert_eq!(result.is_ok(), valid, "builder handoff: {result:?}");
             assert_eq!(&overlay.lowers[usize::from(enabled)..], lowers.as_slice());
             let mut expected = declarations;
@@ -4207,7 +4077,7 @@ mod tests {
             binding.firmware,
             crate::environment_snapshot::file_hash(&selected).unwrap()
         );
-        let mut vm = pvisor_vm::api::VmBuilder::new(1, 128).unwrap();
+        let mut vm = test_builder();
         configure_runner_firmware(&mut vm, decoded.firmware_path.as_deref()).unwrap();
         std::fs::remove_file(&selected).unwrap();
         assert!(configure_runner_firmware(&mut vm, decoded.firmware_path.as_deref()).is_err());
@@ -4239,7 +4109,7 @@ mod tests {
             Ok(path) => assert_eq!(VmExecutor::new(settings).unwrap().firmware_path, Some(path)),
             Err(_) => assert!(VmExecutor::new(settings).is_err()),
         }
-        let mut vm = pvisor_vm::api::VmBuilder::new(1, 128).unwrap();
+        let mut vm = test_builder();
         assert!(
             configure_runner_firmware(&mut vm, None)
                 .unwrap_err()

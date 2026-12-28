@@ -232,7 +232,6 @@ fn rust_native() -> bool {
 pub(super) struct Source {
     root_wal: bool,
     listener: UnixListener,
-    store_root: PathBuf,
     dir: PathBuf,
     control: PathBuf,
     retained: ForkLower,
@@ -254,11 +253,11 @@ impl Source {
             None => bail!("missing OCI image owner"),
         };
         let dir = store.directory(&instance.id);
+        private_directory(&dir.join("fork-staging"))?;
         register_image(&dir, &retained)?;
         Ok(Self {
             root_wal: rust_native(),
             listener,
-            store_root: store.root.clone(),
             dir,
             control,
             retained,
@@ -286,7 +285,8 @@ impl Source {
                         stream.read_exact(&mut id)?;
                         ensure!(id.iter().all(u8::is_ascii_hexdigit), "invalid fork request");
                         let stage = self
-                            .store_root
+                            .dir
+                            .join("fork-staging")
                             .join(format!("fork-{}", std::str::from_utf8(&id)?));
                         ensure!(
                             stage.canonicalize()? == stage && stage.is_dir(),
@@ -804,7 +804,10 @@ impl Store {
             "source must be running"
         );
         let id = uuid();
-        let stage = self.root.join(format!("fork-{id}"));
+        let stage = self
+            .directory(&source.id)
+            .join("fork-staging")
+            .join(format!("fork-{id}"));
         let stage = NewDirectory::create(stage)?;
         ensure!(
             !self.directory(&source.id).join("fork.json").try_exists()?,

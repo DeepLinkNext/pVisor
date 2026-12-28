@@ -451,6 +451,10 @@ impl ReadOnlyBackend for Projection {
 
 pub struct DirectImage {
     attachment: BackendAttachment,
+    #[cfg(target_os = "linux")]
+    pub(crate) read_only: Vec<PathBuf>,
+    #[cfg(target_os = "linux")]
+    pub(crate) read_write: Vec<PathBuf>,
     snapshot_owner: Arc<Mutex<Option<RetainedImage>>>,
     _directory: Option<tempfile::TempDir>,
     _lease: Option<std::fs::File>,
@@ -534,6 +538,10 @@ impl RetainedImage {
         Ok(DirectImage {
             snapshot_owner,
             attachment: owners._attachments.pop().unwrap(),
+            #[cfg(target_os = "linux")]
+            read_only: owners.read_only,
+            #[cfg(target_os = "linux")]
+            read_write: owners.read_write,
             _directory: None,
             _lease: None,
             _network: owners._network,
@@ -570,6 +578,10 @@ impl DirectImage {
         Ok(Self {
             attachment,
             snapshot_owner,
+            #[cfg(target_os = "linux")]
+            read_only: Vec::new(),
+            #[cfg(target_os = "linux")]
+            read_write: Vec::new(),
             _directory: Some(directory),
             _lease: Some(lease),
             _network: Vec::new(),
@@ -591,10 +603,7 @@ impl DirectImage {
         Ok(())
     }
 
-    /// Transfer only directory lifetime to a branch baseline; keep this process's
-    /// backend attachment until its VM exits. Ordinary images still auto-remove.
-    /// Call only on an image opened against the pinned OCI digest/platform.
-    pub(crate) fn retain_for_branch(&mut self) -> anyhow::Result<RetainedImage> {
+    pub(crate) fn runner_binding(&self) -> anyhow::Result<RetainedImage> {
         let root = self.root().canonicalize()?;
         let descriptor = private_owner(&root)
             .context("missing image owner")?
@@ -602,7 +611,7 @@ impl DirectImage {
         let binding: Binding = serde_json::from_reader(std::fs::File::open(&descriptor)?)?;
         ensure!(
             binding.version == 1 && super::portable::immutable_handle(&binding.handle),
-            "branch retention requires an authenticated immutable image"
+            "runner binding requires an authenticated immutable image"
         );
         let m = fs::symlink_metadata(&root)?;
         let retained = RetainedImage {
@@ -612,6 +621,14 @@ impl DirectImage {
             inode: m.ino(),
         };
         retained.verify()?;
+        Ok(retained)
+    }
+
+    /// Transfer only directory lifetime to a branch baseline; keep this process's
+    /// backend attachment until its VM exits. Ordinary images still auto-remove.
+    /// Call only on an image opened against the pinned OCI digest/platform.
+    pub(crate) fn retain_for_branch(&mut self) -> anyhow::Result<RetainedImage> {
+        let retained = self.runner_binding()?;
         if let Some(directory) = self._directory.take() {
             let _retained_directory = directory.keep();
         }

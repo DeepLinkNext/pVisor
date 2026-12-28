@@ -1,4 +1,6 @@
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+pub(crate) mod launcher;
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 mod supported;
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 mod unsupported;

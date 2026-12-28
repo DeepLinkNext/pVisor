@@ -542,6 +542,179 @@ fn native_interactive_run(auto_remove: bool, script: &str, stdin: Option<&[u8]>)
 
 const IMMEDIATE_EXIT: &str = "printf output; printf error >&2; exit 37";
 
+#[cfg(target_os = "linux")]
+mod launch_contract {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    fn launch() -> Native {
+        let native = Native::new();
+        native.call(
+            &[
+                "run",
+                "-d",
+                "--name",
+                "native-test",
+                "--cpus",
+                "1",
+                "-m",
+                "128m",
+                "fixture",
+                "sh",
+                "-c",
+                "trap 'exit 37' TERM; echo ready; while :; do sleep 1; done",
+            ],
+            None,
+            0,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while native.call(&["logs", "native-test"], None, 0).stdout != b"ready\n" {
+            assert!(
+                Instant::now() < deadline,
+                "guest did not install TERM handler"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        native
+    }
+
+    fn exited(native: &Native, code: i32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let output = native.call(&["inspect", "native-test"], None, 0);
+            let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let state = &rows[0]["State"];
+            if state["Status"] == "exited" {
+                assert_eq!(state["Running"], false);
+                assert_eq!(state["ExitCode"], code);
+                return;
+            }
+            assert!(Instant::now() < deadline, "{state}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn process(native: &Native, role: &str) -> (PathBuf, OwnedFd) {
+        for entry in fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            let path = entry.path();
+            if fs::read_link(path.join("exe")).ok().as_ref() != Some(&native.binary) {
+                continue;
+            }
+            // Pin the process before verifying its role and the test's private store.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            let args = fs::read(path.join("cmdline")).unwrap();
+            let mut args = args.split(|b| *b == 0).skip(1);
+            if args.next() == Some(role.as_bytes())
+                && args.next() == Some(native.home.as_os_str().as_encoded_bytes())
+            {
+                return (path, fd);
+            }
+        }
+        panic!("no {role} for {:?}", native.home);
+    }
+
+    fn crash(native: &Native, role: &str) {
+        let (_, fd) = process(native, role);
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    fd.as_raw_fd(),
+                    libc::SIGKILL,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0,
+                )
+            },
+            0
+        );
+    }
+
+    #[test]
+    #[ignore = "requires KVM, firmware and a native rootfs"]
+    fn vmm_is_confined_separately_from_the_network_owner() {
+        let native = launch();
+        let (owner, _owner_fd) = process(&native, "--pvisor-internal-docker-owner");
+        let (vm, _vm_fd) = process(&native, "--pvisor-internal-docker-vm");
+        for ns in ["ns/user", "ns/mnt", "ns/net"] {
+            assert_eq!(
+                fs::read_link(owner.join(ns)).unwrap(),
+                fs::read_link(Path::new("/proc/self").join(ns)).unwrap()
+            );
+            assert_ne!(
+                fs::read_link(vm.join(ns)).unwrap(),
+                fs::read_link(owner.join(ns)).unwrap()
+            );
+        }
+        let status = fs::read_to_string(vm.join("status")).unwrap();
+        assert!(status.lines().any(|line| line == "NoNewPrivs:\t1"));
+        assert!(
+            status
+                .lines()
+                .any(|line| line == "CapEff:\t0000000000000000")
+        );
+        native.call(
+            &[
+                "exec",
+                "native-test",
+                "sh",
+                "-c",
+                "test -s /etc/resolv.conf",
+            ],
+            None,
+            0,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires KVM, firmware and a native rootfs"]
+    fn stop_preserves_guest_exit_and_wait_receipt() {
+        let native = launch();
+        native.call(&["stop", "-t", "5", "native-test"], None, 0);
+        exited(&native, 37);
+        assert_eq!(
+            native.call(&["wait", "native-test"], None, 0).stdout,
+            b"37\n"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires KVM, firmware and a native rootfs"]
+    fn vmm_crash_is_runner_failure_and_restartable() {
+        let native = launch();
+        crash(&native, "--pvisor-internal-docker-vm");
+        exited(&native, 125);
+        assert_eq!(
+            native.call(&["wait", "native-test"], None, 0).stdout,
+            b"125\n"
+        );
+        native.call(&["start", "native-test"], None, 0);
+        native.call(&["exec", "native-test", "sh", "-c", "exit 23"], None, 23);
+    }
+
+    #[test]
+    #[ignore = "requires KVM, firmware and a native rootfs"]
+    fn owner_crash_releases_vm_without_fabricating_a_receipt() {
+        let native = launch();
+        crash(&native, "--pvisor-internal-docker-owner");
+        exited(&native, 137);
+        let wait = native.call(&["wait", "native-test"], None, 1);
+        assert!(wait.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&wait.stderr).contains("without a completion receipt"));
+        native.call(&["start", "native-test"], None, 0);
+        native.call(&["stop", "-s", "KILL", "-t", "0", "native-test"], None, 0);
+        exited(&native, 137);
+        assert_eq!(
+            native.call(&["wait", "native-test"], None, 0).stdout,
+            b"137\n"
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires native virtualization, local sockets and PVISOR_DOCKER_TEST_IMAGE or PVISOR_DOCKER_TEST_ROOTFS"]
 fn docker_native_interactive_immediate_exit_retained() {
@@ -1350,7 +1523,7 @@ fn docker_build_frontend_death_terminates_its_vm() {
                 let pid: i32 = fields.next()?.parse().ok()?;
                 let parent: u32 = fields.next()?.parse().ok()?;
                 (parent == frontend.id()
-                    && line.contains("--pvisor-internal-docker-vm")
+                    && line.contains("--pvisor-internal-docker-build-vm")
                     && line.contains(native.home.to_str().unwrap()))
                 .then_some(pid)
             });

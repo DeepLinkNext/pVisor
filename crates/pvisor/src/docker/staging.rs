@@ -696,16 +696,13 @@ pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Resul
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
-pub(super) fn attach(
-    vm: &mut pvisor_vm::api::VmBuilder,
+pub(super) fn overlay(
     store: &Store,
     id: &str,
     generation: &str,
     index: usize,
     mount: &Mount,
-    tag: &str,
-) -> anyhow::Result<()> {
-    use pvisor_vm::api::VmConfiguration;
+) -> anyhow::Result<pvisor_vm::api::OverlayConfig> {
     let record = RunRecord::read(&path(store, id, generation, index))?;
     validate_record(
         &record,
@@ -729,8 +726,7 @@ pub(super) fn attach(
         record.overlay_lowers,
         vec![pvisor_overlay_core::LayerMutability::Mutable],
     );
-    vm.overlay(tag, stage.vm_config(None), 0)?;
-    Ok(())
+    Ok(stage.vm_config(None))
 }
 
 #[cfg(all(test, target_os = "linux"))]
