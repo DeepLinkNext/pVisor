@@ -91,10 +91,10 @@ jobs:
             echo "PVISOR_DOCKER_HOME=$RUNNER_TEMP/scan-containers"
             echo "PVISOR_IMAGE_STORE=$RUNNER_TEMP/scan-images"
           } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-rootless-kvm
       - name: Prepare frozen zlib worktree on ext4
         working-directory: ${{ runner.temp }}
         run: |
-          sudo chown "$(id -u):$(id -g)" /dev/kvm
           truncate -s 384M scan.ext4
           mkfs.ext4 -q -F scan.ext4
           mkdir scan-mount

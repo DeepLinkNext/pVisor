@@ -689,11 +689,9 @@ jobs:
         with:
           name: podman-runtime
           path: ${{ runner.temp }}
-      - name: Prepare static runtime and KVM
-        run: |
-          mise run ci-restore-runtime -- "$RUNNER_TEMP/podman-runtime"
-          sudo chown "$(id -u):$(id -g)" /dev/kvm
-          test -r /dev/kvm && test -w /dev/kvm
+      - name: Prepare static runtime
+        run: mise run ci-restore-runtime -- "$RUNNER_TEMP/podman-runtime"
+      - uses: ./.github/actions/setup-rootless-kvm
       - uses: actions/setup-go@v5
         if: matrix.suite != 'bats'
         with:

@@ -1312,6 +1312,19 @@ and production density remain unvalidated.
 
 ## Independent container VM lifecycle
 
+Image containers, Dockerfile `RUN` and native VM Sessions share the Unix
+launcher in `src/executor/vm/launcher.rs`. On Linux the VMM must enter private
+user, mount and network namespaces, install Landlock and drop capabilities
+before it creates VM workers. Startup fails if confinement cannot be installed.
+The owner keeps the host network backend and passes a socket to the VMM.
+Lazy remote image reads use a separate host bridge. On macOS the launcher
+does not provide Linux namespace or Landlock isolation.
+
+The launcher does not own restart decisions or completion. Image containers
+still use generation receipts, not native Session Run Bundles. After owner
+death `inspect` can report exit 137 without a receipt; `wait` then reports
+the missing receipt rather than certifying a workload exit.
+
 `docker::Store::discover()` presents image VMs and explicitly registered
 `run @host` / `run @root` Sessions through `containers` and `find_container`.
 `Store::open` remains isolated. The Run home's `.pvisor/containers` index binds

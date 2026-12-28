@@ -8,7 +8,7 @@ use fs2::FileExt;
 use pvisor_guest::api::{
     self as control, GuestFrameRead, GuestFrameWrite, GuestSignal, Reply, Request,
 };
-use pvisor_overlaynet::api::{EgressControl, VmNetworkConfiguration, VmNetworkRuntime};
+use pvisor_overlaynet::api::{EgressControl, VmNetwork, VmNetworkConfiguration, VmNetworkRuntime};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -245,6 +245,26 @@ impl ImageRoot {
     /// accessed through those adapters; ordinary host reads see placeholders.
     pub fn rootfs(&self) -> &Path {
         &self.root
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inherited() -> anyhow::Result<Option<Self>> {
+        let mut line = String::new();
+        use std::io::BufRead;
+        io::stdin().lock().take(64 * 1024).read_line(&mut line)?;
+        ensure!(line.ends_with('\n'), "incomplete VM image binding");
+        let binding: Option<crate::image::cache::RetainedImage> = serde_json::from_str(&line)?;
+        binding
+            .map(|binding| {
+                let owner = binding.open()?;
+                Ok(Self {
+                    root: owner.root().to_owned(),
+                    _owner: Some(owner),
+                    _import_lease: None,
+                    native_lower_immutable: false,
+                })
+            })
+            .transpose()
     }
 }
 
@@ -2484,6 +2504,10 @@ pub fn internal_if_requested() -> anyhow::Result<bool> {
     if mode.ends_with("-owner") {
         owner(&store, instance)?;
     } else {
+        #[cfg(target_os = "linux")]
+        if let Some(lower) = ImageRoot::inherited()? {
+            return run_vm(&store, instance, lower).map(|()| true);
+        }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let fork = live_fork::load(&store.directory(&instance.id))?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2703,16 +2727,26 @@ fn run_owner_generation(
         let ram = live_fork::inherited_ram(&directory)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         live_fork::pass_ram(&mut command, ram.as_ref());
-        let child = command
+        command
             .arg("--pvisor-internal-docker-vm")
             .arg(&store.root)
             .arg(&instance.id)
             .arg(&instance.generation)
             .stdin(Stdio::piped())
             .stdout(stdout)
-            .stderr(stderr)
-            .spawn()?;
-        let mut child = ChildGuard(child);
+            .stderr(stderr);
+        #[cfg(target_os = "linux")]
+        let mut image = if directory.join("fork.json").try_exists()? {
+            None
+        } else {
+            Some(store.open_image(&instance.image)?)
+        };
+        let (_network, mut child) = spawn_vm(
+            command,
+            instance,
+            #[cfg(target_os = "linux")]
+            image.as_mut(),
+        )?;
         spawned = true;
         let endpoint = socket(instance)?;
         // Close and join listeners before committing completion/releasing the
@@ -2730,9 +2764,8 @@ fn run_owner_generation(
             publications.check()?;
             if let Some(status) = child.try_wait()? {
                 ensure!(
-                    directory
-                        .join(format!("boot-{}", instance.generation))
-                        .is_file(),
+                    fs::read(directory.join(format!("boot-{}", instance.generation)))
+                        .is_ok_and(|bytes| bytes == b"ready"),
                     "VM failed to start: {}",
                     generation_stderr(&directory.join("stderr.log"), stderr_offset)
                         .unwrap_or_default()
@@ -3075,20 +3108,89 @@ fn private_lower_mutability(
     }
 }
 
+// Network workers need the host namespace. The runner receives only their NIC
+// socket and reopens lazy projections through the same bridge as VM Sessions.
+fn spawn_vm<Backing>(
+    mut command: Command,
+    instance: &Instance<Backing>,
+    #[cfg(target_os = "linux")] image: Option<&mut ImageRoot>,
+) -> anyhow::Result<(Option<VmNetwork>, ChildGuard)> {
+    use crate::env::runner::NETWORK_FD_ENV;
+    use std::os::fd::AsRawFd;
+    command.env_remove(NETWORK_FD_ENV);
+    let mut network = None;
+    if instance.config.network {
+        use pvisor_overlaynet::api::{
+            BandwidthRegistry, EgressContext, EgressRuntime, VmNetworkConfig,
+        };
+        let policy = pvisor_core::network::NetworkPolicy::compile(&Default::default())?;
+        let egress = if instance.config.peers.is_some() {
+            EgressRuntime::for_peer_network(policy, BandwidthRegistry::default())?
+        } else {
+            EgressRuntime::with_bandwidth_registry(
+                policy,
+                std::sync::Arc::new(pvisor_core::PolicyControlController),
+                BandwidthRegistry::default(),
+            )
+        };
+        let mut config = VmNetworkConfig::new(
+            egress,
+            EgressContext {
+                run_id: Some(instance.id.clone()),
+                execution_id: Some(instance.generation.clone()),
+            },
+        );
+        config.peer_network = instance
+            .config
+            .peers
+            .as_ref()
+            .map(crate::PeerNetworkSettings::resolve)
+            .transpose()?;
+        let (transport, stream) = UnixStream::pair()?;
+        transport.set_nonblocking(true)?;
+        network = Some(VmNetwork::start_with_io(config, move || {
+            tokio::net::UnixStream::from_std(transport)
+        })?);
+        command.env(NETWORK_FD_ENV, stream.as_raw_fd().to_string());
+        // Keep the stream owned by Command until fork, changing only the child's fd.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(stream.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let binding = image
+        .and_then(|image| image._owner.as_mut())
+        .map(|owner| {
+            if instance.config.branchable {
+                owner.retain_for_branch()
+            } else {
+                owner.runner_binding()
+            }
+        })
+        .transpose()?;
+    let child = ChildGuard(command.spawn()?);
+    #[cfg(target_os = "linux")]
+    {
+        let mut pipe = child.0.stdin.as_ref().context("missing VM lifetime pipe")?;
+        writeln!(pipe, "{}", serde_json::to_string(&binding)?)?;
+    }
+    Ok((network, child))
+}
+
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 fn run_vm<Backing>(
     store: &Store,
     instance: Instance<Backing>,
     image_root: ImageRoot,
 ) -> anyhow::Result<()> {
-    use pvisor_vm::api::{
-        OverlayConfig, PermissionSemantics, RuntimeSupport, VmBuilder, VmConfiguration, VmPlatform,
-        VmRuntime,
-    };
+    use crate::executor::vm::launcher::{Boot, Filesystem, Firmware, LaunchPlan, Root};
+    use pvisor_vm::api::{OverlayConfig, PermissionSemantics, VmConfig};
     require_native_platform(&instance.image.platform)?;
-    if std::env::var_os("PVISOR_KRUN_LOG").is_some() {
-        VmPlatform::init_logging("debug");
-    }
     let _lease = acquire_lease(&store.directory(&instance.id).join("vm.lock"))?;
     let endpoint = socket(&instance)?;
     #[cfg(any(
@@ -3119,24 +3221,12 @@ fn run_vm<Backing>(
     };
     // Pins must outlive the VMM and its filesystem workers.
     let mut file_shares = Vec::new();
-    // Let the builder select the default kernel after it sees the restore
-    // layout. Even probing embedded_kernel() unpacks and retains the image.
-    let mut vm = VmBuilder::new(instance.config.cpus, instance.config.memory_mib)?;
-    if let Some(directory) = &instance.config.shared_kernel_base {
-        vm.shared_kernel_base(directory.clone())?;
-    }
     let directory = store.directory(&instance.id);
     managed::validate_config(&instance.config)?;
     let managed_branch = directory.join("pressure-managed").try_exists()?;
-    let managed_ram = if managed_branch {
-        Some(tempfile::tempfile_in(&directory)?)
-    } else if instance.config.managed_memory {
-        let file = tempfile::tempfile_in(&directory)?;
-        vm.ram_backing(file.try_clone()?)?;
-        Some(file)
-    } else {
-        None
-    };
+    let managed_ram = (managed_branch || instance.config.managed_memory)
+        .then(|| tempfile::tempfile_in(&directory))
+        .transpose()?;
     let mut managed_control = managed_ram
         .as_ref()
         .map(|file| {
@@ -3156,11 +3246,21 @@ fn run_vm<Backing>(
             )
         })
         .transpose()?;
-    // HVF cold blocks require a private file backing so discarded ranges can
-    // be punched out. Linux's pager instead requires private anonymous RAM.
+    let mut boot = Boot::Fresh(managed_ram.as_ref().map(File::try_clone).transpose()?);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if instance.config.memory_pool.is_some() {
-        vm.ram_backing(tempfile::tempfile_in(&directory)?)?;
+        boot = Boot::Fresh(Some(tempfile::tempfile_in(&directory)?));
+    }
+    #[cfg(target_os = "linux")]
+    let mut access = crate::executor::vm::launcher::Access::default();
+    #[cfg(target_os = "linux")]
+    if let Some(owner) = &image_root._owner {
+        access.read_only.extend_from_slice(&owner.read_only);
+        access.read_write.extend_from_slice(&owner.read_write);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        access.pager = pager.is_some();
     }
     let mut lowers = vec![image_root.rootfs().to_owned()];
     let mut lower_mutability = vec![private_lower_mutability(
@@ -3191,41 +3291,40 @@ fn run_vm<Backing>(
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let mut memory_endpoint = None;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let is_restored = if instance.config.branchable {
+    if instance.config.branchable {
         live_fork::validate(&instance.config)?;
-        vm.snapshot_profile()?;
         // The snapshot profile pins this exact lower owner (including lazy
         // snapshot bindings); it does not use ordinary VM cache admission.
         lower_mutability[0] = pvisor_overlay_core::LayerMutability::Immutable;
         if let Some(saved) = live_fork::load(&directory)? {
             let restore = saved.restore(&directory, &endpoint)?;
-            if managed_branch {
-                let delta = managed_ram
-                    .as_ref()
-                    .context("missing managed branch delta")?;
-                vm.machine_restore_with_branch_offload(restore, delta.try_clone()?)?;
+            let delta = if managed_branch {
+                Some(
+                    managed_ram
+                        .as_ref()
+                        .context("missing managed branch delta")?
+                        .try_clone()?,
+                )
             } else if directory.join("offload-enabled").try_exists()? {
-                let delta = tempfile::tempfile_in(&directory)?;
-                vm.machine_restore_with_branch_offload(restore, delta)?;
                 memory_endpoint = Some(std::os::unix::net::UnixListener::bind(
                     endpoint.with_extension("ram"),
                 )?);
+                Some(tempfile::tempfile_in(&directory)?)
             } else {
-                vm.machine_restore(restore)?;
-            }
-            true
+                None
+            };
+            boot = Boot::LiveFork(restore, delta);
         } else {
             let mut image_root = image_root;
-            vm.ram_backing(live_fork::memory_file()?)?;
+            boot = Boot::Fresh(Some(live_fork::memory_file()?));
             source_endpoint = Some(live_fork::Source::new(store, &instance, &mut image_root)?);
             // Keep the attached backend in the VMM for its entire lifetime.
             source_endpoint.as_mut().unwrap().keep_image(image_root);
-            false
         }
-    } else {
-        false
-    };
-    vm.stage_rootfs(OverlayConfig {
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let is_restored = matches!(boot, Boot::LiveFork(..));
+    let root = OverlayConfig {
         lower_mutability,
         lower_dirs: lowers,
         upper_dir: directory.join("upper"),
@@ -3237,15 +3336,7 @@ fn run_vm<Backing>(
         excluded_paths: Vec::new(),
         access_policy: Default::default(),
         semantics: PermissionSemantics::LinuxComplete,
-    })?;
-    // A private pipe makes owner death terminate the VMM, without a global daemon.
-    std::thread::spawn(|| {
-        let mut byte = [0; 1];
-        let _ = std::io::Read::read(&mut io::stdin(), &mut byte);
-        unsafe {
-            libc::_exit(137);
-        }
-    });
+    };
     let mut guest = pvisor_guest::api::GuestConfig {
         argv: instance.argv,
         env: instance.env,
@@ -3276,6 +3367,7 @@ fn run_vm<Backing>(
         control: true,
         ..Default::default()
     };
+    let mut filesystems = Vec::new();
     for (index, mount) in instance.config.mounts.iter().enumerate() {
         let tag = format!("pvisor-volume-{index}");
         let source_file = mount.volume.is_none() && !mount.staged && mount.source.is_file();
@@ -3285,23 +3377,22 @@ fn run_vm<Backing>(
         } else {
             &mount.source
         };
-        if mount.staged {
-            staging::attach(
-                &mut vm,
+        let device = if mount.staged {
+            Filesystem::Overlay(Box::new(staging::overlay(
                 store,
                 &instance.id,
                 &instance.generation,
                 index,
                 mount,
-                &tag,
-            )?;
-        } else if mount.volume.is_some() && cfg!(target_os = "linux") {
-            vm.managed_filesystem(&tag, source, mount.read_only)?;
-        } else if mount.read_only {
-            vm.read_only_filesystem(&tag, source)?;
+            )?))
         } else {
-            vm.filesystem(&tag, source, 0)?;
-        }
+            Filesystem::Share {
+                source: source.to_owned(),
+                read_only: mount.read_only,
+                managed: mount.volume.is_some() && cfg!(target_os = "linux"),
+            }
+        };
+        filesystems.push((tag.clone(), device));
         guest.mounts.push(pvisor_guest::api::Mount {
             tag,
             target: mount.target.clone(),
@@ -3310,67 +3401,55 @@ fn run_vm<Backing>(
             source_file,
         });
     }
-    let _network = if instance.config.network {
-        use pvisor_overlaynet::api::{
-            BandwidthRegistry, EgressContext, EgressRuntime, VmNetwork, VmNetworkConfig,
-        };
-        let policy = pvisor_core::network::NetworkPolicy::compile(&Default::default())?;
-        let egress = if instance.config.peers.is_some() {
-            EgressRuntime::for_peer_network(policy, BandwidthRegistry::default())?
-        } else {
-            EgressRuntime::with_bandwidth_registry(
-                policy,
-                std::sync::Arc::new(pvisor_core::PolicyControlController),
-                BandwidthRegistry::default(),
-            )
-        };
-        let mut config = VmNetworkConfig::new(
-            egress,
-            EgressContext {
-                run_id: Some(instance.id.clone()),
-                execution_id: Some(instance.generation.clone()),
-            },
-        );
-        config.peer_network = instance
-            .config
-            .peers
-            .as_ref()
-            .map(crate::PeerNetworkSettings::resolve)
-            .transpose()?;
-        let address = config
-            .peer_network
-            .as_ref()
-            .map_or(pvisor_overlaynet::api::GUEST_IPV4, |peer| peer.address);
-        let gateway = config
-            .peer_network
-            .as_ref()
-            .map_or(pvisor_overlaynet::api::ROUTER_IPV4, |p| p.gateway);
-        let (transport, stream) = std::os::unix::net::UnixStream::pair()?;
-        transport.set_nonblocking(true)?;
-        let network =
-            VmNetwork::start_with_io(config, move || tokio::net::UnixStream::from_std(transport))?;
-        vm.network(
-            stream,
-            pvisor_overlaynet::api::VmNetworkConfig::guest_mac(address),
-        )?;
+    if instance.config.network {
+        let peers = instance.config.peers.as_ref();
         guest.network = Some(pvisor_guest::api::NetworkConfig {
-            address: address.octets(),
-            gateway: gateway.octets(),
+            address: peers
+                .map_or(pvisor_overlaynet::api::GUEST_IPV4, |p| p.address)
+                .octets(),
+            gateway: peers
+                .map_or(pvisor_overlaynet::api::ROUTER_IPV4, |p| p.gateway)
+                .octets(),
         });
-        Some(network)
-    } else {
-        None
-    };
-    vm.virtual_file(
-        "/dev/root",
-        pvisor_guest::api::CONFIG_PATH,
-        serde_json::to_vec(&guest)?,
-        0o400,
-        true,
-    )?;
-    vm.vsock_port(control::CONTROL_PORT, endpoint, true)?;
-    vm.task_stdio(-1, 1, 2)?;
-    let ready = directory.join(format!("boot-{}", instance.generation));
+    }
+    let mut ready = File::create_new(directory.join(format!("boot-{}", instance.generation)))?;
+    #[cfg(target_os = "linux")]
+    if std::env::var("PVISOR_GUEST_KERNEL").as_deref() == Ok("rust-native") {
+        // WAL publication atomically exchanges the upper in its parent.
+        access.read_write.push(directory.clone());
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if source_endpoint.is_some() {
+        access.read_write.push(directory.join("fork-staging"));
+    }
+    let vm = LaunchPlan {
+        config: VmConfig {
+            cpus: instance.config.cpus,
+            memory_mib: instance.config.memory_mib,
+        },
+        boot,
+        firmware: Firmware::Bundled,
+        shared_kernel_base: instance.config.shared_kernel_base,
+        snapshot: instance.config.branchable,
+        idle: None,
+        signal: None,
+        stdin: Some(-1),
+        guest,
+        root,
+        root_mode: Root::Stage,
+        filesystems,
+        vsock_ports: BTreeMap::from([(control::CONTROL_PORT, endpoint)]),
+        control_ready: None,
+        #[cfg(target_os = "linux")]
+        access,
+    }
+    .assemble()?;
+    // Namespace setup must precede the lifetime reader and all VMM threads.
+    std::thread::spawn(|| {
+        let mut byte = [0; 1];
+        let _ = std::io::Read::read(&mut io::stdin(), &mut byte);
+        unsafe { libc::_exit(137) }
+    });
     let managed_control = &mut managed_control;
     let on_ready = move |handle: pvisor_vm::api::VmmHandle| {
         #[cfg(any(
@@ -3407,12 +3486,8 @@ fn run_vm<Backing>(
                 .start(std::sync::Arc::new(handle))
                 .map_err(io::Error::other)?;
         }
-        fs::write(ready, b"ready")
+        ready.write_all(b"ready")
     };
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if is_restored {
-        return Ok(vm.run_live_fork(on_ready)?);
-    }
     vm.run(on_ready)?;
     Ok(())
 }

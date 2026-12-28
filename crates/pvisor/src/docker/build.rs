@@ -593,6 +593,12 @@ pub(super) fn run_internal(store: &Store, id: &str, generation: &str) -> anyhow:
         instance.schema == 1 && instance.id == id && instance.generation == generation,
         "stale build instance"
     );
+    #[cfg(target_os = "linux")]
+    let lower = match ImageRoot::inherited()? {
+        Some(image) => image,
+        None => open_build_image(store, &instance.image)?,
+    };
+    #[cfg(not(target_os = "linux"))]
     let lower = open_build_image(store, &instance.image)?;
     super::run_vm(store, instance, lower)
 }
@@ -816,7 +822,12 @@ impl Stage {
                 .stderr(Stdio::inherit());
         }
         // No detached owner: closing this frontend's pipe also kills the VMM on SIGKILL.
-        let mut child = ChildGuard(command.spawn()?);
+        let (_network, mut child) = spawn_vm(
+            command,
+            &self.instance,
+            #[cfg(target_os = "linux")]
+            Some(&mut self.lower),
+        )?;
         let deadline = Instant::now()
             .checked_add(options.timeout)
             .context("RUN timeout is too large")?;
