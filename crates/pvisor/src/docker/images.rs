@@ -527,6 +527,39 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    fn runner_rejects_changed_binding_without_taking_projection_ownership() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let context = dir.path().join("context");
+        fs::create_dir(&context)?;
+        fs::write(
+            context.join("Dockerfile"),
+            "FROM scratch\nCOPY payload /value\n",
+        )?;
+        fs::write(context.join("payload"), "pinned")?;
+        let store = Store::open(dir.path().join("store"))?;
+        let image = build(&store, &options(&context, "app:test"))?;
+        let opened = store.open_image(&image)?;
+        let binding = opened._owner.as_ref().unwrap().runner_binding()?;
+        let descriptor = binding.root().parent().unwrap().join("backend.json");
+        // Valid JSON is not sufficient: the owner pinned the exact descriptor.
+        OpenOptions::new()
+            .append(true)
+            .open(&descriptor)?
+            .write_all(b"\n")?;
+        let error = binding.attach().err().expect("changed descriptor accepted");
+        assert!(
+            error
+                .to_string()
+                .contains("retained image descriptor changed")
+        );
+        assert!(descriptor.exists());
+        drop(opened);
+        assert!(!descriptor.exists());
+        Ok(())
+    }
+
     fn files(path: &Path) -> Vec<PathBuf> {
         fs::read_dir(path)
             .unwrap()

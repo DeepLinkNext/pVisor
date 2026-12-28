@@ -31,7 +31,7 @@ mod supervisor;
 mod wait_coordinator;
 
 pub use drivers::VmNetworkAttachment;
-pub(crate) use drivers::{ExecutionTeardown, SessionDrivers};
+pub(crate) use drivers::{ExecutionTeardown, SessionDrivers, VmNetworkPrepareOpts};
 pub(crate) use overlay::{
     new_stage_record, prepare_overlay_record_mountless, save_lower_mutability, stage_overlay_record,
 };

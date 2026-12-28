@@ -130,25 +130,19 @@ impl ForkLower {
     }
 }
 impl ForkState {
-    pub(super) fn open_image(&self, store: &Store, image: &Image) -> anyhow::Result<ImageRoot> {
+    pub(super) fn binding(&self) -> Option<&RetainedImage> {
         match &self.image {
-            ForkLower::Published(image) => {
-                let owner = image.open()?;
-                Ok(ImageRoot {
-                    root: owner.root().to_owned(),
-                    _owner: Some(owner),
-                    _import_lease: None,
-                    native_lower_immutable: false,
-                })
-            }
-            ForkLower::Extracted { root } => {
-                let opened = super::early_image::open(store, image)?;
-                ensure!(opened.rootfs() == root, "fork image root changed");
-                Ok(opened)
-            }
+            ForkLower::Published(image) => Some(image),
+            ForkLower::Extracted { .. } => None,
         }
     }
-    pub(super) fn restore(mut self, dir: &Path, control: &Path) -> anyhow::Result<MachineRestore> {
+    pub(super) fn restore(
+        mut self,
+        dir: &Path,
+        control: &Path,
+        rootfs: &Path,
+    ) -> anyhow::Result<MachineRestore> {
+        ensure!(self.image.root() == rootfs, "fork image root changed");
         let ram = inherited_ram(dir)?.context("missing fork RAM")?;
         let stat = ram.metadata()?;
         ensure!(
@@ -235,43 +229,35 @@ pub(super) struct Source {
     dir: PathBuf,
     control: PathBuf,
     retained: ForkLower,
-    image: Option<ImageRoot>,
 }
 impl Source {
-    pub(super) fn new<B>(
-        store: &Store,
-        instance: &Instance<B>,
-        image: &mut ImageRoot,
+    pub(super) fn new(
+        dir: &Path,
+        control: &Path,
+        binding: Option<RetainedImage>,
+        root: &Path,
     ) -> anyhow::Result<Self> {
-        let control = socket(instance)?;
         let listener = UnixListener::bind(control.with_extension("fork"))?;
-        let retained = match image._owner.as_mut() {
-            Some(owner) => ForkLower::Published(owner.retain_for_branch()?),
-            None if image._import_lease.is_some() => ForkLower::Extracted {
-                root: image.root.clone(),
+        let retained = match binding {
+            Some(image) => ForkLower::Published(image),
+            None => ForkLower::Extracted {
+                root: root.to_owned(),
             },
-            None => bail!("missing OCI image owner"),
         };
-        let dir = store.directory(&instance.id);
         private_directory(&dir.join("fork-staging"))?;
-        register_image(&dir, &retained)?;
+        register_image(dir, &retained)?;
         Ok(Self {
             root_wal: rust_native(),
             listener,
-            dir,
-            control,
+            dir: dir.to_owned(),
+            control: control.to_owned(),
             retained,
-            image: None,
         })
-    }
-    pub(super) fn keep_image(&mut self, image: ImageRoot) {
-        self.image = Some(image);
     }
     pub(super) fn serve(self, handle: VmmHandle) -> io::Result<()> {
         std::thread::Builder::new()
             .name("oci-live-fork".into())
             .spawn(move || {
-                let _backend = self.image;
                 for stream in self.listener.incoming() {
                     let Ok(mut stream) = stream else {
                         break;

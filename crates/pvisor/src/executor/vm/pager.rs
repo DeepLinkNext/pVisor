@@ -26,7 +26,6 @@ pub(crate) struct PreparedPager {
 }
 
 enum PagerStore {
-    Disabled,
     Local(crate::ram_backing::resident::LocalColdRamStore),
     Physical(PoolClient),
     #[cfg(target_os = "macos")]
@@ -35,29 +34,32 @@ enum PagerStore {
     Sealed(crate::ram_backing::ipc::SealedClient),
 }
 
-impl PreparedPager {
-    pub(crate) fn start(self, handle: pvisor_vm::api::VmmHandle) -> io::Result<()> {
-        let options = |physical| pvisor_vm::api::ColdRamOptions {
-            metrics: self.metrics,
-            page_granular: physical,
-            share_resident: physical,
-        };
-        match self.store {
-            PagerStore::Disabled => Ok(()),
-            PagerStore::Local(store) => handle.start_cold_pager(store, options(false)),
-            PagerStore::Physical(pool) => handle.start_cold_pager(pool, options(true)),
-            #[cfg(target_os = "macos")]
-            PagerStore::Compressed(pool) => handle.start_cold_pager(pool, options(false)),
-            #[cfg(target_os = "linux")]
-            PagerStore::Sealed(pool) => handle.start_cold_pager(pool, options(false)),
-        }
+pub(crate) fn start(
+    handle: &pvisor_vm::api::VmmHandle,
+    pager: Option<PreparedPager>,
+) -> io::Result<()> {
+    start_diagnostics(handle)?;
+    let Some(pager) = pager else { return Ok(()) };
+    let options = |physical| pvisor_vm::api::ColdRamOptions {
+        metrics: pager.metrics,
+        page_granular: physical,
+        share_resident: physical,
+    };
+    match pager.store {
+        PagerStore::Local(store) => handle.start_cold_pager(store, options(false)),
+        PagerStore::Physical(pool) => handle.start_cold_pager(pool, options(true)),
+        #[cfg(target_os = "macos")]
+        PagerStore::Compressed(pool) => handle.start_cold_pager(pool, options(false)),
+        #[cfg(target_os = "linux")]
+        PagerStore::Sealed(pool) => handle.start_cold_pager(pool, options(false)),
     }
+    .inspect_err(|error| eprintln!("cold RAM pager startup failed: {error}"))
 }
 
 pub(super) fn prepare(
     selection: &super::supported::RamPager,
     memory_mib: u32,
-) -> io::Result<PreparedPager> {
+) -> io::Result<Option<PreparedPager>> {
     let metrics = env::os(METRICS_ENV).is_some();
     if matches!(selection, super::supported::RamPager::Local) {
         // Per-instance ceilings: at most half configured RAM as encoded payload,
@@ -68,22 +70,19 @@ pub(super) fn prepare(
             ram_bytes / 2,
             ram_bytes.div_ceil(64 * 1024),
         );
-        return Ok(PreparedPager {
+        return Ok(Some(PreparedPager {
             store: PagerStore::Local(store),
             metrics,
-        });
+        }));
     }
     let super::supported::RamPager::Pool(path) = selection else {
-        return Ok(PreparedPager {
-            store: PagerStore::Disabled,
-            metrics,
-        });
+        return Ok(None);
     };
-    prepare_pool(path, metrics)
+    prepare_pool(path, metrics).map(Some)
 }
 
 /// Start opt-in self-query diagnostics independently of cold-pool selection.
-pub(crate) fn start_diagnostics(handle: &pvisor_vm::api::VmmHandle) -> io::Result<()> {
+fn start_diagnostics(handle: &pvisor_vm::api::VmmHandle) -> io::Result<()> {
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let _ = handle;
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

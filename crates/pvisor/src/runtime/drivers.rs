@@ -535,13 +535,59 @@ pub struct VmNetworkAttachment {
 }
 
 impl VmNetworkAttachment {
+    pub(crate) fn start(
+        run_id: &str,
+        opts: VmNetworkPrepareOpts,
+        gateway: Option<pvisor_overlaynet::api::VmGatewayRoute>,
+        metrics: InterceptionMetrics,
+        bandwidth: BandwidthRegistry,
+    ) -> anyhow::Result<Self> {
+        use pvisor_overlaynet::api::{GUEST_IPV4, ROUTER_IPV4, VmNetwork, VmNetworkConfig};
+        let policy = NetworkPolicy::compile(&opts.network)?;
+        let egress = if opts.peers.is_some() {
+            EgressRuntime::for_peer_network(policy, bandwidth)?
+        } else {
+            EgressRuntime::with_bandwidth_registry(policy, opts.controller, bandwidth)
+        };
+        let mut config = VmNetworkConfig::new(
+            egress,
+            EgressContext {
+                run_id: Some(run_id.to_owned()),
+                execution_id: Some(opts.execution_id),
+            },
+        );
+        config.metrics = metrics;
+        config.gateway = gateway;
+        config.peer_network = opts
+            .peers
+            .as_ref()
+            .map(crate::PeerNetworkSettings::resolve)
+            .transpose()?;
+        let peer = config.peer_network.as_ref();
+        let guest_config = pvisor_guest::api::NetworkConfig {
+            address: peer.map_or(GUEST_IPV4, |p| p.address).octets(),
+            gateway: peer.map_or(ROUTER_IPV4, |p| p.gateway).octets(),
+        };
+        let (transport, guest_stream) = std::os::unix::net::UnixStream::pair()?;
+        transport.set_nonblocking(true)?;
+        let backend =
+            VmNetwork::start_with_io(config, move || tokio::net::UnixStream::from_std(transport))?;
+        Ok(Self {
+            guest_config,
+            guest_stream,
+            backend,
+            // Even public egress passes through the guest's only packet backend.
+            enforcing: true,
+        })
+    }
+
     /// Static guest IPv4 configuration for the transport selected by this owner.
     pub fn guest_config(&self) -> pvisor_guest::api::NetworkConfig {
         self.guest_config.clone()
     }
     /// Ethernet address expected by the packet backend.
     pub fn mac_address(&self) -> [u8; 6] {
-        pvisor_overlaynet::api::VmNetworkConfig::guest_mac(pvisor_overlaynet::api::GUEST_IPV4)
+        pvisor_overlaynet::api::VmNetworkConfig::guest_mac(self.guest_config.address.into())
     }
 
     /// Whether this backend enforces egress at the guest transport boundary.
@@ -563,14 +609,8 @@ impl VmNetworkAttachment {
     /// before we join its thread.
     /// Consume the owner and join the backend. On error the owner is still consumed.
     pub fn shutdown(self) -> anyhow::Result<pvisor_overlaynet::api::InterceptionSnapshot> {
-        let Self {
-            backend,
-            guest_stream,
-            enforcing: _,
-            guest_config: _,
-        } = self;
-        drop(guest_stream);
-        backend.shutdown()
+        drop(self.guest_stream);
+        self.backend.shutdown()
     }
 }
 
@@ -774,7 +814,7 @@ pub(crate) fn prepare_execution(
                     controller: Arc::clone(&opts.controller),
                     execution_id: opts.execution_id.to_owned(),
                 },
-                Some((&gateway.listen, opts.config.gateway_enabled)),
+                Some(&gateway.listen),
                 network_metrics.clone(),
                 bandwidth_registry,
             )
@@ -919,7 +959,7 @@ pub(crate) fn prepare_overlay_execution(
 
     let prepared_network = opts
         .vm_network
-        .map(|network| prepare_vm_network(spec, network, None))
+        .map(|network| prepare_vm_network(spec, network))
         .transpose()?;
     let vm_network = prepared_network
         .as_ref()
@@ -1021,7 +1061,7 @@ pub(crate) fn prepare_storage_execution(
     let root_session = spec.run_id.as_str().to_string();
     let lease = RunLease::acquire_new(&storage)?;
     let prepared_network = vm_network_opts
-        .map(|network| prepare_vm_network(spec, network, None))
+        .map(|network| prepare_vm_network(spec, network))
         .transpose()?;
     let vm_network = prepared_network
         .as_ref()
@@ -1094,97 +1134,64 @@ fn vm_network_profile(spec: &RunSpec) -> pvisor_overlaynet::api::InterceptionPro
 fn start_vm_network(
     spec: &mut RunSpec,
     opts: VmNetworkPrepareOpts,
-    gateway: Option<(&str, bool)>,
+    gateway: Option<&str>,
     metrics: InterceptionMetrics,
     bandwidth_registry: BandwidthRegistry,
 ) -> anyhow::Result<Arc<std::sync::Mutex<Option<VmNetworkAttachment>>>> {
     let mut startup = crate::startup_profile::Span::start("storage.network");
-    let policy = NetworkPolicy::compile(&opts.network)?;
-    let egress = if opts.peers.is_some() {
-        EgressRuntime::for_peer_network(policy, bandwidth_registry)?
-    } else {
-        EgressRuntime::with_bandwidth_registry(policy, opts.controller, bandwidth_registry)
-    };
-    let mut config = pvisor_overlaynet::api::VmNetworkConfig::new(
-        egress,
-        EgressContext {
-            run_id: Some(spec.run_id.as_str().to_owned()),
-            execution_id: Some(opts.execution_id),
-        },
-    );
-    config.metrics = metrics;
-    config.peer_network = opts
-        .peers
-        .as_ref()
-        .map(crate::PeerNetworkSettings::resolve)
-        .transpose()?;
-    let guest_address = config
-        .peer_network
-        .as_ref()
-        .map_or(pvisor_overlaynet::api::GUEST_IPV4, |peer| peer.address);
-    let router = config
-        .peer_network
-        .as_ref()
-        .map_or(pvisor_overlaynet::api::ROUTER_IPV4, |p| p.gateway);
-    spec.metadata.insert(
-        "pvisor.network.gateway_ipv4".into(),
-        serde_json::to_value(router)?,
-    );
-    spec.metadata.remove("pvisor.network.peers");
-    if let Some(peers) = &opts.peers {
-        spec.metadata
-            .insert("pvisor.network.peers".into(), serde_json::to_value(peers)?);
-    }
-    if let Some((listen, _)) = gateway {
+    let peers = opts.peers.as_ref().map(serde_json::to_value).transpose()?;
+    let route = if let Some(listen) = gateway {
         let host: std::net::SocketAddr = listen
             .strip_prefix("http://")
             .or_else(|| listen.strip_prefix("https://"))
             .unwrap_or(listen)
             .parse()
             .with_context(|| format!("parse Execution Gateway listen address `{listen}`"))?;
-        config.gateway = Some(pvisor_overlaynet::api::VmGatewayRoute {
+        Some(pvisor_overlaynet::api::VmGatewayRoute {
             guest_port: host.port(),
             host,
-        });
+        })
+    } else {
+        None
+    };
+    let network = VmNetworkAttachment::start(
+        spec.run_id.as_str(),
+        opts,
+        route,
+        metrics,
+        bandwidth_registry,
+    )?;
+    let guest = &network.guest_config;
+    spec.metadata.insert(
+        "pvisor.network.gateway_ipv4".into(),
+        std::net::Ipv4Addr::from(guest.gateway).to_string().into(),
+    );
+    spec.metadata.remove("pvisor.network.peers");
+    if let Some(peers) = peers {
+        spec.metadata.insert("pvisor.network.peers".into(), peers);
     }
-    let (transport, guest_stream) = std::os::unix::net::UnixStream::pair()?;
-    transport.set_nonblocking(true)?;
-    let backend = pvisor_overlaynet::api::VmNetwork::start_with_io(config, move || {
-        tokio::net::UnixStream::from_std(transport)
-    })?;
     spec.metadata.insert(
         "pvisor.network.driver".into(),
         serde_json::Value::String("vm-smoltcp".into()),
     );
     spec.metadata.insert(
         "pvisor.network.guest_ipv4".into(),
-        serde_json::Value::String(guest_address.to_string()),
+        std::net::Ipv4Addr::from(guest.address).to_string().into(),
     );
     startup.success(None);
-    Ok(Arc::new(std::sync::Mutex::new(Some(VmNetworkAttachment {
-        guest_stream,
-        backend,
-        // Even a public policy is enforced at the guest's only network device:
-        // the guest cannot bypass smoltcp by opening a host socket.
-        enforcing: true,
-        guest_config: pvisor_guest::api::NetworkConfig {
-            address: guest_address.octets(),
-            gateway: router.octets(),
-        },
-    }))))
+    Ok(Arc::new(std::sync::Mutex::new(Some(network))))
 }
 
 fn prepare_vm_network(
     spec: &mut RunSpec,
     opts: VmNetworkPrepareOpts,
-    gateway: Option<(&str, bool)>,
 ) -> anyhow::Result<PreparedVmNetwork> {
     let metrics = InterceptionMetrics::default();
     let policy = serde_json::to_value(&opts.network)?;
     let attachment = start_vm_network(
         spec,
         opts,
-        gateway,
+        None,
         metrics.clone(),
         BandwidthRegistry::default(),
     )?;
@@ -2306,13 +2313,10 @@ mod peer_attachment_tests {
             serde_json::from_slice(&std::fs::read(directory.join("11/peer.json")).unwrap())
                 .unwrap();
         assert_eq!(record["instance"], "execution-peer-attachment");
-        attachment
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap()
-            .shutdown()
-            .unwrap();
+        let owner = attachment.lock().unwrap().take().unwrap();
+        assert_eq!(owner.mac_address(), [2, 80, 192, 0, 2, 11]);
+        assert_eq!(owner.guest_config().address, peers.address.octets());
+        owner.shutdown().unwrap();
         assert!(!directory.join("11/net.sock").exists());
         std::fs::remove_dir_all(directory).unwrap();
 

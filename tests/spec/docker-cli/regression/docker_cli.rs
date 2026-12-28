@@ -672,6 +672,106 @@ mod launch_contract {
 
     #[test]
     #[ignore = "requires KVM, firmware and a native rootfs"]
+    fn network_handoff_configures_guest_nic_and_resolver() {
+        let native = Native::new();
+        native.call(
+            &[
+                "network",
+                "create",
+                "--subnet",
+                "172.25.0.0/24",
+                "--gateway",
+                "172.25.0.254",
+                "custom",
+            ],
+            None,
+            0,
+        );
+        let output = native.call(
+            &[
+                "run",
+                "--name",
+                "native-test",
+                "--network",
+                "custom",
+                "--ip",
+                "172.25.0.11",
+                "--cpus",
+                "1",
+                "-m",
+                "128m",
+                "fixture",
+                "sh",
+                "-ec",
+                "cat /etc/resolv.conf; cat /sys/class/net/eth0/address",
+            ],
+            None,
+            0,
+        );
+        assert_eq!(
+            output.stdout,
+            b"nameserver 172.25.0.254\n02:50:ac:19:00:0b\n"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[ignore = "requires KVM, Linux firmware and a native rootfs"]
+    fn fork_keeps_the_image_after_source_removal() {
+        let native = Native::new();
+        struct Child<'a>(&'a Native);
+        impl Drop for Child<'_> {
+            fn drop(&mut self) {
+                let _ = Command::new(&self.0.binary)
+                    .env("PVISOR_DOCKER_HOME", &self.0.home)
+                    .args(["rm", "-f", "fork-child"])
+                    .output();
+            }
+        }
+        native.call(
+            &[
+                "run",
+                "-d",
+                "--name",
+                "native-test",
+                "--branchable",
+                "--network",
+                "none",
+                "--cpus",
+                "1",
+                "-m",
+                "128m",
+                "fixture",
+                "/bin/sleep",
+                "120",
+            ],
+            None,
+            0,
+        );
+        let _cleanup = Child(&native);
+        native.call(
+            &[
+                "container",
+                "branch",
+                "native-test",
+                "--names",
+                "fork-child",
+            ],
+            None,
+            0,
+        );
+        native.call(&["rm", "-f", "native-test"], None, 0);
+        let result = native.call(
+            &["exec", "fork-child", "/bin/sh", "-c", "echo retained"],
+            None,
+            0,
+        );
+        assert_eq!(result.stdout, b"retained\n");
+        native.call(&["rm", "-f", "fork-child"], None, 0);
+    }
+
+    #[test]
+    #[ignore = "requires KVM, firmware and a native rootfs"]
     fn stop_preserves_guest_exit_and_wait_receipt() {
         let native = launch();
         native.call(&["stop", "-t", "5", "native-test"], None, 0);

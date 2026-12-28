@@ -15,8 +15,18 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub(crate) enum FreshProfile {
+    Standard,
+    Snapshot,
+    SharedKernel(PathBuf),
+    Idle {
+        disable_compaction: bool,
+        minimum: Duration,
+    },
+}
+
 pub(crate) enum Boot {
-    Fresh(Option<File>),
+    Fresh(Option<File>, FreshProfile),
     Restore(MachineRestore),
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     LiveFork(MachineRestore, Option<File>),
@@ -84,9 +94,6 @@ pub(crate) struct LaunchPlan {
     pub config: VmConfig,
     pub firmware: Firmware,
     pub boot: Boot,
-    pub shared_kernel_base: Option<PathBuf>,
-    pub snapshot: bool,
-    pub idle: Option<(bool, Duration)>,
     pub signal: Option<UnixStream>,
     pub stdin: Option<RawFd>,
     pub guest: GuestConfig,
@@ -157,7 +164,7 @@ impl Access {
             }
         }
         let mut span = crate::startup_profile::Span::start("runner.sandbox");
-        crate::executor::sandbox::restrict_krun_runner(self.read_only, self.read_write, None)?;
+        crate::executor::sandbox::restrict_vm_runner(self.read_only, self.read_write)?;
         span.success(None);
         Ok(())
     }
@@ -174,18 +181,9 @@ pub(super) fn test_builder() -> impl VmConfiguration {
 }
 
 impl LaunchPlan {
-    pub(crate) fn assemble(self) -> anyhow::Result<Machine> {
+    pub(crate) fn assemble(mut self) -> anyhow::Result<Machine> {
         #[cfg(target_os = "linux")]
-        {
-            let mut plan = self;
-            std::mem::take(&mut plan.access).install(&plan)?;
-            plan.build()
-        }
-        #[cfg(not(target_os = "linux"))]
-        self.build()
-    }
-
-    fn build(self) -> anyhow::Result<Machine> {
+        std::mem::take(&mut self.access).install(&self)?;
         if std::env::var_os("PVISOR_KRUN_LOG").is_some() {
             VmPlatform::init_logging(match self.firmware {
                 Firmware::Selected(_) => "trace",
@@ -194,9 +192,20 @@ impl LaunchPlan {
         }
         let mut vm = VmBuilder::from_config(self.config)?;
         let live_fork = match self.boot {
-            Boot::Fresh(backing) => {
+            Boot::Fresh(backing, profile) => {
                 if let Some(file) = backing {
                     vm.ram_backing(file)?;
+                }
+                match profile {
+                    FreshProfile::Standard => {}
+                    FreshProfile::Snapshot => vm.snapshot_profile()?,
+                    FreshProfile::SharedKernel(base) => vm.shared_kernel_base(base)?,
+                    FreshProfile::Idle {
+                        disable_compaction,
+                        minimum,
+                    } => {
+                        vm.guest_idle_handoff_with_policy(disable_compaction, minimum)?;
+                    }
                 }
                 false
             }
@@ -217,20 +226,11 @@ impl LaunchPlan {
         if let Firmware::Selected(path) = self.firmware {
             configure_runner_firmware(&mut vm, path.as_deref())?;
         }
-        if let Some(base) = self.shared_kernel_base {
-            vm.shared_kernel_base(base)?;
-        }
         if let Some(stream) = self.signal {
             vm.workload_signal_port(stream)?;
         }
         if let Some(stdin) = self.stdin {
             vm.task_stdio(stdin, 1, 2)?;
-        }
-        if let Some((disable_compaction, minimum)) = self.idle {
-            vm.guest_idle_handoff_with_policy(disable_compaction, minimum)?;
-        }
-        if self.snapshot {
-            vm.snapshot_profile()?;
         }
         let network = inherited_network(&self.guest)?;
         if let Root::Deferred(assign) = self.root_mode {
@@ -256,7 +256,7 @@ impl LaunchPlan {
                 true,
             )?;
         }
-        for (tag, device) in self.filesystems {
+        for (tag, device) in self.filesystems.drain(..) {
             match device {
                 Filesystem::Overlay(overlay) => vm.overlay(&tag, *overlay, 0)?,
                 Filesystem::Share {
@@ -289,6 +289,7 @@ impl LaunchPlan {
 
 fn inherited_network(guest: &GuestConfig) -> anyhow::Result<Option<(UnixStream, [u8; 6])>> {
     let Some(fd) = env::unicode(NETWORK_FD_ENV)? else {
+        anyhow::ensure!(guest.network.is_none(), "missing guest network descriptor");
         return Ok(None);
     };
     let fd = fd

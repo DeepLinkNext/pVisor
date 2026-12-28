@@ -593,14 +593,7 @@ pub(super) fn run_internal(store: &Store, id: &str, generation: &str) -> anyhow:
         instance.schema == 1 && instance.id == id && instance.generation == generation,
         "stale build instance"
     );
-    #[cfg(target_os = "linux")]
-    let lower = match ImageRoot::inherited()? {
-        Some(image) => image,
-        None => open_build_image(store, &instance.image)?,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let lower = open_build_image(store, &instance.image)?;
-    super::run_vm(store, instance, lower)
+    super::run_vm(store, instance, open_build_image)
 }
 
 #[derive(Clone)]
