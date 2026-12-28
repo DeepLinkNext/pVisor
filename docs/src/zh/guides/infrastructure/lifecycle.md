@@ -122,7 +122,7 @@ print('PASS: same Execution, memory intact, task completed')
 PY
 ```
 
-**预期结果：**输出 `PASS: same Execution, memory intact, task completed`。`memory_ok` 为 `true`，`steps` 随操作时间变化。调用方可将自己的任务 ID 与 Bundle 中的 Session／Execution ID 关联，再进行评分或调度。
+**预期结果：**输出 `PASS: same Execution, memory intact, task completed`。`memory_ok` 为 `true`，`steps` 随操作时间变化。调用方可将自己的任务 ID 与 Bundle 中的任务／Execution ID 关联，再进行评分或调度。
 
 任务结束后 VM 已退出。保留需要的记录与结果，再丢弃未合入的候选：
 
@@ -147,7 +147,7 @@ RAM 基底，各自保留私有写入与文件系统状态。回收内存需要�
 
 对普通 Linux x86_64 OCI 容器 VM，`pvisor run --managed-memory` 选用原始文件
 支撑的 RAM，并提供 offload/resume 控制。调用方可将 VM 显式登记到
-`pvisor daemon pressure-serve`，使用委派的 cgroup v2 子树。调用方报告安全等待点，
+`pvisor daemon start --pressure-server --pressure-config FILE`，使用委派的 cgroup v2 子树。调用方报告安全等待点，
 并在派发工作前等待许可就绪。等待期间禁止直接 exec 或在 guest 中继续后台工作。
 服务仅管理已登记的 VM，并保留原 Execution 身份。OpenSandbox/E2B SDK 的
 生命周期调用有独立入口。

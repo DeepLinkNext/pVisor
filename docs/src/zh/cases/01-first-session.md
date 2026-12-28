@@ -1,20 +1,24 @@
-# 1. 从一个命令到一个 Session
+<span id="1-session"></span>
 
-先用熟悉的 shell 命令理解 Session。普通 host 运行直接写入当前工作区，网络默认 ambient；想审查后再接受改动，请继续第二章。每条场景独立执行，不依赖上一条生成的 Session。
+# 1. 运行原生任务
+
+先用熟悉的 shell 命令理解任务。普通 host 运行直接写入当前工作区，网络默认 ambient；想审查后再接受改动，请继续第二章。每条场景独立执行，不依赖上一条生成的任务。
 
 ### S-USE-001：最小运行与直接写入
 
-你已有可信脚本，只需要记录一次执行。`--` 后是原命令，省略 `run` 也可以。
+要让可信脚本直接写入工作区，使用 `pvisor spawn -- COMMAND`。无目标简写 `pvisor -- COMMAND` 使用默认断网的 VM，写入会暂存。
 
-**语义**：命令在当前工作区写入 hello.txt，Session 成功完成且没有 staged changeset。
+**语义**：命令在当前工作区写入 hello.txt，任务成功完成且没有 staged changeset。
 
 **违反示例**：命令成功但文件写到别处，或出现隐式 stage。
 
 运行与断言：[Scrut S-USE-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-USE-001.md)。
 
-### S-USE-002：失败也是可查询的 Session
+<span id="s-use-002-session"></span>
 
-脚本报错时，先查 Session 的退出码，不把文件存在当成成功。
+### S-USE-002：查看失败的任务
+
+脚本报错时，先查任务的退出码，不把文件存在当成成功。
 
 **语义**：子命令退出 7，CLI 保留该退出码，记录为 failed。
 

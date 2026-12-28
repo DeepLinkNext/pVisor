@@ -10,6 +10,7 @@ use std::{
     time::Instant,
 };
 
+mod lifecycle;
 mod signals;
 
 struct Pty {
@@ -101,6 +102,7 @@ fn idle(file: &File) -> Result<()> {
 }
 
 pub(super) fn register(s: &mut Suite) {
+    lifecycle::register(s);
     signals::register(s);
     s.contract("devfs/ptmx/nonroot-peer", Scope::Portable, || {
         use std::os::unix::fs::MetadataExt;

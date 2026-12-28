@@ -205,13 +205,13 @@ Do not remove safety flags to make a failed task work.
 
 ### Choose the execution environment
 
-This working-tree addition requires a native runtime with `pvisor vm-check --json`.
+The plugin reads the `vm` field of `pvisor doctor --json`.
 An older runtime is refused in `auto`/`vm` mode. On Linux, explicitly selecting
 `host` retains the old Host workflow without requiring the new preflight command.
 On macOS neither explicit Host staging nor Host fallback is available.
 
 ```sh
-pvisor vm-check --json
+pvisor doctor --json
 env PVISOR_PLUGIN_VM_ROOTFS=/absolute/prepared-linux-rootfs dsh web
 ```
 
@@ -455,8 +455,18 @@ and bounded text diff stay in the preview result.
 Conflicts appear as readable blockers, not a JSON dump; blocked/invalid previews
 never ask for approval. Native JSON stays in `stdout`, with `summary`, `diff`,
 `preview_state` and `approval_ready` available separately.
-`0.3.2` requires separate JSON/text dry runs. The adapter rechecks the native plan
-after collecting text and refuses changed plans or failed detail collection.
+In this checkout, apply previews and Pi/DSH acceptance require a runtime with
+`apply --reviewed`. Other tools do not require this flag. When `apply --help`
+lists `--json-diff`, a single dry run returns the plan and bounded selected
+diff under the same locks. A failed or malformed response stops approval
+without retrying. Older runtimes with `--reviewed` use a JSON preview, a
+plan-checked text dry run and a second JSON plan check before prompting.
+If `--approved` is advertised, the adapter requires a selection-bound
+`approval_id` from the preview and submits it with the original paths once.
+Missing proof or a capability change stops the operation. Older CLIs use
+`--reviewed` with the retained inventory ID and the same frozen selection.
+If the stage changes while you decide, review it again and start a new request.
+The plugin never refreshes the plan under an existing approval.
 The summary does not certify tests or provide a transaction across files.
 DSH apply requires `summary` (1–512 bytes) explaining what changes and why based
 on review, in the user's language. Pi operator commands may omit it. The text is

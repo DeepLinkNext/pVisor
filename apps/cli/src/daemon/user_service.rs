@@ -1,7 +1,8 @@
 //! Same-user discovery and detached manager bootstrap. Pool ownership remains in
 //! the existing pool component; removing a manager endpoint never removes RAM.
-use crate::daemon::contracts::{PoolConfig, PoolMode};
+use super::{Services, cache_component, contracts::PoolConfig, pressure, runtime};
 use anyhow::{Context, Result, ensure};
+use clap::Parser;
 use fs2::FileExt;
 use pvisor::host_transport::{authorize_host_peer, read_host_frame, write_host_frame};
 use serde::{Deserialize, Serialize};
@@ -18,31 +19,63 @@ use std::{
 
 const PROTOCOL: u32 = 1;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
-const START_TIMEOUT: Duration = Duration::from_secs(10);
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, clap::Args)]
 pub(super) struct Location {
-    /// Private instance directory; defaults to PVISOR_DAEMON_HOME or /tmp/pvisor-daemon-UID.
+    /// Absolute private manager directory; defaults to PVISOR_DAEMON_HOME or /tmp/pvisor-daemon-UID.
     #[arg(long)]
-    state: Option<PathBuf>,
+    pub(super) state: Option<PathBuf>,
 }
 
-#[derive(Clone, Debug, clap::Args)]
+#[derive(Clone, Debug, clap::Parser)]
 pub(super) struct StartOptions {
     #[command(flatten)]
     pub(super) location: Location,
-    /// Enable the experimental shared pool; absent capabilities are not added to a running daemon.
-    #[arg(long)]
-    pub(super) memory_pool: bool,
-    /// Require this mode; omission reuses any existing pool mode, or the platform default.
-    #[arg(long, value_enum, requires = "memory_pool")]
-    pub(super) memory_pool_mode: Option<PoolMode>,
+    /// Process-owned lifecycle for SDK restart and benchmark fixtures.
+    #[arg(long, hide = true, conflicts_with = "pressure_server")]
+    pub(super) foreground: bool,
+    #[command(flatten)]
+    pub(super) services: Services,
+    /// Enable pressure scheduling for explicitly enrolled Linux OCI executions.
+    #[arg(long, requires = "pressure_config", help_heading = "Services")]
+    pressure_server: bool,
+    /// Pressure policy JSON with a delegated cgroup v2 root and memory budget.
+    #[arg(
+        long,
+        requires = "pressure_server",
+        value_name = "FILE",
+        help_heading = "Pressure server"
+    )]
+    pressure_config: Option<PathBuf>,
+}
+
+impl StartOptions {
+    pub(super) fn pool(location: Location) -> Result<Self> {
+        let mut options = Self::try_parse_from(["start", "--memory-pool"])?;
+        options.location = location;
+        Ok(options)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Launch {
+    state: PathBuf,
+    services: Services,
+    pressure: Option<pressure::contracts::PressureConfig>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct PoolCapability {
     pub(super) socket: PathBuf,
-    config: PoolConfig,
+    pub(super) config: PoolConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PressureCapability {
+    socket: PathBuf,
+    instance: String,
+    config: pressure::contracts::PressureConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +83,16 @@ pub(super) struct ServiceStatus {
     protocol: u32,
     instance_id: uuid::Uuid,
     pub(super) memory_pool: Option<PoolCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_image_store: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sandbox_server: Option<std::net::SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pressure_server: Option<PressureCapability>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -215,17 +258,55 @@ pub(super) fn status(location: &Location) -> Result<ServiceStatus> {
         .context("same-user daemon unavailable (status never starts a daemon)")
 }
 
-fn satisfies(status: ServiceStatus, options: &StartOptions) -> Result<ServiceStatus> {
+fn satisfies(status: ServiceStatus, launch: &Launch) -> Result<ServiceStatus> {
+    let options = &launch.services;
     if options.memory_pool {
         let pool = status.memory_pool.as_ref().context("running daemon lacks memory-pool capability; stop its manager and restart with --memory-pool")?;
-        if let Some(mode) = options.memory_pool_mode {
-            ensure!(
-                pool.config.mode == mode,
-                "running daemon memory-pool mode conflicts; preserve live VMs and use a different --state"
-            );
-        }
+        pool.config.check_mode(options.memory_pool_mode)?;
+    }
+    if options.cache {
+        ensure!(
+            status.cache_server == options.cache_listen
+                && status.cache_image_store == options.cache_image_store,
+            "running daemon lacks the requested cache server or uses different settings; stop and restart"
+        );
+    }
+    if options.sandbox {
+        ensure!(
+            status.sandbox_server.is_some()
+                && status.sandbox_profile == launch.sandbox_profile()?,
+            "running daemon lacks the requested sandbox server or uses different settings; stop and restart"
+        );
+    }
+    if let Some(requested) = &launch.pressure {
+        ensure!(
+            status
+                .pressure_server
+                .as_ref()
+                .is_some_and(|active| &active.config == requested),
+            "running daemon lacks the requested pressure server or uses a different policy; stop and restart"
+        );
     }
     Ok(status)
+}
+
+impl Launch {
+    fn sandbox_profile(&self) -> Result<Option<String>> {
+        if !self.services.sandbox {
+            return Ok(None);
+        }
+        let mut profile = self.services.clone();
+        profile.cache = false;
+        profile.cache_listen = None;
+        profile.cache_image_store = None;
+        profile.memory_pool = false;
+        profile.memory_pool_mode = None;
+        Ok(Some(
+            blake3::hash(&serde_json::to_vec(&profile)?)
+                .to_hex()
+                .to_string(),
+        ))
+    }
 }
 
 // Only absence or refused connections allow bootstrap. Authentication, malformed
@@ -239,8 +320,60 @@ fn absent(error: &anyhow::Error) -> bool {
     })
 }
 
-pub(super) fn start(options: &StartOptions) -> Result<ServiceStatus> {
+pub(super) fn start(options: StartOptions) -> Result<ServiceStatus> {
     let state = options.location.path(true)?;
+    let mut services = options.services;
+    if services.cache {
+        let config = pvisor::cache::CacheConfig::from_options(
+            Some(pvisor::cache::CacheBackend::Server),
+            services.cache_listen.take(),
+            Some(false),
+            services.cache_image_store.take(),
+        )?;
+        ensure!(
+            config.location.starts_with("unix://") || config.location.starts_with("tcp://"),
+            "cache server requires a unix:// or tcp:// endpoint"
+        );
+        if let Some(address) = config.location.strip_prefix("tcp://") {
+            ensure!(
+                address.parse::<std::net::SocketAddr>()?.port() != 0,
+                "cache server requires a fixed TCP port"
+            );
+        }
+        if let Some(path) = config.location.strip_prefix("unix://") {
+            let path = Path::new(path);
+            ensure!(path.is_absolute(), "cache socket must be absolute");
+            if path
+                .file_name()
+                .is_some_and(|name| name == "control.sock" || name == "pressure.sock")
+                && path
+                    .parent()
+                    .and_then(|dir| dir.canonicalize().ok())
+                    .as_ref()
+                    == Some(&state)
+            {
+                anyhow::bail!("cache socket conflicts with daemon control or pressure socket");
+            }
+        }
+        services.cache_listen = Some(config.location);
+        services.cache_image_store = config.image_store.map(std::path::absolute).transpose()?;
+    }
+    if services.sandbox {
+        services.cgroup_root = services.cgroup_root.map(std::path::absolute).transpose()?;
+    }
+    let pressure = options
+        .pressure_config
+        .map(|path| -> Result<_> {
+            Ok(serde_json::from_reader(File::open(&path).with_context(
+                || format!("open pressure policy {}", path.display()),
+            )?)?)
+        })
+        .transpose()?;
+    let launch = Launch {
+        state: state.clone(),
+        services,
+        pressure,
+    };
     // Join bootstrap before endpoint inspection: a concurrent starter may not yet have secured control.sock.
     let startup = lock_file(&state, "startup.lock")?;
     let deadline = Instant::now() + START_TIMEOUT;
@@ -254,7 +387,7 @@ pub(super) fn start(options: &StartOptions) -> Result<ServiceStatus> {
         std::thread::sleep(Duration::from_millis(20));
     }
     match query(&state) {
-        Ok(status) => return satisfies(status, options),
+        Ok(status) => return satisfies(status, &launch),
         Err(error) if absent(&error) => {}
         Err(error) => return Err(error),
     }
@@ -280,21 +413,26 @@ pub(super) fn start(options: &StartOptions) -> Result<ServiceStatus> {
     );
     let mut command = Command::new(std::env::current_exe()?.canonicalize()?);
     command
-        .args(["daemon", "user-service", "--state"])
-        .arg(&state)
+        .args(["daemon", "user-service"])
         .env_clear()
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(log.try_clone()?)
         .stderr(log);
-    if options.memory_pool {
-        command.arg("--memory-pool");
+    if launch.services.cache {
+        command.envs(cache_component::worker_environment(std::env::vars_os()));
     }
-    if let Some(mode) = options.memory_pool_mode {
-        command.arg("--memory-pool-mode").arg(match mode {
-            PoolMode::Physical => "physical",
-            PoolMode::Compressed => "compressed",
-            PoolMode::PhysicalPages => "physical-pages",
-        });
+    if launch.services.sandbox {
+        command.envs(runtime::supervisor_environment(std::env::vars_os()));
+        for key in ["PVISOR_DOCKER_HOME", "PVISOR_IMAGE_STORE", "XDG_DATA_HOME"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        for key in ["OPEN_SANDBOX_API_KEY", "E2B_API_KEY"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
     }
     unsafe {
         command.pre_exec(|| {
@@ -304,7 +442,15 @@ pub(super) fn start(options: &StartOptions) -> Result<ServiceStatus> {
             Ok(())
         });
     }
+    let body = serde_json::to_vec(&launch)?;
     let mut child = command.spawn()?;
+    std::io::Write::write_all(
+        &mut child
+            .stdin
+            .take()
+            .context("missing manager bootstrap pipe")?,
+        &body,
+    )?;
     loop {
         if let Some(exit) = child.try_wait()? {
             anyhow::bail!(
@@ -319,7 +465,7 @@ pub(super) fn start(options: &StartOptions) -> Result<ServiceStatus> {
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
-                return satisfies(status, options);
+                return satisfies(status, &launch);
             }
             Err(error) if absent(&error) => {}
             Err(error) => return Err(error),
@@ -348,7 +494,7 @@ pub(super) fn stop(location: &Location) -> Result<ServiceStatus> {
             instance_id: Some(observed.instance_id),
         },
     )?;
-    let deadline = Instant::now() + START_TIMEOUT;
+    let deadline = Instant::now() + Duration::from_secs(50);
     let owner = lock_file(&state, "manager.lock")?;
     loop {
         match owner.try_lock_exclusive() {
@@ -358,7 +504,7 @@ pub(super) fn stop(location: &Location) -> Result<ServiceStatus> {
         }
         ensure!(
             Instant::now() < deadline,
-            "manager stop unconfirmed; pool retained"
+            "manager stop unconfirmed; inspect manager.log before retrying"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -389,15 +535,21 @@ impl Drop for Endpoint {
     }
 }
 
-pub(super) async fn serve(options: StartOptions) -> Result<()> {
-    let state = options.location.path(false)?;
+pub(super) struct Manager {
+    socket: PathBuf,
+    pressure: Option<std::sync::Arc<pressure::service::Server>>,
+    pub(super) status: ServiceStatus,
+}
+
+pub(super) async fn serve(launch: Launch) -> Result<()> {
+    let state = Location {
+        state: Some(launch.state.clone()),
+    }
+    .path(false)?;
     let owner = lock_file(&state, "manager.lock")?;
     owner
         .try_lock_exclusive()
         .context("same-user daemon already running")?;
-    // Install signal handlers before starting any retained resource.
-    let shutdown = crate::daemon::shutdown()?;
-    tokio::pin!(shutdown);
     let socket = state.join("control.sock");
     match socket_metadata(&socket) {
         Ok(_) => {
@@ -409,62 +561,68 @@ pub(super) async fn serve(options: StartOptions) -> Result<()> {
                 .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
         Err(error) => return Err(error),
     }
-    let pool = if options.memory_pool {
-        let config_path = state.join("memory-pool/config.json");
-        let config = if config_path.try_exists()? {
-            let config: PoolConfig = serde_json::from_slice(&fs::read(config_path)?)?;
-            if let Some(mode) = options.memory_pool_mode {
-                ensure!(
-                    mode == config.mode,
-                    "persisted pool mode conflicts; preserve pool and use another --state"
-                );
-            }
-            config
-        } else {
-            PoolConfig {
-                mode: options
-                    .memory_pool_mode
-                    .unwrap_or(PoolConfig::default().mode),
-                ..Default::default()
-            }
-        };
-        #[cfg(target_os = "macos")]
-        ensure!(
-            config.mode != PoolMode::Physical,
-            "use physical-pages or compressed on macOS"
-        );
-        let directory = state.clone();
-        let executable = std::env::current_exe()?.canonicalize()?;
-        let selected = config.clone();
-        let socket =
-            tokio::task::spawn_blocking(move || (selected).ensure_service(&directory, &executable))
-                .await??;
-        Some(PoolCapability { socket, config })
-    } else {
-        None
-    };
+    let sandbox_profile = launch.sandbox_profile()?;
+    let pressure = launch
+        .pressure
+        .as_ref()
+        .map(|config| pressure::service::open(state.clone(), config.clone()))
+        .transpose()?
+        .map(std::sync::Arc::new);
     let status = ServiceStatus {
         protocol: PROTOCOL,
         instance_id: uuid::Uuid::new_v4(),
-        memory_pool: pool,
+        memory_pool: None,
+        cache_server: launch.services.cache_listen.clone(),
+        cache_image_store: launch.services.cache_image_store.clone(),
+        sandbox_server: None,
+        sandbox_profile,
+        pressure_server: pressure
+            .as_ref()
+            .zip(launch.pressure)
+            .map(|(server, config)| PressureCapability {
+                socket: server.socket.clone(),
+                instance: server.instance.clone(),
+                config,
+            }),
     };
-    let (listener, endpoint) = Endpoint::prepare(&socket)?;
-    let endpoint = endpoint.publish(socket)?;
-    let monitor =
-        crate::daemon::wait_pool(status.memory_pool.as_ref().map(|pool| pool.socket.clone()));
-    tokio::pin!(monitor);
+    // Retain manager.lock through the full shutdown of all selected services.
+    super::serve(
+        launch.services,
+        state,
+        Some(Manager {
+            socket,
+            pressure,
+            status,
+        }),
+    )
+    .await
+}
+
+pub(super) async fn control(manager: Option<&Manager>) -> Result<()> {
+    let Some(manager) = manager else {
+        return std::future::pending().await;
+    };
+    let (listener, endpoint) = Endpoint::prepare(&manager.socket)?;
+    let _endpoint = endpoint.publish(manager.socket.clone())?;
+    let scheduler = async {
+        match &manager.pressure {
+            Some(server) => pressure::service::run(server).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(scheduler);
     let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel(1);
     let mut sessions = tokio::task::JoinSet::new();
     let result = loop {
         tokio::select! {
-            _ = &mut shutdown => break Ok(()),
             _ = stop_rx.recv() => break Ok(()),
-            result = &mut monitor => break result,
+            result = &mut scheduler => break result,
             Some(_) = sessions.join_next(), if !sessions.is_empty() => {},
             accepted = listener.accept(), if sessions.len() < 16 => {
                 let (mut stream, _) = accepted?;
                 if authorize_host_peer(&stream).is_err() { continue; }
-                let status = status.clone();
+                let status = manager.status.clone();
+                let pressure = manager.pressure.clone();
                 let stop = stop_tx.clone();
                 sessions.spawn(async move {
                     let Ok(Ok(request)) = tokio::time::timeout(IO_TIMEOUT,
@@ -474,6 +632,8 @@ pub(super) async fn serve(options: StartOptions) -> Result<()> {
                         Err("incompatible daemon protocol".into())
                     } else if stopping && request.instance_id != Some(status.instance_id) {
                         Err("daemon instance changed; stop not applied".into())
+                    } else if stopping && let Some(server) = pressure {
+                        server.begin_stop().map(|_| status).map_err(|error| error.to_string())
                     } else { Ok(status) };
                     let apply_stop = stopping && response.is_ok();
                     // An accepted stop survives failed/timed-out acknowledgement delivery.
@@ -488,9 +648,6 @@ pub(super) async fn serve(options: StartOptions) -> Result<()> {
     };
     sessions.abort_all();
     while sessions.join_next().await.is_some() {}
-    drop(listener);
-    drop(endpoint);
-    drop(owner);
     result
 }
 

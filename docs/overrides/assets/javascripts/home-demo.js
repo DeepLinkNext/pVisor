@@ -56,7 +56,7 @@ function mountDemo(root) {
     $('[data-inspector-code]').textContent = session ? `${session.code} · ${session.agent}` : 'checkout';
     if (!session) {
       const significant = state.log.filter(e => !['read', 'write'].includes(e.type));
-      $('[data-inspector]').innerHTML = `<p class="pv-panel-summary">${tr('先检查候选，再接收文件。工作区的变化始终留在主线上。', 'Review proposals before accepting files. Changes to your workspace stay on the main line.')}</p>${logHTML(significant.slice(-9))}<div class="pv-panel-hint">${bot('#81b8ff', 0)}${tr('点选一个任务，查看它的差异和执行记录。', 'Select a Session to inspect its diff and activity.')}</div>`;
+      $('[data-inspector]').innerHTML = `<p class="pv-panel-summary">${tr('先检查候选，再接收文件。工作区的变化始终留在主线上。', 'Review proposals before accepting files. Changes to your workspace stay on the main line.')}</p>${logHTML(significant.slice(-9))}<div class="pv-panel-hint">${bot('#81b8ff', 0)}${tr('点选一个任务，查看它的差异和执行记录。', 'Select a task to inspect its diff and activity.')}</div>`;
       return;
     }
     // Keep accepted files available for inspection, with their original proposal.
@@ -80,7 +80,7 @@ function mountDemo(root) {
       <div class="pv-diff-panel"><div class="pv-diff-label">${disposition}</div><pre><code>${diff}</code></pre></div>` : `<div class="pv-panel-empty">${tr('尚无候选修改', 'No proposed edits yet')}</div>`}
       ${conflict ? `<p class="pv-conflict-note">${tr('原像与当前文件不同，拒绝覆盖。你的说明仍在原项目里。', 'The baseline differs from the current file. Apply refuses to overwrite your note.')}</p>` : ''}
       ${session.tests ? `<p class="pv-test-badge" data-pass="${session.tests.passed === session.tests.total}">${session.tests.passed}/${session.tests.total} ${tr('示例测试', 'example tests')}</p>` : ''}
-      <div class="pv-terminal-heading">${tr('任务记录', 'Session activity')} · Host</div>${logHTML(session.log.slice(-4))}`;
+      <div class="pv-terminal-heading">${tr('任务记录', 'Task activity')} · Host</div>${logHTML(session.log.slice(-4))}`;
   }
   function renderProject() {
     const price = state.files['shop/pricing.py'];

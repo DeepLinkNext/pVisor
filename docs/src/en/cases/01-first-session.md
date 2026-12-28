@@ -1,20 +1,24 @@
-# 1. From a command to a Session
+<span id="1-from-a-command-to-a-session"></span>
+
+# 1. Run a native task
 
 Start with familiar shell commands. Ordinary host execution writes directly to the workspace and uses ambient networking. Continue to chapter 2 to review changes before accepting them. Each case runs independently.
 
 ### S-USE-001: Run and write directly
 
-Use this for a trusted script whose execution you want to record. The original command follows `--`; `run` is optional.
+Use `pvisor spawn -- COMMAND` for a trusted script that should write directly to the workspace. The bare `pvisor -- COMMAND` form runs in an offline VM and stages writes instead.
 
-**Contract**: The command writes hello.txt in the workspace; the Session completes without a staged changeset.
+**Contract**: The command writes hello.txt in the workspace; the task completes without a staged changeset.
 
 **Violation**: A successful command writes elsewhere or silently stages the file.
 
 Execution and assertions: [Scrut S-USE-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-USE-001.md).
 
-### S-USE-002: Inspect a failed Session
+<span id="s-use-002-inspect-a-failed-session"></span>
 
-When a script fails, inspect its Session exit code instead of treating a file as success.
+### S-USE-002: Inspect a failed task
+
+When a script fails, inspect its task exit code instead of treating a file as success.
 
 **Contract**: The CLI preserves child exit code 7 and records failed.
 

@@ -1,4 +1,11 @@
-# PolicyVisor (pVisor)
+# pVisor runtime library
+
+This crate provides the execution layer behind pVisor's container runtime for
+AI agents and cloud workloads. The [CLI](../../apps/cli/README.md) starts each
+`run IMAGE` container in its own VM. Embedded callers can also select host
+and native OCI executors, which have [different isolation boundaries](../../docs/src/en/security/executor-boundaries.md).
+
+## Image access and execution state
 
 OCI registry requests and token realms require HTTPS. A plain-HTTP blob
 redirect is denied unless the target host and optional port are listed in
@@ -30,14 +37,9 @@ workload limitations are documented in `../../pvisor-kernel/README.md`.
 Network data-plane callers use `pvisor_overlaynet::api` and its declared traits;
 policy records remain owned by `pvisor_core::network`.
 
-**Run a coding agent in a staged workspace, review its file changes, and apply
-only what you keep.**
+## Runtime responsibilities
 
-PolicyVisor (pVisor) manages execution for Agent CLIs, scripts, and automation
-commands. The **p** stands for **Policy**: connect requested capabilities,
-effective runtime controls, and reviewable results.
-
-Owns one Session, its internal Run record and Executions, capability admission,
+The runtime owns one Session, its internal Run record and Executions, capability admission,
 filesystem Effects, and execution placement. It is an embeddable library, not
 an application frontend. The host CLI (`pvisor`) lives in
 [`pvisor-cli`](../../apps/cli/README.md). The runtime can
@@ -84,6 +86,12 @@ are rejected before workload launch, including in audit mode. Ambient or
 cooperative proxy traffic retains host network access; use the full rootless
 or VM backend for non-bypassable network controls.
 
+On Linux, `check_host_scratch` probes private launcher scratch creation for
+the current environment. Staged launches use the workload's projected roots:
+if the temporary directory is inside one of them, try `XDG_RUNTIME_DIR` and
+then `/tmp` outside those roots. This avoids creating a nested mount under
+the staged lower without allowing inherited submounts.
+
 ### Host process-group cleanup
 
 Host process-group teardown observes leader exit with `waitid(WNOWAIT)` and
@@ -125,7 +133,7 @@ owns Session lifecycle, scheduling, policy adaptation and execution. The
 `pvisor-cli` application owns Session lifecycle commands, the per-Session owner
 bootstrap, terminal/rendering code and companion discovery.
 Cache storage, CacheClient and the optional node resource client remain runtime
-components. `pvisor daemon serve --cache` owns the server entry point.
+components. `pvisor daemon start --cache-server` owns the server entry point.
 Dockerfile builds have a separate, user-private RUN checkpoint cache under
 `PVISOR_DOCKER_HOME/build-cache-v1`. Its identity includes the native base digest,
 instruction prefix, in-scope arguments, selected COPY inputs, execution settings,
@@ -371,6 +379,11 @@ Project selection maps paths and globs separately into root-overlay coordinates.
 An included directory does not implicitly select descendants; an explicit path
 does. Exclusions remain in force through dependency closure. Hardlink or
 other dependencies cannot enlarge project authority or revive excluded paths.
+Direct project execution refuses ambiguous path selections matching both the
+project root and caller subdirectory, unless an exact selection ID is confirmed.
+Missing comparison roots block preview, execution and reviewed discard. Review
+reports `file_view: target_unavailable` without a current filesystem manifest
+or approval source. Lifecycle-only status sets `writeback_checked: false`.
 
 Apply sources are Session IDs, stage directories or registered workspaces (including
 the normal-workspace owning target). `last` and omitted selectors keep their
@@ -381,11 +394,17 @@ sources either. This admission check runs after resolution to form a structured
 blocked response, but before mutation locks or target writes. The shared resolver
 retains its wider compatibility for other commands.
 
+`SessionService::observe_apply_preview` collects selected-file evidence under
+the same observation locks as the plan. Its callback is read-only and cannot
+span user confirmation. External writers are not excluded by these locks.
+Always pass the preview plan back as `expected_plan` for confirmed writes.
+
 The schema-1 `ApplyCommandResponse` is serializable JSON:
 
 - `operation = "apply"`, `mode = "preview" | "execute"`, and
   `status = "ready" | "applied" | "no_changes" | "blocked" | "error"`;
-  successful previews, including picker and zero-match previews, are `ready`;
+  successful previews are `ready` except zero-match explicit path previews
+  (`no_changes`, no approval ID);
 - `source { session_id, stage, execution_id, generation }` pins the resolved Execution;
 - `scope { kind, target }` identifies the `project` or `rootfs` authority (target
   may be null when authorization failed);
@@ -402,10 +421,24 @@ The schema-1 `ApplyCommandResponse` is serializable JSON:
   A typed apply failure retains its attempt ID and requires stage reconciliation
   even after Committed when backup cleanup remains. `ledger_confirmed` requires
   reading the matching record, never just the error's last-confirmed phase;
-- `plan: Option<String>` is a confirmation token bound to source, generation,
-  target identity, candidate inventory and upper contents. Preview a candidate
-  universe, then submit explicit picker paths with its token. A changed plan
-  returns blocked with the new preview rather than expanding the selection.
+- `plan` binds the inventory, not the chosen subset. Nonempty ready previews
+  also return `approval_id`, a selection-bound token. Pass it as `expected_plan`
+  with the same scope and selection after approval. Changed paths, exclusions,
+  required dependencies or inventory block the operation. Neither token
+  authenticates the approver.
+
+`SessionService::apply_history` reads a stopped stage's batches under the
+execution lease. History is ledger evidence, not a current target verification.
+Status schema 3 includes bounded `apply_summary` counts; an older owner may
+omit them. Unreadable evidence blocks history and yields no review ID.
+`Store::find_image_metadata` distinguishes a local catalog miss from a lookup
+error so mixed container/image queries do not mask errors.
+
+`SessionService::drop_reviewed` verifies the current complete `review_id`
+under the execution lease before discarding the remainder. Review again after
+any partial apply. A pending apply prevents discard. If discard already
+committed, retrying resumes cleanup and reports `AlreadyDropped` rather than
+authorizing another decision. The existing `drop` API remains unguarded by ID.
 
 Rootstage project apply requires explicit launch-time opt-in: capture
 `ProjectApplyScope::capture(root)` and serialize it into RunSpec metadata key
@@ -491,67 +524,26 @@ owns OverlayFS staging, any OverlayNet/Gateway proxy, stdio, cancellation,
 deadlines and completion. The container receives the mounted workspace view and
 proxy configuration; proxy use in `host` network mode remains cooperative.
 The OCI bundle and runtime state are host-private. No pVisor executable, Session
-control socket, or result handoff directory is mounted. `container.pvisor_binary`
-remains readable for compatibility but is ignored. The runtime's init PID file
+control socket, or result handoff directory is mounted. The runtime's init PID file
 distinguishes launch failure from a workload exit; no workload file is accepted
 as outcome or enforcement evidence.
 
-## Explicit runtime experiments
+## Native VM wait observation
 
-Runtime feature names and metadata live in `src/features.rs::REGISTRY`, with
-`name`, `stage`, `default` and `description`. This registry does not imply
-upstream Codex behavior or compatibility. Runtime features are not Cargo build
-features.
-
-```bash
-pvisor feature                       # name / stage / default / enabled / description
-pvisor feature list --json           # same list as a JSON array
-pvisor --feature workload-aware-memory-offloading feature --json
-pvisor --feature workload-aware-memory-offloading spawn --executor vm -- /bin/sleep 10
-pvisor spawn --executor vm --feature workload-aware-memory-offloading -- /bin/sleep 10
-pvisor --feature workload-aware-memory-offloading --executor vm -- /bin/sleep 10
-```
-
-`--feature NAME` is global, repeatable, accepts comma-separated names and rejects
-unknown names. Arguments after `--` belong to the guest and are never feature
-options. Feature queries run locally without starting a Session or contacting its
-owner. Their `enabled` column means registry defaults plus this invocation's
-CLI enables, not a live VM status or a scan of personal/project config files.
-Global enables are supported by `spawn` and feature queries, not other Session actions
-or extensions; extension arguments and help requests are forwarded to
-companions. Companion help also supports leading feature options, without
-forwarding those options as runtime enables; use `pvisor help COMMAND` or
-`pvisor COMMAND --help`.
-
-Run TOML supports strict bool keys in a centralized table:
+Set `vm.observe_vcpu_waits` in Run TOML to enable EXP-001 M0:
 
 ```toml
 [run]
 executor = "vm"
 command = ["/bin/sleep", "10"]
 
-[features]
-workload-aware-memory-offloading = false
+[vm]
+observe_vcpu_waits = true
 ```
 
-Run configuration and personal Agent defaults are loaded during Run resolution;
-omitting `--feature` preserves their value, while CLI enables override `false`.
-There is no CLI disable switch yet. VM-only features require the resolved VM
-executor (`--executor vm`, `--vm`, or `run.executor = "vm"`); otherwise
-execution is refused, never silently ignored or switched from host/container.
-Host-only delegated JSON `--spec` cannot enable this feature.
-
-The registered name `workload-aware-memory-offloading` (workload aware memory
-offloading) registers **EXP-001 M0**, stage `experimental`, default `false`.
-The former CLI/config name is rejected; there is no compatibility alias.
-It travels as serialized `RunArgs.features` in the internal typed
-Host request, resolves into `RunConfig.features`, and is explicitly passed through
-`VmExecutor::with_features()` into `RunnerSpec.features`. Resume/execution-fork
-retain the stored Run feature settings. Embedded callers use public
-`features::Feature::WorkloadAwareMemoryOffloading`,
-`features::FeatureSettings::workload_aware_memory_offloading` and
-`VmExecutor::with_features()`; a stored RunConfig alone does not configure an
-independently constructed executor.
+Embedded callers set `VmSettings::observe_vcpu_waits` before constructing
+`VmExecutor`. Resume and execution fork retain the executor's VM settings.
+Run configuration rejects observation for Host and native OCI tasks.
 
 The native runner calls `pvisor_vm::api::VcpuObservationControl::
 set_vcpu_observation(true)` on the built VM handle. Failure aborts VM startup;
@@ -1037,7 +1029,7 @@ and [configuration example](../../docs/src/en/reference/config.md#vm-control-mem
 
 With the `gateway` Cargo feature, an embedded native VM owner can install an
 Execution-local wait coordinator. It is disabled by default and is separate from
-the `workload-aware-memory-offloading` observation experiment. The first version
+the `vm.observe_vcpu_waits` experiment. The first version
 optimizes one outstanding Host-observed model call per Execution and requires a
 one/two-vCPU guest-kernel idle handoff. Agent/client code needs no declaration.
 Two vCPUs support pause/resume only, retain normal PSI/TX-watchdog behavior,
@@ -1220,9 +1212,9 @@ Restore retains its read-only backing and original leases. Local macOS restore
 already materializes RAM; eager startup reuses that file. Linux lazy and
 external node backings still require a full read for eager startup.
 
-`pvisor daemon serve --sandbox --memory-pool` enables the daemon-owned experimental pool;
-the daemon starts or reuses its detached `pvisor daemon memory-pool --directory DIR`
-component. Linux `--memory-pool-mode compressed` selects shared sealed compressed
+`pvisor daemon start --sandbox-server --memory-pool` starts or reuses the detached
+memory pool for sandbox deployments. For local runs, use `pvisor daemon start
+--memory-pool`. Linux `--memory-pool-mode compressed` selects shared sealed compressed
 objects instead of default physical-page sharing. Compressed clients retain
 validated handles and local recovery after pool loss, while new publication
 stops. Physical/legacy pool loss still fails dependent VMs. API restart does not
@@ -1265,7 +1257,7 @@ window. This exercises the physical pager's successful-file-READ hints through
 the normal rootfs path, with full payload and private-write validation.
 
 The Rust `pvisor::cache::CacheClient` exposes the cache protocol, and
-`pvisor daemon serve --cache` serves the cache. The optional `vm.node_socket`
+`pvisor daemon start --cache-server` serves the cache. The optional `vm.node_socket`
 connects to a caller-provided same-host resource service; the runtime retains its
 client protocol and connection pins for restored RAM. No node server, owner
 registry or bounded-warming service is bundled. The daemon has no node
@@ -1308,10 +1300,13 @@ recovery and production latency/density need separate validation.
 
 The daemon's VM-only `NativeRuntime` embeds this crate in detached supervisor
 subprocesses. Its CLI uses explicit flags.
-The daemon API has no stage/apply or checkpoint/fork implementation. The daemon
-is a separate executable linking `pvisor` and `pvisor-core`; synchronous internal
-VM dispatch runs before Tokio. The daemon supplies `prepare-image`, defaults new
-templates to the shared Rust guest engine and has native validation of pinned
+The daemon API has no stage/apply or checkpoint/fork implementation. The built-in
+daemon links `pvisor` and `pvisor-core`; synchronous internal VM dispatch runs
+before Tokio. `daemon start --sandbox-image` uses `Store::pin_local_image` to pin
+the original image revision without a build, pull or second store. Pool GC
+protects live leases and detached VM generation pins. Only confirmed teardown
+releases a generation pin. Lazy bindings retain their remote source.
+The daemon has native validation of pinned
 OpenSandbox/E2B core flows; see its README for exact coverage. Full SDK conformance
 and production density remain unvalidated.
 
@@ -1727,19 +1722,13 @@ trigger an OCI pull or local-pool fallback. Explicit pinned mirrors may serve
 the same publication. Former IPFS bindings fail to open and must be rebuilt
 or imported from a supported repository.
 
-`ImageRegistry` describes ordered, credential-free roots and whether each is
-authorized to resolve names. `Store::resolve_image_repository` chooses the first
-valid authorized `refs/NAME.json`, pins its publication SHA, and verifies the
-template against it. `CachedImage.mirrors` records up to seven ordered fallbacks
+`CachedImage.mirrors` records up to seven ordered fallbacks
 for that same hash-named publication; configuration changes cannot retarget
 running images. `CacheClient::from_repositories` reconstructs the same read-only
 policy outside the daemon. Source failover occurs before accepting verified
 objects/frames, including corrupt-source recovery, with five seconds per source
 and thirty seconds per mirrored read. Local/single-source contracts remain intact.
 
-`Store::publish_registry_image` adds a conditional mutable name-index commit
-after a complete immutable bundle. Uncertain acknowledgements are reconciled,
-and conflicting writers cannot silently replace an unobserved winner.
 `Store::publish_image_repository` publishes a local image plus a caller-owned
 portable launch template to an S3 prefix or `file:///ABSOLUTE/PATH` mirror staging
 directory. Dependencies precede the hash-named `image.json` visibility point.
@@ -2016,8 +2005,19 @@ Neither guest rootfs writes nor bind staging authorizes writeback to host `/`;
 `Store::staged_mount_stage` resolves an instance name/ID and an optional exact
 absolute guest target (`--mount` in the CLI). Omission requires exactly one
 staged bind; direct binds and managed volumes are not review/apply/drop sources.
+For ambiguous or unmatched staged binds, `MountSelectionError` supplies the
+resolved ID and guest targets for command-specific frontend guidance.
 Resolution and shared Session operations recheck the generation binding, leases and
 completion evidence; a live instance refuses review/apply/drop.
+
+For image containers with staged binds, `Store::inspect_container` lists them
+in configuration order under `Pvisor.Changes.Mounts`. Each entry contains only
+the guest `Destination` and its `State`. `StageCount` counts these entries,
+including `unknown` states before a confirmed exit or when evidence is missing.
+The aggregate `State` uses the same observations: `recovery_required` takes
+priority over `unknown`, then differing known states yield `mixed`. Inspection
+does not scan file trees or recover pending applies. Containers without staged
+binds and foreground `@host`/`@root` Sessions omit this array.
 
 Admission rejects `--rm` with staging, any mixture of staged and direct-writable
 mounts, and overlapping host sources or guest targets involving staged mounts.
@@ -2025,6 +2025,13 @@ Apparently disjoint writable paths do not establish source independence;
 disjoint read-only mounts are permitted. Host `/` and aliases with its filesystem
 identity cannot be staged sources. `stop` neither applies nor drops changes.
 Restart requires every staged bind's changes resolved and starts a new generation.
+An unresolved inventory blocks removal or restart with `docker::PendingStage`,
+which identifies the container and blocking guest mount for follow-up review.
+Foreground removal returns the same error without a mount. Pending writeback
+and unreadable evidence remain separate failures, not prompts to discard.
+After a reviewed foreground discard, `Store::release_discarded` rechecks the
+original ID, name, stage and execution before releasing the binding. Failure
+does not roll back discard or authorize removing a replacement by name.
 Unaccepted changes, pending apply or unknown completion/recovery evidence block cleanup, including
 force removal; retain records for explicit reconciliation rather than deleting
 them. Partial apply keeps remaining candidates; drop does not undo applied files.
@@ -2042,7 +2049,7 @@ Docker SDK conformance, database durability or performance.
 ## Source and application boundary
 
 Runtime APIs are exported explicitly from `src/lib.rs`: `PVisor`, Session/Execution
-handles, configuration and feature settings, `session_service`, durable Session/checkpoint
+handles, configuration, `session_service`, durable Session/checkpoint
 records, transport, and filesystem review primitives. The implementation module
 `runtime` remains private. The runtime library has no Clap dependency and does
 not depend on `pvisor-cli`; application enums are parsed by app-local Clap
@@ -2489,7 +2496,7 @@ one connection after starting the adapter; the connection is only a wakeup.
 
 - [Operation and Event](../../docs/src/zh/design/operations-events.md): operation requests, actual rewrites,
   VM/Overlay placement, execution facts and boundary observations.
-- [The PolicyVisor model](../../docs/src/zh/why/index.md)
+- [The pVisor model](../../docs/src/zh/why/index.md)
 - [Get started](../../docs/src/en/start/first-run.md)
 - [Isolation architecture](../../docs/src/zh/design/isolation.md)
 - [Gateway architecture](../../docs/src/zh/design/gateway.md)

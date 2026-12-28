@@ -1,6 +1,6 @@
 # Daemon 运维
 
-使用原生 VM 运行时、私有状态与显式资源容量运行单节点 sandbox 服务。直接调用 `pvisor daemon`。它拥有 sandbox 服务及可选独立池组件；Rust CacheClient 提供程序化访问，`pvisor daemon serve --cache` 提供缓存服务。
+使用原生 VM 运行时、私有状态与显式资源容量运行单节点 sandbox 服务。直接调用 `pvisor daemon`。它拥有 sandbox 服务及可选独立池组件；Rust CacheClient 提供程序化访问，`pvisor daemon start --cache-server` 提供缓存服务。
 
 ## 部署 {#deployment}
 
@@ -8,12 +8,12 @@
 
 将 `OPEN_SANDBOX_API_KEY` 设置为至少 32 字节的受保护随机秘密，不放入 argv。
 
-`serve --sandbox` 使用 `--images-dir` 与 `--cgroup-root` 构造 `NativeRuntime`。它在独立 supervisor 中启动运行时；内部 VM 派发在 Tokio 之前完成。先按[操作指南](../../guides/daemon/index.md#install)准备镜像和 API key，再启动服务：
+`start --sandbox-server` 使用 `--sandbox-image` 与 `--cgroup-root` 构造 `NativeRuntime`。它在独立 supervisor 中启动运行时；内部 VM 派发在 Tokio 之前完成。先按[操作指南](../../guides/daemon/index.md#install)准备镜像和 API key，再启动服务：
 
 ```sh
-pvisor daemon protocol
-pvisor daemon serve --sandbox \
-  --images-dir /srv/pvi \
+pvisor daemon --help
+pvisor daemon start --sandbox-server \
+  --sandbox-image ubuntu=ubuntu:24.04 --sandbox-image e2b-base=ubuntu:24.04 \
   --cgroup-root /sys/fs/cgroup/pvd \
   --listen 127.0.0.1:8080 \
   --state /run/user/1000/pvd \
@@ -28,15 +28,17 @@ pvisor daemon serve --sandbox \
 
 已有记录的 v1 registry 或 v2 header 缺少原生 `owner.json` marker 时拒绝启动，即使 map 为空；它可能仍持有活动 Podman 容器。保留原始归属状态，使用全新原生状态或经旧 Podman daemon 清理后切换，不要删除记录／预留或伪造 marker。拒绝与迁移规则见[存储](storage.md#migration)。
 
-## 预制镜像合同 {#image-contract}
+## 镜像授权 {#image-contract}
 
-`prepare-image` 将 registry 镜像准备到共享压缩池，固定 revision 后原子发布本机模板 manifest。私有 registry 凭据来自 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）。Create 只打开该 revision 的 lazy projection，保留其 owner 到 VM 清理完成；完整解压和 registry pull 不在创建路径上。模板 key、准备命令与 SDK 示例见[操作指南](../../guides/daemon/index.md#install)。
+`--sandbox-image [NAME=]IMAGE` 在启动时选择本地标签或 ID，可重复指定。沙箱请求只能使用授权的名称，不能指定宿主路径或触发拉取。标签更新后需停止再启动服务，已有 VM 保留原始版本。
 
-新模板默认 `native_guest: true`：`pvisor-guest` 的 PID 1、进程组和 reaper 管理工作负载；主机 `native/opensandbox.rs` 或 `native/e2b.rs` 适配 HTTP/SSE、JSON/Connect，经 host-CID-only vsock 1025 调用 guest 进程和文件引擎。创建就绪检查绑定 sandbox/generation，主 entrypoint 退出会结束沙箱；没有宿主执行降级。
+本地镜像直接使用普通镜像池。服务持有授权版本的租约，每个 VM 还会持久化独立引用，直到确认销毁才释放。惰性镜像保留远程来源。两种 SDK 共享同一版本，OpenSandbox 提供启动命令，E2B 使用 `/bin/sleep infinity`，资源由 `--e2b-cpu-millis` 和 `--e2b-memory-mib` 指定（默认 1000 和 512）。见[操作指南](../../guides/daemon/index.md#install)。
 
-显式 `--execd` 或 `--envd` 保留上游兼容后端。准备器验证静态 Linux ELF 并注入受管理 bootstrap，由私有握手初始化真实服务并验证绑定、鉴权与就绪。每份 manifest 都必须包含 `pooled_image`，使用 Docker API 的固定 V2 binding；`rootfs` 表示其私有 Docker 存储。独立 rootfs manifest 会被拒绝，请用 `prepare-image` 重新准备，不提供迁移或兼容读取器。当前格式见[crate 合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-prepared-images)。
+`pvisor-guest` 的 PID 1、进程组和 reaper 管理工作负载；主机 `native/opensandbox.rs` 或 `native/e2b.rs` 适配 HTTP/SSE、JSON/Connect，经 host-CID-only vsock 1025 调用 guest 进程和文件引擎。创建就绪检查绑定 sandbox/generation，主 entrypoint 退出会结束沙箱；没有宿主执行降级。
 
-模板与宿主侧代码都属于可信输入；ELF/摘要检查不证明第三方程序来源安全。准备发布失败时保留旧 manifest；若 rename 或目录同步结果不确定，先检查已发布状态再重试。
+升级时重新拉取或构建原镜像，不再传入模板目录。可用授权别名沿用 SDK 名称。见[运行时合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-authorized-images)。
+
+镜像与宿主代码都必须可信；摘要检查不证明发布者身份。服务拒绝加载含分布式 `claim` 的状态目录。请在原部署完成任务核对与清理，保留原始记录，并为单节点服务使用新的私有状态目录。不要编辑记录绕过归属检查。
 
 ## 部分协议 Profile {#api}
 
@@ -51,17 +53,17 @@ OpenSandbox 基线：**1.1.0**、`release-1.1.0`、commit `b1a29cf93a823a95913f7
 | `POST /v1/sandboxes/{id}/pause`、`/resume` | 确认同一 Execution 的 live vCPU pause/resume；202 空体 |
 | `POST /v1/sandboxes/{id}/renew-expiration` | 未来 RFC3339 截止时间，延长已有 TTL |
 | `GET /v1/sandboxes/{id}/endpoints/{port}` | 通过 daemon authority 发布实际 execd/egress |
-| 数据面 | 默认 guest 引擎与主机协议适配；显式上游模板使用代理 |
+| 数据面 | guest 引擎与主机协议适配 |
 
 生命周期请求使用 `OPEN-SANDBOX-API-KEY`。响应含 `X-Request-ID`，错误为 `{code, message}`。Server-proxy 端点使用生命周期 key；默认端点提供 sandbox 范围的 `X-PVISOR-SANDBOX-TOKEN` headers，SDK 必须保留它们。Token 不能控制生命周期或访问另一个 sandbox。控制秘密向上游转发前被移除，但不替代调用方提供的 execd 访问凭据。
 
 不支持 snapshot、template/pool、metadata 修改、hook、network policy、credential proxy、secure access、volumes、image auth、任意端口、signed endpoint、WebSocket 和 CONNECT。运行时已接入原生 VM 执行；stage/apply、checkpoint/fork 与 offload API 未实现。
 
-同一服务还支持 E2B Python SDK **2.59.0** 的本机部分 profile，使用独立的 `/sandboxes`、`/v2/sandboxes` 与 `/e2b/*` 路由。协议与认证配置见[E2B 接入](../../guides/daemon/index.md#e2b)。本机 `prepare-image` 模板准备和 SDK 模板构建 API 是不同接口。
+同一服务还支持 E2B Python SDK **2.59.0** 的本机部分 profile，使用独立的 `/sandboxes`、`/v2/sandboxes` 与 `/e2b/*` 路由。协议与认证配置见[E2B 接入](../../guides/daemon/index.md#e2b)。不支持 SDK 模板构建。
 
 ## 信任边界 {#security}
 
-原生 OverlayNet 提供 VM 出口网络；OpenSandbox 网络策略请求仍不支持并被拒绝，不等于 deny-all egress。宿主账户、daemon/firmware 和预制镜像属于可信输入；私有状态与同 UID IPC 不防御敌对宿主 UID/root 代码。其他本机用户可能访问 loopback 发布，仍需真实服务鉴权与宿主控制。工作负载和生命周期秘密不进入 supervisor argv 或 guest 环境。supervisor 只继承远端 lazy 读取所需的存储/TLS/代理配置（`AWS_*`、`GOOGLE_*`、`GCS_*`、`CLOUDSDK_*`、`SSL_CERT_*`、代理变量和 `HOME`）；这些是可信宿主配置，不会进入 guest。不承诺安全审计或敌对多用户隔离。
+原生 OverlayNet 提供 VM 出口网络；OpenSandbox 网络策略请求仍不支持并被拒绝，不等于 deny-all egress。宿主账户、daemon/firmware 和授权镜像属于可信输入；私有状态与同 UID IPC 不防御敌对宿主 UID/root 代码。其他本机用户可能访问 loopback 发布，仍需真实服务鉴权与宿主控制。工作负载和生命周期秘密不进入 supervisor argv 或 guest 环境。supervisor 只继承远端 lazy 读取所需的存储/TLS/代理配置（`AWS_*`、`GOOGLE_*`、`GCS_*`、`CLOUDSDK_*`、`SSL_CERT_*`、代理变量和 `HOME`）；这些是可信宿主配置，不会进入 guest。不承诺安全审计或敌对多用户隔离。
 
 ## 故障处理 {#runbook}
 
@@ -73,12 +75,12 @@ OpenSandbox 基线：**1.1.0**、`release-1.1.0`、commit `b1a29cf93a823a95913f7
 | 待删除／TTL 清理 | 恢复运行时访问；维护重试，但 TTL 不是硬截止 |
 | 存储提交不确定／registry 损坏 | 保留目录，修复存储后重启，不以删除归属状态继续运行 |
 | Daemon 关闭 | 独立原生 supervisor/VM 跨 daemon 重启保留；使用相同 owner/状态重启，或安排独立宿主清理 |
-| 就绪／端点失败 | 按模板后端检查 guest 绑定、主进程与认证；显式上游模板另查服务初始化和 bridge |
+| 就绪／端点失败 | 检查 guest 绑定、主进程与认证 |
 
 ## 证据范围 {#validation}
 
 常规 Rust 测试覆盖准入、生命周期、重启、TTL、鉴权、schema、状态迁移、原生 IPC/cgroup 身份与清理。真实 VM 的官方 SDK 检查覆盖 OpenSandbox 1.1.0 和 E2B Python 2.59.0 的创建、并发沙箱、命令、文件、pause/resume、鉴权和删除；独立重启检查验证相同 VM、文件与活动进程跨 API 重启保留。
 
-验收入口为 `apps/cli/tests/opensandbox_sdk.py`、`e2b_sdk.py` 与 `native_sdk_restart.py`，运行前需要隔离的 daemon、已准备模板和真实 KVM/cgroup 环境；命令见[crate 测试说明](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#validation)。普通 `mise run test -- pvisor-cli` 不会自动执行这些 SDK 驱动。
+验收入口为 `apps/cli/tests/opensandbox_sdk.py`、`e2b_sdk.py` 与 `native_sdk_restart.py`，运行前需要隔离的 daemon、已授权的镜像和真实 KVM/cgroup 环境；命令见[crate 测试说明](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#validation)。普通 `mise run test -- pvisor-cli` 不会自动执行这些 SDK 驱动。
 
 这些结果限定于列出的核心 profile。完整 SDK 一致性、生产密度、网络策略与敌对多用户安全仍需各自验证；旧 Cluster 测量不能替代当前 daemon 的证据。

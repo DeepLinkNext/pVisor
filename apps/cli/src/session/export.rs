@@ -3,18 +3,18 @@ use clap::{ArgGroup, Args};
 use pvisor::session_service::{ExportRequest, SessionSelection, SessionService};
 use std::path::PathBuf;
 
-pub(crate) const EXPORT_LONG_ABOUT: &str = "Export a stopped Session/container merged rootfs as tar to stdout or -o/--output FILE. Attached volume contents are excluded; existing files are not replaced. Live/staged rootfs export and unsupported special files fail explicitly.\n\nNative project results: --path or --all explicitly selects retained project changes without consuming the stage or applying anything. SESSION defaults to last in the current workspace. This capability is Linux only; --output must name a new directory with an existing parent. Regular contents go into DIR/files; manifest.json records inventory, logical modes and deletions. Deletions are informational only, not an applied patch or a complete environment.\n\nProject-result export requires validated completion evidence and a retained stage. Live, unknown, applied or dropped stages are refused. Symlinks, special files, type replacements and opaque dependencies are unsupported for project results. Inspect manifest.json and deletions before accepting results.";
+pub(crate) const EXPORT_LONG_ABOUT: &str = "Export a stopped container's merged rootfs as tar to stdout or -o/--output FILE. Attached volume contents are excluded; existing files are not replaced. Live/staged rootfs export and unsupported special files fail explicitly.\n\nNative project results: --path or --all explicitly selects retained project changes without consuming the stage or applying anything. SOURCE defaults to last in the current workspace. This capability is Linux only; --output must name a new directory with an existing parent. Regular contents go into DIR/files; manifest.json records inventory, logical modes and deletions. Deletions are informational only, not an applied patch or a complete environment.\n\nProject-result export requires validated completion evidence and a retained stage. Live, unknown, applied or dropped stages are refused. Symlinks, special files, type replacements and opaque dependencies are unsupported for project results. Inspect manifest.json and deletions before accepting results.";
 
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("selection").args(["paths", "all"])))]
 pub(crate) struct ExportArgs {
-    /// Session id, stage directory, upper directory, or workspace path; defaults to last.
-    #[arg(value_name = "SESSION", required_unless_present = "selection")]
+    /// Container name/ID for rootfs tar; with --path or --all, a staged source (default: last).
+    #[arg(value_name = "SOURCE", required_unless_present = "selection")]
     selector: Option<PathBuf>,
-    /// New destination directory (absolute or relative); never replaced.
+    /// New tar file, or a new project export directory with --path or --all.
     #[arg(long, short = 'o', value_name = "PATH")]
     output: Option<PathBuf>,
-    /// Session lookup storage, independent of the export destination.
+    /// Task lookup storage, independent of the export destination.
     #[arg(long, value_name = "DIR", default_value = super::DEFAULT_STORAGE)]
     storage: PathBuf,
     /// Export this project-relative file or subtree. Repeatable.
@@ -34,9 +34,7 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
             .selector
             .as_ref()
             .and_then(|path| path.to_str())
-            .ok_or_else(|| {
-                anyhow::anyhow!("rootfs export requires a Session/container selector")
-            })?;
+            .ok_or_else(|| anyhow::anyhow!("rootfs export requires a container name or ID"))?;
         let store = pvisor::docker::Store::discover()?;
         if let Some(output) = args.output {
             // Spool before publishing: source/admission errors never leave an
@@ -48,22 +46,31 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
             let mut destination = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(output)?;
+                .open(&output)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        anyhow::anyhow!("export destination {output:?} already exists; nothing was replaced. Choose a new file with --output")
+                    } else {
+                        error.into()
+                    }
+                })?;
             std::io::copy(&mut spool, &mut destination)?;
         } else {
             store.export_rootfs(selector, &mut std::io::stdout())?;
         }
         return Ok(());
     }
+    let source = super::stage_source::resolve(
+        args.selector.as_deref(),
+        &args.storage,
+        None,
+        super::stage_source::MountHint::Unsupported("export"),
+    )?;
     let response = SessionService::export(
         &Default::default(),
         ExportRequest {
             session: SessionSelection {
-                selector: super::stage_source::resolve(
-                    args.selector.as_deref(),
-                    &args.storage,
-                    None,
-                )?,
+                selector: source.path,
                 storage: args.storage,
             },
             output: args
@@ -76,7 +83,7 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&response)?);
     } else {
-        println!("session: {}", response.session_id);
+        println!("id: {}", response.session_id);
         println!(
             "outcome: {:?}, exit code: {}",
             response.state,
@@ -89,7 +96,7 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
                 "Warning: partial results may remain from a failed, cancelled or nonzero-exit task. Export success does not mean task success."
             );
         }
-        println!("export: {}", response.destination.display());
+        println!("project export: {}", response.destination.display());
         println!("project: {}", response.project_root.display());
         println!(
             "inventory: {} entries, {} deletions (manifest only)",
@@ -97,11 +104,28 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
             response.deletions.len()
         );
         println!(
-            "Next: inspect manifest.json, files/ and the deletions before manually accepting results."
+            "Nothing was automatically applied. Exported paths remain staged; environment changes were not accepted. This is not a complete patch or a rootfs archive."
         );
         println!(
-            "Nothing was automatically applied; the stage is retained. Unexported files and experimental environment changes were not accepted. This is not a complete patch or dependency closure."
+            "Next: inspect manifest.json, files/ and the deletions. Review the stage again before accepting any paths with apply."
         );
+        if let Some(hint) = source.container {
+            let name = hint.argument;
+            println!(
+                "Export is a copy. Plain rm will refuse pending changes. Review all paths: pvisor review {name} --files"
+            );
+            if let Ok(Some(container @ pvisor::docker::Container::Staged(_))) =
+                pvisor::docker::Store::find_existing_container(&name)
+                && container.id() == response.session_id
+            {
+                println!(
+                    "Finished? Confirm discarding ALL remaining changes and releasing the name: pvisor rm -i {name}"
+                );
+            }
+            println!(
+                "Without a terminal, review with --details and use its guarded drop --reviewed command before rm."
+            );
+        }
     }
     Ok(())
 }

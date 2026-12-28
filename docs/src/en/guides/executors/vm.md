@@ -1,6 +1,8 @@
 # pVisor VM
 
-The VM executor boots a minimal Linux guest through `pvisor-vm`, giving it an independent guest kernel, a workspace served over virtio-fs, and networking handled by the pVisor smoltcp data plane. Linux uses KVM; Apple Silicon macOS uses HVF.
+For a standard OCI image, start with [`pvisor run IMAGE`](../../start/first-run.md#docker-style). Each image container boots its own guest kernel through `pvisor-vm`. Linux uses KVM and Apple Silicon macOS uses HVF. The VM accesses files through virtio-fs and networking through the pVisor smoltcp data plane.
+
+The native VM executor below is for existing `spawn` workflows with explicit rootfs and stage storage. Its mount syntax differs from [container binds](../../reference/cli.md#container-staged-binds).
 
 ```bash
 pvisor spawn --executor vm --rootfs image=ubuntu:24.04 \
@@ -20,7 +22,7 @@ Pin image digests when you need reproducibility. `--image-store` overrides the i
 ## Where writes go
 
 - The merged rootfs is the guest `/`, and `/workspace` is the guest's working directory.
-- Workspace changes go to the chosen stage or the default Session storage and survive exit for review and apply.
+- Workspace changes go to the chosen stage or the default task storage and survive exit for review and apply.
 - Other writes to the VM root use a temporary upper that is discarded when the VM exits.
 - The image cache is marked immutable; `apply` cannot rewrite a rootfs shared with other Runs.
 

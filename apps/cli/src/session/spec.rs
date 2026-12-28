@@ -53,8 +53,12 @@ pub(super) async fn run(args: RunArgs) -> anyhow::Result<i32> {
         agentctl: agentctl.snapshot(),
         result,
     };
-    let write_result = pvisor::write_private_json(&result_path, &output)
-        .with_context(|| format!("write delegated RunResult to {}", result_path.display()));
+    let write_result = layout::publish_result_file(&result_path, &output).with_context(|| {
+        format!(
+            "write delegated RunResult to --result-file {}",
+            result_path.display()
+        )
+    });
     if let Some(guard) = stage_guard {
         guard.finish(output.result.run_id.as_str())?;
     }

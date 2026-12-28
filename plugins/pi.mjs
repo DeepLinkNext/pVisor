@@ -1,5 +1,6 @@
 import { createBackend, callTool, failed, textContent, tools } from "./tools.mjs";
 import { applyApprovalText, applyRequest } from "./presentation.mjs";
+import { applyWithApproval } from "./backend.mjs";
 
 /** Pi official extension entrypoint; native Pi tools remain unchanged. */
 export default function registerPi(pi, dependencies = {}) {
@@ -38,18 +39,12 @@ export default function registerPi(pi, dependencies = {}) {
         }
         if (action === "apply") {
           if (!ctx.hasUI) throw new Error("An interactive user confirmation is required");
-          const preview = await client.operate("preview", input);
-          const description = applyApprovalText(preview, explanation);
-          if (preview.preview_state === "no_changes" && !failed(preview)) {
-            ctx.ui.notify(description, "info");
-            return;
-          }
-          if (failed(preview) || !preview.approval_ready) throw new Error(description);
-          const accepted = await ctx.ui.confirm(
+          const result = await applyWithApproval(client, input, (preview) => ctx.ui.confirm(
             "pVisor apply",
-            `${description}\n\nPublish these selected results?`,
-          );
-          if (!accepted) return;
+            `${applyApprovalText(preview, explanation)}\n\nPublish these selected results?`,
+          ));
+          if (result) ctx.ui.notify(result.summary || JSON.stringify(result, null, 2), failed(result) ? "error" : "info");
+          return;
         }
         const result = action === "output" ? await client.output(input) : await client.operate(action, input);
         ctx.ui.notify(JSON.stringify(result, null, 2), failed(result) ? "error" : "info");

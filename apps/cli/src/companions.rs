@@ -80,7 +80,7 @@ pub(crate) fn core_executable() -> anyhow::Result<PathBuf> {
 }
 
 // An installed companion replaces this process. Otherwise leave parsing to clap.
-pub(crate) fn dispatch_if_installed(args: &[OsString], has_features: bool) -> anyhow::Result<()> {
+pub(crate) fn dispatch_if_installed(args: &[OsString]) -> anyhow::Result<()> {
     let Some((first, rest)) = args.split_first() else {
         return Ok(());
     };
@@ -100,13 +100,6 @@ pub(crate) fn dispatch_if_installed(args: &[OsString], has_features: bool) -> an
     let Some(target) = first.to_str().and_then(companion) else {
         return Ok(());
     };
-    anyhow::ensure!(
-        !has_features
-            || crate::help::options(rest)
-                .iter()
-                .any(|arg| arg == "--help" || arg == "-h"),
-        "--feature enables apply to spawn, not extensions; use pvisor help COMMAND for help"
-    );
     if let Some((path, _)) = find(target.name)? {
         return execute(path, rest);
     }

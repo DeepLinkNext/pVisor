@@ -240,8 +240,15 @@ ledgers and approved snapshots; see [the specification rules](spec/README.md).
 ## Distribution acceptance
 
 Release and nightly distribution verification consumes per-platform receipts bound
-by SHA-256 to the exact wheels being published. Linux requires the installed Host
-staging first run using default Session storage, and VM recovery acceptance.
+by SHA-256 to the exact wheels being published. `verify_wheel.py --install-smoke`
+installs the local wheel offline in a fresh venv, checks each executable against
+its wheel payload and verifies the Quick Start command help outside the checkout.
+On Linux, `mise run accept-wheel -- WHEEL LOG_JSON` also runs the README's named
+`@host` demo with default Session storage and requires VM recovery acceptance.
+The demo uses a PTY to preview and accept `hello.txt`, checks the remaining
+`scratch.txt` change, checks the guarded discard suggestion, confirms `drop -i`
+through a PTY only after checking the full scope, and removes the
+container. It requires FUSE and rootless namespaces even on a KVM-capable host.
 Hosted macOS requires installation/dispatch smoke only and
 never claims HVF coverage. Missing, malformed, stale or wrong-coverage receipts
 stop distribution assembly. Starting a new attempt withdraws prior receipts at

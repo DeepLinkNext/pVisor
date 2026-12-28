@@ -1,5 +1,5 @@
 //! Best-effort cache reclaim; never grants a permit or reports byte savings.
-use crate::daemon::contracts::{
+use super::contracts::{
     PressureRecoveryBlocked as RecoveryBlocked, PressureRecoveryReclaim as RecoveryReclaim,
 };
 use std::time::{Duration, Instant};

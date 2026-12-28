@@ -1,23 +1,34 @@
 # Commands and scenarios
 
-Use `spawn` to start a native task, `status` to read the outcome, and `apply` if you want to keep its files. An ordinary Host task writes straight to the workspace. To review edits before they reach it, start the task with `--safe` or an explicit `--stage`.
+Start with `pvisor run IMAGE` for a VM-backed container. Choose the command by what you need to keep:
+
+| Goal | Commands and contracts |
+| --- | --- |
+| Run a disposable job | [`run --rm`, image and network options](cli.md#container-commands) |
+| Reuse a running VM | [`run -d`, `exec`, `logs`, `stop`, `rm`](../start/first-run.md#docker-exec) |
+| Identify a stopped container | [`ps -a`, names and IDs](sessions.md) |
+| Fetch image content on demand | [`image pull --from` and Image Pack sources](shared-image-cache.md#publish-a-local-image) |
+| Decide which edits reach the project | [Linux `:stage` binds](cli.md#container-staged-binds), [`review`, `apply` and `drop`](../guides/review-apply.md) |
 
 ## From try to file acceptance
 
+For a local tool on Linux, `@host` stages writes **without a VM**. In a fresh directory, run the following steps separately. Check the proposed file and target before applying.
+
 ```bash
-pvisor spawn --safe --overlaynet-deny-all --stage ../stage-reference-001 -- /bin/sh -c 'printf proposal > report.txt'
-pvisor status --review --json ../stage-reference-001 > ../review-reference-001.json
-pvisor inspect --files ../stage-reference-001 -- /bin/cat report.txt
-pvisor apply ../stage-reference-001 --path report.txt
+pvisor run --name report-demo --network none @host sh -c 'printf proposal > report.txt'
+pvisor review report-demo --diff
+pvisor inspect --files report-demo -- cat report.txt
+pvisor apply report-demo --path report.txt
+pvisor rm report-demo
 ```
 
-When `spawn` exits, `report.txt` exists only in staging. `inspect --files` reads that copy; the file reaches the original project when `apply` succeeds. Use `drop` for remaining edits you do not want. Check the task and `apply` exit codes separately: a successful task can produce an unwanted file, and a writeback can encounter a conflict. See [Exit codes and errors](exit-codes.md) and the [CLI arguments and storage defaults](cli.md).
+In an empty directory on [Linux with Host staging](cli.md#run-host-process), `report.txt` stays staged after the container exits. `inspect --files` reads that copy. Only `apply` writes it back. Check the container and `apply` [exit codes](exit-codes.md) separately: writing back can encounter a conflict even when the command succeeded. Use `drop` for any unwanted edits before `rm`.
 
 ## Read records and use protocols
 
 `status --json` provides a status overview; `status --review --json` provides the complete Run Bundle. Automation first checks format versions and required fields, then execution state, installed controls, and net file changes. Missing observations must not become zero or acceptance. See [Run Bundle](run-bundle.md) and [Machine-readable output](json-output.md) for fields and queries.
 
-Shared image cache handles, authentication, and failures follow the [cache protocol](shared-image-cache.md), separately from Session staging and apply. Saving and restoring full machine state also requires the corresponding capability. A workspace checkpoint saves file proposals without continuing old process memory; check prerequisites against the [CLI execution-checkpoint contract](cli.md#full-vm-execution-checkpoints) before use.
+Shared image cache handles, authentication, and failures follow the [cache protocol](shared-image-cache.md), separately from task staging and apply. Saving and restoring full machine state also requires the corresponding capability. A workspace checkpoint saves file proposals without continuing old process memory; check prerequisites against the [CLI execution-checkpoint contract](cli.md#full-vm-execution-checkpoints) before use.
 
 ## Check executable behavior
 

@@ -317,7 +317,9 @@ class NativeReleaseTests(unittest.TestCase):
             output = root / "formula/pvisor.rb"
             for _ in range(2):
                 assets.refresh_formula(original, "0.3.0", "owner/repo", output)
-                self.assertIn('system bin/"pvisor", "daemon", "protocol"', output.read_text())
+                self.assertIn(
+                    'system bin/"pvisor", "daemon", "start", "--help"', output.read_text()
+                )
                 for platform in ("linux-x86_64", "macos-arm64"):
                     self.assertIn(
                         assets.digest(original / f"pvisor-0.3.0-{platform}.tar.gz"),
@@ -391,7 +393,7 @@ class NativeReleaseTests(unittest.TestCase):
                     formula,
                 )
             self.assertIn('bin.install_symlink libexec/"pvisor"', formula)
-            self.assertIn('system bin/"pvisor", "daemon", "protocol"', formula)
+            self.assertIn('system bin/"pvisor", "daemon", "start", "--help"', formula)
             self.assertNotIn(" spawn ", formula, "Homebrew's Seatbelt cannot nest pVisor's")
 
     def test_missing_sources_prevents_release_generation(self):

@@ -82,7 +82,7 @@ core, guest ──> no other workspace crates
 | `pvisor/src/runtime/completion.rs` | Commit and validate completion binding Bundle bytes to terminal results |
 | `pvisor/src/docker.rs`, `image/` | Per-container VMs, image catalog and shared compressed image pool; ordinary OCI execution remains separate |
 | `apps/cli/src/daemon/sandbox/`, `runtime.rs` | APIs, admission, records, supervisors and cgroup/VM ownership |
-| `apps/cli/src/daemon/native/`, `prepared_image.rs` | OpenSandbox/E2B guest protocol adaptation and template publication |
+| `apps/cli/src/daemon/native/` | OpenSandbox/E2B guest protocol adaptation |
 | `pvisor-replay/src/adapter/`, `bridge/` | Trajectory planning, agent selection and native continuation bridges |
 
 The CLI owns arguments/display; the runtime owns execution and durable Sessions. VM, filesystem and network implementations stay in their owning crates. Core defines shared policies and wire DTOs. Sessions and daemon reuse in-process control while retaining their own authentication, admission, storage and confirmed cleanup.

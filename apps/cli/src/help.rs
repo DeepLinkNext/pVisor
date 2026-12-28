@@ -31,7 +31,7 @@ pub(crate) fn exit(error: clap::Error) -> ! {
 }
 
 // Only command names can introduce help. A guest may receive literal "help --help".
-pub(crate) fn normalize(command: &Command, args: &mut Vec<OsString>, offset: usize) {
+pub(crate) fn normalize(command: &Command, args: &mut Vec<OsString>) {
     if !args
         .last()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
@@ -39,7 +39,7 @@ pub(crate) fn normalize(command: &Command, args: &mut Vec<OsString>, offset: usi
         return;
     }
     let mut group = command;
-    for index in offset..args.len() {
+    for index in 1..args.len() {
         if args[index] == "help" && group.has_subcommands() {
             if args.len() == index + 2 {
                 args[index + 1] = "help".into();
@@ -61,17 +61,20 @@ pub(crate) fn prepare(mut command: Command) -> Command {
     decorate(command)
 }
 
-fn command_list(command: &Command) -> String {
-    let mut rows: Vec<_> = command
-        .get_subcommands()
-        .filter(|sub| !sub.is_hide_set())
+pub(crate) fn command_list(heading: &str, commands: Vec<&Command>) -> String {
+    let mut rows: Vec<_> = commands
+        .into_iter()
         .map(|sub| {
             let mut label = sub.get_name().to_owned();
             let aliases = sub.get_visible_aliases().collect::<Vec<_>>();
             if !aliases.is_empty() {
                 label.push_str(&format!(" ({})", aliases.join(", ")));
             }
-            let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+            let about = if sub.get_name() == "help" {
+                "Show help for a command".to_owned()
+            } else {
+                sub.get_about().map(ToString::to_string).unwrap_or_default()
+            };
             (label, about)
         })
         .collect();
@@ -81,7 +84,7 @@ fn command_list(command: &Command) -> String {
         .map(|(name, _)| name.len())
         .max()
         .unwrap_or_default();
-    let mut list = String::from("Available Commands:");
+    let mut list = format!("{heading}:");
     for (name, about) in rows {
         list.push_str(&format!("\n  {name:width$}  {about}"));
     }
@@ -99,14 +102,18 @@ fn decorate(command: Command) -> Command {
             "pvisor" => "container run",
             "pvisor builder" => "prune",
             "pvisor checkpoint" => "list",
-            "pvisor daemon" => "registry list",
+            "pvisor daemon" => "start",
             "pvisor compose" => "up",
             _ => "ls",
         };
         let text = format!(
             "Show help for a command\n\nUsage: {name} [COMMAND...]\n\nExamples:\n  {name} {example}\n"
         );
-        return command.about("Show help for a command").override_help(text);
+        let internal = parent == "pvisor daemon";
+        return command
+            .hide(internal)
+            .about("Show help for a command")
+            .override_help(text);
     }
     let mut names: Vec<_> = command
         .get_arguments()
@@ -114,7 +121,6 @@ fn decorate(command: Command) -> Command {
         .collect();
     names.sort_unstable();
     let path = name.strip_prefix("pvisor ").unwrap_or(&name);
-    let show_feature = matches!(path, "pvisor" | "feature" | "spawn" | "stage");
     let grouped_inspect = matches!(path, "image inspect" | "container inspect");
     let aliases = command.get_visible_aliases().collect::<Vec<_>>();
     let mut extra = command
@@ -139,14 +145,11 @@ fn decorate(command: Command) -> Command {
             command.override_usage(format!("{name} [OPTIONS] <IMAGE> --to <URI>")),
         "image inspect" => command.override_usage("pvisor image inspect [OPTIONS] <IMAGE>..."),
         "container inspect" => command.override_usage("pvisor container inspect [OPTIONS] <CONTAINER>..."),
-        "inspect" => command.override_usage("pvisor inspect [OPTIONS] [--] NAME...\n  pvisor inspect --files [OPTIONS] [SESSION] [-- COMMAND...]"),
+        "inspect" => command.override_usage("pvisor inspect [OPTIONS] [--] NAME...\n  pvisor inspect --files [OPTIONS] [SOURCE] [-- COMMAND...]"),
         _ => command,
     };
     let command = command
         .mut_args(|arg| {
-            if arg.get_long() == Some("feature") && !show_feature {
-                return arg.hide(true);
-            }
             if grouped_inspect
                 && matches!(
                     arg.get_id().as_str(),
@@ -162,11 +165,10 @@ fn decorate(command: Command) -> Command {
             }
             if matches!(
                 (path, arg.get_id().as_str()),
-                ("container inspect", "images_dir")
-                    | (
-                        "container exec" | "container kill",
-                        "session" | "output_dir"
-                    )
+                (
+                    "container exec" | "container kill",
+                    "session" | "output_dir"
+                )
             ) {
                 return arg.hide(true);
             }
@@ -185,7 +187,13 @@ fn decorate(command: Command) -> Command {
             .get_arguments()
             .all(|arg| arg.is_hide_set() || arg.get_long() == Some("help"))
     {
-        let list = command_list(&command);
+        let list = command_list(
+            "Available Commands",
+            command
+                .get_subcommands()
+                .filter(|sub| !sub.is_hide_set())
+                .collect(),
+        );
         command
             .after_help(format!("{list}\n\n{extra}"))
             .help_template("{about-with-newline}\n{usage-heading}\n  {usage}{after-help}")
@@ -205,17 +213,13 @@ fn examples(path: &str) -> &'static [&'static str] {
         _ => {}
     }
     match path {
-        "daemon" => &["status"],
-        "daemon start" | "daemon stop" | "daemon status" => &["--state .pvisor/daemon"],
-        "daemon serve" => &["--cache --cache-listen unix:///tmp/pvisor-cache.sock"],
-        "daemon protocol" | "daemon registry list" => &[""],
-        "daemon prepare-image" => &["--name ubuntu --image ubuntu:24.04"],
-        "daemon pressure-serve" => &["--state ./pressure --config pressure.json"],
-        "daemon pressure-request" => &["--socket ./pressure/pressure.sock --request request.json"],
-        "daemon registry" => &["list"],
-        "daemon registry add" => &["mirror https://mirror.example/pvisor --download-only"],
-        "daemon registry move" => &["mirror 1"],
-        "daemon registry remove" => &["mirror"],
+        "daemon" => &["start --cache-server --memory-pool", "status", "stop"],
+        "daemon start" => &[
+            "--cache-server --memory-pool",
+            "--pressure-server --pressure-config pressure.json",
+            "--sandbox-server --sandbox-image ubuntu:24.04 --cgroup-root /sys/fs/cgroup/pvd",
+        ],
+        "daemon stop" | "daemon status" => &[""],
         "build" | "image build" => &["-t myapp:dev .", "-f Dockerfile.prod -t myapp:prod ."],
         "builder" => &["prune --filter until=24h"],
         "builder prune" => &["--filter until=24h", "--keep-storage 2GB"],
@@ -236,16 +240,12 @@ fn examples(path: &str) -> &'static [&'static str] {
         "cp" | "container cp" => &["web:/etc/hosts ./hosts", "./app.conf web:/tmp/app.conf"],
         "exec" | "container exec" => &["-it web sh", "web printenv PATH"],
         "export" => &["-o web.tar web", "last --output ./results --path src"],
-        "image df" | "image verify" | "vm-check" => &["", "--json"],
+        "doctor" | "image df" | "image verify" => &["", "--json"],
         "image stats" => &["--json", "--endpoint tcp://127.0.0.1:8081"],
-        "image inspect" => &[
-            "alpine:3.20",
-            "--format '{{.Pvisor.Source}}' alpine:lazy",
-            "base --images-dir ./templates",
-        ],
+        "image inspect" => &["alpine:3.20", "--format '{{.Pvisor.Source}}' alpine:lazy"],
         "image prune" => &["--dry-run", "--until 24h --dry-run"],
         "image prune-staging" => &[""],
-        "images" | "image ls" => &["", "-q", "--images-dir ./templates"],
+        "images" | "image ls" => &["", "-q"],
         "inspect" => &["web", "--format json web", "--files last -- ls"],
         "container inspect" => &["web", "--format json web"],
         "kill" => &["-s TERM web", "--session last"],
@@ -260,15 +260,14 @@ fn examples(path: &str) -> &'static [&'static str] {
             "alpine:3.20",
             "alpine:lazy --from \"$SOURCE\"",
             "alpine:lazy --from \"$SOURCE\" --refresh",
-            "base --images-dir ./templates",
         ],
-        "push" | "image push" | "image publish" => &[
+        "image publish" => &["alpine:3.20 --to file:///tmp/images"],
+        "push" | "image push" => &[
             "alpine:3.20 --to file:///tmp/images",
             "myapp:dev --to s3://my-bucket/releases",
-            "base --images-dir ./templates --to gs://my-bucket/templates",
         ],
         "restart" | "container restart" => &["web", "-t 30 web db"],
-        "rm" | "container rm" => &["web", "web db"],
+        "rm" | "container rm" => &["web", "web db", "-i build"],
         "rmi" | "image rm" => &["myapp:dev"],
         #[cfg(target_os = "linux")]
         "run" | "container run" => &[
@@ -284,7 +283,11 @@ fn examples(path: &str) -> &'static [&'static str] {
         "volume" => &["create app-data", "ls"],
         "volume create" | "volume inspect" | "volume rm" => &["app-data"],
         "wait" | "container wait" => &["web", "web db"],
-        "apply" => &["last --path src --dry-run", "last --interactive"],
+        "apply" => &[
+            "edit --interactive",
+            "edit --reviewed REVIEW_ID --path src --dry-run --json --json-diff",
+            "edit --approved APPROVAL_ID --path src --json",
+        ],
         "checkpoint" => &["list last", "create last --kind workspace"],
         "checkpoint create" => &["last --kind workspace", "last --kind execution"],
         "checkpoint delete" | "checkpoint show" | "checkpoint verify" => &["last CHECKPOINT_ID"],
@@ -292,12 +295,20 @@ fn examples(path: &str) -> &'static [&'static str] {
         "checkpoint import-base" => &["last ./rootfs"],
         "checkpoint list" => &["last", "last --kind execution --json"],
         "checkpoint verify-base" => &["last BASE_ID"],
-        "drop" => &["../stage-review"],
-        "feature" => &["list", "--json"],
+        "drop" => &[
+            "edit --interactive",
+            "edit --reviewed REMAINING_REVIEW_ID --json",
+        ],
         "fork" => &["last --name experiment -- sh"],
         "pvisor-replay" => &["--config replay.toml", "--request request.json"],
         "resume" | "suspend" => &["last"],
-        "review" => &["last --diff", "../stage-review --json"],
+        "review" => &[
+            "edit --diff",
+            "edit --files",
+            "edit --details",
+            "edit --history",
+            "../stage-review --json",
+        ],
         #[cfg(target_os = "macos")]
         "spawn" => &[
             "-- echo hello",
@@ -305,7 +316,6 @@ fn examples(path: &str) -> &'static [&'static str] {
         ],
         #[cfg(not(target_os = "macos"))]
         "spawn" => &["-- echo hello", "--safe --stage ../stage-review -- claude"],
-        "stage" => &["--network none --stage ../stage-review -- echo hello"],
         "status" => &["last", "last --lifecycle --json"],
         _ => &[],
     }

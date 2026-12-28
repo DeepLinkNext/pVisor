@@ -69,7 +69,15 @@ impl Store {
     /// Output can contain secrets
     /// embedded in image environment or labels.
     pub fn inspect_image(&self, selector: &str) -> anyhow::Result<Value> {
-        let image = self.local_image(selector)?.context("No such image")?;
+        self.find_image_metadata(selector)?.context("No such image")
+    }
+
+    /// Same local lookup and disclosure rules as `inspect_image`, but only
+    /// an absent image returns `None`. Invalid and ambiguous selectors fail.
+    pub fn find_image_metadata(&self, selector: &str) -> anyhow::Result<Option<Value>> {
+        let Some(image) = self.local_image(selector)? else {
+            return Ok(None);
+        };
         let tags: Vec<_> = self
             .images()?
             .into_iter()
@@ -78,7 +86,7 @@ impl Store {
             .collect();
         let mut metadata = image.inspect()?;
         metadata["RepoTags"] = json!(tags);
-        Ok(metadata)
+        Ok(Some(metadata))
     }
 
     /// Read container identity, effective configuration, mounts, ports and current
@@ -180,6 +188,7 @@ impl Store {
             },
             "Mounts": mounts, "NetworkSettings": {"Ports": ports, "Networks": networks},
             "Pvisor": {"Kind":"container","SessionId":instance.id,"ExecutionId":instance.generation,
+                "Changes": staging::Changes::image(self, instance),
                 "Executor":"vm", "Isolation":"virtual_machine",
                 "OwnerEpoch":instance.owner_epoch,"Generation": instance.generation, "Vcpus": instance.config.cpus}
         }))

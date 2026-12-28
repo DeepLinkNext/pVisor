@@ -29,7 +29,6 @@ pub mod diagnostics;
 pub mod docker;
 mod env;
 mod executor;
-pub mod features;
 mod image;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 pub mod node;
@@ -126,7 +125,7 @@ pub struct DelegatedRunOutput {
 }
 pub use executor::process::landlock_only_runtime_available;
 #[cfg(target_os = "linux")]
-pub use executor::process::rootless_runtime_available;
+pub use executor::process::{check_host_scratch, rootless_runtime_available};
 pub use runtime::{
     ApplySelection, ReadOnlyOverlayMount, RunLookupError, control_mount_inspect, control_ping,
     control_unmount_inspect, default_run_home, is_live, lookup_run_id,

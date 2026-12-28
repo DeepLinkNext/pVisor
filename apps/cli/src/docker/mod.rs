@@ -71,7 +71,7 @@ pub(super) enum DockerCommand {
         #[command(subcommand)]
         command: ImageCommand,
     },
-    /// Manage container networks.
+    /// Manage pVisor image networks (bridge, none, and user-defined bridges).
     Network(network::NetworkArgs),
     /// Manage local volumes.
     Volume(volume::VolumeArgs),
@@ -89,7 +89,7 @@ pub(super) enum DockerCommand {
     /// Wait for containers to stop and print their exit codes.
     Wait(Select),
     Cp(Copy),
-    /// Display container or image metadata; --files opens a Session view.
+    /// Display container or image metadata; --files opens a read-only file view.
     Inspect(Inspect),
     Kill(Kill),
 }
@@ -159,7 +159,7 @@ pub(super) enum ImageCommand {
     Pull(transfer::Pull),
     Push(transfer::Push),
     /// Publish a lazy image to a directory, S3 or GCS.
-    Publish(transfer::Push),
+    Publish(transfer::Publish),
     #[command(visible_alias = "list")]
     Ls(ListImages),
     #[command(visible_alias = "remove")]
@@ -207,7 +207,8 @@ impl DockerCommand {
             Self::Image { command } => match command {
                 ImageCommand::Build(args) => Self::Build(*args),
                 ImageCommand::Pull(args) => Self::Pull(args),
-                ImageCommand::Push(args) | ImageCommand::Publish(args) => Self::Push(args),
+                ImageCommand::Push(args) => Self::Push(args),
+                ImageCommand::Publish(args) => Self::Push(args.into()),
                 ImageCommand::Ls(args) => Self::Images(args),
                 ImageCommand::Rm(args) => Self::Rmi(args),
                 command @ (ImageCommand::Inspect(_)
@@ -225,12 +226,25 @@ impl DockerCommand {
 /// Run an image in a VM, or use @root (VM) or @host (staged Host process) on Linux.
 ///
 /// @host requires a command and uses the Host sandbox with staged writes, not a VM.
-/// It accepts --name, -i, -t (existing terminal), and --network none.
-/// Without --network none, Agent network defaults and configured Gateway routes apply.
-/// @root uses a Linux x86_64 VM with a live, readable host root and staged writes.
+/// It accepts --name, -i, -t (existing terminal), and only --network none (default).
+/// No Agent network grants or Gateway capture. Use a VM for bridge networking.
+///
+/// @root uses a Linux x86_64/KVM VM with a live host root and staged writes.
+/// Readable host files, including HOME, .env and credentials, remain visible.
+/// --network none is the default. --network bridge allows controlled IPv4 TCP/DNS
+/// egress, not just model APIs. Review -e and --env-file inputs before connecting.
+/// Guest resources do not limit API costs. Staging does not change approval settings
+/// or undo external effects.
+/// Use -v PATH:/:stage for custom storage. After exit, review by name or ID;
+/// non-root export with --path writes project artifacts and a deletion manifest,
+/// not a complete patch. System apply requires a root-owned stage and effective
+/// root; it is not an atomic upgrade.
+///
 /// Both appear in ps and support inspect and wait by container name or ID.
 #[derive(Debug, Args)]
 pub(super) struct Run {
+    #[command(flatten)]
+    foreground: crate::session::args::ForegroundOptions,
     /// Print help; -h is reserved for Docker's currently unsupported hostname option.
     #[arg(long = "help", action = clap::ArgAction::Help)]
     help: Option<bool>,
@@ -243,7 +257,7 @@ pub(super) struct Run {
     /// Run in the background and print the container ID.
     #[arg(short, long)]
     detach: bool,
-    /// Remove the container and anonymous volumes on exit.
+    /// Remove an image container and anonymous volumes on exit. Not for @host, @root or :stage; review changes before rm.
     #[arg(long)]
     rm: bool,
     /// Keep standard input open.
@@ -274,10 +288,10 @@ pub(super) struct Run {
     #[arg(short = 'p', long = "publish")]
     ports: Vec<String>,
     /// Native vCPU count (default 2); fractional Docker CPU quotas are unsupported.
-    #[arg(long)]
+    #[arg(long, visible_alias = "cpu")]
     cpus: Option<u8>,
-    /// Set total guest RAM (default 512m).
-    #[arg(short = 'm', long, value_parser = memory)]
+    /// Set total guest RAM (default 512m); also accepts KiB, MiB and GiB.
+    #[arg(short = 'm', long, value_parser = crate::container_args::memory)]
     memory: Option<u32>,
     /// Experimental shared pool: auto finds/starts the same-user daemon; a socket requires an existing pool.
     #[arg(long, value_name = "auto|SOCKET")]
@@ -291,8 +305,8 @@ pub(super) struct Run {
     /// Share boot-kernel RAM through a private directory (Apple Silicon; experimental).
     #[arg(long, value_name = "DIR")]
     shared_kernel_base: Option<PathBuf>,
-    /// Network: bridge (image default), none (@root default), or a user-defined network (image only).
-    #[arg(long, visible_alias = "net")]
+    /// pVisor network: bridge (image default), none (@root and @host default), or NAME (image only).
+    #[arg(long, visible_alias = "net", value_name = "NETWORK")]
     network: Option<String>,
     /// Static IPv4 in a user-defined network's configured subnet.
     #[arg(long)]
@@ -326,10 +340,14 @@ impl Run {
     }
 
     fn validate_session_options(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.rm,
+            "--rm is unsupported with {}; staged changes are retained for review. Use an unused --name, then pvisor review NAME --diff. Apply or discard reviewed changes before pvisor rm NAME.",
+            self.invocation[0]
+        );
         for (flag, given) in [
             ("--platform", self.platform.is_some()),
             ("--detach", self.detach),
-            ("--rm", self.rm),
             ("--user", self.user.is_some()),
             ("--entrypoint", self.entrypoint.is_some()),
             ("--publish", !self.ports.is_empty()),
@@ -376,33 +394,33 @@ impl Run {
         );
         ensure!(
             matches!(self.network.as_deref(), None | Some("none")),
-            "@host only supports --network none or the default Agent policy"
+            "@host only supports --network none; use an image or @root for --network bridge"
         );
         ensure!(
             !self.tty || crate::terminal::unix::available(),
             "@host -t requires an interactive terminal"
         );
-        Ok(crate::session::args::RunArgs::safe_host(
+        let run = crate::session::args::RunArgs::safe_host(
             self.invocation.split_off(1),
             self.name,
-            self.network.is_some(),
             self.interactive || self.tty,
-        ))
+        );
+        Ok(self.foreground.apply(run))
     }
 
-    fn into_root_stage(mut self) -> anyhow::Result<crate::session::stage::StageArgs> {
+    fn into_root_run(mut self) -> anyhow::Result<crate::session::args::RunArgs> {
         ensure!(
             cfg!(all(target_os = "linux", target_arch = "x86_64")),
-            "@root requires Linux x86_64 host-root VM support (no fallback)"
+            "@root requires Linux x86_64/KVM (no fallback); use pvisor run IMAGE COMMAND on other platforms"
         );
         self.validate_session_options()?;
         let (cpus, memory) = self.vm_resources();
         ensure!((1..=8).contains(&cpus), "@root --cpus must be 1 through 8");
-        let network = self.network.unwrap_or_else(|| "none".into());
-        ensure!(
-            matches!(network.as_str(), "bridge" | "none"),
-            "@root --network must be bridge or none"
-        );
+        let network = match self.network.as_deref() {
+            None | Some("none") => pvisor::OverlayNetMode::Off,
+            Some("bridge") => pvisor::OverlayNetMode::Auto,
+            _ => bail!("@root --network must be bridge or none"),
+        };
         let stage = match self.volumes.as_slice() {
             [] => None,
             [value] => {
@@ -414,19 +432,41 @@ impl Run {
             }
             _ => bail!("@root accepts at most one --volume PATH:/:stage"),
         };
-        Ok(crate::session::stage::StageArgs {
-            interactive: self.interactive,
-            tty: self.tty,
-            env: self.env,
-            env_files: self.env_files,
-            cwd: self.cwd,
-            name: self.name,
+        let terminal = crate::terminal::unix::available();
+        ensure!(
+            !self.tty || terminal,
+            "@root -t requires an interactive terminal"
+        );
+        let cwd = self.cwd.map_or_else(std::env::current_dir, Ok)?;
+        ensure!(cwd.is_absolute(), "--workdir must be an absolute path");
+        let (env, unset_env) = environment(&self.env, &self.env_files)?;
+        let shell = self.invocation.len() == 1;
+        let tty = (self.tty || (shell && terminal)).then(|| {
+            crate::terminal::unix::winsize(libc::STDOUT_FILENO)
+                .map(|size| [size.ws_row.max(1), size.ws_col.max(1)])
+                .unwrap_or([24, 80])
+        });
+        let command = if shell {
+            vec![std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())]
+        } else {
+            self.invocation.split_off(1)
+        };
+        let run = crate::session::args::RunArgs::host_root(
+            pvisor::session_service::StageLaunch {
+                cwd,
+                interactive: self.interactive || shell,
+                tty,
+                env,
+                unset_env,
+            },
+            command,
+            stage,
+            self.name,
             cpus,
             memory,
             network,
-            stage,
-            command: self.invocation.split_off(1),
-        })
+        );
+        Ok(self.foreground.apply(run))
     }
 }
 
@@ -462,6 +502,9 @@ pub(super) struct Stop {
 /// Remove one or more containers.
 #[derive(Debug, Args)]
 pub(super) struct Remove {
+    /// Confirm discarding remaining changes and releasing one stopped @host or @root name.
+    #[arg(short, long, conflicts_with_all = ["retired", "force", "volumes"])]
+    interactive: bool,
     /// Finish an interrupted directory cleanup by full container ID.
     #[arg(long, conflicts_with_all = ["force", "volumes"])]
     retired: bool,
@@ -488,7 +531,7 @@ pub(super) struct RemoveImages {
 /// List containers.
 #[derive(Debug, Args)]
 pub(super) struct List {
-    /// Include stopped containers.
+    /// Include stopped containers. The terminal CHANGES column shows stage state, not file counts.
     #[arg(short, long)]
     all: bool,
     /// Print only container IDs.
@@ -505,12 +548,9 @@ pub(super) struct List {
     format: Option<String>,
 }
 
-/// List local images or prepared templates.
+/// List local images.
 #[derive(Debug, Args)]
 pub(super) struct ListImages {
-    /// Query the prepared-template catalog instead of ordinary images.
-    #[arg(long)]
-    images_dir: Option<PathBuf>,
     /// Print only image IDs.
     #[arg(short, long)]
     quiet: bool,
@@ -536,9 +576,6 @@ pub(super) struct Logs {
 }
 #[derive(Debug, Args)]
 pub(super) struct Inspect {
-    /// Query a prepared template without resolving or downloading it.
-    #[arg(long, conflicts_with = "files")]
-    images_dir: Option<PathBuf>,
     /// Format each result as json or with a template.
     #[arg(short = 'f', long)]
     format: Option<String>,
@@ -547,13 +584,13 @@ pub(super) struct Inspect {
     /// Restrict metadata lookup to a resource kind.
     #[arg(long = "type", value_parser = ["container", "image"])]
     kind: Option<String>,
-    /// Open a Session's read-only view; only in this mode does -- introduce a command.
+    /// Open a read-only file view; only in this mode does -- introduce a command.
     #[arg(long, conflicts_with_all = ["format", "kind"])]
     files: bool,
-    /// Open the filesystem at a Session checkpoint.
+    /// Open the filesystem at a task checkpoint.
     #[arg(long, requires = "files")]
     checkpoint: Option<String>,
-    /// Look up Sessions in this directory.
+    /// Look up tasks in this directory.
     #[arg(
         long = "store",
         visible_alias = "output-dir",
@@ -570,7 +607,7 @@ pub(super) struct Inspect {
 /// Send a signal to containers; --session explicitly selects native tasks.
 #[derive(Debug, Args)]
 pub(super) struct Kill {
-    /// Cancel native Sessions instead of signaling containers (KILL or TERM only).
+    /// Cancel native tasks instead of signaling containers (KILL or TERM only).
     #[arg(long)]
     session: bool,
     /// Signal to send to the container.
@@ -581,7 +618,7 @@ pub(super) struct Kill {
     /// Emit one JSON object per successful operation.
     #[arg(long)]
     json: bool,
-    /// Look up Sessions in this directory.
+    /// Look up tasks in this directory.
     #[arg(
         short = 'o',
         long,
@@ -602,6 +639,9 @@ pub(super) struct Restart {
 }
 
 /// Copy files or directories between a container and the host.
+///
+/// For staged results, review NAME --files after exit, then use
+/// pvisor export NAME --path PROJECT_RELATIVE_PATH -o NEW_DIRECTORY.
 #[derive(Debug, Args)]
 pub(super) struct Copy {
     /// Host path or CONTAINER:PATH.
@@ -613,7 +653,7 @@ pub(super) struct Copy {
 /// Run a command in a running container.
 #[derive(Debug, Args)]
 pub(super) struct Exec {
-    /// Interpret TARGET as a live Session selector (Linux Host sandbox only).
+    /// Interpret TARGET as a live task selector (Linux Host sandbox only).
     #[arg(long)]
     session: bool,
     /// Keep standard input open.
@@ -698,7 +738,8 @@ fn port(value: &str) -> anyhow::Result<docker::Port> {
 }
 
 pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
-    match command.ungroup()? {
+    let command = command.ungroup()?;
+    match command {
         DockerCommand::Build(args) => build::run(args),
         DockerCommand::Network(args) => network::run(args),
         DockerCommand::Builder(args) => builder::run(args),
@@ -793,9 +834,18 @@ mod tests {
         for (options, spawn_options) in [
             (vec![], vec![]),
             (
-                vec!["--net=none"],
-                vec!["--overlaynet-deny-all", "--gateway-mode", "off"],
+                vec![
+                    "--timeout=30s",
+                    "--result-file=out.json",
+                    "--no-agent-defaults",
+                ],
+                vec![
+                    "--timeout=30s",
+                    "--result-file=out.json",
+                    "--no-agent-defaults",
+                ],
             ),
+            (vec!["--net=none"], vec![]),
             (
                 vec!["-i", "--name", "test"],
                 vec!["--stdio", "inherit", "--name", "test"],
@@ -820,6 +870,7 @@ mod tests {
                 let crate::cli::Command::Spawn(expected) = crate::cli::Cli::try_parse_from(
                     ["pvisor", "spawn", "--safe", "--executor", "host"]
                         .into_iter()
+                        .chain(["--overlaynet-deny-all", "--gateway-mode", "off"])
                         .chain(spawn_options.clone())
                         .chain(["--"])
                         .chain(command),
@@ -849,26 +900,67 @@ mod tests {
         assert_eq!(run.invocation, ["alpine", "@host"]);
     }
 
+    #[test]
+    fn image_run_accepts_experiment_resource_spelling_without_changing_the_target() {
+        for size in ["1GiB", "1024mib", "1048576KiB", "1g", "1024MB"] {
+            let DockerCommand::Run(args) = Cli::try_parse_from([
+                "pvisor",
+                "run",
+                "--cpu",
+                "3",
+                "--memory",
+                size,
+                "alpine",
+                "echo",
+                "--timeout",
+                "3s",
+            ])
+            .unwrap()
+            .command
+            else {
+                panic!()
+            };
+            assert_eq!(args.vm_resources(), (3, 1024));
+            assert_eq!(args.invocation, ["alpine", "echo", "--timeout", "3s"]);
+            args.foreground.reject_for_image().unwrap();
+        }
+        assert!(
+            Cli::try_parse_from(["pvisor", "run", "--cpu", "2", "--cpus", "3", "alpine"]).is_err()
+        );
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn root_run_preserves_launch_options_and_literal_workload() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.env");
+        let second = dir.path().join("second.env");
+        std::fs::write(&first, "A=first\nB=first\n").unwrap();
+        std::fs::write(&second, "A=second\nB=second\n").unwrap();
         for (network_option, network) in [
-            (None, "none"),
-            (Some("--network=none"), "none"),
-            (Some("--net=bridge"), "bridge"),
+            (None, pvisor::OverlayNetMode::Off),
+            (Some("--network=none"), pvisor::OverlayNetMode::Off),
+            (Some("--net=bridge"), pvisor::OverlayNetMode::Auto),
         ] {
             let argv = ["pvisor", "container", "run"]
                 .into_iter()
                 .chain(network_option)
                 .chain([
-                    "-it",
+                    "-i",
                     "--name=trial",
                     "-e",
+                    "A=earlier",
+                    "--env",
                     "A=value",
-                    "--env-file=trial.env",
+                    "--env-file",
+                    first.to_str().unwrap(),
+                    "--env-file",
+                    second.to_str().unwrap(),
                     "--workdir=/work",
                     "--cpus=8",
                     "--memory=1g",
+                    "--timeout=2m",
+                    "--result-file=out.json",
                     "--volume=../my changes:/:stage",
                     "@root",
                     "/bin/echo",
@@ -876,6 +968,8 @@ mod tests {
                     "--help",
                     "--network",
                     "host",
+                    "--feature",
+                    "guest-only",
                 ]);
             let DockerCommand::Run(args) = Cli::try_parse_from(argv)
                 .unwrap()
@@ -885,21 +979,61 @@ mod tests {
             else {
                 panic!()
             };
-            let stage = args.into_root_stage().unwrap();
-            assert!(stage.interactive && stage.tty);
-            assert_eq!(stage.name.as_deref(), Some("trial"));
-            assert_eq!(stage.env, ["A=value"]);
-            assert_eq!(stage.env_files, [PathBuf::from("trial.env")]);
-            assert_eq!(stage.cwd, Some(PathBuf::from("/work")));
-            assert_eq!(stage.cpus, 8);
-            assert_eq!(stage.memory, 1024);
-            assert_eq!(stage.network, network, "{network_option:?}");
-            assert_eq!(stage.stage, Some(PathBuf::from("../my changes")));
+            let run = args.into_root_run().unwrap();
+            let value = serde_json::to_value(run).unwrap();
+            let restored: crate::session::args::RunArgs =
+                serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(restored).unwrap(), value);
+            assert_eq!(value["stage_launch"]["interactive"], true);
+            assert!(value["stage_launch"]["tty"].is_null());
+            assert_eq!(value["stage_launch"]["env"]["A"], "value");
+            assert_eq!(value["stage_launch"]["env"]["B"], "second");
+            assert_eq!(value["stage_launch"]["cwd"], "/work");
+            assert_eq!(value["run"]["name"], "trial");
+            assert_eq!(value["run"]["timeout"], 120_000);
+            assert_eq!(value["result_file"], "out.json");
+            assert_eq!(value["run"]["cpu"], 8);
+            assert_eq!(value["run"]["memory"], 1 << 30);
+            assert_eq!(value["run"]["executor"], "vm");
+            assert_eq!(value["vm"]["rootfs"], "host");
+            assert_eq!(value["no_agent_defaults"], true);
             assert_eq!(
-                stage.command,
-                ["/bin/echo", "--rm", "--help", "--network", "host"]
+                value["overlaynet"]["overlaynet"],
+                serde_json::json!(network)
+            );
+            assert_eq!(value["stage"], "../my changes");
+            assert_eq!(
+                value["command"],
+                serde_json::json!([
+                    "/bin/echo",
+                    "--rm",
+                    "--help",
+                    "--network",
+                    "host",
+                    "--feature",
+                    "guest-only"
+                ])
             );
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn root_defaults_to_attached_shell_without_an_image() {
+        let DockerCommand::Run(args) = Cli::try_parse_from(["pvisor", "run", "@root"])
+            .unwrap()
+            .command
+        else {
+            panic!()
+        };
+        assert_eq!(args.vm_resources(), (2, 512));
+        let run = serde_json::to_value(args.into_root_run().unwrap()).unwrap();
+        assert_eq!(run["stage_launch"]["interactive"], true);
+        assert_eq!(
+            run["command"],
+            serde_json::json!([std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())])
+        );
+        assert!(run["stage"].is_null());
     }
 
     #[test]

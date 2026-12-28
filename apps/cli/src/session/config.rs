@@ -1,5 +1,5 @@
 //! Load, merge and validate Session configuration before execution.
-use super::{args::*, safe};
+use super::{agent, args::*, safe};
 use anyhow::{Context, bail};
 pub(super) use pvisor::session_service::validate_prepared_workspace_request;
 use pvisor::{
@@ -233,39 +233,45 @@ pub(super) fn reject_ask_config(config: &RunConfig) -> anyhow::Result<()> {
     }
 }
 
-pub(super) fn warn_safe_preset(config: &RunConfig, explicit_grants: bool) {
-    run_log!(
-        "pVisor --safe: executor={:?}, network={:?}; CLI > safe preset > config > defaults",
-        config.run.executor,
-        config.overlaynet.policy
-    );
-    for rule in &config.overlaynet.rules {
+pub(super) fn warn_safe_preset(config: &RunConfig, explicit_grants: bool, offline_host: bool) {
+    if offline_host {
         run_log!(
-            "pVisor --safe: allowed destination {:?}, ports {:?}",
-            rule.host,
-            rule.ports
+            "pVisor @host: requesting --network none (private network namespace, Gateway off)"
+        );
+    } else {
+        run_log!(
+            "pVisor --safe: executor={:?}, network={:?}; CLI > safe preset > config > defaults",
+            config.run.executor,
+            config.overlaynet.policy
+        );
+        for rule in &config.overlaynet.rules {
+            run_log!(
+                "pVisor --safe: allowed destination {:?}, ports {:?}",
+                rule.host,
+                rule.ports
+            );
+        }
+        if config.overlaynet.policy == OverlayNetPolicy::Deny {
+            run_log!(
+                "pVisor --safe: ordinary egress denied; configured Gateway routes remain separate. Use --overlaynet-allow or configure Gateway routes for an unrecognized/custom Agent."
+            );
+        }
+        if config.overlaynet.mode == OverlayNetMode::Off {
+            run_log!("pVisor --safe warning: explicit CLI disabled OverlayNet");
+        } else if config.overlaynet.mode == OverlayNetMode::Auto
+            && config.run.executor != RunExecutorKind::Vm
+            && config.gateway.mode == GatewayMode::Off
+        {
+            run_log!(
+                "pVisor --safe warning: explicit CLI selected auto without VM/Gateway; no selective proxy is installed"
+            );
+        }
+        run_log!(
+            "pVisor --safe warning: destination rules cannot distinguish inference from telemetry/upload APIs on the same host; Gateway routes are not an inference-path filter."
         );
     }
-    if config.overlaynet.policy == OverlayNetPolicy::Deny {
-        run_log!(
-            "pVisor --safe: ordinary egress denied; configured Gateway routes remain separate. Use --overlaynet-allow or configure Gateway routes for an unrecognized/custom Agent."
-        );
-    }
-    if config.overlaynet.mode == OverlayNetMode::Off {
-        run_log!("pVisor --safe warning: explicit CLI disabled OverlayNet");
-    } else if config.overlaynet.mode == OverlayNetMode::Auto
-        && config.run.executor != RunExecutorKind::Vm
-        && config.gateway.mode == GatewayMode::Off
-    {
-        run_log!(
-            "pVisor --safe warning: explicit CLI selected auto without VM/Gateway; no selective proxy is installed"
-        );
-    }
     run_log!(
-        "pVisor --safe warning: destination rules cannot distinguish inference from telemetry/upload APIs on the same host; Gateway routes are not an inference-path filter."
-    );
-    run_log!(
-        "pVisor --safe: OverlayFS denies private-key paths and warns on sensitive paths according to the effective rules. Glob rules cover the overlay view; required sandbox restricts access outside that view. Explicit shares, renamed copies and embedded secrets need separate rules. No bulk-read or tool-call attribution monitoring."
+        "pVisor --safe: deny rules block access; warn rules only report it. Glob rules cover the overlay view. Explicit shares, renamed copies and embedded secrets need separate rules. No bulk-read or tool-call attribution monitoring."
     );
     if let Some(overlay) = &config.overlayfs {
         run_log!(
@@ -302,8 +308,16 @@ pub(super) fn apply_run_options(config: &mut RunConfig, args: RunArgs) -> anyhow
     // Resolve preset inputs first; explicit grants and restrictions still win below.
     apply_execution_options(config, &args.run, args.command, args.container, args.vm)?;
     apply_gateway(config, args.gateway, args.overlaynet.overlaynet);
-    if args.run.safe || config.run.profile == pvisor_core::RunProfile::Safe {
-        safe::apply(config, !args.no_agent_defaults);
+    if args.run.safe {
+        config.run.profile = pvisor_core::RunProfile::Safe;
+    }
+    if config.run.profile == pvisor_core::RunProfile::Safe {
+        let grants = if args.no_agent_defaults || args.overlaynet.overlaynet_deny_all {
+            Vec::new()
+        } else {
+            agent::network_grants(config)
+        };
+        safe::apply_defaults(config, grants);
     }
     if args.run.clear_pass_env {
         config.run.pass_env.clear();
@@ -322,10 +336,10 @@ pub(super) fn apply_run_options(config: &mut RunConfig, args: RunArgs) -> anyhow
     if let Some(value) = args.record.record_destination {
         config.record.destination = Some(value);
     }
-    for feature in args.features {
-        config.features.enable(feature);
-    }
-    config.features.validate(config.run.executor)?;
+    anyhow::ensure!(
+        !config.vm.observe_vcpu_waits || config.run.executor == RunExecutorKind::Vm,
+        "vm.observe_vcpu_waits requires --executor vm"
+    );
     validate_prepared_workspace_request(config)?;
     reject_ask_config(config)?;
     apply_command_defaults(config);
@@ -466,9 +480,6 @@ fn apply_container(config: &mut RunConfig, container: ContainerOverrides) {
     }
     if let Some(value) = container.container_rootfs {
         config.container.rootfs = Some(value);
-    }
-    if let Some(value) = container.container_pvisor_binary {
-        config.container.pvisor_binary = Some(value);
     }
     if let Some(value) = container.container_platform {
         config.container.platform = Some(value);
@@ -795,18 +806,7 @@ pub(super) fn validate(config: &RunConfig) -> anyhow::Result<ValidatedExecutor> 
         );
     }
     if safe {
-        anyhow::ensure!(
-            config.filesystem == FilesystemMode::Sandbox,
-            "--safe requires --filesystem sandbox; host filesystem access cannot satisfy the safe profile"
-        );
-        anyhow::ensure!(
-            config.run.executor != RunExecutorKind::Container,
-            "--safe does not yet support the container executor; select host/VM"
-        );
-        anyhow::ensure!(
-            config.overlaynet.mode != OverlayNetMode::Off,
-            "--safe requires OverlayNet and cannot be combined with --overlaynet off"
-        );
+        safe::validate(config)?;
     }
     validate_vm_rootfs_platform(config)?;
     if config.run.command.is_empty() {
@@ -1018,28 +1018,21 @@ mod tests {
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     #[test]
-    fn safe_patch_does_not_validate_features_before_explicit_vm_override() {
+    fn safe_patch_validates_observation_after_explicit_vm_override() {
         let mut config = RunConfig::default();
-        config.features.workload_aware_memory_offloading = true;
+        config.vm.observe_vcpu_waits = true;
         let args = preset_args(&["--safe", "--executor", "vm", "--", "true"]);
         apply_run_options(&mut config, args).unwrap();
-        assert!(config.features.workload_aware_memory_offloading);
+        assert!(config.vm.observe_vcpu_waits);
         assert_eq!(config.run.executor, RunExecutorKind::Vm);
     }
 
     #[test]
-    fn feature_config_cli_precedence_and_executor_validation() {
-        use pvisor::features::Feature;
-        let mut config: RunConfig = toml::from_str(
-            "[run]\nexecutor = 'vm'\n[features]\nworkload-aware-memory-offloading = false",
-        )
-        .unwrap();
-        let mut args = preset_args(&["--", "true"]);
-        args.features = vec![Feature::WorkloadAwareMemoryOffloading];
-        apply_run_options(&mut config, args).unwrap();
-        assert!(config.features.workload_aware_memory_offloading);
+    fn observation_requires_a_vm_after_option_resolution() {
+        let mut config: RunConfig =
+            toml::from_str("[run]\nexecutor = 'vm'\n[vm]\nobserve_vcpu_waits = true").unwrap();
         apply_run_options(&mut config, preset_args(&["--", "true"])).unwrap();
-        assert!(config.features.workload_aware_memory_offloading);
+        assert!(config.vm.observe_vcpu_waits);
         for executor in ["host", "container"] {
             assert!(
                 apply_run_options(
@@ -1051,9 +1044,6 @@ mod tests {
                 .contains("requires --executor vm")
             );
         }
-        let mut args = preset_args(&["--", "true"]);
-        args.features = vec![Feature::WorkloadAwareMemoryOffloading];
-        assert!(apply_run_options(&mut RunConfig::default(), args).is_err());
     }
 
     #[test]
@@ -1125,7 +1115,6 @@ mod tests {
     fn executor_specific_options_never_select_or_replace_an_executor() {
         for flags in [
             &["--container-image", "example"][..],
-            &["--container-pvisor-binary", "/unused"],
             &["--executor", "host", "--rootfs", "/guest"],
             &["--executor", "host", "--vm-ram-backing", "file"],
             &["--executor", "container", "--vm-ram-dedup=false"],
@@ -1377,6 +1366,31 @@ mod tests {
     }
 
     #[test]
+    fn safe_agent_defaults_only_change_network_grants_in_the_preset() {
+        let resolve = |args: &[&str]| {
+            let mut config = RunConfig::default();
+            config.run.pass_env.push("CONFIG_TOKEN".into());
+            apply_run_options(&mut config, preset_args(args)).unwrap();
+            normalize_filesystem_config(&mut config).unwrap();
+            validate(&config).unwrap();
+            config
+        };
+        let shell = resolve(&["--safe", "--", "sh"]);
+        let offline = resolve(&["--safe", "--no-agent-defaults", "--", "sh"]);
+        assert_eq!(shell.overlaynet.policy, OverlayNetPolicy::Allowlist);
+        assert_eq!(offline.overlaynet.policy, OverlayNetPolicy::Deny);
+        for config in [shell, offline] {
+            assert_eq!(config.run.profile, pvisor_core::RunProfile::Safe);
+            assert_eq!(config.filesystem, FilesystemMode::Sandbox);
+            assert!(config.run.pass_env.is_empty());
+            let files = config.overlayfs.unwrap().access_policy;
+            assert!(files.denied(Path::new("project/.ssh")));
+            assert!(!files.denied(Path::new("project/.env")));
+            assert!(files.warn().iter().any(|pattern| pattern == "**/.env"));
+        }
+    }
+
+    #[test]
     fn replacing_file_defaults_requires_an_explicit_clear() {
         let mut config = RunConfig::default();
         apply_run_options(
@@ -1599,7 +1613,9 @@ mod tests {
                     .overlaynet
                     .rules
                     .iter()
-                    .all(|rule| rule.ports == [443])
+                    .all(|rule| rule.ports == [443]
+                        && rule.transports.is_empty()
+                        && !rule.allow_private_ips)
             );
             assert_eq!(config.filesystem, FilesystemMode::Sandbox);
             apply_run_options(
@@ -1621,6 +1637,29 @@ mod tests {
                     .any(|rule| rule.host == "api.example.com" && rule.ports == [443])
             );
         }
+    }
+
+    #[test]
+    fn safe_routed_capture_suppresses_direct_client_grants() {
+        let mut config = RunConfig::default();
+        apply_run_options(
+            &mut config,
+            preset_args(&[
+                "--safe",
+                "--gateway-mode",
+                "capture",
+                "--gateway-route",
+                r#"name="*", upstream="https://model.example/v1""#,
+                "--",
+                "/opt/bin/claude",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(config.gateway.mode, GatewayMode::Capture);
+        assert_eq!(config.gateway.routes.len(), 1);
+        assert_eq!(config.overlaynet.policy, OverlayNetPolicy::Deny);
+        assert!(config.overlaynet.allow.is_empty());
+        assert!(config.overlaynet.rules.is_empty());
     }
 
     #[test]
@@ -1808,8 +1847,6 @@ sandbox = "required""#
             "podman",
             "--container-image",
             "example/agent:latest",
-            "--container-pvisor-binary",
-            "/opt/artifacts/pvisor-linux-amd64",
             "--container-network",
             "none",
             "--container-read-only-rootfs",
@@ -1823,10 +1860,6 @@ sandbox = "required""#
         assert_eq!(config.run.executor, RunExecutorKind::Container);
         assert_eq!(config.container.runtime, Path::new("podman"));
         assert_eq!(config.container.image, "example/agent:latest");
-        assert_eq!(
-            config.container.pvisor_binary.as_deref(),
-            Some(Path::new("/opt/artifacts/pvisor-linux-amd64"))
-        );
         assert_eq!(config.container.platform, None);
         assert_eq!(config.container.network, ContainerNetwork::None);
         assert!(config.container.read_only_rootfs);

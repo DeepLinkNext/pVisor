@@ -1,15 +1,15 @@
 ---
 template: home.html
-title: 面向 Agent 工作负载优化的容器运行时
-description: 面向 Agent 工作负载的容器运行时。每个容器使用独立内核，多个 VM 可共享重复内存页，惰性镜像让工具不必等完整下载即可启动。
+title: AI Agent 与云工作负载的容器运行时
+description: 面向 AI Agent 和云工作负载的轻量级容器运行时，兼具 Docker 的易用性与虚拟机的隔离能力。
 hide:
   - navigation
   - toc
 ---
-## 面向 Agent 工作负载优化的容器运行时
+## 面向 AI Agent 和云工作负载的轻量级容器运行时，兼具 Docker 的易用性与虚拟机的隔离能力。
 
-用熟悉的 Docker CLI 命令运行容器，用 Agent 任务命令审查文件改动。
+用 `run` 启动 OCI 镜像，pVisor 会为容器创建一台独立的虚拟机。用 `exec` 在里面跑测试，用 `logs` 查看主进程的输出。无需 Docker 守护进程。
 
-- [更好的隔离性](security/executor-boundaries.md)：每个容器使用独立的 Linux 内核，减少 Agent 运行工具时对宿主和其他任务的影响。
-- [更节约资源](benchmarks/vm-memory/index.md)：启用内存页共享后，多个 Agent 使用同一套工具时，宿主不必为相同的页保留多份副本。
-- [提速智能体应用](benchmarks/lazy-image-startup.md)：惰性镜像按需加载内容，Agent 不必等整个镜像下载完就能开始运行工具。
+- 镜像已发布为 Image Pack？新节点可以[按需下载镜像数据](benchmarks/lazy-image-startup.md)，不用等整个镜像拉完。
+- 多台虚拟机加载同一套库时，可以[共享相同的内存页](benchmarks/vm-memory/index.md)。
+- 在 Linux 上用 `:stage` 挂载项目。等 Agent 跑完测试，再[挑选要写回的改动](start/first-run.md#docker-stage)。

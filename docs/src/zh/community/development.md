@@ -84,7 +84,7 @@ core, guest ──> 不依赖其他 workspace crate
 | `pvisor/src/runtime/completion.rs` | Bundle 字节与终态结果绑定的完成提交及读取验证 |
 | `pvisor/src/docker.rs`、`image/` | 逐容器 VM、镜像目录与共享压缩镜像池；普通 OCI 执行器仍是独立路径 |
 | `apps/cli/src/daemon/sandbox/`、`runtime.rs` | API、准入、记录、supervisor 与 cgroup/VM 归属 |
-| `apps/cli/src/daemon/native/`、`prepared_image.rs` | OpenSandbox/E2B guest 协议适配与模板发布 |
+| `apps/cli/src/daemon/native/` | OpenSandbox/E2B guest 协议适配 |
 | `pvisor-replay/src/adapter/`、`bridge/` | 轨迹规划、Agent 选择与原生续跑协议桥 |
 
 CLI 拥有参数和展示；runtime 拥有执行与持久 Session；VM、文件系统和网络实现分别留在所属 crate。共享策略与 wire DTO 由 Core 定义，普通 Session 与 daemon 复用进程内控制，但保留各自鉴权、准入、存储与确认清理。
@@ -219,7 +219,7 @@ Linux CLI 全静态链接 musl 并内嵌 VM 内核。构建所需的 Zig、cargo
 
 文档任务通过 uv 隔离环境使用与 CI 相同的锁定版 Zensical，无需单独维护文档虚拟环境。
 
-发布流程见[发布 PolicyVisor](releasing.md)，运行时要求见[可复现示例](examples.md)。
+发布流程见[发布 pVisor](releasing.md)，运行时要求见[可复现示例](examples.md)。
 
 私有运行时模块在 libkrun 1.19.3 基线上选择性回移植上游改进。来源提交、本地适配与验收限制见[上游同步记录](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/provenance/libkrun/UPSTREAM.md)；版本号不代表已完整升级到 1.19.6 或 2.0。
 

@@ -4,12 +4,14 @@ On Unix, `pvisor run IMAGE` creates a container-profile Session with its own VM 
 
 ## Start with spawn
 
-Short and full forms are equivalent:
+The bare command form selects the same offline, staged VM as `run @root` on Linux x86_64/KVM. Both use a live host root, including readable credentials. Neither falls back to host execution:
 
 ```bash
-pvisor -- codex
-pvisor spawn -- codex
+pvisor -- /bin/pwd
+pvisor run @root /bin/pwd
 ```
+
+Use `pvisor spawn -- COMMAND` for a native task. The legacy form with native task options before `--` still selects `spawn`.
 
 `--stage PATH` retains the changeset in that directory. An ordinary host Session without staging writes directly to the workspace. `--safe` retains staged workspace changes by default; see [Staging and storage](../reference/cli.md#暂存与存储). The selected host, container or VM provider records actual capabilities and limits in the Run Bundle.
 
@@ -78,19 +80,18 @@ Root help separates Docker-compatible commands from Agent Commands. The latter i
 | Inspect, review and accept file changes | `inspect --files`, `review`, `apply`, `drop` |
 | Immutable Session checkpoints | `checkpoint` |
 | Trajectory replay | `replay` |
-| Local sandbox lifecycle | `pvisor daemon prepare-image` / `serve --sandbox` and partial OpenSandbox/E2B APIs |
-| Immutable image cache | Rust CacheClient; `pvisor daemon serve --cache` |
-| Optional daemon-owned shared pages | `pvisor daemon serve --sandbox --memory-pool`; detached `memory-pool --directory DIR` component |
+| Local sandbox lifecycle | `pvisor pull` / `daemon start --sandbox-server --sandbox-image` and partial OpenSandbox/E2B APIs |
+| Immutable image cache | Rust CacheClient; `pvisor daemon start --cache-server` |
+| Optional daemon-owned shared pages | `pvisor daemon start --memory-pool` for local runs; `pvisor daemon start --sandbox-server --memory-pool` for sandbox deployments |
 
 `status --review` is a shortcut; `review` is the detailed review entry. Session operations are top-level commands, without a `session` command layer.
 
 Native execution capture, restoration and storage management use Session commands, with support determined by the VM profile. Unknown command names fail during parsing. `pvisor ctrl`, `pvisor ctrl --help` and `pvisor help ctrl` are rejected. To run a workload named `ctrl`, use `pvisor spawn -- ctrl`.
 
 ```bash
-pvisor daemon serve --help
-pvisor daemon protocol
+pvisor daemon --help
 pvisor image publish --help
-pvisor daemon memory-pool --help
+pvisor daemon start --help
 ```
 
 Use `pvisor daemon` directly for sandbox lifecycle and optional pool ownership. Cache and replay remain separate from Session commands; replay companion lookup reports missing tools explicitly. The daemon CLI constructs the native VM runtime and dispatches supervisors, with synchronous internal VM dispatch before Tokio. The separate pressure service requires explicit enrollment for caller-owned VMs. See [managed container memory](../guides/infrastructure/lifecycle.md#container-memory). Packaging does not expose staging/checkpoint APIs or automatically acquire node resources.
@@ -111,7 +112,7 @@ Embedded callers use `RunHandle::execution()` for status and cancellation, and `
 
 See [Session checkpoint support](session-checkpoint-cli.md#10-当前实现与验收边界) for workspace and native VM capture and restoration. [Environment snapshots](environment-snapshot.md) explains the storage SDK.
 
-Help, version and feature queries return without startup logs. Execution
+Help, version and doctor queries return without startup logs. Execution
 commands emit `process.entry` and `cli.parsed` only after parsing, before Session
 request dispatch. The marker names do not establish a measurement of complete
 process-entry or argument-parsing overhead.

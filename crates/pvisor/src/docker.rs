@@ -55,7 +55,7 @@ mod startup_deadline;
 use startup_deadline::StartupDeadline;
 mod volumes;
 pub use lifecycle::RestartPolicy;
-pub use staging::StagedMount;
+pub use staging::{MountSelectionError, PendingStage, StagedMount};
 pub use volumes::Volume;
 /// Persistent Docker-style network management and IPAM.
 pub mod network;
@@ -229,37 +229,6 @@ pub struct CachedImage {
     /// accepting a source; failover never resolves a different tag or revision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirrors: Vec<String>,
-}
-
-/// One explicitly trusted repository, in caller-defined priority order.
-/// Authentication remains in the host configuration, never these records.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ImageRegistry {
-    /// Unique safe local name, 1..=128 ASCII alphanumeric/`-_.`, not leading `.`.
-    pub name: String,
-    /// Repository URL containing `refs/` and immutable publication roots.
-    pub location: String,
-    /// Whether this registry may resolve mutable image names. Defaults to true.
-    /// False means download-only: supply verified bytes, never choose a version.
-    #[serde(default = "registry_resolve_default")]
-    pub resolve: bool,
-}
-
-fn registry_resolve_default() -> bool {
-    true
-}
-
-/// Resolved immutable publication with ordered sources; later name/configuration
-/// changes cannot retarget this result or its installed images.
-pub struct ResolvedImageRepository {
-    /// SHA-256 of the portable template, without a `sha256:` prefix.
-    pub publication: String,
-    /// Configured roots with that same publication appended, in download order.
-    pub repositories: Vec<String>,
-    /// Authenticated bounded portable launch JSON. The caller owns decoding and
-    /// admission checks; successful resolution does not imply VM support.
-    pub template: Vec<u8>,
 }
 
 /// Owns a usable root directory and its lazy backend through file/VM access.
@@ -599,6 +568,10 @@ fn private_directory(path: &Path) -> anyhow::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.recursive(true).mode(0o700).create(path)?;
     }
+    check_private_directory(path)
+}
+
+fn check_private_directory(path: &Path) -> anyhow::Result<()> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
@@ -626,6 +599,15 @@ const RETIRED_IMAGES: &str = "image-removal.json";
 struct RetiredImages {
     collect_cold_imports: bool,
     projections: Vec<live_fork::ProjectionRemoval>,
+}
+
+fn check_new_container_name(name: &str) -> anyhow::Result<()> {
+    ensure!(valid_name(name), "invalid container name");
+    ensure!(
+        name != "last",
+        "container name 'last' is reserved for workspace tasks"
+    );
+    Ok(())
 }
 
 fn valid_container_id(id: &str) -> bool {
@@ -771,7 +753,10 @@ impl Store {
         Ok(selected.cloned())
     }
     fn directory(&self, id: &str) -> PathBuf {
-        self.root.join("instances").join(id)
+        Self::directory_at(&self.root, id)
+    }
+    fn directory_at(root: &Path, id: &str) -> PathBuf {
+        root.join("instances").join(id)
     }
     fn retired_root(&self) -> PathBuf {
         self.root.join("instances/.retired")
@@ -785,8 +770,15 @@ impl Store {
         self.save_session(instance)
     }
     fn all(&self) -> anyhow::Result<Vec<Instance>> {
+        Self::scan_instances(&self.root, |id| self.observe_instance_by_id(id))
+    }
+
+    fn scan_instances(
+        root: &Path,
+        read: impl Fn(&str) -> anyhow::Result<Option<Instance>>,
+    ) -> anyhow::Result<Vec<Instance>> {
         let mut instances = Vec::new();
-        for entry in fs::read_dir(self.root.join("instances"))? {
+        for entry in fs::read_dir(root.join("instances"))? {
             let entry = entry?;
             let id = entry
                 .file_name()
@@ -801,7 +793,7 @@ impl Store {
                 .path()
                 .join(crate::runtime::session_execution::STATE)
                 .is_file()
-                && let Some(instance) = self.observe_instance_by_id(&id)?
+                && let Some(instance) = read(&id)?
             {
                 instances.push(instance);
             }
@@ -1203,7 +1195,7 @@ impl Store {
             config.shared_kernel_base = Some(path.canonicalize()?);
         }
         if let Some(name) = &config.name {
-            ensure!(valid_name(name), "invalid container name");
+            check_new_container_name(name)?;
         }
         if let Some(selector) = &config.network_name {
             ensure!(config.peers.is_none(), "conflicting network settings");
@@ -1912,6 +1904,33 @@ impl Store {
             Container::Image(instance) => self.remove_selected(&instance, volumes, guard),
             Container::Staged(staged) => staged.remove(self, volumes, &staged.record()?),
         }
+    }
+
+    /// Release only the foreground binding selected before a confirmed discard.
+    /// Rechecks identity and stopped state under the catalog and Session locks.
+    /// A renamed, replaced or missing binding is never resolved as a new target.
+    /// Failure does not undo the earlier discard.
+    pub fn release_discarded(&self, selected: &crate::RunRecord, name: &str) -> anyhow::Result<()> {
+        let _guard = self.lock()?;
+        let container = self.resolve_container(&selected.run_id)?;
+        ensure!(
+            container.id() == selected.run_id && container.name() == name,
+            "foreground binding changed after discard"
+        );
+        let Container::Staged(binding) = container else {
+            bail!("foreground binding changed after discard");
+        };
+        let current = binding.record()?;
+        ensure!(
+            current.execution_id == selected.execution_id
+                && current.stage_dir() == selected.stage_dir()
+                && current
+                    .overlay
+                    .as_ref()
+                    .is_some_and(|o| o.state == crate::runtime::OverlayState::Discarded),
+            "discarded execution no longer matches the container"
+        );
+        binding.remove(self, false, &current)
     }
 
     /// Stop and remove a container admitted through one selector lookup.

@@ -10,6 +10,10 @@ use std::{
     ptr,
 };
 
+pub(super) const COPY_UP: &str = "virtiofs/root/copy-up-file";
+pub(super) const LOWER_FILE: &str = "copy-up-source";
+pub(super) const LOWER_BYTES: &[u8] = b"left:old:right";
+
 pub(super) fn register(s: &mut Suite) {
     s.contract("syscall/getcwd/deleted-directory", Scope::Portable, || {
         let dir = scratch()?;
@@ -86,10 +90,144 @@ pub(super) fn register(s: &mut Suite) {
         Ok(())
     });
     s.contract("vfs/fifo/unlink-and-reuse", Scope::Portable, fifo);
+    s.contract("vfs/rename/open-alias", Scope::Portable, open_alias);
+    s.contract("vfs/rename/moved-dirfd", Scope::Portable, moved_dirfd);
+    for (name, src, dst, errno) in [
+        ("file-over-dir", "file", "empty", libc::EISDIR),
+        ("dir-over-file", "empty", "file", libc::ENOTDIR),
+        ("nonempty", "empty", "occupied", libc::ENOTEMPTY),
+    ] {
+        s.contract(format!("vfs/rename/{name}"), Scope::Portable, move || {
+            let dir = tempfile::tempdir_in("/work")?;
+            let root = dir.path();
+            fs::write(root.join("file"), b"original")?;
+            fs::create_dir(root.join("empty"))?;
+            fs::create_dir(root.join("occupied"))?;
+            fs::write(root.join("occupied/child"), b"keep")?;
+            let before = (fs::metadata(root.join(src))?, fs::metadata(root.join(dst))?);
+            let err = fs::rename(root.join(src), root.join(dst)).unwrap_err();
+            ensure!(
+                err.raw_os_error() == Some(errno),
+                "rename {src} to {dst}: {err}"
+            );
+            ensure!(fs::metadata(root.join(src))?.ino() == before.0.ino());
+            ensure!(fs::metadata(root.join(dst))?.ino() == before.1.ino());
+            ensure!(fs::read(root.join("file"))? == b"original");
+            ensure!(fs::read_dir(root.join("empty"))?.next().is_none());
+            ensure!(fs::read(root.join("occupied/child"))? == b"keep");
+            Ok(())
+        });
+    }
+    s.contract("vfs/truncate/open-reader", Scope::Portable, open_reader);
     s.contract("vfs/xattr/alias-replacement", Scope::Portable, attributes);
     s.contract("vfs/xattr/dangling-link", Scope::Portable, dangling);
     s.contract("syscall/mincore/anonymous-hole", Scope::Portable, anonymous);
     s.contract("virtiofs/mincore/evict-and-read", Scope::Staged, evict);
+    s.contract(COPY_UP, Scope::Staged, copy_up);
+}
+
+fn open_alias() -> Result<()> {
+    let dir = tempfile::tempdir_in("/work")?;
+    let target = dir.path().join("target");
+    let alias = dir.path().join("alias");
+    let incoming = dir.path().join("incoming");
+    let old = File::create_new(&target)?;
+    old.write_all_at(b"old", 0)?;
+    fs::hard_link(&target, &alias)?;
+    fs::rename(&alias, &target)?;
+    ensure!(old.metadata()?.nlink() == 2);
+    for path in [&target, &alias] {
+        ensure!(fs::metadata(path)?.ino() == old.metadata()?.ino());
+    }
+    fs::write(&incoming, b"new")?;
+    let replacement = fs::metadata(&incoming)?.ino();
+    fs::rename(&incoming, &target)?;
+    ensure!(!incoming.try_exists()? && fs::metadata(&target)?.ino() == replacement);
+    ensure!(old.metadata()?.nlink() == 1 && fs::metadata(&alias)?.ino() == old.metadata()?.ino());
+    old.write_all_at(b"OLD", 0)?;
+    ensure!(fs::read(&alias)? == b"OLD" && fs::read(&target)? == b"new");
+    fs::remove_file(&alias)?;
+    ensure!(old.metadata()?.nlink() == 0);
+    fs::write(&alias, b"reuse")?;
+    old.write_all_at(b"!", 3)?;
+    ensure!(read_once(&old, 5)? == b"OLD!");
+    ensure!(fs::read(&alias)? == b"reuse" && fs::read(&target)? == b"new");
+    Ok(())
+}
+
+fn moved_dirfd() -> Result<()> {
+    let dir = tempfile::tempdir_in("/work")?;
+    let original = dir.path().join("original");
+    let moved = dir.path().join("other/moved");
+    fs::create_dir(&original)?;
+    fs::create_dir(dir.path().join("other"))?;
+    let handle = File::open(&original)?;
+    fs::rename(&original, &moved)?;
+    fs::create_dir(&original)?;
+    fs::write(original.join("child"), b"replacement")?;
+    // SAFETY: the directory descriptor and terminated name live through both calls.
+    unsafe {
+        let fd = handle.as_raw_fd();
+        let name = c"child".as_ptr();
+        let mut file = owned(libc::openat(
+            fd,
+            name,
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+            0o600u32,
+        ))?;
+        file.write_all(b"moved")?;
+        ensure!(fs::read(moved.join("child"))? == b"moved");
+        ok(libc::unlinkat(fd, name, 0))?;
+    }
+    ensure!(!moved.join("child").try_exists()?);
+    ensure!(fs::read(original.join("child"))? == b"replacement");
+    Ok(())
+}
+
+fn open_reader() -> Result<()> {
+    let dir = tempfile::tempdir_in("/work")?;
+    let path = dir.path().join("data");
+    let writer = File::create_new(&path)?;
+    let mut data = vec![0x5a; 2 * page()];
+    writer.write_all_at(&data, 0)?;
+    writer.sync_all()?;
+    let reader = File::open(&path)?;
+    let mut observed = vec![0; data.len()];
+    reader.read_exact_at(&mut observed, 0)?;
+    ensure!(observed == data);
+    let cut = page() - 1;
+    writer.set_len(cut as u64)?;
+    ensure!(reader.metadata()?.len() == cut as u64);
+    ensure!(reader.read_at(&mut observed, cut as u64)? == 0);
+    writer.write_all_at(b"!", data.len() as u64 - 1)?;
+    writer.sync_all()?;
+    data[cut..].fill(0);
+    *data.last_mut().unwrap() = b'!';
+    reader.read_exact_at(&mut observed, 0)?;
+    ensure!(observed == data && fs::read(path)? == data);
+    Ok(())
+}
+
+fn copy_up() -> Result<()> {
+    let path = Path::new("/").join(LOWER_FILE);
+    let identity = || -> Result<()> {
+        let m = fs::metadata(&path)?;
+        let observed = (m.uid(), m.gid(), m.mode() & 0o7777);
+        ensure!(
+            observed == (123, 456, 0o640),
+            "copy-up metadata: {observed:?}"
+        );
+        Ok(())
+    };
+    identity()?;
+    ensure!(fs::read(&path)? == LOWER_BYTES);
+    let file = File::options().write(true).open(&path)?;
+    file.write_all_at(b"NEW", 5)?;
+    file.sync_all()?;
+    drop(file);
+    identity()?;
+    ensure!(fs::read(path)? == b"left:NEW:right");
+    Ok(())
 }
 
 fn fifo() -> Result<()> {

@@ -1,13 +1,12 @@
 ---
-description: Install pVisor and prepare VM support for the container example or file staging for a local agent task.
+description: Install the pVisor CLI on Linux or Apple Silicon macOS and check VM support for image containers.
 ---
 
 # Installation
 
-Choose a task before preparing your machine:
+To run an OCI image in its own VM, [install the CLI](#install-cli) and [check virtualization](#docker-prerequisites). The host downloads the image on first use. You don't need Docker or a model account.
 
-- **Review staged edits:** [install the CLI](#install-cli) and prepare [Host file staging](#local-prerequisites). The offline demo uses your shell, not a VM image or model account.
-- **Run a container:** [install the CLI](#install-cli) and prepare [VM support](#docker-prerequisites). The first run downloads an image.
+For Linux agent edits, [mount the project with `:stage`](first-run.md#docker-stage) inside that VM. If you need tools already installed on Linux and can share the host kernel, [check your build](#verify-installation) and prepare [Host staging](#local-prerequisites) instead.
 
 Release packages support Linux x86_64 and Apple Silicon macOS. Python installation needs 3.10+; no Rust toolchain or Docker Daemon is needed.
 
@@ -16,6 +15,10 @@ Windows x86_64 users can build the experimental WHP container CLI from source. S
 <a id="1-install-the-tools"></a>
 
 ## 1. Install the CLI {#install-cli}
+
+Use pip for the released CLI and the image example. The `v0.4.0` source tag
+has `spawn --safe` and interactive apply, but no `run @host`. Installing
+`pvisor-sandbox` does not build the checkout you are reading.
 
 Use a regular user terminal. Check Python first:
 
@@ -54,19 +57,21 @@ Expect `x86_64` and `KVM accessible`. If the device is missing or inaccessible, 
 
 On Apple Silicon macOS, `uname -m` should print `arm64`. Use a release package with the Hypervisor entitlement; source builds need signing as described in [VM platform setup](../guides/executors/vm.md). VM workspaces use virtio-fs directly.
 
-Check whether the current process can create a VM:
+If `pvisor --help` lists `doctor`, check whether the current process can
+create a VM. Otherwise proceed to the image test below.
 
 ```bash
-pvisor vm-check --json
+pvisor doctor --json
 ```
 
-Inspect `can_create_vm` and `firmware`. This probe creates an empty VM and reports firmware discovery separately. Booting a guest is the next check.
+Inspect `vm.can_create_vm` and `vm.firmware`. This probe creates an empty VM and reports firmware discovery separately. Booting a guest is the next check.
 
 First use needs Docker Hub access and image-cache space. Start a VM with the [Docker tutorial](first-run.md#docker-style) to confirm that the setup works.
 
 ### Agent tasks: Host file staging {#local-prerequisites}
 
-Host staging (`run @host` or `spawn --safe --executor host`) requires Linux. [Install the CLI](#install-cli), then check the prerequisites before [trying the offline demo](first-run.md#before-you-start).
+Host staging requires Linux. [Check the CLI](#verify-installation) and use an
+interactive terminal for the [offline demo](first-run.md#before-you-start).
 
 #### Linux x86_64 {#linux-setup}
 
@@ -74,11 +79,11 @@ Check the architecture, FUSE device, and mount helper:
 
 ```bash
 uname -m
-ls -l /dev/fuse
+test -r /dev/fuse && test -w /dev/fuse && echo 'FUSE accessible'
 command -v fusermount3 || command -v fusermount
 ```
 
-Expect `x86_64`, an existing device, and a helper path from the final command. On Debian/Ubuntu, install `fuse3` if the helper is missing; use the equivalent package on other distributions. Ask the administrator to configure FUSE if the device is missing or inaccessible. Containers and managed servers must also allow device access and mounting.
+Expect `x86_64`, `FUSE accessible`, and a helper path from the final command. On Debian/Ubuntu, install `fuse3` if the helper is missing; use the equivalent package on other distributions. Ask the administrator to configure FUSE if the device is missing or inaccessible. Containers and managed servers must also allow device access and mounting.
 
 Check basic user namespace availability:
 
@@ -90,7 +95,7 @@ Success produces no output and exits 0. For `Operation not permitted`, `setgroup
 
 #### Apple Silicon macOS {#macos-setup}
 
-Use a [VM workspace](../guides/executors/vm.md) to stage changes. Host staging is unsupported; no filesystem extension is needed. Ordinary Host Sessions write directly to the workspace. Removing `--safe` is not an equivalent replacement.
+Use a [VM workspace](../guides/executors/vm.md) to stage changes. Host staging is unsupported; no filesystem extension is needed. Ordinary host tasks write directly to the workspace. Removing `--safe` is not an equivalent replacement.
 
 ??? note "Optional: Linux VM tool execution setup"
 
@@ -112,16 +117,36 @@ Use a [VM workspace](../guides/executors/vm.md) to stage changes. Host staging i
 
 ## 3. Check the installation {#verify-installation}
 
-In the terminal with your installation environment activated, run:
+With your installation environment activated, start with `pvisor doctor`.
+`Host checks passed` means you can [try the local demo](first-run.md#agent-style)
+without VM firmware. If `doctor` is missing or you suspect a different build, check:
 
 ```bash
 command -v pvisor
 pvisor --version
 pvisor run --help
-pvisor spawn --help
+pvisor review --help
+pvisor apply --help
+pvisor drop --help
+pvisor rm --help
 ```
 
-Expect the CLI path, version number, and help for both entry points. The selected tutorial then verifies VM execution or staging with an actual run.
+Check the path first. For the pip commands above, expect
+`$HOME/.venvs/pvisor/bin/pvisor`. If another CLI appears, reactivate the
+environment or put the intended `bin` directory first in `PATH` and recheck.
+Release and development binaries can print the same version.
+
+For the image example, check that `run` accepts an image. For the Linux
+staged demo, look for `@host`, `--name` and `--network` in `run`, `--diff`
+and `--files` in `review`, `--interactive` and `--path` in `apply`, and `--interactive` and `--reviewed` in
+`drop` for guarded cleanup. The [optional automation](first-run.md#automation)
+also needs `--reviewed` and `--approved` in `apply`. The CI guide uses
+`apply --require-changes`; combined foreground cleanup uses `rm --interactive`.
+
+Check every channel, including nightly. If a required option is missing, [build a revision that
+includes it](#nightly-source) and recheck, or use the image example.
+Do not substitute bare `pvisor -- COMMAND`: older builds can write directly
+on the host, while newer builds may start a VM.
 
 | Problem | Action |
 | --- | --- |
@@ -150,7 +175,7 @@ python -m pip install --upgrade pvisor-sandbox
 python -m pip uninstall pvisor-sandbox
 ```
 
-Uninstalling leaves Session state and user caches in place.
+Uninstalling leaves task state and user caches in place.
 
 ### Install with `sh` {#shell-installer}
 
@@ -190,7 +215,7 @@ to pin or roll back stable. Nightly always installs from the rolling nightly
 release. Each install switches the complete CLI and companion set and
 keeps previously installed versions. Use `--install-dir /absolute/path`
 to choose another private install directory. To uninstall, remove only
-the selected install directory and its `PATH` entry; Session state and
+the selected install directory and its `PATH` entry; task state and
 user caches stay in place.
 
 <a id="homebrew-and-native-downloads"></a>
@@ -210,7 +235,7 @@ To install without Python, download the native archive for your platform and `SH
 
 See the [release guide](../community/releasing.md#one-time-setup) for Homebrew tap publication requirements and configuration.
 
-Session startup requires the executable and its ancestor directories to be owned by
+Task startup requires the executable and its ancestor directories to be owned by
 you or root and not writable by other users; root-owned sticky directories such
 as `/tmp` are allowed. Homebrew may create its Cellar with group write permission.
 If startup reports `unsafe owner executable ancestor`, inspect the named directory.
@@ -243,7 +268,19 @@ The installer checks the downloaded wheel against `SHA256SUMS` from the same
 release before passing the local file to pip. If verification fails, it stops
 without changing the Python environment.
 
-To modify or build the native programs, follow the [development instructions](../community/development.md) to obtain the source, prepare the toolchain and build the CLI.
+For the staged demo, use a `devel` revision with the required options.
+Follow the [development instructions](../community/development.md) to prepare the
+toolchain. From the repository root with the default target directory:
+
+```bash
+mise run build &&
+export PATH="$PWD/target/debug:$PATH" &&
+command -v pvisor
+```
+
+After a successful build, expect the path to end in `target/debug/pvisor`.
+Repeat the [capability checks](#verify-installation) in this shell before
+changing to a fresh project directory.
 
 ### Single-node Daemon {#daemon}
 

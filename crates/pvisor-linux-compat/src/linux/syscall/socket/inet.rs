@@ -333,15 +333,22 @@ fn refusal() -> Result<()> {
     ensure!(server.recv(&mut buf)? == 9 && &buf[..9] == b"delivered" && c.take_error()?.is_none());
     drop(server);
     c.set_nonblocking(true)?;
+    let alias = c.try_clone()?;
     for op in ["getsockopt", "recv", "send"] {
         ensure!(c.send(b"query")? == 5 && poll(&c, libc::POLLIN, 1000)? == libc::POLLERR);
+        ensure!(poll(&alias, 0, 0)? == libc::POLLERR);
         let e = match op {
             "recv" => c.recv(&mut buf).unwrap_err(),
             "send" => c.send(b"retry").unwrap_err(),
-            _ => c.take_error()?.context("missing pending error")?,
+            _ => alias.take_error()?.context("missing pending error")?,
         };
         ensure!(e.raw_os_error() == Some(libc::ECONNREFUSED), "{op}: {e}");
         ensure!(c.take_error()?.is_none() && poll(&c, libc::POLLIN, 0)? == 0);
+        ensure!(alias.take_error()?.is_none() && poll(&alias, 0, 0)? == 0);
     }
+    let live = UdpSocket::bind((LOCAL, 0))?;
+    c.connect(live.local_addr()?)?;
+    ensure!(alias.send(b"ok")? == 2);
+    ensure!(live.recv(&mut buf)? == 2 && &buf[..2] == b"ok");
     Ok(())
 }

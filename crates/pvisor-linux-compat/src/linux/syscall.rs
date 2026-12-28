@@ -187,13 +187,6 @@ pub(super) fn register(s: &mut Suite) {
     );
 }
 
-fn available(f: &impl AsRawFd) -> Result<i32> {
-    let mut bytes = 99i32;
-    // SAFETY: FIONREAD fills one integer.
-    ok(unsafe { libc::ioctl(f.as_raw_fd(), libc::FIONREAD, &mut bytes) })?;
-    Ok(bytes)
-}
-
 fn signal_mask(flags: i32) -> Result<()> {
     // SAFETY: mask and siginfo storage have the Linux ABI sizes. Signals
     // are blocked and delivered only inside the case process.

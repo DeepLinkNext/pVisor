@@ -16,9 +16,9 @@ Execution and assertions: [Scrut S-USE-005](https://github.com/DeepLinkNext/pVis
 
 When an Agent edits a report and an experiment, accept only the report and discard the remainder.
 
-**Contract**: apply --path commits only report.txt; drop discards scratch.txt and preserves the Session record.
+**Contract**: apply --path commits only report.txt; drop discards scratch.txt and preserves the task record.
 
-**Violation**: Selective apply commits everything or drop removes the Session record.
+**Violation**: Selective apply commits everything or drop removes the task record.
 
 Execution and assertions: [Scrut S-USE-006](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-USE-006.md).
 
@@ -32,11 +32,13 @@ If you edit the same file during review, apply must protect your new content and
 
 Execution and assertions: [Scrut S-USE-007](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-USE-007.md).
 
-### S-USE-008: Stop a Session before deciding
+<span id="s-use-008-stop-a-session-before-deciding"></span>
 
-For a stuck task, use `kill --session`, confirm it has stopped, then discard files. Do not apply a live Session.
+### S-USE-008: Stop a task before deciding
 
-**Contract**: A live Session refuses apply; after kill it is cancelled and no longer live, with no workspace edit.
+For a stuck task, use `kill --session`, confirm it has stopped, then discard files. Do not apply a live task.
+
+**Contract**: A live task refuses apply; after kill it is cancelled and no longer live, with no workspace edit.
 
 **Violation**: Live apply succeeds, the task remains alive after kill, or writes escape staging.
 

@@ -1,88 +1,53 @@
-# Agent tasks: from experiment to accepted results
+---
+description: Choose a container workflow for a coding agent, a CI job or a cloud worker running parallel evaluations.
+---
 
-When an agent fixes a failing test, its source edits, tests, and scratch notes can all stay in staging. After the task exits, choose which files to bring back and rerun the test in the original project.
+# Containers, agents and cloud workers
 
-<div class="pv-guide-steps" markdown="1">
+If a test depends on a service you just started, use `exec` to run the test in the same container. To try two fixes in parallel, start two image containers. Each gets its own VM. If you just installed pVisor, [run Alpine](../start/container-quickstart.md) to check your setup without a model account.
 
-1. ### Prepare a task you can check {#prepare}
+| I want to… | Start here |
+| --- | --- |
+| Run a tool from an OCI image | [Container commands](../start/first-run.md#docker-style) and the [Docker CLI subset](../reference/cli.md#container-commands) |
+| Keep only the agent's useful edits | [Linux staged mounts](../start/first-run.md#docker-stage) and [review and apply](review-apply.md) |
+| Use a tool already on the host | [Compare `@root` and `@host`](executors/index.md) before exposing host files |
+| Bring up fresh workers from a common image | [Publish once and load on demand](../reference/shared-image-cache.md#publish-a-local-image) |
+| Run many agents on one machine | [Memory sharing](../concepts/resource-optimization.md) and [parallel workspaces](parallel-agents.md) |
+| Connect an evaluator, trainer or service | [Choose an integration](infrastructure/integration.md#entry-points) |
 
-    Complete [installation and platform setup](../start/installation.md), then validate staging and review with the offline task in [your first run](../start/first-run.md). The demonstration needs no model account and lets you compare the host workspace with candidate files in the Session.
+## Run a coding task {#prepare}
 
-    The steps below use `pvisor spawn` to start a native Session. If your tools are in a container image, Linux also supports [staged project mounts](../reference/cli.md#container-staged-binds) with `pvisor run`. After exit, apply writes selected files back to the mount source, not the whole container to the host.
+Suppose an agent needs to fix a failing test. Give it an image with the test runner installed. Decide what the agent may read, where it may write and whether it needs to reach a model API.
 
-1. ### Choose execution boundaries {#boundaries}
+### Choose mounts and network access {#boundaries}
 
-    Select an [executor](executors/index.md) for the tools you need, and configure [file access](policies/files.md), [network egress](policies/network.md), and [credentials](policies/credentials.md) separately. Inspect installed controls; staged files alone do not establish network or read isolation.
+No project is mounted by default. Use `:ro` for inputs or `:rw` for direct writes. On Linux, choose `:stage` to inspect edits before writing back. It does not hide credentials in the mounted directory. Use `--network none` for offline tests; configure [network access](policies/network.md) and [credentials](policies/credentials.md) separately for remote calls.
 
-    Explicitly select staging when file changes need acceptance afterward: `--safe` requests preset controls and stages the workspace; `--stage PATH` selects its storage location. Ordinary host execution writes through by default. See [CLI staging and storage](../reference/cli.md#暂存与存储) for writes and cleanup at each location.
+### Give the tool a checkable goal {#run-task}
 
-    For a custom stage, choose a fresh directory outside the project for each task. Address subsequent commands through that path or an explicit Session identity. [Sessions and storage](../concepts/sessions.md) defines the lookup scope of `last`.
+Record existing edits with `git status --short`. Ask the agent to change only the relevant code and tests, run the failing test and report its exit code. See [agent setup](agents/index.md) for a whole CLI agent versus a single delegated tool call. If the task fails, [inspect its logs and state](troubleshooting.md) before deciding whether to retry.
 
-1. ### Run a task with acceptance criteria {#run-task}
+### Decide what belongs in the project {#review}
 
-    Open a terminal at the target project root and record existing edits:
+For a stopped container named `edit` with one staged bind:
 
-    ```bash title="Shell"
-    git status --short
-    ```
+```bash
+pvisor review edit --files
+pvisor review edit --diff
+```
 
-    Keep that list so you can distinguish existing edits from the agent's work. Check the tool location, credentials, and network settings in the [agent setup guide](agents/index.md), then launch the agent:
+Check deletions, directory replacements and dependencies between code, tests and configuration. A file diff cannot tell you whether the resulting project works. If the target changed, resolve the [conflict](review-apply.md) before retrying.
 
-    ```bash title="Shell"
-    pvisor spawn --safe --pass-env ANTHROPIC_API_KEY -- claude
-    ```
+### Verify the result before cleanup {#handoff}
 
-    Give the agent a checkable task, such as “fix the specified failing test, run that test, and modify only related source and tests.” Wait for the task to finish and exit the agent before review. For authentication failure, nonzero tool exits, or cancellation, inspect `pvisor status last` and `pvisor review last --diff` first. Incomplete records do not establish that no changes occurred; follow [troubleshooting](troubleshooting.md) before proceeding.
+Stop other writers. Use `pvisor apply edit --interactive` to select files. Preview with `d`, then confirm with `y` only if the target, selection and required paths are correct. Run the tests again in the target project. To take a copy instead, [export outside the project](../reference/cli.md#export) and check `files/` and `manifest.json` before discarding anything.
 
-1. ### Decide after execution {#review}
+If proposals remain, use `pvisor drop -i edit` only when you no longer need them. Remove the container with `pvisor rm edit` after resolving all mounts. A [workspace fork](fork-checkpoint.md) preserves a file proposal, not a running process.
 
-    After the task ends, check the outcome, exit code, and installed controls before reviewing net file changes. Command success does not establish that the changes satisfy the task; a nonzero exit can still leave useful candidates.
+## Scale out to CI and cloud workers {#automation}
 
-    | Outcome | Next action | What to retain |
-    | --- | --- | --- |
-    | Changes meet the requirements | Apply selected paths; handle any remaining candidates | Execution evidence and the final accepted result |
-    | Some changes are useful | Accept in batches, or save a file branch before cleanup | Unapplied candidates and conflict baselines |
-    | Execution failed or changes are unsuitable | Diagnose the failure, then discard candidates or rerun | Failure diagnostics and inputs needed to reproduce it |
-    | Another operation changed host files | Inspect and explicitly resolve the conflict | Current host files and the original stage |
+Give each job a unique name and its own writable workspace. For [CI approval](ci.md), separate successful execution from approval to write files. For [cloud workers](infrastructure/index.md), measure cold image transfer, warm execution and [completed tasks under a fixed budget](../benchmarks/density.md) separately. Your scheduler chooses nodes and retries.
 
-    [Review and apply changes](review-apply.md) covers commands, read-only inspection, and conflict recovery. `drop` handles unaccepted file candidates; [staging semantics](../concepts/staging.md) defines the scope of external calls and already-applied batches.
+## Capture and replay agent interactions {#trajectories}
 
-    To keep a file proposal while trying another approach, check [workspace fork](fork-checkpoint.md) prerequisites first. To continue CPU, RAM, and device state, choose an [execution-checkpoint interface](infrastructure/integration.md#capabilities).
-
-1. ### Validate and hand off results {#handoff}
-
-    Review file differences, then inspect files in the read-only task view:
-
-    ```bash title="Shell"
-    pvisor review last --diff
-    pvisor inspect --files last -- git diff --check
-    ```
-
-    The Git check applies to Git projects and checks formatting, not functionality. `inspect --files` provides a read-only view. Run tests that write caches or artifacts during task execution, then validate again in the target environment after acceptance.
-
-    Check which changes belong in the project and which are experiment residue, including dependencies between source, tests, and configuration. Review displays file changes; you decide how to classify them. It does not certify files as safe. Accept paths that exist in your project, for example when both source and tests are needed:
-
-    ```bash title="Shell"
-    pvisor apply last --path src --path tests
-    git diff --stat
-    ```
-
-    Run your project's test command in the original project afterward. Partial acceptance can omit dependencies or configuration. If target-environment validation fails, inspect the unaccepted changes and retain the stage while deciding. Apply does not create a Git commit; review existing workspace edits as well.
-
-    Run `pvisor drop last` only once you know the remaining candidates are unnecessary. If all changes were accepted, staging is already complete and no drop is needed. Drop does not undo accepted files. Use a separate stage for a new execution; to preserve a file proposal while branching, follow [fork prerequisites](fork-checkpoint.md). Workspace branching does not restore VM execution state.
-
-</div>
-
-## Trajectory capture and replay {#trajectories}
-
-For local tasks, use [trajectory capture](capture.md) to track model interactions and [replay](replay.md) to rebuild supported agent histories and continue execution. The same guides support [context preservation](infrastructure/index.md#inference) in inference and evaluation; see [RL rollouts](rl-rollouts.md) when delivering execution results to a training workflow.
-
-## Extend to parallel tasks and CI {#automation}
-
-Give parallel tasks separate workspaces, stages, and Session identities. Collect results with the [parallel-agent workflow](parallel-agents.md#batch), then coordinate applying them to one target tree. You or your review process still determine acceptance as task volume increases.
-
-[CI workflows](ci.md) separate execution outcomes, artifact upload, and accepting changes. Retain failure and timeout evidence so review can decide whether to rerun, repair, or discard.
-
-Diagnose failures with [troubleshoot a Run](troubleshooting.md).
-
-When an inference service, evaluator, or trainer starts the tasks, use [agent execution infrastructure](infrastructure/index.md) to assign state and resource ownership. Both workflows share executor and capability documentation.
+Use [capture](capture.md) and [replay](replay.md) for supported model conversations. Resuming a live machine needs [execution state](infrastructure/integration.md#capabilities), not just a transcript. See [RL rollouts](rl-rollouts.md) for handing results to a training loop.

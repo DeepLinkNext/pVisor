@@ -16,17 +16,17 @@ mod container_args;
 mod daemon;
 #[cfg(unix)]
 mod docker;
-#[cfg(unix)]
-mod features;
+mod doctor;
 mod help;
 #[cfg(unix)]
 mod host;
 #[cfg(unix)]
 mod replay;
 #[cfg(unix)]
+mod sandbox_validation;
+#[cfg(unix)]
 mod session;
 mod terminal;
-#[cfg(unix)]
 mod vm_check;
 // Parse the actual Windows frontend on Unix test hosts as well. This does not
 // run WHP or substitute a fake container store for hardware acceptance.

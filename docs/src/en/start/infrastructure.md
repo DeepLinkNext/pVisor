@@ -1,8 +1,8 @@
 <a id="execution-infrastructure-run-and-manage-a-vm"></a>
 
-# Execution infrastructure: tool execution integration example {#first-task}
+# Run agent tools in a VM {#first-task}
 
-Run tool commands in a VM through the pVisor CLI and return their results to an Agent, evaluator, or training workflow.
+An evaluation worker can run several tool calls in one VM and return one result to the caller. This example shows what to pass into the VM, how to collect output and how to recognize a failed task.
 
 The example uses a candidate patch and two tool commands from the `qutebrowser-667` SWE trajectory: run targeted tests, then check the modified module's syntax. Both commands share one VM and workspace, and their results are returned together when execution finishes. No model API configuration is needed.
 
@@ -11,7 +11,7 @@ The example uses a candidate patch and two tool commands from the `qutebrowser-6
 Complete the [execution infrastructure setup](installation.md#vm-and-oci), then run the example from the repository root on that node. If you do not have the repository yet:
 
 ```bash
-git clone https://github.com/DeepLinkNext/pVisor.git
+git clone https://github.com/DeepLinkNext/pVisor.git pvisor
 cd pvisor
 ```
 

@@ -1,6 +1,6 @@
 # Validate an integration
 
-Use a representative task in a fresh Session to check the executor, installed
+Use a representative task in a fresh task to check the executor, installed
 policy controls, output and failure behavior your pipeline depends on.
 
 1. Check the required flags with `pvisor help COMMAND` and consult the

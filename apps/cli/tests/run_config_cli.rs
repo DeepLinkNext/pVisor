@@ -576,7 +576,6 @@ fn container_executor_runs_workload_without_delegation() {
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
         .args(["spawn", "--executor", "container", "--container-runtime"])
         .arg(&runtime)
-        .args(["--container-pvisor-binary", "/does-not-exist"])
         .args(["--stdio", "capture", "--result-file"])
         .arg(&result)
         .args(["--rootfs"])
@@ -913,7 +912,6 @@ fn every_public_run_option_is_accepted_by_the_real_cli_parser() {
         &["--container-runtime", "runc"],
         &["--container-image", "alpine:latest"],
         &["--container-rootfs", "/tmp/rootfs"],
-        &["--container-pvisor-binary", "/tmp/pvisor"],
         &["--container-platform", "linux/amd64"],
         &["--container-network", "none"],
         &["--container-workdir", "/workspace"],

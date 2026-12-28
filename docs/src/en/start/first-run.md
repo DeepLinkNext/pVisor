@@ -1,5 +1,5 @@
 ---
-description: Run an offline command, inspect staged files, selectively apply changes, and discard the rest, step by step.
+description: Run commands in one VM, inspect a container after exit and review agent edits with a staged Linux bind.
 ---
 
 <a id="your-first-run"></a>
@@ -12,18 +12,17 @@ description: Run an offline command, inspect staged files, selectively apply cha
 <a id="6-use-your-own-command"></a>
 <a id="7-after-switching-to-a-real-task"></a>
 
-# Run a container and review an agent task {#local-workflow}
+# Manage containers and review edits {#local-workflow}
 
-Choose what to verify first. The examples are independent and neither needs a model account.
+Start with a container that has no access to your project. Then give a tool a project mount and decide which files to keep. Neither exercise needs a model account.
 
-- [Review staged edits offline](#agent-style): create two files with your local shell, review both, and write only one back to your project.
-- [Container commands](#docker-style): pull an image, start a separate VM, execute commands, then stop and remove the container.
+- [Run commands in the same VM](#docker-style) using an Alpine image.
+- [Review writes to a Linux project mount](#docker-stage) using the same image.
+- [Use local tools without a VM](#agent-style) on Linux with FUSE, or [preview approval without launching a workload](../guides/ci.md#approval).
 
 ## Container commands {#docker-style}
 
-New to pVisor on Apple Silicon? [Run your first container](container-quickstart.md) before trying this walkthrough.
-
-In a local terminal, [install the CLI](installation.md#install-cli) and complete [VM platform setup](installation.md#docker-prerequisites). Linux x86_64 needs read/write access to `/dev/kvm`; Apple Silicon macOS needs a release package with the Hypervisor entitlement. No Docker Daemon or model account is needed, and this example mounts no host directory.
+Finish the [first container](container-quickstart.md) and [put `pvisor` on `PATH`](installation.md#shell-installer). Use Linux x86_64 with KVM or Apple Silicon macOS with Hypervisor.framework.
 
 ### 1. Prepare an image {#docker-image}
 
@@ -31,7 +30,7 @@ In a local terminal, [install the CLI](installation.md#install-cli) and complete
 pvisor pull alpine:3.20
 ```
 
-Wait for the download to complete. First use needs registry access and enough cache space; later runs can reuse the cache. Resolve download failures by checking connectivity and disk space before starting a container.
+The host needs registry access and cache space. If the pull fails, check connectivity and free space before continuing. This is an ordinary OCI pull. For workers that start with empty caches, compare [on-demand loading from an Image Pack](../reference/shared-image-cache.md#publish-a-local-image).
 
 ### 2. Execute one command {#docker-run}
 
@@ -39,11 +38,11 @@ Wait for the download to complete. First use needs registry access and enough ca
 pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
-Expect output containing `hello`. `--network none` disables guest networking; image download happens on the host. After exit, `--rm` removes this container while retaining the image cache.
+Expect `hello`. The guest runs offline. `--rm` removes the container after exit but leaves the image cached.
 
 ### 3. Keep it running and execute tools {#docker-exec}
 
-Choose an unused name. If `pvisor-demo` exists, replace it throughout the following commands:
+Choose an unused name. Run these commands within ten minutes, before `sleep` exits:
 
 ```bash
 pvisor run -d --name pvisor-demo --network none alpine:3.20 sleep 600
@@ -52,7 +51,7 @@ pvisor exec pvisor-demo sh -c 'echo "inside the VM" > /tmp/result.txt'
 pvisor exec pvisor-demo cat /tmp/result.txt
 ```
 
-`ps` should list a running `pvisor-demo`; the last command should print `inside the VM`. Both `exec` calls use the same container. The file lives in the VM's `/tmp`, outside your current host directory. `sleep 600` keeps it running for up to ten minutes; finish the remaining steps before it expires.
+`ps` should list `pvisor-demo`. The second `exec` prints `inside the VM` because both commands use the same running container. The file lives in the guest, not in your host project.
 
 ### 4. Stop and clean up {#docker-cleanup}
 
@@ -62,20 +61,58 @@ pvisor rm pvisor-demo
 pvisor ps -a
 ```
 
-The final list should no longer contain `pvisor-demo`. If ten minutes have elapsed and it has stopped, skip `stop` and run `rm` directly. Removal clears the container's writable layer, including `/tmp/result.txt`, while keeping cached images for reuse.
+The final list should no longer contain `pvisor-demo`. If it already stopped, skip `stop`. Removing its writable layer removes `/tmp/result.txt`. [Volumes and bind mounts](../reference/cli.md#container-commands) have different lifetimes.
 
 | Problem | Next action |
 | --- | --- |
-| KVM permissions or virtualization unavailable | Check [VM prerequisites](installation.md#docker-prerequisites); virtualized servers also need nested virtualization. |
+| KVM or virtualization unavailable | Check [VM prerequisites](installation.md#docker-prerequisites), including nested virtualization on cloud VMs. |
 | Image architecture mismatch | Use a native-architecture image; CPU emulation is not provided. |
-| Name already exists | Inspect `pvisor ps -a` and choose another name; remove only containers you know belong to this demo. |
-| `exec` cannot find a running instance | Check status and name with `pvisor ps -a`, including whether the sleep deadline elapsed. |
+| Name in use or `exec` cannot find the container | Check `pvisor ps -a` and the sleep deadline. Remove only containers you recognize. |
 
-These commands manage a VM-backed container. See the [container reference](../reference/cli.md#container-commands) for flags and volume persistence. This demo configures no volumes and needs no Session review/apply/drop.
+### Try `:stage` with the same image on Linux {#docker-stage}
 
-To run several services together, try [experimental Compose](../reference/cli.md#compose).
+Use a [current CLI](installation.md#verify-installation) with `:stage`, `review --files` and `drop -i`. Choose a fresh directory and unused name. Run each block separately in an interactive terminal and stop on unexpected results.
 
-## Agent tasks {#agent-style}
+A `:ro` bind prevents writes and `:rw` writes directly to the project. With `:stage` the tool sees both files immediately, but the project stays unchanged. Omit `--rm` to keep the proposals:
+
+```bash
+mkdir stage-demo && pvisor run --name edit --network none \
+  -v ./stage-demo:/work:stage alpine:3.20 \
+  sh -ec 'echo useful > /work/result.txt; echo temporary > /work/scratch.txt'
+```
+
+```bash
+ls -A stage-demo
+pvisor ps -a
+pvisor review edit --diff
+```
+
+Expect no output from `ls` and two additions in the diff. `CHANGES` shows stage state, not a count. `staged` can be empty; `partial` means some changes were accepted. Never assume `unknown` means empty. For `recovery_required`, inspect `pvisor review edit --history`; do not discard or remove.
+
+For a copy instead of writeback, use `pvisor export edit --path result.txt -o ./artifacts` with a new directory outside `stage-demo`. Check `artifacts/files/result.txt` before cleanup. If export fails, stop. Export leaves the proposals staged.
+
+To accept one file, stop other writers and open the picker:
+
+```bash
+pvisor apply edit --interactive --path result.txt
+```
+
+Press `d`. Press `y` only if the target is `stage-demo` and the only addition is `result.txt` containing `useful`. Otherwise press `q` and stop.
+
+```bash
+cat stage-demo/result.txt
+pvisor drop -i edit
+```
+
+Type `y` and press Enter only if you saw `useful` and only `scratch.txt` remains. Otherwise press Enter to cancel and stop. After successful discard:
+
+```bash
+pvisor rm edit && ls -A stage-demo
+```
+
+Only `result.txt` should remain. With multiple staged binds, [review each mount separately](../reference/cli.md#container-staged-binds). Continue to [cloud workers](#next-steps) or try a local script below.
+
+## Review a local script's edits {#agent-style}
 
 Use your local shell to create two candidate files and hand only the greeting back to the original directory. You are done when `hello.txt` is in the original directory and `scratch.txt` has been discarded. No model account, VM image, or running Daemon is needed. Run the steps in order in the same terminal and directory.
 
@@ -83,14 +120,17 @@ Use your local shell to create two candidate files and hand only the greeting ba
 
 This demo requires Linux x86_64 with FUSE and user namespaces. Follow the [Host staging prerequisites](installation.md#local-prerequisites). On Apple Silicon macOS, use a [VM workspace](../guides/executors/vm.md) instead.
 
-If you installed the CLI with pip, activate the virtual environment you used. With the dedicated environment in the installation guide, run:
+Use an interactive terminal (both input and output) and the same CLI throughout.
+Check Host prerequisites before starting:
 
 ```bash
-source ~/.venvs/pvisor/bin/activate
-pvisor --version
+pvisor doctor
 ```
 
-You should see a version number. Skip `source` for Homebrew or native packages. If the command is missing, follow the [installation checks](installation.md#verify-installation) before continuing.
+Look for `Host checks passed` in the [report](../reference/cli.md#doctor).
+This is a preflight, not a test run. VM firmware is not required. If `doctor`
+is missing, [check your build](installation.md#verify-installation); the `v0.4.0`
+tag lacks `@host`. Run one block at a time and stop on errors or unexpected output.
 
 <a id="prepare-demo"></a>
 
@@ -99,25 +139,25 @@ You should see a version number. Skip `source` for Homebrew or native packages. 
 Open a terminal where you want to keep the demo files and create an empty directory:
 
 ```bash
-mkdir pvisor-demo
-cd pvisor-demo
-pwd
+mkdir pvisor-demo && cd pvisor-demo && pwd
 ```
 
-Run the remaining commands here. If the directory exists, choose a new name so files from an earlier run do not affect the result. You do not need to clone pVisor or initialize Git.
+Note the project path for the preview and stay here. Start in the common parent
+of all files you want staged, not a subdirectory. If the directory exists,
+choose a new name. No Git repository is needed.
 
 ### 2. Create files in a staged workspace {#run-and-stage}
 
-Run this command:
+Use an unused container name (`edit-demo` here). Check `pvisor ps -a` if unsure.
 
 ```bash
-pvisor run --network none @host sh -c '
+pvisor run --name edit-demo --network none @host sh -c '
   echo "Hello from pVisor" > hello.txt
   echo "Temporary notes" > scratch.txt
 '
 ```
 
-Wait for the terminal prompt. `@host` starts a Host Session with the `spawn --safe` preset. `--network none` denies egress and disables Gateway capture. The program and its arguments follow `@host`. If your release predates `@host`, use `pvisor spawn --safe --executor host --overlaynet-deny-all --gateway-mode off --` before `sh`.
+`@host` stages workspace edits automatically. Its only network mode, `--network none`, blocks external IP traffic and disables Gateway capture. If the name is taken, choose a fresh name and use it throughout.
 
 The command writes to files without printing their contents. Both files should remain staged. Check that neither appeared in the original directory:
 
@@ -131,43 +171,39 @@ Expected output:
 Workspace unchanged
 ```
 
-If this line is absent, stop before applying anything. Check that the staged Session started successfully and that you are in the right directory. For startup failures, see [troubleshooting](#troubleshooting) below.
+If this line is absent, stop before applying anything. Check that the container started successfully and that you are in the right directory. For startup failures, see [troubleshooting](#troubleshooting) below.
 
 ### 3. Review the staged changes {#review-changes}
 
-Check the Session status and file diff:
+Stop other writers and keep them stopped through cleanup. Review by name:
 
 ```bash
-pvisor status last
-pvisor review last --diff
+pvisor review edit-demo --diff
 ```
 
-`status` should show a stopped task. `review` should list two additions, `hello.txt` and `scratch.txt`, containing `Hello from pVisor` and `Temporary notes`. Identities, paths, and timestamps vary between runs.
-
-`last` selects the most recently registered Session for this workspace. Do not start another Session here until you finish the tutorial, because `last` would then select the new task. Use explicit [Session identities](../reference/sessions.md) for parallel work.
-
-You can also read a file in the task's read-only view:
-
-```bash
-pvisor inspect --files last -- cat hello.txt
-```
-
-Expect `Hello from pVisor`. You can read the file inside the Session. In the original directory, `cat hello.txt` should still report a missing file.
-
-Preview the selection before writing to the original directory:
-
-```bash
-pvisor apply last --path hello.txt --dry-run --diff
-```
-
-The preview should contain only `hello.txt` and leave both files staged.
+Check for exactly two additions: `hello.txt` containing `Hello from pVisor`
+and `scratch.txt` containing `Temporary notes`. Stop if either diff is missing
+or incomplete, or if there are other changes.
 
 ### 4. Apply one file {#apply-changes}
 
-Keep the greeting and leave the temporary notes out. Accept only `hello.txt`:
+Open the picker. Keep `--interactive`: `--path` alone can write without prompting.
 
 ```bash
-pvisor apply last --path hello.txt
+pvisor apply edit-demo --interactive --path hello.txt
+```
+
+Only `hello.txt` should be checked. Press `d` to preview the selected diff.
+In the picker, `a` selects all. **Only in the preview**, press `y` if the
+project target matches `pwd` and the only change adds the exact greeting
+to `hello.txt`. If anything differs, is blocked or refreshes, press `q`
+and stop. Review again before making a new decision.
+
+If apply fails, preserve the stage. For conflicts or a recovery warning, follow
+[failure handling](../reference/cli.md#apply-results) before retrying or dropping.
+After success, verify the original directory:
+
+```bash
 cat hello.txt
 test ! -e scratch.txt && echo 'scratch.txt: absent'
 ```
@@ -179,44 +215,96 @@ Hello from pVisor
 scratch.txt: absent
 ```
 
-`hello.txt` is now in the original directory; `scratch.txt` remains an unaccepted candidate. Stop other processes that might write the same files before applying. If an original file conflicts, `apply` refuses to overwrite it. Keep the stage and follow [conflict handling](../guides/review-apply.md) before deciding what to do.
+`hello.txt` is now in the original directory; `scratch.txt` remains staged.
+The first review ID is now stale.
 
 ### 5. Discard the remaining change {#discard-changes}
 
-Once you are sure you do not need the temporary notes, discard the remaining candidate:
+Review the remaining changes:
 
 ```bash
-pvisor drop last
+pvisor review edit-demo --diff
+```
+
+Expect only `scratch.txt` with `Temporary notes`. For a complete path list
+without file contents or logs, use `pvisor review edit-demo --files`.
+To discard **all** remaining changes, keep `-i` for confirmation:
+
+```bash
+pvisor drop -i edit-demo
+```
+
+Check the project root, `scratch.txt` and `0 environment; 0 unclassified`.
+Type `y` and press Enter to discard, or press Enter alone to cancel.
+The prompt checks its own inventory again before discarding. If anything
+differs or the check fails, stop and review again. Do not retry without `-i`.
+
+Only after drop succeeds, release the name and verify the project:
+
+```bash
+pvisor rm edit-demo
 cat hello.txt
 test ! -e scratch.txt && echo 'scratch.txt: absent'
 ```
 
-Expect the same two lines again. `drop` leaves the accepted `hello.txt` in place.
+Expect the same two lines again. `drop` discards pending changes and `rm` releases the container name. Both leave the accepted `hello.txt` in place.
 
 ### What happened? {#what-happened}
 
-| Operation | Files in the Session | Files in the original directory |
+| Operation | Staged files | Files in the original directory |
 | --- | --- | --- |
 | `run @host` completes | Both files are candidates | Neither file exists |
-| `apply --path hello.txt` completes | Temporary notes still await a decision | Only `hello.txt` |
+| `apply --interactive --path hello.txt` completes | Temporary notes still await a decision | Only `hello.txt` |
 | `drop` completes | Remaining candidates discarded | Still only `hello.txt` |
 
-File staging controls acceptance of file changes. `drop` does not undo accepted files or external API calls. Network and read restrictions depend on the executor and installed controls; see [security boundaries](../security/index.md).
+`Workspace unchanged` verifies writeback only. A script can still read files such as `.env` under a [warn rule](../guides/policies/files.md). `drop` cannot undo accepted files or external effects such as API calls in a networked run.
 
 ### Troubleshooting {#troubleshooting}
 
 | Symptom | Check and next action |
 | --- | --- |
+| `--rm` rejected or name already in use | `@host` keeps edits for review. Choose a fresh name or find the existing ID with `pvisor ps -a --no-trunc`. Review the stopped task by ID, resolve all staged edits, then `pvisor rm ID`. Exporting alone does not clear them. |
+| `frontend foreground process group` | Run the picker in a foreground terminal. A PTY alone is insufficient. For a CI command needing no input, omit `-it` and redirect stdin from `/dev/null`. |
+| `unsafe owner executable ancestor` | Check the executable path, owner UID and mode in the error. Check UID mappings in managed runners or use a trusted installation directory. Do not relax shared directory permissions. No new workload or logs exist at this point. |
+| `recovery_required` or missing review ID | Stop writes, keep the stage and target, and use `pvisor review edit-demo --history`. A successful preview is not a guarantee of write permissions. |
 | `pvisor: command not found` | Activate the installation environment or put the native package's `bin` on `PATH`; see [installation checks](installation.md#verify-installation). |
 | FUSE or mount failure | Check the Linux device and mount helper under [platform setup](installation.md#local-prerequisites). |
 | `setgroups`, `uid_map`, or user namespace permission error | Check system user namespace and AppArmor policies; see the [Host executor](../guides/executors/host.md). |
-| `last` is missing or selects another task | Return to the launch directory and use the recorded Session identity; see [Sessions and storage](../reference/sessions.md). |
-| `apply` refuses to run | Check that the Session stopped, then inspect conflicts or incomplete records; see [review and apply](../guides/review-apply.md). |
+| Container name collides with a local path | Use `pvisor ps -a --no-trunc` to find the [full container ID](../reference/sessions.md) and use it instead of the name. |
+| `apply` refuses to run | Check that the container stopped, then inspect conflicts or incomplete records; see [review and apply](../guides/review-apply.md). |
 
-`@host` refuses to start if required controls cannot be installed. Do not substitute plain `spawn`: ordinary Host Sessions write directly to the original workspace by default.
+`@host` refuses to start if required controls cannot be installed. Do not substitute plain `spawn`: it writes directly to the original workspace on the host by default.
+
+### Optional: split preview and approval {#automation}
+
+For unattended jobs, use the [Bash and jq handoff](../guides/ci.md#unattended)
+with a separate approval gate. The following variant uses a human at the terminal.
+
+For a **new run**, replace step 4 with these Bash commands only if
+`pvisor apply --help` lists `--reviewed` and `--approved`. In step 3 use
+`pvisor review edit-demo --details --diff` to see the pinned commands. After
+checking that diff, use the ID following `--reviewed` in the `apply` suggestion as `REVIEW_ID`.
+Stop if the ID is missing. Preview without writing:
+
+```bash
+pvisor apply edit-demo --reviewed "${REVIEW_ID:?}" --path hello.txt --dry-run --diff
+```
+
+Only after a successful preview matching the project, path and greeting
+above, copy its **Selection ID** and execute the same selection:
+
+```bash
+read -r -p 'Selection ID: ' APPROVAL_ID
+pvisor apply edit-demo --approved "${APPROVAL_ID:?}" --path hello.txt
+```
+
+On rejection or failure, stop and preserve the stage. Never remove `--approved`
+or refresh the ID automatically. [Resolve any recovery warning](../reference/cli.md#apply-results)
+and review again before retrying. On success, verify the project as in
+[step 4](#apply-changes), then [review the remainder](#discard-changes) separately.
 
 ## Next steps {#next-steps}
 
-After the offline demo, [connect the agent or script you already use](../guides/agents/index.md). Try one small task in your own project: review the diff, then apply the files you want or discard the stage. Use the [review and apply guide](../guides/review-apply.md) if you need to handle conflicts.
-
-If you started with containers, try the [VM tool execution example](infrastructure.md) to collect structured results in a caller script. Look up flags, Session selection, and storage rules in the [CLI reference](../reference/cli.md).
+- [Run agent tools in a VM](infrastructure.md) and return results to an evaluator or CI worker.
+- [Connect a coding agent](../guides/agents/index.md) and [handle conflicting edits](../guides/review-apply.md).
+- [Run services together with experimental Compose](../reference/cli.md#compose) or [compare execution modes](../guides/executors/index.md) before exposing host tools.

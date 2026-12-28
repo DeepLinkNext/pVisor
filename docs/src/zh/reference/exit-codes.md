@@ -17,18 +17,19 @@
 | 其他参数解析错误 | 通常返回 2。Unix 上的 `run` 和 `container run` 返回 125 |
 | `status` / `apply` / `drop` / `kill --session` 成功 | 返回 0 |
 | apply 在预检或计划校验中返回 `blocked` | 返回 3；重试前检查阻断原因 |
+| `apply --require-changes` 没有匹配改动 | 返回 3，包括 `--dry-run`；不写回 |
 | 退出交互式 apply 选择器 | 返回 130 |
 | 上述命令发生运行或服务错误 | 返回 1；检查 stderr 和保留的恢复证据 |
 | `inspect --files` 中的命令结束 | 返回该检查命令的退出码 |
 | 伴随工具 | 派发保留其退出码；replay 成功与质量还要查看结果协议 |
 
-apply 区分计划被阻断（3）与执行或服务错误（1）。Session 未找到与 UnsupportedPolicy 仍和其他错误共用退出码 1。工作负载自身也可能返回这些数字，应结合具体命令和诊断决定是否重试。
+apply 区分计划被阻断（3）与执行或服务错误（1）。任务未找到与 UnsupportedPolicy 仍和其他错误共用退出码 1。工作负载自身也可能返回这些数字，应结合具体命令和诊断决定是否重试。
 
 ## Daemon 进程与 API 错误 {#daemon}
 
 独立 `pvisor daemon` 的 `protocol` 成功或服务正常停止返回 0；未知选项返回 125，其他参数解析错误返回 2；启动/运行错误在 stderr 报告并返回 1。这些是服务进程状态，不是沙箱工作负载退出码。安装 companion 后，伴随派发保留其退出码。
 
-生命周期客户端应检查 HTTP status、`{code, message}` 与 `X-Request-ID`。创建返回 202 JSON；pause/resume 返回 202 空响应体；确认删除返回 204。这些都不证明工作负载命令成功。命令结果来自 prepared image 的真实 execd 数据面，不是原生 Session Run Bundle 或已退役 Cluster 的聚合结果。不支持的创建选项会被拒绝，不会静默生效。见 [daemon 运维](../guides/daemon/index.md#operations)。
+生命周期客户端应检查 HTTP status、`{code, message}` 与 `X-Request-ID`。创建返回 202 JSON；pause/resume 返回 202 空响应体；确认删除返回 204。这些都不证明工作负载命令成功。命令结果来自 prepared image 的真实 execd 数据面，不是原生任务 Run Bundle 或已退役 Cluster 的聚合结果。不支持的创建选项会被拒绝，不会静默生效。见 [daemon 运维](../guides/daemon/index.md#operations)。
 
 ## 在自动化里判断
 
@@ -64,6 +65,6 @@ printf 'run=%s review=%s\n' "$run_code" "$review_code"
 | `deadline_exceeded` | 任务超过实际经过时间限制；检查进度与保留文件 |
 | `infrastructure` | sandbox 设置或 I/O 等执行基础设施失败；检查诊断 |
 
-解析错误和准入前失败可能发生在 `run.failure` 或 Bundle 生成之前。找不到 Session 和管理命令错误通过诊断与退出码 1 报告，不会伪装成任务失败。apply 的预检或计划阻断返回 3；执行或服务失败返回 1，可能需要调和已经部分写入的目标。`UnsupportedPolicy` 诊断表示能力请求被拒绝；普通 execution checkpoint/suspend 请求使用 `CAPABILITY_UNSUPPORTED`。不要把这些情况评分为模型回答失败。
+解析错误和准入前失败可能发生在 `run.failure` 或 Bundle 生成之前。找不到任务和管理命令错误通过诊断与退出码 1 报告，不会伪装成任务失败。apply 的预检或计划阻断返回 3；执行或服务失败返回 1，可能需要调和已经部分写入的目标。`UnsupportedPolicy` 诊断表示能力请求被拒绝；普通 execution checkpoint/suspend 请求使用 `CAPABILITY_UNSUPPORTED`。不要把这些情况评分为模型回答失败。
 
 可下载的[非零退出样例](../assets/examples/json/failed-run.json) 记录 `state = "failed"`、`exit_code = 7`、`failure.kind = "process_exit"`。[超时样例](../assets/examples/json/timeout-run.json) 记录 `state = "failed"`，省略 `exit_code`，`failure.kind = "deadline_exceeded"`，CLI 返回 1。两者都保留了暂存的候选文件。[采集来源](../assets/examples/json/provenance.json) 包含命令与实际退出码。

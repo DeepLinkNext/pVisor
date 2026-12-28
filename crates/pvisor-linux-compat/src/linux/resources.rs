@@ -3,6 +3,7 @@
 use super::{support::*, *};
 use std::{
     fs::File,
+    io::Seek,
     mem,
     os::{
         fd::AsRawFd,
@@ -42,10 +43,8 @@ pub(super) fn register(s: &mut Suite) {
     );
     s.contract("syscall/setrlimit/nproc-zombie", Scope::Portable, || {
         set_limit()?;
-        zombie(|| {
-            reject_fork()?;
-            Ok(())
-        })?;
+        zombie(reject_fork)?;
+        ensure!(wait(child(|| Ok(()))?, 0)? == 0);
         busy(|_| reject_fork())
     });
     s.contract("cgroupfs/pids/thread-migration", Scope::Portable, tasks);
@@ -321,10 +320,17 @@ fn capacity() -> Result<()> {
     ensure!(allocate(&a, 0, 0, 3 * p).unwrap_err().raw_os_error() == Some(libc::ENOSPC));
     ensure!(free(&b)? == 2);
     blocks(&a, 0, 1)?;
-    ensure!(a.write(&vec![0; 3 * page()])? == 2 * page());
+    let payload = vec![0xa5; 3 * page()];
+    ensure!(a.write(&payload)? == 2 * page());
     ensure!(free(&a)? == 0);
     blocks(&a, 2 * p, 3)?;
+    ensure!(a.stream_position()? == 2 * p);
     ensure!(a.write(b"a").unwrap_err().raw_os_error() == Some(libc::ENOSPC));
+    ensure!(a.stream_position()? == 2 * p);
+    blocks(&a, 2 * p, 3)?;
+    let mut data = vec![0; 2 * page()];
+    a.read_exact_at(&mut data, 0)?;
+    ensure!(data == payload[..data.len()], "short write lost its prefix");
     let pid = child(|| {
         b.set_len(2 * p)?;
         // SAFETY: this child intentionally faults a valid page on a full mount.

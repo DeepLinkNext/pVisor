@@ -18,7 +18,7 @@ function preview(plan = base, options = {}) {
   return presentApplyPreview({
     project: "/project", selector: input.selector, exit_code: 0, interrupted: false, signal: null,
     truncated: false, stderr: "", stdout: JSON.stringify(plan), ...options,
-  }, input, diff);
+  }, input, { diff });
 }
 
 test("readable apply summary separates requested/selected/dependencies/remaining and selected diff", () => {
@@ -55,6 +55,7 @@ test("malformed, foreign, interrupted or truncated previews cannot authorize app
     preview(base, { stdout: "not json" }),
     preview(base, { interrupted: true }),
     preview(base, { truncated: true }),
+    ...[undefined, null, "", " ", "bad\0token", 1].map((plan) => preview({ ...base, plan })),
     preview({ ...base, schema_version: 2 }),
     preview({ ...base, scope: { kind: "rootfs", target: "/" } }),
     preview({ ...base, source: { ...base.source, stage: "/foreign/stage" } }),
@@ -69,7 +70,7 @@ test("summary bounds long inventories and diffs without hiding that display is i
   const selected = Array.from({ length: 100 }, (_, i) => ({ path: `file-${i}`, kind: "added" }));
   const shown = presentApplyPreview({
     project: "/project", exit_code: 0, stdout: JSON.stringify({ ...base, selected }),
-  }, input, "+line\n".repeat(10_000));
+  }, input, { diff: "+line\n".repeat(10_000) });
   assert.match(shown.summary, /80 more changes/);
   assert.match(shown.summary, /\[truncated\]/);
   assert.ok(Buffer.byteLength(shown.summary) < 25 * 1024);

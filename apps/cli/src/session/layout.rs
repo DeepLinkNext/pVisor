@@ -4,6 +4,8 @@ use anyhow::Context;
 use pvisor::{
     OverlayFsCommit, OverlayFsSettings, OverlayHint, RunConfig, RunExecutorKind, default_run_home,
 };
+use pvisor_journal::api::{DurableFiles, Persistence};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub(super) fn resolve_layout(
@@ -64,6 +66,37 @@ pub(super) fn resolve_layout(
     Ok(())
 }
 
+pub(super) fn check_new_result_file(path: &Path) -> anyhow::Result<()> {
+    use std::io::ErrorKind;
+    match path.symlink_metadata() {
+        Ok(_) => anyhow::bail!(
+            "--result-file {} already exists; choose a new path",
+            path.display()
+        ),
+        // A blocked parent remains a post-completion publication error.
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(())
+        }
+        Err(error) => Err(error).with_context(|| format!("check --result-file {}", path.display())),
+    }
+}
+
+pub(super) fn publish_result_file(
+    path: &Path,
+    value: &impl serde::Serialize,
+) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    Persistence::create_dir_all_durable(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(&serde_json::to_vec_pretty(value)?)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path).map_err(|error| error.error)?;
+    Persistence::sync_directory(parent)
+}
+
 /// Session storage is opaque: optional frontend exports must not write into it.
 /// `storage` is already canonical. Resolve ordinary aliases without creating the
 /// export path; this is admission, not a reservation against concurrent rebinding.
@@ -95,7 +128,7 @@ pub(super) fn validate_result_file_destination(path: &Path, storage: &Path) -> a
     destination.extend(suffix.into_iter().rev());
     anyhow::ensure!(
         !destination.starts_with(storage),
-        "--result-file must be outside Session storage: {} is inside {}",
+        "--result-file must be outside task storage: {} is inside {}",
         path.display(),
         storage.display()
     );
@@ -127,10 +160,10 @@ pub(super) fn resolve_execution_workspace(
 
 pub(super) fn resolve_run_storage(storage: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(storage)
-        .with_context(|| format!("create pVisor Session storage {}", storage.display()))?;
+        .with_context(|| format!("create pVisor task storage {}", storage.display()))?;
     storage
         .canonicalize()
-        .with_context(|| format!("resolve pVisor Session storage {}", storage.display()))
+        .with_context(|| format!("resolve pVisor task storage {}", storage.display()))
 }
 
 pub(super) fn default_storage(lower_dirs: &[PathBuf], run_id: &str) -> anyhow::Result<PathBuf> {
@@ -494,7 +527,7 @@ mod tests {
                 validate_result_file_destination(&storage.join("run-bundle.json"), &storage)
                     .unwrap_err()
                     .to_string()
-                    .contains("--result-file must be outside Session storage")
+                    .contains("--result-file must be outside task storage")
             );
             validate_result_file_destination(
                 &root.join("runs/run-implicit2/result.json"),
@@ -570,7 +603,7 @@ mod tests {
                 validate_result_file_destination(&path, &storage)
                     .unwrap_err()
                     .to_string()
-                    .contains("--result-file must be outside Session storage")
+                    .contains("--result-file must be outside task storage")
             );
         }
         for path in [

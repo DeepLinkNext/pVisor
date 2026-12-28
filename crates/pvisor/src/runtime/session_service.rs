@@ -39,12 +39,14 @@ pub use managed::{PreparedSession, SessionRun};
 mod restored;
 mod workspace;
 pub use effects::{DropRequest, MutationOutcome, MutationResponse};
-pub use views::{ReviewContext, ReviewRequest, ReviewResponse, ReviewUnavailable};
+pub use views::{
+    ApplyBatch, ApplyHistory, ReviewContext, ReviewRequest, ReviewResponse, ReviewUnavailable,
+};
 pub(crate) mod status;
 pub use status::{
-    DeniedSample, ExecutionSummary, FilesystemActivity, FilesystemSummary, LifecycleStatus,
-    NetworkActivity, ObservationSource, StatusExecution, StatusOverlay, StatusRequest,
-    StatusResponse, StatusRun,
+    ApplySummary, DeniedSample, ExecutionSummary, FilesystemActivity, FilesystemSummary,
+    LifecycleStatus, NetworkActivity, ObservationSource, StatusExecution, StatusOverlay,
+    StatusRequest, StatusResponse, StatusRun,
 };
 pub use workspace::{
     WorkspaceCreateRequest, WorkspaceCreateResponse, WorkspaceDeleteRequest, WorkspaceGcRequest,

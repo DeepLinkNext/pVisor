@@ -3,14 +3,12 @@
 #[path = "../../tests/daemon/api_contract.rs"]
 mod api_contract;
 mod cache_component;
-mod catalog;
-pub(crate) mod contracts;
+mod contracts;
 mod image_maintenance;
 mod memory_pool;
 mod native;
-mod prepared_image;
 mod pressure;
-mod registries;
+mod previous;
 mod runtime;
 mod sandbox;
 mod user_service;
@@ -22,12 +20,13 @@ use clap::Subcommand;
 use std::{net::SocketAddr, path::PathBuf};
 
 use crate::cli::COMMAND_HELP;
-const DEFAULT_IMAGES: &str = ".pvisor/images";
 
 #[derive(Debug, clap::Args)]
 #[command(
     version,
-    about = "pVisor shared services: image cache, memory pool and VM sandboxes"
+    about = "pVisor shared services: image cache, memory pool and VM sandboxes",
+    after_help = "Select services together at startup. Check their endpoints with status.
+Stop and restart to change services. Detached memory pools and live VMs survive stop."
 )]
 pub(crate) struct Args {
     #[command(subcommand)]
@@ -41,51 +40,28 @@ pub(crate) struct Args {
     help_template = COMMAND_HELP
 )]
 enum Command {
-    /// Schedule enrolled OCI executions.
-    PressureServe {
-        /// Fresh private state directory, retained on uncertainty.
-        #[arg(long)]
-        state: PathBuf,
-        /// Frozen contracts::PressureConfig JSON; reads existing cgroup v2 counters.
-        #[arg(long)]
-        config: PathBuf,
-    },
-    /// Send a JSON request to the local pressure scheduler.
-    PressureRequest {
-        #[arg(long)]
-        socket: PathBuf,
-        #[arg(long)]
-        request: PathBuf,
-    },
-    /// Start or reuse a background daemon for the current user.
+    /// Start or reuse a background service instance for this user.
     Start {
         #[command(flatten)]
-        options: user_service::StartOptions,
+        options: Box<user_service::StartOptions>,
     },
-    /// Show daemon status as JSON without starting it.
+    /// Show the running instance and enabled services as JSON.
     Status {
         #[command(flatten)]
         location: user_service::Location,
     },
-    /// Stop the manager and keep the pool and live VMs.
+    /// Stop the instance and its servers, retaining the memory pool and live VMs.
     Stop {
         #[command(flatten)]
         location: user_service::Location,
     },
     #[command(hide = true)]
-    UserService {
-        #[command(flatten)]
-        options: user_service::StartOptions,
-    },
+    UserService,
     #[command(hide = true)]
     ResolveMemoryPool {
         #[command(flatten)]
         location: user_service::Location,
     },
-    /// Prepare a native template or an upstream service image.
-    PrepareImage(prepared_image::PrepareImage),
-    /// Manage pVisor V2 image registries in priority order.
-    Registry(registries::Registry),
     #[command(hide = true)]
     CacheWorker {
         #[arg(long)]
@@ -93,10 +69,6 @@ enum Command {
         #[arg(long)]
         image_store: Option<PathBuf>,
     },
-    /// Run the selected services in the foreground.
-    Serve(Serve),
-    /// Show the protocol baseline.
-    Protocol,
     #[command(hide = true)]
     MemoryPool {
         #[arg(long)]
@@ -109,95 +81,127 @@ enum Command {
     },
 }
 
-#[derive(Debug, clap::Args)]
-#[command(group(clap::ArgGroup::new("state_service").args(["sandbox", "memory_pool"]).multiple(true)))]
-struct Serve {
-    /// Enable the cache component (disabled by default).
-    #[arg(long)]
+#[derive(Clone, Debug, clap::Args, serde::Serialize, serde::Deserialize)]
+struct Services {
+    /// Serve the image cache on a Unix socket or authenticated loopback TCP.
+    #[arg(long = "cache-server", help_heading = "Services")]
     cache: bool,
     /// Cache endpoint; defaults to PVISOR_CACHE_LOCATION / PVISOR_CACHE_SERVER.
-    #[arg(long, requires = "cache")]
+    #[arg(long, requires = "cache", help_heading = "Cache server")]
     cache_listen: Option<String>,
     /// Cache OCI staging directory; defaults to PVISOR_IMAGE_STORE.
-    #[arg(long, requires = "cache")]
+    #[arg(long, requires = "cache", help_heading = "Cache server")]
     cache_image_store: Option<PathBuf>,
-    /// Enable the sandbox lifecycle API.
-    #[arg(long, requires = "cgroup_root")]
+    /// Serve the OpenSandbox/E2B API (Linux x86-64, KVM and delegated cgroup v2).
+    #[arg(
+        long = "sandbox-server",
+        requires_all = ["cgroup_root", "sandbox_image"],
+        help_heading = "Services"
+    )]
     sandbox: bool,
-    #[arg(long, default_value = "127.0.0.1:8080", requires = "sandbox")]
+    #[arg(
+        long,
+        default_value = "127.0.0.1:8080",
+        requires = "sandbox",
+        help_heading = "Sandbox server"
+    )]
     listen: SocketAddr,
     /// Explicitly allow plaintext non-loopback serving; prefer a TLS proxy on loopback.
-    #[arg(long, requires = "sandbox")]
+    #[arg(long, requires = "sandbox", help_heading = "Sandbox server")]
     allow_insecure_listen: bool,
     /// Externally reachable host:port, without scheme/path. Required behind a proxy.
-    #[arg(long, requires = "sandbox")]
+    #[arg(long, requires = "sandbox", help_heading = "Sandbox server")]
     public_endpoint: Option<String>,
-    /// Private persistent state. Keep the absolute path short for Unix control sockets.
-    #[arg(long, default_value = ".pvisor/daemon", requires = "state_service")]
-    state: PathBuf,
-    /// Image repository; defaults to .pvisor/images, as in prepare-image.
-    #[arg(long, requires = "sandbox")]
-    images_dir: Option<PathBuf>,
-    /// Soft target for the prepared image store; unreferenced data is
-    /// reclaimed automatically and referenced data is never removed.
-    #[arg(long, requires = "sandbox")]
+    /// Required for new sandbox deployments. Repeat for more images. Use NAME=IMAGE
+    /// for registry paths or aliases. No registry pull or implicit host access.
+    #[arg(
+        long,
+        requires = "sandbox",
+        value_name = "[NAME=]IMAGE",
+        help_heading = "Sandbox server"
+    )]
+    sandbox_image: Vec<String>,
+    /// Per-sandbox E2B CPU quota for allowed images (default 1000 millicores).
+    #[arg(long, requires = "sandbox_image", help_heading = "Sandbox server")]
+    e2b_cpu_millis: Option<u64>,
+    /// Per-sandbox E2B memory for allowed images (default 512 MiB).
+    #[arg(long, requires = "sandbox_image", help_heading = "Sandbox server")]
+    e2b_memory_mib: Option<u64>,
+    /// Opt in to periodic shared image pruning with this soft storage target.
+    #[arg(long, requires = "sandbox", help_heading = "Sandbox server")]
     images_max_bytes: Option<u64>,
     /// Existing delegated cgroup v2 subtree for per-sandbox process-tree limits.
-    #[arg(long, requires = "sandbox")]
+    #[arg(long, requires = "sandbox", help_heading = "Sandbox server")]
     cgroup_root: Option<PathBuf>,
-    #[arg(long, default_value_t = 32, requires = "sandbox")]
+    #[arg(
+        long,
+        default_value_t = 32,
+        requires = "sandbox",
+        help_heading = "Sandbox server"
+    )]
     max_sandboxes: usize,
     /// Total admitted CPU quota, in thousandths of one CPU. No implicit overcommit.
-    #[arg(long, default_value_t = 4000, requires = "sandbox")]
+    #[arg(
+        long,
+        default_value_t = 4000,
+        requires = "sandbox",
+        help_heading = "Sandbox server"
+    )]
     cpu_millis: u64,
     /// Admitted hard limits include each sandbox's supervisor and VM process tree.
-    #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024, requires = "sandbox")]
+    #[arg(long, default_value_t = 8 * 1024 * 1024 * 1024, requires = "sandbox", help_heading = "Sandbox server")]
     memory_bytes: u64,
-    #[arg(long, default_value_t = 86400, requires = "sandbox")]
+    #[arg(
+        long,
+        default_value_t = 86400,
+        requires = "sandbox",
+        help_heading = "Sandbox server"
+    )]
     max_timeout_seconds: u64,
     /// Enable the daemon-owned experimental shared cold-page pool.
-    #[arg(long)]
+    #[arg(long, help_heading = "Services")]
     memory_pool: bool,
-    /// Linux physical sharing, or compression/deduplication (also macOS HVF).
-    #[arg(long, value_enum, requires = "memory_pool")]
+    /// Require this mode. Omit to reuse saved settings or use platform defaults for a new pool.
+    #[arg(
+        long,
+        value_enum,
+        requires = "memory_pool",
+        help_heading = "Memory pool"
+    )]
     memory_pool_mode: Option<contracts::PoolMode>,
-    /// Keep one parked VM per resource class (e.g. 4cx256M); repeat for more classes.
-    #[arg(long, requires = "sandbox", value_parser = warm_profile)]
+    /// Internal startup benchmark and SDK restart fixture.
+    #[arg(long, hide = true, requires = "sandbox", value_parser = warm_profile)]
     warm_pool: Vec<contracts::WarmPoolProfile>,
 }
 
 pub(crate) fn dispatch(args: Args) -> anyhow::Result<()> {
     use tokio::runtime::Builder;
     match args.command {
-        Command::Start { options } => user_service::print(&user_service::start(&options)?),
+        Command::Start { options } if options.foreground => {
+            let state = options
+                .location
+                .state
+                .unwrap_or_else(|| ".pvisor/daemon".into());
+            Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(serve(options.services, state, None))
+        }
+        Command::Start { options } => user_service::print(&user_service::start(*options)?),
         Command::Status { location } => user_service::print(&user_service::status(&location)?),
         Command::Stop { location } => user_service::print(&user_service::stop(&location)?),
         Command::ResolveMemoryPool { location } => {
-            let status = user_service::start(&user_service::StartOptions {
-                location,
-                memory_pool: true,
-                memory_pool_mode: None,
-            })?;
+            let status = user_service::start(user_service::StartOptions::pool(location)?)?;
             let pool = status
                 .memory_pool
                 .context("daemon did not provide a memory pool")?;
             user_service::print(&pool.socket)
         }
-        Command::PrepareImage(options) => options.run(),
-        Command::Registry(options) => options.run(),
         Command::CacheWorker {
             listen,
             image_store,
         } => cache_component::worker(listen, image_store),
         Command::MemoryPool { directory } => contracts::PoolConfig::run(&directory),
-        Command::Protocol => {
-            println!(
-                "OpenSandbox {} ({})",
-                contracts::OPENSANDBOX_VERSION,
-                contracts::OPENSANDBOX_COMMIT
-            );
-            Ok(())
-        }
         Command::NativeSupervisor { sandbox_dir } => {
             // Prepare descriptor capacity before Tokio or image workers share the table.
             let _ = pvisor::VmExecutor::prepare_process();
@@ -206,35 +210,22 @@ pub(crate) fn dispatch(args: Args) -> anyhow::Result<()> {
                 .build()?
                 .block_on(NativeRuntime::run_supervisor(&sandbox_dir))
         }
-        Command::UserService { options } => Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(user_service::serve(options)),
-        Command::PressureServe { state, config } => {
-            let config = serde_json::from_slice(&std::fs::read(config)?)?;
+        Command::UserService => {
+            let options = serde_json::from_reader(std::io::stdin().lock())?;
             Builder::new_multi_thread()
                 .enable_all()
                 .build()?
-                .block_on(pressure::serve(state, config))
+                .block_on(user_service::serve(options))
         }
-        Command::PressureRequest { socket, request } => {
-            let request = serde_json::from_slice(&std::fs::read(request)?)?;
-            let reply = Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(pressure::exchange(&socket, &request))?;
-            println!("{}", serde_json::to_string(&reply)?);
-            Ok(())
-        }
-        Command::Serve(options) => Builder::new_multi_thread()
-            .enable_all()
-            .build()?
-            .block_on(serve(options)),
     }
 }
 
-async fn serve(options: Serve) -> anyhow::Result<()> {
-    let Serve {
+async fn serve(
+    options: Services,
+    state: PathBuf,
+    mut manager: Option<user_service::Manager>,
+) -> anyhow::Result<()> {
+    let Services {
         cache,
         cache_listen,
         cache_image_store,
@@ -242,8 +233,9 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
         listen,
         allow_insecure_listen,
         public_endpoint,
-        state,
-        images_dir,
+        sandbox_image,
+        e2b_cpu_millis,
+        e2b_memory_mib,
         images_max_bytes,
         cgroup_root,
         max_sandboxes,
@@ -255,41 +247,16 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
         warm_pool,
     } = options;
     anyhow::ensure!(
-        cache || sandbox || memory_pool,
-        "select at least one service: --cache, --memory-pool or --sandbox"
+        manager.is_some() || cache || sandbox || memory_pool,
+        "select at least one service: --cache-server, --memory-pool or --sandbox-server"
     );
     // Install handlers before publishing readiness or starting workers.
     // A manager stopped immediately after readiness must drain normally.
     let stop = shutdown()?;
     tokio::pin!(stop);
-    #[cfg(target_os = "macos")]
-    anyhow::ensure!(
-        memory_pool_mode != Some(contracts::PoolMode::Physical),
-        "use --memory-pool-mode physical-pages for macOS physical sharing or compressed for cold compression"
-    );
-    let standalone_pool = if memory_pool && !sandbox {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&state)?;
-        let socket = (contracts::PoolConfig {
-            mode: memory_pool_mode.unwrap_or(contracts::PoolConfig::default().mode),
-            ..Default::default()
-        })
-        .ensure_service(&state, &std::env::current_exe()?.canonicalize()?)?;
-        println!(
-            "{}",
-            serde_json::json!({"ready": true, "memory_pool": socket,
-                        "shared_kernel_base": cfg!(all(target_os = "macos", target_arch = "aarch64"))
-                            .then(|| socket.with_file_name("shared-kernel"))})
-        );
-        Some(socket)
-    } else {
-        None
-    };
     // Prepare sandbox resources before starting optional components.
-    let mut image_maintenance_images = None;
+    let mut image_store = None;
+    let mut pool = None;
     let sandbox_service = if sandbox {
         validate_listen(listen, allow_insecure_listen)?;
         anyhow::ensure!(
@@ -304,10 +271,6 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
             !listen.ip().is_unspecified() || public_endpoint.is_some(),
             "wildcard listen requires an explicit public endpoint"
         );
-        let images_dir = images_dir
-            .unwrap_or_else(|| DEFAULT_IMAGES.into())
-            .canonicalize()?;
-        image_maintenance_images = Some(images_dir.clone());
         let cgroup_root = cgroup_root
             .ok_or_else(|| anyhow::anyhow!("sandbox requires --cgroup-root"))?
             .canonicalize()?;
@@ -321,8 +284,17 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
         // Bind first: local port-zero instances publish their actual
         // authority and a bind failure never starts detached services.
         let listener = tokio::net::TcpListener::bind(listen).await?;
+        let e2b_cpu_millis = e2b_cpu_millis.unwrap_or(1000);
+        let e2b_memory_bytes = e2b_memory_mib
+            .unwrap_or(512)
+            .checked_mul(1024 * 1024)
+            .context("E2B memory overflow")?;
+        crate::sandbox_validation::validate_resources(e2b_cpu_millis, e2b_memory_bytes)?;
+        let store = pvisor::docker::Store::discover()?;
         let config = Config {
-            state_dir: state,
+            e2b_cpu_millis,
+            e2b_memory_bytes,
+            state_dir: state.clone(),
             api_key: std::env::var("OPEN_SANDBOX_API_KEY")
                 .ok()
                 .or_else(|| std::env::var("E2B_API_KEY").ok())
@@ -337,28 +309,26 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
             memory_bytes,
             max_timeout_seconds,
         };
-        let daemon = Daemon::open_native(config, warm_pool, move |owner| {
-            let runtime = NativeRuntime::new(NativeRuntimeConfig {
+        let daemon = Daemon::open_native(config, warm_pool, |owner| {
+            let mut runtime = NativeRuntime::new(NativeRuntimeConfig {
                 state_dir: runtime_state.canonicalize()?,
                 owner,
                 cgroup_root,
-                images_dir,
                 executable: executable.clone(),
             })?;
-            let pool = if memory_pool {
-                Some(
-                    (contracts::PoolConfig {
-                        mode: memory_pool_mode.unwrap_or(contracts::PoolConfig::default().mode),
-                        ..Default::default()
-                    })
-                    .ensure_service(&runtime_state.canonicalize()?, &executable)?,
-                )
-            } else {
-                None
-            };
-            Ok(runtime.with_memory_pool(pool))
+            runtime.allow_images(&store, &sandbox_image)?;
+            if memory_pool {
+                let (config, socket) = contracts::PoolConfig::ensure_mode(
+                    &runtime_state.canonicalize()?,
+                    &executable,
+                    memory_pool_mode,
+                )?;
+                pool = Some(user_service::PoolCapability { config, socket });
+            }
+            Ok(runtime.with_memory_pool(pool.as_ref().map(|p| p.socket.clone())))
         })
         .await?;
+        image_store = Some(store);
         Some((daemon, listener))
     } else {
         None
@@ -368,14 +338,42 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
     } else {
         None
     };
+    // A cache failure must not publish readiness or start a standalone RAM owner.
+    if memory_pool && !sandbox {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&state)?;
+        let (config, socket) = contracts::PoolConfig::ensure_mode(
+            &state,
+            &std::env::current_exe()?.canonicalize()?,
+            memory_pool_mode,
+        )?;
+        if manager.is_none() {
+            println!(
+                "{}",
+                serde_json::json!({"ready": true, "memory_pool": socket,
+                    "shared_kernel_base": cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                        .then(|| socket.with_file_name("shared-kernel"))})
+            );
+        }
+        pool = Some(user_service::PoolCapability { config, socket });
+    }
+    let pool_socket = pool.as_ref().map(|p| p.socket.clone());
+    if let Some(manager) = manager.as_mut() {
+        manager.status.memory_pool = pool;
+        manager.status.sandbox_server = sandbox_service
+            .as_ref()
+            .map(|(_, listener)| listener.local_addr())
+            .transpose()?;
+    }
     let cache_endpoint = cache.as_ref().map(|cache| cache.endpoint().to_owned());
-    let image_maintenance = if let (Some((daemon, _)), Some(images_dir)) =
-        (sandbox_service.as_ref(), image_maintenance_images)
-    {
-        Some(daemon.start_image_maintenance(images_dir, images_max_bytes, cache_endpoint)?)
-    } else {
-        None
-    };
+    let image_maintenance = image_store
+        .map(|store| {
+            image_maintenance::start_image_maintenance(store, images_max_bytes, cache_endpoint)
+        })
+        .transpose()?;
     let mut maintenance = sandbox_service
         .as_ref()
         .map(|(daemon, _)| daemon.start_maintenance());
@@ -406,10 +404,11 @@ async fn serve(options: Serve) -> anyhow::Result<()> {
     tokio::pin!(api);
     let (result, api_finished) = tokio::select! {
         _ = &mut stop => (Ok(()), false),
+        result = user_service::control(manager.as_ref()) => (result, false),
         result = &mut api => (result.and_then(|_| Err(anyhow::anyhow!("sandbox service exited unexpectedly"))), true),
         result = wait_maintenance(&mut maintenance) => (result, false),
         result = cache_component::wait(&mut cache) => (result, false),
-        result = wait_pool(standalone_pool) => (result, false),
+        result = wait_pool(pool_socket) => (result, false),
     };
     let _ = api_stop.send(());
     let drained = if api_enabled && !api_finished {
@@ -546,6 +545,13 @@ mod tests {
         args: Args,
     }
     impl Args {
+        fn services(self) -> Services {
+            let Command::Start { options } = self.command else {
+                panic!("expected start")
+            };
+            options.services
+        }
+
         fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
         where
             I: IntoIterator<Item = T>,
@@ -573,8 +579,10 @@ mod tests {
     fn warm_pool_accepts_repeatable_resource_classes_only_for_sandboxes() {
         let args = Args::try_parse_from([
             "pvisor daemon",
-            "serve",
-            "--sandbox",
+            "start",
+            "--sandbox-server",
+            "--sandbox-image",
+            "ubuntu",
             "--cgroup-root",
             "/cg",
             "--warm-pool",
@@ -583,9 +591,7 @@ mod tests {
             "1cx64M",
         ])
         .unwrap();
-        let Command::Serve(Serve { warm_pool, .. }) = args.command else {
-            unreachable!()
-        };
+        let Services { warm_pool, .. } = args.services();
         assert_eq!(
             warm_pool,
             [
@@ -607,8 +613,8 @@ mod tests {
         assert!(
             Args::try_parse_from([
                 "pvisor daemon",
-                "serve",
-                "--cache",
+                "start",
+                "--cache-server",
                 "--warm-pool",
                 "4cx256M",
             ])
@@ -617,8 +623,10 @@ mod tests {
         assert!(
             Args::try_parse_from([
                 "pvisor daemon",
-                "serve",
-                "--sandbox",
+                "start",
+                "--sandbox-server",
+                "--sandbox-image",
+                "ubuntu",
                 "--cgroup-root",
                 "/cg",
                 "--deferred-root",
@@ -632,8 +640,8 @@ mod tests {
         for flag in ["--cluster-secret", "--cluster-key"] {
             let error = Args::try_parse_from([
                 "pvisor daemon",
-                "serve",
-                "--cache",
+                "start",
+                "--cache-server",
                 flag,
                 "canary-cluster-secret",
             ])
@@ -666,8 +674,8 @@ mod tests {
         ] {
             let mut args = vec![
                 "pvisor daemon",
-                "serve",
-                "--sandbox",
+                "start",
+                "--sandbox-server",
                 "--cgroup-root",
                 "/groups",
             ];
@@ -695,8 +703,8 @@ mod tests {
         assert!(
             Args::try_parse_from([
                 "pvisor daemon",
-                "serve",
-                "--cache",
+                "start",
+                "--cache-server",
                 "--allow-insecure-listen"
             ])
             .is_err()
@@ -707,10 +715,10 @@ mod tests {
     fn lifecycle_credentials_are_not_accepted_in_argv() {
         let error = Args::try_parse_from([
             "pvisor daemon",
-            "serve",
-            "--sandbox",
-            "--images-dir",
-            "/images",
+            "start",
+            "--sandbox-server",
+            "--sandbox-image",
+            "ubuntu",
             "--cgroup-root",
             "/groups",
             "--api-key",
@@ -721,7 +729,7 @@ mod tests {
         .to_string();
         assert!(error.contains("--api-key"));
         assert!(!error.contains("canary-lifecycle-secret"));
-        let help = Args::try_parse_from(["pvisor daemon", "serve", "--help"])
+        let help = Args::try_parse_from(["pvisor daemon", "start", "--help"])
             .err()
             .unwrap()
             .to_string();
@@ -730,48 +738,35 @@ mod tests {
 
     #[test]
     fn help_lists_only_public_commands_in_alphabetical_order() {
-        for (args, expected) in [
-            (
-                vec!["pvisor daemon", "--help"],
-                "help prepare-image pressure-request pressure-serve protocol registry serve start status stop",
-            ),
-            (
-                vec!["pvisor daemon", "registry", "--help"],
-                "add help list move remove",
-            ),
-        ] {
-            let error = Args::try_parse_from(args).err().unwrap();
-            assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
-            let help = error.to_string();
-            let (_, commands) = help.split_once("Available Commands:\n").unwrap();
-            let names = commands
-                .lines()
-                .take_while(|line| !line.is_empty())
-                .map(|line| line.split_whitespace().next().unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(names.join(" "), expected);
-        }
+        let args = ["pvisor daemon", "--help"];
+        let expected = "help start status stop";
+        let error = Args::try_parse_from(args).err().unwrap();
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = error.to_string();
+        let (_, commands) = help.split_once("Available Commands:\n").unwrap();
+        let names = commands
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .map(|line| line.split_whitespace().next().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(names.join(" "), expected);
     }
 
     #[test]
-    fn registry_configuration_operations_parse() {
-        for args in [
-            vec!["registry"],
-            vec!["registry", "list"],
-            vec![
-                "registry",
-                "add",
-                "cdn",
-                "https://mirror.example/pvisor",
-                "--download-only",
-            ],
-            vec!["registry", "move", "cdn", "1"],
-            vec!["registry", "remove", "cdn"],
-        ] {
-            let mut command = vec!["pvisor daemon"];
-            command.extend(args);
-            assert!(Args::try_parse_from(command).is_ok());
-        }
+    fn legacy_catalog_options_are_rejected() {
+        assert!(crate::cli::Cli::try_parse_from(["pvisor", "image", "registry", "list"]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "pvisor daemon",
+                "start",
+                "--sandbox-server",
+                "--images-dir",
+                "/images",
+                "--cgroup-root",
+                "/groups"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -799,7 +794,7 @@ mod tests {
             clap::error::ErrorKind::InvalidSubcommand,
         );
         for option in ["--ipfs", "--ipfs-repo"] {
-            let error = Args::try_parse_from(["pvisor daemon", "serve", "--cache", option])
+            let error = Args::try_parse_from(["pvisor daemon", "start", "--cache-server", option])
                 .err()
                 .unwrap();
             assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
@@ -807,18 +802,20 @@ mod tests {
         assert!(
             Args::try_parse_from([
                 "pvisor daemon",
-                "serve",
-                "--sandbox",
+                "start",
+                "--sandbox-server",
                 "--cgroup-root",
                 "/groups"
             ])
-            .is_ok()
+            .is_err()
         );
         assert!(
             Args::try_parse_from([
                 "pvisor daemon",
-                "serve",
-                "--sandbox",
+                "start",
+                "--sandbox-server",
+                "--sandbox-image",
+                "ubuntu",
                 "--cgroup-root",
                 "/groups",
                 "--images-max-bytes",
@@ -829,8 +826,8 @@ mod tests {
         assert!(
             Args::try_parse_from([
                 "pvisor daemon",
-                "serve",
-                "--cache",
+                "start",
+                "--cache-server",
                 "--images-max-bytes",
                 "1048576"
             ])
@@ -839,24 +836,50 @@ mod tests {
     }
 
     #[test]
+    fn local_sandbox_images_require_explicit_service_selection() {
+        for option in ["--sandbox-image", "--e2b-cpu-millis", "--e2b-memory-mib"] {
+            assert!(Args::try_parse_from(["pvisor daemon", "start", option, "512"]).is_err());
+        }
+        let services = Args::try_parse_from([
+            "pvisor daemon",
+            "start",
+            "--sandbox-server",
+            "--cgroup-root",
+            "/group",
+            "--sandbox-image",
+            "agent:v1",
+            "--sandbox-image",
+            "python=team/python:3",
+            "--e2b-cpu-millis",
+            "1500",
+            "--e2b-memory-mib",
+            "768",
+        ])
+        .unwrap()
+        .services();
+        assert_eq!(services.sandbox_image, ["agent:v1", "python=team/python:3"]);
+        assert_eq!(services.e2b_cpu_millis, Some(1500));
+        assert_eq!(services.e2b_memory_mib, Some(768));
+    }
+
+    #[test]
     fn composite_service_selection_and_component_options() {
         assert!(matches!(
-            Args::try_parse_from(["pvisor daemon", "serve", "--cache"])
+            Args::try_parse_from(["pvisor daemon", "start", "--cache-server"])
                 .unwrap()
-                .command,
-            Command::Serve(Serve {
+                .services(),
+            Services {
                 cache: true,
                 sandbox: false,
-                images_dir: None,
                 ..
-            })
+            }
         ));
         assert!(Args::try_parse_from(["pvisor daemon", "cache"]).is_err());
-        assert!(Args::try_parse_from(["pvisor daemon", "serve", "--sandbox"]).is_err());
+        assert!(Args::try_parse_from(["pvisor daemon", "start", "--sandbox-server"]).is_err());
         assert!(
             Args::try_parse_from([
                 "pvisor daemon",
-                "serve",
+                "start",
                 "--cache-listen",
                 "unix:///tmp/cache.sock"
             ])
@@ -865,11 +888,11 @@ mod tests {
         assert!(
             Args::try_parse_from([
                 "pvisor daemon",
-                "serve",
-                "--cache",
-                "--sandbox",
-                "--images-dir",
-                "/images",
+                "start",
+                "--cache-server",
+                "--sandbox-server",
+                "--sandbox-image",
+                "ubuntu",
                 "--cgroup-root",
                 "/groups"
             ])
@@ -880,16 +903,15 @@ mod tests {
     #[test]
     fn sandbox_options_cannot_implicitly_select_or_configure_a_disabled_component() {
         for options in [
-            vec!["--images-dir", "/images", "--cgroup-root", "/groups"],
+            vec!["--sandbox-image", "ubuntu", "--cgroup-root", "/groups"],
             vec!["--listen", "127.0.0.1:8081"],
             vec!["--public-endpoint", "example.test:8080"],
-            vec!["--state", "/state"],
             vec!["--max-sandboxes", "2"],
             vec!["--cpu-millis", "1000"],
             vec!["--memory-bytes", "1073741824"],
             vec!["--max-timeout-seconds", "60"],
         ] {
-            let mut args = vec!["pvisor daemon", "serve", "--cache"];
+            let mut args = vec!["pvisor daemon", "start", "--cache-server"];
             args.extend(options);
             assert!(Args::try_parse_from(&args).is_err(), "{args:?}");
         }
@@ -900,7 +922,7 @@ mod tests {
         assert!(matches!(
             Args::try_parse_from([
                 "pvisor daemon",
-                "serve",
+                "start",
                 "--memory-pool",
                 "--state",
                 "/private/pool",
@@ -908,17 +930,17 @@ mod tests {
                 "compressed"
             ])
             .unwrap()
-            .command,
-            Command::Serve(Serve {
+            .services(),
+            Services {
                 memory_pool: true,
                 sandbox: false,
                 cache: false,
                 memory_pool_mode: Some(PoolMode::Compressed),
                 ..
-            })
+            }
         ));
         assert!(
-            Args::try_parse_from(["pvisor daemon", "serve", "--memory-pool-mode", "compressed"])
+            Args::try_parse_from(["pvisor daemon", "start", "--memory-pool-mode", "compressed"])
                 .is_err()
         );
     }
@@ -927,10 +949,10 @@ mod tests {
     fn compressed_pool_selection_requires_explicit_pool_enablement() {
         let base = [
             "pvisor daemon",
-            "serve",
-            "--sandbox",
-            "--images-dir",
-            "/images",
+            "start",
+            "--sandbox-server",
+            "--sandbox-image",
+            "ubuntu",
             "--cgroup-root",
             "/groups",
         ];
@@ -939,20 +961,20 @@ mod tests {
         assert!(Args::try_parse_from(&args).is_err());
         args.push("--memory-pool");
         assert!(matches!(
-            Args::try_parse_from(&args).unwrap().command,
-            Command::Serve(Serve {
+            Args::try_parse_from(&args).unwrap().services(),
+            Services {
                 memory_pool: true,
                 memory_pool_mode: Some(PoolMode::Compressed),
                 ..
-            })
+            }
         ));
         assert!(matches!(
-            Args::try_parse_from(base).unwrap().command,
-            Command::Serve(Serve {
+            Args::try_parse_from(base).unwrap().services(),
+            Services {
                 memory_pool: false,
                 memory_pool_mode: None,
                 ..
-            })
+            }
         ));
     }
 }

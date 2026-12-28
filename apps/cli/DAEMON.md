@@ -11,10 +11,40 @@ expiration and API access for the single-node OpenSandbox and E2B profiles.
 Peer discovery, work stealing, owner routing, workflow scheduling, migration
 and cross-node recovery are not provided.
 
+## Choose a service
+
+Ordinary containers do not need a central daemon. Select the services for a
+single same-user instance together, then query or stop that instance:
+
+```sh
+pvisor daemon start --cache-server --memory-pool
+pvisor daemon status
+pvisor daemon stop
+```
+
+| `start` option | Purpose | On `stop` |
+| --- | --- | --- |
+| `--cache-server` | Serve image data at `--cache-listen` | Stop the owned cache worker |
+| `--memory-pool` | Share VM pages across local runs, including `run -M` | Retain the detached RAM owner |
+| `--sandbox-server` | Offer the OpenSandbox/E2B profiles with `--cgroup-root` | Drain the API; assigned VM supervisors survive |
+| `--pressure-server --pressure-config FILE` | Schedule explicitly enrolled Linux OCI executions | Refuse while reservations remain; release them through the enrolling owner |
+
+`start` without flags starts only the control endpoint. A repeated start can
+reuse a compatible instance, not add services or replace live settings. Stop
+and restart with the full desired set to change it. Supply the same absolute
+`--state` to all three commands when managing a non-default instance.
+Use `pvisor pull` or `pvisor build` and select local images with `--sandbox-image`.
+The former foreground commands and raw pressure request client are retired.
+Replace `daemon serve` with `daemon start` and select the servers explicitly.
+Unlike the old foreground process, `start` returns after readiness. Use `stop`
+instead of signalling the launching CLI. For a previously separate pressure
+directory, reuse its absolute `--state` and pass the policy as `--pressure-config`.
+Drain active reservations before upgrading; never discard `pressure.json`.
+
 ## Opt-in pressure scheduling for ordinary OCI executions
 
-`pressure-serve` adds a cooperative scheduling endpoint in the daemon. It does
-**not** call `prepare-image`, launch a different runtime, change the OCI catalog,
+`start --pressure-server` adds a cooperative scheduling endpoint in the daemon. It does
+**not** build images, launch a different runtime, change the OCI catalog,
 or choose another RAM backing. Existing OCI creation remains with the caller;
 the scheduler calls the existing authenticated HostVm offload (`file: null`)
 and resume operations on that same live Execution. Unsupported offload remains
@@ -23,7 +53,7 @@ uncompressed backing or another executor.
 
 This is a separately selected **replay/owner integration API**, not automatic
 management of arbitrary `pvisor run` processes, and not an extension of the
-OpenSandbox/E2B prepared-template backend below. Ordinary OCI startup opts in explicitly with `--managed-memory`; see the
+OpenSandbox/E2B service below. Ordinary OCI startup opts in explicitly with `--managed-memory`; see the
 container binding section below. All tools, health checks and file requests for an
 enrolled VM must pass through the trusted owner's scheduling boundary. Direct
 `exec`, automatic guest-idle control and another control authority must not race
@@ -44,10 +74,8 @@ subtree; hard limits and process placement are still the launcher's job):
 ```
 
 ```sh
-pvisor daemon pressure-serve --state /run/user/1000/pv-pressure --config pressure.json
-# JSON requests use api::PressureEnvelope; response announces the instance.
-pvisor daemon pressure-request --socket /run/user/1000/pv-pressure/pressure.sock \
-  --request request.json
+pvisor daemon start --pressure-server --state /run/user/1000/pv-pressure --pressure-config pressure.json
+pvisor daemon status --state /run/user/1000/pv-pressure
 ```
 
 The Linux-only service reads cgroup v2, never changes CPU/memory/swap limits,
@@ -84,7 +112,7 @@ The owner's request sequence is:
    An unbound creation reservation may be released only after its trusted owner
    has fenced/cancelled startup. The scheduler never infers exit from a timeout.
 
-Request schemas and ownership rules are in `api`. Queue timeouts and
+Request schemas are in [pressure/contracts.rs](src/daemon/pressure/contracts.rs). Queue timeouts and
 tool cleanup remain explicit owner decisions; this service neither retries a
 tool nor discards an expired queued request. On a disconnect the request stays
 owned, writeback continues, and no slot is released by dropping the client.
@@ -308,10 +336,12 @@ same `PVISOR_DAEMON_HOME` in client shells to discover an explicit custom instan
 `status` is read-only and fails when unavailable; it never starts a process.
 Status/start JSON reports `protocol`, a fresh manager `instance_id`, and an
 optional `memory_pool` capability with canonical `socket` and fixed `config`.
+Enabled servers report `cache_server` (endpoint), `sandbox_server` (bound
+address) and `pressure_server` (socket, instance and frozen policy).
 Authentication, protocol, malformed-response and readiness failures are errors,
 never an excuse to create a second instance. Manager logs are in `manager.log`.
 
-`start` without `--memory-pool` runs only discovery/control. Capabilities cannot
+`start` without service flags runs only discovery/control. Capabilities cannot
 be added to a running manager: requesting an absent capability fails with an
 instruction to stop/restart the manager. `--memory-pool-mode` requires
 `--memory-pool`; an explicit conflicting mode fails. Omitting the mode reuses
@@ -326,49 +356,47 @@ the existing pool is probed and reused. A stale or unavailable **pool** socket
 still fails closed and is never removed/replaced. Stopping/restarting a manager
 cannot repair lost RAM ownership. State in `/tmp` is not reboot recovery.
 
-This discovery profile currently provides the memory pool. The explicit
-`serve --cache` / `serve --sandbox` deployment commands below retain their
-separate endpoints and state; they do not register a user-discoverable instance.
-
 ## Composite service
 
-`pvisor daemon serve` owns the selected service components. Cache is opt-in:
+Choose one of these alternative configurations for a stopped instance:
 
 ```sh
 # Portable cache service only; no sandbox API key, KVM or cgroup required.
-pvisor daemon serve --cache --cache-listen unix:///tmp/pvisor-cache.sock
+pvisor daemon start --cache-server --cache-listen unix:///tmp/pvisor-cache.sock
 # Shared memory pool only (Apple Silicon macOS or Linux); no sandbox API key.
-pvisor daemon serve --memory-pool --state /tmp/pvisor-pool
+pvisor daemon start --memory-pool --state /tmp/pvisor-pool
 # Sandbox and cache together (OPEN_SANDBOX_API_KEY must be set).
-pvisor daemon serve --sandbox --images-dir /srv/pvi --cgroup-root /sys/fs/cgroup/pvd --cache
+pvisor daemon start --sandbox-server --sandbox-image ubuntu:24.04 --cgroup-root /sys/fs/cgroup/pvd --cache-server
 ```
 
 `--cache-image-store` selects the local image directory shared with Docker
 and VM Sessions (default: user data `pvisor/docker/images`). Published Docker image
 records require a pinned image binding and explicit platform; directory-backed image records
 are rejected and must be recreated in the current format. `--memory-pool` can run independently
-or alongside cache/sandbox serving. `--state` belongs to sandbox or memory-pool
-serving. Select sandbox serving explicitly
-with `--sandbox`; sandbox-specific options require that selection. With no component
-selected, startup fails. Cache-specific options require `--cache`. Cache and sandbox
+or alongside cache/sandbox serving. Sandbox-specific options require
+`--sandbox-server`. Cache-specific options require `--cache-server`. Cache and sandbox
 retain separate endpoints, storage and authentication; the sandbox API key does not
 authorize cache requests.
 
+All pool entry points select the mode under the same startup lock. Omit
+`--memory-pool-mode` to retain the saved mode and budgets; platform defaults
+apply only to new state. A conflicting explicit mode is refused. When combining
+`--cache-server --memory-pool` without `--sandbox-server`, cache readiness precedes
+pool startup and manager endpoint publication. A cache startup failure
+prints no ready record and does not replace or terminate an existing pool.
+
 ## Automatic image maintenance
 
-Sandbox serving owns the prepared image store under `<images-dir>/store`. It runs
-reclamation immediately after startup and every six hours; no timer, cron, or CLI
-call is required. Every `<images-dir>/<name>.json` manifest handle and every image
-handle pinned by a durable sandbox `identity.json` or `preparing.json` is a GC root.
-Replacing or refreshing a template therefore cannot reclaim a revision still used
-by a running or recovering sandbox. Unreferenced revisions, content objects,
-abandoned imports, and stale projections are reclaimed. A malformed manifest or
-sandbox image record pauses that sweep without deleting anything.
+Ordinary images stay in one pool. The daemon holds a shared file lock per
+authorized local revision. Cold and warm launches persist a generation pin
+before giving the VM its workload. `image prune` checks both kinds of pins
+under the pool GC lock. Stopping the API drops only the live leases; VM pins
+survive until cleanup confirms absence. Keep the state and pool together.
+Do not run older pruning binaries that do not understand these pins.
 
-`--images-max-bytes` is a soft target for this store. Reclamation stops at the target
-when possible; referenced data is never deleted to satisfy it, and the metrics
-snapshot reports `over_quota` when the target cannot be met. Without the option the
-store is unbounded but still reclaims unreferenced data.
+`--images-max-bytes` opts into pruning the shared pool on startup and every
+six hours. Without it the daemon only reports usage. Protected roots can leave
+the pool `over_quota`.
 
 The authenticated host endpoint `GET /v1/image-metrics` returns the current snapshot:
 
@@ -379,7 +407,7 @@ curl --fail-with-body -H "OPEN-SANDBOX-API-KEY: ${OPEN_SANDBOX_API_KEY}" \
 
 It reports `pool` (format, revisions, objects, bytes, projection usage), `gc` (run
 counts, failures, duration, reclaimed bytes, removed objects/revisions, quota
-state), and, when `--cache` is enabled, `cache` counters from the cache worker.
+state), and, when `--cache-server` is enabled, `cache` counters from the cache worker.
 The endpoint is authenticated by the same lifecycle key; metrics never include
 credentials. Cache-only serving has no sandbox HTTP listener; use
 `pvisor image stats --endpoint ...` for its counters.
@@ -400,186 +428,26 @@ the existing lock and socket checks allow safe restart without deleting cache da
 Detached native VM supervisors and the optional shared pool retain their existing
 restart contracts; stopping the service manager does not delete live sandboxes.
 
-## Ordered image registries
-
-Configure each local image directory once, then resolve by image name:
-
-```sh
-# Priority is insertion order. A CDN should normally only serve bytes.
-pvisor daemon registry add domestic https://mirror.example/pvisor --download-only
-pvisor daemon registry add origin s3://my-bucket/pvisor
-pvisor daemon registry list
-
-# Publisher: select the destination explicitly.
-pvisor image push python --images-dir .pvisor/images --to s3://my-bucket/pvisor
-
-# Receiver: resolve explicitly; refresh an existing name only explicitly.
-pvisor image pull python --images-dir .pvisor/images
-pvisor image pull python --images-dir .pvisor/images --refresh
-
-pvisor daemon registry move origin 1    # one-based priority
-pvisor daemon registry remove domestic
-```
-
-These commands use `.pvisor/images` by default; `--images-dir` selects another
-local image directory. `.distribution/config/registries.json` is bounded and versioned, not a credential
-store. Updates are locked and atomically replaced; listing does not create
-directories or contact any registry.
-Configuration and per-image locks have separate metadata namespaces: valid image
-names such as `registries`, `catalog` and `node` cannot overwrite settings or
-collide with service-wide locks.
-
-```json
-{
-  "version": 1,
-  "registries": [
-    {"name": "domestic", "location": "https://mirror.example/pvisor", "resolve": false},
-    {"name": "origin", "location": "s3://my-bucket/pvisor", "resolve": true}
-  ]
-}
-```
-
-At most eight distinct S3/HTTP(S) roots are allowed. Names, locations, duplicates,
-unknown fields and configuration versions are validated before saving or network
-access. Omitted `resolve` defaults to true: the registry is explicitly trusted to
-choose executable image versions. Use `--download-only` (`resolve: false`) for a
-CDN which should not have that authority. S3 entries reuse host AWS endpoint,
-region and credentials; per-registry credential profiles are not implemented.
-Never place keys in this JSON or URL queries/userinfo.
-For public clients, use the official **HTTPS** origin as the resolving entry
-instead of S3; the publisher can still use its own S3 entry. Both URLs serve
-the same `refs/` and hash directories. Public readers therefore need no AWS
-credentials and must never receive the publisher's keys.
-
-### Resolve separately from download
-
-1. Existing local names are reused without network access unless `--pull` is
-   explicit. VM creation still uses prepared local manifests; it does not resolve
-   mutable registry names on the guest-read path.
-2. On local miss or pull, query `refs/NAME.json` in order, skipping download-only
-   entries. Missing/unavailable/invalid mappings try the next authorized resolver.
-   The first valid mapping wins, not the newest mapping across all sources.
-   Prefer authoritative origins for resolution when mirror name indexes can lag.
-3. Fix the publication SHA-256. Fetch its authenticated template and preflight
-   root metadata using all configured roots **in download order**, each with
-   that exact SHA appended. If all fail, fail the operation; never re-resolve
-   another source's name to silently change versions.
-4. Persist primary and fallback roots with the image. Normal lazy index, control
-   and file-content reads verify hashes/lengths before accepting a mirror.
-   Offline sources, missing objects, bad Range responses, truncation and corrupt
-   bytes can fail over to the next pinned source. Unverified bytes never enter
-   the verified cache.
-
-A failed pull preserves the old local manifest. Configuration/reordering applies
-to future resolutions/pulls, not existing VM bindings. Existing supervisors keep
-their pinned version and source list. A direct `--from URL` still means one
-explicit source and refuses to overwrite an existing name.
-
-Each mirrored source execution has a five-second network budget including retries,
-with thirty seconds total per mirrored object read or name-resolution stage.
-Sources are lazy-initialized and retained; requests are sequential, not raced.
-Existing admission/byte limits apply. Single-source bindings retain their
-original deadlines. There is no fastest-source selection or circuit breaker.
-
-### Registry layout and publication
-
-```text
-refs/NAME.json                     {"version":1,"publication":"<64 lowercase hex>"}
-<publication-sha256>/image.json    authenticated portable template
-<publication-sha256>/format.json
-<publication-sha256>/meta/...
-<publication-sha256>/data/...
-```
-
-The publisher uploads the complete immutable bundle, then conditionally commits
-the name reference using its observed version token. Lost acknowledgements are
-read back; concurrent different updates fail rather than overwrite an unobserved
-winner. Reference failure leaves the previous name and local template unchanged,
-although the new unreferenced bundle may remain. Direct S3/file-prefix
-publication also writes the index; older bundles without `refs/` remain usable
-via direct `--from`.
-
-Synchronize bundles before templates, and name references last. Cache immutable
-hash directories long-term, but keep `refs/` caching short or revalidated. The
-reference chooses a version and relies on configured resolver trust/TLS; content
-hashes are not publisher signatures. No automatic remote GC or signature
-infrastructure is added.
-Download-only mirrors do not need to synchronize `refs/`; only the trusted
-origin's name index is queried in that configuration.
-
 ## S3 and HTTP/HTTPS lazy image repositories
 
-Use `pvisor image publish` and `pvisor image pull` with an explicit prepared-template
-catalog for an S3-compatible bucket/prefix or a static mirror. `push --to` and
-`image push --to` retain the explicit publication mode. Without `--to`, OCI push is
-unsupported. Catalog commands use `PreparedCatalog` in the caller without starting a service:
+Publish an ordinary local image. Give the receiver the exact `source` URI
+from the JSON receipt, not the parent bucket or a mutable registry name.
 
 ```sh
-# Publisher: host AWS credentials and region come from its environment.
-pvisor image push python --images-dir .pvisor/images --to s3://my-bucket/pvisor
-# The JSON result's "source" is an immutable, hash-named repository root.
-
-# Receiver: use that source directly, with read-only host AWS credentials.
-pvisor image pull python --images-dir .pvisor/images --from s3://my-bucket/pvisor/PUBLICATION_SHA256
-# Or use a mirror/CDN serving the same directory anonymously:
-pvisor image pull python --images-dir .pvisor/images --from https://mirror.example/pvisor/PUBLICATION_SHA256
+pvisor image publish python:3.12 --to s3://my-bucket/pvisor
+# On the receiver, set SOURCE to the immutable URI from the publisher.
+pvisor image pull python:lazy --from "$SOURCE"
+pvisor image inspect python:lazy
 ```
 
-`pvisor image ls/inspect --images-dir DIR` only query local records. Explicit
-pull imports or resolves a prepared template; replacing a local name requires
-`--refresh`. Native/E2B profiles, resource settings, command and environment
-survive import, while host paths are rebound. `prepare-image` and `registry`
-remain daemon commands.
+Use `--refresh` with `--from` to replace an existing binding. Import verifies
+the descriptor, OCI configuration and root metadata; file data remains at
+the source. Authorize `--sandbox-image python=python:lazy` at startup.
+The SDK request does not resolve a registry name or transfer a template.
 
-`pvisor daemon image` and `serve --ipfs` have been
-removed. Rebuild or re-import former IPFS images from S3 or HTTP(S).
-See [the migration table](../../tests/spec/lazy-image/spec.md#pvisor-daemon-image-retirement).
-
-Use `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, optional `AWS_SESSION_TOKEN`,
-and `AWS_DEFAULT_REGION` through your deployment's secret mechanism. For an
-S3-compatible service, set `AWS_ENDPOINT` (or the provider's supported
-`AWS_ENDPOINT_URL_S3`) and region; `AWS_VIRTUAL_HOSTED_STYLE_REQUEST` selects
-addressing style. `AWS_ALLOW_HTTP=true` is only for explicitly trusted HTTP
-endpoints such as a local test service. Never put credentials in repository URLs
-or image JSON. Push leaves bucket policies and ACLs unchanged.
-Configure CDN origin access or public read access separately; do not give public
-clients the publisher's AWS credentials.
-The S3 service must support atomic conditional object creation; unsupported or
-inconsistent writes fail explicitly rather than falling back to overwrites.
-
-For an open-source mirror without S3, export a static publication locally:
-
-```sh
-pvisor image push python --images-dir .pvisor/images --to file:///srv/pvisor-mirror
-# Synchronize the returned hash-named directory to the mirror, then import
-# its HTTPS root with --from. This is an Image Pack bundle, not an OCI registry URL.
-```
-
-The same push accepts `gs://BUCKET/PREFIX` with host Google credentials. An
-offline `file:///` publication can be passed directly to `image pull --from`
-without a server. The imported reference needs the source directory to remain
-available and immutable.
-
-Every publication is self-contained: image control/index/data objects and a portable
-`image.json`, plus the original OCI configuration under `configs/SHA256.json`.
-Import verifies its digest before retaining it for local metadata queries.
-Older publications without this asset remain usable by daemon runtime, but
-cannot provide full OCI inspect metadata. The publisher verifies immutable existing objects before reuse,
-uploads sequentially, then writes `image.json` **last** as the visibility point.
-The directory is named by the template SHA-256, so publishing the same snapshot
-is idempotent and cannot overwrite another snapshot. Conditional-write conflicts
-and lost acknowledgements are reconciled by reading back exact bytes. Partial
-failures can leave unreachable objects. Push leaves the local template intact.
-There is no automatic remote GC or revocation of distributed bytes.
-
-Import fetches a bounded template, rebinds local host paths, verifies the pinned
-revision/digest and root metadata, and atomically installs a new name. It does
-not fetch image data; replacing an existing name requires `--refresh`. Hash-named sources
-also authenticate the template against the directory name. Runtime reads keep
-the selected publication and immutable handle fixed; no mutable-tag or local-pool fallback is
-performed. Failed imports leave no visible image manifest. Missing/corrupt remote
-dependencies remain I/O failures, never nonexistent guest files. File contents
-are verified before use; failed/corrupt transfers cannot poison verified caches.
+For static hosting, publish to `file:///srv/pvisor-mirror` and serve the
+hash-named directory over HTTPS. Object hashes protect integrity, not publisher
+identity. Failed uploads can leave unreachable objects. There is no remote GC.
 
 Mirror operators must copy dependencies before exposing `image.json`. Copying
 the marker first may make an incomplete replica visible; root preflight does
@@ -613,10 +481,6 @@ clients. It exercises signed S3 publication/reads, anonymous HTTP mirrors,
 static-directory export, no full pull on import, failed uploads, lost write
 acknowledgements, 404/403, incorrect/ignored Range, truncated/reset bodies,
 redirects, corruption, bounded retry and recovery using the same cache.
-Registry cases additionally check ordered resolution/download, download-only
-authority, all-mirror failure/recovery, no cross-version fallback, atomic pull,
-conditional reference commit/reconciliation, concurrent configuration updates
-and image/configuration/lock namespace isolation.
 The core HTTP suite separately checks admission saturation and a short injected
 stall deadline. These are fault tests, not a throughput/stress benchmark.
 
@@ -647,13 +511,11 @@ Confirm cleanup on each executor; preserve its Home ledger, registry and ownersh
 There is no automatic queue migration, remote cancellation or owner-ID routing
 fallback. Do not resubmit unresolved work or erase state to recover capacity.
 
-The registry still reads and validates existing executor claims. Reserved claims
-remain hidden and charged, uncertain launches are not replayed, and confirmed
-cleanup retains Released tombstones and their storage charge. The single-node
-daemon does not grant or resume queued work. Claims lacking required storage
-charges still fail closed; no inferred migration or fence garbage collection is
-provided. Immutable successful create results can retain public metadata, argv
-and image fields, so keep these records private.
+State containing a distributed `claim` is incompatible, including released
+records. Finish cleanup with the owning deployment, retain its state for
+audit and start the single-node service with a fresh private `--state`.
+Never strip fields or copy entries into a live registry. Existing single-node
+VM identities are still readable for reconciliation and confirmed cleanup.
 
 ## Protocol baseline
 
@@ -674,7 +536,7 @@ never follow upstream `main` or an image's `latest` tag automatically.
 | `POST /v1/sandboxes/{id}/pause` and `/resume` | Acknowledged live vCPU pause/resume on the same Execution; 202 empty body |
 | `POST /v1/sandboxes/{id}/renew-expiration` | Future RFC3339 deadline, must extend existing TTL |
 | `GET /v1/sandboxes/{id}/endpoints/{port}` | Actual execd (44772) and egress (18080) publication |
-| Command, file, health and metrics data plane | Native guest engine with host wire adapters by default; explicit upstream templates retain byte-transparent proxying |
+| Command, file, health and metrics data plane | Native guest engine with host protocol adapters |
 | Snapshots, templates/pools, metadata mutation, lifecycle hooks | Unsupported; rejected, not simulated |
 | Network policy, credential proxy, secure access, volumes, image auth | Unsupported creation options are rejected |
 | Arbitrary application ports, signed endpoints, WebSocket, CONNECT | Unsupported |
@@ -701,31 +563,38 @@ access tokens, if supplied by the caller, are not replaced by the lifecycle key.
 Otherwise the proxy supplies a private per-sandbox execd token. The managed
 runtime retains it in reserved `PVISOR_EXECD_ACCESS_TOKEN`, which the daemon
 overwrites before admission and persists across restart. It is separate from
-lifecycle, endpoint and supervisor tokens. For managed images the runtime removes
-the raw token from guest launch inputs and uses official `/internal/init` to bind
-its SHA-256 hash, sandbox ID and generation. Readiness verifies that binding and
-both authenticated context-inventory access and unauthenticated rejection. Public proxies
-reject runtime initialization, including percent-encoded paths.
-Managed loopback mappings also require the private execd token before forwarding
-any HTTP request. Their guest-side transport is a private Unix/vsock socket, so
-connecting directly to a loopback port cannot bypass API authentication or reset
-the runtime binding. Request/response bodies, multipart and SSE still stream.
+lifecycle, endpoint and supervisor tokens. The native adapter checks the token
+on the host; the workload receives no raw control credential. Readiness checks
+the sandbox ID and generation. Public proxies reject runtime initialization,
+including percent-encoded paths.
 Signed endpoint expiration is unsupported and explicitly rejected.
 
-## Native guest execution (default for new templates)
+## Native guest execution
 
-`prepare-image` without `--execd`/`--envd` prepares a **native guest engine**
-template. Add `--e2b` for the pinned E2B JSON/Connect profile:
+Pull or build the image once. Select allowed names when starting the server:
 
 ```sh
-pvisor daemon prepare-image --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
-pvisor daemon prepare-image --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
+pvisor pull ubuntu:24.04
+pvisor daemon start --sandbox-server --cgroup-root /sys/fs/cgroup/pvd \
+  --sandbox-image ubuntu=ubuntu:24.04 --sandbox-image e2b-base=ubuntu:24.04
 ```
 
-Prefer digest-pinned bases. Neither command injects execd, envd or a second guest
-supervisor. Both keep the shared compressed pool, per-VM private writes and
-confirmed cleanup. Existing manifests keep their selected backend; preparation
-publishes `native_guest: true` atomically and does not convert running sandboxes.
+`--sandbox-image [NAME=]IMAGE` is repeatable. Use `agent:v1` directly or an
+alias such as `agent=registry.example/team/agent:v1` for a qualified reference.
+Both SDKs can request only the selected names. Missing local images fail startup;
+an API request never pulls an OCI image or falls back to another name.
+Stop and restart to adopt a changed tag. Existing VMs retain their pinned revision.
+Both SDKs use the ordinary image in place. Lazy images still need their remote
+source. `image registry` and `--images-dir` are retired. Re-pull or build
+the original image, or import an ordinary publication with `--from`. Preserve
+old per-owner pools while existing supervisors use them. The new daemon does
+not scan, delete, migrate or periodically prune the old catalog.
+
+The original OCI entrypoint and command remain part of the image. Sandbox
+requests supply the workload argv; when omitted the profile uses
+`/bin/sleep infinity`. The base must provide that executable when used.
+Prefer digest-pinned bases. Neither SDK injects execd, envd or a second guest
+supervisor. Both keep per-VM private writes and confirmed cleanup.
 No automatic fallback to upstream services or host execution occurs.
 
 The detached supervisor translates OpenSandbox HTTP/SSE or E2B JSON/Connect into
@@ -772,44 +641,19 @@ terminal error; completed sessions are evicted oldest-first. Frame size remains 
 Slow/disconnected clients do not create unbounded buffers. Foreground OpenSandbox
 stream cancellation kills its process; E2B processes and explicit background
 commands remain connectable within those retention limits. These limits and the
-partial protocol profile apply to native templates; legacy upstream services
-retain their own behavior. Real SDK tests below select templates by name and can
-validate either backend. Startup improvements require a same-budget A/B; changing
-the engine alone is not evidence of a speedup or full SDK conformance.
+partial protocol profile apply to both SDK adapters.
 
-## Upstream OpenSandbox templates (explicit compatibility backend)
+## OpenSandbox SDK interface
 
-Prepare a template once, then create native VMs directly through the official
-SDK. Preparation uses the same compressed content pool as the `pvisor run`/`build` container commands:
+Create VMs from the authorized local images through the official SDK.
+The images share the ordinary compressed content pool:
 equal file chunks share storage, while each VM has private writes. Create opens
 a pinned pool revision and retains its lazy projection owner until VM teardown;
-it performs no registry pull or complete rootfs extraction. Preparation may use
-temporary unpacked build storage, which is outside the create path.
+it performs no registry pull or complete rootfs extraction.
 Per-VM projection scratch lives under the owned run directory, so confirmed
 cgroup cleanup also reclaims it after a supervisor crash. Pool objects remain shared.
 
-Build the runtime-performance daemon with `mise run build -- performance product` (the
-binary is staged as `target/performance/pvisor`). Build the trusted
-**1.1.0** execd once from the pinned upstream commit:
-
-```sh
-git clone --branch release-1.1.0 --depth 1 https://github.com/opensandbox-group/OpenSandbox /tmp/opensandbox
-git -C /tmp/opensandbox rev-parse HEAD  # b1a29cf93a823a95913f7943010febb3f29de05c
-(cd /tmp/opensandbox/components/execd && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o /tmp/execd .)
-pvisor daemon prepare-image --name ubuntu --image ubuntu:24.04 \
-  --execd /tmp/execd --images-dir /srv/pvi
-```
-
-Prefer a digest-pinned base in deployments. `prepare-image` reads private registry
-credentials from Docker config (`DOCKER_CONFIG` or `$HOME/.docker/config.json`).
-It checks Linux x86-64 ELF/static linkage, embeds the daemon-built static vsock
-supervisor, builds into the shared pool, and atomically publishes `<name>.json`
-after success. The operator
-is responsible for the trusted execd version/source; ELF checks do not authenticate
-its provenance. Build/pre-publication failures preserve the previous manifest;
-pulled/published cache objects can remain. An error during rename/directory sync
-can leave publication uncertain: inspect the manifest before retrying. Builds require
-the `x86_64-unknown-linux-musl` Rust stdlib for the embedded guest adapter.
+Use `pvisor pull` with your private registry credentials before startup.
 Use a base with `/bin/sh`, `tail` and the tools required by your workloads. No
 Python interpreter or notebook kernel is injected into an Ubuntu base.
 
@@ -831,26 +675,16 @@ finally:
 ```
 
 Install SDK `opensandbox==1.1.0`. Both server-proxy and endpoint-header modes
-work. The managed adapter supervises the real execd with `--init` and bridges
-guest CID 3 port 44772 without interpreting command/SSE/file traffic. Execd
-starts gated on the supervisor's runtime-init handshake; create waits for real `/ping` and bound, initialized `/ready`,
-as well as acknowledged native controls. Readiness is confirmed over a single
-authenticated Inspect exchange; no check is bypassed and no warm VM is handed
-to another user.
-
-The managed profile uses a **native capability adapter** on port 18080, not
-upstream egress. Its `/healthz` checks actual guest execd readiness; all policy
-requests return 501. Native OverlayNet provides the existing outbound profile.
-The current firmware lacks upstream egress's required netfilter support, so
-network policy, credential proxy and secure-access requests remain rejected.
-The official SDK can create and use sandboxes without those features. Snapshot,
-template/pool and arbitrary-port APIs remain unsupported. This is a local
-replacement for the tested core profile, not every OpenSandbox deployment.
+work. The supervisor verifies guest control readiness, the sandbox ID and
+generation, and native VM controls. The egress adapter's `/healthz` checks
+the OpenSandbox adapter; policy requests return 501. Native OverlayNet
+provides outbound networking. Network policy, credential proxy, secure access,
+snapshot, template/pool and arbitrary-port APIs remain unsupported.
 
 The creation design removes registry/unpack work and reduces polling delay.
 The [paired native/Docker experiment](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/opensandbox/REPORT.md)
 found faster first creation after API restart and slower steady creation. These
-results use the `performance` build and prepared images, not registry cold pulls.
+results use the `performance` build and authorized images, not registry cold pulls.
 VM isolation and Docker container isolation are different contracts; their full
 process-tree memory accounting is also different.
 Private `startup.json` records bounded cumulative supervisor phase times in
@@ -859,31 +693,28 @@ microseconds for diagnosis; it contains no credentials and is never liveness pro
 ## E2B SDK interface
 
 The same daemon also accepts the official **E2B Python SDK 2.59.0**, both sync
-and async, using the native guest adapter by default for new `--e2b` templates, or real
-**envd 0.10.2** for explicitly prepared `--envd` templates. Source commits and
+and async, using the native guest adapter. Source commits and
 protocol blobs are pinned in [`e2b.lock.json`](e2b.lock.json). This is a partial
 protocol profile, tested locally with unmodified SDKs, not full E2B service conformance.
-OpenSandbox and E2B templates can coexist in one daemon and share the compressed
-image pool, admission limits, persistent registry and confirmed native cleanup.
-Native templates share the guest engine; their protocol/resource profile remains
-explicit. An OpenSandbox image is not an E2B template.
+Both SDKs share image bindings, admission capacity and lifecycle storage.
+E2B `templateID` names an authorized image or alias, not a separate resource.
 
 | E2B interface | Local behavior |
 | --- | --- |
-| `POST /sandboxes`, `POST /v2/sandboxes` | Local template key, envs, metadata, positive timeout; 201 after native readiness |
+| `POST /sandboxes`, `POST /v2/sandboxes` | Authorized image name, envs, metadata, positive timeout; 201 after native readiness |
 | `GET /sandboxes`, `GET /v2/sandboxes` | Running/paused records, SDK metadata/state/template/time filters, sort and `x-next-token` pagination |
-| `GET /sandboxes/{id}` | Reconcile real native state; return template resources and sandbox-scoped envd token |
+| `GET /sandboxes/{id}` | Reconcile real native state; return admitted resources and sandbox-scoped envd token |
 | `POST /sandboxes/{id}/timeout` | Replace deadline relative to now, including shortening; expired records cannot be revived |
 | `POST /sandboxes/{id}/connect`, `/v2/sandboxes/{id}/connect`, `/sandboxes/{id}/resume` | Resume the same live VM if paused, then replace TTL under the same lifecycle lock |
 | `POST /sandboxes/{id}/pause` | Acknowledged live vCPU pause; repeated pause returns 409 as expected by the SDK |
 | `DELETE /sandboxes/{id}` | Confirm native teardown, then release admission; 204 |
-| `/e2b/*` | Native JSON/Connect adapter or explicit real envd proxy: commands, stdout/stderr, stdin, signals, process inventory and files |
+| `/e2b/*` | Native JSON/Connect adapter: commands, stdout/stderr, stdin, signals, process inventory and files |
 | Template builds, snapshots/fork, filesystem-only pause, auto-pause/resume, IAM, MCP, volumes, network policy and internet denial | Rejected with 501; no substitute behavior |
 | Historical metrics, arbitrary application ports and WebSocket | Unsupported |
 
 E2B lifecycle requests use `X-API-Key` and numeric `{code, message, error_code}`
 errors. They use the same configured secret as OpenSandbox's lifecycle API.
-`serve` resolves `OPEN_SANDBOX_API_KEY`, then `E2B_API_KEY`. The former
+`start --sandbox-server` resolves `OPEN_SANDBOX_API_KEY`, then `E2B_API_KEY`. The former
 `--api-key` option is rejected: migrate service launchers to environment credentials
 before upgrading. Credentials are never parsed from argv.
 Use environment credentials rather than command-line secrets. E2B data requests
@@ -892,31 +723,15 @@ sandbox-scoped `X-Access-Token`; that token grants no lifecycle or other-sandbox
 access. The proxy preserves Basic authorization for envd's guest user selection,
 removes lifecycle credentials, and blocks init/upgrade/freeze/unfreeze control
 paths, including encoded paths and the OpenSandbox proxy route.
-The raw loopback mapping also authenticates before every request. Only the private
-supervisor initializes envd, checks its actual version, environment binding and
-unauthenticated rejection. The raw bootstrap token is absent from workload envs.
+The native adapter authenticates data requests. Readiness verifies the sandbox
+binding and rejection of unauthenticated requests. No bootstrap token enters
+the workload environment.
 
-Prepare a trusted envd from the pinned official source and publish a local template:
+For allowed images, `--e2b-cpu-millis` and `--e2b-memory-mib` set the per-VM
+E2B reservation (defaults: 1000 and 512). Aggregate admission limits still apply.
 
-```sh
-git clone https://github.com/e2b-dev/runtime /tmp/e2b-runtime
-git -C /tmp/e2b-runtime checkout --detach 3996d14cf2ee9f938508b70d1f0f71a4fc6a5235
-(cd /tmp/e2b-runtime/packages/envd && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o /tmp/envd .)
-pvisor daemon prepare-image --name e2b-base --image ubuntu:24.04 \
-  --envd /tmp/envd --envd-version 0.10.2 --cpu-millis 1000 --memory-mib 512 \
-  --images-dir /srv/pvi
-```
-
-The pinned envd requires Go 1.26.10. Prefer a digest-pinned base and keep the
-trusted binary/source provenance; static ELF validation does not authenticate it.
-Preparation uses the shared compressed pool and atomic manifest publication.
-`native_e2b: true` selects the embedded guest supervisor and private init handshake;
-`e2b` retains the template's resource/version profile. Create opens the pinned lazy
-projection, with private scratch reclaimed on confirmed deletion. It performs no
-image pull or full extraction. The guest starts real envd with `--isnotfc` and
-`--no-cgroups`: host delegated cgroups still cap the entire native process tree;
-per-process guest cgroup management is not provided. Default guest user/workdir are
-`root` and `/root`; other users must already exist in the operator's base image.
+Existing records retain their admitted limits across API restarts.
+Delegated cgroups cap the entire native process tree.
 The base must contain `/bin/bash` and the tools/languages needed by workloads.
 No Jupyter/code-interpreter kernel is injected.
 
@@ -972,7 +787,7 @@ the same service. Conventional target tests include E2B wire/auth/state/restart
 contracts and protected loopback initialization. These checks do not establish
 full SDK conformance or hostile multi-user isolation.
 
-## Runtime boundary: native VM and prepared images
+## Runtime boundary: native VM and authorized images
 
 Invoke `pvisor daemon`. The VM-only `NativeRuntime` in `runtime.rs` embeds `pvisor::PVisor` and `VmExecutor`
 in a detached `native-supervisor` subprocess that holds the RunHandle and survives
@@ -986,9 +801,8 @@ termination only requests cancellation; it cannot release a reservation or repla
 cgroup absence proof. Cargo links `pvisor` and
 `pvisor-core`; synchronous `main` calls `pvisor::run_krun_internal_if_requested()`
 before argument parsing or Tokio, then dispatches the hidden
-`native-supervisor --sandbox-dir ABSOLUTE_PATH` command. `serve` constructs
-`NativeRuntime` with the required `--cgroup-root` and an image repository
-(`.pvisor/images` by default, or the `--images-dir` override).
+`native-supervisor --sandbox-dir ABSOLUTE_PATH` command. `start --sandbox-server` constructs
+`NativeRuntime` with `--cgroup-root` and the `--sandbox-image` allowlist.
 
 After each supervisor exec and before creating Tokio, the native-supervisor
 branch calls `VmExecutor::prepare_process` to reserve Linux descriptor-table
@@ -1022,17 +836,17 @@ Inspect client stops the wait, not the supervisor.
 
 ### Opt-in VM warm pool
 
-Add `--warm-pool 4cx256M` to `serve --sandbox` to keep one idle four-vCPU VM
-with a 4,000 millicore CPU quota and a 256 MiB hard memory limit. `M` means MiB.
-Repeat `--warm-pool` for distinct classes (at most eight). No image is selected
+The startup benchmark and SDK restart tests exercise an internal warm-pool
+option, not a public deployment setting. It parks one idle VM per resource
+class (at most eight distinct classes). No image is selected
 at boot. Unassigned VMs have their own limits before exec; idle capacity is
 additional to active sandbox capacity, and the sum of configured idle profiles
 must fit within the daemon's configured admission limits.
 
 Linux x86-64/KVM native guest images using the daemon's default Linux firmware
 can consume a parked VM when both requested limits match exactly. The caller
-still selects the prepared image, environment and command in its create request.
-Upstream service images, custom firmware and pool misses use the ordinary cold
+still selects the authorized image, environment and command in its create request.
+Pool misses use the ordinary cold
 path. There is no separate option for the
 [deferred root](../../crates/pvisor-vm/README.md#deferred-overlayfs-root).
 
@@ -1047,23 +861,10 @@ guest readiness. In `startup.json`, `pid1_waiting_for_root_us` marks arrival at
 the mount, `warm_root_assigned_us` marks assignment and `guest_ready_notified_us`
 marks the notification before service checks. None is a service-ready timestamp.
 
-Images are trusted local `images_dir/<key>.json` manifests, not registry
-references. Every manifest requires `pooled_image`, the owning Docker API's
-pinned V2 image contract. `rootfs` names its private Docker store directory;
-standalone unpacked roots and missing pool bindings are rejected. Recreate old
-templates with `prepare-image`; no compatibility reader or migration is provided.
-The template also declares bootstrap `entrypoint`, optional `cmd`/`env`, and an
-optional absolute `library_dir` for firmware. Requested argv, or `cmd` when
-empty, is appended to the bootstrap; request env overrides template env without
-host environment inheritance or shell interpolation. Each VM owns its lazy
-projection and private writes.
-
-Explicit upstream-service profiles supervise real OpenSandbox **1.1.0 execd**
-or real envd. Their managed bootstrap initializes/authenticates services,
-forwards signals, reaps children and exposes the appropriate guest vsock bridges.
-Create, Running inspection and resume check real service readiness through those
-bridges. Readiness is not manufactured; a sleeping process alone does not satisfy
-this contract.
+An empty allowlist is rejected. OpenSandbox supplies the workload argv;
+E2B starts `/bin/sleep infinity`. Request environment overrides image
+environment without host inheritance or shell interpolation. Each VM owns
+its lazy projection and private writes.
 
 Endpoint lookup authenticates the live supervisor, requires the current Execution
 Running state, checks deletion fences and resolves a live publication. It does
@@ -1071,15 +872,9 @@ not repeat service health probes or full cgroup-limit reconciliation per data
 request; connection failures belong to the API adapter. Native `observation.json`
 caches are neither written nor used as liveness proof.
 
-`prepare-image` supplies the managed bootstrap described above. Its manifest adds
-`pooled_image` (the owning Docker API's pinned image contract) and
-`native_opensandbox: true`; `rootfs` names its private Docker store. The backend is lazy and is not advertised as immutable DAX
-storage. Directory-root manifests are not supported. Python SDK initialization resolves both endpoints even without a
-network policy. There is no full SDK-conformance or density evidence.
-
 Native OverlayNet supplies outbound VM networking; requested OpenSandbox network
 policies remain unsupported and rejected. Do not infer deny-all egress from a VM
-label or health checks. Trust the host account, daemon/firmware and prepared image;
+label or health checks. Trust the host account, daemon/firmware and authorized image;
 private state and same-UID IPC do not defend against hostile host-UID/root code.
 Loopback publications may be reachable by other local users: use real service
 authentication and host controls. Workload and lifecycle secrets stay out of
@@ -1179,7 +974,7 @@ multi-user assurance is claimed.
   and cleanup fallbacks still apply.
 - TTL cleanup is best effort, not a hard execution deadline: native commands,
   uploads/header waits and same-sandbox controls can delay it. New proxy requests
-  are rejected after expiration. Native templates enforce the bounded output limits above; upstream templates retain their service-specific quotas.
+  are rejected after expiration. Native templates enforce the bounded output limits above.
 - Normal daemon shutdown leaves owned native sandboxes and records for restart.
   Maintenance resumes after restart. It does not guarantee cleanup while the
   daemon is down; configure native host supervision for that requirement.
@@ -1207,7 +1002,7 @@ released during blocking-pool disk I/O, exposing the last committed inventory.
 The in-memory target updates only after commit success. An uncertain rename/unlink
 or subsequent fsync error retains the existing fail-stop storage latch: do not
 continue from stale memory; preserve state, repair storage, restart and reconcile.
-The maintenance loop exits on the latched failure and `pvisor daemon serve`
+The maintenance loop exits on the latched failure and the background manager
 reports a nonzero exit. Use external process supervision with restart backoff;
 restarts cannot repair unavailable storage or corrupted records.
 The aggregate budget counts one header/owner, sandbox keys and record contents as
@@ -1237,7 +1032,7 @@ Keep the same state directory and compatible runtime configuration across restar
 Never delete state to fix an error: it carries native ownership and unresolved
 reservations. Missing sandboxes remain visible as Failed until explicitly deleted.
 Failed native creation releases its reservation only after verifying absence and
-that no cleanup remains. A template rejected before any native state is created
+that no cleanup remains. An image rejected before any native state is created
 for an unused ID needs no cleanup. Uncertain creation retains its ID in the
 error message so callers can inspect/delete it.
 
@@ -1270,12 +1065,12 @@ steady-state native processes or restart lost sandboxes.
 
 ## Run
 
-After preparing a template, supply a real delegated cgroup
+After pulling or building a local image, supply a real delegated cgroup
 hierarchy, not an ordinary filesystem directory:
 
 ```sh
-pvisor daemon serve --sandbox \
-  --images-dir /srv/pvi \
+pvisor daemon start --sandbox-server \
+  --sandbox-image ubuntu=ubuntu:24.04 --sandbox-image e2b-base=ubuntu:24.04 \
   --cgroup-root /sys/fs/cgroup/pvd \
   --listen 127.0.0.1:8080 \
   --state /run/user/1000/pvd \
@@ -1300,11 +1095,11 @@ it does not install TLS or authenticate a reverse proxy. Prefer TLS termination
 with the daemon backend on loopback. IPv4-mapped loopback addresses retain local
 behavior. The sandbox option does not change portable cache endpoint rules.
 
-`pvisor daemon protocol` prints the pinned baseline. Connect SDK version 1.1.0
-with the chosen domain and protocol, and use a prepared image satisfying the
+Connect SDK version 1.1.0
+with the chosen domain and protocol, and use a authorized image satisfying the
 contract above. Use `pvisor daemon`.
 The Rust `pvisor::cache::CacheClient` exposes the cache protocol. The daemon owns cache serving
-through `pvisor daemon serve --cache --cache-listen ENDPOINT --cache-image-store DIRECTORY`.
+through `pvisor daemon start --cache-server --cache-listen ENDPOINT --cache-image-store DIRECTORY`.
 Cache serving supports Linux and macOS and does not require KVM or cgroups.
 It preserves `PVISOR_CACHE_LOCATION` / `PVISOR_CACHE_SERVER`, `PVISOR_IMAGE_STORE`
 and `PVISOR_CACHE_TOKEN`; `--cache-listen` and `--cache-image-store` override their defaults.
@@ -1317,8 +1112,8 @@ adapter.
 
 ## Optional daemon-owned memory pool
 
-Run `pvisor daemon serve --memory-pool --state /tmp/pvisor-pool` independently,
-or add `--memory-pool` to `serve --sandbox`. It is off by default. Standalone
+Run `pvisor daemon start --memory-pool --state /tmp/pvisor-pool` independently,
+or add `--memory-pool` to `start --sandbox-server`. It is off by default. Standalone
 serving creates private state, prints the canonical socket in a JSON readiness
 record and monitors the detached pool. SIGINT/SIGTERM stops the manager while
 preserving the pool for live VMs; manager restart reuses that same service.
@@ -1345,7 +1140,7 @@ Use a fresh state directory and `--memory-pool-mode physical-pages` for native
 physical sharing on Apple Silicon (also accepted on Linux):
 
 ```sh
-pvisor daemon serve --memory-pool --memory-pool-mode physical-pages --state /tmp/pvisor-physical
+pvisor daemon start --memory-pool --memory-pool-mode physical-pages --state /tmp/pvisor-physical
 pvisor run -d -m 512m --memory-pool /tmp/pvisor-physical/memory-pool/pool.sock alpine sleep 3600
 ```
 
@@ -1412,11 +1207,8 @@ existing kernel-fault userfaultfd pager. Missing userfaultfd authority fails VM
 startup without fallback or host-policy changes. Physical sharing and compressed
 eviction are separate modes, fixed in persisted configuration.
 
-The daemon starts or reuses the detached
-`pvisor daemon memory-pool --directory DIR` component with configuration-bound
-private state under `<state>/memory-pool/`. This component expects the daemon's
-persisted pool configuration. The component survives API restart with the
-same configuration.
+The daemon starts or reuses a detached RAM owner with private state under
+`<state>/memory-pool/`. The owner survives API restart with the same configuration.
 Connections authenticate the host UID; Linux clients receive a read-only file descriptor.
 References pin slots until explicit release after unmapping; on disconnect,
 pidfd-confirmed peer exit is required before releasing mapped references.
@@ -1466,10 +1258,9 @@ private. There are no root or implementation-module compatibility exports.
 | Internal contract | Responsibility |
 | --- | --- |
 | `Daemon` | Locked open with an owner-bound runtime factory, authenticated router, bounded maintenance |
-| `Runtime` | Explicit preflight, create/inspect/control/delete, live endpoints and E2B template lookup; no default implementations |
+| `Runtime` | Explicit preflight, create/inspect/control/delete, live endpoints and authorization checks |
 | `NativeRuntime` | Trusted native construction, optional pool selection before sharing, hidden supervisor reentry |
-| `PreparedCatalog` | In-process template operations and ordered registry configuration |
-| `validate` | Side-effect-free `RuntimeSpec` / `E2bTemplate` input validation |
+| `validate` | Side-effect-free `RuntimeSpec` / protocol input validation |
 | `PoolConfig` | Configuration-bound detached startup and foreground component reentry |
 
 Shared internal records live in `contracts.rs`; opaque owners retain private state.
@@ -1645,8 +1436,8 @@ The opt-in native SDK test launches two real sandboxes concurrently, exercises
 both endpoint modes, streaming output/nonzero exit, env/cwd, transport-secret
 filtering, UTF-8/binary files, private writes, metrics, renewal, pause/resume,
 reconnect and cross-sandbox authentication. It also requires explicit policy 501
-and deletes its own sandboxes. With an isolated daemon and a managed `ubuntu`
-template (at least 2 CPU/1 GiB admission capacity), run:
+and deletes its own sandboxes. With an isolated daemon and a local `ubuntu`
+alias (at least 2 CPU/1 GiB admission capacity), run:
 
 ```sh
 uv run --no-project --with opensandbox==1.1.0 python \
@@ -1665,7 +1456,7 @@ a fresh private registry and drives authenticated HTTP over loopback:
 
 | Fault | Required recovery |
 | --- | --- |
-| Revoke write permission on the live records directory | Create returns `503/STORAGE_UNAVAILABLE`; the daemon exits nonzero without changing registry bytes. With write permission restored, repeated creates with a missing template do not consume the only slot. |
+| Revoke write permission on the live records directory | Create returns `503/STORAGE_UNAVAILABLE`; the daemon exits nonzero without changing registry bytes. With write permission restored, repeated creates with an image missing the requested executable do not consume the only slot. |
 | Fill all 32 control-body slots, then `SIGKILL` the API | An extra create gets `429/CONTROL_BODY_CAPACITY_EXCEEDED` while an authenticated read still succeeds. After restart, create reaches the runtime again and no incomplete request left a sandbox or reservation. |
 | Truncate the header while the daemon is stopped | Startup fails without publishing HTTP or replacing any registry bytes. Restoring the original header makes the same registry usable again. |
 
@@ -1696,13 +1487,15 @@ do not test survival of a running VM or durability after host power loss.
 | `sandbox/mod.rs` | Admission/commit serialization, lifecycle, restart reconciliation, TTL and endpoint access |
 | `sandbox/http.rs` | OpenSandbox HTTP adapter, filters, shared streaming data-plane proxy |
 | `sandbox/e2b.rs` | Pinned E2B lifecycle schemas, shared request validation/translation, SDK routes, TTL/connect and envd authentication |
-| `sandbox/claims.rs` | Retained executor claim validation, replay fences and confirmed-cleanup tombstones |
-| `contracts.rs` | Internal service contracts |
-| `runtime.rs` | VM-only NativeRuntime, detached supervisor, IPC/cgroup identity and vsock bridges |
+| `contracts.rs` | Sandbox runtime and admission contracts |
+| `pressure.rs`, `pressure/` | Pressure server, wire contracts, policy and reclaim |
+| `previous.rs` | Embedded pre-allowlist records for single-node restart and cleanup |
+| `runtime.rs` | VM-only NativeRuntime, detached supervisor, IPC/cgroup identity and guest control |
 | `memory_pool.rs` | Daemon-owned bounded cold-page pool, private socket and restart reuse |
 | `mod.rs` | Daemon CLI/configuration, listener and maintenance lifecycle |
-| `prepared_image.rs` | Operator-side static execd/envd checks, pool template preparation and atomic manifest publication |
-| `../../guest/sandbox_init.rs` | Embedded guest-only supervisor/bridge for explicitly selected upstream services |
+| `user_service.rs` | Same-user manager discovery, startup and control |
+| `cache_component.rs` | Cache worker readiness, owner pipe and shutdown |
+| `image_maintenance.rs` | Usage metrics and opt-in shared image pruning |
 | `native.rs`, `native/` | Host OpenSandbox/E2B adapters, bounded process journals and guest RPC; never host execution |
 
 The native API-restart SDK regression accepts an unused state directory and a
@@ -1713,12 +1506,12 @@ injected Go services, binary files and a live stdin process across API restart:
 uv run --no-project --with e2b==2.59.0 python \
   apps/cli/tests/native_sdk_restart.py \
   --daemon "$PWD/target/performance/pvisor" \
-  --images-dir /srv/pvi --template e2b-base \
+  --template e2b-base --image ubuntu:24.04 \
   --cgroup-root /sys/fs/cgroup/pvd --state /tmp/pvisor-sdk-restart
 ```
 
 Add `--warm-pool 1cx512M` to exercise one warm slot in the same restart test.
-Use a native template with those exact limits and default (bundled or
+Use the default E2B limits and default (bundled or
 executable-adjacent) firmware. The test checks that the first create consumed
 an actual parked slot.
 

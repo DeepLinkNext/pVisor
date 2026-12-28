@@ -1,9 +1,9 @@
 <section class="pv-demo-section" id="staged-task-demo" aria-labelledby="demo-title">
   <header class="pv-section-heading">
-    <div><p class="pv-kicker">{% if zh %}并行任务示例{% else %}PARALLEL AGENT TASKS{% endif %}</p><h2 id="demo-title">{% if zh %}让几个 Agent 一起做，最后把改动接回来。{% else %}Let agents work in parallel. Bring the changes home.{% endif %}</h2></div>
+    <div><p class="pv-kicker">{{ 'Agent 工作流 · 浏览器模拟' if zh else 'AGENT WORKFLOW · SIMULATION' }}</p><h2 id="demo-title">{{ '三个 Agent 并行修复同一个服务' if zh else 'Three agents, one checkout service' }}</h2></div>
     <a href="guides/review-apply/">{% if zh %}审查与接收指南 ↗{% else %}Review and apply guide ↗{% endif %}</a>
   </header>
-  <p class="pv-demo-intro">{% if zh %}多个 Agent 分头修改、测试，你继续在原项目里工作。各自的尝试先留在暂存区里，等结果出来，再检查差异和冲突，接收需要的改动。{% else %}Agents edit and test in separate stages while you keep working in the original project. When their results are ready, review the diffs, check for conflicts, and accept the changes you need.{% endif %}</p>
+  <p class="pv-demo-intro">{{ '这个示例用宿主任务演示文件暂存，不启动 VM。三个 Agent 分别修改金额、库存和优惠券逻辑。切换到不同任务，看看你的本地修改为什么会阻止旧方案写回。' if zh else 'This simulation uses staged host tasks, not live VMs. Three agents work on totals, inventory and coupons. Select a task to see how a local edit can block an older proposal.' }}</p>
   <div class="pv-demo" data-pv-demo data-locale="{{ 'zh' if zh else 'en' }}">
     <div class="pv-demo-toolbar">
       <span class="pv-demo-label"><span class="pv-status-dot"></span> checkout / {% if zh %}协作演示{% else %}collaboration demo{% endif %}</span>
@@ -28,7 +28,7 @@
           <div class="pv-history-legend"><span>◇ {% if zh %}写入 / 测试{% else %}edit / test{% endif %}</span><span>× {% if zh %}失败 / 冲突{% else %}failure / conflict{% endif %}</span><span>┈ {% if zh %}接收{% else %}apply{% endif %}</span><span>○ {% if zh %}丢弃{% else %}drop{% endif %}</span></div>
         </section>
         <section class="pv-sim-workspace" aria-labelledby="sessions-title">
-          <div class="pv-pane-heading"><h3 id="sessions-title">{% if zh %}任务与暂存区{% else %}Sessions & stages{% endif %}</h3><button type="button" data-action="overview">{% if zh %}总览{% else %}Overview{% endif %}</button></div>
+          <div class="pv-pane-heading"><h3 id="sessions-title">{% if zh %}任务与暂存区{% else %}Tasks & stages{% endif %}</h3><button type="button" data-action="overview">{% if zh %}总览{% else %}Overview{% endif %}</button></div>
           <div class="pv-sim-sessions" data-sessions></div>
           <div class="pv-project-summary" data-project></div>
         </section>
@@ -43,5 +43,5 @@
       <div class="pv-visually-hidden" data-announcement aria-live="polite"></div>
     </div>
   </div>
-  <p class="pv-demo-footnote">{% if zh %}浏览器内的工作流示意，使用 Host Sessions 与文件暂存；任务调度和测试输出为示例。分叉从已停止任务的文件检查点开始，接收前先审查，网络访问另受策略约束。{% else %}A browser simulation of Host Sessions and staged files, with example coordination and test output. File forks start from stopped Sessions; acceptance follows review. Network access has separate policy controls.{% endif %} <a href="guides/fork-checkpoint/">{% if zh %}文件分叉的条件 ↗{% else %}File-fork requirements ↗{% endif %}</a></p>
+  <p class="pv-demo-footnote">{% if zh %}浏览器内的工作流示意，使用宿主任务 与文件暂存；任务调度和测试输出为示例。分叉从已停止任务的文件检查点开始，接收前先审查，网络访问另受策略约束。{% else %}A browser simulation of host tasks and staged files, with example coordination and test output. File forks start from stopped tasks; acceptance follows review. Network access has separate policy controls.{% endif %} <a href="guides/fork-checkpoint/">{% if zh %}文件分叉的条件 ↗{% else %}File-fork requirements ↗{% endif %}</a></p>
 </section>

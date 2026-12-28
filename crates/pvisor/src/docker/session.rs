@@ -37,7 +37,14 @@ impl Store {
         &self,
         id: &str,
     ) -> anyhow::Result<Option<Session<ContainerProfile<Backing>>>> {
-        let root = self.directory(id);
+        Self::read_session_at(&self.root, id)
+    }
+
+    fn read_session_at<Backing: serde::de::DeserializeOwned>(
+        store: &Path,
+        id: &str,
+    ) -> anyhow::Result<Option<Session<ContainerProfile<Backing>>>> {
+        let root = Self::directory_at(store, id);
         ensure!(
             !root.join("instance.json").try_exists()?,
             "legacy container record requires its owning binary; recreate it as a Session"
@@ -56,7 +63,14 @@ impl Store {
         &self,
         id: &str,
     ) -> anyhow::Result<Option<Instance<Backing>>> {
-        self.read_session(id)?
+        Self::load_instance_at(&self.root, id)
+    }
+
+    pub(super) fn load_instance_at<Backing: serde::de::DeserializeOwned>(
+        store: &Path,
+        id: &str,
+    ) -> anyhow::Result<Option<Instance<Backing>>> {
+        Self::read_session_at(store, id)?
             .map(|session| {
                 let state = match session.state() {
                     SessionState::Created => "created",

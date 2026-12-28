@@ -5,7 +5,94 @@ use crate::image::{
     oci::{ImageStore, PreparedImage},
 };
 
+impl Image {
+    /// Persist a local GC root before launching a detached execution. The caller
+    /// must hold its image lease and have durably recorded the generation first.
+    /// A failed write may have published a pin; cleanup must still release it.
+    /// Remote-only bindings rely on their publication, not the local pool.
+    pub fn pin_generation(&self, generation: uuid::Uuid) -> anyhow::Result<()> {
+        if self.cache.repository.is_some() {
+            return Ok(());
+        }
+        let (store, path) = self.generation_pin(generation)?;
+        let _gc = store.lock_file("pool-gc-v1.lock")?;
+        ensure!(
+            cache::pool_contains_handle(&store.pool(), &self.cache.handle)?,
+            "missing image revision"
+        );
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)?;
+        file.sync_all()?;
+        File::open(store.root.join("pins"))?.sync_all()?;
+        File::open(store.root)?.sync_all()?;
+        Ok(())
+    }
+
+    /// Release exactly this generation's root after durable proof of VM absence.
+    /// Idempotent, including a failed pre-launch pin. Errors require a retry.
+    pub fn release_generation(&self, generation: uuid::Uuid) -> anyhow::Result<()> {
+        if self.cache.repository.is_some() {
+            return Ok(());
+        }
+        let (store, path) = self.generation_pin(generation)?;
+        let _gc = store.lock_file("pool-gc-v1.lock")?;
+        match fs::remove_file(path) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        File::open(store.root.join("pins"))?.sync_all()?;
+        Ok(())
+    }
+
+    fn generation_pin(
+        &self,
+        generation: uuid::Uuid,
+    ) -> anyhow::Result<(crate::image::store::LocalStore, PathBuf)> {
+        let pool = &self.cache.location;
+        let root = pool.parent().context("missing image store")?;
+        let store = crate::image::store::LocalStore {
+            root: root.to_owned(),
+        };
+        ensure!(
+            store.pool() == *pool && root.canonicalize()? == root,
+            "invalid image pool"
+        );
+        let pins = root.join("pins");
+        private_directory(root)?;
+        private_directory(&pins)?;
+        let key = crate::image::store::LocalStore::pin_name(&self.cache.handle)?;
+        Ok((store, pins.join(format!("{generation}.{key}"))))
+    }
+}
+
 impl Store {
+    /// Resolve a local tag or ID without pulling or opening a projection. Use
+    /// `open_image` to verify launch metadata. Keep the returned guard alive
+    /// until every consumer has stopped or persisted a generation pin. Lazy
+    /// remote bindings depend on their publisher and have no local data guard.
+    pub fn pin_local_image(&self, selector: &str) -> anyhow::Result<(Image, Option<File>)> {
+        let image = self
+            .local_image(selector)?
+            .context("no such local image; pull or build it first")?;
+        require_native_platform(&image.platform)?;
+        ensure!(
+            image.cache.location == self.images.pool(),
+            "image belongs to a different pool"
+        );
+        let lease = image
+            .cache
+            .repository
+            .is_none()
+            .then(|| self.images.lease_revision(&image.cache.handle))
+            .transpose()?;
+        Ok((image, lease))
+    }
+
     /// Validate an explicit S3, GCS or absolute file publication destination without I/O.
     /// Credentials, query strings, fragments and writable HTTP destinations are rejected.
     ///
@@ -132,45 +219,10 @@ impl Store {
         Ok(true)
     }
 
-    /// Validate prepared-image/registry keys without filesystem or network I/O.
+    /// Validate a local image key without filesystem or network I/O.
     /// Accepts 1..=128 ASCII alphanumeric/`-_.` characters, not leading `.`.
     pub fn validate_image_key(name: &str) -> anyhow::Result<()> {
-        cache::validate_registry_name(name)
-    }
-
-    /// Validate ordered registry configuration without network I/O. At most
-    /// eight entries, unique names/locations, S3 or credential-free HTTP(S).
-    pub fn validate_image_registries(registries: &[ImageRegistry]) -> anyhow::Result<()> {
-        cache::validate_registries(registries)
-    }
-
-    /// Resolve a mutable name in configured order, then fetch the authenticated
-    /// template only from mirrors of that exact publication. Download-only
-    /// entries cannot resolve names. No name fallback after selecting a version.
-    /// Each source gets at most five seconds, each resolution/read stage thirty
-    /// seconds total. Nothing is installed or downloaded in full by this call.
-    pub fn resolve_image_repository(
-        name: &str,
-        registries: &[ImageRegistry],
-    ) -> anyhow::Result<ResolvedImageRepository> {
-        cache::resolve_repository(name, registries)
-    }
-
-    /// Observe `refs/NAME.json` before publishing a complete immutable bundle,
-    /// then update the reference conditionally. Conflicting updates fail rather than overwrite
-    /// an unobserved winner; uncertain acknowledgements are read back. Failure
-    /// can leave an unreferenced bundle. Returns its immutable repository root.
-    pub fn publish_registry_image(
-        &self,
-        image: &Image,
-        name: &str,
-        destination: &str,
-        template: &[u8],
-    ) -> anyhow::Result<String> {
-        let reference = cache::PublicationReference::observe(destination, name)?;
-        let location = self.publish_image_repository(image, destination, template)?;
-        reference.commit(&location)?;
-        Ok(location)
+        cache::validate_name(name)
     }
 
     /// Publish a local pinned image to S3 or a `file:///ABSOLUTE/PATH` static

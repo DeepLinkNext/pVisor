@@ -4,6 +4,10 @@ Organize product specifications by user-visible feature. Each feature directory
 owns its Markdown contract and the regression tests that exercise that contract.
 Runner or historical suite names are not feature boundaries.
 
+See the [product behavior index](../../specs/README.md) for decisions that
+span features. Guest ABI checks belong to the
+[Linux compatibility kit](../../crates/pvisor-linux-compat/README.md), not Scrut.
+
 ```text
 tests/spec/
   docker-cli/

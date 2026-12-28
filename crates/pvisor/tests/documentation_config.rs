@@ -36,6 +36,14 @@ fn documented_policy_examples_deserialize() {
 
 #[test]
 fn documented_invalid_fields_and_file_paths_are_rejected() {
+    for retired in [
+        "[container]\npvisor_binary = '/unused'",
+        "[features]\nworkload-aware-memory-offloading = true",
+        "[features]\nvm-vcpu-observe = false",
+        "[vm]\nobserve_vcpu_waits = 'true'",
+    ] {
+        assert!(toml::from_str::<RunConfig>(retired).is_err(), "{retired}");
+    }
     assert!(toml::from_str::<RunConfig>("[filesystem]\nmode = 'sandbox'").is_err());
     assert!(toml::from_str::<RunConfig>("[vm]\nunknown = 1").is_err());
     for path in ["/secrets/**", "../secrets/**", "a//b", "a/./b"] {
@@ -45,6 +53,22 @@ fn documented_invalid_fields_and_file_paths_are_rejected() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn vm_observation_is_opt_in_and_round_trips_without_a_registry() {
+    assert!(!RunConfig::default().vm.observe_vcpu_waits);
+    let config: RunConfig = toml::from_str("[vm]\nobserve_vcpu_waits = true").unwrap();
+    let wire = serde_json::to_value(config).unwrap();
+    assert_eq!(wire["vm"]["observe_vcpu_waits"], true);
+    assert!(wire.get("features").is_none());
+    assert!(wire["container"].get("pvisor_binary").is_none());
+    assert!(
+        serde_json::from_value::<RunConfig>(wire)
+            .unwrap()
+            .vm
+            .observe_vcpu_waits
+    );
 }
 
 #[test]

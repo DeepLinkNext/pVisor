@@ -2,7 +2,9 @@
 
 <span id="security-overview"></span>
 
-pVisor aims for **bounded, reversible, and checkable** execution. A separate kernel isolates container processes from host processes; mounts and network settings determine what data the container can reach. With staging enabled, you can discard edits before they reach the project, but you cannot recall a request that has already been sent. Check the task's own records to see which controls took effect.
+`pvisor run IMAGE` runs container processes under a dedicated guest kernel. `run @host` and the native `spawn --executor container` path share the host kernel. Check the [executor boundary](executor-boundaries.md) before choosing a mode.
+
+VM isolation does not make a writable bind read-only or keep a mounted secret private. Limit mounts, credentials and network access separately. Staging lets you discard pending edits, not recall a request already sent. Check the records for the controls actually installed.
 
 ## At a glance
 
@@ -19,13 +21,13 @@ pVisor is neither cryptographic remote attestation nor hostile multi-tenant isol
 
 ## Platforms, interfaces, and capability status {#support-scope}
 
-When choosing an execution environment, check prerequisites in [Platforms and executor support](../reference/platforms.md), then verify that [Executor boundaries](executor-boundaries.md) cover the required file, network, and process controls. Native Sessions, standalone containers, and the daemon expose different interfaces. See the [integration matrix](../guides/infrastructure/integration.md) for native Session, Runtime, daemon, and shim capabilities, and the [CLI reference](../reference/cli.md) for standalone container commands.
+When choosing an execution environment, check prerequisites in [Platforms and executor support](../reference/platforms.md), then verify that [Executor boundaries](executor-boundaries.md) cover the required file, network, and process controls. Native tasks, standalone containers, and the daemon expose different interfaces. See the [integration matrix](../guides/infrastructure/integration.md) for native task, Runtime, daemon, and shim capabilities, and the [CLI reference](../reference/cli.md) for standalone container commands.
 
 Check requested policy, planned controls, and installed controls separately using [Capabilities, evidence, and guarantees](../concepts/capabilities-and-evidence.md). Experimental capabilities such as automatic wait management have their own [implementation stages](../design/experimental/index.md); experimental results do not establish support across all platforms or interfaces.
 
 ## Review the security of one task
 
-List the files, credentials, networks, and external services available to the task. Establish the trusted side using the [Threat model](threat-model.md), and configure controls using [Hardening](hardening.md). After a native Session runs, use `pvisor status --review` to inspect installed controls, warnings, and file changes. Consult [Known limitations](known-limitations.md) before accepting results. Missing observations remain unknown; cooperative controls do not establish mandatory isolation.
+List the files, credentials, networks, and external services available to the task. Establish the trusted side using the [Threat model](threat-model.md), and configure controls using [Hardening](hardening.md). After a native task runs, use `pvisor status --review` to inspect installed controls, warnings, and file changes. Consult [Known limitations](known-limitations.md) before accepting results. Missing observations remain unknown; cooperative controls do not establish mandatory isolation.
 
 ## When you discover a boundary problem
 

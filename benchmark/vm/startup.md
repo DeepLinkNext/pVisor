@@ -42,8 +42,7 @@ batch="$(mktemp -d "$PWD/benchmark/vm/.data/startup.XXXXXX")"
 export PVISOR_BENCH_GUEST="$batch/probe"
 cc -O2 -static -Wall -Wextra -Werror benchmark/vm/startup_probe.c -o "$PVISOR_BENCH_GUEST"
 export PVISOR_BENCH_DAEMON_IMAGE=ubuntu PVISOR_BENCH_DAEMON_IMAGES="$batch/images"
-"$CANDIDATE_DAEMON" prepare-image --name ubuntu --images-dir "$batch/images" \
-  --image mirror.gcr.io/library/ubuntu@sha256:9a04f13b3f80ef056361e30868593b1cfd2279fe19e4081cb93a90bf56819d6a
+python3 benchmark/startup/ubuntu_fixture.py "$CANDIDATE_DAEMON" "$batch/images"
 export PVISOR_BENCH_FIRECRACKER=/prepared/firecracker PVISOR_BENCH_FC_KERNEL=/prepared/vmlinux
 mise exec -- cargo build --release --locked --manifest-path benchmark/criterion/Cargo.toml --bin pvisor-benchmarks
 measure() {

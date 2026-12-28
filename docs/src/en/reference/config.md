@@ -36,31 +36,30 @@ pvisor inspect --files ../stage-config-001 -- cat result.txt
 
 Proxy deny applies to traffic reaching the proxy; this example does not establish mandatory offline execution. Add `--overlaynet-deny-all` to block ordinary egress through a mandatory boundary. Staging and filesystem sandboxing are independent.
 
-## Experimental feature settings {#features}
+## Observe vCPU waits {#features}
 
-Use boolean values under `[features]` in an explicitly loaded Run configuration:
+To observe waits in a native VM task, use a Run configuration:
 
 ```toml
 [run]
 executor = "vm"
 command = ["/bin/sleep", "10"]
 
-[features]
-workload-aware-memory-offloading = true
+[vm]
+observe_vcpu_waits = true
 ```
 
-`features.workload-aware-memory-offloading` defaults to `false` and enables EXP-001 M0 native VM observation. It requires a VM executor on Linux x86_64/KVM or Apple Silicon macOS/HVF; automatic offload is not implemented and HVF runtime validation remains outstanding. Unknown feature keys and non-boolean values reject loading.
-
-`--feature workload-aware-memory-offloading` enables the feature after configuration merging, including when the configured value is `false`. Omission preserves the configured value. Feature settings are passed explicitly to the native runner and retained with the saved Run configuration. `pvisor feature` lists registry defaults and current CLI enables without loading this file. See [feature commands](cli.md#features).
+`vm.observe_vcpu_waits` is a boolean, off by default. It enables EXP-001 M0 observation, not automatic offload. It requires a VM executor on Linux x86_64/KVM or Apple Silicon macOS/HVF; HVF runtime validation remains outstanding. Resume and execution fork preserve the setting. Remove the retired `[features]` table and `container.pvisor_binary` from input files.
 
 ## Daemon configuration {#daemon}
 
-`pvisor daemon serve` accepts command-line settings, not this native `RunConfig` TOML or resolved `RunSpec`. Set `OPEN_SANDBOX_API_KEY` to a protected secret of at least 32 bytes. See [daemon startup](../guides/daemon/index.md#install).
+`pvisor daemon start --sandbox-server` accepts command-line settings, not this native `RunConfig` TOML or resolved `RunSpec`. Set `OPEN_SANDBOX_API_KEY` to a protected secret of at least 32 bytes. See [daemon startup](../guides/daemon/index.md#install).
 
 | Option | Default / meaning |
 | --- | --- |
-| `--images-dir PATH` | Required: trusted directory of local `<key>.json` manifests |
-| `--images-max-bytes N` | Optional soft target for the prepared image store; automatic GC reclaims unreferenced data and never deletes referenced templates |
+| `--sandbox-image [NAME=]IMAGE` | Required. Repeat to authorize local images for both SDKs. |
+| `--e2b-cpu-millis` / `--e2b-memory-mib` | Per-instance defaults: 1000 millicores and 512 MiB |
+| `--images-max-bytes N` | Opt into periodic shared pool pruning with a soft byte target |
 | `--cgroup-root PATH` | Required: writable delegated cgroup v2 with CPU/memory/PID enabled and `cgroup.kill` |
 | `--listen ADDRESS` | `127.0.0.1:8080` |
 | `--public-endpoint HOST:PORT` | Externally routed authority without scheme/path; required behind a proxy and for wildcard/port-zero listeners |
@@ -73,7 +72,7 @@ workload-aware-memory-offloading = true
 
 Old `[controller]`, `[[workers]]`, Worker profiles and Cluster task JSON are not daemon inputs. The Rust cache client remains independent; node runtime protocols have no daemon acquire/release adapter. NativeRuntime is VM-only; checkpoint/fork, stage/apply, global DAG and distributed lease APIs are absent.
 
-`serve` constructs NativeRuntime with the required `--images-dir` and `--cgroup-root` options. Cargo links `pvisor`/`pvisor-core`, and synchronous internal VM dispatch runs before argument parsing or Tokio. The hidden supervisor command is implemented. Images/cgroup paths are canonicalized; relative state resolves against the startup working directory and runtime state is canonicalized. Use short absolute paths in deployments and keep them unchanged on restart.
+`start --sandbox-server` requires a delegated `--cgroup-root`. The images directory defaults to `.pvisor/images`. Use a short absolute `--state` path and keep the same directories across restarts.
 
 Keep all runtime paths absolute and unchanged on daemon restart. Per-sandbox `control.sock` must be shorter than 104 bytes; vsock Unix sockets also have path limits. `/run/user/1000/pvd` is a short state example, not a promise of persistence across logout/reboot. VMs cannot survive host reboot.
 
@@ -81,7 +80,7 @@ Keep all runtime paths absolute and unchanged on daemon restart. Per-sandbox `co
 
 | TOML path | Type/default | CLI / purpose |
 | --- | --- | --- |
-| `features.workload-aware-memory-offloading` | Boolean, `false` | `--feature workload-aware-memory-offloading`; native VM observation |
+| `vm.observe_vcpu_waits` | Boolean, `false` | Native VM observation only |
 | `filesystem` | `host` (default) / `sandbox` | `--filesystem`; top-level string, not a `[filesystem]` table |
 | `run.executor` | `host` (default) / `container` / `vm` | `--executor` |
 | `run.command` | String array, empty | Command after `--`; required to execute |
@@ -142,7 +141,7 @@ Enforcement depends on the executor. Check requested, effective, mechanisms, and
 | Table | Fields and defaults |
 | --- | --- |
 | `container` | `runtime = "runc"`, `image = ""`, `network = "host"`, `read_only_rootfs = false`, `mounts = []` |
-| Optional `container` fields | `rootfs`, `pvisor_binary`, `platform`, `workdir`, `user` |
+| Optional `container` fields | `rootfs`, `platform`, `workdir`, `user` |
 | Each `container.mounts` entry | `source`, `target`, `read_only = false` |
 | `vm` | `memory_mib = 2048`, `cpus = 2`, `rootfs_immutable = false`, `ram_compression = false`, `cold_ram_compression = false`, `ram_dedup = false` |
 | Optional `vm` fields | `rootfs`, `prepared_rootfs`, `image`, `image_store`, `library_dir`, `control_socket`, `ram_backing`, `memory_pool`, `node_socket`, `snapshot_filesystem_pool` |
@@ -317,8 +316,6 @@ Field names and types are checked against the Rust serde structures during the d
 <!-- config-fields:start -->
 | TOML path / entry field | Rust type | Default | Purpose |
 | --- | --- | --- | --- |
-| `features` | `crate::features::FeatureSettings` | `{}` | Runtime experimental feature settings |
-| `features.workload-aware-memory-offloading` | `bool` | `false` | EXP-001 M0 native VM observation; `--feature workload-aware-memory-offloading` enables |
 | `run` | `RunSettings` | `{}` | Command and process settings |
 | `container` | `ContainerSettings` | `{}` | OCI executor settings; used when selected |
 | `vm` | `VmSettings` | `{}` | VM executor settings |
@@ -342,7 +339,6 @@ Field names and types are checked against the Rust serde structures during the d
 | `container.runtime` | `PathBuf` | `"runc"` | OCI runtime executable; `--container-runtime` |
 | `container.image` | `String` | `""` | OCI image reference; `--container-image` |
 | `container.rootfs` | `Option<PathBuf>` | `unset` | Prepared rootfs instead of image; `--container-rootfs` |
-| `container.pvisor_binary` | `Option<PathBuf>` | `unset` | Legacy field accepted but ignored; `--container-pvisor-binary` |
 | `container.platform` | `Option<ContainerPlatform>` | `unset` | Native architecture assertion: linux-amd64 or linux-arm64; container only; `--container-platform` |
 | `container.network` | `ContainerNetwork` | `"host"` | host, bridge, none; `--container-network` |
 | `container.workdir` | `Option<PathBuf>` | `unset` | Container cwd when no Run cwd is mounted; `--container-workdir` |
@@ -352,6 +348,7 @@ Field names and types are checked against the Rust serde structures during the d
 | `container.mounts[].source` | `PathBuf` | `required` | Host path |
 | `container.mounts[].target` | `PathBuf` | `required` | Container path |
 | `container.mounts[].read_only` | `bool` | `false` | Read-only bind mount |
+| `vm.observe_vcpu_waits` | `bool` | `false` | Observe native vCPU waits; does not enable offload |
 | `vm.control_socket` | `Option<PathBuf>` | `unset` | Host-only live Execution endpoint; default automatic private socket; existing same-UID 0700 parent and new path required; `--vm-control-socket` |
 | `vm.ram_backing` | `Option<PathBuf>` | `unset` | New RAM backing path; existing files rejected; `--vm-ram-backing` |
 | `vm.ram_compression` | `bool` | `false` | Seekable compressed backing; `--vm-ram-compression` |

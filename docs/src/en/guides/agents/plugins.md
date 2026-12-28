@@ -53,7 +53,7 @@ Ask the Agent to call `pvisor_spawn`, for example with:
 }
 ```
 
-The tool calls native `pvisor spawn` with the operator-selected environment, `--safe`, deny-all networking, captured stdio and a deadline. Source builds default to VM-first, with no unauthorized Host downgrade; configure the environment below before running examples. It does not load personal Agent presets. The deadline is 1–600 seconds, defaulting to 120. Each spawn creates an independent Session: put dependent edits/tests in one call or explicitly fork a stopped retained candidate. Fresh sibling spawns cannot see unaccepted results.
+The tool calls native `pvisor spawn` with the operator-selected environment, `--safe`, deny-all networking, captured stdio and a deadline. Source builds default to VM-first, with no unauthorized Host downgrade; configure the environment below before running examples. It does not load personal Agent presets. The deadline is 1–600 seconds, defaulting to 120. Each spawn creates an independent task: put dependent edits/tests in one call or explicitly fork a stopped retained candidate. Fresh sibling spawns cannot see unaccepted results.
 
 Keep the returned absolute stage selector. Plugin tools `pvisor_status`, `pvisor_review` and `pvisor_apply_preview` take the same selector as the native CLI; there is no plugin ID to translate. Never use `last`. Failures, cancellation and unknown completion can leave candidates; do not retry or clean up automatically.
 
@@ -97,7 +97,7 @@ Call `pvisor_fanout` with a named experiment plan:
 }
 ```
 
-Each entry is an independent native Session. Limits are 1–8 tasks, 1–4 concurrent tasks and the same 1–600 second per-task deadline. The report retains names, exact selectors, bounded output, failures and elapsed time. `elapsed_order` lists completed tasks by elapsed time; it is not a correctness ranking or controlled performance measurement. Review and test the candidates before choosing one. Unknown completion is never retried; cancellation leaves unstarted entries marked `not_started`.
+Each entry is an independent native task. Limits are 1–8 tasks, 1–4 concurrent tasks and the same 1–600 second per-task deadline. The report retains names, exact selectors, bounded output, failures and elapsed time. `elapsed_order` lists completed tasks by elapsed time; it is not a correctness ranking or controlled performance measurement. Review and test the candidates before choosing one. Unknown completion is never retried; cancellation leaves unstarted entries marked `not_started`.
 
 An operator can save the same JSON as `experiments.json` and use the CLI driver:
 
@@ -110,7 +110,7 @@ Use plugin tools instead when a nested host terminal cannot safely launch the na
 
 `pvisor_tasks` lists this project's adapter tasks with native lifecycle/overlay status and selectors. It accepts `limit` (1–50, default 20) and the returned `next_cursor`. Pages are current observations, not a snapshot. Malformed/foreign adapter records are not listed, and inserted tasks may require a new scan.
 
-DSH's `pvisor_drop_batch` accepts `{"selectors":["/exact/stage-a","/exact/stage-b"]}`. Pi offers `/pvisor drop-batch` with the same JSON. Drop runs without additional confirmation: all 1–50 explicit selectors are checked before any mutation, then native drop admits each operation again. Per-task outcomes are `dropped`, `already_applied`, `refused`, `unknown` or `not_attempted`; prior drops are not rolled back. A terminal fully applied Session is a successful `already_applied` no-op only after native status and a clean empty dry-run confirm there are no remaining candidates or pending apply. This is not rollback or deletion; the original refusal code is retained as `native_exit_code`. Partial apply, unknown/live/suspended state, pending recovery or invalid evidence never become benign results. Codex MCP exposes no batch mutation tool.
+DSH's `pvisor_drop_batch` accepts `{"selectors":["/exact/stage-a","/exact/stage-b"]}`. Pi offers `/pvisor drop-batch` with the same JSON. Drop runs without additional confirmation: all 1–50 explicit selectors are checked before any mutation, then native drop admits each operation again. Per-task outcomes are `dropped`, `already_applied`, `refused`, `unknown` or `not_attempted`; prior drops are not rolled back. A terminal fully applied task is a successful `already_applied` no-op only after native status and a clean empty dry-run confirm there are no remaining candidates or pending apply. This is not rollback or deletion; the original refusal code is retained as `native_exit_code`. Partial apply, unknown/live/suspended state, pending recovery or invalid evidence never become benign results. Codex MCP exposes no batch mutation tool.
 
 No idle TTL or recursive directory removal deletes pending work. Native drop handles candidates; adapter task records remain. Failed/uncertain runs can retain a private `scratch_home`, separate from project results. This is not a complete disk-space collector.
 
@@ -168,9 +168,9 @@ Export has a 120-second transport watchdog. A cancelled process or lost/invalid/
 
 A task selector does not redirect an Agent's built-in shell, reads or patches. The task plugin does not currently provide a persistent per-Agent binding.
 
-For one staged interactive Agent process, launch the Agent itself inside a native Session and let its tools operate there, as in the [whole-Codex workflow](codex.md#run-codex). Keep authentication/network policy explicit and do not nest these task plugins inside that Session.
+For one staged interactive Agent process, launch the Agent itself inside a native task and let its tools operate there, as in the [whole-Codex workflow](codex.md#run-codex). Keep authentication/network policy explicit and do not nest these task plugins inside that task.
 
-For repeated external commands in one long-lived VM, Linux [container staged binds](../../reference/cli.md#container-staged-binds) support `run`/`exec` followed by review/apply/drop after stopping the container. That container lifecycle is separate from native Session continuation. Binding one DSH subagent to such an instance requires a host adapter that routes its filesystem and shell tools; the current plugin cannot enforce that by storing an instance ID.
+For repeated external commands in one long-lived VM, Linux [container staged binds](../../reference/cli.md#container-staged-binds) support `run`/`exec` followed by review/apply/drop after stopping the container. That container lifecycle is separate from native task continuation. Binding one DSH subagent to such an instance requires a host adapter that routes its filesystem and shell tools; the current plugin cannot enforce that by storing an instance ID.
 
 ## Review and accept {#handoff}
 
@@ -282,7 +282,7 @@ Pi also offers commands; apply requires interactive confirmation, while drop doe
 
 DSH's `pvisor_apply` requires Harness `Allow once` after a native preview. Rejection, cancellation or unavailable approval cannot publish files. Single and batch drop do not request approval, including Pi commands without an interactive UI. They discard explicitly selected candidates directly, while retaining project ownership, selector and native lifecycle checks. No automatic drop is introduced. Codex MCP exposes neither publication nor discard: the user runs the native terminal commands above. Unrelated host permissions remain unchanged; a skill cannot constrain an Agent that already has host shell access.
 
-Before preview, the adapter calls native status to reconcile Session control state, then `apply --dry-run`. It never creates internal lock files directly or accepts project files during this preflight.
+Before preview, the adapter calls native status to reconcile task control state, then `apply --dry-run`. It never creates internal lock files directly or accepts project files during this preflight.
 
 ### Understand the apply summary {#apply-summary}
 
@@ -315,11 +315,11 @@ Each task gets a fresh private HOME and XDG state paths, without host HOME login
 
 ### VM-first policy {#execution-policy}
 
-Run `vm-check --json` and configure a prepared Linux rootfs before starting
+Check `vm` in `pvisor doctor --json` and configure a prepared Linux rootfs before starting
 the Agent host:
 
 ```sh
-pvisor vm-check --json
+pvisor doctor --json
 env PVISOR_PLUGIN_VM_ROOTFS=/absolute/prepared-linux-rootfs dsh web
 ```
 
@@ -346,7 +346,7 @@ VM launch/boot failure never causes a Host retry. Doctor distinguishes
 preflight from its optional real staged probe; task rows show the selected
 backend and authorized fallback, not proof a failed task booted.
 Host workspace fork requires explicit Host policy or authorized `auto` fallback.
-VM workspace fork, VM Session terminal attachment and Container policy are not
+VM workspace fork, VM task terminal attachment and Container policy are not
 exposed by these Host-only tools. The Rust share profile also requires Host;
 VM Rust tools belong inside the prepared rootfs.
 

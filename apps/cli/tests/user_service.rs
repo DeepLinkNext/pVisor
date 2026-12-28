@@ -97,6 +97,125 @@ fn decode(output: Output) -> Value {
 }
 
 #[test]
+fn managed_cache_is_ready_before_status_and_stops_without_replacing_the_pool() {
+    use pvisor::cache::{CacheClient, Request};
+    let mut fixture = Fixture::new();
+    let pool = fixture.pool();
+    let endpoint = format!("unix://{}", fixture.state().join("image.sock").display());
+    let store = fixture.state().join("images");
+    let args = [
+        "--cache-server",
+        "--cache-listen",
+        &endpoint,
+        "--cache-image-store",
+        store.to_str().unwrap(),
+        "--memory-pool",
+    ];
+    let started = fixture.success("start", &args);
+    assert_eq!(started["cache_server"], endpoint);
+    assert_eq!(started["memory_pool"]["socket"], pool.to_str().unwrap());
+    assert_eq!(fixture.success("status", &[]), started);
+    assert_eq!(fixture.success("start", &args), started);
+    let client = CacheClient::new(endpoint.clone(), None).unwrap();
+    client.request(Request::Ping).unwrap();
+    let other = format!("unix://{}", fixture.state().join("other.sock").display());
+    assert!(
+        !fixture
+            .call("start", &["--cache-server", "--cache-listen", &other])
+            .status
+            .success()
+    );
+    assert_eq!(fixture.success("status", &[]), started);
+    assert_eq!(fixture.success("stop", &[]), started);
+    assert!(!fixture.call("status", &[]).status.success());
+    assert!(
+        CacheClient::new(endpoint, None)
+            .unwrap()
+            .request(Request::Ping)
+            .is_err()
+    );
+    PoolClient::new(UnixStream::connect(pool).unwrap(), Duration::from_secs(2))
+        .unwrap()
+        .stats()
+        .unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires PVISOR_TEST_PRESSURE_ROOT pointing to an isolated cgroup v2 memory subtree"]
+fn managed_pressure_rejects_stop_until_the_owner_releases_its_reservation() {
+    use pvisor::host_transport::{read_host_frame_sync, write_host_frame_sync};
+    use serde_json::json;
+
+    let f = Fixture::new();
+    let file = f.state().join("policy.json");
+    let mut policy = json!({
+        "memory_bytes": 16777216, "high_bytes": 12582912, "low_bytes": 8388608,
+        "max_writebacks": 0, "cgroup_root": std::env::var("PVISOR_TEST_PRESSURE_ROOT").unwrap()
+    });
+    fs::write(&file, policy.to_string()).unwrap();
+    let args = [
+        "--pressure-server",
+        "--pressure-config",
+        file.to_str().unwrap(),
+    ];
+    let started = f.success("start", &args);
+    let pressure = &started["pressure_server"];
+    assert_eq!(f.success("start", &args), started);
+    policy["low_bytes"] = json!(4194304);
+    fs::write(&file, policy.to_string()).unwrap();
+    assert!(!f.call("start", &args).status.success());
+
+    let send = |request: Value| {
+        let mut stream = UnixStream::connect(pressure["socket"].as_str().unwrap()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let envelope = json!({"instance": pressure["instance"], "request": request});
+        write_host_frame_sync(&mut stream, &envelope).unwrap();
+        let response: Value = read_host_frame_sync(&mut stream).unwrap();
+        assert_eq!(
+            response["Ok"]["instance"], pressure["instance"],
+            "{response}"
+        );
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    send(json!({"operation":"reserve", "id":id, "memory_bytes":4096}));
+    let refused = f.call("stop", &[]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("release all pressure reservations"));
+    assert_eq!(f.success("status", &[]), started);
+    send(json!({"operation":"release", "id":id}));
+    assert_eq!(f.success("stop", &[]), started);
+    assert!(!f.call("status", &[]).status.success());
+}
+
+#[test]
+fn invalid_server_options_never_publish_manager_readiness() {
+    let f = Fixture::new();
+    for args in [
+        &["--cache-listen", "unix:///unused"][..],
+        &["--pressure-server"],
+        &["--pressure-config", "unused.json"],
+        &["--sandbox-server"],
+        &["--pressure-server", "--pressure-config", "missing.json"],
+        &["--cache-server", "--cache-listen", "unix://relative"],
+    ] {
+        let out = f
+            .command("start")
+            .args(args)
+            .current_dir(f.state())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        assert!(!f.state().join("control.sock").exists());
+    }
+}
+
+#[test]
 fn concurrent_start_converges_and_read_only_status_never_starts() {
     let fixture = Fixture::new();
     assert!(!fixture.call("status", &[]).status.success());

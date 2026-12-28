@@ -65,16 +65,16 @@ impl FromStr for DurationMs {
     }
 }
 #[cfg(target_os = "linux")]
-pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under pVisor management. Host execution preserves the host filesystem view by default; use --filesystem sandbox for filesystem access restrictions, --stage for change staging, and --overlaynet for network policy.";
+pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = "Start a task with explicit execution settings. Host tasks keep the host filesystem view by default and write directly to the workspace. Use pvisor run @host for staged local tools, or configure --filesystem sandbox for access restrictions, --stage for staging and --overlaynet for network policy.";
 
 #[cfg(target_os = "macos")]
 pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = MACOS_RUN_COMMAND_LONG_ABOUT;
 
 #[cfg(any(target_os = "macos", test))]
-const MACOS_RUN_COMMAND_LONG_ABOUT: &str = "Start one Agent Session under pVisor management. Host writes are direct. Host staging is unsupported on macOS: use a VM with an image or prepared Linux rootfs for --safe or --stage.\n\nUse --filesystem sandbox for Seatbelt filesystem restrictions. Full-disk reads remain ambient unless filesystem sandboxing is requested; selective network policies remain cooperative. With --overlaynet-deny-all, Seatbelt blocks non-loopback IP traffic and ambient host Unix sockets while permitting loopback proxy access and Session-scoped Unix IPC.\n\nUnavailable isolation capabilities are reported as warnings in best-effort mode. With --strict, insufficient isolation guarantees cause the Session to fail before Agent execution.";
+const MACOS_RUN_COMMAND_LONG_ABOUT: &str = "Start a task with explicit execution settings. Host writes are direct. Host staging is unsupported on macOS: use a VM with an image or prepared Linux rootfs for --safe or --stage.\n\nUse --filesystem sandbox for Seatbelt filesystem restrictions. Full-disk reads remain ambient unless filesystem sandboxing is requested; selective network policies remain cooperative. With --overlaynet-deny-all, Seatbelt blocks non-loopback IP traffic and ambient host Unix sockets while permitting loopback proxy access and task-scoped Unix IPC.\n\nUnavailable isolation capabilities are reported as warnings in best-effort mode. With --strict, insufficient isolation guarantees cause the task to fail before Agent execution.";
 
 pub(crate) const RUN_COMMAND_ABOUT: &str =
-    "Run an advanced Session; prefer run @host for staged Host commands";
+    "Legacy task launcher (planned for retirement); prefer run for new workloads";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = RUN_COMMAND_ABOUT;
 
@@ -99,6 +99,39 @@ pub(crate) struct ContainerLaunch {
     pub logs: bool,
 }
 
+#[derive(Debug, Args)]
+pub(crate) struct ForegroundOptions {
+    /// Workload deadline for @host or @root (e.g. 500ms, 30s, 5m; bare numbers are ms).
+    #[arg(long, value_name = "DURATION")]
+    timeout: Option<DurationMs>,
+    /// Write RunResult JSON directly to a new host file outside task storage; not staged, never overwritten (@host or @root only).
+    #[arg(long, value_name = "FILE")]
+    result_file: Option<PathBuf>,
+    /// Skip personal Agent files and presets on @host. Already the default on @root.
+    #[arg(long)]
+    no_agent_defaults: bool,
+}
+
+impl ForegroundOptions {
+    pub(crate) fn apply(self, mut run: RunArgs) -> RunArgs {
+        run.run.timeout = self.timeout;
+        run.result_file = self.result_file;
+        run.no_agent_defaults |= self.no_agent_defaults;
+        run
+    }
+
+    pub(crate) fn reject_for_image(&self) -> anyhow::Result<()> {
+        for (flag, given) in [
+            ("--timeout", self.timeout.is_some()),
+            ("--result-file", self.result_file.is_some()),
+            ("--no-agent-defaults", self.no_agent_defaults),
+        ] {
+            anyhow::ensure!(!given, "{flag} requires @host or @root");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RunArgs {
@@ -108,10 +141,6 @@ pub(crate) struct RunArgs {
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stage_launch: Option<StageLaunch>,
-    /// Explicit runtime enables, also parsed by companions reusing RunArgs.
-    #[arg(long = "feature", value_name = "NAME", value_delimiter = ',')]
-    #[serde(default)]
-    pub(crate) features: Vec<pvisor::features::Feature>,
     /// Prepared JSON RunSpec for delegated execution; requires --result-file and the host executor.
     #[arg(long, value_name = "FILE")]
     pub(super) spec: Option<PathBuf>,
@@ -123,7 +152,7 @@ pub(crate) struct RunArgs {
     #[arg(long)]
     pub(super) no_agent_defaults: bool,
 
-    /// Atomically write the finalized RunResult outside Session storage; required with --spec.
+    /// Write RunResult JSON directly to a new host file outside task storage; not staged, never overwritten. Required with --spec.
     #[arg(long, value_name = "FILE")]
     pub(super) result_file: Option<PathBuf>,
 
@@ -131,7 +160,7 @@ pub(crate) struct RunArgs {
     #[arg(long, value_name = "PATH")]
     pub(super) stage: Option<PathBuf>,
 
-    #[command(flatten, next_help_heading = "Session options")]
+    #[command(flatten, next_help_heading = "Task options")]
     pub(super) run: RunOverrides,
     #[command(flatten, next_help_heading = "Container executor options")]
     pub(super) container: ContainerOverrides,
@@ -152,12 +181,40 @@ pub(crate) struct RunArgs {
 }
 
 impl RunArgs {
-    pub(crate) fn safe_host(
+    pub(crate) fn host_root(
+        launch: StageLaunch,
         command: Vec<String>,
+        stage: Option<PathBuf>,
         name: Option<String>,
-        offline: bool,
-        interactive: bool,
+        cpus: u8,
+        memory_mib: u32,
+        network: OverlayNetMode,
     ) -> Self {
+        Self {
+            stage_launch: Some(launch),
+            no_agent_defaults: true,
+            stage,
+            run: RunOverrides {
+                name,
+                executor: Some(RunExecutorKind::Vm),
+                memory: Some(ByteSize(u64::from(memory_mib) * 1024 * 1024)),
+                cpu: Some(u16::from(cpus)),
+                ..Default::default()
+            },
+            vm: VmOverrides {
+                rootfs: Some("host".into()),
+                ..Default::default()
+            },
+            overlaynet: OverlayNetOverrides {
+                overlaynet: Some(network),
+                ..Default::default()
+            },
+            command,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn safe_host(command: Vec<String>, name: Option<String>, interactive: bool) -> Self {
         Self {
             command,
             run: RunOverrides {
@@ -168,15 +225,28 @@ impl RunArgs {
                 ..Default::default()
             },
             overlaynet: OverlayNetOverrides {
-                overlaynet_deny_all: offline,
+                overlaynet_deny_all: true,
                 ..Default::default()
             },
             gateway: GatewayOverrides {
-                gateway_mode: offline.then_some(GatewayMode::Off),
+                gateway_mode: Some(GatewayMode::Off),
                 ..Default::default()
             },
             ..Default::default()
         }
+    }
+
+    pub(crate) fn check_result_file(&self) -> anyhow::Result<()> {
+        if let Some(path) = &self.result_file {
+            super::layout::check_new_result_file(path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn noninteractive_host(&self) -> bool {
+        self.stage_launch.is_none()
+            && self.container_launch.is_some()
+            && self.run.stdio != Some(RunStdio::Inherit)
     }
 
     pub(crate) fn inherits_terminal_input(&self) -> anyhow::Result<bool> {
@@ -246,7 +316,7 @@ pub(super) struct RunOverrides {
     /// Require sandbox isolation and apply Agent-aware network/file presets; explicit CLI overrides win. Does not select an executor.
     #[arg(long)]
     pub(super) safe: bool,
-    /// Human-readable Session/Agent name.
+    /// Human-readable task label, not a unique container name.
     #[arg(long)]
     pub(super) name: Option<String>,
     #[arg(long, value_parser = super::values::run_executor_kind(), help = EXECUTOR_HELP)]
@@ -254,10 +324,10 @@ pub(super) struct RunOverrides {
     /// Filesystem access policy; independent from OverlayNet and OverlayFS staging.
     #[arg(long, value_parser = super::values::filesystem_mode())]
     pub(super) filesystem: Option<FilesystemMode>,
-    /// Fail the Session when it runs longer than DURATION (for example `30s` or `5m`).
+    /// Fail the task when it runs longer than DURATION (for example `30s` or `5m`).
     #[arg(long, value_name = "DURATION")]
     pub(super) timeout: Option<DurationMs>,
-    /// Agent stdio: `inherit` keeps the terminal, `capture` records output into the Session record.
+    /// Agent stdio: `inherit` keeps the terminal, `capture` saves output in the task record.
     #[arg(long, value_parser = super::values::run_stdio())]
     pub(super) stdio: Option<RunStdio>,
     /// Fail before execution unless every requested capability has a non-bypassable boundary.
@@ -276,7 +346,7 @@ pub(super) struct RunOverrides {
     /// The --safe preset clears this list internally; this flag also works on its own.
     #[arg(long, hide = true)]
     pub(super) clear_pass_env: bool,
-    /// Maximum processes/threads admitted for the Session.
+    /// Maximum processes/threads admitted for the task.
     #[arg(long, value_name = "COUNT")]
     pub(super) max_processes: Option<u64>,
     /// CPU-time budget (for example `500ms`, `5s`, or `1m`).
@@ -302,9 +372,6 @@ pub(super) struct ContainerOverrides {
     /// Existing OCI rootfs directory (otherwise container image is prepared).
     #[arg(long, value_name = "PATH")]
     pub(super) container_rootfs: Option<PathBuf>,
-    /// Deprecated compatibility option; direct OCI execution ignores it.
-    #[arg(long, value_name = "PATH")]
-    pub(super) container_pvisor_binary: Option<PathBuf>,
     /// Assert the native OCI platform (`linux/amd64` or `linux/arm64`).
     /// Must match the host architecture; cross-platform selection is unsupported.
     #[arg(long, value_name = "PLATFORM")]
@@ -355,7 +422,7 @@ pub(super) struct VmOverrides {
     #[arg(long = "vm-node-socket", value_name = "SOCKET")]
     pub(super) vm_node_socket: Option<PathBuf>,
     /// Immutable filesystem pool for Linux x86_64 no-network native checkpoints.
-    /// Must be independent of VM-writable roots and on the Session's volume.
+    /// Must be independent of VM-writable roots and on the task's volume.
     #[arg(long = "vm-snapshot-filesystem-pool", value_name = "DIR")]
     pub(super) vm_snapshot_filesystem_pool: Option<PathBuf>,
     /// Shorthand for `--executor vm`.
@@ -820,7 +887,7 @@ mod tests {
         }
     }
     #[test]
-    fn companions_reusing_run_args_parse_features_and_preserve_guest_boundary() {
+    fn companions_reusing_run_args_preserve_guest_boundary() {
         use clap::Parser;
         #[derive(clap::Parser)]
         struct Companion {
@@ -834,9 +901,6 @@ mod tests {
         let parsed = Companion::try_parse_from([
             "companion",
             "spawn",
-            "--feature",
-            "workload-aware-memory-offloading,workload-aware-memory-offloading",
-            "--feature=workload-aware-memory-offloading",
             "--",
             "echo",
             "--feature",
@@ -844,7 +908,6 @@ mod tests {
         ])
         .unwrap();
         let Action::Spawn(args) = parsed.action;
-        assert_eq!(args.features.len(), 3);
         assert_eq!(args.command, ["echo", "--feature", "guest-only"]);
     }
 
@@ -928,7 +991,7 @@ mod tests {
             "Full-disk reads remain ambient",
             "selective network policies remain cooperative",
             "ambient host Unix sockets",
-            "Session-scoped Unix IPC",
+            "task-scoped Unix IPC",
             "reported as warnings in best-effort mode",
             "With --strict",
             "fail before Agent execution",

@@ -2,7 +2,7 @@
 
 用 OpenSandbox 1.1.0 或 E2B Python SDK 2.59.0 驱动本机 Linux VM 沙箱。daemon 负责资源准入、持久归属、生命周期与过期清理；每个沙箱由独立 supervisor 持有，API 重启后可重新连接。
 
-需要工作区改动审查与合入时，使用原生 Session 的 `pvisor spawn`。daemon 提供已测试的核心 SDK 子集，不提供 Session 的 stage/apply 或 checkpoint/fork API。跨节点放置、工作流与业务重试由调用方管理。
+需要工作区改动审查与合入时，使用原生任务的 `pvisor spawn`。daemon 提供已测试的核心 SDK 子集，不提供任务的 stage/apply 或 checkpoint/fork API。跨节点放置、工作流与业务重试由调用方管理。
 
 ## 前提条件 {#prerequisites}
 
@@ -10,9 +10,9 @@
 
 前置检查会实际写入 controller 并调用 KVM API。没有 host、OCI 命令或 registry-pull 降级。
 
-创建请求使用本机 `images_dir/<key>.json` 中的模板 key，创建期间不从 registry 拉取或整体解压镜像。先用 `prepare-image` 准备可信镜像并固定 revision；实际部署优先使用 digest。私有 registry 使用 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）。基础镜像应包含 `/bin/sh`、`/bin/sleep` 和工作负载所需工具；E2B shell 命令还需要 `/bin/bash`。
+先在本机拉取或构建可信的 linux/amd64 镜像。启动时用 `--sandbox-image [NAME=]IMAGE` 授权，两种 SDK 可以共用同一镜像。带仓库路径的引用请设置短别名。服务不会自动拉取缺失镜像。镜像需包含 `/bin/sh`、`/bin/sleep` 和工作负载工具；E2B Shell 命令还需要 `/bin/bash`。
 
-新模板默认使用 `pvisor-guest` 的 Rust 进程/文件引擎。主机 supervisor 将 SDK 协议转换为仅主机可访问的 guest 控制请求，不需要自行编写 vsock bootstrap。显式 `--execd`/`--envd` 选择上游服务后端；每个模板都必须带固定的 V2 池 binding；独立 rootfs manifest 会被拒绝，见[镜像合同](../../design/daemon/operations.md#image-contract)。
+至少指定一个镜像。服务只接受授权列表中的名称，不扫描旧目录，也不开放其他宿主镜像。见[镜像合同](../../design/daemon/operations.md#image-contract)。
 
 ## 安装与启动 {#install}
 
@@ -21,22 +21,21 @@ Linux x86_64 和 macOS ARM64 wheel 都会在 `pvisor` 中内置 `daemon` 子命�
 ```bash
 pip install pvisor-sandbox
 pvisor daemon --help
-pvisor daemon protocol
+pvisor daemon start --help
 ```
 
-需要最新构建时使用 [nightly wheel 安装器](../../start/installation.md)；源码构建用 `mise run build -- performance product`。将 daemon revision、SDK 版本与镜像内容一并固定。准备两个独立协议模板：
+需要最新构建时使用 [nightly wheel 安装器](../../start/installation.md)；源码构建用 `mise run build -- performance product`。将 daemon revision、SDK 版本与镜像内容一并固定。只需拉取一次镜像：
 
 ```bash
-pvisor daemon prepare-image --name ubuntu --image ubuntu:24.04 --images-dir /srv/pvi
-pvisor daemon prepare-image --name e2b-base --image ubuntu:24.04 --e2b --images-dir /srv/pvi
+pvisor pull ubuntu:24.04
 ```
 
-`serve` 使用已实现且必需的 `--images-dir` 与 `--cgroup-root` 构造 `NativeRuntime`：
+在后台启动沙箱 API。查询状态和停止时使用相同的 `--state`：
 
 ```bash
 export OPEN_SANDBOX_API_KEY="$(openssl rand -hex 32)"
-pvisor daemon serve --sandbox \
-  --images-dir /srv/pvi \
+pvisor daemon start --sandbox-server \
+  --sandbox-image ubuntu=ubuntu:24.04 --sandbox-image e2b-base=ubuntu:24.04 \
   --cgroup-root /sys/fs/cgroup/pvd \
   --listen 127.0.0.1:8080 \
   --state /run/user/1000/pvd \
@@ -44,6 +43,7 @@ pvisor daemon serve --sandbox \
   --cpu-millis 4000 \
   --memory-bytes 8589934592 \
   --max-timeout-seconds 86400
+pvisor daemon status --state /run/user/1000/pvd
 ```
 
 运行时路径使用绝对路径，daemon 重启时保持不变。状态路径保持短，例如 `/run/user/1000/pvd`：逐 sandbox 的 `control.sock` 必须短于 104 字节，vsock Unix socket 也有路径长度限制。保留状态；此 `/run` 示例不保证跨注销／重启持久化，VM 不能跨宿主重启存活。`/sys/fs/cgroup/pvd` 必须是真实委派层级，不能是普通目录。
@@ -71,7 +71,7 @@ EOF
 | Pause / resume | 同一 Execution 上已确认的 live vCPU pause/resume，不是 checkpoint |
 | 续期 | 未来 RFC3339 时间，必须延长已有 TTL |
 | 端点 | 仅 daemon 路由的 execd 44772 与 egress 18080 |
-| 命令、文件、health、metrics | 默认原生 guest 引擎；显式上游模板使用服务代理 |
+| 命令、文件、health、metrics | 原生 guest 引擎 |
 | 快照、templates/pools、metadata 修改、hooks | 不支持 |
 | 网络策略、credential proxy、secure access、volumes、image auth | 不支持的创建选项被拒绝 |
 | 任意应用端口、签名端点、WebSocket、CONNECT | 不支持 |
@@ -104,7 +104,7 @@ asyncio.run(main())
 
 ## E2B 接口 {#e2b}
 
-为 `e2b-base` 模板使用固定的官方 SDK，并将数据端点设为包含 `/e2b` 的 URL：
+为 `e2b-base` 镜像别名使用固定的官方 SDK，并将数据端点设为包含 `/e2b` 的 URL：
 
 ```bash
 pip install 'e2b==2.59.0'
@@ -152,19 +152,19 @@ E2B 支持同步/异步生命周期、命令、stdin、后台进程、文件和 
 - 默认模式在端点 `headers` 中提供随机、沙箱范围的 `X-PVISOR-SANDBOX-TOKEN`。客户端必须保留这些 header；该 token 不授权生命周期操作或访问其他沙箱。
 - 转发到 guest 前会移除控制凭据。调用方提供的 guest execd access token 不会被生命周期 key 替换。
 
-OpenSandbox 不支持签名端点过期、任意应用端口、WebSocket 或 CONNECT。默认原生后端按沙箱限制响应流、进程数、输出留存和上传大小，超限明确失败；显式上游后端保留其服务配额。边界值见[原生引擎合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution-default-for-new-templates)。
+OpenSandbox 不支持签名端点过期、任意应用端口、WebSocket 或 CONNECT。默认原生后端按沙箱限制响应流、进程数、输出留存和上传大小，超限明确失败。边界值见[原生引擎合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#native-guest-execution)。
 
 默认拒绝非 loopback 监听；推荐在可信反向代理终止 TLS，daemon 后端保留 loopback，并用 `--public-endpoint HOST:PORT` 指定外部 authority。显式 `--allow-insecure-listen` 允许远程明文监听，但不安装 TLS。通配地址必须提供 public endpoint；loopback `127.0.0.1:0` 会公布实际分配端口。
 
 ## 可选缓存与内存池 {#memory-pool}
 
-添加 `--cache` 启用独立缓存服务，用 `--cache-listen` 与 `--cache-image-store` 配置其端点和存储。也可单独运行 `pvisor daemon serve --cache`。缓存 worker 由 daemon 监督，异常退出使 daemon 失败；daemon 关闭/崩溃会停止 worker，进行中的请求可能失败，不能据此判定准备操作未发生。HTTP 关闭最多等待十秒。
+启动时添加 `--cache-server` 启用独立缓存服务，用 `--cache-listen` 与 `--cache-image-store` 配置其端点和存储。也可单独运行 `pvisor daemon start --cache-server`。缓存 worker 由 daemon 监督，异常退出使 daemon 失败；daemon 关闭/崩溃会停止 worker，进行中的请求可能失败，不能据此判定准备操作未发生。HTTP 关闭最多等待十秒。
 
 ## 自动镜像维护 {#image-maintenance}
 
-sandbox 服务在启动后立即回收 prepared 镜像存储，此后每六小时执行一次。`<images-dir>/<name>.json` 中的 prepared 模板，以及持久化 sandbox 记录中固定的 image handle，都是 GC 根。覆盖或刷新模板不会回收仍在运行或待恢复 sandbox 使用的 revision；回收对象仅限未引用 revision、内容对象、废弃导入和过期投影。manifest 或 sandbox 记录损坏时本轮不删除任何内容。
+容器和沙箱共用普通镜像池。即使删除标签，`image prune --all --force` 也会保护服务授权的版本和 VM 的持久化引用。停止 API 只释放授权列表的租约，不释放 VM 引用。所有 VM 删除前，请保留原状态目录和镜像存储。
 
-`--images-max-bytes N` 为 prepared 存储设置软目标。能够满足时回收会停在目标以内；被引用数据永远不会为满足目标而删除；如果仅引用数据就超过目标，指标会报告 `over_quota`。
+指定 `--images-max-bytes N` 后，服务在启动时及此后每六小时回收共享池。该值是软目标，引用中的数据可能使池处于 `over_quota` 状态。不指定时仅统计共享池用量。
 
 controller 可轮询需要认证的宿主端点：
 
@@ -174,9 +174,9 @@ curl --fail-with-body \
   http://127.0.0.1:8080/v1/image-metrics
 ```
 
-JSON 快照包含 `pool` 占用、`gc` 运行/回收/配额状态，以及启用 `--cache` 时的 `cache` worker 计数。该端点使用生命周期密钥认证，快照不包含凭据。仅 cache 服务没有 sandbox HTTP 监听；请使用 `pvisor image stats --endpoint ...` 查询其计数。
+JSON 快照包含 `pool` 占用、`gc` 运行/回收/配额状态，以及启用 `--cache-server` 时的 `cache` worker 计数。该端点使用生命周期密钥认证，快照不包含凭据。仅 cache 服务没有 sandbox HTTP 监听；请使用 `pvisor image stats --endpoint ...` 查询其计数。
 
-在 `serve` 命令中添加 `--memory-pool`，即可让新沙箱接入 daemon 持有的物理共享页池；默认关闭。运行时扫描已驻留的 4 KiB 页面，优先收纳跨实例重复内容，daemon 保存一份物理页。VM 读取时保持共享，写入时由内核 COW 生成私有页。这个 Linux 路径不需要 userfaultfd，也不压缩独有页。实际占用与重复程度、扫描和写入有关，见[内存 benchmark](../../benchmarks/vm-memory/index.md#linux-lifecycle)。
+在 `start --sandbox-server` 命令中添加 `--memory-pool`，即可让新沙箱接入 daemon 持有的物理共享页池；默认关闭。运行时扫描已驻留的 4 KiB 页面，优先收纳跨实例重复内容，daemon 保存一份物理页。VM 读取时保持共享，写入时由内核 COW 生成私有页。这个 Linux 路径不需要 userfaultfd，也不压缩独有页。实际占用与重复程度、扫描和写入有关，见[内存 benchmark](../../benchmarks/vm-memory/index.md#linux-lifecycle)。
 
 池组件独立于 API 进程，可跨 API 重启保留页面。连接断开后，用 pidfd 确认 VM 进程退出才释放映射引用。池进程丢失会使依赖 VM 失败，不会自动替换活动池。默认上限为 512 MiB 页面数据、32,768 个对象、32 个连接，每个连接 32,768 个引用：4 KiB 对象数限制使默认池最多保存 128 MiB 不同页面，每 VM 最多引用 128 MiB。索引、映射、线程和分配器另有开销；池在单个沙箱 cgroup 与准入额度之外，需预留宿主余量。升级旧压缩池时先排空旧 VM，再使用新状态目录。
 
@@ -204,13 +204,13 @@ JSON 快照包含 `pool` 占用、`gc` 运行/回收/配额状态，以及启用
 
 原生 OverlayNet 提供 VM 出口网络。OpenSandbox 网络策略请求不受支持，会被拒绝；拒绝请求不会将出口改为 deny-all。
 
-宿主账户、daemon/firmware 和预制镜像必须可信。私有状态与同 UID IPC 无法阻止敌对同 UID 或 root 代码。其他本机用户可能访问 loopback 发布，应配置服务鉴权与宿主访问控制。工作负载和生命周期秘密不进入 supervisor argv 或 guest 环境。supervisor 只继承远端 lazy 读取所需的存储/TLS/代理配置（`AWS_*`、`GOOGLE_*`、`GCS_*`、`CLOUDSDK_*`、`SSL_CERT_*`、代理变量和 `HOME`）；这些是可信宿主配置，不会进入 guest。目前没有安全审计结果；敌对多用户隔离不在保护范围内。
+宿主账户、daemon/firmware 和授权镜像必须可信。私有状态与同 UID IPC 无法阻止敌对同 UID 或 root 代码。其他本机用户可能访问 loopback 发布，应配置服务鉴权与宿主访问控制。工作负载和生命周期秘密不进入 supervisor argv 或 guest 环境。supervisor 只继承远端 lazy 读取所需的存储/TLS/代理配置（`AWS_*`、`GOOGLE_*`、`GCS_*`、`CLOUDSDK_*`、`SSL_CERT_*`、代理变量和 `HOME`）；这些是可信宿主配置，不会进入 guest。目前没有安全审计结果；敌对多用户隔离不在保护范围内。
 
-## 原生 Session、缓存与压力调度 {#native}
+## 原生任务、缓存与压力调度 {#native}
 
-daemon sandbox ID 不是 Session ID，不要传给 `pvisor checkpoint`、`fork`、`apply` 或 `drop`。daemon pause 是同一 live Execution 上已确认的 vCPU pause，不是封存 RAM/CPU/设备/文件系统快照。原生 Session 的文件审查、检查点与模型捕获继续走 `pvisor spawn` 路径：执行步骤见 [VM 指南](../executors/vm.md)，本机 Session 文件检查点见[检查点与分叉](../fork-checkpoint.md)，模型请求路由和捕获见 [Gateway 指南](../capture.md)。兼容的独立 rootfs、无网络 VM Session 可以使用 execution checkpoint；通过 `pvisor status --json` 检查 capability 与 blockers。
+daemon sandbox ID 不是任务 ID，不要传给 `pvisor checkpoint`、`fork`、`apply` 或 `drop`。daemon pause 是同一 live Execution 上已确认的 vCPU pause，不是封存 RAM/CPU/设备/文件系统快照。原生任务的文件审查、检查点与模型捕获继续走 `pvisor spawn` 路径：执行步骤见 [VM 指南](../executors/vm.md)，本机任务文件检查点见[检查点与分叉](../fork-checkpoint.md)，模型请求路由和捕获见 [Gateway 指南](../capture.md)。兼容的独立 rootfs、无网络 VM 任务可以使用 execution checkpoint；通过 `pvisor status --json` 检查 capability 与 blockers。
 
-镜像用 `pvisor push` 发布，缓存诊断使用 Rust 客户端。发布、后端、认证和访问见[共享镜像缓存参考](../../reference/shared-image-cache.md)。Daemon 状态与原生 Session 和缓存存储分开保存；Daemon API key 不授权独立缓存或 node 运行时 IPC。
+镜像用 `pvisor push` 发布，缓存诊断使用 Rust 客户端。发布、后端、认证和访问见[共享镜像缓存参考](../../reference/shared-image-cache.md)。Daemon 状态与原生任务和缓存存储分开保存；Daemon API key 不授权独立缓存或 node 运行时 IPC。
 
 Linux 压力服务接收普通 OCI 容器 VM 的 owner 显式登记。cgroup v2 前置条件与派发许可见 [VM 内存工作流](../infrastructure/lifecycle.md#container-memory)。
 
@@ -218,12 +218,12 @@ Linux 压力服务接收普通 OCI 容器 VM 的 owner 显式登记。cgroup v2 
 
 | 现象 | 检查 |
 | --- | --- |
-| 绑定前启动失败 | Linux x86_64/KVM、短绝对状态路径、可信 manifest 和真实委派 cgroup v2 |
+| 绑定前启动失败 | Linux x86_64/KVM、短绝对状态路径、已授权的镜像 和真实委派 cgroup v2 |
 | 已有记录的 v1 registry 缺原生 `owner.json` | 保留旧状态／容器；使用全新原生状态，或通过旧 Podman daemon 清理全部 sandbox 后切换 |
 | v2 header 缺原生 `owner.json`，即使 map 为空 | 恢复原始归属状态；不要删除 `records/`、预留或伪造 marker |
 | 状态目录忙 | 其他 daemon 持有独占锁；不要删锁或状态绕过 |
-| 镜像不可用 | 先在本机准备镜像；创建时不支持自动 pull。`prepare-image` 从 Docker config 读取私有 registry 凭据。 |
-| SDK 创建无法就绪 | 确认模板后端、guest 绑定与主进程状态；显式上游模板另查 execd/envd 初始化和 bridge |
+| 镜像不可用 | 检查本地标签和 `--sandbox-image` 授权列表。启动前先拉取镜像。 |
+| SDK 创建无法就绪 | 确认镜像授权、guest 绑定与主进程状态 |
 | 外部端点不可达 | TLS 代理路由、domain/protocol、`--public-endpoint` 与端点提供的 headers |
 | 失败/pause 后准入仍满 | Failed/uncertain/paused 保留硬预留；查询并确认删除 |
 | 过期沙箱仍存在 | 清理是 best effort；检查 daemon 在线时间、生命周期锁与原生清理错误 |

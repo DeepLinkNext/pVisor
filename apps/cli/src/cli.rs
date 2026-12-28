@@ -1,7 +1,8 @@
 //! Unix command parsing and dispatch to built-in commands and installed companions.
+use crate::container_args::HOST_ROOT_SELECTOR;
 use crate::host::{SessionCommand, frontend::Frontend};
-use crate::session::{apply, args, checkpoint, export, fork, live_vm, review, stage, status};
-use crate::{companions, docker, host, terminal::unix, vm_check};
+use crate::session::{apply, args, checkpoint, export, fork, live_vm, review, status};
+use crate::{companions, docker, host, terminal::unix};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
 
@@ -17,71 +18,61 @@ pub(crate) const COMMAND_HELP: &str =
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Command,
-
-    /// Enable a runtime experiment (repeatable, comma-separated).
-    #[arg(
-        long = "feature",
-        global = true,
-        value_name = "NAME",
-        value_delimiter = ','
-    )]
-    features: Vec<pvisor::features::Feature>,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Check VM access and firmware availability.
-    VmCheck {
-        /// Emit bounded structured preflight evidence.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Check local Host and VM prerequisites without running a workload.
+    #[command(long_about = crate::doctor::HELP)]
+    Doctor(crate::doctor::Args),
     #[command(flatten)]
     Container(docker::DockerCommand),
-    /// Manage same-user shared services and native sandboxes.
+    /// Manage optional node-local services and serve VM sandboxes.
     Daemon(Box<crate::daemon::Args>),
-    /// List runtime experiments.
-    Feature(crate::features::FeatureArgs),
-    #[command(about = args::RUN_COMMAND_ABOUT, long_about = args::RUN_COMMAND_LONG_ABOUT)]
+    #[command(
+        about = args::RUN_COMMAND_ABOUT,
+        long_about = args::RUN_COMMAND_LONG_ABOUT,
+        before_help = "Planned for retirement. Existing experiments can keep using spawn. Prefer pvisor run for new workloads."
+    )]
     Spawn(Box<args::RunArgs>),
-    /// Compatibility entry for run @root with --stage and bridge networking (Linux).
-    #[command(long_about = stage::STAGE_LONG_ABOUT)]
-    Stage(stage::StageArgs),
-
     /// Preview or apply selected staged changes.
     #[command(
-        long_about = "Apply selected staged changes. SOURCE is required: a Session id, stage directory, or workspace selector (including last). Upper directories and internal stage paths are not apply sources.\n\nExplicit --path, --include or --all executes without prompting. --all permits --exclude, but not --path or --include. Exclusions alone require --interactive. With no selection, a picker opens only when both stdin and stdout are terminals; otherwise selection is required.\n\nUse --dry-run for a read-only plan, optionally with --diff for bounded text diffs. --json requires an explicit positive selection and never opens a picker. --interactive conflicts with --dry-run and --json.\n\nOrdinary apply is project-scoped. --rootfs explicitly requests privileged system changes; it is not an atomic system upgrade. Exit codes: 0 success, 1 execution/service error, 2 invalid arguments, 3 blocked, 125 unknown option, 130 quit."
+        long_about = "Apply selected staged changes. SOURCE is required: a container name or ID, task ID, stage directory, or workspace selector (including last). Use --mount to select among staged binds. Upper directories and internal stage paths are not apply sources.\n\nExplicit --path, --include or --all executes without prompting. --all permits --exclude, but not --path or --include. Exclusions alone require --interactive. With no selection, a picker opens only when both stdin and stdout are terminals; otherwise selection is required.\n\nUse --dry-run for a read-only plan, optionally with --diff for bounded text diffs. --json requires an explicit positive selection and never opens a picker. --interactive conflicts with --dry-run and --json.\n\nOrdinary apply is project-scoped. --rootfs explicitly requests privileged system changes; it is not an atomic system upgrade. Exit codes: 0 success, 1 execution/service error, 2 invalid arguments, 3 blocked, 125 unknown option, 130 quit."
     )]
     Apply(apply::ApplyArgs),
-    /// Discard staged changes.
+    /// Discard pending changes without removing the container.
+    #[command(
+        long_about = "Discard all remaining changes in the selected stage, including environment changes outside the project. Terminal input prompts by default; Enter cancels. Use -i to require a terminal. Scripts should use --reviewed ID: without it, non-terminal input or --json discards immediately. Use --mount for a specific staged bind. Drop cannot restore discarded files, undo accepted writes or reverse external effects. To confirm discard and release one stopped @host or @root name together, use pvisor rm -i NAME."
+    )]
     Drop(status::SelectArgs),
-    /// Show Session status and execution evidence.
+    /// Show task status and execution evidence.
     Status(status::StatusCommandArgs),
     /// Review staged changes and execution evidence.
     Review(review::ReviewArgs),
     /// Export a stopped container as tar or selected project results.
     #[command(long_about = export::EXPORT_LONG_ABOUT)]
     Export(export::ExportArgs),
-    /// Manage Session checkpoints.
+    /// Manage task checkpoints.
     Checkpoint(checkpoint::CheckpointArgs),
-    /// Suspend a Session or pause a live VM.
+    /// Suspend a task or pause a live VM.
     Suspend(checkpoint::SuspendCommandArgs),
-    /// Resume a suspended Session or live VM.
+    /// Resume a suspended task or live VM.
     Resume(checkpoint::ResumeCommandArgs),
-    /// Branch a Session from staged files or a checkpoint.
+    /// Branch a task from staged files or a checkpoint.
     Fork(fork::ForkArgs),
 }
 
 #[cfg(target_os = "linux")]
 const ROOT_EXAMPLES: &str = "Examples:
+  pvisor doctor
+  pvisor run --network none --name edit @host sh -c 'echo hello > hello.txt'
+  pvisor review edit --diff
+  pvisor apply edit --path hello.txt --dry-run
   pvisor run --rm alpine:3.20 echo hello
-  pvisor run --network none @host sh -c 'echo hello > hello.txt'
-  pvisor review last --diff
-  pvisor run -it -v ../stage-review:/:stage @root /bin/sh
-  pvisor review ../stage-review --diff
-  pvisor apply ../stage-review --path src --dry-run
+  pvisor run -it --name experiment @root /bin/sh
+  pvisor review experiment --diff
+  pvisor apply experiment --path src --dry-run
 
-Use pvisor -- COMMAND for default Session execution (spawn).
 Use pvisor help COMMAND for command details.";
 
 #[cfg(not(target_os = "linux"))]
@@ -89,38 +80,52 @@ const ROOT_EXAMPLES: &str = "Examples:
   pvisor run --rm alpine:3.20 echo hello
   pvisor run -it --rm alpine:3.20 sh
 
-Use pvisor -- COMMAND for default Session execution (spawn).
 Use pvisor help COMMAND for command details.";
 
 fn root_command_groups(command: &clap::Command) -> String {
-    let mut commands: Vec<_> = command
-        .get_subcommands()
-        .filter(|sub| !sub.is_hide_set())
-        .collect();
-    commands.sort_unstable_by_key(|sub| sub.get_name());
-    let width = commands
-        .iter()
-        .map(|sub| sub.get_name().len())
-        .max()
-        .unwrap_or(0);
-    let mut docker = String::from("Docker-compatible Commands:");
-    let mut agent = String::from("Agent Commands:");
-    for sub in commands {
-        let name = sub.get_name();
-        let group =
-            if docker::DockerCommand::has_subcommand(name) || matches!(name, "export" | "help") {
-                &mut docker
-            } else {
-                &mut agent
-            };
-        let about = if name == "help" {
-            "Show help for a command".to_owned()
-        } else {
-            sub.get_about().map(ToString::to_string).unwrap_or_default()
+    let mut docker = Vec::new();
+    let mut changes = Vec::new();
+    let mut state = Vec::new();
+    let mut integrations = Vec::new();
+    let mut infrastructure = Vec::new();
+    let mut legacy = Vec::new();
+    for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+        let group = match sub.get_name() {
+            "apply" | "drop" | "review" => &mut changes,
+            "checkpoint" | "fork" | "resume" | "status" | "suspend" => &mut state,
+            "daemon" | "doctor" => &mut infrastructure,
+            "spawn" => &mut legacy,
+            "export" | "help" => &mut docker,
+            name if docker::DockerCommand::has_subcommand(name) => &mut docker,
+            _ => &mut integrations,
         };
-        group.push_str(&format!("\n  {name:width$}  {about}"));
+        group.push(sub);
     }
-    format!("{docker}\n\n{agent}")
+    let groups = [
+        ("Docker-compatible Commands", docker),
+        ("Core changes", changes),
+        ("State management", state),
+        ("Optional integrations", integrations),
+        ("Infrastructure", infrastructure),
+        ("Legacy entry points", legacy),
+    ]
+    .into_iter()
+    .filter(|(_, commands)| !commands.is_empty())
+    .map(|(heading, commands)| crate::help::command_list(heading, commands))
+    .collect::<Vec<_>>()
+    .join("\n\n");
+    let launch = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "Use run IMAGE for a VM, or run @host to stage edits without a VM.\n\
+         pvisor -- COMMAND runs as pvisor run @root COMMAND (KVM, network off).\n\
+         @root stages writes but can read host files, including credentials."
+    } else if cfg!(target_os = "linux") {
+        "Use run IMAGE for a VM, or run @host to stage edits without a VM."
+    } else {
+        "Use run IMAGE to start a container in a VM."
+    };
+    format!(
+        "{launch}\nUse ps -a to find a container by name or ID, including after exit.\nBy default, spawn runs on the host and writes directly to the workspace.\n\n{groups}"
+    )
 }
 
 fn root_command(mut command: clap::Command) -> anyhow::Result<clap::Command> {
@@ -135,39 +140,23 @@ fn root_command(mut command: clap::Command) -> anyhow::Result<clap::Command> {
         .after_help(ROOT_EXAMPLES))
 }
 
-// Consume only the root prefix. Neither a workload nor a companion's arguments
-// participate in feature validation.
-fn command_offset(args: &[OsString]) -> anyhow::Result<usize> {
-    let mut index = 1;
-    while let Some(arg) = args.get(index) {
-        let value = if arg == "--feature" {
-            let Some(value) = args.get(index + 1) else {
-                break; // Let clap report the missing value.
-            };
-            index += 2;
-            value
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("feature name must be UTF-8"))?
-        } else if let Some(value) = arg.to_str().and_then(|arg| arg.strip_prefix("--feature=")) {
-            index += 1;
-            value
-        } else {
-            break;
-        };
-        for name in value.split(',') {
-            name.parse::<pvisor::features::Feature>()
-                .map_err(anyhow::Error::msg)?;
-        }
-    }
-    Ok(index)
-}
-
 fn reject_retired_command(args: &[OsString]) -> anyhow::Result<()> {
     let target = match args.first().and_then(|arg| arg.to_str()) {
         Some("help") => args.get(1).and_then(|arg| arg.to_str()),
         name => name,
     };
     match target {
+        Some("vm-check") => anyhow::bail!(
+            "`pvisor vm-check` has been retired; read the vm field of `pvisor doctor --json`"
+        ),
+        Some("feature") => anyhow::bail!(
+            "`pvisor feature` has been retired; use vm.observe_vcpu_waits in Run configuration for vCPU wait observation"
+        ),
+        Some("stage") => anyhow::bail!(
+            "`pvisor stage` has been retired; use `pvisor run [OPTIONS] @root [COMMAND ...]` on Linux x86_64/KVM. \
+             Replace `--stage PATH` with `-v PATH:/:stage` before @root. \
+             Networking defaults to none; pass `--network bridge` to retain the old default."
+        ),
         Some("ctrl") => anyhow::bail!(
             "`pvisor ctrl` has been retired; use status SESSION, suspend SESSION --vm-pause/--vm-offload, or resume SESSION"
         ),
@@ -183,9 +172,6 @@ fn implicit_spawn(args: &[OsString], command: &clap::Command) -> bool {
     let Some(first) = args.first() else {
         return false;
     };
-    if first == "--" {
-        return true;
-    }
     if !first.to_str().is_some_and(|arg| arg.starts_with('-')) {
         return false;
     }
@@ -207,31 +193,19 @@ fn implicit_spawn(args: &[OsString], command: &clap::Command) -> bool {
     })
 }
 
-fn normalize_builtin(args: &mut Vec<OsString>, command: &clap::Command, offset: usize) -> usize {
-    if implicit_spawn(&args[offset..], command) {
-        args.insert(offset, "spawn".into());
+fn normalize_builtin(args: &mut Vec<OsString>, command: &clap::Command) {
+    if args.get(1).is_some_and(|arg| arg == "--") {
+        // Keep everything after the separator literal, including target-like names.
+        args[1] = HOST_ROOT_SELECTOR.into();
+        args.insert(1, "run".into());
+    } else if implicit_spawn(&args[1..], command) {
+        args.insert(1, "spawn".into());
     }
-    // Clap replaces globals across levels. Move the command ahead of the
-    // leading enables so repeated features accumulate at a single level.
-    if offset > 1
-        && args
-            .get(offset)
-            .and_then(|arg| arg.to_str())
-            .is_some_and(|name| name != "help" && command.find_subcommand(name).is_some())
-    {
-        args[1..=offset].rotate_right(1);
-        return 1;
-    }
-    offset
 }
 
 #[cfg(test)]
-pub(crate) fn normalize_default_spawn(
-    mut args: Vec<OsString>,
-    command: &clap::Command,
-) -> Vec<OsString> {
-    let offset = command_offset(&args).unwrap();
-    normalize_builtin(&mut args, command, offset);
+pub(crate) fn normalize_command(mut args: Vec<OsString>, command: &clap::Command) -> Vec<OsString> {
+    normalize_builtin(&mut args, command);
     args
 }
 
@@ -264,13 +238,16 @@ pub(crate) fn main() -> anyhow::Result<()> {
         root_command(core)?.print_help()?;
         return Ok(());
     }
-    let offset = command_offset(&args)?;
-    reject_retired_command(&args[offset..])?;
-    crate::help::normalize(&core, &mut args, offset);
-    companions::dispatch_if_installed(&args[offset..], offset > 1)?;
+    anyhow::ensure!(
+        !matches!(&args[1..], [separator] if separator == "--"),
+        "pvisor -- requires a command; use pvisor run -it @root for a VM shell"
+    );
+    reject_retired_command(&args[1..])?;
+    crate::help::normalize(&core, &mut args);
+    companions::dispatch_if_installed(&args[1..])?;
 
-    let offset = normalize_builtin(&mut args, &core, offset);
-    let invocation = &args[offset..];
+    normalize_builtin(&mut args, &core);
+    let invocation = &args[1..];
     let mut command = parser_for(core, invocation)?;
     let matches = match command.try_get_matches_from_mut(args.iter()) {
         Ok(matches) => matches,
@@ -302,17 +279,40 @@ fn report_parse_error(error: clap::Error, args: &[OsString]) -> anyhow::Result<(
     }
     let unknown = crate::help::unknown_option(&error);
     let options = crate::help::options(args);
-    if matches!(options, [group, child, ..] if group == "daemon" && child == "image") {
-        eprintln!("Use pvisor image --help for image commands.");
+    if matches!(options, [group, child, ..] if group == "image" && child == "prepare") {
+        eprintln!(
+            "Use pvisor pull or pvisor build, then pvisor daemon start --sandbox-server --sandbox-image NAME=IMAGE --cgroup-root DIR."
+        );
+    }
+    if let [group, child, ..] = options
+        && group == "daemon"
+    {
+        let replacement = match child.to_str() {
+            Some("image") => Some("pvisor image --help"),
+            Some("prepare-image") => Some(
+                "pvisor daemon start --sandbox-server --sandbox-image NAME=IMAGE --cgroup-root DIR",
+            ),
+            Some("registry") => Some("pvisor image pull IMAGE --from SOURCE"),
+            Some("serve" | "protocol") => Some("pvisor daemon start --help"),
+            Some("pressure-serve") => {
+                Some("pvisor daemon start --pressure-server --pressure-config FILE")
+            }
+            _ => None,
+        };
+        if let Some(command) = replacement {
+            eprintln!("Use {command} instead.");
+        }
     }
     if options.first().is_some_and(|name| name == "apply")
         && options.iter().any(|arg| arg == "--json")
     {
-        apply::render_error(
-            true,
-            options.iter().any(|arg| arg == "--dry-run"),
-            &error.to_string(),
-        );
+        let mut message = error.to_string();
+        if error.kind() == clap::error::ErrorKind::ArgumentConflict
+            && options.iter().any(|arg| arg == "--diff")
+        {
+            message.push_str("\nFor a JSON preview with text diffs use --dry-run --json --json-diff instead of --diff.");
+        }
+        apply::render_error(true, options.iter().any(|arg| arg == "--dry-run"), &message);
         finish(if unknown { 125 } else { 2 });
         return Ok(());
     }
@@ -341,36 +341,19 @@ fn mark_session_start(startup_entry: Option<std::time::Instant>) {
     pvisor::startup_mark("cli.parsed");
 }
 
-fn dispatch(
-    Cli { command, features }: Cli,
-    startup_entry: Option<std::time::Instant>,
-) -> anyhow::Result<()> {
+fn dispatch(Cli { command }: Cli, startup_entry: Option<std::time::Instant>) -> anyhow::Result<()> {
     if !matches!(
         command,
-        Command::Feature(_) | Command::VmCheck { .. } | Command::Container(_) | Command::Daemon(_)
+        Command::Doctor(_) | Command::Container(_) | Command::Daemon(_)
     ) {
         mark_session_start(startup_entry);
-    }
-    if !features.is_empty() {
-        anyhow::ensure!(
-            !matches!(command, Command::VmCheck { .. }),
-            "vm-check does not accept runtime experiments"
-        );
-        anyhow::ensure!(
-            matches!(
-                command,
-                Command::Spawn(_) | Command::Stage(_) | Command::Feature(_)
-            ),
-            "--feature enables apply only to spawn, stage or feature queries"
-        );
     }
     if let Some(live) = live_vm::vm_request(&command)? {
         finish(Frontend::new()?.call_vm(live)?);
         return Ok(());
     }
     let request = match command {
-        Command::VmCheck { json } => return vm_check::print(json),
-        Command::Feature(query) => return query.print(&features),
+        Command::Doctor(args) => return crate::doctor::print(args),
         Command::Daemon(args) => return crate::daemon::dispatch(*args),
         Command::Container(command) => {
             let failure_code = command.failure_exit_code();
@@ -388,15 +371,7 @@ fn dispatch(
             return Ok(());
         }
         Command::Export(args) => return export::export(args),
-        Command::Spawn(mut run) => {
-            run.features = features;
-            SessionCommand::Run(run)
-        }
-        Command::Stage(args) => {
-            let mut run = args.into_run()?;
-            run.features = features;
-            SessionCommand::Run(Box::new(run))
-        }
+        Command::Spawn(run) => SessionCommand::Run(run),
         Command::Fork(args) => SessionCommand::Fork(args),
         Command::Drop(args) => SessionCommand::Drop(args),
         Command::Status(args) => SessionCommand::Status(args.args),
@@ -416,7 +391,7 @@ fn finish(code: i32) {
 }
 
 #[cfg(test)]
-mod feature_parser_tests {
+mod parser_tests {
     use super::*;
     #[test]
     fn help_normalization_stops_at_the_workload_boundary() {
@@ -430,7 +405,7 @@ mod feature_parser_tests {
         ] {
             let mut args: Vec<_> = words.split_whitespace().map(OsString::from).collect();
             let original = args.clone();
-            crate::help::normalize(&command, &mut args, 1);
+            crate::help::normalize(&command, &mut args);
             assert_eq!(args, original);
         }
     }
@@ -465,7 +440,7 @@ mod feature_parser_tests {
 
     fn parse(args: &[&str]) -> Cli {
         let command = Cli::command();
-        let args = normalize_default_spawn(args.iter().map(OsString::from).collect(), &command);
+        let args = normalize_command(args.iter().map(OsString::from).collect(), &command);
         Cli::from_arg_matches(&command.try_get_matches_from(args).unwrap()).unwrap()
     }
     #[test]
@@ -489,8 +464,7 @@ mod feature_parser_tests {
             ),
         ] {
             let command = Cli::command();
-            let args =
-                normalize_default_spawn(args.into_iter().map(OsString::from).collect(), &command);
+            let args = normalize_command(args.into_iter().map(OsString::from).collect(), &command);
             assert_eq!(
                 command.try_get_matches_from(args).unwrap_err().kind(),
                 expected
@@ -522,7 +496,7 @@ mod feature_parser_tests {
             vec!["pvisor", "help", "vm-run"],
         ] {
             let normalized =
-                normalize_default_spawn(args.into_iter().map(OsString::from).collect(), &command);
+                normalize_command(args.into_iter().map(OsString::from).collect(), &command);
             assert_ne!(normalized[1], "spawn");
             assert!(command.clone().try_get_matches_from(normalized).is_err());
         }
@@ -555,17 +529,33 @@ mod feature_parser_tests {
         ] {
             let parsed = parse(&args);
             assert!(matches!(parsed.command, Command::Container(_)), "{args:?}");
-            assert!(parsed.features.is_empty(), "{args:?}");
         }
-        for args in [
-            vec!["pvisor", "--", "/bin/echo", "--rm"],
-            vec!["pvisor", "--", "run"],
-            vec!["pvisor", "spawn", "--", "pull"],
+        assert!(matches!(
+            parse(&["pvisor", "spawn", "--", "pull"]).command,
+            Command::Spawn(_)
+        ));
+    }
+
+    #[test]
+    fn bare_command_is_exactly_an_offline_root_container() {
+        for workload in [
+            vec!["/bin/echo", "--rm", "--", "two words"],
+            vec!["run", "@host"],
+            vec!["@host", "--network", "bridge"],
+            vec!["stage", "--help"],
+            vec!["help", "--help"],
+            vec!["echo", "--feature", "guest-only"],
         ] {
-            assert!(
-                matches!(parse(&args).command, Command::Spawn(_)),
-                "{args:?}"
-            );
+            let short = [&["pvisor", "--"][..], &workload].concat();
+            let full = [&["pvisor", "run", "@root"][..], &workload].concat();
+            let normalize = |args: &[&str]| {
+                normalize_command(args.iter().map(OsString::from).collect(), &Cli::command())
+            };
+            assert_eq!(normalize(&short), normalize(&full));
+            assert!(matches!(
+                parse(&short).command,
+                Command::Container(docker::DockerCommand::Run(_))
+            ));
         }
     }
     #[test]
@@ -601,8 +591,7 @@ mod feature_parser_tests {
             vec!["pvisor", "--name", "smoke", "unknown-command"],
             vec!["pvisor", "--unknown-option", "--", "true"],
         ] {
-            let normalized =
-                normalize_default_spawn(args.iter().map(OsString::from).collect(), &command);
+            let normalized = normalize_command(args.iter().map(OsString::from).collect(), &command);
             assert_ne!(normalized[1], "spawn", "{args:?}");
             assert!(
                 command.clone().try_get_matches_from(normalized).is_err(),
@@ -617,29 +606,37 @@ mod feature_parser_tests {
             .unwrap()
             .render_help()
             .to_string();
+        assert!(help.contains("By default, spawn runs on the host and writes directly"));
         assert_eq!(
-            help.contains("pvisor run -it -v ../stage-review:/:stage @root /bin/sh"),
+            help.contains("pvisor -- COMMAND runs as pvisor run @root COMMAND"),
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        );
+        assert_eq!(
+            help.contains("run @host to stage edits"),
+            cfg!(target_os = "linux")
+        );
+        assert!(!help.contains("Session"));
+        assert!(help.contains("ps -a"));
+        assert_eq!(
+            help.contains(
+                "pvisor review edit --diff\n  pvisor apply edit --path hello.txt --dry-run"
+            ),
             cfg!(target_os = "linux")
         );
         assert_eq!(
-            help.contains("pvisor run --network none @host"),
+            help.contains("pvisor run -it --name experiment @root /bin/sh"),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            help.contains("pvisor run --network none --name edit @host"),
             cfg!(target_os = "linux")
         );
     }
 
     #[test]
-    fn stage_is_recognized_and_workloads_require_an_explicit_boundary() {
+    fn retired_stage_is_still_a_valid_workload() {
+        assert!(Cli::command().find_subcommand("stage").is_none());
         for args in [
-            vec!["pvisor", "stage"],
-            vec!["pvisor", "stage", "-it", "sh", "-c", "true"],
-        ] {
-            assert!(
-                matches!(parse(&args).command, Command::Stage(_)),
-                "{args:?}"
-            );
-        }
-        for args in [
-            vec!["pvisor", "--", "stage", "--rm"],
             vec!["pvisor", "spawn", "--", "stage"],
             vec!["pvisor", "spawn", "echo", "stage"],
         ] {
@@ -651,121 +648,13 @@ mod feature_parser_tests {
     }
 
     #[test]
-    fn stage_features_stop_at_the_workload_boundary() {
-        for args in [
-            vec![
-                "pvisor",
-                "--feature",
-                "workload-aware-memory-offloading",
-                "stage",
-                "echo",
-                "--feature",
-                "guest-only",
-            ],
-            vec![
-                "pvisor",
-                "stage",
-                "--feature=workload-aware-memory-offloading",
-                "echo",
-                "--feature",
-                "guest-only",
-            ],
-            vec![
-                "pvisor",
-                "--feature",
-                "workload-aware-memory-offloading",
-                "stage",
-                "--",
-                "echo",
-                "--feature",
-                "guest-only",
-            ],
-        ] {
-            let parsed = parse(&args);
-            assert_eq!(
-                parsed.features,
-                [pvisor::features::Feature::WorkloadAwareMemoryOffloading]
-            );
-            let Command::Stage(stage) = parsed.command else {
-                panic!("stage")
-            };
-            assert_eq!(stage.command, ["echo", "--feature", "guest-only"]);
-        }
-        let parsed = parse(&["pvisor", "stage", "echo", "--feature", "guest-only"]);
-        assert!(parsed.features.is_empty());
-        let Command::Stage(stage) = parsed.command else {
-            panic!("stage")
-        };
-        assert_eq!(stage.command, ["echo", "--feature", "guest-only"]);
-        let parsed = parse(&[
-            "pvisor",
-            "--feature",
-            "workload-aware-memory-offloading",
-            "stage",
-            "--feature",
-            "workload-aware-memory-offloading",
-            "--",
-            "true",
-        ]);
-        assert_eq!(parsed.features.len(), 2);
-        assert!(matches!(parsed.command, Command::Stage(_)));
-    }
-
-    #[test]
-    fn root_enables_work_before_after_and_with_explicit_spawn() {
-        for words in [
-            "pvisor --feature workload-aware-memory-offloading spawn --executor vm -- true",
-            "pvisor spawn --feature=workload-aware-memory-offloading --executor vm -- true",
-            "pvisor --feature workload-aware-memory-offloading -- true",
-        ] {
-            let parsed = parse(&words.split_whitespace().collect::<Vec<_>>());
-            assert!(matches!(parsed.command, Command::Spawn(_)), "{words}");
-            assert_eq!(
-                parsed.features,
-                [pvisor::features::Feature::WorkloadAwareMemoryOffloading],
-                "{words}"
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_spawn_features_are_value_errors() {
-        for name in ["unknown", "vm-vcpu-observe"] {
-            let error = Cli::try_parse_from(["pvisor", "spawn", "--feature", name, "--", "true"])
-                .unwrap_err();
-            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
-            assert!(
-                error
-                    .to_string()
-                    .contains(&format!("unknown feature '{name}'"))
-            );
-        }
-    }
-
-    #[test]
-    fn repeated_comma_values_and_guest_boundary() {
-        let mut parsed = parse(&[
-            "pvisor",
-            "--feature",
-            "workload-aware-memory-offloading,workload-aware-memory-offloading",
-            "spawn",
-            "--feature",
-            "workload-aware-memory-offloading",
-            "--",
-            "echo",
-            "--feature",
-            "guest-only",
-        ]);
-        assert_eq!(parsed.features.len(), 3);
-        let Command::Spawn(run) = &mut parsed.command else {
+    fn spawn_preserves_literal_workload_options() {
+        let parsed = parse(&["pvisor", "spawn", "--", "echo", "--feature", "guest-only"]);
+        let Command::Spawn(run) = parsed.command else {
             panic!("spawn")
         };
-        run.features = parsed.features;
-        let value = serde_json::to_value(host::SessionCommand::Run(run.clone())).unwrap();
-        assert_eq!(
-            value["args"]["features"][0],
-            "workload-aware-memory-offloading"
-        );
+        let value = serde_json::to_value(host::SessionCommand::Run(run)).unwrap();
+        assert!(value["args"].get("features").is_none());
         assert_eq!(
             value["args"]["command"],
             serde_json::json!(["echo", "--feature", "guest-only"])
@@ -786,7 +675,7 @@ mod feature_parser_tests {
             );
         }
         assert_eq!(
-            normalize_default_spawn(
+            normalize_command(
                 vec!["pvisor".into(), "replay".into(), "--help".into()],
                 &Cli::command()
             )[1],

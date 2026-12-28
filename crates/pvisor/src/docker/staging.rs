@@ -1,9 +1,157 @@
 //! Generation-scoped bind stages. Catalog admission never waits for a Session lock.
 use super::*;
 use crate::runtime::{self, RunRecord, SessionDirectoryLock, StagedRunLease};
-use pvisor_core::overlay::OverlayState;
+use pvisor_core::overlay::{ApplyRecordState, OverlayState};
 
 const BINDING: &str = "pvisor.docker_staged_bind";
+
+/// An image selector needs an explicit, exact guest mount before stage lookup.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}; available guest targets: {targets:?}")]
+pub struct MountSelectionError {
+    reason: &'static str,
+    /// Resolved container ID for an unambiguous follow-up command.
+    pub id: String,
+    /// Staged guest destinations only, in configuration order.
+    pub targets: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ChangeState {
+    NotStaged,
+    Unknown,
+    Staged,
+    Partial,
+    Applied,
+    Dropped,
+    Mixed,
+    RecoveryRequired,
+}
+
+impl ChangeState {
+    fn combine(self, other: Self) -> Self {
+        use ChangeState::*;
+        match (self, other) {
+            (RecoveryRequired, _) | (_, RecoveryRequired) => RecoveryRequired,
+            (Unknown, _) | (_, Unknown) => Unknown,
+            (a, b) if a == b => a,
+            _ => Mixed,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct Changes<'a> {
+    state: ChangeState,
+    stage_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mounts: Vec<MountChanges<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct MountChanges<'a> {
+    destination: &'a Path,
+    state: ChangeState,
+}
+
+impl<'a> Changes<'a> {
+    pub(super) fn foreground(selected: &RunRecord) -> Self {
+        let state = if selected.state.is_stopped() {
+            observe_changes(selected, None).unwrap_or(ChangeState::Unknown)
+        } else {
+            ChangeState::Unknown
+        };
+        Self {
+            state,
+            stage_count: 1,
+            mounts: Vec::new(),
+        }
+    }
+
+    pub(super) fn image(store: &Store, instance: &'a Instance) -> Self {
+        let confirmed = instance.generation.len() == 32
+            && instance.generation.bytes().all(|c| c.is_ascii_hexdigit())
+            && instance.config.mounts.iter().any(|mount| mount.staged)
+            && stopped(store, instance).is_ok();
+        Self::from_mounts(&instance.config.mounts, |index, mount| {
+            if !confirmed {
+                return ChangeState::Unknown;
+            }
+            let stage = path(store, &instance.id, &instance.generation, index);
+            RunRecord::read(&stage)
+                .and_then(|record| {
+                    observe_changes(&record, Some(&binding(store, instance, index, mount)))
+                })
+                .unwrap_or(ChangeState::Unknown)
+        })
+    }
+
+    fn from_mounts(
+        config: &'a [Mount],
+        mut observe: impl FnMut(usize, &Mount) -> ChangeState,
+    ) -> Self {
+        let mounts: Vec<_> = config
+            .iter()
+            .enumerate()
+            .filter(|(_, mount)| mount.staged)
+            .map(|(index, mount)| MountChanges {
+                destination: &mount.target,
+                state: observe(index, mount),
+            })
+            .collect();
+        let state = mounts
+            .iter()
+            .map(|mount| mount.state)
+            .reduce(ChangeState::combine)
+            .unwrap_or(ChangeState::NotStaged);
+        Self {
+            state,
+            stage_count: mounts.len(),
+            mounts,
+        }
+    }
+}
+
+fn observe_changes(selected: &RunRecord, bound: Option<&Binding>) -> anyhow::Result<ChangeState> {
+    let stage = Stage::observe(selected, bound)?;
+    let overlay = stage
+        .record
+        .overlay
+        .as_ref()
+        .context("missing stage overlay")?;
+    let ledger = runtime::load_apply_records(&overlay.stage_dir)?;
+    if ledger
+        .iter()
+        .any(|entry| entry.state != ApplyRecordState::Committed)
+    {
+        return Ok(ChangeState::RecoveryRequired);
+    }
+    Ok(match overlay.state {
+        OverlayState::Active => ChangeState::Unknown,
+        OverlayState::Applied => ChangeState::Applied,
+        OverlayState::Discarded => ChangeState::Dropped,
+        OverlayState::Staged => match ledger.last() {
+            None => ChangeState::Staged,
+            // A commit may precede publication of the next Run generation.
+            Some(entry)
+                if entry.overlay_id == overlay.id
+                    && entry.target == overlay.target
+                    && matches!(
+                        overlay.generation.checked_sub(entry.overlay_generation),
+                        Some(0 | 1)
+                    )
+                    && !entry.changes.is_empty()
+                    && entry.remaining_changes > 0 =>
+            {
+                ChangeState::Partial
+            }
+            Some(_) => ChangeState::Unknown,
+        },
+    })
+}
 
 /// One explicit bind mount in the current container generation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,7 +187,7 @@ pub(super) fn validate_mounts(config: &mut Create) -> anyhow::Result<()> {
     );
     ensure!(
         !config.auto_remove,
-        "--rm conflicts with staged bind mounts; remove explicitly after review"
+        "--rm conflicts with staged bind mounts; omit --rm and use --name NAME. After exit: pvisor review NAME --files. Apply or discard remaining changes before pvisor rm NAME."
     );
     for mount in &mut config.mounts {
         validate_target(&mount.target)?;
@@ -150,14 +298,33 @@ impl Store {
             .enumerate()
             .filter(|(_, m)| m.staged)
             .collect();
-        let (index, selected) = if let Some(target) = mount {
-            staged.iter().copied().find(|(_, m)| m.target == target).context("--mount must exactly name a staged bind guest target; ordinary mounts cannot be reviewed/applied/dropped")?
-        } else {
-            ensure!(
-                staged.len() == 1,
-                "container requires exactly one staged bind to omit --mount; select an exact guest target"
-            );
-            staged[0]
+        let selection_error = |reason| {
+            if staged.is_empty() {
+                return anyhow::anyhow!(
+                    "no staged binds configured; only :stage binds support review/apply/drop"
+                );
+            }
+            MountSelectionError {
+                reason,
+                id: instance.id.clone(),
+                targets: staged.iter().map(|(_, m)| m.target.clone()).collect(),
+            }
+            .into()
+        };
+        let (index, selected) = match mount {
+            Some(target) => staged
+                .iter()
+                .copied()
+                .find(|(_, m)| m.target == target)
+                .ok_or_else(|| {
+                    selection_error("--mount must exactly name a staged bind guest target")
+                })?,
+            None if staged.len() == 1 => staged[0],
+            None => {
+                return Err(selection_error(
+                    "container requires exactly one staged bind",
+                ));
+            }
         };
         ensure!(
             !instance.generation.is_empty(),
@@ -166,10 +333,10 @@ impl Store {
         stopped(self, &instance)?;
         let stage = path(self, &instance.id, &instance.generation, index);
         let selected_record = RunRecord::read(&stage)?;
-        let _directory = SessionDirectoryLock::observe_existing(&selected_record)?;
-        let (record, _lease) = selected_record.observe_current()?;
-        validate_record(&record, &binding(self, &instance, index, selected))?;
-        record.require_stopped()?;
+        Stage::observe(
+            &selected_record,
+            Some(&binding(self, &instance, index, selected)),
+        )?;
         Ok(stage)
     }
     /// Recheck a container Session's owner/generation binding. Shared Session operations
@@ -283,6 +450,23 @@ pub(super) struct Stage {
     _lease: StagedRunLease,
 }
 
+impl Stage {
+    fn observe(selected: &RunRecord, bound: Option<&Binding>) -> anyhow::Result<Self> {
+        let directory = SessionDirectoryLock::observe_existing(selected)?;
+        let (record, lease) = selected.observe_current()?;
+        crate::session_service::check_selected_record(selected, &record)?;
+        if let Some(bound) = bound {
+            validate_record(&record, bound)?;
+        }
+        record.require_stopped()?;
+        Ok(Self {
+            record,
+            _directory: directory,
+            _lease: lease,
+        })
+    }
+}
+
 pub(super) fn prepare(store: &Store, instance: &Instance) -> anyhow::Result<Vec<Stage>> {
     let mut stages = Vec::new();
     for (index, mount) in instance
@@ -370,11 +554,38 @@ pub(super) struct PreviousStages {
     _partial: Vec<StagedRunLease>,
 }
 
-pub(super) fn require_resolved(record: &RunRecord) -> anyhow::Result<()> {
+/// A stopped container still owns changes. The identifiers describe the
+/// blocked operation, not permission to discard or remove anything.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "container has unaccepted staged changes. Review first: pvisor review {selector} --diff. Resolve all stages before start/remove; export alone does not clear them."
+)]
+pub struct PendingStage {
+    /// Stable container identity at the failed operation.
+    pub id: String,
+    /// Catalog name at the failed operation.
+    pub name: String,
+    /// Exact guest destination for an image bind, absent for foreground tasks.
+    pub mount: Option<PathBuf>,
+    selector: String,
+}
+
+pub(super) fn require_resolved(
+    record: &RunRecord,
+    id: &str,
+    name: &str,
+    mount: Option<&Path>,
+) -> anyhow::Result<()> {
     let overlay = record.overlay.as_ref().context("missing stage overlay")?;
+    let selector = match mount.and_then(Path::to_str) {
+        Some(target) if !target.chars().any(char::is_control) => {
+            format!("{id} --mount '{}'", target.replace('\'', "'\\''"))
+        }
+        _ => id.to_owned(),
+    };
     ensure!(
         !pvisor_overlay_core::apply::has_pending_applies(overlay)?,
-        "container stage has pending apply ledger; reconcile before start/remove"
+        "container stage has pending apply ledger; do not retry or remove. Preserve the stage and target. Inspect: pvisor review {selector} --history"
     );
     if !matches!(
         overlay.state,
@@ -382,7 +593,12 @@ pub(super) fn require_resolved(record: &RunRecord) -> anyhow::Result<()> {
     ) {
         ensure!(
             runtime::overlay_changes(overlay, &record.overlay_lowers)?.is_empty(),
-            "container has unaccepted staged changes; apply/drop before start/remove"
+            PendingStage {
+                id: id.into(),
+                name: name.into(),
+                mount: mount.map(Path::to_owned),
+                selector
+            }
         );
     }
     Ok(())
@@ -469,7 +685,7 @@ pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Resul
                 "failed admission has unexpected stage state; reconcile before start/remove"
             );
         }
-        require_resolved(&record)?;
+        require_resolved(&record, &instance.id, &instance.name, Some(&mount.target))?;
         previous._stages.push(Stage {
             record,
             _directory: directory,
@@ -520,6 +736,219 @@ pub(super) fn attach(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::docker::tests::{fixture, request};
+    use crate::session_service::{
+        ApplyCommandRequest, DropRequest, SessionSelection, SessionService,
+    };
+    use serde_json::json;
+
+    #[rstest::rstest]
+    #[case::same(ChangeState::Dropped, ChangeState::Dropped, "dropped")]
+    #[case::different(ChangeState::Applied, ChangeState::Staged, "mixed")]
+    #[case::uncertain(ChangeState::Mixed, ChangeState::Unknown, "unknown")]
+    #[case::pending(
+        ChangeState::Unknown,
+        ChangeState::RecoveryRequired,
+        "recovery_required"
+    )]
+    fn staged_bind_precedence_is_order_independent(
+        #[case] left: ChangeState,
+        #[case] right: ChangeState,
+        #[case] state: &str,
+    ) {
+        assert_eq!(json!(left.combine(right)), state);
+        assert_eq!(json!(right.combine(left)), state);
+    }
+
+    #[rstest::rstest]
+    #[case::mixed(ChangeState::Partial, "partial", "mixed")]
+    #[case::uncertain(ChangeState::Unknown, "unknown", "unknown")]
+    #[case::intent(
+        ChangeState::RecoveryRequired,
+        "recovery_required",
+        "recovery_required"
+    )]
+    fn inspect_projects_only_staged_destinations_once(
+        #[case] second: ChangeState,
+        #[case] expected: &str,
+        #[case] aggregate: &str,
+    ) {
+        let mounts = ["/work", "/readonly", "/data"].map(|target| Mount {
+            source: format!("/private{target}").into(),
+            target: target.into(),
+            staged: target != "/readonly",
+            read_only: target == "/readonly",
+            volume: None,
+        });
+        let mut observed = Vec::new();
+        let changes = Changes::from_mounts(&mounts, |index, _| {
+            observed.push(index);
+            if index == 0 {
+                ChangeState::Applied
+            } else {
+                second
+            }
+        });
+        assert_eq!(observed, [0, 2]);
+        assert_eq!(
+            json!(changes),
+            json!({"State":aggregate,"StageCount":2,"Mounts":[
+                {"Destination":"/work","State":"applied"},
+                {"Destination":"/data","State":expected}
+            ]})
+        );
+        assert_eq!(
+            json!(Changes::from_mounts(&mounts[1..2], |_, _| unreachable!())),
+            json!({"State":"not_staged","StageCount":0})
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(0, "not_staged")]
+    #[case::before_start(2, "unknown")]
+    fn inspect_counts_only_configured_stages(#[case] count: usize, #[case] state: &str) {
+        let (tmp, store, _) = fixture();
+        let mut config = request();
+        for index in 0..count {
+            let source = tmp.path().join(format!("source-{index}"));
+            fs::create_dir(&source).unwrap();
+            config.mounts.push(Mount {
+                source,
+                target: format!("/work-{index}").into(),
+                staged: true,
+                read_only: false,
+                volume: None,
+            });
+        }
+        let mut instance = store.create(config).unwrap();
+        let changes = || store.inspect_container("test").unwrap()["Pvisor"]["Changes"].clone();
+        if count == 0 {
+            assert_eq!(changes(), json!({"State":state,"StageCount":count}));
+            return;
+        }
+        let check = |aggregate: &str, first: &str, second: &str| {
+            assert_eq!(
+                changes(),
+                json!({"State":aggregate,"StageCount":count,"Mounts":[
+                    {"Destination":"/work-0","State":first},
+                    {"Destination":"/work-1","State":second}
+                ]})
+            );
+        };
+        check(state, "unknown", "unknown");
+        instance.generation = uuid();
+        instance.state = "starting".into();
+        store.save(&instance).unwrap();
+        let mut stages = prepare(&store, &instance).unwrap();
+        let stage = stages[0].record.stage_dir();
+        complete(&mut stages, 0).unwrap();
+        drop(stages);
+        finish_instance(&store, &mut instance, 0, None).unwrap();
+        check("staged", "staged", "staged");
+        SessionService::drop(
+            &Default::default(),
+            DropRequest {
+                session: SessionSelection {
+                    selector: Some(stage.clone()),
+                    storage: stage.clone(),
+                },
+            },
+        )
+        .unwrap();
+        check("mixed", "dropped", "staged");
+        fs::remove_file(stage.join("completion.json")).unwrap();
+        check("unknown", "unknown", "staged");
+    }
+
+    #[test]
+    fn inspect_tracks_apply_and_pending_intent_without_recovery() {
+        let (_tmp, store, _) = fixture();
+        let source = tempfile::tempdir().unwrap();
+        let mut config = request();
+        config.mounts.push(Mount {
+            source: source.path().into(),
+            target: "/workspace".into(),
+            staged: true,
+            read_only: false,
+            volume: None,
+        });
+        let mut instance = store.create(config).unwrap();
+        instance.generation = uuid();
+        instance.state = "starting".into();
+        store.save(&instance).unwrap();
+        let mut stages = prepare(&store, &instance).unwrap();
+        let stage = stages[0].record.stage_dir();
+        {
+            let core = pvisor_overlay_core::OverlayCore::open_existing_for_layout(
+                pvisor_overlay_core::OverlayLayout::with_baseline(
+                    vec![source.path().into()],
+                    source.path().into(),
+                    None,
+                )
+                .unwrap(),
+                stage.join("upper"),
+                Some(stage.join("work")),
+                vec![],
+                Some(stage.join("preimages")),
+            )
+            .unwrap();
+            for name in ["first", "second"] {
+                core.create_file(Path::new(name), 0o644, libc::O_WRONLY)
+                    .unwrap()
+                    .write_all(b"private edit")
+                    .unwrap();
+            }
+        }
+        complete(&mut stages, 7).unwrap();
+        drop(stages);
+        finish_instance(&store, &mut instance, 7, None).unwrap();
+        let check = |state| {
+            let row = store.inspect_container(&instance.id).unwrap();
+            assert_eq!(row["State"]["Status"], "exited");
+            assert_eq!(row["State"]["ExitCode"], 7);
+            assert_eq!(
+                row["Pvisor"]["Changes"],
+                json!({"State": state, "StageCount":1,"Mounts":[
+                    {"Destination":"/workspace","State":state}
+                ]})
+            );
+        };
+        check("staged");
+        for (name, state) in [("first", "partial"), ("second", "applied")] {
+            let response = SessionService::apply_command(
+                &Default::default(),
+                ApplyCommandRequest {
+                    session: SessionSelection {
+                        selector: Some(stage.clone()),
+                        storage: stage.clone(),
+                    },
+                    selection: runtime::ApplySelection {
+                        paths: vec![name.into()],
+                        ..Default::default()
+                    },
+                    rootfs: false,
+                    all: false,
+                    dry_run: false,
+                    expected_plan: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(response.status, "applied", "{:?}", response.blockers);
+            check(state);
+        }
+        let path = stage.join("apply-ledger.json");
+        let mut ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for pending in ["prepared", "target_applied"] {
+            ledger["records"][1]["state"] = json!(pending);
+            let bytes = serde_json::to_vec(&ledger).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            check("recovery_required");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::write(path, b"invalid").unwrap();
+        check("unknown");
+    }
 
     #[test]
     fn root_identity_is_inode_based() {

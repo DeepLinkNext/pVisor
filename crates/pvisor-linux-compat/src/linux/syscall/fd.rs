@@ -5,6 +5,16 @@ use libc::{AF_UNIX, EMFILE, F_GETFD, FD_CLOEXEC, O_CLOEXEC, SOCK_STREAM};
 
 pub(super) fn register(s: &mut Suite) {
     s.contract("syscall/dup2/sparse-limit", Scope::Portable, sparse);
+    s.contract(
+        "syscall/dup2/preserve-target",
+        Scope::Portable,
+        preserve_target,
+    );
+    s.contract(
+        "syscall/dup3/shared-description",
+        Scope::Portable,
+        shared_description,
+    );
     s.contract("syscall/setrlimit/nofile-rollback", Scope::Portable, limits);
     for op in ["pipe2", "socketpair", "clone3"] {
         s.contract(
@@ -66,6 +76,53 @@ fn sparse() -> Result<()> {
     }
     ensure!(free_fd(fd)? == low);
     limit(saved)?;
+    Ok(())
+}
+
+fn preserve_target() -> Result<()> {
+    let src = File::open("/dev/null")?;
+    let mut target = tempfile::tempfile_in("/tmp")?;
+    target.write_all(b"old")?;
+    target.seek(SeekFrom::Start(1))?;
+    let fd = target.as_raw_fd();
+    // SAFETY: both descriptors belong to this case.
+    unsafe {
+        ok(libc::fcntl(fd, libc::F_SETFD, FD_CLOEXEC))?;
+        ensure!(libc::dup2(fd, fd) == fd);
+        ensure!(libc::fcntl(fd, F_GETFD) == FD_CLOEXEC);
+        ensure!(rc(libc::dup2(-1, fd).into()) == -i64::from(libc::EBADF));
+        ensure!(rc(libc::syscall(libc::SYS_dup3, fd, fd, 0)) == -i64::from(libc::EINVAL));
+        let result = libc::syscall(libc::SYS_dup3, src.as_raw_fd(), fd, libc::O_NONBLOCK);
+        ensure!(rc(result) == -i64::from(libc::EINVAL));
+        ensure!(libc::fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    }
+    ensure!(target.stream_position()? == 1 && read_once(&target, 3)? == b"ld");
+    Ok(())
+}
+
+fn shared_description() -> Result<()> {
+    let dir = scratch()?;
+    let path = dir.path().join("data");
+    let mut src = File::create_new(&path)?;
+    src.write_all(b"abc")?;
+    src.seek(SeekFrom::Start(1))?;
+    let mut independent = File::open(path)?;
+    let target = File::open("/dev/null")?;
+    let (from, to) = (src.as_raw_fd(), target.as_raw_fd());
+    // SAFETY: replacement is confined to a private live slot in this child.
+    unsafe {
+        ok(libc::fcntl(from, libc::F_SETFD, 0))?;
+        ok(libc::fcntl(to, libc::F_SETFD, 0))?;
+        ensure!(libc::syscall(libc::SYS_dup3, from, to, O_CLOEXEC) == i64::from(to));
+        ensure!(libc::fcntl(to, F_GETFD) == FD_CLOEXEC && libc::fcntl(from, F_GETFD) == 0);
+        ok(libc::fcntl(to, libc::F_SETFL, libc::O_APPEND))?;
+        ensure!(ok(libc::fcntl(from, libc::F_GETFL))? & libc::O_APPEND != 0);
+        ensure!(ok(libc::fcntl(independent.as_raw_fd(), libc::F_GETFL))? & libc::O_APPEND == 0);
+    }
+    ensure!(read_once(&target, 1)? == b"b" && src.stream_position()? == 2);
+    ensure!(independent.stream_position()? == 0);
+    drop(src);
+    ensure!(read_once(&target, 2)? == b"c" && read_once(&independent, 3)? == b"abc");
     Ok(())
 }
 

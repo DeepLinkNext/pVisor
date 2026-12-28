@@ -19,9 +19,9 @@ $ python3 "$TESTDIR/../fixture.py" use S-LAZY-001 --timeout 30 <<'CASE'
 > pvisor build --help > build-help
 > grep -F -- 'type=oci,dest=PATH' build-help
 > ! grep -Eq '^[[:space:]]+(prepare-image|registry|publish)[[:space:]]' image-help
-> "$SUBJECT_BIN" daemon serve --help > service-help
-> grep -F -- '--cache' service-help
-> pvisor help daemon serve > forwarded-help
+> "$SUBJECT_BIN" daemon start --help > service-help
+> grep -F -- '--cache-server' service-help
+> pvisor help daemon start > forwarded-help
 > cmp service-help forwarded-help
 > pvisor --help > root-help
 > ! grep -Eq '^[[:space:]]+cache[[:space:]]' root-help

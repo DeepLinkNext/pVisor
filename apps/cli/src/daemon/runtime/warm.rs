@@ -31,7 +31,7 @@ impl Plan {
             env: BTreeMap::new(),
             cpu_millis: self.cpu_millis,
             memory_bytes: self.memory_bytes,
-            e2b: None,
+            protocol: Default::default(),
         }
     }
 
@@ -67,7 +67,7 @@ pub(crate) fn validate_profiles(profiles: &[WarmPoolProfile], config: &Config) -
 
 struct Job {
     spec: RuntimeSpec,
-    image: PreparedImage,
+    image: Image,
     reply: oneshot::Sender<Result<()>>,
 }
 
@@ -80,7 +80,7 @@ pub(crate) struct Checkout {
     pub(crate) id: String,
     profile: WarmPoolProfile,
     pool: Weak<Pool>,
-    pending: Option<(Slot, PreparedImage)>,
+    pending: Option<(Slot, Image)>,
 }
 
 impl Checkout {
@@ -173,12 +173,7 @@ impl Pool {
         result
     }
 
-    pub(crate) fn take(
-        self: &Arc<Self>,
-        profile: WarmPoolProfile,
-        name: &str,
-        e2b: &Option<E2bTemplate>,
-    ) -> Option<Checkout> {
+    pub(crate) fn take(self: &Arc<Self>, profile: WarmPoolProfile, name: &str) -> Option<Checkout> {
         if *self.shutdown.borrow()
             || !self
                 .ready
@@ -188,13 +183,7 @@ impl Pool {
         {
             return None;
         }
-        pvisor::docker::Store::validate_image_key(name).ok()?;
-        let image: PreparedImage =
-            read_json(&self.runtime.config.images_dir.join(format!("{name}.json"))).ok()?;
-        if !image.native_guest || image.library_dir.is_some() || &image.e2b != e2b {
-            return None;
-        }
-        validate_image(&image, &self.runtime.config.state_dir).ok()?;
+        let image = self.runtime.resolve_image(name).ok()?;
         let slot = self
             .ready
             .lock()
@@ -375,14 +364,13 @@ fn publish_assignment(
     plan: &Plan,
     directory: &Path,
     spec: RuntimeSpec,
-    image: PreparedImage,
+    image: Image,
 ) -> Result<Identity> {
     validate_spec(&spec)?;
     ensure!(
         spec.id == plan.binding.id
             && spec.cpu_millis == plan.cpu_millis
-            && spec.memory_bytes == plan.memory_bytes
-            && spec.e2b == image.e2b,
+            && spec.memory_bytes == plan.memory_bytes,
         "warm assignment mismatch"
     );
     let identity = Identity {
@@ -391,7 +379,7 @@ fn publish_assignment(
         token: random_token(),
         generation: plan.binding.generation.clone(),
         spec,
-        image,
+        image: ImageBinding::Local(Box::new(image)),
         cgroup: plan.binding.cgroup.clone(),
         cgroup_device: plan.binding.cgroup_device,
         cgroup_inode: plan.binding.cgroup_inode,
@@ -401,6 +389,7 @@ fn publish_assignment(
     };
     make_run_spec(&identity)?;
     publish_new(&directory.join("identity.json"), &identity)?;
+    identity.pin_image()?;
     Ok(identity)
 }
 
@@ -485,11 +474,10 @@ pub(super) async fn supervise_slot(
                 && identity.spec.cpu_millis == plan.cpu_millis
                 && identity.spec.memory_bytes == plan.memory_bytes
                 && identity.deferred_root
-                && identity.image.native_guest
-                && identity.image.library_dir.is_none(),
+                && identity.image.firmware().is_none(),
             "warm assignment does not match the parked VM",
         );
-        let image = images.open_image_for_warm_runner(&identity.image.pooled_image)?;
+        let image = images.open_image_for_warm_runner(identity.image.image())?;
         startup.insert("image_opened_us", clock.elapsed().as_micros());
         let run = make_run_spec(&identity)?;
         let pvisor_core::RunInvocation::Process(process) = run.invocation;
@@ -565,6 +553,8 @@ mod tests {
     #[test]
     fn profiles_are_distinct_and_bound_idle_capacity() {
         let config = Config {
+            e2b_cpu_millis: 1000,
+            e2b_memory_bytes: 512 * 1024 * 1024,
             state_dir: PathBuf::new(),
             api_key: String::new(),
             public_endpoint: String::new(),

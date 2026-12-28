@@ -8,17 +8,17 @@
 
 | Owner | Responsibility | Outside its scope |
 | --- | --- | --- |
-| Caller | Workload, prepared image, input versions, retries and business effects | Assuming a timeout proves no execution occurred |
+| Caller | Workload, authorized image, input versions, retries and business effects | Assuming a timeout proves no execution occurred |
 | Daemon | Local admission, ownership, intentions, runtime reconciliation, TTL, authenticated endpoints | Cross-host scheduling or training transactions |
 | Native supervisor | Embedded pVisor/VM, RunHandle, vCPU controls, cgroup identity and guest protocol adaptation | Stage/apply/checkpoint API or automatic node sharing |
-| Prepared image | Pin userspace/backend; explicit upstream templates supply execd/envd | Replacing lifecycle API authorization |
+| Authorized image | Pin userspace for both SDKs | Replacing lifecycle API authorization |
 | `pvisor-guest` | Shared PID 1, process launch/reaping, file and control protocol | Host HTTP authentication or SDK wire adapters |
 | Native pVisor | VM execution embedded by supervisors; public Session workflow remains separate | Automatic exposure of stage/checkpoint APIs |
 | Native node runtime | Separate immutable backing protocols | Automatic daemon acquisition/sharing |
-| Daemon pool component | Optional detached pool enabled by `serve --sandbox --memory-pool` | Pool-process/host-reboot recovery; node acquire/release |
-| Rust CacheClient / `pvisor daemon serve --cache` | OCI preparation/publication/reads and cache serving | Sandbox lifecycle |
+| Daemon pool component | Optional detached pool enabled by `start --sandbox-server --memory-pool` | Pool-process/host-reboot recovery; node acquire/release |
+| Rust CacheClient / `pvisor daemon start --cache-server` | OCI preparation/publication/reads and cache serving | Sandbox lifecycle |
 
-The Runtime trait has one implementation: VM-only NativeRuntime. Detached supervisors embed `pvisor::PVisor` with only VmExecutor and retain RunHandles across daemon restart. Execution starts through `SessionService`; in-process `Execution` handles live status/pause/resume/termination, while supervisors separately verify ownership, readiness and confirmed deletion. No host/OCI/pull fallback exists. The executable's `serve` command constructs NativeRuntime using required `--images-dir`/`--cgroup-root`; synchronous internal VM dispatch runs before Tokio, and the hidden supervisor command is dispatched. See [operations](operations.md#deployment).
+The Runtime trait has one implementation: VM-only NativeRuntime. Detached supervisors embed `pvisor::PVisor` with only VmExecutor and retain RunHandles across daemon restart. Execution starts through `SessionService`; in-process `Execution` handles live status/pause/resume/termination, while supervisors separately verify ownership, readiness and confirmed deletion. No host/OCI/pull fallback exists. The executable's `start --sandbox-server` command constructs NativeRuntime using required `--sandbox-image`/`--cgroup-root`; synchronous internal VM dispatch runs before Tokio, and the hidden supervisor command is dispatched. See [operations](operations.md#deployment).
 
 Sandbox lifecycle, immutable backing and live RAM have separate owners and failure boundaries. A new path needs acquisition, cancellation, termination and pin-release contracts, evaluated through fixed-budget measurement. Unified packaging, startup or ports do not supply missing runtime adapters. Live-VM takeover, shared cold-pool arbitration and automatic node acquisition each need their own adapters and validation; startup, memory and density gains need separate measurement.
 
@@ -26,11 +26,11 @@ Sandbox lifecycle, immutable backing and live RAM have separate owners and failu
 
 Before creating native VMs, bound the total resources of accepted sandboxes on the node. The daemon admits by the sum of hard limits; it does not queue, choose hosts, or infer available capacity from low RSS samples.
 
-OpenSandbox creation must provide a local prepared-image key in `image.uri`, a non-empty argv, and a `resourceLimits` containing only `cpu` and `memory`. CPU accepts integer/decimal cores or millicores; memory accepts bytes and supported decimal/binary suffixes. Amounts must be positive, exactly representable and overflow-checked. An optional platform must match the local Linux architecture. Unsupported snapshot/template, resource requests, network policy, credential proxy, secure access, volumes, image auth, lifecycle hooks and non-empty extensions fail before native creation. Environment and metadata maps are bounded and validated.
+OpenSandbox creation must provide an authorized local image name in `image.uri`, a non-empty argv, and a `resourceLimits` containing only `cpu` and `memory`. CPU accepts integer/decimal cores or millicores; memory accepts bytes and supported decimal/binary suffixes. Amounts must be positive, exactly representable and overflow-checked. An optional platform must match the local Linux architecture. Unsupported snapshot/template, resource requests, network policy, credential proxy, secure access, volumes, image auth, lifecycle hooks and non-empty extensions fail before native creation. Environment and metadata maps are bounded and validated.
 
 ```json
 {
-  "image": {"uri": "prepared-agent-1.1.0"},
+  "image": {"uri": "ubuntu"},
   "entrypoint": ["sleep", "600"],
   "resourceLimits": {"cpu": "500m", "memory": "256Mi"},
   "timeout": 600,
@@ -89,7 +89,7 @@ E2B positive timeouts and OpenSandbox RFC3339 renewal are separate contracts: E2
 
 OpenSandbox publishes logical endpoints 44772/18080; E2B publishes 49983. All use daemon routing and sandbox-scoped authentication without exposing private guest control. Each data request authenticates the live supervisor, checks Running and deletion fences, then connects. Create, Inspect and resume retain full configuration/readiness checks. Connection establishment shares the per-sandbox lifecycle lock.
 
-Default templates adapt HTTP/SSE or JSON/Connect on the host and execute process/file operations in the guest. Output, processes and uploads are bounded. Cancelling an OpenSandbox foreground stream terminates its process; E2B and explicit background commands remain connectable within retention limits. Explicit upstream templates retain service proxying. See the [image contract](operations.md#image-contract) for backend differences.
+The host adapts HTTP/SSE or JSON/Connect and executes process/file operations in the guest. Output, processes and uploads are bounded. Cancelling an OpenSandbox foreground stream terminates its process; E2B and explicit background commands remain connectable within retention limits. See the [image contract](operations.md#image-contract).
 
 ## Concurrency and failure boundaries {#documents}
 
@@ -107,10 +107,10 @@ Ordinary Sessions keep their independent [checkpoint/fork semantics](../executio
 
 ## Validation scope {#invariants}
 
-Partial profiles are pinned to OpenSandbox 1.1.0 and E2B Python SDK 2.59.0. The default guest engine, explicit upstream templates, SDK core flows and API-restart checks have distinct acceptance entry points; see [evidence scope](operations.md#validation). Validated core flows do not establish full service conformance.
+Partial profiles are pinned to OpenSandbox 1.1.0 and E2B Python SDK 2.59.0. The native guest engine, SDK core flows and API-restart checks have distinct acceptance entry points; see [evidence scope](operations.md#validation). Validated core flows do not establish full service conformance.
 
 The pressure service has its own validation scope and provides no node-wide memory savings guarantee.
 
-Implementation ownership: `daemon/models.rs` defines schemas/resource validation; `daemon/store.rs` persists per-sandbox records; `daemon/mod.rs` orchestrates admission/lifecycle; `daemon/http.rs` and `daemon/e2b.rs` provide the HTTP profiles. `runtime.rs` owns native supervisors, IPC/cgroups and VM ownership; `native.rs`/`native/` adapt guest process/file protocols; `prepared_image.rs` publishes templates; `cache_component.rs` and `memory_pool.rs` supervise independent components.
+Implementation ownership: `daemon/sandbox/models.rs` defines schemas/resource validation; `daemon/sandbox/store.rs` persists per-sandbox records; `daemon/sandbox/mod.rs` orchestrates admission/lifecycle; `daemon/sandbox/http.rs` and `daemon/sandbox/e2b.rs` provide the HTTP profiles. `runtime.rs` owns native supervisors, IPC/cgroups and VM ownership; `native.rs`/`native/` adapt guest process/file protocols; `cache_component.rs` and `memory_pool.rs` supervise independent components.
 
 Daemon services are private to `pvisor-cli`. Use `pvisor daemon` for local administration and authenticated HTTP routes for sandbox lifecycle operations. See the [service contracts](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md).

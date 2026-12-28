@@ -6,6 +6,7 @@ macro_rules! run_log {
     }};
 }
 
+mod agent;
 pub(crate) mod apply;
 pub(crate) mod args;
 pub(crate) mod checkpoint;
@@ -20,7 +21,6 @@ pub(crate) mod review;
 mod safe;
 pub(crate) mod spawn;
 mod spec;
-pub(crate) mod stage;
 pub(crate) mod stage_source;
 pub(crate) mod status;
 mod trajectory;

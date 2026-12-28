@@ -132,8 +132,48 @@ fn probe(socket: &Path, mode: PoolMode) -> Result<()> {
 }
 
 impl PoolConfig {
+    pub(crate) fn check_mode(&self, requested: Option<PoolMode>) -> Result<()> {
+        ensure!(
+            requested.is_none_or(|mode| mode == self.mode),
+            "memory-pool mode conflicts; preserve live VMs and use a different --state"
+        );
+        #[cfg(target_os = "macos")]
+        ensure!(
+            self.mode != PoolMode::Physical,
+            "use --memory-pool-mode physical-pages for macOS physical sharing or compressed for cold compression"
+        );
+        Ok(())
+    }
+
+    /// CLI callers select a mode, not budgets. Resolve both under the pool's
+    /// startup lock so concurrent starters agree on the first published config.
+    pub(crate) fn ensure_mode(
+        state: &Path,
+        executable: &Path,
+        requested: Option<PoolMode>,
+    ) -> Result<(Self, PathBuf)> {
+        Self::open(state, executable, |saved| {
+            let mut config = saved.cloned().unwrap_or_default();
+            if saved.is_none()
+                && let Some(mode) = requested
+            {
+                config.mode = mode;
+            }
+            config.check_mode(requested)?;
+            Ok(config)
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn ensure_service(self, state: &Path, executable: &Path) -> Result<PathBuf> {
-        let config = self;
+        Self::open(state, executable, |_| Ok(self)).map(|(_, socket)| socket)
+    }
+
+    fn open(
+        state: &Path,
+        executable: &Path,
+        select: impl FnOnce(Option<&Self>) -> Result<Self>,
+    ) -> Result<(Self, PathBuf)> {
         private_directory(state)?;
         let state = state.canonicalize()?;
         let directory = state.join("memory-pool");
@@ -161,9 +201,15 @@ impl PoolConfig {
             .open(directory.join("startup.lock"))?;
         startup.lock_exclusive()?;
         let record = directory.join("config.json");
-        if record.try_exists()? {
+        let saved = match fs::read(&record) {
+            Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let config = select(saved.as_ref())?;
+        if let Some(saved) = saved {
             ensure!(
-                serde_json::from_slice::<PoolConfig>(&fs::read(&record)?)? == config,
+                config == saved,
                 "existing memory-pool configuration differs; do not replace live pool"
             );
         } else {
@@ -180,7 +226,7 @@ impl PoolConfig {
         if socket.try_exists()? {
             probe(&socket, config.mode)
                 .context("existing pool unavailable; refusing to replace live RAM ownership")?;
-            return Ok(socket);
+            return Ok((config, socket));
         }
         let log = OpenOptions::new()
             .append(true)
@@ -211,7 +257,7 @@ impl PoolConfig {
                 anyhow::bail!("memory-pool service exited: {status}");
             }
             if socket.try_exists()? && probe(&socket, config.mode).is_ok() {
-                return Ok(socket);
+                return Ok((config, socket));
             }
             ensure!(
                 Instant::now() < deadline,

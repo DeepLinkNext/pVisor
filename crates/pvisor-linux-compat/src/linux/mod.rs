@@ -317,18 +317,18 @@ fn parse(target: Target, cases: &[Case], output: &[u8]) -> Result<Run> {
     Ok(Run { header, rows })
 }
 
-fn prepare_staged_root(root: &Path) -> Result<()> {
+fn prepare_staged_root(root: &Path, cases: &[Case]) -> Result<()> {
     use std::os::fd::AsRawFd;
 
     // The lower root selects virtual ownership for rootless image copy-up.
     let image_tmp = root.join("image-tmp");
     fs::create_dir(&image_tmp)?;
-    for (path, identity) in [(root, b"0:0:040755"), (image_tmp.as_path(), b"0:0:041777")] {
-        let dir = fs::File::open(path)?;
-        // SAFETY: the open directory and the complete value live through fsetxattr.
+    let set_identity = |path: &Path, identity: &[u8]| -> Result<()> {
+        let file = fs::File::open(path)?;
+        // SAFETY: the open descriptor and complete value live through fsetxattr.
         support::ok(unsafe {
             libc::fsetxattr(
-                dir.as_raw_fd(),
+                file.as_raw_fd(),
                 c"user.containers.override_stat".as_ptr(),
                 identity.as_ptr().cast(),
                 identity.len(),
@@ -336,8 +336,35 @@ fn prepare_staged_root(root: &Path) -> Result<()> {
             )
         })
         .with_context(|| format!("set staged image metadata on {}", path.display()))?;
+        Ok(())
+    };
+    set_identity(root, b"0:0:040755")?;
+    set_identity(&image_tmp, b"0:0:041777")?;
+    if cases.iter().any(|case| case.id == vfs::COPY_UP) {
+        let source = root.join(vfs::LOWER_FILE);
+        fs::write(&source, vfs::LOWER_BYTES)?;
+        set_identity(&source, b"123:456:100640")?;
     }
     Ok(())
+}
+
+fn check_staged_lower(root: &Path, run: &mut Run) {
+    let Some(row) = run.rows.get_mut(vfs::COPY_UP) else {
+        return;
+    };
+    let source = root.join(vfs::LOWER_FILE);
+    let contents = fs::symlink_metadata(&source).and_then(|m| {
+        if !m.is_file() || m.len() != vfs::LOWER_BYTES.len() as u64 {
+            return Err(io::Error::other("unexpected lower file type or size"));
+        }
+        fs::read(source)
+    });
+    let reason = match contents {
+        Ok(bytes) if bytes == vfs::LOWER_BYTES => return,
+        Ok(_) => "host lower contents changed".to_owned(),
+        Err(error) => format!("cannot read host lower: {error}"),
+    };
+    *row = Err(format!("{reason}; guest: {row:?}"));
 }
 
 fn collect(
@@ -377,7 +404,7 @@ fn collect(
         .arg(readonly.path())
         .args(["--memory", "256", "--task-stdio"]);
     if staged {
-        prepare_staged_root(root.path())?;
+        prepare_staged_root(root.path(), cases)?;
         cmd.arg("--stage-workspace").arg(stage.path());
         cmd.env(
             if target == Target::LinuxFw {
@@ -412,8 +439,12 @@ fn collect(
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    parse(target, cases, &out.stdout)
-        .with_context(|| format!("{target:?}: {}", String::from_utf8_lossy(&out.stderr)))
+    let mut run = parse(target, cases, &out.stdout)
+        .with_context(|| format!("{target:?}: {}", String::from_utf8_lossy(&out.stderr)))?;
+    if staged {
+        check_staged_lower(root.path(), &mut run);
+    }
+    Ok(run)
 }
 
 fn compare(

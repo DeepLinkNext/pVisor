@@ -1,6 +1,39 @@
 use super::*;
 use crate::host::{SessionCommand, frontend::Frontend};
 
+// An exact match can save a pull or owner launch. The locked reservation
+// still decides admission, including concurrent requests and lookup errors.
+fn check_name(name: Option<&str>) -> anyhow::Result<()> {
+    let Some(name) = name else { return Ok(()) };
+    if let Ok(Some(existing)) = Store::find_existing_container(name)
+        && (existing.name() == name || existing.id() == name)
+    {
+        let (status, mounts) = match &existing {
+            docker::Container::Image(i) => (i.state.as_str(), i.config.mounts.as_slice()),
+            docker::Container::Staged(s) => {
+                (s.observe().map(|s| s.state).unwrap_or("unknown"), &[][..])
+            }
+        };
+        let staged =
+            matches!(existing, docker::Container::Staged(_)) || mounts.iter().any(|m| m.staged);
+        let review = if staged && status == "exited" {
+            let selector =
+                crate::session::stage_source::container_argument(existing.name(), existing.id());
+            format!(
+                "\nReview before cleanup:\n  {}",
+                container::review_commands(selector, mounts)
+            )
+        } else {
+            String::new()
+        };
+        bail!(
+            "container name already in use: {name} ({status}). Choose a new --name or inspect the existing container:\n  pvisor ps -a --no-trunc --filter id={}{review}",
+            existing.id()
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn start(args: Run) -> anyhow::Result<i32> {
     match args.invocation[0].as_str() {
         HOST_PROCESS_SELECTOR | HOST_ROOT_SELECTOR => {
@@ -11,8 +44,9 @@ pub(super) fn start(args: Run) -> anyhow::Result<i32> {
             let mut run = if args.invocation[0] == HOST_PROCESS_SELECTOR {
                 args.into_host_run()?
             } else {
-                args.into_root_stage()?.into_run()?
+                args.into_root_run()?
             };
+            check_name(container.name.as_deref())?;
             run.container_launch = Some(container);
             Frontend::new()?.call(SessionCommand::Run(Box::new(run)))
         }
@@ -21,6 +55,7 @@ pub(super) fn start(args: Run) -> anyhow::Result<i32> {
 }
 
 fn start_image(args: Run) -> anyhow::Result<i32> {
+    args.foreground.reject_for_image()?;
     let labels = query::labels(&args.labels)?;
     let stop_signal = args
         .stop_signal
@@ -44,6 +79,7 @@ fn start_image(args: Run) -> anyhow::Result<i32> {
         !network.starts_with("container:") && network != "host",
         "network mode is unsupported: {network}"
     );
+    check_name(args.name.as_deref())?;
     let store = Store::discover()?;
     let selected_network = store.inspect_network(network)?;
     ensure!(
@@ -118,7 +154,17 @@ fn start_image(args: Run) -> anyhow::Result<i32> {
     if args.detach {
         println!("{}", instance.id);
     } else {
-        return output.follow(&started.generation, &mut io::stdout(), &mut io::stderr());
+        let code = output.follow(&started.generation, &mut io::stdout(), &mut io::stderr())?;
+        use std::io::IsTerminal;
+        if io::stderr().is_terminal() && instance.config.mounts.iter().any(|m| m.staged) {
+            let selector =
+                crate::session::stage_source::container_argument(&instance.name, &instance.id);
+            eprintln!(
+                "Review staged changes:\n  {}",
+                container::review_commands(selector, &started.config.mounts)
+            );
+        }
+        return Ok(code);
     }
     Ok(0)
 }

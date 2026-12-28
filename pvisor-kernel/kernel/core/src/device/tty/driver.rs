@@ -54,10 +54,10 @@ pub(crate) trait TtyDriver: Send + Sync + 'static {
     /// [`Tty::can_push`]: super::Tty::can_push
     fn notify_input(&self);
 
-    /// Notifies that the TTY termios is changed.
+    /// Reports a termios update, including input flushes with unchanged settings.
     ///
     /// This method will be called with a spin lock held, so it cannot break atomic mode.
-    fn on_termios_change(&self, old_termios: &CTermios, new_termios: &CTermios);
+    fn on_termios_change(&self, _old: &CTermios, _new: &CTermios, _input_flushed: bool) {}
 
     /// Handles driver-specific ioctl.
     ///

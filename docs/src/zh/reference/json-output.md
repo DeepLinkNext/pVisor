@@ -16,6 +16,44 @@
 
 `--review --json` 与 `--diff` 互斥。机器处理时不要解析人读审查文本。
 
+## 容器变更 {#container-changes}
+
+分别检查进程结果和暂存文件。以已有容器 `edit` 为例：
+
+```bash
+pvisor inspect edit | jq '.[0] | {status: .State.Status, exit: .State.ExitCode, changes: .Pvisor.Changes}'
+pvisor ps -a --format '{{.Names}} {{.Status}} {{.Changes}}'
+```
+
+实验性对象 `Pvisor.Changes` 包含 `State` 和 `StageCount`。
+`StageCount` 统计配置的暂存区数量：`@host` 或 `@root` 各有一个，镜像容器的每个
+`:stage` 绑定挂载各有一个。`ps --format` 的 `Changes` 字段提供状态字符串，默认列不变。
+命令失败也可能留下编辑，成功退出也不会自动接受变更。
+
+如果镜像容器配置了暂存绑定挂载，`Pvisor.Changes.Mounts` 按配置顺序列出这些挂载。
+每项只包含 `Destination`（传给 `review --mount` 的完整客户机路径）和 `State`。
+确认退出前，各挂载状态均为 `unknown`。`@host`、`@root` 和没有暂存绑定挂载的镜像容器
+不返回这个数组。例如，查找需要恢复的挂载：
+
+```bash
+pvisor inspect edit | jq -r '.[0].Pvisor.Changes.Mounts[]? | select(.State == "recovery_required") | .Destination'
+```
+
+| `State` | 含义 |
+| --- | --- |
+| `not_staged` | 没有暂存绑定挂载。直接写入和镜像 rootfs 变更不在摘要范围内。 |
+| `staged` | 暂存区已保留，可能为空。用 `review` 列出变更。 |
+| `partial` | 最近一次已提交的 apply 记录了剩余变更。 |
+| `applied` | 暂存区记录显示已完成应用。 |
+| `dropped` | 已丢弃剩余暂存内容，先前应用的写入仍然保留。 |
+| `mixed` | 各暂存绑定挂载的已知状态不同。用 `review --mount` 指定完整的客户机目标路径。 |
+| `unknown` | 暂存区状态无法确认，例如尚未启动、正在运行或缺少证据。 |
+| `recovery_required` | 存在未完成的 apply 意图。保留暂存区，核对并处理后再重试。 |
+
+摘要仅读取元数据，不扫描文件树，也不尝试恢复。汇总多个挂载时，`recovery_required`
+优先于 `unknown`，其次是 `mixed`。单独操作时参见[暂存绑定挂载选择](cli.md#container-staged-binds)。
+完整的 inspect 输出可能包含环境变量值和命令参数，避免将其写入日志。
+
 ## 常用查询
 
 ```bash
@@ -73,13 +111,36 @@ schema 数字属于输出格式，而非整个 CLI。`status --json` 使用 `sch
 | `workspace_checkpoint_count` | workspace checkpoint 数量 |
 | `execution` | 持久化 Session 状态、suspended head、当前 Execution，以及 checkpoint/capture/resume/fork 请求计数；没有原生交接时为 null |
 | `workspace_generation` | 整数；没有 overlay 时为 null |
-| `apply_batch_count` | 之前的 apply 批次数量 |
+| `apply_batch_count` | 全部已记录批次，包括未完成的批次 |
+| `apply_summary` | `committed`、`pending`、`batch_id` 和 `phase`。后两项优先显示最近的未完成批次，否则显示最近提交。旧 owner 缺少该摘要表示未知。 |
 | `observations.filesystem/network` | 汇总计数、`source`（`live` 或 `durable`）、溢出计数与最多五条有界拒绝样本；不可用时为 null |
 | `filesystem` | `changed_files`、`whiteouts`、`sample_paths`、`samples_truncated`；没有暂存时为 null |
 
 基础摘要限制为 256 KiB。每条路径/目标样本最多 512 UTF-8 字节，缩短的样本带有截断标记。缺失观察表示不可用，不是零流量。详细检查点和 apply 数据见 checkpoint list/show、review 与归属记录。
 
 审查输出在 Bundle 上增加 `review_context`：`session_id`、`execution_id`、可为 null 的 `checkpoint_id`、`workspace_generation`、`file_view`、`execution_evidence`。执行证据保留历史结果；所选文件视图会在审查时刷新，包括 apply/drop 之后。审查 checkpoint 选择它保存的文件，不会重跑任务。
+
+`review_context.review_id` 是可选字段。把它传给 [`apply --reviewed`](cli.md#apply) 或 `drop --reviewed`
+可校验暂存内容是否仍与审查时一致。检查点、已进入终态的暂存区和无法确认的改动清单
+（例如有待恢复的 apply）不返回该字段。
+
+部分接受后，应从剩余清单取得新 ID。`drop --reviewed ID --json` 成功时返回
+`schema_version: 1`、`operation: "drop"`、`session_id` 和 `status`（`dropped` 或
+`already_dropped`）。后者表示已有丢弃决定，不是新的批准。失败时检查非零退出码和
+标准错误，不要去掉 ID 重试。
+
+如果 `apply --help` 列出 `--json-diff`，可用 `apply SOURCE --path PATH --dry-run --json --json-diff`
+在同一次持锁期间获取计划和选中路径的差异。状态为 `ready` 的预览会在版本 1 的响应中
+增加 `diff` 字符串。差异正文共用 256 KiB 配额；算上跳过和截断提示，
+整个字符串最多 512 KiB。空字符串不代表文件没有变化。普通 `--json` 响应、
+受阻或失败的预览均不含 `diff`。预览在审批前释放锁。
+`plan` 标识清单，不绑定选集。非空且就绪的预览还返回 `approval_id`。
+批准后，使用相同来源和路径选择，将该 ID 传给 `--approved`。如果复核失败，请重新审查。
+
+若缺少 `review_context.review_id`，停止操作并检查同一对象中的 `unavailable_reason`
+和 `apply_summary`。若为 `pending_apply` 或 `ledger_unreadable`，保留原暂存区和目标。
+`review SOURCE --history --json` 返回历史格式版本 1，含 `summary` 和 `batches`
+（ID、代次、阶段及相对 `target` 的改动）。账本不可读是错误，不代表批次数量为零。
 
 checkpoint 的成功响应都包含 `schema_version = 1`、`operation`、`session_id`：
 

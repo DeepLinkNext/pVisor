@@ -1,13 +1,12 @@
 ---
-description: 安装 pVisor，并为容器示例准备 VM 支持，或为本机 Agent 任务准备文件暂存支持。
+description: 在 Linux 或 Apple Silicon macOS 上安装 pVisor CLI，检查镜像容器所需的虚拟化支持。
 ---
 
 # 安装指南
 
-先选要试用的任务，再准备环境：
+要在独立 VM 中运行 OCI 镜像，先[安装 CLI](#install-cli)，再[检查虚拟化支持](#docker-prerequisites)。首次运行时由宿主下载镜像。无需 Docker 或模型账号。
 
-- **审查暂存改动**：[安装 CLI](#install-cli)并准备 [Host 文件暂存](#local-prerequisites)。离线演示使用本机 Shell，无需 VM 镜像或模型账号。
-- **运行容器**：[安装 CLI](#install-cli)并准备 [VM 支持](#docker-prerequisites)。首次运行会下载镜像。
+在 Linux 上审查 Agent 的改动，可在同一台 VM 里[用 `:stage` 挂载项目](first-run.md#docker-stage)。如果工具已经装在 Linux 本机，且允许共用宿主内核，则改为[核对构建](#verify-installation)并准备 [Host 文件暂存](#local-prerequisites)。
 
 发布包支持 Linux x86_64 和 Apple Silicon macOS。Python 安装需要 3.10+，无需 Rust 工具链或 Docker Daemon。
 
@@ -16,6 +15,9 @@ Windows x86_64 可从源码构建实验性的 WHP 容器 CLI。固件与宿主�
 <a id="1"></a>
 
 ## 1. 安装 CLI {#install-cli}
+
+镜像示例可以用 pip 安装发行版 CLI。`v0.4.0` 标签对应的源码支持 `spawn --safe`
+和交互式写回，但没有 `run @host`。安装 `pvisor-sandbox` 不会构建你正在阅读的源码。
 
 在普通用户终端执行。先确认 Python 版本：
 
@@ -54,19 +56,19 @@ test -r /dev/kvm && test -w /dev/kvm && echo 'KVM accessible'
 
 Apple Silicon macOS 上，`uname -m` 应输出 `arm64`，使用带 Hypervisor entitlement 的发布包；源码构建需按 [VM 平台说明](../guides/executors/vm.md)签名。VM 工作区直接使用 virtio-fs。
 
-检查当前进程能否创建 VM：
+若 `pvisor --help` 列出 `doctor`，检查当前进程能否创建 VM；否则直接进行下方的镜像测试。
 
 ```bash
-pvisor vm-check --json
+pvisor doctor --json
 ```
 
-检查 `can_create_vm` 和 `firmware`。预检只创建空 VM，并单独报告固件发现结果。接下来还需确认 guest 能启动。
+检查 `vm.can_create_vm` 和 `vm.firmware`。预检只创建空 VM，并单独报告固件发现结果。接下来还需确认 guest 能启动。
 
 首次运行需要访问 Docker Hub，并留出镜像缓存空间。按[Docker 教程](first-run.md#docker-style)启动 VM，确认配置可以正常工作。
 
 ### Agent 任务：Host 文件暂存 {#local-prerequisites}
 
-Host 暂存（`run @host` 或 `spawn --safe --executor host`）仅支持 Linux。请先[安装 CLI](#install-cli)，再检查下列前提并[继续离线暂存演示](first-run.md#before-you-start)。
+Host 暂存仅支持 Linux。先[检查 CLI](#verify-installation)，再用交互式终端进行[离线暂存演示](first-run.md#before-you-start)。
 
 #### Linux x86_64 {#linux-setup}
 
@@ -74,11 +76,11 @@ Host 暂存（`run @host` 或 `spawn --safe --executor host`）仅支持 Linux�
 
 ```bash
 uname -m
-ls -l /dev/fuse
+test -r /dev/fuse && test -w /dev/fuse && echo 'FUSE accessible'
 command -v fusermount3 || command -v fusermount
 ```
 
-架构应为 `x86_64`，设备应存在，最后一条命令应输出工具路径。Debian/Ubuntu 上缺少工具时，可安装 `fuse3`；其他发行版使用对应软件包。设备缺失或无访问权限时，由管理员配置 FUSE；在容器或受管服务器中还需允许设备访问与挂载。
+应输出 `x86_64`、`FUSE accessible` 和工具路径。Debian/Ubuntu 上缺少工具时，可安装 `fuse3`；其他发行版使用对应软件包。设备缺失或无访问权限时，由管理员配置 FUSE；在容器或受管服务器中还需允许设备访问与挂载。
 
 再检查 user namespace 的基本可用性：
 
@@ -90,7 +92,7 @@ unshare --user --map-root-user true
 
 #### Apple Silicon macOS {#macos-setup}
 
-请用 [VM 工作区](../guides/executors/vm.md)暂存改动。macOS 不支持 Host 暂存，无需安装文件系统扩展。普通 Host Session 默认直接写入工作区，删掉 `--safe` 不是等价替代。
+请用 [VM 工作区](../guides/executors/vm.md)暂存改动。macOS 不支持 Host 暂存，无需安装文件系统扩展。普通宿主任务默认直接写入工作区，删掉 `--safe` 不是等价替代。
 
 ??? note "可选：Linux VM 工具执行环境"
 
@@ -112,16 +114,32 @@ unshare --user --map-root-user true
 
 ## 3. 检查安装 {#verify-installation}
 
-在已激活安装环境的终端运行：
+先在已激活安装环境的终端运行 `pvisor doctor`。看到 `Host checks passed` 即可
+[尝试本机脚本](first-run.md#agent-style)，不要求 VM 固件。若找不到 `doctor` 或要排查版本混用，再核对：
 
 ```bash
 command -v pvisor
 pvisor --version
 pvisor run --help
-pvisor spawn --help
+pvisor review --help
+pvisor apply --help
+pvisor drop --help
+pvisor rm --help
 ```
 
-应看到 CLI 路径、版本号和两种入口的帮助。下一步通过所选教程的实际运行验证 VM 或暂存是否可用。
+先核对 CLI 路径。按上面的 pip 命令安装后，路径应为 `$HOME/.venvs/pvisor/bin/pvisor`。
+若指向其他 CLI，请重新激活虚拟环境，或将目标 `bin` 目录放到 `PATH` 最前面再检查。
+发行版和开发版可能显示相同的版本号。
+
+镜像示例要求 `run` 能接收镜像参数。Linux 暂存演示要求 `run` 帮助中有 `@host`、
+`--name` 和 `--network`，`review` 中有 `--diff` 和 `--files`，`apply` 中有 `--interactive`
+和 `--path`，`drop` 中有 `--interactive` 和 `--reviewed` 以便按审查结果清理。
+[可选的自动化](first-run.md#automation)还需要 `apply` 支持 `--reviewed` 和 `--approved`。
+CI 指南要求 `apply` 支持 `--require-changes`；一步清理前台任务要求 `rm` 支持 `--interactive`。
+
+所有安装渠道（包括 Nightly）都要检查。若有所需选项缺失，
+请[构建包含该选项的版本](#nightly-source)并重新检查，或改用镜像示例。
+不要用 `pvisor -- COMMAND` 替代：旧构建可能直接写入宿主，新构建可能启动 VM。
 
 | 遇到的问题 | 处理方法 |
 | --- | --- |
@@ -150,7 +168,7 @@ python -m pip install --upgrade pvisor-sandbox
 python -m pip uninstall pvisor-sandbox
 ```
 
-卸载不会清理 Session 状态与用户缓存。
+卸载不会清理任务状态与用户缓存。
 
 ### 用 `sh` 安装 {#shell-installer}
 
@@ -185,7 +203,7 @@ curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/in
 重新运行对应渠道的命令即可升级。给 `sh -s --` 传入 `--version 0.4.0`
 可固定或回退稳定版，Nightly 始终使用滚动发布。脚本会一起切换 CLI 与配套工具，
 并保留已安装过的版本。用 `--install-dir /absolute/path` 可指定其他私有安装目录。
-卸载时只移除该渠道的安装目录和对应的 `PATH` 配置，保留 Session 状态与用户缓存。
+卸载时只移除该渠道的安装目录和对应的 `PATH` 配置，保留任务状态与用户缓存。
 
 <a id="homebrew"></a>
 
@@ -204,7 +222,7 @@ tap 仓库名为 `Formula`，而不是 `homebrew-formula`，因此添加时需�
 
 Homebrew tap 的发布条件与配置见[发布指南](../community/releasing.md#one-time-setup)。
 
-Session 启动要求可执行文件及其祖先目录属于当前用户或 root，且其他用户不能写入；
+启动任务要求可执行文件及其祖先目录属于当前用户或 root，且其他用户不能写入；
 root 拥有、带 sticky bit 的目录（如 `/tmp`）除外。Homebrew 的 Cellar 可能带有
 组写权限。如果启动报 `unsafe owner executable ancestor`，先检查错误中指明的目录。
 对于当前用户独占、Cellar 允许组写入的 Homebrew 安装，可先去掉组和其他用户的写权限：
@@ -233,7 +251,17 @@ curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/in
 脚本用同一次发布的 `SHA256SUMS` 校验下载的 wheel，通过后才将本地文件交给 pip 安装。
 校验失败时脚本会停止，不会修改 Python 环境。
 
-需要修改或构建原生程序时，按[开发环境说明](../community/development.md)获取源码、准备工具链并构建 CLI。
+暂存演示请使用具备所需选项的 `devel` 版本。按[开发环境说明](../community/development.md)
+准备工具链。使用默认构建目录时，在仓库根目录执行：
+
+```bash
+mise run build &&
+export PATH="$PWD/target/debug:$PATH" &&
+command -v pvisor
+```
+
+构建成功后，输出路径应以 `target/debug/pvisor` 结尾。在同一个终端重新[检查 CLI 能力](#verify-installation)，
+然后再进入新的演示项目目录。
 
 ### 单节点 Daemon {#daemon}
 

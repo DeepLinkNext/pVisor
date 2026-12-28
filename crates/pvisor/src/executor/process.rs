@@ -261,21 +261,52 @@ impl SandboxResources {
 
     #[cfg(target_os = "linux")]
     fn create() -> std::io::Result<Self> {
-        use std::os::unix::fs::PermissionsExt;
+        Self::create_in(&std::env::temp_dir())
+    }
 
-        let path = std::env::temp_dir().join(format!(
+    #[cfg(target_os = "linux")]
+    fn create_outside(roots: &[PathBuf]) -> std::io::Result<Self> {
+        // Mounting the synthetic root below a staged lower creates a submount
+        // that OverlayFS cannot represent. Never exempt it from topology checks.
+        let temp = std::env::temp_dir().canonicalize()?;
+        let covered = |path: &Path| roots.iter().any(|root| path.starts_with(root));
+        if !covered(&temp) {
+            return Self::create_in(&temp);
+        }
+        for base in std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .chain([PathBuf::from("/tmp")])
+            .filter(|path| path.is_absolute())
+            .filter_map(|path| path.canonicalize().ok())
+        {
+            if !covered(&base)
+                && let Ok(resources) = Self::create_in(&base)
+            {
+                return Ok(resources);
+            }
+        }
+        Err(std::io::Error::other(
+            "cannot place sandbox outside staged state; set TMPDIR to a writable directory outside HOME and XDG state directories",
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn create_in(base: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let attestation = tempfile::Builder::new()
+            .prefix("pvisor-rootless-attestation-")
+            .tempfile_in(base)?;
+        let plan = tempfile::Builder::new()
+            .prefix("pvisor-rootless-plan-")
+            .tempfile_in(base)?;
+        let path = base.join(format!(
             ".pvisor-rootfs-{}-{}",
             std::process::id(),
             uuid::Uuid::new_v4()
         ));
-        std::fs::create_dir(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
-        let attestation = tempfile::Builder::new()
-            .prefix("pvisor-rootless-attestation-")
-            .tempfile()?;
-        let plan = tempfile::Builder::new()
-            .prefix("pvisor-rootless-plan-")
-            .tempfile()?;
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self::Linux {
             root: path,
             attestation,
@@ -842,7 +873,11 @@ fn platform_launcher_command(
             format!("resolve Agent executable {}: {error}", program.display()),
         )
     })?;
-    let mut sandbox_root = SandboxResources::create()?;
+    let mut sandbox_root = if !landlock_only && crate::executor::sandbox::sandbox_required(spec) {
+        SandboxResources::create_outside(&projected_state_roots(invocation))?
+    } else {
+        SandboxResources::create()?
+    };
     let network = network_isolation(spec)?;
     let filesystem_isolated = filesystem_isolation(spec);
     let plan = rootless_plan(
@@ -1370,6 +1405,20 @@ fn project_graphical_session(
         push_existing(read_write, Path::new("/run/dbus/system_bus_socket"));
     }
     desktop_session
+}
+
+/// Check that the current host environment permits temporary launcher files
+/// outside projected state directories. Removes the probe files on return.
+/// This does not mount the workspace or validate custom workload environments.
+#[cfg(target_os = "linux")]
+pub fn check_host_scratch() -> std::io::Result<()> {
+    let roots: Vec<_> = crate::env::STATE_ROOT_KEYS
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|path| PathBuf::from(path).canonicalize().ok())
+        .filter(|path| path.is_dir())
+        .collect();
+    SandboxResources::create_outside(&roots).map(drop)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

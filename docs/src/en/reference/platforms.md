@@ -2,11 +2,11 @@
 
 Linux x86_64 and Apple Silicon macOS have full CLI installations. Windows x86_64
 supports an experimental source-built native WHP container
-profile; Sessions, replay and the local
+profile; tasks, replay and the local
 Daemon are not ported.
 
 The public execution paths are Docker-compatible container commands and, on
-supported platforms, Agent Session commands. There is no separate direct-VMM
+supported platforms, Agent task commands. There is no separate direct-VMM
 execution command. CI runs a test-only VM API probe on Linux/KVM
 and Windows/WHP. Hosted macOS CI retains builds and conventional tests without
 running real HVF cases; the same workload remains available manually on an
@@ -15,13 +15,13 @@ Apple Silicon Mac with working HVF.
 ## Installed components {#binaries}
 
 Complete Linux/macOS wheels and native archives contain three host programs from
-the same version, installed together. Ordinary noninteractive Sessions need no
+the same version, installed together. Ordinary noninteractive tasks need no
 resident Daemon. Other components are invoked by the features that use them.
 
 | Program and owner | Used for | Windows status |
 | --- | --- | --- |
-| `pvisor` / `pvisor-cli` | Docker-compatible and Agent commands; self-launches ordinary Session owners | `pvisor.exe`: native container command subset; no Sessions |
-| `pvisor-replay` / `pvisor-cli` | `pvisor replay`; managed replay calls adjacent `pvisor` using Session/trajectory contracts | Not ported |
+| `pvisor` / `pvisor-cli` | Docker-compatible and Agent commands; self-launches ordinary task owners | `pvisor.exe`: native container command subset; no tasks |
+| `pvisor-replay` / `pvisor-cli` | `pvisor replay`; managed replay calls adjacent `pvisor` using task/trajectory contracts | Not ported |
 | `pvisor daemon` / built-in subcommand | `pvisor daemon`, cache/sandbox services; `--vm-memory-pool auto` discovers or starts the shared pool through it | Not ported |
 
 Copying only the main program leaves companion-dependent commands unavailable.
@@ -46,8 +46,8 @@ pool calls live in [automatic pool discovery](https://github.com/DeepLinkNext/pV
 | Feature | Linux x86_64 | Apple Silicon macOS | Windows x86_64 |
 | --- | --- | --- | --- |
 | VM-backed execution | KVM, readable/writable `/dev/kvm`; Linux x86_64 guest | HVF, Hypervisor signing; Linux aarch64 guest | WHP enabled followed by reboot; nested hosts must expose virtualization; Linux x86_64 guest |
-| Host Sessions (`spawn`), [`run @host`](cli.md#run-host-process) | FUSE for staging; user namespaces and Landlock for sandbox | Direct writes and optional Seatbelt controls only; no Host staging or `@host` | Not ported |
-| Native OCI Sessions (`container` / `--executor container`) | `crun`/`runc` and a matching static Linux injected binary | Unsupported | Unsupported |
+| host tasks (`spawn`), [`run @host`](cli.md#run-host-process) | FUSE for staging; user namespaces and Landlock for sandbox | Direct writes and optional Seatbelt controls only; no Host staging or `@host` | Not ported |
+| Native OCI tasks (`container` / `--executor container`) | `crun`/`runc` and a matching static Linux injected binary | Unsupported | Unsupported |
 | Docker-style VM containers and network policy | Implementation and separate contracts | Implementation; each capability needs HVF validation | Experimental WHP profile: image/lifecycle, bridge/none and stdin/PTY |
 | Experimental Compose | Native KVM VMs | Native HVF VMs | Unsupported |
 | Live container CoW branches and managed memory | Linux x86_64/KVM, explicit opt-in | Unsupported | Unsupported |
@@ -56,13 +56,13 @@ pool calls live in [automatic pool discovery](https://github.com/DeepLinkNext/pV
 | Gateway | Depends on executor and configuration | Host execution path exists | Excluded from this CLI |
 
 [Docker-style container commands](cli.md#container-commands) such as `pvisor run`
-use one Linux VM per container. They are separate from native OCI Sessions and do
+use one Linux VM per container. They are separate from native OCI tasks and do
 not implement the Docker Engine API. Linux arm64 has source paths requiring
 host-specific build/KVM evidence and a matching rootfs; OCI also needs a
 `linux/arm64` injected binary. The x86_64 wheel does not cover arm64. Intel macOS
 has no current release support promise.
 
-After installation, run `pvisor --version`. Inspect effective Session controls in
+After installation, run `pvisor --version`. Inspect effective task controls in
 the Run Bundle; inspect container results through the container command contracts.
 
 Windows containers require matching `libkrunfw.dll` and `pvisor-rootfs.bin.gz`
@@ -114,7 +114,7 @@ virtio-fs → Rust PID 1 supervisor → Linux workload → token-authenticated e
 
 | Layer | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| CLI/processes | Full command tree, Session owners, signals and descendant cleanup | Same Session/companion structure, with macOS terminal/resource limits | Container owners, generation-bound named pipes and runner Jobs; no Session state |
+| CLI/processes | Full command tree, task owners, signals and descendant cleanup | Same task/companion structure, with macOS terminal/resource limits | Container owners, generation-bound named pipes and runner Jobs; no task state |
 | Companions | Adjacent discovery, Unix uid/mode checks, `exec` dispatch | Same checks; resolves Homebrew entry to its real installation | No dispatch; a full port needs `.exe` lookup, ACL trust and process startup/exit propagation |
 | Terminal | PTY, foreground ownership and signals | PTY and terminal restoration | Container stdin/guest PTY, console mode restoration and cancellable input; native ConPTY tests |
 | Shared services | Unix sockets, same-user authentication, locks and readiness; sandbox also needs cgroup/KVM | Unix IPC; cache/pool supported, sandbox API unsupported | IPC, endpoint ACLs, locks, cancellation and service cleanup are not ported; reaching a remote Linux API does not supply a local service |
@@ -128,15 +128,15 @@ mutating shared trees.
 A full Windows port also needs adjacent installation and version/permission
 checks, real CLI→replay→CLI and CLI→Daemon calls. Tests must cover
 terminal restoration, cancellation/deadlines, descendant cleanup, service
-readiness and failure recovery, then check Session JSON/Bundles, review/apply and
+readiness and failure recovery, then check task JSON/Bundles, review/apply and
 service protocols separately. `--help` or VM workload results alone do not
 validate those calls.
 
 ## Feature sets and critical paths across three platforms
 
-The test-only `vm_api_case` example writes directly to caller-owned rootfs. It creates no Session, Bundle, stage
+The test-only `vm_api_case` example writes directly to caller-owned rootfs. It creates no task, Bundle, stage
 or container instance and provides no network/vsock, interactive stdin, separate
-task stdio, container lifecycle, snapshots or Session policies.
+Task stdio, container lifecycle, snapshots or task policies.
 Output uses the VM console and may include kernel logs. Workload exit codes
 propagate; argument errors return 2, preparation/runtime errors 1, and exit
 authentication failure or abnormal VM termination 125. The external caller owns
@@ -162,7 +162,7 @@ CI artifacts record results for each revision and runner. The configured coverag
 | Platform | Conventional checks | Shared VM workload |
 | --- | --- | --- |
 | Windows | Native MSVC builds and contracts | WHP smoke and API driver; separate product container driver |
-| Linux | Builds and native tests | KVM API driver; separate product container/Session suites |
+| Linux | Builds and native tests | KVM API driver; separate product container/task suites |
 | macOS | Builds and conventional tests | Manual HVF execution on a capable host |
 
 See the [test architecture](https://github.com/DeepLinkNext/pVisor/blob/main/tests/README.md#capability-gates-and-coverage)
@@ -173,7 +173,7 @@ for capability gates and coverage boundaries.
 The [API driver](https://github.com/DeepLinkNext/pVisor/blob/main/tests/vm_api_contract.py)
 executes the same [guest workload](https://github.com/DeepLinkNext/pVisor/blob/main/tests/vm_guest.rs)
 through the test-only `vm_api_case` example and the public VM API.
-This does not substitute for product container or Session acceptance.
+This does not substitute for product container or task acceptance.
 Three default rounds each check
 `(1 CPU, exit 0)`, `(2, 0)`, `(2, 7)`, `(1, 255)`: 12 boots. Each boot runs
 8 threads, each doing 32 iterations of 4 to 8 KiB writes, fsync, rename, read
@@ -226,7 +226,7 @@ python3 tests/vm_api_contract.py --binary target/debug/examples/vm_api_case --gu
 
 ## Single-node daemon {#daemon}
 
-The sandbox API requires Linux x86_64/KVM and delegated cgroup v2; macOS HVF and Linux arm64 are outside this API's supported scope. `prepare-image` publishes templates in the shared compressed image pool, with the Rust guest engine as the default for new templates. Official OpenSandbox/E2B SDK core flows have real-VM validation; full protocol conformance and production density are not guaranteed. See the [daemon guide](../guides/daemon/index.md) for deployment.
+The sandbox API requires Linux x86_64/KVM and delegated cgroup v2; macOS HVF and Linux arm64 are outside this API's supported scope. Use `--sandbox-image` to authorize local images. Official OpenSandbox/E2B SDK core flows have real-VM validation; full protocol conformance and production density are not guaranteed. See the [daemon guide](../guides/daemon/index.md) for deployment.
 
 The same executable's cache and memory-pool components support Linux and Apple Silicon macOS without enabling the sandbox API. macOS offers compression or explicit `physical-pages` sharing; see [memory optimization](../design/memory-optimization/index.md) for prerequisites and failure boundaries.
 

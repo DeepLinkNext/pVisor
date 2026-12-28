@@ -2,9 +2,9 @@
 
 Linux x86_64 和 macOS Apple Silicon 提供完整 CLI 安装。Windows x86_64 支持
 源码构建的实验性原生 WHP 容器 profile，
-还不能运行 Session、replay 或本地 Daemon。
+还不能运行任务、replay 或本地 Daemon。
 
-公开执行入口为 Docker 兼容容器命令，以及支持平台上的 Agent Session 命令，
+公开执行入口为 Docker 兼容容器命令，以及支持平台上的 Agent 任务命令，
 不单独提供直接 VMM 执行命令。CI 通过测试专用 VM API 探针运行
 Linux/KVM 和 Windows/WHP 的共同 VM 负载。
 macOS 托管 runner 保留构建和常规测试，暂不运行 HVF 实机用例；同一负载仍可在
@@ -13,12 +13,12 @@ macOS 托管 runner 保留构建和常规测试，暂不运行 HVF 实机用例�
 ## 安装组件 {#binaries}
 
 Linux/macOS 的完整 wheel 和 native archive 包含三个同版本、同目录的宿主程序。
-普通非交互 Session 不要求常驻 Daemon；其他组件按所用功能调用。
+普通非交互任务不要求常驻 Daemon；其他组件按所用功能调用。
 
 | 程序与归属 | 何时使用 | Windows 状态 |
 | --- | --- | --- |
-| `pvisor` / `pvisor-cli` | Docker 兼容和 Agent 命令；自行启动普通 Session owner | `pvisor.exe`：原生容器命令子集；不支持 Session |
-| `pvisor-replay` / `pvisor-cli` | `pvisor replay`；managed replay 再调用同目录 `pvisor`，沿用 Session/轨迹契约 | 未移植 |
+| `pvisor` / `pvisor-cli` | Docker 兼容和 Agent 命令；自行启动普通任务管理进程 | `pvisor.exe`：原生容器命令子集；不支持任务 |
+| `pvisor-replay` / `pvisor-cli` | `pvisor replay`；managed replay 再调用同目录 `pvisor`，沿用任务/轨迹契约 | 未移植 |
 | `pvisor daemon` / 内置子命令 | `pvisor daemon`、cache/sandbox 服务；`--vm-memory-pool auto` 通过它发现或启动共享内存池 | 未移植 |
 
 只复制主程序会使依赖 companion 的命令不可用。Windows CI 使用 `--bin pvisor`；
@@ -40,8 +40,8 @@ Linux payload，不需要安装宿主 `pvisor-guest.exe`。`whp_smoke.exe` 和 `
 | 功能 | Linux x86_64 | macOS Apple Silicon | Windows x86_64 |
 | --- | --- | --- | --- |
 | VM 后端执行 | KVM、可读写 `/dev/kvm`；Linux x86_64 guest | HVF、Hypervisor 签名；Linux aarch64 guest | WHP；启用功能并重启，嵌套 VM 需虚拟化透传；Linux x86_64 guest |
-| Host Session（`spawn`）、[`run @host`](cli.md#run-host-process) | 暂存需要 FUSE；sandbox 需要 user namespace 和 Landlock | 直写，可选 Seatbelt 控制；不支持 Host 暂存和 `@host` | 未移植 |
-| 原生 OCI Session（`container` / `--executor container`） | `crun`/`runc` 和匹配的静态 Linux 注入程序 | 不支持 | 不支持 |
+| 宿主任务（`spawn`）、[`run @host`](cli.md#run-host-process) | 暂存需要 FUSE；sandbox 需要 user namespace 和 Landlock | 直写，可选 Seatbelt 控制；不支持 Host 暂存和 `@host` | 未移植 |
+| 原生 OCI 任务（`container` / `--executor container`） | `crun`/`runc` 和匹配的静态 Linux 注入程序 | 不支持 | 不支持 |
 | Docker 风格 VM 容器及网络策略 | 有实现和独立契约 | 有实现，各能力需 HVF 验证 | 实验性 WHP profile：镜像/生命周期、bridge/none 和 stdin/PTY |
 | 实验性 Compose | 原生 KVM VM | 原生 HVF VM | 不支持 |
 | 活体容器 CoW 分叉与受管内存 | Linux x86_64/KVM，显式启用 | 不支持 | 不支持 |
@@ -50,12 +50,12 @@ Linux payload，不需要安装宿主 `pvisor-guest.exe`。`whp_smoke.exe` 和 `
 | Gateway | 按所选执行器和配置启用 | 有宿主执行路径 | 此次 CLI 不包含 |
 
 [Docker 风格容器命令](cli.md#container-commands)中的 `pvisor run` 每个容器使用
-独立 Linux VM，与原生 OCI Session 分开，也不实现 Docker Engine API。
+独立 Linux VM，与原生 OCI 任务分开，也不实现 Docker Engine API。
 Linux arm64 有源码路径，需核对该宿主的构建/KVM 测试及匹配 rootfs；OCI 还需
 `linux/arm64` 注入程序。x86_64 wheel 不覆盖 arm64。Intel macOS 无当前发布支持
 承诺。
 
-安装后先运行 `pvisor --version`。Session 的有效控制查看 Run Bundle；
+安装后先运行 `pvisor --version`。任务的有效控制查看 Run Bundle；
 容器结果通过容器命令契约检查。
 
 Windows 容器要求将匹配的 `libkrunfw.dll` 和 `pvisor-rootfs.bin.gz` 放在程序旁。
@@ -101,7 +101,7 @@ virtio-fs → Rust PID 1 supervisor → Linux workload → token 认证退出`�
 
 | 实现层 | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| CLI 与进程 | 完整命令树、Session owner、信号和后代清理 | 相同 Session/companion 结构，终端与资源控制受 macOS 限制 | 容器 owner、绑定 generation 的 named pipe 和 runner Job；无 Session 状态 |
+| CLI 与进程 | 完整命令树、任务管理进程、信号和后代清理 | 相同任务/companion 结构，终端与资源控制受 macOS 限制 | 容器 owner、绑定 generation 的 named pipe 和 runner Job；无任务状态 |
 | companion | 同目录发现、Unix uid/mode 检查、`exec` 派发 | 相同检查；解析 Homebrew 入口的真实安装目录 | 无 companion 派发；完整移植需定义 `.exe` 查找、ACL 信任及进程启动/退出传播 |
 | 终端 | PTY、终端前台归属和信号 | PTY 与终端恢复 | 容器 stdin/guest PTY、控制台模式恢复及可取消输入；原生 ConPTY 测试 |
 | 共享服务 | Unix socket、同用户认证、锁和 readiness；sandbox 另需 cgroup/KVM | 使用 Unix IPC；支持缓存/池，sandbox API 不支持 | IPC、端点 ACL、锁、取消和服务回收尚未移植；连接远端 Linux API 不等于本地服务可用 |
@@ -113,13 +113,13 @@ virtio-fs → Rust PID 1 supervisor → Linux workload → token 认证退出`�
 
 完整 Windows 移植还需验证同目录安装、版本/权限检查，以及
 CLI→replay→CLI、CLI→Daemon 的实际调用。测试须覆盖终端恢复、取消/超时、
-后代回收、服务就绪和失败恢复，并分别核对 Session JSON/Bundle、review/apply 和
+后代回收、服务就绪和失败恢复，并分别核对任务 JSON/Bundle、review/apply 和
 服务协议。只有 `--help` 或 VM 负载通过，尚不足以验收这些调用。
 
 ## 三平台的特性集合与关键路径
 
-测试专用 `vm_api_case` example 直接修改调用方提供的 rootfs，不创建 Session、Bundle、stage 或容器实例。
-它不提供网络/vsock、交互 stdin、独立 task stdio、容器生命周期、快照或 Session 策略。
+测试专用 `vm_api_case` example 直接修改调用方提供的 rootfs，不创建任务、Bundle、stage 或容器实例。
+它不提供网络/vsock、交互 stdin、独立 task stdio、容器生命周期、快照或任务策略。
 输出走 VM 控制台，可能含内核日志。workload 退出码直接返回；参数错误为 2、
 准备/运行错误为 1，退出认证失败或 VM 异常终止为 125。超时和进程终止由外部调用方负责。
 
@@ -143,7 +143,7 @@ CI 制品按提交和 runner 记录运行结果。当前配置的覆盖范围为
 | 平台 | 常规检查 | 共同 VM 负载 |
 | --- | --- | --- |
 | Windows | MSVC 原生构建与契约 | WHP smoke 与 API 驱动；独立的产品容器驱动 |
-| Linux | 构建与原生测试 | KVM API 驱动；独立的产品容器/Session 套件 |
+| Linux | 构建与原生测试 | KVM API 驱动；独立的产品容器/任务套件 |
 | macOS | 构建与常规测试 | 在具备能力的宿主上手动运行 HVF |
 
 能力门禁和覆盖边界见[测试架构](https://github.com/DeepLinkNext/pVisor/blob/main/tests/README.md#capability-gates-and-coverage)。
@@ -153,7 +153,7 @@ CI 制品按提交和 runner 记录运行结果。当前配置的覆盖范围为
 [API 驱动](https://github.com/DeepLinkNext/pVisor/blob/main/tests/vm_api_contract.py)通过
 测试专用 `vm_api_case` example 和公开 VM API 执行同一份
 [guest 负载](https://github.com/DeepLinkNext/pVisor/blob/main/tests/vm_guest.rs)，
-不能替代产品容器或 Session 验收。
+不能替代产品容器或任务验收。
 默认 3 轮，每轮检查 `(1 CPU, exit 0)`、`(2, 0)`、`(2, 7)`、`(1, 255)`，共 12 次启动。
 每次运行 8 个线程，每个线程做 32 次 4 至 8 KiB 写入、fsync、rename、读取和删除，
 并触碰共 16 MiB 内存。还检查在线 CPU、100 ms 计时器、只读拒写和缓存子文件后的目录重命名。
@@ -197,7 +197,7 @@ python3 tests/vm_api_contract.py --binary target/debug/examples/vm_api_case --gu
 
 ## 单机 daemon {#daemon}
 
-Sandbox API 要求 Linux x86_64/KVM 和委派 cgroup v2；macOS HVF 与 Linux arm64 不在该 API 的支持范围。`prepare-image` 发布共享压缩镜像池中的模板，新模板默认用 Rust guest 引擎；OpenSandbox/E2B 官方 SDK 的核心流程已有真实 VM 验证，完整协议与生产密度不作保证。部署步骤见[daemon 指南](../guides/daemon/index.md)。
+Sandbox API 要求 Linux x86_64/KVM 和委派 cgroup v2；macOS HVF 与 Linux arm64 不在该 API 的支持范围。通过 `--sandbox-image` 授权本地镜像；OpenSandbox/E2B 官方 SDK 的核心流程已有真实 VM 验证，完整协议与生产密度不作保证。部署步骤见[daemon 指南](../guides/daemon/index.md)。
 
 同一个可执行文件的缓存和内存池组件支持 Linux 与 Apple Silicon macOS，不需要开启 sandbox API。macOS 可用压缩池或显式 `physical-pages` 物理共享；它们的前提和故障边界见[内存优化](../design/memory-optimization/index.md)。
 

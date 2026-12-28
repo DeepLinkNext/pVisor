@@ -93,7 +93,6 @@ impl SessionService {
         })?;
         let (mut executor, mut overlay) =
             VmExecutor::restore(session.config().vm.clone(), checkpoint.clone(), &stage)?;
-        executor = executor.with_features(session.config().features.clone())?;
         if eager_ram {
             executor.materialize_restore_ram(&stage)?;
         }

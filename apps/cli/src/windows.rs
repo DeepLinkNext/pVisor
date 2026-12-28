@@ -20,6 +20,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check local prerequisites without running a workload.
+    #[command(long_about = crate::doctor::HELP)]
+    Doctor(crate::doctor::Args),
     /// Pull a public linux/amd64 image; downloads run on the Windows host.
     Pull { image: String },
     /// List locally verified images.
@@ -192,9 +195,9 @@ struct Run {
     #[arg(long)]
     entrypoint: Option<String>,
     /// Whole vCPUs, not fractional CPU quotas.
-    #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=64))]
+    #[arg(long, visible_alias = "cpu", default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=64))]
     cpus: u8,
-    /// Guest RAM; Docker byte/k/m/g syntax, minimum 128 MiB on Windows.
+    /// Guest RAM; Docker byte/k/m/g or KiB/MiB/GiB syntax, minimum 128 MiB on Windows.
     #[arg(short = 'm', long, default_value = "512m", value_parser = memory)]
     memory: u32,
     /// Default userspace bridge, or an explicitly offline guest.
@@ -217,8 +220,14 @@ pub(crate) fn main() -> anyhow::Result<()> {
     }
     use clap::{CommandFactory, FromArgMatches};
     let mut args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|arg| arg == "--") {
+        eprintln!(
+            "pvisor -- COMMAND requires Linux x86_64/KVM; use pvisor run IMAGE COMMAND on Windows"
+        );
+        std::process::exit(125);
+    }
     let command = Cli::command();
-    crate::help::normalize(&command, &mut args, 1);
+    crate::help::normalize(&command, &mut args);
     let command = crate::help::prepare(command);
     let matches = command
         .try_get_matches_from(args)
@@ -239,6 +248,9 @@ pub(crate) fn main() -> anyhow::Result<()> {
 }
 
 fn dispatch(command: Command) -> anyhow::Result<i32> {
+    if let Command::Doctor(args) = command {
+        return crate::doctor::print(args).map(|()| 0);
+    }
     if let Command::Run(args) = &command {
         anyhow::ensure!(
             args.invocation[0] != HOST_PROCESS_SELECTOR,
@@ -444,7 +456,7 @@ fn dispatch(command: Command) -> anyhow::Result<i32> {
                 Ok(())
             });
         }
-        Command::Container { .. } | Command::Image { .. } => unreachable!(),
+        Command::Doctor(_) | Command::Container { .. } | Command::Image { .. } => unreachable!(),
     }
     Ok(0)
 }
@@ -453,6 +465,16 @@ fn dispatch(command: Command) -> anyhow::Result<i32> {
 mod tests {
     use super::*;
     use clap::error::ErrorKind;
+
+    #[test]
+    fn doctor_accepts_json_without_a_container_target() {
+        assert!(matches!(
+            Cli::try_parse_from(["pvisor", "doctor", "--json"])
+                .unwrap()
+                .command,
+            Command::Doctor(_)
+        ));
+    }
 
     #[test]
     fn grouped_aliases_stop_and_log_options_match_the_unix_spellings() {

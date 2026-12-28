@@ -116,7 +116,6 @@ pub struct VmExecutor {
     rootfs_base: Option<std::sync::Arc<OwnedRootfsBase>>,
     image: Option<std::sync::Arc<ImageLease>>,
     firmware_path: Option<PathBuf>,
-    features: crate::features::FeatureSettings,
     private_ram: bool,
     guest_idle: bool,
     disable_proactive_compaction: bool,
@@ -194,7 +193,7 @@ pub(super) struct RunnerSpec {
     #[serde(default = "default_idle_offload_minimum")]
     idle_offload_minimum: std::time::Duration,
     #[serde(default)]
-    pub(super) features: crate::features::FeatureSettings,
+    observe_vcpu_waits: bool,
     #[serde(default)]
     vsock_ports: BTreeMap<u32, PathBuf>,
     #[serde(default)]
@@ -614,6 +613,14 @@ impl VmExecutor {
         super::checkpoint::compatibility(firmware.as_deref())
     }
     pub fn new(mut settings: VmSettings) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !settings.observe_vcpu_waits
+                || cfg!(any(
+                    all(target_os = "linux", target_arch = "x86_64"),
+                    all(target_os = "macos", target_arch = "aarch64")
+                )),
+            "vm.observe_vcpu_waits requires Linux x86_64/KVM or Apple Silicon macOS/HVF"
+        );
         // The host environment alias is consumed once, at admission. Explicit settings
         // win; the child receives only the normalized descriptor.
         resolve_ram_settings(&mut settings, env::os(POOL_ENV))?;
@@ -702,7 +709,6 @@ impl VmExecutor {
             rootfs_base: None,
             image: None,
             firmware_path,
-            features: Default::default(),
             private_ram: false,
             guest_idle: false,
             disable_proactive_compaction: false,
@@ -760,16 +766,6 @@ impl VmExecutor {
             );
         }
         self.rootfs_base = Some(std::sync::Arc::new(OwnedRootfsBase(base)));
-        Ok(self)
-    }
-
-    /// Enable explicitly selected runtime experiments for this VM only.
-    pub fn with_features(
-        mut self,
-        features: crate::features::FeatureSettings,
-    ) -> anyhow::Result<Self> {
-        features.validate(crate::RunExecutorKind::Vm)?;
-        self.features = features;
         Ok(self)
     }
 
@@ -1119,8 +1115,8 @@ const SUSPEND_EXIT_CODE: i32 = 123;
 
 #[async_trait]
 impl RunExecutor for VmExecutor {
-    fn continuation_settings(&self) -> Option<(VmSettings, crate::features::FeatureSettings)> {
-        Some((self.settings.clone(), self.features.clone()))
+    fn continuation_settings(&self) -> Option<VmSettings> {
+        Some(self.settings.clone())
     }
 
     fn descriptor(&self) -> ExecutorPlan {
@@ -1662,7 +1658,7 @@ impl RunExecutor for VmExecutor {
             guest_idle: self.guest_idle,
             disable_proactive_compaction: self.disable_proactive_compaction,
             idle_offload_minimum: self.idle_offload_minimum,
-            features: self.features.clone(),
+            observe_vcpu_waits: self.settings.observe_vcpu_waits,
             vsock_ports: self.vsock_ports.clone(),
             control_ready: self.control_ready.clone(),
             cpu_qos: spec.runtime.cpu_qos,
@@ -2652,7 +2648,6 @@ fn inherited_ram_file() -> anyhow::Result<std::fs::File> {
 }
 
 fn run_runner(spec: RunnerSpec) -> anyhow::Result<()> {
-    spec.features.validate(crate::RunExecutorKind::Vm)?;
     spec.validate_ram()?;
     spec.validate_warm_root()?;
     let mut lower_span = crate::startup_profile::Span::start("runner.attach_lazy_lowers");
@@ -3018,7 +3013,7 @@ fn run_linked_krun(
     crate::util::startup_mark_run("runner.krun_enter", &spec.run_id);
     let started = vm.run( move |handle| {
         crate::util::startup_mark_run("runner.vmm_built", &spec.run_id);
-        enable_vcpu_observation(&handle, &spec.features)?;
+        enable_vcpu_observation(&handle, spec.observe_vcpu_waits)?;
         if spec.guest_idle {
             let fd = env::required_unicode(IDLE_FD_ENV).map_err(std::io::Error::other)?.parse::<RawFd>().map_err(std::io::Error::other)?;
             if fd != IDLE_CHILD_FD { return Err(std::io::Error::other("invalid idle descriptor")); }
@@ -3206,13 +3201,11 @@ fn run_linked_krun(
 
 fn enable_vcpu_observation(
     handle: &impl pvisor_vm::api::VcpuObservationControl,
-    features: &crate::features::FeatureSettings,
+    enabled: bool,
 ) -> std::io::Result<()> {
-    if features.workload_aware_memory_offloading {
+    if enabled {
         handle.set_vcpu_observation(true).map_err(|error| {
-            std::io::Error::other(format!(
-                "feature workload-aware-memory-offloading startup failed: {error}"
-            ))
+            std::io::Error::other(format!("vm.observe_vcpu_waits startup failed: {error}"))
         })?;
     }
     Ok(())
@@ -3356,16 +3349,13 @@ mod feature_tests {
         }
     }
     #[test]
-    fn explicit_serialized_feature_calls_real_control_and_propagates_failure() {
+    fn serialized_observation_calls_real_control_and_propagates_failure() {
         let observer = Observer {
             calls: Cell::new(0),
             fail: false,
         };
-        enable_vcpu_observation(&observer, &Default::default()).unwrap();
+        enable_vcpu_observation(&observer, false).unwrap();
         assert_eq!(observer.calls.get(), 0);
-        let features = crate::features::FeatureSettings {
-            workload_aware_memory_offloading: true,
-        };
         let mut runner: RunnerSpec = serde_json::from_value(serde_json::json!({
             "setup_attestation": "/tmp/attestation",
             "root": { "lowers": ["/tmp/root"], "upper": "/tmp/upper" },
@@ -3374,23 +3364,23 @@ mod feature_tests {
             "ram_pager": "disabled",
         }))
         .unwrap();
-        assert!(!runner.features.workload_aware_memory_offloading);
-        runner.features = features;
+        assert!(!runner.observe_vcpu_waits);
+        runner.observe_vcpu_waits = true;
         let wire = serde_json::to_vec(&runner).unwrap();
         let received: RunnerSpec = serde_json::from_slice(&wire).unwrap();
-        assert!(received.features.workload_aware_memory_offloading);
+        assert!(received.observe_vcpu_waits);
         assert!(!received.ram_pager.requested() && !received.ram_dedup);
-        enable_vcpu_observation(&observer, &received.features).unwrap();
+        enable_vcpu_observation(&observer, received.observe_vcpu_waits).unwrap();
         assert_eq!(observer.calls.get(), 1);
         let failing = Observer {
             calls: Cell::new(0),
             fail: true,
         };
         assert!(
-            enable_vcpu_observation(&failing, &received.features)
+            enable_vcpu_observation(&failing, received.observe_vcpu_waits)
                 .unwrap_err()
                 .to_string()
-                .contains("feature workload-aware-memory-offloading startup failed")
+                .contains("vm.observe_vcpu_waits startup failed")
         );
     }
 }

@@ -5,20 +5,25 @@ use anyhow::Context;
 use clap::Args;
 use pvisor::RunRecord;
 use pvisor::{ChangeEntryType, ChangeKind, RunBundle};
-use pvisor_core::overlay::ChangeEntry;
+use pvisor_core::overlay::{ChangeEntry, OverlayState};
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_DIFF_BYTES: usize = 256 * 1024;
 const DEFAULT_DIFF_FILE_BYTES: u64 = 1024 * 1024;
 const REVIEW_PATH_LIMIT: usize = 200;
+const SUMMARY_PATH_LIMIT: usize = 8;
 
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewArgs {
-    /// Session id, project workspace, run.json, a path inside the Session filesystem, or container name/id.
+    #[arg(skip)]
+    #[serde(skip)]
+    pub container: Option<super::stage_source::ContainerHint>,
+    /// Container name/ID, task ID, project workspace, run.json or path inside the staged filesystem.
     pub selector: Option<PathBuf>,
-    /// Select a container's exact staged bind guest path (never a Session selector).
+    /// Select a staged bind by its exact path inside the container.
     #[arg(
         long,
         value_name = "GUEST_PATH",
@@ -32,7 +37,19 @@ pub(crate) struct ReviewArgs {
     /// Review the staged files saved in this workspace checkpoint.
     #[arg(long)]
     pub checkpoint: Option<String>,
-    /// Emit the complete versioned Run Bundle.
+    /// Inspect recorded writeback batches and affected paths without retrying a write.
+    #[arg(long, conflicts_with_all = ["checkpoint", "diff"])]
+    #[serde(default)]
+    pub history: bool,
+    /// List all paths (including outside the project), execution evidence and handoff examples.
+    #[arg(long, conflicts_with_all = ["json", "history"])]
+    #[serde(default)]
+    pub details: bool,
+    /// List every remaining path by scope, without execution logs or file contents.
+    #[arg(long, conflicts_with_all = ["json", "details", "history", "diff"])]
+    #[serde(default)]
+    pub files: bool,
+    /// Emit the versioned Run Bundle, or the writeback report with --history.
     #[arg(long)]
     pub json: bool,
     /// Show bounded project-only unified diffs; --json retains all environment changes.
@@ -54,13 +71,50 @@ pub(crate) fn review(
         args.mount.is_none(),
         "review source must be pinned before dispatch"
     );
+    let session = pvisor::session_service::SessionSelection {
+        selector: args.selector,
+        storage: args.output_dir,
+    };
+    if args.history {
+        use pvisor_core::overlay::ApplyRecordState;
+        let history = pvisor::session_service::SessionService::apply_history(context, &session)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&history)?);
+            return Ok(());
+        }
+        println!(
+            "Writeback history for {} (paths relative to {:?})",
+            history.session_id, history.target
+        );
+        println!(
+            "Stage: {:?}; {} committed, {} pending",
+            history.stage_state, history.summary.committed, history.summary.pending
+        );
+        for batch in history.batches {
+            let meaning = match batch.phase {
+                ApplyRecordState::Prepared => "unconfirmed: some files may have been written",
+                ApplyRecordState::TargetApplied => "target writes recorded; finalization pending",
+                ApplyRecordState::Committed => "committed; verify current files separately",
+            };
+            println!(
+                "Batch {:?} (generation {}): {meaning}",
+                batch.apply_id, batch.generation
+            );
+            for change in batch.changes {
+                println!("  {:?} {:?}", change.kind, change.relative_path());
+            }
+        }
+        if history.summary.pending > 0 {
+            println!(
+                "RECOVERY REQUIRED: stop writers. Preserve the stage, ledger and target. Compare the listed paths with the original baseline and proposed results; escalate with the batch ID. Do not edit the ledger, retry, drop or remove."
+            );
+        }
+        return Ok(());
+    }
     let response = pvisor::session_service::SessionService::review(
         context,
         pvisor::session_service::ReviewRequest {
-            session: pvisor::session_service::SessionSelection {
-                selector: args.selector,
-                storage: args.output_dir,
-            },
+            session,
             checkpoint: args.checkpoint,
         },
     );
@@ -92,7 +146,8 @@ pub(crate) fn review(
                 println!("reason: {}", unknown.reason);
                 println!("stage retained: {}", unknown.stage.display());
                 println!(
-                    "recovery: run `pvisor status <selector> --json` with this stage or Session ID to reconcile available receipts"
+                    "recovery: run `pvisor status {} --json` to reconcile available receipts",
+                    crate::terminal::shell::quote_path(&unknown.stage)
                 );
                 println!(
                     "A missing receipt cannot establish success. Workspace mutation remains blocked."
@@ -102,27 +157,145 @@ pub(crate) fn review(
         }
     };
     let (record, bundle, context) = response.view();
-    let context = serde_json::to_value(context)?;
+    let reviewed = context.review_id.as_deref();
     let handoff = Handoff::new(record, bundle);
     if args.json {
         let mut result = serde_json::to_value(bundle)?;
         result["handoff"] = serde_json::to_value(&handoff)?;
-        result["review_context"] = context;
+        result["review_context"] = serde_json::to_value(context)?;
         println!("{}", serde_json::to_string_pretty(&result)?);
         return Ok(());
     }
 
-    println!("pVisor review — {}", bundle.run.run_id);
+    let named = args.container.as_ref().filter(|_| {
+        !args.details && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    });
     println!(
-        "outcome: {:?} (exit {:?})",
-        bundle.run.state, bundle.run.exit_code
+        "pVisor review — {}",
+        named.map_or(bundle.run.run_id.as_str(), |hint| hint.argument.as_str())
+    );
+    if context.file_view == "target_unavailable" {
+        println!(
+            "REVIEW INCOMPLETE: original target or comparison layer unavailable or replaced. No reliable diff. Preserve the stage and verify the original workspace before proceeding.\nCheck history: pvisor review {} --history",
+            crate::terminal::shell::quote_path(&record.stage_dir())
+        );
+    }
+    if matches!(
+        context.unavailable_reason,
+        Some("pending_apply" | "ledger_unreadable")
+    ) {
+        println!(
+            "WRITEBACK BLOCKED: {}. This inventory is not approval to apply or discard. Preserve the stage, ledger and target.",
+            if context.unavailable_reason == Some("pending_apply") {
+                "pending apply"
+            } else {
+                "unreadable ledger"
+            }
+        );
+        println!(
+            "Check history: pvisor review {} --history",
+            crate::terminal::shell::quote_path(&record.stage_dir())
+        );
+    }
+    println!(
+        "outcome: {:?} (exit {})",
+        bundle.run.state,
+        bundle
+            .run
+            .exit_code
+            .map_or_else(|| "unknown".to_owned(), |code| code.to_string())
     );
     if handoff.partial_results {
         println!(
             "warning: partial results may remain; failure/cancellation does not establish task completion."
         );
     }
-    println!("file view: {}", context);
+    if context.file_view == "target_unavailable" {
+        println!("file view: unavailable (not an empty project)");
+    } else if let Some(checkpoint) = &context.checkpoint_id {
+        println!("file view: checkpoint {checkpoint} (not the current stage)");
+    } else if let Some(overlay) = &record.overlay {
+        println!(
+            "file view: {:?}, generation {}",
+            overlay.state, overlay.generation
+        );
+        if args.details && overlay.state == OverlayState::Staged {
+            println!(
+                "Pending changes below reflect the current stage, not the original execution."
+            );
+        }
+    } else {
+        println!("file view: historical execution evidence only");
+    }
+    if let Some(failure) = &bundle.run.failure {
+        println!("Failure: {:?}: {}", failure.kind, failure.message);
+    }
+    if !args.details {
+        for warning in &bundle.safety.warnings {
+            println!("warning: {warning}");
+        }
+        if record
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.state == OverlayState::Staged)
+            && reviewed.is_none()
+            && context.checkpoint_id.is_none()
+        {
+            println!(
+                "Review ID unavailable. Do not apply or discard. Preserve the stage and apply-ledger.json."
+            );
+        }
+        if !bundle.safety.network_non_bypassable {
+            println!(
+                "warning: network restrictions are not confirmed as enforced; check --details."
+            );
+        }
+    }
+    if args.files {
+        print_inventory(&handoff);
+        return Ok(());
+    }
+    print_project_results(&handoff, args.details);
+    if args.diff {
+        print_diffs(
+            record,
+            bundle,
+            &handoff.project_changes,
+            args.max_diff_bytes,
+            args.max_diff_file_bytes,
+        )?;
+    }
+    if args.details {
+        print_environment_changes(&handoff);
+        print_details(record, bundle, &handoff)?;
+    } else {
+        if args.diff || !handoff.environment_changes.is_empty() {
+            println!("\nExperimental environment changes: not included in project diff.");
+        }
+        println!(
+            "Safety boundary: staging is not a safety certification. Reads may expose credentials; drop cannot undo external effects."
+        );
+        println!(
+            "Use --files for all paths, --details for evidence and pinned commands, --json for automation."
+        );
+    }
+    print_next(
+        record,
+        bundle,
+        &handoff,
+        context.checkpoint_id.is_some(),
+        reviewed,
+        args.details,
+        named,
+    );
+    Ok(())
+}
+
+fn print_details(
+    record: &RunRecord,
+    bundle: &RunBundle,
+    handoff: &Handoff<'_>,
+) -> anyhow::Result<()> {
     println!("agent: {}", bundle.run.agent);
     println!("duration: {} ms", bundle.run.duration_ms);
     if bundle.run.parent_run_id.is_some() || bundle.run.task_id.is_some() {
@@ -142,18 +315,6 @@ pub(crate) fn review(
         );
     }
 
-    print_project_results(&handoff);
-    if args.diff {
-        print_diffs(
-            record,
-            bundle,
-            &handoff.project_changes,
-            args.max_diff_bytes,
-            args.max_diff_file_bytes,
-        )?;
-    }
-
-    print_environment_changes(&handoff);
     println!("\nSafety boundary and observations");
     for limitation in &handoff.limitations {
         println!("  limitation: {limitation}");
@@ -340,54 +501,150 @@ pub(crate) fn review(
     for limitation in &bundle.resources.limitations {
         println!("  limitation: {limitation}");
     }
-    if let Some(failure) = &bundle.run.failure {
-        println!("\nFailure\n  {:?}: {}", failure.kind, failure.message);
-    }
     println!(
         "\nBundle: {}",
         RunBundle::path(&record.stage_dir()).display()
     );
-    if bundle.filesystem.is_some() {
+    Ok(())
+}
+
+fn print_next(
+    record: &RunRecord,
+    bundle: &RunBundle,
+    handoff: &Handoff<'_>,
+    checkpoint: bool,
+    reviewed: Option<&str>,
+    details: bool,
+    named: Option<&super::stage_source::ContainerHint>,
+) {
+    if let Some(filesystem) = &bundle.filesystem {
         let stage_argument = crate::terminal::shell::quote_path(&record.stage_dir());
         println!("Next:");
-        println!("  pvisor inspect --files {stage_argument}");
-        println!("  pvisor fork {stage_argument} -- <agent>");
-        if handoff.non_root_export_available {
+        if checkpoint {
             println!(
-                "  pvisor export {} --output NEWDIR --path src",
-                stage_argument
+                "  Review the current stage separately: pvisor review {stage_argument} --diff"
             );
-            println!(
-                "  Review the export manifest before accepting artifacts; deletions are informational, not applied. Export revalidates eligibility and may refuse unsupported selections."
-            );
-        } else {
-            println!(
-                "  Project handoff unavailable; inspect the retained evidence and limitations before selecting a next step."
-            );
+            return;
         }
-        if handoff.project_prefix.as_deref() == Some(Path::new(""))
-            || (cfg!(target_os = "linux")
-                && bundle
-                    .filesystem
-                    .as_ref()
-                    .is_some_and(|filesystem| filesystem.target == Path::new("/"))
-                && record.project_apply_scope.is_some())
+        let Some(overlay) = &record.overlay else {
+            println!("  Historical evidence only. No retained stage for acceptance or discard.");
+            return;
+        };
+        match overlay.state {
+            OverlayState::Applied => {
+                println!(
+                    "  Already applied. Validate the target; drop cannot undo accepted changes."
+                );
+                return;
+            }
+            OverlayState::Discarded => {
+                println!(
+                    "  Remaining changes already dropped. Previously accepted files are unchanged."
+                );
+                return;
+            }
+            OverlayState::Active => {
+                println!("  Wait for confirmed completion before deciding what to keep.");
+                return;
+            }
+            OverlayState::Staged => {}
+        }
+        let Some(id) = reviewed else {
+            if details {
+                println!(
+                    "  Review ID unavailable. Do not apply without the check or discard the stage."
+                );
+            }
+            println!(
+                "  Preserve the stage and apply-ledger.json. Check for pending or unreadable evidence and reconcile before retrying."
+            );
+            return;
+        };
+        if filesystem.changes.is_empty()
+            && filesystem.changed_files == 0
+            && filesystem.whiteouts == 0
+        {
+            println!("  No pending changes in this stage.");
+            return;
+        }
+        let terminal =
+            !details && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let source = named.map_or(stage_argument.as_str(), |hint| hint.argument.as_str());
+        if details {
+            println!("  pvisor inspect --files {stage_argument}");
+        }
+        let example = handoff.project_changes.iter().find_map(|change| {
+            let path = change.relative_path();
+            let path = path.strip_prefix(handoff.project_prefix.as_deref()?).ok()?;
+            let text = path.to_str()?;
+            if text.is_empty() || text.chars().any(char::is_control) {
+                return None;
+            }
+            Some(crate::terminal::shell::quote_path(path))
+        });
+        if named.is_some_and(|hint| hint.mounted) {
+            println!("  Export does not accept --mount. Use --details for the pinned stage path.");
+        } else if handoff.non_root_export_available
+            && let Some(path) = &example
+        {
+            println!("  pvisor export {source} --output NEWDIR --path={path}");
+            if details {
+                println!(
+                    "  Choose NEWDIR outside the project and stage. Export copies artifacts without accepting changes or consuming the stage. Check manifest.json for deletions; export revalidates eligibility."
+                );
+            }
+        } else {
+            println!("  Project handoff unavailable via export; see --details.");
+        }
+        if handoff.counts.project != Some(0)
+            && (handoff.project_prefix.as_deref() == Some(Path::new(""))
+                || (cfg!(target_os = "linux")
+                    && filesystem.target == Path::new("/")
+                    && record.project_apply_scope.is_some()))
+        {
+            if details && let Some(path) = example {
+                println!(
+                    "  pvisor apply {stage_argument} --reviewed {id} --path={path} --dry-run --diff  # example preview; verify selected and required paths"
+                );
+            }
+            if named.is_some() {
+                println!("  pvisor apply {source} --interactive");
+                println!(
+                    "  Stop other writers. Check the current target and preview before confirming. Unselected changes stay staged."
+                );
+            } else {
+                println!(
+                    "  pvisor apply {stage_argument} --interactive --reviewed {id}  # interactive project picker"
+                );
+                println!(
+                    "  Stop concurrent writers. Unselected paths and environment changes stay staged. Review again after each batch for a fresh ID."
+                );
+            }
+        }
+        if !details
+            && (handoff.project_changes.len() > SUMMARY_PATH_LIMIT
+                || !handoff.environment_changes.is_empty()
+                || !handoff.unclassified_changes.is_empty())
         {
             println!(
-                "  pvisor apply {} --path <project-relative-path> --dry-run  # preview; omit --dry-run to accept",
-                stage_argument
+                "  Before discarding, check all paths including environment changes (--json for automation):"
             );
+            println!("  pvisor review {source} --files");
             println!(
-                "  pvisor apply {}  # interactive project picker; unselected environment changes stay staged",
-                stage_argument
+                "  Use drop -i to list and confirm, or review --details for a guarded script command."
             );
+            return;
+        }
+        if terminal {
+            println!("  To review and discard ALL remaining changes (applied files stay):");
+            println!("  pvisor drop -i {source}");
+            return;
         }
         println!(
-            "  Selection does not include dependency closure; stop concurrent writers before accepting changes. Rootfs system publication is a separate advanced operation."
+            "  Only to discard ALL remaining changes in this stage, including environment changes (accepted files stay on the host):"
         );
-        println!("  pvisor drop {stage_argument}");
+        println!("  pvisor drop {stage_argument} --reviewed {id}");
     }
-    Ok(())
 }
 
 // This is a presentation-only partition of the existing manifest. It must not
@@ -525,7 +782,7 @@ impl<'a> Handoff<'a> {
             result.counts.unsupported_project = Some(result.unsupported_project_changes.len());
             result.non_root_export_available = cfg!(target_os = "linux")
                 && !result.project_changes.is_empty()
-                && filesystem.state == pvisor_core::overlay::OverlayState::Staged
+                && filesystem.state == OverlayState::Staged
                 && record.overlay.is_some()
                 && !opaque_ancestor;
         }
@@ -537,27 +794,80 @@ impl<'a> Handoff<'a> {
     }
 }
 
-fn print_project_results(handoff: &Handoff<'_>) {
-    println!("\nProject results");
+fn high_impact(change: &ChangeEntry) -> bool {
+    matches!(
+        change.kind,
+        ChangeKind::Deleted | ChangeKind::TypeChanged | ChangeKind::Opaque
+    )
+}
+
+fn display_path(path: &Path) -> String {
+    match path.to_str() {
+        Some(s) if !s.chars().any(char::is_control) => s.to_owned(),
+        _ => format!("{path:?}"),
+    }
+}
+
+fn print_project_results(handoff: &Handoff<'_>, details: bool) {
+    println!("Project results");
     if let (true, Some(root), Some(prefix)) = (
         handoff.classification_available,
         handoff.project_root.as_deref(),
         handoff.project_prefix.as_deref(),
     ) {
-        println!("  project root: {}", root.display());
+        println!("  project root: {}", display_path(root));
+        let count = handoff.project_changes.len();
         println!(
-            "  {} project changes; {} currently unsupported for export",
-            handoff.project_changes.len(),
-            handoff.unsupported_project_changes.len()
+            "  {count} project {}; {} environment; {} unclassified",
+            if count == 1 { "change" } else { "changes" },
+            handoff.environment_changes.len(),
+            handoff.unclassified_changes.len()
         );
-        for change in handoff.project_changes.iter().take(REVIEW_PATH_LIMIT) {
+        if !handoff.unsupported_project_changes.is_empty() {
+            println!(
+                "  {} currently unsupported for export",
+                handoff.unsupported_project_changes.len()
+            );
+        }
+        let mut deleted = 0;
+        let mut replaced = 0;
+        let mut opaque = 0;
+        for change in handoff
+            .project_changes
+            .iter()
+            .chain(&handoff.environment_changes)
+            .chain(&handoff.unclassified_changes)
+        {
+            match change.kind {
+                ChangeKind::Deleted => deleted += 1,
+                ChangeKind::TypeChanged => replaced += 1,
+                ChangeKind::Opaque => opaque += 1,
+                _ => {}
+            }
+        }
+        if deleted + replaced + opaque > 0 {
+            println!(
+                "  Attention (all scopes): deletions: {deleted}, type changes: {replaced}, opaque directories: {opaque}"
+            );
+        }
+        let limit = if details {
+            usize::MAX
+        } else {
+            SUMMARY_PATH_LIMIT
+        };
+        let paths = &handoff.project_changes;
+        let prioritized = paths
+            .iter()
+            .filter(|c| high_impact(c))
+            .chain(paths.iter().filter(|c| !high_impact(c)));
+        for change in prioritized.take(limit) {
             let relative = change.relative_path();
             let path = relative.strip_prefix(prefix).unwrap_or(&relative);
             let unsupported = handoff.unsupported_project_changes.contains(change);
             println!(
                 "  {:?} {}{}",
                 change.kind,
-                path.display(),
+                display_path(path),
                 if unsupported {
                     " [export unsupported]"
                 } else {
@@ -565,11 +875,84 @@ fn print_project_results(handoff: &Handoff<'_>) {
                 }
             );
         }
-        if handoff.project_changes.len() > REVIEW_PATH_LIMIT {
-            println!("  … more project paths; use --json for the complete manifest");
+        if handoff.project_changes.len() > limit {
+            println!(
+                "  … {} more project paths; use --files for all paths or --json for the complete manifest",
+                paths.len() - limit
+            );
         }
     } else {
-        println!("  unavailable (not known empty); see limitations and review --json");
+        println!("  unavailable (not known empty); check --details or --json before deciding");
+    }
+}
+
+fn print_inventory(handoff: &Handoff<'_>) {
+    print_project_results(handoff, true);
+    print_outside_paths(handoff);
+}
+
+/// Display only the inventory bound to the returned ID. Release the review
+/// lease before the caller waits for input.
+pub(crate) fn discard_preview(
+    context: &pvisor::session_service::ServiceContext<'_>,
+    args: &super::status::SelectArgs,
+) -> anyhow::Result<String> {
+    use pvisor::session_service::{ReviewRequest, SessionSelection, SessionService};
+    let response = SessionService::review(
+        context,
+        ReviewRequest {
+            session: SessionSelection {
+                selector: Some(args.selector.clone()),
+                storage: args.output_dir.clone(),
+            },
+            checkpoint: None,
+        },
+    )?;
+    let (record, bundle, view) = response.view();
+    let stage = crate::terminal::shell::quote_path(&record.stage_dir());
+    let id = view.review_id.as_ref().with_context(|| format!(
+        "Cannot confirm discard ({}). Nothing discarded. Inspect: pvisor review {stage} --details",
+        view.unavailable_reason.unwrap_or("review unavailable")
+    ))?;
+    let handoff = Handoff::new(record, bundle);
+    anyhow::ensure!(
+        handoff.classification_available && handoff.unclassified_changes.is_empty(),
+        "Cannot confirm the full discard scope. Nothing discarded. Inspect: pvisor review {stage} --details"
+    );
+    anyhow::ensure!(
+        !handoff.project_changes.is_empty() || !handoff.environment_changes.is_empty(),
+        "No remaining changes to discard. Check pvisor ps -a before removing a stopped container."
+    );
+    println!(
+        "Discard preview — {} ({:?})",
+        record.run_id, bundle.run.state
+    );
+    if handoff.partial_results {
+        println!("Warning: this task may have left partial results.");
+    }
+    println!("These are proposals, not operations on the host:");
+    print_inventory(&handoff);
+    if !handoff.environment_changes.is_empty() {
+        println!("This also discards changes OUTSIDE the project.");
+    }
+    println!(
+        "Discard removes the proposals, not host files. Applied files and exports stay as they are."
+    );
+    Ok(id.clone())
+}
+
+fn print_outside_paths(handoff: &Handoff<'_>) {
+    for (scope, changes) in [
+        ("environment", &handoff.environment_changes),
+        ("unclassified", &handoff.unclassified_changes),
+    ] {
+        for change in changes {
+            println!(
+                "  {scope} {:?} {}",
+                change.kind,
+                display_path(&change.relative_path())
+            );
+        }
     }
 }
 
@@ -586,9 +969,7 @@ fn print_environment_changes(handoff: &Handoff<'_>) {
             handoff.unclassified_changes.len()
         );
     }
-    println!(
-        "  Use pvisor review SELECTOR --json for all filesystem.changes, including environment changes."
-    );
+    print_outside_paths(handoff);
     println!(
         "  non-root project export available (provisional): {}",
         handoff.non_root_export_available

@@ -1,6 +1,8 @@
 # pVisor VM
 
-VM 执行器用 `pvisor-vm` 启动最小的 Linux 客户机，提供独立的 guest 内核、通过 virtio-fs 服务的工作区，以及由 pVisor smoltcp 数据面处理的网络。Linux 使用 KVM，Apple Silicon macOS 使用 HVF。
+运行普通 OCI 镜像时，先用 [`pvisor run IMAGE`](../../start/first-run.md#docker-style)。每个镜像容器都通过 `pvisor-vm` 启动独立客户机内核。Linux 使用 KVM，Apple Silicon macOS 使用 HVF。VM 通过 virtio-fs 访问文件，网络由 pVisor smoltcp 数据面处理。
+
+下面的原生 VM 执行器用于显式配置 rootfs 和暂存存储的既有 `spawn` 工作流。它的挂载语法与[镜像容器的绑定挂载](../../reference/cli.md#container-staged-binds)不同。
 
 ```bash
 pvisor spawn --executor vm --rootfs image=ubuntu:24.04 \
@@ -20,7 +22,7 @@ pvisor spawn --executor vm --rootfs image=ubuntu:24.04 \
 ## 写入去向
 
 - 合并后的 rootfs 是 guest `/`，`/workspace` 是 guest 的工作目录；
-- 工作区改动进入指定 stage 或默认 Session 存储，退出后保留，供审查和 apply；
+- 工作区改动进入指定 stage 或默认任务存储，退出后保留，供审查和 apply；
 - VM 根目录的其他写入使用临时 upper，VM 退出时丢弃；
 - 镜像缓存被标为不可变，`apply` 不能改写被其他 Run 共享的 rootfs。
 

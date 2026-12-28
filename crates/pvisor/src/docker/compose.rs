@@ -247,7 +247,7 @@ impl Project {
     fn load_config(
         file: Option<&Path>,
         name: Option<&str>,
-        resolve_service_env_files: bool,
+        for_admission: bool,
     ) -> anyhow::Result<Self> {
         let file = match file {
             Some(file) => file.canonicalize().context("read Compose file")?,
@@ -266,6 +266,18 @@ impl Project {
         let mut value: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&file)?)?;
         value.apply_merge().context("invalid Compose YAML merge")?;
         expand_value(&mut value, &variables)?;
+        if let Some(services) = value
+            .get("services")
+            .and_then(serde_yaml::Value::as_mapping)
+        {
+            for (name, service) in services {
+                ensure!(
+                    service.get("networks").is_none(),
+                    "service {:?}: service-level 'networks' is not supported by the pVisor Compose subset; use the project default network or keep this configuration on Docker Compose",
+                    name.as_str().unwrap_or_default()
+                );
+            }
+        }
         let mut document: Document = serde_yaml::from_value(value)
             .context("unsupported or invalid Compose configuration")?;
         let name = name
@@ -320,6 +332,9 @@ impl Project {
                 dns_name(container),
                 "container name must be a DNS label of at most 63 bytes"
             );
+            if for_admission {
+                check_new_container_name(container)?;
+            }
             ensure!(
                 names.insert(container.to_ascii_lowercase()),
                 "duplicate container name"
@@ -370,7 +385,7 @@ impl Project {
                 Some(Files::Many(files)) => files,
                 None => vec![],
             };
-            for file in files.into_iter().filter(|_| resolve_service_env_files) {
+            for file in files.into_iter().filter(|_| for_admission) {
                 let mut values = BTreeMap::new();
                 read_environment(
                     &fs::read_to_string(base.join(file))?,
@@ -410,6 +425,11 @@ impl Project {
                     "invalid Compose mount: {volume}"
                 );
                 ensure!(
+                    parts.get(2) != Some(&"stage"),
+                    "service {:?}: the pVisor Compose subset does not support :stage; use pvisor run -v HOST:GUEST:stage for staged writes. :ro and :rw do not stage changes",
+                    key
+                );
+                ensure!(
                     parts.len() == 2 || ["ro", "rw"].contains(&parts[2]),
                     "unsupported bind mode"
                 );
@@ -441,7 +461,7 @@ impl Project {
         let project = Self {
             name,
             document,
-            service_env_files_resolved: resolve_service_env_files,
+            service_env_files_resolved: for_admission,
         };
         project.order(&[], true)?;
         Ok(project)

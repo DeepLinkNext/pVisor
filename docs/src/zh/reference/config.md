@@ -36,31 +36,30 @@ pvisor inspect --files ../stage-config-001 -- cat result.txt
 
 `proxy` 的 deny 策略只约束经过代理的流量；这个例子不等价于强制离线。需要普通出口不可绕过地被阻止时，加上 `--overlaynet-deny-all`。暂存与文件 sandbox 也相互独立。
 
-## 实验性特性配置 {#features}
+## 观测 vCPU 等待 {#features}
 
-在显式加载的 Run 配置中，用 `[features]` 下的布尔值选择特性：
+在原生 VM 任务的 Run 配置中开启等待观测：
 
 ```toml
 [run]
 executor = "vm"
 command = ["/bin/sleep", "10"]
 
-[features]
-workload-aware-memory-offloading = true
+[vm]
+observe_vcpu_waits = true
 ```
 
-`features.workload-aware-memory-offloading` 默认 `false`，启用 EXP-001 M0 原生 VM 观测。要求 Linux x86_64/KVM 或 Apple Silicon macOS/HVF 的 VM executor；自动 offload 尚未实现，HVF 运行验收尚未完成。未知特性键和非布尔值会导致加载失败。
-
-`--feature workload-aware-memory-offloading` 在配置合并后启用特性，包括配置值为 `false` 的情况。省略则保留配置值。设置显式传递到原生 runner，并保留在存储的 Run 配置中。`pvisor feature` 不加载该文件，只列出注册默认值和本次 CLI 启用值。见[特性命令](cli.md#features)。
+`vm.observe_vcpu_waits` 是布尔值，默认关闭。开启后只做 EXP-001 M0 观测，不自动卸载内存。要求 Linux x86_64/KVM 或 Apple Silicon macOS/HVF 的 VM executor；HVF 运行验收尚未完成。恢复和执行分叉保留该设置。请从输入文件中删除已退役的 `[features]` 表和 `container.pvisor_binary`。
 
 ## Daemon 配置 {#daemon}
 
-`pvisor daemon serve` 使用命令行设置，不读取这里的原生 `RunConfig` TOML 或已解析 `RunSpec`。`OPEN_SANDBOX_API_KEY` 使用至少 32 字节的受保护秘密。见 [daemon 启动](../guides/daemon/index.md#install)。
+`pvisor daemon start --sandbox-server` 使用命令行设置，不读取这里的原生 `RunConfig` TOML 或已解析 `RunSpec`。`OPEN_SANDBOX_API_KEY` 使用至少 32 字节的受保护秘密。见 [daemon 启动](../guides/daemon/index.md#install)。
 
 | 选项 | 默认值 / 含义 |
 | --- | --- |
-| `--images-dir PATH` | 必需：存放本机 `<key>.json` manifest 的可信绝对路径目录 |
-| `--images-max-bytes N` | 可选：prepared 镜像存储的软目标；自动 GC 回收未引用数据，绝不删除被引用模板 |
+| `--sandbox-image [NAME=]IMAGE` | 必需。可重复指定，向两种 SDK 授权本地镜像。 |
+| `--e2b-cpu-millis` / `--e2b-memory-mib` | 单实例默认 1000 毫核、512 MiB |
+| `--images-max-bytes N` | 开启共享镜像池定期回收，按字节设置软目标 |
 | `--cgroup-root PATH` | 必需：可写且已委派的 cgroup v2，启用 CPU/memory/PID 与 `cgroup.kill` |
 | `--listen ADDRESS` | `127.0.0.1:8080` |
 | `--public-endpoint HOST:PORT` | 外部路由 authority，不带 scheme/path；反向代理、通配/零端口监听时必需 |
@@ -73,7 +72,7 @@ workload-aware-memory-offloading = true
 
 旧 `[controller]`、`[[workers]]`、Worker profile 和 Cluster task JSON 不是 daemon 输入。Rust 缓存客户端保持独立；node 运行时协议没有 daemon acquire/release 适配器。NativeRuntime 仅支持 VM；checkpoint/fork、stage/apply、全局 DAG 与分布式 lease API 未实现。
 
-`serve` 使用必需的 `--images-dir` 与 `--cgroup-root` 构造 NativeRuntime。Cargo 链接 `pvisor`/`pvisor-core`，同步内部 VM 派发先于参数解析或 Tokio。隐藏 supervisor 命令已实现。Images/cgroup 路径会 canonicalize；相对 state 按启动工作目录解析，运行时状态会 canonicalize。部署使用短绝对路径，重启时保持不变。
+`start --sandbox-server` 要求通过 `--cgroup-root` 指定委派的 cgroup。镜像目录默认为 `.pvisor/images`。`--state` 使用简短的绝对路径，重启时保持各目录不变。
 
 所有运行时路径使用绝对路径，daemon 重启时保持不变。逐 sandbox 的 `control.sock` 必须短于 104 字节，vsock Unix socket 也有路径长度限制。`/run/user/1000/pvd` 是短状态路径示例，不保证跨注销／重启持久化。VM 不能跨宿主重启存活。
 
@@ -81,7 +80,7 @@ workload-aware-memory-offloading = true
 
 | TOML 路径 | 类型与默认值 | CLI / 用途 |
 | --- | --- | --- |
-| `features.workload-aware-memory-offloading` | 布尔值，`false` | `--feature workload-aware-memory-offloading`；原生 VM 观测 |
+| `vm.observe_vcpu_waits` | 布尔值，`false` | 仅观测原生 VM |
 | `filesystem` | `host`（默认）/ `sandbox` | `--filesystem`；它是顶层字符串，不是 `[filesystem]` 表 |
 | `run.executor` | `host`（默认）/ `container` / `vm` | `--executor` |
 | `run.command` | 字符串数组，默认空 | `--` 后的命令；实际运行必须提供 |
@@ -142,7 +141,7 @@ workload-aware-memory-offloading = true
 | 表 | 字段及默认值 |
 | --- | --- |
 | `container` | `runtime = "runc"`，`image = ""`，`network = "host"`，`read_only_rootfs = false`，`mounts = []` |
-| `container` 可选字段 | `rootfs`、`pvisor_binary`、`platform`、`workdir`、`user` |
+| `container` 可选字段 | `rootfs`、`platform`、`workdir`、`user` |
 | `container.mounts` 每项 | `source`、`target`，`read_only = false` |
 | `vm` | `memory_mib = 2048`，`cpus = 2`，`rootfs_immutable = false`，`ram_compression = false`，`cold_ram_compression = false`，`ram_dedup = false` |
 | `vm` 可选字段 | `rootfs`、`prepared_rootfs`、`image`、`image_store`、`library_dir`、`control_socket`、`ram_backing`、`memory_pool`、`node_socket`、`snapshot_filesystem_pool` |
@@ -293,8 +292,6 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 <!-- config-fields:start -->
 | TOML 路径 / 条目字段 | Rust 类型 | 默认值 | 用途 |
 | --- | --- | --- | --- |
-| `features` | `crate::features::FeatureSettings` | `{}` | 运行时实验性特性设置 |
-| `features.workload-aware-memory-offloading` | `bool` | `false` | EXP-001 M0 原生 VM 观测；`--feature workload-aware-memory-offloading` 启用 |
 | `run` | `RunSettings` | `{}` | 命令与进程设置 |
 | `container` | `ContainerSettings` | `{}` | 选择 OCI 执行器时使用 |
 | `vm` | `VmSettings` | `{}` | VM 执行器设置 |
@@ -318,7 +315,6 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `container.runtime` | `PathBuf` | `"runc"` | OCI runtime 程序；`--container-runtime` |
 | `container.image` | `String` | `""` | OCI 镜像引用；`--container-image` |
 | `container.rootfs` | `Option<PathBuf>` | `未设置` | 已有 rootfs，替代镜像；`--container-rootfs` |
-| `container.pvisor_binary` | `Option<PathBuf>` | `未设置` | 旧字段，仍可传入但不再生效；`--container-pvisor-binary` |
 | `container.platform` | `Option<ContainerPlatform>` | `未设置` | 原生架构断言：linux-amd64 或 linux-arm64；仅 container；`--container-platform` |
 | `container.network` | `ContainerNetwork` | `"host"` | host、bridge、none；`--container-network` |
 | `container.workdir` | `Option<PathBuf>` | `未设置` | 未挂载 Run cwd 时的容器目录；`--container-workdir` |
@@ -328,6 +324,7 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `container.mounts[].source` | `PathBuf` | `必需` | 宿主路径 |
 | `container.mounts[].target` | `PathBuf` | `必需` | 容器路径 |
 | `container.mounts[].read_only` | `bool` | `false` | 只读 bind mount |
+| `vm.observe_vcpu_waits` | `bool` | `false` | 观测原生 vCPU 等待；不启用自动卸载 |
 | `vm.control_socket` | `Option<PathBuf>` | `未设置` | 仅宿主可用的 live Execution 端点；默认自动私有 socket；须已有同 UID 0700 父目录及新路径；`--vm-control-socket` |
 | `vm.ram_backing` | `Option<PathBuf>` | `未设置` | 新建 RAM backing 路径；拒绝已有文件；`--vm-ram-backing` |
 | `vm.ram_compression` | `bool` | `false` | Seekable 压缩 backing；`--vm-ram-compression` |

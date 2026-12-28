@@ -5,7 +5,8 @@ four real Linux/KVM native guest VMs. It checks correctness, not throughput or
 production reliability. Seeds reproduce scenario/payload choices; OS scheduling
 and dynamically allocated sandbox IDs remain nondeterministic.
 
-Prepare a digest-pinned native Ubuntu template and build/freeze the daemon and
+Pull one digest-pinned Ubuntu image into a dedicated `PVISOR_DOCKER_HOME` with
+the default image store. Build/freeze the daemon and
 its adjacent firmware first; see the [daemon guide](../apps/cli/DAEMON.md).
 An existing pooled-image store and SDK Python environment are required. No image
 pull, Docker daemon, global sysctl/cache change or memory-filling workload is used.
@@ -19,16 +20,15 @@ systemctl --user set-property --runtime pvisorchaos.slice \
   MemoryMax=2G MemoryHigh=1536M MemorySwapMax=0 CPUQuota=400% TasksMax=2048
 python3 tests/daemon_chaos.py \
   --binary /absolute/frozen/pvisor \
-  --prepared-manifest /absolute/images/native-ubuntu.json \
-  --pool-store /absolute/images/store \
+  --docker-home /absolute/images/store \
   --sdk-python /absolute/sdk-venv/bin/python \
   --product-slice pvisorchaos.slice \
   --output /absolute/new/evidence-directory --seed 11 --rounds 2000 --seconds 900
 systemctl --user stop pvisorchaos.slice
 ```
 
-The driver requires a new output directory. It creates a new private manifest
-pointing to the supplied pool, preserving the original input. Each VM requests
+The driver requires a new output directory. It records the catalog as evidence
+and authorizes the same local image ID on every restart. Each VM requests
 1 CPU/256 MiB, including host supervisor/VMM; admission is four CPUs/1 GiB.
 The aggregate slice also contains the API and the SDK worker. The SDK worker
 has a separate 256 MiB cap and one-CPU quota. Swap is disabled. Every observed

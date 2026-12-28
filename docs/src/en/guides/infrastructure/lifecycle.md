@@ -122,7 +122,7 @@ print('PASS: same Execution, memory intact, task completed')
 PY
 ```
 
-**Expected result:** `PASS: same Execution, memory intact, task completed`. `memory_ok` is `true`; `steps` varies with the timing of your operations. The caller can associate its task ID with the Bundle's Session/Execution IDs before scoring or scheduling.
+**Expected result:** `PASS: same Execution, memory intact, task completed`. `memory_ok` is `true`; `steps` varies with the timing of your operations. The caller can associate its task ID with the Bundle's task/execution IDs before scoring or scheduling.
 
 The VM exits when the task finishes. Retain the records and results you need, then discard unapplied candidates:
 
@@ -148,7 +148,7 @@ A child can outlive its source but cannot cold-restart from these files.
 
 For ordinary Linux x86_64 OCI container VMs, `pvisor run --managed-memory`
 selects raw file-backed RAM with offload/resume controls. A cooperating owner
-can explicitly enroll the VM with `pvisor daemon pressure-serve` using a
+can explicitly enroll the VM with `pvisor daemon start --pressure-server --pressure-config FILE` using a
 delegated cgroup v2 subtree. The owner marks safe waits and obtains a ready
 permit before dispatching work. Keep direct exec and background guest work out
 of those waits. The service applies only to enrolled VMs and retains their

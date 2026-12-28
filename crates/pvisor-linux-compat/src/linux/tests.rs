@@ -55,6 +55,31 @@ fn header(target: Target) -> String {
 }
 
 #[rstest]
+#[case::intact(Some(vfs::LOWER_BYTES), 0)]
+#[case::overwritten(Some(b"left:NEW:right".as_slice()), 1)]
+#[case::missing(None, 1)]
+fn staged_copy_up_checks_the_host_after_guest_success(
+    #[case] lower: Option<&[u8]>,
+    #[case] exit: u8,
+) {
+    let root = tempfile::tempdir().unwrap();
+    if let Some(bytes) = lower {
+        fs::write(root.path().join(vfs::LOWER_FILE), bytes).unwrap();
+    }
+    let cases = Suite::select(Some(vfs::COPY_UP)).unwrap();
+    let mut runs = [Target::Linux, Target::LinuxFw, Target::Rngk].map(|target| {
+        let mut output = header(target);
+        if target != Target::Linux {
+            let row = json!({"id":vfs::COPY_UP,"result":{"Ok":"ok"}});
+            output.push_str(&format!("\n{row}"));
+        }
+        parse(target, &cases, output.as_bytes()).unwrap()
+    });
+    check_staged_lower(root.path(), &mut runs[1]);
+    assert_eq!(compare(&cases, &runs, None, 2, true).unwrap(), exit);
+}
+
+#[rstest]
 #[case("")]
 #[case("{")]
 #[case("{\"id\":\"wrong\",\"result\":{\"Ok\":22}}")]

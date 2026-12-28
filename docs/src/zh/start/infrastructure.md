@@ -1,8 +1,8 @@
 <a id="vm"></a>
 
-# 执行基础设施：工具执行接入示例 {#first-task}
+# 在 VM 中运行 Agent 工具 {#first-task}
 
-通过 pVisor CLI 在 VM 中运行工具命令，将结果交回 Agent、评测器或训练流程。
+评测节点可以在同一台 VM 中连续调用多个工具，再把结果一起交给调用方。这个例子演示怎样准备输入、收集输出和识别失败任务。
 
 示例选取 `qutebrowser-667` SWE 轨迹中的候选补丁和两条工具命令：运行针对性测试，再检查修改后模块的语法。两条命令共享同一个 VM 和工作区，执行结束后统一返回结果，无需配置模型 API。
 
@@ -11,7 +11,7 @@
 完成[执行基础设施环境准备](installation.md#vm-and-oci)，在该节点的仓库根目录运行示例；尚未获取仓库时：
 
 ```bash
-git clone https://github.com/DeepLinkNext/pVisor.git
+git clone https://github.com/DeepLinkNext/pVisor.git pvisor
 cd pvisor
 ```
 

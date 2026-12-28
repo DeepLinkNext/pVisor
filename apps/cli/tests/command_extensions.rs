@@ -2,6 +2,127 @@
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
+fn doctor_reports_local_evidence_without_creating_a_store_or_task() {
+    let temp = tempfile::tempdir().unwrap();
+    let invoke = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args(args)
+            .current_dir(temp.path())
+            .env("PATH", "")
+            .env("HOME", temp.path())
+            .env("TMPDIR", temp.path())
+            .env("PVISOR_RUN_HOME", temp.path().join("runs"))
+            .env("PVISOR_DOCKER_HOME", temp.path().join("docker"))
+            .env("PVISOR_IMAGE_STORE", temp.path().join("images"))
+            .env("PVISOR_DAEMON_HOME", temp.path().join("daemon"))
+            .env("PVISOR_STARTUP_PROFILE", "1")
+            .output()
+            .unwrap()
+    };
+    let output = invoke(&["doctor", "--json"]);
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["operation"], "doctor");
+    assert_eq!(report["cli_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        report["host_checks_passed"],
+        report["checks"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|check| check["status"] == "available")
+    );
+    assert_eq!(report["platform"], std::env::consts::OS);
+    assert_eq!(report["architecture"], std::env::consts::ARCH);
+    assert_eq!(report["vm"]["operation"], "vm-check");
+    assert_eq!(report["vm"]["boot_verified"], false);
+    assert!(report["vm"]["can_create_vm"].is_boolean());
+    assert!(report["vm"]["firmware"].is_string());
+    for name in [
+        "owner_executable",
+        "sandbox_scratch",
+        "fuse",
+        "filesystem_namespaces",
+        "network_namespaces",
+    ] {
+        let check = &report["checks"][name];
+        assert!(!check["reason"].as_str().unwrap().is_empty());
+        let status = check["status"].as_str().unwrap();
+        if !cfg!(target_os = "linux") && name != "owner_executable" {
+            assert_eq!(status, "unsupported");
+        } else {
+            assert!(matches!(status, "available" | "unavailable" | "unknown"));
+        }
+    }
+    for mode in ["host", "root", "image", "staged_bind"] {
+        assert!(!report["next_steps"][mode].as_str().unwrap().is_empty());
+    }
+    let text = invoke(&["doctor"]);
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    for label in [
+        "CLI: ",
+        "Local prerequisites only",
+        "firmware",
+        "@host",
+        "@root",
+        "IMAGE",
+        ":stage",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    assert_eq!(temp.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn doctor_refuses_when_all_scratch_locations_are_projected() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+        .args(["doctor", "--json"])
+        .current_dir(dir.path())
+        .env_clear()
+        .env("HOME", "/tmp")
+        .env("TMPDIR", dir.path())
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checks"]["sandbox_scratch"]["status"], "unavailable");
+    assert_eq!(report["host_checks_passed"], false);
+    assert!(
+        report["next_steps"]["host"]
+            .as_str()
+            .unwrap()
+            .contains("TMPDIR")
+    );
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn doctor_help_and_argument_errors_are_informational() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = run(&["doctor", "--help"]);
+    assert!(help.status.success());
+    assert_eq!(help.stdout, run(&["help", "doctor"]).stdout);
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("pvisor doctor --json"));
+    assert!(help.contains("Exit 0"));
+    assert_eq!(run(&["doctor", "--unknown"]).status.code(), Some(125));
+    assert_eq!(run(&["doctor", "alpine"]).status.code(), Some(2));
+}
+
+#[test]
 fn owner_requires_non_writable_installation_ancestors() {
     let temporary = tempfile::tempdir().unwrap();
     let cellar = temporary.path().join("Cellar");
@@ -20,11 +141,37 @@ fn owner_requires_non_writable_installation_ancestors() {
     };
     for mode in [0o775, 0o777] {
         fs::set_permissions(&cellar, fs::Permissions::from_mode(mode)).unwrap();
+        let doctor = Command::new(&kernel)
+            .args(["doctor", "--json"])
+            .env("PVISOR_RUN_HOME", &sessions)
+            .output()
+            .unwrap();
+        assert!(doctor.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+        let owner = &report["checks"]["owner_executable"];
+        assert_eq!(owner["status"], "unavailable");
+        assert!(
+            owner["reason"]
+                .as_str()
+                .unwrap()
+                .contains("unsafe owner executable ancestor")
+        );
+        #[cfg(target_os = "linux")]
+        for probe in ["filesystem_namespaces", "network_namespaces"] {
+            assert_eq!(report["checks"][probe]["status"], "unknown");
+        }
         let output = run();
         assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("unsafe owner executable ancestor")
-        );
+        let error = String::from_utf8_lossy(&output.stderr);
+        for hint in [
+            "unsafe owner executable ancestor",
+            "no new workload",
+            "owner uid",
+            "mode",
+            "UID mapping",
+        ] {
+            assert!(error.contains(hint), "{error}");
+        }
         assert!(
             !sessions.exists(),
             "untrusted installation admitted a Session"
@@ -69,6 +216,21 @@ fn linked_frontend_dispatches_companions_from_the_real_installation() {
             );
             assert_eq!(output.stdout, b"--help\n");
         }
+    }
+}
+
+#[test]
+fn container_workflows_do_not_require_session_terminology() {
+    for name in [
+        "run", "ps", "inspect", "status", "review", "apply", "drop", "export", "rm", "spawn",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args([name, "--help"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        assert!(!help.contains("Session"), "{name}: {help}");
     }
 }
 
@@ -135,10 +297,9 @@ fn discovery_is_inert_and_dispatch_preserves_arguments_and_exit() {
         String::from_utf8_lossy(&list.stderr)
     );
     let help = String::from_utf8_lossy(&list.stdout);
-    assert!(
-        command_names(&help, "Agent Commands").contains(&"replay"),
-        "{help}"
-    );
+    assert_eq!(command_names(&help, "Optional integrations"), ["replay"]);
+    assert!(help.find("State management:").unwrap() < help.find("Optional integrations:").unwrap());
+    assert!(help.find("Optional integrations:").unwrap() < help.find("Infrastructure:").unwrap());
     assert!(!help.contains("\n  extensions "), "{help}");
     assert!(!marker.exists(), "discovery executed the extension");
     let invalid = Command::new(&kernel)
@@ -176,15 +337,16 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
     fs::set_permissions(&companion, fs::Permissions::from_mode(0o755)).unwrap();
     let help = Command::new(&kernel).arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(
-        command_names(&String::from_utf8_lossy(&help.stdout), "Agent Commands").contains(&"daemon")
-    );
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(command_names(&text, "Infrastructure").contains(&"daemon"));
+    assert!(!text.contains("Optional integrations:"));
+    assert!(!text.contains("\n  replay "));
     assert!(!marker.exists());
     let state = temporary.path().join("space argument");
     for args in [
         vec!["daemon", "--help"],
         vec!["help", "daemon"],
-        vec!["help", "daemon", "registry", "list"],
+        vec!["help", "image", "publish"],
         vec!["help", "daemon", "stop"],
         vec![
             "daemon",
@@ -194,7 +356,7 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
             "space argument",
             "--help",
         ],
-        vec!["daemon", "protocol"],
+        vec!["image", "publish", "--help"],
     ] {
         let output = Command::new(&kernel)
             .args(&args)
@@ -215,6 +377,141 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
         assert_ne!(output.status.code(), Some(42));
     }
     assert!(!marker.exists() && !state.exists());
+}
+
+#[test]
+fn retired_daemon_and_upstream_guest_entries_fail_before_creating_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    for args in [
+        &["daemon", "pressure-request", "--help"][..],
+        &["daemon", "pressure-serve", "--help"],
+        &["daemon", "serve", "--help"],
+        &["daemon", "protocol"],
+        &["daemon", "registry", "--help"],
+        &["daemon", "prepare-image", "--help"],
+        &["daemon", "start", "--cache"],
+        &["daemon", "start", "--sandbox", "--cgroup-root", "/groups"],
+        &["image", "registry", "list"],
+        &["image", "registry", "--help"],
+        &[
+            "image",
+            "publish",
+            "old",
+            "--images-dir",
+            "legacy",
+            "--to",
+            "file:///unused",
+        ],
+        &["image", "prepare", "--help"],
+        &["image", "prepare", "--name", "base", "--image", "ubuntu"],
+        &["image", "prepare", "--execd", "old", "--help"],
+        &["image", "prepare", "--envd", "old", "--help"],
+        &["image", "prepare", "--envd-version", "0.10.2", "--help"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .args(args)
+            .current_dir(temp.path())
+            .env("PVISOR_DAEMON_HOME", &state)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains(args[if args[1] == "start" { 2 } else { 1 }]),
+            "{args:?}: {output:?}"
+        );
+        assert!(!state.exists());
+        assert!(!temp.path().join(".pvisor").exists());
+    }
+}
+
+#[test]
+fn retired_catalog_selection_cannot_read_or_create_a_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        &["pull", "test"][..],
+        &["push", "test"],
+        &["inspect", "test"],
+        &["images"],
+        &["image", "pull", "test"],
+        &["image", "push", "test"],
+        &["image", "ls"],
+        &["image", "inspect", "test"],
+        &["image", "publish", "test", "--to", "file:///unused"],
+        &[
+            "daemon",
+            "start",
+            "--sandbox-server",
+            "--sandbox-image",
+            "test",
+            "--cgroup-root",
+            "/groups",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .current_dir(tmp.path())
+            .env("PVISOR_DOCKER_HOME", tmp.path().join("docker"))
+            .env("PVISOR_DAEMON_HOME", tmp.path().join("daemon"))
+            .env("PVISOR_IMAGE_STORE", tmp.path().join("pool"))
+            .args(args)
+            .args(["--images-dir", "retired"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--images-dir"),
+            "{args:?}: {output:?}"
+        );
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn daemon_help_lists_only_lifecycle_commands_and_selects_services_at_start() {
+    let help = |command: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .arg("daemon")
+            .args(command)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let overview = help(&[]);
+    assert_eq!(
+        command_names(&overview, "Available Commands"),
+        ["start", "status", "stop"]
+    );
+    for internal in [
+        "pressure-serve ",
+        "daemon serve",
+        "prepare-image",
+        "pressure-request",
+        "cache-worker",
+        "native-supervisor",
+        "resolve-memory-pool",
+        "user-service",
+    ] {
+        assert!(!overview.contains(internal), "{overview}");
+    }
+    let start = help(&["start"]);
+    for flag in [
+        "--cache-server",
+        "--pressure-server",
+        "--sandbox-server",
+        "--memory-pool",
+    ] {
+        assert!(start.contains(flag), "{start}");
+    }
+    assert!(!start.contains("--warm-pool"), "{start}");
+    for name in ["start", "status", "stop"] {
+        let text = help(&[name]);
+        assert!(text.contains("Absolute private manager directory"));
+        assert!(!text.contains("--state .pvisor"));
+    }
+    assert!(start.contains("--pressure-config pressure.json"));
 }
 
 fn pool_endpoint(root: &std::path::Path) -> std::os::unix::net::UnixListener {
@@ -507,13 +804,13 @@ fn lazy_image_help_keeps_publication_and_catalog_workflows_visible() {
         let push = help(&[prefix.as_slice(), &["push", "--help"]].concat());
         assert!(pull.contains("on-demand file reads"));
         assert!(pull.contains("--from \"$SOURCE\" --refresh"));
-        assert!(pull.contains("base --images-dir ./templates"));
+        assert!(!pull.contains("--images-dir") && !push.contains("--images-dir"));
         assert!(push.contains("<IMAGE> --to <URI>"));
         assert!(push.contains("source, image_handle, digest and platform"));
     }
     let inspect = help(&["image", "inspect", "--help"]);
     assert!(inspect.contains("{{.Pvisor.Source}}"));
-    assert!(inspect.contains("--images-dir") && !inspect.contains("--files"));
+    assert!(!inspect.contains("--images-dir") && !inspect.contains("--files"));
     assert!(help(&["inspect", "--help"]).contains("--files"));
     assert!(!help(&["container", "inspect", "--help"]).contains("--files"));
     assert!(!help(&["container", "kill", "--help"]).contains("--session"));
@@ -594,7 +891,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
 }
 
 #[test]
-fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
+fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
         .env("PATH", "")
         .output()
@@ -606,19 +903,29 @@ fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
     assert!(output.stderr.is_empty());
     assert!(!help.contains("--vm-"), "{help}");
     let docker = command_names(&help, "Docker-compatible Commands");
-    let agent = command_names(&help, "Agent Commands");
     assert_eq!(
         docker.join(" "),
         "build builder compose container cp exec export help image images inspect kill logs network ps pull push restart rm rmi run start stop volume wait"
     );
-    let core: Vec<_> = agent.into_iter().filter(|name| *name != "replay").collect();
     assert_eq!(
-        core.join(" "),
-        "apply checkpoint daemon drop feature fork resume review spawn stage status suspend vm-check"
+        command_names(&help, "Core changes"),
+        ["apply", "drop", "review"]
     );
+    assert_eq!(
+        command_names(&help, "State management"),
+        ["checkpoint", "fork", "resume", "status", "suspend"]
+    );
+    if help.contains("Optional integrations:") {
+        assert_eq!(command_names(&help, "Optional integrations"), ["replay"]);
+    }
+    assert_eq!(command_names(&help, "Infrastructure"), ["daemon", "doctor"]);
+    assert_eq!(command_names(&help, "Legacy entry points"), ["spawn"]);
     let positions = [
         "Docker-compatible Commands:",
-        "Agent Commands:",
+        "Core changes:",
+        "State management:",
+        "Infrastructure:",
+        "Legacy entry points:",
         "Options:",
         "Examples:",
     ]
@@ -667,7 +974,7 @@ fn kernel_help_discovers_commands_and_default_execution_dispatches_spawn() {
     assert!(String::from_utf8_lossy(&help_command.stdout).contains("Usage: pvisor help"));
 
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args(["--", "/bin/sh", "-c", "printf kernel-dispatched"])
+        .args(["spawn", "--", "/bin/sh", "-c", "printf kernel-dispatched"])
         .output()
         .unwrap();
     assert!(
@@ -733,23 +1040,16 @@ fn retired_services_have_no_aliases_or_help_forwarding() {
         retired.push(vec!["help", "service", name, "submit"]);
     }
     for args in retired {
-        for prefix in [
-            vec![],
-            vec!["--feature", "workload-aware-memory-offloading"],
-        ] {
-            let output = Command::new(&kernel)
-                .args(prefix)
-                .args(&args)
-                .env("PATH", temporary.path())
-                .output()
-                .unwrap();
-            assert_eq!(output.status.code(), Some(1), "{args:?}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("`pvisor service` has been retired")
-            );
-            assert!(output.stdout.is_empty(), "{args:?}");
-        }
+        let output = Command::new(&kernel)
+            .args(&args)
+            .env("PATH", temporary.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("`pvisor service` has been retired")
+        );
+        assert!(output.stdout.is_empty(), "{args:?}");
     }
     for name in ["memory-pool"] {
         for args in [vec!["help", name], vec![name, "--help"]] {
@@ -771,12 +1071,20 @@ fn retired_services_have_no_aliases_or_help_forwarding() {
 }
 
 #[test]
-fn explicit_default_execution_remains_available() {
+fn explicit_host_execution_remains_available() {
     let temporary = tempfile::tempdir().unwrap();
     let kernel = temporary.path().join("pvisor");
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
     let output = Command::new(&kernel)
-        .args(["--", "/bin/sh", "-c", "printf explicit-workload"])
+        .args([
+            "spawn",
+            "--executor",
+            "host",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf explicit-workload",
+        ])
         .output()
         .unwrap();
     assert!(

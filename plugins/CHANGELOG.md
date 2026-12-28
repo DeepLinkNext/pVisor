@@ -5,7 +5,7 @@
 - Default to `auto`: preflight VM access and configured guest environment;
   refuse execution unless VM is ready or the operator explicitly authorized Host
   fallback. `vm` never falls back; `host` explicitly retains safe Host execution.
-- Add native `vm-check --json`: Linux opens KVM, checks API and creates an empty
+- Read `vm` from `pvisor doctor --json`: Linux opens KVM, checks API and creates an empty
   VM; Apple Silicon creates/destroys an HVF VM. Report firmware discovery
   separately, with `boot_verified: false`.
 - Require explicit prepared Linux rootfs; never use host `/` implicitly.

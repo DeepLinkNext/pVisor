@@ -5,6 +5,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) fn register(s: &mut Suite) {
     s.contract("syscall/pipe2/nonblock-capacity", Scope::Portable, pipe);
+    s.contract("syscall/pipe2/last-writer", Scope::Portable, last_writer);
     s.contract("syscall/lseek/sparse-extents", Scope::Portable, sparse);
     s.contract(
         "syscall/recvmmsg/batch-timeout-truncate",
@@ -26,6 +27,11 @@ pub(super) fn register(s: &mut Suite) {
             format!("syscall/copy_file_range/{name}-offsets-and-links"),
             Scope::Portable,
             move || copy_files(dir),
+        );
+        s.contract(
+            format!("syscall/copy_file_range/{name}-mixed-offsets"),
+            Scope::Portable,
+            move || mixed_offsets(dir),
         );
     }
     s.contract("syscall/copy_file_range/cross-fs", Scope::Portable, || {
@@ -80,6 +86,26 @@ fn pipe() -> Result<()> {
         ensure!(libc::fcntl(r, libc::F_GETPIPE_SZ) == size);
         ok(libc::close(r))?;
     }
+    Ok(())
+}
+
+fn last_writer() -> Result<()> {
+    let mut pair = [-1; 2];
+    // SAFETY: pipe2 fills two slots, each transferred once on success.
+    let (reader, writer) = unsafe {
+        ok(libc::pipe2(pair.as_mut_ptr(), libc::O_NONBLOCK))?;
+        (owned(pair[0])?, owned(pair[1])?)
+    };
+    let mut alias = writer.try_clone()?;
+    drop(writer);
+    ensure!(poll(&reader, libc::POLLIN, 0)? == 0);
+    ensure!(read_once(&reader, 1).unwrap_err().raw_os_error() == Some(libc::EAGAIN));
+    alias.write_all(b"end")?;
+    drop(alias);
+    ensure!(poll(&reader, libc::POLLIN, 0)? == libc::POLLIN | libc::POLLHUP);
+    ensure!(read_once(&reader, 4)? == b"end");
+    ensure!(poll(&reader, libc::POLLIN, 0)? == libc::POLLHUP);
+    ensure!(read_once(&reader, 1)?.is_empty());
     Ok(())
 }
 
@@ -178,6 +204,27 @@ fn copy(
             flags,
         ))
     }
+}
+
+fn mixed_offsets(dir: &str) -> Result<()> {
+    let mut src = tempfile::tempfile_in(dir)?;
+    let mut dst = tempfile::tempfile_in(dir)?;
+    src.write_all(b"abcdef")?;
+    dst.write_all(b"........")?;
+    src.seek(SeekFrom::Start(2))?;
+    dst.seek(SeekFrom::Start(1))?;
+    let mut from = 4;
+    ensure!(copy(&src, Some(&mut from), &dst, None, 5, 0) == 2);
+    ensure!(from == 6 && src.stream_position()? == 2 && dst.stream_position()? == 3);
+    ensure!(copy(&src, Some(&mut from), &dst, None, 1, 0) == 0);
+    ensure!(from == 6 && src.stream_position()? == 2 && dst.stream_position()? == 3);
+
+    let mut to = 5;
+    ensure!(copy(&src, None, &dst, Some(&mut to), 2, 0) == 2);
+    ensure!(to == 7 && src.stream_position()? == 4 && dst.stream_position()? == 3);
+    dst.rewind()?;
+    ensure!(read_once(&dst, 9)? == b".ef..cd.");
+    Ok(())
 }
 
 fn copy_files(dir: &str) -> Result<()> {

@@ -1,6 +1,5 @@
 //! Single-node ownership: durable sandbox intentions, bounded admission and
 //! runtime reconciliation. No Worker placement, DAG or distributed lease.
-mod claims;
 mod e2b;
 pub(crate) mod http;
 mod models;
@@ -180,25 +179,12 @@ impl Daemon {
                 registry.sandboxes.get(id).cloned().ok_or_else(|| {
                     ApiError::new(404, "SANDBOX_NOT_FOUND", "sandbox does not exist")
                 })?;
-            if let Some(claim) = record.claim.as_mut()
-                && claim.phase == models::ClaimPhase::Launching
-                && matches!(state, "Running" | "Paused" | "Terminated")
-            {
-                claim.phase = models::ClaimPhase::Finished;
-                claim.error = None;
-            }
             record.sandbox.status = SandboxStatus {
                 state: state.to_owned(),
                 message,
                 last_transition_at: Some(Utc::now()),
             };
             let sandbox = record.sandbox.clone();
-            if let Some(claim) = record.claim.as_mut()
-                && claim.phase == models::ClaimPhase::Finished
-                && claim.creation_result.is_none()
-            {
-                claim.creation_result = Some(Ok(sandbox.clone()));
-            }
             Ok((Some(record), sandbox))
         })
         .await
@@ -221,50 +207,46 @@ impl Daemon {
     }
 
     async fn create_validated(&self, validated: models::Validated) -> Result<Sandbox, ApiError> {
-        self.create_admitted(validated, None).await
-    }
-
-    async fn create_admitted(
-        &self,
-        validated: models::Validated,
-        claim: Option<models::ClaimRecord>,
-    ) -> Result<Sandbox, ApiError> {
-        let slot = if claim.is_none() {
-            self.warm_pool.get().and_then(|pool| {
-                pool.take(
-                    WarmPoolProfile {
-                        cpu_millis: validated.cpu_millis,
-                        memory_bytes: validated.memory_bytes,
-                    },
-                    &validated.image.uri,
-                    &validated.e2b,
-                )
-            })
-        } else {
-            None
-        };
-        let id = claim
+        if !self.runtime.allows_image(&validated.image.uri) {
+            if !validated.protocol.is_open() {
+                return Err(ApiError::new(
+                    404,
+                    "TEMPLATE_NOT_FOUND",
+                    "E2B image is unavailable",
+                ));
+            }
+            return Err(ApiError::bad_request(
+                "invalid runtime image, argv, environment or resource limits",
+            ));
+        }
+        let slot = self.warm_pool.get().and_then(|pool| {
+            pool.take(
+                WarmPoolProfile {
+                    cpu_millis: validated.cpu_millis,
+                    memory_bytes: validated.memory_bytes,
+                },
+                &validated.image.uri,
+            )
+        });
+        let id = slot
             .as_ref()
-            .map(|c| format!("sb-{}", c.identity.claim_id))
-            .or_else(|| slot.as_ref().map(|slot| slot.id.clone()))
+            .map(|slot| slot.id.clone())
             .unwrap_or_else(|| format!("sb-{}", uuid::Uuid::new_v4()));
-        let reserved = claim.is_some();
         let now = Utc::now();
         let sandbox = Sandbox {
             id: id.clone(),
             status: SandboxStatus {
-                state: if reserved { "Reserved" } else { "Pending" }.into(),
+                state: "Pending".into(),
                 message: None,
                 last_transition_at: Some(now),
             },
             created_at: now,
             expires_at: validated
                 .timeout
-                .filter(|_| !reserved)
                 .map(|seconds| now + ChronoDuration::seconds(seconds as i64)),
-            image: validated.image.clone(),
-            entrypoint: validated.entrypoint.clone(),
-            metadata: validated.metadata.clone(),
+            image: validated.image,
+            entrypoint: validated.entrypoint,
+            metadata: validated.metadata,
         };
         let mut record = Record {
             sandbox,
@@ -276,10 +258,9 @@ impl Daemon {
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             ),
-            e2b: validated.e2b,
-            claim,
+            protocol: validated.protocol,
         };
-        if record.e2b.is_some() {
+        if !record.protocol.is_open() {
             // Reserved bootstrap input overrides any client-supplied value.
             record.env.insert(
                 crate::daemon::runtime::ENVD_TOKEN_ENV.into(),
@@ -295,15 +276,6 @@ impl Daemon {
                 ),
             );
         }
-        let charge = record
-            .claim
-            .as_ref()
-            .map(|_| store::claim_storage_charge(&record))
-            .transpose()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        if let Some((claim, charge)) = record.claim.as_mut().zip(charge) {
-            claim.storage_charge = charge;
-        }
         let spec = RuntimeSpec {
             id: id.clone(),
             image: record.sandbox.image.uri.clone(),
@@ -311,7 +283,7 @@ impl Daemon {
             env: record.env.clone(),
             cpu_millis: record.cpu_millis,
             memory_bytes: record.memory_bytes,
-            e2b: record.e2b.clone(),
+            protocol: record.protocol.clone(),
         };
         crate::daemon::runtime::validate_spec(&spec).map_err(|_| {
             ApiError::bad_request("invalid runtime image, argv, environment or resource limits")
@@ -329,48 +301,35 @@ impl Daemon {
             gate
         };
         let _operation = gate.write().await;
-        let admitted = self
-            .update(&id, |registry| {
-                if let Some(existing) = registry.sandboxes.get(&id) {
-                    return claims::reserve_replay(existing, &record)
-                        .map(|sandbox| (Some(existing.clone()), sandbox));
-                }
-                let cpu = registry
-                    .sandboxes
-                    .values()
-                    .filter(|r| r.holds_capacity())
-                    .try_fold(0u64, |n, r| n.checked_add(r.cpu_millis));
-                let memory = registry
-                    .sandboxes
-                    .values()
-                    .filter(|r| r.holds_capacity())
-                    .try_fold(0u64, |n, r| n.checked_add(r.memory_bytes));
-                if registry
-                    .sandboxes
-                    .values()
-                    .filter(|r| r.holds_capacity())
-                    .count()
-                    >= self.config.max_sandboxes
-                    || cpu
-                        .and_then(|n| n.checked_add(record.cpu_millis))
-                        .is_none_or(|n| n > self.config.cpu_millis)
-                    || memory
-                        .and_then(|n| n.checked_add(record.memory_bytes))
-                        .is_none_or(|n| n > self.config.memory_bytes)
-                {
-                    return Err(ApiError::new(
-                        429,
-                        "CAPACITY_EXCEEDED",
-                        "node capacity exhausted",
-                    ));
-                }
-                let sandbox = record.sandbox.clone();
-                Ok((Some(record), sandbox))
-            })
-            .await?;
-        if reserved {
-            return Ok(admitted);
-        }
+        self.update(&id, |registry| {
+            if registry.sandboxes.contains_key(&id) {
+                return Err(ApiError::internal("sandbox ID already in use"));
+            }
+            let cpu = registry
+                .sandboxes
+                .values()
+                .try_fold(0u64, |n, r| n.checked_add(r.cpu_millis));
+            let memory = registry
+                .sandboxes
+                .values()
+                .try_fold(0u64, |n, r| n.checked_add(r.memory_bytes));
+            if registry.sandboxes.len() >= self.config.max_sandboxes
+                || cpu
+                    .and_then(|n| n.checked_add(record.cpu_millis))
+                    .is_none_or(|n| n > self.config.cpu_millis)
+                || memory
+                    .and_then(|n| n.checked_add(record.memory_bytes))
+                    .is_none_or(|n| n > self.config.memory_bytes)
+            {
+                return Err(ApiError::new(
+                    429,
+                    "CAPACITY_EXCEEDED",
+                    "node capacity exhausted",
+                ));
+            }
+            Ok((Some(record), ()))
+        })
+        .await?;
         let launched = match slot {
             Some(slot) => slot.launch(spec).await,
             None => self.runtime.create(&spec).await,
@@ -413,7 +372,6 @@ impl Daemon {
             .await
             .sandboxes
             .values()
-            .filter(|record| record.publicly_visible())
             .map(|record| record.sandbox.clone())
             .collect())
     }
@@ -430,7 +388,7 @@ impl Daemon {
         let gate = self.operation(id).await?;
         let _operation = gate.write().await;
         let record = self.record(id).await?;
-        claims::require_visible(&record)?;
+
         if record.sandbox.status.state == "Stopping" {
             return Ok(record.sandbox);
         }
@@ -569,7 +527,7 @@ impl Daemon {
         tokio::spawn(async move {
             let gate = this.operation(&id).await?;
             let _operation = gate.write().await;
-            claims::require_visible(&this.record(&id).await?)?;
+            this.record(&id).await?;
             this.delete_locked(&id).await
         })
         .await
@@ -594,7 +552,7 @@ impl Daemon {
                 },
             };
             let record = this.record(&id).await?;
-            claims::require_visible(&record)?;
+
             // A renewal or control may have changed the record since the scan.
             match MaintenanceAction::due(&record.sandbox, Utc::now()) {
                 Some(MaintenanceAction::Delete) => this.delete_locked(&id).await,
@@ -631,17 +589,10 @@ impl Daemon {
             ));
         }
         self.update(id, |registry| {
-            let mut record = registry
-                .sandboxes
-                .get(id)
-                .cloned()
-                .ok_or_else(|| ApiError::internal("missing sandbox during deletion"))?;
-            if record.claim.is_some() {
-                claims::tombstone(&mut record)?;
-                Ok((Some(record), ()))
-            } else {
-                Ok((None, ()))
+            if !registry.sandboxes.contains_key(id) {
+                return Err(ApiError::internal("missing sandbox during deletion"));
             }
+            Ok((None, ()))
         })
         .await?;
         Ok(())
@@ -676,7 +627,7 @@ impl Daemon {
                 registry.sandboxes.get(id).cloned().ok_or_else(|| {
                     ApiError::new(404, "SANDBOX_NOT_FOUND", "sandbox does not exist")
                 })?;
-            claims::require_visible(&record)?;
+
             check_expiration(record.sandbox.expires_at)?;
             if matches!(
                 record.sandbox.status.state.as_str(),
@@ -731,7 +682,7 @@ impl Daemon {
 
     pub(crate) async fn upstream(&self, id: &str, port: u16) -> Result<String, ApiError> {
         let record = self.record(id).await?;
-        let supported = if record.e2b.is_some() {
+        let supported = if !record.protocol.is_open() {
             port == crate::daemon::runtime::ENVD_PORT
         } else {
             matches!(port, 44772 | 18080)
@@ -740,7 +691,7 @@ impl Daemon {
             return Err(ApiError::new(
                 501,
                 "NOT_SUPPORTED",
-                "port is not supported by this sandbox's prepared service profile",
+                "port is not supported by this sandbox protocol",
             ));
         }
         check_expiration(record.sandbox.expires_at)?;
@@ -882,7 +833,6 @@ impl Daemon {
                         // Public lifecycle entry points detach accepted work: cancelling
                         // this coordinator must not interrupt a disk commit.
                         let outcome = match this.record(&id).await {
-                            Ok(record) if !record.publicly_visible() => Ok(()),
                             Ok(record) if record.sandbox.status.state == "Stopping" => {
                                 this.delete(&id).await
                             }
@@ -948,27 +898,6 @@ impl Daemon {
     pub(super) fn router(self: Arc<Self>) -> axum::Router {
         http::router(self)
     }
-    /// Start prepared-template reclamation immediately and every six hours.
-    /// `images_dir` is the daemon template root. Its manifests and the pinned
-    /// image handles of durable sandbox records are roots, so replacing a
-    /// template cannot reclaim a revision still used by a running or recovering
-    /// sandbox. `max_bytes` is a soft target for the prepared store.
-    /// `cache_endpoint` enables cache-worker counters in the metrics snapshot.
-    /// Returns a task handle that the caller aborts and awaits during shutdown.
-    pub(super) fn start_image_maintenance(
-        self: &Arc<Self>,
-        images_dir: std::path::PathBuf,
-        max_bytes: Option<u64>,
-        cache_endpoint: Option<String>,
-    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-        crate::daemon::image_maintenance::start_image_maintenance(
-            images_dir,
-            self.store.directory().to_owned(),
-            max_bytes,
-            cache_endpoint,
-        )
-    }
-
     /// Spawn bounded retry of pending/expired deletion and interrupted transitions.
     /// Start once after open. The task exits when the owner is dropped or storage
     /// fails closed; supervise the handle while serving. Abort and await it at

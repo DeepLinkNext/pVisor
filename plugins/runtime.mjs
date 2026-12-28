@@ -15,16 +15,27 @@ async function executable(binary) {
 }
 
 /** Probe required CLI capabilities; package and runtime versions are independent. */
-export async function checkRuntimeContract(binary) {
+export async function checkRuntimeContract(binary, { reviewedApply = false } = {}) {
+  return (await probeRuntime(binary, reviewedApply)).binary;
+}
+
+async function probeRuntime(binary, reviewedApply) {
   const run = promisify(execFile);
+  let jsonDiff = false;
+  let approvedSelection = false;
   try {
     for (const [command, flags] of [
       ["spawn", ["--safe", "--no-agent-defaults", "--stage", "--timeout", "--overlaynet-deny-all"]],
-      ["apply", ["--path", "--dry-run", "--json"]],
+      ["apply", ["--path", "--dry-run", "--json", ...(reviewedApply ? ["--reviewed"] : [])]],
     ]) {
       const { stdout } = await run(binary, [command, "--help"], { timeout: 10_000, maxBuffer: 256 * 1024 });
+      const advertised = new Set(stdout.split(/\s+/));
+      if (command === "apply") {
+        jsonDiff = advertised.has("--json-diff");
+        approvedSelection = advertised.has("--approved");
+      }
       for (const flag of flags) {
-        if (!stdout.includes(`${flag} `) && !stdout.includes(`${flag}\n`)) {
+        if (!advertised.has(flag)) {
           throw new Error(`${command} lacks ${flag}`);
         }
       }
@@ -32,7 +43,7 @@ export async function checkRuntimeContract(binary) {
   } catch (error) {
     throw new Error(`Incompatible pVisor at ${binary}: ${error.message}. ${installation} No downgraded execution is allowed.`);
   }
-  return binary;
+  return { binary, jsonDiff, approvedSelection };
 }
 
 /** Optional read-only capability; a failed probe is not permission to guess. */
@@ -44,7 +55,11 @@ export async function supportsLifecycleStatus(binary) {
 }
 
 /** Use an operator override or the host PATH; never install or download a runtime. */
-export async function resolveRuntime(override, { searchPath = process.env.PATH || "" } = {}) {
+export async function resolveRuntime(override, options) {
+  return (await resolveRuntimeInfo(override, options)).binary;
+}
+
+export async function resolveRuntimeInfo(override, { searchPath = process.env.PATH || "", reviewedApply = false } = {}) {
   let binary;
   if (override !== undefined) {
     if (typeof override !== "string" || !path.isAbsolute(override) || override.includes("\0")) {
@@ -69,5 +84,5 @@ export async function resolveRuntime(override, { searchPath = process.env.PATH |
     if (!binary) throw new Error(`pVisor was not found on the Agent host PATH. ${installation}`);
   }
   // Revalidate separately upgraded runtimes; never fall back from incompatibility.
-  return checkRuntimeContract(binary);
+  return probeRuntime(binary, reviewedApply);
 }

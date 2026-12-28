@@ -15,7 +15,7 @@ struct Fixture {
     target: PathBuf,
 }
 impl Fixture {
-    fn new() -> Self {
+    fn stopped() -> Self {
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let stage = root.path().join("stage");
         let target = root.path().join("project");
@@ -46,29 +46,41 @@ impl Fixture {
                 0o600
             );
         }
+        Self {
+            root,
+            stage,
+            target,
+        }
+    }
+    fn new() -> Self {
+        let fixture = Self::stopped();
+        fixture.observe(&["keep.txt", "skip.txt"]);
+        let stage = &fixture.stage;
+        fs::write(stage.join("upper/keep.txt"), b"kept\n").unwrap();
+        fs::write(stage.join("upper/skip.txt"), b"skipped\n").unwrap();
+        fixture.seal();
+        fixture
+    }
+    fn observe(&self, paths: &[&str]) {
+        let stage = &self.stage;
         let journal = stage.join("preimages");
         pvisor_overlay_core::stage::begin(&journal, pvisor_core::overlay::StageDurability::Strict)
             .unwrap();
         let core = pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
-            vec![target.clone()],
+            vec![self.target.clone()],
             stage.join("upper"),
             Some(stage.join("work")),
             vec![],
             Some(journal.clone()),
         )
         .unwrap();
-        for name in ["keep.txt", "skip.txt"] {
+        for name in paths {
             core.observe_read(Path::new(name)).unwrap();
         }
-        drop(core);
-        fs::write(stage.join("upper/keep.txt"), b"kept\n").unwrap();
-        fs::write(stage.join("upper/skip.txt"), b"skipped\n").unwrap();
-        pvisor_overlay_core::stage::seal(&stage.join("upper"), &journal).unwrap();
-        Self {
-            root,
-            stage,
-            target,
-        }
+    }
+    fn seal(&self) {
+        pvisor_overlay_core::stage::seal(&self.stage.join("upper"), &self.stage.join("preimages"))
+            .unwrap();
     }
     fn run(&self, options: &[&str]) -> Output {
         cli(self.root.path(), &self.stage, options)
@@ -465,6 +477,128 @@ fn picker_inventory_is_unavailable_after_admission_failure() {
 }
 
 #[test]
+fn reviewed_source_rejects_stage_replacement_and_partial_apply_invalidates_it() {
+    let f = Fixture::new();
+    f.write_review_bundle();
+    let review = object(&f.invoke("review", &["--json"]), 0);
+    let id = review["review_context"]["review_id"].as_str().unwrap();
+    let text = String::from_utf8(f.invoke("review", &[]).stdout).unwrap();
+    assert!(text.contains(&format!("--reviewed {id}")));
+    let original = pvisor::RunRecord::read(&f.stage).unwrap();
+    let mut replacement = original.clone();
+    replacement.execution_id = Some("replacement".into());
+    replacement.write().unwrap();
+    for options in [
+        vec!["--reviewed", id, "--all", "--json"],
+        vec!["--reviewed", id, "--all", "--json", "--dry-run"],
+    ] {
+        let blocked = object(&f.run(&options), 3);
+        assert!(
+            blocked["blockers"][0]
+                .as_str()
+                .unwrap()
+                .contains("reviewed source changed")
+        );
+        f.unchanged();
+    }
+    original.write().unwrap();
+    let applied = object(
+        &f.run(&["--reviewed", id, "--path", "keep.txt", "--json"]),
+        0,
+    );
+    assert_eq!(applied["status"], "applied");
+    // Simulate a crash between the ledger commit and run.json publication.
+    original.write().unwrap();
+    let stale = object(&f.run(&["--reviewed", id, "--all", "--json"]), 3);
+    assert_eq!(stale["status"], "blocked");
+    assert!(
+        stale["blockers"][0]
+            .as_str()
+            .unwrap()
+            .contains("reviewed source changed")
+    );
+    let fresh = object(&f.invoke("review", &["--json"]), 0);
+    let fresh_id = fresh["review_context"]["review_id"].as_str().unwrap();
+    assert_ne!(id, fresh_id);
+    assert_eq!(
+        object(
+            &f.run(&["--reviewed", fresh_id, "--all", "--dry-run", "--json"]),
+            0
+        )["status"],
+        "ready"
+    );
+    assert!(!f.target.join("skip.txt").exists());
+    assert_eq!(
+        fs::read(f.stage.join("upper/skip.txt")).unwrap(),
+        b"skipped\n"
+    );
+    assert_eq!(
+        pvisor_overlay_core::apply::load_apply_records(&f.stage)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn review_binds_the_full_staged_inventory_not_just_generation_or_diff_output() {
+    use std::os::unix::fs::symlink;
+
+    for change in [
+        "same-length",
+        "binary",
+        "link",
+        "added",
+        "removed",
+        "unselected",
+    ] {
+        let f = Fixture::new();
+        let upper = f.stage.join("upper");
+        let file = upper.join("keep.txt");
+        if change == "link" {
+            fs::remove_file(&file).unwrap();
+            symlink("first", &file).unwrap();
+        } else if change == "binary" {
+            fs::write(&file, [0, 1, 2]).unwrap();
+        }
+        f.write_review_bundle();
+        let review = object(&f.invoke("review", &["--json"]), 0);
+        let id = review["review_context"]["review_id"].as_str().unwrap();
+        let preview = object(&f.run(&["--all", "--dry-run", "--json"]), 0);
+        assert_eq!(preview["plan"], id, "{change}");
+        let run = fs::read(f.stage.join("run.json")).unwrap();
+        match change {
+            "same-length" => fs::write(&file, b"edit\n").unwrap(),
+            "binary" => fs::write(&file, [0, 2, 1]).unwrap(),
+            "link" => {
+                fs::remove_file(&file).unwrap();
+                symlink("other", &file).unwrap();
+            }
+            "added" => fs::write(upper.join("extra"), b"new").unwrap(),
+            "removed" => fs::remove_file(&file).unwrap(),
+            "unselected" => fs::write(upper.join("skip.txt"), b"edited\n").unwrap(),
+            _ => unreachable!(),
+        }
+        let before = tree_snapshot(&upper);
+        for dry in [true, false] {
+            let mut args = vec!["--reviewed", id, "--path", "keep.txt", "--json"];
+            if dry {
+                args.push("--dry-run");
+            }
+            let blocked = object(&f.run(&args), 3);
+            assert_eq!(blocked["status"], "blocked", "{change}");
+            assert!(blocked["execution"].is_null() && blocked["picker"].is_null());
+            assert_eq!(tree_snapshot(&upper), before);
+            assert_eq!(fs::read(f.stage.join("run.json")).unwrap(), run);
+            assert!(!f.stage.join("apply-ledger.json").exists());
+            assert_eq!(fs::read_dir(&f.target).unwrap().count(), 0);
+        }
+        let fresh = object(&f.invoke("review", &["--json"]), 0);
+        assert_ne!(fresh["review_context"]["review_id"].as_str().unwrap(), id);
+    }
+}
+
+#[test]
 fn review_partial_apply_conflict_and_drop_preserve_accepted_and_host_changes() {
     let f = Fixture::new();
     // A sealed, stopped stage exercises the CLI handoff without FUSE, KVM or a model.
@@ -479,26 +613,69 @@ fn review_partial_apply_conflict_and_drop_preserve_accepted_and_host_changes() {
         "{text}"
     );
     f.unchanged();
+    let original = object(&invoke("review", &["--json"]), 0);
+    let id = original["review_context"]["review_id"].as_str().unwrap();
     assert_eq!(
-        object(&f.run(&["--path", "keep.txt", "--dry-run", "--json"]), 0)["status"],
+        object(
+            &f.run(&[
+                "--reviewed",
+                id,
+                "--path",
+                "keep.txt",
+                "--dry-run",
+                "--json"
+            ]),
+            0
+        )["status"],
         "ready"
     );
     f.unchanged();
-    let applied = object(&f.run(&["--path", "keep.txt", "--json"]), 0);
+    let applied = object(
+        &f.run(&["--reviewed", id, "--path", "keep.txt", "--json"]),
+        0,
+    );
     assert_eq!(applied["status"], "applied");
     assert_eq!(applied["remaining"]["in_scope"], 1);
     let review = object(&invoke("review", &["--json"]), 0);
     assert_eq!(review["filesystem"]["changes"].as_array().unwrap().len(), 1);
     assert_eq!(review["filesystem"]["changes"][0]["path"], "skip.txt");
+    let remaining = review["review_context"]["review_id"].as_str().unwrap();
+    assert_ne!(id, remaining);
+    let stale = invoke("drop", &["--reviewed", id, "--json"]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("drop plan changed"));
+    assert_eq!(
+        fs::read(f.stage.join("upper/skip.txt")).unwrap(),
+        b"skipped\n"
+    );
 
     fs::write(f.target.join("skip.txt"), b"host edit\n").unwrap();
     let before = tree_snapshot(f.root.path());
     let blocked = object(&f.run(&["--path", "skip.txt", "--dry-run", "--json"]), 3);
     assert_eq!(blocked["status"], "blocked");
     assert_eq!(tree_snapshot(f.root.path()), before);
-    for _ in 0..2 {
-        let dropped = invoke("drop", &[]);
-        assert!(dropped.status.success(), "{dropped:?}");
+    // The host edit changes the remaining proposal from an addition to a modification.
+    let stale = invoke("drop", &["--reviewed", remaining, "--json"]);
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("drop plan changed"));
+    // Drop takes the mutation lock even when the plan is stale.
+    let mut after = tree_snapshot(f.root.path());
+    let lock = Path::new("stage/session.lock");
+    let held = after.get_mut(lock).unwrap();
+    held.modified = before[lock].modified;
+    held.changed = before[lock].changed;
+    assert_eq!(after, before);
+    let refreshed = object(&invoke("review", &["--json"]), 0);
+    let current = refreshed["review_context"]["review_id"].as_str().unwrap();
+    assert_ne!(remaining, current);
+    assert_eq!(refreshed["filesystem"]["changes"][0]["path"], "skip.txt");
+    for status in ["dropped", "already_dropped"] {
+        let dropped = object(&invoke("drop", &["--reviewed", current, "--json"]), 0);
+        assert_eq!(dropped["status"], status);
+        assert_eq!(
+            dropped["session_id"],
+            review["review_context"]["session_id"]
+        );
         assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
         assert_eq!(fs::read(f.target.join("skip.txt")).unwrap(), b"host edit\n");
     }
@@ -684,9 +861,10 @@ fn truncated_committed_ledger_blocks_mutation_and_preserves_accepted_files() {
         let upper_before = tree_snapshot(&f.stage.join("upper"));
         let run_before = fs::read(f.stage.join("run.json")).unwrap();
 
-        // Review inspects the upper and historical bundle, not ledger validity.
+        // Review can inspect the upper and historical bundle without a usable ledger.
         // A readable inventory is not admission to write or discard anything.
         let review = object(&f.invoke("review", &["--json"]), 0);
+        assert!(review["review_context"]["review_id"].is_null());
         assert_eq!(review["filesystem"]["changes"].as_array().unwrap().len(), 1);
         assert_eq!(review["filesystem"]["changes"][0]["path"], "skip.txt");
         for dry_run in [true, false, false] {
@@ -796,6 +974,43 @@ fn removed_target_and_storage_aliases_are_rejected_as_json_argument_errors() {
 }
 
 #[test]
+fn require_changes_blocks_empty_previews_and_execution_without_mutating() {
+    let f = Fixture::new();
+    for selection in [
+        &["--path", "absent"][..],
+        &["--include", "*.missing"],
+        &["--all", "--exclude", "*.txt"],
+    ] {
+        for mode in [&["--dry-run", "--json-diff"][..], &["--dry-run"], &[]] {
+            let flags = [selection, mode, &["--json"]].concat();
+            let normal = object(&f.run(&flags), 0);
+            assert!(normal["selected"].as_array().unwrap().is_empty());
+            let strict = object(
+                &f.run(&[flags.as_slice(), &["--require-changes"]].concat()),
+                3,
+            );
+            assert_eq!(strict["status"], "blocked");
+            assert!(strict["approval_id"].is_null());
+            assert!(
+                strict["blockers"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("--require-changes")
+            );
+            f.unchanged();
+        }
+    }
+    assert_eq!(f.run(&["--require-changes"]).status.code(), Some(2));
+    let args = ["--path", "keep.txt", "--require-changes", "--json"];
+    let preview = object(&f.run(&[&args[..], &["--dry-run"]].concat()), 0);
+    let id = preview["approval_id"].as_str().unwrap();
+    let result = object(&f.run(&[&args[..], &["--approved", id]].concat()), 0);
+    assert_eq!(result["status"], "applied");
+    assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
+    assert!(!f.target.join("skip.txt").exists());
+}
+
+#[test]
 fn stage_source_paths_includes_and_no_changes() {
     let f = Fixture::new();
     let preview = object(&f.run(&["--path", "keep.txt", "--dry-run", "--json"]), 0);
@@ -870,7 +1085,62 @@ fn unresolved_source_is_one_json_error_and_diff_is_bounded_text() {
     fs::write(f.stage.join("upper/keep.txt"), b"binary\0payload").unwrap();
     let output = f.run(&["--path", "keep.txt", "--dry-run", "--diff"]);
     assert!(String::from_utf8_lossy(&output.stdout).contains("binary (text diff unavailable)"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("pvisor apply "));
     assert_eq!(fs::read_dir(&f.target).unwrap().count(), 0);
+}
+
+#[test]
+fn printed_approval_preserves_shell_arguments_and_rejects_changed_inventory() {
+    for stale in [false, true] {
+        let f = Fixture::stopped();
+        let file = "one's $draft.txt";
+        f.observe(&[file, "other.txt", "skip.txt"]);
+        for name in [file, "other.txt", "skip.txt"] {
+            fs::write(f.stage.join("upper").join(name), "content\n").unwrap();
+        }
+        f.seal();
+        let preview = f.run(&[
+            "--path",
+            file,
+            "--path",
+            "other.txt",
+            "--include",
+            "*.txt",
+            "--exclude",
+            "skip.txt",
+            "--dry-run",
+            "--diff",
+        ]);
+        assert!(preview.status.success(), "{preview:?}");
+        let text = String::from_utf8(preview.stdout).unwrap();
+        let command = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("pvisor apply "))
+            .unwrap();
+        assert!(command.contains("--approved selection-v1:"));
+        if stale {
+            fs::write(f.stage.join("upper/skip.txt"), "changed\n").unwrap();
+        }
+        let output = Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("exec \"$1\" apply {command}"),
+                "sh",
+                env!("CARGO_BIN_EXE_pvisor"),
+            ])
+            .current_dir(f.root.path())
+            .env("HOME", f.root.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if stale { 3 } else { 0 }),
+            "{output:?}"
+        );
+        assert_eq!(f.target.join(file).exists(), !stale);
+        assert_eq!(f.target.join("other.txt").exists(), !stale);
+        assert!(!f.target.join("skip.txt").exists());
+    }
 }
 
 #[test]
@@ -898,6 +1168,7 @@ fn apply_diff_reports_final_file_truncation_without_false_exact_fit_warning() {
     clipped.insert(0, b'x');
     fs::write(f.stage.join("upper/keep.txt"), clipped).unwrap();
     let output = render(&args);
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("pvisor apply "));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout)
             .matches("diff truncated at 262144 bytes")
@@ -1265,6 +1536,8 @@ if pid == 0:
     if mode == 'exclude': args += ['-i', '--all', '--exclude', 'keep.*']
     if mode == 'exclude_conflict': args += ['-i', '--exclude', 'skip.*']
     if mode == 'apply_excluding_conflict': args += ['-i', '--exclude', 'keep.*']
+    if mode.startswith('tree_'): args += ['--interactive', '--all']
+    if mode == 'tree_exclude': args += ['--exclude', 'src/b']
     child = subprocess.Popen(args)
     code = child.wait()
     actual = terminal_state()
@@ -1276,7 +1549,7 @@ if pid == 0:
                        if before != after]
         os.write(1, ('TERMIOS DIFF (field, saved, actual): %r\n' % differences).encode())
     os.write(1, ('RESTORED:%s EXIT:%s\n' % (int(restored), code)).encode())
-    os._exit(0 if restored and code == (0 if mode in ('apply', 'apply_excluding_conflict') else 130) else 41)
+    os._exit(0 if restored and code == (0 if mode in ('apply', 'apply_excluding_conflict', 'tree_apply') else 130) else 41)
 output = bytearray()
 state = 0
 deadline = time.monotonic() + 20
@@ -1286,6 +1559,7 @@ def picker_ready():
     title = b'Enter preview, q quit'
     if title not in output: return False
     rows = output.rsplit(title, 1)[1]
+    if mode.startswith('tree_'): return b'"src/b"' in rows
     return b'"keep.txt"' in rows and b'"skip.txt"' in rows
 try:
     while time.monotonic() < deadline:
@@ -1300,7 +1574,15 @@ try:
             # lines, not arbitrary read boundaries (including one-byte reads).
             if not output.endswith(b'\n'): continue
             if state == 0 and picker_ready():
-                if mode == 'quit': os.write(master, b'q'); state = 5
+                if mode == 'tree_exclude':
+                    assert b'[-] "src/b" (excluded)' in output, bytes(output)
+                    output.clear(); os.write(master, b'n \x1b[B\x1b[B d'); state = 15
+                elif mode == 'tree_changed':
+                    output.clear(); os.write(master, b'\r'); state = 13
+                elif mode.startswith('tree_'):
+                    assert output.count(b'[x]') == 3, bytes(output)
+                    output.clear(); os.write(master, b'\x1b[B\x1b[B \r'); state = 10
+                elif mode == 'quit': os.write(master, b'q'); state = 5
                 elif mode == 'exclude':
                     output.clear(); os.write(master, b'n \r'); state = 4
                 elif mode == 'escape':
@@ -1311,39 +1593,77 @@ try:
                 else:
                     assert b'[x]' not in output, bytes(output)
                     os.write(master, b'an\x1b[B\x1b[A \r'); state = 1
-            if state == 1 and b'[a] apply' in output:
+            assert b'selection-v1:' not in output and b'Selection ID:' not in output, bytes(output)
+            if state == 10 and b'[y] apply' in output:
+                rows, preview = output.rsplit(b'Enter preview, q quit', 1)[1].split(b'apply: ready', 1)
+                assert b'[~] "src"' in rows and b'[x] "src/a"' in rows and b'> [ ] "src/b"' in rows, bytes(output)
+                assert b'selected: 1' in preview and b'Added "src/a"' in preview, bytes(output)
+                assert b'required: 1' in preview and b'Added "src"' in preview.split(b'required: 1')[1], bytes(output)
+                assert b'"src/b"' not in preview and b'Would remain staged: 1' in preview, bytes(output)
+                if mode == 'tree_apply':
+                    os.write(master, b'y'); state = 5
+                else:
+                    output.clear(); os.write(master, b'b'); state = 11
+            if state == 11 and picker_ready():
+                assert b'> [~] "src"' in output and b'[ ] "src/b"' in output, bytes(output)
+                output.clear(); os.write(master, b'  \r'); state = 12
+            if state == 12 and b'Select at least one path.' in output:
+                assert output.count(b'[x]') == 3, bytes(output)
+                os.write(master, b'q'); state = 5
+            if state == 13 and b'[y] apply' in output:
+                assert b'selected: 3' in output, bytes(output)
+                with open(os.path.join(stage, 'upper', 'src', 'c'), 'wb') as f: f.write(b'fresh\n')
+                output.clear(); os.write(master, b'y'); state = 14
+            if state == 14 and b'[y] apply' in output:
+                assert b'plan changed' in output and b'[ ] "src/c"' in output, bytes(output)
+                preview = output.rsplit(b'apply: ready', 1)[1]
+                assert b'selected: 2' in preview and b'required: 1' in preview, bytes(output)
+                assert b'"src/c"' not in preview, bytes(output)
+                os.write(master, b'q'); state = 5
+            if state == 15 and b'[y] apply' in output:
+                preview = output.split(b'apply: ready', 1)[1]
+                assert b'selected: 2' in preview and b'required: 0' in preview, bytes(output)
+                assert b'"src/a"' in preview and b'src/b' not in preview, bytes(output)
+                os.write(master, b'q'); state = 5
+            if state == 1 and (b'[y] apply' in output or b'(apply blocked)' in output):
                 if mode == 'exclude_conflict':
                     assert b'blocker:' in output and b'(apply blocked)' in output, bytes(output)
                     assert b'No target changes were made (blocked during preflight)' in output, bytes(output)
-                    os.write(master, b'aq'); state = 5
+                    assert b'[y] apply' not in output, bytes(output)
+                    os.write(master, b'yq'); state = 5
                 else: assert b'selected: 1' in output, bytes(output)
                 if mode == 'exclude_conflict': pass
                 elif mode == 'refresh':
                     with open(os.path.join(stage, 'upper', 'fresh.txt'), 'wb') as f: f.write(b'fresh\n')
                     output.clear(); os.write(master, b'b'); state = 6
-                elif mode == 'apply': os.write(master, b'a'); state = 5
+                elif mode == 'apply':
+                    output.clear(); os.write(master, b'a'); state = 16
                 elif mode == 'changed':
                     with open(os.path.join(stage, 'upper', 'keep.txt'), 'wb') as f: f.write(b'changed after preview\n')
-                    output.clear(); os.write(master, b'a'); state = 3
+                    output.clear(); os.write(master, b'y'); state = 3
                 else: os.write(master, b'b'); state = 2; output.clear()
+            if state == 16 and b'[y] apply' in output:
+                assert b'Nothing applied' in output, bytes(output)
+                assert not os.path.exists(os.path.join(root, 'project', 'keep.txt')), bytes(output)
+                os.write(master, b'y'); state = 5
             if state == 2 and picker_ready():
                 os.write(master, b'q'); state = 5
             if state == 4 and b'Select at least one path.' in output:
                 output.clear(); os.write(master, b'a\r'); state = 8
-            if state == 8 and b'[a] apply' in output:
+            if state == 8 and b'[y] apply' in output:
                 assert b'selected: 1' in output and b'"skip.txt"' in output, bytes(output)
                 assert b'"keep.txt"' not in output.split(b'selected: 1', 1)[1], bytes(output)
                 os.write(master, b'q'); state = 5
-            if state == 9 and b'[a] apply' in output:
+            if state == 9 and b'[y] apply' in output:
                 assert b'selected: 1' in output and b'"skip.txt"' in output, bytes(output)
                 assert b'(apply blocked)' not in output, bytes(output)
                 assert b'"keep.txt"' not in output.split(b'selected: 1', 1)[1], bytes(output)
-                os.write(master, b'a'); state = 5
+                os.write(master, b'y'); state = 5
             if state == 6 and picker_ready() and b'"fresh.txt"' in output:
                 os.write(master, b'q'); state = 5
             if state == 7 and picker_ready():
                 os.write(master, b'q'); state = 5
-            if state == 3 and b'plan changed' in output and b'[a] apply' in output:
+            if state == 3 and b'plan changed' in output and b'[y] apply' in output:
                 assert not os.path.exists(os.path.join(root, 'project', 'keep.txt')), bytes(output)
                 os.write(master, b'q'); state = 5
         if b'RESTORED:' in output and output.endswith(b'\n'): break
@@ -1369,6 +1689,69 @@ fn real_pty_fragmented_output_preserves_apply_contracts() {
     run_pty_modes(1);
 }
 
+fn write_tree(f: &Fixture) {
+    let src = f.stage.join("upper/src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a"), b"kept\n").unwrap();
+    fs::write(src.join("b"), b"pending\n").unwrap();
+}
+
+#[test]
+fn real_pty_picker_partial_directory_and_recursive_script_path() {
+    let f = Fixture::stopped();
+    write_tree(&f);
+    let recursive = object(&f.run(&["--path", "src", "--dry-run", "--json"]), 0);
+    assert_eq!(recursive["selected"].as_array().unwrap().len(), 3);
+    for size in [65536, 1] {
+        run_pty(&f, "tree_preview", size);
+        run_pty(&f, "tree_exclude", size);
+    }
+    assert!(!f.target.join("src").exists());
+    assert!(!f.stage.join("apply-ledger.json").exists());
+}
+
+#[test]
+fn real_pty_picker_stale_subtree_requires_fresh_confirmation() {
+    let f = Fixture::stopped();
+    write_tree(&f);
+    run_pty(&f, "tree_changed", 1);
+    assert!(!f.target.join("src").exists());
+    assert!(!f.stage.join("apply-ledger.json").exists());
+}
+
+#[test]
+fn real_pty_picker_partial_directory_apply_leaves_unchecked_child() {
+    let f = Fixture::stopped();
+    f.observe(&["src", "src/a", "src/b"]);
+    write_tree(&f);
+    f.seal();
+    let output = run_pty(&f, "tree_apply", 65536);
+    assert!(output.contains("Remaining staged: 1"), "{output}");
+    assert!(
+        output.contains("--files") && output.contains("pvisor drop -i "),
+        "{output}"
+    );
+    assert_eq!(fs::read(f.target.join("src/a")).unwrap(), b"kept\n");
+    assert!(!f.target.join("src/b").exists());
+    assert_eq!(fs::read(f.stage.join("upper/src/b")).unwrap(), b"pending\n");
+    let remaining = object(&f.run(&["--all", "--dry-run", "--json"]), 0);
+    assert_eq!(remaining["selected"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["selected"][0]["path"], "src/b");
+}
+
+fn run_pty(f: &Fixture, mode: &str, read_size: usize) -> String {
+    let output = Command::new("python3")
+        .args(["-c", PTY, env!("CARGO_BIN_EXE_pvisor")])
+        .arg(f.root.path())
+        .arg(&f.stage)
+        .arg(mode)
+        .arg(read_size.to_string())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{mode}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
 fn run_pty_modes(read_size: usize) {
     for mode in [
         "quit",
@@ -1385,15 +1768,7 @@ fn run_pty_modes(read_size: usize) {
         if matches!(mode, "exclude_conflict" | "apply_excluding_conflict") {
             fs::write(f.target.join("keep.txt"), b"concurrent\n").unwrap();
         }
-        let output = Command::new("python3")
-            .args(["-c", PTY, env!("CARGO_BIN_EXE_pvisor")])
-            .arg(f.root.path())
-            .arg(&f.stage)
-            .arg(mode)
-            .arg(read_size.to_string())
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{mode}: {output:?}");
+        run_pty(&f, mode, read_size);
         if mode == "apply" {
             assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
             assert!(!f.target.join("skip.txt").exists());

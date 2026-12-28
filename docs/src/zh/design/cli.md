@@ -6,12 +6,14 @@
 
 ## 使用 `spawn` 启动
 
-短写法与完整写法等价：
+在 Linux x86_64/KVM 上，无目标简写与 `run @root` 共用默认断网、暂存写入的 VM 路径。两者都使用实时宿主根目录，能读取其中可读的凭据，均不回退到宿主执行：
 
 ```bash
-pvisor -- codex
-pvisor spawn -- codex
+pvisor -- /bin/pwd
+pvisor run @root /bin/pwd
 ```
+
+原生任务请用 `pvisor spawn -- COMMAND`。兼容入口中，`--` 前带有原生任务参数时仍选择 `spawn`。
 
 `--stage PATH` 将 changeset 保留在指定目录。普通 host Session 省略时直接写入工作区；
 `--safe` 默认保留工作区暂存改动，生命周期见 [暂存与存储](../reference/cli.md#暂存与存储)。选中的 host、container 或 VM Provider 会在
@@ -86,19 +88,18 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 | 查看、审查与接受文件变化 | `inspect --files`、`review`、`apply`、`drop` |
 | Session 不可变检查点 | `checkpoint` |
 | 轨迹回放 | `replay` |
-| 本机 sandbox 生命周期 | `pvisor daemon prepare-image` / `serve --sandbox` 与 OpenSandbox/E2B 部分协议 API |
-| 不可变镜像缓存 | Rust CacheClient; `pvisor daemon serve --cache` |
-| 可选 daemon 自有共享页 | `pvisor daemon serve --sandbox --memory-pool`；独立 `memory-pool --directory DIR` 组件 |
+| 本机 sandbox 生命周期 | `pvisor pull` / `daemon start --sandbox-server --sandbox-image` 与 OpenSandbox/E2B 部分协议 API |
+| 不可变镜像缓存 | Rust CacheClient; `pvisor daemon start --cache-server` |
+| 可选 daemon 自有共享页 | 本地运行用 `pvisor daemon start --memory-pool`，沙箱部署用 `pvisor daemon start --sandbox-server --memory-pool` |
 
 `status --review` 是快捷形式；`review` 是详细审查入口。Session 操作直接使用顶层命令，没有 `session` 命令层。
 
 原生执行状态捕获、恢复和存储管理使用 Session 命令，能力由实际 VM profile 决定。未知命令名在解析阶段失败。CLI 拒绝 `pvisor ctrl`、`pvisor ctrl --help` 和 `pvisor help ctrl`。要运行名为 `ctrl` 的工作负载，请使用 `pvisor spawn -- ctrl`。
 
 ```bash
-pvisor daemon serve --help
-pvisor daemon protocol
+pvisor daemon --help
 pvisor image publish --help
-pvisor daemon memory-pool --help
+pvisor daemon start --help
 ```
 
 Sandbox 生命周期及可选池所有权直接调用 `pvisor daemon`。缓存和 replay 仍独立于 Session 命令；replay 伴随程序查找会明确报告工具缺失。Daemon CLI 构造原生 VM 运行时并派发 supervisor，同步内部 VM 派发先于 Tokio。调用方持有的 VM 必须显式登记后才由独立压力服务管理，见[受管容器内存](../guides/infrastructure/lifecycle.md#container-memory)。打包不暴露 staging/checkpoint API，也不自动获取 node 资源。
@@ -124,7 +125,7 @@ Execution 生命周期由 Session 管理；Guest AgentCtl 保留工作负载协�
 
 工作区和原生 VM 执行状态的保存与恢复见 [Session 检查点支持范围](session-checkpoint-cli.md#10-当前实现与验收边界)。[完整环境快照](environment-snapshot.md)说明存储 SDK 的职责。
 
-帮助、版本和 feature 查询返回时不输出 startup 日志。执行命令仅在解析完成后、
+帮助、版本和 doctor 查询返回时不输出 startup 日志。执行命令仅在解析完成后、
 派发 Session 请求前打出 `process.entry` 和 `cli.parsed`。标记名称不代表已测量
 完整的进程入口或参数解析开销。
 

@@ -14,7 +14,7 @@ PVISOR_RUN_HOME="$HOME/.pvisor/runs" pvisor spawn --safe \
 | 变量 | 当前行为 |
 | --- | --- |
 | `PVISOR_RUN_HOME` | 默认 Run 存储根目录；未设置用 `~/.pvisor/runs`，无 HOME 时用系统临时目录 |
-| `PVISOR_IMAGE_STORE` | 统一的本地镜像目录；显式 Session/cache image-store 参数优先，见[路径优先级](shared-image-cache.md#local-image-store) |
+| `PVISOR_IMAGE_STORE` | 统一的本地镜像目录；显式任务/cache image-store 参数优先，见[路径优先级](shared-image-cache.md#local-image-store) |
 | `PVISOR_IMAGE_BLOB_TARGET_MIB` | 宿主写入端的镜像包池目标：`32`（新池默认）或 `64`，见[池策略](../design/experimental/image-pack/index.md#packing) |
 | `PVISOR_GCS_ENDPOINT` | OpenDAL 的 GCS API 宿主端点覆盖；非 loopback 必须用 HTTPS。仓库仍通过 `gs://BUCKET/PREFIX` 指定 |
 | `PVISOR_OCI_INSECURE_BLOB_HOSTS` | 允许 OCI blob 使用明文 HTTP 重定向的 `host[:port]` 逗号列表；为空时拒绝所有明文重定向。HTTPS 重定向无需列出 |
@@ -28,13 +28,13 @@ PVISOR_RUN_HOME="$HOME/.pvisor/runs" pvisor spawn --safe \
 
 ## Daemon 凭据 {#daemon}
 
-`OPEN_SANDBOX_API_KEY` 为独立 `pvisor daemon serve` 提供生命周期 key。使用至少 32 字节的受保护随机秘密，不放在 argv 中，不投影给工作负载。客户端通过 `OPEN-SANDBOX-API-KEY` HTTP header 发送它；环境变量名称使用下划线，HTTP 名称使用连字符。
+`OPEN_SANDBOX_API_KEY` 为独立 `pvisor daemon start --sandbox-server` 提供生命周期 key。使用至少 32 字节的受保护随机秘密，不放在 argv 中，不投影给工作负载。客户端通过 `OPEN-SANDBOX-API-KEY` HTTP header 发送它；环境变量名称使用下划线，HTTP 名称使用连字符。
 
-默认 daemon 端点在返回的 headers 中提供沙箱范围的 `X-PVISOR-SANDBOX-TOKEN`，客户端必须保留。它不是宿主环境设置，也不是生命周期凭据。见[端点认证](../guides/daemon/index.md#endpoints)。原生 cache/pool 凭据与 Session 环境投影相互独立。
+默认 daemon 端点在返回的 headers 中提供沙箱范围的 `X-PVISOR-SANDBOX-TOKEN`，客户端必须保留。它不是宿主环境设置，也不是生命周期凭据。见[端点认证](../guides/daemon/index.md#endpoints)。原生 cache/pool 凭据与任务环境投影相互独立。
 
 ## 运行时注入
 
-`PVISOR_RUN_ID`、`PVISOR_RUNTIME`、`PVISOR_STORAGE`、`PVISOR_AGENT`、`PVISOR_ROLE` 标识运行环境。`PVISOR_AGENTCTL_ENDPOINT`、`PVISOR_AGENTCTL_TOKEN`、`PVISOR_AGENTCTL_TRANSPORT`、`PVISOR_AGENTCTL_VERSION` 用于可选的协作式 Guest AgentCtl 通道；token 仅是 Guest 凭据，不能授权 Host Session、VM 或 daemon supervisor 操作，不应写进日志。
+`PVISOR_RUN_ID`、`PVISOR_RUNTIME`、`PVISOR_STORAGE`、`PVISOR_AGENT`、`PVISOR_ROLE` 标识运行环境。`PVISOR_AGENTCTL_ENDPOINT`、`PVISOR_AGENTCTL_TOKEN`、`PVISOR_AGENTCTL_TRANSPORT`、`PVISOR_AGENTCTL_VERSION` 用于可选的协作式 Guest AgentCtl 通道；token 仅是 Guest 凭据，不能授权 宿主任务、VM 或 daemon supervisor 操作，不应写进日志。
 
 启用代理时还会注入 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 及小写形式。它们只为客户端指定代理，不单独提供不可绕过的网络隔离。完整投影以 Bundle 的 `environment` 变量名清单为准。
 

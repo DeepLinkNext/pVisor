@@ -3,6 +3,9 @@
 use super::*;
 
 pub(super) fn register(s: &mut Suite) {
+    s.contract("syscall/fork/fd-table", Scope::Portable, fork_descriptors);
+    s.contract("syscall/fork/fs-context", Scope::Portable, fork_context);
+    s.contract("syscall/wait4/process-group", Scope::Portable, group_wait);
     #[cfg(target_arch = "x86_64")]
     for item in ["register", "replace", "cancel"] {
         s.contract(
@@ -178,6 +181,87 @@ pub(super) fn register(s: &mut Suite) {
             Ok(())
         },
     );
+}
+
+fn fork_descriptors() -> Result<()> {
+    let mut file = tempfile::tempfile_in("/tmp")?;
+    file.write_all(b"abc")?;
+    file.seek(SeekFrom::Start(1))?;
+    let fd = file.as_raw_fd();
+    // SAFETY: the child inherits a private descriptor table for the same open file.
+    unsafe {
+        ok(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC))?;
+        let pid = child(|| {
+            ensure!(libc::fcntl(fd, libc::F_GETFD) == libc::FD_CLOEXEC);
+            ok(libc::fcntl(fd, libc::F_SETFD, 0))?;
+            ensure!(libc::fcntl(fd, libc::F_GETFD) == 0);
+            ensure!(read_once(&file, 1)? == b"b");
+            ok(libc::fcntl(fd, libc::F_SETFL, libc::O_APPEND))?;
+            Ok(())
+        })?;
+        ensure!(wait(pid, 0)? == 0);
+        ensure!(libc::fcntl(fd, libc::F_GETFD) == libc::FD_CLOEXEC);
+        ensure!(ok(libc::fcntl(fd, libc::F_GETFL))? & libc::O_APPEND != 0);
+    }
+    ensure!(file.stream_position()? == 2);
+    file.write_all(b"!")?;
+    file.rewind()?;
+    ensure!(read_once(&file, 5)? == b"abc!");
+    Ok(())
+}
+
+fn fork_context() -> Result<()> {
+    env::set_current_dir("/tmp")?;
+    // SAFETY: cwd and umask changes are confined to the case and its child.
+    unsafe {
+        libc::umask(0o027);
+        let pid = child(|| {
+            ensure!(env::current_dir()? == Path::new("/tmp"));
+            ensure!(libc::umask(0o077) == 0o027);
+            env::set_current_dir("/")?;
+            ensure!(env::current_dir()? == Path::new("/"));
+            Ok(())
+        })?;
+        ensure!(wait(pid, 0)? == 0);
+        ensure!(env::current_dir()? == Path::new("/tmp") && libc::umask(0o027) == 0o027);
+    }
+    Ok(())
+}
+
+fn group_wait() -> Result<()> {
+    let (mut gate, mut release) = io::pipe()?;
+    let local = child(|| {
+        gate.read_exact(&mut [0])?;
+        Ok(())
+    })?;
+    // SAFETY: only the new child changes groups. WNOWAIT establishes its exit
+    // before testing selection, without racing another reaper.
+    unsafe {
+        let other = child(|| {
+            ok(libc::setpgid(0, 0))?;
+            ensure!(libc::getpgrp() == libc::getpid());
+            libc::_exit(37)
+        })?;
+        let mut info = mem::zeroed();
+        ok(libc::waitid(
+            libc::P_PID,
+            other as _,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT,
+        ))?;
+        ensure!(info.si_pid() == other && info.si_status() == 37);
+        let mut status = 0;
+        ensure!(libc::waitpid(0, &mut status, libc::WNOHANG) == 0);
+        ensure!(libc::waitpid(-other, &mut status, libc::WNOHANG) == other);
+        ensure!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 37);
+        ensure!(
+            rc(libc::waitpid(-other, &mut status, libc::WNOHANG).into())
+                == -i64::from(libc::ECHILD)
+        );
+        release.write_all(b"!")?;
+        ensure!(libc::waitpid(0, &mut status, 0) == local && status == 0);
+    }
+    Ok(())
 }
 
 fn clone_size(len: usize, valid: usize, tail: bool) -> Result<Value> {

@@ -11,7 +11,7 @@ fn informational_commands_do_not_emit_execution_diagnostics() {
         vec!["help", "status"],
         vec!["spawn", "--help"],
         vec!["--version"],
-        vec!["feature", "--json"],
+        vec!["doctor", "--json"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
             .args(&args)
@@ -434,7 +434,12 @@ fn printed_stage_guidance_runs_unchanged_in_a_posix_shell() {
             .unwrap();
         let copied = output(command(std::path::Path::new("/bin/sh")).args(["-c", review]));
         assert!(copied.status.success(), "{name}: {:?}", copied.stderr);
-        let reviewed = output(command(binary).args(["review", stage.to_str().unwrap(), "--diff"]));
+        let reviewed = output(command(binary).args([
+            "review",
+            stage.to_str().unwrap(),
+            "--details",
+            "--diff",
+        ]));
         assert!(reviewed.status.success(), "{:?}", reviewed.stderr);
         let text = String::from_utf8(reviewed.stdout).unwrap();
         for prefix in ["pvisor inspect --files ", "pvisor drop "] {

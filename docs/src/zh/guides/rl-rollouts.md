@@ -15,7 +15,7 @@ pvisor inspect --files ../rollout-001 -- cat answer.txt
 
 ## 单次 rollout 的现有拼装方式
 
-当前可以将一次命令执行、模型流量记录和原生 Agent 轨迹作为一个评测样本。先为样本准备干净 workspace，再运行命令并保留 Session ID、Run Bundle、Event Journal 与 Agent 原生轨迹。reward 的计算、任务队列、模型训练和跨节点调度由现有框架负责。
+当前可以将一次命令执行、模型流量记录和原生 Agent 轨迹作为一个评测样本。先为样本准备干净 workspace，再运行命令并保留任务 ID、Run Bundle、Event Journal 与 Agent 原生轨迹。reward 的计算、任务队列、模型训练和跨节点调度由现有框架负责。
 
 | 产物 | 用途 | 不能替代 |
 | --- | --- | --- |

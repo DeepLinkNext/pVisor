@@ -97,6 +97,121 @@ fn require_rootless_runtime() {
 }
 
 #[test]
+fn host_scratch_stays_outside_projected_home_even_through_aliases() {
+    require_rootless_runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let home = root.join("home");
+    let project = root.join("project");
+    fs::create_dir_all(home.join("tmp")).unwrap();
+    fs::create_dir(&project).unwrap();
+    symlink(home.join("tmp"), root.join("alias")).unwrap();
+    for (name, tmp) in [
+        ("same", home.clone()),
+        ("nested", home.join("tmp")),
+        ("alias", root.join("alias")),
+    ] {
+        let run = |args: &[&str]| {
+            Command::new("timeout")
+                .args(["--kill-after=2s", "20s", env!("CARGO_BIN_EXE_pvisor")])
+                .args(args)
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .env("TMPDIR", &tmp)
+                .current_dir(&project)
+                .output()
+                .unwrap()
+        };
+        let doctor = run(&["doctor", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+        assert_eq!(report["checks"]["sandbox_scratch"]["status"], "available");
+        let result = run(&[
+            "run",
+            "--name",
+            name,
+            "@host",
+            "sh",
+            "-ec",
+            "echo ok > output; echo private > \"$HOME/state\"",
+        ]);
+        assert!(result.status.success(), "{name}: {result:?}");
+        assert!(!project.join("output").exists() && !home.join("state").exists());
+        let review = run(&["review", name, "--files"]);
+        assert!(
+            String::from_utf8_lossy(&review.stdout).contains("Added output"),
+            "{review:?}"
+        );
+    }
+}
+
+#[test]
+fn cold_host_globs_match_native_shell_before_any_child_lookup() {
+    require_rootless_runtime();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let workspace = root.join("manual");
+    fs::create_dir_all(workspace.join("zh CN")).unwrap();
+    for name in ["a.md", "b.md", "zh CN/chapter 01.md", "zh CN/chapter 02.md"] {
+        fs::write(workspace.join(name), "original\n").unwrap();
+    }
+    let script = r#"printf '%s\n' *.md "zh CN"/*.md"#;
+    let native = Command::new("/bin/bash")
+        .args(["--noprofile", "--norc", "-c", script])
+        .env_clear()
+        .current_dir(&workspace)
+        .output()
+        .unwrap();
+    assert!(native.status.success());
+    assert_eq!(
+        native.stdout,
+        b"a.md\nb.md\nzh CN/chapter 01.md\nzh CN/chapter 02.md\n"
+    );
+    let run = |args: &[&str]| {
+        Command::new("timeout")
+            .args(["--kill-after=2s", "20s", env!("CARGO_BIN_EXE_pvisor")])
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root)
+            .env("PVISOR_RUN_HOME", root.join("runs"))
+            .env("PVISOR_DOCKER_HOME", root.join("docker"))
+            .current_dir(&workspace)
+            .output()
+            .unwrap()
+    };
+    let staged = run(&[
+        "run",
+        "--name",
+        "glob",
+        "--no-agent-defaults",
+        "--network",
+        "none",
+        "@host",
+        "/bin/bash",
+        "--noprofile",
+        "--norc",
+        "-c",
+        &format!("{script}; for f in \"zh CN\"/*.md; do echo updated >> \"$f\"; done"),
+    ]);
+    assert!(staged.status.success(), "{staged:?}");
+    assert_eq!(staged.stdout, native.stdout);
+    let review = run(&["review", "glob", "--json"]);
+    assert!(review.status.success(), "{review:?}");
+    let report: serde_json::Value = serde_json::from_slice(&review.stdout).unwrap();
+    let changes = report["filesystem"]["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    for name in ["zh CN/chapter 01.md", "zh CN/chapter 02.md"] {
+        assert!(
+            changes
+                .iter()
+                .any(|c| c["path"] == name && c["kind"] == "modified")
+        );
+        assert_eq!(fs::read(workspace.join(name)).unwrap(), b"original\n");
+    }
+}
+
+#[test]
 fn ordinary_shell_writes_lower_and_safe_shell_stages_home_and_workspace() {
     require_rootless_runtime();
     let temporary = tempfile::tempdir().unwrap();

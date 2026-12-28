@@ -1,7 +1,7 @@
 # Native Zensical configuration; no generated configuration or HTML post-processing.
 [project]
-site_name = "PolicyVisor"
-site_description = "面向 Agent 工作负载的容器运行时。每个容器使用独立内核，多个 VM 可共享重复内存页，惰性镜像让工具不必等完整下载即可启动。"
+site_name = "pVisor"
+site_description = "面向 AI Agent 和云工作负载的轻量级容器运行时，兼具 Docker 的易用性与虚拟机的隔离能力。"
 site_url = "https://deeplinknext.github.io/pVisor/zh/"
 docs_dir = "src/zh"
 watch = ["src/zh/benchmarks"]
@@ -18,11 +18,11 @@ nav = [
   { "快速开始" = [
     { "运行第一个容器" = "start/container-quickstart.md" },
     { "安装" = "start/installation.md" },
-    { "运行并审查" = "start/first-run.md" },
-    { "在 VM 中运行工具" = "start/infrastructure.md" },
+    { "管理容器与审查改动" = "start/first-run.md" },
+    { "在 VM 中运行 Agent 工具" = "start/infrastructure.md" },
   ] },
   { "用户指南" = [
-    { "本地工作流总览" = "guides/index.md" },
+    { "容器、Agent 与云端执行节点" = "guides/index.md" },
     { "接入你的 Agent" = [
       { "接入你的 Agent" = "guides/agents/index.md" },
       { "Claude Code" = "guides/agents/claude-code.md" },
@@ -30,9 +30,9 @@ nav = [
       { "Pi、DSH 和 Codex 插件" = "guides/agents/plugins.md" },
       { "任意脚本与自动化命令" = "guides/agents/custom-scripts.md" },
     ] },
-    { "执行器" = [
+    { "执行环境" = [
       { "选择执行环境" = "guides/executors/index.md" },
-      { "host 执行器" = "guides/executors/host.md" },
+      { "本机工具与宿主内核" = "guides/executors/host.md" },
       { "原生 OCI 容器" = "guides/executors/container.md" },
       { "pVisor VM" = "guides/executors/vm.md" },
     ] },
@@ -51,18 +51,18 @@ nav = [
     ] },
     { "任务学习路线" = [
       { "按任务学习 pVisor" = "cases/index.md" },
-      { "1. 从一个命令到一个 Session" = "cases/01-first-session.md" },
+      { "1. 运行原生任务" = "cases/01-first-session.md" },
       { "2. 先审查，再接受文件改动" = "cases/02-review-and-decide.md" },
       { "3. 保存提案，探索另一条分支" = "cases/03-checkpoint-and-fork.md" },
       { "4. 为不可信任务声明边界" = "cases/04-boundaries.md" },
       { "5. 回放轨迹与选择恢复工具" = "cases/05-tools-and-restoration.md" },
     ] },
     { "部署与系统接入" = [
-      { "Agent 执行基础设施" = "guides/infrastructure/index.md" },
+      { "云端 Agent 执行节点" = "guides/infrastructure/index.md" },
       { "接入方式与能力矩阵" = "guides/infrastructure/integration.md" },
       { "管理 VM 生命周期" = "guides/infrastructure/lifecycle.md" },
       { "运行单机 daemon" = "guides/daemon/index.md" },
-      { "共享镜像缓存与存储后端" = "reference/shared-image-cache.md" },
+      { "按需加载镜像" = "reference/shared-image-cache.md" },
     ] },
     { "轨迹与 RL rollout" = [
       { "捕获 Agent 轨迹" = "guides/capture.md" },
@@ -75,7 +75,7 @@ nav = [
       { "配置文件参考" = "reference/config.md" },
       { "策略字段参考" = "reference/policy.md" },
       { "Run Bundle 格式" = "reference/run-bundle.md" },
-      { "Session 用法与存储" = "reference/sessions.md" },
+      { "容器与任务的查找和存储" = "reference/sessions.md" },
       { "机器可读输出" = "reference/json-output.md" },
       { "环境变量" = "reference/env-vars.md" },
       { "退出码与错误" = "reference/exit-codes.md" },
@@ -85,11 +85,11 @@ nav = [
   ] },
   { "基本概念" = [
     { "pVisor 概览" = "why/index.md" },
-    { "核心概念" = "concepts/sessions.md" },
+    { "容器与暂存改动" = "concepts/sessions.md" },
     { "核心功能" = [
-      { "文件级监管与隔离" = "concepts/staging.md" },
       { "沙箱生命周期管理" = "concepts/lifecycle.md" },
-      { "镜像与内存优化" = "concepts/resource-optimization.md" },
+      { "按需镜像与内存页共享" = "concepts/resource-optimization.md" },
+      { "暂存与审查文件改动" = "concepts/staging.md" },
       { "状态保存与分支复用" = "concepts/resource-reuse.md" },
     ] },
     { "能力、证据与保证边界" = "concepts/capabilities-and-evidence.md" },
@@ -205,11 +205,11 @@ nav = [
     ] },
     { "测试与语义规格" = [
       { "测试与 Scrut" = "community/testing.md" },
-      { "pVisor Session 用户场景与回归示例" = "reference/cases.md" },
+      { "任务场景与回归示例" = "reference/cases.md" },
       { "暂存、应用与丢弃规格（未审核草稿）" = "cases/06-stage-apply.md" },
     ] },
     { "发布与维护" = [
-      { "发布 PolicyVisor" = "community/releasing.md" },
+      { "发布 pVisor" = "community/releasing.md" },
       { "路线图" = "community/roadmap.md" },
       { "发布说明" = "community/changelog.md" },
       { "治理" = "community/governance.md" },

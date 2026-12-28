@@ -147,7 +147,8 @@ pub struct ApplyCommandRequest {
     pub all: bool,
     /// Plan without recovery, ledger publication or stage consumption.
     pub dry_run: bool,
-    /// Confirmation token from preview. A changed source/scope returns blocked.
+    /// Inventory `plan` or selection-bound `approval_id` from preview.
+    /// A mismatch blocks execution; callers must retain the approved value.
     pub expected_plan: Option<String>,
 }
 /// Pinned source identity; stage is never re-resolved from `last` during execution.
@@ -211,7 +212,12 @@ pub struct ApplyCommandResponse {
     pub remaining: ApplyCommandRemaining,
     pub execution: Option<ApplyCommandExecution>,
     pub candidates: Vec<ChangeEntry>,
+    /// Inventory identity shared with review, independent of path selection.
     pub plan: Option<String>,
+    /// Binds this inventory, scope, exact request, selected entries and dependencies.
+    /// Only emitted for nonempty ready previews. Not proof of human approval.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
     /// Present after inventory admission, even if the selected set conflicts.
     /// Absent when admission fails, including pending apply or discarded stage.
     /// Existing JSON fields retain their schema 1 meanings.
@@ -224,6 +230,28 @@ impl SessionService {
     pub fn apply_command(
         context: &ServiceContext<'_>,
         request: ApplyCommandRequest,
+    ) -> anyhow::Result<ApplyCommandResponse> {
+        Self::apply_with_observer(context, request, |_, _| Ok(()))
+    }
+
+    /// Collect additional preview evidence while the selected stage is locked.
+    /// Rejects execution requests. Calls `observe` once for a ready, nonempty
+    /// selection, never for a blocked plan. The callback must not mutate the
+    /// stage, acquire leases or wait for input. Its failure blocks the preview.
+    /// Locks are released before returning; execution must revalidate the plan.
+    pub fn observe_apply_preview(
+        context: &ServiceContext<'_>,
+        request: ApplyCommandRequest,
+        observe: impl FnOnce(&RunRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
+    ) -> anyhow::Result<ApplyCommandResponse> {
+        ensure!(request.dry_run, "preview observation requires a dry run");
+        Self::apply_with_observer(context, request, observe)
+    }
+
+    fn apply_with_observer(
+        context: &ServiceContext<'_>,
+        request: ApplyCommandRequest,
+        observe: impl FnOnce(&RunRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
     ) -> anyhow::Result<ApplyCommandResponse> {
         let selected = Self::resolve(&ServiceContext::default(), &request.session)?;
         let mut response = ApplyCommandResponse {
@@ -253,9 +281,11 @@ impl SessionService {
             execution: None,
             candidates: vec![],
             plan: None,
+            approval_id: None,
             picker: None,
         };
-        if let Err(error) = command(context, &selected, &request, &mut response) {
+        if let Err(error) = command(context, &selected, &request, &mut response, observe) {
+            response.approval_id = None;
             let error = format!("{error:#}");
             response.blockers.push(error.clone());
             if let Some(execution) = &mut response.execution {
@@ -273,6 +303,7 @@ fn command(
     selected: &RunRecord,
     request: &ApplyCommandRequest,
     response: &mut ApplyCommandResponse,
+    observe: impl FnOnce(&RunRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     validate_apply_source(selected, &request.session)?;
     context.check(selected)?;
@@ -300,15 +331,8 @@ fn command(
         .clone()
         .context("this Session has no OverlayFS workspace")?;
     let rootstage = overlay.target == Path::new("/");
-    if let Some(scope) = &record.project_apply_scope
-        && rootstage
-    {
-        scope.validate()?;
-    }
+    check_comparison_roots(&record, &overlay)?;
     let target_scope = record.project_apply_scope.as_ref().filter(|_| !rootstage);
-    if let Some(scope) = target_scope {
-        scope.validate_target(&overlay.target)?;
-    }
     let boundary = if rootstage && !request.rootfs {
         ensure!(
             record.completion_protocol.is_some(),
@@ -341,11 +365,7 @@ fn command(
                     .is_none_or(|p| p == &overlay.target || p.starts_with(&base))),
         "composed read-only layers cannot be applied"
     );
-    let lowers = if record.overlay_lowers.is_empty() {
-        vec![overlay.target.clone()]
-    } else {
-        record.overlay_lowers.clone()
-    };
+    let lowers = inventory_lowers(&record, &overlay).to_vec();
 
     let prefix = boundary.as_ref().map(|b| b.overlay_prefix.as_path());
     response.scope.target = Some(
@@ -366,13 +386,19 @@ fn command(
         &record,
         &overlay,
         changes,
-        response.scope.target.as_deref(),
-        &boundary,
+        boundary.as_ref(),
+        &core::load_apply_records(&overlay.stage_dir)?,
     )?);
-    ensure!(
-        !core::has_pending_applies(&overlay)?,
-        "pending apply requires explicit reconciliation; preview never recovers or consumes intent"
-    );
+    let (approval, review) = match request.expected_plan.as_deref() {
+        Some(id) if id.starts_with("selection-v1:") => (Some(id), None),
+        id => (None, id),
+    };
+    if let Some(expected) = review {
+        ensure!(
+            Some(expected) == response.plan.as_deref(),
+            "apply plan changed (reviewed source changed); review again before applying"
+        );
+    }
     ensure!(
         overlay.state != OverlayState::Discarded,
         "stage was dropped; changes cannot be recovered"
@@ -394,12 +420,6 @@ fn command(
             })
             .collect(),
     });
-    if let Some(expected) = &request.expected_plan {
-        ensure!(
-            Some(expected) == response.plan.as_ref(),
-            "apply plan changed; inspect the new preview and confirm again"
-        );
-    }
     // An empty picker requests inventory, not Core's implicit selection of all.
     let inventory_only =
         !request.all && selection.paths.is_empty() && selection.includes.is_empty();
@@ -410,8 +430,12 @@ fn command(
             .iter()
             .any(|change| scope_selection.matches(&change.relative_path()))
     {
+        ensure!(
+            approval.is_none(),
+            "apply plan changed (approved selection no longer matches); preview again"
+        );
         set_remaining(response, changes, prefix);
-        response.status = if request.dry_run {
+        response.status = if request.dry_run && selection.paths.is_empty() {
             "ready"
         } else {
             "no_changes"
@@ -453,13 +477,39 @@ fn command(
         .iter()
         .map(|c| relative_change(c, prefix))
         .collect();
+    if approval.is_some()
+        || request.dry_run && (!response.selected.is_empty() || !response.required.is_empty())
+    {
+        let binding = serde_json::to_vec(&(
+            &response.plan,
+            &response.scope,
+            request.all,
+            &request.selection,
+            &response.selected,
+            &response.required,
+        ))?;
+        let id = format!("selection-v1:{}", blake3::hash(&binding).to_hex());
+        ensure!(
+            approval.is_none_or(|expected| expected == id),
+            "apply plan changed (approved selection or inventory changed); preview again before applying"
+        );
+        if request.dry_run {
+            response.approval_id = Some(id);
+        }
+    }
     if request.dry_run {
         response.status = "ready".into();
+        if !response.selected.is_empty() || !response.required.is_empty() {
+            observe(&record, response)?;
+        }
         return Ok(());
     }
     if preview.selected.is_empty() && preview.required.is_empty() {
         response.status = "no_changes".into();
         return Ok(());
+    }
+    if approval.is_none() && !request.rootfs && !selection.paths.is_empty() {
+        check_path_ambiguity(response, &selection.paths, &std::env::current_dir()?)?;
     }
     context.check(&record)?;
     if let Some(scope) = &record.project_apply_scope {
@@ -507,6 +557,46 @@ fn command(
     response.status = "applied".into();
     Ok(())
 }
+// An inventory ID alone does not confirm which of two same-named paths was intended.
+fn check_path_ambiguity(
+    response: &ApplyCommandResponse,
+    paths: &[PathBuf],
+    cwd: &Path,
+) -> anyhow::Result<()> {
+    let target = response
+        .scope
+        .target
+        .as_deref()
+        .context("missing project target")?;
+    let Ok(subdir) = cwd.strip_prefix(target.canonicalize()?) else {
+        return Ok(());
+    };
+    if subdir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    for path in paths {
+        let relative: PathBuf = path
+            .components()
+            .filter(|c| *c != Component::CurDir)
+            .collect();
+        let local = subdir.join(&relative);
+        if response
+            .selected
+            .iter()
+            .any(|c| c.relative_path().starts_with(&relative))
+            && response
+                .candidates
+                .iter()
+                .any(|c| c.relative_path().starts_with(&local))
+        {
+            anyhow::bail!(
+                "ambiguous --path {path:?}: paths are relative to project root {target:?}, not the current directory. Both {relative:?} and {local:?} match staged changes. Preview the intended project-relative path with --dry-run --diff and confirm with --approved, or use --interactive"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn apply_execution_evidence(
     before: &[core::ApplyRecord],
     ledger: Option<&[core::ApplyRecord]>,
@@ -688,31 +778,102 @@ fn map_selection(
         excludes,
     })
 }
+
+pub(super) fn check_comparison_roots(
+    record: &RunRecord,
+    overlay: &pvisor_core::overlay::OverlayRecord,
+) -> anyhow::Result<()> {
+    if let Some(scope) = &record.project_apply_scope {
+        if overlay.target == Path::new("/") {
+            scope.validate()?;
+        } else {
+            scope.validate_target(&overlay.target)?;
+        }
+    }
+    for root in std::iter::once(&overlay.target).chain(&record.overlay_lowers) {
+        std::fs::read_dir(root)
+            .with_context(|| format!("comparison target unavailable: {root:?}; preserve the stage and check the original workspace"))?;
+    }
+    Ok(())
+}
+
+pub(super) fn inventory_lowers<'a>(
+    record: &'a RunRecord,
+    overlay: &'a pvisor_core::overlay::OverlayRecord,
+) -> &'a [PathBuf] {
+    if record.overlay_lowers.is_empty() {
+        std::slice::from_ref(&overlay.target)
+    } else {
+        &record.overlay_lowers
+    }
+}
+
+pub(super) fn review_plan(
+    record: &RunRecord,
+    overlay: &pvisor_core::overlay::OverlayRecord,
+    changes: &[ChangeEntry],
+) -> anyhow::Result<String> {
+    review_plan_with_ledger(
+        record,
+        overlay,
+        changes,
+        &core::load_apply_records(&overlay.stage_dir)?,
+    )
+}
+
+pub(super) fn review_plan_with_ledger(
+    record: &RunRecord,
+    overlay: &pvisor_core::overlay::OverlayRecord,
+    changes: &[ChangeEntry],
+    ledger: &[core::ApplyRecord],
+) -> anyhow::Result<String> {
+    let boundary = if overlay.target == Path::new("/") {
+        record
+            .project_apply_scope
+            .as_ref()
+            .map(ProjectApplyScope::boundary)
+            .transpose()?
+    } else {
+        None
+    };
+    plan_token(record, overlay, changes, boundary.as_ref(), ledger)
+}
+
 fn plan_token(
     record: &RunRecord,
     overlay: &pvisor_core::overlay::OverlayRecord,
     changes: &[ChangeEntry],
-    target: Option<&Path>,
-    boundary: &Option<core::ProjectApplyBoundary>,
+    boundary: Option<&core::ProjectApplyBoundary>,
+    ledger: &[core::ApplyRecord],
 ) -> anyhow::Result<String> {
+    // A partial apply can commit before run.json publishes its new generation.
+    ensure!(
+        ledger
+            .iter()
+            .all(|entry| entry.state == core::ApplyRecordState::Committed),
+        "pending apply requires explicit reconciliation; preview never recovers or consumes intent"
+    );
+    let target = boundary.map_or(&overlay.target, |b| &b.target);
     let mut hash = blake3::Hasher::new();
     hash.update(&serde_json::to_vec(&(
-        record.run_id.clone(),
-        record.execution_id.clone(),
+        &record.session_id,
+        &record.run_id,
+        &record.execution_id,
         record.stage_dir(),
         overlay,
+        &record.overlay_lowers,
+        &record.project_apply_scope,
+        ledger.last().map(|entry| &entry.apply_id),
         target,
         boundary,
         changes,
     ))?);
-    if let Some(target) = target {
-        let metadata = std::fs::symlink_metadata(target)?;
-        hash.update(&serde_json::to_vec(&(
-            metadata.dev(),
-            metadata.ino(),
-            metadata.mode(),
-        ))?);
-    }
+    let metadata = std::fs::symlink_metadata(target)?;
+    hash.update(&serde_json::to_vec(&(
+        metadata.dev(),
+        metadata.ino(),
+        metadata.mode(),
+    ))?);
     for change in changes {
         let path = overlay.upper.path().join(change.relative_path());
         match std::fs::symlink_metadata(&path) {
@@ -733,10 +894,30 @@ fn plan_token(
                         .read(true)
                         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                         .open(&path)?;
-                    std::io::copy(&mut file, &mut hash)?;
+                    let opened = file.metadata()?;
+                    ensure!(
+                        opened.is_file()
+                            && opened.dev() == metadata.dev()
+                            && opened.ino() == metadata.ino(),
+                        "staged file replaced while reading the apply plan"
+                    );
+                    use std::io::Read;
+                    let copied = std::io::copy(&mut (&mut file).take(metadata.len()), &mut hash)?;
+                    let after = file.metadata()?;
+                    ensure!(
+                        copied == metadata.len()
+                            && after.len() == copied
+                            && (after.ctime(), after.ctime_nsec())
+                                == (metadata.ctime(), metadata.ctime_nsec()),
+                        "staged file changed while reading the apply plan"
+                    );
+                } else if metadata.is_symlink() {
+                    use std::os::unix::ffi::OsStrExt;
+                    let link = std::fs::read_link(path)?;
+                    hash.update(&serde_json::to_vec(link.as_os_str().as_bytes())?);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && change.new_type.is_none() => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -1587,6 +1768,56 @@ mod tests {
     }
 
     #[test]
+    fn preview_observation_holds_the_stage_and_refuses_stale_or_effectful_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let record = ordinary_workspace(root.path());
+        fs::write(record.stage_dir().join("upper/proposal"), b"new").unwrap();
+        let context = ServiceContext::default();
+        let mut observed = None;
+        let preview = SessionService::observe_apply_preview(
+            &context,
+            request(&record, true),
+            |current, response| {
+                assert_eq!(current.execution_id, record.execution_id);
+                assert_eq!(response.selected[0].relative_path(), Path::new("proposal"));
+                assert!(
+                    crate::runtime::SessionDirectoryLock::acquire(current, "contender").is_err()
+                );
+                observed = response.plan.clone();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(observed.is_some());
+        assert_eq!(observed, preview.plan);
+        assert!(crate::runtime::SessionDirectoryLock::observe_existing(&record).is_ok());
+        let mut stale = request(&record, true);
+        stale.expected_plan = Some("stale".into());
+        let blocked = SessionService::observe_apply_preview(&context, stale, |_, _| {
+            panic!("stale plan observed")
+        })
+        .unwrap();
+        assert_eq!(blocked.status, "blocked");
+        assert!(
+            SessionService::observe_apply_preview(
+                &context,
+                request(&record, false),
+                |_, _| panic!("mutation observed")
+            )
+            .is_err()
+        );
+        assert!(!root.path().join("target/proposal").exists());
+        let failed =
+            SessionService::observe_apply_preview(&context, request(&record, true), |_, _| {
+                anyhow::bail!("could not collect preview")
+            })
+            .unwrap();
+        assert_eq!(failed.status, "blocked");
+        assert!(failed.execution.is_none());
+        assert!(!record.stage_dir().join("apply-ledger.json").exists());
+    }
+
+    #[test]
     fn changed_plan_requires_confirmation_and_invalid_selections_do_not_execute() {
         let root = tempfile::tempdir().unwrap();
         let record = fixture(root.path());
@@ -1685,11 +1916,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ordinary_workspace_preview_and_execute_use_recorded_target_contract() {
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("target");
-        let stage = root.path().join("stage");
+    fn ordinary_workspace(root: &Path) -> RunRecord {
+        let target = root.join("target");
+        let stage = root.join("stage");
         for path in [
             &target,
             &stage,
@@ -1709,6 +1938,20 @@ mod tests {
                 "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
                 "stage_dir":stage,"merged_dir":stage.join("merged"),"state":"staged","auto_apply":false}
         })).unwrap();
+        record.write().unwrap();
+        // Legacy fixture predates launch-time observer initialization. Seed locks
+        // through its real mutating APIs before taking the read-only snapshot.
+        drop(crate::runtime::SessionDirectoryLock::acquire(&record, "legacy-fixture").unwrap());
+        drop(crate::runtime::registry::RunLease::acquire(&stage).unwrap());
+        record
+    }
+
+    #[test]
+    fn ordinary_workspace_preview_and_execute_use_recorded_target_contract() {
+        let root = tempfile::tempdir().unwrap();
+        let record = ordinary_workspace(root.path());
+        let target = root.path().join("target");
+        let stage = record.stage_dir();
         let core = pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
             vec![target.clone()],
             stage.join("upper"),
@@ -1719,11 +1962,6 @@ mod tests {
         .unwrap();
         fs::write(core.copy_up(Path::new("a")).unwrap(), b"new").unwrap();
         drop(core);
-        record.write().unwrap();
-        // Legacy fixture predates launch-time observer initialization. Seed locks
-        // through its real mutating APIs before taking the read-only snapshot.
-        drop(crate::runtime::SessionDirectoryLock::acquire(&record, "legacy-fixture").unwrap());
-        drop(crate::runtime::registry::RunLease::acquire(&stage).unwrap());
         // The request contract has no target override; both phases use this owning target.
         let declaration = include_str!("apply_command.rs")
             .split("pub struct ApplyCommandRequest {")
@@ -1794,7 +2032,7 @@ mod tests {
         unmatched.all = false;
         unmatched.selection.paths = vec!["not-staged".into()];
         let response = run(unmatched);
-        assert_eq!(response.status, "ready", "{:?}", response.blockers);
+        assert_eq!(response.status, "no_changes", "{:?}", response.blockers);
         assert!(response.selected.is_empty() && response.required.is_empty());
         assert_eq!(response.remaining.in_scope, Some(2));
         assert!(

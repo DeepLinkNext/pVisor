@@ -18,7 +18,10 @@ use crate::{
     prelude::*,
     process::{
         JobControl, Terminal, broadcast_signal_async,
-        signal::{PollHandle, Pollable, Pollee, Poller, constants::SIGWINCH},
+        signal::{
+            PollHandle, Pollable, Pollee, Poller, constants::SIGWINCH,
+            signals::kernel::KernelSignal,
+        },
     },
     util::{MultiWrite, ioctl::RawIoctl},
 };
@@ -291,15 +294,17 @@ impl<D: TtyDriver> Tty<D> {
     ) {
         let mut ldisc = self.ldisc.lock();
         // Drivers currently hand off output synchronously, so drain has no queue to wait for.
-        if matches!(action, TermiosAction::Flush) {
+        let input_flushed = matches!(action, TermiosAction::Flush);
+        if input_flushed {
             ldisc.drain_input();
         }
         let speeds = speeds
             .unwrap_or_else(|| CTermiosSpeeds::from_termios(&termios, *ldisc.termios().speeds()));
-        self.driver().on_termios_change(ldisc.termios(), &termios);
+        self.driver()
+            .on_termios_change(ldisc.termios(), &termios, input_flushed);
         ldisc.set_termios(CTermios2::new(termios, speeds));
         drop(ldisc);
-        if matches!(action, TermiosAction::Flush) {
+        if input_flushed {
             self.driver.notify_input();
         }
         self.pollee.notify(IoEvents::IN | IoEvents::RDNORM);
@@ -355,7 +360,7 @@ impl<D: TtyDriver> Tty<D> {
 
                 let changed = self.ldisc.lock().set_window_size(winsize);
                 if changed && let Some(foreground) = self.job_control.foreground() {
-                    broadcast_signal_async(Arc::downgrade(&foreground), SIGWINCH);
+                    foreground.broadcast_signal(KernelSignal::new(SIGWINCH));
                 }
             }
             cmd @ GetNumBytesToRead => {

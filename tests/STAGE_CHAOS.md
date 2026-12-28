@@ -1,6 +1,6 @@
 # Bounded seeded native stage correctness driver
 
-`stage_chaos.py` drives **real native Linux/KVM** stage/apply/drop commands. It
+`stage_chaos.py` drives **real native Linux/KVM** `run @root`, `apply` and `drop` commands. It
 never creates a synthetic ledger, fake stage, product failpoint or approved
 snapshot. It checks stage correctness under bounded fault injection.
 
@@ -106,13 +106,23 @@ stop a longer run, but remains visibly incomplete in its final exit/summary.
     Prepared apply ID and verifying an owned PID/starttime does pidfd SIGKILL
     count as **injected**. Otherwise it is **miss**, never fault pass. Preserve
     the gate records, final Prepared/TargetApplied/Committed ledger, target and
-    upper snapshots and logs. Pending preview/drop must refuse without changing
-    ledger/target; Prepared must retain upper payloads. Multi-file target state
+    upper snapshots and logs. Pending preview, real apply retry and drop must
+    identify the pending intent and refuse without changing ledger/upper/target;
+    Prepared must retain upper payloads. Multi-file target state
     may be partially published: each named file must be complete old/new, not an
     invented all-or-none batch oracle. The product's private `.pvisor-apply-*`
     publication debris is recorded, not blindly deleted. A kill can race past
-    the gate to Committed: then all payloads must agree with Committed, and no
-    pending/recovery coverage is claimed. No automatic recovery apply is run.
+    the gate to Committed: this is an injected signal but a **miss** for recovery
+    coverage. TargetApplied and Committed both require every new payload.
+
+For an opt-in two-batch check, use the same command with
+`--seconds 60 --rounds 1 --scenario kill_after_partial`. This is outside the
+default cycle. The guest also adds `accepted.txt`. A real selective apply must
+publish only that file and confirm one commit before the 64-file fault begins.
+The driver checks the prior record and accepted file (including inode and
+timestamps), the distinct gated apply ID and exact remaining batch paths.
+Neither scenario repairs a pending stage. Exit 2 means the requested recovery
+window was not established, even if SIGKILL was delivered.
 
 All JSON previews recursively snapshot the whole project/stage including file
 hash, mode, UID/GID, device/inode, mtime and ctime; atime is ignored. Text

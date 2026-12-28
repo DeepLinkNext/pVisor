@@ -1,26 +1,30 @@
 ---
-description: Run Claude Code, Codex CLI, or any script as a pVisor Session with workspace staging, network policy, and a recorded Run Bundle.
+description: Choose a VM for agent tools, delegate individual commands or run a local CLI agent with explicit credentials and network access.
 ---
 
 # Connect your agent
 
-After the [offline staging demo](../../start/first-run.md#agent-style), connect an agent installed on your machine or in your image. The [Claude Code repair task](claude-code.md#repair-task) covers project setup through accepting the results.
+An agent can stay in your IDE while its tests run in a separate VM. Decide which process needs isolation before passing credentials to it:
 
-To start independent staged tasks from an existing conversation, install the [Pi, DSH and Codex task plugins](plugins.md). They retain native pVisor result handoff without overriding built-in Agent tools; the whole-process launch below remains separate.
+- **Tools in an OCI image:** [run the test command inside a container](../../start/first-run.md#docker-style). Mount only its inputs. On Linux, [use `:stage`](../../start/first-run.md#docker-stage) when a tool should edit files without writing directly to the project. For parallel jobs, [give each attempt its own workspace](../parallel-agents.md).
+
+- **Local script, strictly offline:** use [Linux `run @host`](../../start/first-run.md#agent-style) or keep `--overlaynet-deny-all` in the [native script example](custom-scripts.md). `--safe` alone can grant network access even to a shell.
+- **Existing IDE or agent conversation:** delegate individual commands to pVisor, or use the [Pi, DSH and Codex task plugins](plugins.md). Only delegated tasks run under pVisor; the IDE and built-in tools keep their own permissions.
+- **Whole CLI agent using a remote model API:** `@host` cannot reach it. The [Claude Code example](claude-code.md#repair-task) and steps below use native `spawn --safe` on Linux. Its selective proxy cannot block direct sockets. For mandatory destination limits, use a [prepared VM](../executors/vm.md) with [OverlayNet](../policies/network.md).
 
 <div class="pv-guide-steps" markdown="1">
 
 1. ### Check the agent and authentication {#prepare-agent}
 
-    Check the command in the terminal where you will launch the Session, for example Claude Code:
+    Check the command in the terminal where you will launch the task, for example Claude Code:
 
     ```bash title="Shell"
     command -v claude
     ```
 
-    Expect an executable path. Host execution needs the command installed locally. VM or OCI execution needs it installed in the image; the host installation does not automatically carry over.
+    Expect a local executable path. For an image-based VM, install the agent in the image instead.
 
-    Choose model authentication with the [Claude Code](claude-code.md) or [Codex CLI](codex.md) guide. For API keys, set the variable in the current terminal using your existing credential manager and pass it explicitly. Keep real keys out of project files and example commands. HOME isolation may hide host login state; check that the agent can authenticate in the Session.
+    Choose model authentication with the [Claude Code](claude-code.md) or [Codex CLI](codex.md) guide. For API keys, set the variable in the current terminal using your existing credential manager and pass it explicitly. Keep real keys out of project files and example commands. HOME isolation may hide host login state; check that the agent can authenticate in the task.
 
 1. ### Launch from the project directory {#launch-agent}
 
@@ -30,7 +34,7 @@ To start independent staged tasks from an existing conversation, install the [Pi
     pvisor spawn --safe --pass-env ANTHROPIC_API_KEY -- claude
     ```
 
-    Specify the goal, allowed file scope, and required tests. Wait for the agent to finish and exit back to the launching terminal. For model connectivity or dependency-download failures, check destinations and credentials against the network table below. Retain errors and Session records before changing configuration and retrying.
+    Specify the goal, allowed file scope, and required tests. Wait for the agent to finish and exit back to the launching terminal. For model connectivity or dependency-download failures, check destinations and credentials against the network table below. Retain errors and task records before changing configuration and retrying.
 
 1. ### Review and accept results {#accept-results}
 
@@ -49,9 +53,11 @@ Retain the agent's own approval settings and decide from actual tool prompts. pV
 
 ## Files, credentials, and networking {#controls}
 
-`--safe` keeps workspace changes staged for review before apply and denies access to `.ssh`, `.gnupg` and private-key files within the view. HOME uses a separate private stage; writes are discarded after execution and do not enter the workspace Run Bundle, so do not depend on them to persist login state. See [credentials and environment](../policies/credentials.md) for platform-specific HOME and credential handling.
+- **Writes:** Plain host `spawn` writes through by default. Linux host `spawn --safe` stages workspace changes. Discarding them cannot reverse a push, API request or charge.
+- **Reads:** In the staged view, `--safe` denies `.ssh`, `.gnupg` and names such as `id_rsa`. For `.env`, `*.pem` and `*.key`, the default is `warn`: it reports the path but allows access. Remove secrets or set [deny rules](../policies/files.md) before launch. `--no-agent-defaults` skips personal agent configuration and presets; even on [`@root`](../../reference/cli.md#run-host-tools), where it is the default, it does not hide files.
+- **Credentials:** Linux host `--safe` discards private HOME changes at exit. Pass only required variables with `--pass-env NAME` or let Gateway hold the key. See [credentials and environment](../policies/credentials.md).
 
-Network presets match the executable filename and allow its model API destinations on HTTPS port 443; other destinations are denied. Deliver credentials explicitly with `--pass-env NAME` or let Gateway hold them.
+**Network:** Without Gateway routes or overrides, `spawn --safe` requests these HTTPS destinations (port 443) by **direct executable name**. A wrapper matches its own name, not the agent inside it. Allowing a host also permits non-inference requests to that host.
 
 | Agent | Executable | `--safe` default allowlist | Guide |
 | --- | --- | --- | --- |
@@ -63,7 +69,7 @@ Network presets match the executable filename and allow its model API destinatio
 | OpenCode | `opencode` | No preset; needs `--overlaynet-allow` | See "Agents without presets" below |
 | Any script | Any | None; `bash`, `sh`, `zsh`, `fish` reuse the Codex destinations | [Any script](custom-scripts.md) |
 
-Unknown commands deny outbound access. `--overlaynet-allow HOST:PORT` grants it explicitly and replaces preset lists. Matching uses the **direct executable filename**; shell wrappers do not trigger agent-specific adaptation.
+Unrecognized names get no preset grants. `--overlaynet-allow HOST:PORT` replaces the preset list.
 
 ## Agents without presets {#custom-agent}
 
@@ -81,4 +87,4 @@ Logins, other providers and dependency downloads each need their own allowed des
 After a run, check the installed controls and observations in the Run Bundle. Supported agent version ranges are not systematically tested; see [end-to-end tasks](../../benchmarks/agent-tasks.md).
 
 !!! note "Experimental integrations"
-    The aider, Gemini CLI, and OpenCode integrations use only existing pVisor options and stay experimental until a pinned-version regression exists. The Linux host selective proxy is cooperative; use a prepared VM when you need enforcement.
+    The aider, Gemini CLI, and OpenCode integrations use only existing pVisor options and stay experimental until a pinned-version regression exists.

@@ -469,9 +469,28 @@ fn implicit_session_selection_does_not_follow_a_rebound_workspace_path() {
     assert_eq!(status["run"]["run_id"], id);
     let review = f.run(&["review", stage.to_str().unwrap(), "--diff"]);
     assert!(review.status.success(), "{review:?}");
-    assert!(String::from_utf8_lossy(&review.stdout).contains("Added candidate"));
+    let text = String::from_utf8_lossy(&review.stdout);
+    assert!(text.contains("REVIEW INCOMPLETE"), "{text}");
+    assert!(
+        !text.contains("Added candidate") && !text.contains("+staged"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(stage.join("upper/candidate")).unwrap(),
+        b"staged\n"
+    );
     assert!(!sibling.join("candidate").exists());
     assert!(!moved.join("candidate").exists());
+
+    std::fs::remove_file(&f.workspace).unwrap();
+    std::fs::rename(&moved, &f.workspace).unwrap();
+    let restored = f.run(&["review", stage.to_str().unwrap(), "--diff"]);
+    assert!(restored.status.success(), "{restored:?}");
+    let text = String::from_utf8_lossy(&restored.stdout);
+    assert!(
+        text.contains("Added candidate") && text.contains("+staged"),
+        "{text}"
+    );
 }
 
 #[test]

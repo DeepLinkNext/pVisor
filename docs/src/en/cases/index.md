@@ -1,10 +1,10 @@
 # Learn pVisor through tasks
 
-Start with a trusted script, then stage files, inspect execution evidence, save proposals, and explore branches before setting boundaries for untrusted work. Each chapter explains when to use a capability, which command to run, and what result to expect.
+For everyday container commands, start with [an OCI image in a VM](../start/first-run.md#docker-style). This learning path covers native tasks: run a trusted script, stage files, inspect execution evidence and explore branches. Ordinary host `spawn` writes directly unless you request staging.
 
 | Order | Your question | Commands | Executable cases |
 |---|---|---|---|
-| [1. First Session](01-first-session.md) | How do I record scripts, failures, and deadlines? | `run`, `status`, `--config` | S-USE-001–004 |
+| [1. First task](01-first-session.md) | How do I record scripts, failures, and deadlines? | `spawn`, `status`, `--config` | S-USE-001–004 |
 | [2. Review and decide](02-review-and-decide.md) | What did the Agent change, and what should I accept? | `review`, `inspect --files`, `apply`, `drop`, `kill --session` | S-USE-005–008 |
 | [3. Save and branch](03-checkpoint-and-fork.md) | How do I retain a proposal and compare independent executions? | `checkpoint create/list/show`, `fork` | S-USE-009–011 |
 | [4. Set boundaries](04-boundaries.md) | How do I restrict file access and network connections? | `--safe`, `--access`, `--overlaynet-deny-all` | S-USE-012–014 |
@@ -36,10 +36,10 @@ This stages workspace files while host file access remains ambient. Before runni
 | Route real model requests and capture trajectories | `pvisor spawn --gateway-mode capture --gateway-route ...` | [Capture guide](../guides/capture.md) and the local mock-request test in `mise run examples -- 04-gateway-llm-control` |
 | Prepare restoration from native Agent history | `pvisor replay`, dispatched to adjacent `pvisor-replay` | [Chapter 5](05-tools-and-restoration.md), [replay guide](../guides/replay.md) |
 | Select an OCI container or VM executor | `pvisor spawn --executor container` / `--executor vm` | [Containers](../guides/executors/container.md), [VMs](../guides/executors/vm.md); requires a runtime/rootfs |
-| Save CPU, RAM, devices, and the complete file tree | Native VM execution checkpoints / snapshot storage SDK | [Execution-checkpoint contract](../reference/cli.md#full-vm-execution-checkpoints); requires a compatible owned-rootfs, no-network Session; not a daemon capability |
-| Manage OCI file caching or a shared cold-page pool | `pvisor daemon serve --cache` / `pvisor daemon serve --sandbox --memory-pool` | [Shared image cache](../reference/shared-image-cache.md), [daemon pool](../guides/daemon/index.md#memory-pool) |
+| Save CPU, RAM, devices, and the complete file tree | Native VM execution checkpoints / snapshot storage SDK | [Execution-checkpoint contract](../reference/cli.md#full-vm-execution-checkpoints); requires a compatible owned-rootfs, no-network task; not a daemon capability |
+| Manage OCI file caching or a shared cold-page pool | `pvisor daemon start --cache-server` / `pvisor daemon start --sandbox-server --memory-pool` | [Shared image cache](../reference/shared-image-cache.md), [daemon pool](../guides/daemon/index.md#memory-pool) |
 
-Gateway capture requires a build with the gateway feature; wheels and `mise run build -- release` include it. Core Session commands work without companion binaries; `pvisor --help` lists installed optional commands in their object group. Full VM snapshots require KVM or Apple Silicon Hypervisor and a working FUSE backend. Ordinary VM Sessions support execution checkpoints with a compatible owned-rootfs, no-network profile; `status --json` reports capability and blockers.
+Gateway capture requires a build with the gateway feature; wheels and `mise run build -- release` include it. Core task commands work without companion binaries; `pvisor --help` lists installed optional commands in their object group. Full VM snapshots require KVM or Apple Silicon Hypervisor and a working FUSE backend. Ordinary VM tasks support execution checkpoints with a compatible owned-rootfs, no-network profile; `status --json` reports capability and blockers.
 
 ## Execute the documentation
 
@@ -53,7 +53,7 @@ mise run cases -- --suite use --case S-USE-005,S-USE-007 --keep
 mise run cases -- --suite use --output target/pvisor-learning-report.json
 ```
 
-`mise run cases -- --suite use` builds the release product and companions, then executes all 16 cases in isolated temporary workspaces, HOME, XDG and Session data directories. Linux CI checks FUSE and user/mount/network namespaces first. Missing prerequisites fail the gate rather than count as success. Native Scrut JSON goes to `target/pvisor-learning-report.json`; failures retain their workspaces and `--keep` also retains successful ones. The task selects IDs by filename and requires the native report's source-file set to match the selection exactly. Empty reports, missing or duplicate results, SKIP, XFAIL and other non-PASS outcomes cannot pass the USE gate. Valid selection clears the old report before atomically publishing fresh results. Feature selection such as `--feature stage` includes that feature's scenarios across historical domains.
+`mise run cases -- --suite use` builds the release product and companions, then executes all 16 cases in isolated temporary workspaces, HOME, XDG and task data directories. Linux CI checks FUSE and user/mount/network namespaces first. Missing prerequisites fail the gate rather than count as success. Native Scrut JSON goes to `target/pvisor-learning-report.json`; failures retain their workspaces and `--keep` also retains successful ones. The task selects IDs by filename and requires the native report's source-file set to match the selection exactly. Empty reports, missing or duplicate results, SKIP, XFAIL and other non-PASS outcomes cannot pass the USE gate. Valid selection clears the old report before atomically publishing fresh results. Feature selection such as `--feature stage` includes that feature's scenarios across historical domains.
 
 These specifications and fixtures still await human semantic review; passing Scrut does not approve them. Historical ledgers remain unchanged. Scrut has no native digest-review mechanism, and maintainers have not yet decided the review policy. `--require-reviewed` therefore explicitly refuses execution rather than silently bypassing the gate. Tests do not write approval records.
 
@@ -63,6 +63,6 @@ The full execution gate currently targets Linux. On macOS, select applicable cas
 
 ## Preparation and assertion functions
 
-The product fixture creates separate `CASE_ROOT`, `WS`, HOME, XDG and Session data directories for every scenario. Checks run in a fresh `bash -euo pipefail` and do not inherit a preceding Scrut check's shell state. `--subject-bin` selects an existing product binary. When running Scrut directly, set `SUBJECT_BIN` to its absolute path; USE scenarios otherwise resolve `pvisor` through PATH.
+The product fixture creates separate `CASE_ROOT`, `WS`, HOME, XDG and task data directories for every scenario. Checks run in a fresh `bash -euo pipefail` and do not inherit a preceding Scrut check's shell state. `--subject-bin` selects an existing product binary. When running Scrut directly, set `SUBJECT_BIN` to its absolute path; USE scenarios otherwise resolve `pvisor` through PATH.
 
 Preparation and assertion source: [fixtures/use.bash](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/fixtures/use.bash).

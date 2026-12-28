@@ -27,6 +27,9 @@ const META_FILENAME: &str = "overlay.json";
 const APPLY_LEDGER_FILENAME: &str = "apply-ledger.json";
 const APPLY_LEDGER_SCHEMA_VERSION: u32 = 2;
 const PROJECT_APPLY_SCHEMA_VERSION: u32 = 3;
+#[cfg(test)]
+#[path = "../../../tests/crash_process.rs"]
+mod crash_process;
 use crate::core::OPAQUE_XATTRS;
 use crate::{OPAQUE_NAME as OPAQUE_WHITEOUT, WHITEOUT_PREFIX};
 
@@ -414,7 +417,7 @@ pub fn overlay_status(record: &OverlayRecord) -> Result<OverlayStatus, OverlayEr
     let mut changed = 0usize;
     let mut whiteouts = 0usize;
     let mut sample = Vec::new();
-    if upper_dir.is_dir() {
+    if record.state != OverlayState::Discarded && upper_dir.is_dir() {
         walk_upper(upper_dir, upper_dir, &mut |rel, is_wh| {
             if is_wh {
                 whiteouts += 1;
@@ -440,6 +443,9 @@ pub fn overlay_changes(
     record: &OverlayRecord,
     lower_dirs: &[PathBuf],
 ) -> Result<Vec<ChangeEntry>, OverlayError> {
+    if record.state == OverlayState::Discarded {
+        return Ok(Vec::new());
+    }
     let inventory = upper_inventory(record.upper.path())?;
     overlay_changes_from_inventory(record, lower_dirs, &inventory)
 }
@@ -1049,6 +1055,7 @@ fn apply_overlay_selected_locked(
     }
     let target_kind = target_kind.map_or_else(|| ApplyTargetKind::resolve(record), Ok)?;
     let _target_lock = TargetApplyLock::acquire(&record.target)?;
+    reconcile_locked(record)?;
     check_target(&record.target)?;
     recover_pending_applies_for_target(record, lower_dirs, target_kind)?;
     match record.state {
@@ -1097,6 +1104,8 @@ fn apply_overlay_selected_locked(
             },
         )?;
         *confirmed = Some(ApplyRecordState::Prepared);
+        #[cfg(test)]
+        crash_process::interrupt("prepared");
         apply_prepared_target(
             record,
             &plan.selected_paths,
@@ -1110,10 +1119,14 @@ fn apply_overlay_selected_locked(
             },
         )?;
         mark_apply_target_applied(record, &apply_id)?;
+        #[cfg(test)]
+        crash_process::interrupt("target-applied");
         *confirmed = Some(ApplyRecordState::TargetApplied);
         let remaining = complete_target_applied(record, lower_dirs, &plan.selected_paths)?;
         consume_applied_preimages(record, &plan.selected_paths, &plan.selected)?;
         mark_apply_committed(record, &apply_id, remaining.len())?;
+        #[cfg(test)]
+        crash_process::interrupt("committed");
         *confirmed = Some(ApplyRecordState::Committed);
         cleanup_apply_backups(record, &apply_id, target_kind)?;
         Ok(ApplyOutcome {
@@ -1134,7 +1147,7 @@ pub fn recover_pending_applies(
     reconcile_terminal_overlay(record)?;
     crate::stage::require_sealed(&record.stage_dir.join("preimages"))?;
     let _target_lock = TargetApplyLock::acquire(&record.target)?;
-    reconcile_terminal_overlay(record)?;
+    reconcile_locked(record)?;
     recover_pending_applies_locked(record, lower_dirs)
 }
 
@@ -1649,6 +1662,7 @@ fn apply_project_selected(
     // pending system-root work. Use explicit global recovery first.
     reconcile_terminal_overlay(record)?;
     let _lock = TargetApplyLock::acquire(&record.target)?;
+    reconcile_locked(record)?;
     let (target, plan, preimages) = prepare_project_apply(record, lowers, selection, boundary)?;
     let apply = ApplyRecord {
         schema_version: PROJECT_APPLY_SCHEMA_VERSION,
@@ -2924,20 +2938,62 @@ pub fn reconcile_terminal_overlay(record: &mut OverlayRecord) -> Result<bool, Ov
         return Ok(false);
     }
     let published = load_overlay_record(&record.stage_dir)?;
-    if published.id == record.id
-        && published.generation == record.generation
-        && published.stage_dir == record.stage_dir
-        && published.upper.upper_dir == record.upper.upper_dir
-        && published.upper.work_dir == record.upper.work_dir
-        && matches!(
-            published.state,
-            OverlayState::Applied | OverlayState::Discarded
-        )
-    {
+    if same_backing(&published, record) && terminal_for_generation(&published, record) {
         *record = published;
         return Ok(true);
     }
     Ok(false)
+}
+
+fn same_backing(a: &OverlayRecord, b: &OverlayRecord) -> bool {
+    a.id == b.id && a.stage_dir == b.stage_dir && a.upper == b.upper
+}
+
+fn terminal_for_generation(published: &OverlayRecord, record: &OverlayRecord) -> bool {
+    published.generation == record.generation
+        && matches!(
+            published.state,
+            OverlayState::Applied | OverlayState::Discarded
+        )
+}
+
+// Observers ignore unrelated publications. A writer holding the target lock
+// must instead refuse a replaced backing or a newer workspace generation.
+fn reconcile_locked(record: &mut OverlayRecord) -> Result<(), OverlayError> {
+    if !overlay_meta_path(&record.stage_dir).try_exists()? {
+        if record.state == OverlayState::Discarded {
+            return Err(OverlayError::InvalidState(
+                "missing discard decision".into(),
+            ));
+        }
+        return Ok(());
+    }
+    let published = load_overlay_record(&record.stage_dir)?;
+    if !same_backing(&published, record)
+        || published.target != record.target
+        || published.generation > record.generation
+    {
+        return Err(OverlayError::InvalidState(
+            "source no longer owns this workspace".into(),
+        ));
+    }
+    if record.state == OverlayState::Discarded {
+        // The runtime advances its generation once after core publication.
+        if published.state != OverlayState::Discarded
+            || published.merged_dir != record.merged_dir
+            || (published.generation != record.generation
+                && published.generation.checked_add(1) != Some(record.generation))
+        {
+            return Err(OverlayError::InvalidState(
+                "discarded workspace no longer matches its publication".into(),
+            ));
+        }
+    } else if terminal_for_generation(&published, record)
+        && matches!(record.state, OverlayState::Active | OverlayState::Staged)
+    {
+        *record = published;
+    }
+    Ok(())
 }
 
 /// Merge the complete staging upper onto `target`.
@@ -2951,38 +3007,52 @@ pub fn apply_overlay(record: &mut OverlayRecord) -> Result<(), OverlayError> {
     apply_overlay_selected(record, &lower_dirs, &ApplySelection::default()).map(|_| ())
 }
 
-/// Drop staging upper (and optionally the whole stage dir contents except meta).
+/// Publish the discard decision before removing staging data. After publication
+/// a cleanup error is retryable, but the discarded files cannot be applied.
 pub fn discard_overlay(record: &mut OverlayRecord) -> Result<(), OverlayError> {
-    reconcile_terminal_overlay(record)?;
     let _target_lock = TargetApplyLock::acquire(&record.target)?;
-    reconcile_terminal_overlay(record)?;
-    if load_apply_records(&record.stage_dir)?
-        .iter()
-        .any(|apply| apply.state != ApplyRecordState::Committed)
-    {
+    reconcile_locked(record)?;
+    if has_pending_applies(record)? {
         return Err(OverlayError::InvalidState(
             "pending apply must be recovered before dropping its staging data".into(),
         ));
     }
     match record.state {
-        OverlayState::Discarded => return Ok(()),
+        OverlayState::Discarded => {
+            // A prior atomic rename may have succeeded but failed directory sync.
+            File::open(&record.stage_dir)?.sync_all()?;
+        }
         OverlayState::Applied => {
             return Err(OverlayError::InvalidState(format!(
                 "overlay {} was already applied; drop cannot undo applied changes",
                 record.id
             )));
         }
-        OverlayState::Active | OverlayState::Staged => {}
+        OverlayState::Active | OverlayState::Staged => {
+            let mut decision = record.clone();
+            decision.state = OverlayState::Discarded;
+            #[cfg(test)]
+            crash_process::interrupt("drop-before-decision");
+            write_overlay_record(&decision)?;
+            #[cfg(test)]
+            crash_process::interrupt("drop-decided");
+            *record = decision;
+        }
     }
-    cleanup_terminal_overlay_data(record)?;
-    record.state = OverlayState::Discarded;
-    write_overlay_record(record)?;
-    Ok(())
+    cleanup_terminal_overlay_data(record).map_err(|error| {
+        OverlayError::Persist(format!(
+            "discard committed; retry drop to finish cleanup: {error}"
+        ))
+    })
 }
 
 pub fn cleanup_terminal_overlay_data(record: &OverlayRecord) -> Result<(), OverlayError> {
-    clear_path(&record.upper.upper_dir)?;
-    clear_path(&record.upper.work_dir)?;
+    remove_path(&record.upper.upper_dir)?;
+    #[cfg(test)]
+    crash_process::interrupt("drop-upper");
+    remove_path(&record.upper.work_dir)?;
+    #[cfg(test)]
+    crash_process::interrupt("drop-work");
 
     // Never recursively remove a mountpoint: after a clean teardown this is
     // either absent or an empty placeholder. A non-empty directory is retained
@@ -2997,13 +3067,6 @@ pub fn cleanup_terminal_overlay_data(record: &OverlayRecord) -> Result<(), Overl
                 ) => {}
             Err(error) => return Err(error.into()),
         }
-    }
-    Ok(())
-}
-
-fn clear_path(path: &Path) -> Result<(), OverlayError> {
-    if path_exists(path) {
-        remove_path(path)?;
     }
     Ok(())
 }
@@ -3128,6 +3191,8 @@ fn apply_selected_directory_checked(
                 hard_links,
                 &mut || verify_target(&logical, false),
             )?;
+            #[cfg(test)]
+            crash_process::interrupt("first-target");
         }
     }
     if selected.contains(relative)
@@ -3216,6 +3281,8 @@ fn prune_selected_directory(
             }
         } else if selected.contains(&logical) {
             remove_path(&path)?;
+            #[cfg(test)]
+            crash_process::interrupt("first-prune");
         }
     }
     if let Some((file, modified)) = retained_directory {
@@ -7470,7 +7537,7 @@ mod tests {
 
     // Build a real first-touch journal and durable Prepared intent, but stop
     // before target publication. All backing and recovery writes stay in root.
-    fn interrupted_partial_apply_fixture(root: &Path, compact: bool) -> (OverlayRecord, ApplyPlan) {
+    fn partial_stage(root: &Path, compact: bool) -> OverlayRecord {
         let target = root.join("target");
         let upper = root.join("upper");
         fs::create_dir(&target).unwrap();
@@ -7499,6 +7566,152 @@ mod tests {
             .unwrap();
         }
         drop(core);
+        record
+    }
+
+    #[test]
+    fn process_death_preserves_apply_intent_and_discard_decision() {
+        if let Some(step) = crash_process::child() {
+            let mut record = load_overlay_record(Path::new("stage")).unwrap();
+            let lowers = [record.target.clone()];
+            if step.starts_with("drop-") || step == "retry-drop" {
+                discard_overlay(&mut record).unwrap();
+            } else if step == "recover" {
+                recover_pending_applies(&mut record, &lowers).unwrap();
+            } else {
+                let selection = ApplySelection {
+                    paths: vec!["a".into(), "b".into()],
+                    ..Default::default()
+                };
+                apply_overlay_selected(&mut record, &lowers, &selection).unwrap();
+            }
+            return;
+        }
+
+        for step in [
+            "prepared",
+            "first-target",
+            "target-applied",
+            "first-prune",
+            "committed",
+        ] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let mut record = partial_stage(&root, true);
+            write_overlay_record(&record).unwrap();
+            crash_process::run(&root, step, true);
+            let ledger = load_apply_records(&record.stage_dir).unwrap();
+            assert_eq!(ledger.len(), 1);
+            let state = match step {
+                "prepared" | "first-target" => ApplyRecordState::Prepared,
+                "committed" => ApplyRecordState::Committed,
+                _ => ApplyRecordState::TargetApplied,
+            };
+            assert_eq!(ledger[0].state, state, "{step}");
+            if state != ApplyRecordState::Committed {
+                assert!(discard_overlay(&mut record).is_err());
+            }
+            let selected = ["a", "b"];
+            let published = selected
+                .iter()
+                .filter(|name| {
+                    fs::read(record.target.join(name)).unwrap()
+                        == format!("staged-{name}").as_bytes()
+                })
+                .count();
+            assert_eq!(
+                published,
+                match step {
+                    "prepared" => 0,
+                    "first-target" => 1,
+                    _ => 2,
+                }
+            );
+            let upper = record.upper.path();
+            if step == "first-prune" {
+                assert_eq!(
+                    selected
+                        .iter()
+                        .filter(|name| upper.join(name).exists())
+                        .count(),
+                    1
+                );
+            }
+            // A confirmed target must never be replayed over a subsequent host edit.
+            let a = record.target.join("a");
+            if state != ApplyRecordState::Prepared {
+                fs::write(&a, b"later").unwrap();
+            }
+            for _ in 0..2 {
+                crash_process::run(&root, "recover", false);
+                let committed = load_apply_records(&record.stage_dir).unwrap();
+                assert_eq!(committed.len(), 1);
+                assert_eq!(committed[0].apply_id, ledger[0].apply_id);
+                assert_eq!(committed[0].state, ApplyRecordState::Committed);
+                assert_eq!(
+                    fs::read_to_string(&a).unwrap(),
+                    if state == ApplyRecordState::Prepared {
+                        "staged-a"
+                    } else {
+                        "later"
+                    }
+                );
+                assert_eq!(fs::read(record.target.join("b")).unwrap(), b"staged-b");
+                assert_eq!(fs::read(record.target.join("keep")).unwrap(), b"old-keep");
+                assert_eq!(fs::read(upper.join("keep")).unwrap(), b"staged-keep");
+                assert!(!upper.join("a").exists() && !upper.join("b").exists());
+            }
+        }
+
+        for step in [
+            "drop-before-decision",
+            "drop-decided",
+            "drop-upper",
+            "drop-work",
+        ] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let record = partial_stage(&root, false);
+            write_overlay_record(&record).unwrap();
+            fs::write(record.target.join("accepted"), b"accepted").unwrap();
+            crash_process::run(&root, step, true);
+            let mut current = load_overlay_record(&record.stage_dir).unwrap();
+            if step == "drop-before-decision" {
+                assert_eq!(current.state, OverlayState::Staged);
+                for name in ["a", "b", "keep"] {
+                    assert_eq!(
+                        fs::read_to_string(current.upper.path().join(name)).unwrap(),
+                        format!("staged-{name}")
+                    );
+                }
+            } else {
+                assert_eq!(current.state, OverlayState::Discarded);
+                assert!(apply_overlay(&mut current).is_err());
+            }
+            assert_eq!(
+                current.upper.path().exists(),
+                matches!(step, "drop-before-decision" | "drop-decided")
+            );
+            assert_eq!(current.upper.work_dir.exists(), step != "drop-work");
+            for _ in 0..2 {
+                crash_process::run(&root, "retry-drop", false);
+                assert_eq!(
+                    load_overlay_record(&record.stage_dir).unwrap().state,
+                    OverlayState::Discarded
+                );
+                assert!(!current.upper.path().exists() && !current.upper.work_dir.exists());
+                assert_eq!(
+                    fs::read(current.target.join("accepted")).unwrap(),
+                    b"accepted"
+                );
+                assert_eq!(fs::read(current.target.join("a")).unwrap(), b"old-a");
+            }
+        }
+    }
+
+    fn interrupted_partial_apply_fixture(root: &Path, compact: bool) -> (OverlayRecord, ApplyPlan) {
+        let record = partial_stage(root, compact);
+        let target = record.target.clone();
         let selection = ApplySelection {
             paths: vec!["a".into(), "b".into()],
             ..ApplySelection::default()
@@ -8453,6 +8666,70 @@ mod tests {
         };
         let status = overlay_status(&record).unwrap();
         assert_eq!(status.changed_files, 1);
+    }
+
+    #[rstest::rstest]
+    #[case::before_upper(false)]
+    #[case::after_upper(true)]
+    fn interrupted_discard_is_terminal_and_retryable(#[case] after_upper: bool) {
+        let root = tempdir().unwrap();
+        let target = root.path().join("target");
+        let upper = root.path().join("upper");
+        let mut record = late_conflict_record(&target, &upper);
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("kept"), b"accepted").unwrap();
+        // A non-directory parent forces a cleanup failure even as root.
+        let blocker = root.path().join("blocker");
+        fs::write(&blocker, b"blocked").unwrap();
+        if after_upper {
+            record.upper.work_dir = blocker.join("work");
+        } else {
+            record.upper.upper_dir = blocker.join("upper");
+        }
+        if after_upper {
+            fs::create_dir(&upper).unwrap();
+            fs::write(upper.join("pending"), b"data").unwrap();
+        }
+        let mut stale = record.clone();
+        assert!(discard_overlay(&mut record).is_err());
+        let mut reopened = load_overlay_record(&record.stage_dir).unwrap();
+        assert_eq!(reopened.state, OverlayState::Discarded);
+        assert!(!upper.exists());
+        fs::remove_file(&blocker).unwrap();
+        fs::create_dir(&blocker).unwrap();
+        let remaining = if after_upper {
+            &reopened.upper.work_dir
+        } else {
+            &reopened.upper.upper_dir
+        };
+        fs::create_dir(remaining).unwrap();
+        fs::write(remaining.join("pending"), b"data").unwrap();
+        assert!(apply_overlay(&mut stale).is_err());
+        assert_eq!(overlay_status(&reopened).unwrap().changed_files, 0);
+        assert!(overlay_changes(&reopened, &[]).unwrap().is_empty());
+        discard_overlay(&mut reopened).unwrap();
+        assert!(!reopened.upper.upper_dir.exists() && !reopened.upper.work_dir.exists());
+        assert_eq!(fs::read(target.join("kept")).unwrap(), b"accepted");
+        assert!(!target.join("pending").exists());
+    }
+
+    #[test]
+    fn stale_discard_retry_cannot_clean_a_reused_stage() {
+        let root = tempdir().unwrap();
+        let upper = root.path().join("upper");
+        let mut old = late_conflict_record(&root.path().join("target"), &upper);
+        let mut stale = old.clone();
+        discard_overlay(&mut old).unwrap();
+        let mut new = old.clone();
+        new.state = OverlayState::Staged;
+        new.generation += 1;
+        write_overlay_record(&new).unwrap();
+        fs::create_dir(&upper).unwrap();
+        fs::write(upper.join("next"), b"new").unwrap();
+        assert!(discard_overlay(&mut old).is_err());
+        assert!(discard_overlay(&mut stale).is_err());
+        assert!(apply_overlay(&mut stale).is_err());
+        assert_eq!(fs::read(upper.join("next")).unwrap(), b"new");
     }
 
     #[test]

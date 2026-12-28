@@ -69,7 +69,7 @@ pub(super) struct Validated {
     pub(crate) metadata: BTreeMap<String, String>,
     pub(crate) cpu_millis: u64,
     pub(crate) memory_bytes: u64,
-    pub(crate) e2b: Option<crate::daemon::contracts::E2bTemplate>,
+    pub(crate) protocol: crate::daemon::contracts::Protocol,
 }
 
 impl CreateRequest {
@@ -176,7 +176,7 @@ impl CreateRequest {
             metadata: self.metadata,
             cpu_millis,
             memory_bytes,
-            e2b: None,
+            protocol: Default::default(),
         })
     }
 }
@@ -303,83 +303,12 @@ pub(super) struct Record {
     pub(crate) cpu_millis: u64,
     pub(crate) memory_bytes: u64,
     pub(crate) endpoint_token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) e2b: Option<crate::daemon::contracts::E2bTemplate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) claim: Option<ClaimRecord>,
-}
-
-/// Durable Home OFFER identity; every operation checks all four fields.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ClaimIdentity {
-    /// Canonical hyphenated UUID; local sandbox ID is `sb-<claim_id>`.
-    pub(crate) claim_id: String,
-    /// Stable Home node identity.
-    pub(crate) home: String,
-    /// Home task identity.
-    pub(crate) task_id: String,
-    /// Home assignment generation, compared exactly on retries.
-    pub(crate) generation: u64,
-}
-
-/// Executor-side durable launch fence, independent of runtime observations.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) enum ClaimPhase {
-    /// Capacity held; no runtime operation is allowed before Home assignment.
-    Reserved,
-    /// Launch intent committed; create must never be issued again.
-    Launching,
-    /// Launch outcome observed; capacity stays held until confirmed cleanup.
-    Finished,
-    /// Permanent zero-capacity tombstone; this identity cannot launch again.
-    Released,
-}
-
-/// Last durable observation; inspection does not perform runtime I/O.
-#[cfg(test)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct ClaimView {
-    pub(crate) identity: ClaimIdentity,
-    pub(crate) sandbox: Sandbox,
-    pub(crate) phase: ClaimPhase,
-    /// Mutable lifecycle failure or launch uncertainty, not the create result.
-    pub(crate) error: Option<ApiError>,
-    /// Immutable terminal create outcome for Home reporting; None means unresolved.
-    /// Success retains the original public Sandbox (including metadata, which may
-    /// contain caller secrets) even after deletion. Environment is never included.
-    pub(crate) creation_result: Option<Result<Sandbox, ApiError>>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ClaimRecord {
-    pub(crate) identity: ClaimIdentity,
-    pub(crate) phase: ClaimPhase,
-    pub(crate) request_digest: String,
-    pub(crate) timeout: Option<u64>,
-    pub(crate) error: Option<ApiError>,
-    /// Written once on confirmed launch success/failure, never on uncertainty.
-    pub(crate) creation_result: Option<Result<Sandbox, ApiError>>,
-    /// Fixed logical byte reservation, including future result and lifecycle growth.
-    /// Retained on release: tombstones cannot consume another claim's headroom.
-    pub(crate) storage_charge: usize,
-}
-
-impl Record {
-    pub(super) fn holds_capacity(&self) -> bool {
-        !self
-            .claim
-            .as_ref()
-            .is_some_and(|c| c.phase == ClaimPhase::Released)
-    }
-
-    pub(super) fn publicly_visible(&self) -> bool {
-        !self
-            .claim
-            .as_ref()
-            .is_some_and(|c| matches!(c.phase, ClaimPhase::Reserved | ClaimPhase::Released))
-    }
+    #[serde(
+        default,
+        alias = "e2b",
+        skip_serializing_if = "crate::daemon::contracts::Protocol::is_open"
+    )]
+    pub(crate) protocol: crate::daemon::contracts::Protocol,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

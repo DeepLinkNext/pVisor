@@ -53,7 +53,7 @@ Codex marketplace 安装工作流 skill，原生 `codex mcp add` 用当前项目
 }
 ```
 
-该工具调用原生 `pvisor spawn`，使用操作员配置的运行环境、`--safe`、拒绝全部出站网络、捕获 stdio 和执行期限。源码版默认优先 VM，不会未经授权降级到 Host；运行示例前先完成下方环境配置。不加载个人 Agent 预设。期限为 1–600 秒，默认 120 秒。每次 spawn 创建独立 Session，相关编辑/测试放在同一次调用中，或显式 fork 已停止且仍保留的候选；全新的兄弟 spawn 看不到未接收成果。
+该工具调用原生 `pvisor spawn`，使用操作员配置的运行环境、`--safe`、拒绝全部出站网络、捕获 stdio 和执行期限。源码版默认优先 VM，不会未经授权降级到 Host；运行示例前先完成下方环境配置。不加载个人 Agent 预设。期限为 1–600 秒，默认 120 秒。每次 spawn 创建独立任务，相关编辑/测试放在同一次调用中，或显式 fork 已停止且仍保留的候选；全新的兄弟 spawn 看不到未接收成果。
 
 保存返回的绝对 stage selector。插件工具 `pvisor_status`、`pvisor_review`、`pvisor_apply_preview` 与原生 CLI 使用同一个 selector，无需转换插件 ID。不要使用 `last`。失败、取消或未知完成状态仍可能留下候选文件，不自动重试或清理。
 
@@ -97,7 +97,7 @@ cargo vendor --locked --versioned-dirs vendor > vendor-source-config.toml
 }
 ```
 
-每一项是独立的原生 Session。限制为 1–8 个任务、1–4 个并发任务，每项仍有 1–600 秒期限。报告保留名称、精确 selector、有界输出、失败和耗时。`elapsed_order` 按耗时列出已完成任务，不代表正确性排名或受控性能测量。选择前先审查和测试候选结果。未知完成状态不重试，取消后未启动项标为 `not_started`。
+每一项是独立的原生任务。限制为 1–8 个任务、1–4 个并发任务，每项仍有 1–600 秒期限。报告保留名称、精确 selector、有界输出、失败和耗时。`elapsed_order` 按耗时列出已完成任务，不代表正确性排名或受控性能测量。选择前先审查和测试候选结果。未知完成状态不重试，取消后未启动项标为 `not_started`。
 
 操作员也可以将相同 JSON 保存为 `experiments.json`，调用 CLI driver：
 
@@ -110,7 +110,7 @@ npx --yes --package pvisor-agent-plugins@0.1.12 pvisor-agent-fanout \
 
 `pvisor_tasks` 列出当前项目的插件任务、原生生命周期/overlay 状态及 selector。接受 `limit`（1–50，默认 20）和上一页返回的 `next_cursor`。分页是当前观察，不是快照；格式损坏或其他项目的插件记录不列出，新插入任务可能需要重新扫描。
 
-DSH 的 `pvisor_drop_batch` 接受 `{"selectors":["/exact/stage-a","/exact/stage-b"]}`，Pi 的 `/pvisor drop-batch` 使用同样的 JSON。Drop 不再额外询问确认：任何修改前先检查全部 1–50 个显式 selector，执行时再由原生 drop 逐项准入。逐项结果为 `dropped`、`already_applied`、`refused`、`unknown` 或 `not_attempted`，不回滚先前的 drop。对于已结束、全部接收的 Session，只有原生 status 和干净的空 dry-run 确认没有剩余候选或 pending apply 时，才返回成功的 `already_applied` 空操作。这不代表回滚或删除，原生拒绝码保留在 `native_exit_code`。部分 apply、未知/运行中/挂起状态、待恢复操作或无效证据都不会被当成正常空操作。Codex MCP 不提供批量修改工具。
+DSH 的 `pvisor_drop_batch` 接受 `{"selectors":["/exact/stage-a","/exact/stage-b"]}`，Pi 的 `/pvisor drop-batch` 使用同样的 JSON。Drop 不再额外询问确认：任何修改前先检查全部 1–50 个显式 selector，执行时再由原生 drop 逐项准入。逐项结果为 `dropped`、`already_applied`、`refused`、`unknown` 或 `not_attempted`，不回滚先前的 drop。对于已结束、全部接收的任务，只有原生 status 和干净的空 dry-run 确认没有剩余候选或 pending apply 时，才返回成功的 `already_applied` 空操作。这不代表回滚或删除，原生拒绝码保留在 `native_exit_code`。部分 apply、未知/运行中/挂起状态、待恢复操作或无效证据都不会被当成正常空操作。Codex MCP 不提供批量修改工具。
 
 没有空闲 TTL 或递归目录删除来清掉待处理成果。原生 drop 处理候选，插件任务记录仍保留；失败或未知结果可能保留独立的私有 `scratch_home`，不属于项目成果。这不是完整的磁盘空间回收器。
 
@@ -168,9 +168,9 @@ Export 的传输 watchdog 为 120 秒。取消进程或丢失/无效/截断的�
 
 保存任务 selector 不会重定向 Agent 的内置 Shell、读取或补丁工具。当前任务插件尚未提供持久的逐 Agent 绑定。
 
-需要一个持续交互的暂存 Agent 进程时，将整个 Agent 启动在原生 Session 内，让其工具在内部工作，参照[整个 Codex 托管启动](codex.md#run-codex)。显式设置认证和网络策略，不在这个 Session 内嵌套任务插件。
+需要一个持续交互的暂存 Agent 进程时，将整个 Agent 启动在原生任务内，让其工具在内部工作，参照[整个 Codex 托管启动](codex.md#run-codex)。显式设置认证和网络策略，不在这个任务内嵌套任务插件。
 
-需要在同一个长驻 VM 中反复执行外部命令时，Linux 的[容器暂存绑定](../../reference/cli.md#container-staged-binds)支持 `run`/`exec`，停止容器后再 review/apply/drop。它有独立于原生 Session 延续的生命周期。让 DSH 的某个子 Agent 绑定此类实例，还需要宿主适配器路由其文件和 Shell 工具；当前插件不能靠保存实例 ID 来强制实现。
+需要在同一个长驻 VM 中反复执行外部命令时，Linux 的[容器暂存绑定](../../reference/cli.md#container-staged-binds)支持 `run`/`exec`，停止容器后再 review/apply/drop。它有独立于原生任务延续的生命周期。让 DSH 的某个子 Agent 绑定此类实例，还需要宿主适配器路由其文件和 Shell 工具；当前插件不能靠保存实例 ID 来强制实现。
 
 ## 审查并接收 {#handoff}
 
@@ -269,7 +269,7 @@ Pi 也提供命令；apply 要求交互确认，drop 不再询问：
 
 DSH 的 `pvisor_apply` 在展示原生预览后要求 Harness 的 `Allow once`，拒绝、取消或审批不可用时不写回。单次和批量 drop 不再请求审批，Pi 命令在没有交互 UI 时也可执行 drop；它们直接丢弃显式选择的候选，但仍保留项目归属、selector 和原生生命周期检查。不引入自动 drop。Codex MCP 不提供发布或丢弃工具，由用户在终端执行上面的原生命令。不改变宿主的其他权限设置，skill 不能限制已有宿主 Shell 权限的 Agent。
 
-插件预览前先调用原生 status 核对并恢复 Session 控制状态，再调用 `apply --dry-run`；不会直接创建内部锁文件，也不会接受项目文件。
+插件预览前先调用原生 status 核对并恢复任务控制状态，再调用 `apply --dry-run`；不会直接创建内部锁文件，也不会接受项目文件。
 
 ### 理解 apply 摘要 {#apply-summary}
 
@@ -302,10 +302,10 @@ DSH 的 `pvisor_apply` 要求提供非空 `summary` 字符串（1–512 字节�
 
 ### VM 优先策略 {#execution-policy}
 
-启动 Agent 宿主前，运行 `vm-check --json` 并配置准备好的 Linux rootfs：
+启动 Agent 宿主前，检查 `pvisor doctor --json` 的 `vm` 字段，并配置准备好的 Linux rootfs：
 
 ```sh
-pvisor vm-check --json
+pvisor doctor --json
 env PVISOR_PLUGIN_VM_ROOTFS=/absolute/prepared-linux-rootfs dsh web
 ```
 
@@ -329,7 +329,7 @@ Pi、Codex/MCP 使用相同环境变量。VM 启动失败不会转到 Host 重�
 Doctor 区分预检与可选的真实暂存 probe；任务行显示选定后端和已授权降级，
 不将后端选择当作失败任务已经启动 guest 的证明。
 Host workspace fork 要求显式 Host 策略或允许 `auto` 降级。
-现有 Host 工具尚未提供 VM workspace fork、VM Session 终端或 Container 策略。
+现有 Host 工具尚未提供 VM workspace fork、VM 任务终端或 Container 策略。
 Rust 只读共享 profile 也仅用于 Host；VM 工具链需放在准备好的 rootfs 内。
 
 这些是任务级适配器，不覆盖宿主的内置文件、Shell、补丁、后台任务或其他 MCP 工具。任意网络/executor 覆盖、任务 stdin、整个 Agent 的工具路由与工具级保存点不是模型输入。要暂存整个 Codex 进程的文件改动，请使用 [Codex 托管启动](codex.md#run-codex)，不要嵌套任务插件。

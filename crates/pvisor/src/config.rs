@@ -19,7 +19,6 @@ use crate::runtime::OverlayHint;
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunConfig {
-    pub features: crate::features::FeatureSettings,
     pub run: RunSettings,
     pub container: ContainerSettings,
     pub vm: VmSettings,
@@ -200,8 +199,6 @@ pub struct ContainerSettings {
     pub image: String,
     /// Prepared OCI rootfs directory. When omitted, `image` is prepared by pVisor.
     pub rootfs: Option<PathBuf>,
-    /// Legacy compatibility field. Direct OCI execution does not use an injected binary.
-    pub pvisor_binary: Option<PathBuf>,
     /// Optional native OCI platform assertion. Must match the host architecture;
     /// cross-platform selection/emulation and artifact auto-discovery are unsupported.
     pub platform: Option<ContainerPlatform>,
@@ -224,7 +221,6 @@ impl Default for ContainerSettings {
             runtime: PathBuf::from("runc"),
             image: String::new(),
             rootfs: None,
-            pvisor_binary: None,
             platform: None,
             network: ContainerNetwork::Host,
             workdir: None,
@@ -293,6 +289,9 @@ pub type PreparedRootfs = PreparedBase;
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct VmSettings {
+    /// Observe native vCPU waits at startup. This does not enable automatic offload.
+    /// Supported on Linux x86_64/KVM and Apple Silicon macOS/HVF only.
+    pub observe_vcpu_waits: bool,
     /// Host-only live control endpoint; omitted uses an automatic private socket.
     /// The existing parent must be private (0700); existing paths are never overwritten.
     pub control_socket: Option<PathBuf>,
@@ -387,6 +386,7 @@ impl VmSettings {
 impl Default for VmSettings {
     fn default() -> Self {
         Self {
+            observe_vcpu_waits: false,
             control_socket: None,
             ram_backing: None,
             ram_compression: false,

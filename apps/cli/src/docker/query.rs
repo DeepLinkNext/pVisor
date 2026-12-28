@@ -1,7 +1,6 @@
 //! Metadata queries, selector resolution and filter validation.
 use super::format::{Format, write_table};
 use super::*;
-use crate::daemon::contracts::PreparedCatalog;
 use crate::host::{SessionCommand, frontend::Frontend};
 use serde_json::{Value, json};
 use std::io::IsTerminal;
@@ -159,7 +158,7 @@ pub(super) fn inspect(mut args: Inspect, forced: Option<&str>) -> anyhow::Result
     if args.files {
         ensure!(
             forced.is_none() && args.selectors.len() <= 1,
-            "use pvisor inspect --files [SESSION] [-- COMMAND] for a Session view"
+            "use pvisor inspect --files [SOURCE] [-- COMMAND] for a read-only file view"
         );
         return Frontend::new()?.call(SessionCommand::Inspect(
             crate::session::status::InspectArgs {
@@ -177,31 +176,19 @@ pub(super) fn inspect(mut args: Inspect, forced: Option<&str>) -> anyhow::Result
         "conflicting inspect resource types"
     );
     let kind = forced.or(args.kind.as_deref());
-    ensure!(
-        args.images_dir.is_none() || kind != Some("container"),
-        "--images-dir selects images, not containers"
-    );
     let format = args.format.as_deref().map(Format::parse).transpose()?;
-    let catalog = args.images_dir.map(PreparedCatalog::new);
-    let store = if catalog.is_none() {
-        Some(Store::discover()?)
-    } else {
-        None
-    };
+    let store = Store::discover()?;
     let mut rows = vec![];
     let status = batch(&args.selectors, |selector| {
-        let row = if let Some(catalog) = &catalog {
-            catalog.inspect(selector)?
-        } else {
-            let store = store.as_ref().context("missing image store")?;
-            match kind {
-                Some("image") => store.inspect_image(selector)?,
-                Some("container") => store.inspect_container(selector)?,
-                _ => match store.find_container(selector)? {
-                    Some(container) => store.container_metadata(&container)?,
-                    None => store.inspect_image(selector)?,
-                },
-            }
+        let row = match kind {
+            Some("image") => store.inspect_image(selector)?,
+            Some("container") => store.inspect_container(selector)?,
+            _ => match store.find_container(selector)? {
+                Some(container) => store.container_metadata(&container)?,
+                None => store
+                    .find_image_metadata(selector)?
+                    .with_context(|| format!("No such container or image: {selector}"))?,
+            },
         };
         if let Some(format) = &format {
             println!("{}", format.render(&row)?);
@@ -229,7 +216,7 @@ fn formatted_row(
     row: &PsRow<'_>,
     no_trunc: bool,
     config: Option<&docker::Create>,
-    created: &Value,
+    metadata: &Value,
 ) -> Value {
     let labels = config
         .into_iter()
@@ -248,7 +235,8 @@ fn formatted_row(
         "State": row.state, "Status": row.state, "Names": row.name, "Ports": row.ports,
         "Labels": labels, "Mounts": mounts,
         "Networks": config.and_then(|c| c.network_name.as_deref()).unwrap_or_default(),
-        "CreatedAt": created
+        "CreatedAt": metadata["Created"],
+        "Changes": metadata["Pvisor"]["Changes"]["State"]
     })
 }
 
@@ -291,6 +279,7 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
         ]
     });
     let now_ms = pvisor::unix_now_ms();
+    let mut changes = Vec::new();
     if !args.quiet {
         if let Some(format) = &format {
             if let Some(header) = format.header() {
@@ -326,8 +315,18 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
     }
     entries.sort_by_key(|(created, ..)| std::cmp::Reverse(*created));
     for (created_ms, container, listing) in entries {
-        let metadata = if format.is_some() || !args.filters.is_empty() {
+        let staged = match &listing {
+            Listing::Image(i) => i.config.mounts.iter().any(|mount| mount.staged),
+            Listing::Staged(_) => true,
+        };
+        let metadata = if format.is_some()
+            || !args.filters.is_empty()
+            || (table.is_some() && args.all && staged)
+        {
             match &listing {
+                Listing::Image(_) if format.is_none() && args.filters.is_empty() => {
+                    store.container_metadata(container).unwrap_or(Value::Null)
+                }
                 Listing::Image(_) => store.container_metadata(container)?,
                 Listing::Staged(status) => status.inspect(),
             }
@@ -380,9 +379,19 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
         if args.quiet {
             println!("{}", row.display_id(args.no_trunc));
         } else if let Some(format) = &format {
-            let data = formatted_row(&row, args.no_trunc, config, &metadata["Created"]);
+            let data = formatted_row(&row, args.no_trunc, config, &metadata);
             println!("{}", format.render(&data)?);
         } else if let Some(table) = &mut table {
+            if args.all {
+                changes.push(if staged {
+                    metadata["Pvisor"]["Changes"]["State"]
+                        .as_str()
+                        .unwrap_or("unknown")
+                        .to_owned()
+                } else {
+                    "-".to_owned()
+                });
+            }
             table.push(terminal_row(
                 &row,
                 args.no_trunc,
@@ -395,7 +404,19 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
         }
     }
     if let Some(table) = table {
-        write_table(&mut io::stdout().lock(), &table)?;
+        if !changes.iter().any(|state| state != "-") {
+            write_table(&mut io::stdout().lock(), &table)?;
+            return Ok(0);
+        }
+        let states = std::iter::once("CHANGES".to_owned()).chain(changes);
+        let rows: Vec<_> = table
+            .into_iter()
+            .zip(states)
+            .map(|([id, image, command, age, status, ports, name], state)| {
+                [id, image, command, age, status, state, ports, name]
+            })
+            .collect();
+        write_table(&mut io::stdout().lock(), &rows)?;
     }
     Ok(0)
 }
@@ -416,7 +437,11 @@ mod tests {
             name: "worker",
         };
         let table = terminal_row(&row, false, 61_000, 1_000, 1_000);
-        let template = formatted_row(&row, false, None, &json!("when"));
+        let metadata =
+            json!({"Created":"when","Pvisor":{"Changes":{"State":"partial","StageCount":1}}});
+        let template = formatted_row(&row, false, None, &metadata);
+        let format = Format::parse("{{.Status}} {{.Changes}}").unwrap();
+        assert_eq!(format.render(&template).unwrap(), "exited partial");
         assert_eq!(table[0], "run-12345678");
         assert_eq!(template["ID"], table[0]);
         assert_eq!(template["Image"], table[1]);

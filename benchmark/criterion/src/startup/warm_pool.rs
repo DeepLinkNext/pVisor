@@ -15,7 +15,10 @@ use std::{
     io::{Read, Write},
     os::{
         fd::AsRawFd,
-        unix::{fs::DirBuilderExt, process::CommandExt},
+        unix::{
+            fs::{DirBuilderExt, OpenOptionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -166,19 +169,49 @@ impl Daemon {
         let state = temp.join(name);
         let log = output.join(format!("{name}.log"));
         let mut command = Command::new(binary);
-        // The comparison cohort may predate the built-in daemon command.
-        if binary
+        // Baselines can predate either the built-in daemon or its unified start command.
+        let standalone = binary
             .file_name()
-            .is_none_or(|name| name != "pvisor-daemon")
-        {
+            .is_some_and(|name| name == "pvisor-daemon");
+        if !standalone {
             command.arg("daemon");
         }
+        let help = if standalone {
+            String::new()
+        } else {
+            let help = Command::new(binary)
+                .env_clear()
+                .args(["daemon", "start", "--help"])
+                .output()?;
+            ensure!(
+                help.status.success(),
+                "cannot determine daemon startup interface"
+            );
+            String::from_utf8(help.stdout)?
+        };
+        if help.contains("--sandbox-server") {
+            command.args(["start", "--foreground", "--sandbox-server"]);
+        } else {
+            command.args(["serve", "--sandbox"]);
+        }
+        command.env_clear();
+        if help.contains("--sandbox-image") {
+            let (alias, record) = local_image(images)?;
+            let id = record["id"].as_str().context("missing image ID")?;
+            command
+                .env("PVISOR_DOCKER_HOME", images.join("store"))
+                .args(["--sandbox-image", &format!("{alias}={id}")]);
+        } else {
+            // Only a frozen pre-allowlist baseline needs a manifest.
+            let (alias, record) = local_image(images)?;
+            let dir = temp.join(format!("{name}-baseline"));
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+            write_baseline_manifest(&dir.join(format!("{alias}.json")), images, &record)?;
+            command.arg("--images-dir").arg(dir);
+        }
         command
-            .env_clear()
             .env("OPEN_SANDBOX_API_KEY", &key)
             .args([
-                "serve",
-                "--sandbox",
                 "--listen",
                 "127.0.0.1:0",
                 "--max-sandboxes",
@@ -187,9 +220,7 @@ impl Daemon {
                 "8000",
                 "--memory-bytes",
                 "536870912",
-                "--images-dir",
             ])
-            .arg(images)
             .arg("--state")
             .arg(&state)
             .arg("--cgroup-root")
@@ -465,9 +496,45 @@ fn observe_entry_file(path: &Path, expected: &[u8], timeout: Duration) -> Result
     }
 }
 
+fn write_baseline_manifest(path: &Path, images: &Path, record: &Value) -> Result<()> {
+    // The legacy daemon accepts only owner-private prepared image records.
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    serde_json::to_writer(
+        file,
+        &json!({
+            "rootfs": images.join("store"), "entrypoint": [], "cmd":["/bin/sleep","infinity"],
+            "env":record["env"], "pooled_image":record, "native_guest":true
+        }),
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
-mod entry_marker_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn baseline_manifest_is_private_and_pins_the_frozen_image() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ubuntu.json");
+        let record = json!({"id":"fixture", "env":{"PATH":"/bin"}});
+        write_baseline_manifest(&path, root.path(), &record).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let manifest = read(&path).unwrap();
+        assert_eq!(manifest["rootfs"], json!(root.path().join("store")));
+        assert_eq!(manifest["pooled_image"], record);
+        assert_eq!(manifest["env"], record["env"]);
+        assert_eq!(manifest["native_guest"], true);
+    }
 
     #[test]
     fn only_the_complete_marker_for_this_request_counts() {
@@ -697,8 +764,7 @@ pub(super) fn register(criterion: &mut Criterion) -> Result<()> {
     Ok(())
 }
 
-fn prepared_image() -> Result<(PathBuf, String, PathBuf, Value)> {
-    let images = input("PVISOR_BENCH_DAEMON_IMAGES")?;
+fn local_image(images: &Path) -> Result<(String, Value)> {
     let image = env::var("PVISOR_BENCH_DAEMON_IMAGE")?;
     ensure!(
         !image.is_empty()
@@ -707,16 +773,22 @@ fn prepared_image() -> Result<(PathBuf, String, PathBuf, Value)> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
         "invalid image key"
     );
-    let manifest = images.join(format!("{image}.json"));
-    let image_record = read(&manifest)?;
+    let records = read(&images.join("store/images.json"))?;
+    let [record] = records
+        .as_array()
+        .context("expected image catalog")?
+        .as_slice()
+    else {
+        bail!("expected one frozen Ubuntu image")
+    };
     ensure!(
-        image_record["native_guest"] == true
-            && image_record["e2b"].is_null()
-            && image_record["library_dir"].is_null()
-            && image_record["pooled_image"]["cache"]["repository"].is_null(),
-        "need a local native OpenSandbox Ubuntu template using default firmware"
+        record["platform"] == "linux/amd64"
+            && record["cache"]["repository"].is_null()
+            && record["digest"].is_string()
+            && record["cache"]["handle"].is_string(),
+        "need a local native Ubuntu image"
     );
-    Ok((images, image, manifest, image_record))
+    Ok((image, record.clone()))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -726,14 +798,16 @@ pub(crate) fn startup_hits(
 ) -> Result<()> {
     use crate::vm_matrix::WARM_START;
     let binary = input("PVISOR_BENCH_DAEMON")?;
-    let (images, image, manifest, image_record) = prepared_image()?;
+    let images = input("PVISOR_BENCH_DAEMON_IMAGES")?;
+    let (image, image_record) = local_image(&images)?;
+    let manifest = images.join("store/images.json");
     let scope = scope()?;
     let temp = tempfile::Builder::new().prefix("pvd-").tempdir_in("/tmp")?;
     fs::copy(manifest, output.join("image-manifest.json"))?;
     save(
         output.join("warm-inputs.json"),
         &json!({
-            "daemon_sha256":digest(&binary)?, "profile":PROFILE, "image_digest":image_record["pooled_image"]["digest"],
+            "daemon_sha256":digest(&binary)?, "profile":PROFILE, "image_digest":image_record["digest"],
             "firmware_sha256":binary.with_file_name("libkrunfw.so.5").is_file()
                 .then(|| digest(&binary.with_file_name("libkrunfw.so.5"))).transpose()?,
         }),
@@ -770,7 +844,9 @@ pub(crate) fn startup_hits(
 
 fn measure(criterion: &mut Criterion, output: &Path) -> Result<()> {
     let binary = input("PVISOR_BENCH_BINARY")?;
-    let (images, image, manifest, image_record) = prepared_image()?;
+    let images = input("PVISOR_BENCH_DAEMON_IMAGES")?;
+    let (image, image_record) = local_image(&images)?;
+    let manifest = images.join("store/images.json");
     let bin_dir = output.join("binaries");
     fs::create_dir(&bin_dir)?;
     let frozen = bin_dir.join(binary.file_name().context("missing binary name")?);
@@ -792,7 +868,7 @@ fn measure(criterion: &mut Criterion, output: &Path) -> Result<()> {
         output.join("environment.json"),
         &json!({
             "benchmark": "B-DAEMON-WARM-POOL", "daemon_sha256": binary_hash, "firmware_sha256": dynamic,
-            "image_manifest_sha256": image_hash, "image_digest": image_record["pooled_image"]["digest"],
+            "image_manifest_sha256": image_hash, "image_digest": image_record["digest"],
             "kernel": fs::read_to_string("/proc/sys/kernel/osrelease")?.trim(),
             "observer_status": fs::read_to_string("/proc/self/status")?,
             "host_cpu": fs::read_to_string("/proc/cpuinfo")?, "load_before": fs::read_to_string("/proc/loadavg")?,

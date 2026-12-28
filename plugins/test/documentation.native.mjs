@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { Backend, execute } from "../backend.mjs";
+import { Backend, applyWithApproval, execute } from "../backend.mjs";
 import registerPi from "../pi.mjs";
 import { registerDsh } from "../dsh.mjs";
 import { resolveRuntime } from "../runtime.mjs";
@@ -43,9 +43,9 @@ async function absent(project, name) {
 
 test("native VM preflight does not claim boot or choose Host without operator authorization", async (t) => {
   const f = await fixture(t);
-  const probe = await execute(f.binary, ["vm-check", "--json"], { cwd: f.project });
+  const probe = await execute(f.binary, ["doctor", "--json"], { cwd: f.project });
   assert.equal(probe.exit_code, 0, JSON.stringify(probe));
-  const capability = JSON.parse(probe.stdout);
+  const { vm: capability } = JSON.parse(probe.stdout);
   assert.equal(capability.operation, "vm-check");
   assert.equal(capability.boot_verified, false);
   assert.equal(typeof capability.can_create_vm, "boolean");
@@ -247,6 +247,19 @@ test("monitor file statistics stay unknown when the real native diff exceeds its
   ok(await f.backend.operate("drop", { selector: run.selector }));
 });
 
+test("a concurrent partial apply invalidates the pending approval even for a different path", async (t) => {
+  const { backend, project } = await fixture(t);
+  const { selector } = ok(await backend.run(examples.spawn));
+  const result = await applyWithApproval(backend, { selector, paths: ["accepted.txt"] }, async () => {
+    ok(await applyWithApproval(backend, { selector, paths: ["discarded.txt"] }, () => true));
+    return true;
+  });
+  assert.notEqual(result.exit_code, 0);
+  assert.match(result.stdout + result.stderr, /apply plan changed/);
+  await absent(project, "accepted.txt");
+  ok(await backend.operate("drop", { selector }));
+});
+
 test("structured review refreshes remaining candidates after partial apply and drop", async (t) => {
   const f = await fixture(t);
   const run = ok(await f.backend.run({ argv: ["sh", "-c",
@@ -258,7 +271,7 @@ test("structured review refreshes remaining candidates after partial apply and d
   assert.equal(initial.counts.file, 2);
   assert.equal(initial.stdout, "");
   assert.equal(initial.diff_status, "not_collected");
-  ok(await f.backend.operate("apply", { selector: run.selector, paths: ["b.txt"] }));
+  ok(await applyWithApproval(f.backend, { selector: run.selector, paths: ["b.txt"] }, () => true));
   const remaining = ok(await f.backend.operate("review", input));
   assert.equal(remaining.review_status, "complete");
   assert.equal(remaining.counts.file, 1);
@@ -384,14 +397,16 @@ test("DOC-PLUGINS-06: apply conflicts preserve external edits and remain reviewa
   const f = await fixture(t);
   await writeFile(path.join(f.project, "existing.txt"), "baseline\n");
   const run = ok(await f.backend.run({ argv: ["sh", "-c", "cat existing.txt; printf 'proposal\\n' > existing.txt"] }));
-  await writeFile(path.join(f.project, "existing.txt"), "external edit\n");
   const input = { selector: run.selector, paths: ["existing.txt"] };
+  const apply = await applyWithApproval(f.backend, input, async () => {
+    await writeFile(path.join(f.project, "existing.txt"), "external edit\n");
+    return true;
+  });
+  assert.notEqual(apply.exit_code, 0, JSON.stringify(apply));
   const preview = await f.backend.operate("preview", input);
   assert.notEqual(preview.exit_code, 0, JSON.stringify(preview));
   assert.match(preview.summary, /Blocked because:/);
   assert.match(preview.summary, /target changed after staging/);
-  const apply = await f.backend.operate("apply", input);
-  assert.notEqual(apply.exit_code, 0, JSON.stringify(apply));
   assert.equal(await readFile(path.join(f.project, "existing.txt"), "utf8"), "external edit\n");
   assert.match(ok(await f.backend.operate("review", { selector: run.selector })).stdout, /existing\.txt/);
   ok(await f.backend.operate("drop", { selector: run.selector }));
@@ -432,17 +447,21 @@ test("DOC-PLUGINS-11: a project and default persistent state under HOME support 
     import assert from "node:assert/strict";
     import {readFile,stat} from "node:fs/promises";
     import {pathToFileURL} from "node:url";
-    const {Backend}=await import(pathToFileURL(process.argv[1]));
+    const {Backend,applyWithApproval}=await import(pathToFileURL(process.argv[1]));
     const b=new Backend(process.argv[2],{binary:process.argv[3],execution:"host"});
     const r=await b.run(JSON.parse(process.argv[4]));
     assert.equal(r.exit_code,0,JSON.stringify(r));
     assert.ok(r.selector.startsWith(process.env.HOME+"/.local/state/pvisor/agent-plugins/v1/"));
     await assert.rejects(stat(process.argv[2]+"/accepted.txt"),{code:"ENOENT"});
     const selected={selector:r.selector,paths:["accepted.txt"]};
-    for(const [action,input] of [["preview",selected],["apply",selected],["drop",{selector:r.selector}]]) {
-      const result=await b.operate(action,input);
-      assert.equal(result.exit_code,0,JSON.stringify(result));
-    }
+    const applied=await applyWithApproval(b,selected,(preview)=>{
+      assert.equal(preview.exit_code,0,JSON.stringify(preview));
+      assert.deepEqual(JSON.parse(preview.stdout).selected.map(entry=>entry.path),selected.paths);
+      return true;
+    });
+    assert.equal(applied.exit_code,0,JSON.stringify(applied));
+    const dropped=await b.operate("drop",{selector:r.selector});
+    assert.equal(dropped.exit_code,0,JSON.stringify(dropped));
     assert.equal(await readFile(process.argv[2]+"/accepted.txt","utf8"),"candidate\\n");
     await assert.rejects(stat(process.argv[2]+"/discarded.txt"),{code:"ENOENT"});
   `;
@@ -463,7 +482,7 @@ test("captured output round-trips through native tasks, including nonzero exit a
   assert.equal(run.stdout, "stdout bytes\n");
   assert.equal(run.stderr, "stderr bytes\n");
   assert.equal(run.output_status, "complete");
-  assert.match(run.cli.stderr, /Session storage/);
+  assert.match(run.cli.stderr, /^Task storage: .+$/m);
   const read = await f.backend.output({ selector: run.selector });
   assert.equal(read.stdout, run.stdout);
   assert.equal(read.task_state, "failed");
@@ -531,7 +550,7 @@ test("native Rust profile builds vendored dependencies offline with private cach
   assert.match(forked.stdout, /rust fork passed/);
   ok(await backend.operate("drop", { selector: forked.selector }));
   ok(await backend.operate("preview", { selector: run.selector, paths: ["Cargo.lock"] }));
-  ok(await backend.operate("apply", { selector: run.selector, paths: ["Cargo.lock"] }));
+  ok(await applyWithApproval(backend, { selector: run.selector, paths: ["Cargo.lock"] }, () => true));
   assert.match(await readFile(path.join(f.project, "Cargo.lock"), "utf8"), /fixture-value/);
   // All project candidates were accepted; native drop must not be used as rollback.
 });
@@ -547,7 +566,7 @@ test("native fanout returns exact selectors; task listing and batch drop leave h
   await absent(f.project, "result.txt");
   const listed = await f.backend.tasks();
   assert.deepEqual(listed.tasks.map((item) => item.selector).sort(), selectors.sort());
-  ok(await f.backend.operate("apply", { selector: selectors[0], paths: ["result.txt"] }));
+  ok(await applyWithApproval(f.backend, { selector: selectors[0], paths: ["result.txt"] }, () => true));
   const accepted = await readFile(path.join(f.project, "result.txt"), "utf8");
   const dropped = await f.backend.dropBatch({ selectors });
   assert.equal(dropped.exit_code, 0, JSON.stringify(dropped));
@@ -598,7 +617,7 @@ for (const kind of ["pi", "dsh", "codex"]) {
     assert.match(ok(await f.backend.operate("review", { selector: parent.selector })).stdout, /\+parent/);
     assert.match(ok(await f.backend.operate("review", { selector: child.selector })).stdout, /\+child/);
     await absent(f.project, "branch.txt");
-    ok(await f.backend.operate("apply", { selector: child.selector, paths: ["branch.txt"] }));
+    ok(await applyWithApproval(f.backend, { selector: child.selector, paths: ["branch.txt"] }, () => true));
     assert.equal(await readFile(path.join(f.project, "branch.txt"), "utf8"), "child\n");
     // Parent still exists independently; do not apply it over the chosen child.
     ok(await f.backend.operate("drop", { selector: parent.selector }));
@@ -676,7 +695,7 @@ test("export preserves existing destination links and refuses unsupported symlin
   assert.match(unsupported.stderr, /symlink/);
   await absent(f.options.exportDir, "symlink");
   const applied = ok(await f.backend.run({ argv: ["sh", "-c", "echo accepted > accepted.txt"] }));
-  ok(await f.backend.operate("apply", { selector: applied.selector, paths: ["accepted.txt"] }));
+  ok(await applyWithApproval(f.backend, { selector: applied.selector, paths: ["accepted.txt"] }, () => true));
   const refused = await f.backend.export({ selector: applied.selector, paths: ["accepted.txt"], output: "applied" });
   assert.notEqual(refused.exit_code, 0);
   await absent(f.options.exportDir, "applied");
