@@ -6,7 +6,7 @@ The receipt and approval examples below use `@host` on a Linux runner with local
 
 ## Rehearse the approval handoff offline {#approval}
 
-From a source checkout with a built CLI, Python 3.10+ and `diff`, run:
+From a source checkout with a built CLI, Cargo with cached dependencies, Python 3.10+ and `diff`, run:
 
 ```bash
 python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor

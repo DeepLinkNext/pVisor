@@ -92,7 +92,7 @@ unshare --user --map-root-user true
 
 #### Apple Silicon macOS {#macos-setup}
 
-请用 [VM 工作区](../guides/executors/vm.md)暂存改动。macOS 不支持 Host 暂存，无需安装文件系统扩展。普通宿主任务默认直接写入工作区，删掉 `--safe` 不是等价替代。
+请用 [VM 工作区](first-run.md#macos-stage)暂存改动。macOS 不支持 Host 暂存，无需安装文件系统扩展。普通宿主任务默认直接写入工作区，删掉 `--safe` 不是等价替代。
 
 ??? note "可选：Linux VM 工具执行环境"
 
@@ -114,13 +114,22 @@ unshare --user --map-root-user true
 
 ## 3. 检查安装 {#verify-installation}
 
-先在已激活安装环境的终端运行 `pvisor doctor`。看到 `Host checks passed` 即可
-[尝试本机脚本](first-run.md#agent-style)，不要求 VM 固件。若找不到 `doctor` 或要排查版本混用，再核对：
+在使用当前 CLI 的终端运行 `pvisor doctor`。只看与你的任务对应的一行。
+
+| 想做的事 | 下一步 |
+| --- | --- |
+| 运行镜像 | 看 VM 和固件结果。空 VM 创建成功后，按提示运行 Alpine，看到 `hello` 才确认客户机能启动。 |
+| 在 Apple Silicon Mac 上审查改动 | 看到 `hello` 后进入 [VM 工作区示例](first-run.md#macos-stage)。无需 Linux Host 检查或 FUSE。 |
+| 在 Linux 容器里审查改动 | 客户机能启动后，按 [暂存挂载示例](first-run.md#docker-stage) 使用 `:stage`，省略 `--rm`。 |
+| 暂存本机工具的写入 | 仅 Linux。看到 `Host checks passed` 后再[试跑本机脚本](first-run.md#agent-style)，无需 VM 固件。 |
+
+如果找不到 `doctor`，或教程里的命令或按键与实际不同，再检查版本和选项。
 
 ```bash
 command -v pvisor
 pvisor --version
 pvisor run --help
+pvisor spawn --help
 pvisor review --help
 pvisor apply --help
 pvisor drop --help
@@ -131,11 +140,9 @@ pvisor rm --help
 若指向其他 CLI，请重新激活虚拟环境，或将目标 `bin` 目录放到 `PATH` 最前面再检查。
 发行版和开发版可能显示相同的版本号。
 
-镜像示例要求 `run` 能接收镜像参数。Linux 暂存演示要求 `run` 帮助中有 `@host`、
-`--name` 和 `--network`，`review` 中有 `--diff` 和 `--files`，`apply` 中有 `--interactive`
-和 `--path`，`drop` 中有 `--interactive` 和 `--reviewed` 以便按审查结果清理。
-[可选的自动化](first-run.md#automation)还需要 `apply` 支持 `--reviewed` 和 `--approved`。
-CI 指南要求 `apply` 支持 `--require-changes`；一步清理前台任务要求 `rm` 支持 `--interactive`。
+交互审查需要 `review --diff`、`review --files`、`apply --interactive --path` 和 `drop --interactive`。Mac 示例还要有 `spawn --vm` 和 `--stage`。Linux 镜像示例需要 `-v HOST:GUEST:stage`。只有本机工具示例需要 `run @host`。
+
+[分步审批](first-run.md#automation)还需要 `apply --reviewed`、`apply --approved` 和 `drop --reviewed`。CI 指南使用 `apply --require-changes`。一步清理前台任务需要 `rm --interactive`。
 
 所有安装渠道（包括 Nightly）都要检查。若有所需选项缺失，
 请[构建包含该选项的版本](#nightly-source)并重新检查，或改用镜像示例。

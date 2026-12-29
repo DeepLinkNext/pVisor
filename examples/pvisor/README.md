@@ -39,6 +39,8 @@ mise run examples -- 03-network-isolation
 
 ## 工具执行接入示例
 
+[09-codex](09-codex) 使用已登录的 Codex CLI 和当前源码的 MCP 插件，修复一个小型 Python 项目，在 VM 中运行测试，再选择写回。会使用模型额度，独立运行。
+
 [07-vm-task](07-vm-task) 以调用脚本和 CLI 适配函数执行 `qutebrowser-667` SWE 工具片段，
 自动准备任务镜像、应用候选补丁，并收集两次原始工具调用的反馈与执行记录。需要安装 pVisor、Linux/KVM 及节点权限；
 真实框架集成待补充。不需要源码编译。独立运行，不加入 `mise run examples` 场景集合。

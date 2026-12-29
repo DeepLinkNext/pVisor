@@ -1,5 +1,5 @@
 ---
-description: Run commands in one VM, inspect a container after exit and review agent edits with a staged Linux bind.
+description: Run Alpine on an Apple Silicon Mac or Linux, review two proposed edits and keep just one file.
 ---
 
 <a id="your-first-run"></a>
@@ -14,11 +14,69 @@ description: Run commands in one VM, inspect a container after exit and review a
 
 # Manage containers and review edits {#local-workflow}
 
-Start with a container that has no access to your project. Then give a tool a project mount and decide which files to keep. Neither exercise needs a model account.
+Saw `hello` and signed in to Codex? Use the current source checkout to [have Codex fix a test in a VM](../guides/agents/codex.md#codex-vm). Review the code and changelog and keep just the code.
 
-- [Run commands in the same VM](#docker-style) using an Alpine image.
-- [Review writes to a Linux project mount](#docker-stage) using the same image.
-- [Use local tools without a VM](#agent-style) on Linux with FUSE, or [preview approval without launching a workload](../guides/ci.md#approval).
+To try it without a model account, use a shell in the same Alpine image to create a result and a scratch file. Choose your platform and keep just the result.
+
+- [Keep one file on an Apple Silicon Mac](#macos-stage)
+- [Keep one file on Linux with KVM](#docker-stage)
+- [Run more commands in the same VM](#docker-style)
+- On Linux with FUSE but no VM, [use local tools](#agent-style). You can also [preview approval without launching a workload](../guides/ci.md#approval).
+
+## Keep one file on a Mac {#macos-stage}
+
+Signed in to Codex? [Fix a test and keep one edit with Codex](../guides/agents/codex.md#codex-vm). The steps below use Alpine alone.
+
+Use the same CLI that printed `hello`. You need a [current build](installation.md#verify-installation) with `review --files` and `drop -i`. Image containers on macOS lack `:stage` binds, so use a [VM workspace](../guides/executors/vm.md).
+
+Start in a fresh empty directory in an interactive terminal. Run each block separately and note the project path printed by `pwd`. Stop on errors or unexpected results.
+
+```bash
+mkdir agent-demo && cd agent-demo && pwd
+```
+
+Use a shell as the agent. `--vm` runs it in a Linux VM and `--stage` keeps proposed changes outside the project. Keep `--vm` in the command. Plain `spawn` writes directly to the host by default.
+
+```bash
+pvisor spawn --vm --rootfs image=alpine:3.20 \
+  --stage ../stage-vm --overlaynet off -- \
+  sh -ec 'echo useful > result.txt; echo temporary > scratch.txt'
+```
+
+Check that `ls` prints nothing and the diff shows two additions, `result.txt` and `scratch.txt`.
+
+```bash
+ls -A
+pvisor review ../stage-vm --diff
+```
+
+Stop other writers and open the picker with only the result preselected.
+
+```bash
+pvisor apply ../stage-vm -i --path result.txt
+```
+
+Press `d` to preview. Press `y` only if the target matches `pwd` and the only addition is `result.txt` containing `useful`. Otherwise quit with `q`.
+
+```bash
+cat result.txt
+pvisor review ../stage-vm --files
+```
+
+Expect `useful` and only `scratch.txt` left to review. Check the discard list and type `y` then Enter only for that one file. Enter alone cancels.
+
+```bash
+pvisor drop -i ../stage-vm
+```
+
+Check that only `result.txt` remains in the project. The writeback history should show `1 committed, 0 pending`.
+
+```bash
+ls -A
+pvisor review ../stage-vm --history
+```
+
+`../stage-vm` retains the task record. Review this native task by path. There is no container to remove with `pvisor rm`. Discard cannot undo accepted writes or external effects.
 
 ## Container commands {#docker-style}
 
@@ -118,7 +176,7 @@ Use your local shell to create two candidate files and hand only the greeting ba
 
 ### Before you start {#before-you-start}
 
-This demo requires Linux x86_64 with FUSE and user namespaces. Follow the [Host staging prerequisites](installation.md#local-prerequisites). On Apple Silicon macOS, use a [VM workspace](../guides/executors/vm.md) instead.
+This demo requires Linux x86_64 with FUSE and user namespaces. Follow the [Host staging prerequisites](installation.md#local-prerequisites). On Apple Silicon macOS, use a [VM workspace](#macos-stage) instead.
 
 Use an interactive terminal (both input and output) and the same CLI throughout.
 Check Host prerequisites before starting:

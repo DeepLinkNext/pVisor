@@ -6,8 +6,10 @@ The native VM executor below is for existing `spawn` workflows with explicit roo
 
 ```bash
 pvisor spawn --executor vm --rootfs image=ubuntu:24.04 \
-  --stage ../stage-vm --mount "$PWD:stage" -- /bin/sh
+  --stage ../stage-vm --mount "${PWD}:stage" -- /bin/sh
 ```
+
+For a first try, [keep one file using Alpine](../../start/first-run.md#macos-stage). The default VM workspace stages the current project, so you can omit `--mount` here.
 
 ## Prepare a rootfs
 
@@ -21,7 +23,7 @@ Pin image digests when you need reproducibility. `--image-store` overrides the i
 
 ## Where writes go
 
-- The merged rootfs is the guest `/`, and `/workspace` is the guest's working directory.
+- The merged rootfs is the guest `/`. This example starts in the project's absolute path. Check `pwd` inside the guest and use relative paths for project files.
 - Workspace changes go to the chosen stage or the default task storage and survive exit for review and apply.
 - Other writes to the VM root use a temporary upper that is discarded when the VM exits.
 - The image cache is marked immutable; `apply` cannot rewrite a rootfs shared with other Runs.

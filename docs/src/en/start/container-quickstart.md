@@ -36,6 +36,8 @@ No installation message? Check access to GitHub or see the
 
 ## 2. Check that pVisor can create a VM {#check-vm}
 
+Already ran `hello`? Go straight to [choosing files to keep](first-run.md). If an older CLI reports an unknown `doctor` command, use the platform checks above and try the image. [Check your build](installation.md#verify-installation) before reviewing edits.
+
 ```sh
 "$HOME/.local/share/pvisor/cli/current/bin/pvisor" doctor --json
 ```
@@ -68,6 +70,11 @@ but the VM fails to start, see [VM troubleshooting](../guides/executors/vm.md).
 
 Add the [installed CLI to `PATH`](installation.md#shell-installer) before using the shorter commands below.
 
-- [Keep the VM running between commands](first-run.md#docker-exec).
+Signed in to Codex? Use the current source checkout to [have Codex fix a test in a VM](../guides/agents/codex.md#codex-vm). Review the code and changelog and keep just the code.
+
+To practice selecting files without a model account, reuse Alpine with a shell.
+
+- [Apple Silicon Mac: choose files in a VM workspace](first-run.md#macos-stage)
 - [Review agent edits with a staged mount on Linux](first-run.md#docker-stage).
+- [Keep the VM running between commands](first-run.md#docker-exec).
 - [Choose an image and memory strategy for parallel workers](../concepts/resource-optimization.md).

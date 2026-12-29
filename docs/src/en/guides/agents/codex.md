@@ -1,15 +1,66 @@
 ---
-description: "Run Codex CLI under pVisor: the --safe network allowlist, private HOME, and reviewing staged file changes."
+description: "Ask a signed-in Codex CLI to fix a test in a pVisor VM, review two edits and accept just the code. Also covers whole-agent Linux Host staging."
 ---
 
 # Codex CLI
+
+## Fix a test with Codex in a VM {#codex-vm}
+
+From a trusted Git project, give Codex a task. Use a pVisor build with the `codex` command, a working Linux VM, Node.js 22.19+ and a signed-in Codex CLI. This uses your model allowance.
+
+```bash
+pvisor codex "Fix the failing tests"
+```
+
+The launcher checks for `Cargo.toml`, `go.mod` and `package.json` in that order and picks a Rust, Go or Node image. Other projects default to `python:3.12-alpine`. Use `--image` to supply a toolchain with dependencies already installed. The VM is offline. Initial image preparation can take minutes. The terminal shows the phase and elapsed time every 10 seconds.
+
+**Try a disposable project first.** Start in the pVisor source root. Skip the first line if you already built the debug product. The host needs Git and Python 3.
+
+```bash
+mise run build -- debug product
+export PVISOR_SRC="$PWD"
+export PATH="$PVISOR_SRC/target/debug:$PATH"
+pvisor doctor
+pvisor run --rm --network none alpine:3.20 echo hello
+codex login status
+```
+
+Run `codex login` on the host if needed. Copy the example. Four of six subtests should fail.
+
+```bash
+demo=$(mktemp -d /tmp/pvisor-codex.XXXXXXXX) && cd "$demo" && git init -q &&
+  cp "$PVISOR_SRC/examples/pvisor/09-codex/"*.py . &&
+  python3 -B -m unittest checks
+```
+
+**Ask Codex to fix the code and add a changelog.**
+
+```bash
+pvisor codex "Fix duration.py, leave checks.py unchanged, add CHANGELOG.md and run python3 -B -m unittest checks."
+```
+
+**Review in the same terminal.** Your project is still unchanged. Move with the arrow keys to see each diff. Scroll with PgUp/PgDn.
+
+- Press `c`, type a follow-up such as “Shorten the changelog”, and press Enter. Until writeback, the same conversation stays open and commands inherit the latest project files. Each VM starts fresh processes and a private HOME.
+- Select only `duration.py` with Space. Press Enter to preview the target, selection, required files and diff. Press `b` to go back or `y` to write. After partial acceptance you can handle the remaining edits.
+- Type `y` and press Enter to run `python3 -B -m unittest checks` in a fresh offline VM. Only the updated project is tested. A failed test leaves applied files in place. Back in review, press `x` to check the remaining list and `y` to discard the unwanted `CHANGELOG.md`.
+
+Run `python3 -B -m unittest checks` on the host. It should pass. To decide later press `q` and run the following command from the same project. Choose by number when several proposals exist. Review defaults to the latest proposal per task. Use `pvisor codex --history` to list retained versions and `pvisor codex --review ID` to open one. Run `pvisor codex --resume` to continue the original thread. Interactive conversations and tool output persist in private plugin state outside the project. Legacy proposals retain files only.
+
+If verification fails, type `c` and press Enter to ask Codex for a repair from the written project in a new VM. Unaccepted files stay separate. Press Enter alone to revisit the failure later with `pvisor codex --resume`. Non-interactive runs only report results.
+
+```bash
+pvisor codex --review
+```
+
+Host Codex runs read-only with existing credentials and ignores the personal configuration file. Only commands delegated to `pvisor_run` run in the offline VM. The host can pull images and contact the model. Project contents and task output may reach the model. For custom providers see [manual MCP setup](plugins.md#install).
+
+## Run the entire Codex process on Linux Host {#run-codex}
 
 Run Codex in your project, inspect its staged changes, and accept selected files after it exits. This path uses a locally installed Codex CLI, an API key, and Host file staging for project writes.
 
 !!! note "Before you start"
     Complete [installation and Host staging setup](../../start/installation.md#local-prerequisites) and install Codex CLI. Choose a small task you can test and prepare model access. Retain Codex's own approval settings.
-
-## Run Codex {#run-codex}
 
 <div class="pv-guide-steps" markdown="1">
 
@@ -57,10 +108,10 @@ Run Codex in your project, inspect its staged changes, and accept selected files
     Select paths that exist in your project, for example the source directory:
 
     ```bash title="Shell"
-    pvisor apply last --path src
+    pvisor apply last -i --path src
     ```
 
-    Rerun relevant tests in the original project. Once the remaining candidates are unnecessary, run `pvisor drop last`. Skip drop if everything was accepted. See [review and apply](../review-apply.md) for conflicts and failure recovery.
+    Press `d` to check the destination and selected diff, then `y` to accept or `q` to quit. After accepting, rerun relevant tests in the original project. Once the remaining candidates are unnecessary, run `pvisor drop -i last`. Skip drop if everything was accepted. See [review and apply](../review-apply.md) for conflicts and failure recovery.
 
 </div>
 

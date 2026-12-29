@@ -1,15 +1,66 @@
 ---
-description: "在 pVisor 下运行 Codex CLI：--safe 的网络白名单、私有 HOME，以及如何审查暂存的文件改动。"
+description: "用已登录的 Codex CLI 在 pVisor VM 里修复测试，审查两个改动并只写回代码。另含 Linux Host 整体暂存方式。"
 ---
 
 # Codex CLI
+
+## 让 Codex 在 VM 中修复测试 {#codex-vm}
+
+在已信任的 Git 项目里，用一句话交给 Codex。以下命令需要带 `codex` 子命令的 pVisor、可用的 Linux VM、Node.js 22.19+ 和已登录的 Codex CLI。调用会使用模型额度。
+
+```bash
+pvisor codex "Fix the failing tests"
+```
+
+任务描述可以用中文，例如 `pvisor codex "修复失败的测试，保留原测试文件"`。启动器按项目根目录的 `Cargo.toml`、`go.mod`、`package.json` 依次选择 Rust、Go、Node 镜像，其余默认使用 `python:3.12-alpine`。多工具链项目可用 `--image` 指定已备好依赖的镜像。VM 禁止联网，无法在线补装依赖。首次准备镜像可能需要几分钟，等待时每 10 秒显示当前阶段和总耗时。
+
+**先在临时副本试一遍。** 从 pVisor 源码根目录开始。已构建 debug 产品可跳过第一行。宿主需要 Git 和 Python 3。
+
+```bash
+mise run build -- debug product
+export PVISOR_SRC="$PWD"
+export PATH="$PVISOR_SRC/target/debug:$PATH"
+pvisor doctor
+pvisor run --rm --network none alpine:3.20 echo hello
+codex login status
+```
+
+如有需要，先在宿主执行 `codex login`。复制下面的示例，预期 6 个子用例中有 4 个失败。
+
+```bash
+demo=$(mktemp -d /tmp/pvisor-codex.XXXXXXXX) && cd "$demo" && git init -q &&
+  cp "$PVISOR_SRC/examples/pvisor/09-codex/"*.py . &&
+  python3 -B -m unittest checks
+```
+
+**让 Codex 修复代码并添加更新说明。**
+
+```bash
+pvisor codex "Fix duration.py, leave checks.py unchanged, add CHANGELOG.md and run python3 -B -m unittest checks."
+```
+
+**在同一个终端审查。** 原项目仍未改动。方向键切换文件，下方同步显示差异，PgUp/PgDn 翻页。
+
+- 按 `c` 后输入追加要求并回车，例如把更新说明改为中文。写回前可以继续同一段对话，后续命令继承上次的项目文件。每次启动新 VM，进程和私有 HOME 会重置。
+- 用空格只勾选 `duration.py`，回车预览目标、所选文件、必需文件和差异。按 `b` 返回，按 `y` 写回。部分写回后只处理剩余改动。
+- 输入 `y` 并回车，在新的离线 VM 运行 `python3 -B -m unittest checks`。复测只包含已写回的项目，失败也会保留写回。回到审查页后，按 `x` 核对剩余清单，按 `y` 丢弃不需要的 `CHANGELOG.md`。
+
+在宿主运行 `python3 -B -m unittest checks` 应能通过。按 `q` 可留待稍后处理。从同一个项目运行下方命令，按编号选择提案。默认显示每个任务的最新提案。用 `pvisor codex --history` 查看保留的旧版本，用 `pvisor codex --review ID` 打开具体版本。用 `pvisor codex --resume` 在原线程继续追问。交互会话在项目外的私有插件状态目录保存对话和工具输出。旧版提案只保留文件。
+
+如果写回后复测失败，输入 `c` 并回车，请 Codex 在新 VM 中基于已写回的项目修复。未接受的文件仍单独保留。直接回车可稍后用 `pvisor codex --resume` 重新打开失败结果。非交互模式仅显示结果。
+
+```bash
+pvisor codex --review
+```
+
+宿主 Codex 以只读模式运行，复用登录并忽略个人配置文件。仅委派给 `pvisor_run` 的命令在禁止联网的 VM 中运行。宿主可拉取镜像并访问模型。项目内容和工具输出可能发给模型。使用自定义模型服务时请参阅[手动 MCP 接入](plugins.md#install)。
+
+## 在 Linux Host 内运行整个 Codex {#run-codex}
 
 在自己的项目中运行 Codex，结束后检查暂存改动，再选择要接收的文件。下面使用本机已安装的 Codex 和 API Key；项目文件通过 Host 执行器暂存。
 
 !!! note "开始前"
     完成[安装与 Host 暂存准备](../../start/installation.md#local-prerequisites)，并安装 Codex CLI。准备一个可测试的小任务和模型访问权限；保留 Codex 自身的审批设置。
-
-## 运行 Codex {#run-codex}
 
 <div class="pv-guide-steps" markdown="1">
 
@@ -57,10 +108,10 @@ description: "在 pVisor 下运行 Codex CLI：--safe 的网络白名单、私�
     根据差异选择项目中实际存在的路径，例如源码目录：
 
     ```bash title="Shell"
-    pvisor apply last --path src
+    pvisor apply last -i --path src
     ```
 
-    在原项目重新运行相关测试。确认剩余候选都不需要时，再执行 `pvisor drop last`；若已全部接收，跳过 drop。冲突和失败恢复见[审查并应用改动](../review-apply.md)。
+    按 `d` 核对目标和选中内容，按 `y` 确认或按 `q` 退出。接收后，在原项目重新运行相关测试。确认剩余候选都不需要时，再执行 `pvisor drop -i last`；若已全部接收，跳过 drop。冲突和失败恢复见[审查并应用改动](../review-apply.md)。
 
 </div>
 

@@ -48,6 +48,17 @@ pvisor run --rm --network none alpine:3.20 echo hello
 
 You should see `hello`. On the first run, the host downloads Alpine even though `--network none` keeps the guest offline. When the command exits, `--rm` removes the container but keeps the cached image.
 
+**Already signed in to Codex?** [Have Codex fix a failing test in a VM](docs/src/en/guides/agents/codex.md#codex-vm) with this source checkout. Review two edits and keep just the code.
+
+```bash
+pvisor codex "Fix the failing tests"
+```
+
+**Trying it without a model account?** Use a shell in Alpine to create a result and a scratch file, preview both and keep only the result.
+
+- [Apple Silicon Mac — use a VM workspace](docs/src/en/start/first-run.md#macos-stage)
+- [Linux with KVM — use a staged bind](#review-changes-from-a-container-linux-preview)
+
 ### Run a second command in the same VM
 
 Use an unused name and run these commands in the same terminal:
@@ -78,6 +89,8 @@ Choose how its writes reach your project:
 | `./project:/work:ro` | The container cannot write through this mount. |
 | `./project:/work:rw` | Writes reach the host immediately. |
 | `./project:/work:stage` | Writes stay pending until you accept them. Linux only. |
+
+On Apple Silicon, [stage the current directory with `spawn --vm`](docs/src/en/start/first-run.md#macos-stage). Choose a `--stage` directory outside the project and pass that path to `review`, `apply -i` and `drop -i`. Keep `--vm`. Plain `spawn` writes directly to the host by default.
 
 <a id="linux-preview-host-tools-and-staged-container-binds"></a>
 <a id="review-changes-from-a-container-linux-preview"></a>
@@ -176,7 +189,7 @@ See the [full walkthrough](https://deeplinknext.github.io/pVisor/start/first-run
 <details>
 <summary>No VM or FUSE? Preview an approval without launching a workload</summary>
 
-From a source checkout with a built Unix CLI, Python 3.10+ and `diff`:
+From a source checkout with a built Unix CLI, Cargo with cached dependencies, Python 3.10+ and `diff`:
 
 ```bash
 python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
