@@ -198,6 +198,11 @@ private regressions check both PrepareOnly and live-replay prefix rejection.
 
 ## Interrupted tool execution
 
+The supervisor reports why a process stopped separately from its exit status.
+Deadline, idle and output limits interrupt continuation even if the child exits
+successfully and has already emitted a complete turn. Reaching the requested
+step budget is a distinct outcome.
+
 Replay admission holds an exclusive run lock and recovers incomplete journal
 tails before checking execution receipts. A new tool start invalidates any
 earlier finish for the same native call ID, including IDs reused across turns.
