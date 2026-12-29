@@ -1,0 +1,29 @@
+--- a/ostd/src/arch/arm/boot/bsp_boot.S
++++ b/ostd/src/arch/arm/boot/bsp_boot.S
+@@ -30,6 +30,7 @@
+ SCTLR_I                = 1 << 12      // Instruction access cacheability: Cacheable
+ SCTLR_C                = 1 <<  2      // Data access cacheability: Cacheable
+ SCTLR_M                = 1 <<  0      // MMU state: Enabled
++SCTLR_SPAN             = 1 << 23      // Preserve PAN on exception entry
+ 
+ # PTE flags
+ PTE_VALID              = 1 <<  0      // Valid
+@@ -106,7 +107,7 @@
+     dsb     nsh
+ 
+     # Enable MMU and cache.
+-    mov     x4, #(SCTLR_I | SCTLR_C | SCTLR_M)
++    ldr     x4, =(SCTLR_I | SCTLR_C | SCTLR_M | SCTLR_SPAN)
+     msr     sctlr_el1, x4
+     isb
+ 
+--- a/osdk/src/base_crate/mod.rs
++++ b/osdk/src/base_crate/mod.rs
+@@ -196,6 +196,7 @@
+     add_manifest_dependency(dep_crate_name, dep_crate_path, link_unit_test_kernel);
+ 
+     // Copy the manifest configurations from the target crate to the base crate
++    fs::copy(workspace_root.join("Cargo.lock"), "Cargo.lock").unwrap();
+     copy_profile_configurations(workspace_root);
+ 
+     // Generate the features by copying the features from the target crate
