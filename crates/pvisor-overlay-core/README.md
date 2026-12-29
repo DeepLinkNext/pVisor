@@ -1238,3 +1238,10 @@ does not promise crash-atomic directory creation or cleanup after a second error
 Same-host fork restore can reuse immutable image-object bindings when the
 caller retains the corresponding image projection. Writable overlay state
 remains private to each restored guest.
+
+## Unconfirmed review
+
+After partial commit, `review-hint.json` caches accepted path hashes for the
+sealed generation. Only the read-only diagnostic for an unreadable ledger
+consults it. Missing, malformed or stale hints leave the physical inventory
+visible. Approval, recovery, writeback and discard never consult this cache.

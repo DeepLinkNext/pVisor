@@ -185,7 +185,7 @@ impl SessionService {
                 filesystem.changes = if ledger.is_err() && overlay.state == OverlayState::Staged {
                     // A physical inventory can include accepted paths. Never issue a review ID.
                     file_view = "unconfirmed_upper";
-                    pvisor_overlay_core::apply::observed_upper_changes(overlay, lowers)?
+                    pvisor_overlay_core::apply::unconfirmed_changes(overlay, lowers)?
                 } else {
                     crate::runtime::overlay_changes(overlay, lowers)?
                 };

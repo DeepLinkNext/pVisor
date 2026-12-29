@@ -507,6 +507,36 @@ pub fn observed_upper_changes(
     classify(record.upper.path(), &workspace, lowers, &inventory)
 }
 
+#[derive(Serialize, Deserialize)]
+struct ReviewHint {
+    generation: String,
+    accepted: std::collections::BTreeSet<String>,
+}
+
+/// Display only, under the stage lease, when the ledger cannot be read.
+/// A missing or stale hint leaves the full physical inventory visible.
+pub fn unconfirmed_changes(
+    record: &OverlayRecord,
+    lower_dirs: &[PathBuf],
+) -> Result<Vec<ChangeEntry>, OverlayError> {
+    let mut changes = observed_upper_changes(record, lower_dirs)?;
+    let hint = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(record.stage_dir.join("review-hint.json"))
+        .ok()
+        .and_then(|file| {
+            serde_json::from_reader::<_, ReviewHint>(std::io::BufReader::new(file)).ok()
+        });
+    if let Some(hint) = hint
+        && let Ok(Some(set)) = ChangeSet::read(record)
+        && hint.generation == set.id
+    {
+        changes.retain(|entry| !hint.accepted.contains(&path_digest(&entry.relative_path())));
+    }
+    Ok(changes)
+}
+
 struct UpperEntry {
     relative: PathBuf,
     whiteout: bool,
@@ -3592,7 +3622,31 @@ fn mark_apply_committed(
             .directories
             .insert(path_digest(&entry.relative_path()), entry.state);
     }
-    ledger.persist(overlay)
+    ledger.persist(overlay)?;
+    // Only a committed partial write has decisions useful for degraded review.
+    if !remaining.is_empty()
+        && let Some(source) = &ledger.source
+    {
+        let hint = ReviewHint {
+            generation: source.id.clone(),
+            accepted: ledger
+                .records
+                .iter()
+                .skip(source.start)
+                .filter(|r| r.state == ApplyRecordState::Committed)
+                .flat_map(|r| &r.planned_paths)
+                .map(|path| path_digest(path))
+                .collect(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&hint) {
+            let _ = Persistence::atomic_write(
+                &overlay.stage_dir.join("review-hint.json"),
+                &bytes,
+                0o600,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn mark_apply_target_applied(

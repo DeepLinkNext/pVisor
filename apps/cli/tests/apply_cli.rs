@@ -868,6 +868,27 @@ fn truncated_run_record_refuses_review_apply_and_drop_until_bytes_are_restored()
 }
 
 #[test]
+fn damaged_review_hint_never_hides_unconfirmed_inventory_or_authorizes_writes() {
+    let f = Fixture::new();
+    f.write_review_bundle();
+    assert_eq!(
+        object(&f.run(&["--path", "keep.txt", "--json"]), 0)["status"],
+        "applied"
+    );
+    let hint = f.stage.join("review-hint.json");
+    let mut stale: Value = serde_json::from_slice(&fs::read(&hint).unwrap()).unwrap();
+    stale["generation"] = json!("other");
+    fs::write(f.stage.join("apply-ledger.json"), []).unwrap();
+    for bytes in [serde_json::to_vec(&stale).unwrap(), vec![b'{']] {
+        fs::write(&hint, bytes).unwrap();
+        let review = object(&f.invoke("review", &["--json"]), 0);
+        assert!(review["review_context"]["review_id"].is_null());
+        assert_eq!(review["filesystem"]["changes"].as_array().unwrap().len(), 2);
+        assert_eq!(object(&f.run(&["--all", "--json"]), 3)["status"], "blocked");
+    }
+}
+
+#[test]
 fn truncated_committed_ledger_blocks_mutation_and_preserves_accepted_files() {
     for prefix in [0, 1, 32] {
         let f = Fixture::new();

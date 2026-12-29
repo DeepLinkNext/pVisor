@@ -2826,8 +2826,9 @@ intent before allocating a snapshot. Stopped checkpoints require sealed input.
 Live checkpoints drain observations while quiesced and keep the source writable.
 After partial acceptance the upper and journal retain the original proposal
 and first observations. Review uses the ChangeSet and ledger. An unreadable
-ledger permits only an unconfirmed physical inventory, which may include
-accepted names and cannot produce a review ID. A read-only mount owns a
+ledger permits only an unconfirmed inventory. A generation-matched review hint
+can omit previously committed names. Without it, accepted names may appear.
+Neither view can produce a review ID. A read-only mount owns a
 filtered temporary upper when needed. Reopening for writing exchanges the
 remaining upper and then a freshly sealed journal under the exclusive lease.
 Retry uses both recorded directory identities before admitting a writer.
