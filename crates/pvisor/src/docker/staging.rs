@@ -904,7 +904,7 @@ mod tests {
         complete(&mut stages, 7).unwrap();
         drop(stages);
         finish_instance(&store, &mut instance, 7, None).unwrap();
-        let check = |state| {
+        let check = |state: &str| {
             let row = store.inspect_container(&instance.id).unwrap();
             assert_eq!(row["State"]["Status"], "exited");
             assert_eq!(row["State"]["ExitCode"], 7);
@@ -916,7 +916,8 @@ mod tests {
             );
         };
         check("staged");
-        for (name, state) in [("first", "partial"), ("second", "applied")] {
+        let path = stage.join("apply-ledger.json");
+        let apply = |name: &str, state: &str| -> serde_json::Value {
             let response = SessionService::apply_command(
                 &Default::default(),
                 ApplyCommandRequest {
@@ -937,10 +938,12 @@ mod tests {
             .unwrap();
             assert_eq!(response.status, "applied", "{:?}", response.blockers);
             check(state);
-        }
-        let path = stage.join("apply-ledger.json");
-        let mut ledger: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
+        };
+        let mut ledger = apply("first", "partial");
+        let completed = apply("second", "applied");
+        // A pending second batch still carries the first commit's projection.
+        ledger["records"] = completed["records"].clone();
         for pending in ["prepared", "target_applied"] {
             ledger["records"][1]["state"] = json!(pending);
             let bytes = serde_json::to_vec(&ledger).unwrap();

@@ -398,6 +398,7 @@ fn picker_inventory_preserves_non_utf8_candidate_identity_in_json() {
         b"staged bytes",
     )
     .unwrap();
+    f.seal();
     let before = tree_snapshot(f.root.path());
     let value = object(
         &f.run(&["--all", "--exclude", "*", "--dry-run", "--json"]),

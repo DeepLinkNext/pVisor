@@ -4182,17 +4182,20 @@ mod tests {
         finish_instance(&store, &mut instance, 0, None).unwrap();
         let record = crate::RunRecord::read(&stage).unwrap();
         let mut overlay = record.overlay.clone().unwrap();
+        // Obstruct terminal cleanup after the target is published.
+        fs::write(&overlay.merged_dir, b"obstruction").unwrap();
         pvisor_overlay_core::apply::apply_overlay_selected(
             &mut overlay,
             &record.overlay_lowers,
             &Default::default(),
         )
-        .unwrap();
+        .unwrap_err();
+        fs::remove_file(&overlay.merged_dir).unwrap();
         let ledger_path = stage.join("apply-ledger.json");
-        let mut ledger: serde_json::Value =
-            serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
-        ledger["records"][0]["state"] = serde_json::json!("target_applied");
-        fs::write(&ledger_path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert_eq!(
+            pvisor_overlay_core::apply::load_apply_records(&stage).unwrap()[0].state,
+            pvisor_core::overlay::ApplyRecordState::TargetApplied
+        );
         assert!(pvisor_overlay_core::apply::has_pending_applies(&overlay).unwrap());
         fs::remove_dir_all(source.path()).unwrap();
         let before = fs::read(&ledger_path).unwrap();
