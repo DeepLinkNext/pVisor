@@ -50,8 +50,9 @@ impl ReplayFile {
 }
 
 pub(super) struct Replica {
-    // None until this replica has completed its first full tree flush.
-    pub(super) dirty_dirs: Option<BTreeSet<u64>>,
+    // None means the next tree barrier must inspect the entire upper.
+    dirty_dirs: Option<BTreeSet<u64>>,
+    dirty_files: BTreeSet<u64>,
     shared: BTreeMap<u64, Arc<shared_checkpoint::SharedFile>>,
     scratch: tempfile::TempDir,
     stage: Stage,
@@ -138,6 +139,7 @@ impl Replica {
             .collect();
         Ok(Self {
             dirty_dirs: None,
+            dirty_files: BTreeSet::new(),
             scratch,
             stage,
             shared: Default::default(),
@@ -147,6 +149,50 @@ impl Replica {
             opaque_markers: Default::default(),
             reserved,
         })
+    }
+
+    pub(super) fn begin_incremental_sync(&mut self) {
+        self.dirty_dirs = Some(BTreeSet::new());
+        self.dirty_files.clear();
+    }
+
+    fn require_full_scan(&mut self) {
+        self.dirty_dirs = None;
+        self.dirty_files.clear();
+    }
+
+    fn dirty_file(&mut self, id: u64) {
+        if self.dirty_dirs.is_some()
+            && self.dirty_files.insert(id)
+            && self.dirty_files.len() > MAX_ENTRIES
+        {
+            self.require_full_scan();
+        }
+    }
+
+    // Select one final visible name per changed object. Work-only inodes
+    // become eligible again on link, rename, or a subtree crossing into upper.
+    pub(super) fn sync_files(&self) -> Option<Vec<PathBuf>> {
+        self.dirty_dirs.as_ref()?;
+        let upper = self.upper();
+        let tree = &self.stage.tree;
+        let mut paths = Vec::new();
+        for id in &self.dirty_files {
+            if tree.directories.contains_key(&(id + 1)) {
+                continue;
+            }
+            if tree.whiteouts.contains(id) {
+                return None;
+            }
+            for (dir, name) in tree.names.get(id)? {
+                let parent = tree.directories.get(dir)?;
+                if parent.starts_with(&upper) {
+                    paths.push(parent.join(name));
+                    break;
+                }
+            }
+        }
+        Some(paths)
     }
 
     pub(super) fn sync_dirs(&self) -> impl Iterator<Item = &PathBuf> {
@@ -377,6 +423,7 @@ impl Replica {
             | SetAttrs { object, .. }
             | FileXattr { object, .. }
             | SetTimes { object, .. } => {
+                self.dirty_file(*object);
                 // The descriptor used for a write may refer to a work alias
                 // even though the same inode is visible through upper.
                 if let Some(dirty) = &mut self.dirty_dirs {
@@ -396,7 +443,19 @@ impl Replica {
                     return Ok(());
                 }
             }
-            _ => {}
+            Link { object, .. } => self.dirty_file(*object),
+            // These can create physical metadata files outside the object map.
+            DirectoryXattr { .. }
+            | Whiteout { .. }
+            | Socket { .. }
+            | Fifo { .. }
+            | Symlink { .. } => self.require_full_scan(),
+            Create { .. }
+            | Mkdir { .. }
+            | Rmdir { .. }
+            | Unlink { .. }
+            | Rename { .. }
+            | Exchange { .. } => {}
         }
         if let Write {
             object,
@@ -527,7 +586,18 @@ impl Replica {
             self.parents.remove(&(id + 1));
         }
         let created = self.stage.tree.apply(record)?;
+        match record.result() {
+            Outcome::Created(id) | Outcome::Unlinked(id) => self.dirty_file(id),
+            Outcome::Renamed { object, replaced } => {
+                self.dirty_file(object);
+                if let Some(id) = replaced {
+                    self.dirty_file(id);
+                }
+            }
+            Outcome::Data | Outcome::NoChange => {}
+        }
         if let Some(id) = removed.filter(|id| !self.stage.tree.names.contains_key(id)) {
+            self.dirty_files.remove(&id);
             self.shared.remove(&id);
             changes.writable.retain(|(key, _)| *key != id);
             self.stage.tree.guest_attrs.remove(&id);
@@ -590,11 +660,12 @@ impl Replica {
     ) -> io::Result<()> {
         if self.stage.tree.directories.contains_key(&(object + 1)) {
             self.parents.insert(object + 1, parent);
-            let tree = &self.stage.tree;
             let upper = self.upper();
-            if tree.directories[&from].starts_with(&upper)
-                != tree.directories[&parent].starts_with(&upper)
+            if self.stage.tree.directories[&from].starts_with(&upper)
+                != self.stage.tree.directories[&parent].starts_with(&upper)
             {
+                self.require_full_scan();
+                let tree = &self.stage.tree;
                 let moved = &tree.directories[&(object + 1)];
                 let dirs: Vec<_> = tree
                     .directories
@@ -625,6 +696,9 @@ impl Replica {
 
     fn finish(&mut self, mut changes: Changes, versions: Versions<'_>) -> io::Result<()> {
         let upper = self.upper();
+        if !changes.whiteouts.is_empty() {
+            self.require_full_scan();
+        }
         let tree = &self.stage.tree;
         if tree.directories.get(&2) != Some(&upper)
             || tree.directories.get(&3) != Some(&self.scratch.path().join("tree/work"))
@@ -675,6 +749,7 @@ impl Replica {
             dirty.extend(&changes.dirs);
             if dirty.len() > MAX_ENTRIES {
                 self.dirty_dirs = None;
+                self.dirty_files.clear();
             }
         }
         let mut dirs: Vec<_> = changes
@@ -689,6 +764,8 @@ impl Replica {
                 && self.opaque_markers.insert(id)
             {
                 File::create_new(path.join(OPAQUE_MARKER))?;
+                self.dirty_dirs = None;
+                self.dirty_files.clear();
             }
             fs::set_permissions(path, tree.directory_modes[&id].clone())?;
         }
@@ -848,11 +925,9 @@ mod tests {
             unreachable!()
         };
         assert!(writer.commit(endpoint(0o600)).is_err());
-        assert!(
-            writer
-                .commit(Operation::Resize { object, size: 1 })
-                .is_err()
-        );
+        assert!(writer
+            .commit(Operation::Resize { object, size: 1 })
+            .is_err());
         writer
             .commit(Operation::SetAttrs {
                 object,
@@ -901,14 +976,12 @@ mod tests {
                 name: b"endpoint".to_vec(),
             })
             .unwrap();
-        assert!(
-            writer
-                .commit(Operation::Chmod {
-                    object,
-                    mode: 0o600
-                })
-                .is_err()
-        );
+        assert!(writer
+            .commit(Operation::Chmod {
+                object,
+                mode: 0o600
+            })
+            .is_err());
         assert_ne!(
             writer.commit(endpoint(0o640)).unwrap(),
             Outcome::Created(object)
@@ -1096,7 +1169,9 @@ mod tests {
         let mut ids = BTreeSet::new();
         replay(&mut active, writer.bytes(), Versions::Capture(&mut ids))?;
         let links = active.pin_versions(ids);
+        spare.begin_incremental_sync();
         replay(&mut spare, writer.bytes(), Versions::Refresh(&links))?;
+        assert_eq!(spare.sync_files().unwrap(), [spare.upper().join("link")]);
         drop(links);
         let old = active.upper().join("seed");
         let alias = spare.upper().join("link");

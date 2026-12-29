@@ -20,8 +20,8 @@ use std::{
 
 use crate::vmm::ram::{WAL_HEADER_SIZE, WAL_MAPPED_PAYLOAD, WAL_WINDOW_SIZE};
 
-pub(crate) use model::WAL_RELEASE;
 pub(crate) use model::handoff::{INSTALL as WAL_HANDOFF, READ as WAL_CHECKPOINT_READ};
+pub(crate) use model::WAL_RELEASE;
 pub(crate) const WAL_MAX_BYTES: u64 = model::ROOT_WAL_MAX_BYTES as u64;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -145,7 +145,7 @@ impl RootStage {
             handoff: handoff.then(batch::handoff::Index::default),
             tree_sync: cfg!(target_os = "linux")
                 && fork_root.is_some()
-                && std::env::var_os("PVISOR_WAL_SYNC").is_some_and(|value| value == "tree"),
+                && tree_sync::enabled(std::env::var_os("PVISOR_WAL_SYNC").as_deref()),
             image_digest: None,
             template: Arc::new(ReplicaTemplate {
                 fork_root,
@@ -444,6 +444,12 @@ impl RootStage {
         };
         if result.is_err() {
             last.pending = Some(prepared.for_retry());
+        } else if self.tree_sync && self.template.fork_root.is_some() {
+            // Only the exchanged replica is covered. The spare may still
+            // be replaying this batch when the volume barrier completes.
+            if let Some(active) = &mut last.active {
+                active.begin_incremental_sync();
+            }
         }
         result
     }
@@ -1147,7 +1153,7 @@ mod tests {
             replica.sync_dirs().cloned().collect::<Vec<_>>(),
             [replica.upper()]
         );
-        replica.dirty_dirs = Some(BTreeSet::new());
+        replica.begin_incremental_sync();
         writer
             .commit(Operation::Rename {
                 from_directory: 3,
@@ -1161,6 +1167,7 @@ mod tests {
         apply(&mut replica, writer.bytes())?;
         writer.commit(mkdir(2, b"other")).unwrap();
         apply(&mut replica, writer.bytes())?;
+        assert!(replica.sync_files().is_none());
         let dirs = replica.sync_dirs().cloned().collect::<BTreeSet<_>>();
         assert_eq!(
             dirs,

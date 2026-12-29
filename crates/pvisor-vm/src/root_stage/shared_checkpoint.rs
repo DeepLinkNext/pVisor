@@ -89,7 +89,7 @@ fn data_extents(
     size: u64,
     mut visit: impl FnMut(u64, u64) -> io::Result<()>,
 ) -> io::Result<()> {
-    use nix::unistd::{Whence, lseek};
+    use nix::unistd::{lseek, Whence};
     let mut pos = 0;
     while pos < size {
         let (start, end) = match lseek(file, pos as i64, Whence::SeekData) {
@@ -293,7 +293,7 @@ impl Pack {
         object: Option<u64>,
         view: &Namespace,
     ) -> io::Result<Leaf> {
-        use nix::unistd::{Whence, lseek};
+        use nix::unistd::{lseek, Whence};
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -408,6 +408,7 @@ impl Replica {
         for (&id, pin) in &links.files {
             let src = dir.path().join(id.to_string());
             pin.check(&src)?;
+            self.dirty_file(id);
             let names = self
                 .stage
                 .tree
@@ -849,6 +850,7 @@ impl Checkpoint {
         };
         Ok(Replica {
             dirty_dirs: None,
+            dirty_files: BTreeSet::new(),
             shared: self.shared.clone(),
             scratch,
             stage: Stage {

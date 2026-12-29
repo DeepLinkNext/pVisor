@@ -182,23 +182,27 @@ between private inodes to avoid repeated whole-file copies on ext4.
 Ordinary WAL publications without a restore checkpoint keep independent
 replicas.
 
-Fork-enabled Linux roots default to `syncfs` on the host filesystem.
-On a shared volume it can wait for unrelated writes. To test a narrower
-barrier, set `PVISOR_WAL_SYNC=tree` in the host environment before starting
-a fork-enabled VM. This experiment targets ext4. XFS keeps the
-volume barrier. Each replica first scans its entire upper. Later
-publications include directories changed during spare refresh and
-foreground replay. Before exchange the host fsyncs regular files directly
-in these directories and then the directories, deepest first. After
-exchange it fsyncs both parent directories.
-Private overlay work stays outside the published tree. Moving a subtree
-into the upper adds all its directories to the next flush.
+Fork-enabled Linux roots try a tree barrier on ext4 by default.
+Set `PVISOR_WAL_SYNC=volume` before launch to require the original
+`syncfs` barrier, which can wait for unrelated writes. Explicit `tree`
+keeps the default. Other values and filesystems such as XFS use the
+volume barrier. A replica starts with a full upper scan. A successful
+publication barrier establishes a clean base for that replica only.
+Spare refresh and foreground replay accumulate changed object IDs and
+directories until the replica is published. The host resolves each file
+through its final upper name, including work aliases. A subtree crossing
+the work boundary, special entries, physical markers or tracking overflow
+invalidate the incremental list and require a full scan.
 
-Unsupported filesystems, symlinks, special files, inaccessible entries
-and scans exceeding 4096 directories or 4096 entries use the volume
-barrier. File or directory sync errors fail the request. A pre-exchange
+The host opens the complete plan before the first fsync, keeping at most
+1024 file and directory handles per candidate. It synchronizes each regular
+inode once, then directories deepest first. After exchange it fsyncs both
+parent directories. A volume barrier replaces the tree pass when the plan
+exceeds the handle budget, a full scan exceeds 4096 entries, a candidate
+entry is inaccessible or unsupported, or descriptors are exhausted.
+File or directory sync errors fail the request. A pre-exchange
 failure discards the candidate. After exchange, a retry uses the volume
-barrier before advancing the synced cursor. The opt-in mode does not
+barrier before advancing the synced cursor. The tree barrier does not
 provide crash recovery for live snapshots or cover unrelated host writes.
 
 When a batch releases a pin or uses a tree barrier, the spare starts

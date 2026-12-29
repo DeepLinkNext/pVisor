@@ -108,6 +108,7 @@ impl Replica {
         result.and(restore)?;
         Ok(Self {
             dirty_dirs: None,
+            dirty_files: BTreeSet::new(),
             shared: pins,
             scratch,
             stage,

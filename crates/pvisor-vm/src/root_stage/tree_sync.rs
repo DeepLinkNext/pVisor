@@ -20,6 +20,13 @@ fn supported(_dir: &File) -> io::Result<bool> {
     Ok(false)
 }
 
+// Bound both transient descriptor use and serialized fsync work on ext4.
+const MAX_SYNC_HANDLES: usize = 1024;
+
+pub(super) fn enabled(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_none_or(|value| value == "tree")
+}
+
 // A volume barrier remains necessary for entries we cannot safely flush by fd.
 pub(super) fn prepare(replica: &mut Replica) -> io::Result<Option<File>> {
     let upper = replica.upper();
@@ -33,59 +40,107 @@ pub(super) fn prepare(replica: &mut Replica) -> io::Result<Option<File>> {
     }
     let mut paths = Vec::new();
     for path in replica.sync_dirs() {
-        if paths.len() == MAX_ENTRIES {
+        if paths.len() == MAX_SYNC_HANDLES {
             return Ok(None);
         }
         paths.push(path);
     }
     paths.sort_unstable_by_key(|p| std::cmp::Reverse(p.components().count()));
-    match flush(&paths, File::sync_all) {
-        Ok(true) => {
-            replica.dirty_dirs = Some(BTreeSet::new());
-            Ok(Some(slot))
-        }
-        Ok(false) => Ok(None),
-        Err(err) => Err(err),
+    let files = replica.sync_files();
+    if !flush(&paths, files.as_deref(), File::sync_all)? {
+        return Ok(None);
     }
+    Ok(Some(slot))
 }
 
-fn readable(path: &Path, flags: i32) -> io::Result<Option<File>> {
-    match OpenOptions::new()
+fn readable(path: &Path, flags: i32) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | flags)
         .open(path)
-    {
-        Ok(file) => Ok(Some(file)),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(None),
-        Err(err) => Err(err),
+}
+
+#[derive(Default)]
+struct Plan {
+    files: Vec<File>,
+    dirs: Vec<File>,
+    seen: BTreeSet<(u64, u64)>,
+}
+
+impl Plan {
+    fn add_file(&mut self, path: &Path) -> io::Result<bool> {
+        if self.files.len() + self.dirs.len() >= MAX_SYNC_HANDLES {
+            return Ok(false);
+        }
+        if !path.symlink_metadata()?.is_file() {
+            return Ok(false);
+        }
+        let file = readable(path, libc::O_NONBLOCK)?;
+        let attrs = file.metadata()?;
+        if !attrs.is_file() {
+            return Ok(false);
+        }
+        if self.seen.insert((attrs.dev(), attrs.ino())) {
+            self.files.push(file);
+        }
+        Ok(true)
+    }
+
+    fn collect(paths: &[&PathBuf], files: Option<&[PathBuf]>) -> io::Result<Option<Self>> {
+        if paths.len() > MAX_SYNC_HANDLES
+            || files.is_some_and(|f| f.len() > MAX_SYNC_HANDLES - paths.len())
+        {
+            return Ok(None);
+        }
+        let mut plan = Self::default();
+        for path in paths {
+            plan.dirs.push(readable(path, libc::O_DIRECTORY)?);
+        }
+        if let Some(files) = files {
+            for path in files {
+                if !plan.add_file(path)? {
+                    return Ok(None);
+                }
+            }
+        } else {
+            let mut remaining = MAX_ENTRIES;
+            for path in paths {
+                for item in fs::read_dir(path)? {
+                    let item = item?;
+                    if remaining == 0 {
+                        return Ok(None);
+                    }
+                    remaining -= 1;
+                    let kind = item.file_type()?;
+                    if !kind.is_dir() && (!kind.is_file() || !plan.add_file(&item.path())?) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(plan))
     }
 }
 
-fn flush(paths: &[&PathBuf], sync: impl Fn(&File) -> io::Result<()>) -> io::Result<bool> {
-    let mut remaining = MAX_ENTRIES;
-    for dir in paths {
-        let Some(handle) = readable(dir, libc::O_DIRECTORY)? else {
-            return Ok(false);
-        };
-        for item in fs::read_dir(dir)? {
-            let item = item?;
-            if remaining == 0 {
-                return Ok(false);
-            }
-            remaining -= 1;
-            let kind = item.file_type()?;
-            if kind.is_dir() {
-                continue;
-            }
-            if !kind.is_file() {
-                return Ok(false);
-            }
-            let Some(file) = readable(&item.path(), libc::O_NONBLOCK)? else {
-                return Ok(false);
-            };
-            sync(&file)?;
+fn flush(
+    paths: &[&PathBuf],
+    files: Option<&[PathBuf]>,
+    sync: impl Fn(&File) -> io::Result<()>,
+) -> io::Result<bool> {
+    // Pin the complete plan before issuing the first irreversible sync.
+    let plan = match Plan::collect(paths, files) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return Ok(false),
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                || matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
+        {
+            return Ok(false)
         }
-        sync(&handle)?;
+        Err(e) => return Err(e),
+    };
+    for handle in plan.files.iter().chain(&plan.dirs) {
+        sync(handle)?;
     }
     Ok(true)
 }
@@ -104,6 +159,15 @@ pub(super) fn finish(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[rstest::rstest]
+    #[case::default_on(None, true)]
+    #[case::explicit_tree(Some("tree"), true)]
+    #[case::explicit_volume(Some("volume"), false)]
+    #[case::unknown_keeps_volume(Some("other"), false)]
+    fn fork_barrier_selection(#[case] value: Option<&str>, #[case] tree: bool) {
+        assert_eq!(super::enabled(value.map(std::ffi::OsStr::new)), tree);
+    }
 
     #[rstest::rstest]
     fn work_alias_writes_include_the_published_directory() -> io::Result<()> {
@@ -139,7 +203,7 @@ mod tests {
             })
             .unwrap();
         apply(&mut replica, writer.bytes())?;
-        replica.dirty_dirs = Some(BTreeSet::new());
+        replica.begin_incremental_sync();
         writer
             .commit(Operation::Write {
                 object: 4,
@@ -150,6 +214,7 @@ mod tests {
         apply(&mut replica, writer.bytes())?;
         let visible = replica.upper().join("visible");
         assert!(replica.sync_dirs().any(|path| *path == visible));
+        assert_eq!(replica.sync_files().unwrap(), [visible.join("alias")]);
         assert_eq!(fs::read(visible.join("alias"))?, b"new");
         Ok(())
     }
@@ -189,6 +254,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EIO));
         assert_eq!(last.end, end);
+        assert!(last.active.as_ref().unwrap().sync_files().is_none());
         assert_eq!(root.synced(), 0);
         drop(last);
         let inode = root.target.join("new").metadata()?.ino();
@@ -210,12 +276,14 @@ mod tests {
         let path = root.path().to_path_buf();
         File::create_new(path.join("data"))?;
         let order = RefCell::new(Vec::new());
-        assert!(flush(&[&path], |file| {
+        assert!(flush(&[&path], None, |file| {
             order.borrow_mut().push(file.metadata()?.is_dir());
             Ok(())
         })?);
         assert_eq!(*order.borrow(), [false, true]);
-        let fail = flush(&[&path], |_| Err(io::Error::from_raw_os_error(libc::EIO)));
+        let fail = flush(&[&path], None, |_| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        });
         assert_eq!(fail.unwrap_err().raw_os_error(), Some(libc::EIO));
         Ok(())
     }
@@ -224,7 +292,7 @@ mod tests {
     fn symlink_requires_volume_barrier_without_following_it() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         std::os::unix::fs::symlink("absent", root.path().join("link"))?;
-        assert!(!flush(&[&root.path().to_path_buf()], |_| panic!(
+        assert!(!flush(&[&root.path().to_path_buf()], None, |_| panic!(
             "followed link"
         ))?);
         Ok(())
@@ -249,6 +317,177 @@ mod tests {
         assert_eq!(
             *order.borrow(),
             [slot.as_raw_fd(), target.as_raw_fd()][..fail]
+        );
+        Ok(())
+    }
+
+    fn replay(replica: &mut Replica, writer: &model::wire::Writer) -> io::Result<()> {
+        let bytes = writer.bytes();
+        replica.advance(bytes.len(), replica.end, Versions::None, |buf, pos| {
+            buf.copy_from_slice(&bytes[pos..pos + buf.len()]);
+            Ok(())
+        })
+    }
+
+    fn create(name: &[u8]) -> Operation {
+        Operation::Create {
+            directory: 2,
+            name: name.to_vec(),
+            mode: 0o644,
+            owner: None,
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::write(Operation::Write { object: 3, offset: 0, data: vec![9] })]
+    #[case::resize(Operation::Resize { object: 3, size: 3 })]
+    #[case::metadata(Operation::Chmod { object: 3, mode: 0o600 })]
+    #[case::xattr(Operation::FileXattr { object: 3, name: b"user.changed".to_vec(), value: Some(vec![4]) })]
+    fn incremental_sync_skips_clean_siblings(#[case] op: Operation) -> io::Result<()> {
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        writer.commit(create(b"first")).unwrap();
+        writer.commit(create(b"second")).unwrap();
+        replay(&mut replica, &writer)?;
+        assert!(replica.sync_files().is_none());
+        replica.begin_incremental_sync();
+        writer.commit(op).unwrap();
+        replay(&mut replica, &writer)?;
+        let files = replica.sync_files().unwrap();
+        assert_eq!(files, [replica.upper().join("first")]);
+        let order = RefCell::new(Vec::new());
+        let dirs = replica.sync_dirs().collect::<Vec<_>>();
+        assert!(flush(&dirs, Some(&files), |f| {
+            order.borrow_mut().push(f.metadata()?.ino());
+            Ok(())
+        })?);
+        assert_eq!(
+            *order.borrow(),
+            [
+                files[0].metadata()?.ino(),
+                replica.upper().metadata()?.ino()
+            ]
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn dirty_identity_follows_replace_link_and_last_unlink() -> io::Result<()> {
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        writer.commit(create(b"old")).unwrap();
+        writer.commit(create(b"taken")).unwrap();
+        replay(&mut replica, &writer)?;
+        replica.begin_incremental_sync();
+        writer
+            .commit(Operation::Write {
+                object: 3,
+                offset: 0,
+                data: b"valid".to_vec(),
+            })
+            .unwrap();
+        replay(&mut replica, &writer)?;
+        writer
+            .commit(Operation::Link {
+                object: 3,
+                directory: 2,
+                name: b"alias".to_vec(),
+            })
+            .unwrap();
+        writer
+            .commit(Operation::Rename {
+                from_directory: 2,
+                from: b"old".to_vec(),
+                to_directory: 2,
+                to: b"taken".to_vec(),
+                replace: true,
+                whiteout: None,
+            })
+            .unwrap();
+        replay(&mut replica, &writer)?;
+        let paths = replica.sync_files().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(fs::read(&paths[0])?, b"valid");
+        writer
+            .commit(Operation::Unlink {
+                directory: 2,
+                name: b"alias".to_vec(),
+            })
+            .unwrap();
+        replay(&mut replica, &writer)?;
+        assert_eq!(
+            replica.sync_files().unwrap(),
+            [replica.upper().join("taken")]
+        );
+        writer
+            .commit(Operation::Unlink {
+                directory: 2,
+                name: b"taken".to_vec(),
+            })
+            .unwrap();
+        replay(&mut replica, &writer)?;
+        assert!(replica.sync_files().unwrap().is_empty());
+        assert_eq!(replica.sync_dirs().count(), 1);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn marker_creation_invalidates_the_file_list() -> io::Result<()> {
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        replay(&mut replica, &writer)?;
+        replica.begin_incremental_sync();
+        writer
+            .commit(Operation::Whiteout {
+                directory: 2,
+                name: b"masked".to_vec(),
+            })
+            .unwrap();
+        replay(&mut replica, &writer)?;
+        assert!(replica.sync_files().is_none());
+        assert!(replica.upper().join(".wh.masked").is_file());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn preflight_rejects_late_symlinks_and_oversized_plans_before_any_sync() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().to_owned();
+        let good = path.join("data");
+        let bad = path.join("link");
+        File::create_new(&good)?;
+        std::os::unix::fs::symlink(&good, &bad)?;
+        assert!(!flush(&[&path], Some(&[good.clone(), bad]), |_| panic!(
+            "partial tree sync"
+        ))?);
+        assert!(!flush(
+            &[&path],
+            Some(&vec![good; MAX_SYNC_HANDLES]),
+            |_| panic!("oversized tree")
+        )?);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn full_scan_syncs_a_linked_inode_once_before_both_directories() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().to_owned();
+        let child = path.join("child");
+        fs::create_dir(&child)?;
+        File::create_new(path.join("data"))?;
+        fs::hard_link(path.join("data"), child.join("link"))?;
+        let order = RefCell::new(Vec::new());
+        assert!(flush(&[&child, &path], None, |f| {
+            order.borrow_mut().push(f.metadata()?.ino());
+            Ok(())
+        })?);
+        assert_eq!(
+            *order.borrow(),
+            [
+                path.join("data").metadata()?.ino(),
+                child.metadata()?.ino(),
+                path.metadata()?.ino()
+            ]
         );
         Ok(())
     }
