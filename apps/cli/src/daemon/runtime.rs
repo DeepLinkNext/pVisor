@@ -72,7 +72,7 @@ const EGRESS_PORT: u16 = 18080;
 pub(crate) const ENVD_PORT: u16 = 49983;
 use super::previous::{LegacyImage, validate_image_profile};
 pub(crate) use crate::sandbox_validation::ENVD_TOKEN_ENV;
-use crate::sandbox_validation::{cpu_quota, validate_argv_env, validate_resources};
+use crate::sandbox_validation::{cpu_quota, validate_argv_env, validate_id, validate_resources};
 use pvisor::docker::Image;
 const IPC_LIMIT: usize = AGENTCTL_HOST_MAX_FRAME_BYTES;
 const HEALTH_LIMIT: usize = 16 * 1024;
@@ -1916,17 +1916,6 @@ pub(crate) fn validate_spec(spec: &RuntimeSpec) -> Result<()> {
             "E2B envd requires a private bootstrap token"
         );
     }
-    Ok(())
-}
-fn validate_id(id: &str) -> Result<()> {
-    let value = id
-        .strip_prefix("sb-")
-        .context("sandbox ID must start with sb-")?;
-    let uuid = uuid::Uuid::parse_str(value).context("invalid sandbox UUID")?;
-    ensure!(
-        !uuid.is_nil() && uuid.to_string() == value,
-        "sandbox UUID must be canonical lowercase and nonnil"
-    );
     Ok(())
 }
 fn validate_owner(owner: &str) -> Result<()> {

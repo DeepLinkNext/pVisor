@@ -1,4 +1,5 @@
 use super::models::{Record, Registry};
+use crate::sandbox_validation::validate_id;
 use anyhow::{Context, ensure};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -240,9 +241,9 @@ impl Store {
     /// One operation changes one sandbox. Atomic replacement/unlink plus a
     /// directory sync is its durability boundary; the header is never rewritten.
     pub(crate) fn commit_record(&self, id: &str, record: Option<&Record>) -> anyhow::Result<()> {
-        validate_id(id)?;
-        if let Some(record) = record {
-            validate_record(id, record)?;
+        match record {
+            Some(record) => validate_record(id, record)?,
+            None => validate_id(id)?,
         }
         let bytes = record
             .map(|record| {
@@ -306,15 +307,12 @@ impl Store {
     }
 }
 
-fn validate_id(id: &str) -> anyhow::Result<()> {
-    let raw = id.strip_prefix("sb-").context("invalid sandbox identity")?;
-    let uuid = uuid::Uuid::parse_str(raw).context("invalid sandbox identity")?;
-    ensure!(id == format!("sb-{uuid}"), "invalid sandbox identity");
-    Ok(())
-}
-
 fn validate_record(id: &str, record: &Record) -> anyhow::Result<()> {
     validate_id(id)?;
+    validate_record_fields(id, record)
+}
+
+fn validate_record_fields(id: &str, record: &Record) -> anyhow::Result<()> {
     ensure!(
         id == record.sandbox.id
             && record.cpu_millis > 0
@@ -384,7 +382,7 @@ fn load_records(path: &Path, owner: &str) -> anyhow::Result<(BTreeMap<String, Re
         validate_id(id)?;
         let (stored, _) = read_json::<StoredRecord>(&entry.path())?;
         ensure!(stored.owner == owner, "sandbox record owner mismatch");
-        validate_record(id, &stored.record)?;
+        validate_record_fields(id, &stored.record)?;
         let size = record_weight(id, &stored.record)?;
         layout.total = layout
             .total
@@ -562,6 +560,48 @@ mod tests {
 
     const ID: &str = "sb-12345678-1234-4234-8234-123456789abc";
     const OTHER: &str = "sb-22345678-1234-4234-8234-123456789abc";
+
+    #[test]
+    fn sandbox_id_rejected_before_commit_and_on_restart() {
+        for id in [
+            "sb-00000000-0000-0000-0000-000000000000",
+            "sb-12345678-1234-4234-8234-123456789ABC",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let (store, mut registry) = Store::open(directory.path()).unwrap();
+            store.initialize(&mut registry).unwrap();
+            let invalid = record(id);
+            let path = directory.path().join(format!("records/{id}.json"));
+            assert!(store.commit_record(id, Some(&invalid)).is_err(), "{id}");
+            assert!(store.commit_record(id, None).is_err(), "{id}");
+            assert!(!path.exists());
+            drop(store);
+
+            let bytes = serde_json::to_vec(&RecordRef {
+                owner: &registry.owner,
+                record: &invalid,
+            })
+            .unwrap();
+            write_new(&path, &bytes).unwrap();
+            assert!(Store::open(directory.path()).is_err(), "{id}");
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn sandbox_id_rejected_before_v1_migration() {
+        let directory = tempfile::tempdir().unwrap();
+        let (store, mut registry) = Store::open(directory.path()).unwrap();
+        let id = "sb-00000000-0000-0000-0000-000000000000";
+        registry.sandboxes.insert(id.into(), record(id));
+        replace_json(directory.path(), "sandboxes.json", &registry).unwrap();
+        drop(store);
+        let path = directory.path().join("sandboxes.json");
+        let before = fs::read(&path).unwrap();
+        assert!(Store::open(directory.path()).is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert!(!directory.path().join("records").exists());
+    }
 
     fn record(id: &str) -> Record {
         Record {

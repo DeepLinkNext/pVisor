@@ -2,6 +2,19 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 pub(crate) const ENVD_TOKEN_ENV: &str = "PVISOR_ENVD_ACCESS_TOKEN";
 const MIB: u64 = 1024 * 1024;
+
+pub(crate) fn validate_id(id: &str) -> Result<()> {
+    let value = id
+        .strip_prefix("sb-")
+        .context("sandbox ID must start with sb-")?;
+    let uuid = uuid::Uuid::parse_str(value).context("invalid sandbox UUID")?;
+    ensure!(
+        !uuid.is_nil() && uuid.to_string() == value,
+        "sandbox UUID must be canonical lowercase and nonnil"
+    );
+    Ok(())
+}
+
 pub(crate) fn validate_argv_env(argv: &[String], env: &BTreeMap<String, String>) -> Result<()> {
     ensure!(
         argv.first().is_none_or(|s| !s.is_empty()),
