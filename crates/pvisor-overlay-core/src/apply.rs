@@ -3431,7 +3431,7 @@ impl ApplyLedger {
         {
             hash.update(
                 serde_json::to_vec(&(
-                    &apply.planned_paths,
+                    apply.planned_paths_wire(),
                     &apply.changes,
                     apply.remaining_changes,
                 ))
@@ -8922,6 +8922,40 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(record.target.join("b")).unwrap(), b"old-b");
+    }
+
+    #[test]
+    fn projection_digest_matches_the_ledger_for_text_and_raw_paths() {
+        let tmp = tempdir().unwrap();
+        let mut record = partial_stage(tmp.path(), true);
+        let lower = [record.target.clone()];
+        let selection = ApplySelection {
+            paths: vec!["a".into()],
+            ..Default::default()
+        };
+        apply_overlay_selected(&mut record, &lower, &selection).unwrap();
+        let mut ledger = load_apply_ledger(&record.stage_dir).unwrap();
+        for path in [b"a".as_slice(), b"\xff", b"\xfe"] {
+            ledger.records[0].planned_paths = vec![OsStr::from_bytes(path).into()];
+            let apply = &ledger.records[0];
+            let wire = serde_json::to_value(apply).unwrap();
+            let mut expected = Sha256::new();
+            expected.update(
+                serde_json::to_vec(&(&ledger.source, &ledger.resume, &ledger.references)).unwrap(),
+            );
+            expected.update(
+                serde_json::to_vec(&(
+                    &wire["planned_paths"],
+                    &apply.changes,
+                    apply.remaining_changes,
+                ))
+                .unwrap(),
+            );
+            assert_eq!(
+                ledger.projection_digest().unwrap(),
+                Some(expected.finalize().into())
+            );
+        }
     }
 
     #[rstest::rstest]
