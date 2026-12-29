@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { resolveRuntime, resolveRuntimeInfo, supportsLifecycleStatus } from "./runtime.mjs";
 import { rustEnvironment, rustTaskEnvironment } from "./environment.mjs";
+import { overlaps, within } from "./paths.mjs";
 import { presentApplyPreview, validPlanIdentity } from "./presentation.mjs";
 import { structuredReview } from "./review.mjs";
 import { executionPolicy, selectExecution, supportsHostStaging } from "./execution.mjs";
@@ -12,11 +13,6 @@ import { executionPolicy, selectExecution, supportsHostStaging } from "./executi
 const OUTPUT_LIMIT = 256 * 1024;
 const REVIEW_LIMIT = 8 * 1024 * 1024;
 const TASK_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-
-function within(parent, child) {
-  const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
-}
 
 async function canonicalDestination(destination) {
   try {
@@ -287,11 +283,11 @@ export class Backend {
     const metadata = await stat(root);
     if (!metadata.isDirectory() || (metadata.mode & 0o777) !== 0o700 ||
         (process.getuid && metadata.uid !== process.getuid()) ||
-        [project, state].some((protectedPath) => within(root, protectedPath) || within(protectedPath, root))) {
+        [project, state].some((protectedPath) => overlaps(root, protectedPath))) {
       throw new Error("Export root must be an owned 0700 directory disjoint from project and plugin state");
     }
     const profile = await rustEnvironment(this.rustToolchain, project, state);
-    if (profile && (within(root, profile.root) || within(profile.root, root))) {
+    if (profile && overlaps(root, profile.root)) {
       throw new Error("Export root must not overlap the configured toolchain");
     }
     return root;

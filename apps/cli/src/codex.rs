@@ -49,6 +49,7 @@ fn adapter() -> anyhow::Result<(tempfile::TempDir, Command)> {
         "tools.mjs",
         "execution.mjs",
         "runtime.mjs",
+        "paths.mjs",
         "environment.mjs",
         "presentation.mjs",
         "review.mjs",
