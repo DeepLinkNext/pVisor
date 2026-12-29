@@ -371,6 +371,7 @@ impl Replica {
         use Operation::*;
         match record.operation() {
             PrivateData { .. } => return Ok(()),
+            BindLower { .. } => return Err(invalid("live lower cannot be materialized")),
             Write { object, .. }
             | Resize { object, .. }
             | Chmod { object, .. }
@@ -409,7 +410,7 @@ impl Replica {
         // Descriptors follow the inode across links and renames. Keep bytes
         // private until eviction or batch end; last-name removal drops them.
         match record.operation() {
-            Write { .. } | PrivateData { .. } => unreachable!(),
+            BindLower { .. } | Write { .. } | PrivateData { .. } => unreachable!(),
             Resize { object, size } => {
                 let pending = self.writable(*object, changes)?;
                 pending.flush()?;

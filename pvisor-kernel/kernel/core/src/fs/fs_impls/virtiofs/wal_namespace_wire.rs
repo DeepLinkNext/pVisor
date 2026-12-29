@@ -16,6 +16,7 @@ const WRITE: u8 = 4;
 const SOCKET: u8 = 20;
 const FIFO: u8 = 21;
 const FILE_XATTR: u8 = 22;
+const BIND_LOWER: u8 = 24;
 pub const MAX_FRAME: usize = DATA_OVERHEAD + CHUNK_BYTES;
 
 #[derive(Debug, Eq, PartialEq)]
@@ -193,6 +194,7 @@ fn put_key(bytes: &mut Vec<u8>, directory: u64, name: &[u8]) -> Result<(), WireE
 
 fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), WireError> {
     let payload = match &record.operation {
+        Operation::BindLower { .. } => 24,
         Operation::FileXattr { name, value, .. }
         | Operation::DirectoryXattr { name, value, .. } => {
             10 + name.len() + value.as_ref().map_or(0, Vec::len)
@@ -241,6 +243,19 @@ fn encode(record: &Record, bytes: &mut Vec<u8>, capacity: usize) -> Result<(), W
     let sequence = u64::try_from(record.sequence).map_err(|_| WireError::Invalid)?;
     bytes.extend(sequence.to_le_bytes());
     match (&record.operation, record.outcome) {
+        (
+            Operation::BindLower {
+                object,
+                lower,
+                size,
+            },
+            Outcome::Data,
+        ) => {
+            bytes.push(BIND_LOWER);
+            bytes.extend(object.to_le_bytes());
+            bytes.extend(lower.to_le_bytes());
+            bytes.extend(size.to_le_bytes());
+        }
         (
             Operation::FileXattr {
                 object: directory,
@@ -534,6 +549,14 @@ fn decode(bytes: &[u8], verify_checksum: bool) -> Result<(Record, usize), WireEr
     let mut data = &body[HEADER..];
     let opcode = take(&mut data, 1)?[0];
     let (operation, outcome) = match opcode {
+        BIND_LOWER => (
+            Operation::BindLower {
+                object: word(&mut data)?,
+                lower: word(&mut data)?,
+                size: word(&mut data)?,
+            },
+            Outcome::Data,
+        ),
         15 | FILE_XATTR => {
             let (directory, name) = key(&mut data)?;
             let value = flag(&mut data)?.then(|| core::mem::take(&mut data).to_vec());
@@ -828,6 +851,42 @@ mod tests {
         }
         assert_eq!(writer.bytes(), frame);
         assert_eq!(writer.view().lookup(2, b"alias"), Ok(None));
+    }
+
+    #[rstest::rstest]
+    #[case::timestamp(Operation::SetTimes { object: 21, atime: core::time::Duration::from_secs(1), mtime: core::time::Duration::from_secs(2) })]
+    #[case::write(Operation::Write { object: 21, offset: 4095, data: b"delta".to_vec() })]
+    #[case::hard_link(Operation::Link { object: 21, directory: 2, name: b"alias".to_vec() })]
+    fn lower_binding_precedes_the_delta(#[case] delta: Operation) {
+        let mut writer = Writer::new(baseline(), MAX_FRAME);
+        let bind = Operation::BindLower {
+            object: 21,
+            lower: 9,
+            size: 65536,
+        };
+        writer
+            .commit(Operation::Create {
+                directory: 2,
+                name: b"copy".to_vec(),
+                mode: 0o600,
+                owner: None,
+            })
+            .unwrap();
+        assert!(writer.commit(bind.clone()).is_err());
+        writer
+            .commit(Operation::Resize {
+                object: 21,
+                size: 65536,
+            })
+            .unwrap();
+        writer.commit(bind.clone()).unwrap();
+        writer.commit(delta.clone()).unwrap();
+        assert!(writer.commit(bind.clone()).is_err());
+        assert!(writer.bytes().len() < 1024);
+        let mut host = baseline();
+        replay_prefix(&mut host, writer.bytes(), &mut 0).unwrap();
+        assert_eq!(host.records()[2].operation(), &bind);
+        assert_eq!(host.records()[3].operation(), &delta);
     }
 
     #[test]

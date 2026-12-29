@@ -707,6 +707,7 @@ impl StageTree {
                 self.add_name(object, *directory, name);
                 return Ok(Some(file));
             }
+            Operation::BindLower { .. } => return Err(invalid("live lower outside fork redo")),
             Operation::Write { .. } | Operation::Resize { .. } | Operation::PrivateData { .. } => {
                 return Err(invalid("data operation reached namespace replay"));
             }

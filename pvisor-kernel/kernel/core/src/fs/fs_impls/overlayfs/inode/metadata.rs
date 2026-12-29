@@ -45,19 +45,19 @@ impl OverlayInode {
     }
 
     pub(super) fn set_atime_impl(&self, self_dentry: &Dentry, time: Duration) {
-        if let Ok(upper) = self.writable_real_object(self_dentry) {
+        if let Ok(upper) = self.promote_for_write(self_dentry, true) {
             upper.real_inode().set_atime(upper.dentry(), time);
         }
     }
 
     pub(super) fn set_mtime_impl(&self, self_dentry: &Dentry, time: Duration) {
-        if let Ok(upper) = self.writable_real_object(self_dentry) {
+        if let Ok(upper) = self.promote_for_write(self_dentry, true) {
             upper.real_inode().set_mtime(upper.dentry(), time);
         }
     }
 
     pub(super) fn set_ctime_impl(&self, self_dentry: &Dentry, time: Duration) {
-        if let Ok(upper) = self.writable_real_object(self_dentry) {
+        if let Ok(upper) = self.promote_for_write(self_dentry, true) {
             upper.real_inode().set_ctime(upper.dentry(), time);
         }
     }

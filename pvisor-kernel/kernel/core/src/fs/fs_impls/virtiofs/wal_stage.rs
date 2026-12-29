@@ -78,6 +78,56 @@ pub(in crate::fs::fs_impls) fn copy_up_image_directory(
     Ok(true)
 }
 
+// Read the private window at promotion time. The parent and its children
+// share the boot command line, but only a marked child gets this capability.
+fn live_lower_enabled() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use super::wal_namespace::{LIVE_LOWER_MAGIC, LIVE_LOWER_OFFSET};
+        return crate::device::wal_header_bytes(LIVE_LOWER_OFFSET)
+            .is_ok_and(|bytes| bytes.as_slice() == LIVE_LOWER_MAGIC);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// Bind an unpublished, resized workdir inode to the pinned WAL root lower.
+pub(in crate::fs::fs_impls) fn bind_lower_file(
+    source: &Arc<dyn Inode>,
+    temp: &dyn Inode,
+) -> Result<bool> {
+    let Some(lower) = source.downcast_ref::<VirtioFsInode>() else {
+        return Ok(false);
+    };
+    let Some(target) = temp.downcast_ref::<WalInode>() else {
+        return Ok(false);
+    };
+    let size = lower.size();
+    use super::wal_namespace::{LOWER_BIND_MAX, LOWER_BIND_MIN};
+    if !(LOWER_BIND_MIN..=LOWER_BIND_MAX).contains(&(size as u64))
+        || !lower.fs_ref().has_stable_namespace()
+        || lower.ino() == 0
+        || !live_lower_enabled()
+    {
+        return Ok(false);
+    }
+    let fs = target.fs_ref();
+    let pages = target.pages()?.lock();
+    let mut stage = fs.wal_stage().unwrap().lock();
+    let reader = &pages.baseline;
+    if stage.metadata(target.ino())?.size != size || reader.lower.get().is_some() {
+        return_errno!(Errno::EIO);
+    }
+    stage.commit(Operation::BindLower {
+        object: target.ino() & !LOCAL_INO,
+        lower: lower.ino(),
+        size: size as u64,
+    })?;
+    reader.lower.call_once(|| source.clone());
+    reader.end.store(size, Ordering::Release);
+    Ok(true)
+}
+
 pub(super) fn config() -> Option<(u64, u64)> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     return crate::device::wal_stage_config();
@@ -312,6 +362,7 @@ pub(super) struct BaselineReader {
     weak_self: Weak<Self>,
     writing: AtomicBool,
     inode: Weak<VirtioFsInode>,
+    lower: spin::Once<Arc<dyn Inode>>,
     end: AtomicUsize,
     handles: OpenHandles,
     cache: spin::Once<Weak<Vmo>>,
@@ -353,11 +404,13 @@ impl BaselineReader {
         let start = first * PAGE_SIZE;
         let end = start + pages.len() * PAGE_SIZE;
         let edits = self.edits.lock();
-        if let Some((range, source)) = edits.last_overlap(start..end) {
-            // Resolve the current extent even on a window hit. Never queue
-            // demand reads behind another file's speculative I/O.
-            let single_page = pages.len() == 1 && range == (start..end);
-            if single_page
+        let overlap = edits.last_overlap(start..end);
+        if overlap.is_some() || self.lower.get().is_some() {
+            // Clean lower ranges take the same merge path as gaps between edits.
+            let full_page = overlap.and_then(|(range, source)| {
+                (pages.len() == 1 && range == (start..end)).then_some(source)
+            });
+            if let Some(source) = full_page
                 && let Some(mut window) = self.idle.read_ahead.try_lock()
                 && let Some(bytes) = window.page(self, &edits, start, source)
             {
@@ -368,7 +421,7 @@ impl BaselineReader {
                 self.remember_clean(first, 1);
                 return Ok(());
             }
-            if single_page {
+            if let Some(source) = full_page {
                 self.idle.journal.read_into(source, pages[0].writer())?;
             } else {
                 // Never wait for another file's I/O to reuse the mount scratch space.
@@ -436,6 +489,18 @@ impl BaselineReader {
             .saturating_sub(offset)
             .min(dst.len());
         if len == 0 {
+            return Ok(());
+        }
+        if let Some(lower) = self.lower.get() {
+            let mut done = 0;
+            while done < len {
+                let mut writer = VmWriter::from(&mut dst[done..len]).to_fallible();
+                let n = lower.read_at(offset + done, &mut writer, StatusFlags::O_NOATIME)?;
+                if n == 0 || n > len - done {
+                    return_errno!(Errno::EIO);
+                }
+                done += n;
+            }
             return Ok(());
         }
         let inode = self.inode.upgrade().ok_or(Errno::EIO)?;
@@ -588,6 +653,7 @@ impl WalPages {
             weak_self: weak.clone(),
             writing: AtomicBool::new(false),
             inode,
+            lower: spin::Once::new(),
             end: AtomicUsize::new(size),
             handles: OpenHandles::new(),
             cache: spin::Once::new(),

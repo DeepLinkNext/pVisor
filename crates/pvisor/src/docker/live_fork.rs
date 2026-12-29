@@ -149,6 +149,16 @@ fn verify_redo_dir(dir: &Path, image: &Path, path: &Path) -> anyhow::Result<()> 
 
 // A bare path is the original, retained format. Unix paths cannot contain NUL.
 const LIVE_MARKER: &[u8] = b"live-v1\0";
+const PARTIAL_MARKER: &[u8] = b"partial-v1\0";
+
+fn partial_copy_up(setting: Option<&std::ffi::OsStr>, retain: bool) -> anyhow::Result<bool> {
+    match setting.map(|value| value.as_encoded_bytes()) {
+        None | Some(b"0") => Ok(false),
+        Some(b"1") if !retain => Ok(true),
+        Some(b"1") => anyhow::bail!("partial copy-up requires temporary fork redo"),
+        _ => anyhow::bail!("PVISOR_FORK_PARTIAL_COPY_UP must be 0 or 1"),
+    }
+}
 
 fn retain_redo(value: Option<&std::ffi::OsStr>, enabled: bool) -> anyhow::Result<bool> {
     match value.map(|s| s.as_encoded_bytes()) {
@@ -183,7 +193,11 @@ pub(super) fn redo_access(
     );
     let bytes = fs::read(marker)?;
     ensure!(
-        bytes.strip_prefix(LIVE_MARKER).unwrap_or(&bytes) == path.as_os_str().as_encoded_bytes(),
+        bytes
+            .strip_prefix(LIVE_MARKER)
+            .or_else(|| bytes.strip_prefix(PARTIAL_MARKER))
+            .unwrap_or(&bytes)
+            == path.as_os_str().as_encoded_bytes(),
         "fork redo marker mismatch"
     );
     verify_redo_dir(dir, image, &path)?;
@@ -868,6 +882,10 @@ impl Store {
             std::env::var_os("PVISOR_FORK_REDO_RETAIN").as_deref(),
             redo_store.is_some(),
         )?;
+        let partial = partial_copy_up(
+            std::env::var_os("PVISOR_FORK_PARTIAL_COPY_UP").as_deref(),
+            retain,
+        )?;
         if let Some(path) = &redo_store {
             ensure!(
                 cfg!(all(target_os = "linux", target_arch = "x86_64"))
@@ -915,6 +933,10 @@ impl Store {
             "fork guest kernel selection changed"
         );
         if let Some(path) = &redo_store {
+            ensure!(
+                !partial || matches!(&saved.image, ForkLower::Extracted { .. }),
+                "partial copy-up requires an extracted OCI import"
+            );
             verify_redo_dir(stage.path(), saved.image.root(), path)?;
         }
         let mut children = Vec::new();
@@ -966,7 +988,9 @@ impl Store {
             fs::hard_link(stage.path().join("fork.json"), dir.join("fork.json"))?;
             if let Some(path) = &redo_store {
                 let mut mode = File::create_new(dir.join("fork-redo"))?;
-                if !retain {
+                if partial {
+                    mode.write_all(PARTIAL_MARKER)?;
+                } else if !retain {
                     mode.write_all(LIVE_MARKER)?;
                 }
                 mode.write_all(path.as_os_str().as_encoded_bytes())?;
@@ -1087,6 +1111,16 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
+    fn fork_redo_partial_requires_temporary_mode() -> anyhow::Result<()> {
+        assert!(!partial_copy_up(None, false)?);
+        assert!(!partial_copy_up(Some("0".as_ref()), true)?);
+        assert!(partial_copy_up(Some("1".as_ref()), false)?);
+        assert!(partial_copy_up(Some("1".as_ref()), true).is_err());
+        assert!(partial_copy_up(Some("yes".as_ref()), false).is_err());
+        Ok(())
+    }
+
+    #[rstest::rstest]
     fn fork_redo_retention_is_explicit() -> anyhow::Result<()> {
         assert!(retain_redo(None, true)?);
         assert!(retain_redo(Some("1".as_ref()), true)?);
@@ -1125,6 +1159,13 @@ mod tests {
             [LIVE_MARKER, redo.as_os_str().as_encoded_bytes()].concat(),
         )?;
         assert_eq!(check(&redo)?, Some(redo.clone()));
+        fs::write(
+            &marker,
+            [PARTIAL_MARKER, redo.as_os_str().as_encoded_bytes()].concat(),
+        )?;
+        assert_eq!(check(&redo)?, Some(redo.clone()));
+        fs::write(&marker, b"partial-v1\0/other")?;
+        assert!(check(&redo).is_err());
         fs::write(&marker, b"live-v1\0/other")?;
         assert!(check(&redo).is_err());
 

@@ -1334,6 +1334,20 @@ file. The probe changes the file and renames it in the `syncfs` case.
 Compare the printed digest with the named host upper file immediately
 after each run, before issuing another sync.
 
+A [temporary fork with partial copy-up](../crates/pvisor/README.md#partial-copy-up-for-temporary-forks)
+can bind a new upper file to a stable OCI lower inode from 64 KiB through
+1 GiB. A hard link, timestamp change, writable open or resize can trigger
+the binding. The guest reads untouched ranges from that inode and overlays
+WAL writes. Shrinking permanently reduces the original visible range so
+later extension reads as zeros. Unmarked guests keep the full copy path.
+The extension uses opcode 24 only with the private header capability.
+Build the host and guest together.
+
+In a disposable child, run `python3 tests/wal_partial_copyup.py LINK TIME WRITE`
+on three distinct fresh image files. Check the host's `fork partial` trace for
+an increase in binding count. Run again in a fresh child with the option off
+to check the fallback.
+
 In a disposable native WAL guest, run
 `python3 tests/wal_copyup_writes.py FILE1 FILE2 FILE3` with three distinct, writable,
 single-link regular files from the image (1 to 65536 bytes each). The

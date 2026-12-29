@@ -131,6 +131,14 @@ impl OverlayInode {
     /// Refuses an effectively read-only mount, returns the receiver's own upper when it has one, and
     /// otherwise promotes the receiver into `copyup_dentry` first — so the answer is always an upper.
     fn writable_real_object(&self, copyup_dentry: &Dentry) -> Result<&RealObject> {
+        self.promote_for_write(copyup_dentry, false)
+    }
+
+    fn promote_for_write(
+        &self,
+        copyup_dentry: &Dentry,
+        allow_partial: bool,
+    ) -> Result<&RealObject> {
         let fs = self.fs_arc();
         if fs.policy().is_effective_read_only() {
             return_errno_with_message!(Errno::EROFS, "the overlay mount is read-only");
@@ -138,7 +146,7 @@ impl OverlayInode {
         if let Some(upper) = self.upper.get() {
             return Ok(upper);
         }
-        fs.copy_up_at(copyup_dentry)?;
+        fs.copy_up_at(copyup_dentry, allow_partial)?;
         Ok(self.writable_upper())
     }
 

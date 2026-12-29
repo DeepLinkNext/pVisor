@@ -357,6 +357,22 @@ The 256 MiB unconfirmed allowance per VM can put pressure on shared memory.
 A failed archive append or sync freezes further commits and releases at
 the last confirmed prefix. The caller must handle the error.
 
+#### Temporary lower references
+
+Only an explicitly marked temporary child receives the lower-reference
+capability in the unused tail of its private WAL header. An overlapping
+root mask fails initialization. The source and siblings keep their own
+headers. The guest holds a reference to the immutable OCI inode and sends
+a binding record for the new file before publishing it. The host treats the
+lower ID as opaque. It validates the binding against the new file's size
+and state and rejects bindings on tree, ordinary temporary and archive paths.
+
+The same data sync and read index cover subsequent writes. With tracing
+enabled, `binds` counts confirmed references and `lower_bytes` sums their
+logical sizes. A reference can subsequently be fully overwritten, so the
+sum does not measure physical space saved. The temporary child has no
+offline reconstruction path.
+
 #### Offline reconstruction
 
 Only retained branches support recovery. Use the same build on a trusted,

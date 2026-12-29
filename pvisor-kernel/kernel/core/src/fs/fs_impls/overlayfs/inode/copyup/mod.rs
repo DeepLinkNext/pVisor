@@ -67,7 +67,7 @@ pub(super) mod workdir;
 
 impl OverlayFs {
     /// Promotes every lower-only ancestor above `dentry`, then the object behind it.
-    pub(super) fn copy_up_at(&self, dentry: &Dentry) -> Result<()> {
+    pub(super) fn copy_up_at(&self, dentry: &Dentry, allow_partial: bool) -> Result<()> {
         let promoted = Arc::downcast::<OverlayInode>(dentry.inode().clone())
             .expect("the copy-up operation dentry is not an overlay inode");
 
@@ -97,7 +97,7 @@ impl OverlayFs {
 
         // Top-down: each round publishes into the object promoted by the round above it.
         for (promoted_object, name) in chain.iter().rev() {
-            self.promote_level(&publication_parent, promoted_object, name)?;
+            self.promote_level(&publication_parent, promoted_object, name, allow_partial)?;
             publication_parent = Arc::clone(promoted_object);
         }
         Ok(())
@@ -114,7 +114,7 @@ impl OverlayFs {
         if self.policy().is_effective_read_only() {
             return_errno_with_message!(Errno::EROFS, "the overlay mount is read-only");
         }
-        self.promote_level(publication_parent, promoted_object, name)
+        self.promote_level(publication_parent, promoted_object, name, false)
     }
 
     /// Promotes one level of a copy-up chain under the publication parent's lock, then this object's.
@@ -123,6 +123,7 @@ impl OverlayFs {
         publication_parent: &Arc<OverlayInode>,
         promoted_object: &Arc<OverlayInode>,
         name: &str,
+        allow_partial: bool,
     ) -> Result<()> {
         // The publication parent's lock precedes the object's: never a child-to-parent edge.
         let _parent_guard = publication_parent.lock();
@@ -170,7 +171,8 @@ impl OverlayFs {
         let source = promoted_object.real_object();
         let staged = promoted_object.stage_in_workdir(name)?;
         // An early `?` here drops the temp unconsumed, so its guard removes it from the workspace.
-        let origin_record_landed = promoted_object.stage_temp_contents(&staged, source)?;
+        let origin_record_landed =
+            promoted_object.stage_temp_contents(&staged, source, allow_partial)?;
         self.commit_copyup_publication(
             promoted_object,
             name,
@@ -327,12 +329,23 @@ impl OverlayInode {
 
     /// Fills one staged temp from `source` and reports whether the origin-record step landed; `source`
     /// is the source-side object, while the temp and its dentry are the destination of the copy.
-    fn stage_temp_contents(&self, temp: &WorkdirTemp, source: &RealObject) -> Result<bool> {
+    fn stage_temp_contents(
+        &self,
+        temp: &WorkdirTemp,
+        source: &RealObject,
+        allow_partial: bool,
+    ) -> Result<bool> {
         source.copy_metadata_to(temp.dentry())?;
 
         self.copy_eligible_xattrs(source, temp, false)?;
 
-        if temp.inode().type_().is_regular_file() {
+        if temp.inode().type_().is_regular_file()
+            && !(allow_partial
+                && crate::fs::fs_impls::virtiofs::bind_lower_file(
+                    source.real_inode(),
+                    temp.dentry().inode().as_ref(),
+                )?)
+        {
             source.copy_data_to(temp.dentry())?;
         }
 

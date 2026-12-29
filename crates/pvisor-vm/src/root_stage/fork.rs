@@ -219,7 +219,7 @@ impl RootStage {
 
     pub(crate) fn restore_spool(&self, window: &Arc<File>, expected: [u8; 32]) -> io::Result<u64> {
         let staged = self.restore_spool_with_barrier(window, expected, Barrier::finish)?;
-        self.configure_segments()?;
+        self.configure_segments(window)?;
         Ok(staged)
     }
 

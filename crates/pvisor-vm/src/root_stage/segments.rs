@@ -57,14 +57,21 @@ struct State {
 mod quota;
 use quota::{Budget, Limits};
 
+enum Mode<'a> {
+    Retained,
+    Temporary,
+    Partial(&'a File),
+}
+
 impl RootStage {
-    pub(super) fn configure_segments(&self) -> io::Result<()> {
+    pub(super) fn configure_segments(&self, window: &File) -> io::Result<()> {
         self.open_marked_branch(
             std::env::var_os("PVISOR_EXPERIMENTAL_FORK_REDO_DIR").map(PathBuf::from),
+            window,
         )
     }
 
-    fn open_marked_branch(&self, store: Option<PathBuf>) -> io::Result<()> {
+    fn open_marked_branch(&self, store: Option<PathBuf>, window: &File) -> io::Result<()> {
         let dir = self
             .target
             .parent()
@@ -90,8 +97,14 @@ impl RootStage {
             return Err(invalid("expected a marked Linux x86-64 private WAL child"));
         }
         let bytes = fs::read(marker)?;
-        let live = bytes.strip_prefix(b"live-v1\0");
-        if live.unwrap_or(&bytes) != store.as_os_str().as_bytes() {
+        let (path, mode) = if let Some(path) = bytes.strip_prefix(b"partial-v1\0") {
+            (path, Mode::Partial(window))
+        } else if let Some(path) = bytes.strip_prefix(b"live-v1\0") {
+            (path, Mode::Temporary)
+        } else {
+            (bytes.as_slice(), Mode::Retained)
+        };
+        if path != store.as_os_str().as_bytes() {
             return Err(invalid("fork redo marker mismatch"));
         }
         #[cfg(target_os = "linux")]
@@ -108,7 +121,7 @@ impl RootStage {
             std::env::var_os("PVISOR_FORK_REDO_BRANCH_GIB").as_deref(),
             std::env::var_os("PVISOR_FORK_REDO_STORE_GIB").as_deref(),
         )?;
-        self.open_segments(&store, name, SEGMENT, limits, live.is_none())
+        self.open_segments(&store, name, SEGMENT, limits, mode)
     }
 
     fn open_segments(
@@ -117,7 +130,7 @@ impl RootStage {
         name: &str,
         segment_bytes: usize,
         limits: Limits,
-        retain: bool,
+        mode: Mode<'_>,
     ) -> io::Result<()> {
         private_dir(store)?;
         if self.segmented.get().is_some() {
@@ -135,6 +148,7 @@ impl RootStage {
         if archive.try_exists()? {
             return Err(invalid("existing fork WAL archive"));
         }
+        let retain = matches!(mode, Mode::Retained);
         let budget = Budget::open(store, limits, retain)?;
         let (file, lock, view, chain) = if retain {
             let temp = tempfile::Builder::new()
@@ -174,7 +188,14 @@ impl RootStage {
                 [0; 32],
             )
         };
+        let live = if let Mode::Partial(window) = mode {
+            enable_live_lower(window)?;
+            Some(LowerStats::default())
+        } else {
+            None
+        };
         let log = Journal {
+            live,
             dir: archive.clone(),
             file,
             view,
@@ -206,6 +227,20 @@ impl RootStage {
         );
         Ok(())
     }
+}
+
+// The captured parent has already been verified. Only the private restored
+// window is changed, before vCPUs can run. Never overwrite a root mask.
+fn enable_live_lower(window: &File) -> io::Result<()> {
+    let mut len = [0; 8];
+    window.read_exact_at(&mut len, model::ROOT_MASK_OFFSET as u64)?;
+    if u64::from_le_bytes(len) > (model::LIVE_LOWER_OFFSET - model::ROOT_MASK_OFFSET - 8) as u64 {
+        return Err(invalid("root mask overlaps live lower capability"));
+    }
+    let mut field = [0; 16];
+    field[..8].copy_from_slice(&8u64.to_le_bytes());
+    field[8..].copy_from_slice(model::LIVE_LOWER_MAGIC);
+    window.write_all_at(&field, model::LIVE_LOWER_OFFSET as u64)
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
@@ -254,7 +289,14 @@ struct Manifest {
     checkpoint: [u8; 32],
 }
 
+#[derive(Default)]
+struct LowerStats {
+    count: u64,
+    bytes: u64,
+}
+
 struct Journal {
+    live: Option<LowerStats>,
     dir: PathBuf,
     file: File,
     view: Namespace,
@@ -313,11 +355,20 @@ impl Journal {
         let mut next = self.physical + header.len();
         let mut block = Vec::with_capacity(256 << 10);
         let view = &mut self.view;
+        let live = &mut self.live;
         read_frames(&mut offset, end, read, |frame, _| {
             measure(trace, &mut timing.validate, || -> io::Result<()> {
                 replay_prefix(view, frame, &mut 0)
                     .map_err(|e| invalid(format!("redo validation: {e:?}")))?;
-                drop(view.drain_records());
+                for record in view.drain_records() {
+                    if let Operation::BindLower { size, .. } = record.operation() {
+                        let stats = live
+                            .as_mut()
+                            .ok_or_else(|| invalid("unexpected lower binding"))?;
+                        stats.count += 1;
+                        stats.bytes = stats.bytes.saturating_add(*size);
+                    }
+                }
                 digest.update(frame);
                 Ok(())
             })?;
@@ -414,6 +465,14 @@ impl Branch {
         }
         root.synced.store(end as u64, Ordering::Release);
         if let Some(t) = t {
+            if let Some(stats) = &w.log.live {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "fork partial confirmed={end} binds={} lower_bytes={}",
+                    stats.count,
+                    stats.bytes
+                );
+            }
             // Diagnostics are separate from the archive and have no durability guarantee.
             let _ = writeln!(
                 io::stderr().lock(),

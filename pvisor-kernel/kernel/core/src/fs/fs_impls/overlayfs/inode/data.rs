@@ -64,7 +64,7 @@ impl OverlayInode {
 
     // `truncate()` does no VFS `MAY_WRITE` check, so the take point runs before any side effect.
     pub(super) fn resize_impl(&self, self_dentry: &Dentry, new_size: usize) -> Result<()> {
-        let upper = self.writable_real_object(self_dentry)?;
+        let upper = self.promote_for_write(self_dentry, true)?;
         upper.real_inode().resize(upper.dentry(), new_size)
     }
 

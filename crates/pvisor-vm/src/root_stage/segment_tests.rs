@@ -31,6 +31,21 @@ impl Child {
     }
 
     fn with_retention(dir: &Path, name: &str, limit: usize, retain: bool) -> io::Result<Self> {
+        Self::with_mode(dir, name, limit, |_| {
+            if retain {
+                Mode::Retained
+            } else {
+                Mode::Temporary
+            }
+        })
+    }
+
+    fn with_mode(
+        dir: &Path,
+        name: &str,
+        limit: usize,
+        mode: impl FnOnce(&File) -> Mode<'_>,
+    ) -> io::Result<Self> {
         let (_src, parent, mut writer) = root_fixture_with_limit(true, 40_000)?;
         let w = Arc::new(tempfile::tempfile()?);
         w.set_len(WAL_WINDOW_SIZE as u64)?;
@@ -60,7 +75,7 @@ impl Child {
         let window = Arc::new(tempfile::tempfile()?);
         load_fork_window(dst, &window)?;
         root.restore_spool_with_barrier(&window, digest, |_| Ok(()))?;
-        root.open_segments(dir, name, limit, Limits::parse(None, None)?, retain)?;
+        root.open_segments(dir, name, limit, Limits::parse(None, None)?, mode(&window))?;
         parent.cleanup();
         Ok(Self {
             _temp,
@@ -482,12 +497,13 @@ fn fork_wal_process_exit_recovery() -> io::Result<()> {
 #[rstest::rstest]
 fn marked_child_cannot_fall_back_to_a_tree() -> io::Result<()> {
     let (_temp, root, _) = root_fixture(true)?;
-    root.open_marked_branch(None)?;
+    let window = tempfile::tempfile()?;
+    root.open_marked_branch(None, &window)?;
     let dir = root.target.parent().unwrap();
     fs::write(dir.join("fork-redo"), b"missing-store")?;
-    assert!(root.open_marked_branch(None).is_err());
+    assert!(root.open_marked_branch(None, &window).is_err());
     assert!(root
-        .open_marked_branch(Some(dir.join("different-store")))
+        .open_marked_branch(Some(dir.join("different-store")), &window)
         .is_err());
     assert!(root.segmented.get().is_none());
     Ok(())
@@ -613,5 +629,86 @@ fn fork_wal_legacy_manifest_and_reservations() -> io::Result<()> {
         dir.join("reserved-pages").metadata()?.len(),
         2 * RESERVATION / PAGE
     );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::enabled(true, false)]
+#[case::archive(false, true)]
+#[case::temporary_without_opt_in(false, false)]
+fn live_lower_lifetime(#[case] live: bool, #[case] retain: bool) -> io::Result<()> {
+    let temp = store()?;
+    let dir = temp.path().canonicalize()?;
+    let mut c = Child::with_mode(&dir, "live", SEGMENT, |w| {
+        if live {
+            Mode::Partial(w)
+        } else if retain {
+            Mode::Retained
+        } else {
+            Mode::Temporary
+        }
+    })?;
+    let mut flag = [0; 8];
+    c.window
+        .read_exact_at(&mut flag, model::LIVE_LOWER_OFFSET as u64 + 8)?;
+    assert_eq!(flag == *model::LIVE_LOWER_MAGIC, live);
+    let base = c.root.synced();
+    c.stage(Operation::Create {
+        directory: 2,
+        name: b"live".to_vec(),
+        mode: 0o600,
+        owner: None,
+    })?;
+    c.stage(Operation::Resize {
+        object: 4,
+        size: 65536,
+    })?;
+    let bind = |lower, size| Operation::BindLower {
+        object: 4,
+        lower,
+        size,
+    };
+    assert!(c.writer.commit(bind(0, 65536)).is_err());
+    assert!(c.writer.commit(bind(1, 65537)).is_err());
+    c.stage(bind(7, 65536))?;
+    DATA_SYNCS.set(0);
+    if !live {
+        assert!(c.sync().is_err());
+        assert_eq!(base, c.root.synced());
+        assert_eq!(DATA_SYNCS.get(), 0);
+        c.root.cleanup();
+        return Ok(());
+    }
+    c.sync()?;
+    assert_eq!(DATA_SYNCS.get(), 1);
+    assert!(c.writer.commit(bind(7, 65536)).is_err());
+    assert_eq!(c.root.synced(), c.end as u64);
+    assert!(c.end as u64 - base < 4096);
+    {
+        let state = c.branch().state.lock().unwrap();
+        let stats = state.log.live.as_ref().unwrap();
+        assert_eq!((stats.count, stats.bytes), (1, 65536));
+    }
+    c.root.cleanup();
+    let output = dir.join("out");
+    assert!(!c.dir.try_exists()?);
+    assert!(restore(&c.dir, &output, base).is_err());
+    assert!(!output.exists());
+    Ok(())
+}
+
+#[rstest::rstest]
+fn live_lower_preserves_root_mask() -> io::Result<()> {
+    let file = tempfile::tempfile()?;
+    file.set_len(WAL_HEADER_SIZE as u64)?;
+    file.write_all_at(
+        &(model::ROOT_MASK_CAPACITY as u64).to_le_bytes(),
+        model::ROOT_MASK_OFFSET as u64,
+    )?;
+    file.write_all_at(b"preserve", model::LIVE_LOWER_OFFSET as u64)?;
+    assert!(enable_live_lower(&file).is_err());
+    let mut bytes = [0; 8];
+    file.read_exact_at(&mut bytes, model::LIVE_LOWER_OFFSET as u64)?;
+    assert_eq!(&bytes, b"preserve");
     Ok(())
 }

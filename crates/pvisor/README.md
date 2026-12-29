@@ -1737,6 +1737,25 @@ whole GiB on the branch command, with the child budget at most the shared
 budget. Exceeding either can fail sync even with free disk space. Use one
 fresh store per run. All siblings using it must agree on limits and retention.
 
+#### Partial copy-up for temporary forks
+
+For a source with a pinned, extracted OCI image, opt in on the branch
+command. Use a matched native guest and host build and a private directory
+as described above.
+
+```sh
+PVISOR_WAL_SYNC=tree PVISOR_EXPERIMENTAL_FORK_REDO_DIR="$store" \
+PVISOR_FORK_REDO_RETAIN=0 PVISOR_FORK_PARTIAL_COPY_UP=1 \
+PVISOR_FORK_REDO_TRACE=1 pvisor container branch source --names child
+```
+
+Hard links, timestamp changes, writable opens and truncation can share
+unchanged bytes with the immutable lower. Other files still use normal
+copy-up. Leave `PVISOR_FORK_PARTIAL_COPY_UP` unset or set it to `0` to
+disable this optimization. Requesting it with a retained archive, a
+published image or no redo store fails before child publication. For offline
+recovery, use retained redo without partial copy-up.
+
 #### OCI import and prefix reuse
 
 On Linux x86-64, set `PVISOR_OCI_EPHEMERAL=1` on `pvisor run` for a

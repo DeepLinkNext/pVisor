@@ -53,7 +53,7 @@ impl OverlayInode {
         if !access_mode.is_writable() {
             return None;
         }
-        match self.writable_real_object(self_dentry) {
+        match self.promote_for_write(self_dentry, true) {
             Ok(_) => None,
             Err(err) => Some(Err(err)),
         }

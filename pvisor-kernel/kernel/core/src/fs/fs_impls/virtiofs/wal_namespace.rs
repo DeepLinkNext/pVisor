@@ -23,6 +23,11 @@ pub const FORK_SEED_OFFSET: usize = 16;
 pub const FORK_SEED_BYTES: usize = 32;
 pub const ROOT_MASK_OFFSET: usize = FORK_SEED_OFFSET + FORK_SEED_BYTES;
 pub const ROOT_MASK_CAPACITY: usize = 4096 - ROOT_MASK_OFFSET - 8;
+// A restored live-only child may use the unused tail of the root mask area.
+pub const LOWER_BIND_MIN: u64 = 64 * 1024;
+pub const LOWER_BIND_MAX: u64 = 1 << 30;
+pub const LIVE_LOWER_OFFSET: usize = 4096 - 16;
+pub const LIVE_LOWER_MAGIC: &[u8; 8] = b"pcuLIVE!";
 pub const WAL_BLOCK: usize = 64 * 1024;
 // WAL_APPEND at this otherwise invalid offset carries little-endian dead block IDs.
 pub const WAL_RELEASE: u64 = u64::MAX;
@@ -37,6 +42,12 @@ pub const MAX_FILE_BYTES: u64 = i64::MAX as u64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Operation {
+    /// A live guest inode supplying a new file. The host never dereferences this ID.
+    BindLower {
+        object: Object,
+        lower: u64,
+        size: u64,
+    },
     FileXattr {
         object: Object,
         name: Name,
@@ -192,6 +203,9 @@ impl Record {
 struct ObjectLinks {
     count: usize,
     writable: bool,
+    // Only a newly created file can accept one initial lower binding.
+    // Zero means no resize yet. Any data mutation permanently closes it.
+    bind_size: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -261,6 +275,7 @@ impl Namespace {
                         ObjectLinks {
                             count: 1,
                             writable: false,
+                            bind_size: None,
                         },
                     )
                     .is_some()
@@ -543,6 +558,21 @@ impl Namespace {
             return Err(Error::Missing);
         }
         match operation {
+            Operation::BindLower {
+                object,
+                lower,
+                size,
+            } => {
+                if *lower == 0
+                    || !(LOWER_BIND_MIN..=LOWER_BIND_MAX).contains(size)
+                    || !self.links.get(object).is_some_and(|links| {
+                        links.count == 1 && links.bind_size == Some(*size as u32)
+                    })
+                {
+                    return Err(Error::InvalidData);
+                }
+                Ok(Outcome::Data)
+            }
             Operation::FileXattr {
                 object,
                 name,
@@ -916,6 +946,7 @@ impl Namespace {
                         ObjectLinks {
                             count: 1,
                             writable: true,
+                            bind_size: Some(0),
                         },
                     );
                 }
@@ -929,7 +960,9 @@ impl Namespace {
                 },
                 Outcome::Data,
             ) => {
-                self.links.get_mut(object).unwrap().count += 1;
+                let links = self.links.get_mut(object).unwrap();
+                links.bind_size = None;
+                links.count += 1;
                 self.set_delta(*directory, name, Some(*object));
             }
             (
@@ -1017,10 +1050,19 @@ impl Namespace {
                 }
                 self.set_delta(*to_directory, to, Some(object));
             }
+            (Operation::Resize { object, size }, Outcome::Data) => {
+                let links = self.links.get_mut(object).unwrap();
+                links.bind_size = match links.bind_size {
+                    Some(0) if *size > 0 => u32::try_from(*size).ok(),
+                    _ => None,
+                };
+            }
             (
-                Operation::Write { .. }
-                | Operation::Resize { .. }
-                | Operation::Chmod { .. }
+                Operation::Write { object, .. } | Operation::BindLower { object, .. },
+                Outcome::Data,
+            ) => self.links.get_mut(object).unwrap().bind_size = None,
+            (
+                Operation::Chmod { .. }
                 | Operation::SetAttrs { .. }
                 | Operation::SetTimes { .. }
                 | Operation::PrivateData { .. },
