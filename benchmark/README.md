@@ -172,6 +172,7 @@ Criterion 保存原始统计与基线比较；Rust 的 `benchmark-compare` 只�
 默认 Criterion 目录可用 `--criterion-output` 指定，不向文档目录写实验成绩。
 缺少 source-build receipt 时只声明二进制的字节身份，不声明来自当前源码。
 
+查阅[工程证据索引](evidence/README.md)可按主题找到旧批次原文、失败项和适用范围。
 历史原始数据、`.data/`、公开 CSV/JSON 与来源摘要保持原样。`archive.py`、`docs.py`
 和 `update.py` 处理展示和归档；文件系统、内存和启动的证据工具见
 [`history/`](history/README.md)。旧脚本名标识当时的命令，复现须使用原批次冻结的 harness 和计时边界。

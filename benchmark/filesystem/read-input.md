@@ -2,7 +2,7 @@
 
 [B-FS-ENG](../REGISTRY.md#b-fs-eng), opt-in Rust-native KVM mechanism experiment. This is the **input** side: host files → guest workload. No guest file is exported, published or written back. It does not change a product mount or a benchmark gate.
 
-Both arms start with the same experiment-owned, stable `part-0`…`part-127` files. The fixture uses the [wide staged-tree layout](../evidence/native-file-handoff.md): 128 × 32 KiB, each 1 KiB block `j` of file `i` filled with `(31*i + j) mod 256`. Even and odd files have modes `0444` and `0440`, respectively.
+Both arms start with the same experiment-owned, stable `part-0`…`part-127` files. The fixture uses the [wide staged-tree layout](https://github.com/DeepLinkNext/pVisor/blob/57d08f0960630651cd1d05588d8fa2a8c1d29a5a/benchmark/evidence/native-file-handoff.md): 128 × 32 KiB, each 1 KiB block `j` of file `i` filled with `(31*i + j) mod 256`. Even and odd files have modes `0444` and `0440`, respectively.
 
 | Arm | Host preparation from existing files | Guest preparation | Workload root |
 |---|---|---|---|
