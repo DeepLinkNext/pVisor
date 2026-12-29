@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use axum::Router;
+use axum::http::{HeaderMap, header::AUTHORIZATION};
 use tokio::sync::Notify;
 
 use crate::api::{ReplayError, ReplayErrorKind};
@@ -81,6 +82,19 @@ pub(super) fn bind_loopback(agent: &str) -> Result<(TcpListener, SocketAddr), Re
 
 pub(super) fn bridge_api_key() -> String {
     format!("pvisor-sandbox-replay-{}", uuid::Uuid::new_v4().simple())
+}
+
+pub(super) fn authorized(headers: &HeaderMap, bridge_api_key: &str) -> bool {
+    let supplied = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+        });
+    supplied == Some(bridge_api_key)
 }
 
 pub(super) fn upstream_client(agent: &str) -> Result<reqwest::Client, ReplayError> {
@@ -296,6 +310,30 @@ fn merge_no_proxy_values<'a>(values: impl IntoIterator<Item = &'a str>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::missing(None, None, false)]
+    #[case::api_key(Some("local"), None, true)]
+    #[case::bearer(None, Some("Bearer local"), true)]
+    #[case::wrong_scheme(None, Some("Basic local"), false)]
+    #[case::wrong_token(None, Some("Bearer other"), false)]
+    #[case::key_wins(Some("local"), Some("Bearer other"), true)]
+    #[case::wrong_key_blocks_bearer(Some("other"), Some("Bearer local"), false)]
+    #[case::empty_key_blocks_bearer(Some(""), Some("Bearer local"), false)]
+    fn bridge_credentials(
+        #[case] api_key: Option<&str>,
+        #[case] authorization: Option<&str>,
+        #[case] expected: bool,
+    ) {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = api_key {
+            headers.insert("x-api-key", value.parse().unwrap());
+        }
+        if let Some(value) = authorization {
+            headers.insert(AUTHORIZATION, value.parse().unwrap());
+        }
+        assert_eq!(authorized(&headers, "local"), expected);
+    }
 
     #[test]
     fn no_proxy_merge_preserves_values_and_guarantees_loopback() {
