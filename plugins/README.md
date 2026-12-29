@@ -167,18 +167,36 @@ walks through reviewing two changes and accepting one. The launcher runs host
 the existing Codex auth.json. Non-interactive runs use `codex exec` with MCP. The model can read project data.
 Only delegated tasks run inside the offline VM. The image adapter uses `pvisor_run` and `pvisor run --workspace-stage`.
 The embedded launcher selects Rust, Go, Node or Python by project manifest.
+When the inferred image is missing from the adapter store, it prepares
+the inferred image alongside Codex. The first turn waits for this pull so a slow
+download cannot consume the first tool call's deadline. Explicit images and external stores
+keep on-demand loading. The host may download the image before the first
+tool call. The single progress line measures total turn time.
 Use `--image` for a custom offline toolchain. Sequential calls in the same
 Codex turn and revisions before writeback use `--workspace-from`. A new VM
 inherits the project files from the previous checkpoint. Review defaults to the latest revision per conversation. After acceptance, a separate offline VM
 can run the displayed verification command with your confirmation.
-Review shows the focused file diff. Press c to continue the live thread,
-Space to select, Enter to preview and y to confirm. Press x then y to discard
+Run `pvisor onboard` from a trusted single-toolchain project to share the demo
+image with the first task. The separate `pvisor agent codex` image runs the native CLI with its own login and direct project writes. It does not load this plugin.
+Review opens a directory overview above 12 files spanning multiple directories.
+Use Right to open a directory, Left for the overview and Space to pick the
+focused group or file. Groups contain direct children. Press r on a complete
+text diff to mark it reviewed without selecting it. A saved selection follows the same path
+only when its complete text diff and metadata still match. A changed or
+unavailable diff needs a fresh selection. The native preview and confirmation
+are always required. History distinguishes partial writes from a full discard.
+The task summary separates written files, discarded edits and post-write tests. Press c to continue the live thread,
+Space to select, / to filter paths, a to toggle matches (up to 200 per batch),
+n/p to jump between hunks, Esc to clear the filter, Enter to preview all selections and y to confirm. Press x then y to discard
 remaining edits. Press q to leave. Use `pvisor codex --resume` for the original
 thread, `pvisor codex --review` for pending edits and `pvisor codex --history`
 for earlier retained revisions. Interactive threads persist locally under the
 private Codex adapter state directory, including prompts and tool outputs.
 The authentication link is removed on normal exit. Only projects with the
 same canonical path see these threads. Older file-only proposals remain reviewable.
+After writeback, select checks by number or type `y` for all. Each runs in a
+fresh offline VM. Written Node test files have separate entries from `npm test`
+so the default suite cannot silently stand in for those checks.
 When verification fails, c then Enter requests a repair in a fresh workspace
 from the written project. Unaccepted files remain separate for later review. Check the task
 outcomes even if the model reports success. These checkout features are

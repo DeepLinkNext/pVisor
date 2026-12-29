@@ -9,7 +9,7 @@ import { readdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { resolveRuntime } from "./runtime.mjs";
 import { Backend, failed } from "./backend.mjs";
-import { Conversation, describeCommand, savedChats } from "./codex-session.mjs";
+import { Conversation, agentText, describeCommand, savedChats } from "./codex-session.mjs";
 import { inspect } from "./codex-review.mjs";
 import { clean } from "./presentation.mjs";
 
@@ -25,7 +25,7 @@ export function projectDefaults(files) {
   const matches = profiles.filter(([file]) => names.has(file));
   const [manifest, image = "python:3.12-alpine", test] = matches[0] ?? [];
   const python = names.has("checks.py") ? ["python3", "-B", "-m", "unittest", "checks"] :
-    files.some(file => /^test.*\.py$/.test(file)) ? ["python3", "-B", "-m", "unittest", "discover"] : undefined;
+    (manifest && image.startsWith("python:") && names.has("tests")) || files.some(file => /^test.*\.py$/.test(file)) ? ["python3", "-B", "-m", "unittest", "discover"] : undefined;
   return { image, test: test ?? python, manifest, mixed: new Set(matches.map(p => p[1])).size > 1 };
 }
 
@@ -60,13 +60,13 @@ function codexBackend(image) {
   return new Backend(project, { stateDir, execution: "vm", vmRootfs: `image=${image}` });
 }
 
-async function run(image, task) {
+async function run(image, task, warm) {
   const backend = codexBackend(image);
   const report = await backend.doctor({});
   if (!report.execution.ready || report.exit_code !== 0) {
     throw new Error(report.execution.reason || "pVisor preflight failed");
   }
-  if (interactive) return work(backend, report.binary, image, task);
+  if (interactive) return work(backend, report.binary, image, task, undefined, undefined, false, warm);
   const state = await backend.storage(report.project);
   const config = serverConfig(report, state);
   const prompt = `Use only the pvisor MCP tools. Keep internal paths, selectors and tool names out of user messages. Inspect with pvisor_doctor first. Allow 300 seconds for the first pvisor_run including image preparation. Call pvisor_run sequentially. Project files persist across calls, including any previous proposal. Only the guest process and environment reset. Run tests after editing. Review the resulting stage with pvisor_review. Never apply, drop or export. Report test outcomes and any blockers.\n\n${task}`;
@@ -89,7 +89,7 @@ async function run(image, task) {
     const event = JSON.parse(line);
     const item = event.item;
     if (event.type === "turn.failed") console.error(clean(event.error?.message));
-    if (item?.type === "agent_message" && event.type === "item.completed") console.error(clean(item.text));
+    if (item?.type === "agent_message" && event.type === "item.completed") console.error(agentText(item.text));
     if (item?.type !== "mcp_tool_call" || item.server !== "pvisor") continue;
     if (event.type === "item.started") {
       phase = ({ pvisor_doctor: "Checking VM…", pvisor_run: item.arguments?.argv ? describeCommand(item.arguments) : "Running in the VM…",
@@ -150,7 +150,7 @@ async function decide(backend, binary, image, review, chat) {
   const id = selector.split("/").at(-2).slice(0, 8);
   const revisit = `pvisor codex --review ${id}`;
   if (interactive) return work(backend, binary, image, undefined, review, chat);
-  console.log(clean(`\n${project} · ${changeCount(review.counts.total)}`));
+  console.log(clean(`\n${project} · ${changeCount(review.counts.total)} · isolated, pending writeback`));
   for (const file of review.changes.slice(0, 30)) console.log(clean(`  ${file.kind}  ${JSON.stringify(file.path)}`));
   console.log(`Review later: ${revisit}`);
 }
@@ -162,18 +162,126 @@ export function repairPrompt(argv, result, excluded = []) {
 const shortChat = chat => chat.id.slice(5, 13);
 const chatLabel = chat => `${chat.title} · ${chat.revisions.length} revision${chat.revisions.length === 1 ? "" : "s"} · ${shortChat(chat)}`;
 
-async function work(backend, binary, image, task, current, chat, resumeChat = false) {
+export function revisionState(review) {
+  const summary = review.review_context?.apply_summary;
+  const committed = summary?.committed;
+  if (summary?.pending) return "recovery required";
+  if (review.filesystem_state === "discarded" && committed) return "partially applied · remainder discarded";
+  if (review.filesystem_state !== "staged") return review.filesystem_state;
+  if (committed) return "partially applied";
+  const chat = review.chat;
+  if (chat && chat.revisions.includes(review.selector) && chat.current !== review.selector &&
+      !chat.pending.includes(review.selector)) return "earlier version";
+  return review.counts?.total === 0 ? "no changes" : "staged";
+}
+
+const uniquePaths = (outcomes, key) => [...new Set(Object.values(outcomes).flatMap(item => item[key] ?? []))];
+
+function writeCount(files, directories) {
+  const counts = [];
+  if (files) counts.push(`${files} file${files === 1 ? "" : "s"}`);
+  if (directories) counts.push(`${directories} director${directories === 1 ? "y" : "ies"}`);
+  return counts.join(" + ");
+}
+
+export function verificationPlan(defaultTest, files, nodeTests = new Set()) {
+  const tests = files.filter(file => typeof file === "string" && !/[\x00-\x1f\x7f\\]/.test(file) &&
+    !path.isAbsolute(file) && !file.split("/").includes("..") &&
+    (nodeTests.has(file) || (defaultTest?.[0] === "npm" && /\.test\.[cm]?js$/.test(file))));
+  const plan = tests.map(file => ["node", "--test", `./${file}`]);
+  if (defaultTest) plan.push(defaultTest);
+  return plan;
+}
+
+export function checkResult(argv, result) {
+  if (result.output_status !== "complete" || result.task_exit_code == null) return "unavailable";
+  if (failed(result) || result.task_exit_code !== 0) return "failed";
+  if (result.truncated) return "exit 0 (output truncated)";
+  const output = result.stdout + result.stderr;
+  if (/^(?:Ran 0 tests\b|# (?:tests|pass) 0\b|ℹ (?:tests|pass) 0\b)/m.test(output)) return "no tests passed";
+  if (argv[0] === "node") {
+    const count = output.match(/^(?:#|ℹ) pass (\d+)/m);
+    if (!count) return "exit 0 (coverage unknown)";
+    return `${count[1]} passed`;
+  }
+  return "exit 0";
+}
+
+function commandText(argv) {
+  return argv.map(arg => /^[\w./-]+$/.test(arg) ? arg : JSON.stringify(arg)).join(" ");
+}
+
+async function chooseChecks(plan) {
+  console.log("Post-write checks · each runs in a clean offline VM without pending edits");
+  plan.forEach((argv, i) => console.log(clean(`  ${i + 1}. ${commandText(argv)}`)));
+  for (;;) {
+    const choice = await ask(`[y] Run all  ${plan.length > 1 ? "[1,2] Choose  " : ""}[Enter] Skip  `);
+    if (choice === "y") return plan;
+    if (!choice || choice === "n") return [];
+    const ids = choice.split(",").map(Number);
+    if (ids.every(i => Number.isInteger(i) && i >= 1 && i <= plan.length)) return plan.filter((_, i) => ids.includes(i + 1));
+  }
+}
+
+export function taskSummary(title, outcomes, verification) {
+  const written = uniquePaths(outcomes, "written");
+  const directories = uniquePaths(outcomes, "directories");
+  const discarded = uniquePaths(outcomes, "discarded");
+  const paths = list => {
+    if (!list.length) return "none";
+    if (list.length <= 3) return list.map(name => JSON.stringify(name)).join(", ");
+    const groups = Map.groupBy(list, name => path.posix.dirname(name));
+    return [`${list.length} files`, ...Array.from(groups, ([dir, names]) =>
+      names.length === 1 ? `    ${JSON.stringify(names[0])}` : `    ${JSON.stringify(dir + "/")} · ${names.length} files`)].join("\n");
+  };
+  return clean([`Task summary · ${title}`, `  Written to project: ${paths(written)}`,
+    ...(directories.length ? [`  Directories: ${directories.map(name => JSON.stringify(name + "/")).join(", ")}`] : []),
+    `  Discarded from sandbox: ${paths(discarded)}`, `  Post-write tests: ${verification ?? "not run"}`,
+    ...Object.values(outcomes).flatMap(item => (item.checks ?? []).map(({ argv, result }) => `    ${commandText(argv)} · ${result}`)),
+    ...(written.length || directories.length ? ["  Inspect locally: git status --short -uall  ·  git diff"] : [])].join("\n"));
+}
+
+function writtenOutcome(binary, review) {
+  const result = spawnSync(binary, ["review", review.selector, "--history", "--json"],
+    { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  if (result.status !== 0) throw new Error("Cannot confirm writeback history. Check the stage before retrying.");
+  const history = JSON.parse(result.stdout);
+  if (history.session_id !== review.review_context.session_id || history.target !== review.project ||
+      history.summary?.pending !== 0 || !history.summary?.committed) throw new Error("Unconfirmed writeback history.");
+  const changes = history.batches.filter(batch => batch.phase === "committed").flatMap(batch => batch.changes);
+  const written = [], directories = [], testCandidates = [];
+  for (const file of changes) {
+    if ((file.new_type ?? file.old_type) === "directory") directories.push(file.path);
+    else written.push(file.path);
+    if (file.new_type === "file") testCandidates.push(file.path);
+  }
+  return { written, directories, testCandidates };
+}
+
+async function work(backend, binary, image, task, current, chat, resumeChat = false, warm = false) {
   let selector = current?.selector;
   const conversation = new Conversation(backend, selector, chat);
   let status = 0;
+  let saved = chat?.reviewSelection;
+  const outcomes = chat?.outcomes ?? {};
+  let verification = chat?.verification;
+  const finish = () => {
+    console.log(taskSummary(conversation.chat?.title ?? path.basename(process.cwd()), outcomes, verification));
+    return status;
+  };
+  const reviewCommand = () => selector && `pvisor codex --review ${path.basename(path.dirname(selector)).slice(0, 8)}`;
   const resume = () => conversation.chat ? `pvisor codex --resume ${shortChat(conversation.chat)}` :
-    selector && `pvisor codex --review ${path.basename(path.dirname(selector)).slice(0, 8)}`;
+    reviewCommand();
+  const savedNotice = (remaining = true) => {
+    console.log(`Saved. Resume with ${resume()}`);
+    if (remaining && conversation.chat && selector) console.log(`Review only: ${reviewCommand()}`);
+  };
   const repair = async (argv, result, remaining) => {
     status = 1;
     console.log("Verification failed. Applied files remain in the project.");
     const choice = await ask(`[c] Ask Codex to fix from written files  ${remaining ? "[r] Review remaining  " : ""}[Enter] Later  `);
     if (choice === "r" && remaining) return true;
-    if (choice !== "c") { console.log(`Saved. Resume with ${resume()}`); return false; }
+    if (choice !== "c") { savedNotice(remaining); return false; }
     if (remaining && conversation.chat) {
       const pending = [...new Set([...conversation.chat.pending, selector])];
       await conversation.save({ pending });
@@ -186,6 +294,7 @@ async function work(backend, binary, image, task, current, chat, resumeChat = fa
       if (left.review_status !== "complete") throw new Error("Cannot confirm excluded files.");
       for (const file of left.changes) excluded.push(file.path);
     }
+    saved = undefined;
     conversation.selector = selector = undefined;
     task = repairPrompt(argv, result, excluded);
     return true;
@@ -229,7 +338,9 @@ async function work(backend, binary, image, task, current, chat, resumeChat = fa
         if (!conversation.thread && conversation.chat) console.log("Resuming Codex conversation…");
         else if (!conversation.thread) console.log(clean(`Codex · ${await backend.project()} · offline VM ${image}`));
         else console.log("Continuing this conversation…");
-        const result = await conversation.ask(task);
+        console.log("Sandbox only · edits require your confirmation before writeback.");
+        const result = await conversation.ask(task, warm);
+        warm = false;
         task = undefined;
         if (result) {
           selector = result.selector;
@@ -254,49 +365,77 @@ async function work(backend, binary, image, task, current, chat, resumeChat = fa
       const token = review.review_context?.review_id;
       if (!token) throw new Error(`Writeback blocked (${review.review_context?.unavailable_reason ?? "incomplete review"}). Preserve the stage and inspect its history.`);
       const canRevise = review.review_context.apply_summary?.committed === 0;
-      const complex = review.in_scope !== review.counts.total || review.changes.length > 200 ||
+      const complex = review.in_scope !== review.counts.total ||
         review.changes.some(file => file.path_bytes || file.path.includes("\\") || !file.path) ||
         new Set(review.changes.map(file => file.path)).size !== review.counts.total;
+      if (review.review_context.apply_summary?.committed && !outcomes[selector]?.written) {
+        outcomes[selector] = writtenOutcome(binary, review);
+      }
+      const written = writeCount(uniquePaths(outcomes, "written").length, uniquePaths(outcomes, "directories").length);
+      const vmExit = conversation.chat?.vmExit;
+      const context = { task: conversation.chat?.title, saved, written,
+        check: written ? `Post-write tests: ${verification ?? "not run"}` :
+          `${vmExit == null ? "" : "Last VM exit " + vmExit + " · "}Writeback pending` };
       let action;
       if (complex) {
         console.log("Using native picker for this inventory. Review all scopes before discard.");
         const choice = await ask("[a] Choose  [d] Diff  [x] Discard  [Enter] Later  ");
         if (!choice) action = "later";
         else if (choice === "d") { nativeReview(binary, selector, "review", "--diff"); continue; }
-        else if (choice === "x") { if (nativeReview(binary, selector, "drop", "-i")) return status; continue; }
+        else if (choice === "x") action = "discard";
         else if (choice === "a" && nativeReview(binary, selector, "apply", "-i", "--reviewed", token)) action = "applied";
         else continue;
-      } else action = await inspect(backend, review, canRevise);
-      if (action === "later") { console.log(`Saved. Resume with ${resume()}`); return status; }
+      } else action = await inspect(backend, review, canRevise, context);
+      saved = complex || action === "discard" || action === "applied" ? undefined : context.saved;
+      if (action === "chat" || action === "later") await conversation.save({ reviewSelection: saved });
+      if (action === "later") { savedNotice(); return status; }
       if (action === "chat") {
         task = await ask(conversation.thread || conversation.chat ? "You › " : "New conversation from these files › ");
         continue;
       }
       if (action === "discard") {
-        if (!nativeReview(binary, selector, "drop", "--reviewed", token)) continue;
+        if (!nativeReview(binary, selector, "drop", ...(complex ? ["-i"] : ["--reviewed", token]))) continue;
+        outcomes[selector] = { ...outcomes[selector], discarded: review.changes.map(file => file.path) };
+        await conversation.save({ outcomes, reviewSelection: null });
         if (await nextPending()) continue;
-        return status;
+        return finish();
       }
       const left = await backend.operate("review", { selector, include_diff: false });
       if (left.review_status !== "complete") throw new Error("Cannot confirm remaining changes.");
       const remaining = left.filesystem_state === "staged" ? left.counts.total : 0;
-      console.log(`Written to project: ${review.counts.total - remaining}. Remaining: ${remaining}.`);
-      await conversation.save({ current: remaining ? selector : null });
-      const argv = projectDefaults(readdirSync(review.project)).test;
-      if (argv && await ask(`Test written files in a clean offline VM (${argv.join(" ")})? [y/N] `) === "y") {
-        console.log("Testing the project without pending changes…");
+      const previous = outcomes[selector];
+      const outcome = writtenOutcome(binary, left);
+      outcomes[selector] = outcome;
+      const count = writeCount(outcome.written.length - (previous?.written?.length ?? 0),
+        outcome.directories.length - (previous?.directories?.length ?? 0));
+      console.log(`Written to project: ${count}. Remaining: ${remaining}.`);
+      const plan = verificationPlan(projectDefaults(readdirSync(review.project)).test,
+        uniquePaths(outcomes, "testCandidates"), conversation.nodeTests);
+      outcome.checks = plan.map(argv => ({ argv, result: "not run" }));
+      verification = "not run";
+      await conversation.save({ current: remaining ? selector : null, outcomes, verification, reviewSelection: null, failure: null });
+      if (!plan.length) console.log("No post-write test command detected. Verify the written project separately.");
+      const chosen = plan.length ? await chooseChecks(plan) : [];
+      for (const check of outcome.checks) {
+        const { argv } = check;
+        if (!chosen.includes(argv)) continue;
+        console.log(clean(`Running ${commandText(argv)}…`));
         const result = await backend.run({ argv, timeout_seconds: 300 }, conversation.cancel.signal, { name: "codex-verification" });
         console.log(clean(result.stdout + result.stderr));
-        if (result.output_status !== "complete" || result.task_exit_code == null) throw new Error("Verification unavailable. Applied files remain in the project.");
-        if (failed(result) || result.task_exit_code !== 0) {
-          await conversation.save({ failure: { selector: result.selector, argv } });
+        check.result = checkResult(argv, result);
+        const completed = outcome.checks.filter(c => c.result === "exit 0" || /^[1-9]\d* passed$/.test(c.result)).length;
+        verification = check.result === "failed" ? "failed in clean VM" : `${completed}/${plan.length} checks OK${completed < plan.length ? " · incomplete" : ""}`;
+        const failure = check.result === "failed" ? { selector: result.selector, argv } : null;
+        await conversation.save({ outcomes, failure, verification });
+        console.log(clean(`${commandText(argv)} · ${check.result}`));
+        if (failure) {
           if (!await repair(argv, result, remaining)) return status;
-          continue;
+          break;
         }
-        await conversation.save({ failure: null });
-        console.log("Verification passed. Test writes were isolated.");
+        status = completed === chosen.length ? 0 : 1;
       }
-      if (!remaining && !await nextPending()) return status;
+      if (task) continue;
+      if (!remaining && !await nextPending()) return finish();
     }
   } catch (error) {
     if (resume()) console.error(`Inspect remaining changes with ${resume()}`);
@@ -357,6 +496,7 @@ async function revisit(image, id, explicit, history = false) {
   const chats = await savedChats(backend);
   const pending = [];
   const seen = new Set();
+  let incomplete = false;
   let cursor;
   do {
     const page = await backend.tasks({ cursor, order: "newest", limit: 50 });
@@ -368,6 +508,7 @@ async function revisit(image, id, explicit, history = false) {
       if (!id && !visibleRevision(task, chat, history)) continue;
       const review = await backend.operate("review", { selector: task.selector, include_diff: false });
       if (review.review_status !== "complete") {
+        incomplete = true;
         console.error(clean(`Cannot review ${task.task.slice(0, 8)}: ${review.stderr?.trim() || review.review_error}`));
       } else {
         if (history || (review.filesystem_state === "staged" && review.counts.total)) {
@@ -377,18 +518,33 @@ async function revisit(image, id, explicit, history = false) {
     }
     cursor = page.next_cursor;
   } while (cursor);
-  if (!pending.length) throw new Error("No matching pending changes in this project.");
+  if (!pending.length) {
+    if (incomplete || id) throw new Error("No matching reviewable proposal. Check the ID and review diagnostics.");
+    console.log(history ? "No saved revisions in this project." : "No pending changes in this project.");
+    return 0;
+  }
   let selected = pending[0];
   if (pending.length > 1 || history) {
     pending.forEach((r, index) => {
       const short = r.selector.split("/").at(-2).slice(0, 8);
       const files = r.changes.slice(0, 3).map((entry) => JSON.stringify(entry.path)).join(", ");
       const version = r.chat?.revisions.indexOf(r.selector) + 1;
-      const label = r.chat ? `${r.chat.title} · v${version || "?"}/${r.chat.revisions.length} · ${short} · ${r.filesystem_state}` :
+      const label = r.chat ? `${r.chat.title} · v${version || "?"}/${r.chat.revisions.length} · ${short}` :
         interactive ? new Date(r.created).toLocaleString() : short;
-      console.log(clean(`${index + 1}. ${label} · ${changeCount(r.counts.total)} · ${files}`));
+      const outcome = r.chat?.outcomes?.[r.selector];
+      const details = [history && r.chat && `pvisor codex --resume ${shortChat(r.chat)}`,
+        outcome && writeCount(outcome.written?.length, outcome.directories?.length),
+        ...(outcome?.checks ?? []).map(c => `${commandText(c.argv)}: ${c.result}`),
+        outcome?.discarded?.length && `${outcome.discarded.length} discarded`,
+        r.counts.total && changeCount(r.counts.total), files].filter(Boolean);
+      console.log(clean([`${index + 1}. ${label}`, revisionState(r), ...details].join(" · ")));
     });
-    if (history) { console.log("Inspect a staged revision with pvisor codex --review ID"); return; }
+    if (history) {
+      if (pending.some(r => r.filesystem_state === "staged" && r.counts.total)) {
+        console.log("Inspect a staged revision with pvisor codex --review ID");
+      }
+      return;
+    }
     if (!interactive) return;
     const choice = await ask("Proposal number (newest first), Enter to cancel: ");
     if (!choice) return;
@@ -406,7 +562,15 @@ if (import.meta.main) {
   const explicit = args[0] === "--image";
   const image = explicit ? args.splice(0, 2)[1] : defaults.image;
   try {
-    if (args[0] === "--resume") process.exitCode = await resumeSaved(image, args[1] ?? "", explicit) ?? 0;
+    if (args[0] === "--onboard") {
+      if ((!defaults.manifest && !defaults.test) || defaults.mixed) console.log("null");
+      else {
+        const backend = codexBackend(image);
+        const store = process.env.PVISOR_IMAGE_STORE || process.env.PVISOR_DOCKER_HOME
+          ? null : await backend.storage(await backend.project());
+        console.log(JSON.stringify({ image, store }));
+      }
+    } else if (args[0] === "--resume") process.exitCode = await resumeSaved(image, args[1] ?? "", explicit) ?? 0;
     else if (args[0] === "--history") await revisit(image, "", explicit, true);
     else if (args[0] === "--review") process.exitCode = await revisit(image, args[1] ?? "", explicit) ?? 0;
     else {
@@ -416,7 +580,7 @@ if (import.meta.main) {
         if (args[0] !== "--help") process.exitCode = 2;
       } else {
         if (!explicit && defaults.mixed) console.error(`Multiple toolchains detected. Using ${defaults.manifest} (${image}). Override with --image IMAGE.`);
-        process.exitCode = await run(image, args[0]);
+        process.exitCode = await run(image, args[0], !explicit);
       }
     }
   } catch (error) {

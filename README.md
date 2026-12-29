@@ -48,7 +48,14 @@ pvisor run --rm --network none alpine:3.20 echo hello
 
 You should see `hello`. On the first run, the host downloads Alpine even though `--network none` keeps the guest offline. When the command exits, `--rm` removes the container but keeps the cached image.
 
-**Already signed in to Codex?** [Have Codex fix a failing test in a VM](docs/src/en/guides/agents/codex.md#codex-vm) with this source checkout. Review two edits and keep just the code.
+With a current source build, run `pvisor doctor` and then `pvisor onboard` in a trusted project to verify isolation and a single writeback in a disposable project. This can download and cache a toolchain image. Use `pvisor onboard --demo` for Alpine only. Use `pvisor doctor --verbose` for platform details.
+
+**Start native Codex in a VM** from a trusted project with `pvisor codex` or `pvisor agent codex`.
+The first launch builds the image. Codex gets direct write access to the current
+directory and a separate login in a named volume. Use `pvisor agent codex login --device-auth`
+to sign in. No host Codex or Node.js installation is needed.
+
+**Prefer staged edits with a signed-in host Codex?** [Have Codex fix a failing test in a VM](docs/src/en/guides/agents/codex.md#codex-vm) with this source checkout. Review two edits and keep just the code.
 
 ```bash
 pvisor codex "Fix the failing tests"

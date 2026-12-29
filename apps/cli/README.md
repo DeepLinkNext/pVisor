@@ -8,7 +8,15 @@ evaluation workers, see the [integration matrix](../../docs/src/en/guides/infras
 
 ## Frontend implementation
 
-On Unix, `pvisor codex "Fix the failing tests"` launches the embedded Node.js
+On Unix, `pvisor agent` requires an explicit provider. `pvisor agent codex`
+starts the native CLI in a Linux image. Bare `pvisor codex` opens the same session UI. The first launch builds a versioned
+local image from an isolated Dockerfile context. The runtime passes arguments
+to the image entrypoint, attaches a TTY for terminal sessions, mounts the current
+project read-write and persists guest login and history in `pvisor-codex-home`.
+Use `pvisor agent codex login --device-auth` to sign in. Only run in trusted
+projects. The VM has bridge networking and edits the host bind directly.
+
+Separately, `pvisor codex "Fix the failing tests"` launches the embedded Node.js
 adapter with the same executable and the current project. It requires Node.js
 22.19+ and an authenticated Codex CLI. Only delegated operations run in the VM.
 Interactive turns persist in a private per-task Codex app-server directory.
@@ -2076,3 +2084,12 @@ On Linux x86-64, `pvisor container branch SOURCE --offload --names a b`
 enables explicit memory management for the two children. At an idle command
 boundary, use `pvisor container offload a` and wait for its acknowledgement;
 use `pvisor container resume a` before sending the next guest command.
+
+## First run
+
+`pvisor doctor` prints the next step on a terminal. Use `--verbose` for
+platform details. Redirected text and `--json` retain the full diagnostic.
+`pvisor onboard` prepares the inferred project image in the agent cache when possible
+(use `--demo` for standalone Alpine) and uses a temporary project to verify a staged
+write, reviewed preview and approved writeback. The demo removes its project
+and stage. The demo warms the staged adapter cache. Native agent images use the container image catalog.

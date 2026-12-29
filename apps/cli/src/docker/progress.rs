@@ -85,10 +85,25 @@ impl<W: Write> PullDisplay<W> {
                     }
                     None => bytes(downloaded),
                 };
-                self.status(&format!(
-                    "{}: Downloading {amount} {speed}/s",
-                    short_id(&digest)
-                ));
+                let eta = match total {
+                    Some(size)
+                        if downloaded >= size.div_ceil(10)
+                            && size > downloaded
+                            && elapsed >= 2.0 =>
+                    {
+                        let left = (size - downloaded) as f64 * elapsed / downloaded as f64;
+                        format!(" ~{:.0}s", left.ceil())
+                    }
+                    _ => String::new(),
+                };
+                let mut line =
+                    format!("{}: Downloading {amount} {speed}/s{eta}", short_id(&digest));
+                if line.len() >= 80
+                    && let Some((_, sizes)) = amount.split_once("] ")
+                {
+                    line = format!("{}: Downloading {sizes} {speed}/s{eta}", short_id(&digest));
+                }
+                self.status(&line);
                 self.last_draw = Instant::now();
             }
             PullProgress::Verifying { digest } => {
@@ -108,6 +123,9 @@ impl<W: Write> PullDisplay<W> {
                     }
                 ));
                 self.finish_line();
+                if self.terminal {
+                    self.status("Layer ready. Preparing image…");
+                }
             }
         }
     }
@@ -190,6 +208,26 @@ mod tests {
         assert!(output.contains("\r\x1b[2K"));
         assert!(output.ends_with("Verifying checksum...\n"));
         assert!(!output.contains("Pull complete"));
+    }
+
+    #[test]
+    fn eta_needs_a_representative_sample() {
+        let mut output = Vec::new();
+        {
+            let mut display = PullDisplay::with_output("image", &mut output, true);
+            for downloaded in [8192, 2 * 1024 * 1024] {
+                display.download = Some((DIGEST.into(), Instant::now() - Duration::from_secs(3)));
+                display.last_draw = Instant::now() - Duration::from_secs(1);
+                display.update(PullProgress::Downloading {
+                    digest: DIGEST.into(),
+                    downloaded,
+                    total: Some(4 * 1024 * 1024),
+                });
+            }
+        }
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(output.matches('~').count(), 1);
+        assert!(output.contains("2.0 MiB/4.0 MiB"));
     }
 
     #[test]

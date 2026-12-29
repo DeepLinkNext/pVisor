@@ -2,6 +2,8 @@
 #![deny(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(unix)]
+mod agent;
 pub mod api;
 mod application;
 #[cfg(not(windows))]

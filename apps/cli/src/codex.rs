@@ -3,28 +3,34 @@ use std::process::Command;
 
 #[derive(Debug, clap::Args)]
 #[command(
-    about = "Run host Codex read-only with offline VM tasks. Requires Node.js 22.19+ and codex login.",
-    after_help = "Example: pvisor codex \"Fix the failing tests\"\nUse pvisor codex --resume to continue a conversation or --review to inspect staged edits. The host may pull the image."
+    about = "Open native Codex in a VM, or give host Codex a staged task.",
+    after_help = "No arguments: same as pvisor agent codex. Direct project writes and separate login.\nWith a task or review options: staged edits via host Codex and Node.js 22.19+."
 )]
 pub(crate) struct Args {
     /// Task for Codex. Only your explicit confirmation writes changes back.
-    #[arg(required_unless_present_any = ["review", "resume", "history"], conflicts_with_all = ["review", "resume", "history"])]
+    #[arg(group = "action")]
     task: Option<String>,
     /// Override the VM image inferred from project manifests.
-    #[arg(long)]
+    #[arg(long, requires = "action")]
     image: Option<String>,
     /// Review retained edits for this project, optionally by short task ID.
-    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    #[arg(long, group = "action", num_args = 0..=1, default_missing_value = "")]
     review: Option<String>,
     /// Continue a saved conversation, optionally by short conversation ID.
-    #[arg(long, num_args = 0..=1, default_missing_value = "", conflicts_with_all = ["review", "history"])]
+    #[arg(long, group = "action", num_args = 0..=1, default_missing_value = "")]
     resume: Option<String>,
     /// List retained revisions, including earlier versions of a task.
-    #[arg(long, conflicts_with = "review")]
+    #[arg(long, group = "action")]
     history: bool,
 }
 
-pub(crate) fn run(args: Args) -> anyhow::Result<i32> {
+impl Args {
+    pub(crate) fn interactive(&self) -> bool {
+        self.task.is_none() && self.review.is_none() && self.resume.is_none() && !self.history
+    }
+}
+
+fn adapter() -> anyhow::Result<(tempfile::TempDir, Command)> {
     let dir = tempfile::Builder::new().prefix("pvisor-codex-").tempdir()?;
     // Ship the matching adapter with the CLI, independent of cwd and npm.
     macro_rules! unpack {
@@ -53,6 +59,37 @@ pub(crate) fn run(args: Args) -> anyhow::Result<i32> {
         "PVISOR_PLUGIN_BINARY",
         std::env::current_exe()?.canonicalize()?,
     );
+    Ok((dir, node))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct DemoImage {
+    pub(crate) image: String,
+    pub(crate) store: Option<std::path::PathBuf>,
+}
+
+pub(crate) fn project_image() -> anyhow::Result<Option<DemoImage>> {
+    let (_dir, mut node) = adapter()?;
+    let result = match node
+        .arg("--onboard")
+        .stderr(std::process::Stdio::inherit())
+        .output()
+    {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Node.js not found. Using the standalone Alpine demo.");
+            return Ok(None);
+        }
+        result => result?,
+    };
+    anyhow::ensure!(
+        result.status.success(),
+        "Project setup failed. Try pvisor onboard --demo for the standalone demo."
+    );
+    Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+pub(crate) fn run(args: Args) -> anyhow::Result<i32> {
+    let (_dir, mut node) = adapter()?;
     if let Some(image) = args.image {
         node.arg("--image").arg(image);
     }

@@ -25,7 +25,16 @@ pub(crate) enum Command {
     /// Check local Host and VM prerequisites without running a workload.
     #[command(long_about = crate::doctor::HELP)]
     Doctor(crate::doctor::Args),
-    /// Run a signed-in Codex task in a staged VM workspace or revisit its changes.
+    /// Try isolation and writeback in a temporary demo. May download the project toolchain.
+    Onboard {
+        /// Use Alpine without detecting a project or preparing an agent image.
+        #[arg(long)]
+        demo: bool,
+    },
+    /// Choose a coding agent.
+    #[command(subcommand)]
+    Agent(crate::agent::Provider),
+    /// Open native Codex in a VM, or give host Codex a staged task.
     Codex(crate::codex::Args),
     #[command(flatten)]
     Container(docker::DockerCommand),
@@ -84,6 +93,8 @@ const SPAWN_INTRO: &str = "Planned for retirement. Existing experiments can keep
 #[cfg(target_os = "linux")]
 const ROOT_EXAMPLES: &str = "Examples:
   pvisor doctor
+  pvisor onboard
+  pvisor agent codex
   pvisor run --network none --name edit @host sh -c 'echo hello > hello.txt'
   pvisor review edit --diff
   pvisor apply edit --path hello.txt --dry-run
@@ -96,6 +107,9 @@ Use pvisor help COMMAND for command details.";
 
 #[cfg(not(target_os = "linux"))]
 const ROOT_EXAMPLES: &str = "Examples:
+  pvisor doctor
+  pvisor onboard
+  pvisor agent codex
   pvisor run --rm alpine:3.20 echo hello
   pvisor run -it --rm alpine:3.20 sh
 
@@ -114,7 +128,7 @@ fn root_command_groups(command: &clap::Command) -> String {
             "apply" | "drop" | "review" => &mut changes,
             "checkpoint" | "fork" | "resume" | "status" | "suspend" => &mut state,
             "daemon" | "doctor" => &mut infrastructure,
-            "codex" => &mut agents,
+            "codex" | "onboard" | "agent" => &mut agents,
             "spawn" => &mut legacy,
             "export" | "help" => &mut docker,
             name if docker::DockerCommand::has_subcommand(name) => &mut docker,
@@ -148,7 +162,7 @@ fn root_command_groups(command: &clap::Command) -> String {
         "Use run IMAGE to start a container in a VM."
     };
     format!(
-        "{launch}\nUse ps -a to find a container by name or ID, including after exit.\nBy default, spawn runs on the host and writes directly to the workspace.\n\n{groups}"
+        "Get started:\n  pvisor onboard\n  pvisor agent codex\n  pvisor codex \"Fix the failing tests\"\n\n{launch}\nUse ps -a to find a container by name or ID, including after exit.\nBy default, spawn runs on the host and writes directly to the workspace.\n\n{groups}"
     )
 }
 
@@ -382,9 +396,21 @@ fn dispatch(Cli { command }: Cli, startup_entry: Option<std::time::Instant>) -> 
         return Ok(());
     }
     let request = match command {
+        Command::Agent(provider) => return crate::agent::launch(provider),
+        Command::Codex(args) if args.interactive() => {
+            return crate::agent::launch(crate::agent::Provider::Codex { args: Vec::new() });
+        }
         Command::Codex(args) => {
             finish(crate::codex::run(args)?);
             return Ok(());
+        }
+        Command::Onboard { demo } => {
+            let profile = if demo {
+                None
+            } else {
+                crate::codex::project_image()?
+            };
+            return crate::doctor::onboard(profile);
         }
         Command::Doctor(args) => return crate::doctor::print(args),
         Command::Daemon(args) => return crate::daemon::dispatch(*args),
@@ -452,6 +478,70 @@ mod parser_tests {
             let original = args.clone();
             crate::help::normalize(&command, &mut args);
             assert_eq!(args, original);
+        }
+    }
+
+    #[test]
+    fn only_bare_codex_launches_the_native_session() {
+        for input in [
+            "",
+            "task",
+            "--review",
+            "--resume",
+            "--history",
+            "--image alpine task",
+        ] {
+            let cli = Cli::try_parse_from(
+                ["pvisor", "codex"]
+                    .into_iter()
+                    .chain(input.split_whitespace()),
+            )
+            .unwrap();
+            let Command::Codex(args) = cli.command else {
+                panic!("expected codex")
+            };
+            assert_eq!(args.interactive(), input.is_empty(), "{input}");
+        }
+        for input in ["--image alpine", "task --review", "--history --resume"] {
+            assert!(
+                Cli::try_parse_from(
+                    ["pvisor", "codex"]
+                        .into_iter()
+                        .chain(input.split_whitespace())
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn onboarding_and_agent_entry_points() {
+        assert!(Cli::try_parse_from(["pvisor", "hello"]).is_err());
+        for args in [
+            "onboard",
+            "onboard --demo",
+            "agent codex task",
+            "agent codex",
+            "agent codex login --device-auth",
+            "agent codex resume --last",
+            "codex --history",
+        ] {
+            Cli::try_parse_from(std::iter::once("pvisor").chain(args.split_whitespace())).unwrap();
+        }
+        for args in [
+            "agent",
+            "agent task",
+            "agent unknown task",
+            "agent --review",
+            "agent --resume",
+            "agent --history",
+            "agent --image alpine codex task",
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("pvisor").chain(args.split_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
         }
     }
 

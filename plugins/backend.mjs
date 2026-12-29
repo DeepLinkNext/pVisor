@@ -118,7 +118,7 @@ export function failed(value) {
  * Drain both streams after reaching the display budget. Cancellation requests
  * native teardown; forced CLI termination remains an uncertain native outcome.
  */
-export function execute(binary, args, { cwd, env, signal, deadlineMs = 30_000, outputLimit = OUTPUT_LIMIT, onStage } = {}) {
+export function execute(binary, args, { cwd, env, signal, deadlineMs = 30_000, outputLimit = OUTPUT_LIMIT, onStage, onProgress } = {}) {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], shell: false });
@@ -157,12 +157,13 @@ export function execute(binary, args, { cwd, env, signal, deadlineMs = 30_000, o
     let partial = "";
     for (const stream of ["stdout", "stderr"]) {
       child[stream].on("data", (bytes) => {
-        if (onStage && stream === "stderr") {
+        if ((onStage || onProgress) && stream === "stderr") {
           const lines = (partial + bytes.toString()).split("\n");
           partial = lines.pop().slice(-1024);
           for (const line of lines) {
             const stage = /^pvisor-startup .* stage=(cli[.][a-z_]+) /.exec(line)?.[1];
-            if (stage) onStage(stage);
+            if (stage) onStage?.(stage);
+            if (onProgress) onProgress(line);
           }
         }
         const remaining = outputLimit - sizes[stream];
@@ -375,6 +376,27 @@ export class Backend {
     // fork has no timeout override: the native launcher inherits the bounded
     // source deadline. Only the transport watchdog uses the plugin maximum.
     return this.startTask({ argv, seconds: 600, parent }, signal);
+  }
+
+  async warmImage(signal, onProgress) {
+    if (process.env.PVISOR_IMAGE_STORE || process.env.PVISOR_DOCKER_HOME) return;
+    const project = await this.project();
+    const root = await this.storage(project);
+    const home = await privateHome(project);
+    try {
+      const env = { ...taskEnvironment(home), PVISOR_IMAGE_STORE: path.join(root, "images"),
+        PVISOR_DOCKER_HOME: path.join(root, "catalog"), PVISOR_CACHE_SERVER: "off" };
+      const binary = await this.#runtime();
+      const image = this.vmRootfs.slice(6);
+      const cached = await execute(binary, ["image", "inspect", "--", image], { env, cwd: home, signal });
+      if (!failed(cached)) return;
+      signal.throwIfAborted();
+      return await execute(binary, ["pull", "--", image], {
+        env, cwd: home, signal, deadlineMs: 300_000, onProgress,
+      });
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
   }
 
   async continueVM(input, selector, signal) {
