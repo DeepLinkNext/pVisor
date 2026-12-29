@@ -805,10 +805,8 @@ fn fork_injection_siblings(plan: &ContainerPlan, start_fd: RawFd) -> Result<Vec<
     Ok(pids)
 }
 
-/// One injected payload process: repeat the init child's namespace/pivot
-/// dance in a private mount-namespace copy, wire stdio to the null and log
-/// descriptors (the workload's FIFOs stay untouched), wait for Start on the
-/// shared pipe, then apply the workload identity and exec the payload argv.
+/// Injected siblings use private mounts and log descriptors, never the
+/// workload's FIFOs. They share the start gate and workload identity.
 ///
 /// Advisory by contract: after the start gate this process is never fatal
 /// to the task. The task exit status is always the init child's. Failures
@@ -838,52 +836,8 @@ fn injected_sibling_main(
 
     close_inherited_fds(&[start_fd, null_fd, log_fd]);
 
-    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-        fail(format!(
-            "unshare mount namespace: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    if let Err(error) = mount::make_mounts_private() {
+    if let Err(error) = mount::prepare_child_root(plan) {
         fail(format!("{error:#}"));
-    }
-    if plan
-        .namespaces
-        .iter()
-        .any(|ns| ns.kind == NamespaceKind::Cgroup && ns.path.is_none())
-        && unsafe { libc::unshare(libc::CLONE_NEWCGROUP) } != 0
-    {
-        fail(format!(
-            "unshare cgroup namespace: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    if let Err(error) = mount::mount_proc(&plan.rootfs) {
-        fail(format!("{error:#}"));
-    }
-    if let Err(error) = mount::pivot_root(&plan.rootfs) {
-        fail(format!("{error:#}"));
-    }
-    // CRI mounts a fresh empty tmpfs over /dev; runc always provisions the
-    // minimal device nodes there, and workload supervisors (OpenSandbox's
-    // egress among them) open /dev/null during startup. Provisioning is a
-    // no-op when the image already provides the nodes.
-    if let Err(error) = mount::ensure_minimal_dev_nodes() {
-        fail(format!("provision /dev nodes failed: {error:#}"));
-    }
-    if let Err(error) = mount::apply_masked_paths(&plan.masked_paths) {
-        fail(format!("masked paths failed: {error:#}"));
-    }
-    if let Err(error) = mount::apply_readonly_paths(&plan.readonly_paths) {
-        fail(format!("read-only paths failed: {error:#}"));
-    }
-    if let Err(error) = mount::apply_sysctls(&plan.sysctls) {
-        fail(format!("sysctls failed: {error:#}"));
-    }
-    if plan.root_readonly
-        && let Err(error) = mount::remount_root_readonly()
-    {
-        fail(format!("root read-only remount failed: {error:#}"));
     }
 
     // stdin/stdout detach to /dev/null, stderr to the host-side log file;
@@ -1730,9 +1684,7 @@ fn collect_unshare_flags(plan: &ContainerPlan) -> libc::c_int {
         match namespace.kind {
             // CLONE_NEWNS is always part of the unshare call above.
             NamespaceKind::Mount => {}
-            // The cgroup namespace is unshared by the init child (G): the
-            // parent must keep the host cgroup view to install limits and
-            // the device filter.
+            // Only the children change their cgroup view.
             NamespaceKind::Cgroup => {}
             other => flags |= other.clone_flag(),
         }
@@ -1975,61 +1927,8 @@ fn init_process_main(plan: &ContainerPlan, start_fd: RawFd, fork_report_fd: RawF
         stdio.stderr,
     ]);
 
-    // G needs its own mount namespace: pivot_root must not change the root
-    // for A (which shares this namespace after fork), or the parent's
-    // cgroup and BPF setup loses the host view.
-    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-        fail(format!(
-            "unshare mount namespace: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    if let Err(error) = mount::make_mounts_private() {
+    if let Err(error) = mount::prepare_child_root(plan) {
         fail(format!("{error:#}"));
-    }
-
-    // The cgroup namespace is unshared here (after the parent installed
-    // limits in the host view): the remapped root only affects this
-    // process's own view.
-    if plan
-        .namespaces
-        .iter()
-        .any(|ns| ns.kind == NamespaceKind::Cgroup && ns.path.is_none())
-        && unsafe { libc::unshare(libc::CLONE_NEWCGROUP) } != 0
-    {
-        fail(format!(
-            "unshare cgroup namespace: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-
-    // procfs must be mounted by a member of the new pid namespace, i.e. G.
-    if let Err(error) = mount::mount_proc(&plan.rootfs) {
-        fail(format!("{error:#}"));
-    }
-    if let Err(error) = mount::pivot_root(&plan.rootfs) {
-        fail(format!("{error:#}"));
-    }
-    // CRI mounts a fresh empty tmpfs over /dev; runc always provisions the
-    // minimal device nodes there, and workload supervisors (OpenSandbox's
-    // egress among them) open /dev/null during startup. Provisioning is a
-    // no-op when the image already provides the nodes.
-    if let Err(error) = mount::ensure_minimal_dev_nodes() {
-        fail(format!("provision /dev nodes failed: {error:#}"));
-    }
-    if let Err(error) = mount::apply_masked_paths(&plan.masked_paths) {
-        fail(format!("masked paths failed: {error:#}"));
-    }
-    if let Err(error) = mount::apply_readonly_paths(&plan.readonly_paths) {
-        fail(format!("read-only paths failed: {error:#}"));
-    }
-    if let Err(error) = mount::apply_sysctls(&plan.sysctls) {
-        fail(format!("sysctls failed: {error:#}"));
-    }
-    if plan.root_readonly
-        && let Err(error) = mount::remount_root_readonly()
-    {
-        fail(format!("root read-only remount failed: {error:#}"));
     }
 
     finish_process(&plan.process, stdio, start_fd, fork_report_fd)
@@ -3103,17 +3002,77 @@ mod tests {
         assert!(attach_cgroup(&plan, 1).is_err());
     }
 
-    #[test]
-    fn joining_a_mount_namespace_does_not_immediately_unshare_it() {
+    fn child_plan() -> ContainerPlan {
         let spec = serde_json::from_str(r#"{"ociVersion":"1.0.2","process":{"args":["true"],"cwd":"/","user":{"uid":0,"gid":0}}}"#).unwrap();
-        let mut plan = crate::plan::build_plan(
+        crate::plan::build_plan(
             &spec,
             "test",
             Path::new("/bundle"),
             Vec::new(),
             IoPlan::default(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn child_root_failure_preserves_init_report_and_sibling_log() {
+        const ROLE: &str = "PVISOR_TEST_ROOT_FAILURE_ROLE";
+        if let Ok(role) = std::env::var(ROLE) {
+            // These entry points close inherited descriptors and exit the process.
+            unsafe { libc::alarm(5) };
+            let mut plan = child_plan();
+            plan.rootfs = std::env::current_exe().unwrap(); // Never a directory.
+            if role == "init" {
+                let report = unsafe { libc::dup(libc::STDERR_FILENO) };
+                assert!(report >= 0);
+                init_process_main(&plan, 0, report);
+            }
+            plan.injections.push(crate::inject::InjectionPlan {
+                name: "probe".into(),
+                source: plan.rootfs.clone(),
+                target: "/probe".into(),
+                argv: vec!["/probe".into()],
+                env: Default::default(),
+                run: true,
+                bridge: None,
+                share: None,
+                staged: false,
+            });
+            injected_sibling_main(&plan, 0, 0, &[0, 1], 0);
+        }
+
+        let run = |role| {
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "child::tests::child_root_failure_preserves_init_report_and_sibling_log",
+                    "--nocapture",
+                ])
+                .env(ROLE, role)
+                .env(ENV_STDIO_IN, "0")
+                .env(ENV_STDIO_OUT, "1")
+                .env(ENV_STDIO_ERR, "2")
+                .output()
+                .unwrap()
+        };
+        let init = run("init");
+        assert_eq!(init.status.code(), Some(1));
+        let InitReport::Error { context, errno } =
+            InitReport::parse(std::str::from_utf8(&init.stderr).unwrap()).unwrap()
+        else {
+            panic!("failed root setup reported readiness");
+        };
+        assert_eq!(errno, 1);
+        let sibling = run("sibling");
+        assert_eq!(sibling.status.code(), Some(125));
+        let log = format!("pvisor injected sibling probe: {context}\n");
+        assert_eq!(sibling.stderr, log.as_bytes());
+        assert!(sibling.stdout.ends_with(log.as_bytes()));
+    }
+
+    #[test]
+    fn joining_a_mount_namespace_does_not_immediately_unshare_it() {
+        let mut plan = child_plan();
         assert_ne!(collect_unshare_flags(&plan) & libc::CLONE_NEWNS, 0);
         plan.namespaces.push(NamespacePlan {
             kind: NamespaceKind::Mount,
