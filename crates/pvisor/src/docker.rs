@@ -1549,7 +1549,10 @@ impl Store {
             }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let _ = placement;
+        ensure!(
+            fork_ram.is_none() && placement.is_none(),
+            "live fork requires Linux x86_64"
+        );
         command
             .arg("--pvisor-internal-docker-owner")
             .arg(&self.root)
@@ -3498,6 +3501,37 @@ pub use pvisor_guest::api::{
 
 fn workload_reaped(reply: &Reply) -> bool {
     matches!(reply, Reply::Value { value } if value == "workload_reaped")
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+impl Store {
+    /// Private branch offload requires Linux x86-64 and KVM.
+    pub fn set_branch_offloaded(&self, _: &str, _: bool) -> anyhow::Result<()> {
+        bail!("branch offload requires Linux x86-64")
+    }
+    /// Same-host fork with private delta backing requires Linux x86-64 and KVM.
+    pub fn fork_running_with_offload(
+        &self,
+        _: &str,
+        _: &[String],
+        _: bool,
+    ) -> anyhow::Result<Vec<Instance>> {
+        bail!("live OCI fork requires Linux x86-64")
+    }
+    /// Fork into one delegated cgroup per child for daemon-managed offload.
+    pub fn fork_running_with_pressure(
+        &self,
+        _: &str,
+        _: &[String],
+        _: &[PathBuf],
+        _: Option<&Path>,
+    ) -> anyhow::Result<Vec<Instance>> {
+        bail!("pressure-managed live OCI fork requires Linux x86-64")
+    }
+    /// Same-host live VM fork requires Linux x86-64 and KVM.
+    pub fn fork_running(&self, _: &str, _: &[String]) -> anyhow::Result<Vec<Instance>> {
+        bail!("live OCI fork requires Linux x86-64")
+    }
 }
 
 #[cfg(test)]
@@ -5838,36 +5872,5 @@ mod tests {
                 .len()
                 < 100
         );
-    }
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-impl Store {
-    /// Private branch offload requires Linux x86-64 and KVM.
-    pub fn set_branch_offloaded(&self, _: &str, _: bool) -> anyhow::Result<()> {
-        bail!("branch offload requires Linux x86-64")
-    }
-    /// Same-host fork with private delta backing requires Linux x86-64 and KVM.
-    pub fn fork_running_with_offload(
-        &self,
-        _: &str,
-        _: &[String],
-        _: bool,
-    ) -> anyhow::Result<Vec<Instance>> {
-        bail!("live OCI fork requires Linux x86-64")
-    }
-    /// Fork into one delegated cgroup per child for daemon-managed offload.
-    pub fn fork_running_with_pressure(
-        &self,
-        _: &str,
-        _: &[String],
-        _: &[PathBuf],
-        _: Option<&Path>,
-    ) -> anyhow::Result<Vec<Instance>> {
-        bail!("pressure-managed live OCI fork requires Linux x86-64")
-    }
-    /// Same-host live VM fork requires Linux x86-64 and KVM.
-    pub fn fork_running(&self, _: &str, _: &[String]) -> anyhow::Result<Vec<Instance>> {
-        bail!("live OCI fork requires Linux x86-64")
     }
 }

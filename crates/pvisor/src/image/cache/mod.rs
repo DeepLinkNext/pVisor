@@ -52,10 +52,11 @@ fn architecture() -> &'static str {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use direct::DirectImage;
+#[cfg(target_os = "linux")]
+pub(crate) use direct::RetainedImage;
 pub(crate) use direct::guest_image::publication;
 pub(crate) use direct::{
-    RetainedImage, RunnerLowers, attach_runner_lowers, attach_warm_lower,
-    private_owner as direct_image_owner,
+    RunnerLowers, attach_runner_lowers, attach_warm_lower, private_owner as direct_image_owner,
 };
 pub(crate) use mirrors::validate_root as validate_repository_source;
 pub(crate) use network::run_internal_if_requested as run_image_access_internal;

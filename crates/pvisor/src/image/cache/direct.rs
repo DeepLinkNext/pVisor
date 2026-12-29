@@ -69,7 +69,8 @@ struct Projection {
     reuse_resolved_nodes: bool,
     stream_reads: bool,
     direct_copy: bool,
-    snapshot_owner: Arc<Mutex<Option<RetainedImage>>>,
+    #[cfg(target_os = "linux")]
+    snapshot_owner: SnapshotOwner,
 }
 
 fn io_error(error: anyhow::Error) -> io::Error {
@@ -396,6 +397,7 @@ impl ReadOnlyBackend for Projection {
         Ok(offset)
     }
 
+    #[cfg(target_os = "linux")]
     fn snapshot_binding(&self) -> io::Result<Option<String>> {
         let owner = self
             .snapshot_owner
@@ -454,17 +456,17 @@ impl ReadOnlyBackend for Projection {
 }
 
 pub struct DirectImage {
-    attachment: BackendAttachment,
+    attachment: AttachedLower,
     #[cfg(target_os = "linux")]
     pub(crate) read_only: Vec<PathBuf>,
     #[cfg(target_os = "linux")]
     pub(crate) read_write: Vec<PathBuf>,
-    snapshot_owner: Arc<Mutex<Option<RetainedImage>>>,
     _directory: Option<tempfile::TempDir>,
     _lease: Option<std::fs::File>,
     _network: Vec<super::network::NetworkAccess>,
 }
 
+#[cfg(target_os = "linux")]
 /// Host-only reference to an immutable V2 image projection. Its logical contents
 /// remain authenticated by the cache; retaining it does not materialize files.
 /// The source and branches may populate placeholders, but never mutate image
@@ -478,7 +480,9 @@ pub(crate) struct RetainedImage {
     inode: u64,
 }
 
+#[cfg(target_os = "linux")]
 impl RetainedImage {
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
@@ -532,19 +536,17 @@ impl RetainedImage {
             owners._attachments.len() == 1,
             "retained image backend missing"
         );
-        let snapshot_owner = owners
-            .snapshot_owners
+        let attachment = owners
+            ._attachments
             .pop()
-            .context("snapshot owner missing")?;
-        *snapshot_owner
+            .context("missing retained lower")?;
+        *attachment
+            .snapshot_owner
             .lock()
             .map_err(|_| anyhow::anyhow!("snapshot owner lock poisoned"))? = Some(self.clone());
         Ok(DirectImage {
-            snapshot_owner,
-            attachment: owners._attachments.pop().unwrap(),
-            #[cfg(target_os = "linux")]
+            attachment,
             read_only: owners.read_only,
-            #[cfg(target_os = "linux")]
             read_write: owners.read_write,
             _directory: None,
             _lease: None,
@@ -578,10 +580,8 @@ impl DirectImage {
         };
         let descriptor = directory.path().join(DESCRIPTOR);
         Persistence::atomic_write(&descriptor, &serde_json::to_vec(&binding)?, 0o600)?;
-        let (attachment, snapshot_owner) = attach(&root, source)?;
         Ok(Self {
-            attachment,
-            snapshot_owner,
+            attachment: attach(&root, source)?,
             #[cfg(target_os = "linux")]
             read_only: Vec::new(),
             #[cfg(target_os = "linux")]
@@ -592,7 +592,7 @@ impl DirectImage {
         })
     }
     pub(crate) fn root(&self) -> &Path {
-        self.attachment.root()
+        self.attachment.backend.root()
     }
 
     pub(crate) fn bind_runner_to_image(&mut self) -> anyhow::Result<()> {
@@ -606,7 +606,10 @@ impl DirectImage {
         self._network.push(access);
         Ok(())
     }
+}
 
+#[cfg(target_os = "linux")]
+impl DirectImage {
     pub(crate) fn runner_binding(&self) -> anyhow::Result<RetainedImage> {
         let root = self.root().canonicalize()?;
         let descriptor = private_owner(&root)
@@ -637,6 +640,7 @@ impl DirectImage {
             let _retained_directory = directory.keep();
         }
         *self
+            .attachment
             .snapshot_owner
             .lock()
             .map_err(|_| anyhow::anyhow!("snapshot owner lock poisoned"))? = Some(retained.clone());
@@ -644,8 +648,16 @@ impl DirectImage {
     }
 }
 
+#[cfg(target_os = "linux")]
 type SnapshotOwner = Arc<Mutex<Option<RetainedImage>>>;
-fn attach(root: &Path, source: RemoteFs) -> anyhow::Result<(BackendAttachment, SnapshotOwner)> {
+
+struct AttachedLower {
+    backend: BackendAttachment,
+    #[cfg(target_os = "linux")]
+    snapshot_owner: SnapshotOwner,
+}
+
+fn attach(root: &Path, source: RemoteFs) -> anyhow::Result<AttachedLower> {
     let stable_namespace = super::portable::immutable_handle(&source.digest);
     let reuse_resolved_nodes = experiment_setting(
         REUSE_LAZY_NODES_ENV,
@@ -664,6 +676,7 @@ fn attach(root: &Path, source: RemoteFs) -> anyhow::Result<(BackendAttachment, S
         .context("direct lower has no owner")?
         .join("objects");
     fs::create_dir_all(&objects)?;
+    #[cfg(target_os = "linux")]
     let snapshot_owner = Arc::new(Mutex::new(None));
     let projection = Arc::new(Projection {
         root: root.to_owned(),
@@ -675,6 +688,7 @@ fn attach(root: &Path, source: RemoteFs) -> anyhow::Result<(BackendAttachment, S
         reuse_resolved_nodes,
         stream_reads,
         direct_copy,
+        #[cfg(target_os = "linux")]
         snapshot_owner: snapshot_owner.clone(),
     });
     projection.prepare_metadata(Path::new(""))?;
@@ -683,12 +697,15 @@ fn attach(root: &Path, source: RemoteFs) -> anyhow::Result<(BackendAttachment, S
     } else {
         BackendAttachment::new(root, projection)?
     };
-    Ok((attachment, snapshot_owner))
+    Ok(AttachedLower {
+        backend: attachment,
+        #[cfg(target_os = "linux")]
+        snapshot_owner,
+    })
 }
 
 pub(crate) struct RunnerLowers {
-    _attachments: Vec<BackendAttachment>,
-    snapshot_owners: Vec<SnapshotOwner>,
+    _attachments: Vec<AttachedLower>,
     _network: Vec<super::network::NetworkAccess>,
     pub(crate) read_only: Vec<PathBuf>,
     pub(crate) read_write: Vec<PathBuf>,
@@ -716,7 +733,6 @@ fn attach_lowers<'a>(
 ) -> anyhow::Result<RunnerLowers> {
     let mut owners = RunnerLowers {
         _attachments: vec![],
-        snapshot_owners: vec![],
         _network: vec![],
         read_only: vec![],
         read_write: vec![],
@@ -792,9 +808,7 @@ fn attach_lowers<'a>(
             binding.metadata_pages,
         )?;
         source.guest_index = binding.guest_index;
-        let (attachment, snapshot_owner) = attach(&root, source)?;
-        owners._attachments.push(attachment);
-        owners.snapshot_owners.push(snapshot_owner);
+        owners._attachments.push(attach(&root, source)?);
     }
     Ok(owners)
 }
