@@ -302,8 +302,11 @@ host inode updates that its next read can skip.
 The [opt-in branch mode](../pvisor/README.md#private-fork-redo) keeps the
 initial upper frozen. The host owns validation, the durable log, readback
 and reconstruction. The guest kernel, root WAL ABI, OCI lower and parent
-capture protocol stay unchanged. Each child pins the verified checkpoint
-and immutable objects with hard links in its own archive before resuming.
+capture protocol stay unchanged. By default each marked child pins the
+verified checkpoint and immutable objects with hard links in its own archive
+before resuming. With `PVISOR_FORK_REDO_RETAIN=0`, the child uses the live
+checkpoint and anonymous segments. It still waits for the same data barrier
+and can refault committed bytes. The last close discards each segment.
 
 ```text
                            live guest
@@ -330,7 +333,7 @@ while writing one record. Each record begins on a 4 KiB boundary.
 | Length and its bitwise complement | Bound and check the payload length |
 | Original WAL frames | Supply bytes for refaults and operations for replay |
 | Segment number and logical end | Bind the record to its position |
-| SHA-256 chain | Cover the preceding digest and all fields above, seeded by the manifest |
+| SHA-256 chain | Cover the preceding digest and all fields above, seeded by the manifest for retained archives or zeros for temporary segments |
 
 The host calls `sync_data()` on the segment, installs the read mapping,
 reclaims complete staging pages beyond the mapped window and advances
@@ -338,25 +341,31 @@ append credit before replying. A reader holds a shared lock across the
 index and pending tail. An exclusive lock protects the switch, including
 a partial page that may also contain the next transaction. A repeated
 sync at the confirmed end does no additional work. Creating or rotating a
-segment and extending the shared reservation require extra metadata
-barriers. This count applies to host calls. Device flush counts can differ.
+retained segment and extending a retained reservation require extra
+metadata barriers. This count applies to host calls. Device flush counts can differ.
 
 A private block released by the guest reads as zero. The original record
-remains available for replay. Consequently **overwriting a fixed-size file
-can exhaust the archive**. Accounting charges aligned history, with 4 GiB
-per child and 64 GiB per store, reserved in 8 MiB increments. Reservations
-survive exit. Pinned objects, indexes and staging consume additional space.
+remains in the segment. Consequently **overwriting a fixed-size file can
+exhaust the history budget**. The defaults are 4 GiB per child and 64 GiB
+per store, reserved in 8 MiB increments. The store records both configured
+limits and retention. A retained manifest records the child budget. Older
+manifests imply 4 GiB. Retained reservations survive exit. Temporary children
+hold a locked lease each. The next open or reservation discards leases of
+exited processes without clearing live siblings' reservations. Pinned objects,
+indexes and staging consume additional space.
 The 256 MiB unconfirmed allowance per VM can put pressure on shared memory.
 A failed archive append or sync freezes further commits and releases at
 the last confirmed prefix. The caller must handle the error.
 
 #### Offline reconstruction
 
-Use the same build on a trusted, quiescent archive. The test-only runner
+Only retained branches support recovery. Use the same build on a trusted,
+quiescent archive. The test-only runner
 requires a fresh destination under a private, canonical parent outside
 the archive, and a positive minimum end recorded separately for this child.
 With `PVISOR_FORK_REDO_TRACE=1`, the live runner emits `confirmed=` positions to
-stderr. Capture those messages separately. They are best-effort diagnostics
+stderr with payload size and microsecond timings for quota, writes, validation,
+data sync and publication. Capture those messages separately. They are best-effort diagnostics
 and may be incomplete after a crash.
 
 ```sh
@@ -378,7 +387,9 @@ upper. Recovery restores neither VM memory nor running processes.
 **架构边界。** 父机仍生成分叉所需的文件树和检查点。实验子机由 Guest
 维护运行中的路径和文件语义，Host 校验并持久化新增 WAL，按偏移提供回读。
 例如子机重命名并覆盖文件后，宿主分叉目录仍保留旧名字，最新名字和内容可通过
-运行中的 Guest 访问，也可以在停机后用检查点和日志重建。反复覆盖同一文件
+运行中的 Guest 访问。显式配置 redo 目录时默认保留归档，停机后可以重建文件树。
+临时子机可在创建时设置 `PVISOR_FORK_REDO_RETAIN=0`，仍等待数据同步，但退出后无法恢复。
+反复覆盖同一文件
 仍会消耗历史配额。归档写入失败后，必须检查同步错误和最后确认位置。
 
 ### Guest checkpoint handoff (experimental)

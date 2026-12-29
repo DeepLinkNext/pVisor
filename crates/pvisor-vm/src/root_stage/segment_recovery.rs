@@ -29,7 +29,11 @@ pub(super) fn restore(dir: &Path, destination: &Path, minimum: u64) -> io::Resul
         .take(PAGE)
         .read_to_end(&mut data)?;
     let m: Manifest = serde_json::from_slice(&data)?;
-    if m.format != 3
+    let limit = m.branch_bytes.unwrap_or(BRANCH_BYTES);
+    if limit == 0
+        || limit > i64::MAX as u64
+        || limit % (1 << 30) != 0
+        || m.format != 3
         || m.abi != wal_abi_version()
         || !m.epoch.starts_with("branch-")
         || dir.file_name() != Some(OsStr::new(&m.epoch))
@@ -55,7 +59,7 @@ pub(super) fn restore(dir: &Path, destination: &Path, minimum: u64) -> io::Resul
         .map_err(|_| invalid("fork WAL duplicate base"))?;
     let mut replica = Replica::new(&root.template)?;
     let chain = Sha256::digest(&data).into();
-    replay_inline(dir, &mut replica, chain, minimum)?;
+    replay_inline(dir, &mut replica, chain, minimum, limit)?;
     if (replica.end as u64) < minimum {
         return Err(invalid(
             "fork WAL recovered prefix below external confirmation",
@@ -100,6 +104,7 @@ fn replay_inline(
     replica: &mut Replica,
     mut chain: [u8; 32],
     minimum: u64,
+    limit: u64,
 ) -> io::Result<()> {
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(dir)? {
@@ -120,7 +125,7 @@ fn replay_inline(
         let last = number + 1 == names.len();
         let file = ordinary(&dir.join(name))?;
         let len = file.metadata()?.len();
-        if len > BRANCH_BYTES || (len == 0 && !last) {
+        if len > limit || (len == 0 && !last) {
             return Err(invalid("invalid fork WAL segment size"));
         }
         let mut pos = 0;
@@ -177,8 +182,8 @@ fn replay_inline(
             }
             charged = charged
                 .checked_add(aligned - pos)
-                .filter(|v| *v <= BRANCH_BYTES)
-                .ok_or_else(full)?;
+                .filter(|v| *v <= limit)
+                .ok_or_else(quota::full)?;
             replica.advance(end, start, Versions::None, |buf, off| {
                 file.read_exact_at(buf, begin + (off - start) as u64)
             })?;

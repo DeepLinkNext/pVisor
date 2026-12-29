@@ -1725,10 +1725,17 @@ at the fork point and commits private changes to a retained archive.
 Use live `cp` while the guest is running. Stopped `cp`, rootfs export and
 further capture are rejected. Keep the archive, matching image and observed
 commit offsets for [offline reconstruction](../pvisor-vm/README.md#private-fork-redo-experimental).
-A 4 GiB history limit per child and 64 GiB shared limit can cause sync
-errors even with free disk space. Use a separate archive store per run.
-Omit `PVISOR_EXPERIMENTAL_FORK_REDO_DIR` when creating new children to restore
-the default behavior. Existing children retain their mode.
+For disposable children, use a fresh private store and set
+`PVISOR_FORK_REDO_RETAIN=0` on the same branch command. Anonymous segments
+support live reads with the same data barrier. **There is no recovery after
+exit**, even if the source still exists. Omitting this flag or setting it to
+`1` retains the archive. With no redo options, children publish a normal tree.
+
+The default aligned history budgets are 4 GiB per child and 64 GiB shared.
+Set `PVISOR_FORK_REDO_BRANCH_GIB` and `PVISOR_FORK_REDO_STORE_GIB` to positive
+whole GiB on the branch command, with the child budget at most the shared
+budget. Exceeding either can fail sync even with free disk space. Use one
+fresh store per run. All siblings using it must agree on limits and retention.
 
 #### OCI import and prefix reuse
 
@@ -3116,6 +3123,10 @@ pvisor exec child-a /bin/sh -c 'echo ready'
 ```
 
 The branch command waits for the guest control channel in every named child.
+The owner publishes the running state before its generation's ready marker.
+The caller checks the marker before reading the session record so that a new
+marker cannot validate a stale starting state. A completion receipt for that
+generation still takes precedence over readiness.
 The source and children share an immutable image projection. The children also
 share the sealed captured RAM backing until they write individual pages. Each
 child holds its own references and can continue after source removal. Stop and

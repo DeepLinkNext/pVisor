@@ -722,6 +722,10 @@ impl Checkpoint {
         })
     }
 
+    pub(in crate::root_stage) fn live_view(&self) -> Namespace {
+        self.index.view.clone()
+    }
+
     // Pin only the immutable inodes verified during restore. The live history
     // and the parent instance can both disappear after the branch exits.
     pub(in crate::root_stage) fn pin_archive(

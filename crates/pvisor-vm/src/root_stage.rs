@@ -149,7 +149,6 @@ impl RootStage {
             tree_sync: cfg!(target_os = "linux")
                 && fork_root.is_some()
                 && std::env::var_os("PVISOR_WAL_SYNC").is_some_and(|value| value == "tree"),
-            segmented: Default::default(),
             image_digest: None,
             template: Arc::new(ReplicaTemplate {
                 fork_root,
@@ -162,6 +161,7 @@ impl RootStage {
                 generation,
             }),
             target,
+            segmented: Default::default(),
             synced: Default::default(),
             cursor: Default::default(),
         }

@@ -27,6 +27,10 @@ fn write(data: &[u8]) -> Operation {
 
 impl Child {
     fn start(dir: &Path, name: &str, limit: usize) -> io::Result<Self> {
+        Self::with_retention(dir, name, limit, true)
+    }
+
+    fn with_retention(dir: &Path, name: &str, limit: usize, retain: bool) -> io::Result<Self> {
         let (_src, parent, mut writer) = root_fixture_with_limit(true, 40_000)?;
         let w = Arc::new(tempfile::tempfile()?);
         w.set_len(WAL_WINDOW_SIZE as u64)?;
@@ -56,7 +60,7 @@ impl Child {
         let window = Arc::new(tempfile::tempfile()?);
         load_fork_window(dst, &window)?;
         root.restore_spool_with_barrier(&window, digest, |_| Ok(()))?;
-        root.open_segments(dir, name, limit)?;
+        root.open_segments(dir, name, limit, Limits::parse(None, None)?, retain)?;
         parent.cleanup();
         Ok(Self {
             _temp,
@@ -289,10 +293,12 @@ fn store_restrictions_and_incomplete_staging() -> io::Result<()> {
 }
 
 #[rstest::rstest]
-fn data_barriers_and_cross_boundary_reads() -> io::Result<()> {
+#[case::retained(true)]
+#[case::temporary(false)]
+fn data_barriers_and_cross_boundary_reads(#[case] retain: bool) -> io::Result<()> {
     let temp = store()?;
     let dir = temp.path().canonicalize()?;
-    let mut c = Child::start(&dir, "reads", 4096)?;
+    let mut c = Child::with_retention(&dir, "reads", 4096, retain)?;
     let mut expected = c.writer.bytes().to_vec();
     let mut check = vec![0; expected.len()];
     c.root.read_wal(&c.window, 0, &mut check)?;
@@ -338,6 +344,21 @@ fn data_barriers_and_cross_boundary_reads() -> io::Result<()> {
     c.root.read_wal(&c.window, 0, &mut check)?;
     assert_eq!(check, expected);
     c.root.cleanup();
+    if !retain {
+        assert!(!c.dir.try_exists()?);
+        assert_eq!(
+            c.branch()
+                .state
+                .lock()
+                .unwrap()
+                .log
+                .file
+                .metadata()?
+                .nlink(),
+            0
+        );
+        return Ok(());
+    }
     let out = dir.join("out");
     assert_eq!(restore(&c.dir, &out, c.end as u64)?, c.end);
     assert_eq!(fs::read(out.join("upper/seed"))?, b"updated");
@@ -346,10 +367,12 @@ fn data_barriers_and_cross_boundary_reads() -> io::Result<()> {
 }
 
 #[rstest::rstest]
-fn fork_wal_failed_barrier_freezes_credit_and_releases() -> io::Result<()> {
+#[case::retained(true)]
+#[case::temporary(false)]
+fn fork_wal_failed_barrier_freezes_credit_and_releases(#[case] retain: bool) -> io::Result<()> {
     let temp = store()?;
     let dir = temp.path().canonicalize()?;
-    let mut c = Child::start(&dir, "io", SEGMENT)?;
+    let mut c = Child::with_retention(&dir, "io", SEGMENT, retain)?;
     c.commit(write(b"confirmed"))?;
     let through = c.end;
     let before = c.branch().state.lock().unwrap().log.physical as u64;
@@ -362,6 +385,10 @@ fn fork_wal_failed_barrier_freezes_credit_and_releases() -> io::Result<()> {
     assert!(c.sync().is_err());
     assert!(c.root.reclaim(&c.window, &[0; 8]).is_err());
     c.root.cleanup();
+    if !retain {
+        assert!(!c.dir.try_exists()?);
+        return Ok(());
+    }
     // Model loss of the unsynced suffix after a storage error.
     OpenOptions::new()
         .write(true)
@@ -459,10 +486,9 @@ fn marked_child_cannot_fall_back_to_a_tree() -> io::Result<()> {
     let dir = root.target.parent().unwrap();
     fs::write(dir.join("fork-redo"), b"missing-store")?;
     assert!(root.open_marked_branch(None).is_err());
-    assert!(
-        root.open_marked_branch(Some(dir.join("different-store")))
-            .is_err()
-    );
+    assert!(root
+        .open_marked_branch(Some(dir.join("different-store")))
+        .is_err());
     assert!(root.segmented.get().is_none());
     Ok(())
 }
@@ -486,5 +512,106 @@ fn overwrites_consume_history_even_at_constant_file_size() -> io::Result<()> {
     let out = dir.join("out");
     assert_eq!(restore(&c.dir, &out, through as u64)?, through);
     assert_eq!(fs::read(out.join("upper/seed"))?, b"bbbb");
+    Ok(())
+}
+
+#[rstest::rstest]
+fn fork_redo_limits_are_bounded_and_shared() -> io::Result<()> {
+    let defaults = Limits::parse(None, None)?;
+    assert_eq!((defaults.branch, defaults.group), (4 << 30, 64 << 30));
+    let limits = Limits::parse(Some(OsStr::new("8")), Some(OsStr::new("96")))?;
+    assert_eq!((limits.branch, limits.group), (8 << 30, 96 << 30));
+    let tmp = store()?;
+    let dir = tmp.path().canonicalize()?;
+    let mut ledger = Budget::open(&dir, limits, true)?;
+    ledger.charge(PAGE)?;
+    assert!(Budget::open(&dir, defaults, true).is_err());
+    assert_eq!(
+        ledger.charge(8 << 30).unwrap_err().raw_os_error(),
+        Some(libc::ENOSPC)
+    );
+    assert_eq!(ledger.charged, PAGE);
+    assert_eq!(ledger.limit, 8 << 30);
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case("0", "1")]
+#[case("8", "7")]
+#[case("4", "0")]
+#[case("8", "18446744073709551615")]
+#[case("", "96")]
+#[case("-2", "64")]
+fn fork_redo_invalid_limits(#[case] branch: &str, #[case] group: &str) {
+    assert!(Limits::parse(Some(OsStr::new(branch)), Some(OsStr::new(group))).is_err());
+}
+
+fn live_limits() -> Limits {
+    Limits {
+        branch: RESERVATION,
+        group: 2 * RESERVATION,
+    }
+}
+
+#[test]
+#[ignore = "child for fork_wal_live_quota_reclaims_exited_owner"]
+fn fork_wal_live_exit_seed() -> io::Result<()> {
+    let dir = PathBuf::from(
+        std::env::var_os("FORK_WAL_TEST_STORE").ok_or_else(|| invalid("missing store"))?,
+    );
+    let mut b = Budget::open(&dir, live_limits(), false)?;
+    b.charge(PAGE)?;
+    std::process::exit(83)
+}
+
+#[rstest::rstest]
+fn fork_wal_live_quota_reclaims_exited_owner() -> io::Result<()> {
+    let temp = store()?;
+    let dir = temp.path().canonicalize()?;
+    let open = || Budget::open(&dir, live_limits(), false);
+    let mut first = open()?;
+    first.charge(PAGE)?;
+    assert!(Budget::open(&dir, live_limits(), true).is_err());
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--ignored", "fork_wal_live_exit_seed"])
+        .env("FORK_WAL_TEST_STORE", &dir)
+        .status()?;
+    assert_eq!(status.code(), Some(83));
+    let mut second = open()?;
+    second.charge(PAGE)?;
+    let mut third = open()?;
+    assert_eq!(
+        third.charge(PAGE).unwrap_err().raw_os_error(),
+        Some(libc::ENOSPC)
+    );
+    drop(first);
+    third.charge(PAGE)?;
+    Ok(())
+}
+
+#[rstest::rstest]
+fn fork_wal_legacy_manifest_and_reservations() -> io::Result<()> {
+    let tmp = store()?;
+    let dir = tmp.path().canonicalize()?;
+    let limits = Limits::parse(None, None)?;
+    create(&dir.join("reserved-pages"))?.set_len(RESERVATION / PAGE)?;
+    assert!(Budget::open(&dir, limits, false).is_err());
+    assert!(!dir.join("quota-v1").try_exists()?);
+    let mut c = Child::start(&dir, "legacy", SEGMENT)?;
+    let path = c.dir.join("CURRENT");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    manifest.as_object_mut().unwrap().remove("branch_bytes");
+    let data = serde_json::to_vec(&manifest)?;
+    fs::write(path, &data)?;
+    c.branch().state.lock().unwrap().log.chain = Sha256::digest(&data).into();
+    c.commit(write(b"old!"))?;
+    c.root.cleanup();
+    let out = dir.join("out");
+    assert_eq!(restore(&c.dir, &out, c.end as u64)?, c.end);
+    assert_eq!(fs::read(out.join("upper/seed"))?, b"old!");
+    assert_eq!(
+        dir.join("reserved-pages").metadata()?.len(),
+        2 * RESERVATION / PAGE
+    );
     Ok(())
 }

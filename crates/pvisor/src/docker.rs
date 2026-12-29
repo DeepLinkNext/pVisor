@@ -1578,6 +1578,15 @@ impl Store {
         instance: Instance,
         budget: StartupDeadline,
     ) -> anyhow::Result<Instance> {
+        self.wait_for_start_observing(instance, budget, Path::is_file)
+    }
+
+    fn wait_for_start_observing(
+        &self,
+        instance: Instance,
+        budget: StartupDeadline,
+        observe: impl Fn(&Path) -> bool,
+    ) -> anyhow::Result<Instance> {
         let started = Instant::now();
         let fork =
             instance.config.branchable && self.directory(&instance.id).join("fork.json").is_file();
@@ -1589,11 +1598,12 @@ impl Store {
             .directory(&instance.id)
             .join(format!("ready-{}", instance.generation));
         loop {
-            // Completion is committed before exited state or automatic removal.
-            // Capture state first so a fast completion between the observations
-            // cannot be mistaken for a launch failure or a missing container.
+            // The owner publishes running before ready. Read the marker first
+            // so a newly visible marker cannot validate an older starting record.
+            let ready_observed = observe(&ready);
+            // A fast exit commits its completion before removal. Read the
+            // session before the receipt and keep the receipt authoritative.
             let current = self.load_instance::<CachedImage>(&instance.id);
-            let ready_observed = ready.is_file();
             let active = match &current {
                 Ok(Some(observed)) if observed.generation == instance.generation => {
                     self.generation_active(&instance)
@@ -3288,6 +3298,14 @@ fn run_vm<Backing>(
         // snapshot bindings); it does not use ordinary VM cache admission.
         lower_mutability[0] = pvisor_overlay_core::LayerMutability::Immutable;
         if let Some(saved) = live_fork::load(&directory)? {
+            if let Some(redo) = live_fork::redo_access(
+                &directory,
+                &store.root,
+                image_root.rootfs(),
+                std::env::var_os("PVISOR_EXPERIMENTAL_FORK_REDO_DIR").map(PathBuf::from),
+            )? {
+                access.read_write.push(redo);
+            }
             let restore = saved.restore(&directory, &endpoint, kernel)?;
             let delta = if managed_branch {
                 Some(
@@ -4916,6 +4934,30 @@ mod tests {
             readiness_interval(fork, Duration::from_millis(elapsed)),
             Duration::from_millis(expected)
         );
+    }
+
+    #[rstest::rstest]
+    fn docker_start_observes_running_when_owner_publishes_during_ready_check() {
+        let (_temporary, store, _) = fixture();
+        let mut instance = store.create(request()).unwrap();
+        instance.generation = uuid();
+        instance.owner_epoch = instance.generation.clone();
+        instance.state = "starting".into();
+        instance.started_ms = crate::unix_now_ms();
+        store.save(&instance).unwrap();
+        let dir = store.directory(&instance.id);
+        let _lease = acquire_lease(&dir.join("owner.lock")).unwrap();
+        let seen = store
+            .wait_for_start_observing(instance.clone(), StartupDeadline::default(), |ready| {
+                let mut running = instance.clone();
+                running.state = "running".into();
+                store.save(&running).unwrap();
+                fs::write(ready, b"ready").unwrap();
+                ready.is_file()
+            })
+            .unwrap();
+        assert_eq!(seen.state, "running");
+        assert_eq!(seen.generation, instance.generation);
     }
 
     #[test]

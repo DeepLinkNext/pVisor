@@ -3,7 +3,8 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::{
     io::Write,
-    sync::{Mutex, atomic::Ordering},
+    sync::{atomic::Ordering, Mutex},
+    time::Instant,
 };
 
 const SEGMENT: usize = 256 << 20;
@@ -43,7 +44,7 @@ pub(super) struct Branch {
 
 struct State {
     log: Journal,
-    lock: File,
+    lock: Option<File>,
     budget: Budget,
     segment: u64,
     segment_bytes: usize,
@@ -52,58 +53,9 @@ struct State {
     failed: bool,
 }
 
-struct Budget {
-    store: PathBuf,
-    charged: u64,
-    reserved: u64,
-    limit: u64,
-    group: u64,
-}
-
-fn full() -> io::Error {
-    io::Error::from_raw_os_error(libc::ENOSPC)
-}
-
-impl Budget {
-    // A sparse ledger counts reserved pages, including retained and failed
-    // branches. No interprocess lock on commits within an existing reservation.
-    fn charge(&mut self, bytes: u64) -> io::Result<()> {
-        let total = self
-            .charged
-            .checked_add(bytes)
-            .filter(|v| *v <= self.limit)
-            .ok_or_else(full)?;
-        if total > self.reserved {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(self.store.join("reserved-pages"))?;
-            f.lock()?;
-            let m = f.metadata()?;
-            if !m.is_file() || m.nlink() != 1 {
-                return Err(invalid("invalid fork WAL reservation ledger"));
-            }
-            let left = (self.group / PAGE).saturating_sub(m.len()) * PAGE;
-            let amount = (total - self.reserved)
-                .next_multiple_of(RESERVATION)
-                .min(self.limit - self.reserved)
-                .min(left);
-            if amount < total - self.reserved {
-                return Err(full());
-            }
-            f.set_len(m.len() + amount / PAGE)?;
-            f.sync_all()?;
-            sync(&self.store)?;
-            self.reserved += amount;
-        }
-        self.charged = total;
-        Ok(())
-    }
-}
+#[path = "quota.rs"]
+mod quota;
+use quota::{Budget, Limits};
 
 impl RootStage {
     pub(super) fn configure_segments(&self) -> io::Result<()> {
@@ -132,11 +84,15 @@ impl RootStage {
             || self.template.fork_root.as_ref() != Some(&dir.join("work/branch-wal"))
             || !dir.join("fork.json").symlink_metadata()?.is_file()
             || !marker.symlink_metadata()?.is_file()
-            || fs::read(&marker)? != store.as_os_str().as_bytes()
             || store.starts_with(dir)
             || dir.starts_with(&store)
         {
             return Err(invalid("expected a marked Linux x86-64 private WAL child"));
+        }
+        let bytes = fs::read(marker)?;
+        let live = bytes.strip_prefix(b"live-v1\0");
+        if live.unwrap_or(&bytes) != store.as_os_str().as_bytes() {
+            return Err(invalid("fork redo marker mismatch"));
         }
         #[cfg(target_os = "linux")]
         if nix::sys::statfs::statfs(&store)?.filesystem_type().0 as u64
@@ -148,10 +104,21 @@ impl RootStage {
             .file_name()
             .and_then(OsStr::to_str)
             .ok_or_else(|| invalid("fork WAL child ID"))?;
-        self.open_segments(&store, name, SEGMENT)
+        let limits = Limits::parse(
+            std::env::var_os("PVISOR_FORK_REDO_BRANCH_GIB").as_deref(),
+            std::env::var_os("PVISOR_FORK_REDO_STORE_GIB").as_deref(),
+        )?;
+        self.open_segments(&store, name, SEGMENT, limits, live.is_none())
     }
 
-    fn open_segments(&self, store: &Path, name: &str, segment_bytes: usize) -> io::Result<()> {
+    fn open_segments(
+        &self,
+        store: &Path,
+        name: &str,
+        segment_bytes: usize,
+        limits: Limits,
+        retain: bool,
+    ) -> io::Result<()> {
         private_dir(store)?;
         if self.segmented.get().is_some() {
             return Err(invalid("duplicate publication mode"));
@@ -164,49 +131,56 @@ impl RootStage {
         if self.synced() != base.end() as u64 {
             return Err(invalid("fork WAL base cursor mismatch"));
         }
-        let temp = tempfile::Builder::new()
-            .permissions(Permissions::from_mode(0o700))
-            .prefix(".new-")
-            .tempdir_in(store)?;
-        let dir = temp.path();
-        let (checkpoint, view) = base.pin_archive(dir)?;
-        let header = Manifest {
-            format: 3,
-            abi: wal_abi_version(),
-            epoch: format!("branch-{name}"),
-            ids: self.session_ids(),
-            through: base.end(),
-            checkpoint,
-        };
-        let data = serde_json::to_vec(&header)?;
-        let mut current = create(&dir.join("CURRENT"))?;
-        current.write_all(&data)?;
-        current.sync_all()?;
-        let lock = create(&dir.join("LOCK"))?;
-        lock.try_lock().map_err(io::Error::from)?;
-        lock.sync_all()?;
-        let file = new_segment(dir, 0)?;
-        let archive = store.join(&header.epoch);
+        let archive = store.join(format!("branch-{name}"));
         if archive.try_exists()? {
             return Err(invalid("existing fork WAL archive"));
         }
-        fs::rename(dir, &archive)?;
-        let _ = temp.keep();
-        sync(store)?;
+        let budget = Budget::open(store, limits, retain)?;
+        let (file, lock, view, chain) = if retain {
+            let temp = tempfile::Builder::new()
+                .permissions(Permissions::from_mode(0o700))
+                .prefix(".new-")
+                .tempdir_in(store)?;
+            let dir = temp.path();
+            let (checkpoint, view) = base.pin_archive(dir)?;
+            let header = Manifest {
+                format: 3,
+                branch_bytes: Some(limits.branch),
+                abi: wal_abi_version(),
+                epoch: format!("branch-{name}"),
+                ids: self.session_ids(),
+                through: base.end(),
+                checkpoint,
+            };
+            let data = serde_json::to_vec(&header)?;
+            let mut current = create(&dir.join("CURRENT"))?;
+            current.write_all(&data)?;
+            current.sync_all()?;
+            let lock = create(&dir.join("LOCK"))?;
+            lock.try_lock().map_err(io::Error::from)?;
+            lock.sync_all()?;
+            let file = new_segment(dir, 0)?;
+            fs::rename(dir, &archive)?;
+            let _ = temp.keep();
+            sync(store)?;
+            (file, Some(lock), view, Sha256::digest(data).into())
+        } else {
+            // ReadIndex holds old descriptors across rotations. The last close
+            // removes each segment, including on abnormal process exit.
+            (
+                tempfile::tempfile_in(store)?,
+                None,
+                base.live_view(),
+                [0; 32],
+            )
+        };
         let log = Journal {
             dir: archive.clone(),
             file,
             view,
             physical: 0,
-            end: header.through,
-            chain: Sha256::digest(data).into(),
-        };
-        let budget = Budget {
-            store: store.to_owned(),
-            charged: 0,
-            reserved: 0,
-            limit: BRANCH_BYTES,
-            group: STORE_BYTES,
+            end: base.end(),
+            chain,
         };
         let state = State {
             log,
@@ -220,14 +194,15 @@ impl RootStage {
         };
         self.segmented
             .set(Branch {
-                index: ReadIndex::new(header.through as u64),
+                index: ReadIndex::new(base.end() as u64),
                 state: Mutex::new(state),
             })
             .map_err(|_| invalid("duplicate fork WAL branch"))?;
         log::info!(
-            "fork redo archive={} base={}",
+            "fork redo {}={} base={}",
+            if retain { "archive" } else { "live" },
             archive.display(),
-            header.through
+            base.end()
         );
         Ok(())
     }
@@ -270,6 +245,8 @@ fn new_segment(dir: &Path, n: u64) -> io::Result<File> {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Manifest {
     format: u32,
+    #[serde(default)]
+    branch_bytes: Option<u64>,
     abi: u64,
     epoch: String,
     ids: (u64, u64),
@@ -290,12 +267,32 @@ fn sync(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
+#[derive(Default)]
+struct Timing {
+    budget: Duration,
+    write: Duration,
+    validate: Duration,
+    sync: Duration,
+    publish: Duration,
+}
+
+fn measure<T>(trace: bool, elapsed: &mut Duration, op: impl FnOnce() -> T) -> T {
+    let start = trace.then(Instant::now);
+    let result = op();
+    if let Some(t) = start {
+        *elapsed += t.elapsed();
+    }
+    result
+}
+
 impl Journal {
     // Format 3 puts the receipt inside the checksummed, page-isolated record.
     fn append_record(
         &mut self,
         end: usize,
         segment: u64,
+        trace: bool,
+        timing: &mut Timing,
         read: impl FnMut(&mut [u8], usize) -> io::Result<()>,
     ) -> io::Result<()> {
         let start = self.end;
@@ -307,19 +304,26 @@ impl Journal {
         header[8..].copy_from_slice(&(!len).to_le_bytes());
         digest.update(header);
         let mut offset = start;
-        self.file.write_all_at(&header, self.physical as u64)?;
+        let mut write = |bytes: &[u8], offset: usize| {
+            measure(trace, &mut timing.write, || {
+                self.file.write_all_at(bytes, offset as u64)
+            })
+        };
+        write(&header, self.physical)?;
         let mut next = self.physical + header.len();
         let mut block = Vec::with_capacity(256 << 10);
-        let file = &self.file;
         let view = &mut self.view;
         read_frames(&mut offset, end, read, |frame, _| {
-            replay_prefix(view, frame, &mut 0)
-                .map_err(|e| invalid(format!("redo validation: {e:?}")))?;
-            drop(view.drain_records());
+            measure(trace, &mut timing.validate, || -> io::Result<()> {
+                replay_prefix(view, frame, &mut 0)
+                    .map_err(|e| invalid(format!("redo validation: {e:?}")))?;
+                drop(view.drain_records());
+                digest.update(frame);
+                Ok(())
+            })?;
             block.extend_from_slice(frame);
-            digest.update(frame);
             if block.len() >= 256 << 10 {
-                file.write_all_at(&block, next as u64)?;
+                write(&block, next)?;
                 next += block.len();
                 block.clear();
             }
@@ -331,8 +335,8 @@ impl Journal {
         }
         let hash: [u8; 32] = digest.finalize().into();
         block.extend_from_slice(&hash);
-        file.write_all_at(&block, next as u64)?;
-        sync_record(file)?;
+        write(&block, next)?;
+        measure(trace, &mut timing.sync, || sync_record(&self.file))?;
         self.physical = (next + block.len()).next_multiple_of(PAGE as usize);
         self.chain = hash;
         self.end = end;
@@ -348,22 +352,37 @@ impl State {
         Ok(())
     }
 
-    fn append(&mut self, window: &File, end: usize, index: &ReadIndex) -> io::Result<()> {
+    fn append(
+        &mut self,
+        window: &File,
+        end: usize,
+        index: &ReadIndex,
+        timing: &mut Timing,
+    ) -> io::Result<()> {
         let start = self.log.end;
         let size = (end - start + HEADER + RECEIPT).next_multiple_of(PAGE as usize);
-        self.budget.charge(size as u64)?;
+        measure(self.trace, &mut timing.budget, || {
+            self.budget.charge(size as u64)
+        })?;
         if self.log.physical != 0 && self.log.physical + size > self.segment_bytes {
             let next = self.segment + 1;
-            self.log.file = new_segment(&self.log.dir, next)?;
+            self.log.file = if self.lock.is_some() {
+                new_segment(&self.log.dir, next)?
+            } else {
+                tempfile::tempfile_in(&self.budget.store)?
+            };
             self.log.physical = 0;
             self.segment = next;
         }
         let begin = (self.log.physical + HEADER) as u64;
         index.prepare(&self.log.file, self.segment)?;
-        self.log.append_record(end, self.segment, |buf, off| {
-            read_staged_wal(window, 0, off as u64, buf)
+        self.log
+            .append_record(end, self.segment, self.trace, timing, |buf, off| {
+                read_staged_wal(window, 0, off as u64, buf)
+            })?;
+        measure(self.trace, &mut timing.publish, || {
+            index.publish(window, start as u64, end as u64, self.segment, begin)
         })?;
-        index.publish(window, start as u64, end as u64, self.segment, begin)?;
         Ok(())
     }
 }
@@ -380,10 +399,13 @@ impl Branch {
         if end == start {
             return Ok(());
         }
-        if let Err(e) = w.append(window, end, &self.index) {
+        let t = w.trace.then(Instant::now);
+        let kind = if w.lock.is_some() { "archive" } else { "live" };
+        let mut timing = Timing::default();
+        if let Err(e) = w.append(window, end, &self.index, &mut timing) {
             w.failed = true;
             log::error!(
-                "fork redo archive={} failed range={start}..{end} charged={} limit={} error={e}",
+                "fork redo {kind}={} failed range={start}..{end} charged={} limit={} error={e}",
                 w.log.dir.display(),
                 w.budget.charged,
                 w.budget.limit
@@ -391,13 +413,14 @@ impl Branch {
             return Err(e);
         }
         root.synced.store(end as u64, Ordering::Release);
-        if w.trace {
+        if let Some(t) = t {
             // Diagnostics are separate from the archive and have no durability guarantee.
             let _ = writeln!(
                 io::stderr().lock(),
-                "fork redo archive={} confirmed={end} segment={}",
-                w.log.dir.display(),
-                w.segment
+                "fork redo {kind}={} confirmed={end} segment={} bytes={} budget_us={} write_us={} validate_us={} sync_us={} publish_us={} total_us={}",
+                w.log.dir.display(), w.segment, end-start, timing.budget.as_micros(),
+                timing.write.as_micros(), timing.validate.as_micros(), timing.sync.as_micros(),
+                timing.publish.as_micros(), t.elapsed().as_micros()
             );
         }
         Ok(())
@@ -415,7 +438,7 @@ impl Branch {
         let mut w = self.state.lock().unwrap();
         if !w.closed {
             w.closed = true;
-            if let Err(err) = w.lock.unlock() {
+            if let Some(Err(err)) = w.lock.take().map(|lock| lock.unlock()) {
                 log::warn!("fork archive unlock failed with {err}");
             }
         }
