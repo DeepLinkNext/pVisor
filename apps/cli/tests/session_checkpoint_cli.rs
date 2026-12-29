@@ -19,7 +19,19 @@ fn fixture(root: &Path) -> pvisor::RunRecord {
     let target = root.join("target");
     std::fs::create_dir_all(stage.join("upper")).unwrap();
     std::fs::create_dir_all(&target).unwrap();
+    let journal = stage.join("preimages");
+    let core = pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
+        vec![target.clone()],
+        stage.join("upper"),
+        None,
+        vec![],
+        Some(journal.clone()),
+    )
+    .unwrap();
+    core.observe_read(Path::new("file")).unwrap();
     std::fs::write(stage.join("upper/file"), b"staged").unwrap();
+    drop(core);
+    pvisor_overlay_core::stage::seal(&stage.join("upper"), &journal).unwrap();
     let record: pvisor::RunRecord = serde_json::from_value(serde_json::json!({
         "schema_version":1,"run_id":"session-test","session_id":"session-test","agent":"sh",
         "pid":0,"command":["/bin/sh"],"state":"completed", "started_at_unix_ms":1,

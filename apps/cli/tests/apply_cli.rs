@@ -419,6 +419,32 @@ fn picker_inventory_preserves_non_utf8_candidate_identity_in_json() {
 }
 
 #[test]
+fn lost_journal_blocks_new_and_previously_approved_deletions() {
+    let f = Fixture::stopped();
+    let target = f.target.join("obsolete.txt");
+    fs::write(&target, b"obsolete\n").unwrap();
+    f.observe(&["obsolete.txt"]);
+    fs::write(f.stage.join("upper/.wh.obsolete.txt"), b"").unwrap();
+    f.seal();
+    let preview = ["--path", "obsolete.txt", "--dry-run", "--json"];
+    let ready = object(&f.run(&preview), 0);
+    let approval = ready["approval_id"].as_str().unwrap();
+    fs::rename(f.stage.join("preimages"), f.root.path().join("aside")).unwrap();
+    fs::write(&target, b"valuable\n").unwrap();
+    let before = tree_snapshot(f.root.path());
+    let blocked = object(&f.run(&preview), 3);
+    assert_eq!(blocked["status"], "blocked");
+    assert!(blocked["approval_id"].is_null());
+    assert_eq!(tree_snapshot(f.root.path()), before);
+
+    let commit = f.run(&["--path", "obsolete.txt", "--approved", approval, "--json"]);
+    assert_eq!(object(&commit, 3)["status"], "blocked");
+    assert_eq!(fs::read(&target).unwrap(), b"valuable\n");
+    assert!(!f.stage.join("preimages").exists());
+    assert!(!f.stage.join("apply-ledger.json").exists());
+}
+
+#[test]
 fn picker_inventory_is_unavailable_after_admission_failure() {
     use pvisor_core::overlay::{ApplyRecord, ApplyRecordState};
     for reason in [
@@ -561,6 +587,7 @@ fn review_binds_the_full_staged_inventory_not_just_generation_or_diff_output() {
         } else if change == "binary" {
             fs::write(&file, [0, 1, 2]).unwrap();
         }
+        f.seal();
         f.write_review_bundle();
         let review = object(&f.invoke("review", &["--json"]), 0);
         let id = review["review_context"]["review_id"].as_str().unwrap();
@@ -1083,6 +1110,7 @@ fn unresolved_source_is_one_json_error_and_diff_is_bounded_text() {
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("+kept"));
     fs::write(f.stage.join("upper/keep.txt"), b"binary\0payload").unwrap();
+    f.seal();
     let output = f.run(&["--path", "keep.txt", "--dry-run", "--diff"]);
     assert!(String::from_utf8_lossy(&output.stdout).contains("binary (text diff unavailable)"));
     assert!(!String::from_utf8_lossy(&output.stdout).contains("pvisor apply "));
@@ -1148,6 +1176,7 @@ fn apply_diff_reports_final_file_truncation_without_false_exact_fit_warning() {
     const LIMIT: usize = 256 * 1024;
     let f = Fixture::new();
     let render = |args: &[&str]| {
+        f.seal();
         let before = tree_snapshot(f.root.path());
         let output = f.run(args);
         assert!(output.status.success());
@@ -1206,6 +1235,7 @@ fn apply_diff_clips_to_a_genuine_utf8_prefix_within_budget() {
             format!("{}{character} suffix\n", "x".repeat(padding)),
         )
         .unwrap();
+        f.seal();
         let before = tree_snapshot(f.root.path());
         let output = f.run(&args);
         assert!(output.status.success());
@@ -1227,8 +1257,12 @@ fn hardlink_dependency_selection_rechecks_host_alias_after_preview_and_preserves
         fs::write(f.target.join("source"), b"original").unwrap();
         fs::hard_link(f.target.join("source"), f.target.join("host-alias")).unwrap();
         let journal = f.stage.join("preimages");
-        pvisor_overlay_core::stage::begin(&journal, pvisor_core::overlay::StageDurability::Strict)
-            .unwrap();
+        pvisor_overlay_core::stage::resume(
+            &journal,
+            pvisor_core::overlay::StageDurability::Strict,
+            pvisor_core::overlay::StageRecording::On,
+        )
+        .unwrap();
         let core = pvisor_overlay_core::OverlayCore::open_existing(
             vec![f.target.clone()],
             f.stage.join("upper"),
@@ -1350,8 +1384,12 @@ fn selected_symlinks_do_not_accept_referents_or_write_through_host_aliases() {
     let sentinel = f.root.path().join("sentinel");
     fs::write(&sentinel, b"outside project").unwrap();
     let journal = f.stage.join("preimages");
-    pvisor_overlay_core::stage::begin(&journal, pvisor_core::overlay::StageDurability::Strict)
-        .unwrap();
+    pvisor_overlay_core::stage::resume(
+        &journal,
+        pvisor_core::overlay::StageDurability::Strict,
+        pvisor_core::overlay::StageRecording::On,
+    )
+    .unwrap();
     let core = pvisor_overlay_core::OverlayCore::open_existing(
         vec![f.target.clone()],
         f.stage.join("upper"),
@@ -1516,6 +1554,10 @@ fn preview_conflict_never_publishes_an_apply_ledger() {
 const PTY: &str = r#"
 import os, pty, select, signal, subprocess, sys, termios, time
 binary, root, stage, mode, read_size = sys.argv[1:]
+def publish_revision():
+    for name in ['upper', 'preimages']:
+        os.rename(os.path.join(stage, name), os.path.join(root, 'old-' + name))
+        os.rename(os.path.join(root, 'next-' + name), os.path.join(stage, name))
 pid, master = pty.fork()
 if pid == 0:
     os.chdir(root)
@@ -1612,7 +1654,7 @@ try:
                 os.write(master, b'q'); state = 5
             if state == 13 and b'[y] apply' in output:
                 assert b'selected: 3' in output, bytes(output)
-                with open(os.path.join(stage, 'upper', 'src', 'c'), 'wb') as f: f.write(b'fresh\n')
+                publish_revision()
                 output.clear(); os.write(master, b'y'); state = 14
             if state == 14 and b'[y] apply' in output:
                 assert b'plan changed' in output and b'[ ] "src/c"' in output, bytes(output)
@@ -1634,12 +1676,12 @@ try:
                 else: assert b'selected: 1' in output, bytes(output)
                 if mode == 'exclude_conflict': pass
                 elif mode == 'refresh':
-                    with open(os.path.join(stage, 'upper', 'fresh.txt'), 'wb') as f: f.write(b'fresh\n')
+                    publish_revision()
                     output.clear(); os.write(master, b'b'); state = 6
                 elif mode == 'apply':
                     output.clear(); os.write(master, b'a'); state = 16
                 elif mode == 'changed':
-                    with open(os.path.join(stage, 'upper', 'keep.txt'), 'wb') as f: f.write(b'changed after preview\n')
+                    publish_revision()
                     output.clear(); os.write(master, b'y'); state = 3
                 else: os.write(master, b'b'); state = 2; output.clear()
             if state == 16 and b'[y] apply' in output:
@@ -1699,7 +1741,9 @@ fn write_tree(f: &Fixture) {
 #[test]
 fn real_pty_picker_partial_directory_and_recursive_script_path() {
     let f = Fixture::stopped();
+    f.observe(&["src", "src/a", "src/b"]);
     write_tree(&f);
+    f.seal();
     let recursive = object(&f.run(&["--path", "src", "--dry-run", "--json"]), 0);
     assert_eq!(recursive["selected"].as_array().unwrap().len(), 3);
     for size in [65536, 1] {
@@ -1713,7 +1757,9 @@ fn real_pty_picker_partial_directory_and_recursive_script_path() {
 #[test]
 fn real_pty_picker_stale_subtree_requires_fresh_confirmation() {
     let f = Fixture::stopped();
+    f.observe(&["src", "src/a", "src/b", "src/c"]);
     write_tree(&f);
+    f.seal();
     run_pty(&f, "tree_changed", 1);
     assert!(!f.target.join("src").exists());
     assert!(!f.stage.join("apply-ledger.json").exists());
@@ -1740,6 +1786,20 @@ fn real_pty_picker_partial_directory_apply_leaves_unchecked_child() {
 }
 
 fn run_pty(f: &Fixture, mode: &str, read_size: usize) -> String {
+    if matches!(mode, "changed" | "refresh" | "tree_changed") {
+        let upper = f.root.path().join("next-upper");
+        let journal = f.root.path().join("next-preimages");
+        for (name, next) in [("upper", &upper), ("preimages", &journal)] {
+            pvisor_overlay_core::apply::restore_overlay_upper(&f.stage.join(name), next).unwrap();
+        }
+        match mode {
+            "tree_changed" => fs::write(upper.join("src/c"), b"fresh\n"),
+            "refresh" => fs::write(upper.join("fresh.txt"), b"fresh\n"),
+            _ => fs::write(upper.join("keep.txt"), b"changed after preview\n"),
+        }
+        .unwrap();
+        pvisor_overlay_core::stage::seal(&upper, &journal).unwrap();
+    }
     let output = Command::new("python3")
         .args(["-c", PTY, env!("CARGO_BIN_EXE_pvisor")])
         .arg(f.root.path())

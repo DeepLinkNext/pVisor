@@ -311,6 +311,7 @@ pub(super) fn rm(store: Store, args: Remove) -> anyhow::Result<i32> {
         record.require_stopped()?;
         let code =
             Frontend::new()?.call(SessionCommand::Drop(crate::session::status::SelectArgs {
+                no_hints: false,
                 release: Some((record.run_id.clone(), container.name().to_owned())),
                 selector: record.stage_dir(),
                 output_dir: pvisor::default_run_home(),

@@ -5,6 +5,8 @@ use std::{env::consts, io::Write};
 
 pub(crate) const HELP: &str = "Check local prerequisites without starting a workload, pulling images or contacting external services. Exit 0 means the report was written, not that a run will succeed.";
 
+pub(crate) const MAC_WORKSPACE: &str = "On Apple Silicon, stage the current project with pvisor spawn --vm. See pvisor help spawn or https://deeplinknext.github.io/pVisor/start/first-run/#macos-stage";
+
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     /// Print one JSON report instead of text.
@@ -121,7 +123,9 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
     let host_checks_passed = [&owner, &fuse, &filesystem, &network, &scratch]
         .iter()
         .all(|c| c.status == "available");
-    let host = if !cfg!(target_os = "linux") {
+    let host = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "run @host requires Linux. Use a VM workspace for staged edits."
+    } else if !cfg!(target_os = "linux") {
         "run @host requires Linux; use a Linux host for staged local edits."
     } else if scratch.status != "available" {
         "Set TMPDIR to a writable directory outside HOME and XDG state directories, then rerun pvisor doctor."
@@ -139,13 +143,15 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
     } else if vm.firmware == "missing" {
         "For run IMAGE, check PVISOR_GUEST_KERNEL and install matching packaged firmware or a build with an embedded kernel; repeat pvisor doctor --json."
     } else {
-        "Test guest boot with pvisor run --rm --network none IMAGE using a trusted local image and a harmless command."
+        "Test guest boot (the host may pull Alpine):\n  pvisor run --rm --network none alpine:3.20 echo hello"
     };
     let (root, staged_bind) = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         (
             "For run @root, check owner trust and KVM/firmware first. Host files including credentials remain readable.",
             "For :stage, check image VM prerequisites and use an existing project directory with -v ./project:/workspace:stage, without --rm.",
         )
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        ("run @root requires Linux x86_64/KVM.", MAC_WORKSPACE)
     } else {
         (
             "run @root requires Linux x86_64/KVM.",
@@ -187,24 +193,35 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
         if let Ok(path) = std::env::current_exe() {
             writeln!(out, "CLI: {path:?}")?;
         }
-        writeln!(out, "@host: {host}\n{scope}")?;
-        for (name, result) in checks {
-            writeln!(
-                out,
-                "{name}: {} — {}",
-                result.status,
-                result.reason.escape_default()
-            )?;
-        }
         writeln!(
             out,
             "VM ({}): {}; firmware: {}",
             vm.backend, vm.reason, vm.firmware
         )?;
-        writeln!(out, "\nVM next steps:")?;
-        for (mode, hint) in &steps[1..] {
-            writeln!(out, "  {mode}: {hint}")?;
+        writeln!(out, "Run IMAGE: {image}")?;
+        if vm.can_create_vm && vm.firmware != "missing" {
+            writeln!(
+                out,
+                r#"After hello, in a trusted Git project with Node.js 22.19+ and Codex signed in:
+  pvisor codex "Fix the failing tests""#
+            )?;
         }
+        writeln!(
+            out,
+            "\nReview edits (:stage binds require Linux): {staged_bind}"
+        )?;
+        writeln!(out, "@host: {host}")?;
+        if cfg!(target_os = "linux") {
+            for (name, result) in checks {
+                writeln!(
+                    out,
+                    "  {name}: {} — {}",
+                    result.status,
+                    result.reason.escape_default()
+                )?;
+            }
+        }
+        writeln!(out, "@root: {root}\n\n{scope}")?;
     }
     out.flush()?;
     Ok(())

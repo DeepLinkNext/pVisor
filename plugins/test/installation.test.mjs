@@ -111,6 +111,9 @@ else console.log(JSON.stringify(args));
   const fanoutUsage = await execute(path.join(prefix, "bin/pvisor-agent-fanout"), [], { cwd: project, env: npmEnv });
   assert.equal(fanoutUsage.exit_code, 2);
   assert.match(fanoutUsage.stderr, /--project DIR --input/);
+  const codexUsage = await execute(path.join(prefix, "bin/pvisor-agent-codex"), ["--help"], { cwd: project, env: npmEnv });
+  assert.equal(codexUsage.exit_code, 0);
+  assert.match(codexUsage.stdout, /--image IMAGE/);
   for (const name of ["runtime.json", "release.mjs", "pvisor.mjs"]) {
     await assert.rejects(stat(path.join(installed, name)), { code: "ENOENT" });
   }

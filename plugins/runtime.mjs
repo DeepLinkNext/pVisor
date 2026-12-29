@@ -19,13 +19,13 @@ export async function checkRuntimeContract(binary, { reviewedApply = false } = {
   return (await probeRuntime(binary, reviewedApply)).binary;
 }
 
-async function probeRuntime(binary, reviewedApply) {
+async function probeRuntime(binary, reviewedApply, imageWorkspace) {
   const run = promisify(execFile);
   let jsonDiff = false;
   let approvedSelection = false;
   try {
     for (const [command, flags] of [
-      ["spawn", ["--safe", "--no-agent-defaults", "--stage", "--timeout", "--overlaynet-deny-all"]],
+      imageWorkspace ? ["run", ["--workspace-stage", "--network", "--timeout"]] : ["spawn", ["--safe", "--no-agent-defaults", "--stage", "--timeout", "--overlaynet-deny-all"]],
       ["apply", ["--path", "--dry-run", "--json", ...(reviewedApply ? ["--reviewed"] : [])]],
     ]) {
       const { stdout } = await run(binary, [command, "--help"], { timeout: 10_000, maxBuffer: 256 * 1024 });
@@ -59,7 +59,7 @@ export async function resolveRuntime(override, options) {
   return (await resolveRuntimeInfo(override, options)).binary;
 }
 
-export async function resolveRuntimeInfo(override, { searchPath = process.env.PATH || "", reviewedApply = false } = {}) {
+export async function resolveRuntimeInfo(override, { searchPath = process.env.PATH || "", reviewedApply = false, imageWorkspace = false } = {}) {
   let binary;
   if (override !== undefined) {
     if (typeof override !== "string" || !path.isAbsolute(override) || override.includes("\0")) {
@@ -84,5 +84,5 @@ export async function resolveRuntimeInfo(override, { searchPath = process.env.PA
     if (!binary) throw new Error(`pVisor was not found on the Agent host PATH. ${installation}`);
   }
   // Revalidate separately upgraded runtimes; never fall back from incompatibility.
-  return probeRuntime(binary, reviewedApply);
+  return probeRuntime(binary, reviewedApply, imageWorkspace);
 }

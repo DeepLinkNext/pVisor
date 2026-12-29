@@ -8,10 +8,28 @@ evaluation workers, see the [integration matrix](../../docs/src/en/guides/infras
 
 ## Frontend implementation
 
+On Unix, `pvisor codex "Fix the failing tests"` launches the embedded Node.js
+adapter with the same executable and the current project. It requires Node.js
+22.19+ and an authenticated Codex CLI. Only delegated operations run in the VM.
+Interactive turns persist in a private per-task Codex app-server directory.
+`pvisor codex --resume` restores the thread for this project. Use
+`pvisor codex --history` to list retained revisions. If verification fails,
+press c then Enter to repair from the written project in an independent VM.
+Review combines file navigation, diff, selection and confirmation. Use
+`pvisor codex --review` to revisit files from that directory in a new session.
+`run --workspace-stage DIR IMAGE COMMAND` selects a foreground VM workspace
+with captured output, private HOME, no Agent defaults and denied guest network.
+It stages the current project for native review by path. With
+`--workspace-from STAGE`, start from a stopped, unapplied VM checkpoint of
+the same project in a new empty stage. This copies project edits and first-touch
+evidence. It does not restore guest processes or the private HOME. Ordinary image
+containers and their bind mounts retain their separate lifecycle.
+
 Implementation guards scan every Rust source recursively and exempt only the
 crate-root `api.rs` and `lib.rs`. Negative fixtures verify that nested files
 with those names and newly added adapters cannot add public inherent methods.
 
+Private Docker and sandbox dispatchers borrow the same unmodified OS argument vector before CLI parsing.
 Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
@@ -33,6 +51,12 @@ Run `pvisor doctor` in the same environment as the intended command. It
 does not launch a workload, pull an image, contact an external service or
 create a Session, container or daemon. It can start short-lived sandbox probes
 and create an empty VM. It does not change installation or device permissions.
+
+After `hello`, try [keeping one file on Apple Silicon](../../docs/src/en/start/first-run.md#macos-stage)
+or [staging a Linux bind](../../docs/src/en/start/first-run.md#docker-stage).
+On Apple Silicon, `pvisor help spawn` shows the VM example offline. Keep
+`--vm`, review the stage by path and choose files with `apply -i`. An explicit
+`--path` without `-i` or `--dry-run` executes immediately.
 
 `pvisor doctor --json` writes one schema-1 object (`operation: "doctor"`,
 `cli_version`, `platform`, `architecture`, `scope`, `checks`, `host_checks_passed`,
@@ -1056,6 +1080,11 @@ preservation and staged containers are unsupported. Stopped copies cannot cross
 mount targets or guest symlink ancestors; use live file operations for supported
 mounts. Read-only live shares still enforce write rejection.
 
+`run --memory`, `build --memory` and Compose `mem_limit` accept integer bytes
+or binary units such as `512m`, `512MB` and `512MiB` (case-insensitive).
+Sizes round up to whole MiB. The minimum is 16 MiB before backend-specific
+limits. The separate `spawn` size syntax distinguishes MB from MiB.
+
 ### Compose command profile (experimental)
 
 `pvisor compose` reads an image-based Compose file and creates one container-profile
@@ -1148,6 +1177,8 @@ Supported service fields:
 - Short TCP `ports` and existing directory/ordinary-file binds
   `./source:/guest/path[:ro|rw]` or `/absolute/source:/guest/path[:ro|rw]`.
   Bind paths and service env files are relative to the Compose file directory.
+  A bind source can contain colons. The final field after stripping an
+  optional mode is the guest target, which cannot contain colons.
   Writable binds change host files directly, not through stage/review/apply.
   File binds pin only the selected inode in a private single-entry share and
   mount that file at the guest target, never its host parent/siblings. They need

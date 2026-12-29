@@ -118,7 +118,7 @@ export function failed(value) {
  * Drain both streams after reaching the display budget. Cancellation requests
  * native teardown; forced CLI termination remains an uncertain native outcome.
  */
-export function execute(binary, args, { cwd, env, signal, deadlineMs = 30_000, outputLimit = OUTPUT_LIMIT } = {}) {
+export function execute(binary, args, { cwd, env, signal, deadlineMs = 30_000, outputLimit = OUTPUT_LIMIT, onStage } = {}) {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], shell: false });
@@ -154,8 +154,17 @@ export function execute(binary, args, { cwd, env, signal, deadlineMs = 30_000, o
     };
     signal?.addEventListener("abort", interrupt, { once: true });
     if (signal?.aborted) interrupt();
+    let partial = "";
     for (const stream of ["stdout", "stderr"]) {
       child[stream].on("data", (bytes) => {
+        if (onStage && stream === "stderr") {
+          const lines = (partial + bytes.toString()).split("\n");
+          partial = lines.pop().slice(-1024);
+          for (const line of lines) {
+            const stage = /^pvisor-startup .* stage=(cli[.][a-z_]+) /.exec(line)?.[1];
+            if (stage) onStage(stage);
+          }
+        }
         const remaining = outputLimit - sizes[stream];
         if (bytes.length > remaining) truncated = true;
         if (remaining > 0) {
@@ -216,6 +225,10 @@ export class Backend {
     this.vmRootfs = options.vmRootfs ?? process.env.PVISOR_PLUGIN_VM_ROOTFS;
     this.stateInput = options.stateDir || process.env.PVISOR_PLUGIN_STATE_DIR ||
       path.join(homedir(), ".local", "state", "pvisor", "agent-plugins", "v1");
+  }
+
+  #runtime() {
+    return resolveRuntime(this.binary, { imageWorkspace: this.vmRootfs?.startsWith("image=") });
   }
 
   async project() {
@@ -289,7 +302,7 @@ export class Backend {
       throw new Error("doctor probe must be a boolean");
     }
     const project = await this.project();
-    const binary = await resolveRuntime(this.binary);
+    const binary = await this.#runtime();
     const result = await execute(binary, ["--version"], { cwd: project, signal });
     const profile = await rustEnvironment(this.rustToolchain, project, await this.storage(project));
     const execution = await selectExecution(executionPolicy(this.execution, this.allowHostFallback, this.vmRootfs), {
@@ -364,7 +377,16 @@ export class Backend {
     return this.startTask({ argv, seconds: 600, parent }, signal);
   }
 
-  async startTask({ argv, seconds, parent, name }, signal) {
+  async continueVM(input, selector, signal) {
+    const { argv, timeout_seconds: seconds } = taskInput(input);
+    const previous = await this.task(selector);
+    if (previous.execution?.selected !== "vm" || this.execution !== "vm" || !this.vmRootfs?.startsWith("image=")) {
+      throw new Error("Workspace continuation requires an image VM");
+    }
+    return this.startTask({ argv, seconds, previous }, signal);
+  }
+
+  async startTask({ argv, seconds, parent, previous, name }, signal) {
     signal?.throwIfAborted();
     const project = await this.project();
     if (parent && parent.project !== project) throw new Error("Fork source project changed");
@@ -377,43 +399,62 @@ export class Backend {
       ...(name ? { name } : {}) };
     await writeFile(path.join(directory, "task.json"), JSON.stringify(record), { flag: "wx", mode: 0o600 });
     const stage = path.join(directory, "stage");
-    const args = parent ? ["fork", parent.stage, "--state", "workspace", "--stage", stage] : [
-      "spawn", "--no-agent-defaults", "--safe", "--executor", "host",
-      "--overlaynet-deny-all", "--stdio", "capture", "--stage", stage,
-      "--timeout", `${seconds}s`,
-    ];
-    if (profile && !parent) {
-      args.push("--mount", `${profile.root}:read`);
-      for (const key of Object.keys(rustTaskEnvironment(profile, "/private-home"))) {
-        if (key !== "PATH") args.push("--pass-env", key);
-      }
-    }
-    args.push("--", ...argv);
     try {
-      const binary = await resolveRuntime(this.binary);
+      const binary = await this.#runtime();
       const execution = parent ? { requested: "inherited", selected: "host", ready: true, fallback: false } :
         await selectExecution(executionPolicy(this.execution, this.allowHostFallback, this.vmRootfs), {
           binary, project, state: root, execute, signal, hostToolchain: !!profile,
         });
       if (!execution.ready) {
-        const hint = supportsHostStaging() ? "Host fallback is disabled by this policy" : "Use a VM with a prepared Linux rootfs";
+        const hint = supportsHostStaging() ? "Host fallback is disabled by this policy" : "Host staging requires Linux";
         throw new Error(`Execution not ready: ${execution.reason}. ${hint}`);
       }
-      if (!parent && execution.selected === "vm") {
-        args[args.indexOf("--executor") + 1] = "vm";
-        args.splice(args.indexOf("--"), 0, "--rootfs", execution.rootfs);
+      const imageVM = execution.selected === "vm" && execution.rootfs.startsWith("image=");
+      let args;
+      if (parent) {
+        args = ["fork", parent.stage, "--state", "workspace", "--stage", stage, "--", ...argv];
+      } else if (imageVM) {
+        args = ["run", "--workspace-stage", stage,
+          ...(previous ? ["--workspace-from", previous.stage] : []), "--network", "none", "--timeout", `${seconds}s`,
+          execution.rootfs.slice("image=".length), ...argv];
+      } else {
+        args = ["spawn", "--no-agent-defaults", "--safe", "--executor", execution.selected,
+          "--overlaynet-deny-all", "--stdio", "capture", "--stage", stage, "--timeout", `${seconds}s`];
+        if (execution.selected === "vm") args.push("--rootfs", execution.rootfs);
+        if (profile) {
+          args.push("--mount", `${profile.root}:read`);
+          for (const key of Object.keys(rustTaskEnvironment(profile, "/private-home"))) {
+            if (key !== "PATH") args.push("--pass-env", key);
+          }
+        }
+        args.push("--", ...argv);
       }
+      const turn = this.codexTurn ?? process.env.PVISOR_CODEX_TURN;
       record.execution = { requested: execution.requested, selected: execution.selected,
-        fallback: execution.fallback, reason: execution.reason ?? null };
+        fallback: execution.fallback, reason: execution.reason ?? null,
+        ...(imageVM ? { image: execution.rootfs.slice(6) } : {}),
+        ...(imageVM && this.codexChat ? { chat: this.codexChat } : {}),
+        ...(imageVM && TASK_ID.test(turn ?? "") ? { turn } : {}) };
       await writeFile(path.join(directory, "task.json"), JSON.stringify(record), { mode: 0o600 });
       const home = await privateHome(project);
       const env = taskEnvironment(home);
+      if (imageVM) {
+        if (!env.PVISOR_IMAGE_STORE && !env.PVISOR_DOCKER_HOME) {
+          env.PVISOR_IMAGE_STORE = path.join(root, "images");
+        }
+        // A fresh private HOME has no cache daemon, and its socket path can exceed sun_path.
+        if (!Object.keys(env).some((key) => key.startsWith("PVISOR_CACHE_"))) {
+          env.PVISOR_CACHE_SERVER = "off";
+        }
+      }
       // Avoid inherited rustup overrides/wrappers and Cargo credential variables.
       for (const key of Object.keys(env)) {
         if (/^(CARGO_|RUST|SCCACHE_)/.test(key)) delete env[key];
       }
       Object.assign(env, rustTaskEnvironment(profile, home));
+      if (imageVM && this.onStage) env.PVISOR_STARTUP_TIMING = "1";
       const cli = await execute(binary, args, {
+        onStage: imageVM ? this.onStage : undefined,
         cwd: project, env, signal, deadlineMs: seconds * 1000 + 30_000,
       });
       const result = {
@@ -457,7 +498,7 @@ export class Backend {
   async #completed(input, signal) {
     fields(input, ["selector"]);
     const task = await this.task(input.selector);
-    const binary = await resolveRuntime(this.binary);
+    const binary = await this.#runtime();
     const observed = await execute(binary, ["status", task.stage, "--review", "--json"], {
       cwd: task.project, signal, outputLimit: REVIEW_LIMIT,
     });
@@ -508,7 +549,7 @@ export class Backend {
     const task = await this.task(input.selector);
     const root = await this.exportRoot(task.project);
     const destination = path.join(root, input.output);
-    const binary = await resolveRuntime(this.binary);
+    const binary = await this.#runtime();
     const args = ["export", task.stage, "--output", destination, "--json"];
     for (const item of paths) args.push(`--path=${item}`);
     const result = { ...task, destination,
@@ -550,7 +591,7 @@ export class Backend {
         status.state !== "running" || status.live !== true || status.exec_supported !== true) {
       throw new Error("CAPABILITY_UNSUPPORTED: terminal requires a running Linux Host namespace Session and a native CLI build with Session exec; no implicit resume");
     }
-    const binary = await resolveRuntime(this.binary);
+    const binary = await this.#runtime();
     const help = await execute(binary, ["exec", "--help"], { cwd: observed.project, signal });
     if (help.exit_code !== 0 || help.interrupted || help.truncated || !/--session(?:\s|$)/.test(help.stdout)) {
       throw new Error("Native Session exec capability is unavailable; no terminal was opened");
@@ -564,7 +605,7 @@ export class Backend {
   async lifecycle(input, signal) {
     fields(input, ["selector"]);
     const task = await this.task(input.selector);
-    const binary = await resolveRuntime(this.binary);
+    const binary = await this.#runtime();
     const lifecycle = await supportsLifecycleStatus(binary);
     return { ...task, ...await execute(binary,
       ["status", task.stage, "--json", ...(lifecycle ? ["--lifecycle"] : [])],
@@ -624,7 +665,7 @@ export class Backend {
     const page = records.slice(offset, offset + limit);
     const items = new Array(page.length);
     // Share runtime validation per page; per-row deadlines prevent one stale owner from blocking discovery.
-    const runtime = page.length ? resolveRuntime(this.binary).then(async (binary) => ({
+    const runtime = page.length ? this.#runtime().then(async (binary) => ({
       binary, lifecycle: await supportsLifecycleStatus(binary),
     })) : null;
     let nextIndex = 0;
@@ -712,7 +753,7 @@ export class Backend {
     const pathArgs = selecting ? selection(input.paths).map((item) => `--path=${item}`) : [];
     const task = await this.task(input.selector);
     if (action === "review") {
-      const binary = await resolveRuntime(this.binary);
+      const binary = await this.#runtime();
       const json = await execute(binary, ["review", task.stage, "--json"], {
         cwd: task.project, signal, outputLimit: REVIEW_LIMIT,
       });
@@ -728,7 +769,7 @@ export class Backend {
         diff_status: detail.exit_code !== 0 || detail.interrupted ? "unavailable" :
           detail.truncated ? "truncated" : "separate_observation" };
     }
-    const { binary, jsonDiff, approvedSelection } = await resolveRuntimeInfo(this.binary, { reviewedApply: selecting });
+    const { binary, jsonDiff, approvedSelection } = await resolveRuntimeInfo(this.binary, { reviewedApply: selecting, imageWorkspace: this.vmRootfs?.startsWith("image=") });
     let args;
     if (selecting) {
       args = ["apply", task.stage, "--json"];

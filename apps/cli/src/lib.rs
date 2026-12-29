@@ -9,6 +9,8 @@ mod cli;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod cli;
+#[cfg(unix)]
+mod codex;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod companions;
 mod container_args;
