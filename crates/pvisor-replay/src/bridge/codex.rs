@@ -231,7 +231,7 @@ async fn responses(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !authorized(&shared, &headers) {
+    if !host::authorized(&headers, &shared.bridge_api_key) {
         return error_response(StatusCode::UNAUTHORIZED, "invalid bridge API key");
     }
     let payload: Value = match serde_json::from_slice(&body) {
@@ -434,19 +434,6 @@ fn exact_message_text(message: &Value) -> Option<&str> {
         return None;
     }
     block.get("text").and_then(Value::as_str)
-}
-
-fn authorized(shared: &BridgeShared, headers: &HeaderMap) -> bool {
-    let supplied = headers
-        .get("x-api-key")
-        .and_then(|value| value.to_str().ok())
-        .or_else(|| {
-            headers
-                .get(AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "))
-        });
-    supplied == Some(shared.bridge_api_key.as_str())
 }
 
 fn fail(shared: &BridgeShared, message: String) {

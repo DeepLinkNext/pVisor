@@ -695,6 +695,51 @@ fn immutable_open_survives_head_replacement_and_does_not_resolve_an_oci_tag() {
     );
 }
 #[test]
+fn mirrors_validate_format_and_head_before_accepting_a_source() {
+    let (tmp, publisher, store, image) = fixture();
+    let canonical = crate::image::oci::cache_reference("example:test")
+        .unwrap()
+        .0;
+    publisher
+        .publish(&store, &image, "amd64", &canonical)
+        .unwrap();
+    let expected = read_handle(&publisher);
+    let publication = "a".repeat(64);
+    let primary = tmp.path().join("primary").join(&publication);
+    let fallback = tmp.path().join("fallback").join(&publication);
+    fs::create_dir_all(&primary).unwrap();
+    fs::create_dir(fallback.parent().unwrap()).unwrap();
+    fs::rename(tmp.path().join("shared"), &fallback).unwrap();
+    let key = head_key(&canonical, "linux-amd64");
+    let head = primary.join(&key);
+    fs::create_dir_all(head.parent().unwrap()).unwrap();
+    fs::write(primary.join("format.json"), b"bad marker").unwrap();
+    let mut wrong: Head = serde_json::from_slice(&fs::read(fallback.join(&key)).unwrap()).unwrap();
+    wrong.image_key = "b".repeat(64);
+    fs::write(&head, serde_json::to_vec(&wrong).unwrap()).unwrap();
+    let roots = [primary, fallback.clone()].map(|path| format!("file://{}", path.display()));
+    let cache = PortableCache::new(Storage::mirrors(&roots).unwrap(), None, true);
+    assert!(matches!(
+        cache.request(Request::Ping).unwrap().0,
+        Response::Ready
+    ));
+    assert_eq!(read_handle(&cache), expected);
+    assert_eq!(
+        cache
+            .observe(&canonical, "linux-amd64")
+            .unwrap()
+            .unwrap()
+            .version
+            .e_tag,
+        Some(hash(&fs::read(fallback.join(&key)).unwrap()))
+    );
+    fs::write(fallback.join("format.json"), b"also invalid").unwrap();
+    fs::write(fallback.join(key), b"invalid head").unwrap();
+    assert!(cache.request(Request::Ping).is_err());
+    assert!(cache.observe(&canonical, "linux-amd64").is_err());
+}
+
+#[test]
 fn filesystem_publishing_and_offline_readers_preserve_the_image_contract() {
     let (tmp, publisher, store, image) = fixture();
     let (canonical, _) = crate::image::oci::cache_reference("example:test").unwrap();

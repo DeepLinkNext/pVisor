@@ -86,12 +86,175 @@ fn inferred_total_boundaries(
 }
 
 #[rstest::rstest]
-fn explicit_totals_and_missing_usage_keep_existing_policy() {
-    let result = extract_usage_from_response(&json!({
-        "usage": {"input_tokens": u64::MAX, "output_tokens": 1, "total_tokens": 17}
-    }))
+#[case::inferred(0, 10, 10)]
+#[case::below_floor(8, 8, 10)]
+#[case::above_floor(12, 12, 12)]
+fn usage_aliases_agree_except_for_the_semantic_total_floor(
+    #[case] reported: u64,
+    #[case] captured: u64,
+    #[case] semantic: u64,
+) {
+    let body = json!({"usage": {
+        "prompt_tokens": 7, "input_tokens": 17,
+        "completion_tokens": 3, "output_tokens": 13,
+        "total_tokens": reported,
+        "prompt_tokens_details": {"cached_tokens": 9, "cache_write_tokens": 8},
+        "completion_tokens_details": {"reasoning_tokens": 7},
+        "cache_read_input_tokens": 2, "cache_creation_input_tokens": 1,
+        "thoughtsTokenCount": 0
+    }});
+    let expected = usage([7, 3, captured, 2, 1, 0]);
+    assert_eq!(extract_usage_from_response(&body).unwrap(), expected);
+    assert_eq!(
+        extract_usage_from_sse(&frame(body.clone())).unwrap(),
+        expected
+    );
+    let parsed = understand_response_value(ProtocolKind::ChatCompletions, &body).unwrap();
+    let counters = parsed.response.usage.unwrap();
+    assert_eq!(
+        serde_json::to_value(counters).unwrap(),
+        serde_json::to_value(usage([7, 3, semantic, 2, 1, 0])).unwrap()
+    );
+}
+
+#[rstest::rstest]
+#[case::null(Value::Null, 9, 2, 3)]
+#[case::invalid(json!("unknown"), 9, 2, 3)]
+#[case::negative(json!(-1), 9, 2, 3)]
+#[case::zero(json!(0), 0, 0, 0)]
+fn only_numeric_overrides_replace_usage_details(
+    #[case] override_value: Value,
+    #[case] read: u64,
+    #[case] write: u64,
+    #[case] reasoning: u64,
+) {
+    let body = json!({
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {
+            "prompt_tokens": 20, "completion_tokens": 4,
+            "prompt_tokens_details": {"cached_tokens": 9, "cache_write_tokens": 2},
+            "completion_tokens_details": {"reasoning_tokens": 3},
+            "cache_read_input_tokens": override_value,
+            "cachedContentTokenCount": override_value,
+            "cache_creation_input_tokens": override_value,
+            "thoughtsTokenCount": override_value
+        }
+    });
+    let expected = usage([20, 4, 24, read, write, reasoning]);
+    assert_eq!(extract_usage_from_response(&body).unwrap(), expected);
+    let bridge = ProtocolBridge::MessagesToCompletions;
+    let protocol = ProtocolKind::Messages;
+    let json =
+        translate_response_for_bridge(bridge, &body.to_string().into(), protocol, "m").unwrap();
+    let rendered: Value = serde_json::from_slice(&json.body).unwrap();
+    assert_eq!(rendered["usage"]["input_tokens"], 20 - read - write);
+    assert_eq!(rendered["usage"]["cache_read_input_tokens"], read);
+    assert_eq!(rendered["usage"]["cache_creation_input_tokens"], write);
+    let mut stream = StreamTranslator::new(bridge, protocol, "m").unwrap();
+    stream.push_chunk(frame(body).as_bytes()).unwrap();
+    stream.finish_stream().unwrap();
+    assert_eq!(stream.metrics().usage, expected);
+    assert_eq!(
+        stream.semantic_response().response.usage,
+        json.semantic.response.usage
+    );
+}
+
+#[rstest::rstest]
+#[case::low(8, 10)]
+#[case::high(15, 15)]
+fn responses_usage_round_trip_preserves_details_and_separates_totals(
+    #[case] reported: u64,
+    #[case] semantic: u64,
+) {
+    let body = json!({
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": reported,
+            "prompt_tokens_details": {"cached_tokens": 4},
+            "completion_tokens_details": {"reasoning_tokens": 2}}
+    });
+    let bridge = ProtocolBridge::ResponsesToCompletions;
+    let protocol = ProtocolKind::Responses;
+    let response =
+        translate_response_for_bridge(bridge, &body.to_string().into(), protocol, "m").unwrap();
+    let wire: Value = serde_json::from_slice(&response.body).unwrap();
+    let mut stream = StreamTranslator::new(bridge, protocol, "m").unwrap();
+    stream.push_chunk(frame(body).as_bytes()).unwrap();
+    let tail = stream.finish_stream().unwrap();
+    assert_eq!(stream.metrics().usage, usage([7, 3, reported, 4, 0, 2]));
+    assert_eq!(
+        stream.semantic_response().response.usage,
+        response.semantic.response.usage
+    );
+    let terminal = std::str::from_utf8(&tail)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .find(|event| event["type"] == "response.completed")
+        .unwrap();
+    assert_eq!(terminal["response"]["usage"], wire["usage"]);
+    let expected = usage([7, 3, semantic, 4, 0, 2]);
+    assert_eq!(extract_usage_from_response(&wire).unwrap(), expected);
+    let decoded = understand_response_value(protocol, &wire).unwrap();
+    assert_eq!(decoded.response.usage, response.semantic.response.usage);
+    let mut passthrough =
+        StreamTranslator::new(ProtocolBridge::Passthrough, protocol, "m").unwrap();
+    passthrough.push_chunk(frame(terminal).as_bytes()).unwrap();
+    passthrough.finish_stream().unwrap();
+    assert_eq!(passthrough.metrics().usage, expected);
+}
+
+#[rstest::rstest]
+fn explicit_total_cannot_hide_stream_semantic_overflow() {
+    let raw = frame(json!({"usage": {"prompt_tokens": 1}}))
+        + &frame(json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": u64::MAX, "completion_tokens": 1, "total_tokens": 17}
+        }));
+    let mut transparent = StreamTranslator::new(
+        ProtocolBridge::Passthrough,
+        ProtocolKind::ChatCompletions,
+        "m",
+    )
     .unwrap();
+    assert_eq!(
+        transparent.push_chunk(raw.as_bytes()).unwrap(),
+        raw.as_bytes()
+    );
+    let mut translated = StreamTranslator::new(
+        ProtocolBridge::ResponsesToCompletions,
+        ProtocolKind::Responses,
+        "m",
+    )
+    .unwrap();
+    assert!(
+        translated
+            .push_chunk(raw.as_bytes())
+            .unwrap_err()
+            .to_string()
+            .contains("total_tokens")
+    );
+    for stream in [&mut transparent, &mut translated] {
+        assert_eq!(stream.metrics().usage, TokenUsage::default());
+        stream.push_chunk(b"data: [DONE]\n\n").unwrap();
+        assert!(stream.finish_stream().is_err());
+    }
+}
+
+#[rstest::rstest]
+fn explicit_totals_and_missing_usage_keep_existing_policy() {
+    let body = json!({
+        "usage": {"input_tokens": u64::MAX, "output_tokens": 1, "total_tokens": 17}
+    });
+    let result = extract_usage_from_response(&body).unwrap();
     assert_eq!(result.total_tokens, 17);
+    assert!(
+        understand_response_value(ProtocolKind::ChatCompletions, &body)
+            .unwrap_err()
+            .to_string()
+            .contains("total_tokens")
+    );
     assert_eq!(
         extract_usage_from_response(&json!({})).unwrap(),
         TokenUsage::default()

@@ -2,9 +2,11 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import unittest
 import zipfile
 
@@ -15,6 +17,42 @@ from tests.packaging_fixtures import release_version, wheel_stage
 
 
 class ReleasePackagingTests(unittest.TestCase):
+    def test_sdist_contains_embedded_codex_adapter(self):
+        adapter = (ROOT / "apps/cli/src/codex.rs").read_text(encoding="utf-8")
+        unpack = adapter.split("unpack!(", 1)[1].split(");", 1)[0]
+        inputs = {f"plugins/{name}" for name in re.findall(r'"([^"]+)"', unpack)}
+        self.assertIn("plugins/paths.mjs", inputs)
+        with workspace() as (root, _):
+            for name in (
+                "pyproject.toml",
+                "setup.py",
+                "MANIFEST.in",
+                "README.md",
+                "LICENSE",
+                "NOTICE",
+                "pvisor/__init__.py",
+                "apps/cli/src/codex.rs",
+                *inputs,
+            ):
+                (root / name).parent.mkdir(exist_ok=True, parents=True)
+                shutil.copyfile(ROOT / name, root / name)
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from setuptools.build_meta import build_sdist; build_sdist('dist')",
+                ],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            (archive,) = (root / "dist").glob("*.tar.gz")
+            with tarfile.open(archive) as package:
+                files = {m.name.partition("/")[2] for m in package if m.isfile()}
+            self.assertEqual(inputs - files, set())
+
     @unittest.skipUnless(shutil.which("cc") and os.name == "posix", "requires a C compiler")
     def test_export_firmware_bundle_without_overwriting_an_existing_export(self):
         with workspace() as (root, _):

@@ -1213,6 +1213,8 @@ upstream = "http://127.0.0.1:{mock_port}/v1"
 
 #[tokio::test]
 async fn e2e_network_only_allowlist_forwards_absolute_llm_uri() {
+    use pvisor_overlaynet::api::InterceptionObservation;
+
     let (mock_port, mock_stop) = spawn_mock_http().await;
     let config = ProxyConfig::from_toml_str(
         r#"listen = "127.0.0.1:0"
@@ -1226,14 +1228,16 @@ allowed_hosts = ["127.0.0.1"]
     )
     .unwrap();
     let storage = tempfile::tempdir().unwrap();
+    let runtime = InProcessRuntime {
+        gateway_enabled: false,
+        ..InProcessRuntime::default()
+    };
+    let metrics = runtime.interception_metrics.clone();
     let proxy = InProcessCapture::start_with_runtime(
         config,
         storage.path().to_path_buf(),
         Arc::new(NoopCaptureObserver::new()),
-        InProcessRuntime {
-            gateway_enabled: false,
-            ..InProcessRuntime::default()
-        },
+        runtime,
     )
     .unwrap();
     let response = reqwest::Client::builder()
@@ -1248,6 +1252,8 @@ allowed_hosts = ["127.0.0.1"]
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(response.text().await.unwrap().contains("chatcmpl-test"));
+    assert_eq!(metrics.snapshot().requests_seen, 1);
+    assert_eq!(proxy.interception_snapshot().requests_seen, 1);
     proxy.shutdown().unwrap();
     let _ = mock_stop.send(());
 }

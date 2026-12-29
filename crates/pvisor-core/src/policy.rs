@@ -225,71 +225,16 @@ fn authorize_network_with_host(
         NetworkCapability::Scoped { .. } => unreachable!("selected guard is a leaf"),
         NetworkCapability::Ambient => ControlTransition::allowed(ControlReason::AmbientNetwork),
         NetworkCapability::Deny => ControlTransition::denied(ControlReason::NetworkDenied),
-        NetworkCapability::AllowList { .. } => match policy.evaluate(request, host) {
-            Ok(()) => ControlTransition::allowed(ControlReason::NetworkAllowList),
-            Err(NetworkMatchFailure::Empty) => {
-                ControlTransition::denied(ControlReason::NetworkAllowListEmpty)
-            }
-            Err(NetworkMatchFailure::Host) => {
-                ControlTransition::denied(ControlReason::HostNotAllowed)
-            }
-            Err(NetworkMatchFailure::Port) => {
-                ControlTransition::denied(ControlReason::PortNotAllowed)
-            }
-            Err(NetworkMatchFailure::Transport) => {
-                ControlTransition::denied(ControlReason::TransportNotAllowed)
-            }
-            Err(NetworkMatchFailure::ResolvedAddress) => {
-                ControlTransition::denied(ControlReason::ResolvedAddressNotAllowed)
-            }
-        },
+        // A resolution-only match does not constrain an otherwise ambient host.
         NetworkCapability::Policy {
             default_action: NetworkDefaultAction::Allow,
             ..
-        } => {
-            if policy
-                .rules
-                .iter()
-                .any(|rule| rule.matches_host(host, None))
-            {
-                match policy.evaluate(request, host) {
-                    Ok(()) => ControlTransition::allowed(ControlReason::NetworkAllowList),
-                    Err(NetworkMatchFailure::Port) => {
-                        ControlTransition::denied(ControlReason::PortNotAllowed)
-                    }
-                    Err(NetworkMatchFailure::Transport) => {
-                        ControlTransition::denied(ControlReason::TransportNotAllowed)
-                    }
-                    Err(NetworkMatchFailure::ResolvedAddress) => {
-                        ControlTransition::denied(ControlReason::ResolvedAddressNotAllowed)
-                    }
-                    _ => ControlTransition::denied(ControlReason::HostNotAllowed),
-                }
-            } else {
-                ControlTransition::allowed(ControlReason::AmbientNetwork)
-            }
+        } if !host.matches_any(&policy.rules) => {
+            ControlTransition::allowed(ControlReason::AmbientNetwork)
         }
-        NetworkCapability::Policy {
-            default_action: NetworkDefaultAction::Deny,
-            ..
-        } => match policy.evaluate(request, host) {
-            Ok(()) => ControlTransition::allowed(ControlReason::NetworkAllowList),
-            Err(NetworkMatchFailure::Empty) => {
-                ControlTransition::denied(ControlReason::NetworkAllowListEmpty)
-            }
-            Err(NetworkMatchFailure::Host) => {
-                ControlTransition::denied(ControlReason::HostNotAllowed)
-            }
-            Err(NetworkMatchFailure::Port) => {
-                ControlTransition::denied(ControlReason::PortNotAllowed)
-            }
-            Err(NetworkMatchFailure::Transport) => {
-                ControlTransition::denied(ControlReason::TransportNotAllowed)
-            }
-            Err(NetworkMatchFailure::ResolvedAddress) => {
-                ControlTransition::denied(ControlReason::ResolvedAddressNotAllowed)
-            }
-        },
+        NetworkCapability::AllowList { .. } | NetworkCapability::Policy { .. } => {
+            policy.authorize_rules(request, host)
+        }
     }
 }
 
@@ -348,6 +293,10 @@ impl NetworkHost {
         let name = normalize_host(host);
         let ip = name.parse().ok();
         Self { name, ip }
+    }
+
+    fn matches_any(&self, rules: &[NetworkRule]) -> bool {
+        rules.iter().any(|rule| rule.matches_host(self, None))
     }
 }
 
@@ -453,12 +402,20 @@ impl NetworkGuard {
         &self.rules
     }
 
-    fn evaluate(
+    fn authorize_rules(
         &self,
         request: &NetworkAccessRequest,
         host: &NetworkHost,
-    ) -> Result<(), NetworkMatchFailure> {
-        evaluate_rules(&self.rules, request, host, true)
+    ) -> ControlTransition {
+        let reason = match evaluate_rules(&self.rules, request, host, true) {
+            Ok(()) => return ControlTransition::allowed(ControlReason::NetworkAllowList),
+            Err(NetworkMatchFailure::Empty) => ControlReason::NetworkAllowListEmpty,
+            Err(NetworkMatchFailure::Host) => ControlReason::HostNotAllowed,
+            Err(NetworkMatchFailure::Port) => ControlReason::PortNotAllowed,
+            Err(NetworkMatchFailure::Transport) => ControlReason::TransportNotAllowed,
+            Err(NetworkMatchFailure::ResolvedAddress) => ControlReason::ResolvedAddressNotAllowed,
+        };
+        ControlTransition::denied(reason)
     }
 
     fn denied(&self, request: &NetworkAccessRequest, host: &NetworkHost) -> bool {
@@ -680,11 +637,7 @@ fn parse_network_host_rule(raw: &str) -> anyhow::Result<NetworkHostRule> {
 }
 
 pub fn host_matches(host: &str, rules: &[NetworkRule]) -> bool {
-    if rules.is_empty() {
-        return false;
-    }
-    let host = NetworkHost::new(host);
-    rules.iter().any(|rule| rule.matches_host(&host, None))
+    !rules.is_empty() && NetworkHost::new(host).matches_any(rules)
 }
 
 /// Whether an address is suitable as the destination of a hostname rule
@@ -800,17 +753,29 @@ mod tests {
                 if reverse {
                     rules.reverse();
                 }
-                let guard = NetworkGuard::compile(
+                for capability in [
                     NetworkCapability::AllowList {
                         hosts: vec![],
-                        rules,
+                        rules: rules.clone(),
                     },
-                    Vec::new(),
-                )
-                .unwrap();
-                let decision = authorize_network(&guard, &request);
-                assert_eq!(decision.reason, reason, "count={count}, reverse={reverse}");
-                assert_eq!(decision.is_allowed(), count == 5);
+                    NetworkCapability::Policy {
+                        default_action: NetworkDefaultAction::Deny,
+                        allow: rules,
+                        deny: vec![],
+                        limits: vec![],
+                    },
+                ] {
+                    let guard = NetworkGuard::compile(capability, Vec::new()).unwrap();
+                    let decision = authorize_network(&guard, &request);
+                    assert_eq!(decision.reason, reason, "count={count}, reverse={reverse}");
+                    assert_eq!(decision.is_allowed(), count == 5);
+                    if count == 1 {
+                        assert_eq!(
+                            authorize_network(&guard, &network_request("api.example.com")).reason,
+                            ControlReason::HostNotAllowed
+                        );
+                    }
+                }
             }
         }
     }

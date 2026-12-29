@@ -6,4 +6,5 @@
 // found in the THIRD-PARTY file.
 
 pub mod cmdline;
+#[path = "../../kernel/loader/mod.rs"]
 pub mod loader;

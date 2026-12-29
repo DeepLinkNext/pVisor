@@ -1,5 +1,5 @@
 //! Mount table handling: option parsing is pure and cross-platform, the
-//! syscall layer is Linux-only (used by the init child).
+//! syscall layer is Linux-only.
 
 /// Mount flags parsed out of an option list; anything unrecognized becomes
 /// filesystem-specific data (e.g. `size=64m` for tmpfs, `upperdir=` for
@@ -53,7 +53,7 @@ pub(crate) fn parse_mount_options(options: &[String]) -> ParsedMountOptions {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use crate::plan::MountPlan;
+    use crate::plan::{ContainerPlan, MountPlan, NamespaceKind};
     use anyhow::{Context, Result};
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
@@ -270,9 +270,35 @@ mod linux {
         Ok(())
     }
 
-    /// Mount a fresh procfs at `<rootfs>/proc`; called from inside the new
-    /// pid namespace.
-    pub(crate) fn mount_proc(rootfs: &Path) -> Result<()> {
+    /// Called only by forked children in the target PID namespace. The parent
+    /// must retain its host root and cgroup view for limits and device filters.
+    pub(crate) fn prepare_child_root(plan: &ContainerPlan) -> Result<()> {
+        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("unshare mount namespace");
+        }
+        make_mounts_private()?;
+        if plan
+            .namespaces
+            .iter()
+            .any(|ns| ns.kind == NamespaceKind::Cgroup && ns.path.is_none())
+            && unsafe { libc::unshare(libc::CLONE_NEWCGROUP) } != 0
+        {
+            return Err(std::io::Error::last_os_error()).context("unshare cgroup namespace");
+        }
+        mount_proc(&plan.rootfs)?;
+        pivot_root(&plan.rootfs)?;
+        // CRI may provide an empty /dev even when there are no masked paths.
+        ensure_minimal_dev_nodes().context("provision /dev nodes failed")?;
+        apply_masked_paths(&plan.masked_paths).context("masked paths failed")?;
+        apply_readonly_paths(&plan.readonly_paths).context("read-only paths failed")?;
+        apply_sysctls(&plan.sysctls).context("sysctls failed")?;
+        if plan.root_readonly {
+            remount_root_readonly().context("root read-only remount failed")?;
+        }
+        Ok(())
+    }
+
+    fn mount_proc(rootfs: &Path) -> Result<()> {
         let target = rootfs.join("proc");
         std::fs::create_dir_all(&target).with_context(|| format!("create {}", target.display()))?;
         mount(
@@ -287,7 +313,7 @@ mod linux {
 
     /// `pivot_root(".", ".")` dance: move the new root over `/`, detach the
     /// old root, and land in the new root.
-    pub(crate) fn pivot_root(new_root: &Path) -> Result<()> {
+    fn pivot_root(new_root: &Path) -> Result<()> {
         std::env::set_current_dir(new_root).context("chdir new root")?;
         // Bind the new root onto itself so pivot_root has a parent to move.
         mount(
@@ -326,11 +352,7 @@ mod linux {
             .find_map(|io_error| io_error.raw_os_error())
     }
 
-    pub(crate) fn apply_masked_paths(paths: &[String]) -> Result<()> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        ensure_minimal_dev_nodes()?;
+    fn apply_masked_paths(paths: &[String]) -> Result<()> {
         for path in paths {
             mask_path(Path::new(path)).with_context(|| format!("mask {path}"))?;
         }
@@ -361,7 +383,7 @@ mod linux {
     }
 
     /// Self-bind each readonly path and remount it read-only.
-    pub(crate) fn apply_readonly_paths(paths: &[String]) -> Result<()> {
+    fn apply_readonly_paths(paths: &[String]) -> Result<()> {
         for path in paths {
             let target = Path::new(path);
             if !target.exists() {
@@ -401,7 +423,7 @@ mod linux {
     /// Create the minimal device set inside a fresh tmpfs /dev (only when the
     /// root did not bring its own nodes): null, zero, full, random, urandom,
     /// tty and the fd/std{in,out,err} indirections runc provides.
-    pub(crate) fn ensure_minimal_dev_nodes() -> Result<()> {
+    fn ensure_minimal_dev_nodes() -> Result<()> {
         let dev = Path::new("/dev");
         if dev.join("null").exists() {
             return Ok(());
@@ -449,7 +471,7 @@ mod linux {
     /// Apply `linux.sysctl` entries by writing them under /proc/sys; a write
     /// error fails the container (fail-closed, like runc rejecting
     /// non-namespaced sysctls).
-    pub(crate) fn apply_sysctls(entries: &[(String, String)]) -> Result<()> {
+    fn apply_sysctls(entries: &[(String, String)]) -> Result<()> {
         for (key, value) in entries {
             let proc_path = format!("/proc/sys/{}", key.replace('.', "/"));
             std::fs::write(&proc_path, value).with_context(|| format!("sysctl {key}={value}"))?;
@@ -458,7 +480,7 @@ mod linux {
     }
 
     /// Remount the (new) root read-only when the spec asks for it.
-    pub(crate) fn remount_root_readonly() -> Result<()> {
+    fn remount_root_readonly() -> Result<()> {
         mount(
             None,
             Path::new("/"),
@@ -516,10 +538,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{
-    apply_masked_paths, apply_mounts, apply_readonly_paths, apply_sysctls,
-    ensure_minimal_dev_nodes, make_mounts_private, mount_proc, pivot_root, remount_root_readonly,
-};
+pub(crate) use linux::{apply_mounts, make_mounts_private, prepare_child_root};
 #[cfg(all(target_os = "linux", feature = "vm"))]
 pub(crate) use linux::{bind_file, detach_inherited_netns_mounts};
 

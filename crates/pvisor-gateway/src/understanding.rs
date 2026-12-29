@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::dialogue_extract::extract_user_message_from_request_body;
 use crate::protocol::ProtocolKind;
+use crate::usage::parse_semantic_usage;
 
 #[derive(Debug, Clone)]
 pub struct ParsedRequest {
@@ -202,7 +203,7 @@ fn parse_chat_response(object: &Map<String, Value>) -> Result<LlmResponse> {
             .and_then(Value::as_str)
             .map(str::to_string),
         candidates,
-        usage: object.get("usage").map(parse_usage).transpose()?,
+        usage: object.get("usage").map(parse_semantic_usage).transpose()?,
         extensions: response_usage_extensions(object, false),
     })
 }
@@ -229,7 +230,7 @@ fn parse_messages_response(object: &Map<String, Value>) -> Result<LlmResponse> {
             .and_then(Value::as_str)
             .map(str::to_string),
         candidates,
-        usage: object.get("usage").map(parse_usage).transpose()?,
+        usage: object.get("usage").map(parse_semantic_usage).transpose()?,
         extensions: BTreeMap::new(),
     })
 }
@@ -281,8 +282,8 @@ fn parse_responses_response(object: &Map<String, Value>) -> Result<LlmResponse> 
             .and_then(Value::as_str)
             .map(str::to_string),
         candidates,
-        usage: object.get("usage").map(parse_usage).transpose()?,
-        extensions: BTreeMap::new(),
+        usage: object.get("usage").map(parse_semantic_usage).transpose()?,
+        extensions: response_usage_extensions(object, false),
     })
 }
 
@@ -350,7 +351,10 @@ fn parse_gemini_response(object: &Map<String, Value>) -> Result<LlmResponse> {
             .and_then(Value::as_str)
             .map(str::to_string),
         candidates,
-        usage: object.get("usageMetadata").map(parse_usage).transpose()?,
+        usage: object
+            .get("usageMetadata")
+            .map(parse_semantic_usage)
+            .transpose()?,
         extensions: response_usage_extensions(object, true),
     })
 }
@@ -984,34 +988,8 @@ fn selected_extensions(object: &Map<String, Value>) -> BTreeMap<String, Value> {
 // Optional-field presence is wire metadata, not a second copy of provider JSON.
 fn response_usage_extensions(object: &Map<String, Value>, gemini: bool) -> BTreeMap<String, Value> {
     let mut extensions = BTreeMap::new();
-    let usage = object.get(if gemini { "usageMetadata" } else { "usage" });
-    for (name, pointer) in if gemini {
-        [
-            ("usage.cache_read_present", "/cachedContentTokenCount"),
-            ("usage.cache_write_present", "/cacheWriteTokenCount"),
-            ("usage.reasoning_present", "/thoughtsTokenCount"),
-        ]
-    } else {
-        [
-            (
-                "usage.cache_read_present",
-                "/prompt_tokens_details/cached_tokens",
-            ),
-            (
-                "usage.cache_write_present",
-                "/prompt_tokens_details/cache_write_tokens",
-            ),
-            (
-                "usage.reasoning_present",
-                "/completion_tokens_details/reasoning_tokens",
-            ),
-        ]
-    } {
-        if usage
-            .and_then(|usage| usage.pointer(pointer))
-            .and_then(Value::as_u64)
-            .is_some()
-        {
+    if let Some(usage) = object.get(if gemini { "usageMetadata" } else { "usage" }) {
+        for name in crate::usage::present_details(usage) {
             extensions.insert(name.into(), Value::Bool(true));
         }
     }
@@ -1019,57 +997,6 @@ fn response_usage_extensions(object: &Map<String, Value>, gemini: bool) -> BTree
         extensions.insert("openai.service_tier".into(), tier.clone());
     }
     extensions
-}
-
-fn parse_usage(value: &Value) -> Result<LlmUsage> {
-    let input_tokens = first_u64(
-        value,
-        &["input_tokens", "prompt_tokens", "promptTokenCount"],
-    );
-    let output_tokens = first_u64(
-        value,
-        &["output_tokens", "completion_tokens", "candidatesTokenCount"],
-    );
-    let cache_read_tokens = first_u64(
-        value,
-        &["cache_read_input_tokens", "cachedContentTokenCount"],
-    )
-    .max(
-        value
-            .get("prompt_tokens_details")
-            .and_then(|details| details.get("cached_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    );
-    let cache_write_tokens = first_u64(value, &["cache_creation_input_tokens"]).max(
-        value
-            .pointer("/prompt_tokens_details/cache_write_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    );
-    let reasoning_tokens = first_u64(value, &["thoughtsTokenCount"]).max(
-        value
-            .get("completion_tokens_details")
-            .and_then(|details| details.get("reasoning_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
-    );
-    Ok(LlmUsage {
-        input_tokens,
-        output_tokens,
-        total_tokens: first_u64(value, &["total_tokens", "totalTokenCount"]).max(
-            crate::usage::checked_token_add(input_tokens, output_tokens, "total_tokens")?,
-        ),
-        cache_read_tokens,
-        cache_write_tokens,
-        reasoning_tokens,
-    })
-}
-
-fn first_u64(value: &Value, keys: &[&str]) -> u64 {
-    keys.iter()
-        .find_map(|key| value.get(*key).and_then(Value::as_u64))
-        .unwrap_or(0)
 }
 
 fn tool_call_part(value: &Value) -> LlmContentPart {

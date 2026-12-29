@@ -1,5 +1,5 @@
 //! V2 compressed directory radix indexes and content-only seekable blobs.
-use super::storage::{MAX_OBJECT, Storage, StoredObject};
+use super::storage::{MAX_OBJECT, Storage};
 use super::{ImageTotals, MAX_READ, Request, Response, hash};
 pub(super) use aggregate::ImageFrame;
 use anyhow::{Context, bail, ensure};
@@ -228,6 +228,10 @@ struct Identity {
     image_key: String,
     reference: String,
 }
+struct ObservedHead {
+    head: Head,
+    version: object_store::UpdateVersion,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Head {
@@ -380,10 +384,9 @@ impl PortableCache {
     ) -> anyhow::Result<Option<Response>> {
         let (canonical, _) = crate::image::oci::cache_reference(image)?;
         let platform = platform(architecture)?;
-        let Some(object) = self.observe(&canonical, platform)? else {
+        let Some(ObservedHead { head, .. }) = self.observe(&canonical, platform)? else {
             return Ok(None);
         };
-        let head = decode_head(&object.bytes, &image_key(&canonical), platform)?;
         // Explicit pulls must re-extract legacy Linux roots even when the OCI
         // digest matches. Offline opens keep their pinned, immutable revision.
         let reusable = !cfg!(target_os = "linux") || head.oci_identity;
@@ -449,9 +452,10 @@ impl PortableCache {
                 Ok((self.load(&handle)?.prepared(), Vec::new()))
             }
             Request::Ping => {
-                if let Some(object) = self.storage.read("format.json", None, MAX_CONTROL)? {
-                    Format::decode(&object.bytes)?;
-                }
+                self.storage
+                    .read_checked("format.json", None, MAX_CONTROL, |bytes| {
+                        Format::decode(bytes).map(|_| ())
+                    })?;
                 Ok((Response::Ready, Vec::new()))
             }
             Request::Prepare {
@@ -688,8 +692,7 @@ impl PortableCache {
         );
         let (canonical, pinned) = crate::image::oci::cache_reference(image)?;
         let observed = self.observe(&canonical, platform)?;
-        if !refresh && let Some(object) = &observed {
-            let head = decode_head(&object.bytes, &image_key(&canonical), platform)?;
+        if !refresh && let Some(ObservedHead { head, .. }) = &observed {
             // Locally built tags need no registry counterpart. Local ownership
             // lasts until an explicit pull/refresh or another local publication.
             if self.read_only
@@ -697,7 +700,7 @@ impl PortableCache {
                 || pinned
                 || now().saturating_sub(head.published_at) < 300
             {
-                return Ok((self.prepared_head(head)?, Vec::new()));
+                return Ok((self.prepared_head(head.clone())?, Vec::new()));
             }
         }
         ensure!(
@@ -722,18 +725,24 @@ impl PortableCache {
         }
         self.publish_observed(&store, &prepared, architecture, &canonical, observed)
     }
-    fn observe(&self, canonical: &str, platform: &str) -> anyhow::Result<Option<StoredObject>> {
-        let object =
-            self.storage
-                .read_versioned(&head_key(canonical, platform), None, MAX_CONTROL)?;
-        if let Some(object) = &object {
-            decode_head(&object.bytes, &image_key(canonical), platform)?;
-            ensure!(
-                object.version.e_tag.is_some() || object.version.version.is_some(),
-                "HEAD backend lacks a CAS token"
-            );
-        }
-        Ok(object)
+    fn observe(&self, canonical: &str, platform: &str) -> anyhow::Result<Option<ObservedHead>> {
+        let key = image_key(canonical);
+        self.storage.read_versioned(
+            &head_key(canonical, platform),
+            None,
+            MAX_CONTROL,
+            |object| {
+                let head = decode_head(&object.bytes, &key, platform)?;
+                ensure!(
+                    object.version.e_tag.is_some() || object.version.version.is_some(),
+                    "HEAD backend lacks a CAS token"
+                );
+                Ok(ObservedHead {
+                    head,
+                    version: object.version,
+                })
+            },
+        )
     }
     pub(super) fn is_cached(&self, handle: &str) -> bool {
         Handle::parse(handle)

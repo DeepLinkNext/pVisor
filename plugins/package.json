@@ -42,6 +42,7 @@
     "codex-session.mjs",
     "codex-review.mjs",
     "runtime.mjs",
+    "paths.mjs",
     "environment.mjs",
     "execution.mjs",
     "presentation.mjs",

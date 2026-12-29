@@ -1,17 +1,10 @@
 import { realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { overlaps } from "./paths.mjs";
 
 // The runtime resolves the operator's reference. Never interpret image= as a host path.
 const imageRoot = /^image=[a-z0-9][a-z0-9._-]*(?::[0-9]+(?=\/))?(?:\/[a-z0-9][a-z0-9._-]*)*(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]*)?(?:@sha256:[a-f0-9]{64})?$/;
-
-function overlaps(a, b) {
-  const inside = (parent, child) => {
-    const relative = path.relative(parent, child);
-    return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
-  };
-  return inside(a, b) || inside(b, a);
-}
 
 /** Operator policy only. No tool schema accepts these values. */
 export function executionPolicy(mode = "auto", allowHostFallback = "false", rootfs) {

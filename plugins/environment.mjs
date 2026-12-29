@@ -1,11 +1,7 @@
 import { access, realpath, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import path from "node:path";
-
-function within(parent, child) {
-  const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
-}
+import { overlaps, within } from "./paths.mjs";
 
 /** An operator-selected installed toolchain, never a model-supplied share or rustup shim. */
 export async function rustEnvironment(requested, project, state) {
@@ -15,7 +11,7 @@ export async function rustEnvironment(requested, project, state) {
   }
   const root = await realpath(requested);
   if (!(await stat(root)).isDirectory() || root === "/" || root.includes(":") ||
-      within(project, root) || within(root, project) || within(state, root) || within(root, state) ||
+      overlaps(project, root) || overlaps(state, root) ||
       ["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"].some((temporary) => within(temporary, root))) {
     throw new Error("Rust toolchain must be outside the project, plugin state and private temporary paths");
   }

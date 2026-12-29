@@ -304,7 +304,7 @@ async fn count_tokens(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !authorized(&shared, &headers) {
+    if !host::authorized(&headers, &shared.bridge_api_key) {
         return authentication_error();
     }
     let payload = match json_object(&body) {
@@ -322,7 +322,7 @@ async fn messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !authorized(&shared, &headers) {
+    if !host::authorized(&headers, &shared.bridge_api_key) {
         return authentication_error();
     }
     let payload = match json_object(&body) {
@@ -488,19 +488,6 @@ async fn not_found() -> Response {
         StatusCode::NOT_FOUND,
         json!({"error": {"message": "not found"}}),
     )
-}
-
-fn authorized(shared: &BridgeShared, headers: &HeaderMap) -> bool {
-    let supplied = headers
-        .get("x-api-key")
-        .and_then(|value| value.to_str().ok())
-        .or_else(|| {
-            headers
-                .get(AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.strip_prefix("Bearer "))
-        });
-    supplied == Some(shared.bridge_api_key.as_str())
 }
 
 fn authentication_error() -> Response {

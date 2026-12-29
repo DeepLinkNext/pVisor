@@ -3,6 +3,7 @@ mod device;
 mod event_handler;
 mod port;
 pub mod port_io;
+#[path = "../../../../devices/virtio/console/port_queue_mapping.rs"]
 mod port_queue_mapping;
 mod process_rx;
 mod process_tx;

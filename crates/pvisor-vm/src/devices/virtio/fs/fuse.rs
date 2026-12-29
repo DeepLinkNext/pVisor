@@ -60,18 +60,6 @@ const FOPEN_NONSEEKABLE: u32 = 4;
 /// Allow caching this directory.
 const FOPEN_CACHE_DIR: u32 = 8;
 
-/// A lower object whose opened identity survives a later upper copy-up.
-const FOPEN_PVISOR_LOWER: u32 = 1 << 30;
-
-/// Skip only the backend FLUSH RPC after the negotiated guest-side barriers.
-const FOPEN_PVISOR_LOCAL_FLUSH: u32 = 1 << 29;
-
-/// The opened lower file owns its buffered mapping.
-const FOPEN_PVISOR_HANDLE_CACHE: u32 = 1 << 27;
-
-/// Isolate immutable lower data pages from the merged namespace inode.
-const FOPEN_PVISOR_DATA_OBJECT: u32 = 1 << 28;
-
 bitflags! {
     /// Options controlling the behavior of files opened by the server in response
     /// to an open or create request.
@@ -82,16 +70,16 @@ bitflags! {
         const CACHE_DIR = FOPEN_CACHE_DIR;
         /// With PVISOR_WRITEBACK, reads of this original lower object bypass
         /// the shared inode cache after a writable open or truncate.
-        const PVISOR_LOWER = FOPEN_PVISOR_LOWER;
+        const PVISOR_LOWER = 1 << 30;
         /// With PVISOR_LOCAL_FLUSH and writeback disabled, the guest retains
         /// write_inode_now, sync_writes and mapping-error checks before skipping
         /// this read-only local descriptor's backend FLUSH. Not FOPEN_NOFLUSH.
-        const PVISOR_LOCAL_FLUSH = FOPEN_PVISOR_LOCAL_FLUSH;
+        const PVISOR_LOCAL_FLUSH = 1 << 29;
         /// The negotiated OPEN reply carries a stable nonzero data-object ID
         /// and fixed physical-lower size. Namespace/FH authorization is unchanged.
-        const PVISOR_DATA_OBJECT = FOPEN_PVISOR_DATA_OBJECT;
+        const PVISOR_DATA_OBJECT = 1 << 28;
         /// Buffer reads against the bound lower FH in a separate guest mapping.
-        const PVISOR_HANDLE_CACHE = FOPEN_PVISOR_HANDLE_CACHE;
+        const PVISOR_HANDLE_CACHE = 1 << 27;
     }
 }
 
@@ -207,34 +195,6 @@ const CREATE_SUPP_GROUP: u64 = 1 << 34;
 
 /// We need this for idmapped mounts support
 const ALLOW_IDMAP: u64 = 1 << 40;
-
-/// Guest virtio-fs resolves imported directory pages locally.
-///
-/// Bit 41 is unused by Linux 6.12.109. The guest advertises it from its
-/// patched FUSE client; stock clients leave it clear and keep per-request
-/// lookups.
-const PVISOR_META: u64 = 1 << 41;
-
-/// Guest-owned cross-file writeback; negotiated only with WRITEBACK_CACHE.
-const PVISOR_WRITEBACK: u64 = 1 << 42;
-
-/// Per-open local read-only FLUSH elision after all ordinary guest barriers.
-const PVISOR_LOCAL_FLUSH: u64 = 1 << 43;
-
-/// File-handle-private buffering with the standard OPEN reply.
-const PVISOR_HANDLE_CACHE: u64 = 1 << 45;
-
-/// Connection-local immutable lower data objects; OPEN replies have 24 bytes.
-const PVISOR_DATA_OBJECT: u64 = 1 << 44;
-
-/// The server removes file capabilities synchronously on every write. The
-/// guest keeps suid/sgid and mapping-error handling but may omit its
-/// `security.capability` query before writing.
-const PVISOR_SYNC_KILLPRIV: u64 = 1 << 46;
-/// An extended OPEN may append attributes of its opened handle.
-const PVISOR_OPEN_ATTR: u64 = 1 << 47;
-/// The guest emits dot entries before the overlay's bounded child cookies.
-const PVISOR_DOTS: u64 = 1 << 48;
 
 /// `ReadIndexOut.flags`: no further directory pages exist.
 pub const READINDEX_COMPLETE: u32 = 1;
@@ -498,29 +458,31 @@ bitflags! {
         /// Guest kernel imports directory pages and performs lookup, getattr,
         /// readdir, and read-only open locally. Host requests remain for page
         /// misses, file bytes, and operations that change the stage.
-        const PVISOR_META = PVISOR_META;
+        const PVISOR_META = 1 << 41;
 
         /// Keep cached writes and their handles across close, then submit them
         /// by byte threshold or timer. Only guest-owned writeback sessions
         /// enable this; ordinary FUSE guests keep their existing close behavior.
-        const PVISOR_WRITEBACK = PVISOR_WRITEBACK;
+        const PVISOR_WRITEBACK = 1 << 42;
         /// The guest can skip a flagged read-only local handle's backend FLUSH
         /// after its ordinary inode/write/mapping-error checks. Incompatible
         /// with writeback, DAX and remote POSIX/flock locking. Experimental
         /// sessions negotiating this capability do not support snapshots.
-        const PVISOR_LOCAL_FLUSH = PVISOR_LOCAL_FLUSH;
+        const PVISOR_LOCAL_FLUSH = 1 << 43;
         /// OPEN has a 16-byte standard prefix plus a fixed lower size u64.
         /// Qualified descriptors use independent guest data mappings. Default
         /// off; negotiated sessions cannot be captured or restored.
-        const PVISOR_DATA_OBJECT = PVISOR_DATA_OBJECT;
+        const PVISOR_DATA_OBJECT = 1 << 44;
         /// OPEN may select a guest-owned, per-handle data mapping.
-        const PVISOR_HANDLE_CACHE = PVISOR_HANDLE_CACHE;
+        const PVISOR_HANDLE_CACHE = 1 << 45;
         /// The backing write removes file capabilities synchronously, so the
         /// guest may skip its own `security.capability` query. Only granted
         /// with HANDLE_KILLPRIV_V2 and without writeback.
-        const PVISOR_SYNC_KILLPRIV = PVISOR_SYNC_KILLPRIV;
-        const PVISOR_OPEN_ATTR = PVISOR_OPEN_ATTR;
-        const PVISOR_DOTS = PVISOR_DOTS;
+        const PVISOR_SYNC_KILLPRIV = 1 << 46;
+        /// An extended OPEN may append attributes of its opened handle.
+        const PVISOR_OPEN_ATTR = 1 << 47;
+        /// The guest emits dot entries before the overlay's bounded child cookies.
+        const PVISOR_DOTS = 1 << 48;
     }
 }
 
@@ -654,6 +616,10 @@ impl From<bindings::stat64> for Attr {
 }
 
 impl Attr {
+    #[allow(
+        clippy::useless_conversion,
+        reason = "mode_t and nlink_t vary in width across hosts"
+    )]
     pub fn with_flags(st: bindings::stat64, flags: u32) -> Attr {
         Attr {
             ino: st.st_ino,
@@ -665,19 +631,8 @@ impl Attr {
             atimensec: st.st_atime_nsec as u32,
             mtimensec: st.st_mtime_nsec as u32,
             ctimensec: st.st_ctime_nsec as u32,
-            #[cfg(target_os = "linux")]
-            mode: st.st_mode,
-            #[cfg(target_os = "macos")]
-            mode: st.st_mode as u32,
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            nlink: st.st_nlink as u32,
-            #[cfg(all(
-                target_os = "linux",
-                any(target_arch = "aarch64", target_arch = "riscv64")
-            ))]
-            nlink: st.st_nlink,
-            #[cfg(target_os = "macos")]
-            nlink: st.st_nlink as u32,
+            mode: st.st_mode.into(),
+            nlink: u64::from(st.st_nlink) as u32,
             uid: st.st_uid,
             gid: st.st_gid,
             rdev: st.st_rdev as u32,
@@ -703,31 +658,18 @@ pub struct Kstatfs {
 }
 unsafe impl ByteValued for Kstatfs {}
 
-#[cfg(target_os = "linux")]
 impl From<bindings::statvfs64> for Kstatfs {
+    #[allow(
+        clippy::useless_conversion,
+        reason = "macOS uses narrower filesystem counters"
+    )]
     fn from(st: bindings::statvfs64) -> Self {
         Kstatfs {
-            blocks: st.f_blocks,
-            bfree: st.f_bfree,
-            bavail: st.f_bavail,
-            files: st.f_files,
-            ffree: st.f_ffree,
-            bsize: st.f_bsize as u32,
-            namelen: st.f_namemax as u32,
-            frsize: st.f_frsize as u32,
-            ..Default::default()
-        }
-    }
-}
-#[cfg(target_os = "macos")]
-impl From<bindings::statvfs64> for Kstatfs {
-    fn from(st: bindings::statvfs64) -> Self {
-        Kstatfs {
-            blocks: st.f_blocks as u64,
-            bfree: st.f_bfree as u64,
-            bavail: st.f_bavail as u64,
-            files: st.f_files as u64,
-            ffree: st.f_ffree as u64,
+            blocks: st.f_blocks.into(),
+            bfree: st.f_bfree.into(),
+            bavail: st.f_bavail.into(),
+            files: st.f_files.into(),
+            ffree: st.f_ffree.into(),
             bsize: st.f_bsize as u32,
             namelen: st.f_namemax as u32,
             frsize: st.f_frsize as u32,
@@ -949,12 +891,7 @@ impl TryFrom<SetattrIn> for bindings::stat64 {
     #[allow(clippy::useless_conversion)]
     fn try_from(sai: SetattrIn) -> io::Result<bindings::stat64> {
         let mut out: bindings::stat64 = unsafe { mem::zeroed() };
-        // Linux wire modes must fit macOS's 16-bit mode_t; unselected fields are ignored.
-        if sai.valid & FATTR_MODE != 0 {
-            out.st_mode = u16::try_from(sai.mode)
-                .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?
-                .into();
-        }
+        out.st_mode = super::setattr_mode(&sai)?;
         out.st_uid = sai.uid;
         out.st_gid = sai.gid;
         out.st_size = sai.size as i64;
@@ -1522,3 +1459,50 @@ pub struct SuppGroups {
 }
 
 unsafe impl ByteValued for SuppGroups {}
+
+// These sizes and offsets are part of the Linux guest ABI, including on WHP.
+const _: () = {
+    assert!(mem::size_of::<InHeader>() == 40);
+    assert!(mem::offset_of!(InHeader, pid) == 32);
+    assert!(mem::size_of::<OutHeader>() == 16);
+    assert!(mem::size_of::<Attr>() == 88);
+    assert!(mem::size_of::<EntryOut>() == 128);
+    assert!(mem::size_of::<SetattrIn>() == 88);
+    assert!(mem::offset_of!(SetattrIn, mode) == 68);
+    assert!(mem::size_of::<OpenOut>() == 16);
+    assert!(mem::size_of::<InitOut>() == 64);
+    assert!(mem::offset_of!(InitOut, flags2) == 32);
+    assert!(mem::size_of::<Dirent>() == 24);
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    fn host_metadata_encodes_linux_wire_fields() {
+        // SAFETY: stat64 contains only scalar fields and padding.
+        let mut st: bindings::stat64 = unsafe { mem::zeroed() };
+        st.st_ino = 0x1_0000_0001;
+        st.st_mode = 0o100644;
+        st.st_nlink = 3;
+        st.st_uid = 41;
+        st.st_gid = 42;
+        let attr = Attr::with_flags(st, ATTR_SUBMOUNT);
+        let bytes = attr.as_slice();
+        assert_eq!(&bytes[..8], &0x1_0000_0001u64.to_le_bytes());
+        assert_eq!(&bytes[60..64], &0o100644u32.to_le_bytes());
+        assert_eq!(&bytes[64..68], &3u32.to_le_bytes());
+        assert_eq!(&bytes[68..72], &41u32.to_le_bytes());
+        assert_eq!(&bytes[72..76], &42u32.to_le_bytes());
+        assert_eq!(&bytes[84..88], &1u32.to_le_bytes());
+    }
+
+    #[rstest::rstest]
+    fn wire_flags_keep_their_assigned_bits() {
+        let private = 0xff << 41;
+        let flags = FsOptions::from_bits_truncate(private | MAP_ALIGNMENT | ALLOW_IDMAP);
+        assert_eq!(flags.bits(), private | MAP_ALIGNMENT | ALLOW_IDMAP);
+        assert_eq!(OpenOptions::all().bits(), 0x7800_000f);
+    }
+}
