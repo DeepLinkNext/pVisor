@@ -45,10 +45,16 @@ pub struct InProcessRuntime {
 
 impl Default for InProcessRuntime {
     fn default() -> Self {
+        Self::with_controller(Arc::new(PolicyControlController))
+    }
+}
+
+impl InProcessRuntime {
+    pub(crate) fn with_controller(controller: Arc<dyn ControlController>) -> Self {
         Self {
             run_id: None,
             client_token: None,
-            controller: Arc::new(PolicyControlController),
+            controller,
             interception_metrics: InterceptionMetrics::default(),
             bandwidth_registry: BandwidthRegistry::default(),
             resolved_address_policy:
@@ -79,7 +85,6 @@ impl InProcessCapture {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let interception_metrics = runtime.interception_metrics.clone();
-        let thread_metrics = interception_metrics.clone();
 
         let join = std::thread::Builder::new()
             .name("pvisor-gateway".into())
@@ -88,21 +93,11 @@ impl InProcessCapture {
                     .enable_all()
                     .build()
                     .context("tokio runtime")?;
-                rt.block_on(crate::gateway::serve_with_runtime_control_and_metrics(
+                rt.block_on(crate::gateway::serve_with_runtime(
                     config,
                     storage,
                     sink,
-                    crate::gateway::GatewayRuntimeControl {
-                        run_id: runtime.run_id,
-                        client_token: runtime.client_token,
-                        controller: runtime.controller,
-                        interception_metrics: thread_metrics,
-                        bandwidth_registry: runtime.bandwidth_registry,
-                        resolved_address_policy: runtime.resolved_address_policy,
-                        execution_id: runtime.execution_id,
-                        gateway_enabled: runtime.gateway_enabled,
-                        model_wait: runtime.model_wait,
-                    },
+                    runtime,
                     Some(Box::new(move |listen, admin_listen| {
                         let _ = ready_tx.send((listen.to_string(), admin_listen.to_string()));
                     })),

@@ -90,9 +90,12 @@ all six accumulated counters use checked addition. Merge overflow leaves every
 counter unchanged. Session accumulation checks usage before changing timestamps,
 activity, model, provider or cost; overflow returns an error without dirtying
 the index. No zero, wrapped or saturated count substitutes for an overflow.
-Legacy extraction still preserves explicit nonzero totals; semantic response
-understanding still floors totals at input plus output, but now rejects an
-unrepresentable floor rather than saturating it.
+Capture and semantic responses use the same counter precedence: `prompt_tokens`
+and `completion_tokens` precede `input_tokens` and `output_tokens`, then Gemini
+aliases. Valid unsigned top-level cache and reasoning counters override nested
+Chat or Responses details, even when zero; null and malformed aliases do not.
+Capture metrics preserve explicit nonzero totals. JSON and SSE semantic responses
+floor totals at input plus output and reject an unrepresentable floor.
 
 An overflowing SSE usage update invalidates semantic completion, even if later
 frames contain valid counters or a terminal event. Transparent routes still

@@ -16,6 +16,7 @@ use super::reasoning::ReasoningCacheHandle;
 use crate::config::ProxyConfig;
 use crate::engine::CaptureEngine;
 use crate::runtime::debug::{self, is_debug_enabled};
+use crate::runtime::in_process::InProcessRuntime;
 use crate::session::client::SessionClientRegistry;
 use crate::session::index::SessionIndexStore;
 use crate::sink::CaptureEventObserver;
@@ -38,18 +39,6 @@ pub(crate) struct GatewayState {
     pub(crate) bandwidth_registry: BandwidthRegistry,
     pub(crate) resolved_address_policy: pvisor_core::network::ResolvedAddressPolicy,
     pub(crate) execution_id: Option<String>,
-    pub(crate) model_wait: Option<Arc<dyn crate::model_wait::ModelWaitLifecycle>>,
-}
-
-pub(crate) struct GatewayRuntimeControl {
-    pub(crate) run_id: Option<String>,
-    pub(crate) client_token: Option<String>,
-    pub(crate) controller: Arc<dyn ControlController>,
-    pub(crate) interception_metrics: InterceptionMetrics,
-    pub(crate) bandwidth_registry: BandwidthRegistry,
-    pub(crate) resolved_address_policy: pvisor_core::network::ResolvedAddressPolicy,
-    pub(crate) execution_id: Option<String>,
-    pub(crate) gateway_enabled: bool,
     pub(crate) model_wait: Option<Arc<dyn crate::model_wait::ModelWaitLifecycle>>,
 }
 
@@ -115,18 +104,7 @@ pub async fn serve_with_listeners_and_shutdown(
         config,
         storage,
         sink,
-        GatewayRuntimeControl {
-            run_id: None,
-            client_token: None,
-            controller: Arc::new(PolicyControlController),
-            interception_metrics: InterceptionMetrics::default(),
-            bandwidth_registry: BandwidthRegistry::default(),
-            resolved_address_policy:
-                pvisor_core::network::ResolvedAddressPolicy::HostConnectorAliases,
-            execution_id: None,
-            gateway_enabled: true,
-            model_wait: None,
-        },
+        InProcessRuntime::default(),
         GatewayListeners {
             proxy: listener,
             admin: admin_listener,
@@ -151,22 +129,11 @@ pub async fn serve_with_runtime_control(
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    serve_with_runtime_control_and_metrics(
+    serve_with_runtime(
         config,
         storage,
         sink,
-        GatewayRuntimeControl {
-            run_id: None,
-            client_token: None,
-            controller: control_controller,
-            interception_metrics: InterceptionMetrics::default(),
-            bandwidth_registry: BandwidthRegistry::default(),
-            resolved_address_policy:
-                pvisor_core::network::ResolvedAddressPolicy::HostConnectorAliases,
-            execution_id: None,
-            gateway_enabled: true,
-            model_wait: None,
-        },
+        InProcessRuntime::with_controller(control_controller),
         ready.map(|tx| {
             Box::new(move |_, _| {
                 let _ = tx.send(());
@@ -177,11 +144,11 @@ pub async fn serve_with_runtime_control(
     .await
 }
 
-pub(crate) async fn serve_with_runtime_control_and_metrics(
+pub(crate) async fn serve_with_runtime(
     config: ProxyConfig,
     storage: impl AsRef<Path>,
     sink: Arc<dyn CaptureEventObserver>,
-    runtime_control: GatewayRuntimeControl,
+    runtime: InProcessRuntime,
     ready: Option<Box<dyn FnOnce(std::net::SocketAddr, std::net::SocketAddr) + Send>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
@@ -205,7 +172,7 @@ pub(crate) async fn serve_with_runtime_control_and_metrics(
         config,
         storage,
         sink,
-        runtime_control,
+        runtime,
         GatewayListeners {
             proxy: listener,
             admin: admin_listener,
@@ -229,7 +196,7 @@ async fn serve_with_bound_listeners(
     mut config: ProxyConfig,
     storage: impl AsRef<Path>,
     sink: Arc<dyn CaptureEventObserver>,
-    runtime_control: GatewayRuntimeControl,
+    runtime: InProcessRuntime,
     listeners: GatewayListeners,
     signals: GatewaySignals<impl std::future::Future<Output = ()> + Send + 'static>,
 ) -> anyhow::Result<()> {
@@ -267,7 +234,7 @@ async fn serve_with_bound_listeners(
     }
 
     let active_requests = Arc::new(AtomicUsize::new(0));
-    let interception_metrics = runtime_control.interception_metrics;
+    let interception_metrics = runtime.interception_metrics;
     let capture_engine =
         CaptureEngine::new(Arc::clone(&sink), index.clone(), Arc::clone(&storage)).await?;
     let capture_for_shutdown = capture_engine.clone();
@@ -291,10 +258,10 @@ async fn serve_with_bound_listeners(
         client_builder = client_builder.proxy(reqwest::Proxy::all(proxy)?);
     }
     let state = GatewayState {
-        root_session: runtime_control
+        root_session: runtime
             .run_id
             .or_else(|| crate::runtime::run_env::read_run_session(storage.as_path())),
-        client_token: runtime_control.client_token,
+        client_token: runtime.client_token,
         stop: stop_rx.clone(),
         config: Arc::new(config.clone()),
         storage,
@@ -302,14 +269,14 @@ async fn serve_with_bound_listeners(
         capture_engine,
         session_clients: Arc::new(SessionClientRegistry::default()),
         reasoning_cache: Arc::new(ReasoningCacheHandle::new()),
-        control_controller: runtime_control.controller,
+        control_controller: runtime.controller,
         active_requests: Arc::clone(&active_requests),
         interception_metrics: interception_metrics.clone(),
-        bandwidth_registry: runtime_control.bandwidth_registry,
-        resolved_address_policy: runtime_control.resolved_address_policy,
-        execution_id: runtime_control.execution_id,
-        gateway_enabled: runtime_control.gateway_enabled,
-        model_wait: runtime_control.model_wait,
+        bandwidth_registry: runtime.bandwidth_registry,
+        resolved_address_policy: runtime.resolved_address_policy,
+        execution_id: runtime.execution_id,
+        gateway_enabled: runtime.gateway_enabled,
+        model_wait: runtime.model_wait,
     };
 
     let admin_state = AdminState {

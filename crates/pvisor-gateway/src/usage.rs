@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::llm::LlmUsage;
 use crate::provider::ProviderKind;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -25,6 +26,21 @@ pub struct StreamMetrics {
 }
 
 impl TokenUsage {
+    pub(crate) fn semantic_usage(&self) -> Result<LlmUsage> {
+        Ok(LlmUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            total_tokens: self.total_tokens.max(self.inferred_total()?),
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+        })
+    }
+
+    fn inferred_total(&self) -> Result<u64> {
+        checked_token_add(self.input_tokens, self.output_tokens, "total_tokens")
+    }
+
     /// Add every counter, leaving this value unchanged if any counter overflows.
     ///
     /// ```
@@ -68,7 +84,7 @@ impl TokenUsage {
     }
 }
 
-pub(crate) fn checked_token_add(left: u64, right: u64, field: &str) -> Result<u64> {
+fn checked_token_add(left: u64, right: u64, field: &str) -> Result<u64> {
     left.checked_add(right)
         .with_context(|| format!("token usage overflow in {field}"))
 }
@@ -100,8 +116,9 @@ pub fn extract_usage_from_sse(raw: &str) -> Result<TokenUsage> {
 
 /// Extract provider counters, rejecting an unrepresentable inferred total.
 ///
-/// Missing or non-u64 counters are zero. A missing or zero total is inferred
-/// from input plus output; an explicit nonzero total is preserved.
+/// Each counter uses the first valid u64 alias, including zero, or defaults
+/// to zero. A missing or zero total is inferred from input plus output;
+/// an explicit nonzero total is preserved.
 ///
 /// ```
 /// use pvisor_gateway::usage::extract_usage_from_response;
@@ -116,55 +133,69 @@ pub fn extract_usage_from_sse(raw: &str) -> Result<TokenUsage> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn extract_usage_from_response(body: &Value) -> Result<TokenUsage> {
-    let mut u = TokenUsage::default();
     let usage = body
         .get("usage")
         .or_else(|| body.get("Usage"))
         .or_else(|| body.get("usageMetadata"));
     let Some(usage) = usage else {
-        return Ok(u);
+        return Ok(TokenUsage::default());
     };
-    u.input_tokens = pick_u64(
-        usage,
-        &["prompt_tokens", "input_tokens", "promptTokenCount"],
-    );
-    u.output_tokens = pick_u64(
-        usage,
-        &["completion_tokens", "output_tokens", "candidatesTokenCount"],
-    );
-    u.total_tokens = pick_u64(usage, &["total_tokens", "totalTokenCount"]);
+    let mut u = provider_counters(usage);
     if u.total_tokens == 0 {
-        u.total_tokens = checked_token_add(u.input_tokens, u.output_tokens, "total_tokens")?;
-    }
-    if let Some(details) = usage.get("prompt_tokens_details") {
-        u.cache_read_tokens = pick_u64(details, &["cached_tokens"]);
-        u.cache_write_tokens = pick_u64(details, &["cache_write_tokens"]);
-    }
-    if usage.get("cache_creation_input_tokens").is_some() {
-        u.cache_write_tokens = pick_u64(usage, &["cache_creation_input_tokens"]);
-    }
-    if let Some(details) = usage.get("completion_tokens_details") {
-        u.reasoning_tokens = pick_u64(details, &["reasoning_tokens"]);
-    }
-    if usage.get("cache_read_input_tokens").is_some() {
-        u.cache_read_tokens = pick_u64(usage, &["cache_read_input_tokens"]);
-    }
-    if usage.get("cachedContentTokenCount").is_some() {
-        u.cache_read_tokens = pick_u64(usage, &["cachedContentTokenCount"]);
-    }
-    if usage.get("thoughtsTokenCount").is_some() {
-        u.reasoning_tokens = pick_u64(usage, &["thoughtsTokenCount"]);
+        u.total_tokens = u.inferred_total()?;
     }
     Ok(u)
 }
 
-fn pick_u64(v: &Value, keys: &[&str]) -> u64 {
-    for k in keys {
-        if let Some(n) = v.get(*k).and_then(|x| x.as_u64()) {
-            return n;
-        }
+pub(crate) fn parse_semantic_usage(usage: &Value) -> Result<LlmUsage> {
+    provider_counters(usage).semantic_usage()
+}
+
+const CACHE_READ: &[&str] = &[
+    "/cachedContentTokenCount",
+    "/cache_read_input_tokens",
+    "/prompt_tokens_details/cached_tokens",
+    "/input_tokens_details/cached_tokens",
+];
+const CACHE_WRITE: &[&str] = &[
+    "/cache_creation_input_tokens",
+    "/cacheWriteTokenCount",
+    "/prompt_tokens_details/cache_write_tokens",
+];
+const REASONING: &[&str] = &[
+    "/thoughtsTokenCount",
+    "/completion_tokens_details/reasoning_tokens",
+    "/output_tokens_details/reasoning_tokens",
+];
+
+fn counter(usage: &Value, paths: &[&str]) -> Option<u64> {
+    paths.iter().find_map(|path| usage.pointer(path)?.as_u64())
+}
+
+pub(crate) fn present_details(usage: &Value) -> impl Iterator<Item = &'static str> {
+    [
+        ("usage.cache_read_present", CACHE_READ),
+        ("usage.cache_write_present", CACHE_WRITE),
+        ("usage.reasoning_present", REASONING),
+    ]
+    .into_iter()
+    .filter_map(|(name, paths)| counter(usage, paths).map(|_| name))
+}
+
+fn provider_counters(usage: &Value) -> TokenUsage {
+    let count = |paths: &[&str]| counter(usage, paths).unwrap_or_default();
+    TokenUsage {
+        input_tokens: count(&["/prompt_tokens", "/input_tokens", "/promptTokenCount"]),
+        output_tokens: count(&[
+            "/completion_tokens",
+            "/output_tokens",
+            "/candidatesTokenCount",
+        ]),
+        total_tokens: count(&["/total_tokens", "/totalTokenCount"]),
+        cache_read_tokens: count(CACHE_READ),
+        cache_write_tokens: count(CACHE_WRITE),
+        reasoning_tokens: count(REASONING),
     }
-    0
 }
 
 /// Per-million-token USD list prices (rough public list; override via config later).

@@ -206,29 +206,20 @@ impl CapturePreparer {
 
         // Live responses carry the exact once-parsed semantic value used by the
         // client renderer. The fallback is reserved for dead-letter import.
-        let semantic_response = event.semantic.or_else(|| {
-            if event.streaming {
-                Some(std::sync::Arc::new(
-                    crate::understanding::understand_stream_summary(
-                        ctx.protocol,
-                        &ctx.client_model,
-                        assistant_content.as_deref(),
-                        crate::llm::LlmUsage {
-                            input_tokens: usage.input_tokens,
-                            output_tokens: usage.output_tokens,
-                            total_tokens: usage.total_tokens,
-                            cache_read_tokens: usage.cache_read_tokens,
-                            cache_write_tokens: usage.cache_write_tokens,
-                            reasoning_tokens: usage.reasoning_tokens,
-                        },
-                    ),
-                ))
-            } else {
-                crate::understanding::understand_response_value(ctx.protocol, &resp_json)
-                    .ok()
-                    .map(std::sync::Arc::new)
-            }
-        });
+        let semantic_response = match event.semantic {
+            Some(response) => Some(response),
+            None if event.streaming => Some(std::sync::Arc::new(
+                crate::understanding::understand_stream_summary(
+                    ctx.protocol,
+                    &ctx.client_model,
+                    assistant_content.as_deref(),
+                    usage.semantic_usage()?,
+                ),
+            )),
+            None => crate::understanding::understand_response_value(ctx.protocol, &resp_json)
+                .ok()
+                .map(std::sync::Arc::new),
+        };
 
         let mut rec = llm_response_record_with_content(
             Some(ctx.route().session_id.clone()),
