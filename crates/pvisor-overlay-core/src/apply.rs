@@ -1947,8 +1947,13 @@ fn publish_project_apply(
             )
         };
         verify()?;
+        // Retire child claims before the parent can become read-only.
+        let finalize_parent = path
+            .parent()
+            .is_some_and(|p| new_directories.contains_key(p));
+        let publication = Publication::Batch(batch).child(&path, finalize_parent);
         if change.kind == ChangeKind::Deleted {
-            Publication::Batch(batch).leaf(&parent, &destination, None, verify)?;
+            publication.leaf(&parent, &destination, None, verify)?;
         } else {
             let source = record.upper.path().join(&path);
             let metadata = fs::symlink_metadata(&source)?;
@@ -2052,7 +2057,7 @@ fn publish_project_apply(
                         crate::sys::move_leaf(&temporary_owner, &temporary, &parent, &destination)?;
                         new_directories.insert(path.clone(), published_inode);
                     } else {
-                        Publication::Batch(batch).leaf(
+                        publication.leaf(
                             &parent,
                             &destination,
                             Some((&temporary_owner, &temporary)),
@@ -4729,6 +4734,7 @@ mod tests {
                         identity.gid(),
                         identity.mode(),
                     );
+                    seal_fixture(&record);
                     // Comparing only to the live lower would incorrectly hide intent.
                     assert!(
                         overlay_changes(&record, &lowers)
@@ -4953,6 +4959,7 @@ mod tests {
             let directory = boundary.target.join("new");
             let file = directory.join("file");
             assert_eq!(fs::read(&file).unwrap(), b"created");
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
             assert_eq!(fs::metadata(&directory).unwrap().mode() & 0o7777, 0o555);
             assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, 0o444);
             assert_eq!(
@@ -5545,6 +5552,7 @@ mod tests {
                 fs::write(upper.join(crate::ROOT_METADATA_NAME), b"").unwrap();
             }
             let mut record = late_conflict_record(&target, &upper);
+            seal_manual_fixture(&record);
             let lower = vec![target.clone()];
             let review = overlay_changes(&record, &lower).unwrap();
             for (path, mode) in [("directory", 0o751), ("directory/file", 0o754)] {
