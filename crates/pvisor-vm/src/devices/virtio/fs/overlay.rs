@@ -18,7 +18,7 @@ use std::time::Duration;
 use pvisor_overlay_core::{BackingIdentity, BackingResolution, OverlayCore};
 use pvisor_overlay_core::{
     backend,
-    service::{FilesystemService, OpenBacking, UpperNamespaceMutation},
+    service::{DeltaFile, FilesystemService, OpenBacking, UpperNamespaceMutation},
 };
 
 use super::super::linux_errno::linux_error;
@@ -295,6 +295,8 @@ struct Layer(usize);
     serde(deny_unknown_fields)
 )]
 struct FileHandle {
+    #[serde(skip)]
+    delta: Option<(Arc<DeltaFile>, i32)>,
     overlay_inode: u64,
     layer: Layer,
     inode: u64,
@@ -1063,6 +1065,7 @@ struct DirectoryReference {
 // unlink/rename timestamps must never modify the physical immutable lower.
 enum DetachedWritebackInode {
     Upper {
+        _delta: Option<Arc<DeltaFile>>,
         reference: DirectoryReference,
         projected: bindings::stat64,
         virtual_mode: bool,
@@ -1933,11 +1936,22 @@ impl OverlayFs {
         Self::build_with_profile(cfg, inode_alloc, restoring, &profile)
     }
 
-    pub(super) fn build_with_profile(
+    #[cfg(test)]
+    fn build_with_profile(
         cfg: Config,
         inode_alloc: Arc<InodeAllocator>,
         restoring: bool,
         profile: &crate::env::fs::FsProfile,
+    ) -> io::Result<Self> {
+        Self::build_for_device(cfg, inode_alloc, restoring, profile, false)
+    }
+
+    pub(super) fn build_for_device(
+        cfg: Config,
+        inode_alloc: Arc<InodeAllocator>,
+        restoring: bool,
+        profile: &crate::env::fs::FsProfile,
+        image_root: bool,
     ) -> io::Result<Self> {
         Self::build_with_settings(
             cfg,
@@ -1948,6 +1962,8 @@ impl OverlayFs {
                 .shared_open
                 .as_ref()
                 .map_err(|error| io::Error::new(error.kind(), error.to_string()))?,
+            (image_root && !restoring && !profile.native() && !profile.host_writeback)
+                .then_some(profile.delta_percent),
         )
     }
 
@@ -1965,6 +1981,7 @@ impl OverlayFs {
             restoring,
             writeback_setting,
             shared_open_qualification,
+            None,
         )
     }
 
@@ -1974,6 +1991,7 @@ impl OverlayFs {
         restoring: bool,
         writeback_setting: Option<&str>,
         shared_open_qualification: bool,
+        image_percent: Option<u8>,
     ) -> io::Result<Self> {
         if cfg.lower_dirs.is_empty() || (cfg.baseline_lower.is_some() && cfg.apply_target.is_none())
         {
@@ -2007,8 +2025,20 @@ impl OverlayFs {
         } else {
             OverlayCore::new_for_layout_with_compact_preimages
         };
-        let core = open(layout, upper.clone(), work, excluded, preimages)?;
-        let core = FilesystemService::new(core).with_access_policy(&cfg.access_policy);
+        let new_session_writeback = writeback_setting.is_some_and(|value| value != "0");
+        let image = image_percent.zip(work.clone()).filter(|_| {
+            !private_host_root
+                && cfg.unjournaled()
+                && !new_session_writeback
+                && cfg.excluded_paths.is_empty()
+                && cfg.access_policy.same_rules(&Default::default())
+        });
+        let core = if let Some((percent, work)) = image {
+            FilesystemService::new_for_image(layout, upper.clone(), work, percent)?
+        } else {
+            FilesystemService::new(open(layout, upper.clone(), work, excluded, preimages)?)
+        };
+        let core = core.with_access_policy(&cfg.access_policy);
         let core = if let Some(index) = &cfg.baseline_content_index {
             core.with_immutable_content_index(&index.root, index.file.clone(), &index.sha256)?
         } else {
@@ -2018,7 +2048,6 @@ impl OverlayFs {
         let mut roots = Vec::with_capacity(lowers.len() + 1);
         roots.push(upper);
         roots.extend(lowers);
-        let new_session_writeback = writeback_setting.is_some_and(|value| value != "0");
         // Unset allows old enabled snapshots to restore, while explicit "0"
         // retains the existing refusal. Native restore still checks every
         // saved mode, backing identity and handle before installing the state.
@@ -2056,6 +2085,7 @@ impl OverlayFs {
             })
         })?;
         let profile = pvisor_overlay_core::profile::Profile::from_env("virtio-fs-overlay");
+        profile.add("delta_enabled", u64::from(core.image_delta_enabled()));
         profile.add(
             "shared_open_qualification_enabled",
             u64::from(shared_open_qualification),
@@ -2312,6 +2342,7 @@ impl OverlayFs {
         let object = if layer.0 == 0 {
             self.layers[0].preserve_inode(entry.inode)?;
             DetachedWritebackInode::Upper {
+                _delta: self.path_delta(path)?,
                 reference,
                 projected,
                 virtual_mode: projected.st_mode != entry.attr.st_mode,
@@ -2363,6 +2394,7 @@ impl OverlayFs {
                 reference,
                 projected,
                 virtual_mode,
+                ..
             } => {
                 let (mut attr, timeout) = reference.fs.getattr(ctx, reference.inode, None)?;
                 if *virtual_mode {
@@ -2947,7 +2979,50 @@ impl OverlayFs {
         );
     }
 
+    fn path_delta(&self, path: &Path) -> io::Result<Option<Arc<DeltaFile>>> {
+        if !self.core.image_delta_enabled() {
+            return Ok(None);
+        }
+        let metadata =
+            std::fs::symlink_metadata(self.core.upper_path(path)).map_err(linux_error)?;
+        self.core.delta_file(path, &metadata).map_err(linux_error)
+    }
+
+    fn pin_delta(
+        &self,
+        path: &Path,
+        ctx: Context,
+        layer: Layer,
+        inode: u64,
+        handle: u64,
+        flags: u32,
+    ) -> io::Result<Option<(Arc<DeltaFile>, i32)>> {
+        if layer.0 != 0 || !self.core.image_delta_enabled() {
+            return Ok(None);
+        }
+        let fs = &self.layers[0];
+        let result = (|| {
+            let lease = fs.lease_handle(inode, handle)?;
+            let (metadata, flags) = lease.identity_and_flags().map_err(linux_error)?;
+            let Some(file) = self.core.delta_file(path, &metadata).map_err(linux_error)? else {
+                return Ok(None);
+            };
+            #[cfg(target_os = "linux")]
+            if flags & (libc::O_DIRECT | libc::O_SYNC | libc::O_DSYNC | libc::O_PATH) != 0 {
+                file.promote().map_err(linux_error)?;
+                return Ok(None);
+            }
+            Ok(Some((file, flags)))
+        })();
+        if result.is_err() {
+            let _ = fs.release(ctx, inode, flags, handle, false, false, None);
+            fs.forget(ctx, inode, 1);
+        }
+        result
+    }
+
     pub(super) fn configure_prepared_copy_up(&mut self, requested: bool) {
+        let requested = requested && !self.core.image_delta_enabled();
         self.prepared_copy_up_enabled = requested;
         self.profile
             .add("prepared_copy_up_enabled", u64::from(requested));
@@ -3231,6 +3306,14 @@ impl OverlayFs {
             self.drain_buffered_writes()?;
         }
         let h = &lease.handle;
+        if let Some((file, flags)) = &h.delta {
+            if flags & libc::O_ACCMODE == libc::O_WRONLY {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
+            if let Some(count) = file.read(&mut w, offset, size).map_err(linux_error)? {
+                return Ok(count);
+            }
+        }
         let backing = self.roots[h.layer.0].join(OsStr::from_bytes(&h.relative_path));
         if let Some(count) = self.read_backend_range(&backing, offset, size, &mut w)? {
             Ok(count)
@@ -3731,6 +3814,14 @@ impl OverlayFs {
                     };
                 }
                 let handle = self.allocate_handle(Handle::File(Arc::new(FileHandle {
+                    delta: self.pin_delta(
+                        path,
+                        ctx,
+                        layer,
+                        reference.inode,
+                        native_handle,
+                        flags,
+                    )?,
                     overlay_inode: inode,
                     layer,
                     inode: reference.inode,
@@ -3846,6 +3937,7 @@ impl OverlayFs {
             options |= OpenOptions::PVISOR_DATA_OBJECT;
         }
         let id = self.allocate_handle(Handle::File(Arc::new(FileHandle {
+            delta: self.pin_delta(&path, ctx, layer, inner, handle, flags)?,
             overlay_inode: inode,
             layer,
             inode: inner,
@@ -4090,6 +4182,7 @@ impl FileSystem for OverlayFs {
             ));
         }
         self.core.sync_preimages()?;
+        self.core.finish_image_deltas().map_err(linux_error)?;
         let mut lazy_lower_bindings = Vec::new();
         for (index, root) in self.roots.iter().skip(1).enumerate() {
             if self.snapshot_config.lower_mutability.get(index)
@@ -4812,6 +4905,9 @@ impl FileSystem for OverlayFs {
             // The exclusive operation guard keeps its mapping alive through setattr.
             let _io = self.fence_native_inode(h.layer, h.inode);
             let fs = &self.layers[h.layer.0];
+            if let Some((file, _)) = &h.delta {
+                file.before_extend().map_err(linux_error)?;
+            }
             let (mut attr, timeout) = fs.setattr(ctx, h.inode, attr, Some(h.handle), valid)?;
             #[cfg(target_os = "linux")]
             self.clear_virtual_privileges(ctx, h.layer, h.inode)?;
@@ -4843,6 +4939,7 @@ impl FileSystem for OverlayFs {
                                 reference,
                                 projected,
                                 virtual_mode,
+                                ..
                             } => {
                                 let _io = self.fence_native_inode(Layer(0), reference.inode);
                                 let (mut updated, timeout) = reference.fs.setattr(
@@ -4900,6 +4997,16 @@ impl FileSystem for OverlayFs {
         self.core
             .prepare_metadata_change(&path)
             .map_err(linux_error)?;
+        let ownership = SetattrValid::MODE | SetattrValid::UID | SetattrValid::GID;
+        if valid.intersects(SetattrValid::SIZE | ownership) {
+            if let Some(file) = self.path_delta(&path)? {
+                if valid.intersects(ownership) {
+                    file.promote().map_err(linux_error)?;
+                } else {
+                    file.before_extend().map_err(linux_error)?;
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         let previous = if self.virtual_metadata {
             Some(self.entry(ctx, &path, inode)?.attr)
@@ -5469,7 +5576,14 @@ impl FileSystem for OverlayFs {
         if exists {
             // CREATE can race an earlier LOOKUP. Opening a visible lower file
             // must preserve its bytes, and must not manufacture an empty shadow.
-            self.core.copy_up(&path).map_err(linux_error)?;
+            let native = core_open_flags(flags);
+            if self.core.image_delta_enabled() && FilesystemService::is_write_open(native) {
+                self.core
+                    .prepare_open_for_backing_lookup(&path, native)
+                    .map_err(linux_error)?;
+            } else {
+                self.core.copy_up(&path).map_err(linux_error)?;
+            }
             self.preserve_other_aliases(&path)?;
         }
         let (upper_parent, upper_name) = self.upper_parent(ctx, &path)?;
@@ -5531,6 +5645,7 @@ impl FileSystem for OverlayFs {
             self.layers[0].forget(ctx, inner_inode, 1);
             return Err(io::Error::from_raw_os_error(libc::EIO));
         };
+        let delta = self.pin_delta(&path, ctx, Layer(0), inner_inode, handle, flags)?;
         let inode = if let Some(inode) = existing_inode {
             self.bind_upper(&path, inode, &entry.attr);
             self.acquire_guest_lookup(inode);
@@ -5541,6 +5656,7 @@ impl FileSystem for OverlayFs {
         entry.inode = inode;
         entry.attr.st_ino = inode as _;
         let id = self.allocate_handle(Handle::File(Arc::new(FileHandle {
+            delta,
             overlay_inode: inode,
             layer: Layer(0),
             inode: inner_inode,
@@ -5661,15 +5777,23 @@ impl FileSystem for OverlayFs {
             // Synchronous/direct/append paths cannot overtake accepted writes.
             buffer.flush()?;
         }
-        self.layers[lease.handle.layer.0].write_leased(
-            ctx,
-            &lease.native,
-            r,
-            size,
-            offset,
-            delayed_write,
-            kill_priv,
-        )
+        let write = || {
+            self.layers[lease.handle.layer.0].write_leased(
+                ctx,
+                &lease.native,
+                r,
+                size,
+                offset,
+                delayed_write,
+                kill_priv,
+            )
+        };
+        if let Some((file, mode)) = &lease.handle.delta {
+            let append = cfg!(target_os = "linux") && mode & libc::O_APPEND != 0 && !delayed_write;
+            file.write(offset, append, write).map_err(linux_error)
+        } else {
+            write()
+        }
     }
 
     fn flush(&self, _ctx: Context, _inode: u64, handle: u64, _lock_owner: u64) -> io::Result<()> {
@@ -5682,6 +5806,9 @@ impl FileSystem for OverlayFs {
         let lease = self.file_io_lease(handle)?;
         self.drain_buffered_writes()?;
         self.core.sync_preimages()?;
+        if let Some((file, _)) = &lease.handle.delta {
+            file.sync().map_err(linux_error)?;
+        }
         self.layers[lease.handle.layer.0].sync_leased(&lease.native, datasync)
     }
 
@@ -6129,13 +6256,14 @@ impl FileSystem for OverlayFs {
         whence: u32,
     ) -> io::Result<u64> {
         let _operation = self.write_operation()?;
-        self.with_file_handle(handle, |fs, h| {
-            backend::materialize_file(
-                &self.roots[h.layer.0].join(OsStr::from_bytes(&h.relative_path)),
-            )
+        let lease = self.file_io_lease(handle)?;
+        let h = &lease.handle;
+        if let Some((file, _)) = &h.delta {
+            file.promote().map_err(linux_error)?;
+        }
+        backend::materialize_file(&self.roots[h.layer.0].join(OsStr::from_bytes(&h.relative_path)))
             .map_err(linux_error)?;
-            fs.lseek(ctx, h.inode, h.handle, offset, whence)
-        })
+        self.layers[h.layer.0].lseek(ctx, h.inode, h.handle, offset, whence)
     }
 }
 
@@ -12659,6 +12787,7 @@ mod tests {
             handles: vec![(
                 1,
                 Handle::File(Arc::new(FileHandle {
+                    delta: None,
                     overlay_inode: 1,
                     layer: Layer(0),
                     inode: 1,

@@ -178,6 +178,20 @@ struct HandleData {
 /// Pins the actual native descriptor, rather than just its reusable handle ID.
 pub(in crate::devices::virtio::fs) struct HandleLease(Arc<HandleData>);
 
+impl HandleLease {
+    pub(in crate::devices::virtio::fs) fn identity_and_flags(
+        &self,
+    ) -> io::Result<(std::fs::Metadata, i32)> {
+        let file = self.0.file.read().unwrap();
+        // SAFETY: the lease and guard pin this open file description.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((file.metadata()?, flags))
+    }
+}
+
 fn descriptor_path(file: &File) -> io::Result<CString> {
     let mut path = [0u8; libc::PATH_MAX as usize];
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0 {

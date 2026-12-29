@@ -298,6 +298,10 @@ impl ReadOnlyBackend for Projection {
             Ok(bytes.len())
         }
     }
+    fn delta_revision(&self) -> io::Result<Option<String>> {
+        let source = self.source()?;
+        Ok(super::portable::immutable_handle(&source.digest).then(|| source.digest.clone()))
+    }
     fn immutable_file_object(&self, relative: &Path) -> io::Result<Option<(u64, u64)>> {
         let node = self.node(relative)?;
         Ok((node.attr.kind == FileType::RegularFile).then_some((node.object_id, node.attr.size)))

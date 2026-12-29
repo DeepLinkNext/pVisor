@@ -8,9 +8,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use crate::delta::DeltaFile;
+
 /// Request-local open preparation, not a capability for a future open.
-/// Writable files are already copied up; read-only files retain checked parent
-/// identities for native inode lookup without resolving the path again.
+/// Writable files have an upper inode. With image deltas enabled, both writable
+/// and read-only upper descriptors require [FilesystemService::delta_file].
+/// Read-only resolutions retain checked parent identities for native lookup.
 #[allow(clippy::large_enum_variant)] // Request-local stack value; avoid an allocation per read-only open.
 pub enum OpenBacking {
     Writable(PathBuf),
@@ -78,6 +81,57 @@ impl Drop for UpperNamespaceMutation<'_> {
 }
 
 impl FilesystemService {
+    /// Open an exclusive, unjournaled image root. A marked upper is bound per
+    /// file on first access. Missing revisions or invalid indexes fail that
+    /// access. Use [Self::delta_file] before any upper I/O and fence size changes.
+    /// Call [Self::finish_image_deltas] before allowing raw backing access.
+    /// Percent 1..=100 enables new deltas. Zero only reopens existing ones,
+    /// which then promote on full coverage. Larger values fail before mutation.
+    pub fn new_for_image(
+        layout: crate::OverlayLayout,
+        upper: PathBuf,
+        work: PathBuf,
+        percent: u8,
+    ) -> io::Result<Self> {
+        OverlayCore::new_for_image(layout, upper, work, percent).map(Self::new)
+    }
+
+    /// Select incremental writable OPEN before admitting requests on an exclusive
+    /// unjournaled VM root. Percent is 1..=100 of surviving original bytes.
+    /// Native-only stacks retain eager copying. Incompatible policies, missing
+    /// work or invalid thresholds return an error without enabling the store.
+    /// Serialize namespace mutations and route all upper I/O through
+    /// [Self::delta_file]. Fence size changes and call [Self::finish_image_deltas]
+    /// before snapshotting, exporting or allowing raw backing access.
+    pub fn enable_image_delta(&mut self, percent: u8) -> io::Result<()> {
+        self.core.enable_delta(percent)
+    }
+
+    /// True when upper descriptors require delta-aware I/O, including recovery.
+    pub fn image_delta_enabled(&self) -> bool {
+        self.core.delta.is_some()
+    }
+
+    /// Bind a checked upper path and its pinned descriptor under the namespace
+    /// fence. Preserve the result across rename and unlink. The adapter owns
+    /// access checks and must propagate binding errors before native I/O.
+    pub fn delta_file(
+        &self,
+        rel: &Path,
+        metadata: &Metadata,
+    ) -> io::Result<Option<std::sync::Arc<DeltaFile>>> {
+        self.core.delta_file(rel, metadata)
+    }
+
+    /// Complete all sparse files under an exclusive namespace and I/O fence.
+    /// On failure no snapshot may be exported. Retrying is safe.
+    pub fn finish_image_deltas(&self) -> io::Result<()> {
+        if let Some(store) = &self.core.delta {
+            store.finish(self.core.upper())?;
+        }
+        Ok(())
+    }
+
     pub fn new(core: OverlayCore) -> Self {
         Self { core }
     }
@@ -219,17 +273,22 @@ impl FilesystemService {
     pub fn is_write_open(flags: i32) -> bool {
         flags & libc::O_ACCMODE != libc::O_RDONLY || flags & (libc::O_APPEND | libc::O_TRUNC) != 0
     }
-    fn prepare_write_open(&self, rel: &Path, flags: i32) -> io::Result<PathBuf> {
+    fn prepare_write_open(&self, rel: &Path, flags: i32, incremental: bool) -> io::Result<PathBuf> {
         if self.core.metadata(rel)?.file_type().is_symlink() {
             return Err(io::Error::from_raw_os_error(libc::ELOOP));
         }
-        self.core.copy_up_for_open(rel, flags & libc::O_TRUNC != 0)
+        let truncate = flags & libc::O_TRUNC != 0;
+        let path = self.core.copy_up_for_open(rel, truncate, incremental)?;
+        if truncate && self.image_delta_enabled() {
+            self.delta_file(rel, &std::fs::symlink_metadata(&path)?)?;
+        }
+        Ok(path)
     }
     /// Resolve a no-follow open, recording reads or copying up writes.
     /// The adapter owns the native descriptor and must open it without following links.
     pub fn prepare_open(&self, rel: &Path, flags: i32) -> io::Result<PathBuf> {
         if Self::is_write_open(flags) {
-            self.prepare_write_open(rel, flags)
+            self.prepare_write_open(rel, flags, false)
         } else {
             Ok(self.core.prepare_file_read(rel)?.resolved.path)
         }
@@ -241,7 +300,7 @@ impl FilesystemService {
         flags: i32,
     ) -> io::Result<OpenBacking> {
         if Self::is_write_open(flags) {
-            self.prepare_write_open(rel, flags)
+            self.prepare_write_open(rel, flags, true)
                 .map(OpenBacking::Writable)
         } else {
             self.core

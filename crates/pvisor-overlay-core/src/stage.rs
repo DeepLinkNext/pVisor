@@ -1,7 +1,11 @@
 //! Owned stage persistence. The supervisor must hold its stage lease and stop
 //! all writers before sealing. A seal is a completion boundary, not a snapshot
 //! of an upper that continues to change; live checkpoints seal their own copy.
-use crate::{load_preimages, preimage_journal_is_complete};
+use crate::apply::baseline::Workspace;
+#[cfg(test)]
+use crate::load_preimages;
+use crate::{apply::ChangeSet, preimage_journal_is_complete};
+use pvisor_core::overlay::PathPreimage;
 pub use pvisor_core::overlay::{StageDurability, StageRecording};
 use pvisor_journal::api::{DurableFiles, Persistence};
 use std::{
@@ -14,8 +18,9 @@ use std::{
 };
 
 const POLICY: &str = "durability-v1";
+const SNAPSHOT: &str = "workspace-v1";
 const SEAL: &str = "sealed-v1";
-const SEALED: &[u8] = b"pvisor.stage.sealed/1\n";
+const SEALED: &[u8] = b"pvisor.stage.changeset/1\n";
 const VOLATILE: &str = "completed-volatile-v1";
 const COMPLETED_VOLATILE: &[u8] = b"pvisor.stage.completed-volatile/1\n";
 
@@ -32,62 +37,51 @@ fn open(path: &Path, directory: bool) -> io::Result<File> {
         .open(path)
 }
 
-/// Missing policy means the original strict journal contract, including legacy
-/// stages. Unknown or corrupt policy is an error, never a relaxed fallback.
+// The policy inode survives atomic replacement of the workspace manifest.
+pub(crate) fn lock_writer(journal: &Path) -> io::Result<File> {
+    let file = open(&journal.join(POLICY), false)?;
+    fs2::FileExt::try_lock_exclusive(&file)?;
+    Ok(file)
+}
+
+/// Read an existing stage policy. Missing or invalid metadata is an error.
 pub fn policy(journal: &Path) -> io::Result<StageDurability> {
     settings(journal).map(|(durability, _)| durability)
 }
 
 /// Recording policy bound atomically to durability before writers start.
-/// Legacy and existing ephemeral stages retain recording. Unknown markers fail.
 pub fn recording(journal: &Path) -> io::Result<StageRecording> {
     settings(journal).map(|(_, recording)| recording)
 }
 
-fn settings(journal: &Path) -> io::Result<(StageDurability, StageRecording)> {
-    match open(&journal.join(POLICY), false) {
-        Ok(mut file) => {
-            use std::io::Read;
-            if !file.metadata()?.is_file() {
-                return Err(invalid("stage policy must be a regular file"));
+pub(crate) fn settings(journal: &Path) -> io::Result<(StageDurability, StageRecording)> {
+    let mut file = open(journal, true)
+        .and_then(|_| open(&journal.join(POLICY), false))
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => {
+                invalid("STAGE_INCOMPLETE: missing stage journal or durability policy")
             }
-            let mut bytes = Vec::new();
-            file.by_ref().take(128).read_to_end(&mut bytes)?;
-            match bytes.as_slice() {
-                b"pvisor.stage.checkpoint/1\n" => {
-                    Ok((StageDurability::Checkpoint, StageRecording::On))
-                }
-                b"pvisor.stage.strict/1\n" => Ok((StageDurability::Strict, StageRecording::On)),
-                b"pvisor.stage.ephemeral/1\n" => {
-                    Ok((StageDurability::Ephemeral, StageRecording::On))
-                }
-                b"pvisor.stage.ephemeral-unrecorded/1\n" => {
-                    Ok((StageDurability::Ephemeral, StageRecording::Off))
-                }
-                _ => Err(invalid("unsupported stage durability policy")),
-            }
+            _ => error,
+        })?;
+    use std::io::Read;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("stage policy must be a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.by_ref().take(128).read_to_end(&mut bytes)?;
+    match bytes.as_slice() {
+        b"pvisor.stage.checkpoint/1\n" => Ok((StageDurability::Checkpoint, StageRecording::On)),
+        b"pvisor.stage.strict/1\n" => Ok((StageDurability::Strict, StageRecording::On)),
+        b"pvisor.stage.ephemeral/1\n" => Ok((StageDurability::Ephemeral, StageRecording::On)),
+        b"pvisor.stage.ephemeral-unrecorded/1\n" => {
+            Ok((StageDurability::Ephemeral, StageRecording::Off))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Ok((StageDurability::Strict, StageRecording::On))
-        }
-        Err(error) => Err(error),
+        _ => Err(invalid("unsupported stage durability policy")),
     }
 }
 
-fn managed(journal: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(journal.join(POLICY)) {
-        Ok(_) => {
-            policy(journal)?;
-            Ok(true)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
-/// Admit a new owned stage, or a verified checkpoint copy. Existing managed
-/// stages must be sealed before reuse: an interrupted upper cannot be promoted
-/// to a trusted result simply by reopening and syncing whatever survived.
+/// Create a fresh journal before admitting writers. The caller owns the
+/// stage exclusively. Use [resume] for an existing sealed checkpoint.
 ///
 /// ```
 /// use std::{fs, path::Path};
@@ -126,101 +120,186 @@ pub fn begin_with_recording(
     recording: StageRecording,
 ) -> io::Result<()> {
     recording.validate(durability).map_err(invalid)?;
-    if recording == StageRecording::Off {
-        match fs::read_dir(journal) {
-            Ok(mut entries) => {
-                if entries.next().transpose()?.is_some() {
-                    return Err(invalid("unrecorded stage requires fresh metadata"));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+    let parent = journal
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    fs::create_dir(journal)?;
+    Persistence::atomic_write(
+        &journal.join(POLICY),
+        policy_bytes(durability, recording),
+        0o600,
+    )
+    .map_err(io::Error::other)?;
+    open(parent, true)?.sync_all()
+}
+
+fn policy_bytes(durability: StageDurability, recording: StageRecording) -> &'static [u8] {
+    match durability {
+        StageDurability::Checkpoint => b"pvisor.stage.checkpoint/1\n",
+        StageDurability::Strict => b"pvisor.stage.strict/1\n",
+        StageDurability::Ephemeral if recording == StageRecording::Off => {
+            b"pvisor.stage.ephemeral-unrecorded/1\n"
         }
+        StageDurability::Ephemeral => b"pvisor.stage.ephemeral/1\n",
     }
-    fs::create_dir_all(journal)?;
-    if managed(journal)? {
-        require_sealed(journal)?;
-        if policy(journal)? != durability {
-            return Err(invalid(
-                "cannot change an existing stage's durability policy",
-            ));
-        }
-    } else {
-        // Never silently relax a restored legacy stage's crash contract.
-        // Its missing policy remains strict, including old journals without
-        // complete-v1. New policies are registered only before initialization.
-        match fs::symlink_metadata(journal.join("entries")) {
-            Ok(_) if durability == StageDurability::Ephemeral => {
-                return Err(invalid("cannot make a legacy stage ephemeral"));
-            }
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let bytes: &[u8] = match durability {
-            StageDurability::Checkpoint => b"pvisor.stage.checkpoint/1\n",
-            StageDurability::Strict => b"pvisor.stage.strict/1\n",
-            StageDurability::Ephemeral if recording == StageRecording::Off => {
-                b"pvisor.stage.ephemeral-unrecorded/1\n"
-            }
-            StageDurability::Ephemeral => b"pvisor.stage.ephemeral/1\n",
+}
+
+/// Reopen a sealed persistent stage for an exclusive writer. Validate the
+/// original settings and all journal data before consuming its seal.
+/// The upper must be a sibling named `upper`. Retry interrupted materialization
+/// while the seal exists. After seal removal, an interrupted writer needs a
+/// checkpoint restore or discard.
+pub fn resume(
+    journal: &Path,
+    durability: StageDurability,
+    recording: StageRecording,
+) -> io::Result<()> {
+    let stage = journal
+        .parent()
+        .ok_or_else(|| invalid("missing stage parent"))?;
+    resume_at(&stage.join("upper"), journal, durability, recording)
+}
+
+/// Resume a workspace with an explicitly owned upper, including custom backing paths.
+/// Hold the exclusive stage lease through materialization and writer construction.
+/// Retry an interrupted projection with the same paths before exposing a writer.
+pub fn resume_at(
+    upper: &Path,
+    journal: &Path,
+    durability: StageDurability,
+    recording: StageRecording,
+) -> io::Result<()> {
+    if settings(journal)? != (durability, recording) {
+        return Err(invalid("cannot change an existing stage's policy"));
+    }
+    let (changes, observations) = check_sealed(journal, None)?;
+    let snapshot = observations.is_snapshot();
+    crate::apply::workspace::prepare_writer(upper, journal, changes, observations)
+        .map_err(io::Error::other)?;
+    if snapshot {
+        let Some((mut workspace, Some(set))) = read_snapshot(journal)? else {
+            return Err(invalid("workspace seal changed during resume"));
         };
-        Persistence::atomic_write(&journal.join(POLICY), bytes, 0o600).map_err(io::Error::other)?;
+        workspace.activate(&set);
+        return write_snapshot(journal, &workspace, None);
     }
-    match fs::remove_file(journal.join(SEAL)) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
+    fs::remove_file(journal.join(SEAL))?;
     // Remove the old acknowledgement durably before any writer is exposed.
-    open(journal, true)?.sync_all()?;
-    if let Some(parent) = journal.parent() {
-        open(parent, true)?.sync_all()?;
-    }
-    Ok(())
+    open(journal, true)?.sync_all()
 }
 
 /// Require a durable stage completion. Ephemeral stages are never accepted,
 /// even if a seal file is present; their policy cannot be upgraded by reopening.
 pub fn require_sealed(journal: &Path) -> io::Result<()> {
+    check_sealed(journal, None).map(drop)
+}
+
+pub(crate) fn check_sealed(
+    journal: &Path,
+    apply_log_end: Option<u64>,
+) -> io::Result<(ChangeSet, Workspace)> {
     require_persistent(journal)?;
-    if !managed(journal)? {
-        return Ok(());
+    if let Some((mut workspace, seal)) = read_snapshot(journal)? {
+        if apply_log_end.is_some() {
+            return Err(invalid("unexpected apply log"));
+        }
+        let changes =
+            seal.ok_or_else(|| invalid("STAGE_INCOMPLETE: unsealed snapshot workspace"))?;
+        workspace.restore(Some(&changes))?;
+        return Ok((changes, workspace));
     }
-    let mut file = open(&journal.join(SEAL), false).map_err(|error| {
-        if error.kind() == io::ErrorKind::NotFound {
-            invalid("STAGE_INCOMPLETE: no durable stage completion; restore a committed checkpoint or discard this stage")
-        } else { error }
-    })?;
+    let changes: ChangeSet = read_manifest(journal, SEAL)?.ok_or_else(|| invalid(
+            "STAGE_INCOMPLETE: no durable stage completion; restore a committed checkpoint or discard this stage",
+        ))?;
+    let observations = Workspace::recorded(validate_journal(journal, apply_log_end)?);
+    changes
+        .verify_baseline(&observations)
+        .map_err(io::Error::other)?;
+    Ok((changes, observations))
+}
+
+pub(crate) fn has_seal(journal: &Path) -> io::Result<bool> {
+    if let Some((_, seal)) = read_snapshot(journal)? {
+        return Ok(seal.is_some());
+    }
+    match fs::symlink_metadata(journal.join(SEAL)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn read_changeset(journal: &Path) -> io::Result<Option<ChangeSet>> {
+    if let Some((_, seal)) = read_snapshot(journal)? {
+        return Ok(seal);
+    }
+    read_manifest(journal, SEAL)
+}
+
+pub(crate) fn read_snapshot(journal: &Path) -> io::Result<Option<(Workspace, Option<ChangeSet>)>> {
+    let Some((mut workspace, seal)) =
+        read_manifest::<(Workspace, Option<ChangeSet>)>(journal, SNAPSHOT)?
+    else {
+        return Ok(None);
+    };
+    workspace.validate_source(journal)?;
+    require_absent(
+        journal,
+        &[
+            SEAL,
+            "entries",
+            "complete-v1",
+            crate::core::PREIMAGE_LOG_NAME,
+        ],
+    )?;
+    Ok(Some((workspace, seal)))
+}
+
+pub(crate) fn write_snapshot(
+    journal: &Path,
+    workspace: &Workspace,
+    seal: Option<&ChangeSet>,
+) -> io::Result<()> {
+    Persistence::atomic_write(
+        &journal.join(SNAPSHOT),
+        &seal_bytes(&(workspace, seal))?,
+        0o600,
+    )
+    .map_err(io::Error::other)
+}
+
+fn read_manifest<T: serde::de::DeserializeOwned>(
+    journal: &Path,
+    name: &str,
+) -> io::Result<Option<T>> {
+    use sha2::{Digest, Sha256};
     use std::io::Read;
+    let mut file = match open(&journal.join(name), false) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if !file.metadata()?.is_file() {
         return Err(invalid("stage completion marker must be a regular file"));
     }
-    let mut bytes = Vec::new();
-    file.by_ref().take(128).read_to_end(&mut bytes)?;
-    if bytes != SEALED {
-        return Err(invalid("invalid stage completion marker"));
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    let (digest, body) = data
+        .strip_prefix(SEALED)
+        .and_then(|b| b.split_at_checked(32))
+        .ok_or_else(|| invalid("invalid stage completion marker"))?;
+    if Sha256::digest(body)[..] != *digest {
+        return Err(invalid("corrupt sealed changeset"));
     }
-    if !preimage_journal_is_complete(journal) {
-        return Err(invalid(
-            "sealed stage journal is missing its completeness marker",
-        ));
-    }
-    if crate::core::compact_preimages(journal)? {
-        crate::preimage_log::PreimageLog::read_complete(
-            &journal.join(crate::core::PREIMAGE_LOG_NAME),
-        )?;
-    } else {
-        load_preimages(journal)?;
-    }
-    Ok(())
+    serde_json::from_slice(body)
+        .map(Some)
+        .map_err(|_| invalid("invalid sealed changeset"))
 }
 
-pub(crate) fn admits_writes(journal: &Path) -> io::Result<bool> {
-    if !managed(journal)? {
-        return Ok(true);
-    }
-    if policy(journal)? == StageDurability::Ephemeral {
+pub(crate) fn admits_writes(journal: &Path, durability: StageDurability) -> io::Result<bool> {
+    if durability == StageDurability::Ephemeral {
         return match open(&journal.join(VOLATILE), false) {
             Ok(mut file) => {
                 use std::io::Read;
@@ -235,18 +314,15 @@ pub(crate) fn admits_writes(journal: &Path) -> io::Result<bool> {
             Err(error) => Err(error),
         };
     }
-    match fs::symlink_metadata(journal.join(SEAL)) {
-        Ok(_) => {
-            require_sealed(journal)?;
-            Ok(false)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error),
+    if has_seal(journal)? {
+        require_sealed(journal)?;
+        return Ok(false);
     }
+    Ok(true)
 }
 
 /// Reject operations requiring durable or reusable backing before side effects.
-/// A missing policy retains the legacy strict contract; corrupt policies fail.
+/// Missing or corrupt metadata fails admission.
 pub fn require_persistent(journal: &Path) -> io::Result<()> {
     if policy(journal)? == StageDurability::Ephemeral {
         return Err(io::Error::new(
@@ -268,11 +344,8 @@ pub fn complete(upper: &Path, journal: &Path) -> io::Result<()> {
     }
     if recording(journal)? == StageRecording::Off {
         require_no_observations(journal)?;
-    } else {
-        if !preimage_journal_is_complete(journal) {
-            return Err(invalid("stage journal initialization is incomplete"));
-        }
-        validate_journal(journal)?;
+    } else if read_snapshot(journal)?.is_none() {
+        validate_journal(journal, None)?;
     }
     open(upper, true)?;
     // Keep an explicit non-durable marker. Do not publish sealed-v1 or call a
@@ -288,7 +361,20 @@ pub fn complete(upper: &Path, journal: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn require_no_observations(journal: &Path) -> io::Result<()> {
-    for name in ["entries", "complete-v1", crate::core::PREIMAGE_LOG_NAME] {
+    require_absent(
+        journal,
+        &[
+            SNAPSHOT,
+            crate::apply::baseline::LOCAL,
+            "entries",
+            "complete-v1",
+            crate::core::PREIMAGE_LOG_NAME,
+        ],
+    )
+}
+
+fn require_absent(journal: &Path, names: &[&str]) -> io::Result<()> {
+    for name in names {
         match fs::symlink_metadata(journal.join(name)) {
             Ok(_) => return Err(invalid("unrecorded stage contains observation data")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -298,15 +384,26 @@ pub(crate) fn require_no_observations(journal: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_journal(journal: &Path) -> io::Result<()> {
-    if crate::core::compact_preimages(journal)? {
-        crate::preimage_log::PreimageLog::read_complete(
-            &journal.join(crate::core::PREIMAGE_LOG_NAME),
-        )?;
-    } else {
-        load_preimages(journal)?;
+fn validate_journal(journal: &Path, apply_log_end: Option<u64>) -> io::Result<Vec<PathPreimage>> {
+    if !preimage_journal_is_complete(journal) {
+        return Err(invalid(
+            "STAGE_INCOMPLETE: missing or invalid journal initialization",
+        ));
     }
-    Ok(())
+    open(&journal.join("entries"), true)?;
+    if crate::core::compact_preimages(journal)? {
+        use crate::preimage_log::PreimageLog;
+        let log = journal.join(crate::core::PREIMAGE_LOG_NAME);
+        if let Some(end) = apply_log_end {
+            PreimageLog::recover_apply(&log, end)
+        } else {
+            PreimageLog::read_complete(&log)
+        }
+    } else if apply_log_end.is_some() {
+        Err(invalid("missing compact apply log"))
+    } else {
+        crate::core::read_journal(journal)
+    }
 }
 
 /// Persist all observations before an explicit workload fsync or snapshot.
@@ -314,12 +411,23 @@ pub fn sync_journal(journal: &Path) -> io::Result<()> {
     if recording(journal)? == StageRecording::Off {
         return require_no_observations(journal);
     }
-    validate_journal(journal)?;
-    sync_tree(journal, &mut HashSet::new())
+    drain(journal).map(drop)
 }
 
-/// Journal first, upper contents and namespace second, acknowledgement last.
-/// On failure no new seal is published. Call only with all writers stopped.
+pub(crate) fn drain(journal: &Path) -> io::Result<Workspace> {
+    let workspace = match read_snapshot(journal)? {
+        Some((workspace, None)) => workspace,
+        Some((_, Some(_))) => return Err(invalid("resume the sealed workspace before writing")),
+        None => Workspace::recorded(validate_journal(journal, None)?),
+    };
+    sync_tree(journal, &mut HashSet::new())?;
+    Ok(workspace)
+}
+
+/// Sync the journal and upper, then atomically seal a new ChangeSet generation.
+/// The seal fixes classification, payload fingerprints and hardlink membership.
+/// Call only with all writers stopped. A generation with apply decisions must
+/// first be resumed under the exclusive lease. On failure check the seal before retrying.
 /// `PVISOR_STAGE_SYNC_WORKERS=2|4|8` opts into bounded parallel upper-file
 /// drains; unset or `1` retains serial traversal. Other values are errors.
 /// Parallel drains join before bottom-up directory sync and seal publication.
@@ -356,20 +464,69 @@ fn seal_with_upper(
     sync_upper: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     require_persistent(journal)?;
-    if !managed(journal)? {
-        return Ok(());
-    }
-    if !preimage_journal_is_complete(journal) {
-        return Err(invalid("stage journal initialization is incomplete"));
-    }
-    sync_journal(journal)?;
+    let _writer = lock_writer(journal)?;
+    crate::apply::workspace::require_unbound(journal)?;
+    let mut workspace = drain(journal)?;
     open(upper, true)?;
     sync_upper(upper)?;
     if let Some(parent) = upper.parent() {
         open(parent, true)?.sync_all()?;
     }
-    Persistence::atomic_write(&journal.join(SEAL), SEALED, 0o600).map_err(io::Error::other)?;
-    Ok(())
+    let set = ChangeSet::capture(upper, &mut workspace).map_err(io::Error::other)?;
+    if workspace.is_snapshot() {
+        return write_snapshot(journal, &workspace, Some(&set));
+    }
+    Persistence::atomic_write(&journal.join(SEAL), &seal_bytes(&set)?, 0o600)
+        .map_err(io::Error::other)
+}
+
+fn seal_bytes(set: &impl serde::Serialize) -> io::Result<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let body = serde_json::to_vec(set).map_err(io::Error::other)?;
+    let mut seal = Vec::with_capacity(SEALED.len() + 32 + body.len());
+    seal.extend_from_slice(SEALED);
+    seal.extend_from_slice(&Sha256::digest(&body));
+    seal.extend_from_slice(&body);
+    Ok(seal)
+}
+
+// Only the enclosing directory is published. Order each private file before
+// the final directory sync, including the seal.
+pub(crate) fn seed(
+    journal: &Path,
+    policy: StageDurability,
+    mut set: ChangeSet,
+    workspace: Workspace,
+) -> io::Result<()> {
+    set.detach(&workspace)?;
+    write_private(
+        &journal.join(POLICY),
+        policy_bytes(policy, StageRecording::On),
+    )?;
+    #[cfg(test)]
+    crate::apply::crash_process::interrupt("journal-building");
+    if workspace.is_snapshot() {
+        workspace.share_index(journal)?;
+        write_private(
+            &journal.join(SNAPSHOT),
+            &seal_bytes(&(workspace, Some(set)))?,
+        )?;
+    } else {
+        crate::core::seed_preimages(journal, workspace.into_observations())?;
+        write_private(&journal.join(SEAL), &seal_bytes(&set)?)?;
+    }
+    File::open(journal)?.sync_all()
+}
+
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    crate::sys::order_before_publish(&file)
 }
 
 struct UpperEntry {
@@ -518,7 +675,7 @@ mod tests {
         core.sync_preimages().unwrap();
         drop(core);
         let journal = temp.path().join("preimages");
-        assert!(admits_writes(&journal).unwrap());
+        assert!(admits_writes(&journal, StageDurability::Ephemeral).unwrap());
         assert!(require_sealed(&journal).is_err());
         // A durable seal must fail before invoking the upper sync callback.
         let error = seal_with_upper(record.upper.path(), &journal, |_| {
@@ -541,7 +698,7 @@ mod tests {
             fs::read(journal.join(VOLATILE)).unwrap(),
             COMPLETED_VOLATILE
         );
-        assert!(!admits_writes(&journal).unwrap());
+        assert!(!admits_writes(&journal, StageDurability::Ephemeral).unwrap());
         assert!(
             apply_overlay(&mut record)
                 .unwrap_err()
@@ -606,7 +763,7 @@ mod tests {
         fs::write(&outside, b"untouched").unwrap();
         std::os::unix::fs::symlink(&outside, journal.join(VOLATILE)).unwrap();
         assert!(complete(record.upper.path(), &journal).is_err());
-        assert!(admits_writes(&journal).is_err());
+        assert!(admits_writes(&journal, StageDurability::Ephemeral).is_err());
         assert_eq!(fs::read(outside).unwrap(), b"untouched");
     }
 
@@ -624,7 +781,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         fs::create_dir(temp.path().join("entries")).unwrap();
         assert!(begin(temp.path(), StageDurability::Ephemeral).is_err());
-        assert_eq!(policy(temp.path()).unwrap(), StageDurability::Strict);
+        assert!(policy(temp.path()).is_err());
     }
 
     #[rstest::rstest]
@@ -752,7 +909,7 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(!journal.join(SEAL).exists());
-        assert!(begin(&journal, StageDurability::Checkpoint).is_err());
+        assert!(resume(&journal, StageDurability::Checkpoint, StageRecording::On).is_err());
     }
 
     #[rstest::rstest]
@@ -873,7 +1030,7 @@ mod tests {
         fs::write(core.copy_up(Path::new("value")).unwrap(), b"staged").unwrap();
         drop(core);
         let journal = temp.path().join("preimages");
-        assert!(begin(&journal, StageDurability::Checkpoint).is_err());
+        assert!(resume(&journal, StageDurability::Checkpoint, StageRecording::On).is_err());
         seal(record.upper.path(), &journal).unwrap();
         let reopened = OverlayCore::open_existing(
             vec![record.target.clone()],
@@ -891,9 +1048,9 @@ mod tests {
             Some(libc::EROFS)
         );
         drop(reopened);
-        assert!(begin(&journal, StageDurability::Strict).is_err());
+        assert!(resume(&journal, StageDurability::Strict, StageRecording::On).is_err());
         require_sealed(&journal).unwrap();
-        begin(&journal, StageDurability::Checkpoint).unwrap();
+        resume(&journal, StageDurability::Checkpoint, StageRecording::On).unwrap();
         assert!(!journal.join(SEAL).exists());
         assert!(require_sealed(&journal).is_err());
     }
@@ -918,7 +1075,7 @@ mod tests {
             assert!(seal(record.upper.path(), &journal).is_err());
             assert_eq!(fs::read(log).unwrap(), before);
             assert!(!journal.join(SEAL).exists());
-            assert!(begin(&journal, StageDurability::Checkpoint).is_err());
+            assert!(resume(&journal, StageDurability::Checkpoint, StageRecording::On).is_err());
         }
     }
 
@@ -938,20 +1095,51 @@ mod tests {
         fs::remove_file(journal.join(SEAL)).unwrap();
         std::os::unix::fs::symlink(temp.path().join("outside"), journal.join(SEAL)).unwrap();
         assert!(require_sealed(&journal).is_err());
-        assert!(begin(&journal, StageDurability::Checkpoint).is_err());
+        assert!(resume(&journal, StageDurability::Checkpoint, StageRecording::On).is_err());
         fs::write(journal.join(POLICY), b"unknown version").unwrap();
         assert!(policy(&journal).is_err());
     }
 
-    #[test]
-    fn legacy_stages_keep_the_strict_contract_without_new_completion_requirements() {
+    #[rstest::rstest]
+    fn lost_stage_metadata_cannot_authorize_deletion(
+        #[values(StageDurability::Checkpoint, StageDurability::Strict)] durability: StageDurability,
+        #[values(true, false)] lose_directory: bool,
+    ) {
         let temp = tempfile::tempdir().unwrap();
-        assert_eq!(policy(temp.path()).unwrap(), StageDurability::Strict);
-        require_sealed(temp.path()).unwrap();
-        assert!(!temp.path().join(POLICY).exists());
-        fs::create_dir(temp.path().join("entries")).unwrap();
-        begin(temp.path(), StageDurability::Checkpoint).unwrap();
-        assert_eq!(policy(temp.path()).unwrap(), StageDurability::Strict);
-        assert!(!temp.path().join(POLICY).exists());
+        let (core, mut record) = fixture(temp.path(), durability);
+        core.remove(Path::new("value"), false).unwrap();
+        drop(core);
+        let journal = temp.path().join("preimages");
+        complete(record.upper.path(), &journal).unwrap();
+        let target = record.target.join("value");
+        fs::write(&target, b"external").unwrap();
+        let missing = if lose_directory {
+            journal.clone()
+        } else {
+            journal.join(POLICY)
+        };
+        fs::rename(missing, temp.path().join("aside")).unwrap();
+        assert!(require_sealed(&journal).is_err());
+        assert!(apply_overlay(&mut record).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"external");
+        assert!(resume(&journal, durability, StageRecording::On).is_err());
+        assert_eq!(journal.exists(), !lose_directory);
+    }
+
+    #[test]
+    fn absent_or_uninitialized_journal_never_authorizes_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let journal = temp.path().join("custom-journal");
+        for _ in 0..2 {
+            assert!(policy(&journal).is_err());
+            assert!(recording(&journal).is_err());
+            assert!(require_persistent(&journal).is_err());
+            assert!(require_sealed(&journal).is_err());
+            assert!(seal(temp.path(), &journal).is_err());
+            assert!(resume(&journal, StageDurability::Strict, StageRecording::On).is_err());
+            assert!(!journal.join(POLICY).exists());
+            fs::create_dir_all(journal.join("entries")).unwrap();
+        }
+        assert!(resume(&journal, StageDurability::Checkpoint, StageRecording::On).is_err());
     }
 }

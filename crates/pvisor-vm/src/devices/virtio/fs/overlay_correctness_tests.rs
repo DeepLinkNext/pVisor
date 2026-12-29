@@ -31,6 +31,263 @@ fn correctness_read(fs: &OverlayFs, ctx: Context, inode: u64, handle: u64) -> Ve
     out.bytes
 }
 
+enum DeltaMutation {
+    Rename,
+    Truncate,
+    HardLink,
+    Unlink,
+    Fragment,
+    BridgeFailure,
+    ColdSnapshot,
+    Grow,
+}
+
+#[rstest::rstest]
+#[case::rename_and_retry(DeltaMutation::Rename)]
+#[case::truncate_and_extend(DeltaMutation::Truncate)]
+#[case::link_promotes(DeltaMutation::HardLink)]
+#[case::open_unlinked(DeltaMutation::Unlink)]
+#[case::fragment_merges_one_gap(DeltaMutation::Fragment)]
+#[case::bridge_failure_keeps_guest_write(DeltaMutation::BridgeFailure)]
+#[case::snapshot_finishes_unopened_delta(DeltaMutation::ColdSnapshot)]
+#[case::sparse_growth(DeltaMutation::Grow)]
+fn image_delta_survives_reopen_and_mutation(#[case] mutation: DeltaMutation) {
+    use pvisor_overlay_core::backend::{BackendAttachment, FileAttr, FileType, ReadOnlyBackend};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    struct Image {
+        root: PathBuf,
+        fail: AtomicBool,
+        reads: AtomicU64,
+    }
+    impl ReadOnlyBackend for Image {
+        fn delta_revision(&self) -> io::Result<Option<String>> {
+            Ok(Some("immutable-test-image".into()))
+        }
+        fn prepare_metadata(&self, relative: &Path) -> io::Result<()> {
+            std::fs::symlink_metadata(self.root.join(relative)).map(|_| ())
+        }
+        fn prepare_directory(&self, relative: &Path) -> io::Result<()> {
+            self.prepare_metadata(relative)
+        }
+        fn attributes(&self, relative: &Path) -> io::Result<FileAttr> {
+            let metadata = std::fs::symlink_metadata(self.root.join(relative))?;
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+            Ok(FileAttr {
+                ino: metadata.ino(),
+                size: metadata.len(),
+                blocks: metadata.len().div_ceil(512),
+                atime: time,
+                mtime: time,
+                ctime: time,
+                crtime: time,
+                kind: if metadata.is_dir() {
+                    FileType::Directory
+                } else {
+                    FileType::RegularFile
+                },
+                perm: 0o755,
+                uid: 0,
+                gid: 0,
+                nlink: 1,
+                rdev: 0,
+                blksize: 4096,
+                flags: 0,
+            })
+        }
+        fn read_at(&self, relative: &Path, offset: u64, size: u32) -> io::Result<Vec<u8>> {
+            assert_eq!(relative, Path::new("file"));
+            assert!(offset + u64::from(size) <= 1 << 20);
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            self.reads.fetch_add(size.into(), Ordering::Relaxed);
+            Ok(vec![42; size as usize])
+        }
+        fn materialize_file(&self, _: &Path) -> io::Result<()> {
+            panic!("unexpected full copy")
+        }
+        fn materialize_tree(&self, _: &Path) -> io::Result<()> {
+            panic!("unexpected tree copy")
+        }
+    }
+    let tmp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+    let lower = tmp.path().join("lower");
+    std::fs::create_dir(&lower).unwrap();
+    std::fs::File::create(lower.join("file"))
+        .unwrap()
+        .set_len(1 << 20)
+        .unwrap();
+    let image = Arc::new(Image {
+        root: lower.clone(),
+        fail: AtomicBool::new(false),
+        reads: AtomicU64::new(0),
+    });
+    let _owner = BackendAttachment::new_stable_namespace(&lower, image.clone()).unwrap();
+    let mut config = parent_cache_config(tmp.path());
+    config.work_dir = Some(tmp.path().join("work").to_string_lossy().into_owned());
+    config.excluded_paths.clear();
+    config.access_policy = Default::default();
+    let open_root = |percent| {
+        OverlayFs::build_with_settings(
+            config.clone(),
+            Arc::new(InodeAllocator::new()),
+            false,
+            None,
+            false,
+            Some(percent),
+        )
+        .unwrap()
+    };
+    let mut fs = open_root(50);
+    fs.configure_prepared_copy_up(true);
+    assert!(fs.core.image_delta_enabled());
+    assert!(!fs.prepared_copy_up_enabled);
+    fs.init(FsOptions::empty()).unwrap();
+    let ctx = root_context();
+    let entry = fs.lookup(ctx, fuse::ROOT_ID, c"file").unwrap();
+    let id = entry.inode;
+    let h = fs.open(ctx, id, false, 2).unwrap().0.unwrap();
+    let write = |at, bytes: Vec<u8>| {
+        let len = bytes.len();
+        assert_eq!(
+            fs.write(
+                ctx,
+                id,
+                h,
+                WriteReader(io::Cursor::new(bytes)),
+                len as u32,
+                at,
+                None,
+                false,
+                false,
+                2
+            )
+            .unwrap(),
+            len
+        );
+    };
+    write(1, vec![3, 4]);
+    fs.fsync(ctx, id, true, h).unwrap();
+    assert_eq!(image.reads.load(Ordering::Relaxed), 0);
+    let r = fs.open(ctx, id, false, 0).unwrap().0.unwrap();
+    assert_eq!(&correctness_read(&fs, ctx, id, r)[..5], &[42, 3, 4, 42, 42]);
+    assert!(fs
+        .setxattr(ctx, id, c"user.pvisor.image_delta_v1", b"forged", 0)
+        .is_err());
+    image.reads.store(0, Ordering::Relaxed);
+    match mutation {
+        DeltaMutation::HardLink => {
+            fs.link(ctx, id, fuse::ROOT_ID, c"alias").unwrap();
+            assert_eq!(image.reads.load(Ordering::Relaxed), (1 << 20) - 2);
+            write(3, vec![5]);
+            assert_eq!(
+                &std::fs::read(tmp.path().join("upper/alias")).unwrap()[..5],
+                &[42, 3, 4, 5, 42]
+            );
+        }
+        DeltaMutation::Unlink => {
+            fs.unlink(ctx, fuse::ROOT_ID, c"file").unwrap();
+            write(3, vec![5]);
+            assert_eq!(&correctness_read(&fs, ctx, id, r)[..5], &[42, 3, 4, 5, 42]);
+            assert!(!tmp.path().join("upper/file").exists());
+        }
+        DeltaMutation::ColdSnapshot => {}
+        DeltaMutation::Fragment | DeltaMutation::BridgeFailure => {
+            for i in 1..30 {
+                write(i * 8, vec![1]);
+            }
+            assert_eq!(image.reads.load(Ordering::Relaxed), 0);
+            let fail = matches!(mutation, DeltaMutation::BridgeFailure);
+            image.fail.store(fail, Ordering::Relaxed);
+            write(30 * 8, vec![1]);
+            assert_eq!(
+                image.reads.load(Ordering::Relaxed),
+                if fail { 0 } else { 5 }
+            );
+            image.fail.store(false, Ordering::Relaxed);
+            let bytes = correctness_read(&fs, ctx, id, r);
+            assert_eq!(&bytes[..9], &[42, 3, 4, 42, 42, 42, 42, 42, 1]);
+            assert_eq!(bytes[240], 1);
+        }
+        DeltaMutation::Grow => {
+            write((1 << 20) + 3, vec![7; 1 << 19]);
+            assert_eq!(image.reads.load(Ordering::Relaxed), 0);
+            let mut out = ReadWriter {
+                gate: None,
+                bytes: Vec::new(),
+            };
+            fs.read(ctx, id, r, &mut out, 6, (1 << 20) - 1, None, 0)
+                .unwrap();
+            assert_eq!(out.bytes, [42, 0, 0, 0, 7, 7]);
+        }
+        DeltaMutation::Truncate => {
+            let mut attr = entry.attr;
+            attr.st_size = 4;
+            fs.setattr(ctx, id, attr, Some(h), SetattrValid::SIZE)
+                .unwrap();
+            attr.st_size = 8;
+            fs.setattr(ctx, id, attr, None, SetattrValid::SIZE).unwrap();
+            assert_eq!(
+                correctness_read(&fs, ctx, id, r),
+                [42, 3, 4, 42, 0, 0, 0, 0]
+            );
+            fs.core.finish_image_deltas().unwrap();
+            assert_eq!(
+                std::fs::read(tmp.path().join("upper/file")).unwrap(),
+                [42, 3, 4, 42, 0, 0, 0, 0]
+            );
+        }
+        DeltaMutation::Rename => {
+            fs.rename(ctx, fuse::ROOT_ID, c"file", fuse::ROOT_ID, c"renamed", 0)
+                .unwrap();
+            image.fail.store(true, Ordering::Relaxed);
+            write(0, vec![7; 1 << 19]);
+            assert_eq!(correctness_read(&fs, ctx, id, r), vec![7; 4096]);
+            assert!(fs.core.finish_image_deltas().is_err());
+            image.fail.store(false, Ordering::Relaxed);
+            image.reads.store(0, Ordering::Relaxed);
+            write(0, vec![9]);
+            assert_eq!(image.reads.load(Ordering::Relaxed), 1 << 19);
+            let raw = std::fs::read(tmp.path().join("upper/renamed")).unwrap();
+            assert_eq!(raw[0], 9);
+            assert!(raw[1..1 << 19].iter().all(|&v| v == 7));
+            assert_eq!(raw[1 << 19..], vec![42; 1 << 19]);
+        }
+    }
+    fs.release(ctx, id, 0, r, false, false, None).unwrap();
+    fs.release(ctx, id, 2, h, false, false, None).unwrap();
+    drop(fs);
+    image.reads.store(0, Ordering::Relaxed);
+    match mutation {
+        DeltaMutation::Fragment | DeltaMutation::BridgeFailure => {
+            let cold = open_root(0);
+            cold.init(FsOptions::empty()).unwrap();
+            let id = cold.lookup(ctx, fuse::ROOT_ID, c"file").unwrap().inode;
+            let h = cold.open(ctx, id, false, 0).unwrap().0.unwrap();
+            assert_eq!(image.reads.load(Ordering::Relaxed), 0);
+            let bytes = correctness_read(&cold, ctx, id, h);
+            assert_eq!(&bytes[..9], &[42, 3, 4, 42, 42, 42, 42, 42, 1]);
+            assert_eq!(bytes[240], 1);
+            let copied = if matches!(mutation, DeltaMutation::Fragment) {
+                5
+            } else {
+                0
+            };
+            assert_eq!(image.reads.load(Ordering::Relaxed), 4096 - 32 - copied);
+            cold.release(ctx, id, 0, h, false, false, None).unwrap();
+        }
+        DeltaMutation::ColdSnapshot => {
+            let cold = open_root(50);
+            assert_eq!(image.reads.load(Ordering::Relaxed), 0);
+            cold.core.finish_image_deltas().unwrap();
+            assert_eq!(image.reads.load(Ordering::Relaxed), (1 << 20) - 2);
+            let raw = std::fs::read(tmp.path().join("upper/file")).unwrap();
+            assert_eq!(&raw[..5], &[42, 3, 4, 42, 42]);
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn linux_append_open_preserves_lower_bytes_and_only_truncate_skips_copying() {
     for extra in [bindings::LINUX_O_APPEND, bindings::LINUX_O_TRUNC] {

@@ -2,14 +2,14 @@
 //! Import reuses existing digests. Lookup never opens the source file. This is
 //! not a mutable-file cache: callers retain the baseline lease and prohibit all
 //! external writers for the entire Core lifetime.
-use crate::OverlayCore;
+use crate::{OverlayCore, PathFingerprint, metadata_index::MetadataIndex};
 use sha2::{Digest, Sha256};
 use std::{
     fs::OpenOptions,
     io::{self, Read},
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 const MAGIC: &[u8] = b"pvisor.base-content/1\n";
 const WIDTH: usize = 64;
@@ -17,7 +17,7 @@ const LIMIT: usize = 64 * 1024 * 1024;
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn decode(hex: &str) -> io::Result<[u8; 32]> {
+pub(crate) fn decode(hex: &str) -> io::Result<[u8; 32]> {
     if hex.len() != 64 {
         return Err(invalid("invalid content digest"));
     }
@@ -74,10 +74,16 @@ pub fn encode_content_index<'a>(
     Ok(bytes)
 }
 #[derive(Debug)]
+enum Records {
+    Files(Vec<u8>),
+    Workspace(Arc<MetadataIndex>),
+}
+
+#[derive(Debug)]
 pub(crate) struct ContentIndex {
     path: PathBuf,
     digest: [u8; 32],
-    records: Mutex<Option<Vec<u8>>>,
+    records: Mutex<Option<Arc<Records>>>,
 }
 impl ContentIndex {
     pub fn new(path: PathBuf, digest: &str) -> io::Result<Self> {
@@ -89,7 +95,7 @@ impl ContentIndex {
     }
     #[cfg(test)]
     fn lookup(&self, path: &Path) -> io::Result<String> {
-        self.lookup_present(path)?
+        self.lookup_present(None, path)?
             .ok_or_else(|| invalid("immutable baseline file missing from content index"))
     }
 
@@ -99,83 +105,161 @@ impl ContentIndex {
         path: &Path,
         metadata: &std::fs::Metadata,
     ) -> io::Result<String> {
-        use std::os::unix::fs::{DirEntryExt, MetadataExt};
-        if let Some(digest) = self.lookup_present(path)? {
+        if let Some(digest) = self.lookup_present(Some(root), path)? {
             return Ok(digest);
         }
-        // Native case/Unicode aliases may resolve to a valid imported inode
-        // whose name bytes differ from the request. Resolve only missing keys;
-        // never hash source contents or substitute an unverified digest.
-        let components = path.components().collect::<Vec<_>>();
-        let mut actual = PathBuf::new();
-        for (position, component) in components.iter().enumerate() {
-            let std::path::Component::Normal(name) = component else {
-                return Err(invalid("invalid content index path"));
-            };
-            let observed;
-            let expected = if position + 1 == components.len() {
-                metadata
-            } else {
-                observed = std::fs::symlink_metadata(root.join(&actual).join(name))?;
-                &observed
-            };
-            let mut selected = None;
-            for entry in std::fs::read_dir(root.join(&actual))? {
-                let entry = entry?;
-                if entry.ino() == expected.ino() {
-                    let current = std::fs::symlink_metadata(entry.path())?;
-                    if current.dev() == expected.dev() && current.ino() == expected.ino() {
-                        selected = Some(entry.file_name());
-                        break;
-                    }
-                }
-            }
-            actual.push(selected.ok_or_else(|| invalid("immutable baseline alias disappeared"))?);
-        }
-        self.lookup_present(&actual)?
+        let actual = actual_path(root, path, metadata)?;
+        self.lookup_present(Some(root), &actual)?
             .ok_or_else(|| invalid("immutable baseline file missing from content index"))
     }
 
-    fn lookup_present(&self, path: &Path) -> io::Result<Option<String>> {
-        let mut cache = self
+    pub(crate) fn metadata(&self, root: &Path) -> io::Result<Option<Arc<MetadataIndex>>> {
+        match self.read()?.as_ref() {
+            Records::Workspace(index) => {
+                index.check(root)?;
+                Ok(Some(index.clone()))
+            }
+            Records::Files(_) => Ok(None),
+        }
+    }
+
+    fn read(&self) -> io::Result<Arc<Records>> {
+        let mut slot = self
             .records
             .lock()
             .map_err(|_| io::Error::other("content index lock poisoned"))?;
-        if cache.is_none() {
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&self.path)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() || metadata.len() > LIMIT as u64 {
-                return Err(invalid("content index must be a regular file"));
-            }
-            let mut bytes = Vec::new();
-            file.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
-            if bytes.len() > LIMIT
-                || !bytes.starts_with(MAGIC)
-                || !(bytes.len() - MAGIC.len()).is_multiple_of(WIDTH)
-                || Sha256::digest(&bytes).as_slice() != self.digest
-            {
-                return Err(invalid("content index integrity mismatch"));
-            }
-            let records = bytes[MAGIC.len()..].as_chunks::<WIDTH>().0;
-            if records.windows(2).any(|r| r[0][..32] >= r[1][..32]) {
-                return Err(invalid("content index ordering mismatch"));
-            }
-            *cache = Some(bytes);
+        if let Some(known) = &*slot {
+            return Ok(known.clone());
         }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(invalid("content index must be a regular file"));
+        }
+        let records = load(file, meta, self.digest)?;
+        *slot = Some(records.clone());
+        Ok(records)
+    }
+
+    fn lookup_present(&self, root: Option<&Path>, path: &Path) -> io::Result<Option<String>> {
+        let records = self.read()?;
+        let bytes = match records.as_ref() {
+            Records::Workspace(index) => {
+                if let Some(root) = root {
+                    index.check(root)?;
+                }
+                return Ok(match index.get(path.as_os_str().as_bytes()) {
+                    Some(PathFingerprint::File { sha256, .. }) => Some(sha256.clone()),
+                    _ => None,
+                });
+            }
+            Records::Files(bytes) => bytes,
+        };
         let key = Sha256::digest(path.as_os_str().as_bytes());
-        let records = cache
-            .as_ref()
-            .ok_or_else(|| invalid("content index not loaded"))?;
-        let records = records[MAGIC.len()..].as_chunks::<WIDTH>().0;
+        let records = bytes[MAGIC.len()..].as_chunks::<WIDTH>().0;
         let Ok(index) = records.binary_search_by(|r| r[..32].cmp(key.as_slice())) else {
             return Ok(None);
         };
         Ok(Some(super::core::hex_digest(&records[index][32..])))
     }
 }
+
+// Keep one verified generation warm across short-lived review and apply handles.
+fn load(
+    file: std::fs::File,
+    meta: std::fs::Metadata,
+    digest: [u8; 32],
+) -> io::Result<Arc<Records>> {
+    use std::os::unix::fs::MetadataExt;
+    type Version = ([u8; 32], u64, u64, u64, i64, i64, i64, i64);
+    static LAST: Mutex<Option<(Version, Arc<Records>)>> = Mutex::new(None);
+    let version = (
+        digest,
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+    );
+    if let Some((key, index)) = LAST.lock().as_deref().ok().and_then(|v| v.as_ref())
+        && *key == version
+    {
+        return Ok(index.clone());
+    }
+    use crate::metadata_index::MAX_BYTES;
+    if meta.len() > MAX_BYTES {
+        return Err(invalid("workspace index exceeds limit"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != meta.len() || Sha256::digest(&bytes).as_slice() != digest {
+        return Err(invalid("content index integrity mismatch"));
+    }
+    let Some(body) = bytes.strip_prefix(MAGIC) else {
+        let index = Arc::new(Records::Workspace(Arc::new(MetadataIndex::decode(&bytes)?)));
+        if bytes.len() <= LIMIT
+            && let Ok(mut last) = LAST.lock()
+        {
+            *last = Some((version, index.clone()));
+        }
+        return Ok(index);
+    };
+    if bytes.len() > LIMIT
+        || !body.len().is_multiple_of(WIDTH)
+        || body
+            .as_chunks::<WIDTH>()
+            .0
+            .windows(2)
+            .any(|r| r[0][..32] >= r[1][..32])
+    {
+        return Err(invalid("content index ordering mismatch"));
+    }
+    Ok(Arc::new(Records::Files(bytes)))
+}
+
+pub(crate) fn actual_path(
+    root: &Path,
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+    // Native case/Unicode aliases may resolve to a valid imported inode
+    // whose name bytes differ from the request. Resolve only missing keys;
+    // never hash source contents or substitute an unverified digest.
+    let components = path.components().collect::<Vec<_>>();
+    let mut actual = PathBuf::new();
+    for (position, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(invalid("invalid content index path"));
+        };
+        let observed;
+        let expected = if position + 1 == components.len() {
+            metadata
+        } else {
+            observed = std::fs::symlink_metadata(root.join(&actual).join(name))?;
+            &observed
+        };
+        let mut selected = None;
+        for entry in std::fs::read_dir(root.join(&actual))? {
+            let entry = entry?;
+            if entry.ino() == expected.ino() {
+                let current = std::fs::symlink_metadata(entry.path())?;
+                if current.dev() == expected.dev() && current.ino() == expected.ino() {
+                    selected = Some(entry.file_name());
+                    break;
+                }
+            }
+        }
+        actual.push(selected.ok_or_else(|| invalid("immutable baseline alias disappeared"))?);
+    }
+    Ok(actual)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

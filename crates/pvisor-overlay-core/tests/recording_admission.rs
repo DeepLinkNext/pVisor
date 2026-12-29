@@ -45,7 +45,7 @@ impl Mode {
 #[derive(Clone, Copy, Debug)]
 enum Policy {
     NoJournal,
-    Unmanaged,
+    ImplicitStrict,
     Checkpoint,
     Strict,
     Ephemeral,
@@ -56,7 +56,7 @@ impl Policy {
     fn expected(self) -> Option<(StageDurability, StageRecording, Option<&'static [u8]>)> {
         Some(match self {
             Self::NoJournal => return None,
-            Self::Unmanaged => (StageDurability::Strict, StageRecording::On, None),
+            Self::ImplicitStrict => (StageDurability::Strict, StageRecording::On, None),
             Self::Checkpoint => (
                 StageDurability::Checkpoint,
                 StageRecording::On,
@@ -132,7 +132,10 @@ fn assert_recording(mode: Mode, policy: Policy, with_work: bool, payload: &[u8])
                     marker
                 );
             } else {
-                assert!(!journal_path.join("durability-v1").exists());
+                assert_eq!(
+                    fs::read(journal_path.join("durability-v1")).unwrap(),
+                    b"pvisor.stage.strict/1\n"
+                );
             }
             if recording == StageRecording::Off {
                 for name in ["entries", "log-v2", "complete-v1"] {
@@ -152,7 +155,7 @@ fn assert_recording(mode: Mode, policy: Policy, with_work: bool, payload: &[u8])
 
 #[rstest::rstest]
 #[case::no_journal(Policy::NoJournal)]
-#[case::unmanaged(Policy::Unmanaged)]
+#[case::implicit_strict(Policy::ImplicitStrict)]
 #[case::checkpoint(Policy::Checkpoint)]
 #[case::strict(Policy::Strict)]
 #[case::ephemeral(Policy::Ephemeral)]
@@ -170,7 +173,7 @@ proptest! {
     fn generated_recording_admission_preserves_bytes_and_first_observations(
         mode in prop::sample::select(vec![Mode::Legacy, Mode::Compact, Mode::Existing]),
         policy in prop::sample::select(vec![
-            Policy::NoJournal, Policy::Unmanaged, Policy::Checkpoint,
+            Policy::NoJournal, Policy::ImplicitStrict, Policy::Checkpoint,
             Policy::Strict, Policy::Ephemeral, Policy::Unrecorded,
         ]),
         with_work in any::<bool>(),
@@ -269,4 +272,37 @@ fn invalid_recording_admission_precedes_backing_creation_and_preserves_metadata(
     let metadata = fs::symlink_metadata(&journal).unwrap();
     assert_eq!((metadata.ino(), metadata.mode()), identity);
     assert_eq!(fs::read(lower.join("file")).unwrap(), b"original");
+}
+
+#[rstest::rstest]
+fn reopening_never_invents_observations_for_existing_changes(
+    #[values(Mode::Legacy, Mode::Compact, Mode::Existing)] mode: Mode,
+    #[values("journal", "entries", "complete-v1", "corrupt")] fault: &str,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let lower = temp.path().join("lower");
+    let upper = temp.path().join("upper");
+    let journal = temp.path().join("journal");
+    fs::create_dir(&lower).unwrap();
+    let core = Mode::Legacy
+        .build(&lower, &upper, None, Some(&journal))
+        .unwrap();
+    core.create_file(Path::new("change"), 0o600, libc::O_WRONLY)
+        .unwrap();
+    drop(core);
+    stage::seal(&upper, &journal).unwrap();
+    match fault {
+        "journal" => fs::rename(&journal, temp.path().join("aside")).unwrap(),
+        "corrupt" => fs::write(journal.join("complete-v1"), b"invalid").unwrap(),
+        name => fs::rename(journal.join(name), temp.path().join("aside")).unwrap(),
+    }
+    let before = journal.exists().then(|| journal_inventory(&journal));
+    assert!(mode.build(&lower, &upper, None, Some(&journal)).is_err());
+    assert!(stage::resume(&journal, StageDurability::Strict, StageRecording::On).is_err());
+    assert_eq!(
+        journal.exists().then(|| journal_inventory(&journal)),
+        before
+    );
+    assert!(upper.join("change").is_file());
+    assert!(!lower.join("change").exists());
 }

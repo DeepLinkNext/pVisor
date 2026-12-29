@@ -9,6 +9,7 @@ exports and private temporary backing, without FUSE mounts or VMs.
 | --- | --- | --- |
 | Namespace operations, errors and reopen | `namespace_recovery.rs` | Disposable native filesystem plus first-touch fingerprints |
 | Selective apply, conflicts, recovery and drop | `selective_lifecycle.rs` | Independent expected tree, candidate set and durable ledger |
+| Immutable baseline and seal | `read_conflicts.rs` | Shared index and ledger references, native aliases, rebased checkpoint directories, index corruption, mixed storage and root replacement |
 | Content receipt encoding | `content_receipts.rs` | Input inventory and encoding invariants |
 | Checked lookup and policy | `checked_backing_lookup.rs`, `protected_trees.rs`, `read_conflicts.rs` | Returned errors, unchanged backing and retained observations |
 | Copy-up ownership | `prepared_copy_up.rs`, `direct_copy.rs`, `copied_hard_link_metadata.rs` | Bytes, inode sharing, cancellation and source validation |

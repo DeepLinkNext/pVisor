@@ -148,6 +148,56 @@ Private fault tests cover missing/lower/upper/hidden targets, lower/upper source
 reopen, unchanged lower bytes and explicit successful retry. Protocol lookup and
 handle ownership remains in adapters; preparing a node acquires neither.
 
+## Incremental image writes
+
+Use `FilesystemService::new_for_image` for an exclusive unjournaled image
+root. A positive percentage admits new deltas. Zero leaves new writes on
+the ordinary path and binds existing deltas at a 100% coverage threshold.
+Only stable backends that
+explicitly bind a revision to the same names and content across reattachment
+qualify. The first non-truncating writable OPEN or CREATE of a visible image
+file can use a sparse upper. Files must be regular, single-linked, at least
+1 MiB and owner-readable/writable without set-ID bits. The initial encoded
+index must fit in 1 KiB. At most 128 pending inodes are retained per owner.
+Ineligible opens use the existing copy or truncate path.
+
+The private `user.pvisor.image_delta_v1` inode xattr identifies the immutable
+revision, original path bytes, size, surviving prefix and ranges still inherited.
+Native holes outside those ranges read as zero. At 32 or more missing ranges,
+a write that adds coverage may copy the shortest interior gap of at most
+512 KiB between two upper extents. Edge ranges and larger gaps stay on the
+image. The optional `bridged` ranges record clean upper bytes, so copying a
+gap never advances the guest coverage threshold. A failed merge keeps the
+published guest write and reads the whole gap from the image. Indexes without
+`bridged` remain readable. Older builds that reject unknown fields cannot
+open bridged indexes. Finish outstanding deltas before downgrading.
+
+The encoded index is limited to 64 KiB and the backing filesystem's xattr
+capacity. If publishing an acknowledged native write's index fails, Core
+attempts to complete the inode before returning success. If that also fails,
+the write reports an error. Monitor `delta_index_fallbacks` for this path.
+
+The root format marker
+`user.pvisor.private_backing=pvisor.image-delta/1` prevents a legacy reader
+from treating placeholders as complete files. Preserve both xattrs. Never
+consume live upper files directly. The image service checks the marker at
+startup and binds each indexed inode on first use under the namespace fence.
+An invalid index or unavailable revision fails access to that file. Unused
+bindings can be evicted on a cold root. If all 128 slots are pinned, binding
+another pending inode returns `EMFILE`. Ordinary native constructors and
+snapshot preparation still complete the tree, including unopened files.
+Read-only and restore-only opens reject a pending format.
+
+Adapters pin the delta by the descriptor's device and inode. Keep that
+reference through the last detached lookup or open handle. Use the adapter's
+namespace and inode fences for size changes and snapshotting. Each delta
+serializes reads, writes and promotion. FSYNC includes index metadata. As with
+native writes, unsynced writes have no crash durability guarantee. Conversion
+writes only inherited ranges in chunks up to 128 KiB, synchronizes the inode
+before removing its index and preserves the inode number. A failed required
+conversion aborts the requesting operation. An opportunistic conversion after
+an indexed write can be retried without losing the acknowledged prefix.
+
 ## Explicit private VM backing metadata (Linux)
 
 `OverlayLayout::with_private_backing()` opts an exclusively owned fresh upper
@@ -225,6 +275,12 @@ controls from native target metadata (including pre-existing destination
 controls); other supported user xattrs remain intact. Failure to remove a private
 control is an error, not permission to leave it on the target. Native
 symlink/special-file and unprivileged ownership limitations are unchanged.
+When a non-root caller owns the physical backing and the guest UID differs,
+publication uses the caller's effective UID and GID. A guest-root file thus
+becomes an ordinary project file. Batch verification and Prepared recovery
+derive the same ownership from the source and caller. Run recovery with the
+same credentials. Source observations and target conflicts still compare
+the original fingerprints, including ownership.
 Malformed identities and non-missing identity-read errors fail review/planning;
 Prepared execution/recovery preflights the upper identities before restoring
 backups or writing any target. This requires exclusive upper ownership, not a
@@ -300,7 +356,10 @@ or upper creation, and never grants authority to a future operation.
 This lower cache never retains merged winners/absence, unavailable parents,
 errors, directory inventories, upper, whiteouts, opaque probes, policy,
 hardlink authorization or read/preimage observations. Every request still walks
-merged prefixes and higher mutable layers.
+merged prefixes and higher mutable layers. A live target still needs a first
+observation even if the caller promises an immutable physical lower. A distinct
+immutable baseline instead supplies fingerprints at checkpoint or seal. Keep
+its lease until all stages and branches referencing it are retired.
 The mutex-protected cache retains at most 4096 entries, clears on capacity, and
 bypasses keys whose root plus relative path exceed 4096 bytes or whose relative
 path exceeds 256 components (bounding parent identity storage too). First misses
@@ -427,9 +486,11 @@ retains it until drop. Competing writable handles/processes, including hardlink
 aliases, get `WouldBlock`. Open replays and validates the log, repairs only an
 incomplete tail and persists the recovered prefix. The owner then uses its
 in-memory index without per-operation file locks, binding checks or external
-tail refresh. Callers must preserve backing bindings; apply/recovery take over
-only after the workload releases its writer. A new owner replays consumption.
-The on-disk format and legacy journal reader remain unchanged.
+tail refresh. Keep backing bindings stable and close the writer before sealing.
+The compact log uses the existing length-checked PVR2 frames with the
+`pvisor.observations/1` header. Each frame carries one first observation.
+Duplicate paths and previous compact log headers fail validation. The separate
+per-path format also supports sealing. A sealed journal rejects writer opens.
 
 Read-only log observers take no writer lock and neither repair nor sync. They
 read a complete prefix, which may be stale; incomplete final frames are ignored,
@@ -539,12 +600,317 @@ recursive materialization, including when the canonical node path is still lower
 Host LOOKUP, path-based
 GETATTR and READDIRPLUS share this result within the request; mutations still
 perform their own validation and publish aliases before returning upper attrs.
-The fresh single-link O_TRUNC path avoids the copy, not baseline hashing.
+The fresh single-link O_TRUNC path skips the copy. Live baselines still require first-touch hashing.
 Baseline capture and content copying are separate: any descriptor-bound fingerprint callback must
 prove baseline/source identity and preserve first-observation publication
 races, composed lowers, remote backing and hardlink ordering.
 
 ## Apply inventory and publication
+
+Every publishable stage owns a `preimages/` directory. Under the stage lease,
+`stage::begin` creates it exclusively. `stage::resume` requires a matching
+persistent policy, a verified baseline and a durable seal before consuming
+that seal. Stop all writers and call `stage::complete` before reuse. Apply
+requires an original state for every selected path, including deletions.
+
+Workspace supplies one path lookup for classification, selection and conflict
+checking. The source depends on the apply baseline at the bottom of the stack.
+
+* A live target or a distinct lower without a stability promise keeps the
+  first observations in a journal. The ChangeSet at `preimages/sealed-v1`
+  binds that journal by digest.
+* A distinct baseline declared `LayerMutability::Immutable` binds the canonical
+  root, device and inode, target path and index reference in a checksummed
+  `preimages/workspace-v1`. Sealing publishes this binding and the ChangeSet
+  atomically. Mixed journals, a changed source or a bad index block use. The
+  source owner must keep the tree and its aliases unchanged. Device and
+  inode checks detect root replacement. In-place edits violate the lease
+  and can leave indexed fingerprints stale.
+
+The immutable writer holds a nonblocking exclusive lock on the existing
+`durability-v1` file. This inode stays stable across manifest rotation.
+A competing writer or persistent seal returns `WouldBlock` until the writer
+drops. Inspection takes no writer lock. The caller still holds the stage
+lease and quiesces all writers before capturing a live checkpoint.
+
+The immutable writer performs no first-touch logging. Import calls
+`encode_workspace_index` with verified regular-file digests and binds the
+result through `OverlayLayout::with_workspace_index`. Each raw name points to
+one inode state. Hardlinks share that state. Binary search resolves exact names
+and prefix ranges enumerate displaced descendants. A miss checks native case
+and normalization aliases against the pinned tree. The owner keeps the index
+and tree available through audit and recovery of all descendants.
+
+Without a complete import, the first quiesced checkpoint or seal builds one
+full index at `preimages/baseline-v1`. A file-only receipt can supply the
+digests. Otherwise this reads every regular inode, including unchanged files.
+Descendants hardlink the read-only index or copy it across devices. A corrupt
+bound index fails closed. The reader verifies the serialized index before
+decoding it in memory. It caches one verified generation up to 64 MiB encoded,
+keyed by digest, file identity, length and change and modification times.
+Larger indexes up to 1 GiB are decoded on each new handle.
+
+An active checkpoint retains path keys and subtree flags for inspection.
+Once sealed, the ChangeSet supplies these directly. `load_preimages` resolves
+the required names, ancestors and displaced subtrees on demand. The ledger
+refers to rows by index digest and position, preserving alias spellings.
+Absences and post-publication directory states have no original row and stay
+inline. The mutable host and proposed upper require separate integrity checks.
+
+Both seals use a `pvisor.stage.changeset/1` header and SHA-256 checksum.
+The ChangeSet fixes a generation ID, raw paths, operations, types, payload
+digests and hardlink membership at completion.
+Review of a sealed inventory reads the manifest and ledger without walking the
+workspace. Preview, execution and Prepared recovery check selected payloads.
+Link groups are bound by their member paths so a checkpoint copy may allocate
+new inodes. The old constant completion marker is rejected. Losing the seal
+blocks publication. Live and ephemeral inventory still inspect the upper.
+
+Only the last batch may be pending. Prepared binds the generation, target and
+upper directory identities, selection, scope and preimages. The ledger records
+where decisions for this ChangeSet start. A newly sealed generation can propose
+a previously accepted path again after writer resume. Sealing a stage with an
+active ledger source is rejected to prevent resurrecting accepted names.
+TargetApplied and Committed subtract whole dependency-closed selections from
+the proposal, including all operations at each selected path. TargetApplied recovery never rewrites the host.
+
+### Immutable workspace and remaining views
+
+The lease protects the stopped upper and workspace metadata. Admission,
+checkpoint and writer reopen verify the seal. Partial acceptance leaves the
+sealed baseline intact. A new edit based on a stale frozen lower can still
+conflict with a previously accepted edit.
+
+Ordinary and project-scoped batches share one state machine. The target scope
+controls validation and publication. The same transitions run on recovery.
+
+| Durable phase | Evidence | Next action |
+|---|---|---|
+| Prepared | Selection, scope, original target, upper and journal identities, selected preimages | Reconcile publication receipts and publish outstanding names |
+| TargetApplied | Confirmed target and affected directory fingerprints | Finish stage metadata and commit without touching host contents |
+| Committed | Accepted paths and effective directory baselines | Retire owned backups |
+
+The ledger checksums the workspace identities, committed decisions, directory
+updates and any in-progress resume. Only commit releases observations for
+accepted paths and collapsed descendants. A remaining child still needs its
+parent's published fingerprint. `load_preimages` derives this effective view
+from the original observations. No tombstone or directory update enters the log.
+
+Partial acceptance leaves the upper intact. Review and recovery select the
+remainder from the ChangeSet and ledger. Treat the raw upper as private backing
+because it can still contain accepted names. Full acceptance retires it after
+the durable Applied decision. Unselected payloads and accepted bytes share the
+original stage's lifetime until resume, full acceptance or discard.
+
+* Read-only inspection after partial acceptance owns a temporary filtered tree
+  for the lifetime of its mount.
+* Exclusive `stage::resume_at` reserves private siblings for the remaining
+  upper and journal. It records both pairs of device/inode identities before
+  building either view. The upper reuses leaf inodes and restores directory
+  metadata bottom-up. The detached seal carries the index reference and
+  effective directory overrides or binds a fresh compact journal.
+  Each exchange syncs its parent before retiring the displaced directory.
+  The detached seal is published last. A retry checks each pair, finishes any
+  interrupted retirement and clears the old projection before consuming the
+  seal. A mismatched identity blocks recovery. This requires stage storage
+  with hardlinks and directory exchange. The two names switch separately
+  under the exclusive stage lease.
+* `ImmutableWorkspace::capture` validates a stopped source or drains a quiesced
+  live source once. Keep the lease and exclude writers through export.
+  `checkpoint` and `branch` share the same writer. It copies only remaining
+  entries and their required parents, preserves internal hardlink groups,
+  carries forward the effective baseline and seals a new generation using
+  verified payload digests. Writable children own private upper inodes.
+  No source ledger or accepted observations travel
+  with the child. The owner publishes the enclosing directory after success
+  and cleans up unpublished outputs on failure.
+
+The workspace freezes the proposal and its conflict evidence. External lowers
+and the apply target remain subject to their original mutability contracts.
+A checkpoint or writable branch still costs a traversal of the remaining
+payload and a private tree. Partial apply defers this cost to readers needing
+a filesystem view.
+
+Compact journals record the confirmed byte boundary in each pending batch.
+Only recovery of that batch can trim an incomplete append beyond the boundary.
+A lost prefix, any extra complete frame or a missing journal blocks recovery.
+Preview and ordinary stage admission remain read-only and require a complete log.
+Raw snapshot restore requires disjoint source and destination trees. Keep
+both paths stable during the copy. A destination symlink is rejected.
+
+### Local storage cost diagnostic
+
+Run `CARGO_PROFILE_RELEASE_LTO=false cargo run --release --locked -p pvisor-overlay-core --example workspace_cost -- 64 4096`
+and repeat with `8 1048576`. The example emits file count, bytes per file
+and microseconds for seal, one acceptance, ten inventory reads, checkpoint,
+branch and writer resume. The last column measures the compact log size change
+in bytes across acceptance. It checks visibility, child write isolation and
+the reopened journal. Each sample uses a fresh compact checkpoint-durability
+stage of added files. Timings exclude fixture creation, VM, mount, CLI,
+runtime metadata publication and subsequent workload operations.
+
+#### Complete immutable workspace index
+
+Run the example with `64 4096 indexed`, `8 1048576 indexed` and
+`8 4096 indexed 512`. Repeat with `snapshot` for an immutable lower without
+an import receipt. The fourth argument sets total file count. All changed
+files are copied up and overwritten. Each run accepts one file, reads the
+remaining inventory ten times, checkpoints, branches and resumes the writer.
+The example checks visibility, isolation and reopened evidence.
+
+The control is the working tree saved immediately before this change. Both
+builds use the same harness with the respective receipt APIs, matching locked
+dependencies and release settings with LTO off. On arm64 macOS 27.0.1 and APFS,
+each configuration ran one warm-up pair and ten alternating measured pairs.
+[Raw results](examples/workspace_index.csv) include warm-up pair zero.
+Times are medians in milliseconds. Stage time sums write, seal, acceptance,
+ten reviews, checkpoint, branch and resume per run before taking the median.
+
+For `indexed`, setup measures encoding, writing and hashing the shared receipt
+given trusted file digests. The control encodes file digests alone. The new
+encoder also reads metadata. Neither measures source import, whole-tree audit,
+VM startup or mounting. For `snapshot`, the first seal includes initial index
+construction. Private bytes sum file lengths under `preimages/` after sealing,
+excluding the shared index. Ledger bytes are measured after resume. Shared bytes
+count one index and exclude the control's separate native inventory, so they
+cannot establish the total footprint of a managed base.
+
+| Mode | Changed / total | Version | Setup | Seal | Stage | Stage + setup | Private B | Ledger B | Shared B |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| indexed | 64/64 × 4 KiB | before | 0.10 | 20.86 | 314.45 | 314.55 | 39786 | 1856 | 4118 |
+| indexed | 64/64 × 4 KiB | after | 1.40 | 19.59 | 300.48 | 301.88 | 18439 | 1229.5 | 20856 |
+| indexed | 8/8 × 1 MiB | before | 0.09 | 21.26 | 255.55 | 255.63 | 5458 | 1858 | 534 |
+| indexed | 8/8 × 1 MiB | after | 0.29 | 20.87 | 240.16 | 240.50 | 2788 | 1231.5 | 2887 |
+| indexed | 8/512 × 4 KiB | before | 0.15 | 16.06 | 209.89 | 210.04 | 5434 | 1855 | 32790 |
+| indexed | 8/512 × 4 KiB | after | 9.85 | 16.96 | 205.85 | 215.30 | 2768.5 | 1229.5 | 166313 |
+| snapshot | 64/64 × 4 KiB | before | 0.00 | 20.71 | 306.75 | 306.75 | 39620.5 | 1856 | 0 |
+| snapshot | 64/64 × 4 KiB | after | 0.00 | 29.87 | 314.82 | 314.82 | 18398.5 | 1230 | 20856 |
+| snapshot | 8/8 × 1 MiB | before | 0.00 | 25.90 | 245.24 | 245.24 | 5315.5 | 1858 | 0 |
+| snapshot | 8/8 × 1 MiB | after | 0.00 | 32.90 | 255.06 | 255.06 | 2744.5 | 1231 | 2887 |
+| snapshot | 8/512 × 4 KiB | before | 0.00 | 16.93 | 204.04 | 204.04 | 5297 | 1855 | 0 |
+| snapshot | 8/512 × 4 KiB | after | 0.00 | 38.60 | 229.59 | 229.59 | 2715.5 | 1230 | 166313 |
+
+Private metadata shrank by 48–54% and the one-file ledger by about 34%.
+The first-touch log was already empty in both controls. With a prepared
+index, median stage time fell 1.9–6.0% and the new build won nine of ten
+pairs for each input. Most of the improvement came from writer setup and
+copy-up. Checkpoint and branch times were mixed.
+
+Sparse changes expose the cost of indexing every name. With 8 of 512 files
+changed, including receipt setup raised the indexed median from 210.04 to
+215.30 ms. Without a receipt, the first seal went from 16.93 to 38.60 ms
+and total time rose 12.5% across the medians. The latter path also allocated
+166,313 shared bytes for this small change. Reuse the prepared generation
+when creating multiple stages. The sample does not measure cold filesystem
+caches or multi-process contention.
+
+Source counts compare the touched Rust files against the same saved control,
+including runtime integration. Excluding blank lines, line comments and test
+blocks, production grew from 13,567 to 14,194 lines (+627). Unit and integration
+tests grew by 304 lines and the example by 25. The new code covers full index
+construction and validation, baseline resolution and ledger references.
+The shorter `apply/workspace.rs` also reflects moving baseline ownership to
+`apply/baseline.rs`.
+
+#### Earlier comparison of sparse workspace baselines
+
+This historical comparison predates the full index and uses the earlier CSV layout.
+
+Use the same example with a third argument, `snapshot` or `indexed`.
+Both copy up and overwrite existing files against a distinct immutable lower.
+The indexed case uses a SHA-256 receipt created before timing. Write includes
+stage initialization, receipt binding and all copy-ups. Each sample accepts one
+file, reads the inventory ten times, checkpoints, branches and resumes. Metadata
+bytes sum file lengths under `preimages/` immediately after sealing, including
+the policy, seal and any log. They exclude the shared import receipt, ledger,
+upper and filesystem allocation overhead.
+
+Both builds use the same example, dependencies and release options with LTO
+disabled. The control uses the working sources saved before the baseline change.
+Unrelated concurrent image work is excluded from both. On arm64 macOS 27.0.1
+and APFS, each configuration ran one warm-up pair and ten measured pairs with
+alternating order. [Raw results](examples/workspace_baseline.csv) include pair
+zero. Times are medians in milliseconds. Total uses the median of per-run sums.
+
+| Input | Index | Build | Write | Seal | Accept | Review ×10 | Checkpoint | Branch | Resume | Total | Metadata bytes |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 × 4 KiB | No | Before | 35.67 | 19.66 | 73.29 | 1.03 | 52.01 | 50.28 | 63.92 | 284.18 | 42322 |
+| 64 × 4 KiB | No | After | 35.37 | 20.23 | 74.09 | 2.73 | 50.43 | 47.25 | 51.40 | 290.23 | 39619.5 |
+| 8 × 1 MiB | No | Before | 31.81 | 19.57 | 78.69 | 0.50 | 21.99 | 27.47 | 57.64 | 243.00 | 5605 |
+| 8 × 1 MiB | No | After | 28.34 | 22.12 | 74.61 | 1.06 | 18.52 | 23.25 | 59.06 | 224.39 | 5326.5 |
+| 64 × 4 KiB | Yes | Before | 33.93 | 20.76 | 75.53 | 1.11 | 55.40 | 50.78 | 62.25 | 312.26 | 42320 |
+| 64 × 4 KiB | Yes | After | 42.44 | 19.91 | 73.89 | 2.64 | 49.08 | 45.81 | 67.96 | 306.94 | 39770 |
+| 8 × 1 MiB | Yes | Before | 28.40 | 20.44 | 83.11 | 0.52 | 22.42 | 26.58 | 60.32 | 238.91 | 5607.5 |
+| 8 × 1 MiB | Yes | After | 38.19 | 21.46 | 81.46 | 1.21 | 20.42 | 24.33 | 58.23 | 247.50 | 5452 |
+
+Across every pair, the separate log fell from 24,056 or 3,006 bytes to zero.
+The manifest still stores path fingerprints and proposal metadata. In a separate
+`PVISOR_FS_PROFILE=1` run on eight 1 MiB files, the unindexed writer's
+`fingerprint_bytes` fell from 8 MiB to zero. The first checkpoint or seal now
+reads uncached baseline content in this mode. Both indexed builds reuse import
+digests. Host validation and verification of the proposed upper still read data.
+
+Checkpoint and branch medians fell in all four samples. Inventory reads now
+decode the baseline together with the ChangeSet. Ten reads took an extra
+0.56–1.70 ms. Indexed startup includes a second atomic manifest publication
+when the receipt is first bound. Write medians in that mode rose by 8.51 and
+9.79 ms. The full sequence was faster in 23 of 40 measured pairs. Median
+changes ranged from 7.7% faster to 3.6% slower. These local samples show no
+consistent overall speedup.
+
+#### Earlier comparison of eager and on-demand storage
+
+These older samples end at branch creation and exclude writer resume.
+
+Local arm64 macOS on APFS, release builds, one warm-up and seven measured
+pairs per size, alternating order. The earlier binary used eager upper exchange,
+a raw journal copy and reseal for checkpoints, then two raw copies for a branch.
+[Individual samples](examples/workspace_cost.csv) include warm-up pair zero.
+Medians in milliseconds follow. Total is the median of per-run sums.
+
+| Input | Storage | Seal | Accept one | Review ×10 | Checkpoint | Branch | Total |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 64 × 4 KiB | Eager | 25.06 | 141.90 | 1.88 | 364.30 | 291.05 | 834.94 |
+| 64 × 4 KiB | On demand | 31.19 | 90.11 | 1.52 | 96.33 | 108.01 | 348.08 |
+| 8 × 1 MiB | Eager | 18.47 | 99.00 | 0.51 | 84.29 | 58.07 | 265.26 |
+| 8 × 1 MiB | On demand | 17.83 | 83.07 | 0.54 | 38.36 | 42.87 | 183.01 |
+
+Checkpoint and branch times fell in both samples. The small-file seal median
+rose 6.12 ms and one new seal took 335.90 ms. Background builds and device
+drain latency varied. These observations cover one machine and omit the
+deferred writable reopen. They do not predict end-to-end execution times.
+
+#### Earlier comparison of immutable first observations
+
+Both builds use the on-demand workspace. The baseline is a snapshot of the
+working sources immediately before this refactor. Both use the extended
+`workspace_cost` example, identical dependency locks, independent release
+build directories and LTO disabled. On arm64 macOS 27.0.1 with APFS, run
+one warm-up pair and 20 measured pairs per size, alternating order.
+[Raw timings and log byte changes](examples/immutable_preimages.csv) include
+warm-up pair zero. The table gives medians in milliseconds. The last two
+columns use per-run sums through branch and through resume, respectively.
+
+| Files | Journal | Seal | Accept one | Review ×10 | Checkpoint | Branch | Resume | Through branch | Through resume |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 × 4 KiB | Mutable | 16.288 | 80.482 | 1.139 | 68.579 | 67.974 | 47.745 | 233.826 | 282.069 |
+| 64 × 4 KiB | Immutable | 15.758 | 78.040 | 1.125 | 53.567 | 50.438 | 70.226 | 199.286 | 270.036 |
+| 8 × 1 MiB | Mutable | 20.220 | 89.594 | 0.757 | 42.225 | 47.053 | 37.784 | 199.249 | 236.720 |
+| 8 × 1 MiB | Immutable | 20.225 | 86.165 | 0.772 | 27.550 | 30.954 | 63.155 | 165.969 | 229.820 |
+
+Acceptance grew the old log by 75 bytes in every run. The new journal stayed
+the same size. This measures only the log. The ledger still records the batch.
+Resume includes publishing a second directory for the new journal. Checkpoint,
+branch and resume create the private files exclusively and sync the directory
+before publication. The original live stage still publishes its seal atomically.
+
+Checkpoint and branch were faster in all 40 pairs. Writer resume was slower
+in every pair, adding about 22–25 ms to the two medians. Through branch, the
+medians fell by 14.8% and 16.7%. Including resume, they fell by 4.3% and
+2.9%. This sequence performs both exports before resume. It does not measure
+a workload that reopens immediately after every acceptance.
+
+### Apply failures
 
 Apply and recovery errors after allocating an intent identity carry
 `OverlayError::ApplyFailure`: `apply_id`, the last successfully written or
@@ -556,10 +922,13 @@ already be visible. Retain the stage and reconcile through
 identify the completed apply and do not authorize replay over later host edits.
 Admission errors before allocating an identity retain their ordinary variants.
 
-Same-user apply processes use a common private lock directory beneath canonical
-`/tmp`, independent of each process's TMPDIR. Target identity selects the lock;
-directory/file ownership, modes, no-follow opens and unaliased files are checked
-before acquiring it. A waiting apply rechecks conflicts after obtaining ownership.
+Same-user processes sharing /tmp coordinate apply, recovery and discard
+through a private lock directory independent of TMPDIR. Lock canonical paths
+from root to target, then device/inode pairs in sorted order. Shared ancestor
+locks and an exclusive target lock exclude overlapping trees while admitting
+siblings. Recheck target identity and conflicts after waiting. Callers must
+still hold the stage lease and stop writers. External writers and processes
+in separate lock namespaces are outside this protocol.
 
 Directory removal, rename/replacement, exchange and opaque materialization
 validate physical descendants, including excluded names hidden from enumeration,
@@ -581,16 +950,16 @@ reopening an existing upper preserve legitimate control attributes.
 
 macOS uses the same ASCII case-insensitive exclusion matching as the serving view.
 
-Apply planning collects one request-local upper inventory containing relative
-raw paths, whiteout flags and no-follow metadata. Change classification and
-hardlink dependency closure share that inventory. Ancestor closure includes directories
+Preview and execution collect current upper metadata to verify payloads,
+logical identities and hardlink dependency closure. Ancestor closure includes directories
 that must be created or converted from a non-directory, not independent metadata
 changes on directories that already exist. Select an existing directory explicitly
 to apply its staged metadata; selecting only a child leaves that metadata staged.
 Existing upper directories are independent `Modified` candidates only when
 logical mode/UID/GID or ordinary xattrs differ from the recorded first-touch
-preimage (the highest visible lower is the fallback for unjournaled overlays),
-or when an explicit metadata-intent marker exists. Private backing controls and
+preimage, or when an explicit metadata-intent marker exists. Live inventory can
+compare a structural parent without an observation against the visible lower.
+That comparison never supplies a missing apply preimage. Private backing controls and
 opaque control xattrs are not ordinary metadata differences. Incidental copy-up
 and child-publication directory timestamps are not independent changes; review,
 selection, preview candidates and post-apply remaining counts share this rule.
@@ -602,9 +971,9 @@ mtime-only operations without a marker cannot be distinguished from incidental
 timestamps and are not independent candidates; no operation history is inferred
 from mtime/ctime. Raw snapshots retain both timestamps and intent markers.
 Recorded existing-parent preimages remain conflict checks without becoming
-publication dependencies. Child publication advances only their journaled mtime,
-not mode/owner/xattrs; interrupted-child recovery tolerates that timestamp change
-but still rejects parent permission/ownership/xattr changes. Opaque-directory and
+publication dependencies. Child publication advances the effective parent mtime
+in the ledger. Recovery tolerates this timestamp change and rejects parent
+permission, ownership or xattr changes. Opaque-directory and
 hardlink dependency checks remain unchanged.
 For directory backup and installation, each rename captures the parent identity
 and new timestamp through an open descriptor. Only those parents can use the
@@ -615,9 +984,68 @@ directory-prefix selectors, sibling namespace changes and real metadata/content
 conflicts. Editing an existing unselected sibling's contents does not itself
 change the parent timestamp and does not block preview. These checks distinguish
 current behavior from any future decision to admit unrelated namespace changes.
-No inventory survives target publication or upper pruning. Target checks occur at publication time;
-completion/recovery collects fresh remaining changes after pruning. Recovery
-must not reuse stale metadata across mutation boundaries.
+Host checks run again at publication. Remaining changes are derived from
+the sealed generation and ledger, independently of physical reclamation.
+
+### Concurrent host publication
+
+Ordinary apply uses the same exchange operation for file replacement,
+opaque directory replacement and conversions between files and directories.
+Project-scoped apply shares the leaf protocol and keeps its narrower
+admission rules. A new name uses exclusive rename. A pure deletion moves
+the original into private storage. Existing names exchange with complete
+candidates through held directory descriptors using Linux `RENAME_EXCHANGE`
+or macOS `RENAME_SWAP`. Neither replacement nor compensation unlinks the
+live name. An unsupported exchange, cross-mount operation or missing target
+fails without a two-rename fallback.
+
+The ownership receipt binds the claim name to the original and candidate
+versions. Each version includes device, inode, mtime and fingerprint. A
+directory digest also covers its sorted raw child names and their recursive
+versions, including hardlink identities. Symlinks are leaves. Before replacing
+a tree, apply checks that the journal covers the physical descendants.
+A restored directory mtime cannot authorize dropping an unrecorded child.
+
+Leaves use a claim in their parent and replacement trees use a private sibling
+backup of the target root. Candidate and receipt enter the claim together.
+A shared claim compares the live name and private slot with the recorded versions.
+The original live with the candidate held permits publication. The reverse pair
+identifies a completed publication. Recovery syncs and reuses installed objects
+and their hardlink sources. Other pairings block replay. An unstarted leaf
+still requires its baseline. Matching the proposed bytes alone grants no
+authority to consume or replace a host file.
+
+Before a leaf slot retires, a durable stage receipt binds the batch and path
+to the installed version, including an explicit absence for deletion. Recovery
+can retry an in-place reset to the baseline on the installed inode. Newly
+created directories have identity receipts because adding children changes
+their timestamps. These receipts survive through TargetApplied. Existing
+directory metadata changes preserve unselected children in place.
+
+The tree slot survives until Committed. Cleanup rechecks the displaced
+version before retiring its entire claim by rename. Recursive deletion
+then runs outside the recoverable name. An old descriptor write detected
+during committed cleanup leaves the backup for inspection and the ledger
+committed. Recovery never republishes the target in this state.
+
+An exchange is unconditional. If the displaced original fails validation,
+the publisher exchanges back only while the live version still matches
+its candidate and verifies the returned entry before unlinking it. A
+second edit may end up in the private slot. Preserve the stage and inspect
+both names on conflict. A reader can observe a rejected candidate before
+compensation. Leaf claims retain originals through later sibling writes.
+Inside explicitly selected directories they retire before final permissions
+and timestamps are set. An open descriptor can still write after retirement.
+
+Before TargetApplied, the publisher compares selected host entries with
+their desired state, checks deletions and hardlink groups, and checks
+both sides of tree exchanges. It rechecks inode, size and
+change/modification times after collecting the affected directory fingerprints. A conflict leaves
+Prepared and the upper available. Previously published names may remain
+visible. Recovery revalidates the batch, without unconditional rollback.
+These checks cost extra file reads, directory syncs and temporary disk space.
+They do not provide snapshot isolation, a multi-file atomic switch, or a
+filesystem compare-and-swap against independent writers.
 
 Entry publication exclusively creates a private random temporary directory;
 reserved-looking host names are never cleanup authority. Interrupted copies can
@@ -646,7 +1074,7 @@ a replacement workspace or undo already accepted target files.
 Run the process-death matrix with
 `mise run test -- pvisor-overlay-core pvisor-journal pvisor -- --lib -E 'test(process_death)'`.
 It kills test children at atomic file publication, apply ledger, target,
-pruning, discard and Run publication boundaries. Fresh processes reopen
+view construction, exchange, discard and Run publication boundaries. Fresh processes reopen
 the stage and repeat recovery; confirmed targets must retain later edits.
 This tests process loss on a live filesystem, not power loss or a device
 that ignores sync requests.
@@ -660,13 +1088,12 @@ preservation, rejection before initialization, receipt refusal/repair and lock
 ownership through drop; scoped fingerprints retain root, absence and no-follow
 behavior without writing target or staged data.
 
-Private `apply.rs` fixtures cover repeated Prepared recovery conflicts after
-partial file publication, TargetApplied completion failures after pruning, and
-restart after journal consumption but before ledger commit, for both journal
-formats. They check preservation of later host edits and unselected candidates,
-and idempotent consumption. These simulate interruption states, not process
-kills or power loss; they invoke lock-owned recovery directly so all fixture
-writes stay under their temporary root rather than the global lock namespace.
+Private `apply.rs` fixtures cover repeated Prepared recovery conflicts,
+TargetApplied metadata failures and interruption before ledger commit in
+both journal formats. They compare the original journal across acceptances,
+check later host edits and verify that a new writer observes accepted paths
+again. Process-death tests cover directory removal, a recreated host name and
+both sides of the upper and journal exchanges.
 
 Backup cleanup happens after ledger commit. Its failure remains an error, not
 a warning or a rollback: committed recovery retries cleanup without replaying
@@ -692,7 +1119,8 @@ not a promise of exactly-once filesystem writes.
 ### Restricted filesystem-root apply
 
 A canonical apply target of `/` supports ordinary file additions, modifications
-and deletions without a sibling backup directory. The runtime/CLI must separately
+and deletions without a backup beside the filesystem root. Per-leaf claims stay inside
+existing target parents. The runtime/CLI must separately
 require explicit `--rootfs`, effective UID 0 and root-controlled stage storage;
 this low-level mechanism does not grant privileges or bypass ownership/locks.
 
@@ -710,7 +1138,7 @@ preimage, dependency-closure, exclusion and access-policy checks. Opaque root
 application remains unsupported.
 
 Prepared and TargetApplied recovery rechecks these root restrictions before
-restoring/replaying effects or pruning the upper. Root transactions do not look
+restoring/replaying effects or switching the upper. Root transactions do not look
 up, create, adopt or clean sibling replacement backups; unsupported older records
 remain pending for manual inspection. Ordinary directory targets retain their
 existing backup ownership, recovery and cleanup behavior. System directories on
@@ -830,16 +1258,16 @@ state updates retain every boundary; a scoped record missing its boundary fails
 closed. Older core readers reject schema 3 rather than interpreting it as root
 write authority. `recover_pending_applies` uses each recorded boundary for
 Prepared replay and TargetApplied completion, checks identity/protection before
-mutation or pruning, and preserves original root-coordinate paths through journal
-rebasing, consumption and partial multi-apply. Project batches never create or
-clean system-root/sibling replacement backups. After TargetApplied, recovery only
-finishes pruning/consumption/commit and does not replay target writes.
+mutation or view publication, and preserves original root-coordinate paths
+across partial acceptances. Project batches never create or clean system-root
+sibling backups. After TargetApplied, recovery publishes stage metadata and
+commits the ledger without repeating target writes.
 
 `apply.rs` temporary-directory root-mimic regressions cover zero-write previews
 (success, conflict, dirty stage, Prepared and TargetApplied pending), requested
 versus supporting new directories, exclude-only selection/excluded ancestors,
 cross-scope and in-scope hardlinks, deletions/unsupported types, partial multi-apply,
-partially published Prepared recovery, partially pruned TargetApplied recovery,
+partially published Prepared recovery, interrupted TargetApplied metadata publication,
 missing durable boundaries, and root/ancestor symlink or identity rebinding.
 They never apply to the actual host `/`. Non-root permission regressions use
 private logical `0200` files to check zero-write Unsupported preview/execution and
@@ -905,8 +1333,7 @@ lower immutability, upper bytes and completion markers before claiming a gain.
 
 `stage::begin(journal, StageDurability::Ephemeral)` explicitly selects a fresh,
 non-reusable stage. The policy marker is still durably published before exposing
-writers, so a recovered stage cannot silently inherit the legacy strict policy.
-Existing managed or legacy stages cannot be converted to this mode.
+writers. Existing stages cannot be converted to this mode.
 
 After all writers stop, `stage::complete` validates the complete observation log
 and upper directory, then writes `completed-volatile-v1` without syncing the
@@ -934,7 +1361,8 @@ it enforces the ephemeral lifetime and checkpoint/apply refusal even though
 `entries`, `log-v2` and the observation-completeness marker are never created.
 
 Core construction matches the optional journal and its recording policy together.
-No journal retains the original no-journal behavior; only an explicit Off policy
+A fresh empty upper with a supplied, absent journal path initializes Strict.
+Opening existing backing never initializes metadata. Only an explicit Off policy
 can disable observations, after checking for mixed observation data. Policy and
 mixed-state errors precede upper/work creation in legacy, compact and existing-open
 constructors. `tests/recording_admission.rs` checks all three entry points,

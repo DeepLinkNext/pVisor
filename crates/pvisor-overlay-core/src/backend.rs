@@ -101,6 +101,13 @@ pub struct MappedImage {
 }
 
 pub trait ReadOnlyBackend: Send + Sync {
+    /// Stable revision for reopening a file by its original relative path after
+    /// owner teardown. Return None unless that revision fixes names and bytes.
+    /// Only explicitly stable attachments can back incremental VM writes.
+    fn delta_revision(&self) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Export the complete pinned logical namespace, if representable.
     fn mapped_image(&self) -> io::Result<Option<MappedImage>> {
         Ok(None)
@@ -272,6 +279,29 @@ pub struct StableContentIdentity {
 }
 
 impl StableNamespaceLease {
+    pub(crate) fn delta_revision(&self) -> io::Result<Option<String>> {
+        self.attachment.backend.delta_revision()
+    }
+
+    pub(crate) fn delta_size(&self, relative: &Path) -> io::Result<Option<u64>> {
+        crate::OverlayCore::validate_rel(relative)?;
+        let attr = self.attachment.backend.attributes(relative)?;
+        Ok((attr.kind == FileType::RegularFile
+            && attr.nlink == 1
+            && attr.perm & 0o6600 == 0o600
+            && attr.ino != 0
+            && attr.size <= i64::MAX as u64)
+            .then_some(attr.size))
+    }
+
+    pub(crate) fn read_base(&self, relative: &Path, offset: u64, size: u32) -> io::Result<Vec<u8>> {
+        let bytes = self.attachment.backend.read_at(relative, offset, size)?;
+        if bytes.len() != size as usize {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(bytes)
+    }
+
     /// Export only through the backend of this exact stable root.
     pub fn mapped_image(&self) -> io::Result<Option<MappedImage>> {
         self.attachment.backend.mapped_image()
