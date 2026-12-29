@@ -1365,10 +1365,10 @@ mod tests {
     #[test]
     fn apply_source_contract_accepts_session_stage_workspace_but_not_internal_record_paths() {
         let root = tempfile::tempdir().unwrap();
-        let record = fixture_layout(root.path(), true);
-        // Register the workspace selector exactly as a persisted Session index does.
-        let indexes = project(&record).join(".pvisor/runs");
+        // Creating .pvisor after staging would invalidate the project directory preimage.
+        let indexes = root.path().join("project/.pvisor/runs");
         fs::create_dir_all(&indexes).unwrap();
+        let record = fixture_layout(root.path(), true);
         let index = fs::read_dir(record.storage.join(".pvisor/runs"))
             .unwrap()
             .next()

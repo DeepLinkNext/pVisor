@@ -84,6 +84,10 @@ fn export_help_is_listed_and_inert_and_root_explains_both_network_choices() {
         "approval settings",
         "--cpus",
         "--memory",
+        "--workspace-stage <DIR>",
+        "--workspace-from <STAGE>",
+        "never overwritten",
+        "review changes before rm",
         "root-owned stage",
         "non-root",
     ] {
@@ -141,8 +145,7 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
     for (command, digest) in [
         (
             "run",
-            // Includes staged cleanup restrictions and non-overwriting result files.
-            "34a4aaa3408bdc2c98fee09dc1aee6b820dc4ea9eaac0eb71e29494b6465d898",
+            "7bc2eca4d5ca6d95f76a52a1fce8d14a3d4fc281026474ebdd16eb129c87cccd",
         ),
         (
             "spawn",
