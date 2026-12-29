@@ -161,7 +161,7 @@ impl PortableCache {
         image: &PreparedImage,
         architecture: &str,
         canonical: &str,
-        observed: Option<StoredObject>,
+        observed: Option<ObservedHead>,
     ) -> anyhow::Result<(Response, Vec<u8>)> {
         ensure!(!self.read_only, "cannot publish to a read-only cache");
         let packing = Format::for_write(&self.storage)?;
@@ -171,19 +171,15 @@ impl PortableCache {
         let platform = platform(architecture)?;
         crate::image::oci::digest_hex(&image.digest)?;
         let key = image_key(canonical);
-        let generation = observed
-            .as_ref()
-            .map(|o| decode_head(&o.bytes, &key, platform))
-            .transpose()?
-            .map_or(Ok(1), |h| {
-                ensure!(
-                    h.format_version == version.record(),
-                    "cannot write a prerelease HEAD"
-                );
-                h.generation
-                    .checked_add(1)
-                    .context("HEAD generation overflow")
-            })?;
+        let generation = observed.as_ref().map(|o| &o.head).map_or(Ok(1), |h| {
+            ensure!(
+                h.format_version == version.record(),
+                "cannot write a prerelease HEAD"
+            );
+            h.generation
+                .checked_add(1)
+                .context("HEAD generation overflow")
+        })?;
         // Stage file-independent chunks on disk so the source is read once and
         // publication never races re-reading a changed source file.
         let staging = tempfile::tempdir_in(&store.root)?;
