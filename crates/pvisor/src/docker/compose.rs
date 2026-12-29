@@ -6,6 +6,10 @@ mod building;
 mod readiness;
 pub(super) use readiness::milliseconds;
 mod reconcile;
+mod values;
+use super::volumes::MountSource as Source;
+use pvisor_core::guest_kernel::VmShape;
+use values::{Parsed, Volume};
 #[cfg(test)]
 mod tests_p0;
 pub(super) mod volumes;
@@ -96,52 +100,44 @@ struct Document {
     volumes: BTreeMap<String, Option<volumes::Definition>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Service {
-    #[serde(default)]
     image: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     build: Option<building::Definition>,
-    #[serde(default)]
-    command: Option<Words>,
-    #[serde(default)]
-    entrypoint: Option<Words>,
-    #[serde(default)]
+    #[serde(deserialize_with = "arguments")]
+    command: Option<Vec<String>>,
+    #[serde(deserialize_with = "arguments")]
+    entrypoint: Option<Vec<String>>,
+    #[serde(deserialize_with = "pairs")]
     environment: Environment,
-    #[serde(default, skip_serializing)]
+    #[serde(skip_serializing)]
     env_file: Option<Files>,
-    #[serde(default)]
-    volumes: Vec<String>,
-    #[serde(default)]
-    ports: Vec<String>,
-    #[serde(default)]
+    volumes: Vec<Volume>,
+    #[serde(deserialize_with = "values::ports")]
+    ports: Vec<Parsed<Port>>,
     depends_on: readiness::Dependencies,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     healthcheck: Option<readiness::Definition>,
-    #[serde(default)]
     working_dir: Option<PathBuf>,
-    #[serde(default)]
     user: Option<String>,
-    #[serde(default)]
     container_name: Option<String>,
-    #[serde(default)]
     platform: Option<String>,
-    #[serde(default)]
     cpus: Option<u8>,
-    #[serde(default)]
-    mem_limit: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "values::memory")]
+    mem_limit: Option<Parsed<u32>>,
     stdin_open: bool,
-    #[serde(default)]
     tty: bool,
-    #[serde(default)]
     restart: RestartPolicy,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    stop_signal: Option<String>,
-    #[serde(default)]
-    stop_grace_period: Option<String>,
-    #[serde(default, deserialize_with = "metadata::deserialize_labels")]
+    #[serde(
+        deserialize_with = "values::signal",
+        skip_serializing_if = "Option::is_none"
+    )]
+    stop_signal: Option<Parsed<i32>>,
+    #[serde(deserialize_with = "values::grace")]
+    stop_grace_period: Option<Parsed<u64>>,
+    #[serde(deserialize_with = "labels")]
     labels: BTreeMap<String, String>,
 }
 
@@ -151,31 +147,34 @@ enum Words {
     List(Vec<String>),
     String(String),
 }
-impl Words {
-    fn words(&self) -> anyhow::Result<Vec<String>> {
-        let words = match self {
-            Self::List(words) => Ok(words.clone()),
-            Self::String(value) => shlex::split(value).context("unbalanced command quotes"),
-        }?;
-        ensure!(
-            words.iter().all(|word| !word.contains('\0')),
-            "command contains NUL"
-        );
-        Ok(words)
+
+fn arguments<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    use serde::de::Error;
+    let words = match Option::<Words>::deserialize(d)? {
+        None => return Ok(None),
+        Some(Words::List(words)) => words,
+        Some(Words::String(text)) => {
+            shlex::split(&text).ok_or_else(|| D::Error::custom("unbalanced command quotes"))?
+        }
+    };
+    if words.iter().any(|word| word.contains('\0')) {
+        return Err(D::Error::custom("command contains NUL"));
     }
+    Ok(Some(words))
 }
 
 impl Service {
     fn argv(&self, image: &Image) -> anyhow::Result<Vec<String>> {
-        let mut argv = match &self.entrypoint {
-            Some(entrypoint) => entrypoint.words()?,
-            None => image.entrypoint.clone(),
-        };
+        let mut argv = self
+            .entrypoint
+            .as_ref()
+            .unwrap_or(&image.entrypoint)
+            .clone();
         match &self.command {
-            Some(command) => argv.extend(command.words()?),
+            Some(command) => argv.extend_from_slice(command),
             // Compose discards the image CMD for every non-null entrypoint,
             // including an explicitly empty entrypoint.
-            None if self.entrypoint.is_none() => argv.extend(image.cmd.clone()),
+            None if self.entrypoint.is_none() => argv.extend_from_slice(&image.cmd),
             None => {}
         }
         ensure!(
@@ -193,16 +192,38 @@ enum Files {
     Many(Vec<PathBuf>),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-enum Environment {
-    Map(BTreeMap<String, Option<String>>),
-    List(Vec<String>),
+type Environment = BTreeMap<String, Option<String>>;
+
+fn labels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    pairs(d)?
+        .into_iter()
+        .map(|(key, value)| {
+            let value = value.unwrap_or_default();
+            if key.is_empty() || key.contains('\0') || value.contains('\0') {
+                return Err(serde::de::Error::custom("invalid label key/value"));
+            }
+            Ok((key, value))
+        })
+        .collect()
 }
-impl Default for Environment {
-    fn default() -> Self {
-        Self::Map(BTreeMap::new())
+
+fn pairs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Environment, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Map(Environment),
+        List(Vec<String>),
     }
+    Ok(match Input::deserialize(d)? {
+        Input::Map(map) => map,
+        Input::List(list) => list
+            .into_iter()
+            .map(|entry| match entry.split_once('=') {
+                Some((key, value)) => (key.to_owned(), Some(value.to_owned())),
+                None => (entry, None),
+            })
+            .collect(),
+    })
 }
 
 /// An opaque, validated image-based Compose project.
@@ -339,30 +360,11 @@ impl Project {
                 names.insert(container.to_ascii_lowercase()),
                 "duplicate container name"
             );
-            if let Some(command) = &service.command {
-                let words = command.words()?;
-                service.command = Some(Words::List(words));
-            }
-            if let Some(entrypoint) = &service.entrypoint {
-                let words = entrypoint.words()?;
-                service.entrypoint = Some(Words::List(words));
-            }
             if let Some(platform) = &service.platform {
                 canonical_platform(platform)?;
             }
             if let Some(healthcheck) = &service.healthcheck {
                 healthcheck.validate()?;
-            }
-            // Compose's empty string leaves Docker's image default in effect;
-            // do not apply the shared image parser's legacy empty => SIGTERM.
-            service.stop_signal = service.stop_signal.take().filter(|value| !value.is_empty());
-            if let Some(stop_signal) = &service.stop_signal {
-                stop_signal
-                    .parse_signal()
-                    .with_context(|| format!("service {key} stop_signal"))?;
-            }
-            if let Some(grace) = &service.stop_grace_period {
-                readiness::milliseconds(grace).context("invalid stop_grace_period")?;
             }
             ensure!(
                 service
@@ -372,10 +374,9 @@ impl Project {
                 "com.docker.compose.* labels are reserved"
             );
             ensure!(
-                service.cpus.unwrap_or(2) > 0,
+                service.cpus != Some(0),
                 "cpus must be a positive whole vCPU count"
             );
-            parse_memory_limit(service.mem_limit.as_deref().unwrap_or("512m"))?;
             if let Some(cwd) = &service.working_dir {
                 ensure!(cwd.is_absolute(), "working_dir must be absolute");
             }
@@ -394,67 +395,32 @@ impl Project {
                 )?;
                 environment.extend(values.into_iter().map(|(key, value)| (key, Some(value))));
             }
-            let overrides = match &service.environment {
-                Environment::Map(map) => map.clone(),
-                Environment::List(list) => list
-                    .iter()
-                    .map(|entry| match entry.split_once('=') {
-                        Some((key, value)) => (key.into(), Some(value.into())),
-                        None => (entry.clone(), None),
-                    })
-                    .collect(),
-            };
-            for (key, value) in overrides {
+            for (key, value) in std::mem::take(&mut service.environment) {
                 ensure!(variable_name(&key), "invalid environment name: {key}");
-                environment.insert(key.clone(), value.or_else(|| variables.get(&key).cloned()));
+                let value = value.or_else(|| variables.get(&key).cloned());
+                environment.insert(key, value);
             }
-            service.environment = Environment::Map(environment);
-            if let Environment::Map(environment) = &service.environment {
-                ensure!(
-                    environment
-                        .values()
-                        .flatten()
-                        .all(|value| !value.contains('\0')),
-                    "environment contains NUL"
-                );
-            }
-            for volume in &mut service.volumes {
-                let parts: Vec<_> = volume.split(':').collect();
-                ensure!(
-                    (2..=3).contains(&parts.len()),
-                    "invalid Compose mount: {volume}"
-                );
-                ensure!(
-                    parts.get(2) != Some(&"stage"),
-                    "service {:?}: the pVisor Compose subset does not support :stage; use pvisor run -v HOST:GUEST:stage for staged writes. :ro and :rw do not stage changes",
-                    key
-                );
-                ensure!(
-                    parts.len() == 2 || ["ro", "rw"].contains(&parts[2]),
-                    "unsupported bind mode"
-                );
-                validate_target(Path::new(parts[1]))?;
-                let source = if parts[0].starts_with('.') || parts[0].starts_with('/') {
-                    base.join(parts[0]).to_string_lossy().into_owned()
-                } else {
-                    ensure!(
-                        document.volumes.contains_key(parts[0]),
-                        "undefined volume: {}",
-                        parts[0]
-                    );
-                    parts[0].to_owned()
-                };
-                *volume = format!("{}:{}:{}", source, parts[1], parts.get(2).unwrap_or(&"rw"));
-            }
+            ensure!(
+                environment
+                    .values()
+                    .flatten()
+                    .all(|value| !value.contains('\0')),
+                "environment contains NUL"
+            );
+            service.environment = environment;
             let mut targets = BTreeSet::new();
-            for volume in &service.volumes {
-                ensure!(
-                    targets.insert(volume.split(':').nth(1)),
-                    "duplicate bind target"
-                );
-            }
-            for port in &service.ports {
-                parse_port_mapping(port)?;
+            for volume in &mut service.volumes {
+                match &mut volume.source {
+                    Source::Bind(path) => {
+                        *path = base.join(&*path);
+                        ensure!(path.to_str().is_some(), "non-UTF-8 bind source");
+                    }
+                    Source::Named(name) => ensure!(
+                        document.volumes.contains_key(name),
+                        "undefined volume: {name}"
+                    ),
+                }
+                ensure!(targets.insert(&volume.target), "duplicate bind target");
             }
         }
         // Full-graph validation precedes every operation, including selection.
@@ -793,33 +759,31 @@ impl Project {
 
     fn create_request(&self, name: &str, store: &Store, image: &Image) -> anyhow::Result<Create> {
         let service = &self.document.services[name];
-        let Environment::Map(environment) = &service.environment else {
-            unreachable!()
-        };
+        let environment = &service.environment;
+        let defaults = VmShape::default();
         let mut mounts = vec![];
         for volume in &service.volumes {
-            let parts: Vec<_> = volume.split(':').collect();
-            let (source, volume) = if parts[0].starts_with('/') {
-                (
-                    Path::new(parts[0])
-                        .canonicalize()
+            let (source, named) = match &volume.source {
+                Source::Bind(path) => (
+                    path.canonicalize()
                         .context("bind source must be an existing directory or ordinary file")?,
                     None,
-                )
-            } else {
-                let name = self.volume_name(parts[0]);
-                (store.root.join("volumes").join(name), Some(name.to_owned()))
+                ),
+                Source::Named(key) => {
+                    let name = self.volume_name(key);
+                    (store.root.join("volumes").join(name), Some(name.to_owned()))
+                }
             };
             ensure!(
-                source.is_dir() || volume.is_none() && source.is_file(),
+                source.is_dir() || named.is_none() && source.is_file(),
                 "bind source must be an existing directory or ordinary file"
             );
             mounts.push(Mount {
                 source,
-                target: parts[1].into(),
-                read_only: parts[2] == "ro",
+                target: volume.target.clone(),
+                read_only: volume.read_only,
                 staged: false,
-                volume,
+                volume: named,
             });
         }
         let mut config = Create {
@@ -843,13 +807,12 @@ impl Project {
             cwd: service.working_dir.clone(),
             user: service.user.clone(),
             mounts,
-            ports: service
-                .ports
-                .iter()
-                .map(|port| parse_port_mapping(port))
-                .collect::<anyhow::Result<_>>()?,
-            cpus: service.cpus.unwrap_or(2),
-            memory_mib: parse_memory_limit(service.mem_limit.as_deref().unwrap_or("512m"))?,
+            ports: service.ports.iter().map(Parsed::value).collect(),
+            cpus: service.cpus.unwrap_or(defaults.cpus),
+            memory_mib: service
+                .mem_limit
+                .as_ref()
+                .map_or(defaults.memory_mib, Parsed::value),
             memory_pool: None,
             managed_memory: false,
             shared_kernel_base: None,
@@ -871,17 +834,11 @@ impl Project {
                 ])
                 .collect(),
             restart: service.restart,
-            stop_signal: service
-                .stop_signal
-                .as_deref()
-                .map(GuestSignal::parse_signal)
-                .transpose()?,
+            stop_signal: service.stop_signal.as_ref().map(Parsed::value),
             stop_timeout_ms: service
                 .stop_grace_period
-                .as_deref()
-                .map(readiness::milliseconds)
-                .transpose()?
-                .unwrap_or(10_000),
+                .as_ref()
+                .map_or(10_000, Parsed::value),
             healthcheck: None,
             no_healthcheck: false,
             branchable: false,
@@ -1111,6 +1068,19 @@ mod tests {
         Project::load(Some(&file), Some("test"))
     }
 
+    #[rstest::rstest]
+    #[case::anonymous("/data")]
+    #[case::reserved("cache:/proc/secret")]
+    #[case::relative("cache:relative")]
+    #[case::invalid_mode("cache:/data:bad")]
+    fn reject_invalid_mount_at_load(#[case] mount: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "services: {{app: {{image: alpine, volumes: ['{mount}']}}}}\nvolumes: {{cache: {{}}}}"
+        );
+        assert!(load(dir.path(), &text).is_err());
+    }
+
     #[test]
     fn existing_project_load_does_not_admit_with_unresolved_service_environment() {
         let temporary = tempfile::tempdir().unwrap();
@@ -1250,13 +1220,13 @@ services:
         let service = &project.document.services["app"];
         assert_eq!(service.image.as_deref(), Some("alpine:3.20"));
         assert_eq!(
-            service.command.as_ref().unwrap().words().unwrap(),
+            service.command.as_deref().unwrap(),
             ["echo", "two words", "$LITERAL"]
         );
-        assert!(service.volumes[0].starts_with(directory.path().to_str().unwrap()));
-        let Environment::Map(environment) = &service.environment else {
-            panic!()
-        };
+        assert!(
+            matches!(&service.volumes[0].source, Source::Bind(path) if path == &directory.path().join("./data"))
+        );
+        let environment = &service.environment;
         assert_eq!(environment["KEY"].as_deref(), Some("explicit"));
         assert_eq!(environment["ONLY_FILE"].as_deref(), Some("kept"));
         assert_eq!(environment["EMPTY"].as_deref(), Some(""));

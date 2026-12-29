@@ -18,6 +18,26 @@ fn fixture(root: &Path) -> RunRecord {
     record.write().unwrap();
     record
 }
+
+pub(super) fn stage_files(root: &std::path::Path, changes: &[(&str, &[u8])]) {
+    let journal = root.join("preimages");
+    let upper = root.join("upper");
+    let core = pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
+        vec![root.join("target")],
+        upper.clone(),
+        None,
+        vec![],
+        Some(journal.clone()),
+    )
+    .unwrap();
+    for &(path, bytes) in changes {
+        core.observe_read(std::path::Path::new(path)).unwrap();
+        std::fs::write(upper.join(path), bytes).unwrap();
+    }
+    drop(core);
+    pvisor_overlay_core::stage::seal(&upper, &journal).unwrap();
+}
+
 fn selection(record: &RunRecord) -> SessionSelection {
     SessionSelection {
         selector: Some(record.stage_dir()),
@@ -280,8 +300,7 @@ fn empty_apply_selection_is_rejected_before_target_or_stage_mutation() {
 fn embedded_selective_apply_retains_remaining_effects_and_advances_generation() {
     let root = tempfile::tempdir().unwrap();
     let record = fixture(root.path());
-    std::fs::write(root.path().join("upper/one"), "first").unwrap();
-    std::fs::write(root.path().join("upper/two"), "second").unwrap();
+    stage_files(root.path(), &[("one", b"first"), ("two", b"second")]);
     let context = ServiceContext::default();
     let first = SessionService::apply_command(
         &context,
@@ -619,7 +638,7 @@ fn embedded_review_refreshes_files_without_rewriting_historical_evidence() {
 fn workspace_receipts_remain_committed_after_deletion() {
     let root = tempfile::tempdir().unwrap();
     let record = fixture(root.path());
-    std::fs::write(root.path().join("upper/change"), "first").unwrap();
+    stage_files(root.path(), &[("change", b"first")]);
     let context = ServiceContext::default();
     let create = || {
         SessionService::create_workspace_checkpoint(

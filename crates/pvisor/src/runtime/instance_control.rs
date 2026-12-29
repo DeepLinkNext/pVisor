@@ -738,6 +738,7 @@ impl Owner {
             }
             InstanceCommand::Inspect { checkpoint } => {
                 let mut record = self.current_record().map_err(error)?;
+                let inspect_root = record.stage_dir().join("inspect");
                 if let Some(id) = checkpoint {
                     let checkpoint =
                         super::checkpoint::resolve_checkpoint(&record, &id).map_err(error)?;
@@ -766,12 +767,8 @@ impl Owner {
                     ));
                 }
                 let id = uuid::Uuid::new_v4().to_string();
-                let mount = InspectionMount::create(
-                    overlay,
-                    &lowers,
-                    overlay.stage_dir.join("inspect").join(&id),
-                )
-                .map_err(error)?;
+                let mount = InspectionMount::create(overlay, &lowers, inspect_root.join(&id))
+                    .map_err(error)?;
                 let mountpoint = mount.mountpoint().to_owned();
                 mounts.insert(id.clone(), mount);
                 Ok(serde_json::json!({ "id": id, "mountpoint": mountpoint }))

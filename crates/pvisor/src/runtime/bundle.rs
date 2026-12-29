@@ -383,8 +383,57 @@ impl RunBundle {
     pub fn write(&self, stage_dir: &Path) -> anyhow::Result<PathBuf> {
         self.validate()?;
         let path = Self::path(stage_dir);
-        crate::util::write_private_json(&path, self)?;
+        super::completion::write_file(&path, self, &self.run.run_id, "run_bundle")?;
         Ok(path)
+    }
+
+    pub(super) fn write_result(
+        mut self,
+        stage: &Path,
+        result: &mut RunResult,
+    ) -> anyhow::Result<()> {
+        match self.write(stage) {
+            Err(error) if error.is::<super::completion::SizeLimit>() => {}
+            other => return other.map(|_| ()),
+        }
+
+        // Only a pre-publication size rejection permits changing the representation.
+        let output = &mut self.run.output;
+        for (name, stream, truncated) in [
+            ("stdout", &mut output.stdout, &mut output.stdout_truncated),
+            ("stderr", &mut output.stderr, &mut output.stderr_truncated),
+        ] {
+            let Some(text) = stream.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let digest = blake3::hash(text.as_bytes()).to_hex();
+            let uri = format!("captured-{name}-{digest}.txt");
+            crate::util::write_run_bytes(
+                &stage.join(&uri),
+                text.as_bytes(),
+                &self.run.run_id,
+                name,
+            )?;
+            self.run.result_artifacts.push(ArtifactRef {
+                name: name.into(),
+                uri,
+                media_type: Some("text/plain; charset=utf-8".into()),
+                digest: Some(format!("blake3:{digest}")),
+            });
+            *stream = None;
+            *truncated = true;
+        }
+        if self.run.result_artifacts.len() == result.artifacts.len() {
+            return Err(super::completion::SizeLimit.into());
+        }
+        self.run.warnings.push(
+            "captured output stored in stage artifacts because the encoded Bundle exceeded its size limit".into(),
+        );
+        self.write(stage)?;
+        result.output = self.run.output;
+        result.artifacts = self.run.result_artifacts;
+        result.warnings = self.run.warnings;
+        Ok(())
     }
 
     pub fn read(stage_dir: &Path) -> anyhow::Result<Self> {

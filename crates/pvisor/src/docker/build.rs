@@ -600,7 +600,7 @@ pub(super) fn run_internal(store: &Store, id: &str, generation: &str) -> anyhow:
     };
     #[cfg(not(target_os = "linux"))]
     let lower = open_build_image(store, &instance.image)?;
-    super::run_vm(store, instance, lower)
+    super::run_vm(store, instance, lower, GuestKernel::selected()?)
 }
 
 #[derive(Clone)]

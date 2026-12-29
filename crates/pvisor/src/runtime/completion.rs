@@ -32,6 +32,28 @@ pub(crate) struct Completion {
     bundle_blake3: String,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("completion data exceeds size limit ({MAX_BYTES} bytes)")]
+pub(super) struct SizeLimit;
+
+fn check_size(bytes: u64) -> anyhow::Result<()> {
+    ensure!(bytes <= MAX_BYTES, SizeLimit);
+    Ok(())
+}
+
+pub(super) fn write_file(
+    path: &Path,
+    value: &impl Serialize,
+    run_id: &str,
+    object: &str,
+) -> anyhow::Result<()> {
+    let bytes = crate::util::persistence_step(run_id, object, "serialize", || {
+        serde_json::to_vec_pretty(value)
+    })?;
+    check_size(bytes.len() as u64).context(crate::util::PublicationError { published: false })?;
+    crate::util::write_run_bytes(path, &bytes, run_id, object)
+}
+
 pub(crate) fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
     let mut profile = crate::startup_profile::Span::start("completion.read_file");
     let file = std::fs::OpenOptions::new()
@@ -40,17 +62,11 @@ pub(crate) fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
         .open(path)?;
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "completion data must be a regular file");
-    ensure!(
-        metadata.len() <= MAX_BYTES,
-        "completion data exceeds size limit"
-    );
+    check_size(metadata.len())?;
     // Length is an allocation hint; the bounded read still catches later growth.
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_BYTES,
-        "completion data exceeds size limit"
-    );
+    check_size(bytes.len() as u64)?;
     profile.success(Some(bytes.len() as u64));
     Ok(bytes)
 }
@@ -85,7 +101,7 @@ impl Completion {
         receipt.validate(record)?;
         let bundle: super::bundle::RunBundle = serde_json::from_slice(&bundle_bytes)?;
         receipt.validate_bundle(&bundle)?;
-        crate::util::write_run_json(
+        write_file(
             &stage.join(FILENAME),
             &receipt,
             &record.run_id,
@@ -411,6 +427,90 @@ mod tests {
             .write(root)
             .unwrap();
         (record, result)
+    }
+
+    #[test]
+    fn large_captures_remain_readable_inline_or_as_stage_artifacts() {
+        use pvisor_core::{RunInvocation, RunSpec, StdioMode};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for byte in [b'a', 0] {
+            let root = tempfile::tempdir().unwrap();
+            let stage = root.path().join("stage");
+            let input = root.path().join("input");
+            let bytes = vec![byte; 12 * 1024 * 1024];
+            std::fs::write(&input, &bytes).unwrap();
+            let visor = crate::PVisor::builder().storage(&stage).build();
+            let mut spec = RunSpec::process("capture", "fixture", "/bin/cat");
+            spec.runtime.timeout_ms = Some(15_000);
+            spec.runtime.max_output_bytes = 13 * 1024 * 1024;
+            let RunInvocation::Process(process) = &mut spec.invocation;
+            process.stdout = StdioMode::Capture;
+            process.args = vec![input.to_str().unwrap().into()];
+            let result =
+                runtime.block_on(async { visor.run(spec).await.unwrap().wait().await.unwrap() });
+            assert!(
+                result.completion_error.is_none(),
+                "{:?}",
+                result.completion_error
+            );
+            assert_eq!(result.state, RunState::Completed);
+            let bundle = RunBundle::read(&stage).unwrap();
+            assert_eq!(bundle.run.exit_code, Some(0));
+            let record = RunRecord::read(&stage).unwrap();
+            let reopened = Completion::load(&record).unwrap().unwrap().result;
+            assert_eq!(reopened.state, result.state);
+            if byte == 0 {
+                assert!(reopened.output.stdout_truncated && reopened.output.stdout.is_none());
+                let artifact = reopened
+                    .artifacts
+                    .iter()
+                    .find(|a| a.name == "stdout")
+                    .unwrap();
+                assert!(
+                    bundle
+                        .run
+                        .result_artifacts
+                        .iter()
+                        .any(|a| a.uri == artifact.uri)
+                );
+                assert_eq!(
+                    artifact.digest,
+                    Some(format!("blake3:{}", blake3::hash(&bytes)))
+                );
+                assert!(std::fs::read(stage.join(&artifact.uri)).unwrap() == bytes);
+            } else {
+                assert!(!reopened.output.stdout_truncated);
+                assert!(reopened.output.stdout.unwrap().as_bytes() == bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn encoded_limit_is_inclusive_and_oversized_bundle_cannot_replace_readable_data() {
+        assert!(check_size(MAX_BYTES - 1).is_ok());
+        assert!(check_size(MAX_BYTES).is_ok());
+        assert!(check_size(MAX_BYTES + 1).is_err());
+        let root = tempfile::tempdir().unwrap();
+        let (record, result) = fixture(root.path());
+        Completion::commit(&record, &result).unwrap();
+        let mut bundle = RunBundle::read(root.path()).unwrap();
+        bundle.run.output.stdout = Some("\0".repeat(12 * 1024 * 1024));
+        let error = bundle.write(root.path()).unwrap_err();
+        assert!(error.is::<SizeLimit>(), "{error:#}");
+        assert!(
+            !error
+                .downcast_ref::<crate::util::PublicationError>()
+                .unwrap()
+                .published
+        );
+        assert!(
+            RunBundle::read(root.path())
+                .unwrap()
+                .run
+                .output
+                .stdout
+                .is_none()
+        );
     }
 
     #[test]

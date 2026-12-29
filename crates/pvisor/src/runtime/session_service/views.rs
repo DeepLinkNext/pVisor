@@ -4,7 +4,7 @@ use super::{
 use crate::RunBundle;
 use crate::runtime::RunRecord;
 use anyhow::Context;
-use pvisor_core::overlay::{ApplyRecordState, ChangeEntry, OverlayState};
+use pvisor_core::overlay::{ApplyRecordState, ChangeEntry, ChangeKind, OverlayState};
 
 /// Read-only writeback evidence. Paths are relative to the recorded overlay
 /// target, not necessarily the project. No target files are read or replayed.
@@ -169,7 +169,6 @@ impl SessionService {
         let mut apply_summary = None;
         let mut file_view = "staged_upper_with_external_lowers";
         if let Some(overlay) = &record.overlay {
-            let status = crate::runtime::overlay_status(overlay)?;
             let filesystem = bundle
                 .filesystem
                 .as_mut()
@@ -177,20 +176,36 @@ impl SessionService {
             filesystem.state = overlay.state;
             filesystem.target = overlay.target.clone();
             filesystem.upper = overlay.upper.path().to_path_buf();
-            filesystem.changed_files = status.changed_files;
-            filesystem.whiteouts = status.whiteouts;
-            filesystem.sample_paths = status.sample_paths;
             let lowers = super::apply_command::inventory_lowers(&record, overlay);
             // Without the baseline, an existing modification can look like a new file.
             let unavailable = overlay.state == OverlayState::Staged
                 && super::apply_command::check_comparison_roots(&record, overlay).is_err();
+            let ledger = crate::runtime::load_apply_records(&overlay.stage_dir);
             if !unavailable {
-                filesystem.changes = crate::runtime::overlay_changes(overlay, lowers)?;
+                filesystem.changes = if ledger.is_err() && overlay.state == OverlayState::Staged {
+                    // A physical inventory can include accepted paths. Never issue a review ID.
+                    file_view = "unconfirmed_upper";
+                    pvisor_overlay_core::apply::observed_upper_changes(overlay, lowers)?
+                } else {
+                    crate::runtime::overlay_changes(overlay, lowers)?
+                };
+                filesystem.whiteouts = filesystem
+                    .changes
+                    .iter()
+                    .filter(|entry| matches!(entry.kind, ChangeKind::Deleted | ChangeKind::Opaque))
+                    .count();
+                filesystem.changed_files = filesystem.changes.len() - filesystem.whiteouts;
+                filesystem.sample_paths = filesystem
+                    .changes
+                    .iter()
+                    .take(32)
+                    .map(|entry| entry.path.clone())
+                    .collect();
             }
             unavailable_reason = if checkpoint_id.is_some() {
                 Some("checkpoint")
             } else {
-                match crate::runtime::load_apply_records(&overlay.stage_dir) {
+                match ledger {
                     Err(_) => Some("ledger_unreadable"),
                     Ok(ledger) => {
                         let summary = ApplySummary::from_ledger(&ledger);

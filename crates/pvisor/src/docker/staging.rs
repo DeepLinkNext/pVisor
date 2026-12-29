@@ -181,10 +181,14 @@ pub(super) fn validate_mounts(config: &mut Create) -> anyhow::Result<()> {
     if !staged {
         return Ok(());
     }
-    ensure!(
-        cfg!(target_os = "linux"),
-        "staged bind mounts require Linux"
-    );
+    if !cfg!(target_os = "linux") {
+        let hint = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "Use a VM workspace for staged edits on Apple Silicon. See pvisor help spawn."
+        } else {
+            "Use a Linux host."
+        };
+        anyhow::bail!("staged bind mounts require Linux. {hint}");
+    }
     ensure!(
         !config.auto_remove,
         "--rm conflicts with staged bind mounts; omit --rm and use --name NAME. After exit: pvisor review NAME --files. Apply or discard remaining changes before pvisor rm NAME."
@@ -486,7 +490,9 @@ pub(super) fn prepare(store: &Store, instance: &Instance) -> anyhow::Result<Vec<
         let overlay = runtime::prepare_overlay_record_mountless(
             &overlay,
             std::slice::from_ref(&mount.source),
+            Default::default(),
             &id,
+            runtime::StageStart::Fresh,
             pvisor_core::overlay::StageDurability::Checkpoint,
             pvisor_core::overlay::StageRecording::On,
         )?;

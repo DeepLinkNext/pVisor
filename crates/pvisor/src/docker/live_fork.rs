@@ -148,7 +148,12 @@ impl ForkState {
             }
         }
     }
-    pub(super) fn restore(mut self, dir: &Path, control: &Path) -> anyhow::Result<MachineRestore> {
+    pub(super) fn restore(
+        mut self,
+        dir: &Path,
+        control: &Path,
+        kernel: GuestKernel,
+    ) -> anyhow::Result<MachineRestore> {
         let ram = inherited_ram(dir)?.context("missing fork RAM")?;
         let stat = ram.metadata()?;
         ensure!(
@@ -156,7 +161,7 @@ impl ForkState {
             "foreign RAM handle"
         );
         ensure!(
-            self.root_wal == rust_native(),
+            self.root_wal == (kernel == GuestKernel::RustNative),
             "fork guest kernel selection changed"
         );
         rebind(
@@ -177,7 +182,7 @@ impl ForkState {
 }
 
 pub(super) fn reseed_linux(store: &Store, instance: &Instance) -> anyhow::Result<()> {
-    if rust_native() {
+    if GuestKernel::selected()? == GuestKernel::RustNative {
         return Ok(());
     }
     let mut seed = [0u8; 32];
@@ -225,10 +230,6 @@ impl RunningRecord {
     }
 }
 
-fn rust_native() -> bool {
-    std::env::var_os("PVISOR_GUEST_KERNEL").is_some_and(|v| v == "rust-native")
-}
-
 pub(super) struct Source {
     root_wal: bool,
     listener: UnixListener,
@@ -242,6 +243,7 @@ impl Source {
         store: &Store,
         instance: &Instance<B>,
         image: &mut ImageRoot,
+        kernel: GuestKernel,
     ) -> anyhow::Result<Self> {
         let control = socket(instance)?;
         let listener = UnixListener::bind(control.with_extension("fork"))?;
@@ -256,7 +258,7 @@ impl Source {
         private_directory(&dir.join("fork-staging"))?;
         register_image(&dir, &retained)?;
         Ok(Self {
-            root_wal: rust_native(),
+            root_wal: kernel == GuestKernel::RustNative,
             listener,
             dir,
             control,
@@ -829,7 +831,7 @@ impl Store {
         let ram = File::from(crate::ram_backing::ipc::receive_fork_fd(&mut stream)?);
         let saved = load(stage.path())?.context("missing captured machine")?;
         ensure!(
-            saved.root_wal == rust_native(),
+            saved.root_wal == (GuestKernel::selected()? == GuestKernel::RustNative),
             "fork guest kernel selection changed"
         );
         let mut children = Vec::new();
@@ -919,12 +921,12 @@ impl Store {
             );
             let existing = self.all()?;
             let _names = self.check_staged_names(names, deadline)?;
-            ensure!(
-                names
+            containers::check_new_identities(
+                &existing,
+                children
                     .iter()
-                    .all(|name| !existing.iter().any(|i| &i.name == name)),
-                "child name already in use"
-            );
+                    .map(|child| (child.id.as_str(), child.name.as_str())),
+            )?;
             deadline.check()?;
             std::thread::scope(|scope| {
                 let writes: Vec<_> = records

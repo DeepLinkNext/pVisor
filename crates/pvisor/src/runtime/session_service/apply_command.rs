@@ -874,7 +874,22 @@ fn plan_token(
         metadata.ino(),
         metadata.mode(),
     ))?);
-    for change in changes {
+    let observed;
+    let backing = if overlay.state == OverlayState::Staged {
+        // A seal describes intent. Bind approval to the backing tree visible now as well.
+        observed = core::observed_upper_changes(overlay, inventory_lowers(record, overlay))?;
+        hash.update(&serde_json::to_vec(&observed)?);
+        if overlay.target != Path::new("/") {
+            for change in changes {
+                let current = pvisor_overlay_core::fingerprint_at(target, &change.relative_path())?;
+                hash.update(&serde_json::to_vec(&current)?);
+            }
+        }
+        observed.as_slice()
+    } else {
+        changes
+    };
+    for change in backing {
         let path = overlay.upper.path().join(change.relative_path());
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
@@ -1156,8 +1171,11 @@ mod tests {
             project.join("b"),
             root.join("environment"),
         ] {
-            core.observe_read(path.strip_prefix("/").unwrap())
-                .expect("record preimage");
+            for relative in path.strip_prefix("/").unwrap().ancestors() {
+                if !relative.as_os_str().is_empty() {
+                    core.observe_read(relative).expect("record preimage");
+                }
+            }
             // Fixture root coordinates include root-owned /tmp ancestors. Build
             // only temporary upper scaffolding; do not import host ancestor metadata.
             fs::create_dir_all(
@@ -1213,6 +1231,15 @@ mod tests {
     fn run(request: ApplyCommandRequest) -> ApplyCommandResponse {
         SessionService::apply_command(&ServiceContext::default(), request).unwrap()
     }
+    fn seal_proposal(record: &RunRecord) {
+        let overlay = record.overlay.as_ref().unwrap();
+        pvisor_overlay_core::stage::seal(
+            overlay.upper.path(),
+            &overlay.stage_dir.join("preimages"),
+        )
+        .unwrap();
+    }
+
     fn project(record: &RunRecord) -> &Path {
         &record.project_apply_scope.as_ref().unwrap().root
     }
@@ -1770,8 +1797,7 @@ mod tests {
     #[test]
     fn preview_observation_holds_the_stage_and_refuses_stale_or_effectful_requests() {
         let root = tempfile::tempdir().unwrap();
-        let record = ordinary_workspace(root.path());
-        fs::write(record.stage_dir().join("upper/proposal"), b"new").unwrap();
+        let record = ordinary_workspace(root.path(), "proposal");
         let context = ServiceContext::default();
         let mut observed = None;
         let preview = SessionService::observe_apply_preview(
@@ -1828,6 +1854,7 @@ mod tests {
             b"changed since preview",
         )
         .unwrap();
+        seal_proposal(&record);
         let mut req = request(&record, false);
         req.expected_plan = preview.plan;
         let blocked = run(req);
@@ -1898,6 +1925,7 @@ mod tests {
             let other = upper.join(other.strip_prefix("/").unwrap());
             fs::remove_file(&other).unwrap();
             fs::hard_link(&a, &other).unwrap();
+            seal_proposal(&record);
             let mut req = request(&record, true);
             req.all = false;
             req.selection.paths = vec!["a".into()];
@@ -1916,7 +1944,7 @@ mod tests {
         }
     }
 
-    fn ordinary_workspace(root: &Path) -> RunRecord {
+    fn ordinary_workspace(root: &Path, name: &str) -> RunRecord {
         let target = root.join("target");
         let stage = root.join("stage");
         for path in [
@@ -1939,6 +1967,27 @@ mod tests {
                 "stage_dir":stage,"merged_dir":stage.join("merged"),"state":"staged","auto_apply":false}
         })).unwrap();
         record.write().unwrap();
+        let journal = stage.join("preimages");
+        pvisor_overlay_core::stage::begin(&journal, pvisor_core::overlay::StageDurability::Strict)
+            .unwrap();
+        let core = pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
+            vec![target.clone()],
+            stage.join("upper"),
+            Some(stage.join("work")),
+            vec![],
+            Some(journal),
+        )
+        .unwrap();
+        if target.join(name).exists() {
+            fs::write(core.copy_up(Path::new(name)).unwrap(), b"new").unwrap();
+        } else {
+            let mut file = core
+                .create_file(Path::new(name), 0o644, libc::O_WRONLY)
+                .unwrap();
+            std::io::Write::write_all(&mut file, b"new").unwrap();
+        }
+        drop(core);
+        seal_proposal(&record);
         // Legacy fixture predates launch-time observer initialization. Seed locks
         // through its real mutating APIs before taking the read-only snapshot.
         drop(crate::runtime::SessionDirectoryLock::acquire(&record, "legacy-fixture").unwrap());
@@ -1949,19 +1998,8 @@ mod tests {
     #[test]
     fn ordinary_workspace_preview_and_execute_use_recorded_target_contract() {
         let root = tempfile::tempdir().unwrap();
-        let record = ordinary_workspace(root.path());
+        let record = ordinary_workspace(root.path(), "a");
         let target = root.path().join("target");
-        let stage = record.stage_dir();
-        let core = pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
-            vec![target.clone()],
-            stage.join("upper"),
-            Some(stage.join("work")),
-            vec![],
-            Some(stage.join("preimages")),
-        )
-        .unwrap();
-        fs::write(core.copy_up(Path::new("a")).unwrap(), b"new").unwrap();
-        drop(core);
         // The request contract has no target override; both phases use this owning target.
         let declaration = include_str!("apply_command.rs")
             .split("pub struct ApplyCommandRequest {")
@@ -2020,6 +2058,7 @@ mod tests {
         let b = upper.join(project(&record).join("b").strip_prefix("/").unwrap());
         fs::remove_file(&b).unwrap();
         fs::hard_link(a, b).unwrap();
+        seal_proposal(&record);
         let mut req = request(&record, true);
         req.all = false;
         req.selection.paths = vec!["a".into()];

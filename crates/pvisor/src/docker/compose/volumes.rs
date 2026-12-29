@@ -278,10 +278,7 @@ impl Project {
         let keys: BTreeSet<_> = services
             .iter()
             .flat_map(|service| self.document.services[service].volumes.iter())
-            .filter_map(|mount| {
-                let source = mount.split(':').next().unwrap();
-                (!source.starts_with('/')).then_some(source)
-            })
+            .filter_map(Volume::named)
             .collect();
         let _guard = store.lock()?;
         let mut catalog = catalog(store)?;

@@ -8,37 +8,6 @@ pub(super) fn timestamp(ms: u64) -> String {
         .unwrap_or_default()
 }
 
-pub(super) fn deserialize_labels<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<String, String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Labels {
-        Map(BTreeMap<String, Option<String>>),
-        List(Vec<String>),
-    }
-    let labels = match Labels::deserialize(deserializer)? {
-        Labels::Map(map) => map
-            .into_iter()
-            .map(|(k, v)| (k, v.unwrap_or_default()))
-            .collect(),
-        Labels::List(list) => list
-            .into_iter()
-            .map(|entry| {
-                let (key, value) = entry.split_once('=').unwrap_or((&entry, ""));
-                (key.to_owned(), value.to_owned())
-            })
-            .collect::<BTreeMap<_, _>>(),
-    };
-    if labels
-        .iter()
-        .any(|(key, value)| key.is_empty() || key.contains('\0') || value.contains('\0'))
-    {
-        return Err(serde::de::Error::custom("invalid label key/value"));
-    }
-    Ok(labels)
-}
-
 impl Store {
     /// Resolve a local image selector to its immutable configuration ID. Canonical
     /// repository/tag aliases and unambiguous ID prefixes use the same resolver
