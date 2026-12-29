@@ -706,25 +706,17 @@ impl RuntimeSupervisor {
     }
 
     pub fn plan_for(&self, spec: &RunSpec) -> ImplantPlan {
+        let (_, network) = self.effective_network(spec);
         let mut plan = ImplantPlan {
-            env: ImplantPlan::marker_env(),
             cwd: self.overlay.merged_dir.clone(),
             overlay: self.overlay.clone(),
-            notes: Vec::new(),
+            ..ImplantPlan::for_run(spec, &network)
         };
-
-        plan.env
-            .insert("PVISOR_RUN_ID".into(), spec.run_id.as_str().to_string());
-        plan.env
-            .insert("PVISOR_AGENT".into(), spec.agent.name.clone());
 
         if self.proxy_network_is_configured() {
             plan.notes
                 .push("network: in-process OverlayNet proxy configured".into());
-            plan.env
-                .insert("PVISOR_OVERLAYNET_DRIVER".into(), "explicit-proxy".into());
-            plan.env
-                .insert("PVISOR_OVERLAYNET_STRENGTH".into(), "cooperative".into());
+            plan.mark_explicit_proxy();
         }
         #[cfg(feature = "gateway")]
         if let Some(gateway) = &self.gateway {
@@ -735,80 +727,35 @@ impl RuntimeSupervisor {
             plan.notes.push("capture: storage path exported".into());
         }
 
-        let (_, network) = self.effective_network(spec);
         if network != spec.capabilities.network {
             plan.notes.push(
                 "network: requested policy overridden by runtime configuration or scoped rules"
                     .into(),
             );
         }
-        match &network {
-            NetworkCapability::Scoped { .. } => {
-                plan.env
-                    .insert("PVISOR_NETWORK_POLICY".into(), "scoped".into());
-                plan.notes
-                    .push("network: session > workspace > user policy".into());
-            }
-
-            NetworkCapability::Ambient => {
-                plan.env
-                    .insert("PVISOR_NETWORK_POLICY".into(), "ambient".into());
-                plan.notes.push("network: ambient".into());
-            }
+        plan.notes.push(match &network {
+            NetworkCapability::Scoped { .. } => "network: session > workspace > user policy".into(),
+            NetworkCapability::Ambient => "network: ambient".into(),
             NetworkCapability::Deny => {
-                plan.env
-                    .insert("PVISOR_NETWORK_POLICY".into(), "deny".into());
-                plan.notes.push(
-                    "network: deny requested; only intercepted proxy traffic is controlled".into(),
-                );
+                "network: deny requested; only intercepted proxy traffic is controlled".into()
             }
-            NetworkCapability::AllowList { hosts, rules } => {
-                plan.env
-                    .insert("PVISOR_NETWORK_POLICY".into(), "allowlist".into());
-                plan.env
-                    .insert("PVISOR_NETWORK_ALLOWLIST".into(), hosts.join(","));
-                if let Ok(serialized) = serde_json::to_string(rules) {
-                    plan.env.insert("PVISOR_NETWORK_RULES".into(), serialized);
-                }
-                plan.notes.push(format!(
-                    "network: allowlist ({} legacy hosts, {} structured rules)",
-                    hosts.len(),
-                    rules.len()
-                ));
-            }
+            NetworkCapability::AllowList { hosts, rules } => format!(
+                "network: allowlist ({} legacy hosts, {} structured rules)",
+                hosts.len(),
+                rules.len()
+            ),
             NetworkCapability::Policy {
-                default_action,
                 allow,
                 deny,
                 limits,
-            } => {
-                plan.env.insert(
-                    "PVISOR_NETWORK_POLICY".into(),
-                    match default_action {
-                        pvisor_core::NetworkDefaultAction::Allow => "default-allow",
-                        pvisor_core::NetworkDefaultAction::Deny => "default-deny",
-                    }
-                    .into(),
-                );
-                for (key, value) in [
-                    ("PVISOR_NETWORK_RULES", allow),
-                    ("PVISOR_NETWORK_DENY", deny),
-                ] {
-                    if let Ok(serialized) = serde_json::to_string(value) {
-                        plan.env.insert(key.into(), serialized);
-                    }
-                }
-                if let Ok(serialized) = serde_json::to_string(limits) {
-                    plan.env.insert("PVISOR_NETWORK_LIMITS".into(), serialized);
-                }
-                plan.notes.push(format!(
-                    "network: policy ({} allow, {} deny, {} bandwidth limits)",
-                    allow.len(),
-                    deny.len(),
-                    limits.len()
-                ));
-            }
-        }
+                ..
+            } => format!(
+                "network: policy ({} allow, {} deny, {} bandwidth limits)",
+                allow.len(),
+                deny.len(),
+                limits.len()
+            ),
+        });
 
         if self.overlay.merged_dir.is_some() {
             plan.notes

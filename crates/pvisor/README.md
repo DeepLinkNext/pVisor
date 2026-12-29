@@ -833,6 +833,13 @@ Prepared JSON requests and restored executions already have a spec and skip this
 network policy for OverlayNet and Gateway. Pass it to `PVisorBuilder::config`
 and set storage and the executor separately. Capture requires the `gateway` feature.
 
+`plan_for` previews runtime defaults, not the final child environment. Storage,
+overlay, standalone proxy and Gateway launches all offer `PVISOR_NETWORK_POLICY`
+and the applicable rule markers from the admitted capability. Explicit process
+values win over these defaults, which in turn override inherited values. Driver
+markers describe interception separately. Neither marker selects or enforces
+policy; drivers use the admitted configuration, not environment variables.
+
 ### Typed VM inputs and executor attachments
 
 Construct `VmExecutionInputs` and call `apply_to(&mut spec)` for guest cwd,
@@ -1762,8 +1769,9 @@ or imported from a supported repository.
 `CachedImage.mirrors` records up to seven ordered fallbacks
 for that same hash-named publication; configuration changes cannot retarget
 running images. `CacheClient::from_repositories` reconstructs the same read-only
-policy outside the daemon. Source failover occurs before accepting verified
-objects/frames, including corrupt-source recovery, with five seconds per source
+policy outside the daemon. Source failover validates the format marker on Ping,
+the HEAD identity and version token, and verified objects/frames before accepting
+each read, with five seconds per source
 and thirty seconds per mirrored read. Local/single-source contracts remain intact.
 
 `Store::publish_image_repository` publishes a local image plus a caller-owned
