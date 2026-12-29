@@ -1,9 +1,10 @@
 //! Filesystem-backed logical checkpoints for Agent Runs.
 
-use crate::runtime::{OverlayState, RunRecord, restore_overlay_upper, snapshot_overlay_upper};
+use crate::runtime::{OverlayState, RunRecord};
 use crate::unix_now_ms;
 use crate::util::write_private_json;
 use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_overlay_core::apply::ImmutableWorkspace;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -116,7 +117,6 @@ fn create_checkpoint(
         .overlay
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("Run {} has no OverlayFS stage", record.run_id))?;
-    pvisor_overlay_core::stage::require_persistent(&record.stage_dir().join("preimages"))?;
     let expected_state = match consistency {
         CheckpointConsistency::Stopped => OverlayState::Staged,
         CheckpointConsistency::AgentQuiesced => OverlayState::Active,
@@ -133,10 +133,7 @@ fn create_checkpoint(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("checkpoint-{}", uuid::Uuid::new_v4().simple()));
     validate_checkpoint_id(&checkpoint_id)?;
-    let journal = record.stage_dir().join("preimages");
-    if consistency == CheckpointConsistency::Stopped {
-        pvisor_overlay_core::stage::require_sealed(&journal)?;
-    }
+    let workspace = ImmutableWorkspace::capture(overlay)?;
     let root = record
         .stage_dir()
         .join(CHECKPOINTS_DIR)
@@ -149,16 +146,8 @@ fn create_checkpoint(
     let result = (|| -> anyhow::Result<LogicalCheckpoint> {
         Persistence::sync_directory(parent)?;
         let upper_snapshot = root.join("upper");
-        snapshot_overlay_upper(overlay, &pending.join("upper"))?;
         let preimages_snapshot = root.join("preimages");
-        let journal = record.stage_dir().join("preimages");
-        if journal.is_dir() {
-            pvisor_overlay_core::stage::sync_journal(&journal)?;
-            restore_overlay_upper(&journal, &pending.join("preimages"))?;
-        } else {
-            Persistence::create_dir_all_durable(&pending.join("preimages"))?;
-        }
-        pvisor_overlay_core::stage::seal(&pending.join("upper"), &pending.join("preimages"))?;
+        workspace.checkpoint(&pending)?;
         let checkpoint = LogicalCheckpoint {
             schema_version: CHECKPOINT_SCHEMA_VERSION,
             kind: WorkspaceCheckpointKind::Workspace,
@@ -313,7 +302,13 @@ pub fn workspace_view(
         .overlay
         .as_mut()
         .ok_or_else(|| anyhow::anyhow!("Session has no staged filesystem"))?;
+    overlay.stage_dir = checkpoint
+        .manifest_path()
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing checkpoint root"))?
+        .to_owned();
     overlay.upper.upper_dir = checkpoint.upper_snapshot.clone();
+    overlay.upper.work_dir = overlay.stage_dir.join("work");
     overlay.target = checkpoint.target.clone();
     overlay.access_policy = checkpoint.access_policy.clone();
     overlay.state = OverlayState::Staged;
@@ -334,50 +329,13 @@ pub fn restore_logical_checkpoint(
     destination_preimages: &Path,
 ) -> anyhow::Result<()> {
     super::owned_workspace::reject_checkpoint_reconstruction(checkpoint)?;
-    let sources = [&checkpoint.upper_snapshot, &checkpoint.preimages_snapshot];
-    pvisor_overlay_core::stage::require_sealed(&checkpoint.preimages_snapshot)?;
-    let sources = sources
-        .map(|source| source.canonicalize())
-        .into_iter()
-        .collect::<std::io::Result<Vec<_>>>()?;
-    anyhow::ensure!(
-        sources.iter().all(|source| source.is_dir()),
-        "checkpoint snapshots must be directories"
-    );
-    let destinations = [
-        absolute_candidate(destination_upper)?,
-        absolute_candidate(destination_preimages)?,
-    ];
-    let overlaps = |left: &Path, right: &Path| left.starts_with(right) || right.starts_with(left);
-    anyhow::ensure!(
-        !overlaps(&destinations[0], &destinations[1])
-            && sources.iter().all(|source| destinations
-                .iter()
-                .all(|destination| !overlaps(source, destination))),
-        "checkpoint sources and restore destinations must not overlap"
-    );
-    restore_overlay_upper(&sources[0], &destinations[0])?;
-    restore_overlay_upper(&sources[1], &destinations[1])?;
+    ImmutableWorkspace::branch(
+        &checkpoint.upper_snapshot,
+        &checkpoint.preimages_snapshot,
+        destination_upper,
+        destination_preimages,
+    )?;
     Ok(())
-}
-
-fn absolute_candidate(path: &Path) -> anyhow::Result<PathBuf> {
-    if path.exists() {
-        return Ok(path.canonicalize()?);
-    }
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let parent = absolute
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("destination upper has no parent"))?
-        .canonicalize()?;
-    let name = absolute
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("destination upper has no final component"))?;
-    Ok(parent.join(name))
 }
 
 pub(crate) fn validate_checkpoint_id(id: &str) -> anyhow::Result<()> {
@@ -409,7 +367,7 @@ mod tests {
         use pvisor_overlay_core::stage::{self, StageDurability};
         for recording in [stage::StageRecording::On, stage::StageRecording::Off] {
             let temp = tempfile::tempdir().unwrap();
-            let mut record = stopped_record(temp.path());
+            let mut record = bare_record(temp.path());
             stage::begin_with_recording(
                 &temp.path().join("preimages"),
                 StageDurability::Ephemeral,
@@ -429,10 +387,55 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_never_detaches_a_stage_from_pending_intent() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut record = stopped_record(temp.path());
+        let overlay = record.overlay.as_ref().unwrap();
+        let ledger = serde_json::json!({"schema_version": 2, "records": [{
+            "schema_version": 2, "apply_id": "unfinished", "created_at_unix_ms": 1,
+            "overlay_id": overlay.id, "overlay_generation": overlay.generation,
+            "target": overlay.target, "selection": {}, "changes": [],
+            "state": "prepared", "remaining_changes": 0
+        }]});
+        fs::write(
+            temp.path().join("apply-ledger.json"),
+            serde_json::to_vec(&ledger).unwrap(),
+        )
+        .unwrap();
+        for (consistency, state) in [
+            (CheckpointConsistency::Stopped, OverlayState::Staged),
+            (CheckpointConsistency::AgentQuiesced, OverlayState::Active),
+        ] {
+            record.overlay.as_mut().unwrap().state = state;
+            let error = create_checkpoint(&record, Some("pending"), consistency).unwrap_err();
+            assert!(error.to_string().contains("pending apply"), "{error}");
+            assert!(!temp.path().join(CHECKPOINTS_DIR).exists());
+        }
+    }
+
+    #[test]
+    fn missing_journal_blocks_stopped_and_live_snapshots_before_allocation() {
+        for (consistency, state) in [
+            (CheckpointConsistency::Stopped, OverlayState::Staged),
+            (CheckpointConsistency::AgentQuiesced, OverlayState::Active),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut record = stopped_record(temp.path());
+            let journal = temp.path().join("preimages");
+            fs::rename(&journal, temp.path().join("lost")).unwrap();
+            record.overlay.as_mut().unwrap().state = state;
+            let error = create_checkpoint(&record, Some("missing"), consistency).unwrap_err();
+            assert!(error.to_string().contains("STAGE_INCOMPLETE"), "{error}");
+            assert!(!journal.exists());
+            assert!(!temp.path().join(CHECKPOINTS_DIR).exists());
+        }
+    }
+
+    #[test]
     fn live_checkpoint_seals_its_copy_and_never_seals_the_running_source() {
         use pvisor_overlay_core::{OverlayCore, OverlayLayout, stage};
         let temp = tempfile::tempdir().unwrap();
-        let mut record = stopped_record(temp.path());
+        let mut record = bare_record(temp.path());
         let overlay = record.overlay.as_mut().unwrap();
         overlay.state = OverlayState::Active;
         let target = overlay.target.clone();
@@ -468,7 +471,12 @@ mod tests {
         fs::create_dir(&child).unwrap();
         restore_logical_checkpoint(&cp, &child.join("upper"), &child.join("preimages")).unwrap();
         stage::require_sealed(&child.join("preimages")).unwrap();
-        stage::begin(&child.join("preimages"), Default::default()).unwrap();
+        stage::resume(
+            &child.join("preimages"),
+            Default::default(),
+            stage::StageRecording::On,
+        )
+        .unwrap();
         assert!(stage::require_sealed(&child.join("preimages")).is_err());
         record.overlay.as_mut().unwrap().state = OverlayState::Staged;
         assert!(
@@ -478,6 +486,21 @@ mod tests {
     }
 
     fn stopped_record(root: &Path) -> RunRecord {
+        let record = bare_record(root);
+        let journal = root.join("preimages");
+        pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
+            vec![root.join("target")],
+            root.join("upper"),
+            Some(root.join("work")),
+            vec![],
+            Some(journal.clone()),
+        )
+        .unwrap();
+        pvisor_overlay_core::stage::seal(&root.join("upper"), &journal).unwrap();
+        record
+    }
+
+    fn bare_record(root: &Path) -> RunRecord {
         let target = root.join("target");
         let upper = root.join("upper");
         fs::create_dir_all(&target).unwrap();
@@ -550,6 +573,7 @@ mod tests {
         fs::write(upper.join("one"), b"value").unwrap();
         fs::hard_link(upper.join("one"), upper.join("two")).unwrap();
         std::os::unix::fs::symlink("one", upper.join("link")).unwrap();
+        pvisor_overlay_core::stage::seal(upper, &temp.path().join("preimages")).unwrap();
 
         record.write().unwrap();
         let checkpoint = create_logical_checkpoint(&record, Some("before-refactor")).unwrap();
@@ -615,6 +639,11 @@ mod tests {
         fs::write(
             record.overlay.as_ref().unwrap().upper.path().join("file"),
             b"original",
+        )
+        .unwrap();
+        pvisor_overlay_core::stage::seal(
+            &temp.path().join("upper"),
+            &temp.path().join("preimages"),
         )
         .unwrap();
         let cp = create_logical_checkpoint(&record, Some("branch-point")).unwrap();
@@ -718,7 +747,7 @@ mod tests {
     fn fork_preserves_read_observation_before_any_upper_mutation() {
         use pvisor_overlay_core::{OverlayCore, load_preimages};
         let temp = tempfile::tempdir().unwrap();
-        let parent = stopped_record(temp.path());
+        let parent = bare_record(temp.path());
         let overlay = parent.overlay.as_ref().unwrap();
         let target = overlay.target.clone();
         fs::write(target.join("value"), b"original").unwrap();
@@ -733,6 +762,8 @@ mod tests {
         core.observe_read(Path::new("value")).unwrap();
         assert!(!overlay.upper.path().join("value").exists());
         drop(core);
+        pvisor_overlay_core::stage::seal(overlay.upper.path(), &temp.path().join("preimages"))
+            .unwrap();
         parent.write().unwrap();
         let checkpoint = create_logical_checkpoint(&parent, Some("read-baseline")).unwrap();
         fs::write(target.join("value"), b"host edit").unwrap();
@@ -745,6 +776,12 @@ mod tests {
             load_preimages(&journal).unwrap(),
             load_preimages(&checkpoint.preimages_snapshot).unwrap()
         );
+        pvisor_overlay_core::stage::resume(
+            &journal,
+            pvisor_overlay_core::stage::StageDurability::Strict,
+            pvisor_overlay_core::stage::StageRecording::On,
+        )
+        .unwrap();
         let core = OverlayCore::new_with_exclusions_and_preimages(
             vec![target.clone()],
             upper.clone(),
@@ -759,6 +796,7 @@ mod tests {
         )
         .unwrap();
         drop(core);
+        pvisor_overlay_core::stage::seal(&upper, &stage.join("preimages")).unwrap();
         let mut child = parent.overlay.unwrap();
         child.id = "child".into();
         child.stage_dir = stage.clone();
@@ -771,10 +809,56 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_review_keeps_its_own_generation_after_parent_accepts_a_path() {
+        use pvisor_overlay_core::{
+            OverlayCore,
+            apply::{ApplySelection, apply_overlay_selected, overlay_changes},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let mut parent = bare_record(temp.path());
+        let overlay = parent.overlay.as_ref().unwrap();
+        let lower = [overlay.target.clone()];
+        let journal = overlay.stage_dir.join("preimages");
+        let core = OverlayCore::new_with_exclusions_and_preimages(
+            lower.to_vec(),
+            overlay.upper.path().to_owned(),
+            None,
+            vec![],
+            Some(journal.clone()),
+        )
+        .unwrap();
+        for name in ["a", "b"] {
+            fs::write(lower[0].join(name), b"before").unwrap();
+            fs::write(core.copy_up(Path::new(name)).unwrap(), b"after").unwrap();
+        }
+        drop(core);
+        pvisor_overlay_core::stage::seal(overlay.upper.path(), &journal).unwrap();
+        let original = overlay_changes(overlay, &lower).unwrap();
+        assert_eq!(original.len(), 2);
+        parent.write().unwrap();
+        let checkpoint = create_logical_checkpoint(&parent, Some("original")).unwrap();
+        let result = apply_overlay_selected(
+            parent.overlay.as_mut().unwrap(),
+            &lower,
+            &ApplySelection {
+                paths: vec!["a".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.remaining.len(), 1);
+        let view = workspace_view(&parent, &checkpoint).unwrap();
+        assert_eq!(
+            overlay_changes(view.overlay.as_ref().unwrap(), &lower).unwrap(),
+            original
+        );
+    }
+
+    #[test]
     fn fork_preserves_conflict_baselines_and_validates_before_replacing() {
         use pvisor_overlay_core::{OverlayCore, load_preimages, preimage_journal_is_complete};
         let temp = tempfile::tempdir().unwrap();
-        let mut parent = stopped_record(temp.path());
+        let mut parent = bare_record(temp.path());
         let overlay = parent.overlay.as_ref().unwrap();
         let target = overlay.target.clone();
         let upper = overlay.upper.path().to_path_buf();
@@ -789,6 +873,8 @@ mod tests {
         .unwrap();
         core.copy_up(Path::new("value")).unwrap();
         fs::write(upper.join("value"), b"staged").unwrap();
+        drop(core);
+        pvisor_overlay_core::stage::seal(&upper, &temp.path().join("preimages")).unwrap();
         parent.write().unwrap();
         let checkpoint = create_logical_checkpoint(&parent, Some("baseline")).unwrap();
         assert!(create_logical_checkpoint(&parent, Some("baseline")).is_err());

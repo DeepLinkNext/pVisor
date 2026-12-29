@@ -131,8 +131,7 @@ fn saved_kernel_geometry_is_optional_but_must_match_captured_ram() {
     }
     // Geometry alone must never authorize a context lacking CPU/KVM state.
     input.state.kernel_layout = Some(valid);
-    let mut builder =
-        crate::builder::Builder::<crate::backend::NativeBackend>::new(1, 128).unwrap();
+    let mut builder = crate::builder::test_builder();
     assert!(builder.machine_restore(input).is_err());
     assert!(builder.machine_restore(restore()).is_err());
 }

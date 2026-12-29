@@ -6,8 +6,10 @@
 
 ```bash
 pvisor spawn --executor vm --rootfs image=ubuntu:24.04 \
-  --stage ../stage-vm --mount "$PWD:stage" -- /bin/sh
+  --stage ../stage-vm --mount "${PWD}:stage" -- /bin/sh
 ```
+
+首次体验可先[使用 Alpine 挑选一个文件](../../start/first-run.md#macos-stage)。默认 VM 工作区会暂存当前项目，示例中可省略 `--mount`。
 
 ## 准备 rootfs
 
@@ -21,7 +23,7 @@ pvisor spawn --executor vm --rootfs image=ubuntu:24.04 \
 
 ## 写入去向
 
-- 合并后的 rootfs 是 guest `/`，`/workspace` 是 guest 的工作目录；
+- 合并后的 rootfs 是 guest `/`。上例从项目的绝对路径启动，在 guest 里用 `pwd` 核对，读写项目文件时使用相对路径；
 - 工作区改动进入指定 stage 或默认任务存储，退出后保留，供审查和 apply；
 - VM 根目录的其他写入使用临时 upper，VM 退出时丢弃；
 - 镜像缓存被标为不可变，`apply` 不能改写被其他 Run 共享的 rootfs。

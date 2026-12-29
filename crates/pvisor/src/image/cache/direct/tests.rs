@@ -119,6 +119,7 @@ fn resolved_node_reuse_requires_a_completed_projection_and_keeps_traversal_error
         objects,
         reader: source.reader.clone(),
         source: Mutex::new(source),
+        #[cfg(target_os = "linux")]
         snapshot_owner: Default::default(),
         projected: Mutex::default(),
         complete: Mutex::default(),
@@ -331,6 +332,7 @@ fn image_directory_attributes_stay_lazy_and_yield_to_upper_namespace_changes() {
         objects,
         reader: source.reader.clone(),
         source: Mutex::new(source),
+        #[cfg(target_os = "linux")]
         snapshot_owner: Default::default(),
         projected: Mutex::default(),
         complete: Mutex::default(),
@@ -398,6 +400,7 @@ fn direct_copy_fills_upper_without_materializing_lower_in_both_copy_paths() {
             objects: objects.clone(),
             reader: source.reader.clone(),
             source: Mutex::new(source),
+            #[cfg(target_os = "linux")]
             snapshot_owner: Default::default(),
             projected: Mutex::default(),
             complete: Mutex::default(),
@@ -491,7 +494,7 @@ fn runner_handoff_reopens_the_backend_and_retires_with_its_owner(#[case] warm: b
         _directory,
         ..
     } = image(client, digest, temp.path());
-    let root = attachment.root().to_owned();
+    let root = attachment.backend.root().to_owned();
     backend::materialize_file(&root.join("large")).unwrap();
     let before = fs::metadata(root.join("large")).unwrap();
     drop(attachment);
@@ -587,7 +590,7 @@ fn index_page_capability_survives_direct_handoff_without_reopening_revision() {
         _directory,
         ..
     } = DirectImage::new(source, temp.path()).unwrap();
-    let root = attachment.root().to_owned();
+    let root = attachment.backend.root().to_owned();
     let descriptor = root.parent().unwrap().join(DESCRIPTOR);
     let binding: Binding = serde_json::from_slice(&fs::read(&descriptor).unwrap()).unwrap();
     assert!(binding.metadata_pages);

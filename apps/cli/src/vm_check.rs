@@ -20,7 +20,7 @@ pub(super) fn report() -> Report {
         use pvisor_vm::api::{RuntimeSupport, VmPlatform};
         if VmPlatform::embedded_kernel().is_some() {
             "embedded"
-        } else if VmPlatform::bundled_firmware_directory().is_some() {
+        } else if VmPlatform::resolve_firmware_path(None).is_ok() {
             "bundled_unloaded"
         } else {
             "missing"

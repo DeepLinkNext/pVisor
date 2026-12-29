@@ -1,6 +1,16 @@
 //! Admission-first replacement of project services; never infer ownership by name.
 use super::*;
 
+fn check_service_name(existing: &[Instance], name: &str, replacing: &[&str]) -> anyhow::Result<()> {
+    ensure!(
+        !existing
+            .iter()
+            .any(|i| i.id == name || (i.name == name && !replacing.contains(&i.id.as_str()))),
+        "container name is already in use: {name}"
+    );
+    Ok(())
+}
+
 struct Plan {
     service: String,
     hash: String,
@@ -18,10 +28,8 @@ impl Project {
         let volumes: BTreeMap<_, _> = definition
             .volumes
             .iter()
-            .filter_map(|mount| {
-                let key = mount.split(':').next().unwrap();
-                (!key.starts_with('/')).then(|| (key, self.volume_name(key)))
-            })
+            .filter_map(Volume::named)
+            .map(|key| (key, self.volume_name(key)))
             .collect();
         let bytes = if volumes.is_empty() {
             serde_json::to_vec(&definition)?
@@ -105,12 +113,10 @@ impl Project {
                 "multiple containers recorded for service {name}"
             );
             let previous = members.first().map(|instance| (*instance).clone());
-            ensure!(
-                !existing.iter().any(|instance| Some(&instance.name)
-                    == definition.container_name.as_ref()
-                    && previous.as_ref().is_none_or(|old| old.id != instance.id)),
-                "container name is already in use for service {name}"
-            );
+            if let Some(name) = &definition.container_name {
+                let old = previous.as_ref().map(|i| i.id.as_str());
+                check_service_name(&existing, name, old.as_slice())?;
+            }
             plans.push((name.clone(), previous));
         }
         let mut resolved = vec![];
@@ -291,15 +297,7 @@ impl Project {
             .as_ref()
             .unwrap();
         let _names = store.check_staged_names(&[name], Default::default())?;
-        ensure!(
-            !store
-                .all()?
-                .iter()
-                .any(|instance| instance.id != previous_id
-                    && instance.id != candidate.id
-                    && instance.name == *name),
-            "replacement name is already in use"
-        );
+        check_service_name(&store.all()?, name, &[previous_id, &candidate.id])?;
         if previous.is_none() {
             store.finish_replacement_retirement(&self.name, service, previous_id)?;
         }

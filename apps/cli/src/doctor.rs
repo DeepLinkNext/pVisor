@@ -1,15 +1,23 @@
-//! Local prerequisites only. No Session or container store is opened.
+//! Local checks and an opt-in temporary VM exercise.
 use crate::vm_check;
 use serde::Serialize;
-use std::{env::consts, io::Write};
+use std::{
+    env::consts,
+    io::{IsTerminal, Write},
+};
 
 pub(crate) const HELP: &str = "Check local prerequisites without starting a workload, pulling images or contacting external services. Exit 0 means the report was written, not that a run will succeed.";
+
+pub(crate) const MAC_WORKSPACE: &str = "On Apple Silicon, stage the current project with pvisor spawn --vm. See pvisor help spawn or https://deeplinknext.github.io/pVisor/start/first-run/#macos-stage";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
     /// Print one JSON report instead of text.
     #[arg(long)]
     json: bool,
+    /// Include all platform checks and alternative execution modes.
+    #[arg(long, conflicts_with = "json")]
+    verbose: bool,
 }
 
 #[derive(Serialize)]
@@ -121,7 +129,9 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
     let host_checks_passed = [&owner, &fuse, &filesystem, &network, &scratch]
         .iter()
         .all(|c| c.status == "available");
-    let host = if !cfg!(target_os = "linux") {
+    let host = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "run @host requires Linux. Use a VM workspace for staged edits."
+    } else if !cfg!(target_os = "linux") {
         "run @host requires Linux; use a Linux host for staged local edits."
     } else if scratch.status != "available" {
         "Set TMPDIR to a writable directory outside HOME and XDG state directories, then rerun pvisor doctor."
@@ -139,13 +149,15 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
     } else if vm.firmware == "missing" {
         "For run IMAGE, check PVISOR_GUEST_KERNEL and install matching packaged firmware or a build with an embedded kernel; repeat pvisor doctor --json."
     } else {
-        "Test guest boot with pvisor run --rm --network none IMAGE using a trusted local image and a harmless command."
+        "Test guest boot (the host may pull a toolchain image):\n  pvisor run --rm --network none alpine:3.20 echo hello"
     };
     let (root, staged_bind) = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         (
             "For run @root, check owner trust and KVM/firmware first. Host files including credentials remain readable.",
             "For :stage, check image VM prerequisites and use an existing project directory with -v ./project:/workspace:stage, without --rm.",
         )
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        ("run @root requires Linux x86_64/KVM.", MAC_WORKSPACE)
     } else {
         (
             "run @root requires Linux x86_64/KVM.",
@@ -184,28 +196,206 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
             consts::OS,
             consts::ARCH
         )?;
-        if let Ok(path) = std::env::current_exe() {
-            writeln!(out, "CLI: {path:?}")?;
-        }
-        writeln!(out, "@host: {host}\n{scope}")?;
-        for (name, result) in checks {
+        let ready = vm.can_create_vm && vm.firmware != "missing";
+        if !args.verbose && out.is_terminal() {
+            if ready {
+                writeln!(
+                    out,
+                    "VM prerequisites passed. Try isolation and writeback in a temporary project (may pull a toolchain image):\n  pvisor onboard"
+                )?;
+            } else {
+                writeln!(out, "VM: {}. {image}", vm.reason)?;
+                if host_checks_passed {
+                    writeln!(out, "{host}")?;
+                }
+            }
             writeln!(
                 out,
-                "{name}: {} — {}",
-                result.status,
-                result.reason.escape_default()
+                "Local prerequisites only. Details: pvisor doctor --verbose"
             )?;
+            return Ok(out.flush()?);
+        }
+        if let Ok(path) = std::env::current_exe() {
+            writeln!(out, "CLI: {path:?}")?;
         }
         writeln!(
             out,
             "VM ({}): {}; firmware: {}",
             vm.backend, vm.reason, vm.firmware
         )?;
-        writeln!(out, "\nVM next steps:")?;
-        for (mode, hint) in &steps[1..] {
-            writeln!(out, "  {mode}: {hint}")?;
+        writeln!(out, "Run IMAGE: {image}")?;
+        if ready {
+            writeln!(out, "Try isolation and writeback: pvisor onboard")?;
         }
+        writeln!(
+            out,
+            "\nReview edits (:stage binds require Linux): {staged_bind}"
+        )?;
+        writeln!(out, "@host: {host}")?;
+        if cfg!(target_os = "linux") {
+            for (name, result) in checks {
+                writeln!(
+                    out,
+                    "  {name}: {} — {}",
+                    result.status,
+                    result.reason.escape_default()
+                )?;
+            }
+        }
+        writeln!(out, "@root: {root}\n\n{scope}")?;
     }
     out.flush()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn onboard(profile: Option<crate::codex::DemoImage>) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use std::{fs, process::Command};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let project = root.join("demo");
+    fs::create_dir(&project)?;
+    let stage = root.join("stage");
+    let stage = stage.to_str().context("Use a UTF-8 temporary directory")?;
+    let exe = std::env::current_exe()?;
+    let run = |args: &[&str]| -> anyhow::Result<serde_json::Value> {
+        let output = Command::new(&exe)
+            .current_dir(&project)
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{} failed: {} {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let image = profile.as_ref().map_or("alpine:3.20", |p| p.image.as_str());
+    let image_command = || {
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(&project);
+        if let Some(store) = profile.as_ref().and_then(|p| p.store.as_ref()) {
+            cmd.env("PVISOR_IMAGE_STORE", store.join("images"))
+                .env("PVISOR_DOCKER_HOME", store.join("catalog"))
+                .env("PVISOR_CACHE_SERVER", "off");
+        }
+        cmd
+    };
+    println!("1/3 Preparing {image} for an offline VM. Only a temporary demo will be updated.");
+    if !image_command()
+        .args(["image", "inspect", "--", image])
+        .output()?
+        .status
+        .success()
+    {
+        let mut pull = image_command()
+            .args(["pull", "--", image])
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let start = std::time::Instant::now();
+        let mut next = 10;
+        let status = loop {
+            if let Some(status) = pull.try_wait()? {
+                break status;
+            }
+            let elapsed = start.elapsed().as_secs();
+            if elapsed >= next {
+                eprintln!("\nPreparing {image} · {elapsed}s elapsed. Waiting for the image cache…");
+                next = elapsed + 10;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        ensure!(
+            status.success(),
+            "Could not prepare {image}. Check host connectivity and retry."
+        );
+    }
+    if profile.is_some() {
+        println!("Agent image cached: {image}. Starting the demo…");
+    }
+    let mut child = image_command()
+        .args([
+            "run",
+            "--workspace-stage",
+            stage,
+            "--network",
+            "none",
+            "--timeout",
+            "60s",
+            image,
+            "sh",
+            "-c",
+            "echo hello > hello.txt",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    use std::io::BufRead;
+    let mut diagnostics = String::new();
+    let stderr = child.stderr.take().context("VM diagnostics unavailable")?;
+    for line in std::io::BufReader::new(stderr).lines() {
+        let Ok(line) = line else { break };
+        if line.starts_with("pVisor image:") && line.contains("still waiting") {
+            eprintln!("{line}");
+        }
+        diagnostics.push_str(&line);
+        diagnostics.push('\n');
+    }
+    ensure!(
+        child.wait()?.success(),
+        "VM demo failed. Run pvisor doctor --verbose\n{diagnostics}"
+    );
+    let file = project.join("hello.txt");
+    let review = run(&["review", stage, "--json"])?;
+    let fs_view = &review["filesystem"];
+    ensure!(
+        fs_view["target"]
+            == project
+                .to_str()
+                .context("Use a UTF-8 temporary directory")?
+            && fs_view["changes"]
+                .as_array()
+                .is_some_and(|c| c.len() == 1 && c[0]["path"] == "hello.txt")
+            && !file.try_exists()?,
+        "Unexpected demo changes. No writeback attempted."
+    );
+    let id = review["review_context"]["review_id"]
+        .as_str()
+        .context("Demo review unavailable")?;
+    println!("2/3 Review: + hello.txt in the VM. Demo project still empty.");
+    let plan = run(&[
+        "apply",
+        stage,
+        "--path",
+        "hello.txt",
+        "--reviewed",
+        id,
+        "--dry-run",
+        "--json",
+    ])?;
+    let approval = plan["approval_id"]
+        .as_str()
+        .context("Demo writeback blocked")?;
+    let receipt = run(&[
+        "apply",
+        stage,
+        "--path",
+        "hello.txt",
+        "--approved",
+        approval,
+        "--json",
+    ])?;
+    ensure!(
+        receipt["execution"]["ledger_confirmed"] == true && fs::read(&file)? == b"hello\n",
+        "Demo writeback unconfirmed"
+    );
+    temp.close()?;
+    println!("3/3 Verified hello.txt contains 'hello'. Demo removed. Your project is unchanged.");
+    println!(
+        "Next, in a trusted project:\n  pvisor agent codex   (native Codex image, direct project writes)\nOr use signed-in host Codex with Node.js 22.19+ and staged edits:\n  pvisor codex \"Fix the failing tests\"\nReview changes and confirm before writing."
+    );
     Ok(())
 }

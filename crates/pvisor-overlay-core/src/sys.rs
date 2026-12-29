@@ -119,31 +119,7 @@ fn parent_directory_identity_with(
 /// Older kernels/filesystems fall back to atomic link publication; never use
 /// a replacing rename or an existence check followed by rename.
 pub(crate) fn publish_no_replace(source: &Path, destination: &Path) -> io::Result<()> {
-    let source_c = c_path(source)?;
-    let destination_c = c_path(destination)?;
-    #[cfg(target_os = "macos")]
-    // SAFETY: both paths remain valid NUL-terminated strings during the call.
-    let result = cvt(unsafe {
-        libc::renamex_np(source_c.as_ptr(), destination_c.as_ptr(), libc::RENAME_EXCL)
-    });
-    #[cfg(target_os = "linux")]
-    // SAFETY: both paths remain valid NUL-terminated strings during the call.
-    let result = cvt(unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            source_c.as_ptr(),
-            libc::AT_FDCWD,
-            destination_c.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        ) as libc::c_int
-    });
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let result: io::Result<()> = {
-        let _ = (source_c, destination_c);
-        Err(io::Error::from_raw_os_error(libc::ENOSYS))
-    };
-    match result {
+    match Rename::Exclusive.at(libc::AT_FDCWD, source, libc::AT_FDCWD, destination) {
         Err(error)
             if matches!(
                 error.raw_os_error(),
@@ -153,6 +129,94 @@ pub(crate) fn publish_no_replace(source: &Path, destination: &Path) -> io::Resul
             publish_by_link(source, destination)
         }
         result => result,
+    }
+}
+
+/// Move only the named leaves beneath the two pinned directories.
+/// Live names must never fall back to separate link and unlink operations.
+pub(crate) fn move_leaf(
+    from: &File,
+    source: &Path,
+    to: &File,
+    destination: &Path,
+) -> io::Result<()> {
+    Rename::Exclusive.leaves(from, source, to, destination)
+}
+
+/// Exchange two existing names atomically. Unsupported filesystems fail closed.
+pub(crate) fn exchange_leaf(
+    from: &File,
+    source: &Path,
+    to: &File,
+    destination: &Path,
+) -> io::Result<()> {
+    Rename::Exchange.leaves(from, source, to, destination)
+}
+
+enum Rename {
+    Exclusive,
+    Exchange,
+}
+
+impl Rename {
+    fn leaves(self, from: &File, source: &Path, to: &File, destination: &Path) -> io::Result<()> {
+        fn leaf(path: &Path) -> io::Result<&Path> {
+            path.file_name()
+                .map(Path::new)
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))
+        }
+        self.at(
+            from.as_raw_fd(),
+            leaf(source)?,
+            to.as_raw_fd(),
+            leaf(destination)?,
+        )
+    }
+
+    fn at(
+        self,
+        from: libc::c_int,
+        source: &Path,
+        to: libc::c_int,
+        destination: &Path,
+    ) -> io::Result<()> {
+        let source_c = c_path(source)?;
+        let destination_c = c_path(destination)?;
+        #[cfg(target_os = "macos")]
+        // SAFETY: both paths remain valid NUL-terminated strings during the call.
+        let result = cvt(unsafe {
+            libc::renameatx_np(
+                from,
+                source_c.as_ptr(),
+                to,
+                destination_c.as_ptr(),
+                match self {
+                    Self::Exclusive => libc::RENAME_EXCL,
+                    Self::Exchange => libc::RENAME_SWAP,
+                },
+            )
+        });
+        #[cfg(target_os = "linux")]
+        // SAFETY: both paths remain valid NUL-terminated strings during the call.
+        let result = cvt(unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                from,
+                source_c.as_ptr(),
+                to,
+                destination_c.as_ptr(),
+                match self {
+                    Self::Exclusive => libc::RENAME_NOREPLACE,
+                    Self::Exchange => libc::RENAME_EXCHANGE,
+                },
+            ) as libc::c_int
+        });
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let result: io::Result<()> = {
+            let _ = (from, source_c, to, destination_c);
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        };
+        result
     }
 }
 
@@ -580,6 +644,74 @@ mod tests {
     }
 
     use super::*;
+    #[rstest::rstest]
+    #[case::missing(false)]
+    #[case::present(true)]
+    fn exchange_uses_both_held_parents_and_requires_both_names(#[case] present: bool) {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        fs::create_dir(&left).unwrap();
+        fs::create_dir(&right).unwrap();
+        let a = File::open(&left).unwrap();
+        let b = File::open(&right).unwrap();
+        let from = left.join("candidate");
+        let to = right.join("live");
+        fs::write(&from, b"new").unwrap();
+        if present {
+            std::os::unix::fs::symlink("dangling", &to).unwrap();
+        }
+        let held = tmp.path().join("held");
+        fs::rename(&right, &held).unwrap();
+        fs::create_dir(&right).unwrap();
+        fs::write(&to, b"unrelated").unwrap();
+        let result = exchange_leaf(&a, &from, &b, &to);
+        assert_eq!(fs::read(to).unwrap(), b"unrelated");
+        if present {
+            result.unwrap();
+            assert_eq!(fs::read_link(from).unwrap(), Path::new("dangling"));
+            assert_eq!(fs::read(held.join("live")).unwrap(), b"new");
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(fs::read(from).unwrap(), b"new");
+            assert!(fs::symlink_metadata(held.join("live")).is_err());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::empty(false)]
+    #[case::occupied(true)]
+    fn move_leaf_uses_pinned_parents_even_after_rebinding(#[case] occupied: bool) {
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("dir");
+        let held = temp.path().join("held");
+        fs::create_dir(&dir).unwrap();
+        let parent = File::open(&dir).unwrap();
+        let from = dir.join("from");
+        let to = dir.join("to");
+        fs::write(&from, b"original").unwrap();
+        if occupied {
+            fs::write(&to, b"winner").unwrap();
+        }
+        fs::rename(&dir, &held).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(&from, b"substitute").unwrap();
+        let result = move_leaf(&parent, &from, &parent, &to);
+        assert_eq!(fs::read(&from).unwrap(), b"substitute");
+        assert!(!to.exists());
+        if occupied {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(held.join("from")).unwrap(), b"original");
+            assert_eq!(fs::read(held.join("to")).unwrap(), b"winner");
+        } else {
+            result.unwrap();
+            assert!(!held.join("from").exists());
+            assert_eq!(fs::read(held.join("to")).unwrap(), b"original");
+        }
+    }
+
     #[rstest::rstest]
     #[case::rename(publish_no_replace)]
     #[case::link(publish_by_link)]

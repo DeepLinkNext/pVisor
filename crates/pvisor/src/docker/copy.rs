@@ -1,7 +1,7 @@
 //! Streaming copies through guest control or a fenced stopped OverlayCore.
 use super::*;
 use pvisor_guest::api::{FileRequest, StdinFrame};
-use pvisor_overlay_core::{OverlayCore, backend, sys};
+use pvisor_overlay_core::{OverlayCore, backend, service::FilesystemService, sys};
 use std::ffi::{CString, OsStr, OsString};
 use std::os::{
     fd::{AsRawFd, FromRawFd},
@@ -347,7 +347,7 @@ impl Tree for Guest<'_> {
 
 struct Offline {
     wal_objects: PathBuf,
-    core: OverlayCore,
+    core: FilesystemService,
     _image: ImageRoot,
 }
 
@@ -376,10 +376,11 @@ impl Offline {
         // Reopen the existing backing model, just as the VM/build path does.
         // Core honors a persisted private marker; cp must never convert an
         // unmarked, nonempty upper into a different ownership model.
-        let core = OverlayCore::new(
-            vec![root],
+        let core = FilesystemService::new_for_image(
+            pvisor_overlay_core::OverlayLayout::new(vec![root.clone()], root)?,
             directory.join("upper"),
-            Some(directory.join("work")),
+            directory.join("work"),
+            0,
         )?;
         Ok(Self {
             core,
@@ -389,9 +390,14 @@ impl Offline {
     }
     // Stopped cp bypasses WAL replay. Never truncate or change xattrs on
     // a checkpoint inode, even when the caller can override host mode bits.
-    fn writable_upper(&self, path: &Path) -> anyhow::Result<PathBuf> {
+    fn writable_upper(&self, path: &Path, truncate: bool) -> anyhow::Result<PathBuf> {
         use std::os::unix::fs::MetadataExt;
-        let upper = self.core.copy_up(path)?;
+        let upper = if truncate {
+            self.core
+                .prepare_open(path, libc::O_WRONLY | libc::O_TRUNC)?
+        } else {
+            self.core.copy_up(path)?
+        };
         let m = upper.symlink_metadata()?;
         if m.is_file() && m.nlink() > 1 && self.wal_objects.try_exists()? {
             for entry in fs::read_dir(&self.wal_objects)? {
@@ -459,14 +465,21 @@ impl Tree for Offline {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&resolved.path)?;
-        ensure!(
-            file.metadata()?.is_file(),
-            "cp source must be a regular file"
-        );
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "cp source must be a regular file");
+        let delta = if resolved.is_upper {
+            self.core.delta_file(path, &metadata)?
+        } else {
+            None
+        };
         let mut offset = 0;
         let mut buffer = [0; 16384];
         loop {
-            let count = if let Some(bytes) = backend::read_at(&resolved.path, offset, 16384)? {
+            let count = if let Some(delta) = &delta
+                && let Some(count) = delta.read(output, offset, 128 << 10)?
+            {
+                count
+            } else if let Some(bytes) = backend::read_at(&resolved.path, offset, 16384)? {
                 output.write_all(&bytes)?;
                 bytes.len()
             } else {
@@ -483,7 +496,7 @@ impl Tree for Offline {
     fn write(&self, path: &Path, input: &mut File, mode: u32) -> anyhow::Result<()> {
         self.check(path)?;
         let mut file = if self.stat(path)?.is_some() {
-            let upper = self.writable_upper(path)?;
+            let upper = self.writable_upper(path, true)?;
             OpenOptions::new()
                 .write(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -492,11 +505,13 @@ impl Tree for Offline {
             self.core
                 .create_file(path, 0o600, libc::O_WRONLY | libc::O_NOFOLLOW)?
         };
-        ensure!(
-            file.metadata()?.is_file(),
-            "cp destination must be a regular file"
-        );
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "cp destination must be a regular file");
+        let delta = self.core.delta_file(path, &metadata)?;
         file.set_len(0)?;
+        if let Some(delta) = delta {
+            delta.promote()?;
+        }
         io::copy(input, &mut file)?;
         file.sync_all()?;
         self.chmod(path, mode)
@@ -507,7 +522,7 @@ impl Tree for Offline {
         Ok(())
     }
     fn chmod(&self, path: &Path, mode: u32) -> anyhow::Result<()> {
-        let upper = self.writable_upper(path)?;
+        let upper = self.writable_upper(path, false)?;
         sys::set_xattr(
             &upper,
             OsStr::new("user.containers.override_stat"),

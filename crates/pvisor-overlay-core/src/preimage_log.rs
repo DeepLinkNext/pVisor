@@ -8,7 +8,6 @@
 //! Published log files must not be replaced or compacted while handles are live.
 
 use crate::{OverlayCore, PathFingerprint, PathPreimage};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -18,23 +17,15 @@ use std::{
         ffi::OsStrExt,
         fs::{FileExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
+    path::Path,
 };
 
-const MAGIC: &[u8] = b"pvisor.preimages/2\n";
+const MAGIC: &[u8] = b"pvisor.observations/1\n";
 const FRAME_MAGIC: &[u8; 4] = b"PVR2";
 const HEADER: usize = 12;
 const DIGEST: usize = 32;
 const MAX_RECORD: usize = 4 * 1024 * 1024;
 const MAX_LOG: u64 = 256 * 1024 * 1024;
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "op", deny_unknown_fields)]
-enum Record {
-    Observe { preimage: PathPreimage },
-    Consume { paths: Vec<Vec<u8>> },
-    DirectoryBaseline { preimage: PathPreimage },
-}
 
 #[derive(Debug)]
 struct Observation {
@@ -96,26 +87,6 @@ fn truncate_tail(file: &File, state: &mut State) -> io::Result<()> {
     sync(file, state)
 }
 
-fn validate(record: &Record) -> io::Result<()> {
-    match record {
-        Record::Observe { preimage } => validate_path(&preimage.relative_path()),
-        Record::DirectoryBaseline { preimage } => {
-            validate_path(&preimage.relative_path())?;
-            if !matches!(preimage.state, PathFingerprint::Directory { .. }) {
-                return Err(invalid("apply baseline must be a directory"));
-            }
-            Ok(())
-        }
-        Record::Consume { paths } => {
-            use std::os::unix::ffi::OsStrExt;
-            for path in paths {
-                validate_path(Path::new(std::ffi::OsStr::from_bytes(path)))?;
-            }
-            Ok(())
-        }
-    }
-}
-
 fn validate_path(path: &Path) -> io::Result<()> {
     OverlayCore::validate_rel(path)?;
     if path.as_os_str().as_bytes().contains(&0) {
@@ -124,25 +95,11 @@ fn validate_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn apply(state: &mut State, record: Record, end: u64) {
-    match record {
-        Record::Observe { preimage } => {
-            state
-                .observations
-                .entry(preimage.path.clone())
-                .or_insert(Observation { preimage, end });
-        }
-        Record::Consume { paths } => {
-            for path in paths {
-                state.observations.remove(&path);
-            }
-        }
-        Record::DirectoryBaseline { preimage } => {
-            state
-                .observations
-                .insert(preimage.path.clone(), Observation { preimage, end });
-        }
-    }
+fn remember(state: &mut State, preimage: PathPreimage, end: u64) {
+    state
+        .observations
+        .entry(preimage.path.clone())
+        .or_insert(Observation { preimage, end });
 }
 
 // Only a structurally valid but incomplete final frame may be repaired.
@@ -197,19 +154,20 @@ fn refresh(file: &File, state: &mut State, repair: bool, length: u64) -> io::Res
         if digest.finalize().as_slice() != expected {
             return Err(invalid("preimage frame digest mismatch"));
         }
-        let record: Record = serde_json::from_slice(&body).map_err(io::Error::other)?;
-        validate(&record)?;
+        let record: PathPreimage = serde_json::from_slice(&body).map_err(io::Error::other)?;
+        validate_path(&record.relative_path())?;
+        if state.observations.contains_key(&record.path) {
+            return Err(invalid("duplicate first observation"));
+        }
         state.cursor += frame_length;
-        apply(state, record, state.cursor);
+        remember(state, record, state.cursor);
     }
     Ok(())
 }
 
-fn append(file: &File, state: &mut State, record: Record, durable: bool) -> io::Result<()> {
-    let profile = state.profile.clone();
-    let _span = profile.span("append");
-    validate(&record)?;
-    let body = serde_json::to_vec(&record).map_err(io::Error::other)?;
+fn encode(record: &PathPreimage) -> io::Result<Vec<u8>> {
+    validate_path(&record.relative_path())?;
+    let body = serde_json::to_vec(record).map_err(io::Error::other)?;
     if body.is_empty() || body.len() > MAX_RECORD {
         return Err(invalid("preimage record exceeds size limit"));
     }
@@ -221,6 +179,13 @@ fn append(file: &File, state: &mut State, record: Record, durable: bool) -> io::
     frame.extend_from_slice(&body);
     let digest = Sha256::digest(&frame);
     frame.extend_from_slice(&digest);
+    Ok(frame)
+}
+
+fn append(file: &File, state: &mut State, record: PathPreimage, durable: bool) -> io::Result<()> {
+    let profile = state.profile.clone();
+    let _span = profile.span("append");
+    let frame = encode(&record)?;
     let end = state.cursor + frame.len() as u64;
     if end > MAX_LOG {
         return Err(invalid("preimage log exceeds size limit"));
@@ -230,14 +195,49 @@ fn append(file: &File, state: &mut State, record: Record, durable: bool) -> io::
         return Err(error);
     }
     state.cursor = end;
-    apply(state, record, end);
+    remember(state, record, end);
     if durable {
         sync(file, state)?;
     }
     Ok(())
 }
 
+enum Audit {
+    Live,
+    Sealed,
+    RecoverApply { durable_end: u64 },
+}
+
 impl PreimageLog {
+    /// Write a fresh unpublished log. The owner must sync its directory before sealing.
+    pub(crate) fn seed(path: &Path, observations: Vec<PathPreimage>) -> io::Result<()> {
+        use std::io::{BufWriter, Write};
+        if observations
+            .windows(2)
+            .any(|pair| pair[0].path >= pair[1].path)
+        {
+            return Err(invalid("expected unique ordered observations"));
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        let mut writer = BufWriter::new(file);
+        writer.write_all(MAGIC)?;
+        let mut end = MAGIC.len() as u64;
+        for preimage in observations {
+            let frame = encode(&preimage)?;
+            end += frame.len() as u64;
+            if end > MAX_LOG {
+                return Err(invalid("preimage log exceeds size limit"));
+            }
+            writer.write_all(&frame)?;
+        }
+        writer.flush()?;
+        crate::sys::order_before_publish(writer.get_ref())
+    }
+
     /// Drain the owner's complete prefix before acknowledging durability.
     pub fn sync_all(&mut self) -> io::Result<()> {
         self.transaction(|file, state| {
@@ -249,9 +249,15 @@ impl PreimageLog {
     }
     /// Create/open, replay once, repair only an incomplete tail, and sync the
     /// recovered prefix before retrying an operation whose acknowledgement was lost.
-    /// Another writer returns WouldBlock. The lock is retained until drop;
+    /// Sealed stages return EROFS. Another writer returns WouldBlock. The lock lasts until drop;
     /// the caller must preserve the log binding and stage's exclusive ownership.
     pub fn open(path: &Path) -> io::Result<Self> {
+        if path.ends_with(crate::core::PREIMAGE_LOG_NAME)
+            && let Some(parent) = path.parent()
+            && crate::stage::has_seal(parent)?
+        {
+            return Err(io::Error::from_raw_os_error(libc::EROFS));
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -365,68 +371,8 @@ impl PreimageLog {
                 }
                 Ok(())
             } else {
-                append(
-                    file,
-                    state,
-                    Record::Observe {
-                        preimage: candidate,
-                    },
-                    durable,
-                )
+                append(file, state, candidate, durable)
             }
-        })
-    }
-
-    /// Consume only after corresponding target mutations commit. The next
-    /// workload owner replays these tombstones when it acquires the log.
-    pub fn consume(&mut self, paths: &[PathBuf]) -> io::Result<()> {
-        use std::os::unix::ffi::OsStrExt;
-        for path in paths {
-            validate_path(path)?;
-        }
-        self.transaction(|file, state| {
-            let paths = paths
-                .iter()
-                .map(|path| path.as_os_str().as_bytes().to_vec())
-                .filter(|path| state.observations.contains_key(path))
-                .collect::<Vec<_>>();
-            let mut batch = Vec::new();
-            let mut estimate = 128usize;
-            let mut appended = false;
-            for path in paths {
-                // JSON u8 arrays use at most four bytes per source byte;
-                // conservatively bound each tombstone frame before encoding.
-                let bytes = path
-                    .len()
-                    .checked_mul(4)
-                    .and_then(|n| n.checked_add(3))
-                    .ok_or_else(|| invalid("preimage path exceeds size limit"))?;
-                if bytes > MAX_RECORD - 128 {
-                    return Err(invalid("preimage path exceeds size limit"));
-                }
-                if estimate + bytes > MAX_RECORD {
-                    append(
-                        file,
-                        state,
-                        Record::Consume {
-                            paths: std::mem::take(&mut batch),
-                        },
-                        false,
-                    )?;
-                    appended = true;
-                    estimate = 128;
-                }
-                estimate += bytes;
-                batch.push(path);
-            }
-            if !batch.is_empty() {
-                append(file, state, Record::Consume { paths: batch }, false)?;
-                appended = true;
-            }
-            if appended {
-                sync(file, state)?;
-            }
-            Ok(())
         })
     }
 
@@ -441,32 +387,31 @@ impl PreimageLog {
         })
     }
 
-    /// Persist the post-apply directory baseline before pruning/TargetApplied.
-    /// This exception to first-observation immutability is for committed apply
-    /// recovery only; files and ordinary workload observations cannot rebase.
-    pub fn applied_directory(&mut self, preimage: PathPreimage) -> io::Result<()> {
-        let record = Record::DirectoryBaseline { preimage };
-        validate(&record)?;
-        self.transaction(|file, state| append(file, state, record, true))
-    }
-
     /// Read complete frames without repairs, creation, syncing or truncation.
     /// An incomplete final frame is not an observation; complete corruption
     /// still fails. Callers must not treat this as proof of durable read-set state.
     pub fn read(path: &Path) -> io::Result<Vec<PathPreimage>> {
-        Self::read_prefix(path, false)
+        Self::read_prefix(path, Audit::Live)
     }
 
     /// Sealing must never acknowledge an incomplete final observation.
     pub fn read_complete(path: &Path) -> io::Result<Vec<PathPreimage>> {
-        Self::read_prefix(path, true)
+        Self::read_prefix(path, Audit::Sealed)
     }
 
-    fn read_prefix(path: &Path, complete: bool) -> io::Result<Vec<PathPreimage>> {
+    pub(crate) fn recover_apply(path: &Path, durable_end: u64) -> io::Result<Vec<PathPreimage>> {
+        Self::read_prefix(path, Audit::RecoverApply { durable_end })
+    }
+
+    fn read_prefix(path: &Path, mode: Audit) -> io::Result<Vec<PathPreimage>> {
         let file = OpenOptions::new()
             .read(true)
+            .write(matches!(mode, Audit::RecoverApply { .. }))
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
+        if matches!(mode, Audit::RecoverApply { .. }) {
+            fs2::FileExt::try_lock_exclusive(&file)?;
+        }
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(invalid("preimage log must be a regular file"));
@@ -485,8 +430,26 @@ impl PreimageLog {
             #[cfg(target_os = "macos")]
             durability_directory: None,
         };
+        if let Audit::RecoverApply { durable_end } = mode {
+            // Only a torn suffix outside the sealed prefix may be trimmed.
+            if metadata.len() < durable_end {
+                return Err(invalid("preimage log lost its durable prefix"));
+            }
+            refresh(&file, &mut state, false, durable_end)?;
+            if state.cursor != durable_end {
+                return Err(invalid("invalid apply log boundary"));
+            }
+        }
         refresh(&file, &mut state, false, metadata.len())?;
-        if complete && state.cursor != metadata.len() {
+        if let Audit::RecoverApply { durable_end } = mode {
+            if state.cursor != durable_end {
+                return Err(invalid("unexpected observation after sealed prefix"));
+            }
+            if state.cursor != metadata.len() {
+                file.set_len(state.cursor)?;
+                file.sync_all()?;
+            }
+        } else if matches!(mode, Audit::Sealed) && state.cursor != metadata.len() {
             return Err(invalid("incomplete preimage log cannot be sealed"));
         }
         Ok(state
@@ -500,7 +463,7 @@ impl PreimageLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, path::PathBuf};
 
     #[rstest::rstest]
     #[case::zero(0, false)]
@@ -689,10 +652,11 @@ mod tests {
         assert_eq!(winner.observations().unwrap()[0].state, original);
         assert_eq!(winner.state.synced, winner.state.cursor);
         drop(winner);
-        let mut winner = PreimageLog::open(&path).unwrap();
-        winner.consume(&[PathBuf::from("value")]).unwrap();
-        drop(winner);
+        let source = path;
+        let path = temp.path().join("next");
+        PreimageLog::seed(&path, vec![]).unwrap();
         let mut next = PreimageLog::open(&path).unwrap();
+        assert_eq!(PreimageLog::read(&source).unwrap()[0].state, original);
         assert!(next.observations().unwrap().is_empty());
         let changed = crate::fingerprint_at(temp.path(), Path::new("value")).unwrap();
         next.observe(Path::new("value"), true, || Ok(changed.clone()))
@@ -768,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn large_consumption_is_framed_and_visible_to_read_only_observers() {
+    fn large_generations_are_framed_and_visible_to_read_only_observers() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("log");
         let mut writer = PreimageLog::open(&path).unwrap();
@@ -781,9 +745,15 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(PreimageLog::read(&path).unwrap().len(), paths.len());
-        writer.consume(&paths).unwrap();
-        assert!(writer.observations().unwrap().is_empty());
-        assert!(PreimageLog::read(&path).unwrap().is_empty());
+        let snapshot = temp.path().join("snapshot");
+        PreimageLog::seed(&snapshot, writer.observations().unwrap()).unwrap();
+        let all = PreimageLog::read_complete(&snapshot).unwrap();
+        assert_eq!(all.len(), paths.len());
+        assert_eq!(all, writer.observations().unwrap());
+        let empty = temp.path().join("empty");
+        PreimageLog::seed(&empty, vec![]).unwrap();
+        assert!(PreimageLog::read(&empty).unwrap().is_empty());
+        assert_eq!(PreimageLog::read(&path).unwrap(), all);
     }
 
     #[test]
@@ -793,24 +763,24 @@ mod tests {
         fs::create_dir(temp.path().join("directory")).unwrap();
         let before = crate::fingerprint_at(temp.path(), Path::new("directory")).unwrap();
         let mut log = PreimageLog::open(&path).unwrap();
-        log.observe(Path::new("directory"), true, || Ok(before))
+        log.observe(Path::new("directory"), true, || Ok(before.clone()))
             .unwrap();
         fs::write(temp.path().join("directory/child"), b"applied").unwrap();
         let after = crate::fingerprint_at(temp.path(), Path::new("directory")).unwrap();
-        log.applied_directory(PathPreimage {
-            path: b"directory".to_vec(),
-            state: after.clone(),
-        })
+        let detached = temp.path().join("detached");
+        PreimageLog::seed(
+            &detached,
+            vec![PathPreimage {
+                path: b"directory".to_vec(),
+                state: after.clone(),
+            }],
+        )
         .unwrap();
-        assert_eq!(PreimageLog::read(&path).unwrap()[0].state, after);
+        assert_eq!(PreimageLog::read(&detached).unwrap()[0].state, after);
         let stable = fs::read(&path).unwrap();
-        assert!(
-            log.applied_directory(PathPreimage {
-                path: b"file".to_vec(),
-                state: PathFingerprint::Absent
-            })
-            .is_err()
-        );
+        log.publish_observation(Path::new("directory"), true, PathFingerprint::Absent)
+            .unwrap();
+        assert_eq!(PreimageLog::read(&path).unwrap()[0].state, before);
         assert_eq!(fs::read(&path).unwrap(), stable);
         log.observe(Path::new("last"), false, || Ok(PathFingerprint::Absent))
             .unwrap();
@@ -843,7 +813,10 @@ mod tests {
             ))
             .is_err()
         );
-        assert!(log.consume(&[PathBuf::from("/absolute")]).is_err());
+        assert!(
+            log.observe(Path::new("/absolute"), true, || panic!("invalid path"))
+                .is_err()
+        );
         assert_eq!(fs::read(&path).unwrap(), before);
         drop(log);
         fs::rename(&path, temp.path().join("old")).unwrap();
@@ -872,11 +845,9 @@ mod tests {
             append(
                 &read_only,
                 &mut log.state,
-                Record::Observe {
-                    preimage: PathPreimage {
-                        path: b"failed".to_vec(),
-                        state: PathFingerprint::Absent
-                    },
+                PathPreimage {
+                    path: b"failed".to_vec(),
+                    state: PathFingerprint::Absent
                 },
                 true
             )
@@ -967,7 +938,7 @@ mod tests {
                 log.sync_all(),
                 log.observe(Path::new("next"), true, || panic!("must not recapture")),
                 log.observe(Path::new("new"), false, || panic!("must not capture")),
-                log.consume(&[PathBuf::from("kept")]),
+                log.publish_observation(Path::new("kept"), true, PathFingerprint::Absent),
             ] {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
             }

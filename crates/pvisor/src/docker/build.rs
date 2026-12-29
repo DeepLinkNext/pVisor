@@ -600,7 +600,7 @@ pub(super) fn run_internal(store: &Store, id: &str, generation: &str) -> anyhow:
     };
     #[cfg(not(target_os = "linux"))]
     let lower = open_build_image(store, &instance.image)?;
-    super::run_vm(store, instance, lower)
+    super::run_vm(store, instance, lower, GuestKernel::selected()?)
 }
 
 #[derive(Clone)]
@@ -677,6 +677,17 @@ struct Stage {
     // publication; do not flatten/reimport it a second time after a RUN.
     checkpoint: Option<Built>,
 }
+fn run_output(command: &mut Command, quiet: bool) -> io::Result<Option<io::PipeReader>> {
+    if quiet {
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        return Ok(None);
+    }
+    // The guest requires both named ports. A TTY would select the unnamed console.
+    let (reader, writer) = io::pipe()?;
+    command.stdout(writer.try_clone()?).stderr(writer);
+    Ok(Some(reader))
+}
+
 impl Stage {
     fn new(
         store: Store,
@@ -814,13 +825,7 @@ impl Stage {
             .arg(&self.instance.id)
             .arg(&self.instance.generation)
             .stdin(Stdio::piped());
-        if options.quiet {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-        } else {
-            command
-                .stdout(Stdio::from(io::stderr()))
-                .stderr(Stdio::inherit());
-        }
+        let output = run_output(&mut command, options.quiet)?;
         // No detached owner: closing this frontend's pipe also kills the VMM on SIGKILL.
         let (_network, mut child) = spawn_vm(
             command,
@@ -828,6 +833,11 @@ impl Stage {
             #[cfg(target_os = "linux")]
             Some(&mut self.lower),
         )?;
+        let relay = output
+            .map(|mut reader| {
+                std::thread::Builder::new().spawn(move || io::copy(&mut reader, &mut io::stderr()))
+            })
+            .transpose()?;
         let deadline = Instant::now()
             .checked_add(options.timeout)
             .context("RUN timeout is too large")?;
@@ -838,6 +848,11 @@ impl Stage {
             ensure!(Instant::now() < deadline, "RUN exceeded its time budget");
             std::thread::sleep(Duration::from_millis(10));
         };
+        if let Some(relay) = relay {
+            relay
+                .join()
+                .map_err(|_| anyhow::anyhow!("RUN output relay panicked"))??;
+        }
         ensure!(
             status.success(),
             "RUN exited with status {}",

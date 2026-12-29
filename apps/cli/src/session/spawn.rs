@@ -12,7 +12,7 @@ use super::{
         validate_result_file_destination,
     },
 };
-use anyhow::{Context, bail};
+use anyhow::Context;
 use pvisor::session_service::policy::PolicySource;
 use pvisor::session_service::{ConfiguredLaunch, LaunchFilesystem, SessionService, StageLaunch};
 use pvisor::{
@@ -36,6 +36,7 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
     let mut config = load_run_config(&args, personal_config_root().as_deref())?;
     let explicit_grants = args.has_explicit_grants();
     let agent_defaults = !args.no_agent_defaults;
+    let workspace_from = args.workspace_from.take();
     let stage_launch = args.stage_launch.take();
     let container = args.container_launch.take();
     let result_file = args.result_file.take();
@@ -64,6 +65,7 @@ pub(crate) async fn run(mut args: RunArgs) -> anyhow::Result<i32> {
         run_id,
         Launch::Fresh(LaunchOptions {
             stage: stage_launch,
+            workspace_from,
             container,
             offline_host,
             result_file,
@@ -107,6 +109,7 @@ fn configure_root(config: &mut RunConfig, run_id: &str) {
 
 #[derive(Default)]
 pub(super) struct LaunchOptions {
+    workspace_from: Option<PathBuf>,
     stage: Option<StageLaunch>,
     container: Option<ContainerLaunch>,
     offline_host: bool,
@@ -232,6 +235,24 @@ pub(super) async fn execute_config(
     if let Some(path) = &options.result_file {
         validate_result_file_destination(path, &storage)?;
     }
+    let lineage = match options.workspace_from.as_deref() {
+        Some(parent) => {
+            anyhow::ensure!(
+                config.run.executor == RunExecutorKind::Vm
+                    && safe
+                    && !whole_root
+                    && config
+                        .overlayfs
+                        .as_ref()
+                        .is_some_and(
+                            |fs| fs.target.as_deref() == Some(&workspace) && fs.compose.is_empty()
+                        ),
+                "workspace continuation requires a safe project VM"
+            );
+            Some(super::fork::seed_project(parent, &workspace, &storage)?)
+        }
+        None => lineage,
+    };
     let overlay_enabled = overlay.is_some();
     let builder = execution::builder(
         &config,
@@ -389,10 +410,12 @@ fn report_result(
         run_log!(
             "To reuse the name: review → optionally export → apply or discard remaining changes → pvisor rm {name}. Export alone keeps changes staged."
         );
-    } else if !whole_root {
+    } else if !whole_root && bundle.filesystem.is_none() {
         run_log!("Review: pvisor status --review {}", stage_argument);
     }
-    if bundle.filesystem.is_some() && host_selector.is_none() {
+    if let Some(filesystem) = &bundle.filesystem
+        && host_selector.is_none()
+    {
         if whole_root {
             run_log!("Review: pvisor review {run_id} --diff");
             run_log!(
@@ -413,11 +436,20 @@ fn report_result(
                 );
             }
         } else {
-            run_log!(
-                "Decide: pvisor apply {} --path <relative-path> (or --all) | pvisor drop {}",
-                stage_argument,
-                stage_argument
-            );
+            run_log!("Review: pvisor review {stage_argument} --diff");
+            if bundle.safety.filesystem_changes_staged {
+                if super::review::stage_is_empty(filesystem) {
+                    run_log!("No pending changes in this stage.");
+                } else {
+                    run_log!("Choose files: pvisor apply {stage_argument} -i");
+                    run_log!(
+                        "Press d to preview, y to apply or q to quit. Unselected files stay staged."
+                    );
+                    run_log!(
+                        "Discard remaining changes after review: pvisor drop -i {stage_argument}"
+                    );
+                }
+            }
         }
     }
 
@@ -566,7 +598,9 @@ fn host_executor(
                     }
                 }
             } else if safe {
-                bail!("required sandbox unavailable: Linux rootless namespaces must be enabled");
+                anyhow::bail!(
+                    "required sandbox unavailable: Linux rootless namespaces must be enabled"
+                );
             } else {
                 run_log!(
                     "pVisor best-effort: user/mount/PID namespaces unavailable; falling back to host process"

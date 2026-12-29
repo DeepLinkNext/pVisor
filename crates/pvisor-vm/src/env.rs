@@ -25,6 +25,7 @@ pub(crate) mod fs {
     pub(crate) const SHARED_OPEN_QUALIFICATION: &str = "PVISOR_VM_FS_SHARED_OPEN_QUALIFICATION";
     pub(crate) const DIRECTORY_NAMES_CACHE: &str = "PVISOR_VM_FS_DIRECTORY_NAMES_CACHE";
     pub(crate) const PREPARED_COPY_UP: &str = "PVISOR_VM_FS_PREPARED_COPY_UP";
+    pub(crate) const DELTA_PERCENT: &str = "PVISOR_VM_FS_DELTA_PERCENT";
     pub(crate) const OBJECT_READ_BARRIERS: &str = "PVISOR_VM_FS_OBJECT_READ_BARRIERS";
     pub(crate) const LOGICAL_DIRECTORY_CACHE: &str = "PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE";
     pub(crate) const LOGICAL_DATA_CACHE: &str = "PVISOR_VM_FS_LOGICAL_DATA_CACHE";
@@ -98,6 +99,7 @@ pub(crate) mod fs {
         pub(crate) exclusive_upper_absence_cache: bool,
         pub(crate) negative_entry_cache: bool,
         pub(crate) prepared_copy_up: bool,
+        pub(crate) delta_percent: u8,
         pub(crate) object_read_barriers: bool,
         pub(crate) writeback: Option<String>,
         pub(crate) shared_open: io::Result<bool>,
@@ -220,6 +222,20 @@ pub(crate) mod fs {
                     get(NEGATIVE_ENTRY_CACHE).as_deref(),
                 )?,
                 prepared_copy_up: prepared_copy_up_enabled(get(PREPARED_COPY_UP).as_deref())?,
+                delta_percent: match get(DELTA_PERCENT) {
+                    None => 0,
+                    Some(raw) => raw
+                        .to_str()
+                        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .filter(|&v| v <= 100)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("{DELTA_PERCENT} must be an integer in 0..=100"),
+                            )
+                        })?,
+                },
                 object_read_barriers: object_read_barriers_enabled(
                     get(OBJECT_READ_BARRIERS).as_deref(),
                 )?,
@@ -386,6 +402,21 @@ pub(crate) mod fs {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[rstest::rstest]
+        #[case::unset(None, Some(0))]
+        #[case::disabled(Some("0"), Some(0))]
+        #[case::first(Some("1"), Some(1))]
+        #[case::full(Some("100"), Some(100))]
+        #[case::overflow(Some("101"), None)]
+        #[case::signed(Some("+5"), None)]
+        #[case::empty(Some(""), None)]
+        fn image_delta_percent(#[case] raw: Option<&str>, #[case] expected: Option<u8>) {
+            let profile = FsProfile::parse_for_guest(false, |key| {
+                raw.filter(|_| key == DELTA_PERCENT).map(Into::into)
+            });
+            assert_eq!(profile.ok().map(|p| p.delta_percent), expected);
+        }
 
         #[rstest::rstest]
         #[case::fresh(false, 4, CachePolicy::Native, QueueHandoff::Forced)]

@@ -51,6 +51,7 @@ mod vmm;
 pub mod api;
 mod env;
 mod experimental_kernel;
+mod platform;
 #[cfg(unix)]
 #[path = "backend.rs"]
 mod backend;

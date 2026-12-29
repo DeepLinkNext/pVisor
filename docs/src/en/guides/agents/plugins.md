@@ -10,6 +10,8 @@ Registry installation requires the npm package to be published. Remote marketpla
 
 ## Install {#install}
 
+Using this checkout and signed in to Codex? [Fix a test with a session-specific MCP configuration](codex.md#codex-vm). The pinned release below still requires a prepared directory for VM tasks.
+
 Prepare Node.js 22.19+, your Agent host and a separate pVisor installation through [Homebrew or pip](../../start/installation.md). [Host staging](../../start/installation.md#local-prerequisites) requires Linux x64. On Apple Silicon macOS, use a VM with a prepared Linux rootfs. The plugin does not install a runtime, elevate privileges to install FUSE or change namespace policy.
 
 Launch the Agent host with `pvisor` on its PATH. Desktop apps may not inherit your terminal PATH; set `PVISOR_PLUGIN_BINARY` in the host environment to the absolute installed CLI path if needed. The plugin ignores empty and relative PATH entries and checks required CLI flags before work.
@@ -305,7 +307,7 @@ DSH's `pvisor_apply` requires a nonempty `summary` string (1–512 bytes) explai
 | `PVISOR_PLUGIN_PROJECT` | Unset | Explicit project for manually launched MCP; prefer native `codex mcp add ... --project DIR`; Pi and DSH use their call context |
 | `PVISOR_PLUGIN_EXECUTION` | `auto` | Prefer VM; `vm` requires VM, `host` explicitly retains safe Host execution |
 | `PVISOR_PLUGIN_ALLOW_HOST_FALLBACK` | `false` | Literal `true` authorizes `auto` fallback only before task launch |
-| `PVISOR_PLUGIN_VM_ROOTFS` | Unset | Explicit prepared Linux rootfs and tools; owned/non-writable-by-others, disjoint from project/state; host `/` forbidden |
+| `PVISOR_PLUGIN_VM_ROOTFS` | Unset | This checkout also accepts `image=NAME[:TAG]`. Prepared Linux rootfs directories must be trusted, non-writable by others, disjoint from project/state and cannot be host `/`. |
 | `PVISOR_PLUGIN_RUST_TOOLCHAIN` | Unset | Operator-selected actual toolchain root; read-only access with private offline Cargo state |
 | `PVISOR_PLUGIN_EXPORT_DIR` | Unset (export disabled) | Existing owned `0700` artifact root outside project/state/toolchain; model chooses only a new child name |
 
@@ -329,8 +331,11 @@ path has not been validated on this Linux host. Firmware discovery is separate:
 `bundled_unloaded` is not loaded-library or guest-boot evidence.
 Missing virtualization, firmware or rootfs blocks default execution. A malformed,
 failed or interrupted preflight blocks launch.
-The plugin never changes device permissions, downloads images or uses host `/`
-as an implicit rootfs. Prepare guest tools and dependencies inside the rootfs.
+The plugin never changes device permissions or uses host `/` as an implicit rootfs.
+With this checkout the operator can also set `PVISOR_PLUGIN_VM_ROOTFS=image=python:3.12-alpine`.
+The host may pull the selected image. By default, image tasks share a cache
+under the plugin state directory and use separate private HOME directories.
+Choose a trusted image or directory containing the tools and dependencies you need.
 
 To permit Host fallback, persist this operator setting in the Agent host's
 launch configuration; Agent tool arguments cannot change it:

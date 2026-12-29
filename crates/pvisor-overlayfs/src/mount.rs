@@ -691,6 +691,11 @@ mod mount_config_tests {
             let after =
                 pvisor_overlay_core::load_preimages(config.preimage_dir.as_ref().unwrap()).unwrap();
             assert!(before.iter().all(|old| after.contains(old)));
+            pvisor_overlay_core::stage::seal(
+                &config.upper_dir,
+                config.preimage_dir.as_ref().unwrap(),
+            )
+            .unwrap();
             let mut record = OverlayRecord {
                 id: "compact-host-roundtrip".into(),
                 generation: 0,
@@ -902,10 +907,24 @@ mod mount_config_tests {
     }
 
     #[test]
-    fn compact_selection_preserves_nonempty_upper_without_migration() {
+    fn compact_selection_rejects_nonempty_upper_without_journal() {
         let temp = tempfile::tempdir().unwrap();
         let mut config = journal_config(temp.path());
         std::fs::create_dir(&config.upper_dir).unwrap();
+        let pending = config.upper_dir.join("pending");
+        std::fs::write(&pending, b"staged change").unwrap();
+        config.compact_preimages = true;
+        let error = prepare(config).err().expect("missing stage journal");
+        assert!(error.to_string().contains("STAGE_INCOMPLETE"), "{error}");
+        assert!(!temp.path().join("preimages").exists());
+        assert_eq!(std::fs::read(pending).unwrap(), b"staged change");
+    }
+
+    #[test]
+    fn compact_selection_preserves_nonempty_upper_without_migration() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = journal_config(temp.path());
+        drop(prepare(config.clone()).unwrap());
         std::fs::write(config.upper_dir.join("pending"), b"staged change").unwrap();
         config.compact_preimages = true;
         let (filesystem, _, _) = prepare(config).unwrap();

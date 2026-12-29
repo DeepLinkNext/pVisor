@@ -33,7 +33,8 @@ mod wait_coordinator;
 pub use drivers::VmNetworkAttachment;
 pub(crate) use drivers::{ExecutionTeardown, SessionDrivers};
 pub(crate) use overlay::{
-    new_stage_record, prepare_overlay_record_mountless, save_lower_mutability, stage_overlay_record,
+    StageStart, new_stage_record, prepare_overlay_record_mountless, save_lower_mutability,
+    stage_overlay_record,
 };
 pub(crate) use registry::RunLease as StagedRunLease;
 pub(crate) use supervisor::RuntimeSupervisor;
@@ -43,7 +44,7 @@ pub use implant::{ExecutionOverlayHint, ImplantPlan, OverlayHint};
 pub use overlay::{
     ApplySelection, ChangeEntry, ChangeEntryType, ChangeKind, OverlayState, ReadOnlyOverlayMount,
     discard_overlay, load_apply_records, mount_overlay_record_read_only, overlay_changes,
-    overlay_status, restore_overlay_upper, snapshot_overlay_upper,
+    overlay_status,
 };
 #[cfg(test)]
 pub use overlay::{OverlayRecord, OverlayUpper};

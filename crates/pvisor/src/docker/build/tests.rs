@@ -2,6 +2,31 @@ use super::*;
 use std::os::unix::fs::symlink;
 
 #[test]
+fn run_output_keeps_both_vm_streams_off_the_terminal() {
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "test ! -t 1 && test ! -t 2 && printf out && printf err >&2",
+    ]);
+    let mut reader = run_output(&mut command, false).unwrap().unwrap();
+    assert!(command.status().unwrap().success());
+    drop(command);
+    let mut output = String::new();
+    reader.read_to_string(&mut output).unwrap();
+    assert_eq!(output, "outerr");
+}
+
+#[test]
+fn quiet_run_has_no_output_relay() {
+    let mut command = Command::new("/bin/sh");
+    command.args(["-c", "printf out && printf err >&2"]);
+    assert!(run_output(&mut command, true).unwrap().is_none());
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+}
+
+#[test]
 fn draft_records_cannot_be_read_as_published_images() {
     let work = tempfile::tempdir().unwrap();
     let draft = scratch(work.path()).unwrap();

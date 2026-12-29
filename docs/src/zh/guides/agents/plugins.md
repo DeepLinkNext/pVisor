@@ -10,6 +10,8 @@ description: 通过 Homebrew 或 pip 安装 pVisor，接入 Pi、DSH、Codex 插
 
 ## 安装 {#install}
 
+如果使用当前源码并已登录 Codex，可先[用一次性 MCP 配置修复测试](codex.md#codex-vm)。下面的固定发布版本仍需预备目录才能运行 VM 任务。
+
 准备 Node.js 22.19+、目标 Agent，并通过 [Homebrew 或 pip](../../start/installation.md) 单独安装 pVisor。[Host 暂存](../../start/installation.md#local-prerequisites)需要 Linux x64。在 Apple Silicon macOS 上，请使用带预备 Linux rootfs 的 VM。插件不会安装 runtime、自行提权安装 FUSE 或改变 namespace 策略。
 
 启动 Agent 宿主时，确保其 PATH 中可以找到 `pvisor`。桌面应用可能不继承终端 PATH，必要时在宿主环境中设置 `PVISOR_PLUGIN_BINARY` 为已安装 CLI 的绝对路径。插件忽略空或相对 PATH 项，并在工作前检查必需的 CLI 参数。
@@ -292,7 +294,7 @@ DSH 的 `pvisor_apply` 要求提供非空 `summary` 字符串（1–512 字节�
 | `PVISOR_PLUGIN_PROJECT` | 未设置 | 手动启动 MCP 时的显式项目；建议用原生 `codex mcp add ... --project DIR`；Pi、DSH 使用调用上下文 |
 | `PVISOR_PLUGIN_EXECUTION` | `auto` | 优先 VM；`vm` 仅 VM，`host` 显式保留安全 Host 执行 |
 | `PVISOR_PLUGIN_ALLOW_HOST_FALLBACK` | `false` | 仅字面值 `true` 授权 `auto` 在任务启动前降级 |
-| `PVISOR_PLUGIN_VM_ROOTFS` | 未设置 | 显式准备的 Linux rootfs 与工具；可信所有者、其他用户不可写，与项目/state 分离，禁止宿主 `/` |
+| `PVISOR_PLUGIN_VM_ROOTFS` | 未设置 | 当前源码也接受 `image=NAME[:TAG]`。预备的 Linux rootfs 目录需由可信用户拥有，其他用户不可写，与项目和状态目录分离，禁止宿主 `/` |
 | `PVISOR_PLUGIN_RUST_TOOLCHAIN` | 未设置 | 操作员选择的真实工具链根目录；只读访问，使用私有离线 Cargo 状态 |
 | `PVISOR_PLUGIN_EXPORT_DIR` | 未设置（export 禁用） | 项目/state/工具链之外已有、当前用户所有的 `0700` 产物根目录；模型只选择新子目录名 |
 
@@ -313,8 +315,10 @@ Linux 预检使用 Agent 宿主的权限打开 KVM、检查 API 版本并创建�
 Apple Silicon 路径尝试创建和销毁 HVF VM，尚未在这台 Linux 主机上验证。
 Firmware 发现是独立结果：`bundled_unloaded` 不代表动态库已加载或 guest 已启动。
 缺少虚拟化能力、firmware 或 rootfs 时，默认阻止执行。预检畸形、失败或中断
-会阻止启动。插件不修改设备权限、不下载镜像，也不默认将宿主
-`/` 当作 rootfs；guest 工具和依赖需预置在 rootfs 内。
+会阻止启动。插件不修改设备权限，也不默认将宿主 `/` 当作 rootfs。
+使用当前源码时，操作者还可以设置 `PVISOR_PLUGIN_VM_ROOTFS=image=python:3.12-alpine`。
+宿主可能拉取指定镜像。镜像默认缓存在插件状态目录内，各任务仍使用独立的私有 HOME。
+请选择已包含所需工具和依赖的可信镜像或目录。
 
 如允许降级，在 Agent 宿主启动配置中保存操作员授权，工具参数不能改变它：
 

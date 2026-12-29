@@ -359,7 +359,7 @@ pub(crate) struct ContainerPlan {
     /// the default for every non-VM plan.
     #[cfg(any(feature = "vm", test))]
     #[serde(default)]
-    pub(crate) vm_shape: VmConfig,
+    pub(crate) vm_shape: VmShape,
     /// VM tier: embedded guest kernel resolved from the node config at
     /// Create. The default is Linux for every non-VM plan.
     #[cfg(any(feature = "vm", test))]
@@ -719,14 +719,8 @@ pub(crate) fn build_sandbox_plan(
     }
 }
 
-/// Resource shape for the libkrun microVM executor, resolved from
-/// `io.pvisor.vm.*` annotations or the workload's OCI resource limits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg(any(feature = "vm", test))]
-pub(crate) struct VmConfig {
-    pub(crate) cpus: u8,
-    pub(crate) ram_mib: u32,
-}
+use pvisor_core::guest_kernel::VmShape;
 
 /// Hypervisor overhead kept out of guest RAM when the container memory limit
 /// sizes the guest; also the floor so a tiny limit still boots a VM.
@@ -790,9 +784,9 @@ fn plan_vm_shape(
     spec: &Spec,
     annotations: &HashMap<String, String>,
     warnings: &mut Vec<String>,
-) -> Result<VmConfig, PlanError> {
+) -> Result<VmShape, PlanError> {
     let limits = vm_resource_limits(spec);
-    let mut config = VmConfig::default();
+    let mut config = VmShape::default();
     match annotations.get(format!("{ANNOTATION_PREFIX}vm.cpus").as_str()) {
         Some(raw) => match raw.trim().parse::<u8>() {
             Ok(cpus) if cpus > 0 => {
@@ -827,7 +821,7 @@ fn plan_vm_shape(
                         limits.memory_limit_mib.unwrap(),
                     ));
                 }
-                config.ram_mib = ram;
+                config.memory_mib = ram;
             }
             _ => {
                 return Err(PlanError::UnsupportedConstraint(format!(
@@ -837,7 +831,7 @@ fn plan_vm_shape(
         },
         None => {
             if let Some(limit) = limits.memory_limit_mib {
-                config.ram_mib = limit
+                config.memory_mib = limit
                     .saturating_sub(VM_RAM_RESERVE_MIB)
                     .max(VM_RAM_RESERVE_MIB);
             }
@@ -851,7 +845,7 @@ fn plan_vm_shape(
 /// accounting but leave the memory limit unenforced instead of OOM-killing a
 /// VM that the existing shape policy intentionally boots at the reserve floor.
 #[cfg(any(feature = "vm", test))]
-fn clamp_vm_memory(cgroup: &mut Option<CgroupPlan>, shape: VmConfig, warnings: &mut Vec<String>) {
+fn clamp_vm_memory(cgroup: &mut Option<CgroupPlan>, shape: VmShape, warnings: &mut Vec<String>) {
     let Some(limit) = cgroup
         .as_ref()
         .and_then(|cgroup| cgroup.memory_max.as_deref())
@@ -860,24 +854,14 @@ fn clamp_vm_memory(cgroup: &mut Option<CgroupPlan>, shape: VmConfig, warnings: &
         return;
     };
     let required =
-        u64::from(shape.ram_mib) * 1024 * 1024 + u64::from(VM_RAM_RESERVE_MIB) * 1024 * 1024;
+        u64::from(shape.memory_mib) * 1024 * 1024 + u64::from(VM_RAM_RESERVE_MIB) * 1024 * 1024;
     if required > limit {
         warnings.push(format!(
             "container memory limit {limit} bytes is below the {} MiB guest plus {VM_RAM_RESERVE_MIB} MiB reserve; VM memory limit is not enforced on the runner",
-            shape.ram_mib
+            shape.memory_mib
         ));
         if let Some(cgroup) = cgroup.as_mut() {
             cgroup.memory_max = None;
-        }
-    }
-}
-
-#[cfg(any(feature = "vm", test))]
-impl Default for VmConfig {
-    fn default() -> Self {
-        VmConfig {
-            cpus: 2,
-            ram_mib: 512,
         }
     }
 }
@@ -898,45 +882,18 @@ impl ContainerPlan {
             .and_then(|value| crate::spec::ExecutorTier::from_annotation(Some(value)).ok())
             .is_some_and(crate::spec::ExecutorTier::is_vm)
     }
-
-    /// Guest shape resolved at plan time from `io.pvisor.vm.*` annotations
-    /// or the workload's OCI resource limits (see [`plan_vm_shape`]).
-    #[cfg(any(feature = "vm", test))]
-    pub(crate) fn vm_config(&self) -> VmConfig {
-        self.vm_shape
-    }
 }
 
 /// Reject a VM shape that the selected embedded kernel cannot boot before
-/// creating task resources. The native kernel's limits mirror pvisor-vm.
+/// creating task resources.
 #[cfg(any(feature = "vm", test))]
 pub(crate) fn validate_vm_kernel_shape(
     kernel: VmGuestKernel,
-    shape: VmConfig,
+    shape: VmShape,
 ) -> Result<(), PlanError> {
-    if kernel != VmGuestKernel::RustNative {
-        return Ok(());
-    }
-    let x86 = cfg!(target_arch = "x86_64");
-    let cpu_limit = if x86 { 64 } else { 1 };
-    if !(1..=cpu_limit).contains(&shape.cpus) {
-        return Err(PlanError::UnsupportedConstraint(format!(
-            "vm.guest_kernel=rust-native requires 1..={cpu_limit} vCPUs (requested {})",
-            shape.cpus
-        )));
-    }
-    let minimum_mib = if x86 {
-        16.max((3 * u32::from(shape.cpus)).div_ceil(2))
-    } else {
-        256
-    };
-    if shape.ram_mib < minimum_mib {
-        return Err(PlanError::UnsupportedConstraint(format!(
-            "vm.guest_kernel=rust-native requires at least {minimum_mib} MiB RAM for {} vCPUs (requested {} MiB)",
-            shape.cpus, shape.ram_mib
-        )));
-    }
-    Ok(())
+    kernel
+        .validate_shape(shape)
+        .map_err(|error| PlanError::UnsupportedConstraint(format!("vm.guest_kernel={error}")))
 }
 
 /// Resolve the VM egress posture: the `io.pvisor.vm.network` annotation
@@ -1731,7 +1688,7 @@ pub(crate) fn build_plan(
     let vm_shape = if disposition == ExecutionDisposition::Vm {
         plan_vm_shape(spec, &annotations, &mut warnings)?
     } else {
-        VmConfig::default()
+        VmShape::default()
     };
     #[cfg(any(feature = "vm", test))]
     if disposition == ExecutionDisposition::Vm {
@@ -2533,7 +2490,7 @@ mod tests {
         let plan =
             build_plan(&base, "c1", Path::new("/b"), vec![], IoPlan::default()).expect("plan");
         assert!(!plan.wants_vm());
-        assert_eq!(plan.vm_config(), VmConfig::default());
+        assert_eq!(plan.vm_shape, VmShape::default());
 
         let mut vm_spec = minimal_spec();
         vm_spec
@@ -2552,10 +2509,10 @@ mod tests {
             build_plan(&vm_spec, "c1", Path::new("/b"), vec![], IoPlan::default()).expect("plan");
         assert!(plan.wants_vm());
         assert_eq!(
-            plan.vm_config(),
-            VmConfig {
+            plan.vm_shape,
+            VmShape {
                 cpus: 4,
-                ram_mib: 1024
+                memory_mib: 1024
             }
         );
     }
@@ -2581,10 +2538,10 @@ mod tests {
         let plan =
             build_plan(&spec, "c1", Path::new("/b"), vec![], IoPlan::default()).expect("plan");
         assert_eq!(
-            plan.vm_config(),
-            VmConfig {
+            plan.vm_shape,
+            VmShape {
                 cpus: 4,
-                ram_mib: 4864
+                memory_mib: 4864
             }
         );
         assert!(plan.warnings.is_empty());
@@ -2608,10 +2565,10 @@ mod tests {
         let plan =
             build_plan(&spec, "c1", Path::new("/b"), vec![], IoPlan::default()).expect("plan");
         assert_eq!(
-            plan.vm_config(),
-            VmConfig {
+            plan.vm_shape,
+            VmShape {
                 cpus: 2,
-                ram_mib: 1024
+                memory_mib: 1024
             }
         );
         assert_eq!(plan.warnings.len(), 2);
@@ -2659,10 +2616,10 @@ mod tests {
         let plan =
             build_plan(&spec, "c1", Path::new("/b"), vec![], IoPlan::default()).expect("plan");
         assert_eq!(
-            plan.vm_config(),
-            VmConfig {
+            plan.vm_shape,
+            VmShape {
                 cpus: 2,
-                ram_mib: 256
+                memory_mib: 256
             }
         );
     }
@@ -2684,8 +2641,8 @@ mod tests {
                 );
                 let plan =
                     build_plan(&spec, "c1", Path::new("/b"), vec![], IoPlan::default()).unwrap();
-                assert_eq!(plan.vm_config().ram_mib, ram);
-                assert_eq!(plan.vm_config().cpus, cpus);
+                assert_eq!(plan.vm_shape.memory_mib, ram);
+                assert_eq!(plan.vm_shape.cpus, cpus);
                 assert!(
                     plan.warnings
                         .iter()
@@ -2710,8 +2667,8 @@ mod tests {
             );
             let plan = build_plan(&spec, "c1", Path::new("/b"), vec![], IoPlan::default()).unwrap();
             let expected_cpu = (quota as u128).div_ceil(period as u128).clamp(1, 255) as u8;
-            proptest::prop_assert_eq!(plan.vm_config().cpus, expected_cpu);
-            proptest::prop_assert_eq!(plan.vm_config().ram_mib, ram);
+            proptest::prop_assert_eq!(plan.vm_shape.cpus, expected_cpu);
+            proptest::prop_assert_eq!(plan.vm_shape.memory_mib, ram);
             proptest::prop_assert_eq!(
                 plan.warnings.is_empty(),
                 u64::from(ram) + u64::from(VM_RAM_RESERVE_MIB) == 5120
@@ -2733,7 +2690,7 @@ mod tests {
         let plan =
             build_plan(&spec, "c1", Path::new("/b"), vec![], IoPlan::default()).expect("plan");
         assert!(!plan.wants_vm());
-        assert_eq!(plan.vm_config(), VmConfig::default());
+        assert_eq!(plan.vm_shape, VmShape::default());
         assert!(plan.warnings.is_empty());
     }
 
@@ -2914,7 +2871,7 @@ mod tests {
 
     #[test]
     fn vm_kernel_resource_validation_matches_native_limits() {
-        let shape = |cpus, ram_mib| VmConfig { cpus, ram_mib };
+        let shape = |cpus, memory_mib| VmShape { cpus, memory_mib };
         assert!(validate_vm_kernel_shape(VmGuestKernel::Linux, shape(255, 1)).is_ok());
         if cfg!(target_arch = "x86_64") {
             assert!(validate_vm_kernel_shape(VmGuestKernel::RustNative, shape(2, 512)).is_ok());

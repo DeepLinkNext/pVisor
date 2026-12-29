@@ -140,6 +140,7 @@ impl StreamDecoder {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
         while let Some(frame) = next_sse_frame(&mut self.buffer) {
+            check_frame_size(frame.len())?;
             let frame = std::str::from_utf8(&frame).context("provider SSE frame is not UTF-8")?;
             let data = sse_frame_data(frame);
             if data.is_empty() {
@@ -191,10 +192,12 @@ impl StreamDecoder {
                 LlmProtocol::Unknown => {}
             }
         }
-        anyhow::ensure!(
-            self.buffer.len() <= MAX_SSE_FRAME_BYTES,
-            "provider SSE frame exceeds {MAX_SSE_FRAME_BYTES} bytes"
-        );
+        // The next chunk may complete a split LF or CRLF delimiter.
+        let pending = [b"\r\n\r".as_slice(), b"\r\n", b"\r", b"\n"]
+            .into_iter()
+            .find_map(|prefix| self.buffer.strip_suffix(prefix))
+            .unwrap_or(&self.buffer);
+        check_frame_size(pending.len())?;
         self.observe(&events);
         Ok(events)
     }
@@ -1273,6 +1276,14 @@ impl StreamRenderer {
     }
 }
 
+fn check_frame_size(len: usize) -> Result<()> {
+    anyhow::ensure!(
+        len <= MAX_SSE_FRAME_BYTES,
+        "provider SSE frame exceeds {MAX_SSE_FRAME_BYTES} bytes"
+    );
+    Ok(())
+}
+
 fn next_sse_frame(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
     let lf = buffer
         .windows(2)
@@ -1462,6 +1473,31 @@ mod tests {
         assert_eq!(messages.metrics.usage.input_tokens, 100);
         assert_eq!(messages.metrics.usage.output_tokens, 7);
         assert_eq!(messages.metrics.usage.cache_read_tokens, 20);
+    }
+
+    #[test]
+    fn frame_limit_is_independent_of_delimiter_fragmentation() {
+        let n = MAX_SSE_FRAME_BYTES;
+        for size in [n - 1, n, n + 1] {
+            for delimiter in [b"\n\n".as_slice(), b"\r\n\r\n"] {
+                let mut wire = br#"data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}"#.to_vec();
+                wire.resize(size, b' ');
+                wire.extend_from_slice(delimiter);
+                for cut in size..=wire.len() {
+                    let mut decoder = StreamDecoder::new(LlmProtocol::ChatCompletions, "client");
+                    let result = decoder
+                        .push_chunk(&wire[..cut])
+                        .and_then(|_| decoder.push_chunk(&wire[cut..]))
+                        .and_then(|_| decoder.finish());
+                    if size <= n {
+                        result.unwrap();
+                        assert_eq!(decoder.accumulator.visible_text(), "ok");
+                    } else {
+                        assert!(result.unwrap_err().to_string().contains("frame exceeds"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

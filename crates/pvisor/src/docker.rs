@@ -5,6 +5,7 @@
 #![deny(missing_docs)]
 use anyhow::{Context, bail, ensure};
 use fs2::FileExt;
+use pvisor_core::guest_kernel::GuestKernel;
 use pvisor_guest::api::{
     self as control, GuestFrameRead, GuestFrameWrite, GuestSignal, Reply, Request,
 };
@@ -88,26 +89,7 @@ fn require_native_platform(platform: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse an integer Docker memory size in bytes or binary k/m/g units, optionally
-/// followed by `b` (case-insensitive). Round up to MiB; reject overflow and
-/// budgets below 16 MiB. This is guest RAM, not a host cgroup quota.
-pub fn parse_memory_limit(value: &str) -> anyhow::Result<u32> {
-    let split = value
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(value.len());
-    let number: u64 = value[..split].parse().context("invalid memory size")?;
-    let scale = match value[split..].to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" => 1024,
-        "m" | "mb" => 1024 * 1024,
-        "g" | "gb" => 1024 * 1024 * 1024,
-        _ => bail!("unsupported memory suffix"),
-    };
-    let bytes = number.checked_mul(scale).context("memory size overflow")?;
-    let mib = bytes.div_ceil(1024 * 1024);
-    ensure!(mib >= 16, "guest memory must be at least 16 MiB");
-    u32::try_from(mib).context("memory size overflow")
-}
+pub use pvisor_core::parse_container_memory_mib as parse_memory_limit;
 
 /// Parse short TCP publishing syntax: GUEST, HOST:GUEST or IPv4:HOST:GUEST,
 /// optionally suffixed `/tcp`. Omitted address is 0.0.0.0; empty/omitted/zero
@@ -1349,10 +1331,7 @@ impl Store {
             .clone()
             .unwrap_or_else(|| format!("pvisor_{}", &id[..12]));
         let _names = self.check_staged_names(&[&name], StartupDeadline::default())?;
-        ensure!(
-            !self.all()?.iter().any(|i| i.name == name),
-            "container name already in use: {name}"
-        );
+        containers::check_new_identities(&self.all()?, [(id.as_str(), name.as_str())])?;
         self.assign_network(
             &mut config,
             &name,
@@ -1570,7 +1549,10 @@ impl Store {
             }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let _ = placement;
+        ensure!(
+            fork_ram.is_none() && placement.is_none(),
+            "live fork requires Linux x86_64"
+        );
         command
             .arg("--pvisor-internal-docker-owner")
             .arg(&self.root)
@@ -2463,8 +2445,8 @@ fn socket<Backing>(instance: &Instance<Backing>) -> anyhow::Result<PathBuf> {
 /// Normal invocations return false. Private modes validate saved identities and
 /// generations; build stages use a distinct unpublished backing type.
 /// A VMM mode consumes its process on normal guest exit.
-pub fn internal_if_requested() -> anyhow::Result<bool> {
-    let args: Vec<_> = std::env::args_os().collect();
+/// Pass the unmodified process arguments, including `argv[0]`.
+pub fn internal_if_requested(args: &[std::ffi::OsString]) -> anyhow::Result<bool> {
     let Some(mode) = args.get(1).and_then(|s| s.to_str()) else {
         return Ok(false);
     };
@@ -2504,20 +2486,21 @@ pub fn internal_if_requested() -> anyhow::Result<bool> {
     if mode.ends_with("-owner") {
         owner(&store, instance)?;
     } else {
+        let kernel = GuestKernel::selected()?;
         #[cfg(target_os = "linux")]
         if let Some(lower) = ImageRoot::inherited()? {
-            return run_vm(&store, instance, lower).map(|()| true);
+            return run_vm(&store, instance, lower, kernel).map(|()| true);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let fork = live_fork::load(&store.directory(&instance.id))?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let lower = match fork {
             Some(saved) => saved.open_image(&store, &instance.image)?,
-            None => store.open_image(&instance.image)?,
+            None => store.open_image_for_kernel(&instance.image, kernel)?,
         };
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let lower = store.open_image(&instance.image)?;
-        run_vm(&store, instance, lower)?;
+        let lower = store.open_image_for_kernel(&instance.image, kernel)?;
+        run_vm(&store, instance, lower, kernel)?;
     }
     Ok(true)
 }
@@ -3187,8 +3170,9 @@ fn run_vm<Backing>(
     store: &Store,
     instance: Instance<Backing>,
     image_root: ImageRoot,
+    kernel: GuestKernel,
 ) -> anyhow::Result<()> {
-    use crate::executor::vm::launcher::{Boot, Filesystem, Firmware, LaunchPlan, Root};
+    use crate::executor::vm::launcher::{Boot, Filesystem, LaunchPlan};
     use pvisor_vm::api::{OverlayConfig, PermissionSemantics, VmConfig};
     require_native_platform(&instance.image.platform)?;
     let _lease = acquire_lease(&store.directory(&instance.id).join("vm.lock"))?;
@@ -3252,7 +3236,14 @@ fn run_vm<Backing>(
         boot = Boot::Fresh(Some(tempfile::tempfile_in(&directory)?));
     }
     #[cfg(target_os = "linux")]
-    let mut access = crate::executor::vm::launcher::Access::default();
+    let mut access = {
+        use pvisor_vm::api::{RuntimeSupport, VmPlatform};
+        let mut access = crate::executor::vm::launcher::Access::default();
+        access
+            .read_only
+            .extend(VmPlatform::bundled_firmware_path(kernel)?);
+        access
+    };
     #[cfg(target_os = "linux")]
     if let Some(owner) = &image_root._owner {
         access.read_only.extend_from_slice(&owner.read_only);
@@ -3297,7 +3288,7 @@ fn run_vm<Backing>(
         // snapshot bindings); it does not use ordinary VM cache admission.
         lower_mutability[0] = pvisor_overlay_core::LayerMutability::Immutable;
         if let Some(saved) = live_fork::load(&directory)? {
-            let restore = saved.restore(&directory, &endpoint)?;
+            let restore = saved.restore(&directory, &endpoint, kernel)?;
             let delta = if managed_branch {
                 Some(
                     managed_ram
@@ -3317,7 +3308,12 @@ fn run_vm<Backing>(
         } else {
             let mut image_root = image_root;
             boot = Boot::Fresh(Some(live_fork::memory_file()?));
-            source_endpoint = Some(live_fork::Source::new(store, &instance, &mut image_root)?);
+            source_endpoint = Some(live_fork::Source::new(
+                store,
+                &instance,
+                &mut image_root,
+                kernel,
+            )?);
             // Keep the attached backend in the VMM for its entire lifetime.
             source_endpoint.as_mut().unwrap().keep_image(image_root);
         }
@@ -3414,7 +3410,7 @@ fn run_vm<Backing>(
     }
     let mut ready = File::create_new(directory.join(format!("boot-{}", instance.generation)))?;
     #[cfg(target_os = "linux")]
-    if std::env::var("PVISOR_GUEST_KERNEL").as_deref() == Ok("rust-native") {
+    if kernel == GuestKernel::RustNative {
         // WAL publication atomically exchanges the upper in its parent.
         access.read_write.push(directory.clone());
     }
@@ -3424,26 +3420,22 @@ fn run_vm<Backing>(
     }
     let vm = LaunchPlan {
         config: VmConfig {
-            cpus: instance.config.cpus,
-            memory_mib: instance.config.memory_mib,
+            kernel,
+            shape: pvisor_vm::api::VmShape {
+                cpus: instance.config.cpus,
+                memory_mib: instance.config.memory_mib,
+            },
         },
         boot,
-        firmware: Firmware::Bundled,
-        shared_kernel_base: instance.config.shared_kernel_base,
         snapshot: instance.config.branchable,
-        idle: None,
-        signal: None,
-        stdin: Some(-1),
         guest,
         root,
-        root_mode: Root::Stage,
         filesystems,
         vsock_ports: BTreeMap::from([(control::CONTROL_PORT, endpoint)]),
-        control_ready: None,
         #[cfg(target_os = "linux")]
         access,
     }
-    .assemble()?;
+    .image(instance.config.shared_kernel_base)?;
     // Namespace setup must precede the lifetime reader and all VMM threads.
     std::thread::spawn(|| {
         let mut byte = [0; 1];
@@ -3493,7 +3485,12 @@ fn run_vm<Backing>(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-fn run_vm<Backing>(_: &Store, _: Instance<Backing>, _: ImageRoot) -> anyhow::Result<()> {
+fn run_vm<Backing>(
+    _: &Store,
+    _: Instance<Backing>,
+    _: ImageRoot,
+    _: GuestKernel,
+) -> anyhow::Result<()> {
     bail!("container VMs require Apple Silicon macOS or Linux x86_64")
 }
 
@@ -3504,6 +3501,37 @@ pub use pvisor_guest::api::{
 
 fn workload_reaped(reply: &Reply) -> bool {
     matches!(reply, Reply::Value { value } if value == "workload_reaped")
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+impl Store {
+    /// Private branch offload requires Linux x86-64 and KVM.
+    pub fn set_branch_offloaded(&self, _: &str, _: bool) -> anyhow::Result<()> {
+        bail!("branch offload requires Linux x86-64")
+    }
+    /// Same-host fork with private delta backing requires Linux x86-64 and KVM.
+    pub fn fork_running_with_offload(
+        &self,
+        _: &str,
+        _: &[String],
+        _: bool,
+    ) -> anyhow::Result<Vec<Instance>> {
+        bail!("live OCI fork requires Linux x86-64")
+    }
+    /// Fork into one delegated cgroup per child for daemon-managed offload.
+    pub fn fork_running_with_pressure(
+        &self,
+        _: &str,
+        _: &[String],
+        _: &[PathBuf],
+        _: Option<&Path>,
+    ) -> anyhow::Result<Vec<Instance>> {
+        bail!("pressure-managed live OCI fork requires Linux x86-64")
+    }
+    /// Same-host live VM fork requires Linux x86-64 and KVM.
+    pub fn fork_running(&self, _: &str, _: &[String]) -> anyhow::Result<Vec<Instance>> {
+        bail!("live OCI fork requires Linux x86-64")
+    }
 }
 
 #[cfg(test)]
@@ -4188,17 +4216,20 @@ mod tests {
         finish_instance(&store, &mut instance, 0, None).unwrap();
         let record = crate::RunRecord::read(&stage).unwrap();
         let mut overlay = record.overlay.clone().unwrap();
+        // Obstruct terminal cleanup after the target is published.
+        fs::write(&overlay.merged_dir, b"obstruction").unwrap();
         pvisor_overlay_core::apply::apply_overlay_selected(
             &mut overlay,
             &record.overlay_lowers,
             &Default::default(),
         )
-        .unwrap();
+        .unwrap_err();
+        fs::remove_file(&overlay.merged_dir).unwrap();
         let ledger_path = stage.join("apply-ledger.json");
-        let mut ledger: serde_json::Value =
-            serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
-        ledger["records"][0]["state"] = serde_json::json!("target_applied");
-        fs::write(&ledger_path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert_eq!(
+            pvisor_overlay_core::apply::load_apply_records(&stage).unwrap()[0].state,
+            pvisor_core::overlay::ApplyRecordState::TargetApplied
+        );
         assert!(pvisor_overlay_core::apply::has_pending_applies(&overlay).unwrap());
         fs::remove_dir_all(source.path()).unwrap();
         let before = fs::read(&ledger_path).unwrap();
@@ -5087,8 +5118,11 @@ mod tests {
             store.save(instance).unwrap();
         }
         let mut config = request();
-        config.name = Some(second.id.clone());
+        config.name = Some("decoy".into());
         let mut decoy = store.create(config).unwrap();
+        // Inject an ambiguous catalog independently of creation-time checks.
+        decoy.name = second.id.clone();
+        decoy.config.name = Some(decoy.name.clone());
         decoy.created_ms = second.created_ms + 1;
         decoy.generation = uuid();
         finish_instance(&store, &mut decoy, 31, None).unwrap();
@@ -5225,6 +5259,26 @@ mod tests {
         assert!(store.resolve(&target.id).is_err());
         store.force_remove(&target.id, false).unwrap();
         assert!(!store.directory(&target.id).exists());
+    }
+
+    #[test]
+    fn docker_create_rejects_an_existing_id_as_name_before_publication() {
+        let (_temporary, store, _) = fixture();
+        let first = store.create(request()).unwrap();
+        let mut other = request();
+        other.name = Some(first.id.clone());
+        let error = store.create(other).expect_err("conflicting name");
+        assert!(error.to_string().contains("container name already in use"));
+        assert_eq!(store.all().unwrap().len(), 1);
+        assert_eq!(store.resolve(&first.id).unwrap().id, first.id);
+        assert!(
+            containers::check_new_identities(
+                &store.all().unwrap(),
+                [(first.name.as_str(), "other")]
+            )
+            .is_err()
+        );
+        assert!(containers::check_new_identities(&[], [("a", "b"), ("b", "c")]).is_err());
     }
 
     #[test]
@@ -5818,36 +5872,5 @@ mod tests {
                 .len()
                 < 100
         );
-    }
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-impl Store {
-    /// Private branch offload requires Linux x86-64 and KVM.
-    pub fn set_branch_offloaded(&self, _: &str, _: bool) -> anyhow::Result<()> {
-        bail!("branch offload requires Linux x86-64")
-    }
-    /// Same-host fork with private delta backing requires Linux x86-64 and KVM.
-    pub fn fork_running_with_offload(
-        &self,
-        _: &str,
-        _: &[String],
-        _: bool,
-    ) -> anyhow::Result<Vec<Instance>> {
-        bail!("live OCI fork requires Linux x86-64")
-    }
-    /// Fork into one delegated cgroup per child for daemon-managed offload.
-    pub fn fork_running_with_pressure(
-        &self,
-        _: &str,
-        _: &[String],
-        _: &[PathBuf],
-        _: Option<&Path>,
-    ) -> anyhow::Result<Vec<Instance>> {
-        bail!("pressure-managed live OCI fork requires Linux x86-64")
-    }
-    /// Same-host live VM fork requires Linux x86-64 and KVM.
-    pub fn fork_running(&self, _: &str, _: &[String]) -> anyhow::Result<Vec<Instance>> {
-        bail!("live OCI fork requires Linux x86-64")
     }
 }

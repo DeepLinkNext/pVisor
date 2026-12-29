@@ -83,25 +83,7 @@ pub(crate) fn ps_row(
     writeln!(output, "{}", row.cells(no_trunc).join("\t"))
 }
 
-pub(crate) fn memory(value: &str) -> Result<u32, String> {
-    let split = value
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(value.len());
-    let number: u64 = value[..split].parse().map_err(|_| "invalid memory size")?;
-    let scale = match value[split..].to_ascii_lowercase().as_str() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1024,
-        "m" | "mb" | "mib" => 1024 * 1024,
-        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
-        _ => return Err("unsupported memory suffix".into()),
-    };
-    let bytes = number.checked_mul(scale).ok_or("memory size overflow")?;
-    let mib = bytes.div_ceil(1024 * 1024);
-    if mib < 16 {
-        return Err("guest memory must be at least 16 MiB".into());
-    }
-    u32::try_from(mib).map_err(|_| "memory size overflow".into())
-}
+pub(crate) use pvisor_core::parse_container_memory_mib as memory;
 
 pub(crate) fn environment(
     values: &[String],

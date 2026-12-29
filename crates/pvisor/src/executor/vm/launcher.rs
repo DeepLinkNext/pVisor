@@ -4,13 +4,13 @@ use anyhow::Context;
 use pvisor_guest::api::GuestConfig;
 use pvisor_overlaynet::api::VmNetworkConfiguration;
 use pvisor_vm::api::{
-    DeferredRoot, MachineRestore, OverlayConfig, RuntimeSupport, VmBuilder, VmConfig,
+    DeferredRoot, GuestKernel, MachineRestore, OverlayConfig, RuntimeSupport, VmBuilder, VmConfig,
     VmConfiguration, VmPlatform, VmRuntime, VmmHandle,
 };
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io;
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -39,9 +39,39 @@ pub(crate) enum Filesystem {
     },
 }
 
-pub(crate) enum Firmware {
-    Selected(Option<PathBuf>),
-    Bundled,
+fn configure_image(
+    vm: &mut impl VmConfiguration,
+    shared_kernel_base: Option<PathBuf>,
+) -> anyhow::Result<Root> {
+    if let Some(base) = shared_kernel_base {
+        vm.shared_kernel_base(base)?;
+    }
+    vm.task_stdio(-1, 1, 2)?;
+    Ok(Root::Stage)
+}
+
+fn configure_workspace(
+    vm: &mut impl VmConfiguration,
+    firmware: Option<&Path>,
+    kernel: GuestKernel,
+    signal: Option<UnixStream>,
+    idle: Option<(bool, Duration)>,
+    control_ready: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    configure_runner_firmware(vm, firmware, kernel)?;
+    if let Some(stream) = signal {
+        vm.workload_signal_port(stream)?;
+    }
+    if kernel == GuestKernel::RustNative {
+        vm.task_stdio(0, 1, 2)?;
+    }
+    if let Some((disable_compaction, minimum)) = idle {
+        vm.guest_idle_handoff_with_policy(disable_compaction, minimum)?;
+    }
+    if let Some(path) = control_ready {
+        vm.vsock_port(pvisor_guest::api::CONTROL_READY_PORT, path, false)?;
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -57,6 +87,7 @@ pub(super) fn firmware_read_only_paths(firmware: Option<&Path>) -> Vec<PathBuf> 
 pub(super) fn configure_runner_firmware(
     vm: &mut impl VmConfiguration,
     firmware: Option<&Path>,
+    kernel: GuestKernel,
 ) -> anyhow::Result<()> {
     if let Some(path) = firmware {
         anyhow::ensure!(
@@ -73,7 +104,7 @@ pub(super) fn configure_runner_firmware(
             .context("configure selected VM firmware")?;
     } else {
         anyhow::ensure!(
-            VmPlatform::embedded_kernel().is_some(),
+            VmPlatform::has_embedded_kernel(kernel),
             "VM runner requires an explicitly selected local firmware file"
         );
     }
@@ -82,19 +113,12 @@ pub(super) fn configure_runner_firmware(
 
 pub(crate) struct LaunchPlan {
     pub config: VmConfig,
-    pub firmware: Firmware,
     pub boot: Boot,
-    pub shared_kernel_base: Option<PathBuf>,
     pub snapshot: bool,
-    pub idle: Option<(bool, Duration)>,
-    pub signal: Option<UnixStream>,
-    pub stdin: Option<RawFd>,
     pub guest: GuestConfig,
     pub root: OverlayConfig,
-    pub root_mode: Root,
     pub filesystems: Vec<(String, Filesystem)>,
     pub vsock_ports: BTreeMap<u32, PathBuf>,
-    pub control_ready: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     pub access: Access,
 }
@@ -119,9 +143,14 @@ impl Access {
         self.read_write.extend(overlay.preimage_dir.iter().cloned());
     }
 
-    fn install(mut self, plan: &LaunchPlan) -> anyhow::Result<()> {
-        self.overlay(&plan.root);
-        for (_, device) in &plan.filesystems {
+    fn install(
+        mut self,
+        root: &OverlayConfig,
+        filesystems: &[(String, Filesystem)],
+        ports: &BTreeMap<u32, PathBuf>,
+    ) -> anyhow::Result<()> {
+        self.overlay(root);
+        for (_, device) in filesystems {
             match device {
                 Filesystem::Overlay(overlay) => self.overlay(overlay),
                 Filesystem::Share {
@@ -136,25 +165,12 @@ impl Access {
             }
         }
         self.read_write.extend(
-            plan.vsock_ports
+            ports
                 .values()
-                .chain(plan.control_ready.iter())
                 .filter_map(|path| path.parent().map(ToOwned::to_owned)),
         );
         if self.pager && std::path::Path::new("/dev/userfaultfd").exists() {
             self.read_write.push("/dev/userfaultfd".into());
-        }
-        match &plan.firmware {
-            Firmware::Selected(path) => self
-                .read_only
-                .extend(firmware_read_only_paths(path.as_deref())),
-            Firmware::Bundled => {
-                // Do not unpack an embedded kernel just to probe a restore.
-                if VmPlatform::bundled_firmware_directory().is_some() {
-                    self.read_only
-                        .push(VmPlatform::resolve_firmware_path(None)?);
-                }
-            }
         }
         let mut span = crate::startup_profile::Span::start("runner.sandbox");
         crate::executor::sandbox::restrict_krun_runner(self.read_only, self.read_write, None)?;
@@ -174,23 +190,35 @@ pub(super) fn test_builder() -> impl VmConfiguration {
 }
 
 impl LaunchPlan {
-    pub(crate) fn assemble(self) -> anyhow::Result<Machine> {
-        #[cfg(target_os = "linux")]
-        {
-            let mut plan = self;
-            std::mem::take(&mut plan.access).install(&plan)?;
-            plan.build()
-        }
-        #[cfg(not(target_os = "linux"))]
-        self.build()
+    pub(crate) fn image(self, shared_kernel_base: Option<PathBuf>) -> anyhow::Result<Machine> {
+        self.assemble("debug", |vm| configure_image(vm, shared_kernel_base))
     }
 
-    fn build(self) -> anyhow::Result<Machine> {
+    pub(super) fn workspace(
+        self,
+        firmware: Option<&Path>,
+        signal: Option<UnixStream>,
+        idle: Option<(bool, Duration)>,
+        root: Root,
+        control_ready: Option<PathBuf>,
+    ) -> anyhow::Result<Machine> {
+        let kernel = self.config.kernel;
+        self.assemble("trace", |vm| {
+            configure_workspace(vm, firmware, kernel, signal, idle, control_ready)?;
+            Ok(root)
+        })
+    }
+
+    fn assemble(
+        self,
+        level: &str,
+        configure: impl FnOnce(&mut VmBuilder) -> anyhow::Result<Root>,
+    ) -> anyhow::Result<Machine> {
+        #[cfg(target_os = "linux")]
+        self.access
+            .install(&self.root, &self.filesystems, &self.vsock_ports)?;
         if std::env::var_os("PVISOR_KRUN_LOG").is_some() {
-            VmPlatform::init_logging(match self.firmware {
-                Firmware::Selected(_) => "trace",
-                Firmware::Bundled => "debug",
-            });
+            VmPlatform::init_logging(level);
         }
         let mut vm = VmBuilder::from_config(self.config)?;
         let live_fork = match self.boot {
@@ -214,26 +242,12 @@ impl LaunchPlan {
                 true
             }
         };
-        if let Firmware::Selected(path) = self.firmware {
-            configure_runner_firmware(&mut vm, path.as_deref())?;
-        }
-        if let Some(base) = self.shared_kernel_base {
-            vm.shared_kernel_base(base)?;
-        }
-        if let Some(stream) = self.signal {
-            vm.workload_signal_port(stream)?;
-        }
-        if let Some(stdin) = self.stdin {
-            vm.task_stdio(stdin, 1, 2)?;
-        }
-        if let Some((disable_compaction, minimum)) = self.idle {
-            vm.guest_idle_handoff_with_policy(disable_compaction, minimum)?;
-        }
+        let root_mode = configure(&mut vm)?;
         if self.snapshot {
             vm.snapshot_profile()?;
         }
         let network = inherited_network(&self.guest)?;
-        if let Root::Deferred(assign) = self.root_mode {
+        if let Root::Deferred(assign) = root_mode {
             let mut root = DeferredRoot {
                 overlay: self.root,
                 guest: self.guest,
@@ -243,7 +257,7 @@ impl LaunchPlan {
                 Ok(root)
             })?;
         } else {
-            if matches!(self.root_mode, Root::Stage) {
+            if matches!(root_mode, Root::Stage) {
                 vm.stage_rootfs(self.root)?;
             } else {
                 vm.overlay("/dev/root", self.root, 0)?;
@@ -280,11 +294,38 @@ impl LaunchPlan {
         for (port, path) in self.vsock_ports {
             vm.vsock_port(port, path, true)?;
         }
-        if let Some(path) = self.control_ready {
-            vm.vsock_port(pvisor_guest::api::CONTROL_READY_PORT, path, false)?;
-        }
         Ok(Machine { vm, live_fork })
     }
+}
+
+/// # Safety
+/// An open, inheritable descriptor must be exclusively transferred by the
+/// parent. Claim it before workers can close or reuse its number.
+pub(super) unsafe fn take_inherited(fd: RawFd) -> io::Result<OwnedFd> {
+    if fd <= 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "reserved descriptor",
+        ));
+    }
+    // SAFETY: F_GETFD only queries the descriptor.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "descriptor not inherited or already claimed",
+        ));
+    }
+    // SAFETY: the parent transferred this slot across exec and the caller owns it.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: owned keeps the descriptor open across F_SETFD.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(owned)
 }
 
 fn inherited_network(guest: &GuestConfig) -> anyhow::Result<Option<(UnixStream, [u8; 6])>> {
@@ -294,16 +335,12 @@ fn inherited_network(guest: &GuestConfig) -> anyhow::Result<Option<(UnixStream, 
     let fd = fd
         .parse::<RawFd>()
         .with_context(|| format!("parse {NETWORK_FD_ENV}"))?;
-    anyhow::ensure!(fd > 2, "invalid network descriptor");
     let network = guest
         .network
         .as_ref()
         .context("network device requires guest network configuration")?;
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    // Only the runner inherits this endpoint of the owner's socket pair.
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    // SAFETY: the parent transfers only the guest endpoint of its socket pair.
+    let stream = UnixStream::from(unsafe { take_inherited(fd)? });
     Ok(Some((
         stream,
         pvisor_overlaynet::api::VmNetworkConfig::guest_mac(network.address.into()),
@@ -317,5 +354,95 @@ impl Machine {
         } else {
             self.vm.run(ready)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    #[test]
+    fn image_profile_installs_task_stdio_and_staged_root() {
+        let mut vm = test_builder();
+        let root = configure_image(&mut vm, None).unwrap();
+        assert!(matches!(root, Root::Stage));
+        vm.vsock_port(
+            pvisor_guest::api::CONTROL_READY_PORT,
+            "/tmp/ready".into(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            vm.task_stdio(0, 1, 2).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn workspace_profile_rejects_relative_firmware_before_device_setup() {
+        let mut vm = test_builder();
+        let result = configure_workspace(
+            &mut vm,
+            Some(Path::new("relative")),
+            GuestKernel::Linux,
+            None,
+            None,
+            None,
+        );
+        assert!(result.err().unwrap().to_string().contains("absolute"));
+        vm.task_stdio(0, 1, 2).unwrap();
+    }
+
+    #[test]
+    fn workspace_reserves_only_the_requested_ready_port_and_leaves_linux_stdio_free() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().canonicalize().unwrap();
+        let mut vm = test_builder();
+        configure_workspace(
+            &mut vm,
+            Some(&path),
+            GuestKernel::Linux,
+            None,
+            None,
+            Some(path.clone()),
+        )
+        .unwrap();
+        vm.task_stdio(0, 1, 2).unwrap();
+        assert_eq!(
+            vm.vsock_port(pvisor_guest::api::CONTROL_READY_PORT, path, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn inherited_endpoint_is_claimed_once_and_closed_on_drop() {
+        use std::io::Read;
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let raw = stream.into_raw_fd();
+        // SAFETY: into_raw_fd transferred the socket to this test.
+        assert_eq!(unsafe { libc::fcntl(raw, libc::F_SETFD, 0) }, 0);
+        // SAFETY: raw is exclusively owned and marked inheritable.
+        let owned = unsafe { take_inherited(raw) }.unwrap();
+        assert_eq!(owned.as_raw_fd(), raw);
+        // SAFETY: the live owner keeps the descriptor open for this query.
+        assert_eq!(
+            unsafe { libc::fcntl(raw, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            libc::FD_CLOEXEC
+        );
+        // SAFETY: a non-inheritable slot is rejected before ownership transfer.
+        assert_eq!(
+            unsafe { take_inherited(raw) }.unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(owned);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 }

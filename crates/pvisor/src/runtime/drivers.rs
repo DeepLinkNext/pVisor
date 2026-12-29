@@ -3,9 +3,9 @@
 use super::execution::RunRecordState;
 use super::implant::{ImplantPlan, OverlayHint};
 use super::overlay::{
-    OverlayMount, OverlayRecord, apply_overlay, discard_overlay, hint_from_record,
-    lower_stack_from_config, mount_overlay_record_observed, prepare_execution_overlay_record,
-    prepare_overlay_record_mountless, resolve_overlay_workspace, stage_overlay_record,
+    OverlayMount, OverlayRecord, StageStart, apply_overlay, discard_overlay, hint_from_record,
+    lower_stack_from_config, mount_overlay_record_observed, prepare_overlay_record_mountless,
+    resolve_overlay_workspace, stage_overlay_record,
 };
 use super::registry::{RunLease, RunRecord};
 #[cfg(feature = "gateway")]
@@ -461,7 +461,7 @@ impl ExecutionTeardown {
             safe,
             filesystem,
         )?
-        .write(&self.run_record().stage_dir())
+        .write_result(&self.run_record().stage_dir(), result)
         .context("write durable Run Bundle failed")?;
         Ok(())
     }
@@ -746,11 +746,9 @@ pub(crate) fn prepare_execution(
     let prepared_overlay = prepare_overlay(
         &overlay_cfg,
         &storage,
-        &root_session,
-        preparation.guest_workspace_overlay,
         &opts.overlay_override,
-        preparation.workspace_base.as_deref(),
-        Some(spec),
+        preparation,
+        spec,
     )?;
     crate::util::startup_mark_run("storage.overlay_ready", spec.run_id.as_str());
     let PreparedOverlay {
@@ -894,15 +892,8 @@ pub(crate) fn prepare_overlay_execution(
         .validate(overlay_cfg.durability)
         .map_err(anyhow::Error::msg)?;
     crate::util::startup_mark_run("storage.overlay_begin", spec.run_id.as_str());
-    let prepared_overlay = prepare_overlay(
-        &overlay_cfg,
-        &storage,
-        &root_session,
-        preparation.guest_workspace_overlay,
-        &opts.overlay,
-        preparation.workspace_base.as_deref(),
-        Some(spec),
-    )?;
+    let prepared_overlay =
+        prepare_overlay(&overlay_cfg, &storage, &opts.overlay, preparation, spec)?;
     crate::util::startup_mark_run("storage.overlay_ready", spec.run_id.as_str());
     let PreparedOverlay {
         lease,
@@ -1349,13 +1340,21 @@ fn validated_lower_mutability(
 fn prepare_overlay(
     overlay_cfg: &pvisor_core::overlay::OverlayConfig,
     storage: &Path,
-    root_session: &str,
-    mountless: bool,
     declaration: &OverlayHint,
-    workspace_base: Option<&super::owned_workspace::OwnedWorkspace>,
-    spec: Option<&RunSpec>,
+    preparation: &super::run::PreparedRun,
+    spec: &RunSpec,
 ) -> anyhow::Result<PreparedOverlay> {
+    let root_session = spec.run_id.as_str();
+    let mountless = preparation.guest_workspace_overlay;
+    let workspace_base = preparation.workspace_base.as_deref();
     let execution_snapshot = declaration.execution_snapshot.as_ref();
+    let start = if execution_snapshot.is_some() {
+        StageStart::ExecutionSnapshot
+    } else if preparation.lineage.is_some() {
+        StageStart::WorkspaceFork
+    } else {
+        StageStart::Fresh
+    };
     if !overlay_cfg.enabled && overlay_cfg.target.is_none() {
         return Ok(PreparedOverlay {
             lease: RunLease::acquire_new(storage)?,
@@ -1387,7 +1386,10 @@ fn prepare_overlay(
             let target_scope = if record.protect_target || execution_snapshot.is_some() {
                 None
             } else {
-                if workspace_base.is_none() && !record.target.try_exists()? {
+                if start == StageStart::Fresh
+                    && workspace_base.is_none()
+                    && !record.target.try_exists()?
+                {
                     use pvisor_journal::api::{DurableFiles, Persistence};
                     Persistence::create_dir_all_durable(&record.target)?;
                 }
@@ -1422,43 +1424,35 @@ fn prepare_overlay(
             let (mount, record, fs_metrics) = if mountless {
                 (
                     None,
-                    if execution_snapshot.is_some() {
-                        prepare_execution_overlay_record(
-                            &record,
-                            &lowers,
-                            root_session,
-                            overlay_cfg.durability,
-                            overlay_cfg.recording,
-                        )?
-                    } else {
-                        prepare_overlay_record_mountless(
-                            &record,
-                            &lowers,
-                            root_session,
-                            overlay_cfg.durability,
-                            overlay_cfg.recording,
-                        )?
-                    },
+                    prepare_overlay_record_mountless(
+                        &record,
+                        &lowers,
+                        super::overlay::MountlessBaseline {
+                            mutability: &lower_mutability,
+                            owner: workspace_base.map(|owner| &owner.base),
+                        },
+                        root_session,
+                        start,
+                        overlay_cfg.durability,
+                        overlay_cfg.recording,
+                    )?,
                     None,
                 )
             } else {
                 #[cfg(target_os = "linux")]
-                let private_mount = if let Some(spec) =
-                    spec.filter(|spec| crate::executor::sandbox::sandbox_required(spec))
-                {
+                let private_mount = if crate::executor::sandbox::sandbox_required(spec) {
                     let RunInvocation::Process(process) = &spec.invocation;
                     super::overlay::private_host_mount(&mut record, process)?
                 } else {
                     None
                 };
-                #[cfg(not(target_os = "linux"))]
-                let _ = spec;
                 let metrics = FsMetrics::default();
                 let mount = mount_overlay_record_observed(
                     &record,
                     &lowers,
                     Some(metrics.clone()),
                     &lower_mutability,
+                    start,
                     overlay_cfg.durability,
                     overlay_cfg.recording,
                 )?;
@@ -1971,7 +1965,9 @@ mod tests {
             let mut record = super::prepare_overlay_record_mountless(
                 &record,
                 std::slice::from_ref(&target),
+                Default::default(),
                 "hibernated",
+                super::StageStart::Fresh,
                 Default::default(),
                 Default::default(),
             )
@@ -2039,7 +2035,9 @@ mod tests {
         let mut record = super::prepare_overlay_record_mountless(
             &record,
             std::slice::from_ref(&target),
+            Default::default(),
             "test-run",
+            super::StageStart::Fresh,
             Default::default(),
             Default::default(),
         )
@@ -2073,14 +2071,18 @@ mod tests {
             auto_apply: true,
             ..Default::default()
         };
+        let spec = pvisor_core::RunSpec::process("auto-apply", "test", "true");
+        let mut preparation = crate::PVisor::new()
+            .resolve_run(spec.clone())
+            .unwrap()
+            .preparation;
+        preparation.guest_workspace_overlay = true;
         let prepared = super::prepare_overlay(
             &config,
             &root,
-            "auto-apply",
-            true,
             &crate::OverlayHint::default(),
-            None,
-            None,
+            &preparation,
+            &spec,
         )
         .unwrap();
         let mut record = prepared.record.unwrap();

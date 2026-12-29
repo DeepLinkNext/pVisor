@@ -174,6 +174,10 @@ fn project_vm(
     config: &RunConfig,
     launch: &ConfiguredLaunch<'_>,
 ) -> anyhow::Result<()> {
+    spec.metadata.insert(
+        "pvisor.orchestration.requested_overlaynet".into(),
+        serde_json::to_value(config.overlaynet.mode)?,
+    );
     if config
         .vm
         .rootfs

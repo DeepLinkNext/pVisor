@@ -1559,6 +1559,8 @@ fn virtiofs_content_open_preserves_target_preimage_across_restore_and_composed_l
             payload.extend_from_slice(b"agent edit");
             source.request(fuse::Opcode::Write, inode, &payload);
             drop(source);
+            pvisor_overlay_core::stage::complete(&stage.join("upper"), &stage.join("preimages"))
+                .unwrap();
             let mut record = OverlayRecord {
                 id: "virtiofs-read".into(),
                 generation: 0,

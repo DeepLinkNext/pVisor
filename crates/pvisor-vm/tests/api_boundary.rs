@@ -71,15 +71,36 @@ fn concrete_owners_implement_the_declared_contracts() {
     let _dedup_object_safe: Option<&dyn api::RamDedupControl> = None;
     let _observation_object_safe: Option<&dyn api::VcpuObservationControl> = None;
     assert!(VmBuilder::from_config(VmConfig {
-        cpus: 0,
-        memory_mib: 128
+        shape: api::VmShape {
+            cpus: 0,
+            memory_mib: 128
+        },
+        kernel: api::GuestKernel::Linux,
     })
     .is_err());
     assert!(VmBuilder::from_config(VmConfig {
-        cpus: 1,
-        memory_mib: 0
+        shape: api::VmShape {
+            cpus: 1,
+            memory_mib: 0
+        },
+        kernel: api::GuestKernel::Linux,
     })
     .is_err());
+}
+
+#[test]
+fn explicit_configuration_keeps_kernel_and_shape_together() {
+    let config = VmConfig::default();
+    assert_eq!(config.kernel, api::GuestKernel::Linux);
+    assert_eq!((config.shape.cpus, config.shape.memory_mib), (2, 512));
+    let wire = serde_json::json!({"shape":{"cpus":1,"memory_mib":256},"kernel":"rust-native"});
+    let native: VmConfig = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(native).unwrap(), wire);
+    assert_eq!(native.kernel, api::GuestKernel::RustNative);
+    use api::RuntimeSupport;
+    assert!(api::VmPlatform::bundled_firmware_path(native.kernel)
+        .unwrap()
+        .is_none());
 }
 
 #[test]

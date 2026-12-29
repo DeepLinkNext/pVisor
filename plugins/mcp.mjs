@@ -15,8 +15,22 @@ if (!project) {
   process.exit(2);
 }
 const backend = new Backend(project);
+const imageWorkspace = backend.vmRootfs?.startsWith("image=");
+const incremental = imageWorkspace && process.env.PVISOR_CODEX_WORKSPACE === "1";
+let previous = process.env.PVISOR_CODEX_FROM;
+let running = false;
+async function invoke(name, args, signal) {
+  if (!incremental || name !== "pvisor_run") return callTool(backend, name, args, signal);
+  if (running) throw new Error("Wait for the current workspace command to finish.");
+  running = true;
+  try {
+    const result = previous ? await backend.continueVM(args, previous, signal) : await backend.run(args, signal);
+    if (result.output_status === "complete") previous = result.selector;
+    return result;
+  } finally { running = false; }
+}
 const active = new Map();
-const statefulTools = new Set(["pvisor_spawn", "pvisor_fork", "pvisor_export", "pvisor_fanout", "pvisor_doctor"]);
+const statefulTools = new Set(["pvisor_run", "pvisor_spawn", "pvisor_fork", "pvisor_export", "pvisor_fanout", "pvisor_doctor"]);
 let initialized = false;
 const send = (id, value, error = false) =>
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, [error ? "error" : "result"]: value })}\n`);
@@ -51,7 +65,7 @@ async function dispatch(message) {
         protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : "2025-11-25",
         capabilities: { tools: {} },
         serverInfo: { name, version },
-        instructions: "Task-only staging. Native Agent tools are not intercepted. Fresh spawns are independent; explicit workspace fork branches retained files, not memory/conversations. Export extracts artifacts without acceptance. No automatic retries or acceptance. Keep exact selectors and let the user accept selected results.",
+        instructions: incremental ? "Run commands sequentially. Project edits persist between VM tasks. Never accept or discard changes." : "Task-only staging. Native Agent tools are not intercepted. Fresh spawns are independent; explicit workspace fork branches retained files, not memory/conversations. Export extracts artifacts without acceptance. No automatic retries or acceptance. Keep exact selectors and let the user accept selected results.",
       });
     } else if (method === "ping") {
       send(id, {});
@@ -60,12 +74,16 @@ async function dispatch(message) {
     } else if (method === "tools/list") {
       send(id, { tools: tools.map((tool) => ({
         ...tool,
+        ...(imageWorkspace && tool.name === "pvisor_spawn" ? { name: "pvisor_run" } : {}),
+        ...(incremental && tool.name === "pvisor_spawn" ? {
+          description: "Run argv in a fresh offline VM with all previous project edits. Use one command at a time. Only workspace files carry over. Review the latest selector.",
+        } : {}),
         annotations: { readOnlyHint: !statefulTools.has(tool.name), destructiveHint: false,
           idempotentHint: !statefulTools.has(tool.name), openWorldHint: false },
       })) });
     } else if (method === "tools/call") {
       try {
-        const value = await callTool(backend, params.name, params.arguments || {}, controller.signal);
+        const value = await invoke(params.name, params.arguments || {}, controller.signal);
         send(id, { content: textContent(value), isError: failed(value) });
       } catch (error) {
         send(id, { content: [{ type: "text", text: String(error) }], isError: true });

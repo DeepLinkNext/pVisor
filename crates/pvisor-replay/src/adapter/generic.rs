@@ -26,7 +26,7 @@ use crate::error::ResultExt;
 use crate::io::{atomic_write, atomic_write_json, canonicalize, read_regular_file, sha256};
 use crate::journal::Journal;
 use crate::model::{FreshObservation, ReplayOutcome, ReplayPlan, ToolBatch, ToolCall};
-use crate::process::{ProcessSpec, run_process};
+use crate::process::{ProcessSpec, StopReason, run_process};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum NativeJsonlAgent {
@@ -797,6 +797,12 @@ fn execute_tool_value(
             log_bytes_limit: None,
         })
         .map_err(|error| ReplayError::new(ReplayErrorKind::Executor, error.message))?;
+        if output.stop.interrupted() {
+            return Err(ReplayError::new(
+                ReplayErrorKind::Executor,
+                format!("native tool interrupted: {:?}", output.stop),
+            ));
+        }
         let mut rendered = String::from_utf8_lossy(&output.stdout_tail).into_owned();
         if !output.stderr_tail.is_empty() {
             if !rendered.is_empty() {
@@ -1094,7 +1100,7 @@ fn continue_native_cli(
             import.env("XDG_DATA_HOME", &opencode_data);
             import.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
             let import_log = logs.join("opencode-import.log");
-            let imported = run_process(ProcessSpec {
+            let imported = super::run_continuation_process(ProcessSpec {
                 command: import,
                 stdin: None,
                 idle_timeout: None,
@@ -1106,8 +1112,7 @@ fn continue_native_cli(
                 retained_bytes: MAX_TOOL_OUTPUT_BYTES / 4,
                 log_path: import_log.clone(),
                 log_bytes_limit: None,
-            })
-            .map_err(|error| ReplayError::new(ReplayErrorKind::Continuation, error.message))?;
+            })?;
             if !imported.status.success() {
                 return Err(ReplayError::classify_continuation(
                     format!(
@@ -1208,13 +1213,9 @@ fn continue_native_cli(
         "continuation_started",
         [("agent".into(), json!(agent.label()))],
     )?;
-    let output = run_process(ProcessSpec {
+    let process = super::run_continuation_process(ProcessSpec {
         command,
         stdin: None,
-        // A live OpenCode continuation can otherwise wait forever when a
-        // model request or tool subprocess wedges.  Keep the overall
-        // 24-hour ceiling for long tasks, but fail closed after a bounded
-        // silent interval so the caller can retry instead of hanging.
         idle_timeout: matches!(agent, NativeJsonlAgent::Opencode)
             .then_some(Duration::from_secs(10 * 60)),
         // OpenCode ignores its `agent.steps` budget on resumed sessions, so
@@ -1231,14 +1232,14 @@ fn continue_native_cli(
         retained_bytes: MAX_TOOL_OUTPUT_BYTES / 2,
         log_path: log_path.clone(),
         log_bytes_limit: None,
-    })
-    .map_err(|error| ReplayError::new(ReplayErrorKind::Continuation, error.message))?;
-    let step_limited = output.step_limited;
+    });
     let bridge_result = codex_bridge
         .take()
         .map(|bridge| bridge.finish())
         .or_else(|| opencode_bridge.take().map(|bridge| bridge.finish()));
     let bridge_error = bridge_result.and_then(|result| result.err());
+    let output = process?;
+    let step_limited = output.stop == StopReason::StepLimit;
     if !output.status.success() && !step_limited {
         let process_error = ReplayError::classify_continuation(
             format!(
@@ -2161,9 +2162,54 @@ mod tests {
         opencode_event_is_nonce, opencode_provider_config, parse_codex, parse_jsonl,
         parse_opencode, redact_codex_transport_nonce, validate_codex_continuation, write_jsonl,
     };
+    use crate::adapter::run_continuation_process;
     use crate::api::{AgentKind, PlaybackRequest, ReplayErrorKind, ReplayMode};
     use crate::model::{ReplayPlan, ToolBatch, ToolCall};
+    use crate::process::StopReason;
     use serde_json::{Value, json};
+
+    #[rstest::rstest]
+    #[case::idle(StopReason::Idle)]
+    #[case::deadline(StopReason::Deadline)]
+    #[case::quota(StopReason::OutputLimit)]
+    fn finished_step_does_not_resolve_interrupted_continuation(#[case] stop: StopReason) {
+        use std::{process::Command, time::Duration};
+
+        let root = tempfile::tempdir().unwrap();
+        let events = root.path().join("events.jsonl");
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(
+            r#"
+            trap 'exit 0' TERM
+            echo '{"type":"step_finish","sessionID":"fixture"}'
+            echo quota-trigger >&2
+            while :; do sleep 1; done
+        "#,
+        );
+        let budget = Duration::from_secs(1);
+        let result = run_continuation_process(super::ProcessSpec {
+            command,
+            stdin: None,
+            idle_timeout: (stop == StopReason::Idle).then_some(budget),
+            timeout: if stop == StopReason::Deadline {
+                budget
+            } else {
+                5 * budget
+            },
+            stdout_redirect: Some(events.clone()),
+            step_finish_limit: None,
+            termination_grace: budget,
+            pipe_grace: budget,
+            retained_bytes: 4096,
+            log_path: root.path().join("continuation.log"),
+            log_bytes_limit: (stop == StopReason::OutputLimit).then_some(4),
+        });
+        let err = result.err().expect("interrupted continuation");
+        assert_eq!(err.kind, ReplayErrorKind::Continuation);
+        assert!(err.message.contains(&format!("{stop:?}")), "{err}");
+        let events = super::parse_json_lines_from_log(&fs::read(events).unwrap());
+        assert_eq!(super::count_opencode_turns(&events), 1);
+    }
 
     #[rstest::rstest]
     #[case::utc(json!({"events": [{"type": "session_meta", "payload": {

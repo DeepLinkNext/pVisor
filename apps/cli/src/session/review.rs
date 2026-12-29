@@ -18,6 +18,9 @@ const SUMMARY_PATH_LIMIT: usize = 8;
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewArgs {
+    #[arg(long, hide = true)]
+    #[serde(default)]
+    pub(crate) no_hints: bool,
     #[arg(skip)]
     #[serde(skip)]
     pub container: Option<super::stage_source::ContainerHint>,
@@ -170,10 +173,12 @@ pub(crate) fn review(
     let named = args.container.as_ref().filter(|_| {
         !args.details && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
     });
-    println!(
-        "pVisor review — {}",
-        named.map_or(bundle.run.run_id.as_str(), |hint| hint.argument.as_str())
-    );
+    if !args.no_hints {
+        println!(
+            "pVisor review — {}",
+            named.map_or(bundle.run.run_id.as_str(), |hint| hint.argument.as_str())
+        );
+    }
     if context.file_view == "target_unavailable" {
         println!(
             "REVIEW INCOMPLETE: original target or comparison layer unavailable or replaced. No reliable diff. Preserve the stage and verify the original workspace before proceeding.\nCheck history: pvisor review {} --history",
@@ -245,7 +250,9 @@ pub(crate) fn review(
                 "Review ID unavailable. Do not apply or discard. Preserve the stage and apply-ledger.json."
             );
         }
-        if !bundle.safety.network_non_bypassable {
+        if vm_without_nic(bundle) {
+            println!("network: offline VM (no guest NIC)");
+        } else if !bundle.safety.network_non_bypassable {
             println!(
                 "warning: network restrictions are not confirmed as enforced; check --details."
             );
@@ -255,7 +262,9 @@ pub(crate) fn review(
         print_inventory(&handoff);
         return Ok(());
     }
-    print_project_results(&handoff, args.details);
+    if !args.no_hints || !args.diff || !handoff.environment_changes.is_empty() {
+        print_project_results(&handoff, args.details);
+    }
     if args.diff {
         print_diffs(
             record,
@@ -264,6 +273,9 @@ pub(crate) fn review(
             args.max_diff_bytes,
             args.max_diff_file_bytes,
         )?;
+    }
+    if args.no_hints && !args.details && handoff.environment_changes.is_empty() {
+        return Ok(());
     }
     if args.details {
         print_environment_changes(&handoff);
@@ -279,6 +291,9 @@ pub(crate) fn review(
             "Use --files for all paths, --details for evidence and pinned commands, --json for automation."
         );
     }
+    if args.no_hints {
+        return Ok(());
+    }
     print_next(
         record,
         bundle,
@@ -289,6 +304,22 @@ pub(crate) fn review(
         named,
     );
     Ok(())
+}
+
+fn vm_without_nic(bundle: &RunBundle) -> bool {
+    bundle
+        .run
+        .executor
+        .as_ref()
+        .is_some_and(|executor| executor.isolation == pvisor_core::IsolationKind::VirtualMachine)
+        && bundle.executor_observations.origin == pvisor_core::event::Origin::Backend
+        && !bundle.safety.network_non_bypassable
+        && bundle.network.interception.is_none()
+        && bundle
+            .executor_observations
+            .enforcement
+            .evidence(pvisor_core::CapabilityDimension::Network)
+            .is_some_and(|e| e.mechanisms.iter().any(|m| m == "vm-no-guest-nic"))
 }
 
 fn print_details(
@@ -306,7 +337,11 @@ fn print_details(
         );
     }
     for (key, value) in &bundle.orchestration {
-        println!("  {key}: {value}");
+        if key == "pvisor.orchestration.requested_overlaynet" {
+            println!("  requested network mode: {value}");
+        } else {
+            println!("  {key}: {value}");
+        }
     }
     if let Some(lineage) = &bundle.lineage {
         println!(
@@ -339,12 +374,23 @@ fn print_details(
     );
     println!(
         "  network: {}",
-        if bundle.safety.network_non_bypassable {
+        if vm_without_nic(bundle) {
+            "offline VM (no guest NIC). Network policy enforcement not verified"
+        } else if bundle.safety.network_non_bypassable {
             "non-bypassable enforcement"
-        } else if bundle.network.interception.is_some() {
-            "cooperative proxy coverage"
-        } else {
+        } else if let Some(profile) = &bundle.network.interception {
+            match profile.driver {
+                pvisor_overlaynet::api::InterceptionDriver::ExplicitProxy => {
+                    "cooperative proxy coverage"
+                }
+                _ => "network driver configured, enforcement not verified",
+            }
+        } else if bundle.run.executor.as_ref().is_some_and(|executor| {
+            executor.isolation == pvisor_core::IsolationKind::HostProcess
+        }) {
             "host network"
+        } else {
+            "unknown (no recorded network device or enforcement evidence)"
         }
     );
     println!(
@@ -508,6 +554,10 @@ fn print_details(
     Ok(())
 }
 
+pub(super) fn stage_is_empty(filesystem: &pvisor::FilesystemSummary) -> bool {
+    filesystem.changes.is_empty() && filesystem.changed_files == 0 && filesystem.whiteouts == 0
+}
+
 fn print_next(
     record: &RunRecord,
     bundle: &RunBundle,
@@ -560,10 +610,7 @@ fn print_next(
             );
             return;
         };
-        if filesystem.changes.is_empty()
-            && filesystem.changed_files == 0
-            && filesystem.whiteouts == 0
-        {
+        if stage_is_empty(filesystem) {
             println!("  No pending changes in this stage.");
             return;
         }
@@ -582,6 +629,11 @@ fn print_next(
             }
             Some(crate::terminal::shell::quote_path(path))
         });
+        let can_apply = handoff.counts.project != Some(0)
+            && (handoff.project_prefix.as_deref() == Some(Path::new(""))
+                || (cfg!(target_os = "linux")
+                    && filesystem.target == Path::new("/")
+                    && record.project_apply_scope.is_some()));
         if named.is_some_and(|hint| hint.mounted) {
             println!("  Export does not accept --mount. Use --details for the pinned stage path.");
         } else if handoff.non_root_export_available
@@ -593,15 +645,12 @@ fn print_next(
                     "  Choose NEWDIR outside the project and stage. Export copies artifacts without accepting changes or consuming the stage. Check manifest.json for deletions; export revalidates eligibility."
                 );
             }
-        } else {
+        } else if !can_apply {
             println!("  Project handoff unavailable via export; see --details.");
+        } else if details {
+            println!("  Export unavailable. Use the project picker to apply selected files.");
         }
-        if handoff.counts.project != Some(0)
-            && (handoff.project_prefix.as_deref() == Some(Path::new(""))
-                || (cfg!(target_os = "linux")
-                    && filesystem.target == Path::new("/")
-                    && record.project_apply_scope.is_some()))
-        {
+        if can_apply {
             if details && let Some(path) = example {
                 println!(
                     "  pvisor apply {stage_argument} --reviewed {id} --path={path} --dry-run --diff  # example preview; verify selected and required paths"

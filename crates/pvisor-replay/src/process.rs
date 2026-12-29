@@ -40,14 +40,28 @@ pub(crate) struct ProcessSpec {
     pub(crate) log_bytes_limit: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopReason {
+    Exited,
+    Deadline,
+    Idle,
+    OutputLimit,
+    StepLimit,
+}
+
+impl StopReason {
+    pub(crate) fn interrupted(self) -> bool {
+        matches!(self, Self::Deadline | Self::Idle | Self::OutputLimit)
+    }
+}
+
 pub(crate) struct ProcessOutput {
     pub(crate) status: ExitStatus,
     pub(crate) stdout_tail: Vec<u8>,
     pub(crate) stderr_tail: Vec<u8>,
     pub(crate) stdout_truncated: bool,
     pub(crate) stderr_truncated: bool,
-    pub(crate) timed_out: bool,
-    pub(crate) step_limited: bool,
+    pub(crate) stop: StopReason,
     pub(crate) background_cleanup: bool,
 }
 
@@ -141,8 +155,7 @@ pub(crate) fn run_process(mut spec: ProcessSpec) -> Result<ProcessOutput, Replay
     let mut stdin = child.stdin.take();
     let mut stdin_written = 0;
     let started = Instant::now();
-    let mut timed_out = false;
-    let mut step_limited = false;
+    let mut stop = StopReason::Exited;
     let mut background_cleanup = false;
     let status = loop {
         let status = child
@@ -177,10 +190,13 @@ pub(crate) fn run_process(mut spec: ProcessSpec) -> Result<ProcessOutput, Replay
         if let Some(status) = status {
             break status;
         }
-        if started.elapsed() >= spec.timeout
-            || output_limited.load(std::sync::atomic::Ordering::Acquire)
-        {
-            timed_out = true;
+        let quota = output_limited.load(std::sync::atomic::Ordering::Acquire);
+        if started.elapsed() >= spec.timeout || quota {
+            stop = if quota {
+                StopReason::OutputLimit
+            } else {
+                StopReason::Deadline
+            };
             background_cleanup = true;
             // Cancellation ends input delivery. Let a cooperative child drain
             // buffered input to EOF during its termination grace period.
@@ -190,7 +206,7 @@ pub(crate) fn run_process(mut spec: ProcessSpec) -> Result<ProcessOutput, Replay
         if let Some(limit) = spec.step_finish_limit
             && step_finish_seen.load(std::sync::atomic::Ordering::Acquire) >= limit
         {
-            step_limited = true;
+            stop = StopReason::StepLimit;
             background_cleanup = true;
             stdin.take();
             // SIGINT lets OpenCode exit gracefully and flush its buffered
@@ -222,6 +238,7 @@ pub(crate) fn run_process(mut spec: ProcessSpec) -> Result<ProcessOutput, Replay
                 .unwrap_or(0);
             let last_ms = last_activity.load(std::sync::atomic::Ordering::Acquire);
             if now_ms.saturating_sub(last_ms) >= idle_timeout.as_millis() as u64 {
+                stop = StopReason::Idle;
                 background_cleanup = true;
                 stdin.take();
                 break terminate_running_group(&mut child, process_group, spec.termination_grace)?;
@@ -275,8 +292,7 @@ pub(crate) fn run_process(mut spec: ProcessSpec) -> Result<ProcessOutput, Replay
         stderr_truncated: limited || !stderr.reached_eof || stderr.total > stderr.tail.len() as u64,
         stdout_tail: stdout.tail,
         stderr_tail: stderr.tail,
-        timed_out,
-        step_limited,
+        stop,
         background_cleanup,
     })
 }
@@ -1077,7 +1093,14 @@ mod tests {
             assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "child was not reaped");
             assert!(elapsed < Duration::from_secs(2), "idle={idle}: {elapsed:?}");
             let output = result.unwrap();
-            assert_eq!(output.timed_out, !idle);
+            assert_eq!(
+                output.stop,
+                if idle {
+                    StopReason::Idle
+                } else {
+                    StopReason::Deadline
+                }
+            );
             assert!(output.background_cleanup);
             assert!(!output.status.success());
             assert!(String::from_utf8_lossy(&output.stdout_tail).contains("READY"));
@@ -1095,7 +1118,7 @@ mod tests {
         spec.retained_bytes = input.len();
         let output = run_process(spec).unwrap();
         assert!(output.status.success());
-        assert!(!output.timed_out);
+        assert_eq!(output.stop, StopReason::Exited);
         assert_eq!(output.stdout_tail, input);
         assert_eq!(std::fs::read(log_path).unwrap(), input);
     }
@@ -1312,8 +1335,15 @@ mod tests {
                 .parse()
                 .unwrap();
             assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "child was not reaped");
-            assert_eq!(output.timed_out, matches!(mode, "wall" | "quota"));
-            assert_eq!(output.step_limited, mode == "step");
+            let expected = match mode {
+                "wall" => StopReason::Deadline,
+                "idle" => StopReason::Idle,
+                "quota" => StopReason::OutputLimit,
+                "step" => StopReason::StepLimit,
+                _ => unreachable!(),
+            };
+            assert_eq!(output.stop, expected);
+            assert_eq!(output.stop.interrupted(), mode != "step");
             assert!(output.background_cleanup);
             assert!(output.status.success(), "mode={mode}: {:?}", output.status);
             assert!(stdout.contains("EOF-AFTER-CANCEL"));
@@ -1400,8 +1430,7 @@ mod tests {
         spec.step_finish_limit = Some(2);
         spec.timeout = Duration::from_secs(120);
         let output = run_process(spec).unwrap();
-        assert!(output.step_limited);
-        assert!(!output.timed_out);
+        assert_eq!(output.stop, StopReason::StepLimit);
         // The third emission never happens: the loop is killed during the
         // second sleep.
         let log = std::fs::read_to_string(log_path).unwrap();
@@ -1423,8 +1452,7 @@ mod tests {
         let output = run_process(spec).unwrap();
 
         assert!(output.status.success());
-        assert!(!output.timed_out);
-        assert!(!output.step_limited);
+        assert_eq!(output.stop, StopReason::Exited);
         let events = std::fs::read_to_string(&events_path).unwrap();
         assert_eq!(events.lines().count(), 6);
     }
@@ -1444,7 +1472,7 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!output.status.success());
-        assert!(!output.timed_out);
+        assert_eq!(output.stop, StopReason::Idle);
         assert!(output.background_cleanup);
     }
 
@@ -1516,7 +1544,7 @@ mod tests {
             );
             assert!(output.status.success(), "{:?}", output.status);
             assert!(output.background_cleanup);
-            assert!(!output.timed_out && !output.step_limited);
+            assert_eq!(output.stop, StopReason::Idle);
             assert!(!output.stdout_truncated && !output.stderr_truncated);
             let stdout = String::from_utf8(output.stdout_tail).unwrap();
             let stderr = String::from_utf8(output.stderr_tail).unwrap();
@@ -1539,7 +1567,7 @@ mod tests {
             healthy.command = child("healthy");
             let output = run_process(healthy).unwrap();
             assert!(output.status.success());
-            assert!(!output.timed_out && !output.background_cleanup);
+            assert!(output.stop == StopReason::Exited && !output.background_cleanup);
             assert!(
                 String::from_utf8(output.stdout_tail)
                     .unwrap()
@@ -1559,7 +1587,7 @@ mod tests {
         let output = run_process(spec).unwrap();
 
         assert!(started.elapsed() < Duration::from_secs(3));
-        assert!(output.timed_out);
+        assert_eq!(output.stop, StopReason::Deadline);
         assert!(output.background_cleanup);
     }
 }

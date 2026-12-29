@@ -9,6 +9,29 @@ use std::fmt;
 
 pub const RUNTIME_SCHEMA_VERSION: u32 = 1;
 
+/// Parse an integer Docker memory size in bytes or binary k/m/g units, optionally
+/// followed by `b` or `ib` (case-insensitive). Round up to MiB; reject overflow and
+/// budgets below 16 MiB. This is guest RAM, not a host cgroup quota.
+pub fn parse_container_memory_mib(value: &str) -> anyhow::Result<u32> {
+    use anyhow::{Context, bail, ensure};
+
+    let split = value
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(value.len());
+    let number: u64 = value[..split].parse().context("invalid memory size")?;
+    let scale = match value[split..].to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        _ => bail!("unsupported memory suffix"),
+    };
+    let bytes = number.checked_mul(scale).context("memory size overflow")?;
+    let mib = bytes.div_ceil(1024 * 1024);
+    ensure!(mib >= 16, "guest memory must be at least 16 MiB");
+    u32::try_from(mib).context("memory size overflow")
+}
+
 macro_rules! string_id {
     ($name:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

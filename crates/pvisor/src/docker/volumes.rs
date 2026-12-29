@@ -11,7 +11,67 @@ pub struct Volume {
     pub driver: String,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum MountSource {
+    Bind(PathBuf),
+    Named(String),
+}
+
+pub(super) fn split_mount(text: &str) -> anyhow::Result<(Option<MountSource>, &Path, &str)> {
+    let (source, target, mode) = match text.rsplit_once(':') {
+        Some((pair, mode @ ("ro" | "rw" | "stage"))) => {
+            let (source, target) = pair
+                .rsplit_once(':')
+                .context("mount mode requires SOURCE:TARGET")?;
+            (Some(source), target, mode)
+        }
+        Some((source, target)) => (Some(source), target, "rw"),
+        None => (None, text, "rw"),
+    };
+    let target = Path::new(target);
+    validate_target(target)?;
+    let source = source.map(|name| {
+        if name.starts_with(['.', '/']) {
+            MountSource::Bind(name.into())
+        } else {
+            MountSource::Named(name.into())
+        }
+    });
+    Ok((source, target, mode))
+}
+
 impl Store {
+    /// Resolve one run mount. Bind sources must exist. Named and anonymous
+    /// volumes may be created after syntax validation and survive later failures.
+    /// Only explicit binds support staged writes.
+    pub fn resolve_mount(&self, text: &str) -> anyhow::Result<Mount> {
+        let (source, target, mode) = split_mount(text)?;
+        let staged = mode == "stage";
+        ensure!(
+            !staged || matches!(source, Some(MountSource::Bind(_))),
+            "stage requires an explicit bind source, not a named or anonymous volume"
+        );
+        let (source, volume) = match source {
+            Some(MountSource::Bind(path)) => (
+                path.canonicalize()
+                    .context("bind source must be an existing directory or ordinary file")?,
+                None,
+            ),
+            Some(MountSource::Named(name)) => (self.volume(&name)?, Some(name)),
+            None => {
+                let name = uuid();
+                (self.volume(&name)?, Some(format!("anonymous:{name}")))
+            }
+        };
+        Ok(Mount {
+            source,
+            target: target.into(),
+            read_only: mode == "ro",
+            staged,
+            volume,
+        })
+    }
+
     /// Create a named local volume or return an existing owned directory.
     /// Omission generates a unique name. This does not initialize image content;
     /// first writable container use does. Symlinks/foreign owners are refused.

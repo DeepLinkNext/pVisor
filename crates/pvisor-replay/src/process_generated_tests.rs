@@ -184,7 +184,7 @@ fn duplex(
     );
     assert_reaped(&directory);
     assert_eq!(result.status.code(), Some(exit), "seed={seed} role={role}");
-    assert!(!result.timed_out && !result.step_limited && !result.background_cleanup);
+    assert!(result.stop == super::StopReason::Exited && !result.background_cleanup);
     // The received bytes come only from supervised stdin, never from the oracle
     // fixture files. This also proves successful delivery reached actual EOF.
     assert_eq!(fs::read(directory.join("received")).unwrap(), input);

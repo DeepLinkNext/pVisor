@@ -184,6 +184,10 @@ executors map as follows:
 `host` (host process) has no shim equivalent and its annotation value is
 rejected here, `container` and `vm` map to the tiers above.
 
+The portable plan and VM builder use the same `pvisor-core` guest kernel
+selector and sizing rules. The shim checks them before acquiring task resources.
+The optional VM backend checks them again in the isolated runner.
+
 ## VM executor (feature `vm`)
 
 Bundles annotated with `"io.pvisor.executor": "vm"` (see
@@ -195,6 +199,7 @@ annotation is absent, derived from the workload's own OCI limits (memory
 limit minus a 256 MiB hypervisor reserve, floored at 256 MiB; cpu quota
 rounded up; default 2 vCPU / 512 MiB). Invalid annotation values fail the
 task instead of silently resizing the guest. The node config's
+The serialized plan carries both the kernel and guest resources to the runner.
 `vm.guest_kernel` selects the embedded guest kernel: `linux` (default) or
 `rust-native`. The native
 kernel requires a shim built with the native payload (product builds embed
@@ -343,10 +348,14 @@ paths are capped at 108 bytes and containerd bundle paths exceed that;
 without `/run`, e.g. rootless, it falls back to the temp directory):
 
 - one control connection per exec plus short-lived connections for
-  signals and PTY resizes; frames are length-bounded JSON
-  (`pvisor_guest::api`)
+  signals and PTY resizes. Each short connection has a five-second deadline
+  covering connect, write and the full reply. Teardown signals are best effort.
+  Frames are length-bounded JSON (`pvisor_guest::api`).
 - the guest process starts at `Exec` time (containerd's `Start` reports
   the pid; there is no two-phase gate across the VM boundary)
+- each task reserves the exec ID before opening I/O. A pre-dispatch failure
+  or explicit guest rejection releases it. If the guest may have started
+  the process but no reply is confirmed, the ID stays reserved until task teardown
 - killing an exec delivers the requested signal to the registered guest
   process group, fenced by a registration generation against PID reuse
 - exec rlimits and the complete exec environment travel in the `Start`

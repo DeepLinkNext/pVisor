@@ -6,7 +6,7 @@
 //! descriptor. Attach roots ONLY as overlay lowers; never as passthrough roots
 //! or apply destinations. External writers and manual store edits are unsupported.
 use super::store::{digest, gate, valid_id, write_synced};
-use super::{SnapshotStore, TreeInventory, copy_owned_tree, verify_tree};
+use super::{SnapshotStore, copy_owned_tree, inventory};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -178,25 +178,24 @@ impl SnapshotBase {
     pub fn content_index(&self) -> (PathBuf, String) {
         // The seal binds this receipt to the leased generation.
         (
-            self.directory.join("content-index.bin"),
+            self.directory.join("inventory.json"),
             self.content_index_sha256.clone(),
         )
     }
 
     pub fn verify(&self) -> anyhow::Result<()> {
         let seal = check(&self.directory, &self.reference)?;
-        let bytes = fs::read(self.directory.join("inventory.json"))?;
-        ensure!(
-            digest(&bytes) == seal.inventory_sha256,
-            "base inventory digest mismatch"
-        );
-        let inventory: TreeInventory = serde_json::from_slice(&bytes)?;
-        let index = fs::read(self.directory.join("content-index.bin"))?;
+        let index = fs::read(self.directory.join("inventory.json"))?;
         ensure!(
             digest(&index) == seal.content_index_sha256,
             "base content index digest mismatch"
         );
-        verify_tree(&self.root(), &inventory)
+        let actual = inventory(&self.root())?;
+        ensure!(
+            digest(&serde_json::to_vec(&actual)?) == seal.inventory_sha256,
+            "filesystem inventory mismatch"
+        );
+        Ok(())
     }
     pub(super) fn pin(&self, store: &Path, destination: &Path) -> anyhow::Result<()> {
         ensure!(store == self.store, "base belongs to another store");
@@ -224,7 +223,7 @@ fn check(directory: &Path, reference: &BaseReference) -> anyhow::Result<Seal> {
     let bytes = fs::read(directory.join("seal.json"))?;
     ensure!(digest(&bytes) == reference.id, "base seal digest mismatch");
     let seal: Seal = serde_json::from_slice(&bytes)?;
-    ensure!(seal.version == 2, "unsupported base seal");
+    ensure!(seal.version == 3, "unsupported base seal");
     valid_id(&seal.inventory_sha256)?;
     valid_id(&seal.content_index_sha256)?;
     let root = fs::symlink_metadata(directory.join("rootfs"))?;
@@ -424,7 +423,8 @@ impl SnapshotStore {
     pub fn import_base(&self, source: &Path) -> anyhow::Result<SnapshotBase> {
         let pending = self.begin()?;
         let inventory = copy_owned_tree(source, &pending.directory().join("rootfs"))?;
-        let index = pvisor_overlay_core::encode_content_index(
+        let index = pvisor_overlay_core::encode_workspace_index(
+            &pending.directory().join("rootfs"),
             inventory.entries.iter().filter_map(|entry| {
                 if let super::TreeObject::File { sha256, .. } = &entry.object {
                     Some((
@@ -436,13 +436,11 @@ impl SnapshotStore {
                 }
             }),
         )?;
-        write_synced(&pending.directory().join("content-index.bin"), &index)?;
-        let bytes = serde_json::to_vec(&inventory)?;
-        write_synced(&pending.directory().join("inventory.json"), &bytes)?;
+        write_synced(&pending.directory().join("inventory.json"), &index)?;
         let root = fs::symlink_metadata(pending.directory().join("rootfs"))?;
         let seal = Seal {
-            version: 2,
-            inventory_sha256: digest(&bytes),
+            version: 3,
+            inventory_sha256: digest(&serde_json::to_vec(&inventory)?),
             content_index_sha256: digest(&index),
             device: root.dev(),
             inode: root.ino(),

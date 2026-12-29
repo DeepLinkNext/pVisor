@@ -16,6 +16,9 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApplyArgs {
+    #[arg(long, hide = true)]
+    #[serde(default)]
+    pub(crate) no_hints: bool,
     #[arg(skip)]
     #[serde(skip)]
     container: Option<super::stage_source::ContainerHint>,
@@ -345,6 +348,16 @@ fn render(response: &ApplyCommandResponse, args: &ApplyArgs) -> anyhow::Result<(
         }
         return Ok(());
     }
+    if args.interactive
+        && args.no_hints
+        && response.status == "applied"
+        && response
+            .execution
+            .as_ref()
+            .is_some_and(|e| e.ledger_confirmed && !e.recovery_required && e.error.is_none())
+    {
+        return Ok(());
+    }
     println!("apply: {}", response.status);
     if !args.interactive {
         println!("Source: {}", response.source.session_id);
@@ -387,6 +400,8 @@ fn render(response: &ApplyCommandResponse, args: &ApplyArgs) -> anyhow::Result<(
             println!("Apply succeeded. Verify the files; tests were not run.");
             if inside == 0 && outside == 0 {
                 println!("No pending changes in this stage.");
+            } else if args.no_hints {
+                println!("Remaining staged: {inside} in scope, {outside} outside.");
             } else {
                 let stage = args
                     .container
@@ -515,36 +530,49 @@ impl Drop for Terminal {
 }
 fn key() -> anyhow::Result<u8> {
     std::io::stdout().flush()?;
+    read_key(libc::STDIN_FILENO, -1)?.context("terminal input closed")
+}
+
+fn sequence_key() -> anyhow::Result<Option<u8>> {
+    read_key(libc::STDIN_FILENO, 100)
+}
+
+fn read_key(fd: libc::c_int, timeout_ms: libc::c_int) -> anyhow::Result<Option<u8>> {
+    let mut input = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
     let mut byte = [0];
     loop {
-        let count = unsafe { libc::read(0, byte.as_mut_ptr().cast(), 1) };
+        // SAFETY: poll borrows one live entry and read writes at most one byte.
+        let ready = unsafe { libc::poll(&mut input, 1, timeout_ms) };
+        if ready == 0 {
+            return Ok(None);
+        }
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        anyhow::ensure!(input.revents & libc::POLLIN != 0, "terminal input closed");
+        let count = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
         if count == 1 {
-            return Ok(byte[0]);
+            return Ok(Some(byte[0]));
         }
         if count == 0 {
             anyhow::bail!("terminal input closed");
         }
         let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
+        if !matches!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+        ) {
             return Err(error.into());
         }
     }
-}
-
-fn sequence_key() -> anyhow::Result<Option<u8>> {
-    let mut input = libc::pollfd {
-        fd: 0,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let ready = unsafe { libc::poll(&mut input, 1, 100) };
-    if ready < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    if ready == 0 || input.revents & libc::POLLIN == 0 {
-        return Ok(None);
-    }
-    key().map(Some)
 }
 
 #[derive(Default)]
@@ -851,6 +879,20 @@ fn collect_diff(
 mod tests {
     use super::*;
     use pvisor::session_service::{ApplyCommandExecution, ApplyCommandScope, ApplyCommandSource};
+
+    #[test]
+    fn nonblocking_picker_waits_for_input_and_detects_closure() {
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let fd = reader.as_raw_fd();
+        assert_eq!(read_key(fd, 10).unwrap(), None);
+        writer.write_all(b"d").unwrap();
+        assert_eq!(read_key(fd, 100).unwrap(), Some(b'd'));
+        drop(writer);
+        assert!(read_key(fd, 100).is_err());
+    }
 
     #[test]
     fn picker_refresh_never_expands_checked_directories_to_new_children() {

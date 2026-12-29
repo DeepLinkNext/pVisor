@@ -16,6 +16,7 @@
     "./client": "./dsh-client.js"
   },
   "bin": {
+    "pvisor-agent-codex": "./codex.mjs",
     "pvisor-agent-mcp": "./mcp.mjs",
     "pvisor-agent-fanout": "./fanout-cli.mjs"
   },
@@ -37,6 +38,9 @@
     "dsh-monitor.mjs",
     "dsh-client.js",
     "mcp.mjs",
+    "codex.mjs",
+    "codex-session.mjs",
+    "codex-review.mjs",
     "runtime.mjs",
     "environment.mjs",
     "execution.mjs",

@@ -151,12 +151,12 @@ impl Owner {
     }
 }
 
-pub(crate) fn internal_if_requested() -> anyhow::Result<bool> {
-    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(INTERNAL)) {
+pub(crate) fn internal_if_requested(args: &[std::ffi::OsString]) -> anyhow::Result<bool> {
+    if !args.get(1).is_some_and(|arg| arg == INTERNAL) {
         return Ok(false);
     }
     ensure!(
-        std::env::args_os().count() == 2 && unsafe { libc::fcntl(INTERNAL_FD, libc::F_GETFD) } >= 0,
+        args.len() == 2 && unsafe { libc::fcntl(INTERNAL_FD, libc::F_GETFD) } >= 0,
         "internal owner mode requires a private inherited socketpair"
     );
     let mut channel = unsafe { UnixStream::from_raw_fd(INTERNAL_FD) };

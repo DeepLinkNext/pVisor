@@ -6,7 +6,7 @@ function clip(value, bytes) {
   return encoded.length <= bytes ? text : `${new TextDecoder().decode(encoded.subarray(0, bytes), { stream: true })} … [truncated]`;
 }
 
-function clean(value) {
+export function clean(value) {
   return String(value).replace(/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g,
     (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }

@@ -2,7 +2,7 @@ import { Backend } from "./backend.mjs";
 import { fanout } from "./fanout.mjs";
 export { failed } from "./backend.mjs";
 
-const selector = { type: "string", description: "Exact absolute stage selector returned by pvisor_spawn; also usable with native pvisor commands. Never 'last'." };
+const selector = { type: "string", description: "Exact absolute stage selector returned by the task launch; also usable with native pvisor commands. Never 'last'." };
 const paths = { type: "array", minItems: 1, maxItems: 200, items: { type: "string" }, description: "Explicit project-relative paths to preview." };
 const object = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 
@@ -84,6 +84,7 @@ export const tools = [
 
 /** Route only declared tools; tool arguments cannot choose binary or project. */
 export async function callTool(backend, name, args, signal) {
+  if (name === "pvisor_run" && backend.vmRootfs?.startsWith("image=")) return backend.run(args, signal);
   if (!tools.some((tool) => tool.name === name)) throw new Error(`Unknown tool: ${name}`);
   if (name === "pvisor_spawn") return backend.run(args, signal);
   if (name === "pvisor_fork") return backend.fork(args, signal);

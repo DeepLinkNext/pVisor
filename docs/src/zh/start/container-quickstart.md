@@ -33,6 +33,8 @@ curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/in
 
 ## 2. 确认 pVisor 能创建 VM {#check-vm}
 
+如果你已经运行过 `hello`，可以直接[挑选要写回的文件](first-run.md)。旧版 CLI 若提示没有 `doctor`，可按上面的平台检查继续试跑镜像。审查改动前请[核对构建](installation.md#verify-installation)。
+
 ```sh
 "$HOME/.local/share/pvisor/cli/current/bin/pvisor" doctor --json
 ```
@@ -64,6 +66,11 @@ hello
 
 后续示例直接使用 `pvisor`，请先[把已安装的 CLI 加入 `PATH`](installation.md#shell-installer)。
 
-- [在同一台 VM 里执行多条命令](first-run.md#docker-exec)。
+已登录 Codex？用当前源码[让 Codex 在 VM 里修复测试](../guides/agents/codex.md#codex-vm)，审查代码和更新说明，只把代码写回。
+
+没有模型账号也可以用刚才的 Alpine 和 Shell 练习选择文件。
+
+- [Apple Silicon Mac：用 VM 工作区挑选文件](first-run.md#macos-stage)
 - [在 Linux 上用暂存挂载审查 Agent 的改动](first-run.md#docker-stage)。
+- [在同一台 VM 里执行多条命令](first-run.md#docker-exec)。
 - [为并行任务选择镜像与内存策略](../concepts/resource-optimization.md)。

@@ -481,7 +481,7 @@ volumes:
         .services
         .get_mut("app")
         .unwrap()
-        .environment = Environment::Map(BTreeMap::from([("VERSION".into(), Some("new".into()))]));
+        .environment = BTreeMap::from([("VERSION".into(), Some("new".into()))]);
     let updated = reconcile(&changed, &store);
     let new_app = updated
         .iter()
@@ -760,6 +760,36 @@ fn compose_build_generates_local_tags_and_image_changes_recreate_with_anonymous_
 }
 
 #[test]
+fn compose_replacement_cannot_take_another_members_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = store(directory.path());
+    let mut project = load(
+        directory.path(),
+        "services: {app: {image: 'fixture:latest'}, other: {image: 'fixture:latest'}}",
+    )
+    .unwrap();
+    let initial = reconcile(&project, &store);
+    let other = initial
+        .iter()
+        .find(|i| i.compose.as_ref().unwrap().service == "other")
+        .unwrap();
+    project
+        .document
+        .services
+        .get_mut("app")
+        .unwrap()
+        .container_name = Some(other.id.clone());
+    let error = project
+        .reconcile(&store, &[], &UpOptions::default(), &mut |_| {})
+        .unwrap_err();
+    assert!(error.to_string().contains("already in use"));
+    assert_eq!(store.all().unwrap().len(), initial.len());
+    for member in initial {
+        assert_eq!(store.resolve(&member.name).unwrap().id, member.id);
+    }
+}
+
+#[test]
 fn compose_replacement_admission_failure_keeps_all_old_members_and_retry_cleans_pending() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(directory.path());
@@ -769,8 +799,7 @@ fn compose_replacement_admission_failure_keeps_all_old_members_and_retry_cleans_
     )
     .unwrap();
     let initial = reconcile(&project, &store);
-    project.document.services.get_mut("app").unwrap().command =
-        Some(Words::List(vec!["changed".into()]));
+    project.document.services.get_mut("app").unwrap().command = Some(vec!["changed".into()]);
     // Inject an invalid request below the YAML loader to check runtime admission.
     project
         .document
@@ -823,8 +852,11 @@ fn compose_replacement_admission_failure_keeps_all_old_members_and_retry_cleans_
 
     let mut unrelated = super::super::tests::request();
     unrelated.image = "fixture:latest".into();
-    unrelated.name = Some(pending.id.clone());
+    unrelated.name = Some("unrelated".into());
     let mut unrelated = store.create(unrelated).unwrap();
+    // Reconciliation must use IDs even if the catalog already has an alias.
+    unrelated.name = pending.id.clone();
+    unrelated.config.name = Some(unrelated.name.clone());
     unrelated.created_ms = pending.created_ms.saturating_add(1);
     store.save(&unrelated).unwrap();
 
@@ -921,8 +953,7 @@ fn compose_interrupted_promotion_recovers_admitted_candidate_without_losing_anon
         .unwrap();
     let anon = app.config.mounts[0].source.clone();
     fs::write(anon.join("keep"), b"retained across interrupted promotion").unwrap();
-    project.document.services.get_mut("app").unwrap().command =
-        Some(Words::List(vec!["changed".into()]));
+    project.document.services.get_mut("app").unwrap().command = Some(vec!["changed".into()]);
     project
         .document
         .services
@@ -1282,4 +1313,130 @@ fn readiness_follows_retry_executions_but_never_a_replaced_session_owner_or_conf
     project
         .wait_ready(&store, &selected, Instant::now())
         .unwrap();
+}
+
+#[rstest::rstest]
+#[case::ordinary("ordinary")]
+#[case::colon("with:colon")]
+fn resolved_mounts_and_options_survive_export_and_admission(#[case] name: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let dir = root.path().join(name);
+    let source = dir.join("src");
+    fs::create_dir_all(&source).unwrap();
+    let project = load(
+        &dir,
+        r#"
+services:
+  app:
+    image: fixture:latest
+    volumes: ["./src:/foo:ro", "./src:/bar:ro", "data:/state"]
+    mem_limit: 512MiB
+    ports: ["127.0.0.1:8080:80/tcp"]
+    stop_grace_period: 1500ms
+    stop_signal: SIGINT
+volumes:
+  data: {}
+"#,
+    )
+    .unwrap();
+    let yaml = project.config().unwrap();
+    for raw in ["512MiB", "1500ms", "SIGINT", "127.0.0.1:8080:80/tcp"] {
+        assert!(yaml.contains(raw), "{yaml}");
+    }
+    assert!(!yaml.contains("launch:"));
+    let reloaded = load(&dir, &yaml).unwrap();
+    assert_eq!(reloaded.config().unwrap(), yaml);
+    assert_eq!(
+        reloaded.config_hash("app").unwrap(),
+        project.config_hash("app").unwrap()
+    );
+    let instances = reconcile(&reloaded, &store);
+    let config = &instances[0].config;
+    assert_eq!(config.memory_mib, 512);
+    assert_eq!(config.stop_timeout_ms, 1500);
+    assert_eq!(config.stop_signal, Some(2));
+    assert_eq!((config.ports[0].host, config.ports[0].guest), (8080, 80));
+    for target in ["/foo", "/bar"] {
+        let mount = config
+            .mounts
+            .iter()
+            .find(|m| m.target == Path::new(target))
+            .unwrap();
+        assert_eq!(mount.source, source.canonicalize().unwrap());
+        assert!(mount.read_only && mount.volume.is_none());
+    }
+    assert!(
+        config
+            .mounts
+            .iter()
+            .any(|m| m.volume.as_deref() == Some("test_data") && !m.read_only)
+    );
+    let duplicate = load(&dir, &yaml.replace("/bar:ro", "/foo:ro"))
+        .err()
+        .unwrap();
+    assert!(duplicate.to_string().contains("duplicate bind target"));
+}
+
+#[rstest::rstest]
+#[case::memory("mem_limit", "1GiB", "1024MiB")]
+#[case::signal("stop_signal", "INT", "SIGINT")]
+#[case::timeout("stop_grace_period", "1s", "1000ms")]
+fn equal_launch_values_keep_distinct_config_identity(
+    #[case] field: &str,
+    #[case] a: &str,
+    #[case] b: &str,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let project = |value: &str| {
+        load(
+            root.path(),
+            &format!("services: {{app: {{image: 'fixture:latest', {field}: '{value}'}}}}"),
+        )
+        .unwrap()
+    };
+    let first = project(a);
+    let second = project(b);
+    assert_ne!(
+        first.config_hash("app").unwrap(),
+        second.config_hash("app").unwrap()
+    );
+    for (project, raw) in [(first, a), (second, b)] {
+        assert!(project.config().unwrap().contains(raw));
+        let instances = reconcile(&project, &store);
+        let config = &instances[0].config;
+        assert_eq!(config.cpus, 2);
+        assert_eq!(
+            config.memory_mib,
+            if field == "mem_limit" { 1024 } else { 512 }
+        );
+        assert_eq!(config.stop_signal, (field == "stop_signal").then_some(2));
+        assert_eq!(
+            config.stop_timeout_ms,
+            if field == "stop_grace_period" {
+                1000
+            } else {
+                10_000
+            }
+        );
+    }
+}
+
+#[test]
+fn list_and_map_forms_preserve_empty_values_and_embedded_equals() {
+    let root = tempfile::tempdir().unwrap();
+    let load_pairs = |pairs: &str| {
+        load(
+            root.path(),
+            &format!("services: {{app: {{image: alpine, labels: {pairs}, environment: {pairs}}}}}"),
+        )
+        .unwrap()
+    };
+    let list = load_pairs("['A=old', 'A=a=b', 'B=']");
+    let map = load_pairs("{A: 'a=b', B: ''}");
+    assert_eq!(list.config().unwrap(), map.config().unwrap());
+    let service = &list.document.services["app"];
+    assert_eq!(service.labels["A"], "a=b");
+    assert_eq!(service.environment["B"].as_deref(), Some(""));
 }

@@ -152,6 +152,22 @@ impl ContainerAdmission {
     }
 }
 
+// Full IDs and names share the exact-match selector namespace.
+pub(super) fn check_new_identities<'a>(
+    existing: &'a [Instance],
+    pending: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> anyhow::Result<()> {
+    let mut used: std::collections::HashSet<_> = existing
+        .iter()
+        .flat_map(|i| [i.id.as_str(), i.name.as_str()])
+        .collect();
+    for (id, name) in pending {
+        ensure!(used.insert(id), "container ID already in use: {id}");
+        ensure!(used.insert(name), "container name already in use: {name}");
+    }
+    Ok(())
+}
+
 impl Store {
     pub(super) fn check_staged_names(
         &self,
@@ -493,6 +509,7 @@ mod tests {
             "directive":crate::AgentDirective::Continue,"clients":[]
         }))
         .unwrap();
+        fs::create_dir_all(record.overlay.as_ref().unwrap().upper.path()).unwrap();
         crate::RunBundle::capture(&record, &result, agentctl, false)
             .unwrap()
             .write(root)
