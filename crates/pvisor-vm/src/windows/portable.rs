@@ -17,12 +17,15 @@ fn unsupported(operation: &str) -> io::Error {
 
 impl VmConfiguration for VmBuilder {
     fn new(cpus: u8, memory_mib: u32) -> io::Result<Self> {
-        Ok(Self {
-            inner: crate::builder::Builder::new(cpus, memory_mib)?,
+        Self::from_config(VmConfig {
+            shape: VmShape { cpus, memory_mib },
+            kernel: GuestKernel::selected()?,
         })
     }
     fn from_config(config: VmConfig) -> io::Result<Self> {
-        Self::new(config.cpus, config.memory_mib)
+        Ok(Self {
+            inner: crate::builder::Builder::new(config)?,
+        })
     }
     fn from_restore(config: VmConfig, restore: MachineRestore) -> io::Result<Self> {
         Err(unsupported("from_restore"))
@@ -405,35 +408,6 @@ impl GuestIdleControl for VmmHandle {
     fn retire_guest_idle(&self, epoch: u64) {}
 }
 
-impl RuntimeSupport for VmPlatform {
-    fn capabilities() -> Capabilities {
-        Capabilities {
-            architecture: Architecture::X86_64,
-            hypervisor: Hypervisor::Whp,
-            machine_snapshot: false,
-            cold_ram_faults: false,
-        }
-    }
-    fn init_logging(filter: &str) {
-        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter))
-            .try_init();
-    }
-    fn embedded_kernel() -> Option<KernelImage> {
-        crate::firmware::embedded_kernel()
-    }
-    fn cold_ram_activity() -> ColdRamActivity {
-        ColdRamActivity::default()
-    }
-    fn firmware_name() -> &'static str {
-        crate::firmware_store::firmware_name()
-    }
-    fn bundled_firmware_directory() -> Option<PathBuf> {
-        crate::firmware_store::bundled_directory()
-    }
-    fn resolve_firmware_path(directory: Option<&Path>) -> io::Result<PathBuf> {
-        crate::firmware_store::resolve(directory)
-    }
-}
 impl VmOffload for VmmHandle {
     fn try_offload_ram(&self) -> Result<OffloadOutcome, String> {
         Err(unsupported("RAM offload").to_string())

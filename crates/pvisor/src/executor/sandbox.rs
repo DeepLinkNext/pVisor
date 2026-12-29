@@ -165,23 +165,59 @@ pub(crate) struct SeatbeltPlan {
     pub filesystem_isolated: bool,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sandbox_command(
+    args: &[std::ffi::OsString],
+    kind: &str,
+) -> anyhow::Result<std::process::Command> {
+    use std::os::unix::process::CommandExt;
+    anyhow::ensure!(
+        args.first().is_some_and(|arg| arg == "--"),
+        "invalid internal {kind} sandbox invocation"
+    );
+    let [_, program, arguments @ ..] = args else {
+        anyhow::bail!("{kind} sandbox invocation is missing the Agent executable")
+    };
+    let mut command = std::process::Command::new(program);
+    command.args(arguments);
+    if let Some(arg0) = std::env::var_os(SANDBOX_ARG0_ENV) {
+        command.arg0(arg0);
+    }
+    Ok(command)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn sandbox_argv_requires_boundary_and_preserves_literal_bytes() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let args = ["--", "/bin/tool", "--", ""].map(OsString::from);
+    assert!(sandbox_command(&args[1..], "test").is_err());
+    assert!(sandbox_command(&args[..1], "test").is_err());
+    let mut args = args.to_vec();
+    args.push(OsString::from_vec(vec![0xff]));
+    let command = sandbox_command(&args, "test").unwrap();
+    assert_eq!(command.get_program(), &args[1]);
+    assert!(command.get_args().eq(&args[2..]));
+}
+
 /// Enter the hidden launcher when the first argument is the internal marker.
 ///
 /// Returns `Ok(false)` for an ordinary pVisor invocation.  A successful
 /// sandbox invocation never returns because it supervises or replaces itself
-/// with the Agent.
+/// with the Agent. Pass the unmodified process arguments, including `argv[0]`.
 #[doc(hidden)]
-pub fn run_internal_if_requested() -> anyhow::Result<bool> {
-    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(INTERNAL_SANDBOX_ARG)) {
+pub fn run_internal_if_requested(args: &[std::ffi::OsString]) -> anyhow::Result<bool> {
+    if !args.get(1).is_some_and(|arg| arg == INTERNAL_SANDBOX_ARG) {
         return Ok(false);
     }
-    run_internal()?;
+    run_internal(&args[2..])?;
     Ok(true)
 }
 
 #[cfg(target_os = "linux")]
-fn run_internal() -> anyhow::Result<()> {
-    use anyhow::{Context, bail};
+fn run_internal(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
+    use anyhow::Context;
     use std::os::unix::process::CommandExt;
 
     let plan_path = std::env::var(SANDBOX_PLAN_ENV).context("missing rootless sandbox plan")?;
@@ -197,18 +233,10 @@ fn run_internal() -> anyhow::Result<()> {
             "invalid sandbox exec channel"
         );
     }
-    let mut arguments = std::env::args_os().skip(2);
-    if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--")) {
-        bail!("invalid internal rootless sandbox invocation");
-    }
-    let program = arguments
-        .next()
-        .context("rootless sandbox invocation is missing the Agent executable")?;
-    let arguments = arguments.collect::<Vec<_>>();
-    let arg0 = std::env::var_os(SANDBOX_ARG0_ENV).unwrap_or_else(|| program.clone());
+    let mut command = sandbox_command(args, "rootless")?;
 
     if plan.filesystem_landlock_only {
-        return run_landlock_only(plan, program, arguments, arg0);
+        return run_landlock_only(plan, command);
     }
 
     enter_rootless_namespaces(plan.network).context("initialize rootless namespaces")?;
@@ -292,12 +320,10 @@ fn run_internal() -> anyhow::Result<()> {
         write_rootless_attestation(&mut attestation, &plan)
             .context("record installed rootless network controls")?;
         drop(attestation);
-        let mut command = std::process::Command::new(program);
-        command.args(arguments).arg0(arg0);
         return Err(command.exec().into());
     }
 
-    supervise_pid_namespace(program, arguments, arg0, attestation, &plan)
+    supervise_pid_namespace(command, attestation, &plan)
 }
 
 /// Validate the sandbox by performing the same setup a real Run performs, then
@@ -331,12 +357,7 @@ fn run_probe(plan: SandboxPlan) -> anyhow::Result<()> {
 /// The Agent therefore sees `EACCES` rather than `ENOENT` for sibling paths: the
 /// path exists but no rule grants access to it.
 #[cfg(target_os = "linux")]
-fn run_landlock_only(
-    plan: SandboxPlan,
-    program: std::ffi::OsString,
-    arguments: Vec<std::ffi::OsString>,
-    arg0: std::ffi::OsString,
-) -> anyhow::Result<()> {
+fn run_landlock_only(plan: SandboxPlan, mut command: std::process::Command) -> anyhow::Result<()> {
     use anyhow::{Context, bail};
     use std::os::unix::process::CommandExt;
 
@@ -403,28 +424,18 @@ fn run_landlock_only(
         );
     }
 
-    let mut command = std::process::Command::new(program);
-    command.args(arguments).arg0(arg0);
     Err(command.exec().into())
 }
 
 #[cfg(target_os = "macos")]
-fn run_internal() -> anyhow::Result<()> {
-    use anyhow::{Context, bail};
+fn run_internal(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
+    use anyhow::Context;
     use std::os::unix::process::CommandExt;
 
     let encoded = std::env::var(SANDBOX_PLAN_ENV).context("missing Seatbelt sandbox plan")?;
     let plan: SeatbeltPlan =
         serde_json::from_str(&encoded).context("decode Seatbelt sandbox plan")?;
-    let mut arguments = std::env::args_os().skip(2);
-    if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--")) {
-        bail!("invalid internal Seatbelt sandbox invocation");
-    }
-    let program = arguments
-        .next()
-        .context("Seatbelt sandbox invocation is missing the Agent executable")?;
-    let arguments = arguments.collect::<Vec<_>>();
-    let arg0 = std::env::var_os(SANDBOX_ARG0_ENV).unwrap_or_else(|| program.clone());
+    let mut command = sandbox_command(args, "Seatbelt")?;
 
     // The parent keeps the already-open inode and checks these bytes after the
     // process exits. Unlinking before Agent execution keeps the random path and
@@ -501,8 +512,6 @@ fn run_internal() -> anyhow::Result<()> {
         );
     }
 
-    let mut command = std::process::Command::new(program);
-    command.args(arguments).arg0(arg0);
     Err(command.exec().into())
 }
 
@@ -875,7 +884,7 @@ mod linux_tests {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn run_internal() -> anyhow::Result<()> {
+fn run_internal(_: &[std::ffi::OsString]) -> anyhow::Result<()> {
     anyhow::bail!("the local process sandbox is not available on this platform")
 }
 
@@ -1892,9 +1901,7 @@ pub(super) fn exit_with_wait_status(status: libc::c_int) -> ! {
 /// remaining processes in that namespace, including daemonized descendants.
 #[cfg(target_os = "linux")]
 fn supervise_pid_namespace(
-    program: std::ffi::OsString,
-    arguments: Vec<std::ffi::OsString>,
-    arg0: std::ffi::OsString,
+    mut command: std::process::Command,
     mut attestation: std::fs::File,
     plan: &SandboxPlan,
 ) -> anyhow::Result<()> {
@@ -2089,8 +2096,6 @@ fn supervise_pid_namespace(
         if release_count != 1 || release != 1 {
             unsafe { libc::_exit(SANDBOX_SETUP_EXIT_CODE) };
         }
-        let mut command = std::process::Command::new(program);
-        command.args(arguments).arg0(arg0);
         let error = command.exec();
         eprintln!("pvisor: execute sandboxed Agent: {error}");
         unsafe { libc::_exit(SANDBOX_SETUP_EXIT_CODE) };

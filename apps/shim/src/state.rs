@@ -1,9 +1,69 @@
 //! Task lifecycle bookkeeping shared by the task service and the exit
-//! watcher. Pure data manipulation so transitions stay unit-testable.
+//! watcher.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
+
+#[cfg(any(feature = "vm", test))]
+mod starts {
+    use pvisor_guest::api::{ExecLaunch, GuestFrameWrite, Request};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    pub(crate) struct VmStarts(Arc<Mutex<HashSet<String>>>);
+
+    pub(crate) struct VmStart {
+        owner: Arc<Mutex<HashSet<String>>>,
+        id: String,
+        dispatched: bool,
+    }
+
+    impl VmStarts {
+        pub(crate) fn reserve(&self, id: &str) -> Option<VmStart> {
+            self.0
+                .lock()
+                .expect("VM starts")
+                .insert(id.to_owned())
+                .then(|| VmStart {
+                    owner: self.0.clone(),
+                    id: id.to_owned(),
+                    dispatched: false,
+                })
+        }
+
+        pub(crate) fn owns(&self, start: &VmStart) -> bool {
+            Arc::ptr_eq(&self.0, &start.owner)
+        }
+    }
+
+    impl VmStart {
+        pub(crate) fn dispatch(
+            &mut self,
+            writer: &mut impl GuestFrameWrite,
+            launch: ExecLaunch,
+        ) -> std::io::Result<()> {
+            self.dispatched = true;
+            writer.write_frame(&Request::Start { launch })
+        }
+
+        pub(crate) fn resolved(&mut self) {
+            self.dispatched = false;
+        }
+    }
+
+    impl Drop for VmStart {
+        fn drop(&mut self) {
+            // A lost Start reply leaves the ID reserved until task teardown.
+            if !self.dispatched {
+                self.owner.lock().expect("VM starts").remove(&self.id);
+            }
+        }
+    }
+}
+#[cfg(any(feature = "vm", test))]
+pub(crate) use starts::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskStatus {
@@ -252,6 +312,61 @@ mod tests {
         task.mark_started(10);
         assert!(task.add_exec(ExecEntry::new("e1", None, None, None, false, Some(11),)));
         task
+    }
+
+    fn launch() -> pvisor_guest::api::ExecLaunch {
+        serde_json::from_value(serde_json::json!({"argv":["true"]})).unwrap()
+    }
+
+    #[test]
+    fn vm_start_reservation_fences_duplicate_and_uncertain_dispatch() {
+        let starts = VmStarts::default();
+        let other = VmStarts::default();
+        let first = starts.reserve("exec").unwrap();
+        assert!(starts.owns(&first));
+        assert!(!other.owns(&first));
+        assert!(starts.reserve("exec").is_none());
+        assert!(starts.reserve("independent").is_some());
+        drop(first);
+        let mut retry = starts.reserve("exec").unwrap();
+        retry.dispatch(&mut Vec::new(), launch()).unwrap();
+        retry.resolved();
+        drop(retry);
+        let mut lost = starts.reserve("exec").unwrap();
+        lost.dispatch(&mut Vec::new(), launch()).unwrap();
+        drop(lost);
+        assert!(starts.reserve("exec").is_none());
+        assert!(other.reserve("exec").is_some());
+    }
+
+    #[test]
+    fn concurrent_vm_requests_dispatch_once() {
+        use pvisor_guest::api::{GuestFrameRead, Request};
+
+        let starts = VmStarts::default();
+        let gate = std::sync::Barrier::new(2);
+        let guest = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            let attempt = || {
+                let slot = starts.reserve("same");
+                gate.wait();
+                if let Some(mut start) = slot {
+                    start
+                        .dispatch(&mut *guest.lock().unwrap(), launch())
+                        .unwrap();
+                }
+            };
+            scope.spawn(attempt);
+            scope.spawn(attempt);
+        });
+        let bytes = guest.into_inner().unwrap();
+        let mut wire = bytes.as_slice();
+        assert!(matches!(
+            wire.read_frame::<Request>().unwrap(),
+            Request::Start { .. }
+        ));
+        assert!(wire.is_empty());
+        assert!(starts.reserve("same").is_none());
     }
 
     #[test]

@@ -19,17 +19,14 @@ pub(super) fn firmware_name() -> &'static str {
     }
 }
 
-pub(super) fn bundled_directory() -> Option<PathBuf> {
-    let directory = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    if crate::experimental_kernel::selection().ok()?
-        == crate::experimental_kernel::Selection::RustNative
-    {
-        return None;
+pub(super) fn bundled_path(kernel: crate::api::GuestKernel) -> io::Result<Option<PathBuf>> {
+    if kernel == crate::api::GuestKernel::RustNative {
+        return Ok(None);
     }
-    directory
-        .join(firmware_name())
-        .is_file()
-        .then_some(directory)
+    match resolve_linux(None) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
 }
 
 pub(super) fn resolve(directory: Option<&Path>) -> io::Result<PathBuf> {
@@ -40,6 +37,10 @@ pub(super) fn resolve(directory: Option<&Path>) -> io::Result<PathBuf> {
             "Rust native kernel must be embedded at build time; rebuild with mise run build",
         ));
     }
+    resolve_linux(directory)
+}
+
+pub(super) fn resolve_linux(directory: Option<&Path>) -> io::Result<PathBuf> {
     let executable;
     let directory = match directory {
         Some(directory) => directory,

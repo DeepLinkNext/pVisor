@@ -3,7 +3,8 @@
 //! An absent file keeps every default; a present-but-invalid file fails
 //! Create so a typo never silently widens or narrows a node's posture.
 
-use serde::{Deserialize, Serialize};
+pub(crate) use pvisor_core::guest_kernel::GuestKernel as VmGuestKernel;
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 /// Default config location; `PVISOR_SHIM_CONFIG` overrides it (tests, staging).
@@ -36,27 +37,6 @@ pub(crate) struct VmNodeConfig {
     pub(crate) auto_expose: bool,
     pub(crate) expose_budget: usize,
     pub(crate) guest_kernel: VmGuestKernel,
-}
-
-/// Embedded guest kernel selected for one VM task.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum VmGuestKernel {
-    /// The default Linux guest kernel embedded in the shim.
-    #[default]
-    Linux,
-    /// The trimmed Rust native kernel embedded in the shim.
-    RustNative,
-}
-
-impl VmGuestKernel {
-    /// Environment value consumed by pvisor-vm when the VM runner starts.
-    pub(crate) const fn as_env(self) -> &'static str {
-        match self {
-            Self::Linux => "linux",
-            Self::RustNative => "rust-native",
-        }
-    }
 }
 
 impl Default for VmNodeConfig {

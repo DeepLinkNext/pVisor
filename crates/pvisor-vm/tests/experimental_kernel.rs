@@ -16,6 +16,7 @@ fn selection_child() {
     };
     match case.to_str().unwrap() {
         "invalid" => {
+            VmBuilder::from_config(pvisor_vm::api::VmConfig::default()).unwrap();
             assert_eq!(
                 VmBuilder::new(1, 256).err().unwrap().kind(),
                 io::ErrorKind::InvalidInput

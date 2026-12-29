@@ -217,6 +217,36 @@ mod tests {
             FileAccessDecision::Deny
         );
     }
+
+    #[test]
+    fn filesystem_recomposition_preserves_untouched_scopes_and_rule_ids() {
+        let mut original = SessionPolicies::default();
+        original.workspace.filesystem =
+            Some(FileAccessPolicy::new(vec![], vec!["notes".into()]).unwrap());
+        let base = original.filesystem(&Default::default());
+        assert_eq!(SessionPolicies::default().filesystem(&base), base);
+
+        let mut next = SessionPolicies::default();
+        next.session.filesystem =
+            Some(FileAccessPolicy::new(vec!["secret".into()], vec![]).unwrap());
+        let merged = next.filesystem(&base);
+        let bytes = serde_json::to_vec(&merged).unwrap();
+        let restored = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(next.filesystem(&restored), merged);
+        assert_eq!(restored.rules().len(), 2);
+        assert_eq!(
+            restored.authorize("notes".as_ref()),
+            FileAccessDecision::Warn
+        );
+        assert_eq!(
+            restored.matched_rule_ids("notes".as_ref()),
+            ["workspace.fs.warn.0"]
+        );
+        assert!(restored.denied("secret".as_ref()));
+        next.workspace.filesystem = Some(FileAccessPolicy::default());
+        assert_eq!(next.filesystem(&merged).rules().len(), 1);
+    }
+
     #[test]
     fn scoped_network_never_widens_other_layers_or_fallback() {
         let mut policies = SessionPolicies::default();

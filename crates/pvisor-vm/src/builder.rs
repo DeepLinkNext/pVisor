@@ -49,13 +49,12 @@ pub(crate) struct Builder<B: Backend = NativeBackend> {
     backend: PhantomData<B>,
 }
 impl<B: Backend> Builder<B> {
-    pub fn new(cpus: u8, memory_mib: u32) -> io::Result<Self> {
+    pub fn new(config: crate::api::VmConfig) -> io::Result<Self> {
+        let crate::api::VmShape { cpus, memory_mib } = config.shape;
+        let kernel = crate::experimental_kernel::validate(config.kernel)?;
+        kernel.validate_shape(config.shape)?;
         let mut resources = VmResources::default();
-        resources.rust_native_kernel = crate::experimental_kernel::selection()?
-            == crate::experimental_kernel::Selection::RustNative;
-        if resources.rust_native_kernel {
-            crate::experimental_kernel::validate_resources(cpus, memory_mib)?;
-        }
+        resources.rust_native_kernel = kernel == crate::experimental_kernel::Selection::RustNative;
         resources
             .set_vm_config(&VmConfig {
                 vcpu_count: Some(cpus),
@@ -176,7 +175,7 @@ impl<B: Backend> Builder<B> {
         }
         let path = match &self.firmware_path {
             Some(path) => path.clone(),
-            None => crate::firmware_store::resolve(None)?,
+            None => crate::firmware_store::resolve_linux(None)?,
         };
         self.resources
             .set_kernel_bundle(self.kernel.load(&path)?)
@@ -671,7 +670,7 @@ impl<B: Backend> Builder<B> {
             && self.resources.firmware_config.is_none()
             && !cfg!(feature = "efi")
         {
-            self.install_default_kernel(crate::firmware::embedded_kernel())?;
+            self.install_default_kernel(crate::firmware::embedded_kernel(self.resources.rust_native_kernel))?;
         }
         let native_policy = self
             .resources
@@ -980,12 +979,20 @@ impl<B: Backend> Builder<B> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_builder() -> Builder<NativeBackend> {
+    Builder::new(crate::api::VmConfig {
+        shape: crate::api::VmShape { cpus: 1, memory_mib: 128 },
+        kernel: crate::api::GuestKernel::Linux,
+    }).unwrap()
+}
+
+#[cfg(test)]
 mod firmware_tests {
     use super::*;
 
     #[test]
     fn task_stdio_replaces_implicit_console_and_validates() {
-        let mut builder = Builder::<NativeBackend>::new(1, 128).unwrap();
+        let mut builder = test_builder();
         builder
             .task_stdio(0, 1, 2)
             .expect("explicit task stdio is accepted");
@@ -999,7 +1006,7 @@ mod firmware_tests {
         assert!(builder.task_stdio(0, 1, 2).is_err());
         assert_eq!(builder.resources.virtio_consoles.len(), 1);
         // Omitting every stream is rejected.
-        let mut empty = Builder::<NativeBackend>::new(1, 128).unwrap();
+        let mut empty = test_builder();
         assert!(empty.task_stdio(-1, -1, -1).is_err());
         assert!(!empty.resources.disable_implicit_console);
     }
@@ -1009,7 +1016,7 @@ mod firmware_tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("selected-firmware");
         std::fs::write(&file, b"not a library").unwrap();
-        let mut builder = Builder::<NativeBackend>::new(1, 128).unwrap();
+        let mut builder = test_builder();
         builder.set_firmware_path(file.clone()).unwrap();
         let selected = file.canonicalize().unwrap();
         assert_eq!(builder.firmware_path.as_ref(), Some(&selected));
@@ -1028,7 +1035,7 @@ mod firmware_tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("selected-firmware");
         std::fs::write(&file, b"not a library").unwrap();
-        let mut builder = Builder::<NativeBackend>::new(1, 128).unwrap();
+        let mut builder = test_builder();
         builder.set_firmware_path(file.clone()).unwrap();
         std::fs::remove_file(file).unwrap();
         builder
@@ -1046,7 +1053,7 @@ mod firmware_tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("selected-firmware");
         std::fs::write(&file, b"not a library").unwrap();
-        let mut builder = Builder::<NativeBackend>::new(1, 128).unwrap();
+        let mut builder = test_builder();
         builder.set_firmware_path(file.clone()).unwrap();
         let error = builder.install_default_kernel(None).unwrap_err();
         #[cfg(not(target_env = "musl"))]
@@ -1824,7 +1831,7 @@ mod contract_tests {
 
     #[test]
     fn invalid_custom_commands_preserve_the_previous_configuration() {
-        let mut builder = Builder::<NativeBackend>::new(1, 128).unwrap();
+        let mut builder = test_builder();
         assert!(builder.guest_command(command()).is_err());
         builder.disable_implicit_init().unwrap();
         builder.guest_command(command()).unwrap();
@@ -1848,7 +1855,7 @@ mod contract_tests {
     #[test]
     fn dhcp_is_explicit_and_the_runtime_owns_the_network_descriptor() {
         use std::io::Read;
-        let mut builder = Builder::<NativeBackend>::new(1, 128).unwrap();
+        let mut builder = test_builder();
         let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
             .unwrap();
@@ -1863,7 +1870,7 @@ mod contract_tests {
         drop(builder);
         // Dropping unbooted configuration closes its owned transport, without a worker leak.
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-        let mut builder = Builder::<NativeBackend>::new(1, 128).unwrap();
+        let mut builder = test_builder();
         let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
         builder
             .network(

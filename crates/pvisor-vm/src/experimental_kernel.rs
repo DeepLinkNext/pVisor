@@ -1,29 +1,13 @@
 //! Process-local selection of a kernel already embedded in the executable.
 
-use std::{ffi::OsStr, io};
-
-pub(crate) const SELECTOR: &str = "PVISOR_GUEST_KERNEL";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Selection {
-    Linux,
-    RustNative,
-}
-
-fn parse(value: Option<&OsStr>) -> io::Result<Selection> {
-    match value {
-        None => Ok(Selection::Linux),
-        Some(value) if value == "linux" => Ok(Selection::Linux),
-        Some(value) if value == "rust-native" => Ok(Selection::RustNative),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{SELECTOR} must be linux or rust-native"),
-        )),
-    }
-}
+pub(crate) use pvisor_core::guest_kernel::GuestKernel as Selection;
+use std::io;
 
 pub(crate) fn selection() -> io::Result<Selection> {
-    let selection = parse(std::env::var_os(SELECTOR).as_deref())?;
+    validate(Selection::selected()?)
+}
+
+pub(crate) fn validate(selection: Selection) -> io::Result<Selection> {
     if selection == Selection::RustNative
         && (!cfg!(any(
             all(
@@ -39,32 +23,6 @@ pub(crate) fn selection() -> io::Result<Selection> {
         ));
     }
     Ok(selection)
-}
-
-pub(crate) fn validate_resources(cpus: u8, memory_mib: u32) -> io::Result<()> {
-    let x86 = cfg!(target_arch = "x86_64");
-    let cpu_limit = if x86 { 64 } else { 1 };
-    if !(1..=cpu_limit).contains(&cpus) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("experimental Rust native kernel requires 1..={cpu_limit} vCPUs"),
-        ));
-    }
-    let minimum_mib = if x86 {
-        // AP stacks and per-CPU kernel workers consume RAM even before PID 1 runs.
-        16.max((3 * u32::from(cpus)).div_ceil(2))
-    } else {
-        256
-    };
-    if memory_mib < minimum_mib {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "experimental Rust native kernel requires at least {minimum_mib} MiB RAM for {cpus} vCPUs"
-            ),
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn fits_memory(
@@ -84,6 +42,7 @@ pub(crate) fn fits_memory(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[rstest::rstest]
     #[case::arm_offset(0x8020_0000, 0x4000, 0x8000_0000, 0x1000_0000, 0x20_0000, true)]
@@ -117,7 +76,7 @@ mod tests {
         #[case] expected: Result<Selection, io::ErrorKind>,
     ) {
         assert_eq!(
-            parse(value.map(OsStr::new)).map_err(|error| error.kind()),
+            Selection::parse(value.map(OsStr::new)).map_err(|error| error.kind()),
             expected
         );
     }
@@ -127,7 +86,9 @@ mod tests {
     fn non_unicode_selector_is_not_linux() {
         use std::os::unix::ffi::OsStrExt;
         assert_eq!(
-            parse(Some(OsStr::from_bytes(b"\xff"))).unwrap_err().kind(),
+            Selection::parse(Some(OsStr::from_bytes(b"\xff")))
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidInput
         );
     }

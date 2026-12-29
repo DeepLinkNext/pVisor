@@ -266,15 +266,19 @@ impl FileAccessPolicy {
         Ok(())
     }
 
+    /// Inherit fallback rules, replacing only scopes explicitly supplied here.
     pub fn layered<'a>(
         layers: impl IntoIterator<Item = (crate::PolicyScope, &'a Self)>,
         fallback: &Self,
     ) -> Self {
         let mut policy = fallback.clone();
-        policy.rules.layers = layers
-            .into_iter()
-            .map(|(scope, policy)| (scope, policy.clone()))
-            .collect();
+        for (scope, layer) in layers {
+            policy
+                .rules
+                .layers
+                .retain(|(existing, _)| *existing != scope);
+            policy.rules.layers.push((scope, layer.clone()));
+        }
         policy
             .rules
             .layers

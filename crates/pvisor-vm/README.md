@@ -704,7 +704,7 @@ HVF 覆盖；在具有权限的 Apple Silicon 主机使用 Linux 客体固件运
 的有界回收；这不是完整 SMP guest 验收，也不覆盖卡住的宿主内核/设备 I/O、
 冷 RAM pager 或其他平台。
 
-运行时负责配置所有权、架构启动布局、设备和 CPU 生命周期、事件循环与 VM 控制。虚拟文件持有自身字节，网络持有自身描述符。恢复机器先保持暂停；冻结或设备排空失败后保持停止推进，调用方必须终止失败的 runner。
+运行时负责配置所有权、架构启动布局、设备和 CPU 生命周期、事件循环与 VM 控制。虚拟文件持有自身字节，网络持有自身描述符。恢复机器先保持暂停；冻结或设备排空失败后保持停止推进，调用方必须终止失败的 runner。最后一次设备冻结返回时仍须在截止时间内，逾期不得进入捕获回调。
 
 源码来自 libkrun 1.19.3 组件及仓库已有适配；来源、许可证和既有同步记录保存在 `provenance/`。底层操作系统 FFI 与固件数据 ABI 仍是私有边界，不属于公开 VM 控制接口。
 
@@ -753,7 +753,10 @@ Guest supervisor 的内嵌构建使用相对当前 crate 的源码和产物依�
 | `RestoreState` | `MachineRestore` | 恢复校验和私有 RAM 映射 |
 | `RamAccess` | `RamBlock` | RAM 块访问与 unsafe 前置条件 |
 
-`VmConfig` 表达 CPU 与 RAM 配置；`Capabilities` 统一描述架构、虚拟化平台及可用原语。`MachineSnapshot`、`MachineRestore` 与 `RamMappingSnapshot` 表达快照边界；`OverlayConfig` 与 `PermissionSemantics` 表达文件系统输入。所有 trait 仅声明方法，不提供默认实现。
+`VmPlatform` 的固件探测与能力查询由 `platform.rs` 统一实现。
+`VmConfig` 由 `VmShape` 和 `GuestKernel` 组成，显式构造不读取环境变量；`Capabilities` 统一描述架构、虚拟化平台及可用原语。`MachineSnapshot`、`MachineRestore` 与 `RamMappingSnapshot` 表达快照边界；`OverlayConfig` 与 `PermissionSemantics` 表达文件系统输入。所有 trait 仅声明方法，不提供默认实现。
+
+`pvisor_core::guest_kernel::GuestKernel` 统一定义内核选择值和原生内核的 CPU、内存约束。shim 在创建任务前预检，VM 构造时再检查当前平台和编译特性是否支持该内核，并校验资源配置。
 
 `VmBuilder.inner` 仅保存内部状态，不承担对外接口定义。`VmmHandle` 直接保存私有运行状态，在 `handle.rs` 实现 `VmControl`。Rust 不支持无方法体的固有方法声明，因此接口使用 trait 声明，私有适配器使用 `impl VmConfiguration for VmBuilder` 等实现。调用方显式导入所需契约：
 
@@ -761,7 +764,7 @@ Guest supervisor 的内嵌构建使用相对当前 crate 的源码和产物依�
 use pvisor_vm::api::{VmBuilder, VmConfig, VmConfiguration};
 
 fn configure() -> std::io::Result<VmBuilder> {
-    VmBuilder::from_config(VmConfig { cpus: 2, memory_mib: 256 })
+    VmBuilder::from_config(VmConfig { shape: pvisor_vm::api::VmShape { cpus: 2, memory_mib: 256 }, ..VmConfig::default() })
 }
 ```
 
@@ -1791,6 +1794,38 @@ absolute/escaping paths and additions that hide saved inode paths, and leaves
 other topology checks intact. This keeps new control sockets and storage hidden
 without treating their changed names as a change to the captured workload.
 
+
+## Linux 固件根镜像的增量写入
+
+宿主进程设置 `PVISOR_VM_FS_DELTA_PERCENT=50` 可启用实验路径。未设置或
+`0` 停止创建新增量，`1..=100` 表示触发补齐的覆盖百分比，非法值拒绝。
+只有新建的 Linux 固件根设备、固定版本的 Image Pack、独占 upper/work
+以及默认访问策略可以使用。恢复快照、Rust guest WAL、挂载卷、DAX、
+带 preimage 或 apply 的工作区和启用宿主或 guest writeback 的实例不启用。
+启用后，同一设备关闭预备复制，避免在 OPEN 之前读完整个文件。
+
+首次非截断写打开符合条件的大文件时，upper 只创建稀疏 inode 和索引。
+读取时按区间合并，写入只计实际覆盖的原件字节。同一位置重复覆盖只计一次，
+追加和 EOF 之外的写入不计入覆盖量。达到覆盖阈值时，同步补齐原 inode，
+保留所有已写字节和已打开句柄。剩余原件区间达到 32 段时，每次新增覆盖
+最多合并一对相邻的 upper 区间，只补中间最短且不超过 512 KiB 的空隙。
+补入的原件字节单独记录，不增加覆盖率。没有合适空隙时保留原件区间。
+局部合并失败会增加 `delta_bridge_retries`。整文件转换失败会增加
+`delta_promotion_retries`，已提交的增量仍可读。硬链接、权限或属主变更、
+LSEEK、部分特殊打开标志以及可导出的快照要求先补齐。
+
+符合上述条件的设备冷启动时，首次访问文件才绑定原镜像和索引。
+即使关闭新增量，也按需读取既有增量，写满幸存的原件区间后再转成普通文件。
+原镜像版本不可用或索引损坏会导致相关文件访问失败。原生导出与不支持
+增量的设备需要完整的 upper，仍在交接前补齐。
+[存储格式及冷启动恢复](../pvisor-overlay-core/README.md#incremental-image-writes)
+说明适用条件和恢复成本。
+
+设置 `PVISOR_FS_PROFILE=1`，在 virtio-fs 记录里检查 `delta_enabled`，
+在 Core 记录里比较 `delta_files`、`delta_base_bytes`、`delta_covered_bytes`、
+`delta_bridges`、`delta_bridge_bytes`、`delta_reopens`、`delta_fill_bytes`、
+`delta_index_fallbacks` 和 `delta_promotions`。这些计数描述文件 I/O，
+实际内存收益仍要对照同一工作负载的 cgroup 用量和请求延迟。
 
 ## virtio-fs 并发与冻结契约
 

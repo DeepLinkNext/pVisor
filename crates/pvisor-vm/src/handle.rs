@@ -78,27 +78,23 @@ impl VmmHandle {
                 locked.snapshot_channel_blocker()
             })?;
         }
-        loop {
-            let result = vmm
-                .lock()
-                .map_err(|_| "VMM lock poisoned")?
-                .freeze_for_snapshot();
-            match result {
-                Ok(true) => break,
-                Ok(false) if std::time::Instant::now() < deadline => {
-                    // Release VMM lock so worker completion can make progress.
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+        let mut locked = loop {
+            let mut locked = vmm.lock().map_err(|_| "VMM lock poisoned")?;
+            match poll_snapshot_freeze(deadline, || locked.freeze_for_snapshot()) {
+                Ok(true) => break locked,
+                Ok(false) => {
+                    drop(locked);
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(1)
+                            .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
                 }
-                result => {
-                    vmm.lock().map_err(|_| "VMM lock poisoned")?.fail_control();
-                    return Err(match result {
-                        Err(error) => error,
-                        _ => "snapshot worker freeze timed out; terminate runner".into(),
-                    });
+                Err(error) => {
+                    locked.fail_control();
+                    return Err(error);
                 }
             }
-        }
-        let mut locked = vmm.lock().map_err(|_| "VMM lock poisoned")?;
+        };
         let result = action(&mut locked);
         if resume_source {
             if let Err(error) = locked.resume() {
@@ -476,6 +472,22 @@ impl VmControl for VmmHandle {
         self.control(false)
     }
 }
+
+#[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "linux", target_arch = "x86_64")
+))]
+fn poll_snapshot_freeze(
+    deadline: std::time::Instant,
+    freeze: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    let ready = freeze()?;
+    if std::time::Instant::now() >= deadline {
+        return Err("snapshot worker freeze timed out; terminate runner".into());
+    }
+    Ok(ready)
+}
+
 /// Wait with CPUs/workers running and no VMM lock held across sleeps. A timeout
 /// here has not frozen anything; the capture action must never run afterwards.
 #[cfg(any(
@@ -522,8 +534,24 @@ fn wait_snapshot_channels(
     )
 ))]
 mod snapshot_channel_tests {
-    use super::wait_snapshot_channels;
+    use super::{poll_snapshot_freeze, wait_snapshot_channels};
     use std::time::{Duration, Instant};
+    #[test]
+    fn freeze_deadline_includes_the_final_successful_poll() {
+        for ready in [false, true] {
+            let error = poll_snapshot_freeze(Instant::now(), || Ok(ready)).unwrap_err();
+            assert!(error.contains("freeze timed out"));
+            assert_eq!(
+                poll_snapshot_freeze(Instant::now() + Duration::from_secs(1), || Ok(ready)),
+                Ok(ready)
+            );
+        }
+        assert_eq!(
+            poll_snapshot_freeze(Instant::now(), || Err("device".into())),
+            Err("device".into())
+        );
+    }
+
     #[test]
     fn snapshot_channel_drains_before_capture() {
         let mut polls = 0;

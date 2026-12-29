@@ -153,10 +153,8 @@ mod native_built_in {
     include!(concat!(env!("OUT_DIR"), "/embedded_native_kernel.rs"));
 }
 
-pub(crate) fn embedded_kernel() -> Option<crate::api::KernelImage> {
-    if crate::experimental_kernel::selection().ok()?
-        == crate::experimental_kernel::Selection::RustNative
-    {
+pub(crate) fn embedded_kernel(native: bool) -> Option<crate::api::KernelImage> {
+    if native {
         #[cfg(pvisor_embedded_native_kernel)]
         return Some(crate::api::KernelImage {
             bytes: native_built_in::KERNEL.clone(),

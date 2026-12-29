@@ -38,8 +38,6 @@ pub(crate) fn boot_vm(
     stdio: Option<(i32, i32, i32)>,
     on_exit: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) -> Result<i32> {
-    let config = plan.vm_config();
-
     let exec_enabled = vm_exec_enabled(&plan.annotations);
     let mut guest = guest_config(&plan.process, exec_enabled)?;
     // Injected payloads become guest sidecars when they run; stage-only
@@ -207,7 +205,10 @@ pub(crate) fn boot_vm(
         .context("write guest resolv.conf")?;
     }
 
-    let mut vm = pvisor_vm::api::VmBuilder::new(config.cpus, config.ram_mib)?;
+    let mut vm = pvisor_vm::api::VmBuilder::from_config(pvisor_vm::api::VmConfig {
+        shape: plan.vm_shape,
+        kernel: plan.vm_kernel,
+    })?;
 
     // The task rootfs is owned by this VM for its lifetime, so it opts into the
     // virtiofsd --cache=auto metadata validity. Shared volumes below keep the

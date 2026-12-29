@@ -50,6 +50,11 @@ Supervisor command variants reject unknown fields, including parameterless
 inspect/pause/resume/terminate operations. This strict wire-shape check does not
 replace endpoint authentication or target binding.
 
+The Docker frontends share `parse_container_memory_mib` for binary memory
+sizes. `guest_kernel::VmShape` carries vCPUs and MiB from admission to boot.
+`guest_kernel::GuestKernel` defines the node and runner selector and
+native kernel sizing checks. The VMM checks platform support before boot.
+
 ## Local resource contracts
 
 `execution::RunProfile` is a typed execution request shared by frontends and
