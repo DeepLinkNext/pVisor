@@ -25,11 +25,12 @@ async function fixture(t) {
 import {readFileSync,writeFileSync,mkdirSync,appendFileSync,existsSync} from "node:fs";
 const args=process.argv.slice(2);
 const config=JSON.parse(readFileSync(${JSON.stringify(config)},"utf8"));
-if(args.includes("--help")){console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json "+
+if(args.includes("--help")){console.log("--workspace-stage --network --safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json "+
  (config.legacy?"":"--reviewed ")+(config.lifecycle?"--lifecycle --session ":"")+
  (config.json_diff?"--json-diff ":"")+(config.approved?"--approved ":""));process.exit(0);}
 const log=${JSON.stringify(path.join(root, "calls.jsonl"))};
-appendFileSync(log,JSON.stringify({args,env:{HOME:process.env.HOME,CARGO_HOME:process.env.CARGO_HOME}})+"\\n");
+const { HOME, CARGO_HOME, PVISOR_IMAGE_STORE, PVISOR_CACHE_SERVER } = process.env;
+appendFileSync(log,JSON.stringify({args,env:{HOME,CARGO_HOME,PVISOR_IMAGE_STORE,PVISOR_CACHE_SERVER}})+"\\n");
 if(args[0]==="--version"){console.log("pvisor fixture");process.exit(0);}
 if(args[0]==="doctor"){
  console.log(JSON.stringify({schema_version:1,operation:"doctor",vm:config.invalid_vm?{}:{schema_version:1,operation:"vm-check",
@@ -38,10 +39,10 @@ if(args[0]==="doctor"){
  process.exit(0);
 }
 let stage=args[1];
-if(args[0]==="spawn"||args[0]==="fork"){
+if(args[0]==="run"||args[0]==="spawn"||args[0]==="fork"){
  if(config.vm_launch_failure&&args.includes("vm")){console.error("VM boot failed");process.exit(1);}
  if(args[0]==="fork"&&config.fork_refuse){console.error("workspace fork refused");process.exit(1);}
- stage=args[args.indexOf("--stage")+1];mkdirSync(stage,{recursive:true});
+ stage=args[args.indexOf(args[0]==="run"?"--workspace-stage":"--stage")+1];mkdirSync(stage,{recursive:true});
  writeFileSync(stage+"/result",args.includes("false")?"7":"0");
  console.log("native launch diagnostic");
  process.exit(args.includes("false")?7:0);
@@ -162,6 +163,57 @@ test("VM-first run selects once, preserves safe staging and never retries boot f
   assert.equal(args[args.indexOf("--rootfs") + 1], rootfs);
   for (const flag of ["--safe", "--no-agent-defaults", "--overlaynet-deny-all", "--stage"]) assert.ok(args.includes(flag));
   assert.equal(args[args.indexOf("--timeout") + 1], "9s");
+});
+
+test("VM image tasks share the image store but never the task HOME or writable stage", async (t) => {
+  const f = await fixture(t);
+  const cache = Object.entries(process.env).filter(([key]) => key.startsWith("PVISOR_CACHE_"));
+  for (const [key] of cache) delete process.env[key];
+  t.after(() => {
+    delete process.env.PVISOR_CACHE_SERVER;
+    Object.assign(process.env, Object.fromEntries(cache));
+  });
+  f.backend.execution = "vm";
+  f.backend.vmRootfs = "image=python:3.12-alpine";
+  await f.configure({ vm_available: true });
+  const argv = ["python3", "-B", "-m", "unittest"];
+  await assert.rejects(f.backend.run({ argv, rootfs: "image=other" }), /Expected an object/);
+  await f.backend.run({ argv });
+  process.env.PVISOR_CACHE_SERVER = "unix:///tmp/configured.sock";
+  await f.backend.run({ argv });
+  const calls = (await f.calls()).filter(({ args }) => args[0] === "run");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].env.PVISOR_CACHE_SERVER, "off");
+  assert.equal(calls[1].env.PVISOR_CACHE_SERVER, "unix:///tmp/configured.sock");
+  for (const { args, env } of calls) {
+    assert.deepEqual(args, ["run", "--workspace-stage", args[2], "--network", "none", "--timeout",
+      "120s", "python:3.12-alpine", ...argv]);
+    assert.ok(path.isAbsolute(args[2]));
+    if (!process.env.PVISOR_DOCKER_HOME) {
+      assert.equal(env.PVISOR_IMAGE_STORE, process.env.PVISOR_IMAGE_STORE || path.join(f.root, "state", "images"));
+    }
+  }
+  assert.notEqual(calls[0].env.HOME, calls[1].env.HOME);
+  const stages = calls.map(({ args }) => args[args.indexOf("--workspace-stage") + 1]);
+  assert.notEqual(stages[0], stages[1]);
+});
+
+test("VM continuation pins a project-owned parent and never falls back to Host", async (t) => {
+  const f = await fixture(t);
+  f.backend.execution = "vm";
+  f.backend.vmRootfs = "image=python:3.12-alpine";
+  await f.configure({ vm_available: true });
+  const argv = ["python3", "-B", "-m", "unittest"];
+  const first = await f.backend.run({ argv });
+  await assert.rejects(f.backend.continueVM({ argv }, "/tmp/foreign/stage"), /owned by this plugin/);
+  const second = await f.backend.continueVM({ argv }, first.selector);
+  assert.notEqual(first.selector, second.selector);
+  const calls = (await f.calls()).filter(({ args }) => args[0] === "run");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].args, ["run", "--workspace-stage", second.selector,
+    "--workspace-from", first.selector, "--network", "none", "--timeout", "120s", "python:3.12-alpine", ...argv]);
+  f.backend.execution = "host";
+  await assert.rejects(f.backend.continueVM({ argv }, second.selector), /requires an image VM/);
 });
 
 test("Doctor exposes blocked VM readiness and an operator-authorized fallback without running user code", async (t) => {

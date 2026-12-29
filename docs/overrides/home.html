@@ -47,7 +47,7 @@ pvisor exec demo echo hello
 pvisor stop demo
 pvisor rm demo</code></pre>
           </div>
-          <p class="pc-home-requirement">{{ '支持部分 Docker CLI 和 Compose 命令，不提供 Docker Engine API。' if zh else 'A subset of Docker CLI and Compose commands, not the Docker Engine API.' }} <a href="reference/cli/#container-commands">{{ '查看支持范围' if zh else 'See supported commands' }}</a></p>
+          <p class="pc-home-requirement"><a href="guides/agents/codex/#codex-vm">{{ '用 Codex 修复测试并选择写回' if zh else 'Fix a test with Codex and choose what to keep' }}</a> · {{ '支持部分 Docker CLI 和 Compose 命令，不提供 Docker Engine API。' if zh else 'A subset of Docker CLI and Compose commands, not the Docker Engine API.' }} <a href="reference/cli/#container-commands">{{ '查看支持范围' if zh else 'See supported commands' }}</a></p>
         </div>
         <div class="pc-home-session-example" id="pc-home-session-example">
           <div class="pc-home-terminal" data-ui>
@@ -63,7 +63,7 @@ pvisor review edit --diff
 pvisor apply edit -i --path hello.txt</code></pre>
             <p class="pc-home-terminal-note">{{ '按 d 预览，核对目标与内容后按 y 接收。' if zh else 'Press d to preview. Confirm with y only after checking the target and contents.' }}</p>
           </div>
-          <p class="pc-home-requirement">{{ '使用新目录和未占用的名称。暂存挂载不加 --rm。' if zh else 'Use a fresh directory and an unused name. Omit --rm with staged mounts.' }} <a href="start/first-run/#docker-stage">{{ '验证写回并清理' if zh else 'Verify and clean up' }}</a> · <a href="#staged-task-demo">{{ '查看并行示例' if zh else 'See parallel agents' }}</a></p>
+          <p class="pc-home-requirement"><a href="guides/agents/codex/#codex-vm">{{ '用 Codex 修复测试并选择写回' if zh else 'Fix a test with Codex and choose what to keep' }}</a> · {{ '使用新目录和未占用的名称。暂存挂载不加 --rm。' if zh else 'Use a fresh directory and an unused name. Omit --rm with staged mounts.' }} <a href="start/first-run/#macos-stage">{{ 'Mac 上挑选文件' if zh else 'Keep one file on Mac' }}</a> · <a href="start/first-run/#docker-stage">{{ 'Linux 写回与清理' if zh else 'Verify and clean up on Linux' }}</a> · <a href="#staged-task-demo">{{ '查看并行示例' if zh else 'See parallel agents' }}</a></p>
         </div>
       </div>
     </div>

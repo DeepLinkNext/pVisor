@@ -35,6 +35,35 @@ fn check_name(name: Option<&str>) -> anyhow::Result<()> {
 }
 
 pub(super) fn start(args: Run) -> anyhow::Result<i32> {
+    if let Some(stage) = args.workspace_stage.as_ref() {
+        args.validate_session_options()?;
+        ensure!(
+            !args.interactive
+                && !args.tty
+                && args.name.is_none()
+                && args.cpus.is_none()
+                && args.memory.is_none()
+                && args.env.is_empty()
+                && args.env_files.is_empty()
+                && args.volumes.is_empty()
+                && args.cwd.is_none()
+                && matches!(args.network.as_deref(), None | Some("none")),
+            "--workspace-stage requires a foreground, non-interactive image with no mounts, overrides or networking"
+        );
+        let mut invocation = args.invocation.into_iter();
+        let image = invocation.next().context("missing workspace image")?;
+        let command: Vec<_> = invocation.collect();
+        ensure!(
+            !stage.as_os_str().is_empty()
+                && !image.is_empty()
+                && !image.starts_with('@')
+                && command.first().is_some_and(|cmd| !cmd.is_empty()),
+            "use run --workspace-stage DIR IMAGE COMMAND [ARG...]"
+        );
+        let mut run = crate::session::args::RunArgs::image_workspace(image, command, stage.clone());
+        run.workspace_from = args.workspace_from;
+        return Frontend::new()?.call(SessionCommand::Run(Box::new(args.foreground.apply(run))));
+    }
     match args.invocation[0].as_str() {
         HOST_PROCESS_SELECTOR | HOST_ROOT_SELECTOR => {
             let container = crate::session::args::ContainerLaunch {
@@ -87,7 +116,7 @@ fn start_image(args: Run) -> anyhow::Result<i32> {
         "--ip requires a user-defined network"
     );
     let (env, unset_env) = environment(&args.env, &args.env_files)?;
-    let (cpus, memory_mib) = args.vm_resources();
+    let VmShape { cpus, memory_mib } = args.vm_resources();
     let config = docker::Create {
         name: args.name,
         image: args.invocation[0].clone(),
@@ -101,12 +130,12 @@ fn start_image(args: Run) -> anyhow::Result<i32> {
         mounts: args
             .volumes
             .iter()
-            .map(|v| volume(v, &store))
+            .map(|v| store.resolve_mount(v))
             .collect::<anyhow::Result<_>>()?,
         ports: args
             .ports
             .iter()
-            .map(|p| port(p))
+            .map(|p| docker::parse_port_mapping(p))
             .collect::<anyhow::Result<_>>()?,
         cpus,
         memory_mib,

@@ -87,6 +87,133 @@ fn oci_identity_survives_publication_and_projection(
     Ok(())
 }
 
+#[rstest::rstest]
+#[case::reopen_sparse(false)]
+#[case::promote_live(true)]
+fn image_delta_uses_pinned_pool_without_filling_projection(
+    #[case] promote: bool,
+) -> anyhow::Result<()> {
+    use pvisor_overlay_core::service::FilesystemService;
+    use std::os::unix::fs::{FileExt, MetadataExt};
+    let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let root = dir.path();
+    let source = ImageStore::new(Some(root.join("source")))?;
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let rootfs = source.root.join("rootfs-v3/sha256").join(&digest[7..]);
+    fs::create_dir(&rootfs)?;
+    let mut expected = vec![42; 2 << 20];
+    fs::write(rootfs.join("data"), &expected)?;
+    let image = PreparedImage {
+        rootfs,
+        digest,
+        env: BTreeMap::new(),
+        entrypoint: vec![],
+        cmd: vec![],
+    };
+    let pool = root.join("pool");
+    let handle = publish_local_image(&pool, &source, &image, "example:delta", "amd64")?;
+    let cached = binding(&pool, &handle, None);
+    fs::create_dir(root.join("scratch"))?;
+    let open = || open_local_image(&cached, "amd64", &image.digest, &root.join("scratch"), None);
+    let upper = root.join("upper");
+    let core = |image: &DirectImage| {
+        OverlayCore::new(
+            vec![image.root().into()],
+            upper.clone(),
+            Some(root.join("work")),
+        )
+    };
+    {
+        let owner = open()?;
+        let mut service = FilesystemService::new(core(&owner)?);
+        service.enable_image_delta(50)?;
+        assert!(service.image_delta_enabled());
+        service.prepare_open_for_backing_lookup(Path::new("data"), libc::O_RDWR)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(upper.join("data"))?;
+        let inode = file.metadata()?.ino();
+        let delta = service
+            .delta_file(Path::new("data"), &file.metadata()?)?
+            .unwrap();
+        let mut write = |start: usize, count: usize, value| -> anyhow::Result<()> {
+            expected[start..start + count].fill(value);
+            assert_eq!(
+                delta.write(start as u64, false, || file
+                    .write_at(&expected[start..start + count], start as u64))?,
+                count
+            );
+            Ok(())
+        };
+        write(4096, 4096, 3)?;
+        write(4096, 4096, 4)?;
+        delta.sync()?;
+        let mut out = Vec::new();
+        assert_eq!(delta.read(&mut out, 4095, 4098)?, Some(4098));
+        assert_eq!((out[0], out[4097]), (42, 42));
+        assert_eq!(out[1..4097], [4; 4096]);
+        let mut raw = [1];
+        file.read_exact_at(&mut raw, 0)?;
+        assert_eq!(raw, [0]);
+        if promote {
+            write(8192, (1 << 20) - 4097, 5)?;
+            assert_eq!(delta.read(&mut Vec::new(), 0, 1)?, Some(1));
+            write((1 << 20) + 4095, 1, 9)?;
+            assert_eq!(delta.read(&mut Vec::new(), 0, 1)?, None);
+            assert_eq!(fs::read(upper.join("data"))?, expected);
+            assert_eq!(file.metadata()?.ino(), inode);
+        } else {
+            use std::io::Write;
+            let append = fs::OpenOptions::new()
+                .append(true)
+                .open(upper.join("data"))?;
+            let suffix = vec![8; 1 << 20];
+            assert_eq!(
+                delta.write(0, true, || (&append).write(&suffix))?,
+                suffix.len()
+            );
+            expected.extend_from_slice(&suffix);
+            let mut tail = Vec::new();
+            assert_eq!(delta.read(&mut tail, (2 << 20) - 1, 3)?, Some(3));
+            assert_eq!(tail, [42, 8, 8]);
+            assert!(
+                delta
+                    .write(0, false, || Err(std::io::Error::other("injected")))
+                    .is_err()
+            );
+            delta.sync()?;
+        }
+        assert!(fs::read(owner.root().join("data"))?.iter().all(|&v| v == 0));
+    }
+    let reopened = open()?;
+    if !promote {
+        let lower = reopened.root().to_owned();
+        let lazy = FilesystemService::new_for_image(
+            pvisor_overlay_core::OverlayLayout::new(vec![lower.clone()], lower)?,
+            upper.clone(),
+            root.join("work"),
+            0,
+        )?;
+        let file = fs::File::open(upper.join("data"))?;
+        let delta = lazy
+            .delta_file(Path::new("data"), &file.metadata()?)?
+            .unwrap();
+        let mut view = Vec::new();
+        assert_eq!(
+            delta.read(&mut view, 0, expected.len() as u32)?,
+            Some(expected.len())
+        );
+        assert_eq!(view, expected);
+        let mut raw = [1];
+        file.read_exact_at(&mut raw, 0)?;
+        assert_eq!(raw, [0]);
+    }
+    let _core = core(&reopened)?;
+    assert_eq!(fs::read(upper.join("data"))?, expected);
+    Ok(())
+}
+
 #[test]
 fn public_export_never_copies_private_predecessor_slots() {
     let tmp = tempfile::tempdir().unwrap();

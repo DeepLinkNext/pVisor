@@ -101,10 +101,10 @@ pub(crate) struct ContainerLaunch {
 
 #[derive(Debug, Args)]
 pub(crate) struct ForegroundOptions {
-    /// Workload deadline for @host or @root (e.g. 500ms, 30s, 5m; bare numbers are ms).
+    /// Workload deadline for --workspace-stage, @host or @root (e.g. 500ms, 30s, 5m; bare numbers are ms).
     #[arg(long, value_name = "DURATION")]
     timeout: Option<DurationMs>,
-    /// Write RunResult JSON directly to a new host file outside task storage; not staged, never overwritten (@host or @root only).
+    /// Write RunResult JSON directly to a new host file outside task storage; not staged, never overwritten (--workspace-stage, @host or @root).
     #[arg(long, value_name = "FILE")]
     result_file: Option<PathBuf>,
     /// Skip personal Agent files and presets on @host. Already the default on @root.
@@ -141,6 +141,9 @@ pub(crate) struct RunArgs {
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stage_launch: Option<StageLaunch>,
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workspace_from: Option<PathBuf>,
     /// Prepared JSON RunSpec for delegated execution; requires --result-file and the host executor.
     #[arg(long, value_name = "FILE")]
     pub(super) spec: Option<PathBuf>,
@@ -212,6 +215,16 @@ impl RunArgs {
             command,
             ..Default::default()
         }
+    }
+
+    pub(crate) fn image_workspace(image: String, command: Vec<String>, stage: PathBuf) -> Self {
+        let mut args = Self::safe_host(command, None, false);
+        args.run.executor = Some(RunExecutorKind::Vm);
+        args.run.stdio = Some(RunStdio::Capture);
+        args.no_agent_defaults = true;
+        args.stage = Some(stage);
+        args.vm.rootfs = Some(format!("image={image}"));
+        args
     }
 
     pub(crate) fn safe_host(command: Vec<String>, name: Option<String>, interactive: bool) -> Self {

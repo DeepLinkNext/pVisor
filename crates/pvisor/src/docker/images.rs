@@ -305,11 +305,19 @@ impl Store {
     /// For a hash-pinned publication with an RNGK index, selecting `rust-native`
     /// verifies the cached index or downloads it. Verification failures abort open.
     pub fn open_image(&self, image: &Image) -> anyhow::Result<ImageRoot> {
+        self.open_image_for_kernel(image, GuestKernel::selected()?)
+    }
+
+    pub(super) fn open_image_for_kernel(
+        &self,
+        image: &Image,
+        kernel: GuestKernel,
+    ) -> anyhow::Result<ImageRoot> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if image.cache.handle.starts_with(super::early_image::PREFIX) {
             return super::early_image::open(self, image);
         }
-        let index = if std::env::var_os("PVISOR_GUEST_KERNEL").is_some_and(|v| v == "rust-native") {
+        let index = if kernel == GuestKernel::RustNative {
             cache::publication::prepare(&image.cache, &self.images.projections())?
         } else {
             None

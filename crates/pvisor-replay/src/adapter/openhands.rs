@@ -538,7 +538,7 @@ fn run_openhands(
         rendered.push_str(&String::from_utf8_lossy(&output.stderr_tail));
     }
     let fatal_marker = openhands_fatal_controller_marker(&rendered);
-    if output.timed_out || !output.status.success() || !replayed_trajectory.is_file() {
+    if output.stop.interrupted() || !output.status.success() || !replayed_trajectory.is_file() {
         let detail = fatal_marker
             .map(|marker| format!("; OpenHands controller reported {marker:?}"))
             .unwrap_or_default();

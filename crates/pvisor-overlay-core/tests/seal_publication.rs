@@ -5,6 +5,33 @@ use pvisor_overlay_core::{
 use std::{fs, os::unix::fs::MetadataExt, path::Path};
 
 #[test]
+fn constant_completion_marker_cannot_authorize_an_unbound_proposal() {
+    let root = tempfile::tempdir().unwrap();
+    let journal = root.path().join("preimages");
+    let lower = root.path().join("lower");
+    let upper = root.path().join("upper");
+    fs::create_dir(&lower).unwrap();
+    stage::begin(&journal, StageDurability::Strict).unwrap();
+    let writer = OverlayCore::new_with_exclusions_and_preimages(
+        vec![lower],
+        upper.clone(),
+        None,
+        vec![],
+        Some(journal.clone()),
+    )
+    .unwrap();
+    drop(writer);
+    stage::seal(&upper, &journal).unwrap();
+    stage::require_sealed(&journal).unwrap();
+    let marker = journal.join("sealed-v1");
+    let old = b"pvisor.stage.sealed/1\n";
+    fs::write(&marker, old).unwrap();
+    assert!(stage::require_sealed(&journal).is_err());
+    assert!(stage::resume(&journal, StageDurability::Strict, stage::StageRecording::On).is_err());
+    assert_eq!(fs::read(marker).unwrap(), old);
+}
+
+#[test]
 fn managed_seal_publication_obstruction_retains_candidates_and_allows_owned_retry() {
     for durability in [StageDurability::Checkpoint, StageDurability::Strict] {
         let temporary = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -78,7 +105,7 @@ fn managed_seal_publication_obstruction_retains_candidates_and_allows_owned_retr
                 "unexpected failure before seal publication: {failure}"
             );
             assert!(stage::require_sealed(&journal).is_err());
-            assert!(stage::begin(&journal, durability).is_err());
+            assert!(stage::resume(&journal, durability, stage::StageRecording::On).is_err());
             // An invalid seal blocks writable owner construction, not just
             // trusted-result/reuse admission. No mutation handle is returned.
             assert!(reopen().is_err());
@@ -116,7 +143,7 @@ fn managed_seal_publication_obstruction_retains_candidates_and_allows_owned_retr
         fs::remove_dir(&seal).unwrap();
         // Removing the obstruction does not invent completion or admit reuse.
         assert!(stage::require_sealed(&journal).is_err());
-        assert!(stage::begin(&journal, durability).is_err());
+        assert!(stage::resume(&journal, durability, stage::StageRecording::On).is_err());
         let core = reopen().unwrap();
         // The recovered compact-log owner still excludes competing writers.
         assert_eq!(
@@ -131,7 +158,16 @@ fn managed_seal_publication_obstruction_retains_candidates_and_allows_owned_retr
         assert!(recovered_observations.contains(&observations[0]));
         stage::complete(&upper, &journal).unwrap();
         stage::require_sealed(&journal).unwrap();
-        assert_eq!(fs::read(&seal).unwrap(), b"pvisor.stage.sealed/1\n");
+        let bytes = fs::read(&seal).unwrap();
+        let (digest, body) = bytes
+            .strip_prefix(b"pvisor.stage.changeset/1\n")
+            .unwrap()
+            .split_at(32);
+        use sha2::Digest;
+        assert_eq!(digest, &sha2::Sha256::digest(body)[..]);
+        let manifest: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(manifest["changes"][0]["path"], "kept");
+        assert_eq!(manifest["changes"][1]["path"], "next");
         let core = reopen().unwrap();
         for name in ["kept", "next"] {
             assert_eq!(
@@ -147,7 +183,7 @@ fn managed_seal_publication_obstruction_retains_candidates_and_allows_owned_retr
         );
         drop(core);
         // Only explicit same-policy reuse clears a valid completion marker.
-        stage::begin(&journal, durability).unwrap();
+        stage::resume(&journal, durability, stage::StageRecording::On).unwrap();
         assert!(!seal.exists());
         let core = reopen().unwrap();
         assert_eq!(

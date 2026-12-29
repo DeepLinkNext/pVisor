@@ -165,6 +165,7 @@ pub(super) fn validate_rootfs_storage(stage: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::stage_files;
     use super::*;
     use crate::runtime::session_service::{ApplyCommandRequest, ApplyCommandResponse};
     use crate::runtime::{ApplySelection, RunRecord};
@@ -266,7 +267,7 @@ mod tests {
                 overlay.state = OverlayState::Applied;
             }
             record.write().unwrap();
-            std::fs::write(root.path().join("upper/change"), b"staged").unwrap();
+            stage_files(root.path(), &[("change", b"staged")]);
             let before = std::fs::read(root.path().join("run.json")).unwrap();
             let response = apply(&record, rootfs);
             assert_eq!(response.status, "blocked", "{:?}", response.blockers);
@@ -305,7 +306,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let record = fixture(root.path());
         let overlay = record.overlay.as_ref().unwrap();
-        std::fs::write(root.path().join("upper/proposal"), b"proposal").unwrap();
+        stage_files(root.path(), &[("proposal", b"proposal")]);
         let changes =
             crate::runtime::overlay_changes(overlay, std::slice::from_ref(&overlay.target))
                 .unwrap();
@@ -347,15 +348,19 @@ mod tests {
         };
         let root = tempfile::tempdir().unwrap();
         let record = fixture(root.path());
-        std::fs::write(root.path().join("upper/change"), b"staged").unwrap();
+        stage_files(root.path(), &[("change", b"staged")]);
         let mut overlay = record.overlay.clone().unwrap();
         let lowers = vec![overlay.target.clone()];
-        apply_overlay_selected(&mut overlay, &lowers, &ApplySelection::default()).unwrap();
+        // Fail terminal cleanup after publishing Applied, before ledger commit.
+        std::fs::remove_dir(&overlay.merged_dir).unwrap();
+        std::fs::write(&overlay.merged_dir, b"obstruction").unwrap();
+        apply_overlay_selected(&mut overlay, &lowers, &ApplySelection::default()).unwrap_err();
+        std::fs::remove_file(&overlay.merged_dir).unwrap();
         let ledger_path = root.path().join("apply-ledger.json");
-        let mut ledger: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&ledger_path).unwrap()).unwrap();
-        ledger["records"][0]["state"] = serde_json::json!("target_applied");
-        std::fs::write(&ledger_path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert_eq!(
+            load_apply_records(root.path()).unwrap()[0].state,
+            ApplyRecordState::TargetApplied
+        );
         assert!(has_pending_applies(&overlay).unwrap());
         let current = RunRecord::read(root.path()).unwrap();
         assert_eq!(
@@ -457,7 +462,7 @@ mod tests {
                 let tmp = tempfile::tempdir().unwrap();
                 let root = tmp.path().canonicalize().unwrap();
                 fixture(&root);
-                fs::write(root.join("upper/change"), b"candidate").unwrap();
+                stage_files(&root, &[("change", b"candidate")]);
                 if dropping {
                     fs::write(root.join("drop-request"), b"").unwrap();
                 }
@@ -502,7 +507,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let record = fixture(root.path());
         std::fs::write(root.path().join("target/accepted"), b"host edit").unwrap();
-        std::fs::write(root.path().join("upper/change"), b"discarded").unwrap();
+        stage_files(root.path(), &[("change", b"discarded")]);
         let mut decision = record.overlay.clone().unwrap();
         decision.state = OverlayState::Discarded;
         pvisor_overlay_core::apply::write_overlay_record(&decision).unwrap();
@@ -536,7 +541,7 @@ mod tests {
     fn core_apply_survives_missing_run_publication_and_rejects_drop() {
         let root = tempfile::tempdir().unwrap();
         let record = fixture(root.path());
-        std::fs::write(root.path().join("upper/change"), b"staged").unwrap();
+        stage_files(root.path(), &[("change", b"staged")]);
         let mut overlay = record.overlay.clone().unwrap();
         let lowers = vec![overlay.target.clone()];
         apply_overlay_selected(&mut overlay, &lowers, &ApplySelection::default()).unwrap();

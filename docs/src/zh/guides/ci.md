@@ -6,7 +6,7 @@
 
 ## 离线演练审批交接 {#approval}
 
-在源码仓库中准备好已构建的 CLI、Python 3.10+ 和 `diff`，执行：
+在源码仓库中准备好已构建的 CLI、Cargo、已缓存的 Rust 依赖、Python 3.10+ 和 `diff`，执行：
 
 ```bash
 python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor

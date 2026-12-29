@@ -64,6 +64,48 @@ impl ForkArgs {
     }
 }
 
+pub(super) fn seed_project(
+    parent: &Path,
+    project: &Path,
+    stage: &Path,
+) -> anyhow::Result<RunLineage> {
+    let parent = parent.canonicalize()?;
+    anyhow::ensure!(
+        !paths_overlap(stage, &parent)
+            && !paths_overlap(stage, project)
+            && std::fs::read_dir(stage)?.next().is_none(),
+        "continuation requires an empty stage outside the source and project"
+    );
+    let source = pvisor::resolve_run(Some(&parent), &parent)?;
+    let (source, _lease) = source.lock_current()?;
+    let overlay = source
+        .overlay
+        .as_ref()
+        .context("source has no staged workspace")?;
+    anyhow::ensure!(
+        source.stage_dir() == parent
+            && overlay.stage_dir == parent
+            && overlay.target == project
+            && overlay.upper.path() == parent.join("upper")
+            && source
+                .executor
+                .as_ref()
+                .is_some_and(|e| e.isolation == pvisor_core::IsolationKind::VirtualMachine)
+            && source.overlay_lowers.iter().all(|lower| lower == project)
+            && !overlay.protect_target
+            && overlay.baseline_lower.is_none()
+            && pvisor_overlay_core::apply::load_apply_records(&parent)?.is_empty(),
+        "expected an unapplied VM proposal for this project"
+    );
+    let checkpoint = pvisor::checkpoint::create_stopped_checkpoint_locked(&source, None)?;
+    pvisor::checkpoint::pin_checkpoint(&checkpoint, stage)?;
+    restore_logical_checkpoint(&checkpoint, &stage.join("upper"), &stage.join("preimages"))?;
+    Ok(RunLineage {
+        parent_run_id: source.run_id,
+        checkpoint_id: checkpoint.checkpoint_id,
+    })
+}
+
 pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow::Result<i32> {
     anyhow::ensure!(
         args.state == crate::session::checkpoint::Kind::Execution

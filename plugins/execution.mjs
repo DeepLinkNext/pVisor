@@ -2,6 +2,9 @@ import { realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+// The runtime resolves the operator's reference. Never interpret image= as a host path.
+const imageRoot = /^image=[a-z0-9][a-z0-9._-]*(?::[0-9]+(?=\/))?(?:\/[a-z0-9][a-z0-9._-]*)*(?::[a-zA-Z0-9_][a-zA-Z0-9_.-]*)?(?:@sha256:[a-f0-9]{64})?$/;
+
 function overlaps(a, b) {
   const inside = (parent, child) => {
     const relative = path.relative(parent, child);
@@ -14,8 +17,9 @@ function overlaps(a, b) {
 export function executionPolicy(mode = "auto", allowHostFallback = "false", rootfs) {
   if (!["auto", "vm", "host"].includes(mode)) throw new Error("PVISOR_PLUGIN_EXECUTION must be auto, vm or host");
   if (!["true", "false"].includes(allowHostFallback)) throw new Error("PVISOR_PLUGIN_ALLOW_HOST_FALLBACK must be true or false");
-  if (rootfs !== undefined && (typeof rootfs !== "string" || !path.isAbsolute(rootfs) || rootfs.includes("\0"))) {
-    throw new Error("PVISOR_PLUGIN_VM_ROOTFS must be an absolute prepared Linux rootfs directory");
+  if (rootfs !== undefined && (typeof rootfs !== "string" || rootfs.includes("\0") ||
+      !(path.isAbsolute(rootfs) || imageRoot.test(rootfs)))) {
+    throw new Error("PVISOR_PLUGIN_VM_ROOTFS must be an absolute prepared Linux rootfs directory or image=NAME[:TAG]");
   }
   return { mode, allowHostFallback: allowHostFallback === "true", rootfs };
 }
@@ -33,9 +37,9 @@ export async function selectExecution(policy, { binary, project, state, execute,
     }
     return { requested: "host", selected: "host", ready: true, fallback: false };
   }
-  let rootfs;
-  if (policy.rootfs !== undefined) {
-    rootfs = await realpath(policy.rootfs);
+  let rootfs = policy.rootfs;
+  if (rootfs !== undefined && !rootfs.startsWith("image=")) {
+    rootfs = await realpath(rootfs);
     const info = await stat(rootfs);
     if (!info.isDirectory() || (info.mode & 0o022) !== 0 ||
         (process.getuid && ![0, process.getuid()].includes(info.uid)) ||
@@ -62,7 +66,7 @@ export async function selectExecution(policy, { binary, project, state, execute,
   const reasons = [];
   if (!capability.can_create_vm) reasons.push(capability.reason);
   if (["missing", "unsupported"].includes(capability.firmware)) reasons.push("VM firmware unavailable in this native installation");
-  if (!rootfs) reasons.push("Set PVISOR_PLUGIN_VM_ROOTFS to a prepared Linux rootfs; the host / is never selected implicitly");
+  if (!rootfs) reasons.push("Set PVISOR_PLUGIN_VM_ROOTFS to image=alpine:3.20 or an absolute prepared Linux rootfs directory. Image mode may pull on the host");
   const ready = reasons.length === 0;
   if (ready && hostToolchain) {
     throw new Error("Host Rust toolchain shares are not a VM toolchain; prepare tools inside the VM rootfs and unset PVISOR_PLUGIN_RUST_TOOLCHAIN");

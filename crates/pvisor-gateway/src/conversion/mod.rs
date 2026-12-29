@@ -12,7 +12,7 @@ mod typed_stream;
 pub const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum buffered non-streaming provider response.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum single incomplete SSE frame retained by a translator.
+/// Maximum SSE frame size in bytes, excluding the blank-line delimiter.
 pub const MAX_SSE_FRAME_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum complete streaming response retained for durable raw capture.
 pub const MAX_STREAM_CAPTURE_BYTES: usize = 64 * 1024 * 1024;

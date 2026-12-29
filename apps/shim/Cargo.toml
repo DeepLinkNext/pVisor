@@ -16,6 +16,7 @@ name = "containerd-shim-pvisor-v2"
 path = "src/main.rs"
 
 [dependencies]
+pvisor-core.workspace = true
 pvisor-guest.workspace = true
 pvisor-overlay-core.workspace = true
 anyhow = { workspace = true }
@@ -32,18 +33,17 @@ containerd-shim = { workspace = true, features = ["async"] }
 containerd-shim-protos = { workspace = true, features = ["sandbox"] }
 pvisor-vm = { workspace = true, optional = true }
 pvisor-overlaynet = { workspace = true, optional = true }
-pvisor-core = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [features]
 # pvisor-vm microVM executor. Off by default: linking pvisor-vm requires the
 # VM toolchain and a libkrunfw kernel (embedded in static builds). Networking
 # rides the virtio-net device (pvisor-vm "net") driven by pvisor-overlaynet's
 # policy-enforcing smoltcp backend.
-vm = ["pvisor-vm", "pvisor-vm/net", "pvisor-overlaynet", "pvisor-core"]
+vm = ["pvisor-vm", "pvisor-vm/net", "pvisor-overlaynet"]
 
 [dev-dependencies]
 proptest.workspace = true
 syn = { version = "2", features = ["full", "visit"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }

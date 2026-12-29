@@ -212,6 +212,17 @@ pub struct ApplyRecord {
     pub remaining_changes: usize,
 }
 
+impl ApplyRecord {
+    /// Serialize the planned paths alone using the ledger's lossless path encoding.
+    /// An empty plan yields an empty array even when the record omits the field.
+    pub fn planned_paths_wire(&self) -> impl Serialize + '_ {
+        #[derive(Serialize)]
+        struct Paths<'a>(#[serde(with = "unix_paths")] &'a [PathBuf]);
+
+        Paths(&self.planned_paths)
+    }
+}
+
 /// Keep existing UTF-8 JSON strings; encode other Unix paths without loss.
 #[cfg(unix)]
 mod unix_paths {

@@ -1,6 +1,5 @@
 use crate::sys;
 use pvisor_core::overlay::{PathFingerprint, PathPreimage, XattrFingerprint};
-use pvisor_journal::api::{DurableFiles, Persistence};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -29,12 +28,13 @@ pub const VIRTUAL_NODE_XATTR: &str = "user.pvisor.virtual_node";
 /// Logical fingerprints and apply publication exclude these names; raw snapshots
 /// must retain them together with physical backing metadata.
 pub fn is_private_metadata_xattr(name: &OsStr) -> bool {
-    name == OsStr::new(PRIVATE_BACKING_XATTR)
+    name == OsStr::new(crate::delta::INDEX)
+        || name == OsStr::new(PRIVATE_BACKING_XATTR)
         || name == OsStr::new(OVERRIDE_STAT_XATTR)
         || name == OsStr::new(VIRTUAL_NODE_XATTR)
 }
 
-fn optional_metadata_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn optional_metadata_xattr(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     match sys::get_xattr(path, OsStr::new(name)) {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.raw_os_error() == Some(libc::ENOTSUP) => Ok(None),
@@ -77,6 +77,7 @@ pub fn logical_identity(
     Ok(identity)
 }
 pub(crate) const TEMP_PREFIX: &str = ".wh..pvisor-copyup-";
+const PREIMAGE_COMPLETE_BYTES: &[u8] = b"pvisor-overlay-preimage-journal-v1\n";
 const PREIMAGE_COMPLETE_MARKER: &str = "complete-v1";
 pub(crate) const PREIMAGE_LOG_NAME: &str = "log-v2";
 const PREIMAGE_FORMAT_NAME: &str = "format-v2.json";
@@ -127,21 +128,21 @@ pub(crate) fn compact_preimages(directory: &Path) -> io::Result<bool> {
     }
 }
 
-pub(crate) fn persist_directory_preimage(
-    directory: &Path,
-    preimage: PathPreimage,
-) -> io::Result<()> {
-    if compact_preimages(directory)? {
-        crate::preimage_log::PreimageLog::open(&directory.join(PREIMAGE_LOG_NAME))?
-            .applied_directory(preimage)
-    } else {
-        let destination = directory
-            .join("entries")
-            .join(format!("{}.json", sha256_hex(&preimage.path)));
-        let body = serde_json::to_vec(&preimage)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        Persistence::atomic_write(&destination, &body, 0o600).map_err(io::Error::other)
+/// The caller must sync the unpublished journal directory before exposing it.
+pub(crate) fn seed_preimages(directory: &Path, observations: Vec<PathPreimage>) -> io::Result<()> {
+    let entries = directory.join("entries");
+    fs::create_dir(&entries)?;
+    crate::preimage_log::PreimageLog::seed(&directory.join(PREIMAGE_LOG_NAME), observations)?;
+    for (path, bytes) in [
+        (entries.join(PREIMAGE_FORMAT_NAME), PREIMAGE_FORMAT),
+        (
+            directory.join(PREIMAGE_COMPLETE_MARKER),
+            PREIMAGE_COMPLETE_BYTES,
+        ),
+    ] {
+        crate::stage::write_private(&path, bytes)?;
     }
+    File::open(entries)?.sync_all()
 }
 
 #[cfg(test)]
@@ -239,6 +240,7 @@ pub struct OverlayLayout {
     target: PathBuf,
     baseline: PathBuf,
     frozen_baseline: bool,
+    pub(crate) workspace_index: Option<(PathBuf, String)>,
     lower_mutability: Vec<LayerMutability>,
     private_backing: bool,
 }
@@ -272,12 +274,15 @@ impl OverlayLayout {
             target,
             baseline,
             frozen_baseline,
+            workspace_index: None,
             private_backing: false,
         })
     }
     /// Declare stability in highest-to-lowest lower order. Empty means all mutable
     /// for legacy callers. A nonempty length mismatch returns InvalidInput without
-    /// filesystem side effects. The caller, not this validation, proves stability.
+    /// filesystem side effects. For a distinct immutable apply baseline the caller
+    /// must pin the same tree through sealing, checkpointing and all descendant
+    /// stages. The workspace resolves changed paths lazily from that tree.
     pub fn with_lower_mutability(mut self, declarations: Vec<LayerMutability>) -> io::Result<Self> {
         if !declarations.is_empty() && declarations.len() != self.lowers.len() {
             return Err(io::Error::new(
@@ -287,7 +292,24 @@ impl OverlayLayout {
         }
         if !declarations.is_empty() {
             self.lower_mutability = declarations;
+            if self.workspace_index.is_some() && !self.snapshot_baseline() {
+                return Err(error(libc::EINVAL));
+            }
         }
+        Ok(self)
+    }
+
+    /// Bind a complete index from [crate::encode_workspace_index] before creating
+    /// a fresh stage. The caller keeps the file and generation pinned through all
+    /// descendants. The digest must be lowercase SHA-256. A distinct immutable
+    /// final lower is required. Index integrity and root identity are checked
+    /// before checkpoint or seal, without scanning the lower.
+    pub fn with_workspace_index(mut self, file: PathBuf, sha256: String) -> io::Result<Self> {
+        if !self.snapshot_baseline() {
+            return Err(error(libc::EINVAL));
+        }
+        crate::content_index::decode(&sha256)?;
+        self.workspace_index = Some((std::path::absolute(file)?, sha256));
         Ok(self)
     }
 
@@ -315,6 +337,10 @@ impl OverlayLayout {
     pub fn target(&self) -> &Path {
         &self.target
     }
+    pub(crate) fn snapshot_baseline(&self) -> bool {
+        self.frozen_baseline && self.lower_mutability.last() == Some(&LayerMutability::Immutable)
+    }
+
     /// Target-corresponding baseline, never the higher-precedence extra layer.
     pub fn baseline(&self) -> &Path {
         &self.baseline
@@ -323,6 +349,7 @@ impl OverlayLayout {
 
 #[derive(Debug)]
 pub struct OverlayCore {
+    pub(crate) delta: Option<crate::delta::Store>,
     copy_up_owner: Arc<()>,
     prepared_copy_ups: Mutex<Option<HashMap<PathBuf, PreparedCopyUp>>>,
     durability: crate::stage::StageDurability,
@@ -345,6 +372,7 @@ pub struct OverlayCore {
     hard_link_sources: Mutex<HashMap<(u64, u64), PathBuf>>,
     preimage_dir: Option<PathBuf>,
     record_observations: bool,
+    snapshot_writer: Option<File>,
     preimage_log: Option<Mutex<crate::preimage_log::PreimageLog>>,
     fingerprint_flights: FingerprintFlights,
     // Read observations are published without fsync. Before the first upper
@@ -735,6 +763,7 @@ pub fn is_opaque_directory(path: &Path) -> bool {
 
 pub fn validate_guest_xattr(name: &OsStr) -> io::Result<()> {
     if name == OsStr::new(PRIVATE_BACKING_XATTR)
+        || name == OsStr::new(crate::delta::INDEX)
         || OPAQUE_XATTRS
             .iter()
             .any(|reserved| name == OsStr::new(reserved))
@@ -851,23 +880,21 @@ pub(crate) fn hex_digest(digest: &[u8]) -> String {
 
 /// Fingerprint one path without following its final symlink.
 pub fn fingerprint_at(root: &Path, rel: &Path) -> io::Result<PathFingerprint> {
-    fingerprint_with_index(root, rel, &crate::profile::Profile::default(), None)
+    fingerprint_entry(
+        layer_metadata(root, rel)?,
+        &crate::profile::Profile::default(),
+        None,
+    )
 }
 
-fn fingerprint_with_index(
-    root: &Path,
-    rel: &Path,
+pub(crate) fn fingerprint_entry(
+    entry: Option<(PathBuf, Metadata)>,
     profile: &crate::profile::Profile,
-    index: Option<&crate::content_index::ContentIndex>,
+    known: Option<String>,
 ) -> io::Result<PathFingerprint> {
-    OverlayCore::validate_rel(rel)?;
-    // The layer helper already checks ancestors and returns fresh no-follow
-    // leaf metadata. Do not immediately stat the same leaf a second time.
-    let metadata_span = profile.span("fingerprint_metadata");
-    let Some((path, metadata)) = layer_metadata(root, rel)? else {
+    let Some((path, metadata)) = entry else {
         return Ok(PathFingerprint::Absent);
     };
-    drop(metadata_span);
     let xattrs_span = profile.span("fingerprint_xattrs");
     let (xattrs, saved_identity) = fingerprint_xattrs(&path)?;
     let xattrs = Some(xattrs);
@@ -893,8 +920,7 @@ fn fingerprint_with_index(
     let kind = metadata.file_type();
     if kind.is_file() {
         let _content_span = profile.span("fingerprint_content");
-        let sha256 = if let Some(index) = index {
-            let digest = index.lookup_with_metadata(root, rel, &metadata)?;
+        let sha256 = if let Some(digest) = known {
             profile.add("fingerprint_content_reused", 1);
             digest
         } else {
@@ -990,9 +1016,25 @@ fn fingerprint_xattrs(
     Ok((XattrFingerprint::Values { entries }, identity))
 }
 
-/// Read first observations without writes or repairs. A live stage's complete
-/// prefix may be stale; authoritative apply/seal callers must first stop writers.
+/// Read effective observations without writes or repairs. A live prefix may be
+/// stale. Immutable baselines expose only paths resolved by a checkpoint or seal.
+/// Sealed stages exclude accepted observations using the committed ledger.
 pub fn load_preimages(directory: &Path) -> io::Result<Vec<PathPreimage>> {
+    let mut observations = read_observations(directory)?;
+    crate::apply::workspace::project_baseline(directory, &mut observations)
+        .map_err(io::Error::other)?;
+    Ok(observations)
+}
+
+pub(crate) fn read_observations(directory: &Path) -> io::Result<Vec<PathPreimage>> {
+    if let Some((mut workspace, set)) = crate::stage::read_snapshot(directory)? {
+        workspace.restore(set.as_ref())?;
+        return Ok(workspace.into_observations());
+    }
+    read_journal(directory)
+}
+
+pub(crate) fn read_journal(directory: &Path) -> io::Result<Vec<PathPreimage>> {
     if compact_preimages(directory)? {
         return crate::preimage_log::PreimageLog::read(&directory.join(PREIMAGE_LOG_NAME));
     }
@@ -1018,42 +1060,75 @@ pub fn load_preimages(directory: &Path) -> io::Result<Vec<PathPreimage>> {
 }
 
 pub fn preimage_journal_is_complete(directory: &Path) -> bool {
-    directory.join(PREIMAGE_COMPLETE_MARKER).is_file()
-}
-
-/// Consume journal entries after their corresponding target paths commit.
-/// The workload owner must have released its journal before apply takes ownership.
-pub fn remove_preimages(directory: &Path, paths: &[PathBuf]) -> io::Result<()> {
-    if compact_preimages(directory)? {
-        return crate::preimage_log::PreimageLog::open(&directory.join(PREIMAGE_LOG_NAME))?
-            .consume(paths);
-    }
-    let entries = directory.join("entries");
-    for path in paths {
-        OverlayCore::validate_rel(path)?;
-        let journal_path =
-            entries.join(format!("{}.json", sha256_hex(path.as_os_str().as_bytes())));
-        match fs::remove_file(journal_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    match File::open(entries) {
-        Ok(directory) => directory.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+    let mut bytes = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join(PREIMAGE_COMPLETE_MARKER))
+        .is_ok_and(|file| {
+            file.metadata().is_ok_and(|meta| meta.is_file())
+                && file.take(128).read_to_end(&mut bytes).is_ok()
+                && bytes == PREIMAGE_COMPLETE_BYTES
+        })
 }
 
 #[derive(Clone, Copy)]
 enum BuildMode {
+    Image(u8),
     Legacy,
     Compact,
     Existing,
 }
 
 impl OverlayCore {
+    pub(crate) fn new_for_image(
+        layout: OverlayLayout,
+        upper: PathBuf,
+        work: PathBuf,
+        percent: u8,
+    ) -> io::Result<Self> {
+        if percent > 100 || layout.private_backing {
+            return Err(error(libc::EINVAL));
+        }
+        Self::build_for_layout(
+            layout,
+            upper,
+            Some(work),
+            Vec::new(),
+            None,
+            BuildMode::Image(percent),
+        )
+    }
+
+    pub(crate) fn delta_file(
+        &self,
+        rel: &Path,
+        metadata: &Metadata,
+    ) -> io::Result<Option<Arc<crate::delta::DeltaFile>>> {
+        let Some(store) = &self.delta else {
+            return Ok(None);
+        };
+        OverlayCore::validate_rel(rel)?;
+        store.lookup(&self.upper_path(rel), metadata, &self.profile)
+    }
+
+    pub(crate) fn enable_delta(&mut self, percent: u8) -> io::Result<()> {
+        if self.layout.private_backing {
+            return Ok(());
+        }
+        if !(1..=100).contains(&percent)
+            || self.delta.is_some()
+            || self.work.is_none()
+            || self.preimage_dir.is_some()
+            || !self.excluded.is_empty()
+            || !self.access.same_rules(&Default::default())
+        {
+            return Err(error(libc::EINVAL));
+        }
+        self.delta = crate::delta::Store::new(&self.layout.lowers, percent, false)?;
+        Ok(())
+    }
+
     pub fn new(lowers: Vec<PathBuf>, upper: PathBuf, work: Option<PathBuf>) -> io::Result<Self> {
         Self::new_with_exclusions(lowers, upper, work, Vec::new())
     }
@@ -1175,17 +1250,31 @@ impl OverlayCore {
         let immutable_lower_negative_cache_enabled = lower_negative_cache_setting(
             std::env::var_os("PVISOR_IMMUTABLE_LOWER_NEGATIVE_CACHE").as_deref(),
         )? && immutable_lower_cache_enabled;
-        let record_observations = match preimage_dir.as_deref() {
-            None => true,
-            Some(directory) => match crate::stage::recording(directory)? {
-                crate::stage::StageRecording::On => true,
-                crate::stage::StageRecording::Off => {
-                    crate::stage::require_no_observations(directory)?;
-                    false
-                }
-            },
-        };
         let initialize = !matches!(mode, BuildMode::Existing);
+        use crate::stage::{self, StageDurability, StageRecording};
+        let upper_was_empty = initialize
+            && match crate::backend::read_dir(&upper) {
+                Ok(mut entries) => entries.next().is_none(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                Err(e) => return Err(e),
+            };
+        let (durability, recording, stage_writable) = match preimage_dir.as_deref() {
+            None => (StageDurability::Strict, StageRecording::On, true),
+            Some(directory) => {
+                if upper_was_empty && !directory.try_exists()? {
+                    stage::begin(directory, StageDurability::Strict)?;
+                }
+                let (durability, recording) = stage::settings(directory)?;
+                if recording == StageRecording::Off {
+                    stage::require_no_observations(directory)?;
+                }
+                (
+                    durability,
+                    recording,
+                    stage::admits_writes(directory, durability)?,
+                )
+            }
+        };
         if initialize {
             fs::create_dir_all(&upper)?;
             if let Some(work) = &work {
@@ -1194,10 +1283,18 @@ impl OverlayCore {
         }
         let actual_upper = fs::canonicalize(&upper)?;
         let actual_work = work.as_ref().map(fs::canonicalize).transpose()?;
-        let upper_was_empty = crate::backend::read_dir(&upper)?.next().is_none();
         let private_marker = optional_metadata_xattr(&upper, PRIVATE_BACKING_XATTR)?;
+        let recovering_delta = private_marker.as_deref() == Some(crate::delta::ROOT_FORMAT);
         let persisted_private = match private_marker.as_deref() {
             None => false,
+            Some(crate::delta::ROOT_FORMAT)
+                if initialize
+                    && !layout.private_backing
+                    && preimage_dir.is_none()
+                    && work.is_some() =>
+            {
+                false
+            }
             Some(b"1") => true,
             Some(_) => {
                 return Err(io::Error::new(
@@ -1233,20 +1330,6 @@ impl OverlayCore {
                 ));
             }
         }
-        let compact = if matches!(mode, BuildMode::Compact) && upper_was_empty {
-            match preimage_dir.as_ref() {
-                Some(directory) => {
-                    match crate::backend::symlink_metadata(directory.join("entries")) {
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-                        Ok(_) => false,
-                        Err(error) => return Err(error),
-                    }
-                }
-                None => false,
-            }
-        } else {
-            false
-        };
         if let Some(actual_work) = &actual_work {
             if actual_work.starts_with(&actual_upper) || actual_upper.starts_with(actual_work) {
                 return Err(error(libc::EINVAL));
@@ -1291,22 +1374,55 @@ impl OverlayCore {
                 }
             }
         }
+        let delta = if let BuildMode::Image(percent) = mode
+            && !layout.private_backing
+        {
+            crate::delta::Store::new(&layout.lowers, percent, recovering_delta)?
+        } else {
+            if recovering_delta {
+                crate::delta::recover(&actual_upper, &layout.lowers)?;
+            }
+            None
+        };
+        let snapshot_writer = preimage_dir
+            .as_deref()
+            .filter(|_| recording == StageRecording::On)
+            .map(|directory| {
+                crate::apply::baseline::Workspace::open(
+                    directory,
+                    &layout,
+                    stage_writable,
+                    upper_was_empty,
+                )
+            })
+            .transpose()?
+            .flatten();
+        let record_observations = recording == StageRecording::On && !layout.snapshot_baseline();
+        let mut compact = false;
         if let Some(directory) = &preimage_dir
             && record_observations
         {
-            if initialize {
-                fs::create_dir_all(directory.join("entries"))?;
+            if preimage_journal_is_complete(directory) {
+                if !fs::symlink_metadata(directory.join("entries"))?.is_dir() {
+                    return Err(error(libc::ENOTDIR));
+                }
             } else {
-                crate::backend::read_dir(directory.join("entries"))?;
-            }
-            if initialize && upper_was_empty && !preimage_journal_is_complete(directory) {
+                if !upper_was_empty || !stage_writable {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "STAGE_INCOMPLETE: missing journal initialization",
+                    ));
+                }
+                stage::require_no_observations(directory)?;
+                fs::create_dir(directory.join("entries"))?;
+                compact = matches!(mode, BuildMode::Compact);
                 let marker = directory.join(PREIMAGE_COMPLETE_MARKER);
                 let mut file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
                     .mode(0o600)
                     .open(marker)?;
-                file.write_all(b"pvisor-overlay-preimage-journal-v1\n")?;
+                file.write_all(PREIMAGE_COMPLETE_BYTES)?;
                 if compact {
                     // No stage is exposed yet. The compact log publication below
                     // drains these ordered writes before construction succeeds.
@@ -1320,7 +1436,7 @@ impl OverlayCore {
         }
         let preimage_log = preimage_dir
             .as_ref()
-            .filter(|_| record_observations)
+            .filter(|_| record_observations && stage_writable)
             .map(|directory| {
                 if compact_preimages(directory)? {
                     // A registered log must exist. Never recreate a lost journal.
@@ -1350,18 +1466,10 @@ impl OverlayCore {
                 }
             }
         }
-        let durability = preimage_dir
-            .as_deref()
-            .map(crate::stage::policy)
-            .transpose()?
-            .unwrap_or(crate::stage::StageDurability::Strict);
         let core = Self {
+            delta,
             durability,
-            stage_writable: preimage_dir
-                .as_deref()
-                .map(crate::stage::admits_writes)
-                .transpose()?
-                .unwrap_or(true),
+            stage_writable,
             profile: crate::profile::Profile::from_env("overlay-core"),
             layout,
             content_index: None,
@@ -1380,6 +1488,7 @@ impl OverlayCore {
             access: crate::FileAccessPolicy::default(),
             preimage_dir,
             record_observations,
+            snapshot_writer,
             preimage_log,
             fingerprint_flights: FingerprintFlights::default(),
             preimage_lock: Mutex::new(BTreeSet::new()),
@@ -1421,7 +1530,13 @@ impl OverlayCore {
         if fs::canonicalize(root)? != fs::canonicalize(self.layout.baseline())? {
             return Err(error(libc::EINVAL));
         }
-        self.content_index = Some(crate::content_index::ContentIndex::new(index, sha256)?);
+        let receipt = crate::content_index::ContentIndex::new(index.clone(), sha256)?;
+        if self.snapshot_writer.is_some()
+            && let Some(dir) = &self.preimage_dir
+        {
+            crate::apply::baseline::Workspace::bind_index(dir, index, sha256)?;
+        }
+        self.content_index = Some(receipt);
         Ok(self)
     }
 
@@ -1430,7 +1545,7 @@ impl OverlayCore {
     /// migrate an existing journal. Reopening automatically preserves its format.
     /// Legacy readers reject the format marker instead of losing observations.
     pub fn with_compact_preimages(mut self) -> io::Result<Self> {
-        if !self.record_observations || self.preimage_log.is_some() {
+        if !self.stage_writable || !self.record_observations || self.preimage_log.is_some() {
             return Ok(self);
         }
         let Some(directory) = self.preimage_dir.as_ref() else {
@@ -1635,6 +1750,28 @@ impl OverlayCore {
         }
     }
 
+    fn observe_baseline(&self, rel: &Path, absent: bool) -> io::Result<PathFingerprint> {
+        if absent {
+            return Ok(PathFingerprint::Absent);
+        }
+        let root = self.layout.baseline();
+        let index = self.layout.lowers.len() - 1;
+        let entry = {
+            let _span = self.profile.span("fingerprint_metadata");
+            self.lower_metadata_cached(index, rel, None, None)?
+                .into_entry()
+        };
+        let known = match (&self.content_index, &entry) {
+            (Some(index), Some((_, meta))) if meta.is_file() => {
+                Some(index.lookup_with_metadata(root, rel, meta)?)
+            }
+            _ => None,
+        };
+        let result = fingerprint_entry(entry, &self.profile, known)?;
+        self.profile.add("fingerprinted_paths", 1);
+        Ok(result)
+    }
+
     fn capture_preimage(&self, rel: &Path, durable: bool) -> io::Result<()> {
         self.capture_preimage_after_check(rel, durable, false, || Ok(()))
     }
@@ -1684,18 +1821,7 @@ impl OverlayCore {
                     return Ok(());
                 }
             }
-            let state = if observed_absent {
-                PathFingerprint::Absent
-            } else {
-                let state = fingerprint_with_index(
-                    self.layout.baseline(),
-                    rel,
-                    &self.profile,
-                    self.content_index.as_ref(),
-                )?;
-                self.profile.add("fingerprinted_paths", 1);
-                state
-            };
+            let state = self.observe_baseline(rel, observed_absent)?;
             return log
                 .lock()
                 .map_err(|_| io::Error::other("preimage log lock poisoned"))?
@@ -1734,19 +1860,7 @@ impl OverlayCore {
         after_missing()?;
         let preimage = PathPreimage {
             path: path_bytes.to_vec(),
-            state: if observed_absent {
-                PathFingerprint::Absent
-            } else {
-                let _span = self.profile.span("fingerprint");
-                let result = fingerprint_with_index(
-                    self.layout.baseline(),
-                    rel,
-                    &self.profile,
-                    self.content_index.as_ref(),
-                )?;
-                self.profile.add("fingerprinted_paths", 1);
-                result
-            },
+            state: self.observe_baseline(rel, observed_absent)?,
         };
         let mut synced = self
             .preimage_lock
@@ -2786,6 +2900,7 @@ impl OverlayCore {
     ) -> io::Result<()> {
         for name in names {
             if name == PRIVATE_BACKING_XATTR.as_bytes()
+                || name == crate::delta::INDEX.as_bytes()
                 || OPAQUE_XATTRS
                     .iter()
                     .any(|control| name == control.as_bytes())
@@ -3014,10 +3129,15 @@ impl OverlayCore {
     }
 
     pub fn copy_up(&self, rel: &Path) -> io::Result<PathBuf> {
-        self.copy_up_for_open(rel, false)
+        self.copy_up_for_open(rel, false, false)
     }
 
-    pub(crate) fn copy_up_for_open(&self, rel: &Path, truncate: bool) -> io::Result<PathBuf> {
+    pub(crate) fn copy_up_for_open(
+        &self,
+        rel: &Path,
+        truncate: bool,
+        incremental: bool,
+    ) -> io::Result<PathBuf> {
         let _span = self.profile.span("copy_up");
         self.require_visible(rel)?;
         let upper = self.upper_path(rel);
@@ -3131,6 +3251,7 @@ impl OverlayCore {
                 } else {
                     let mut options = OpenOptions::new();
                     options
+                        .read(incremental && self.delta.is_some())
                         .write(true)
                         .create_new(true)
                         .mode(metadata.mode() & 0o7777);
@@ -3144,6 +3265,18 @@ impl OverlayCore {
                     {
                         self.profile
                             .add("copy_up_truncate_skipped_bytes", metadata.len());
+                    } else if incremental
+                        && !truncate
+                        && let Some(store) = &self.delta
+                        && store.begin(
+                            &self.layout.lowers[entry.layer - 1],
+                            rel,
+                            &destination,
+                            &self.upper,
+                            &self.profile,
+                        )?
+                    {
+                        self.profile.add("delta_base_bytes", metadata.len());
                     } else {
                         let copied = if let Some(direct) =
                             crate::backend::direct_file_source(&resolved.path)?
@@ -3189,6 +3322,9 @@ impl OverlayCore {
         // A reserved-looking name is not ownership. Failed creation (notably
         // EEXIST) must never authorize cleanup of an earlier operation's entry.
         if result.is_err() && temporary_owned {
+            if incremental && let Some(store) = &self.delta {
+                store.discard(&temporary);
+            }
             let _ = if metadata.is_dir() {
                 fs::remove_dir(&temporary)
             } else {
@@ -3986,6 +4122,12 @@ impl OverlayCore {
         }
         self.record_preimage(destination)?;
         let source = self.copy_up(source)?;
+        if let Some(store) = &self.delta
+            && let Some(delta) =
+                store.lookup(&source, &fs::symlink_metadata(&source)?, &self.profile)?
+        {
+            delta.promote()?;
+        }
         self.ensure_upper_parents(destination)?;
         self.clear_whiteout(destination)?;
         let destination = self.upper_path(destination);
@@ -4058,6 +4200,20 @@ fn whiteout_publication_fault() -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+#[cfg(test)]
+fn next_generation(source: &std::path::Path) -> std::path::PathBuf {
+    use crate::stage;
+    let original = load_preimages(source).unwrap();
+    assert_eq!(original.len(), 1);
+    let path = source.with_file_name("next-generation");
+    stage::begin(&path, stage::policy(source).unwrap()).unwrap();
+    seed_preimages(&path, vec![]).unwrap();
+    File::open(&path).unwrap().sync_all().unwrap();
+    assert_eq!(load_preimages(source).unwrap(), original);
+    assert!(load_preimages(&path).unwrap().is_empty());
+    path
 }
 
 #[cfg(test)]
@@ -4550,6 +4706,28 @@ mod tests {
                 }
                 _ => unreachable!(),
             };
+            if relationship == "symlink" {
+                assert!(
+                    OverlayCore::new_with_exclusions_and_preimages(
+                        vec![lower],
+                        upper,
+                        None,
+                        vec![],
+                        Some(journal),
+                    )
+                    .is_err()
+                );
+                continue;
+            }
+            if journal.exists() {
+                fs::write(journal.join("durability-v1"), b"pvisor.stage.strict/1\n").unwrap();
+                fs::create_dir(journal.join("entries")).unwrap();
+                fs::write(
+                    journal.join(PREIMAGE_COMPLETE_MARKER),
+                    PREIMAGE_COMPLETE_BYTES,
+                )
+                .unwrap();
+            }
             let mut core = OverlayCore::new_with_exclusions_and_preimages(
                 vec![lower],
                 upper,
@@ -4953,6 +5131,55 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::immutable(true)]
+    #[case::live(false)]
+    fn baseline_capture_reuses_only_declared_immutable_metadata(#[case] immutable: bool) {
+        use super::*;
+        let tmp = tempfile::tempdir().unwrap();
+        let lower = tmp.path().join("lower");
+        fs::create_dir(&lower).unwrap();
+        fs::write(lower.join("file"), b"first").unwrap();
+        let policy = if immutable {
+            LayerMutability::Immutable
+        } else {
+            LayerMutability::Mutable
+        };
+        let layout = OverlayLayout::new(vec![lower.clone()], lower.clone())
+            .unwrap()
+            .with_lower_mutability(vec![policy])
+            .unwrap();
+        let journal = tmp.path().join("journal");
+        let mut core = OverlayCore::new_for_layout_with_compact_preimages(
+            layout,
+            tmp.path().join("upper"),
+            None,
+            vec![],
+            Some(journal.clone()),
+        )
+        .unwrap();
+        core.immutable_lower_cache_enabled = true;
+        core.profile = crate::profile::Profile::enabled("baseline-cache");
+        let path = Path::new("file");
+        core.metadata(path).unwrap();
+        if !immutable {
+            fs::write(lower.join(path), b"changed").unwrap();
+        }
+        core.record_preimage(path).unwrap();
+        assert_eq!(
+            load_preimages(&journal).unwrap()[0].state,
+            fingerprint_at(&lower, path).unwrap()
+        );
+        let report = core.profile.report().unwrap();
+        assert_eq!(
+            report
+                .measurements
+                .contains_key("immutable_lower_cache_hits"),
+            immutable
+        );
+        assert_eq!(report.measurements["fingerprinted_paths"].units, 1);
+    }
+
     #[test]
     fn immutable_receipts_preserve_preimages_without_reading_file_content() {
         use super::*;
@@ -5066,7 +5293,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_journal_reopens_consumes_and_persists_apply_directory_baselines() {
+    fn compact_journal_reopens_with_independent_file_and_directory_baselines() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
         let target = temp.path().join("target");
@@ -5096,13 +5323,13 @@ mod tests {
             .is_err()
         );
         assert_eq!(
-            remove_preimages(&journal, &[PathBuf::from("file")])
+            crate::preimage_log::PreimageLog::open(&journal.join(PREIMAGE_LOG_NAME))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
         );
         drop(core);
-        remove_preimages(&journal, &[PathBuf::from("file")]).unwrap();
+        let journal = next_generation(&journal);
         fs::write(target.join("file"), b"changed").unwrap();
         let core = OverlayCore::open_existing(
             vec![target.clone()],
@@ -5130,18 +5357,18 @@ mod tests {
         assert!(core.preimage_log.is_some());
         core.record_preimage(Path::new("file")).unwrap();
         drop(core);
-        persist_directory_preimage(
-            &journal,
-            PathPreimage {
-                path: b"dir".to_vec(),
-                state: fingerprint_at(&target, Path::new("dir")).unwrap(),
-            },
-        )
-        .unwrap();
+        crate::preimage_log::PreimageLog::open(&journal.join(PREIMAGE_LOG_NAME))
+            .unwrap()
+            .publish_observation(
+                Path::new("dir"),
+                true,
+                fingerprint_at(&target, Path::new("dir")).unwrap(),
+            )
+            .unwrap();
         assert_eq!(load_preimages(&journal).unwrap().len(), 2);
         fs::remove_file(journal.join(PREIMAGE_LOG_NAME)).unwrap();
         assert!(load_preimages(&journal).is_err());
-        assert!(remove_preimages(&journal, &[PathBuf::from("file")]).is_err());
+        assert!(compact_preimages(&journal).is_err());
         assert!(!journal.join(PREIMAGE_LOG_NAME).exists());
     }
 
@@ -5174,7 +5401,7 @@ mod tests {
                 fs::remove_file(journal.join("entries/legacy.json")).unwrap();
                 fs::remove_file(journal.join("entries").join(PREIMAGE_FORMAT_NAME)).unwrap();
                 assert!(load_preimages(&journal).is_err());
-                assert!(remove_preimages(&journal, &[PathBuf::from("file")]).is_err());
+                assert!(compact_preimages(&journal).is_err());
             } else {
                 assert!(core.with_compact_preimages().is_err());
                 assert_eq!(load_preimages(&journal).unwrap().len(), 1);
@@ -5304,7 +5531,7 @@ mod tests {
                 .is_empty()
         );
         drop(core);
-        remove_preimages(&journal, &[PathBuf::from("file")]).unwrap();
+        let journal = next_generation(&journal);
         fs::write(lower.join("file"), b"new generation").unwrap();
         let core = OverlayCore::open_existing(
             vec![lower.clone()],
@@ -6626,7 +6853,7 @@ mod tests {
         assert_eq!(entries[0].state, original);
 
         drop(core);
-        remove_preimages(&journal, &[PathBuf::from("value.txt")]).unwrap();
+        let journal = next_generation(&journal);
         fs::remove_file(upper.join("value.txt")).unwrap();
         let rebased = fingerprint_at(&target, Path::new("value.txt")).unwrap();
         let core =
@@ -7038,9 +7265,8 @@ mod backing_resolution_tests {
                 .state
                 .matches(&original)
         );
-        // Apply consumes the old generation only after the workload releases it.
         drop(core);
-        remove_preimages(&journal, &[rel.to_path_buf()]).unwrap();
+        let journal = next_generation(&journal);
         let core = OverlayCore::open_existing(
             vec![lower.clone()],
             temp.path().join("upper"),

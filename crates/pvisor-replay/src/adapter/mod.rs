@@ -21,7 +21,7 @@ use crate::error::ResultExt;
 use crate::io::{atomic_write, atomic_write_json, read_regular_file, sha256};
 use crate::journal::Journal;
 use crate::model::{FreshObservation, ReplayOutcome, ReplayPlan};
-use crate::process::{ProcessSpec, run_process};
+use crate::process::{ProcessOutput, ProcessSpec, run_process};
 pub(crate) use runtime::{LaunchSpec, resolve_launch_spec};
 use runtime::{
     configure_mini_python_environment, mini_python_library_path, mini_python_runtime,
@@ -316,7 +316,7 @@ fn run_sdk_bridge(
     command.arg(&bridge).arg(&request_path);
     journal.append("continuation_started", std::iter::empty())?;
     let log = logs_dir.join(format!("{}.log", agent.as_str()));
-    let output = run_process(ProcessSpec {
+    let output = run_continuation_process(ProcessSpec {
         command,
         stdin: None,
         idle_timeout: None,
@@ -328,8 +328,7 @@ fn run_sdk_bridge(
         retained_bytes: MAX_TOOL_OUTPUT_BYTES / 2,
         log_path: log.clone(),
         log_bytes_limit: None,
-    })
-    .map_err(|error| ReplayError::new(ReplayErrorKind::Continuation, error.message))?;
+    })?;
     if !output.status.success() {
         let mut rendered = String::from_utf8_lossy(&output.stdout_tail).into_owned();
         if !output.stderr_tail.is_empty() {
@@ -592,6 +591,20 @@ fn run_sdk_bridge(
             prompt_injected,
         ),
     })
+}
+
+fn run_continuation_process(spec: ProcessSpec) -> Result<ProcessOutput, ReplayError> {
+    let log = spec.log_path.clone();
+    let output = run_process(spec)
+        .map_err(|error| ReplayError::new(ReplayErrorKind::Continuation, error.message))?;
+    if output.stop.interrupted() {
+        return Err(ReplayError::continuation(format!(
+            "continuation interrupted ({:?}); see {}",
+            output.stop,
+            log.display()
+        )));
+    }
+    Ok(output)
 }
 
 fn agent_command(entrypoint: &Path, context: &RunContext<'_>) -> Command {

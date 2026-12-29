@@ -844,6 +844,7 @@ impl RemoteFs {
         Ok(entries)
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn read_range(&self, ino: u64, offset: u64, size: u32) -> anyhow::Result<Vec<u8>> {
         self.reader.read(self.node(ino)?, offset, size)
     }

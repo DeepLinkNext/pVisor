@@ -401,7 +401,19 @@ impl RuntimeSupervisor {
             .map_or(OverlayNetMode::Auto, |network| network.mode)
     }
 
-    pub(crate) fn resolve_network_config(&self, spec: &RunSpec) -> pvisor_core::NetworkConfig {
+    pub(crate) fn effective_network(
+        &self,
+        spec: &RunSpec,
+    ) -> (pvisor_core::NetworkConfig, NetworkCapability) {
+        let mut config = self.resolve_network_config(spec);
+        let capability = spec
+            .policies
+            .network(pvisor_core::network::network_capability(&config));
+        config.capability = Some(capability.clone());
+        (config, capability)
+    }
+
+    fn resolve_network_config(&self, spec: &RunSpec) -> pvisor_core::NetworkConfig {
         if matches!(spec.capabilities.network, NetworkCapability::Scoped { .. }) {
             return pvisor_core::NetworkConfig {
                 capability: Some(spec.capabilities.network.clone()),
@@ -723,7 +735,14 @@ impl RuntimeSupervisor {
             plan.notes.push("capture: storage path exported".into());
         }
 
-        match &spec.capabilities.network {
+        let (_, network) = self.effective_network(spec);
+        if network != spec.capabilities.network {
+            plan.notes.push(
+                "network: requested policy overridden by runtime configuration or scoped rules"
+                    .into(),
+            );
+        }
+        match &network {
             NetworkCapability::Scoped { .. } => {
                 plan.env
                     .insert("PVISOR_NETWORK_POLICY".into(), "scoped".into());

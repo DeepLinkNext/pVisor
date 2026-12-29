@@ -1,12 +1,13 @@
 //! Docker command syntax; storage, image preparation and VM ownership live in pvisor.
 use crate::container_args::{
-    HOST_PROCESS_SELECTOR, HOST_ROOT_SELECTOR, PsRow, batch, batch_results, environment, ps_header,
-    ps_row,
+    HOST_PROCESS_SELECTOR, HOST_ROOT_SELECTOR, PsRow, batch, batch_results, environment, memory,
+    ps_header, ps_row,
 };
 use crate::terminal::unix::{Terminal, current_terminal_size, terminal_size};
 use anyhow::{Context, bail, ensure};
 use clap::{Args, Subcommand};
 use pvisor::docker::{self, Store};
+use pvisor_core::guest_kernel::VmShape;
 use pvisor_guest::api::{
     GuestFrameRead, GuestFrameWrite, Reply as GuestReply, Request as GuestRequest,
     StdinFrame as GuestStdin,
@@ -223,28 +224,30 @@ impl DockerCommand {
     }
 }
 
-/// Run an image in a VM, or use @root (VM) or @host (staged Host process) on Linux.
-///
-/// @host requires a command and uses the Host sandbox with staged writes, not a VM.
-/// It accepts --name, -i, -t (existing terminal), and only --network none (default).
-/// No Agent network grants or Gateway capture. Use a VM for bridge networking.
-///
-/// @root uses a Linux x86_64/KVM VM with a live host root and staged writes.
-/// Readable host files, including HOME, .env and credentials, remain visible.
-/// --network none is the default. --network bridge allows controlled IPv4 TCP/DNS
-/// egress, not just model APIs. Review -e and --env-file inputs before connecting.
-/// Guest resources do not limit API costs. Staging does not change approval settings
-/// or undo external effects.
-/// Use -v PATH:/:stage for custom storage. After exit, review by name or ID;
-/// non-root export with --path writes project artifacts and a deletion manifest,
-/// not a complete patch. System apply requires a root-owned stage and effective
-/// root; it is not an atomic upgrade.
-///
-/// Both appear in ps and support inspect and wait by container name or ID.
+/// Run an image in a VM. Linux also supports @host and @root.
 #[derive(Debug, Args)]
+#[command(after_help = "Linux targets (use ps, inspect and wait by name or ID)
+  @host runs a required command with staged writes on the host kernel.
+  Use --name, -i, -t (existing terminal) and --network none (the only mode).
+  No Agent network grants or Gateway capture.
+  @root uses Linux x86_64/KVM with a live host root and staged writes.
+  Readable files including HOME, .env and credentials remain visible.
+  --network none is the default. --network bridge permits controlled IPv4
+  TCP/DNS beyond model APIs. Check -e and --env-file before connecting.
+  Guest limits do not cap API costs. Staging preserves approval settings
+  and cannot undo external effects. Use -v PATH:/:stage for custom storage.
+  Review by name or ID. A non-root export with --path includes artifacts
+  and a deletion manifest. System apply requires a root-owned stage and
+  effective root and is not an atomic upgrade.")]
 pub(super) struct Run {
     #[command(flatten)]
     foreground: crate::session::args::ForegroundOptions,
+    /// Run COMMAND in an offline image VM with the current project staged in DIR. Capture output for review.
+    #[arg(long, value_name = "DIR")]
+    workspace_stage: Option<PathBuf>,
+    /// Seed a new offline VM from a stopped VM proposal for this project.
+    #[arg(long, requires = "workspace_stage", value_name = "STAGE")]
+    workspace_from: Option<PathBuf>,
     /// Print help; -h is reserved for Docker's currently unsupported hostname option.
     #[arg(long = "help", action = clap::ArgAction::Help)]
     help: Option<bool>,
@@ -281,7 +284,7 @@ pub(super) struct Run {
     /// Override the image entrypoint.
     #[arg(long)]
     entrypoint: Option<String>,
-    /// Bind or volume: HOST:GUEST[:ro|rw|stage]; with @root, use PATH:/:stage for changeset storage.
+    /// Bind or volume: HOST:GUEST[:ro|rw|stage]. :stage requires Linux and no --rm. On Apple Silicon see pvisor help spawn for VM workspaces.
     #[arg(short = 'v', long = "volume")]
     volumes: Vec<String>,
     /// Publish a TCP port ([[HOST_IP:]HOST_PORT:]PORT).
@@ -291,7 +294,7 @@ pub(super) struct Run {
     #[arg(long, visible_alias = "cpu")]
     cpus: Option<u8>,
     /// Set total guest RAM (default 512m); also accepts KiB, MiB and GiB.
-    #[arg(short = 'm', long, value_parser = crate::container_args::memory)]
+    #[arg(short = 'm', long, value_parser = memory)]
     memory: Option<u32>,
     /// Experimental shared pool: auto finds/starts the same-user daemon; a socket requires an existing pool.
     #[arg(long, value_name = "auto|SOCKET")]
@@ -335,8 +338,12 @@ pub(super) struct Run {
 }
 
 impl Run {
-    fn vm_resources(&self) -> (u8, u32) {
-        (self.cpus.unwrap_or(2), self.memory.unwrap_or(512))
+    fn vm_resources(&self) -> VmShape {
+        let defaults = VmShape::default();
+        VmShape {
+            cpus: self.cpus.unwrap_or(defaults.cpus),
+            memory_mib: self.memory.unwrap_or(defaults.memory_mib),
+        }
     }
 
     fn validate_session_options(&self) -> anyhow::Result<()> {
@@ -371,10 +378,14 @@ impl Run {
     }
 
     fn into_host_run(mut self) -> anyhow::Result<crate::session::args::RunArgs> {
-        ensure!(
-            cfg!(target_os = "linux"),
-            "@host requires Linux Host staging (no fallback)"
-        );
+        if !cfg!(target_os = "linux") {
+            let hint = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+                crate::doctor::MAC_WORKSPACE
+            } else {
+                "Use a Linux host."
+            };
+            bail!("@host requires Linux Host staging (no fallback). {hint}");
+        }
         self.validate_session_options()?;
         for (flag, given) in [
             ("--cpus", self.cpus.is_some()),
@@ -414,7 +425,7 @@ impl Run {
             "@root requires Linux x86_64/KVM (no fallback); use pvisor run IMAGE COMMAND on other platforms"
         );
         self.validate_session_options()?;
-        let (cpus, memory) = self.vm_resources();
+        let VmShape { cpus, memory_mib } = self.vm_resources();
         ensure!((1..=8).contains(&cpus), "@root --cpus must be 1 through 8");
         let network = match self.network.as_deref() {
             None | Some("none") => pvisor::OverlayNetMode::Off,
@@ -463,7 +474,7 @@ impl Run {
             stage,
             self.name,
             cpus,
-            memory,
+            memory_mib,
             network,
         );
         Ok(self.foreground.apply(run))
@@ -679,64 +690,6 @@ pub(super) struct Exec {
     invocation: Vec<String>,
 }
 
-pub(super) fn memory(value: &str) -> Result<u32, String> {
-    docker::parse_memory_limit(value).map_err(|error| error.to_string())
-}
-
-fn volume(value: &str, store: &Store) -> anyhow::Result<docker::Mount> {
-    let parts: Vec<_> = value.split(':').collect();
-    ensure!(
-        (1..=3).contains(&parts.len()),
-        "invalid volume specification"
-    );
-    ensure!(
-        !(parts.len() == 2 && parts[1] == "stage"),
-        "stage requires HOST:GUEST:stage, not an anonymous volume"
-    );
-    let (source, target, mode) = if parts.len() == 1 {
-        (None, parts[0], "rw")
-    } else {
-        (
-            Some(parts[0]),
-            parts[1],
-            parts.get(2).copied().unwrap_or("rw"),
-        )
-    };
-    ensure!(
-        matches!(mode, "ro" | "rw" | "stage"),
-        "unsupported volume mode: {mode}"
-    );
-    let staged = mode == "stage";
-    ensure!(
-        !staged || source.is_some_and(|s| s.starts_with('/') || s.starts_with('.')),
-        "stage requires an explicit bind source, not a named or anonymous volume"
-    );
-    let (source, managed) = match source {
-        Some(source) if source.starts_with('/') || source.starts_with('.') => {
-            let path = PathBuf::from(source)
-                .canonicalize()
-                .context("bind source must be an existing directory or ordinary file")?;
-            (path, None)
-        }
-        Some(name) => (store.volume(name)?, Some(name.into())),
-        None => {
-            let name = uuid::Uuid::new_v4().simple().to_string();
-            (store.volume(&name)?, Some(format!("anonymous:{name}")))
-        }
-    };
-    Ok(docker::Mount {
-        source,
-        target: target.into(),
-        read_only: mode == "ro",
-        staged,
-        volume: managed,
-    })
-}
-
-fn port(value: &str) -> anyhow::Result<docker::Port> {
-    docker::parse_port_mapping(value)
-}
-
 pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
     let command = command.ungroup()?;
     match command {
@@ -828,6 +781,47 @@ mod tests {
         command: DockerCommand,
     }
 
+    #[test]
+    fn continuation_requires_a_new_workspace_stage() {
+        use std::path::Path;
+        let args = ["pvisor", "run", "--workspace-from", "parent"];
+        assert!(Cli::try_parse_from(args.into_iter().chain(["alpine", "true"])).is_err());
+        let DockerCommand::Run(run) = Cli::try_parse_from(args.into_iter().chain([
+            "--workspace-stage",
+            "child",
+            "alpine",
+            "true",
+        ]))
+        .unwrap()
+        .command
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(run.workspace_from.as_deref(), Some(Path::new("parent")));
+        assert_eq!(run.workspace_stage.as_deref(), Some(Path::new("child")));
+    }
+
+    #[test]
+    fn image_workspace_rejects_container_options_and_host_targets() {
+        for invalid in [
+            vec!["--rm", "alpine", "true"],
+            vec!["--network", "bridge", "alpine", "true"],
+            vec!["-v", ".:/work", "alpine", "true"],
+            vec!["@host", "true"],
+            vec!["@root", "true"],
+            vec!["alpine"],
+        ] {
+            let args = ["pvisor", "run", "--workspace-stage", "../candidate"];
+            let DockerCommand::Run(run) = Cli::try_parse_from(args.into_iter().chain(invalid))
+                .unwrap()
+                .command
+            else {
+                panic!("expected run");
+            };
+            assert!(run::start(*run).is_err());
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn host_target_uses_safe_session_and_preserves_the_literal_command() {
@@ -896,7 +890,13 @@ mod tests {
         else {
             panic!("missing run");
         };
-        assert_eq!(run.vm_resources(), (2, 512));
+        assert_eq!(
+            run.vm_resources(),
+            VmShape {
+                cpus: 2,
+                memory_mib: 512
+            }
+        );
         assert_eq!(run.invocation, ["alpine", "@host"]);
     }
 
@@ -920,7 +920,13 @@ mod tests {
             else {
                 panic!()
             };
-            assert_eq!(args.vm_resources(), (3, 1024));
+            assert_eq!(
+                args.vm_resources(),
+                VmShape {
+                    cpus: 3,
+                    memory_mib: 1024
+                }
+            );
             assert_eq!(args.invocation, ["alpine", "echo", "--timeout", "3s"]);
             args.foreground.reject_for_image().unwrap();
         }
@@ -1026,7 +1032,13 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(args.vm_resources(), (2, 512));
+        assert_eq!(
+            args.vm_resources(),
+            VmShape {
+                cpus: 2,
+                memory_mib: 512
+            }
+        );
         let run = serde_json::to_value(args.into_root_run().unwrap()).unwrap();
         assert_eq!(run["stage_launch"]["interactive"], true);
         assert_eq!(
@@ -1373,24 +1385,30 @@ mod tests {
     fn staged_volumes_are_explicit_binds_and_never_allocate_managed_volumes() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path().join("store")).unwrap();
-        let source = root.path().join("source");
-        std::fs::create_dir(&source).unwrap();
-        for mode in ["stage", "ro", "rw"] {
-            let mount = volume(&format!("{}:/workspace:{mode}", source.display()), &store).unwrap();
-            assert_eq!(mount.source, source.canonicalize().unwrap());
-            assert_eq!(mount.target, PathBuf::from("/workspace"));
-            assert_eq!(mount.read_only, mode == "ro");
-            assert_eq!(mount.staged, mode == "stage");
-            assert!(mount.volume.is_none());
+        for dir in ["source", "source:with:colons"] {
+            let source = root.path().join(dir);
+            std::fs::create_dir(&source).unwrap();
+            for mode in ["stage", "ro", "rw"] {
+                let mount = store
+                    .resolve_mount(&format!("{}:/workspace:{mode}", source.display()))
+                    .unwrap();
+                assert_eq!(mount.source, source.canonicalize().unwrap());
+                assert_eq!(mount.target, PathBuf::from("/workspace"));
+                assert_eq!(mount.read_only, mode == "ro");
+                assert_eq!(mount.staged, mode == "stage");
+                assert!(mount.volume.is_none());
+            }
         }
         for value in [
+            "named:/proc/secret",
+            "named:relative",
             "named:/workspace:stage",
             ":/workspace:stage",
             "/workspace:stage",
             "named:/workspace:ro,stage",
             "named:/workspace:stage,rw",
         ] {
-            assert!(volume(value, &store).is_err(), "{value}");
+            assert!(store.resolve_mount(value).is_err(), "{value}");
         }
         assert_eq!(
             std::fs::read_dir(root.path().join("store/volumes"))
@@ -1398,12 +1416,21 @@ mod tests {
                 .count(),
             0
         );
-        let named = volume("named:/workspace:ro", &store).unwrap();
+        let named = store.resolve_mount("named:/workspace:ro").unwrap();
         assert_eq!(named.volume.as_deref(), Some("named"));
         assert!(named.read_only && !named.staged);
-        let anonymous = volume("/workspace", &store).unwrap();
+        let anonymous = store.resolve_mount("/workspace").unwrap();
         assert!(anonymous.volume.unwrap().starts_with("anonymous:"));
         assert!(!anonymous.staged);
+    }
+
+    #[test]
+    fn run_and_build_accept_the_same_binary_memory_units() {
+        for size in ["524288KiB", "512MiB", "1GiB", "512m"] {
+            for (command, target) in [("run", "alpine"), ("build", ".")] {
+                Cli::try_parse_from(["pvisor", command, "--memory", size, target]).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1411,10 +1438,10 @@ mod tests {
         assert_eq!(memory("512m").unwrap(), 512);
         assert!(memory("0").is_err());
         assert!(memory("18446744073709551615g").is_err());
-        let publish = port("127.0.0.1:8080:80/tcp").unwrap();
+        let publish = docker::parse_port_mapping("127.0.0.1:8080:80/tcp").unwrap();
         assert_eq!((publish.host, publish.guest), (8080, 80));
-        assert_eq!(port("80").unwrap().host, 0);
-        assert!(port("53:53/udp").is_err());
-        assert!(port("1:0").is_err());
+        assert_eq!(docker::parse_port_mapping("80").unwrap().host, 0);
+        assert!(docker::parse_port_mapping("53:53/udp").is_err());
+        assert!(docker::parse_port_mapping("1:0").is_err());
     }
 }

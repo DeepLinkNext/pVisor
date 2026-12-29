@@ -9,8 +9,8 @@
 
 ### 离线演练 CI 审批
 
-从仓库根目录执行，需要 Python 3.10+、`diff` 和当前 Unix CLI，不需要 KVM、FUSE 或模型。
-脚本只在临时目录构造一份已停止的旧格式记录，用真实 CLI 校验选集；不能用于证明隔离或真实任务完成。
+从仓库根目录执行，需要 Cargo、已缓存的 Rust 依赖、Python 3.10+、`diff` 和当前 Unix CLI，不需要 KVM、FUSE 或模型。
+脚本通过 OverlayCore 在临时目录记录并封存变更，配合模拟的已停止任务记录，用 CLI 校验选集；不能用于证明隔离或真实任务完成。
 
 ```bash
 python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor

@@ -6,7 +6,10 @@ pub mod apply;
 pub mod backend;
 mod content_index;
 mod core;
+mod delta;
+mod metadata_index;
 pub use content_index::encode_content_index;
+pub use metadata_index::encode_workspace_index;
 pub mod preimage_log;
 pub mod profile;
 pub mod service;
@@ -20,8 +23,7 @@ pub use core::{
     STORED_FUSEOVERLAYFS_XATTR_PREFIX, STORED_OVERLAY_XATTR_PREFIX, VIRTUAL_NODE_XATTR,
     WHITEOUT_PREFIX, fingerprint_at, guest_overlay_xattr_name, is_opaque_directory,
     is_private_metadata_xattr, is_stored_overlay_xattr, load_preimages, logical_identity,
-    preimage_journal_is_complete, remove_preimages, stored_overlay_xattr_name,
-    validate_guest_xattr,
+    preimage_journal_is_complete, stored_overlay_xattr_name, validate_guest_xattr,
 };
 pub use pvisor_core::overlay::FileAccessPolicy;
 

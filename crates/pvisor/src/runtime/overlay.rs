@@ -37,6 +37,7 @@ pub struct OverlayMount {
 /// Independent kernel-enforced read-only view used by `pvisor inspect`.
 pub struct ReadOnlyOverlayMount {
     session: Option<OverlaySession>,
+    _view: Option<tempfile::TempDir>,
     mountpoint: PathBuf,
 }
 
@@ -451,46 +452,104 @@ pub(super) fn private_host_mount(
     )))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageStart {
+    Fresh,
+    WorkspaceFork,
+    ExecutionSnapshot,
+}
+
+impl StageStart {
+    fn prepare_directories(
+        self,
+        record: &OverlayRecord,
+        lower_dirs: &[PathBuf],
+        durability: pvisor_core::overlay::StageDurability,
+        recording: pvisor_core::overlay::StageRecording,
+    ) -> Result<(), OverlayError> {
+        recording
+            .validate(durability)
+            .map_err(|e| OverlayError::Prepare(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
+        if lower_dirs.is_empty() {
+            return Err(OverlayError::MissingTarget);
+        }
+        if record.auto_apply && durability == pvisor_core::overlay::StageDurability::Ephemeral {
+            return Err(OverlayError::Prepare(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ephemeral stages cannot auto-apply",
+            )));
+        }
+        for dir in lower_dirs.iter().chain([&record.stage_dir]) {
+            if self == Self::Fresh {
+                Persistence::create_dir_all_durable(dir)
+                    .map_err(|error| OverlayError::Prepare(io::Error::other(error)))?;
+            } else if !fs::metadata(dir).map_err(OverlayError::Prepare)?.is_dir() {
+                return Err(OverlayError::MissingTarget);
+            }
+        }
+        Ok(())
+    }
+
+    fn admit(
+        self,
+        record: &OverlayRecord,
+        durability: pvisor_core::overlay::StageDurability,
+        recording: pvisor_core::overlay::StageRecording,
+    ) -> io::Result<()> {
+        use pvisor_overlay_core::stage;
+        let journal = record.stage_dir.join("preimages");
+        let upper = record.upper.path();
+        match self {
+            Self::Fresh => {
+                for path in [upper, &overlay_meta_path(&record.stage_dir)] {
+                    match fs::symlink_metadata(path) {
+                        Ok(_) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "fresh stage already has overlay backing",
+                            ));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                stage::begin_with_recording(&journal, durability, recording)
+            }
+            Self::WorkspaceFork | Self::ExecutionSnapshot => {
+                if !fs::symlink_metadata(upper)?.is_dir() {
+                    return Err(io::Error::other(
+                        "restored stage requires a directory upper",
+                    ));
+                }
+                stage::resume_at(upper, &journal, durability, recording)
+            }
+        }
+    }
+}
+
 pub(crate) fn mount_overlay_record_observed(
     record: &OverlayRecord,
     lower_dirs: &[PathBuf],
     observation: Option<FsMetrics>,
     lower_mutability: &[pvisor_overlay_core::LayerMutability],
+    start: StageStart,
     durability: pvisor_core::overlay::StageDurability,
     recording: pvisor_core::overlay::StageRecording,
 ) -> Result<OverlayMount, OverlayError> {
-    recording
-        .validate(durability)
-        .map_err(|e| OverlayError::Prepare(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
-    if lower_dirs.is_empty() {
-        return Err(OverlayError::MissingTarget);
-    }
-    if record.auto_apply && durability == pvisor_core::overlay::StageDurability::Ephemeral {
-        return Err(OverlayError::Prepare(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ephemeral stages cannot auto-apply",
-        )));
-    }
     let mut record = record.clone();
     for lower in lower_dirs {
         if let Ok(relative) = record.merged_dir.strip_prefix(lower) {
             record.excluded_paths.push(relative.to_path_buf());
         }
     }
-    for dir in lower_dirs.iter().chain([&record.stage_dir]) {
-        Persistence::create_dir_all_durable(dir)
-            .map_err(|error| OverlayError::Prepare(io::Error::other(error)))?;
-    }
+    start.prepare_directories(&record, lower_dirs, durability, recording)?;
+    start
+        .admit(&record, durability, recording)
+        .map_err(OverlayError::Prepare)?;
     Persistence::create_dir_all_durable(&record.upper.upper_dir)
         .map_err(|error| OverlayError::Prepare(io::Error::other(error)))?;
     Persistence::create_dir_all_durable(&record.upper.work_dir)
         .map_err(|error| OverlayError::Prepare(io::Error::other(error)))?;
-    pvisor_overlay_core::stage::begin_with_recording(
-        &record.stage_dir.join("preimages"),
-        durability,
-        recording,
-    )
-    .map_err(OverlayError::Prepare)?;
 
     let mut config = OverlayMountConfig::new(
         lower_dirs.to_vec(),
@@ -524,59 +583,39 @@ pub(crate) fn mount_overlay_record_observed(
     })
 }
 
+#[derive(Default)]
+pub(crate) struct MountlessBaseline<'a> {
+    pub mutability: &'a [pvisor_overlay_core::LayerMutability],
+    pub owner: Option<&'a crate::environment_snapshot::SnapshotBase>,
+}
+
 /// Prepare durable overlay backing directories for a consumer that serves the
 /// union itself (currently libkrun virtio-fs), without creating a host mount.
 pub(crate) fn prepare_overlay_record_mountless(
     record: &OverlayRecord,
     lower_dirs: &[PathBuf],
+    baseline: MountlessBaseline<'_>,
     run_id: &str,
+    start: StageStart,
     durability: pvisor_core::overlay::StageDurability,
     recording: pvisor_core::overlay::StageRecording,
 ) -> Result<OverlayRecord, OverlayError> {
-    prepare_overlay_record_mountless_inner(record, lower_dirs, run_id, false, durability, recording)
-}
-
-pub(crate) fn prepare_execution_overlay_record(
-    record: &OverlayRecord,
-    lower_dirs: &[PathBuf],
-    run_id: &str,
-    durability: pvisor_core::overlay::StageDurability,
-    recording: pvisor_core::overlay::StageRecording,
-) -> Result<OverlayRecord, OverlayError> {
-    prepare_overlay_record_mountless_inner(record, lower_dirs, run_id, true, durability, recording)
-}
-
-fn prepare_overlay_record_mountless_inner(
-    record: &OverlayRecord,
-    lower_dirs: &[PathBuf],
-    run_id: &str,
-    preserve_existing: bool,
-    durability: pvisor_core::overlay::StageDurability,
-    recording: pvisor_core::overlay::StageRecording,
-) -> Result<OverlayRecord, OverlayError> {
-    recording
-        .validate(durability)
-        .map_err(|e| OverlayError::Prepare(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
-    if lower_dirs.is_empty() {
-        return Err(OverlayError::MissingTarget);
-    }
-    if record.auto_apply && durability == pvisor_core::overlay::StageDurability::Ephemeral {
-        return Err(OverlayError::Prepare(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ephemeral stages cannot auto-apply",
-        )));
-    }
-    for dir in lower_dirs.iter().chain([&record.stage_dir]) {
-        crate::util::persistence_step(run_id, "overlay", "directory_prepare", || {
-            Persistence::create_dir_all_durable(dir)
-        })
-        .map_err(|error| OverlayError::Prepare(io::Error::other(error)))?;
-    }
+    crate::util::persistence_step(run_id, "overlay", "directory_prepare", || {
+        start.prepare_directories(record, lower_dirs, durability, recording)
+    })?;
     let layout = pvisor_overlay_core::OverlayLayout::with_baseline(
         lower_dirs.to_vec(),
         record.target.clone(),
         record.baseline_lower.as_deref(),
     )
+    .and_then(|layout| layout.with_lower_mutability(baseline.mutability.to_vec()))
+    .and_then(|layout| match baseline.owner {
+        Some(owner) => {
+            let (file, digest) = owner.content_index();
+            layout.with_workspace_index(file, digest)
+        }
+        None => Ok(layout),
+    })
     .map_err(OverlayError::Prepare)?;
     // Mountless host-root stages are served by the native VM, whose VFS owns
     // guest DAC. Opt in before Core imports a potentially read-only host root.
@@ -586,15 +625,12 @@ fn prepare_overlay_record_mountless_inner(
     } else {
         layout
     };
-    pvisor_overlay_core::stage::begin_with_recording(
-        &record.stage_dir.join("preimages"),
-        durability,
-        recording,
-    )
-    .map_err(OverlayError::Prepare)?;
+    start
+        .admit(record, durability, recording)
+        .map_err(OverlayError::Prepare)?;
     // Share backing validation and journal initialization with the host adapter.
     crate::util::persistence_step(run_id, "overlay", "backing_and_journal", || {
-        let open = if preserve_existing {
+        let open = if start == StageStart::ExecutionSnapshot {
             pvisor_overlay_core::OverlayCore::open_existing_for_layout
         } else {
             pvisor_overlay_core::OverlayCore::new_for_layout_with_compact_preimages
@@ -692,12 +728,19 @@ pub fn mount_overlay_record_read_only(
             "mounting a read-only inspection view requires Linux FUSE; use review --diff".into(),
         ));
     }
-    let mut config = OverlayMountConfig::new(
-        lower_dirs.to_vec(),
-        record.upper.upper_dir.clone(),
-        Some(record.upper.work_dir.clone()),
-        mountpoint.to_path_buf(),
+    let view = if needs_projection(record)? {
+        let tmp = tempfile::tempdir_in(&record.stage_dir).map_err(OverlayError::Prepare)?;
+        snapshot_overlay_upper(record, &tmp.path().join("upper"))?;
+        Some(tmp)
+    } else {
+        None
+    };
+    let upper = view.as_ref().map_or_else(
+        || record.upper.upper_dir.clone(),
+        |tmp| tmp.path().join("upper"),
     );
+    let mut config =
+        OverlayMountConfig::new(lower_dirs.to_vec(), upper, None, mountpoint.to_path_buf());
     config.lower_mutability = inspect_lower_mutability(&record.stage_dir, lower_dirs)?;
     config.fsname = format!("pvisor-inspect-{}", record.id);
     config.excluded_paths = record.excluded_paths.clone();
@@ -715,6 +758,7 @@ pub fn mount_overlay_record_read_only(
     let session = OverlayFs::mount(config).map_err(|e| OverlayError::Mount(e.to_string()))?;
     wait_merged_ready(mountpoint, &session)?;
     Ok(ReadOnlyOverlayMount {
+        _view: view,
         session: Some(session),
         mountpoint: mountpoint.to_path_buf(),
     })
@@ -1039,6 +1083,60 @@ mod tests {
     }
 
     #[test]
+    fn launch_intent_never_changes_when_backing_disappears() {
+        let root = tempfile::tempdir().unwrap();
+        let record = new_stage_record(
+            "empty",
+            root.path().join("target"),
+            root.path().join("stage"),
+        );
+        let admit =
+            |start: StageStart| start.admit(&record, Default::default(), Default::default());
+        for start in [StageStart::ExecutionSnapshot, StageStart::WorkspaceFork] {
+            assert!(admit(start).is_err());
+            assert!(!record.stage_dir.exists());
+        }
+        fs::create_dir_all(record.upper.path()).unwrap();
+        assert_eq!(
+            admit(StageStart::Fresh).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        for start in [StageStart::ExecutionSnapshot, StageStart::WorkspaceFork] {
+            let error = admit(start).unwrap_err();
+            assert!(error.to_string().contains("STAGE_INCOMPLETE"), "{error}");
+        }
+        assert!(!record.stage_dir.join("preimages").exists());
+    }
+
+    #[test]
+    fn restore_never_recreates_a_missing_lower_or_consumes_the_seal() {
+        let root = tempfile::tempdir().unwrap();
+        let lower = root.path().join("target");
+        fs::create_dir(&lower).unwrap();
+        let record = new_stage_record("restore", lower.clone(), root.path().join("stage"));
+        let prepare = |start| {
+            prepare_overlay_record_mountless(
+                &record,
+                std::slice::from_ref(&lower),
+                Default::default(),
+                "restore",
+                start,
+                Default::default(),
+                Default::default(),
+            )
+        };
+        let prepared = prepare(StageStart::Fresh).unwrap();
+        complete_overlay_record(&prepared).unwrap();
+        fs::rename(&lower, root.path().join("aside")).unwrap();
+        for start in [StageStart::WorkspaceFork, StageStart::ExecutionSnapshot] {
+            assert!(prepare(start).is_err());
+            assert!(!lower.exists());
+            pvisor_overlay_core::stage::require_sealed(&record.stage_dir.join("preimages"))
+                .unwrap();
+        }
+    }
+
+    #[test]
     fn ephemeral_mountless_completion_and_auto_apply_admission() {
         use pvisor_core::overlay::StageDurability;
         for recording in [
@@ -1063,7 +1161,9 @@ mod tests {
                 prepare_overlay_record_mountless(
                     &record,
                     std::slice::from_ref(&lower),
+                    Default::default(),
                     "ephemeral",
+                    StageStart::Fresh,
                     StageDurability::Ephemeral,
                     recording,
                 )
@@ -1074,7 +1174,9 @@ mod tests {
             let mut prepared = prepare_overlay_record_mountless(
                 &record,
                 &[lower],
+                Default::default(),
                 "ephemeral",
+                StageStart::Fresh,
                 StageDurability::Ephemeral,
                 recording,
             )
@@ -1124,7 +1226,9 @@ mod tests {
         let prepared = prepare_overlay_record_mountless(
             &record,
             &[PathBuf::from("/")],
+            Default::default(),
             "private-root-test",
+            StageStart::Fresh,
             Default::default(),
             Default::default(),
         )
@@ -1148,7 +1252,9 @@ mod tests {
         prepare_overlay_record_mountless(
             &prepared,
             &[PathBuf::from("/")],
+            Default::default(),
             "private-root-reopen",
+            StageStart::WorkspaceFork,
             Default::default(),
             Default::default(),
         )
@@ -1195,7 +1301,9 @@ mod tests {
         let prepared = prepare_overlay_record_mountless(
             &record,
             &[lower],
+            Default::default(),
             "test-run",
+            StageStart::Fresh,
             Default::default(),
             Default::default(),
         )
@@ -1207,7 +1315,9 @@ mod tests {
             prepare_overlay_record_mountless(
                 &prepared,
                 std::slice::from_ref(&prepared.target),
+                Default::default(),
                 "interrupted-reopen",
+                StageStart::WorkspaceFork,
                 Default::default(),
                 Default::default(),
             )
@@ -1217,7 +1327,9 @@ mod tests {
         prepare_overlay_record_mountless(
             &prepared,
             std::slice::from_ref(&prepared.target),
+            Default::default(),
             "test-reopen",
+            StageStart::WorkspaceFork,
             Default::default(),
             Default::default(),
         )
@@ -1228,37 +1340,21 @@ mod tests {
             load_overlay_record(&stage).unwrap().state,
             OverlayState::Active
         );
-        let legacy_stage = tmp.path().join("legacy-stage");
-        let legacy = OverlayRecord {
-            upper: OverlayUpper {
-                upper_dir: legacy_stage.join("upper"),
-                work_dir: legacy_stage.join("work"),
-            },
-            stage_dir: legacy_stage.clone(),
-            merged_dir: legacy_stage.join("merged"),
-            ..record
-        };
-        pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
-            vec![legacy.target.clone()],
-            legacy.upper.upper_dir.clone(),
-            Some(legacy.upper.work_dir.clone()),
-            Vec::new(),
-            Some(legacy_stage.join("preimages")),
-        )
-        .unwrap();
-        prepare_overlay_record_mountless(
-            &legacy,
-            std::slice::from_ref(&legacy.target),
-            "legacy-reopen",
-            Default::default(),
-            Default::default(),
-        )
-        .unwrap();
+        complete_overlay_record(&prepared).unwrap();
+        fs::rename(stage.join("preimages"), tmp.path().join("aside")).unwrap();
         assert!(
-            !legacy_stage
-                .join("preimages/entries/format-v2.json")
-                .exists()
+            prepare_overlay_record_mountless(
+                &prepared,
+                std::slice::from_ref(&prepared.target),
+                Default::default(),
+                "missing-journal",
+                StageStart::WorkspaceFork,
+                Default::default(),
+                Default::default(),
+            )
+            .is_err()
         );
+        assert!(!stage.join("preimages").exists());
     }
 
     #[test]
@@ -1370,6 +1466,7 @@ mod tests {
             std::slice::from_ref(&lower),
             None,
             &[],
+            StageStart::Fresh,
             Default::default(),
             Default::default(),
         )

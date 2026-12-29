@@ -19,6 +19,8 @@ mod device_policy;
 mod entry;
 #[cfg(target_os = "linux")]
 mod fifo;
+#[cfg(any(all(target_os = "linux", feature = "vm"), test))]
+mod guest_control;
 #[cfg(any(target_os = "linux", test))]
 mod inject;
 #[cfg(any(target_os = "linux", test))]

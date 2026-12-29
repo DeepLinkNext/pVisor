@@ -111,6 +111,29 @@ impl Fixture {
         self.bundle["filesystem"]["changed_files"] = json!(paths.len());
     }
 
+    fn seal_changes(&self) {
+        let record = self.record.overlay.as_ref().unwrap();
+        let journal = record.stage_dir.join("preimages");
+        let changes = pvisor_overlay_core::apply::overlay_changes(
+            record,
+            std::slice::from_ref(&record.target),
+        )
+        .unwrap();
+        let core = pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
+            vec![record.target.clone()],
+            self.root.path().join("observations"),
+            None,
+            vec![],
+            Some(journal.clone()),
+        )
+        .unwrap();
+        for change in changes {
+            core.observe_read(&change.relative_path()).unwrap();
+        }
+        drop(core);
+        pvisor_overlay_core::stage::seal(record.upper.path(), &journal).unwrap();
+    }
+
     fn enable_overlay(&mut self) {
         let stage = self.record.stage_dir();
         self.record.overlay = Some(serde_json::from_value(json!({
@@ -269,6 +292,29 @@ fn unsupported_entries_and_partial_outcomes_are_explicit() {
 }
 
 #[test]
+fn vm_review_distinguishes_offline_device_evidence_from_a_request() {
+    let mut fixture = Fixture::new(None, Path::new("/"));
+    fixture.bundle["run"]["executor"] = json!({
+        "name": "vm", "kind": "virtual_machine", "isolation": "virtual_machine"
+    });
+    fixture.bundle["safety"]["host_process"] = json!(false);
+    fixture.bundle["orchestration"] = json!({"pvisor.orchestration.requested_overlaynet": "off"});
+    let details = fixture.review(&["--details"]);
+    assert!(details.contains("network: unknown"), "{details}");
+    assert!(!details.contains("host network"));
+    fixture.bundle["executor_observations"]["origin"] = json!("backend");
+    fixture.bundle["executor_observations"]["enforcement"]["dimensions"] = json!({
+        "network": {"level": "unenforced", "mechanisms": ["vm-no-guest-nic"]}
+    });
+    for args in [&[][..], &["--details"][..]] {
+        let text = fixture.review(args);
+        assert!(text.contains("offline VM (no guest NIC)"), "{text}");
+        assert!(!text.contains("non-bypassable enforcement"));
+    }
+    assert_eq!(fixture.json()["safety"]["network_non_bypassable"], false);
+}
+
+#[test]
 fn root_stage_diff_contains_only_project_content_and_handoff_matches_platform() {
     let mut fixture = Fixture::new(
         Some(Path::new("/pvisor-review-fixture-project")),
@@ -375,6 +421,7 @@ fn apply_json_diff_is_opt_in_scoped_bounded_and_revalidated() {
     fs::write(upper.join("chosen"), "chosen line\n".repeat(30_000)).unwrap();
     fs::write(upper.join("another"), "UNSELECTED\n").unwrap();
     fixture.enable_overlay();
+    fixture.seal_changes();
     let review = fixture.json();
     let args = ["--path=chosen", "--dry-run", "--json"];
     let plain: Value = serde_json::from_str(&fixture.query("apply", &args)).unwrap();
@@ -435,6 +482,7 @@ fn apply_json_diff_is_opt_in_scoped_bounded_and_revalidated() {
 fn compact_review_prioritizes_decisions_and_keeps_evidence_available() {
     let (fixture, _) = Fixture::workspace();
     fs::write(fixture.record.stage_dir().join("upper/report"), "ready\n").unwrap();
+    fixture.seal_changes();
     let summary = fixture.review(&[]);
     assert!(summary.lines().count() <= 20, "{summary}");
     assert!(summary.contains("Added report") && summary.contains("--interactive --reviewed"));
@@ -465,6 +513,8 @@ fn compact_review_prioritizes_decisions_and_keeps_evidence_available() {
         )
         .unwrap();
     }
+    let stage = fixture.record.stage_dir();
+    pvisor_overlay_core::stage::seal(&stage.join("upper"), &stage.join("preimages")).unwrap();
     let summary = fixture.review(&[]);
     assert!(summary.contains("10 project changes") && summary.contains("more project paths"));
     assert_eq!(summary.matches("  Added ").count(), 8);
@@ -660,6 +710,7 @@ fn ordinary_workspace_keeps_all_changes_and_project_diff() {
     let upper = fixture.record.stage_dir().join("upper");
     fs::write(upper.join("result"), "ORDINARY_PROJECT\n").unwrap();
     fixture.enable_overlay();
+    fixture.seal_changes();
     let reviewed = fixture.json();
     assert_eq!(reviewed["handoff"]["counts"]["project"], 1);
     assert_eq!(reviewed["handoff"]["counts"]["environment"], 0);
@@ -694,6 +745,7 @@ fn approval_binds_selection_while_review_covers_the_inventory() {
     for name in ["a", "b"] {
         fs::write(stage.join("upper").join(name), name).unwrap();
     }
+    fixture.seal_changes();
     let review = fixture.json();
     let inventory = review["review_context"]["review_id"].as_str().unwrap();
     let preview = |path| {
@@ -752,6 +804,7 @@ fn project_relative_deletion_requires_exact_confirmation_when_cwd_also_matches()
         fs::write(workspace.join(dir).join("app.py"), dir).unwrap();
         fs::write(stage.join("upper").join(dir).join(".wh.app.py"), "").unwrap();
     }
+    fixture.seal_changes();
     let review = fixture.json();
     let run = |path: &str, flags: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_pvisor"))
@@ -784,7 +837,8 @@ fn project_relative_deletion_requires_exact_confirmation_when_cwd_also_matches()
     );
     assert!(accepted.status.success(), "{accepted:?}");
     assert!(!workspace.join("app.py").exists() && src.join("app.py").exists());
-    assert!(run("src/app.py", &[]).status.success());
+    let second = run("src/app.py", &[]);
+    assert!(second.status.success(), "{second:?}");
     assert!(!src.join("app.py").exists());
 }
 
@@ -831,6 +885,7 @@ fn selected_diff_distinguishes_text_from_skipped_content() {
     fs::write(upper.join("small"), "text\n").unwrap();
     fs::write(upper.join("binary"), b"a\0b").unwrap();
     fs::write(upper.join("large"), vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    fixture.seal_changes();
     fixture.json();
     for (path, skipped) in [("small", 0), ("binary", 1), ("large", 1)] {
         let result = fixture.result("apply", &["--path", path, "--dry-run", "--json-diff"]);
@@ -914,6 +969,7 @@ fn reviewed_batch(delete: bool) {
         fs::write(upper.join("keep"), "keep\n").unwrap();
     }
     fs::write(upper.join("discard"), "not approved\n").unwrap();
+    fixture.seal_changes();
     fixture.save();
     let review = fixture.result("review", &[]);
     let id = review["review_context"]["review_id"].as_str().unwrap();

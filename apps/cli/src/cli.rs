@@ -25,6 +25,17 @@ pub(crate) enum Command {
     /// Check local Host and VM prerequisites without running a workload.
     #[command(long_about = crate::doctor::HELP)]
     Doctor(crate::doctor::Args),
+    /// Try isolation and writeback in a temporary demo. May download the project toolchain.
+    Onboard {
+        /// Use Alpine without detecting a project or preparing an agent image.
+        #[arg(long)]
+        demo: bool,
+    },
+    /// Choose a coding agent.
+    #[command(subcommand)]
+    Agent(crate::agent::Provider),
+    /// Open native Codex in a VM, or give host Codex a staged task.
+    Codex(crate::codex::Args),
     #[command(flatten)]
     Container(docker::DockerCommand),
     /// Manage optional node-local services and serve VM sandboxes.
@@ -32,7 +43,7 @@ pub(crate) enum Command {
     #[command(
         about = args::RUN_COMMAND_ABOUT,
         long_about = args::RUN_COMMAND_LONG_ABOUT,
-        before_help = "Planned for retirement. Existing experiments can keep using spawn. Prefer pvisor run for new workloads."
+        before_help = SPAWN_INTRO
     )]
     Spawn(Box<args::RunArgs>),
     /// Preview or apply selected staged changes.
@@ -62,9 +73,28 @@ pub(crate) enum Command {
     Fork(fork::ForkArgs),
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const SPAWN_INTRO: &str = "Prefer pvisor run for containers. On Apple Silicon, use spawn --vm to review edits in a VM workspace.
+Try this in a fresh empty directory, one command at a time:
+  mkdir agent-demo && cd agent-demo && pwd
+  pvisor spawn --vm --rootfs image=alpine:3.20 --stage ../stage-vm --overlaynet off -- sh -ec 'echo useful > result.txt; echo temporary > scratch.txt'
+  pvisor review ../stage-vm --diff
+  pvisor apply ../stage-vm -i --path result.txt
+Press d to preview. Check the directory and result.txt before y, or quit with q.
+  cat result.txt
+  pvisor drop -i ../stage-vm
+Confirm only if the remaining list contains just scratch.txt. Enter cancels.
+
+Planned for retirement: spawn. Keep --vm here. Plain spawn writes directly to the host.";
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+const SPAWN_INTRO: &str = "Planned for retirement. Existing experiments can keep using spawn. Prefer pvisor run for new workloads.";
+
 #[cfg(target_os = "linux")]
 const ROOT_EXAMPLES: &str = "Examples:
   pvisor doctor
+  pvisor onboard
+  pvisor agent codex
   pvisor run --network none --name edit @host sh -c 'echo hello > hello.txt'
   pvisor review edit --diff
   pvisor apply edit --path hello.txt --dry-run
@@ -77,6 +107,9 @@ Use pvisor help COMMAND for command details.";
 
 #[cfg(not(target_os = "linux"))]
 const ROOT_EXAMPLES: &str = "Examples:
+  pvisor doctor
+  pvisor onboard
+  pvisor agent codex
   pvisor run --rm alpine:3.20 echo hello
   pvisor run -it --rm alpine:3.20 sh
 
@@ -88,12 +121,14 @@ fn root_command_groups(command: &clap::Command) -> String {
     let mut state = Vec::new();
     let mut integrations = Vec::new();
     let mut infrastructure = Vec::new();
+    let mut agents = Vec::new();
     let mut legacy = Vec::new();
     for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
         let group = match sub.get_name() {
             "apply" | "drop" | "review" => &mut changes,
             "checkpoint" | "fork" | "resume" | "status" | "suspend" => &mut state,
             "daemon" | "doctor" => &mut infrastructure,
+            "codex" | "onboard" | "agent" => &mut agents,
             "spawn" => &mut legacy,
             "export" | "help" => &mut docker,
             name if docker::DockerCommand::has_subcommand(name) => &mut docker,
@@ -103,6 +138,7 @@ fn root_command_groups(command: &clap::Command) -> String {
     }
     let groups = [
         ("Docker-compatible Commands", docker),
+        ("Coding agents", agents),
         ("Core changes", changes),
         ("State management", state),
         ("Optional integrations", integrations),
@@ -120,11 +156,13 @@ fn root_command_groups(command: &clap::Command) -> String {
          @root stages writes but can read host files, including credentials."
     } else if cfg!(target_os = "linux") {
         "Use run IMAGE for a VM, or run @host to stage edits without a VM."
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "Use run IMAGE to start a container in a VM. For a staged VM workspace, see pvisor help spawn."
     } else {
         "Use run IMAGE to start a container in a VM."
     };
     format!(
-        "{launch}\nUse ps -a to find a container by name or ID, including after exit.\nBy default, spawn runs on the host and writes directly to the workspace.\n\n{groups}"
+        "Get started:\n  pvisor onboard\n  pvisor agent codex\n  pvisor codex \"Fix the failing tests\"\n\n{launch}\nUse ps -a to find a container by name or ID, including after exit.\nBy default, spawn runs on the host and writes directly to the workspace.\n\n{groups}"
     )
 }
 
@@ -168,59 +206,64 @@ fn reject_retired_command(args: &[OsString]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn implicit_spawn(args: &[OsString], command: &clap::Command) -> bool {
-    let Some(first) = args.first() else {
-        return false;
-    };
-    if !first.to_str().is_some_and(|arg| arg.starts_with('-')) {
-        return false;
-    }
-    // Ask spawn's parser about the prefix, without interpreting a positional
-    // Docker command or an unknown subcommand as an executable.
-    let prefix = crate::help::options(args);
-    command.find_subcommand("spawn").is_some_and(|spawn| {
-        spawn
-            .clone()
-            .try_get_matches_from(
-                std::iter::once(OsString::from("spawn")).chain(prefix.iter().cloned()),
-            )
-            .is_ok_and(|matches| {
-                !matches.contains_id("command")
-                    && (prefix.len() < args.len()
-                        || matches.contains_id("config")
-                        || matches.contains_id("spec"))
-            })
-    })
-}
-
-fn normalize_builtin(args: &mut Vec<OsString>, command: &clap::Command) {
+fn normalize_builtin(
+    args: &mut Vec<OsString>,
+    command: &mut clap::Command,
+) -> Option<clap::ArgMatches> {
     if args.get(1).is_some_and(|arg| arg == "--") {
         // Keep everything after the separator literal, including target-like names.
         args[1] = HOST_ROOT_SELECTOR.into();
         args.insert(1, "run".into());
-    } else if implicit_spawn(&args[1..], command) {
-        args.insert(1, "spawn".into());
+        return None;
     }
+    let first = args.get(1)?.to_str()?;
+    if !first.starts_with('-') || matches!(first, "-h" | "--help" | "-V" | "--version") {
+        return None;
+    }
+
+    // An implicit spawn may only consume a workload after the explicit separator.
+    args.insert(1, "spawn".into());
+    let matches = command
+        .try_get_matches_from_mut(args.iter())
+        .ok()
+        .filter(|root| {
+            let Some(spawn) = root.subcommand_matches("spawn") else {
+                return false;
+            };
+            let separator = args.iter().position(|arg| arg == "--");
+            let workload = separator.map_or(&[][..], |i| &args[i + 1..]);
+            (separator.is_some() || spawn.contains_id("config") || spawn.contains_id("spec"))
+                && spawn
+                    .get_raw("command")
+                    .into_iter()
+                    .flatten()
+                    .eq(workload.iter().map(OsString::as_os_str))
+        });
+    if matches.is_none() {
+        args.remove(1);
+    }
+    matches
 }
 
 #[cfg(test)]
 pub(crate) fn normalize_command(mut args: Vec<OsString>, command: &clap::Command) -> Vec<OsString> {
-    normalize_builtin(&mut args, command);
+    normalize_builtin(&mut args, &mut command.clone());
     args
 }
 
 pub(crate) fn main() -> anyhow::Result<()> {
     let startup_entry = (std::env::var("PVISOR_STARTUP_PROFILE").as_deref() == Ok("1"))
         .then(std::time::Instant::now);
-    if pvisor::docker::internal_if_requested()? {
+    let mut args: Vec<_> = std::env::args_os().collect();
+    if pvisor::docker::internal_if_requested(&args)? {
         return Ok(());
     }
-    if host::owner::internal_if_requested()? {
+    if host::owner::internal_if_requested(&args)? {
         return Ok(());
     }
     pvisor::diagnostics::init_inherited();
     unix::init_output();
-    match pvisor::sandbox::run_internal_if_requested() {
+    match pvisor::sandbox::run_internal_if_requested(&args) {
         Ok(true) => return Ok(()),
         Ok(false) => {}
         Err(error) => {
@@ -232,7 +275,6 @@ pub(crate) fn main() -> anyhow::Result<()> {
     if pvisor::run_krun_internal_if_requested()? {
         return Ok(());
     }
-    let mut args: Vec<_> = std::env::args_os().collect();
     let core = Cli::command();
     if args.len() <= 1 {
         root_command(core)?.print_help()?;
@@ -246,12 +288,13 @@ pub(crate) fn main() -> anyhow::Result<()> {
     crate::help::normalize(&core, &mut args);
     companions::dispatch_if_installed(&args[1..])?;
 
-    normalize_builtin(&mut args, &core);
-    let invocation = &args[1..];
-    let mut command = parser_for(core, invocation)?;
-    let matches = match command.try_get_matches_from_mut(args.iter()) {
-        Ok(matches) => matches,
-        Err(error) => return report_parse_error(error, invocation),
+    let mut command = parser_for(core, &args[1..])?;
+    let matches = match normalize_builtin(&mut args, &mut command) {
+        Some(matches) => matches,
+        None => match command.try_get_matches_from_mut(args.iter()) {
+            Ok(matches) => matches,
+            Err(error) => return report_parse_error(error, &args[1..]),
+        },
     };
     let parsed = Cli::from_arg_matches(&matches)?;
     if let Command::Spawn(run) = &parsed.command {
@@ -353,6 +396,22 @@ fn dispatch(Cli { command }: Cli, startup_entry: Option<std::time::Instant>) -> 
         return Ok(());
     }
     let request = match command {
+        Command::Agent(provider) => return crate::agent::launch(provider),
+        Command::Codex(args) if args.interactive() => {
+            return crate::agent::launch(crate::agent::Provider::Codex { args: Vec::new() });
+        }
+        Command::Codex(args) => {
+            finish(crate::codex::run(args)?);
+            return Ok(());
+        }
+        Command::Onboard { demo } => {
+            let profile = if demo {
+                None
+            } else {
+                crate::codex::project_image()?
+            };
+            return crate::doctor::onboard(profile);
+        }
         Command::Doctor(args) => return crate::doctor::print(args),
         Command::Daemon(args) => return crate::daemon::dispatch(*args),
         Command::Container(command) => {
@@ -393,6 +452,18 @@ fn finish(code: i32) {
 #[cfg(test)]
 mod parser_tests {
     use super::*;
+
+    #[test]
+    fn private_dispatch_only_inspects_the_first_argument() {
+        use std::ffi::OsString;
+        let marker = "--pvisor-internal-docker-vm";
+        let args = ["pvisor", "run", "alpine", marker, "__pvisor-sandbox-exec"].map(OsString::from);
+        assert!(!pvisor::docker::internal_if_requested(&args).unwrap());
+        assert!(!pvisor::sandbox::run_internal_if_requested(&args).unwrap());
+        let malformed = ["pvisor", marker].map(OsString::from);
+        assert!(pvisor::docker::internal_if_requested(&malformed).is_err());
+    }
+
     #[test]
     fn help_normalization_stops_at_the_workload_boundary() {
         let command = Cli::command();
@@ -407,6 +478,70 @@ mod parser_tests {
             let original = args.clone();
             crate::help::normalize(&command, &mut args);
             assert_eq!(args, original);
+        }
+    }
+
+    #[test]
+    fn only_bare_codex_launches_the_native_session() {
+        for input in [
+            "",
+            "task",
+            "--review",
+            "--resume",
+            "--history",
+            "--image alpine task",
+        ] {
+            let cli = Cli::try_parse_from(
+                ["pvisor", "codex"]
+                    .into_iter()
+                    .chain(input.split_whitespace()),
+            )
+            .unwrap();
+            let Command::Codex(args) = cli.command else {
+                panic!("expected codex")
+            };
+            assert_eq!(args.interactive(), input.is_empty(), "{input}");
+        }
+        for input in ["--image alpine", "task --review", "--history --resume"] {
+            assert!(
+                Cli::try_parse_from(
+                    ["pvisor", "codex"]
+                        .into_iter()
+                        .chain(input.split_whitespace())
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn onboarding_and_agent_entry_points() {
+        assert!(Cli::try_parse_from(["pvisor", "hello"]).is_err());
+        for args in [
+            "onboard",
+            "onboard --demo",
+            "agent codex task",
+            "agent codex",
+            "agent codex login --device-auth",
+            "agent codex resume --last",
+            "codex --history",
+        ] {
+            Cli::try_parse_from(std::iter::once("pvisor").chain(args.split_whitespace())).unwrap();
+        }
+        for args in [
+            "agent",
+            "agent task",
+            "agent unknown task",
+            "agent --review",
+            "agent --resume",
+            "agent --history",
+            "agent --image alpine codex task",
+        ] {
+            assert!(
+                Cli::try_parse_from(std::iter::once("pvisor").chain(args.split_whitespace()))
+                    .is_err(),
+                "{args}"
+            );
         }
     }
 
@@ -558,6 +693,34 @@ mod parser_tests {
             ));
         }
     }
+    #[test]
+    fn implicit_spawn_reuses_literal_workload_and_explicit_spec_conflicts() {
+        let mut command = Cli::command();
+        let mut args = ["pvisor", "--spec", "run.json", "--", "run", "--", "--help"]
+            .map(OsString::from)
+            .to_vec();
+        let matches = normalize_builtin(&mut args, &mut command).unwrap();
+        let Command::Spawn(run) = Cli::from_arg_matches(&matches).unwrap().command else {
+            panic!()
+        };
+        assert!(
+            run.validate_spec_options(&command, &matches)
+                .unwrap_err()
+                .to_string()
+                .contains("a command")
+        );
+        assert_eq!(
+            matches
+                .subcommand_matches("spawn")
+                .unwrap()
+                .get_many::<String>("command")
+                .unwrap()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["run", "--", "--help"]
+        );
+    }
+
     #[test]
     fn root_session_options_require_a_boundary_or_file_backed_invocation() {
         for args in [

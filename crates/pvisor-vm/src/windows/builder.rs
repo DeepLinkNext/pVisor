@@ -33,8 +33,9 @@ fn unsupported(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, message)
 }
 impl Builder {
-    pub(crate) fn new(cpus: u8, memory_mib: u32) -> io::Result<Self> {
-        crate::experimental_kernel::selection()?;
+    pub(crate) fn new(config: crate::api::VmConfig) -> io::Result<Self> {
+        let crate::api::VmShape { cpus, memory_mib } = config.shape;
+        crate::experimental_kernel::validate(config.kernel)?;
         if cfg!(any(
             feature = "tee",
             feature = "aws-nitro",
@@ -292,13 +293,13 @@ impl Builder {
         on_ready: impl FnOnce(VmmHandle) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.resources.kernel_bundle.is_none() {
-            let bundle = if let Some(image) = crate::firmware::embedded_kernel() {
+            let bundle = if let Some(image) = crate::firmware::embedded_kernel(false) {
                 self.kernel
                     .embedded(&image.bytes, image.guest_address, image.entry_address)?
             } else {
                 let path = match &self.firmware {
                     Some(path) => path.clone(),
-                    None => crate::firmware_store::resolve(None)?,
+                    None => crate::firmware_store::resolve_linux(None)?,
                 };
                 self.kernel.load(&path)?
             };

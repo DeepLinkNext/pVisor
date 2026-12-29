@@ -1,5 +1,5 @@
 ---
-description: 在同一台 VM 内运行命令，检查容器退出状态，再用 Linux 暂存挂载审查 Agent 的改动。
+description: 在 Apple Silicon Mac 和 Linux 上运行 Alpine，审查 Agent 提出的两个改动，只写回一个文件。
 ---
 
 <a id="_1"></a>
@@ -14,11 +14,69 @@ description: 在同一台 VM 内运行命令，检查容器退出状态，再用
 
 # 管理容器与审查改动 {#local-workflow}
 
-先运行一个不挂载项目的容器，再给工具挂载项目目录，决定哪些文件值得保留。两个练习都不需要模型账号。
+已经看到 `hello` 并登录了 Codex？用当前源码[让 Codex 在 VM 里修复测试](../guides/agents/codex.md#codex-vm)，审查代码和更新说明，只把代码写回。
 
-- [用 Alpine 镜像在同一台 VM 里运行多条命令](#docker-style)。
-- [用同一个镜像审查 Linux 项目挂载中的改动](#docker-stage)。
-- Linux 有 FUSE 但没有 VM 时，[运行本机工具](#agent-style)。也可以[不启动任务，预览审批](../guides/ci.md#approval)。
+没有模型账号也可以试。下面用同一个 Alpine 镜像，让 Shell 创建结果和临时文件。选择你的平台，只把结果写回项目。
+
+- [Apple Silicon Mac 上挑选文件](#macos-stage)
+- [Linux KVM 上挑选文件](#docker-stage)
+- [在同一台 VM 里继续运行命令](#docker-style)
+- Linux 有 FUSE 但没有 VM 时，[使用本机工具](#agent-style)。也可以[不启动任务预览审批](../guides/ci.md#approval)。
+
+## 在 Mac 上只保留一个文件 {#macos-stage}
+
+已登录 Codex 的用户可以直接[让 Codex 修复测试并选择写回](../guides/agents/codex.md#codex-vm)。以下步骤只需要 Alpine。
+
+请使用运行 `hello` 的同一个 CLI。需要支持 `review --files` 和 `drop -i` 的[当前构建](installation.md#verify-installation)。Mac 的镜像容器不支持 `:stage`，这里使用 [VM 工作区](../guides/executors/vm.md)。
+
+在一个新建的空目录里，用交互式终端分段执行。记下 `pwd` 输出的项目路径。遇到错误或结果不符就停止。
+
+```bash
+mkdir agent-demo && cd agent-demo && pwd
+```
+
+让 Shell 代替 Agent 写两个文件。`--vm` 让命令在 Linux 虚拟机中执行，`--stage` 把候选改动留在项目外。请保留 `--vm`，普通 `spawn` 默认直接写宿主。
+
+```bash
+pvisor spawn --vm --rootfs image=alpine:3.20 \
+  --stage ../stage-vm --overlaynet off -- \
+  sh -ec 'echo useful > result.txt; echo temporary > scratch.txt'
+```
+
+确认 `ls` 没有输出，差异里有 `result.txt` 和 `scratch.txt` 两项新增。
+
+```bash
+ls -A
+pvisor review ../stage-vm --diff
+```
+
+停止其他写入，打开选择器，只预选结果文件。
+
+```bash
+pvisor apply ../stage-vm -i --path result.txt
+```
+
+按 `d` 预览。确认目标与刚才的 `pwd` 一致，且只新增内容为 `useful` 的 `result.txt`，再按 `y`。否则按 `q` 退出。
+
+```bash
+cat result.txt
+pvisor review ../stage-vm --files
+```
+
+应看到 `useful` 和唯一剩余的 `scratch.txt`。继续前核对丢弃清单，只有这一项时才输入 `y` 回车。直接回车可取消。
+
+```bash
+pvisor drop -i ../stage-vm
+```
+
+确认项目只剩 `result.txt`。写回历史应显示 `1 committed, 0 pending`。
+
+```bash
+ls -A
+pvisor review ../stage-vm --history
+```
+
+`../stage-vm` 保留任务记录。这里用路径审查原生任务，无需 `pvisor rm`。`drop` 无法撤销已写回的内容或外部操作。
 
 ## 容器命令 {#docker-style}
 
@@ -118,7 +176,7 @@ pvisor rm edit && ls -A stage-demo
 
 ### 开始前 {#before-you-start}
 
-本演示需要 Linux x86_64、FUSE 和 user namespace。请先完成 [Host 暂存准备](installation.md#local-prerequisites)。Apple Silicon macOS 上请改用 [VM 工作区](../guides/executors/vm.md)。
+本演示需要 Linux x86_64、FUSE 和 user namespace。请先完成 [Host 暂存准备](installation.md#local-prerequisites)。Apple Silicon macOS 上请改用 [VM 工作区](#macos-stage)。
 
 使用交互式终端（标准输入和输出均连接终端），全程使用同一个 CLI。
 启动前先检查 Host 条件：

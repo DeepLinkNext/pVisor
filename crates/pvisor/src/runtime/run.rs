@@ -617,11 +617,8 @@ impl PVisor {
                 "ExecutionContext network policy requires a configured network driver".into(),
             ));
         }
-        let mut network = self.runtime.resolve_network_config(&spec);
-        spec.capabilities.network = spec
-            .policies
-            .network(pvisor_core::network::network_capability(&network));
-        network.capability = Some(spec.capabilities.network.clone());
+        let (network, capability) = self.runtime.effective_network(&spec);
+        spec.capabilities.network = capability;
         let network_policy =
             pvisor_core::NetworkPolicy::compile(&network).map_err(PVisorError::Prepare)?;
         // Runtime preparation supplies this capability from the bound listener.
@@ -1030,6 +1027,10 @@ mod tests {
         );
         drop(attachments);
         assert!(stage.join("workspace-baseline.json").is_file());
+        let workspace = stage.join("preimages");
+        assert!(workspace.join("workspace-v1").is_file());
+        assert!(!workspace.join("log-v2").exists());
+        assert!(!workspace.join("entries").exists());
         let owner = resolved.preparation.workspace_base.as_ref().unwrap();
         owner
             .check_handoff(
@@ -1070,7 +1071,9 @@ mod tests {
             "{:?}",
             teardown.error_message()
         );
-        pvisor_overlay_core::stage::require_sealed(&stage.join("preimages")).unwrap();
+        pvisor_overlay_core::stage::require_sealed(&workspace).unwrap();
+        assert!(!workspace.join("sealed-v1").exists());
+        assert!(!workspace.join("baseline-v1").exists());
         store.collect_abandoned().unwrap();
         assert!(store.open_base(&reference).is_err());
     }
@@ -1137,6 +1140,10 @@ mod tests {
             .build();
         let mut spec = RunSpec::process("network-preparation", "agent", "true");
         spec.capabilities.network = NetworkCapability::Deny;
+        assert_eq!(
+            runtime.plan_for(&spec).env["PVISOR_NETWORK_POLICY"],
+            "ambient"
+        );
         spec.policies.session.network = Some(NetworkPolicyLayer {
             default_action: Some(NetworkDefaultAction::Allow),
             deny: vec![NetworkAccessRule {
@@ -1148,6 +1155,10 @@ mod tests {
             ..Default::default()
         });
         let expected = spec.policies.network(NetworkCapability::Ambient);
+        assert_eq!(
+            runtime.plan_for(&spec).env["PVISOR_NETWORK_POLICY"],
+            "scoped"
+        );
         let resolved = runtime.resolve_run(spec).unwrap();
         assert_eq!(resolved.spec.capabilities.network, expected);
         assert_eq!(

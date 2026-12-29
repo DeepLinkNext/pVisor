@@ -46,6 +46,17 @@ pvisor run --rm --network none alpine:3.20 echo hello
 
 你应该能看到 `hello`。`--network none` 只关闭客户机的网络，首次运行时宿主仍要下载 Alpine。命令退出后，`--rm` 删除容器，保留镜像缓存。
 
+**已登录 Codex？** 用当前源码[让 Codex 在 VM 里修复失败测试](docs/src/zh/guides/agents/codex.md#codex-vm)。审查代码和更新说明，只把代码写回。
+
+```bash
+pvisor codex "修复失败的测试"
+```
+
+**没有模型账号？** 用 Alpine 里的 Shell 生成一份结果和一份临时文件，预览后只接收结果。
+
+- [Apple Silicon Mac 上用 VM 工作区挑选文件](docs/src/zh/start/first-run.md#macos-stage)
+- [Linux KVM 上用容器暂存挂载挑选文件](#审查容器中的文件改动linux-预览)
+
 ### 在同一台虚拟机中继续执行命令
 
 选择一个未占用的容器名，在同一个终端执行：
@@ -72,6 +83,8 @@ pVisor 支持[一部分 Docker CLI 命令](apps/cli/README.md#docker-command-pro
 | `./project:/work:ro` | 容器不能通过该挂载写入。 |
 | `./project:/work:rw` | 改动立即写入宿主目录。 |
 | `./project:/work:stage` | 改动先暂存，确认接收后才写回。仅限 Linux。 |
+
+在 Apple Silicon Mac 上，[用 `spawn --vm` 暂存当前目录](docs/src/zh/start/first-run.md#macos-stage)。用 `--stage` 指定项目外的暂存区，再用同一路径执行 `review`、`apply -i` 和 `drop -i`。请保留 `--vm`，普通 `spawn` 默认直接写宿主。
 
 <a id="linux-预览宿主工具与容器暂存挂载"></a>
 <a id="审查容器中的文件改动linux-预览"></a>
@@ -170,7 +183,7 @@ pvisor drop -i edit-demo && pvisor rm edit-demo
 <details>
 <summary>没有虚拟机或 FUSE？不启动任务也能预览审批流程</summary>
 
-准备好已构建的 Unix CLI、Python 3.10+ 和 `diff`，在源码仓库根目录执行：
+准备好已构建的 Unix CLI、Cargo、已缓存的 Rust 依赖、Python 3.10+ 和 `diff`，在源码仓库根目录执行：
 
 ```bash
 python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor

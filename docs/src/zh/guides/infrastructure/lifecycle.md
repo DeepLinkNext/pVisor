@@ -59,7 +59,7 @@ PY
 pvisor spawn --executor vm --rootfs "$ROOTFS" \
   --overlaynet off --memory 256MiB --cpu 1 --timeout 5m \
   --vm-ram-backing "$PWD/../guest.ram" \
-  --stage ../stage --mount "$PWD:stage" \
+  --stage ../stage --mount "${PWD}:stage" \
   -- /usr/local/bin/python3 -u task.py
 ```
 

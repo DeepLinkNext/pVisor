@@ -28,6 +28,22 @@ test("execution defaults to VM-first without Host fallback; invalid operator val
   assert.throws(() => executionPolicy("auto", "false", "relative"));
 });
 
+test("only explicit image references select an image VM, without a host path lookup", async (t) => {
+  const context = { ...await fixture(t), binary: "/pvisor", execute: transport(capability()) };
+  for (const image of ["python:3.12-alpine", "registry.example:5000/team/python:3.12", `alpine@sha256:${"a".repeat(64)}`]) {
+    const rootfs = `image=${image}`;
+    const ready = await selectExecution(executionPolicy("vm", "false", rootfs), context);
+    assert.equal(ready.selected, "vm");
+    assert.equal(ready.rootfs, rootfs);
+    assert.equal(ready.fallback, false);
+    assert.equal(ready.virtualization.boot_verified, false);
+  }
+  for (const invalid of ["image=", "image=/", "image=../host", "image=foo/../host", "image=foo:",
+    "image=--unsafe", "image=alpine --stage", "image=foo\n", "image=user:secret@registry/agent"]) {
+    assert.throws(() => executionPolicy("auto", "true", invalid), /VM_ROOTFS/);
+  }
+});
+
 test("VM selection requires both current-process virtualization and an explicit rootfs", async (t) => {
   const f = await fixture(t);
   const context = { ...f, binary: "/pvisor", execute: transport(capability()) };

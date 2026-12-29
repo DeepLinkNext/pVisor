@@ -70,6 +70,9 @@ pub(crate) struct InspectArgs {
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SelectArgs {
+    #[arg(long, hide = true)]
+    #[serde(default)]
+    pub(crate) no_hints: bool,
     #[arg(skip)]
     #[serde(skip)]
     pub release: Option<(String, String)>,
@@ -102,6 +105,7 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
         return crate::session::review::review(
             context,
             crate::session::review::ReviewArgs {
+                no_hints: false,
                 container: None,
                 selector: args.selector,
                 output_dir: args.output_dir,
@@ -575,7 +579,7 @@ pub(crate) fn drop_overlay(context: &ServiceContext<'_>, args: SelectArgs) -> an
     );
     let request = DropRequest {
         session: pvisor::session_service::SessionSelection {
-            selector: Some(args.selector),
+            selector: Some(args.selector.clone()),
             storage: args.output_dir,
         },
     };
@@ -599,15 +603,26 @@ pub(crate) fn drop_overlay(context: &ServiceContext<'_>, args: SelectArgs) -> an
             })
         );
     } else if args.release.is_none() {
-        render_drop(response, args.container.as_ref());
+        render_drop(
+            response,
+            args.container.as_ref(),
+            &args.selector,
+            args.no_hints,
+        );
     }
     Ok(())
 }
 fn render_drop(
     response: pvisor::session_service::MutationResponse,
     container: Option<&super::stage_source::ContainerHint>,
+    selector: &Path,
+    no_hints: bool,
 ) {
     use pvisor::session_service::MutationOutcome;
+    if no_hints {
+        println!("Remaining proposals discarded. Applied files are unchanged.");
+        return;
+    }
     match response.outcome {
         MutationOutcome::AlreadyDropped => println!(
             "remaining staged changes already dropped for {}",
@@ -625,9 +640,14 @@ fn render_drop(
             "Already applied files remain. To release the name: pvisor rm {}",
             hint.argument
         );
-    } else {
+    } else if container.is_some() {
         println!(
             "Already applied files remain. To reuse a container name, check pvisor ps -a --no-trunc and run pvisor rm ID after resolving all mounts."
+        );
+    } else {
+        println!(
+            "Already applied files remain. Check writeback history: pvisor review {} --history",
+            crate::terminal::shell::quote_path(selector)
         );
     }
 }

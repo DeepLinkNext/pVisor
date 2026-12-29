@@ -64,6 +64,25 @@ fn doctor_reports_local_evidence_without_creating_a_store_or_task() {
     let text = invoke(&["doctor"]);
     assert!(text.status.success());
     let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.find("VM (").unwrap() < text.find("@host:").unwrap(),
+        "{text}"
+    );
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        assert!(text.contains("pvisor help spawn"), "{text}");
+        assert!(!text.contains("fuse: unsupported"), "{text}");
+        let help = invoke(&["help", "spawn"]);
+        assert!(help.status.success());
+        let help = String::from_utf8(help.stdout).unwrap();
+        for step in [
+            "spawn --vm --rootfs image=alpine:3.20 --stage ../stage-vm --overlaynet off",
+            "review ../stage-vm --diff",
+            "apply ../stage-vm -i --path result.txt",
+            "drop -i ../stage-vm",
+        ] {
+            assert!(help.contains(step), "{help}");
+        }
+    }
     for label in [
         "CLI: ",
         "Local prerequisites only",
@@ -764,6 +783,8 @@ fn help_exposes_aliases_examples_and_sorted_long_options() {
         invoke(&["container", "run", "--help"])
     );
     let help = invoke(&["run", "--help"]);
+    assert!(help.find("Usage:").unwrap() < help.find("live host root").unwrap());
+    assert!(help.contains(":stage requires Linux"));
     assert!(help.contains("[aliases: --net]"));
     let options: Vec<_> = help
         .split_once("\nOptions:\n")

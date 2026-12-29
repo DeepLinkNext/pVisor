@@ -1109,7 +1109,7 @@ fn run_claude(
         log_bytes_limit: None,
     })
     .map_err(|error| ReplayError::new(ReplayErrorKind::Continuation, error.message))?;
-    let process_error = if output.timed_out
+    let process_error = if output.stop.interrupted()
         || (!output.status.success()
             && !expected_claude_max_turn_exit(&output.stdout_tail, remaining_turns))
     {
@@ -1595,10 +1595,10 @@ fn run_bash(
         content
             .push_str("\n[output truncated by pvisor replay; full output is in the process log]");
     }
-    if output.background_cleanup && !output.timed_out {
+    if output.background_cleanup && !output.stop.interrupted() {
         content.push_str("\n[background descendants were terminated after the command exited]");
     }
-    if output.timed_out {
+    if output.stop.interrupted() {
         content = format!(
             "Command timed out after {} ms\n{}",
             timeout.as_millis(),
@@ -1609,8 +1609,8 @@ fn run_bash(
     }
     Ok((
         content,
-        output.timed_out || output.background_cleanup || !output.status.success(),
-        if output.timed_out {
+        output.stop.interrupted() || output.background_cleanup || !output.status.success(),
+        if output.stop.interrupted() {
             Some(124)
         } else {
             output.status.code()

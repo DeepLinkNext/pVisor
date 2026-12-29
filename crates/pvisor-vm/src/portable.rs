@@ -9,82 +9,6 @@ use std::{
     time::Duration,
 };
 
-impl RuntimeSupport for VmPlatform {
-    fn init_logging(filter: &str) {
-        let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter))
-            .format_timestamp_micros()
-            .try_init();
-    }
-    fn capabilities() -> Capabilities {
-        capabilities()
-    }
-    fn embedded_kernel() -> Option<KernelImage> {
-        crate::firmware::embedded_kernel()
-    }
-    fn firmware_name() -> &'static str {
-        crate::firmware_store::firmware_name()
-    }
-
-    fn bundled_firmware_directory() -> Option<PathBuf> {
-        crate::firmware_store::bundled_directory()
-    }
-    fn resolve_firmware_path(directory: Option<&Path>) -> io::Result<PathBuf> {
-        crate::firmware_store::resolve(directory)
-    }
-
-    fn cold_ram_activity() -> ColdRamActivity {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            crate::cold_ram::activity()
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            crate::cold_ram_linux::activity()
-        }
-        #[cfg(not(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        )))]
-        {
-            ColdRamActivity::default()
-        }
-    }
-}
-fn capabilities() -> Capabilities {
-    Capabilities {
-        architecture: {
-            #[cfg(target_arch = "aarch64")]
-            {
-                Architecture::Aarch64
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                Architecture::X86_64
-            }
-            #[cfg(target_arch = "riscv64")]
-            {
-                Architecture::Riscv64
-            }
-        },
-        hypervisor: {
-            #[cfg(target_os = "macos")]
-            {
-                Hypervisor::Hvf
-            }
-            #[cfg(target_os = "linux")]
-            {
-                Hypervisor::Kvm
-            }
-        },
-        machine_snapshot: cfg!(any(
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "linux", target_arch = "x86_64")
-        )) && !cfg!(any(feature = "tee", feature = "aws-nitro")),
-        cold_ram_faults: cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            || (cfg!(all(target_os = "linux", target_arch = "x86_64"))
-                && !cfg!(any(feature = "tee", feature = "aws-nitro"))),
-    }
-}
 #[cfg(all(test, target_os = "linux"))]
 mod cold_ram_tests {
     use super::*;
@@ -287,7 +211,9 @@ impl VmConfiguration for VmBuilder {
             .guest_idle_handoff_with_policy(disable_proactive_compaction, offload_minimum)
     }
     fn from_config(config: VmConfig) -> io::Result<Self> {
-        Self::new(config.cpus, config.memory_mib)
+        Ok(Self {
+            inner: crate::builder::Builder::new(config)?,
+        })
     }
     fn from_restore(config: VmConfig, restore: MachineRestore) -> io::Result<Self> {
         let mut builder = Self::from_config(config)?;
@@ -295,8 +221,9 @@ impl VmConfiguration for VmBuilder {
         Ok(builder)
     }
     fn new(cpus: u8, memory_mib: u32) -> io::Result<Self> {
-        Ok(Self {
-            inner: crate::builder::Builder::new(cpus, memory_mib)?,
+        Self::from_config(VmConfig {
+            shape: VmShape { cpus, memory_mib },
+            kernel: GuestKernel::selected()?,
         })
     }
     fn set_firmware_path(&mut self, path: PathBuf) -> io::Result<()> {
@@ -523,7 +450,7 @@ impl VmConfiguration for VmBuilder {
         }
     }
     fn snapshot_profile(&mut self) -> io::Result<()> {
-        if !capabilities().machine_snapshot {
+        if !VmPlatform::capabilities().machine_snapshot {
             return Err(unsupported("machine snapshot"));
         }
         #[cfg(any(
@@ -739,9 +666,8 @@ impl SnapshotCapture for FrozenMachine<'_> {
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
-            let (state, extents) = crate::devices::virtio::within_live_fork(|| {
-                self.inner.capture_branch_state(file)
-            })?;
+            let (state, extents) =
+                crate::devices::virtio::within_live_fork(|| self.inner.capture_branch_state(file))?;
             Ok((
                 MachineSnapshot {
                     state: serde_json::to_value(state).map_err(|e| e.to_string())?,

@@ -319,8 +319,13 @@ no-replace publication keeps partial objects invisible; live writer leases and
 the shared store gate still exclude deletion and garbage collection. Readers
 continue to pin the store against destructive operations until released.
 Completion and Bundle reads reject symlinks/nonregular files and are capped at
-64 MiB each. Very large captured results or file inventories can exceed this bound
-and fail finalization while retaining the stage.
+64 MiB each. Writers check the encoded JSON size against the same bound
+before replacing either file. When captured output makes a Run Bundle too
+large, finalization moves nonempty streams to owner-only stage files. The
+Bundle and receipt mark those inline streams truncated and list the captured
+bytes as `stdout` or `stderr` artifacts with stage-relative URIs and BLAKE3
+digests. An oversized inventory can still fail finalization after execution.
+The stage is retained.
 Readers reserve the bounded size reported by the opened file to avoid repeated
 small reads and buffer growth. That size is only an allocation hint; a bounded
 read and final length check still reject growth beyond the limit.
@@ -572,6 +577,11 @@ resource teardown to finish before forced exit and Session completion publicatio
 
 Host staging, mounted inspection and Host lazy image mounts require Linux FUSE.
 On macOS use a VM workspace with virtio-fs; Seatbelt alone does not stage writes.
+The VM runner uses nonblocking console I/O. The executor restores the blocking
+mode of inherited streams when the runner exits, including failed starts.
+For configured VM tasks, `pvisor.orchestration.requested_overlaynet` records
+the requested mode. A backend receipt can separately record `vm-no-guest-nic`
+in network observations. This does not assert network policy enforcement.
 VM images use direct lazy attachments. Local macOS snapshot restore reads and
 validates RAM into a private temporary file before mapping it, so budget disk
 space for the logical RAM size. External FUSE pager requests are unsupported.
@@ -1320,6 +1330,11 @@ The owner keeps the host network backend and passes a socket to the VMM.
 Lazy remote image reads use a separate host bridge. On macOS the launcher
 does not provide Linux namespace or Landlock isolation.
 
+The launch profile separates image-only shared kernel backing and staged
+roots from workspace firmware, signals, idle policy and control readiness.
+Both profiles use the same sandbox and device assembly. Inherited endpoints
+are claimed once before boot and marked close-on-exec.
+
 The launcher does not own restart decisions or completion. Image containers
 still use generation receipts, not native Session Run Bundles. After owner
 death `inspect` can report exit 137 without a receipt; `wait` then reports
@@ -1332,6 +1347,8 @@ a name and the existing Session ID to its root; it owns no lifecycle state.
 `ContainerAdmission` reserves the identity before launch and publishes it
 after Session registration. Image admission, Compose replacement and live fork
 check the same names under the catalog and staged directory locks, in that order.
+Image container names and full IDs share a namespace. Admission rejects
+collisions with an existing identity or another member of the same batch.
 Full IDs take precedence over names, then ID prefixes. Multiple matches at
 the same winning priority are an error. Ordinary `spawn` labels, workspace
 aliases and paths are not container identities.
@@ -1447,6 +1464,10 @@ fast exit to a later retry. These receipts currently have no automatic GC.
 control while live, or through the stopped merged OverlayCore while holding
 the catalog fence. Copies never start a workload, run a host shell or depend on
 image tools. Existing backing ownership models are reopened, never converted.
+Stopped copies bind sparse image files on first use. Reads stream the merged
+view into the spool. Replacing a file validates its index before truncation
+and discards its inherited bytes without filling them. Unrelated deltas stay
+sparse. Native rootfs export still requires a complete upper.
 Host traversal uses pinned parent descriptors and no-follow opens; stopped
 mount-target traversal, staged containers, symlink/special-file endpoints,
 archive streams and ownership/xattr/time preservation are explicitly unsupported.
@@ -1486,6 +1507,9 @@ references and never deletes undeclared historical or external volumes.
 configuration escapes literal dollars on export to avoid repeated interpolation
 when loaded again. YAML mapping fragments resolve before interpolation and strict
 field validation, retaining explicit-key and merge-sequence precedence.
+The loader parses mounts, published ports, memory, stop signals and timeouts
+once. Admission resolves current filesystem identities from the typed mounts.
+Service hashes and config export retain the original scalar spellings.
 Compose resolves command/entrypoint null, empty and argument-list overrides
 against the pinned image at admission, then passes the complete argv through the
 existing Create override path; ordinary `run` semantics are unchanged. Empty
@@ -1897,7 +1921,7 @@ but can leave unreferenced pool objects for the next sweep.
 
 Each launch self-executes a detached owner and a separate native VMM. Embedding
 applications using `docker::Store::start` must dispatch
-`docker::internal_if_requested` at process entry, before threads or normal CLI
+`docker::internal_if_requested(&args)` with the full OS argument vector at process entry, before threads or normal CLI
 parsing. Lifecycle mutations normally use the catalog lock. Owner and VMM hold
 independent lifetime leases. A private inherited pipe terminates the VMM when
 its owner dies. Stop escalation goes through the current owner and generation;
@@ -2791,6 +2815,39 @@ firmware path, boot identity and restore checks stay unchanged. This is
 not a metadata-only cache or deferred validation. Existing snapshot compatibility
 records and file-selection/error contracts remain unchanged.
 
+## Stage creation and recovery
+
+Launch inputs determine the stage lifecycle before filesystem admission.
+Fresh launches require a new upper and journal. Workspace forks and execution
+snapshot restores require an existing upper and matching sealed journal, even
+when the upper is empty. A failed restore never initializes fresh backing.
+Under the stage lease, both stopped and live checkpoints reject pending apply
+intent before allocating a snapshot. Stopped checkpoints require sealed input.
+Live checkpoints drain observations while quiesced and keep the source writable.
+After partial acceptance the upper and journal retain the original proposal
+and first observations. Review uses the ChangeSet and ledger. An unreadable
+ledger permits only an unconfirmed inventory. A generation-matched review hint
+can omit previously committed names. Without it, accepted names may appear.
+Neither view can produce a review ID. A read-only mount owns a
+filtered temporary upper when needed. Reopening for writing exchanges the
+remaining upper and then a freshly sealed journal under the exclusive lease.
+Retry uses both recorded directory identities before admitting a writer.
+
+Checkpoint creation and branch restore share the Overlay Core workspace writer.
+Each owns a private remaining upper, an effective baseline and a fresh seal.
+Host mounts and mountless VM preparation pass the same lower stability
+declarations. Import publishes a single searchable `inventory.json` for a
+pinned immutable base. The version 3 seal authenticates this index and retains
+a separate digest of the native tree inventory for explicit audits. A stage
+binds the source, index reference and ChangeSet in `preimages/workspace-v1`.
+Keep the base and its index pinned across descendants and ledger reads.
+Without a prepared base, a distinct immutable lower builds a shared index at
+the first seal or quiesced checkpoint. Live targets still
+record first observations in a journal. Checkpoint review uses the checkpoint's own stage directory
+and generation, so later parent decisions cannot hide checkpoint entries.
+External lowers retain their declared mutability. The caller holds the parent
+lease or checkpoint pin until export completes.
+
 ## Optional ephemeral stage completion
 
 `OverlayHint.durability = Some(StageDurability::Ephemeral)` opts a fresh stage
@@ -2851,8 +2908,8 @@ instead of copying it for each branch. Eligibility requires an authenticated
 empty upper, one lower, only redundant target/baseline aliases, no overlapping
 backing in another device and no writable saved lower handles. Shared-pool entry/metadata limits are
 preflighted before selecting this path; oversized trees also keep full copies. Other snapshots
-retain the private-copy path. Upper, work and preimage journal remain independent;
-read observations, mutation preimages, sealing and policy checks are unchanged.
+retain the private-copy path. Upper, work and workspace metadata remain
+independent. Each child retains its own seal and policy checks.
 The shared tree uses the existing verified filesystem pool and durable references.
 Native restore still sets `protect_target=true`: review is supported, apply to
 this baseline remains rejected. This does not introduce a writable target binding

@@ -160,7 +160,21 @@ fn unrecorded_stage_rejects_incompatible_or_mixed_state() {
     }
     let (core, lower, metadata) = open(root.path(), StageRecording::Off);
     drop(core);
-    fs::write(metadata.join("sealed-v1"), b"pvisor.stage.sealed/1\n").unwrap();
+    let durable = root.path().join("durable");
+    let upper = root.path().join("durable-upper");
+    stage::begin(&durable, StageDurability::Strict).unwrap();
+    let writer = OverlayCore::new_with_exclusions_and_preimages(
+        vec![lower.clone()],
+        upper.clone(),
+        None,
+        vec![],
+        Some(durable.clone()),
+    )
+    .unwrap();
+    drop(writer);
+    stage::seal(&upper, &durable).unwrap();
+    stage::require_sealed(&durable).unwrap();
+    fs::copy(durable.join("sealed-v1"), metadata.join("sealed-v1")).unwrap();
     assert!(stage::require_sealed(&metadata).is_err());
     assert!(
         stage::begin_with_recording(&metadata, StageDurability::Ephemeral, StageRecording::On)

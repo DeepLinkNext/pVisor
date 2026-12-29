@@ -24,7 +24,7 @@ pub(super) struct Options {
     context: PathBuf,
     #[serde(default)]
     dockerfile: Option<PathBuf>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "pairs")]
     args: Environment,
     #[serde(default)]
     target: Option<String>,
@@ -66,18 +66,8 @@ impl Definition {
                 .is_none_or(|network| ["default", "none"].contains(&network)),
             "unsupported build network"
         );
-        let args = match options.args {
-            Environment::Map(map) => map,
-            Environment::List(list) => list
-                .into_iter()
-                .map(|entry| match entry.split_once('=') {
-                    Some((key, value)) => (key.to_owned(), Some(value.to_owned())),
-                    None => (entry, None),
-                })
-                .collect(),
-        };
         let mut resolved = BTreeMap::new();
-        for (key, value) in args {
+        for (key, value) in options.args {
             ensure!(variable_name(&key), "invalid build argument name: {key}");
             if let Some(value) = value.or_else(|| variables.get(&key).cloned()) {
                 ensure!(!value.contains('\0'), "build argument contains NUL");
@@ -87,7 +77,7 @@ impl Definition {
         *self = Self::Options(Options {
             context,
             dockerfile: Some(dockerfile),
-            args: Environment::Map(resolved),
+            args: resolved,
             target: options.target,
             network: options.network,
         });
@@ -141,16 +131,14 @@ impl Project {
         let Definition::Options(options) = definition else {
             unreachable!()
         };
-        let Environment::Map(args) = &options.args else {
-            unreachable!()
-        };
         super::super::build::build(
             store,
             &super::super::build::BuildOptions {
                 context: options.context.clone(),
                 file: options.dockerfile.clone().unwrap(),
                 tags: vec![self.image_name(service)],
-                build_args: args
+                build_args: options
+                    .args
                     .iter()
                     .filter_map(|(key, value)| value.clone().map(|value| (key.clone(), value)))
                     .collect(),

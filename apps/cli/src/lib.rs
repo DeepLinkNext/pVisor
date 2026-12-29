@@ -2,6 +2,8 @@
 #![deny(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(unix)]
+mod agent;
 pub mod api;
 mod application;
 #[cfg(not(windows))]
@@ -9,6 +11,8 @@ mod cli;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod cli;
+#[cfg(unix)]
+mod codex;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod companions;
 mod container_args;

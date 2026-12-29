@@ -58,6 +58,8 @@ use tokio::sync::watch;
 use crate::child::{self, InternalChild, StdioFds};
 use crate::fifo::ContainerIo;
 #[cfg(feature = "vm")]
+use crate::guest_control::send as vm_exec_control;
+#[cfg(feature = "vm")]
 use crate::plan::ExecPlan;
 use crate::plan::{IoPlan, MountPlan, build_exec_plan, build_plan, build_sandbox_plan};
 #[cfg(feature = "vm")]
@@ -154,6 +156,8 @@ struct LiveTask {
     internal: Option<InternalChild>,
     io: ContainerIo,
     execs: HashMap<String, LiveExec>,
+    #[cfg(feature = "vm")]
+    vm_starts: crate::state::VmStarts,
     /// Host cgroup the task's init process (or VM runner) was attached to.
     cgroup: Option<crate::plan::CgroupPlan>,
     /// Resolved cgroup v2 directory cached from `cgroup` at creation.
@@ -338,10 +342,8 @@ impl PvisorTask {
         }
         #[cfg(feature = "vm")]
         if let Some(identity) = live_exec.vm.take() {
-            // Deleting a still-movable record can only happen after the exit
-            // was recorded; the belt-and-braces SIGKILL covers an exec whose
-            // relay died before publishing the exit.
-            vm_exec_signal(&control_socket_path(&id), identity, 9);
+            // The relay may have failed before observing the guest exit.
+            vm_exec_signal(&control_socket_path(&id), identity, 9).await;
         }
         let _ = std::fs::remove_file(bundle.join(format!("pvisor-exec-{exec_id}.json")));
 
@@ -366,15 +368,8 @@ impl PvisorTask {
     async fn exec_in_vm(
         &self,
         req: ExecProcessRequest,
-        _bundle: PathBuf,
-        _init_pid: u32,
+        mut start: crate::state::VmStart,
     ) -> ttrpc::Result<Empty> {
-        if !cfg!(feature = "vm") {
-            return Err(rpc_error(
-                Code::UNIMPLEMENTED,
-                "exec in VMs requires building the shim with --features vm",
-            ));
-        }
         let process: oci_spec::runtime::Process = serde_json::from_slice(&req.spec().value)
             .map_err(|error| {
                 rpc_error(
@@ -404,10 +399,15 @@ impl PvisorTask {
         };
 
         let socket_path = control_socket_path(&plan.container_id);
-        let (identity, stream) = tokio::task::spawn_blocking({
+        let (identity, stream, mut start) = tokio::task::spawn_blocking({
             let plan = plan.clone();
             let socket_path = socket_path.clone();
-            move || vm_exec_connect_and_start(&socket_path, &plan, tty)
+            let inner = self.inner.clone();
+            move || {
+                let (identity, stream) =
+                    vm_exec_connect_and_start(&socket_path, &plan, tty, &inner, &mut start)?;
+                Ok::<_, anyhow::Error>((identity, stream, start))
+            }
         })
         .await
         .map_err(|error| rpc_error(Code::INTERNAL, format!("vm exec join: {error}")))?
@@ -430,6 +430,14 @@ impl PvisorTask {
         {
             let mut tasks = self.inner.tasks.lock().expect("tasks mutex");
             let live = tasks.get_mut(&req.id).ok_or_else(|| not_found(&req.id))?;
+            if !live.vm_starts.owns(&start) || live.entry.status != TaskStatus::Running {
+                return Err(rpc_error(
+                    Code::FAILED_PRECONDITION,
+                    "VM task changed during exec",
+                ));
+            }
+            start.resolved();
+            drop(start);
             if !live.entry.add_exec(exec_entry) {
                 return Err(rpc_error(
                     Code::ALREADY_EXISTS,
@@ -492,18 +500,15 @@ impl PvisorTask {
         signal: i32,
     ) -> ttrpc::Result<Empty> {
         let socket_path = control_socket_path(id);
-        let result = tokio::task::spawn_blocking(move || {
-            vm_exec_control(
-                &socket_path,
-                &GuestRequest::Signal {
-                    pid: identity.pid,
-                    generation: identity.generation,
-                    signal,
-                },
-            )
-        })
-        .await
-        .map_err(|error| rpc_error(Code::INTERNAL, format!("vm exec kill join: {error}")))?;
+        let result = vm_exec_control(
+            &socket_path,
+            &GuestRequest::Signal {
+                pid: identity.pid,
+                generation: identity.generation,
+                signal,
+            },
+        )
+        .await;
         if let Err(error) = result {
             let message = format!("{error:#}");
             // Killing an exec whose runner is already gone must stay
@@ -529,6 +534,8 @@ fn vm_exec_connect_and_start(
     socket_path: &std::path::Path,
     plan: &ExecPlan,
     tty: Option<[u16; 2]>,
+    inner: &TaskInner,
+    start: &mut crate::state::VmStart,
 ) -> Result<(VmExecIdentity, std::os::unix::net::UnixStream), anyhow::Error> {
     // Fail fast on plan shapes the guest would reject (bad env entries,
     // unknown rlimit names) before any connection is opened.
@@ -559,40 +566,50 @@ fn vm_exec_connect_and_start(
         let (key, value) = entry.split_once('=').context("invalid env entry")?;
         env.insert(key.to_string(), value.to_string());
     }
-    GuestFrameWrite::write_frame(
+    {
+        let tasks = inner.tasks.lock().expect("tasks mutex");
+        anyhow::ensure!(
+            tasks.get(&plan.container_id).is_some_and(
+                |live| live.vm_starts.owns(start) && live.entry.status == TaskStatus::Running
+            ),
+            "VM task changed before exec"
+        );
+    }
+    start.dispatch(
         &mut stream,
-        &GuestRequest::Start {
-            launch: ExecLaunch {
-                argv: plan.process.argv.clone(),
-                // The OCI exec spec carries the process's complete
-                // environment and rlimit set; replace instead of overlaying
-                // the workload launch values.
-                env,
-                replace_env: true,
-                limits: plan
-                    .process
-                    .rlimits
-                    .iter()
-                    .map(|limit| (limit.typ.clone(), (limit.soft, limit.hard)))
-                    .collect(),
-                // The guest validates cwd as absolute; a relative exec cwd
-                // (not sent by containerd/CRI in practice) inherits the
-                // workload's launch directory instead of failing the exec.
-                cwd: plan
-                    .process
-                    .cwd
-                    .is_absolute()
-                    .then(|| plan.process.cwd.clone()),
-                user: None,
-                tty,
-            },
+        ExecLaunch {
+            argv: plan.process.argv.clone(),
+            // The OCI exec spec carries the process's complete
+            // environment and rlimit set; replace instead of overlaying
+            // the workload launch values.
+            env,
+            replace_env: true,
+            limits: plan
+                .process
+                .rlimits
+                .iter()
+                .map(|limit| (limit.typ.clone(), (limit.soft, limit.hard)))
+                .collect(),
+            // The guest validates cwd as absolute; a relative exec cwd
+            // (not sent by containerd/CRI in practice) inherits the
+            // workload's launch directory instead of failing the exec.
+            cwd: plan
+                .process
+                .cwd
+                .is_absolute()
+                .then(|| plan.process.cwd.clone()),
+            user: None,
+            tty,
         },
     )?;
     let message = GuestFrameRead::read_frame::<GuestReply>(&mut stream)
         .context("guest control closed before starting")?;
     match message {
         GuestReply::Started { pid, generation } => Ok((VmExecIdentity { pid, generation }, stream)),
-        GuestReply::Error { message } => anyhow::bail!("guest exec: {message}"),
+        GuestReply::Error { message } => {
+            start.resolved();
+            anyhow::bail!("guest exec: {message}")
+        }
         GuestReply::Failure { errno, message } => {
             anyhow::bail!("guest exec failed (errno {errno}): {message}")
         }
@@ -600,30 +617,8 @@ fn vm_exec_connect_and_start(
     }
 }
 
-/// Signal or resize a VM exec over its own short-lived control connection;
-/// the IO connection stays untouched. Guest PIDs are never host signal
-/// targets, and the registration generation fences reuse.
 #[cfg(feature = "vm")]
-fn vm_exec_control(
-    socket_path: &std::path::Path,
-    request: &GuestRequest,
-) -> Result<(), anyhow::Error> {
-    let mut stream = std::os::unix::net::UnixStream::connect(socket_path)?;
-    GuestFrameWrite::write_frame(&mut stream, request)?;
-    match GuestFrameRead::read_frame::<GuestReply>(&mut stream)? {
-        GuestReply::Ready => Ok(()),
-        GuestReply::Failure { errno, message } => {
-            anyhow::bail!("guest control failed (errno {errno}): {message}")
-        }
-        GuestReply::Error { message } => anyhow::bail!("guest control: {message}"),
-        other => anyhow::bail!("unexpected guest reply: {other:?}"),
-    }
-}
-
-/// Belt-and-braces signalling helper for teardown paths: errors are the
-/// caller's to log, never fatal to the teardown itself.
-#[cfg(feature = "vm")]
-fn vm_exec_signal(socket_path: &std::path::Path, identity: VmExecIdentity, signal: i32) {
+async fn vm_exec_signal(socket_path: &std::path::Path, identity: VmExecIdentity, signal: i32) {
     let _ = vm_exec_control(
         socket_path,
         &GuestRequest::Signal {
@@ -631,7 +626,8 @@ fn vm_exec_signal(socket_path: &std::path::Path, identity: VmExecIdentity, signa
             generation: identity.generation,
             signal,
         },
-    );
+    )
+    .await;
 }
 
 /// Pump the exec IO between the task FIFOs and the guest control
@@ -653,6 +649,7 @@ fn spawn_vm_exec_relay(
     use std::io::{Read, Write};
 
     let writer = stream.try_clone().expect("clone control stream");
+    let runtime = tokio::runtime::Handle::current();
     let kill_socket_path = control_socket_path(container_id);
     std::thread::spawn(move || {
         let mut stdin = stdin;
@@ -694,7 +691,7 @@ fn spawn_vm_exec_relay(
         // a headless process must never outlive its reported exit.
         let io_consumer_gone = |stream: &std::os::unix::net::UnixStream| {
             let _ = stream.shutdown(std::net::Shutdown::Both);
-            vm_exec_signal(&socket_path, identity, 9);
+            runtime.block_on(vm_exec_signal(&socket_path, identity, 9));
         };
         let status = loop {
             match GuestFrameRead::read_frame::<GuestReply>(&mut stream) {
@@ -1165,16 +1162,6 @@ impl Task for PvisorTask {
             None
         };
 
-        let guest_kernel: Option<crate::config::VmGuestKernel> = {
-            #[cfg(feature = "vm")]
-            {
-                Some(plan.vm_kernel)
-            }
-            #[cfg(not(feature = "vm"))]
-            {
-                None
-            }
-        };
         let spawned = tokio::task::spawn_blocking({
             let plan_path = plan_path.clone();
             let inject_fds = inject_fds.clone();
@@ -1193,7 +1180,6 @@ impl Task for PvisorTask {
                         child::SpawnExtras {
                             vm_net_fd,
                             inject_fds: None,
-                            guest_kernel,
                         },
                     );
                     // The runner owns its descriptor now; closing the
@@ -1261,6 +1247,8 @@ impl Task for PvisorTask {
                 internal: Some(internal),
                 io: owned_io,
                 execs: HashMap::new(),
+                #[cfg(feature = "vm")]
+                vm_starts: Default::default(),
                 cgroup: plan.cgroup.clone(),
                 cgroup_dir: plan.cgroup.as_ref().and_then(crate::cgroup::cgroup_dir),
                 cgroup_created_root,
@@ -1477,7 +1465,12 @@ impl Task for PvisorTask {
                 "exec process spec required",
             ));
         }
-        let (bundle, init_pid, is_vm, vm_exec) = {
+        enum Target {
+            Host(PathBuf, u32),
+            #[cfg(feature = "vm")]
+            Vm(crate::state::VmStart),
+        }
+        let target = {
             let tasks = self.inner.tasks.lock().expect("tasks mutex");
             let live = tasks.get(&req.id).ok_or_else(|| not_found(&req.id))?;
             if live.entry.status != TaskStatus::Running {
@@ -1492,18 +1485,8 @@ impl Task for PvisorTask {
                     format!("exec {} already exists", req.exec_id),
                 ));
             }
-            (
-                live.entry.bundle.clone(),
-                live.entry.pid.unwrap_or(0),
-                live.vm,
-                live.vm_exec,
-            )
-        };
-
-        if is_vm {
-            #[cfg(feature = "vm")]
-            {
-                if !vm_exec {
+            if live.vm {
+                if !live.vm_exec {
                     return Err(rpc_error(
                         Code::FAILED_PRECONDITION,
                         format!(
@@ -1512,17 +1495,27 @@ impl Task for PvisorTask {
                         ),
                     ));
                 }
-                return self.exec_in_vm(req, bundle, init_pid).await;
-            }
-            #[cfg(not(feature = "vm"))]
-            {
-                let _ = vm_exec;
+                #[cfg(not(feature = "vm"))]
                 return Err(rpc_error(
                     Code::UNIMPLEMENTED,
-                    "exec in VMs requires building the shim with --features vm",
+                    "exec in VMs requires --features vm",
                 ));
+                #[cfg(feature = "vm")]
+                Target::Vm(live.vm_starts.reserve(&req.exec_id).ok_or_else(|| {
+                    rpc_error(
+                        Code::ALREADY_EXISTS,
+                        format!("exec {} pending or unconfirmed", req.exec_id),
+                    )
+                })?)
+            } else {
+                Target::Host(live.entry.bundle.clone(), live.entry.pid.unwrap_or(0))
             }
-        }
+        };
+        let (bundle, init_pid) = match target {
+            Target::Host(bundle, pid) => (bundle, pid),
+            #[cfg(feature = "vm")]
+            Target::Vm(start) => return self.exec_in_vm(req, start).await,
+        };
 
         // The Any payload carries the JSON-encoded OCI process spec.
         let process: oci_spec::runtime::Process = serde_json::from_slice(&req.spec().value)
@@ -1845,22 +1838,18 @@ impl Task for PvisorTask {
                 })?,
             );
             let socket_path = control_socket_path(&req.id);
-            let result = tokio::task::spawn_blocking(move || {
-                vm_exec_control(
-                    &socket_path,
-                    &GuestRequest::Resize {
-                        pid: identity.pid,
-                        generation: identity.generation,
-                        rows,
-                        columns,
-                    },
-                )
-            })
+            return vm_exec_control(
+                &socket_path,
+                &GuestRequest::Resize {
+                    pid: identity.pid,
+                    generation: identity.generation,
+                    rows,
+                    columns,
+                },
+            )
             .await
-            .map_err(|error| rpc_error(Code::INTERNAL, format!("vm resize join: {error}")))?;
-            return result
-                .map_err(|error| rpc_error(Code::INTERNAL, format!("{error:#}")))
-                .map(|_: ()| Empty::new());
+            .map_err(|error| rpc_error(Code::INTERNAL, format!("{error:#}")))
+            .map(|_: ()| Empty::new());
         }
         let tasks = self.inner.tasks.lock().expect("tasks mutex");
         let live = tasks.get(&req.id).ok_or_else(|| not_found(&req.id))?;

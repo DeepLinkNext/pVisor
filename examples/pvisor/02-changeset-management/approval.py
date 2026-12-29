@@ -12,16 +12,30 @@ def prepare(root):
     project, stage = root / "project", root / "stage"
     upper = stage / "upper"
     project.mkdir()
-    upper.mkdir(parents=True)
-    (stage / "work").mkdir()
     (project / "obsolete.txt").write_text("obsolete\n")
-    (upper / ".wh.obsolete.txt").touch()
-    (upper / "notes.txt").write_text("not approved\n")
+    repo = Path(__file__).resolve().parents[3]
+    subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--quiet",
+            "--locked",
+            "--offline",
+            "-p",
+            "pvisor-overlay-core",
+            "--example",
+            "approval_stage",
+            "--",
+            root.resolve(),
+        ],
+        cwd=repo,
+        check=True,
+    )
     for lock in ("lease.lock", "session.lock"):
         (stage / lock).touch(mode=0o600)
 
-    # A stopped legacy fixture, not an execution receipt or a portable Stage.
-    template = Path(__file__).resolve().parents[3] / "crates/pvisor/tests/fixtures/bundles"
+    # Only the run and bundle are synthetic.
+    template = repo / "crates/pvisor/tests/fixtures/bundles"
     bundle = json.loads((template / "v1-minimal.json").read_text())
     run = bundle["run"]
     record = {

@@ -55,15 +55,16 @@ use std::{
     time::Duration,
 };
 
-/// Portable machine sizing. Validation belongs to the runtime: CPUs and memory
-/// must be nonzero and fit the selected backend's limits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub use pvisor_core::guest_kernel::{GuestKernel, VmShape};
+
+/// Explicit VM inputs. Defaults to Linux with two vCPUs and 512 MiB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VmConfig {
-    /// Number of guest vCPUs; validated as nonzero within backend limits before boot.
-    pub cpus: u8,
-    /// Guest RAM size in MiB; must be nonzero and fit backend address-space limits.
-    pub memory_mib: u32,
+    /// CPU and RAM validated against the selected backend and kernel.
+    pub shape: VmShape,
+    /// Fixed for the builder lifetime, independent of the process environment.
+    pub kernel: GuestKernel,
 }
 
 /// Runtime services with the same signatures on every supported target.
@@ -87,8 +88,13 @@ pub trait RuntimeSupport {
     fn cold_ram_activity() -> ColdRamActivity;
     /// Firmware ABI library name selected internally for the host platform.
     fn firmware_name() -> &'static str;
-    /// Firmware next to the current executable, if installed. No download or load.
-    fn bundled_firmware_directory() -> Option<PathBuf>;
+    /// Canonical packaged firmware for this kernel, if installed. Does not
+    /// unpack embedded images. Missing files and embedded-only kernels yield
+    /// `None`; inaccessible or malformed files return an error.
+    fn bundled_firmware_path(kernel: GuestKernel) -> io::Result<Option<PathBuf>>;
+    /// Whether this build embeds the selected payload. Does not unpack it
+    /// or check backend support; construction validates platform support.
+    fn has_embedded_kernel(kernel: GuestKernel) -> bool;
     /// Resolve the platform firmware in an explicit directory, or next to the
     /// current executable when `None`. Returns a canonical absolute regular-file
     /// path. Missing firmware returns `NotFound`; no acquisition, compilation,
@@ -161,8 +167,7 @@ pub struct WorkloadSignalStream {
 /// supplied resource into this configuration. Failed calls leave the previous
 /// configuration usable; init selection precedes root filesystem attachment.
 pub trait VmConfiguration: Sized {
-    /// Construct a configuration; equivalent to `from_config` with explicit sizing.
-    /// Captures `PVISOR_GUEST_KERNEL`; unset or `linux` retains Linux.
+    /// Read `PVISOR_GUEST_KERNEL` once (absent selects Linux) and validate sizing.
     /// `rust-native` on Linux x86_64/KVM accepts 1–64 vCPUs and requires at least
     /// 16 MiB or 1.5 MiB per vCPU rounded up, whichever is larger.
     /// On Linux aarch64/KVM or macOS aarch64/HVF it requires GICv3, one vCPU and
@@ -185,7 +190,15 @@ pub trait VmConfiguration: Sized {
     /// # Ok::<(), io::Error>(())
     /// ```
     fn new(cpus: u8, memory_mib: u32) -> io::Result<Self>;
-    /// Validate sizing and construct an unbooted configuration; failure creates no VM.
+    /// Validate an explicit kernel and sizing without reading the environment.
+    /// Unsupported kernels and invalid sizes fail before VM creation.
+    /// ```
+    /// use pvisor_vm::api::{VmBuilder, VmConfig, VmConfiguration};
+    /// let mut config = VmConfig::default();
+    /// assert!(VmBuilder::from_config(config).is_ok());
+    /// config.shape.cpus = 0;
+    /// assert!(VmBuilder::from_config(config).is_err());
+    /// ```
     fn from_config(config: VmConfig) -> io::Result<Self>;
     /// Restore sealed, validated machine state. Captured kernel geometry avoids
     /// loading a fresh firmware payload; legacy states retain the normal loader.

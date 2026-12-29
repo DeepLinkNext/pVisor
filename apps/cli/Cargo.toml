@@ -13,6 +13,7 @@ default = []
 gateway = ["pvisor/gateway", "dep:pvisor-gateway"]
 
 [dependencies]
+pvisor-core.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive", "env", "string"] }
 serde = { workspace = true, features = ["derive"] }
@@ -31,7 +32,6 @@ fs2.workspace = true
 futures-util.workspace = true
 globset.workspace = true
 libc.workspace = true
-pvisor-core.workspace = true
 pvisor-journal.workspace = true
 pvisor-replay.workspace = true
 pvisor-gateway = { workspace = true, default-features = false, optional = true }

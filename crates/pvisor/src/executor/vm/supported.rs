@@ -1,6 +1,6 @@
 //! libkrun VM process isolation over a pVisor-provided root OverlayFS.
 
-use super::launcher::{Boot, Filesystem, Firmware, LaunchPlan, Root};
+use super::launcher::{Boot, Filesystem, LaunchPlan, Root, take_inherited};
 use crate::config::VmSettings;
 use crate::env::{
     self,
@@ -37,6 +37,52 @@ const IDLE_CHILD_FD: RawFd = 202;
 const RAW_READY_CHILD_FD: RawFd = 203;
 const ROOT_GATE_CHILD_FD: RawFd = 204;
 const SIGNAL_CHILD_FD: RawFd = 205;
+
+// The runner's virtio console sets O_NONBLOCK on duplicates of inherited
+// descriptors. The parent owns restoration even if the runner is killed.
+struct InheritedStdio(Vec<OwnedFd>);
+
+impl InheritedStdio {
+    fn capture(streams: [(pvisor_core::StdioMode, RawFd); 3]) -> std::io::Result<Self> {
+        let mut blocking = Vec::new();
+        for (mode, fd) in streams {
+            if mode != pvisor_core::StdioMode::Inherit {
+                continue;
+            }
+            // SAFETY: F_GETFL only queries the open file description.
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EBADF) {
+                    continue;
+                }
+                return Err(error);
+            }
+            if flags & libc::O_NONBLOCK == 0 {
+                blocking.push(runner_fd(fd)?);
+            }
+        }
+        Ok(Self(blocking))
+    }
+}
+
+impl Drop for InheritedStdio {
+    fn drop(&mut self) {
+        for stream in &self.0 {
+            let fd = stream.as_raw_fd();
+            // SAFETY: the duplicate stays owned until after flag restoration.
+            let restored = unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                flags >= 0
+                    && (flags & libc::O_NONBLOCK == 0
+                        || libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) == 0)
+            };
+            if !restored {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "restore VM stdio flags");
+            }
+        }
+    }
+}
 
 pub(super) fn runner_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
     // Keep every source descriptor above all fixed destinations, avoiding dup2
@@ -323,16 +369,22 @@ fn protect_overlay_backing(
     Ok(())
 }
 
-fn hide_ram_backing(device: &mut OverlayDeviceSpec, path: &Path) -> anyhow::Result<()> {
+fn hide_backing(
+    root: &mut OverlayDeviceSpec,
+    workspace: Option<&mut OverlayDeviceSpec>,
+    path: &Path,
+) -> anyhow::Result<()> {
     let path = path.canonicalize()?;
-    for lower in &device.lowers {
-        let lower = lower.canonicalize()?;
-        if let Ok(relative) = path.strip_prefix(lower) {
-            anyhow::ensure!(
-                !relative.as_os_str().is_empty(),
-                "RAM backing directory cannot be the guest lower root"
-            );
-            device.excluded.push(relative.to_owned());
+    for device in std::iter::once(root).chain(workspace) {
+        for lower in &device.lowers {
+            let lower = lower.canonicalize()?;
+            if let Ok(relative) = path.strip_prefix(lower) {
+                anyhow::ensure!(
+                    !relative.as_os_str().is_empty(),
+                    "RAM backing directory cannot be the guest lower root"
+                );
+                device.excluded.push(relative.to_owned());
+            }
         }
     }
     Ok(())
@@ -666,7 +718,6 @@ impl VmExecutor {
         } else {
             None
         };
-        settings.validate_ram_dedup()?;
         anyhow::ensure!(
             settings.snapshot_filesystem_pool.is_none()
                 || cfg!(all(target_os = "linux", target_arch = "x86_64"))
@@ -1325,12 +1376,7 @@ impl RunExecutor for VmExecutor {
             .filter_map(|lower| crate::image::cache::direct_image_owner(lower).map(Path::to_owned))
             .collect::<Vec<_>>();
         for owner in direct_owners {
-            if let Err(error) = hide_ram_backing(&mut root_overlay, &owner).and_then(|()| {
-                if let Some(workspace) = &mut workspace {
-                    hide_ram_backing(workspace, &owner)?;
-                }
-                Ok(())
-            }) {
+            if let Err(error) = hide_backing(&mut root_overlay, workspace.as_mut(), &owner) {
                 return failed_to_start(format!("hide private image backend: {error:#}"));
             }
         }
@@ -1500,11 +1546,7 @@ impl RunExecutor for VmExecutor {
             hidden.push(cache);
         }
         for path in hidden {
-            if let Err(error) = hide_ram_backing(&mut root_overlay, &path).and_then(|()| {
-                workspace
-                    .as_mut()
-                    .map_or(Ok(()), |device| hide_ram_backing(device, &path))
-            }) {
+            if let Err(error) = hide_backing(&mut root_overlay, workspace.as_mut(), &path) {
                 return failed_to_start(format!("hide VM RAM backing: {error}"));
             }
         }
@@ -1574,11 +1616,7 @@ impl RunExecutor for VmExecutor {
         }
         crate::util::startup_mark_run("vm.checkpoint_binding_ready", spec.run_id.as_str());
         if let Some(binding) = &checkpoint
-            && let Err(error) = hide_ram_backing(&mut root_overlay, &binding.store).and_then(|()| {
-                workspace
-                    .as_mut()
-                    .map_or(Ok(()), |device| hide_ram_backing(device, &binding.store))
-            })
+            && let Err(error) = hide_backing(&mut root_overlay, workspace.as_mut(), &binding.store)
         {
             return failed_to_start(format!("hide execution checkpoint store: {error}"));
         }
@@ -1941,6 +1979,14 @@ impl RunExecutor for VmExecutor {
             Ok(logs) => logs,
             Err(error) => return failed_to_start(format!("prepare container logs: {error}")),
         };
+        let _stdio = match InheritedStdio::capture([
+            (invocation.stdin, libc::STDIN_FILENO),
+            (invocation.stdout, libc::STDOUT_FILENO),
+            (invocation.stderr, libc::STDERR_FILENO),
+        ]) {
+            Ok(guard) => guard,
+            Err(error) => return failed_to_start(format!("save VM stdio flags: {error}")),
+        };
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -2229,6 +2275,13 @@ impl RunExecutor for VmExecutor {
                 executor_observations.enforcement = executor_observations.enforcement.enforced(
                     CapabilityDimension::Network,
                     "vm-smoltcp-installed-net-device",
+                );
+            } else if !vm_network_enabled && vm_network.is_none() {
+                // Device configuration is evidence, not an enforcement claim.
+                executor_observations.enforcement.record(
+                    CapabilityDimension::Network,
+                    pvisor_core::EnforcementLevel::Unenforced,
+                    "vm-no-guest-nic",
                 );
             }
         }
@@ -2599,11 +2652,8 @@ pub fn run_internal_if_requested() -> anyhow::Result<bool> {
 fn inherited_ram_file() -> anyhow::Result<std::fs::File> {
     let ram = env::required_unicode(RAM_FD_ENV)?.parse::<RawFd>()?;
     anyhow::ensure!(ram == RAM_CHILD_FD, "invalid RAM backing descriptor");
-    if unsafe { libc::fcntl(ram, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // The launcher duplicates this descriptor only for file-backed RAM.
-    Ok(unsafe { std::fs::File::from_raw_fd(ram) })
+    // SAFETY: file-backed boots inherit one dedicated RAM slot.
+    Ok(std::fs::File::from(unsafe { take_inherited(ram)? }))
 }
 
 fn run_runner(spec: RunnerSpec) -> anyhow::Result<()> {
@@ -2673,8 +2723,15 @@ fn run_runner(spec: RunnerSpec) -> anyhow::Result<()> {
         if let Some(binding) = &spec.checkpoint {
             read_write.push(binding.store.clone());
         }
+        let mut read_only = _direct_lowers.read_only.clone();
+        read_only.extend(super::launcher::firmware_read_only_paths(
+            spec.firmware_path.as_deref(),
+        ));
+        if let Some(parent) = spec.control_ready.as_deref().and_then(Path::parent) {
+            read_write.push(parent.to_owned());
+        }
         super::launcher::Access {
-            read_only: _direct_lowers.read_only.clone(),
+            read_only,
             read_write,
             pager: spec.ram_pager.requested(),
         }
@@ -2795,18 +2852,24 @@ fn run_linked_krun(
         )
     };
     let signal = if guest.workload_signals {
-        // Only staged runners inherit this fixed descriptor from pre_exec.
-        if unsafe { libc::fcntl(SIGNAL_CHILD_FD, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Some(unsafe { std::os::unix::net::UnixStream::from_raw_fd(SIGNAL_CHILD_FD) })
+        // SAFETY: staged runners receive the signal endpoint in this dedicated slot.
+        Some(unsafe { take_inherited(SIGNAL_CHILD_FD)? }.into())
+    } else {
+        None
+    };
+    let idle = if spec.guest_idle {
+        let fd = env::required_unicode(IDLE_FD_ENV)?.parse::<RawFd>()?;
+        anyhow::ensure!(fd == IDLE_CHILD_FD, "invalid idle descriptor");
+        // SAFETY: only the idle-enabled runner receives this endpoint.
+        Some(unsafe { take_inherited(fd)? })
     } else {
         None
     };
     crate::util::startup_mark_run("runner.context_ready", &spec.run_id);
     let late_lower = std::sync::Arc::new(std::sync::OnceLock::new());
     let root_mode = if spec.warm_root {
-        let gate = take_root_gate()?;
+        // SAFETY: gated launches reserve this slot for the single root assignment.
+        let gate = unsafe { take_inherited(ROOT_GATE_CHILD_FD)? }.into();
         let owner = late_lower.clone();
         Root::Deferred(Box::new(move |launch| {
             assign_warm_root(gate, launch, &owner)
@@ -2833,30 +2896,31 @@ fn run_linked_krun(
         .collect();
     let vm = LaunchPlan {
         config: pvisor_vm::api::VmConfig {
-            cpus: spec.cpus,
-            memory_mib: spec.memory_mib,
+            kernel: pvisor_core::guest_kernel::GuestKernel::selected()?,
+            shape: pvisor_vm::api::VmShape {
+                cpus: spec.cpus,
+                memory_mib: spec.memory_mib,
+            },
         },
-        firmware: Firmware::Selected(spec.firmware_path.clone()),
         boot,
-        shared_kernel_base: None,
         snapshot: spec.checkpoint.is_some(),
-        idle: spec
-            .guest_idle
-            .then_some((spec.disable_proactive_compaction, spec.idle_offload_minimum)),
-        signal,
-        stdin: (std::env::var("PVISOR_GUEST_KERNEL").as_deref() == Ok("rust-native")).then_some(0),
         guest,
         root: spec
             .root
             .vm_config(baseline_indexes.first().cloned().flatten()),
-        root_mode,
         filesystems,
         vsock_ports: spec.vsock_ports.clone(),
-        control_ready: spec.control_ready.clone(),
         #[cfg(target_os = "linux")]
         access,
     }
-    .assemble()?;
+    .workspace(
+        spec.firmware_path.as_deref(),
+        signal,
+        spec.guest_idle
+            .then_some((spec.disable_proactive_compaction, spec.idle_offload_minimum)),
+        root_mode,
+        spec.control_ready.clone(),
+    )?;
 
     crate::util::startup_mark_run("runner.devices_configured", &spec.run_id);
     // Private parent/runner IPC: write visibility is sufficient. The parent
@@ -2876,12 +2940,8 @@ fn run_linked_krun(
         .with_context(|| format!("missing {CONTROL_FD_ENV}"))?
         .parse::<RawFd>()?;
     anyhow::ensure!(control == CONTROL_CHILD_FD, "invalid VM control descriptor");
-    // Validate the inherited descriptor before taking ownership and keep it
-    // out of any later exec in the VMM.
-    if unsafe { libc::fcntl(control, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let mut control = unsafe { std::os::unix::net::UnixStream::from_raw_fd(control) };
+    // SAFETY: the private runner receives a single control socket from its owner.
+    let mut control = std::os::unix::net::UnixStream::from(unsafe { take_inherited(control)? });
     #[cfg(any(
         all(target_os = "linux", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
@@ -2891,11 +2951,8 @@ fn run_linked_krun(
     let started = vm.run( move |handle| {
         crate::util::startup_mark_run("runner.vmm_built", &spec.run_id);
         enable_vcpu_observation(&handle, spec.observe_vcpu_waits)?;
-        if spec.guest_idle {
-            let fd = env::required_unicode(IDLE_FD_ENV).map_err(std::io::Error::other)?.parse::<RawFd>().map_err(std::io::Error::other)?;
-            if fd != IDLE_CHILD_FD { return Err(std::io::Error::other("invalid idle descriptor")); }
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 { return Err(std::io::Error::last_os_error()); }
-            super::idle::serve(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) }, handle.clone()).map_err(std::io::Error::other)?;
+        if let Some(fd) = idle {
+            super::idle::serve(fd.into(), handle.clone()).map_err(std::io::Error::other)?;
         }
         if spec.ram_dedup {
             match handle.advise_ram_dedup() {
@@ -3289,15 +3346,6 @@ fn prepare_network_resolver(
     Ok(())
 }
 
-fn take_root_gate() -> std::io::Result<std::os::unix::net::UnixStream> {
-    // This FD is installed by the runner's pre-exec callback only for gated launches.
-    let fd = ROOT_GATE_CHILD_FD;
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) })
-}
-
 fn assign_warm_root(
     gate: std::os::unix::net::UnixStream,
     launch: &mut pvisor_vm::api::DeferredRoot,
@@ -3543,6 +3591,39 @@ mod tests {
     use super::super::launcher::{
         configure_runner_firmware, firmware_read_only_paths, test_builder,
     };
+
+    #[rstest::rstest]
+    #[case::blocking(false)]
+    #[case::already_nonblocking(true)]
+    fn restore_inherited_console_flags_with_shared_streams(#[case] nonblocking: bool) {
+        use pvisor_core::StdioMode::{Capture, Inherit};
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+        let (console, captured) = UnixStream::pair().unwrap();
+        let alias = console.try_clone().unwrap();
+        console.set_nonblocking(nonblocking).unwrap();
+        {
+            let _guard = super::InheritedStdio::capture([
+                (Inherit, console.as_raw_fd()),
+                (Inherit, alias.as_raw_fd()),
+                (Capture, captured.as_raw_fd()),
+            ])
+            .unwrap();
+            alias.set_nonblocking(true).unwrap();
+            captured.set_nonblocking(true).unwrap();
+        }
+        for (stream, expected) in [
+            (&console, nonblocking),
+            (&alias, nonblocking),
+            (&captured, true),
+        ] {
+            // SAFETY: the stream owns this descriptor throughout the query.
+            let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+            assert!(flags >= 0);
+            assert_eq!(flags & libc::O_NONBLOCK != 0, expected);
+        }
+    }
+
     #[rstest::rstest]
     #[case::assignment(
         Some("{\"root\":\"/image/root\",\"argv\":[\"/bin/true\"],\"env\":{}}\n"),
@@ -4078,9 +4159,21 @@ mod tests {
             crate::environment_snapshot::file_hash(&selected).unwrap()
         );
         let mut vm = test_builder();
-        configure_runner_firmware(&mut vm, decoded.firmware_path.as_deref()).unwrap();
+        configure_runner_firmware(
+            &mut vm,
+            decoded.firmware_path.as_deref(),
+            pvisor_vm::api::GuestKernel::Linux,
+        )
+        .unwrap();
         std::fs::remove_file(&selected).unwrap();
-        assert!(configure_runner_firmware(&mut vm, decoded.firmware_path.as_deref()).is_err());
+        assert!(
+            configure_runner_firmware(
+                &mut vm,
+                decoded.firmware_path.as_deref(),
+                pvisor_vm::api::GuestKernel::Linux
+            )
+            .is_err()
+        );
     }
 
     #[cfg(not(target_env = "musl"))]
@@ -4111,17 +4204,24 @@ mod tests {
         }
         let mut vm = test_builder();
         assert!(
-            configure_runner_firmware(&mut vm, None)
+            configure_runner_firmware(&mut vm, None, pvisor_vm::api::GuestKernel::Linux)
                 .unwrap_err()
                 .to_string()
                 .contains("explicitly selected local firmware file")
         );
-        assert!(configure_runner_firmware(&mut vm, Some(Path::new("libkrunfw.so.5"))).is_err());
+        assert!(
+            configure_runner_firmware(
+                &mut vm,
+                Some(Path::new("libkrunfw.so.5")),
+                pvisor_vm::api::GuestKernel::Linux
+            )
+            .is_err()
+        );
         std::fs::write(root.path().join("payload"), b"firmware").unwrap();
         let link = root.path().join("link");
         std::os::unix::fs::symlink(root.path().join("payload"), &link).unwrap();
         assert!(
-            configure_runner_firmware(&mut vm, Some(&link))
+            configure_runner_firmware(&mut vm, Some(&link), pvisor_vm::api::GuestKernel::Linux)
                 .unwrap_err()
                 .to_string()
                 .contains("canonical")
@@ -4507,9 +4607,11 @@ mod tests {
             excluded: vec![],
             access_policy: Default::default(),
         };
-        hide_ram_backing(&mut device, &directory).unwrap();
+        let mut workspace = device.clone();
+        hide_backing(&mut device, Some(&mut workspace), &directory).unwrap();
+        assert_eq!(workspace.excluded, [PathBuf::from("private-control")]);
         assert!(device.excluded.contains(&PathBuf::from("private-control")));
-        assert!(hide_ram_backing(&mut device, root.path()).is_err());
+        assert!(hide_backing(&mut device, None, root.path()).is_err());
     }
 
     #[test]

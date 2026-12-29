@@ -124,6 +124,7 @@ fn visible_sibling_changes_still_apply_without_touching_the_excluded_file() {
     .unwrap();
     fs::write(core.copy_up(Path::new("dir/normal")).unwrap(), b"approved").unwrap();
     drop(core);
+    stage::seal(record.upper.path(), &record.stage_dir.join("preimages")).unwrap();
     apply_overlay(&mut record).unwrap();
     assert_eq!(
         fs::read(record.target.join("dir/normal")).unwrap(),
@@ -175,8 +176,19 @@ fn recovery_rejects_a_prepared_intent_that_crosses_an_excluded_tree() {
     let mut record = record(temp.path(), "dir/secret");
     fs::create_dir_all(record.target.join("dir")).unwrap();
     fs::write(record.target.join("dir/secret"), b"protected").unwrap();
-    fs::create_dir_all(&record.upper.upper_dir).unwrap();
-    fs::write(record.upper.upper_dir.join(".wh.dir"), b"").unwrap();
+    let journal = record.stage_dir.join("preimages");
+    let core = OverlayCore::new_with_exclusions_and_preimages(
+        vec![record.target.clone()],
+        record.upper.upper_dir.clone(),
+        None,
+        vec![],
+        Some(journal.clone()),
+    )
+    .unwrap();
+    core.remove(Path::new("dir/secret"), false).unwrap();
+    core.remove(Path::new("dir"), true).unwrap();
+    drop(core);
+    stage::seal(record.upper.path(), &journal).unwrap();
     // An older writer could persist this intent without enforcing exclusions.
     let exclusions = std::mem::take(&mut record.excluded_paths);
     let plan = plan_overlay_apply(

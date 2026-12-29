@@ -216,7 +216,7 @@ fn probe_version(agent: AgentKind, entrypoint: &Path) -> Result<String, ReplayEr
         log_path: log.path().to_path_buf(),
         log_bytes_limit: Some(8192),
     })?;
-    if output.timed_out || output.stdout_truncated || output.stderr_truncated {
+    if output.stop.interrupted() || output.stdout_truncated || output.stderr_truncated {
         return Err(ReplayError::new(
             ReplayErrorKind::UnsupportedVersion,
             "version probe exceeded time/output budget",

@@ -95,7 +95,7 @@ Success produces no output and exits 0. For `Operation not permitted`, `setgroup
 
 #### Apple Silicon macOS {#macos-setup}
 
-Use a [VM workspace](../guides/executors/vm.md) to stage changes. Host staging is unsupported; no filesystem extension is needed. Ordinary host tasks write directly to the workspace. Removing `--safe` is not an equivalent replacement.
+Use a [VM workspace](first-run.md#macos-stage) to stage changes. Host staging is unsupported; no filesystem extension is needed. Ordinary host tasks write directly to the workspace. Removing `--safe` is not an equivalent replacement.
 
 ??? note "Optional: Linux VM tool execution setup"
 
@@ -117,14 +117,22 @@ Use a [VM workspace](../guides/executors/vm.md) to stage changes. Host staging i
 
 ## 3. Check the installation {#verify-installation}
 
-With your installation environment activated, start with `pvisor doctor`.
-`Host checks passed` means you can [try the local demo](first-run.md#agent-style)
-without VM firmware. If `doctor` is missing or you suspect a different build, check:
+Run `pvisor doctor` in the terminal where you use this CLI. Check the row for your task.
+
+| Goal | Next step |
+| --- | --- |
+| Run an image | Check VM creation and firmware. After the empty VM check, run Alpine as shown. Seeing `hello` confirms the guest booted. |
+| Review edits on an Apple Silicon Mac | After `hello`, use the [VM workspace example](first-run.md#macos-stage). You can skip Linux Host checks and FUSE. |
+| Review edits in a Linux container | Once the guest boots, follow the [staged bind example](first-run.md#docker-stage) with `:stage` and omit `--rm`. |
+| Stage writes from local tools | Linux only. Look for `Host checks passed` before [trying a local script](first-run.md#agent-style). No VM firmware is needed. |
+
+If `doctor` is missing or commands or keys differ from the tutorial, check the build and its options.
 
 ```bash
 command -v pvisor
 pvisor --version
 pvisor run --help
+pvisor spawn --help
 pvisor review --help
 pvisor apply --help
 pvisor drop --help
@@ -136,12 +144,9 @@ Check the path first. For the pip commands above, expect
 environment or put the intended `bin` directory first in `PATH` and recheck.
 Release and development binaries can print the same version.
 
-For the image example, check that `run` accepts an image. For the Linux
-staged demo, look for `@host`, `--name` and `--network` in `run`, `--diff`
-and `--files` in `review`, `--interactive` and `--path` in `apply`, and `--interactive` and `--reviewed` in
-`drop` for guarded cleanup. The [optional automation](first-run.md#automation)
-also needs `--reviewed` and `--approved` in `apply`. The CI guide uses
-`apply --require-changes`; combined foreground cleanup uses `rm --interactive`.
+For interactive review, look for `review --diff`, `review --files`, `apply --interactive --path` and `drop --interactive`. The Mac demo also needs `spawn --vm` and `--stage`. The Linux image demo needs `-v HOST:GUEST:stage`. Only the local tools demo requires `run @host`.
+
+[Separate approval](first-run.md#automation) also needs `apply --reviewed`, `apply --approved` and `drop --reviewed`. The CI guide uses `apply --require-changes`. Combined foreground cleanup requires `rm --interactive`.
 
 Check every channel, including nightly. If a required option is missing, [build a revision that
 includes it](#nightly-source) and recheck, or use the image example.

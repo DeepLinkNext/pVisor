@@ -14,7 +14,7 @@ See [the changelog](CHANGELOG.md) for version-specific features and acceptance s
 Node.js 22.19+ and a separately installed pVisor runtime are required. Install
 pVisor through Homebrew or pip before installing the plugin. Host staging
 requires Linux x64 with FUSE and user namespaces. On Apple Silicon macOS use
-a VM with `PVISOR_PLUGIN_VM_ROOTFS` set to a prepared Linux rootfs.
+a VM with a prepared Linux rootfs or, with this checkout, an explicit image.
 
 ## Install
 
@@ -152,6 +152,56 @@ managed PTY, not `cd` into private stage directories or an ordinary Host shell.
 
 ### Codex CLI
 
+For a first task from this checkout, put the locally built `pvisor` on PATH.
+Run from a trusted Git
+project after signing in to Codex:
+
+```sh
+pvisor codex "Fix the failing tests"
+```
+
+The [disposable example](../docs/src/en/guides/agents/codex.md#codex-vm)
+walks through reviewing two changes and accepting one. The launcher runs host
+`codex app-server` with a project-scoped read-only thread and two dynamic tools,
+`pvisor_run` and `pvisor_review`. The private configuration directory links
+the existing Codex auth.json. Non-interactive runs use `codex exec` with MCP. The model can read project data.
+Only delegated tasks run inside the offline VM. The image adapter uses `pvisor_run` and `pvisor run --workspace-stage`.
+The embedded launcher selects Rust, Go, Node or Python by project manifest.
+When the inferred image is missing from the adapter store, it prepares
+the inferred image alongside Codex. The first turn waits for this pull so a slow
+download cannot consume the first tool call's deadline. Explicit images and external stores
+keep on-demand loading. The host may download the image before the first
+tool call. The single progress line measures total turn time.
+Use `--image` for a custom offline toolchain. Sequential calls in the same
+Codex turn and revisions before writeback use `--workspace-from`. A new VM
+inherits the project files from the previous checkpoint. Review defaults to the latest revision per conversation. After acceptance, a separate offline VM
+can run the displayed verification command with your confirmation.
+Run `pvisor onboard` from a trusted single-toolchain project to share the demo
+image with the first task. The separate `pvisor agent codex` image runs the native CLI with its own login and direct project writes. It does not load this plugin.
+Review opens a directory overview above 12 files spanning multiple directories.
+Use Right to open a directory, Left for the overview and Space to pick the
+focused group or file. Groups contain direct children. Press r on a complete
+text diff to mark it reviewed without selecting it. A saved selection follows the same path
+only when its complete text diff and metadata still match. A changed or
+unavailable diff needs a fresh selection. The native preview and confirmation
+are always required. History distinguishes partial writes from a full discard.
+The task summary separates written files, discarded edits and post-write tests. Press c to continue the live thread,
+Space to select, / to filter paths, a to toggle matches (up to 200 per batch),
+n/p to jump between hunks, Esc to clear the filter, Enter to preview all selections and y to confirm. Press x then y to discard
+remaining edits. Press q to leave. Use `pvisor codex --resume` for the original
+thread, `pvisor codex --review` for pending edits and `pvisor codex --history`
+for earlier retained revisions. Interactive threads persist locally under the
+private Codex adapter state directory, including prompts and tool outputs.
+The authentication link is removed on normal exit. Only projects with the
+same canonical path see these threads. Older file-only proposals remain reviewable.
+After writeback, select checks by number or type `y` for all. Each runs in a
+fresh offline VM. Written Node test files have separate entries from `npm test`
+so the default suite cannot silently stand in for those checks.
+When verification fails, c then Enter requests a repair in a fresh workspace
+from the written project. Unaccepted files remain separate for later review. Check the task
+outcomes even if the model reports success. These checkout features are
+separate from the pinned release below.
+
 Register the remote marketplace and bind the tools from your project directory:
 
 ```sh
@@ -189,7 +239,7 @@ project-controlled config file:
 | `PVISOR_PLUGIN_PROJECT` | Unset | Explicit project for manually launched MCP; prefer native `codex mcp add ... --project DIR`; Pi/DSH use their call context |
 | `PVISOR_PLUGIN_EXECUTION` | `auto` | VM-first; `vm` requires VM, `host` explicitly chooses the safe Host sandbox |
 | `PVISOR_PLUGIN_ALLOW_HOST_FALLBACK` | `false` | Only literal `true` authorizes `auto` to choose Host after a valid negative VM preflight; never retries a launched task |
-| `PVISOR_PLUGIN_VM_ROOTFS` | Unset | Operator-prepared Linux rootfs with guest tools; owned/non-writable-by-others, disjoint from project/state; host `/` is forbidden |
+| `PVISOR_PLUGIN_VM_ROOTFS` | Unset | Operator-selected `image=NAME[:TAG]` or prepared Linux rootfs with guest tools. Directories must be owned, non-writable by others, outside project/state and cannot be host `/`. |
 | `PVISOR_PLUGIN_RUST_TOOLCHAIN` | Unset | Operator-selected actual Rust toolchain root with `bin/cargo`, `bin/rustc`, `bin/rustdoc`; read-only, offline, no host Cargo HOME shared |
 | `PVISOR_PLUGIN_EXPORT_DIR` | Unset (export disabled) | Existing owned `0700` artifact root, disjoint from project, plugin state and configured toolchain; model output is only one new child name |
 
@@ -215,9 +265,13 @@ pvisor doctor --json
 env PVISOR_PLUGIN_VM_ROOTFS=/absolute/prepared-linux-rootfs dsh web
 ```
 
-The rootfs must contain the shell, toolchain and dependencies your tasks need.
-It is a trusted operator input, not a downloaded/default host filesystem.
-The plugin does not install images, firmware, tools or change device permissions.
+With the current source plugin you can also set `PVISOR_PLUGIN_VM_ROOTFS=image=python:3.12-alpine`.
+The native runtime may pull that image on the host. By default, image tasks
+share a cache under the plugin state directory and have separate private HOME
+directories. Without explicit `PVISOR_CACHE_*` settings, the runtime uses the
+local pool and skips daemon discovery inside the fresh HOME. Choose a trusted
+image or rootfs with the tools and dependencies
+your task needs. The plugin never installs firmware or changes device permissions.
 Linux checks opening `/dev/kvm`, its API version and `KVM_CREATE_VM`; Apple
 Silicon checks creating/destroying an HVF VM. Firmware discovery is separate:
 `bundled_unloaded` does not establish that the library loads or the guest boots.
