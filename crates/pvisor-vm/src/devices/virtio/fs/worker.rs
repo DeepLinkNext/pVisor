@@ -27,8 +27,9 @@ use super::null_fs::NullFs;
 use super::overlay::{Config as OverlayConfig, DirectorySource, LowerData, OverlayFs};
 use super::passthrough::{self, PassthroughFs};
 use super::read_only::PassthroughFsRo;
-use super::server::{Server, reply_error};
+use super::server::Server;
 use super::virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent};
+use super::wire::reply_error;
 use crate::devices::virtio::{InterruptTransport, VirtioShmRegion};
 use crate::env::fs::FsProfile;
 #[cfg(test)]

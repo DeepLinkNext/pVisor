@@ -16,6 +16,7 @@ mod read_only;
 mod server;
 pub mod snapshot;
 pub mod virtual_entry;
+mod wire;
 mod worker;
 pub(crate) mod write_buffer;
 
@@ -39,6 +40,8 @@ pub use self::defs::uapi::VIRTIO_ID_FS as TYPE_FS;
 pub use self::device::Fs;
 pub use self::filesystem::ExportTable;
 pub use self::overlay::Config as OverlayConfig;
+pub use self::wire::FsError;
+use self::wire::Result;
 
 #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
 pub(crate) fn record_wal_special(
@@ -104,33 +107,17 @@ mod defs {
     }
 }
 
-use std::ffi::{FromBytesWithNulError, FromVecWithNulError};
 use std::io;
 
-use descriptor_utils::Error as DescriptorError;
+type FsPid = libc::pid_t;
+const UNKNOWN_IOCTL: i32 = libc::ENOTTY;
 
-#[derive(Debug)]
-pub enum FsError {
-    /// Failed to decode protocol messages.
-    DecodeMessage(io::Error),
-    /// Failed to encode protocol messages.
-    EncodeMessage(io::Error),
-    /// Failed to create event fd.
-    EventFd(std::io::Error),
-    /// The guest failed to send a require extensions.
-    MissingExtension,
-    /// One or more parameters are missing.
-    MissingParameter,
-    /// A C string parameter is invalid.
-    InvalidCString(FromBytesWithNulError),
-    InvalidCString2(FromVecWithNulError),
-    /// The `len` field of the header is too small.
-    InvalidHeaderLength,
-    /// The `size` field of the `SetxattrIn` message does not match the length
-    /// of the decoded value.
-    InvalidXattrSize((u32, usize)),
-    QueueReader(DescriptorError),
-    QueueWriter(DescriptorError),
+fn setattr_mode(arg: &fuse::SetattrIn) -> io::Result<libc::mode_t> {
+    if arg.valid & fuse::SetattrValid::MODE.bits() == 0 {
+        return Ok(0);
+    }
+    // All Unix hosts enforce the same range as macOS's 16-bit mode_t.
+    u16::try_from(arg.mode)
+        .map(libc::mode_t::from)
+        .map_err(|_| fs_utils::einval())
 }
-
-type Result<T> = std::result::Result<T, FsError>;
