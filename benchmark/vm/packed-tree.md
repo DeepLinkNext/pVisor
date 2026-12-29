@@ -2,7 +2,7 @@
 
 [B-VM-GUEST-ENG](../REGISTRY.md#b-vm-guest-eng), engineering experiment, not a gate cell. Can a producer hand off one bounded object instead of exporting and publishing each file through virtio-fs, **including** the cost of turning the object back into ordinary host files?
 
-All arms use the [same probe](staged_tree.c), UID 1000, eight files of 512 KiB each, and 4,096 writes of 1 KiB. The controls implement [#212's directory publication](../evidence/linux-fw-file-io.md#explicit-publication-eight-files-as-one-new-directory). The local arms use a private producer-owned directory on a verified guest tmpfs; they do not require the tmpfs root to be world-writable.
+All arms use the [same probe](staged_tree.c), UID 1000, eight files of 512 KiB each, and 4,096 writes of 1 KiB. The controls implement [#212's directory publication](https://github.com/DeepLinkNext/pVisor/blob/57d08f0960630651cd1d05588d8fa2a8c1d29a5a/benchmark/evidence/linux-fw-file-io.md#explicit-publication-eight-files-as-one-new-directory). The local arms use a private producer-owned directory on a verified guest tmpfs; they do not require the tmpfs root to be world-writable.
 
 | Arm | During generation | Who builds and publishes the ordinary output tree? |
 |---|---|---|

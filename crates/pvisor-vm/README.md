@@ -1890,7 +1890,7 @@ Linux 固件在 `pVis` MMIO 设备上协商 bit 23；未协商 bit 25 时仅在�
 使用标准中断协议；Linux 此时也不使用专用 metadata kick。`WRITE` /
 `FSYNC` 始终等待实际完成。恢复快照时按保存的 offer 重建设备，旧快照不必改环境。
 见[固件验证步骤](../../fw/README.md#linux-virtio-fs-notifications)和
-[Rust native 工程对照](../../benchmark/evidence/native-guest-file-io.md)。
+[Rust native 工程对照](../../benchmark/evidence/README.md#file-io)。
 
 **按队列进行 split-ring handoff。** `PVISOR_VM_FS_QUEUE_HANDOFF` 未设置或为 `1` 时，
 符合条件的连接使用强制有界轮询；`auto` 显式选择自适应策略，`0` 关闭。
@@ -1910,7 +1910,7 @@ guest 才短暂轮询；宿主 worker 仅在该完成实际抑制 IRQ 时轮询�
 未等到完成，接下来八个相邻请求退回普通路径；空闲间隔重置历史。
 写确认、缓存期限和 `fsync` 不变；时间窗口不是对宿主调度延迟的保证。
 强制轮询在稀疏请求或宿主争用时可能增加等待；可显式切换 `auto` 或 `0`。
-见[边界与复现](../../benchmark/evidence/native-queue-handoff.md)。
+见[边界与复现](../../benchmark/evidence/README.md#queue-handoff)。
 
 OverlayFs 的普通 READ/不变更权限的 WRITE/FLUSH/FSYNC 直接在 handle map 和
 I/O admission 短锁内取得原生 Arc lease，不取得 namespace operation guard。
