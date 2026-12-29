@@ -28,8 +28,30 @@
 
 [audit.py](startup/audit.py)、[subjects.py](startup/subjects.py) 和
 [publish.py](startup/publish.py) 处理 [B-STARTUP](../REGISTRY.md#b-startup) 的历史
-Ready/Exit 记录；镜像和同一 stage 的审计、分析只读入各自批次的时钟。
+Ready/Exit 记录，仍供文档校验和发布工具调用。
 当前固件诊断、OverlayBD 环境准备和采样要求见 [startup/README.md](../startup/README.md)。
+
+## 按旧版本核验
+
+以下工具只处理特定历史批次。核验时取同一提交的完整源码树，保留相对导入和支持模块；
+另需原批次证据和冻结制品。当前 Criterion 数据不能作为这些工具的输入。
+
+- [文件系统诊断与绘图](https://github.com/DeepLinkNext/pVisor/tree/57d08f0960630651cd1d05588d8fa2a8c1d29a5a/benchmark/history/filesystem)：
+  `directory_names_analysis.py`、`workloads_v2_diagnostics.py`、
+  `workloads_v2_mixed_analysis.py`、`workloads_v2_progress.py`。
+- [镜像和同一 stage 的审计与分析](https://github.com/DeepLinkNext/pVisor/tree/57d08f0960630651cd1d05588d8fa2a8c1d29a5a/benchmark/history/startup)：
+  `image_compare_analysis.py`、`image_lazy_analysis.py`、
+  `stage_lazy_analysis.py`、`stage_lazy_audit.py`。
+
+在有完整 Git 历史的仓库根目录运行以下命令，可将工具及其依赖解压到新目录，
+不切换当前分支（Python 3.12 或更高版本）：
+
+```sh
+snapshot=$(mktemp -d) &&
+git archive --output="$snapshot/source.tar" 57d08f0960630651cd1d05588d8fa2a8c1d29a5a &&
+python3 -m tarfile --filter data -e "$snapshot/source.tar" "$snapshot/src" &&
+printf '%s\n' "$snapshot/src/benchmark/history"
+```
 
 ## 离线验证
 
