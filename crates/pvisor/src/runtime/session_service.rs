@@ -37,6 +37,7 @@ pub use lifecycle::{RestoredExecution, ResumeRequest, ResumeResponse};
 mod managed;
 pub use managed::{PreparedSession, SessionRun};
 mod restored;
+pub(crate) mod stage;
 mod workspace;
 pub use effects::{DropRequest, MutationOutcome, MutationResponse};
 pub use views::{

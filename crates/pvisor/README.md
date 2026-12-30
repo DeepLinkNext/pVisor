@@ -2056,6 +2056,9 @@ selects this path; ordinary `ro`/`rw` binds and named/anonymous volumes keep the
 existing behavior. Managed volumes cannot opt into `stage`.
 
 Each staged bind gets its own Session stage and completion-bound project scope,
+not a second workload Execution. New stages use the owning container generation
+as their Execution ID and a distinct stage ID in the compatibility Run record.
+The Session stage service holds each lease and publishes review evidence,
 recording the canonical source, instance identity, guest target, mount index and
 launch generation. The container owner holds the stage leases while the VMM is
 live, then seals the stages and publishes completion evidence. Apply writes only
