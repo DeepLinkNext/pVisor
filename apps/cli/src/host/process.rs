@@ -712,6 +712,23 @@ impl TerminalOwner {
         }
         Ok(Some(Self { fd: 0, original }))
     }
+
+    pub(crate) fn spawn_foreground(
+        command: &mut std::process::Command,
+    ) -> anyhow::Result<(std::process::Child, Option<Self>)> {
+        use std::os::unix::process::CommandExt;
+        let terminal = Self::check_interactive()?.map(|original| Self { fd: 0, original });
+        command.process_group(0);
+        if terminal.is_some() {
+            // An inspector can read immediately on exec. A later SIGCONT cannot
+            // recover an EIO if the shell ignored SIGTTIN. Only signal-safe
+            // calls are permitted here, after setpgid and before exec.
+            unsafe {
+                command.pre_exec(|| set_foreground(0, libc::getpgrp()));
+            }
+        }
+        Ok((command.spawn()?, terminal))
+    }
 }
 impl Drop for TerminalOwner {
     fn drop(&mut self) {
@@ -892,19 +909,24 @@ while True: time.sleep(1)
     }
 }
 
-fn set_foreground(fd: i32, pid: i32) -> anyhow::Result<()> {
+fn set_foreground(fd: i32, pid: i32) -> std::io::Result<()> {
     unsafe {
         let mut blocked: libc::sigset_t = std::mem::zeroed();
         let mut previous = std::mem::zeroed();
         libc::sigemptyset(&mut blocked);
         libc::sigaddset(&mut blocked, libc::SIGTTOU);
         let result = libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut previous);
-        ensure!(result == 0, "block SIGTTOU: {result}");
+        if result != 0 {
+            return Err(std::io::Error::from_raw_os_error(result));
+        }
         let result = libc::tcsetpgrp(fd, pid);
         let error = std::io::Error::last_os_error();
-        libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+        let restored = libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
         if result < 0 {
-            return Err(error.into());
+            return Err(error);
+        }
+        if restored != 0 {
+            return Err(std::io::Error::from_raw_os_error(restored));
         }
     }
     Ok(())

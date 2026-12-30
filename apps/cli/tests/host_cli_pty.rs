@@ -16,7 +16,13 @@ if pid == 0:
     # Replace the shell instead of racing Ctrl-C against a new child fork.
     script = "printf 'INPUT_READY\\n'; read value; printf 'GOT:%s\\n' \"$value\"; exec /bin/sleep 60"
     if mode == 'inspect':
-        args = [binary, 'inspect', '--files', os.path.join(root, 'stage'), '--', '/bin/sh', '-c', script]
+        inspect = [binary, 'inspect', '--files', os.path.join(root, 'stage'), '--']
+        failed = subprocess.run(inspect + [os.path.join(root, 'missing')], env=env,
+                                timeout=10, stderr=subprocess.PIPE)
+        assert failed.returncode != 0 and b'execute inspect command' in failed.stderr, failed
+        assert os.tcgetpgrp(0) == original, 'failed exec did not return the terminal'
+        signal.signal(signal.SIGTTIN, signal.SIG_IGN)
+        args = inspect + ['/bin/sh', '-c', script]
     else:
         args = [binary, 'spawn', '--no-agent-defaults', '--overlaynet', 'off', '--', '/bin/sh', '-c', script]
     child = subprocess.Popen(args, env=env)

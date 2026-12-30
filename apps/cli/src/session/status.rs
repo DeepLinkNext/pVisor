@@ -443,23 +443,22 @@ pub(crate) fn inspect(context: &ServiceContext<'_>, args: InspectArgs) -> anyhow
         args.command
     };
     let (program, command_args) = command.split_first().context("missing inspect command")?;
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
     if let Some(check) = context.check_cancelled {
         check()?;
     }
     crate::host::process::become_subreaper()?;
-    let mut child = Command::new(program)
-        .args(command_args)
-        .current_dir(mount.mountpoint())
-        .env("PVISOR_INSPECT", "1")
-        .env("PVISOR_RUN_ID", &record.session_id)
-        .env("PVISOR_OVERLAY_STAGE", &overlay.stage_dir)
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("execute inspect command `{program}`"))?;
+    let (mut child, foreground) = crate::host::process::TerminalOwner::spawn_foreground(
+        Command::new(program)
+            .args(command_args)
+            .current_dir(mount.mountpoint())
+            .env("PVISOR_INSPECT", "1")
+            .env("PVISOR_RUN_ID", &record.session_id)
+            .env("PVISOR_OVERLAY_STAGE", &overlay.stage_dir),
+    )
+    .with_context(|| format!("execute inspect command `{program}`"))?;
     let mut tree =
         crate::host::process::OwnedTree::new(child.id() as i32, std::process::id() as i32, true)?;
-    let foreground = crate::host::process::TerminalOwner::give_to(child.id() as i32)?;
     let mut deadline = None;
     let status = loop {
         tree.refresh()?;
