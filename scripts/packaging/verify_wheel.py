@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import select
 import shlex
 import shutil
@@ -30,6 +31,20 @@ FIRMWARE_NAMES = ("libkrunfw.so.5", "libkrunfw.5.dylib")
 # acceptance oracle strict when protocol migrations change these versions.
 RUN_BUNDLE_SCHEMA_VERSION = 6
 STATUS_SCHEMA_VERSION = 3
+SEMVER_PRE_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta|rc)\.([1-9][0-9]*)$"
+)
+PRE_RELEASE_NAMES = {"alpha": "a", "beta": "b", "rc": "rc"}
+
+
+def canonical_version(value: str) -> str:
+    base, separator, local = value.partition("+")
+    match = SEMVER_PRE_RE.fullmatch(base)
+    if match is None:
+        return value
+    major, minor, patch, pre, number = match.groups()
+    canonical = f"{major}.{minor}.{patch}{PRE_RELEASE_NAMES[pre]}{number}"
+    return f"{canonical}+{local}" if separator else canonical
 
 
 def expected_binaries(wheel: Path) -> tuple[str, ...]:
@@ -729,7 +744,10 @@ def install_smoke(
                     ):
                         raise RuntimeError(f"{executable} does not match the wheel")
                 output = cli("--version", name=name).strip()
-                if output != f"{name} {version}":
+                printed_name, _, printed_version = output.partition(" ")
+                if printed_name != name or canonical_version(printed_version) != canonical_version(
+                    version
+                ):
                     raise RuntimeError(f"{name}: expected version {version}, got {output!r}")
                 cli("--help", name=name)
 

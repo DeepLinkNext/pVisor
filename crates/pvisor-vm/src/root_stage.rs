@@ -1,4 +1,4 @@
-//! Commit guest WAL batches to independently replaceable root uppers.
+//! Commit guest WAL batches to replaceable uppers or opt-in fork archives.
 #[allow(dead_code)]
 #[path = "../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_namespace.rs"]
 mod model;
@@ -8,6 +8,8 @@ mod barrier;
 #[path = "root_stage/batch.rs"]
 mod batch;
 use barrier::Barrier;
+#[path = "root_stage/segments.rs"]
+mod segments;
 #[path = "root_stage/tree_sync.rs"]
 mod tree_sync;
 use batch::{Replica, Versions};
@@ -77,6 +79,28 @@ fn spawn_refresh(
 }
 
 impl Publication {
+    fn wait_for_spare_blocking(&mut self) -> io::Result<Option<Replica>> {
+        if let Some(spare) = self.ready.take() {
+            return Ok(Some(spare));
+        }
+        let Some(receiver) = &self.refresh else {
+            return Ok(None);
+        };
+        let spare = match receiver.recv() {
+            Ok(Ok(spare)) => Some(spare),
+            Ok(Err(err)) => {
+                log::warn!("root WAL refresh failed: {err}");
+                None
+            }
+            Err(mpsc::RecvError) => {
+                log::warn!("root WAL refresh thread panicked");
+                None
+            }
+        };
+        self.refresh = None;
+        Ok(spare)
+    }
+
     fn wait_for_spare(&mut self, timeout: Duration) -> io::Result<Option<Replica>> {
         if let Some(spare) = self.ready.take() {
             return Ok(Some(spare));
@@ -117,10 +141,11 @@ struct ReplicaTemplate {
 pub(crate) struct RootStage {
     handoff: Option<batch::handoff::Index>,
     tree_sync: bool,
+    segmented: std::sync::OnceLock<segments::Branch>,
     image_digest: Option<[u8; 32]>,
     template: Arc<ReplicaTemplate>,
     target: PathBuf,
-    // WAL_APPEND must be able to check its budget while SYNCFS holds cursor.
+    // WAL_APPEND checks credit while SYNCFS publishes a tree or a redo record.
     synced: std::sync::atomic::AtomicU64,
     cursor: std::sync::Mutex<Publication>,
 }
@@ -158,6 +183,7 @@ impl RootStage {
                 generation,
             }),
             target,
+            segmented: Default::default(),
             synced: Default::default(),
             cursor: Default::default(),
         }
@@ -208,6 +234,9 @@ impl RootStage {
     }
 
     pub(crate) fn cleanup(&self) {
+        if let Some(branch) = self.segmented.get() {
+            branch.close();
+        }
         let mut publication = self.cursor.lock().unwrap();
         if publication.wait_for_spare(REFRESH_TIMEOUT).is_err() {
             // The refresh worker still owns a reference to the private scratch.
@@ -219,6 +248,9 @@ impl RootStage {
     }
 
     pub(crate) fn commit_batch(&self, window: &Arc<File>, staged_end: u64) -> io::Result<()> {
+        if let Some(branch) = self.segmented.get() {
+            return branch.commit(self, window, staged_end);
+        }
         self.commit_batch_with_barrier(window, staged_end, Barrier::finish)
     }
 
@@ -252,6 +284,9 @@ impl RootStage {
     }
 
     pub(crate) fn reclaim(&self, window: &File, hints: &[u8]) -> io::Result<u64> {
+        if let Some(branch) = self.segmented.get() {
+            return branch.release(hints);
+        }
         let mut last = self.cursor.lock().unwrap();
         let through = self.synced() as usize;
         if through != last.end {
@@ -293,7 +328,7 @@ impl RootStage {
         if last.recovery.as_ref().is_none_or(|base| base.end < through) {
             // The refresh worker may still be reading the prefix. Its completed
             // spare also protects the previous checkpoint while advancing it.
-            let spare = match last.wait_for_spare(REFRESH_TIMEOUT)? {
+            let spare = match last.wait_for_spare_blocking()? {
                 Some(spare) => spare,
                 None if self
                     .template
@@ -349,7 +384,7 @@ impl RootStage {
         if !self.target.symlink_metadata()?.is_dir() {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
-        let mut candidate = match last.wait_for_spare(REFRESH_TIMEOUT)? {
+        let mut candidate = match last.wait_for_spare_blocking()? {
             Some(spare) => spare,
             None => match &last.recovery {
                 Some(base) => base.fork(&self.template)?,

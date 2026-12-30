@@ -4,6 +4,8 @@
 //! to Docker, Podman, or Buildah. The on-disk layout is private to pVisor; OCI
 //! digests remain the source of truth for blobs and prepared root filesystems.
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod guest_index;
 #[cfg(target_os = "linux")]
 mod prefix;
 #[cfg(target_os = "linux")]
@@ -730,6 +732,8 @@ impl ImageStore {
             }
             Ok(())
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let guest_index = guest_index::Import::new(disposable && prefix_store.is_some())?;
         let mut apply = |indices: std::ops::Range<usize>,
                          destination: &Path,
                          final_pass: bool,
@@ -745,7 +749,12 @@ impl ImageStore {
                 if disposable && final_pass {
                     release_input(index)?;
                 }
-                unpack_layer(archive, destination)?;
+                unpack_observed(archive, destination, |change| {
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    guest_index.record(change);
+                    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                    let _ = change;
+                })?;
                 progress(PullProgress::LayerReady {
                     digest: layer.digest.clone(),
                     cached: false,
@@ -774,12 +783,17 @@ impl ImageStore {
                     set_image_identity(destination, 0, 0, 0o755)?;
                     apply(0..layers.len(), destination, false, progress)?;
                     reported_prefix = layers.len();
-                    prefix_view::index_hardlinks(destination)
+                    prefix_view::index_hardlinks(destination)?;
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    guest_index.save_prefix(destination);
+                    Ok(())
                 },
             )?
             && let Some(view) = prefix_view::mount(&base.root, &self.root, &rootfs)?
         {
             let suffix_started = std::time::Instant::now();
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            guest_index.start_suffix(&base);
             if base.reused {
                 for layer in &resolved.layers[..base.len] {
                     progress(PullProgress::LayerReady {
@@ -804,6 +818,8 @@ impl ImageStore {
                     "suffix_apply_ms": suffix_started.elapsed().as_millis(),
                 }),
             )?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            guest_index.publish(&rootfs, Some((&base, view.upper_path())));
             Some(view)
         } else {
             None
@@ -816,6 +832,8 @@ impl ImageStore {
                 .join("rootfs-v3/sha256")
                 .join(format!(".{manifest_hex}.partial-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&partial)?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            guest_index.reset_flat();
             // OCI layers need not contain a root directory header.
             #[cfg(target_os = "linux")]
             set_image_identity(&partial, 0, 0, 0o755)?;
@@ -835,6 +853,8 @@ impl ImageStore {
                 let _ = super::store::remove_import(&partial);
                 return Err(error);
             }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            guest_index.publish(&rootfs, None);
         }
         let metadata = RootfsMetadata {
             image,
@@ -1424,7 +1444,21 @@ fn image_id(field: &[u8], value: std::io::Result<u64>) -> anyhow::Result<u32> {
     Ok(u32::try_from(value?)?)
 }
 
-fn unpack_layer(mut file: File, rootfs: &Path) -> anyhow::Result<()> {
+fn unpack_layer(file: File, rootfs: &Path) -> anyhow::Result<()> {
+    unpack_observed(file, rootfs, |_| {})
+}
+
+#[allow(dead_code)]
+enum Change<'a> {
+    Entry(&'a Path),
+    Delete(&'a Whiteout),
+}
+
+fn unpack_observed(
+    mut file: File,
+    rootfs: &Path,
+    mut observe: impl FnMut(Change<'_>),
+) -> anyhow::Result<()> {
     let mut archive = tar::Archive::new(&mut file);
     let mut unsupported = BTreeMap::new();
     let mut whiteouts = Vec::new();
@@ -1449,6 +1483,7 @@ fn unpack_layer(mut file: File, rootfs: &Path) -> anyhow::Result<()> {
         bail!("{message}");
     }
     for whiteout in whiteouts {
+        observe(Change::Delete(&whiteout));
         match whiteout {
             Whiteout::Remove(path) => remove_relative(rootfs, &path)?,
             Whiteout::Opaque(path) => clear_relative_directory(rootfs, &path)?,
@@ -1492,8 +1527,10 @@ fn unpack_layer(mut file: File, rootfs: &Path) -> anyhow::Result<()> {
         if entry.header().entry_type().is_hard_link() {
             let source = entry.link_name()?.context("OCI hard link has no source")?;
             prepare_hard_link(rootfs, &relative, &source)?;
+            observe(Change::Entry(&source));
         }
         let unpacked = entry.unpack_in(rootfs)?;
+        observe(Change::Entry(&relative));
         anyhow::ensure!(
             unpacked,
             "OCI layer entry escaped rootfs: {}",

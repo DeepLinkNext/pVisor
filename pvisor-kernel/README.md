@@ -387,7 +387,9 @@ for migration. Equal virtual runtimes are ordered by enqueue ticket.
 A fair task that voluntarily yields with a queued peer gives up any lead
 over the first peer. A local wake can request a reschedule for a sibling
 thread of equal non-idle weight if it is not ahead in virtual runtime and
-no other non-idle contender is queued. Selection still uses the runqueue;
+no other non-idle contender is queued. Equal-weight wakeup preemption applies
+only to user threads; background kernel workers remain behind an equal-weight
+running task. Selection still uses the runqueue;
 this does not transfer the caller's remaining time slice.
 Remote affinity callers join the target thread's current handoff and are
 woken after the destination is committed or the task has gone to sleep.
@@ -565,6 +567,14 @@ reports zero data sectors for directories and inline symlinks, matching the
 host projection. A live merged overlay directory reports one link rather
 than exposing the upper layer's partial subdirectory count.
 
+For the experimental unpacked OCI lower (PVIOCIM1), the 32-bit field at byte 56 holds the
+imported sector count and the field at byte 60 must be zero. An unmapped immutable
+object can satisfy read and readv through reusable FUSE reply buffers
+without instantiating a page cache per file. Short initial ranges can use
+the mount's reclaimable 8 MiB prefix cache. A mapping still faults through
+the normal VMO and later reads reuse it. The old PVIMETA1 path retains
+its original caching and packed frame rules.
+
 Linux Rust native writable passthrough devices can negotiate two independent
 optimizations. Neither changes queue topology, mutation ordering requirements
 or the caller's metadata TTL. Managed filesystems, shared memory windows,
@@ -694,10 +704,11 @@ ordinary inode TTLs. `PVISOR_VM_GUEST_CACHE=0` disables the protocol.
 Rust native virtio-fs selects the existing READINDEX (24) and immutable lazy
 OPEN (27) wire bits in its device allowlist, not as generic legacy features.
 
-An eligible rootfs WAL stage targets `min(guest usable RAM / 32, 16 MiB)` of
-clean pages and can borrow up to a total of `min(RAM / 8, 16 MiB)`. Admissions
-and buffered reads trim borrowed pages when free memory falls below
-`max(RAM / 8, 16 MiB)`. Reclaim is bounded and skips busy pages; this is not
+An eligible rootfs WAL stage targets `guest usable RAM / 32` of clean pages
+and can borrow up to a total of `guest usable RAM / 8`. Admissions and
+buffered reads trim borrowed pages when free memory falls below
+`guest usable RAM / 8`. These budgets scale with the guest memory size rather
+than a fixed byte ceiling. Reclaim is bounded and skips busy pages; this is not
 an allocator guarantee or a periodic scan. The transfer window is separate.
 
 With free memory above the reserve, ordinary trimming gives frames with
@@ -771,7 +782,8 @@ object's fixed EOF bounds the last request. A short success is an I/O
 error, not a zero-filled hole. Ordinary files retain variable-length reads.
 
 After the last open or mapping closes, each mount may retain up to 1024
-objects, with a resident-page budget of `min(guest usable RAM / 32, 16 MiB)`.
+objects, with a resident-page budget of `guest usable RAM / 8`, scaling with
+the guest memory size rather than a fixed byte ceiling.
 Empty caches and objects larger than the budget in resident bytes are not
 retained. Reopening an evicted object refetches bytes through the new handle.
 This is a bound on **idle data pages per mount**, not on active mappings or

@@ -210,6 +210,15 @@ impl Config {
         profile: &crate::env::fs::FsProfile,
         dax: bool,
     ) -> OverlayCache {
+        self.cache_plan_for(profile, dax, false)
+    }
+
+    pub(super) fn cache_plan_for(
+        &self,
+        profile: &crate::env::fs::FsProfile,
+        dax: bool,
+        root: bool,
+    ) -> OverlayCache {
         use crate::env::fs::CachePolicy;
         let immutable = self.physical_lowers_immutable();
         let directory = if immutable {
@@ -225,24 +234,39 @@ impl Config {
                 directory_names,
                 logical_directory,
                 readonly_flush,
-            } => OverlayCache {
-                directory: if logical_directory {
-                    DirectorySource::RequireLeases
-                } else {
-                    directory
-                },
-                names: directory_names && immutable,
-                lower: if logical_data {
-                    LowerData::Verified
-                } else if physical_data {
-                    LowerData::Physical
-                } else {
-                    LowerData::Disabled
-                },
-                root_data,
-                readonly_flush,
-                negative_entries: profile.negative_entry_cache,
-            },
+            } => {
+                // A root image projection with a stable namespace can use the
+                // same READINDEX/data-object path as native guests without
+                // declaring its physical host placeholders immutable.
+                let logical_root = root
+                    && root_data
+                    && !immutable
+                    && !dax
+                    && profile.guest_cache
+                    && !profile.host_writeback
+                    && profile.writeback.as_deref().is_none_or(|v| v == "0")
+                    && self.semantics == passthrough::PermissionSemantics::LinuxComplete
+                    && self.unjournaled()
+                    && self.stable_namespace_available();
+                OverlayCache {
+                    directory: if logical_directory || logical_root {
+                        DirectorySource::RequireLeases
+                    } else {
+                        directory
+                    },
+                    names: directory_names && immutable,
+                    lower: if logical_data || logical_root {
+                        LowerData::Verified
+                    } else if physical_data {
+                        LowerData::Physical
+                    } else {
+                        LowerData::Disabled
+                    },
+                    root_data,
+                    readonly_flush,
+                    negative_entries: profile.negative_entry_cache,
+                }
+            }
             CachePolicy::Native | CachePolicy::NativeSnapshot => {
                 let fresh = profile.cache == CachePolicy::Native;
                 let eligible = cfg!(target_os = "linux")

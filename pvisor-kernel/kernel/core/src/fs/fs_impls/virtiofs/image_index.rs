@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! Read-only metadata of the pinned Image Pack mounted as the rootfs lower.
+//! Read-only metadata for a pinned Image Pack or an unpacked OCI lower.
 
 use core::{ops::Range, time::Duration};
 
@@ -37,6 +37,7 @@ const ZSTD_FRAME: u32 = 1 << 31;
 // Format emitted by pvisor/src/image/cache/direct/guest_image.rs.
 pub(super) struct ImageIndex {
     memory: IoMem,
+    unpacked_oci: bool,
     nodes: usize,
     dirents: usize,
     strings: usize,
@@ -249,9 +250,11 @@ impl ImageIndex {
         let memory = IoMem::acquire_with_cache_policy(range, CachePolicy::Writeback)?;
         let mut header = [0u8; 16];
         memory.read_bytes(0, &mut header)?;
-        if &header[..8] != b"PVIMETA1" {
-            return_errno!(Errno::EIO);
-        }
+        let unpacked_oci = match &header[..8] {
+            b"PVIMETA1" => false,
+            b"PVIOCIM1" => true,
+            _ => return_errno!(Errno::EIO),
+        };
         let nodes = word(&header, 8) as usize;
         let dirents = 16 + nodes * RECORD_BYTES;
         let strings = dirents + word(&header, 12) as usize * DIRENT_BYTES;
@@ -264,6 +267,7 @@ impl ImageIndex {
             .map_err(|_| Errno::ENOMEM)?;
         let image = Self {
             memory,
+            unpacked_oci,
             nodes,
             dirents,
             strings,
@@ -285,13 +289,18 @@ impl ImageIndex {
         self.nodes
     }
 
+    pub(super) fn unpacked_oci(&self) -> bool {
+        self.unpacked_oci
+    }
+
     pub(super) fn packed_descriptor(&self, id: u64) -> Result<Option<Box<PackedDescriptor>>> {
         let record = self.record(id)?;
         let descriptor = record.word(60) as usize;
         if descriptor == 0 {
             return Ok(None);
         }
-        if record.type_()? != InodeType::File
+        if self.unpacked_oci
+            || record.type_()? != InodeType::File
             || descriptor < self.strings
             || descriptor + PACKED_FILE_BYTES > self.len
         {
@@ -486,8 +495,9 @@ impl ImageIndex {
             ino: id,
             size,
             optimal_block_size: PAGE_SIZE,
-            // Match the host Image Pack projection, independent of guest page size.
-            nr_sectors_allocated: if type_ == InodeType::File {
+            nr_sectors_allocated: if self.unpacked_oci {
+                record.word(56) as usize
+            } else if type_ == InodeType::File {
                 size.div_ceil(4096) * 8
             } else {
                 0

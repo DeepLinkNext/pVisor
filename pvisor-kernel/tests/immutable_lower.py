@@ -43,7 +43,7 @@ def run(binary, guest, output, mode, device=None, *, hardlink=False, mixed=False
         if mode in ("hold", "evict"):
             for name in ("large0", "large1"):
                 with (lower / name).open("wb") as f:
-                    f.truncate(5 << 20)
+                    f.truncate(20 << 20)
         if mode == "pipeline":
             (lower / "pipeline").write_bytes(bytes(i % 251 for i in range(124 * 4096 + 17)))
         if mode.startswith("sparse"):

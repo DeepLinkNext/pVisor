@@ -71,6 +71,7 @@ class CiWorkflowTests(unittest.TestCase):
                 "needs.github-release.result": "success",
                 "needs.homebrew-test.result": "success",
                 "vars.HOMEBREW_TAP_REPOSITORY": "owner/tap",
+                "needs.validate.outputs.prerelease": "false",
             }
             expression = condition.replace("!cancelled()", "True")
             for name, value in values.items():
@@ -79,6 +80,37 @@ class CiWorkflowTests(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertFalse(eval(expression, {"__builtins__": {}}))
         self.assertEqual(jobs["restore"]["if"], "needs.validate.outputs.recovery == 'true'")
+
+    def test_prerelease_uses_prerelease_publisher_and_skips_homebrew(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
+        self.assertEqual(
+            jobs["verify"]["with"]["stable"],
+            "${{ needs.validate.outputs.prerelease != 'true' }}",
+        )
+        self.assertEqual(
+            jobs["verify"]["with"]["prerelease"],
+            "${{ needs.validate.outputs.prerelease == 'true' }}",
+        )
+        for job in ("homebrew-test", "homebrew-publish"):
+            self.assertIn("needs.validate.outputs.prerelease != 'true'", jobs[job]["if"])
+        publish = next(
+            step
+            for step in jobs["github-release"]["steps"]
+            if step.get("name") == "Publish immutable GitHub Release"
+        )
+        self.assertIn("PRERELEASE", publish["env"])
+        self.assertIn("--prerelease", publish["run"])
+        version = next(step for step in jobs["validate"]["steps"] if step.get("id") == "version")
+        self.assertIn('echo "prerelease=$prerelease"', version["run"])
+        self.assertIn('echo "prerelease=false"', version["run"])
+        distribution = yaml.safe_load((ROOT / ".github/workflows/distribution.yml").read_text())
+        self.assertIn("prerelease", distribution[True]["workflow_call"]["inputs"])
+        installer = next(
+            step
+            for step in distribution["jobs"]["installer"]["steps"]
+            if step.get("name") == "Install and run the native CLI from candidate artifacts"
+        )
+        self.assertIn("channel=prerelease", installer["run"])
 
     def test_every_ci_job_is_required_by_the_aggregate(self):
         for filename, name in [

@@ -61,6 +61,7 @@ enum Leaf {
 pub(in crate::root_stage) struct Checkpoint {
     // Local to this restore. The serialized checkpoint format stays unchanged.
     pub(in crate::root_stage) mapped_digest: Option<[u8; 32]>,
+    digest: [u8; 32],
     file: File,
     index: Index,
     data_len: u64,
@@ -640,7 +641,8 @@ impl Checkpoint {
             hash.update(&buf[..n]);
             at += n as u64;
         }
-        binding.update(hash.finalize());
+        let digest: [u8; 32] = hash.finalize().into();
+        binding.update(digest);
         if <[u8; 32]>::from(binding.finalize()) != expected {
             return Err(invalid("WAL checkpoint binding mismatch"));
         }
@@ -710,6 +712,7 @@ impl Checkpoint {
             }
         }
         Ok(Self {
+            digest,
             mapped_digest,
             objects: root.join("objects"),
             shared,
@@ -717,6 +720,37 @@ impl Checkpoint {
             index,
             data_len,
         })
+    }
+
+    pub(in crate::root_stage) fn live_view(&self) -> Namespace {
+        self.index.view.clone()
+    }
+
+    // Pin only the immutable inodes verified during restore. The live history
+    // and the parent instance can both disappear after the branch exits.
+    pub(in crate::root_stage) fn pin_archive(
+        &self,
+        root: &Path,
+    ) -> io::Result<([u8; 32], Namespace)> {
+        let objects = root.join("objects");
+        fs::create_dir(&objects)?;
+        for (id, pin) in &self.shared {
+            let name = id.to_string();
+            let target = objects.join(&name);
+            fs::hard_link(self.objects.join(&name), &target)?;
+            pin.check(&target)?;
+            open_data(&target)?.sync_all()?;
+        }
+        File::open(&objects)?.sync_all()?;
+        let index = root.join("checkpoint");
+        fs::hard_link(self.objects.parent().unwrap().join("checkpoint"), &index)?;
+        let linked = index.symlink_metadata()?;
+        let pinned = self.file.metadata()?;
+        if (linked.dev(), linked.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(invalid("checkpoint replaced during pin"));
+        }
+        self.file.sync_all()?;
+        Ok((self.digest, self.index.view.clone()))
     }
 
     pub(super) fn materialize(&self, root: &ReplicaTemplate) -> io::Result<Replica> {

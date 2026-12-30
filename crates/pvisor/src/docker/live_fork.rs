@@ -129,6 +129,67 @@ impl ForkLower {
         }
     }
 }
+
+fn verify_redo_dir(dir: &Path, image: &Path, path: &Path) -> anyhow::Result<()> {
+    let lower = image.canonicalize()?;
+    let m = path.symlink_metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    ensure!(
+        !path.starts_with(&lower)
+            && !lower.starts_with(path)
+            && m.is_dir()
+            && m.uid() == uid
+            && m.mode() & 0o077 == 0
+            && m.dev() == dir.metadata()?.dev(),
+        "fork redo archive must be private, separate from the image and on the branch filesystem"
+    );
+    Ok(())
+}
+
+// A bare path is the original, retained format. Unix paths cannot contain NUL.
+const LIVE_MARKER: &[u8] = b"live-v1\0";
+
+fn retain_redo(value: Option<&std::ffi::OsStr>, enabled: bool) -> anyhow::Result<bool> {
+    match value.map(|s| s.as_encoded_bytes()) {
+        None | Some(b"1") => Ok(true),
+        Some(b"0") if enabled => Ok(false),
+        Some(b"0") => anyhow::bail!("temporary redo requires PVISOR_EXPERIMENTAL_FORK_REDO_DIR"),
+        _ => anyhow::bail!("PVISOR_FORK_REDO_RETAIN must be 0 or 1"),
+    }
+}
+
+// Landlock is installed before device activation. A host-supplied directory
+// only belongs to a restore if the private fork marker names that exact path.
+pub(super) fn redo_access(
+    dir: &Path,
+    store: &Path,
+    image: &Path,
+    requested: Option<PathBuf>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let marker = dir.join("fork-redo");
+    let Some(path) = requested else {
+        ensure!(!marker.try_exists()?, "missing fork redo directory");
+        return Ok(None);
+    };
+    let store = store.canonicalize()?;
+    ensure!(
+        marker.symlink_metadata()?.is_file()
+            && path.is_absolute()
+            && path.canonicalize()? == path
+            && !path.starts_with(&store)
+            && !store.starts_with(&path),
+        "invalid fork redo directory"
+    );
+    let bytes = fs::read(marker)?;
+    ensure!(
+        bytes.strip_prefix(LIVE_MARKER).unwrap_or(&bytes) == path.as_os_str().as_encoded_bytes(),
+        "fork redo marker mismatch"
+    );
+    verify_redo_dir(dir, image, &path)?;
+    Ok(Some(path))
+}
+
 impl ForkState {
     pub(super) fn open_image(&self, store: &Store, image: &Image) -> anyhow::Result<ImageRoot> {
         match &self.image {
@@ -813,6 +874,25 @@ impl Store {
         let deadline = StartupDeadline::from_env()?;
         let source = self.resolve(selector)?;
         validate(&source.config)?;
+        let kernel = GuestKernel::selected()?;
+        let redo_store = std::env::var_os("PVISOR_EXPERIMENTAL_FORK_REDO_DIR").map(PathBuf::from);
+        let retain = retain_redo(
+            std::env::var_os("PVISOR_FORK_REDO_RETAIN").as_deref(),
+            redo_store.is_some(),
+        )?;
+        if let Some(path) = &redo_store {
+            ensure!(
+                cfg!(all(target_os = "linux", target_arch = "x86_64"))
+                    && kernel == GuestKernel::RustNative
+                    && std::env::var_os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|v| v == "1")
+                    && std::env::var_os("PVISOR_WAL_SYNC").is_some_and(|v| v == "tree")
+                    && path.is_absolute()
+                    && path.canonicalize()? == *path
+                    && !path.starts_with(self.root.canonicalize()?)
+                    && !self.root.canonicalize()?.starts_with(path),
+                "fork redo requires Linux x86-64, Rust root WAL, tree sync and a canonical archive outside the store"
+            );
+        }
         ensure!(
             source.state == "running" && self.active(&source)?,
             "source must be running"
@@ -843,9 +923,12 @@ impl Store {
         let ram = File::from(crate::ram_backing::ipc::receive_fork_fd(&mut stream)?);
         let saved = load(stage.path())?.context("missing captured machine")?;
         ensure!(
-            saved.root_wal == (GuestKernel::selected()? == GuestKernel::RustNative),
+            saved.root_wal == (kernel == GuestKernel::RustNative),
             "fork guest kernel selection changed"
         );
+        if let Some(path) = &redo_store {
+            verify_redo_dir(stage.path(), saved.image.root(), path)?;
+        }
         let mut children = Vec::new();
         let mut staged = Vec::new();
         let parent = self.selected_session(&source)?;
@@ -889,6 +972,15 @@ impl Store {
                 }
             }
             fs::hard_link(stage.path().join("fork.json"), dir.join("fork.json"))?;
+            if let Some(path) = &redo_store {
+                let mut mode = File::create_new(dir.join("fork-redo"))?;
+                if !retain {
+                    mode.write_all(LIVE_MARKER)?;
+                }
+                mode.write_all(path.as_os_str().as_encoded_bytes())?;
+                mode.sync_all()?;
+                File::open(&dir)?.sync_all()?;
+            }
             if !placements.is_empty() {
                 fs::write(dir.join("pressure-managed"), serde_json::to_vec(&pool)?)?;
             } else if offload {
@@ -1005,6 +1097,51 @@ use std::os::unix::fs::DirBuilderExt;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn fork_redo_retention_is_explicit() -> anyhow::Result<()> {
+        assert!(retain_redo(None, true)?);
+        assert!(retain_redo(Some("1".as_ref()), true)?);
+        assert!(!retain_redo(Some("0".as_ref()), true)?);
+        assert!(retain_redo(Some("0".as_ref()), false).is_err());
+        assert!(retain_redo(Some("yes".as_ref()), true).is_err());
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn fork_redo_access_requires_exact_private_marker() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let store = root.join("store");
+        let dir = store.join("child");
+        let image = root.join("image");
+        let redo = root.join("redo");
+        fs::create_dir_all(&dir)?;
+        fs::create_dir(&image)?;
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&redo)?;
+        let marker = dir.join("fork-redo");
+        let check = |p: &Path| redo_access(&dir, &store, &image, Some(p.to_owned()));
+        assert!(redo_access(&dir, &store, &image, None)?.is_none());
+        assert!(check(&redo).is_err());
+        fs::write(&marker, b"/other")?;
+        assert!(check(&redo).is_err());
+        for path in [&dir, &image, &store] {
+            fs::write(&marker, path.as_os_str().as_encoded_bytes())?;
+            assert!(check(path).is_err());
+        }
+        fs::write(&marker, redo.as_os_str().as_encoded_bytes())?;
+        assert!(redo_access(&dir, &store, &image, None).is_err());
+        assert_eq!(check(&redo)?, Some(redo.clone()));
+        fs::write(
+            &marker,
+            [LIVE_MARKER, redo.as_os_str().as_encoded_bytes()].concat(),
+        )?;
+        assert_eq!(check(&redo)?, Some(redo.clone()));
+        fs::write(&marker, b"live-v1\0/other")?;
+        assert!(check(&redo).is_err());
+
+        Ok(())
+    }
 
     #[rstest::rstest]
     fn prepared_ready_record_cannot_overwrite_a_successor() -> anyhow::Result<()> {

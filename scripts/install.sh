@@ -30,15 +30,15 @@ main() {
                 [ "$#" -ge 2 ] && [ -n "$2" ] || fail "--version needs a value"
                 version=${2#v}
                 printf '%s\n' "$version" |
-                    awk 'NR == 1 && /^[0-9]+\.[0-9]+\.[0-9]+$/ { valid = 1 } END { exit !(NR == 1 && valid) }' ||
-                    fail "expected a stable version such as 0.4.0"
+                    awk 'NR == 1 && /^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[1-9][0-9]*)?$/ { valid = 1 } END { exit !(NR == 1 && valid) }' ||
+                    fail "expected a version such as 0.5.0a1 or 0.4.0"
                 shift 2 ;;
             --install-dir)
                 [ "$#" -ge 2 ] && [ -n "$2" ] || fail "--install-dir needs a value"
                 install_dir=$2
                 shift 2 ;;
             -h|--help)
-                printf '%s\n' 'Usage: sh install.sh [--nightly | --version X.Y.Z] [--install-dir /absolute/path]' \
+                printf '%s\n' 'Usage: sh install.sh [--nightly | --version VERSION] [--install-dir /absolute/path]' \
                     'Stable (default): $HOME/.local/share/pvisor/cli.' \
                     'Nightly: $HOME/.local/share/pvisor/cli-nightly.'
                 return ;;
@@ -87,8 +87,8 @@ main() {
     download "$index" "$work/SHA256SUMS"
     record=$(awk -v platform="$platform" -v wanted="$version" -v channel="$channel" '
         function valid_version(v) {
-            if (channel == "nightly") return v ~ /^[0-9]+\.[0-9]+\.[0-9]+\+g[0-9]+\.[0-9a-f]+$/
-            return v ~ /^[0-9]+\.[0-9]+\.[0-9]+$/
+            if (channel == "nightly") return v ~ /^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[1-9][0-9]*)?\+g[0-9]+\.[0-9a-f]+$/
+            return v ~ /^[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[1-9][0-9]*)?$/
         }
         {
             name = $2

@@ -107,6 +107,9 @@ impl RootStage {
                 offset & WAL_CHECKPOINT_READ != 0,
             );
         }
+        if let Some(branch) = self.segmented.get() {
+            return branch.read(self, window, offset, bytes);
+        }
         self.template.read_wal(window, offset, bytes)
     }
 
@@ -127,6 +130,12 @@ impl RootStage {
     }
 
     pub(crate) fn freeze_spool(&self, window: &File, staged: u64) -> io::Result<[u8; 32]> {
+        if self.segmented.get().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cannot capture a frozen fork upper",
+            ));
+        }
         let root = self.fork_root()?;
         let mut last = self.cursor.lock().unwrap();
         let end = published_end(window, last.end)?;
@@ -209,7 +218,9 @@ impl RootStage {
     }
 
     pub(crate) fn restore_spool(&self, window: &Arc<File>, expected: [u8; 32]) -> io::Result<u64> {
-        self.restore_spool_with_barrier(window, expected, Barrier::finish)
+        let staged = self.restore_spool_with_barrier(window, expected, Barrier::finish)?;
+        self.configure_segments()?;
+        Ok(staged)
     }
 
     pub(super) fn restore_spool_with_barrier(

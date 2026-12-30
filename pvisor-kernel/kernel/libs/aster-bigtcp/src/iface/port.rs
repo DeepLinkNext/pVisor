@@ -6,6 +6,7 @@ use smoltcp::wire::{IpAddress, IpEndpoint};
 pub struct BindPortConfig {
     addr: IpAddress,
     kind: PortKind,
+    reuse_port: bool,
 }
 
 enum PortKind {
@@ -22,7 +23,13 @@ enum PortKind {
 impl BindPortConfig {
     /// Creates new configuration using for bind to a TCP/UDP port.
     pub fn new(endpoint: IpEndpoint, can_reuse: bool) -> Self {
+        Self::with_reuse_port(endpoint, can_reuse, false)
+    }
+
+    /// Creates a configuration that also enables SO_REUSEPORT sharing.
+    pub fn with_reuse_port(endpoint: IpEndpoint, can_reuse: bool, reuse_port: bool) -> Self {
         let port = endpoint.port;
+        let can_reuse = can_reuse || reuse_port;
         let kind = match (port, can_reuse) {
             (0, can_reuse) => PortKind::Ephemeral(can_reuse),
             (_, true) => PortKind::CanReuse(port),
@@ -31,14 +38,16 @@ impl BindPortConfig {
         Self {
             addr: endpoint.addr,
             kind,
+            reuse_port,
         }
     }
 
     /// Creates a new configuration for reusing the port of a listening socket.
-    pub(crate) fn new_backlog(endpoint: IpEndpoint, can_reuse: bool) -> Self {
+    pub(crate) fn new_backlog(endpoint: IpEndpoint, can_reuse: bool, reuse_port: bool) -> Self {
         Self {
             addr: endpoint.addr,
-            kind: PortKind::Backlog(endpoint.port, can_reuse),
+            kind: PortKind::Backlog(endpoint.port, can_reuse || reuse_port),
+            reuse_port,
         }
     }
 
@@ -51,6 +60,10 @@ impl BindPortConfig {
             self.kind,
             PortKind::CanReuse(..) | PortKind::Ephemeral(true) | PortKind::Backlog(_, true)
         )
+    }
+
+    pub(super) fn reuse_port(&self) -> bool {
+        self.reuse_port
     }
 
     pub(super) fn port(&self) -> Option<u16> {

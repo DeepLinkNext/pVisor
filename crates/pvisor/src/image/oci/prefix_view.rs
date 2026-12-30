@@ -33,6 +33,11 @@ pub(crate) struct PrefixView {
 
 impl PrefixView {
     #[cfg(target_arch = "x86_64")]
+    pub(super) fn upper_path(&self) -> &Path {
+        &self.upper
+    }
+
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn backing_directories(&self) -> io::Result<(fs::File, fs::File)> {
         let open = |path: &Path| {
             fs::OpenOptions::new()

@@ -19,6 +19,10 @@ on:
         description: Also generate the stable Homebrew formula
         type: boolean
         default: false
+      prerelease:
+        description: Use the pre-release installer channel
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -184,8 +188,18 @@ jobs:
       - name: Install and run the native CLI from candidate artifacts
         env:
           VERSION: ${{ inputs.version }}
-          CHANNEL: ${{ inputs.stable && 'stable' || 'nightly' }}
-        run: python3 scripts/ci/smoke_native_installer.py dist --channel "$CHANNEL" --version "$VERSION"
+          STABLE: ${{ inputs.stable }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        shell: bash
+        run: |
+          if [[ "$STABLE" == true ]]; then
+            channel=stable
+          elif [[ "$PRERELEASE" == true ]]; then
+            channel=prerelease
+          else
+            channel=nightly
+          fi
+          python3 scripts/ci/smoke_native_installer.py dist --channel "$channel" --version "$VERSION"
 
   verify:
     name: Verify release artifact set

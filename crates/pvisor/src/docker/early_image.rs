@@ -223,7 +223,7 @@ pub(super) fn open(store: &Store, image: &Image) -> anyhow::Result<ImageRoot> {
     Ok(ImageRoot {
         root,
         _owner: None,
-        _import_lease: Some(lease),
+        _import_lease: Some((lease, image.cache.location.clone())),
         native_lower_immutable: !binding.prefix_view,
     })
 }

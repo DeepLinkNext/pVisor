@@ -18,8 +18,8 @@ The release set contains Linux x86_64 and Apple Silicon macOS wheels, native `.t
 1. Create a GitHub environment named `pypi`. Do not require reviewers; allow tags matching `v*` and the `main` branch, which runs channel recovery.
 2. Add a pending Trusted Publisher in PyPI settings:
     - PyPI project: `pvisor-sandbox`
-    - GitHub owner: `DeepLink-org`
-    - Repository: `pvisor`
+    - GitHub owner: `DeepLinkNext`
+    - Repository: `pVisor`
     - Workflow: `release.yml`
     - Environment: `pypi`
 
@@ -53,6 +53,21 @@ Before pushing the first release tag, verify that the `pvisor-sandbox` Trusted P
    git tag vX.Y.Z
    git push origin vX.Y.Z
    ```
+
+### Pre-release tags {#prerelease-tags}
+
+Pre-release tags use a canonical PEP 440 version with an `a`, `b` or `rc` suffix,
+such as `v0.5.0a3`. Set `pyproject.toml` and `pvisor/__init__.py` to that
+canonical version and the workspace `Cargo.toml` version to the equivalent
+SemVer form (`0.5.0-alpha.3`); the validator maps them to one canonical version.
+Pre-release tag pushes run the same CI, wheel and platform acceptance gates,
+create a GitHub pre-release and upload the wheels to PyPI. They skip Homebrew
+formula generation and tap updates. Channel recovery applies to stable tags
+only; fix the build and publish a new pre-release tag instead.
+
+Install a pre-release wheel with
+`python -m pip install --pre pvisor-sandbox==0.5.0a3`, or the native installer
+with `sh scripts/install.sh --version 0.5.0a3`.
 
 ## Recover a failed publication {#channel-recovery}
 

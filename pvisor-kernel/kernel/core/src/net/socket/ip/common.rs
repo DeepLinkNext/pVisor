@@ -15,19 +15,24 @@ use crate::{
     prelude::*,
 };
 
-fn bind_config(endpoint: &IpEndpoint, can_reuse: bool) -> Result<BindPortConfig> {
+fn bind_config(
+    endpoint: &IpEndpoint,
+    can_reuse: bool,
+    reuse_port: bool,
+) -> Result<BindPortConfig> {
     // Port zero asks the IP port allocator for an unprivileged ephemeral port.
     if endpoint.port != 0 {
         check_port_privilege(endpoint.port)?;
     }
-    Ok(BindPortConfig::new(*endpoint, can_reuse))
+    Ok(BindPortConfig::with_reuse_port(*endpoint, can_reuse, reuse_port))
 }
 
 pub(super) fn resolve_bind_iface_and_config(
     endpoint: &IpEndpoint,
     can_reuse: bool,
+    reuse_port: bool,
 ) -> Result<(Arc<Iface>, BindPortConfig)> {
-    let bind_port_config = bind_config(endpoint, can_reuse)?;
+    let bind_port_config = bind_config(endpoint, can_reuse, reuse_port)?;
     let iface = if endpoint.addr == IpAddress::Ipv4(Ipv4Address::UNSPECIFIED) {
         // Port reservations are per interface. Only a single interface can
         // provide the full wildcard reservation without a cross-interface table.

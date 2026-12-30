@@ -77,7 +77,7 @@ fn handle_page_fault_from_vmar(vmar: &Vmar, page_fault_info: &PageFaultInfo) -> 
 }
 
 fn report_fault(info: &PageFaultInfo, err: Error) -> Error {
-    warn!(
+    debug!(
         "page fault handler failed: info: {:#x?}, err: {:?}",
         info, err
     );

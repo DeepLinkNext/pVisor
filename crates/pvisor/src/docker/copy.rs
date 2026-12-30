@@ -350,6 +350,16 @@ struct Offline {
     core: FilesystemService,
     _image: ImageRoot,
 }
+
+fn require_current_upper(directory: &Path) -> anyhow::Result<()> {
+    let marker = directory.join("fork-redo").symlink_metadata();
+    ensure!(
+        matches!(marker, Err(ref e) if e.kind() == io::ErrorKind::NotFound),
+        "fork upper is frozen at capture. Use live cp or offline WAL recovery"
+    );
+    Ok(())
+}
+
 impl Offline {
     fn new(store: &Store, instance: &Instance, path: &Path) -> anyhow::Result<Self> {
         ensure!(
@@ -362,6 +372,7 @@ impl Offline {
         let image = store.open_image(&instance.image)?;
         let root = image.rootfs().to_owned();
         let directory = store.directory(&instance.id);
+        require_current_upper(&directory)?;
         // Reopen the existing backing model, just as the VM/build path does.
         // Core honors a persisted private marker; cp must never convert an
         // unmarked, nonempty upper into a different ownership model.
@@ -651,6 +662,7 @@ impl Store {
         );
         let image = self.open_image(&instance.image)?;
         let directory = self.directory(&instance.id);
+        require_current_upper(&directory)?;
         let core = OverlayCore::new(
             vec![image.rootfs().to_owned()],
             directory.join("upper"),
@@ -775,5 +787,19 @@ impl Store {
                 &self.root,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod segmented_tests {
+    use super::*;
+
+    #[rstest::rstest]
+    fn stopped_upper_follows_persistent_branch_mode() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        require_current_upper(dir.path())?;
+        fs::write(dir.path().join("fork-redo"), b"/private/archive")?;
+        assert!(require_current_upper(dir.path()).is_err());
+        Ok(())
     }
 }

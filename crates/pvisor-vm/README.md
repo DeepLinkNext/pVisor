@@ -275,18 +275,124 @@ If an exchange fails, a new spare can be built from the private checkpoint
 and the remaining suffix. This adds up to one full private tree during normal
 operation. This is session-local recovery. A crashed VM cannot resume from it.
 
-Within a private batch, replay coalesces up to 64 KiB of contiguous writes
-per object. The host flushes the pending bytes before appending a record
-that would exceed this limit or start at a different offset. A link or
-rename preserves the pending bytes. Removing the last name discards them;
-resize and explicit timestamps flush that object first. Eviction and batch
-completion flush surviving data before exchange. This does not remove bytes
-from the guest's journal or change previously published checkpoints. A regular
-write or resize without a materialized path rejects the batch and retains the
-previous publication. If the upper is already absent when a new prefix is
-submitted, publication returns `ENOENT` before consuming the spare replica.
-Retry after restoring the upper can still apply just the missing suffix.
-The atomic exchange remains authoritative if the upper disappears during replay.
+Within a private batch, replay keeps writes as pending sparse extents per
+object and coalesces contiguous bytes into runs of at most 64 KiB. Noncontiguous
+writes remain pending until an object reaches 131072 pending extents or 4 MiB of
+pending bytes, or until resize, explicit timestamps, eviction, or batch
+completion. A link or rename preserves the pending extents. Removing the last
+name discards them; resize and explicit timestamps flush that object first.
+Eviction and batch completion flush surviving data before exchange. This does
+not remove bytes from the guest's journal or change previously published
+checkpoints. A regular write or resize without a materialized path rejects the
+batch and retains the previous publication. If the upper is already absent when
+a new prefix is submitted, publication returns `ENOENT` before consuming the
+spare replica. Retry after restoring the upper can still apply just the missing
+suffix. The atomic exchange remains authoritative if the upper disappears
+during replay.
+
+### Private fork redo (experimental)
+
+**Which state does a successful SYNCFS make durable?** The default path
+replays a batch into an unpublished replica, exchanges the upper, finishes
+the barrier and refreshes the spare. This gives host tools a directory
+tree they can traverse after the VM stops. An isolated, one-shot Rust
+native fork already has a verified starting point and a live guest
+namespace. The guest can resolve a name and refault data by WAL offset.
+Rebuilding the directory on every sync makes the application wait for
+host inode updates that its next read can skip.
+
+The [opt-in branch mode](../pvisor/README.md#private-fork-redo) keeps the
+initial upper frozen. The host owns validation, the durable log, readback
+and reconstruction. The guest kernel, root WAL ABI, OCI lower and parent
+capture protocol stay unchanged. By default each marked child pins the
+verified checkpoint and immutable objects with hard links in its own archive
+before resuming. With `PVISOR_FORK_REDO_RETAIN=0`, the child uses the live
+checkpoint and anonymous segments. It still waits for the same data barrier
+and can refault committed bytes. The last close discards each segment.
+
+```text
+                           live guest
+                      namespace + WAL offsets
+                               |
+        +----------------------+---------------------+
+        |                      |                     |
+   inherited WAL          confirmed delta        staged tail
+   shared history         indexed segments       sparse memfd
+                               ^                     |
+                               +-- validate and sync-+
+
+   checkpoint + pinned objects + verified records --> offline upper
+```
+
+For example, a child renames a file and overwrites 4 KiB. The guest sees
+the new name immediately. The fork-time upper still has the old name.
+On SYNCFS, the host checks the published end against the staged bytes and
+the append allowance. It replays frames into a private validation namespace
+while writing one record. Each record begins on a 4 KiB boundary.
+
+| Record field | Purpose |
+| --- | --- |
+| Length and its bitwise complement | Bound and check the payload length |
+| Original WAL frames | Supply bytes for refaults and operations for replay |
+| Segment number and logical end | Bind the record to its position |
+| SHA-256 chain | Cover the preceding digest and all fields above, seeded by the manifest for retained archives or zeros for temporary segments |
+
+The host calls `sync_data()` on the segment, installs the read mapping,
+reclaims complete staging pages beyond the mapped window and advances
+append credit before replying. A reader holds a shared lock across the
+index and pending tail. An exclusive lock protects the switch, including
+a partial page that may also contain the next transaction. A repeated
+sync at the confirmed end does no additional work. Creating or rotating a
+retained segment and extending a retained reservation require extra
+metadata barriers. This count applies to host calls. Device flush counts can differ.
+
+A private block released by the guest reads as zero. The original record
+remains in the segment. Consequently **overwriting a fixed-size file can
+exhaust the history budget**. The defaults are 4 GiB per child and 64 GiB
+per store, reserved in 8 MiB increments. The store records both configured
+limits and retention. A retained manifest records the child budget. Older
+manifests imply 4 GiB. Retained reservations survive exit. Temporary children
+hold a locked lease each. The next open or reservation discards leases of
+exited processes without clearing live siblings' reservations. Pinned objects,
+indexes and staging consume additional space.
+The 256 MiB unconfirmed allowance per VM can put pressure on shared memory.
+A failed archive append or sync freezes further commits and releases at
+the last confirmed prefix. The caller must handle the error.
+
+#### Offline reconstruction
+
+Only retained branches support recovery. Use the same build on a trusted,
+quiescent archive. The test-only runner
+requires a fresh destination under a private, canonical parent outside
+the archive, and a positive minimum end recorded separately for this child.
+With `PVISOR_FORK_REDO_TRACE=1`, the live runner emits `confirmed=` positions to
+stderr with payload size and microsecond timings for quota, writes, validation,
+data sync and publication. Capture those messages separately. They are best-effort diagnostics
+and may be incomplete after a crash.
+
+```sh
+PVISOR_FORK_REDO_ARCHIVE="$store/branch-$child_id" \
+PVISOR_FORK_REDO_MIN_END="$observed_end" \
+PVISOR_FORK_REDO_DEST="$private_parent/recovered" \
+cargo test --locked -p pvisor-vm --lib offline_fork_restore -- --ignored --nocapture
+```
+
+Recovery takes the exclusive lock, verifies the checkpoint and record chain,
+then reconstructs `recovered/upper` by replaying the valid prefix. A short
+final append can be skipped only after reaching the supplied minimum.
+Missing interior segments, checksum errors and a prefix below that minimum
+fail reconstruction. Losing a whole suffix can go undetected if the
+external minimum is stale. A complete record can survive even if its reply
+never reached the guest. Retain the matching OCI image to interpret the
+upper. Recovery restores neither VM memory nor running processes.
+
+**架构边界。** 父机仍生成分叉所需的文件树和检查点。实验子机由 Guest
+维护运行中的路径和文件语义，Host 校验并持久化新增 WAL，按偏移提供回读。
+例如子机重命名并覆盖文件后，宿主分叉目录仍保留旧名字，最新名字和内容可通过
+运行中的 Guest 访问。显式配置 redo 目录时默认保留归档，停机后可以重建文件树。
+临时子机可在创建时设置 `PVISOR_FORK_REDO_RETAIN=0`，仍等待数据同步，但退出后无法恢复。
+反复覆盖同一文件
+仍会消耗历史配额。归档写入失败后，必须检查同步错误和最后确认位置。
 
 ### Guest checkpoint handoff (experimental)
 
@@ -939,7 +1045,7 @@ macOS 16 KiB 页对应 4/16/64/128 页，初始最低级。至少采样 32 KiB
 也至少访问一个有界后台区域，避免整轮跳过后台扫描。完整轮次之间
 至少休息 250 ms。低优先级区域的实际发现延迟仍取决于 RAM 大小、冷却期
 和 VM/IPC 调度；这些参数是当前策略常量，不是实测 CPU 百分比保证。
-512 MiB RAM 额外区域元数据不超过 32 KiB，不改变既有逐页状态大小。
+512 MiB RAM 的扫描区域元数据不超过 32 KiB，共享引用和冷却另计。
 
 完整 2 MiB 区域走完首次遍历后，最低级将每轮 64 KiB 合为每四轮 256 KiB
 （Linux 64 页、macOS 16 页）；其余三轮不查询该区域的页面状态。两端仍在
@@ -987,9 +1093,21 @@ Linux x86-64 托管分支使用物理页池时也通过此队列处理可写描�
 开启内存指标时，`pvisor-branch-free` 的 `remapped_bytes` 表示已重映射的
 区间长度，包含重复上报和原本不驻留的页。实际内存变化需另行测量。
 
-逐页状态只保存池对象指针和单调毫秒 cooldown，地址/长度从有序 RAM 区间
-推导；512 MiB / 4 KiB 的基础状态数组为 2 MiB（不含少量区间记录）。恢复
-checksum 表仅在 UFFD 压缩模式分配，共享模式提交时仍完整比较 live bytes 和
+Linux 物理池按有序 RAM 区间计算页号。每 64 页共用一个引用目录项和一个
+冷却目录项，空组只占两个指针。8 GiB 受管 RAM 的两张目录合计 512 KiB。
+扫描空组仍检查 pagemap，查询本身不分配状态。共享引用按位图中置位的顺序
+紧凑保存，提交前在屏障外按组预留容量。空闲页重映射成功后只取出区间内的
+有效引用，最后一个引用退役后释放该组。
+
+启动冷却使用同一个截止时间。空闲页报告按成功替换的区间记录 250 ms 冷却，
+同组多个截止时间并存时才展开为逐页时间。单页更新覆盖旧值，过期组由 worker
+在屏障外清理。只有确认 COW 或成功替换映射才能退役对应引用，冷却过期不会
+改变引用。启用内存指标时，物理池的 `cold_bytes_current` 取自增量引用计数。
+`pvisor-shared-index` 记录引用数、留有冷却记录的组数，以及两张目录、分组、
+引用指针和活动组列表的堆容量 `index_bytes`。该值不含共享对象本体、分配器
+开销、扫描器或批次缓冲区，也不代表进程 RSS。
+
+恢复校验和表仅在 UFFD 压缩模式分配，共享模式提交时仍完整比较 live bytes 和
 被引用固定的 backing 页。传输对象的 session 身份按连接共享，offset 使用紧凑
 可选值；每条共享页 authority 为 64 字节，不含分配器和池侧索引开销。这些是
 结构大小与所有权合同，不能直接当作整组物理内存节省的实测结论。
@@ -2768,3 +2886,13 @@ The pool keeps clean shared mappings valid across offload. Rewritten shared
 pages enter the branch delta on offload. Delta-backed pages are excluded from
 subsequent scans. Compressed pools and external fault handlers are unsupported
 in this profile.
+
+### Native OCI index in a fork runner
+
+A Rust-native root WAL branch with one explicitly immutable lower and
+default access rules can consume an exact-root native image lease if it
+has no excluded paths or competing projection. The runner keeps the
+import pinned. The read-only KVM mapping covers the metadata bytes
+(PVIOCIM1 for fresh unpacked OCI imports, PVIMETA1 for older images).
+The fork binding includes the host object table as well. Guest copies of
+mapped file contents still occupy RAM and may add to a branch delta.

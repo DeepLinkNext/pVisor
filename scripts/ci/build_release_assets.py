@@ -16,8 +16,14 @@ import zipfile
 from pathlib import Path
 
 from check_release_artifacts import validate_artifacts, validate_release_set
+from check_release_version import canonical_version
 
 ROOT = Path(__file__).resolve().parents[2]
+STABLE_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+PRE_RELEASE_SUFFIX = r"(?:(?:a|b|rc)[1-9][0-9]*)?"
+NIGHTLY_VERSION_RE = re.compile(
+    rf"^[0-9]+\.[0-9]+\.[0-9]+{PRE_RELEASE_SUFFIX}(?:\+g[0-9]+\.[0-9a-f]+)?$"
+)
 BINARIES = tuple(
     line.split()[1]
     for line in (ROOT / "scripts/packaging/product-binaries.txt").read_text().splitlines()
@@ -65,7 +71,7 @@ def native_archive(wheel: Path, destination: Path) -> None:
 
 def homebrew_formula(version: str, repository: str, archives: dict[str, Path]) -> str:
     """Render a project tap formula; signed macOS binaries are copied unchanged."""
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+    if STABLE_VERSION_RE.fullmatch(version) is None:
         raise ValueError("Homebrew requires a stable version")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("repository must be owner/name")
@@ -123,9 +129,9 @@ def refresh_formula(directory: Path, version: str, repository: str, output: Path
 
 
 def build_assets(directory: Path, version: str, repository: str, *, stable: bool) -> None:
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\+g[0-9]+\.[0-9a-f]+)?", version):
-        raise ValueError("expected a stable or repository nightly version")
-    if stable and "+" in version:
+    if NIGHTLY_VERSION_RE.fullmatch(version) is None:
+        raise ValueError("expected a release, pre-release or repository nightly version")
+    if stable and STABLE_VERSION_RE.fullmatch(version) is None:
         raise ValueError("Homebrew requires a stable version")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("repository must be owner/name")
@@ -177,7 +183,12 @@ def smoke_archive(wheel: Path, version: str) -> None:
                 timeout=60,
                 env=env,
             )
-            if version not in result.stdout:
+            printed = result.stdout.strip().split()
+            if (
+                len(printed) != 2
+                or printed[0] != name
+                or canonical_version(printed[1]) != canonical_version(version)
+            ):
                 raise RuntimeError(f"{name}: archive version does not match {version}")
         subprocess.run(
             [str(links / "pvisor"), "spawn", "--executor", "host", "--", "/bin/echo", "hello"],

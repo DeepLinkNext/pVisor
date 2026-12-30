@@ -1369,6 +1369,9 @@ Image containers, Dockerfile `RUN` and native VM Sessions share the Unix
 launcher in `src/executor/vm/launcher.rs`. On Linux the VMM must enter private
 user, mount and network namespaces, install Landlock and drop capabilities
 before it creates VM workers. Startup fails if confinement cannot be installed.
+On Linux, a VMM with a RAM pager also gets read-only access to
+`/proc/sys/vm/max_map_count` when present. The pager compares this limit
+with its own mappings before reclaiming free pages or sharing resident pages.
 The owner keeps the host network backend and passes a socket to the VMM.
 Lazy remote image reads use a separate host bridge. On macOS the launcher
 does not provide Linux namespace or Landlock isolation.
@@ -1728,8 +1731,8 @@ history and leaves existing children on their original history.
 
 Capture requires a synced WAL with no history reclamation. If the host has
 already reclaimed WAL blocks, start a fresh source. Children share one
-read-only filesystem checkpoint per capture. Each child builds a private
-directory tree and replays only later changes. Nonempty tracked regular
+read-only filesystem checkpoint per capture. By default each child builds
+a private directory tree and replays only later changes. Nonempty tracked regular
 files share checkpoint inodes until a data or metadata change. Linux then
 tries a native reflink into a private ordinary file. On filesystems without
 clone support, budget for a whole-file sparse copy in each replica,
@@ -1757,6 +1760,37 @@ no pool. The scanner excludes the WAL window and any page already owned by
 the child delta. The owner must budget for the shared pool and the sparse
 delta files. Nested branches and durable snapshots are unsupported.
 
+#### Private fork redo
+
+For disposable Linux x86-64 KVM children, create a fresh mode-0700 directory
+owned by the runner on the same ext4 filesystem as the store. Use a canonical
+absolute path outside both the store and the image. Keep the Rust root WAL
+settings above and set these options on the branch command.
+
+```sh
+PVISOR_WAL_SYNC=tree PVISOR_EXPERIMENTAL_FORK_REDO_DIR="$store" \
+PVISOR_FORK_REDO_TRACE=1 pvisor container branch source --names child1 child2
+```
+
+The source keeps its publication path. Each marked child leaves its upper
+at the fork point and commits private changes to a retained archive.
+Use live `cp` while the guest is running. Stopped `cp`, rootfs export and
+further capture are rejected. Keep the archive, matching image and observed
+commit offsets for [offline reconstruction](../pvisor-vm/README.md#private-fork-redo-experimental).
+For disposable children, use a fresh private store and set
+`PVISOR_FORK_REDO_RETAIN=0` on the same branch command. Anonymous segments
+support live reads with the same data barrier. **There is no recovery after
+exit**, even if the source still exists. Omitting this flag or setting it to
+`1` retains the archive. With no redo options, children publish a normal tree.
+
+The default aligned history budgets are 4 GiB per child and 64 GiB shared.
+Set `PVISOR_FORK_REDO_BRANCH_GIB` and `PVISOR_FORK_REDO_STORE_GIB` to positive
+whole GiB on the branch command, with the child budget at most the shared
+budget. Exceeding either can fail sync even with free disk space. Use one
+fresh store per run. All siblings using it must agree on limits and retention.
+
+#### OCI import and prefix reuse
+
 On Linux x86-64, set `PVISOR_OCI_EPHEMERAL=1` on `pvisor run` for a
 one-shot cold OCI import. The worker admits an eligible verified root and
 skips background Image Pack publication. Each instance and its forks pin the
@@ -1779,6 +1813,30 @@ layer. Set `PVISOR_OCI_PREFIX_LAYERS` to choose a positive prefix depth and
 `PVISOR_OCI_PREFIX_MAX_SUFFIX_LAYER_BYTES` to use ordinary extraction when
 any known suffix layer size reaches the given limit. Hosts without accessible
 FUSE and unsupported prefix hardlinks also use ordinary extraction.
+
+##### Experimental OCI guest index on Linux x86-64
+
+Set `PVISOR_OCI_GUEST_INDEX=1` for an ephemeral import in a fresh private
+store. Use a branchable Rust-native guest with root WAL, no network and no
+host mounts. This keeps unpacked files and can reuse the OCI layer prefix.
+Import observes the audited layer operations, caches prefix metadata and
+publishes a complete PVIOCIM1 index plus a host-only object table outside
+the rootfs. Identical children reuse that file until the import is retired.
+A prefix created without metadata or an unsupported tree keeps the normal
+lower. Check the guest command line for `pvisor_image_index=` before measuring.
+
+The import and backing store must remain private, immutable and on the same
+boot. Only use an image fully authorized for that VM. The guest VFS checks
+guest user permissions. Host reads are confined to the pinned directories
+and reject changed regular objects. Failed verification of a published
+index aborts binding. This experiment does not expose mutable mounts or
+change durable Image Pack publication.
+
+Use the matching guest kernel. PVIOCIM1 records carry the unpacked inode's
+512-byte block count. The prefix receipt uses oci-prefix-meta-v2. Prefixes
+without that receipt retain the ordinary lower path. Unmapped reads use
+bounded request buffers and the mount’s bounded prefix cache. Mapping a file
+still opts that inode into the normal Guest page cache.
 
 Published `Image` records require `CachedImage`, binding the pool location and
 immutable handle. There is no directory-root field or fallback. Private builds
@@ -3145,6 +3203,10 @@ pvisor exec child-a /bin/sh -c 'echo ready'
 ```
 
 The branch command waits for the guest control channel in every named child.
+The owner publishes the running state before its generation's ready marker.
+The caller checks the marker before reading the session record so that a new
+marker cannot validate a stale starting state. A completion receipt for that
+generation still takes precedence over readiness.
 The source and children share an immutable image projection. The children also
 share the sealed captured RAM backing until they write individual pages. Each
 child holds its own references and can continue after source removal. Stop and

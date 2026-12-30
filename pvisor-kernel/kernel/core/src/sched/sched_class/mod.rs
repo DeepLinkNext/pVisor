@@ -349,13 +349,20 @@ impl Scheduler for ClassScheduler {
         // Placement pins the incoming policy; the runqueue lock pins the current
         // task's class and weight. Inactive nice changes cannot affect either.
         let kind = attr.policy_kind();
+        // Background kernel workers stay behind an equal-weight running task.
+        let wake_preempts = flags == EnqueueFlags::Wake && thread.as_posix_thread().is_some();
         let should_preempt = rq
             .current
             .as_ref()
-            .is_none_or(|((_, rq_current_thread), _)| {
+            .is_none_or(|((_, rq_current_thread), rt)| {
                 let current = rq_current_thread.sched_attr();
                 if kind == SchedPolicyKind::Fair && current.policy_kind() == SchedPolicyKind::Fair {
-                    attr.fair.preempts(&current.fair)
+                    if wake_preempts {
+                        let elapsed = sched_clock().saturating_sub(rt.start);
+                        attr.fair.wakeup_preempts(&current.fair, elapsed)
+                    } else {
+                        attr.fair.preempts(&current.fair)
+                    }
                 } else {
                     attr.policy().preempts(current.policy())
                 }

@@ -85,6 +85,7 @@ impl InitStream {
         endpoint: &IpEndpoint,
         family: IpAddressFamily,
         can_reuse: bool,
+        reuse_port: bool,
     ) -> Result<()> {
         if self.bound_port.is_some() {
             return_errno_with_message!(Errno::EINVAL, "the socket is already bound to an address");
@@ -99,7 +100,7 @@ impl InitStream {
             );
         }
 
-        self.bound_port = Some(bind_port(endpoint, can_reuse)?);
+        self.bound_port = Some(bind_port(endpoint, can_reuse, reuse_port)?);
 
         Ok(())
     }
@@ -118,6 +119,7 @@ impl InitStream {
         family: IpAddressFamily,
         option: &RawTcpOption,
         can_reuse: bool,
+        reuse_port: bool,
         observer: StreamObserver,
     ) -> Result<ConnectingStream, (Error, Self)> {
         debug_assert!(
@@ -167,7 +169,7 @@ impl InitStream {
                 Ok(endpoint) => endpoint,
                 Err(err) => return Err((err, self)),
             };
-            match bind_port(&endpoint, can_reuse) {
+            match bind_port(&endpoint, can_reuse, reuse_port) {
                 Ok(bound_port) => bound_port,
                 Err(err) => return Err((err, self)),
             }
@@ -208,6 +210,7 @@ impl InitStream {
         backlog: usize,
         family: IpAddressFamily,
         can_reuse: bool,
+        reuse_port: bool,
         option: &RawTcpOption,
         observer: StreamObserver,
         pollee: &Pollee,
@@ -226,7 +229,7 @@ impl InitStream {
 
         let bound_port = match self.bound_port {
             Some(port) => port,
-            None => match bind_port(&family.unspecified_endpoint(), can_reuse) {
+            None => match bind_port(&family.unspecified_endpoint(), can_reuse, reuse_port) {
                 Ok(port) => port,
                 Err(err) if err.error() == Errno::EAGAIN => {
                     return Err((Errno::EADDRINUSE.into(), self));
@@ -297,7 +300,7 @@ impl InitStream {
     }
 }
 
-fn bind_port(endpoint: &IpEndpoint, can_reuse: bool) -> Result<BoundTcpPort> {
+fn bind_port(endpoint: &IpEndpoint, can_reuse: bool, reuse_port: bool) -> Result<BoundTcpPort> {
     // RNGK has no IPv6 wildcard listener table; map IPv6 wildcard TCP binds to
     // the IPv4 loopback that pvisor's guest relays and management paths dial.
     let endpoint = match endpoint.addr {
@@ -306,6 +309,6 @@ fn bind_port(endpoint: &IpEndpoint, can_reuse: bool) -> Result<BoundTcpPort> {
         }
         _ => *endpoint,
     };
-    let (iface, config) = resolve_bind_iface_and_config(&endpoint, can_reuse)?;
+    let (iface, config) = resolve_bind_iface_and_config(&endpoint, can_reuse, reuse_port)?;
     Ok(iface.bind_tcp(config)?)
 }

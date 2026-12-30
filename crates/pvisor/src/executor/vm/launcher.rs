@@ -133,6 +133,20 @@ pub(crate) struct Access {
 
 #[cfg(target_os = "linux")]
 impl Access {
+    fn add_pager_paths(&mut self) {
+        if !self.pager {
+            return;
+        }
+        // The pager rechecks VMA headroom before sharing or reclaiming guest pages.
+        let limit = Path::new("/proc/sys/vm/max_map_count");
+        if limit.is_file() {
+            self.read_only.push(limit.to_owned());
+        }
+        if Path::new("/dev/userfaultfd").exists() {
+            self.read_write.push("/dev/userfaultfd".into());
+        }
+    }
+
     fn overlay(&mut self, overlay: &OverlayConfig) {
         self.read_only.extend_from_slice(&overlay.lower_dirs);
         if let Some(index) = &overlay.baseline_content_index {
@@ -169,9 +183,7 @@ impl Access {
                 .values()
                 .filter_map(|path| path.parent().map(ToOwned::to_owned)),
         );
-        if self.pager && std::path::Path::new("/dev/userfaultfd").exists() {
-            self.read_write.push("/dev/userfaultfd".into());
-        }
+        self.add_pager_paths();
         let mut span = crate::startup_profile::Span::start("runner.sandbox");
         crate::executor::sandbox::restrict_krun_runner(self.read_only, self.read_write, None)?;
         span.success(None);
@@ -361,6 +373,30 @@ impl Machine {
 mod tests {
     use super::*;
     use std::os::fd::{AsRawFd, IntoRawFd};
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::ordinary(false)]
+    #[case::pager(true)]
+    fn pager_sysctl_access_is_file_scoped_and_read_only(#[case] pager: bool) {
+        let mut access = Access {
+            pager,
+            ..Access::default()
+        };
+        access.add_pager_paths();
+        let limit = Path::new("/proc/sys/vm/max_map_count");
+        if pager && limit.is_file() {
+            assert_eq!(access.read_only, [limit.to_owned()]);
+        } else {
+            assert!(access.read_only.is_empty());
+        }
+        let uffd = Path::new("/dev/userfaultfd");
+        if pager && uffd.exists() {
+            assert_eq!(access.read_write, [uffd.to_owned()]);
+        } else {
+            assert!(access.read_write.is_empty());
+        }
+    }
 
     #[test]
     fn image_profile_installs_task_stdio_and_staged_root() {
