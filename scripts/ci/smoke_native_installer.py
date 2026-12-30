@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from check_release_version import canonical_version
+
 ROOT = Path(__file__).resolve().parents[2]
 PLATFORMS = {("Linux", "x86_64"): "linux-x86_64", ("Darwin", "arm64"): "macos-arm64"}
 
@@ -16,8 +18,17 @@ def smoke(artifacts: Path, channel: str, version: str) -> None:
     if host not in PLATFORMS:
         raise ValueError(f"unsupported installer acceptance host: {' '.join(host)}")
     nightly = channel == "nightly"
+    prerelease = channel == "prerelease"
     tag = "nightly" if nightly else f"v{version}"
-    index = "download/nightly/SHA256SUMS" if nightly else "latest/download/SHA256SUMS"
+    if nightly:
+        index = "download/nightly/SHA256SUMS"
+        installer_args = ["--nightly"]
+    elif prerelease:
+        index = f"download/{tag}/SHA256SUMS"
+        installer_args = ["--version", version]
+    else:
+        index = "latest/download/SHA256SUMS"
+        installer_args = []
     archive = f"pvisor-{version}-{PLATFORMS[host]}.tar.gz"
 
     with tempfile.TemporaryDirectory(prefix="pvisor-install-smoke-") as temporary:
@@ -50,7 +61,7 @@ cp "$ARTIFACTS/$file" "$2"
             "ARCHIVE": archive,
         }
         subprocess.run(
-            ["sh", "-s", "--", *(["--nightly"] if nightly else [])],
+            ["sh", "-s", "--", *installer_args],
             input=(ROOT / "scripts/install.sh").read_bytes(),
             cwd=root,
             env=env,
@@ -59,11 +70,10 @@ cp "$ARTIFACTS/$file" "$2"
         )
         slot = "cli-nightly" if nightly else "cli"
         bin_dir = home / ".local/share/pvisor" / slot / "current/bin"
-        for args, expected in (
-            (("--version",), f"pvisor {version}"),
-            (("replay", "--version"), f"pvisor-replay {version}"),
-            (("daemon", "--version"), f"pvisor-daemon {version}"),
-            (("spawn", "--executor", "host", "--", "/bin/echo", "hello"), "hello"),
+        for args, name in (
+            (("--version",), "pvisor"),
+            (("replay", "--version"), "pvisor-replay"),
+            (("daemon", "--version"), "pvisor-daemon"),
         ):
             result = subprocess.run(
                 [bin_dir / "pvisor", *args],
@@ -73,11 +83,30 @@ cp "$ARTIFACTS/$file" "$2"
                 text=True,
                 timeout=60,
             )
-            if result.returncode != 0 or result.stdout.strip() != expected:
+            output = result.stdout.strip()
+            printed_name, _, printed_version = output.partition(" ")
+            if (
+                result.returncode != 0
+                or printed_name != name
+                or canonical_version(printed_version) != canonical_version(version)
+            ):
                 raise RuntimeError(
-                    f"{' '.join(args)}: expected {expected!r}; got exit {result.returncode}, "
+                    f"{' '.join(args)}: expected {name} {version}; got exit {result.returncode}, "
                     f"stdout {result.stdout!r}, stderr {result.stderr!r}"
                 )
+        result = subprocess.run(
+            [bin_dir / "pvisor", "spawn", "--executor", "host", "--", "/bin/echo", "hello"],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if result.returncode != 0 or result.stdout.strip() != "hello":
+            raise RuntimeError(
+                f"spawn: expected 'hello'; got exit {result.returncode}, "
+                f"stdout {result.stdout!r}, stderr {result.stderr!r}"
+            )
         print(
             f"PASS: {channel} {version} on {PLATFORMS[host]} (versions, companions and Host task)"
         )
@@ -86,7 +115,9 @@ cp "$ARTIFACTS/$file" "$2"
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path)
-    parser.add_argument("--channel", required=True, choices=("stable", "nightly"))
+    parser.add_argument(
+        "--channel", required=True, choices=("stable", "prerelease", "nightly")
+    )
     parser.add_argument("--version", required=True)
     args = parser.parse_args()
     smoke(args.artifacts, args.channel, args.version)

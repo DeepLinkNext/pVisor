@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.5.0a1
+
+Pre-release preview of the container-first CLI, Image Pack V1, the embedded
+experimental Rust native guest kernel and expanded agent workflows. Install with
+`python -m pip install --pre pvisor-sandbox==0.5.0a1`.
+
+- Make containers the primary CLI workflow with `pvisor run IMAGE`, an expanded
+  Docker-compatible command subset, `run @host` and `run @root` targets, and bare
+  `pvisor -- COMMAND` mapped to `run @root` on Linux x86_64/KVM. `pvisor spawn`
+  remains as a legacy entry point; `pvisor vm-check` is retired in favor of
+  `pvisor doctor --json`.
+- Move the local image store to Image Pack V1 and publish lazy packs to file, S3
+  and GCS sources or serve them from a static HTTPS mirror, with `image df`,
+  `verify`, `prune` and `prune-staging` maintenance commands.
+- Embed an experimental Rust native guest kernel (RNGK) for x86_64 and aarch64,
+  selectable with `PVISOR_GUEST_KERNEL=rust-native`; Linux firmware remains the
+  default.
+- Add native Codex sessions, `pvisor onboard` and `pvisor doctor`. Bind staged
+  apply/drop decisions to the reviewed changes and retain recovery evidence.
+- Extend VM memory and lifecycle support with userspace page deduplication,
+  CoW fork and offload/resume handling, plus Rust guest root WAL, live fork and
+  memory reclamation work.
+- Run the Linux/KVM daemon on authorized local images and the native guest
+  engine; add containerd CRI stats, VM cgroup and pod network namespace support,
+  and three-backend Agent replay comparisons.
+
+See the [0.5.0a1 release notes](docs/src/en/community/changelog.md#v050a1).
+
 ## 0.4.0
 
 - Unix container commands use the Session lifecycle. Experimental daemonless

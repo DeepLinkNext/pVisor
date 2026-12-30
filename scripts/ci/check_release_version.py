@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the version contract for a stable pVisor release."""
+"""Validate the version contract for a pVisor release."""
 
 from __future__ import annotations
 
@@ -13,7 +13,29 @@ from pathlib import Path
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
-STABLE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+VERSION_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:(a|b|rc)([1-9][0-9]*))?$"
+)
+SEMVER_PRE_RE = re.compile(
+    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta|rc)\.([1-9][0-9]*)$"
+)
+PRE_RELEASE_NAMES = {"alpha": "a", "beta": "b", "rc": "rc"}
+
+
+def canonical_version(value: str) -> str | None:
+    """Map a canonical PEP 440 version or Cargo SemVer pre-release to PEP 440."""
+    base, separator, local = value.partition("+")
+    if separator and not local:
+        return None
+    if VERSION_RE.fullmatch(base):
+        canonical = base
+    else:
+        match = SEMVER_PRE_RE.fullmatch(base)
+        if match is None:
+            return None
+        major, minor, patch, pre, number = match.groups()
+        canonical = f"{major}.{minor}.{patch}{PRE_RELEASE_NAMES[pre]}{number}"
+    return f"{canonical}+{local}" if separator else canonical
 
 
 class ReleaseValidationError(RuntimeError):
@@ -56,26 +78,35 @@ def read_versions(root: Path = ROOT) -> dict[str, str]:
 
 
 def validate_versions(tag: str | None, root: Path = ROOT) -> str:
-    versions = read_versions(root)
+    raw_versions = read_versions(root)
+    versions = {}
+    for path, value in raw_versions.items():
+        canonical = canonical_version(value)
+        if canonical is None:
+            raise ReleaseValidationError(
+                f"{path}: version {value!r} is not a release or PEP 440 pre-release version"
+            )
+        if path != "Cargo.toml" and value != canonical:
+            raise ReleaseValidationError(
+                f"{path}: version {value!r} must use canonical form {canonical!r}"
+            )
+        versions[path] = canonical
     unique_versions = set(versions.values())
     if len(unique_versions) != 1:
-        details = ", ".join(f"{path}={version}" for path, version in versions.items())
+        details = ", ".join(f"{path}={version}" for path, version in raw_versions.items())
         raise ReleaseValidationError(f"release versions do not match: {details}")
 
     version = next(iter(unique_versions))
     if tag is not None:
-        match = STABLE_TAG_RE.fullmatch(tag)
-        if match is None:
-            raise ReleaseValidationError(f"release tag {tag!r} must use the stable format vX.Y.Z")
-        tag_version = tag.removeprefix("v")
+        if not tag.startswith("v") or VERSION_RE.fullmatch(tag[1:]) is None:
+            raise ReleaseValidationError(
+                f"release tag {tag!r} must use vX.Y.Z or canonical vX.Y.ZaN"
+            )
+        tag_version = tag[1:]
         if tag_version != version:
             raise ReleaseValidationError(
                 f"release tag version {tag_version!r} does not match package version {version!r}"
             )
-    elif STABLE_TAG_RE.fullmatch(f"v{version}") is None:
-        raise ReleaseValidationError(
-            f"package version {version!r} is not a stable X.Y.Z release version"
-        )
     return version
 
 
@@ -104,7 +135,9 @@ def validate_main_ancestry(main_ref: str, root: Path = ROOT) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", help="stable release tag (vX.Y.Z); omit for a build-only check")
+    parser.add_argument(
+        "--tag", help="release tag (vX.Y.Z or vX.Y.ZaN); omit for a build-only check"
+    )
     parser.add_argument("--main-ref", help="require HEAD to be reachable from this git ref")
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--skip-lockfile", action="store_true", help=argparse.SUPPRESS)

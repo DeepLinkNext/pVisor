@@ -56,7 +56,9 @@ def pypi_existing(directory: Path, version: str) -> list[Path]:
     return existing
 
 
-def github_publish(directory: Path, version: str, repository: str, tag: str) -> None:
+def github_publish(
+    directory: Path, version: str, repository: str, tag: str, *, prerelease: bool = False
+) -> None:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
         raise ValueError("repository must be owner/name")
     if tag != f"v{version}":
@@ -108,37 +110,48 @@ def github_publish(directory: Path, version: str, repository: str, tag: str) -> 
                     timeout=300,
                 )
                 require_digest(path, sha256(Path(temporary) / path.name))
-    if release is None:
-        subprocess.run(
-            [
-                "gh",
-                "release",
-                "create",
-                tag,
-                *map(str, paths),
-                "--repo",
-                repository,
-                "--verify-tag",
-                "--generate-notes",
-                "--notes",
-                f"Install from PyPI: `python -m pip install pvisor-sandbox=={version}`.\n\n"
-                "Native downloads need neither Python nor Rust. Download the matching "
-                f"`pvisor-{version}-linux-x86_64.tar.gz` or "
-                f"`pvisor-{version}-macos-arm64.tar.gz` and `SHA256SUMS`. "
-                "Verify the archive SHA-256, extract it, then add its `bin` directory "
-                "to PATH. Keep the CLI, replay companion and firmware together.\n\n"
-                "The generated Homebrew formula is attached as `pvisor.rb`; the "
-                "project tap is updated when configured and after Homebrew acceptance.\n\n"
-                "Corresponding firmware sources are attached. See the "
-                "[installation guide](https://deeplinknext.github.io/pVisor/start/installation/) "
-                "for platform and virtualization requirements.",
-                "--latest",
-                "--title",
-                f"pVisor {version}",
-            ],
-            check=True,
-            timeout=300,
+    install = (
+        f"Pre-release. Install from PyPI: "
+        f"`python -m pip install --pre pvisor-sandbox=={version}`.\n\n"
+        if prerelease
+        else f"Install from PyPI: `python -m pip install pvisor-sandbox=={version}`.\n\n"
+    )
+    notes = (
+        install
+        + "Native downloads need neither Python nor Rust. Download the matching "
+        f"`pvisor-{version}-linux-x86_64.tar.gz` or "
+        f"`pvisor-{version}-macos-arm64.tar.gz` and `SHA256SUMS`. "
+        "Verify the archive SHA-256, extract it, then add its `bin` directory "
+        "to PATH. Keep the CLI, replay companion and firmware together.\n\n"
+    )
+    if not prerelease:
+        notes += (
+            "The generated Homebrew formula is attached as `pvisor.rb`; the "
+            "project tap is updated when configured and after Homebrew acceptance.\n\n"
         )
+    notes += (
+        "Corresponding firmware sources are attached. See the "
+        "[installation guide](https://deeplinknext.github.io/pVisor/start/installation/) "
+        "for platform and virtualization requirements."
+    )
+    if release is None:
+        command = [
+            "gh",
+            "release",
+            "create",
+            tag,
+            *map(str, paths),
+            "--repo",
+            repository,
+            "--verify-tag",
+            "--generate-notes",
+            "--notes",
+            notes,
+            "--title",
+            f"pVisor {version}",
+            "--prerelease" if prerelease else "--latest",
+        ]
+        subprocess.run(command, check=True, timeout=300)
     elif missing:
         # No clobber: a competing upload must fail, never replace a winner.
         subprocess.run(
@@ -163,12 +176,19 @@ def main() -> None:
     parser.add_argument("--version", required=True)
     parser.add_argument("--repository")
     parser.add_argument("--tag")
+    parser.add_argument(
+        "--prerelease", action="store_true", help="mark the GitHub Release as a pre-release"
+    )
     args = parser.parse_args()
     if args.channel == "github":
         if not args.repository or not args.tag:
             parser.error("github requires --repository and --tag")
-        github_publish(args.directory, args.version, args.repository, args.tag)
+        github_publish(
+            args.directory, args.version, args.repository, args.tag, prerelease=args.prerelease
+        )
     else:
+        if args.prerelease:
+            parser.error("--prerelease is only used with github")
         pending = prepare_pypi(args.directory, args.version)
         if output := os.environ.get("GITHUB_OUTPUT"):
             with open(output, "a", encoding="utf-8") as stream:

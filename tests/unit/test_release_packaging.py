@@ -258,8 +258,28 @@ class ReleasePackagingTests(unittest.TestCase):
             _write_version_tree(tmp_path, pyproject="1.2.3", cargo="1.2.3", package="1.2.3")
             assert release_version.validate_versions("v1.2.3", tmp_path) == "1.2.3"
 
-    def test_release_version_rejects_non_stable_tags(self):
-        for tag in ["1.2.3", "v1.2", "v1.2.3rc1", "v01.2.3"]:
+    def test_release_version_accepts_matching_prerelease_tag(self):
+        for tag, cargo, canonical in (
+            ("v1.2.3a1", "1.2.3-alpha.1", "1.2.3a1"),
+            ("v1.2.3b2", "1.2.3-beta.2", "1.2.3b2"),
+            ("v1.2.3rc1", "1.2.3-rc.1", "1.2.3rc1"),
+        ):
+            with self.subTest(tag=tag):
+                with workspace() as (tmp_path, resources):
+                    _write_version_tree(
+                        tmp_path, pyproject=canonical, cargo=cargo, package=canonical
+                    )
+                    assert release_version.validate_versions(tag, tmp_path) == canonical
+
+    def test_release_version_rejects_invalid_tags(self):
+        for tag in [
+            "1.2.3",
+            "v1.2",
+            "v1.2.3-alpha.1",
+            "v01.2.3",
+            "v1.2.3a0",
+            "v1.2.3+local",
+        ]:
             with self.subTest(tag=tag):
                 with workspace() as (tmp_path, resources):
                     _write_version_tree(tmp_path, pyproject="1.2.3", cargo="1.2.3", package="1.2.3")
@@ -271,6 +291,27 @@ class ReleasePackagingTests(unittest.TestCase):
             _write_version_tree(tmp_path, pyproject="1.2.3", cargo="1.2.4", package="1.2.3")
             with self.assertRaisesRegex(release_version.ReleaseValidationError, "do not match"):
                 release_version.validate_versions("v1.2.3", tmp_path)
+        with workspace() as (tmp_path, resources):
+            _write_version_tree(
+                tmp_path, pyproject="1.2.3a1", cargo="1.2.3-alpha.2", package="1.2.3a1"
+            )
+            with self.assertRaisesRegex(release_version.ReleaseValidationError, "do not match"):
+                release_version.validate_versions("v1.2.3a1", tmp_path)
+
+    def test_release_version_rejects_noncanonical_python_versions(self):
+        for field in ("pyproject.toml", "pvisor/__init__.py"):
+            with self.subTest(field=field):
+                with workspace() as (tmp_path, resources):
+                    _write_version_tree(
+                        tmp_path,
+                        pyproject="1.2.3-alpha.1" if field == "pyproject.toml" else "1.2.3a1",
+                        cargo="1.2.3-alpha.1",
+                        package="1.2.3-alpha.1" if field != "pyproject.toml" else "1.2.3a1",
+                    )
+                    with self.assertRaisesRegex(
+                        release_version.ReleaseValidationError, "canonical form"
+                    ):
+                        release_version.validate_versions("v1.2.3a1", tmp_path)
 
     def test_release_version_rejects_tag_version_mismatch(self):
         with workspace() as (tmp_path, resources):
@@ -288,6 +329,39 @@ class ReleasePackagingTests(unittest.TestCase):
             nightly_version.main()
             assert set(release_version.read_versions(tmp_path).values()) == {"1.2.3+g42.abcdef0"}
 
+    def test_nightly_version_updates_prerelease_package(self):
+        with workspace() as (tmp_path, resources):
+            _write_version_tree(
+                tmp_path, pyproject="1.2.3a1", cargo="1.2.3-alpha.1", package="1.2.3a1"
+            )
+            resources.enter_context(mock.patch.object(nightly_version, "ROOT", tmp_path))
+            resources.enter_context(
+                mock.patch.object(sys, "argv", ["set_nightly_local_version.py", "g42.abcdef0"])
+            )
+            nightly_version.main()
+            raw = release_version.read_versions(tmp_path)
+            self.assertEqual(
+                raw,
+                {
+                    "pyproject.toml": "1.2.3a1+g42.abcdef0",
+                    "Cargo.toml": "1.2.3-alpha.1+g42.abcdef0",
+                    "pvisor/__init__.py": "1.2.3a1+g42.abcdef0",
+                },
+            )
+            self.assertEqual(
+                {release_version.canonical_version(value) for value in raw.values()},
+                {"1.2.3a1+g42.abcdef0"},
+            )
+
+    def test_wheel_verifier_normalizes_semver_prerelease_cli_versions(self):
+        for raw, expected in (
+            ("0.5.0-alpha.1", "0.5.0a1"),
+            ("0.5.0-alpha.1+g42.abcdef0", "0.5.0a1+g42.abcdef0"),
+            ("0.4.0", "0.4.0"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(wheel_verify.canonical_version(raw), expected)
+
     def test_release_artifacts_reject_wrong_distribution(self):
         for name in ["pvisor", "legacy-package", "unrelated"]:
             with self.subTest(name=name):
@@ -303,7 +377,7 @@ class ReleasePackagingTests(unittest.TestCase):
                         wheel_verify._wheel_contents(wheel)
 
     def test_release_artifacts_accept_supported_matrix(self):
-        for version in ["1.2.3", "1.2.3+g42.abcdef0"]:
+        for version in ["1.2.3", "1.2.3a1", "1.2.3+g42.abcdef0"]:
             with self.subTest(version=version):
                 with workspace() as (tmp_path, resources):
                     names = [
