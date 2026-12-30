@@ -41,6 +41,10 @@ the host environment to the absolute installed CLI path if needed. The plugin
 never downloads a runtime or installs packages. It checks required CLI flags
 before work and refuses incompatible runtimes; older releases such as 0.3.1
 without selective apply are insufficient. Plugin and runtime versions are independent.
+New Unix runtimes expose `--session-contract` for structured option discovery.
+Only an unsupported-option exit (125) selects the legacy help probes and
+`spawn` syntax. Task output reports the native Session and Execution IDs;
+the plugin directory remains a project-local lookup key, not lifecycle authority.
 
 Activate only the Agent hosts you use.
 

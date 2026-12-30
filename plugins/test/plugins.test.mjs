@@ -23,6 +23,7 @@ async function fixture(t) {
   await writeFile(binary, `#!${process.execPath}
 import { appendFileSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
+if (args[0] === "--session-contract") process.exit(125);
 if (args.includes("--help")) {
   console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json --reviewed ");
   process.exit(0);

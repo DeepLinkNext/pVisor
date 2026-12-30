@@ -13,6 +13,9 @@ and `run --session [TASK OPTIONS]` select the existing Session task grammar.
 Put the selector first. `spawn` remains compatible. Plain Host tasks write
 directly unless staging is requested. After an image or target these flags
 are workload arguments, not a switch to Host execution.
+`pvisor --session-contract` prints the schema-1 Unix task, run, apply and
+status option sets for adapters without probing host resources. This is CLI
+syntax support only; use `doctor --json` for actual host prerequisites.
 
 On Unix, `pvisor agent` requires an explicit provider. `pvisor agent codex`
 starts the native CLI in a Linux image. Bare `pvisor codex` opens the same session UI. The first launch builds a versioned

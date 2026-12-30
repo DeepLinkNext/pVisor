@@ -24,12 +24,24 @@ async function probeRuntime(binary, reviewedApply, imageWorkspace) {
   let jsonDiff = false;
   let approvedSelection = false;
   try {
+    // Only an old CLI's unknown-option response permits legacy discovery.
+    const response = await run(binary, ["--session-contract"], { timeout: 10_000, maxBuffer: 256 * 1024 })
+      .catch((error) => {
+        if (error.code === 125 && !error.signal && !error.killed) return null;
+        throw error;
+      });
+    const contract = response && JSON.parse(response.stdout);
+    if (response && (contract?.operation !== "session_contract" || contract.schema_version !== 1 ||
+        !["task", "run", "apply", "status"].every((key) => Array.isArray(contract[key]) &&
+          contract[key].every((flag) => typeof flag === "string")))) {
+      throw new Error("Invalid native Session contract");
+    }
     for (const [command, flags] of [
       imageWorkspace ? ["run", ["--workspace-stage", "--network", "--timeout"]] : ["spawn", ["--safe", "--no-agent-defaults", "--stage", "--timeout", "--overlaynet-deny-all"]],
       ["apply", ["--path", "--dry-run", "--json", ...(reviewedApply ? ["--reviewed"] : [])]],
     ]) {
-      const { stdout } = await run(binary, [command, "--help"], { timeout: 10_000, maxBuffer: 256 * 1024 });
-      const advertised = new Set(stdout.split(/\s+/));
+      const advertised = new Set(contract ? contract[command === "spawn" ? "task" : command] :
+        (await run(binary, [command, "--help"], { timeout: 10_000, maxBuffer: 256 * 1024 })).stdout.split(/\s+/));
       if (command === "apply") {
         jsonDiff = advertised.has("--json-diff");
         approvedSelection = advertised.has("--approved");
@@ -40,10 +52,11 @@ async function probeRuntime(binary, reviewedApply, imageWorkspace) {
         }
       }
     }
+    return { binary, jsonDiff, approvedSelection, session: !!contract,
+      lifecycle: contract?.status.includes("--lifecycle"), workspaceFrom: contract?.run.includes("--workspace-from") };
   } catch (error) {
     throw new Error(`Incompatible pVisor at ${binary}: ${error.message}. ${installation} No downgraded execution is allowed.`);
   }
-  return { binary, jsonDiff, approvedSelection };
 }
 
 /** Optional read-only capability; a failed probe is not permission to guess. */

@@ -228,6 +228,11 @@ export class Backend {
     return resolveRuntime(this.binary, { imageWorkspace: this.vmRootfs?.startsWith("image=") });
   }
 
+  async #statusRuntime() {
+    const { binary, lifecycle } = await resolveRuntimeInfo(this.binary, { imageWorkspace: this.vmRootfs?.startsWith("image=") });
+    return { binary, lifecycle: lifecycle ?? await supportsLifecycleStatus(binary) };
+  }
+
   async project() {
     const project = await realpath(this.projectInput);
     if (!(await stat(project)).isDirectory()) throw new Error("Project must be a directory");
@@ -418,7 +423,9 @@ export class Backend {
     await writeFile(path.join(directory, "task.json"), JSON.stringify(record), { flag: "wx", mode: 0o600 });
     const stage = path.join(directory, "stage");
     try {
-      const binary = await this.#runtime();
+      const { binary, session, workspaceFrom } = await resolveRuntimeInfo(this.binary, {
+        imageWorkspace: this.vmRootfs?.startsWith("image="),
+      });
       const execution = parent ? { requested: "inherited", selected: "host", ready: true, fallback: false } :
         await selectExecution(executionPolicy(this.execution, this.allowHostFallback, this.vmRootfs), {
           binary, project, state: root, execute, signal, hostToolchain: !!profile,
@@ -432,11 +439,12 @@ export class Backend {
       if (parent) {
         args = ["fork", parent.stage, "--state", "workspace", "--stage", stage, "--", ...argv];
       } else if (imageVM) {
+        if (previous && workspaceFrom === false) throw new Error("Runtime lacks --workspace-from");
         args = ["run", "--workspace-stage", stage,
           ...(previous ? ["--workspace-from", previous.stage] : []), "--network", "none", "--timeout", `${seconds}s`,
           execution.rootfs.slice("image=".length), ...argv];
       } else {
-        args = ["spawn", "--no-agent-defaults", "--safe", "--executor", execution.selected,
+        args = [...(session ? ["run", "--session"] : ["spawn"]), "--no-agent-defaults", "--safe", "--executor", execution.selected,
           "--overlaynet-deny-all", "--stdio", "capture", "--stage", stage, "--timeout", `${seconds}s`];
         if (execution.selected === "vm") args.push("--rootfs", execution.rootfs);
         if (profile) {
@@ -550,6 +558,8 @@ export class Backend {
       truncated: !!(run.output.stdout_truncated || run.output.stderr_truncated ||
         Buffer.byteLength(run.output.stdout || "") > OUTPUT_LIMIT || Buffer.byteLength(run.output.stderr || "") > OUTPUT_LIMIT),
       task_exit_code: run.exit_code ?? null,
+      session_id: run.run_id,
+      execution_id: run.execution_id,
       task_state: run.state,
       output_status: "complete",
       lineage: bundle.lineage ?? null,
@@ -623,8 +633,7 @@ export class Backend {
   async lifecycle(input, signal) {
     fields(input, ["selector"]);
     const task = await this.task(input.selector);
-    const binary = await this.#runtime();
-    const lifecycle = await supportsLifecycleStatus(binary);
+    const { binary, lifecycle } = await this.#statusRuntime();
     return { ...task, ...await execute(binary,
       ["status", task.stage, "--json", ...(lifecycle ? ["--lifecycle"] : [])],
       { cwd: task.project, signal }) };
@@ -683,9 +692,7 @@ export class Backend {
     const page = records.slice(offset, offset + limit);
     const items = new Array(page.length);
     // Share runtime validation per page; per-row deadlines prevent one stale owner from blocking discovery.
-    const runtime = page.length ? this.#runtime().then(async (binary) => ({
-      binary, lifecycle: await supportsLifecycleStatus(binary),
-    })) : null;
+    const runtime = page.length ? this.#statusRuntime() : null;
     let nextIndex = 0;
     const readNext = async () => {
       while (nextIndex < page.length) {

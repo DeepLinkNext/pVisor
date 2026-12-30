@@ -32,6 +32,7 @@ test("DOC-PLUGINS-07: packed plugin uses a separately installed runtime and unin
   // exercised separately by documentation.native.mjs against the built product.
   const body = `#!${process.execPath}
 const args=process.argv.slice(2);
+if(args[0]==="--session-contract")process.exit(125);
 if(args.includes("--help"))console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json ");
 else if(args.includes("--version"))console.log("pvisor external-runtime-fixture");
 else if(args[0]==="doctor")console.log(JSON.stringify({schema_version:1,operation:"doctor",

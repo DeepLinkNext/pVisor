@@ -24,6 +24,7 @@ async function fixture(t) {
   await writeFile(binary, `#!${process.execPath}
 import {readFileSync,writeFileSync,mkdirSync,appendFileSync,existsSync} from "node:fs";
 const args=process.argv.slice(2);
+if(args[0]==="--session-contract")process.exit(125);
 const config=JSON.parse(readFileSync(${JSON.stringify(config)},"utf8"));
 if(args.includes("--help")){console.log("--workspace-stage --network --safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json "+
  (config.legacy?"":"--reviewed ")+(config.lifecycle?"--lifecycle --session ":"")+

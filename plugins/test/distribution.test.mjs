@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { resolveRuntime } from "../runtime.mjs";
+import { resolveRuntime, resolveRuntimeInfo } from "../runtime.mjs";
 
 const flags = "--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json ";
 
@@ -14,10 +14,27 @@ async function fixture(t) {
   await mkdir(bin);
   const binary = path.join(bin, "pvisor");
   const write = (output = flags) => writeFile(binary,
-    `#!${process.execPath}\nconsole.log(${JSON.stringify(output)});\n`, { mode: 0o755 });
+    `#!${process.execPath}\nif(process.argv[2]==="--session-contract")process.exit(125);\nconsole.log(${JSON.stringify(output)});\n`, { mode: 0o755 });
   await write();
   return { root, bin, binary, write };
 }
+
+test("Session contract replaces help probes and malformed replies never downgrade", async (t) => {
+  const f = await fixture(t);
+  const publish = (value) => writeFile(f.binary,
+    `#!${process.execPath}\nconsole.log(process.argv[2]==="--session-contract"?${JSON.stringify(value)}:${JSON.stringify(flags)});\n`);
+  const contract = { schema_version: 1, operation: "session_contract", task: flags.trim().split(" "),
+    run: ["--workspace-stage", "--network", "--timeout", "--workspace-from"], status: ["--lifecycle"],
+    apply: ["--path", "--dry-run", "--json", "--reviewed", "--approved"] };
+  await publish(JSON.stringify(contract));
+  const info = await resolveRuntimeInfo(f.binary, { reviewedApply: true });
+  assert.ok(info.session && info.lifecycle && info.approvedSelection && info.workspaceFrom);
+  for (const invalid of ["null", "{", JSON.stringify({ ...contract, schema_version: 2 }),
+    JSON.stringify({ ...contract, task: [] })]) {
+    await publish(invalid);
+    await assert.rejects(resolveRuntime(f.binary), /Incompatible pVisor/);
+  }
+});
 
 test("PATH resolves an independently installed runtime, including Homebrew/venv symlinks", async (t) => {
   const f = await fixture(t);

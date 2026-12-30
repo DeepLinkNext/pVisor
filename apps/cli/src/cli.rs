@@ -288,6 +288,10 @@ pub(crate) fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let core = Cli::command();
+    if matches!(&args[1..], [flag] if flag == "--session-contract") {
+        println!("{}", session_contract(&core));
+        return Ok(());
+    }
     if args.len() <= 1 {
         root_command(core)?.print_help()?;
         return Ok(());
@@ -313,6 +317,26 @@ pub(crate) fn main() -> anyhow::Result<()> {
         run.validate_spec_options(&command, &matches)?;
     }
     dispatch(parsed, startup_entry)
+}
+
+// Parser support, not a claim about the host's isolation or VM readiness.
+fn session_contract(core: &clap::Command) -> serde_json::Value {
+    let flags = |name: &str| {
+        core.find_subcommand(name)
+            .into_iter()
+            .flat_map(|command| command.get_arguments())
+            .filter_map(|arg| arg.get_long())
+            .map(|flag| format!("--{flag}"))
+            .collect::<Vec<_>>()
+    };
+    serde_json::json!({
+        "schema_version": 1,
+        "operation": "session_contract",
+        "task": flags("spawn"),
+        "run": flags("run"),
+        "apply": flags("apply"),
+        "status": flags("status"),
+    })
 }
 
 fn parser_for(core: clap::Command, args: &[OsString]) -> anyhow::Result<clap::Command> {
@@ -490,6 +514,25 @@ mod parser_tests {
             let original = args.clone();
             crate::help::normalize(&command, &mut args);
             assert_eq!(args, original);
+        }
+    }
+
+    #[test]
+    fn session_contract_reports_parser_support_without_running_doctor() {
+        let schema = session_contract(&Cli::command());
+        for (name, flag) in [
+            ("task", "--overlaynet-deny-all"),
+            ("run", "--workspace-from"),
+            ("status", "--lifecycle"),
+            ("apply", "--approved"),
+        ] {
+            assert!(
+                schema[name]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item == flag)
+            );
         }
     }
 
