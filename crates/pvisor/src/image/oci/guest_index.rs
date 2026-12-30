@@ -659,7 +659,7 @@ fn load(
             && b.roots.first() == Some(&directory(root)?)
             && (1..=MAX_PATHS).contains(&b.count)
             && (ALIGN..=MAX).contains(&b.mapped)
-            && b.mapped % ALIGN == 0
+            && b.mapped.is_multiple_of(ALIGN)
             && b.mapped + ROW * b.count <= end,
         "foreign OCI index"
     );
