@@ -8,6 +8,12 @@ evaluation workers, see the [integration matrix](../../docs/src/en/guides/infras
 
 ## Frontend implementation
 
+On Unix, top-level `run --config FILE`, `run --spec FILE --result-file FILE`
+and `run --session [TASK OPTIONS]` select the existing Session task grammar.
+Put the selector first. `spawn` remains compatible. Plain Host tasks write
+directly unless staging is requested. After an image or target these flags
+are workload arguments, not a switch to Host execution.
+
 On Unix, `pvisor agent` requires an explicit provider. `pvisor agent codex`
 starts the native CLI in a Linux image. Bare `pvisor codex` opens the same session UI. The first launch builds a versioned
 local image from an isolated Dockerfile context. The runtime passes arguments

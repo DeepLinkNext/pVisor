@@ -226,7 +226,12 @@ impl DockerCommand {
 
 /// Run an image in a VM. Linux also supports @host and @root.
 #[derive(Debug, Args)]
-#[command(after_help = "Linux targets (use ps, inspect and wait by name or ID)
+#[command(
+    after_help = "Task Sessions (top-level run only; put the selector first)
+  run --config FILE, run --spec FILE --result-file FILE, or run --session [TASK OPTIONS]
+  Use run --session --help for options. As with spawn, plain Host tasks write directly.
+
+Linux targets (use ps, inspect and wait by name or ID)
   @host runs a required command with staged writes on the host kernel.
   Use --name, -i, -t (existing terminal) and --network none (the only mode).
   No Agent network grants or Gateway capture.
@@ -238,7 +243,8 @@ impl DockerCommand {
   and cannot undo external effects. Use -v PATH:/:stage for custom storage.
   Review by name or ID. A non-root export with --path includes artifacts
   and a deletion manifest. System apply requires a root-owned stage and
-  effective root and is not an atomic upgrade.")]
+  effective root and is not an atomic upgrade."
+)]
 pub(super) struct Run {
     #[command(flatten)]
     foreground: crate::session::args::ForegroundOptions,

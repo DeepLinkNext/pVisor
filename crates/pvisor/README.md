@@ -828,6 +828,11 @@ are still validated against owned prepared-workspace resources.
 
 ### Fresh configured launches
 
+For discoverable launches use `PreparedSession::start_registered` with the
+discovery root and a callback for optional name publication. Registration
+failure after admission cancels and drains the Execution. `start` alone
+continues to support private Sessions without global discovery.
+
 `SessionService::configured_spec` converts a resolved `RunConfig` and
 `ConfiguredLaunch` into a process `RunSpec` before managed admission. Supply
 canonical workspace and storage paths and normalize mounts and access rules first.

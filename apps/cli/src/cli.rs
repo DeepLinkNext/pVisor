@@ -210,6 +210,18 @@ fn normalize_builtin(
     args: &mut Vec<OsString>,
     command: &mut clap::Command,
 ) -> Option<clap::ArgMatches> {
+    // Select the task grammar only at the command boundary. Everything
+    // following an image, @host or @root belongs to the workload.
+    if args.get(1).is_some_and(|arg| arg == "run")
+        && let Some(flag) = args.get(2).and_then(|arg| arg.to_str())
+        && (flag == "--session" || matches!(flag.split('=').next(), Some("--config" | "--spec")))
+    {
+        if flag == "--session" {
+            args.remove(2);
+        }
+        args[1] = "spawn".into();
+        return None;
+    }
     if args.get(1).is_some_and(|arg| arg == "--") {
         // Keep everything after the separator literal, including target-like names.
         args[1] = HOST_ROOT_SELECTOR.into();
@@ -478,6 +490,39 @@ mod parser_tests {
             let original = args.clone();
             crate::help::normalize(&command, &mut args);
             assert_eq!(args, original);
+        }
+    }
+
+    #[test]
+    fn run_selects_session_arguments_only_before_the_target() {
+        let normalize = |args: &str| {
+            normalize_command(
+                args.split_whitespace().map(OsString::from).collect(),
+                &Cli::command(),
+            )
+        };
+        for (run, task) in [
+            (
+                "run --session --safe -- echo hello",
+                "spawn --safe -- echo hello",
+            ),
+            (
+                "run --spec task.json --result-file output",
+                "spawn --spec task.json --result-file output",
+            ),
+            ("run --config=demo.toml", "spawn --config=demo.toml"),
+        ] {
+            assert_eq!(
+                normalize(&format!("pvisor {run}")),
+                normalize(&format!("pvisor {task}"))
+            );
+        }
+        for args in [
+            "pvisor run alpine --spec data",
+            "pvisor run @host --config=x",
+            "pvisor run @root --session",
+        ] {
+            assert_eq!(normalize(args), args.split_whitespace().collect::<Vec<_>>());
         }
     }
 

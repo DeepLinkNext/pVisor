@@ -345,29 +345,15 @@ pub(super) async fn execute_config(
     if foreground_logs {
         prepared = prepared.with_foreground_logs()?;
     }
-    let managed = prepared.start().await?;
+    let managed = prepared
+        .start_registered(&default_run_home(), |record| {
+            if let Some(admission) = admission {
+                admission.publish(record)?;
+            }
+            Ok(())
+        })
+        .await?;
     drop(pvisor);
-    let registration = resolve_run(Some(&storage), &storage).and_then(|record| {
-        record.register_discovery(&default_run_home())?;
-        if let Some(admission) = admission {
-            admission.publish(&record)?;
-        }
-        Ok(())
-    });
-    if let Err(error) = registration {
-        managed.cancel();
-        let drained = match managed.wait().await {
-            Ok(_) => "confirmed".to_owned(),
-            Err(error) => format!("failed: {error:#}"),
-        };
-        return Err(error).with_context(|| {
-            format!(
-                "Session discovery registration failed after launch; workload effects may remain. \
-                 Inspect the explicit stage {}. Cancellation/drain: {drained}",
-                storage.display()
-            )
-        });
-    }
     execution::announce(managed.handle());
     pvisor::startup_mark_run("cli.session_started", &run_id);
     let result = execution::wait(managed).await?;

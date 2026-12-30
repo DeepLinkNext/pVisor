@@ -245,6 +245,46 @@ impl PreparedSession<'_> {
             cancellation,
         })
     }
+
+    /// Start a durable task and publish discovery before returning its handle.
+    /// `register` can publish an already reserved application name. A failed
+    /// registration cancels and drains the accepted Execution; it does not
+    /// undo workload effects or erase the recovery record.
+    pub async fn start_registered(
+        self,
+        home: &std::path::Path,
+        register: impl FnOnce(&RunRecord) -> anyhow::Result<()>,
+    ) -> anyhow::Result<SessionRun> {
+        let storage = self
+            .visor
+            .storage_path()
+            .context("Session discovery requires durable storage")?;
+        let running = self.start().await?;
+        let publish = || {
+            let handle = running.handle();
+            let record = RunRecord::read(storage)?;
+            anyhow::ensure!(
+                record.run_id == handle.run_id().as_str()
+                    && record.execution_id.as_deref() == Some(handle.execution_id().as_str()),
+                "Session discovery Execution identity mismatch"
+            );
+            record.register_discovery(home)?;
+            register(&record)
+        };
+        if let Err(error) = publish() {
+            running.cancel();
+            let drained = match running.wait().await {
+                Ok(_) => "confirmed".to_owned(),
+                Err(error) => format!("failed: {error:#}"),
+            };
+            return Err(error).with_context(|| format!(
+                "Session discovery registration failed after launch; workload effects may remain. \
+                 Inspect the explicit stage {}. Cancellation/drain: {drained}",
+                storage.display()
+            ));
+        }
+        Ok(running)
+    }
 }
 
 impl SessionRun {
