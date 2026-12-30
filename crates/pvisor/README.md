@@ -1333,6 +1333,9 @@ Image containers, Dockerfile `RUN` and native VM Sessions share the Unix
 launcher in `src/executor/vm/launcher.rs`. On Linux the VMM must enter private
 user, mount and network namespaces, install Landlock and drop capabilities
 before it creates VM workers. Startup fails if confinement cannot be installed.
+On Linux, a VMM with a RAM pager also gets read-only access to
+`/proc/sys/vm/max_map_count` when present. The pager compares this limit
+with its own mappings before reclaiming free pages or sharing resident pages.
 The owner keeps the host network backend and passes a socket to the VMM.
 Lazy remote image reads use a separate host bridge. On macOS the launcher
 does not provide Linux namespace or Landlock isolation.
