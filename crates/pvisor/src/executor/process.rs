@@ -25,7 +25,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Command as StdCommand, Stdio};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_read_only_grants(
@@ -142,27 +142,21 @@ pub(super) struct ForegroundProcessGroup {
 
 #[cfg(unix)]
 impl ForegroundProcessGroup {
-    pub(super) fn give_to(
-        child: &Child,
-        invocation: &ProcessInvocation,
+    pub(super) fn prepare(
+        command: &mut Command,
+        terminal_fd: Option<libc::c_int>,
     ) -> std::io::Result<Option<Self>> {
-        if invocation.stdin != StdioMode::Inherit
-            || unsafe { libc::isatty(libc::STDIN_FILENO) } != 1
-        {
-            return Ok(None);
-        }
-        let Some(pid) = child.id() else {
+        let Some(terminal_fd) = terminal_fd.filter(|fd| unsafe { libc::isatty(*fd) } == 1) else {
             return Ok(None);
         };
-        let terminal_fd = libc::STDIN_FILENO;
         let Some(original_pgrp) = controlling_foreground_pgrp(terminal_fd)? else {
             return Ok(None);
         };
-        set_terminal_pgrp(terminal_fd, pid as libc::pid_t)?;
-        // The child may have attempted a terminal read between spawn and
-        // tcsetpgrp and received SIGTTIN. Resume its whole process group.
+        // The command inherits this fd and has process_group(0). Hand off
+        // after setpgid, before the first read can fail with EIO. Only
+        // async-signal-safe operations are allowed in the child.
         unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGCONT);
+            command.pre_exec(move || set_terminal_pgrp(terminal_fd, libc::getpgrp()));
         }
         Ok(Some(Self {
             terminal_fd,
@@ -215,9 +209,10 @@ fn set_terminal_pgrp(fd: libc::c_int, pgrp: libc::pid_t) -> std::io::Result<()> 
         }
         let result = libc::tcsetpgrp(fd, pgrp);
         let error = (result != 0).then(std::io::Error::last_os_error);
-        libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+        let restored = libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
         match error {
             Some(error) => Err(error),
+            None if restored != 0 => Err(std::io::Error::from_raw_os_error(restored)),
             None => Ok(()),
         }
     }
@@ -1599,6 +1594,30 @@ impl Executor for ProcessExecutor {
         };
         startup.success(None);
         drop(startup);
+        #[cfg(unix)]
+        let _foreground = match ForegroundProcessGroup::prepare(
+            &mut command,
+            (invocation.stdin == StdioMode::Inherit).then_some(libc::STDIN_FILENO),
+        ) {
+            Ok(foreground) => foreground,
+            Err(error) => {
+                return ExecutorOutput {
+                    executor_observations: Default::default(),
+                    state: ExecutionState::Failed,
+                    exit_code: None,
+                    failure: Some(ExecutionFailure {
+                        kind: ExecutionFailureKind::Infrastructure,
+                        message: format!("failed to give terminal to child process: {error}"),
+                        retryable: false,
+                    }),
+                    output: ProcessOutput::default(),
+                    value: None,
+                    metrics: Default::default(),
+                    artifacts: Vec::new(),
+                    warnings: Vec::new(),
+                };
+            }
+        };
         crate::util::startup_mark_session(
             "process.spawn_begin",
             context.spec().session_id.as_str(),
@@ -1633,36 +1652,6 @@ impl Executor for ProcessExecutor {
             crate::runtime::instance_control::install_exec(context.execution(), broker)
         });
         let process_group = child.id();
-        #[cfg(unix)]
-        let _foreground = match ForegroundProcessGroup::give_to(&child, invocation) {
-            Ok(foreground) => foreground,
-            Err(error) => {
-                terminate_process_tree(
-                    &mut child,
-                    process_group,
-                    spec.runtime.termination_grace_ms,
-                )
-                .await;
-                return ExecutorOutput {
-                    executor_observations: Default::default(),
-
-                    state: ExecutionState::Failed,
-
-                    exit_code: None,
-                    failure: Some(ExecutionFailure {
-                        kind: ExecutionFailureKind::Infrastructure,
-                        message: format!("failed to give terminal to child process: {error}"),
-                        retryable: false,
-                    }),
-                    output: ProcessOutput::default(),
-                    value: None,
-                    metrics: Default::default(),
-                    artifacts: Vec::new(),
-                    warnings: Vec::new(),
-                };
-            }
-        };
-
         let drain_stop = tokio_util::sync::CancellationToken::new();
         let stdout_task = child.stdout.take().map(|stdout| {
             let limit = spec.runtime.max_output_bytes;
@@ -1910,6 +1899,8 @@ mod tests {
                 assert_eq!(foreground_error.unwrap().raw_os_error(), Some(libc::ENOTTY));
             } else if case == "foreground" {
                 assert_eq!(original_foreground, own_pgrp);
+                // A background read must fail rather than stop and be retried after SIGCONT.
+                unsafe { libc::signal(libc::SIGTTIN, libc::SIG_IGN) };
             } else {
                 assert_ne!(original_foreground, own_pgrp);
             }

@@ -1988,6 +1988,30 @@ impl Executor for VmExecutor {
             Ok(guard) => guard,
             Err(error) => return failed_to_start(format!("save VM stdio flags: {error}")),
         };
+        // A staged VM can configure an inherited output terminal even when
+        // guest stdin is closed. Use an fd the runner actually inherits.
+        let terminal = [
+            (invocation.stdin, libc::STDIN_FILENO),
+            (invocation.stdout, libc::STDOUT_FILENO),
+            (invocation.stderr, libc::STDERR_FILENO),
+        ]
+        .into_iter()
+        .find_map(|(mode, fd)| {
+            (mode == pvisor_core::StdioMode::Inherit
+                && (fd == libc::STDIN_FILENO || context.vm_inputs().stage_stdio.is_some())
+                && unsafe { libc::isatty(fd) } == 1)
+                .then_some(fd)
+        });
+        let _foreground =
+            match crate::executor::process::ForegroundProcessGroup::prepare(&mut command, terminal)
+            {
+                Ok(foreground) => foreground,
+                Err(error) => {
+                    return failed_to_start(format!(
+                        "failed to give terminal to VM runner: {error}"
+                    ));
+                }
+            };
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -2024,38 +2048,6 @@ impl Executor for VmExecutor {
         }
 
         let process_group = child.id();
-        // VMM setup configures a terminal inherited on stdout/stderr even with
-        // closed stdin. Give its process group the terminal independently of
-        // guest input ownership; otherwise tcsetattr can stop it with SIGTTOU.
-        // This copy is only a handoff request: command stdin stays unchanged.
-        let mut terminal_invocation = invocation.clone();
-        if context.vm_inputs().stage_stdio.is_some()
-            && [
-                (invocation.stdout, libc::STDOUT_FILENO),
-                (invocation.stderr, libc::STDERR_FILENO),
-            ]
-            .into_iter()
-            .any(|(mode, fd)| {
-                mode == pvisor_core::StdioMode::Inherit && unsafe { libc::isatty(fd) } == 1
-            })
-        {
-            terminal_invocation.stdin = pvisor_core::StdioMode::Inherit;
-        }
-        let _foreground = match crate::executor::process::ForegroundProcessGroup::give_to(
-            &child,
-            &terminal_invocation,
-        ) {
-            Ok(foreground) => foreground,
-            Err(error) => {
-                crate::execution_context::lifecycle::terminate_process_tree(
-                    &mut child,
-                    process_group,
-                    spec.runtime.termination_grace_ms,
-                )
-                .await;
-                return failed_to_start(format!("failed to give terminal to VM runner: {error}"));
-            }
-        };
         let stdout_task = child.stdout.take().map(|stdout| {
             let limit = spec.runtime.max_output_bytes;
             tokio::spawn(drain_output(stdout, limit, None, out_log))
