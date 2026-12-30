@@ -352,10 +352,15 @@ impl Scheduler for ClassScheduler {
         let should_preempt = rq
             .current
             .as_ref()
-            .is_none_or(|((_, rq_current_thread), _)| {
+            .is_none_or(|((_, rq_current_thread), rt)| {
                 let current = rq_current_thread.sched_attr();
                 if kind == SchedPolicyKind::Fair && current.policy_kind() == SchedPolicyKind::Fair {
-                    attr.fair.preempts(&current.fair)
+                    if flags == EnqueueFlags::Wake {
+                        let elapsed = sched_clock().saturating_sub(rt.start);
+                        attr.fair.wakeup_preempts(&current.fair, elapsed)
+                    } else {
+                        attr.fair.preempts(&current.fair)
+                    }
                 } else {
                     attr.policy().preempts(current.policy())
                 }
