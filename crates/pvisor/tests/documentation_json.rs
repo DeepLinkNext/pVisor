@@ -8,7 +8,7 @@ fn sample() -> ExecutionBundle {
     serde_json::from_str(include_str!("fixtures/bundles/v6-review.json")).unwrap()
 }
 
-fn read(bundle: ExecutionBundle) -> anyhow::Result<ExecutionBundle> {
+fn published(bundle: ExecutionBundle) -> anyhow::Result<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
     let execution = &bundle.execution;
     let mut record = execution_fixture::record(
@@ -26,11 +26,17 @@ fn read(bundle: ExecutionBundle) -> anyhow::Result<ExecutionBundle> {
     record.started_at_unix_ms = execution.started_at_unix_ms;
     record.finished_at_unix_ms = Some(execution.finished_at_unix_ms);
     execution_fixture::publish(&record, Some(bundle));
+    Ok(directory)
+}
+
+fn read(bundle: ExecutionBundle) -> anyhow::Result<ExecutionBundle> {
+    let directory = published(bundle)?;
     ExecutionBundle::read(directory.path())
 }
 
 fn read_invalid(value: &Value) -> anyhow::Result<ExecutionBundle> {
-    let directory = tempfile::tempdir()?;
+    // Keep the record and receipt valid so the reader reaches Bundle validation.
+    let directory = published(sample())?;
     std::fs::write(
         directory.path().join(EXECUTION_BUNDLE_FILENAME),
         serde_json::to_vec(value)?,
@@ -73,14 +79,25 @@ fn bundle_timing_roundtrips_without_cross_clock_constraints() {
     for field in ["started_at_unix_ms", "finished_at_unix_ms", "duration_ms"] {
         let mut value = serde_json::to_value(sample()).unwrap();
         value["run"][field] = Value::from(-1);
-        assert!(read_invalid(&value).is_err(), "accepted negative {field}");
+        let error = read_invalid(&value).unwrap_err();
+        assert!(
+            error.is::<serde_json::Error>(),
+            "negative {field}: {error:#}"
+        );
     }
 }
 
 #[test]
-fn documented_reader_rejects_unknown_versions_and_missing_receipts() {
+fn documented_reader_requires_a_completion_receipt() {
+    let directory = published(sample()).unwrap();
+    std::fs::remove_file(directory.path().join("completion.json")).unwrap();
+    let error = ExecutionBundle::read(directory.path()).unwrap_err();
+    assert!(error.to_string().contains("EXECUTION_UNKNOWN"), "{error:#}");
+}
+
+#[test]
+fn documented_reader_rejects_unknown_versions_and_missing_observations() {
     let mut value = serde_json::to_value(sample()).unwrap();
-    assert!(read_invalid(&value).is_err());
     value["schema_version"] = Value::from(99);
     assert!(
         read_invalid(&value)
