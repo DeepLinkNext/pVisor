@@ -121,6 +121,7 @@ fn private_adapters_do_not_define_public_inherent_methods() {
         include_str!("../src/shared_ram_macos.rs"),
         include_str!("../src/cold_ram_scan.rs"),
         include_str!("../src/cold_ram_linux.rs"),
+        include_str!("../src/cold_ram_shared.rs"),
         include_str!("../src/ram_file.rs"),
     ] {
         for item in syn::parse_file(source).unwrap().items {

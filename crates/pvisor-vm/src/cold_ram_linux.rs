@@ -215,31 +215,61 @@ impl Uffd {
     }
 }
 
-// Geometry belongs to RAM regions, not to every 4 KiB page. Shared pages
-// keep only authority and a compact monotonic cooldown; compressed mode stores
-// its restoration checksums separately, so shared mode pays nothing for them.
+#[path = "cold_ram_shared.rs"]
+mod shared;
+use shared::Shared;
+
+// Only UFFD restoration needs dense block state and checksums.
 struct Page<O> {
     cold: Option<Box<O>>,
     eligible_at: u64,
 }
 struct Pages<O> {
     regions: Vec<(usize, Range)>,
+    count: usize,
+    shared: Option<Shared<O>>,
     states: Vec<Page<O>>,
     checksums: Vec<[u8; 32]>,
     block_bytes: usize,
 }
-impl<O> std::ops::Deref for Pages<O> {
-    type Target = [Page<O>];
-    fn deref(&self) -> &Self::Target {
-        &self.states
-    }
-}
-impl<O> std::ops::DerefMut for Pages<O> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.states
-    }
-}
 impl<O> Pages<O> {
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn pinned(&self, index: usize) -> bool {
+        match &self.shared {
+            Some(shared) => shared.pinned(index),
+            None => self.states[index].cold.is_some(),
+        }
+    }
+
+    fn eligible_at(&self, index: usize) -> u64 {
+        match &self.shared {
+            Some(shared) => shared.eligible_at(index),
+            None => self.states[index].eligible_at,
+        }
+    }
+
+    fn cool(&mut self, index: usize, until: u64) {
+        match &mut self.shared {
+            Some(shared) => shared.cool(index..index + 1, until),
+            None => self.states[index].eligible_at = until,
+        }
+    }
+
+    fn cold_bytes(&self) -> u64 {
+        if let Some(shared) = &self.shared {
+            return shared.count() as u64 * 4096;
+        }
+        self.states
+            .iter()
+            .enumerate()
+            .filter(|(_, page)| page.cold.is_some())
+            .map(|(index, _)| self.range(index).len)
+            .sum()
+    }
+
     fn shared_scanner(&self, seed: u64) -> scan::Scanner {
         debug_assert_eq!(self.block_bytes, 4096);
         scan::Scanner::new(
@@ -277,9 +307,6 @@ impl<O> Pages<O> {
             .iter()
             .map(|entry| pagemap_flags(u64::from_ne_bytes(*entry)))
             .collect())
-    }
-    fn enable_checksums(&mut self) {
-        self.checksums.resize(self.states.len(), [0; 32]);
     }
     fn range(&self, index: usize) -> Range {
         let region = self.regions.partition_point(|(first, _)| *first <= index) - 1;
@@ -446,7 +473,12 @@ struct Pager<S: ColdRamStore> {
     restore_total_us: u64,
     restore_max_us: u64,
 }
-fn host_sorted_pages<O>(mappings: &[Range], eligible_at: Instant, block_bytes: usize) -> Pages<O> {
+fn host_sorted_pages<O>(
+    mappings: &[Range],
+    eligible_at: Instant,
+    block_bytes: usize,
+    physical: bool,
+) -> Pages<O> {
     let mut mappings = mappings.to_vec();
     mappings.sort_unstable_by_key(|range| range.start);
     let mut count = 0;
@@ -458,15 +490,19 @@ fn host_sorted_pages<O>(mappings: &[Range], eligible_at: Instant, block_bytes: u
             (first, range)
         })
         .collect();
+    let initial = deadline(eligible_at);
+    let dense_count = if physical { 0 } else { count };
     Pages {
         regions,
-        states: (0..count)
+        count,
+        shared: physical.then(|| Shared::new(count, initial)),
+        states: (0..dense_count)
             .map(|_| Page {
                 cold: None,
-                eligible_at: deadline(eligible_at),
+                eligible_at: initial,
             })
             .collect(),
-        checksums: if block_bytes == BLOCK {
+        checksums: if !physical {
             vec![[0; 32]; count]
         } else {
             Vec::new()
@@ -605,7 +641,13 @@ fn publish_snapshot<S: ColdRamStore>(
         if state.share_resident
             && state.page_flags(state.pages.range(snapshot.index))? == PAGE_PRESENT
         {
-            let retired = state.pages[snapshot.index].cold.take().map(|cold| *cold);
+            let retired = state
+                .pages
+                .shared
+                .as_mut()
+                .unwrap()
+                .take(snapshot.index)
+                .map(|cold| *cold);
             if retired.is_some() {
                 state.shared_scan.as_mut().unwrap().cow(snapshot.index);
             }
@@ -646,26 +688,64 @@ fn publish_snapshot<S: ColdRamStore>(
         } else {
             scan::INVALIDATED_RETRY
         };
-        state.pages[snapshot.index].eligible_at = deadline(Instant::now() + retry);
+        state
+            .pages
+            .cool(snapshot.index, deadline(Instant::now() + retry));
     }
     Ok(object)
 }
 
+struct FreeBatch<O> {
+    retired: Vec<Box<O>>,
+    cooling: Vec<(std::ops::Range<usize>, u64)>,
+}
+
 impl<S: ColdRamStore> Pager<S> {
-    /// The caller has stopped CPUs and drained device leases. Balloon keeps the
-    /// chain unacknowledged throughout this transition and reference release.
+    fn prepare_free(&self, reported: &[(u64, usize)]) -> FreeBatch<S::Object> {
+        let pages = reported
+            .iter()
+            .fold(0usize, |n, (_, len)| n.saturating_add(len / 4096));
+        let pins = self.pages.shared.as_ref().map_or(0, Shared::count);
+        FreeBatch {
+            retired: Vec::with_capacity(pages.min(pins)),
+            cooling: Vec::with_capacity(reported.len()),
+        }
+    }
+
+    fn finish_free(&mut self, batch: FreeBatch<S::Object>) -> Vec<Box<S::Object>> {
+        // No other thread selects candidates in physical mode.
+        let shared = self.pages.shared.as_mut().unwrap();
+        for (pages, until) in batch.cooling {
+            shared.cool(pages, until);
+        }
+        batch.retired
+    }
+
+    #[cfg(test)]
     fn release_free_pages(
         &mut self,
         reported: &[(u64, usize)],
-        mut allow: impl FnMut(u64, usize) -> bool,
+        allow: impl FnMut(u64, usize) -> bool,
     ) -> io::Result<Vec<S::Object>> {
+        let mut batch = self.prepare_free(reported);
+        self.remap_free(reported, &mut batch, allow)?;
+        Ok(self.finish_free(batch).into_iter().map(|o| *o).collect())
+    }
+
+    /// The caller has stopped CPUs and drained device leases. Balloon keeps the
+    /// chain unacknowledged throughout this transition and reference release.
+    fn remap_free(
+        &mut self,
+        reported: &[(u64, usize)],
+        batch: &mut FreeBatch<S::Object>,
+        mut allow: impl FnMut(u64, usize) -> bool,
+    ) -> io::Result<()> {
         use vm_memory::GuestAddress;
         if !self.share_resident {
             return Err(io::Error::other(
                 "free-page release requires physical sharing",
             ));
         }
-        let mut retired = Vec::new();
         for &(guest, len) in reported {
             if len == 0 || !guest.is_multiple_of(4096) || !len.is_multiple_of(4096) {
                 continue;
@@ -714,15 +794,21 @@ impl<S: ColdRamStore> Pager<S> {
             if mapped == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            for index in first..=last {
-                if let Some(object) = self.pages[index].cold.take() {
-                    retired.push(*object);
-                    self.shared_scan.as_mut().unwrap().invalidated(index);
-                }
-                self.pages[index].eligible_at = deadline(Instant::now() + scan::REJECT_RETRY);
-            }
+            let pages = first..last + 1;
+            let scanner = self.shared_scan.as_mut().unwrap();
+            self.pages
+                .shared
+                .as_mut()
+                .unwrap()
+                .retire(pages.clone(), |index, object| {
+                    batch.retired.push(object);
+                    scanner.invalidated(index);
+                });
+            batch
+                .cooling
+                .push((pages, deadline(Instant::now() + scan::REJECT_RETRY)));
         }
-        Ok(retired)
+        Ok(())
     }
     fn page_flags(&self, range: Range) -> io::Result<u8> {
         use std::os::unix::fs::FileExt;
@@ -757,15 +843,16 @@ impl<S: ColdRamStore> Pager<S> {
                 let Some(index) = self.fault_index(address) else {
                     continue;
                 };
-                let page = &self.pages[index];
-                if deadline(now) < page.eligible_at {
+                if deadline(now) < self.pages.eligible_at(index) {
                     deferred.push(address);
                     continue;
                 }
                 let flags = self
                     .page_flags(self.pages.range(index))
                     .unwrap_or_else(|e| fatal(e));
-                if flags & PAGE_PRESENT != 0 && !(page.cold.is_some() && flags & PAGE_FILE != 0) {
+                if flags & PAGE_PRESENT != 0
+                    && !(self.pages.pinned(index) && flags & PAGE_FILE != 0)
+                {
                     selected.push(index);
                 }
             }
@@ -802,12 +889,11 @@ impl<S: ColdRamStore> Pager<S> {
             .select(limit - priority_len, now, |visit, selected| {
                 let flags = pages.page_bitmap(pagemap, visit.region.clone())?;
                 for index in visit.pages {
-                    let page = &pages[index];
                     let bits = flags[index - visit.region.start];
-                    if deadline(now) < page.eligible_at || bits & PAGE_PRESENT == 0 {
+                    if bits & PAGE_PRESENT == 0 || deadline(now) < pages.eligible_at(index) {
                         continue;
                     }
-                    if page.cold.is_some() && bits & PAGE_FILE != 0 {
+                    if bits & PAGE_FILE != 0 && pages.pinned(index) {
                         continue;
                     }
                     selected.push(index);
@@ -853,7 +939,7 @@ impl<S: ColdRamStore> Pager<S> {
             let index = self.cursor;
             self.cursor = (self.cursor + 1) % self.pages.len();
             let range = self.pages.range(index);
-            let page = &self.pages[index];
+            let page = &self.pages.states[index];
             if deadline(now) < page.eligible_at || page.cold.is_some() {
                 continue;
             }
@@ -879,9 +965,8 @@ impl<S: ColdRamStore> Pager<S> {
                 break;
             }
             let range = self.pages.range(index);
-            let page = &self.pages[index];
-            if deadline(now) < page.eligible_at
-                || (page.cold.is_some()
+            if deadline(now) < self.pages.eligible_at(index)
+                || (self.pages.pinned(index)
                     && (!self.share_resident
                         || self.file_page(range).unwrap_or_else(|error| fatal(error))))
             {
@@ -906,16 +991,45 @@ impl<S: ColdRamStore> Pager<S> {
         }
         batch
     }
+    #[cfg(test)]
     fn commit(&mut self, snapshot: &Snapshot, object: S::Object) -> io::Result<Option<S::Object>> {
+        if let Some(shared) = &mut self.pages.shared {
+            assert!(shared.prepare(&mut [snapshot.index]));
+        }
+        let mut invalidated = Vec::new();
+        let result = self.commit_prepared(snapshot, Box::new(object), &mut invalidated)?;
+        self.finish_batch(&[snapshot.index], invalidated);
+        Ok(result.map(|o| *o))
+    }
+
+    fn finish_batch(&mut self, indices: &[usize], invalidated: Vec<(usize, u64)>) {
+        if let Some(shared) = &mut self.pages.shared {
+            shared.prune(indices);
+            for (index, until) in invalidated {
+                shared.cool(index..index + 1, until);
+            }
+        }
+    }
+
+    fn commit_prepared(
+        &mut self,
+        snapshot: &Snapshot,
+        object: Box<S::Object>,
+        invalidated: &mut Vec<(usize, u64)>,
+    ) -> io::Result<Option<Box<S::Object>>> {
         let range = self.pages.range(snapshot.index);
-        let page = &mut self.pages[snapshot.index];
-        if page.cold.is_some() && !self.share_resident {
+        if !self.share_resident && self.pages.pinned(snapshot.index) {
             return Ok(Some(object));
         }
         let live =
             unsafe { std::slice::from_raw_parts(range.start as *const u8, range.len as usize) };
         if live != snapshot.bytes {
-            page.eligible_at = deadline(Instant::now() + scan::INVALIDATED_RETRY);
+            let until = deadline(Instant::now() + scan::INVALIDATED_RETRY);
+            if self.share_resident {
+                invalidated.push((snapshot.index, until));
+            } else {
+                self.pages.cool(snapshot.index, until);
+            }
             self.rejected += 1;
             if let Some(scanner) = &mut self.shared_scan {
                 scanner.invalidated(snapshot.index);
@@ -973,7 +1087,12 @@ impl<S: ColdRamStore> Pager<S> {
             unsafe {
                 std::ptr::read_volatile(mapped.cast::<u8>());
             }
-            let previous = page.cold.replace(Box::new(object));
+            let previous = self
+                .pages
+                .shared
+                .as_mut()
+                .unwrap()
+                .install(snapshot.index, object);
             let scanner = self.shared_scan.as_mut().unwrap();
             scanner.merged(snapshot.index);
             if previous.is_some() {
@@ -983,10 +1102,10 @@ impl<S: ColdRamStore> Pager<S> {
             // Release the old reference only outside the barrier, after its
             // mapping has been replaced. On transport loss the owner pins slots
             // with pidfd until this process (and all its mappings) has exited.
-            return Ok(previous.map(|cold| *cold));
+            return Ok(previous);
         }
         // Store the immutable reference and checksum before any destructive syscall.
-        page.cold = Some(Box::new(object));
+        self.pages.states[snapshot.index].cold = Some(object);
         self.pages.checksums[snapshot.index] = digest(&snapshot.bytes);
         if unsafe {
             libc::madvise(
@@ -1006,7 +1125,7 @@ impl<S: ColdRamStore> Pager<S> {
     fn restore(&mut self, index: usize) -> io::Result<()> {
         let range = self.pages.range(index);
         let expected = self.pages.checksums[index];
-        let page = &mut self.pages[index];
+        let page = &mut self.pages.states[index];
         let Some(cold) = &page.cold else {
             return self.uffd.as_ref().unwrap().wake(range);
         };
@@ -1054,7 +1173,7 @@ impl<S: ColdRamStore> Pager<S> {
         let index = self
             .fault_index(address)
             .ok_or_else(|| io::Error::other("UFFD fault outside owned RAM"))?;
-        if self.pages[index].cold.is_none() {
+        if !self.pages.pinned(index) {
             self.uffd.as_ref().unwrap().zero_page(address)
         } else {
             self.restore(index)
@@ -1067,7 +1186,7 @@ impl<S: ColdRamStore> Pager<S> {
             return Ok(());
         }
         for index in 0..self.pages.len() {
-            if self.pages[index].cold.is_some() {
+            if self.pages.pinned(index) {
                 self.restore(index)?;
             }
         }
@@ -1307,14 +1426,12 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                             uffd.register(*mapping).map_err(|error| error.to_string())?;
                         }
                     }
-                    let mut pages = host_sorted_pages(
+                    let pages = host_sorted_pages(
                         &mappings,
                         Instant::now() + Duration::from_secs(1),
                         block_bytes,
+                        options.share_resident,
                     );
-                    if !options.share_resident {
-                        pages.enable_checksums();
-                    }
                     Ok(pages)
                 })
                 .map_err(io::Error::other)
@@ -1365,6 +1482,9 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
         let pager = pager.lock().unwrap();
         let pid = std::process::id();
         let eligible_bytes: u64 = mappings.iter().map(|range| range.len).sum();
+        if let Some(shared) = &pager.pages.shared {
+            shared.report();
+        }
         // Geometry only: a consumer may attribute smaps PSS to this union only
         // if complete VMA intervals exactly cover it. A larger coalesced VMA is
         // an envelope, not isolated RAM; its per-RAM PSS must be unavailable.
@@ -1475,9 +1595,10 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                         continue;
                     }
                     let mut replaced = 0usize;
+                    let mut batch = worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned")).prepare_free(&report.ranges);
                     let freed = handle.ram_quiesced(|vmm| {
                         worker_pager.lock().map_err(|_| "pager poisoned")?
-                            .release_free_pages(&report.ranges, |start, len| {
+                            .remap_free(&report.ranges, &mut batch, |start, len| {
                                 if branch && !vmm.branch_can_replace_free_range(start, len) {
                                     return false;
                                 }
@@ -1486,7 +1607,8 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                             }).map_err(|error| error.to_string())
                     });
                     match freed {
-                        Ok(Some(objects)) => {
+                        Ok(Some(())) => {
+                            let objects = worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned")).finish_free(batch);
                             if branch {
                                 report_budget.charge(report.ranges.len());
                                 if options.metrics {
@@ -1496,7 +1618,7 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                             budget.charge(report.ranges.len());
                             for object in objects {
                                 pool.lock().unwrap_or_else(|_| fatal("store poisoned"))
-                                    .release(object).unwrap_or_else(|error| fatal(error));
+                                    .release(*object).unwrap_or_else(|error| fatal(error));
                             }
                             reports.complete(&report).unwrap_or_else(|error| fatal(error));
                         }
@@ -1514,6 +1636,10 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                 continue;
             }
             scan_deadline = None;
+            if options.share_resident {
+                worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned"))
+                    .pages.shared.as_mut().unwrap().expire(deadline(Instant::now()));
+            }
             if cadence.as_mut().is_some_and(|policy| !policy.begin(Instant::now())) {
                 continue;
             }
@@ -1576,13 +1702,25 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                 let object = publish_snapshot(&worker_pager, &pool, snapshot)
                     .unwrap_or_else(|error| fatal(error));
                 if let Some(object) = object {
-                    objects.push((snapshot, Some(object)));
+                    objects.push((snapshot, Some(Box::new(object))));
                 } else {
                     put_rejections += 1;
                 }
             }
-            worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned")).put_rejections += put_rejections;
-            let defer = pressure.as_mut().is_some_and(|p| p.busy(started));
+            // Reserve before parking CPUs. Keep publication order unchanged.
+            let mut indices = Vec::new();
+            let mut invalidated = Vec::new();
+            let prepared = {
+                let mut pager = worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned"));
+                pager.put_rejections += put_rejections;
+                if let Some(shared) = &mut pager.pages.shared {
+                    indices.extend(objects.iter().map(|(s, _)| s.index));
+                    invalidated.try_reserve(indices.len()).is_ok() && shared.prepare(&mut indices)
+                } else {
+                    true
+                }
+            };
+            let defer = !prepared || pressure.as_mut().is_some_and(|p| p.busy(started));
             if branch {
                 report_budget.charge(objects.len());
             }
@@ -1601,7 +1739,7 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                         // Successful publication still needs the live-byte recheck
                         // under the second barrier before destructive discard.
                         if let Some(published) = object.take() {
-                            *object = pager.commit(snapshot, published).map_err(|error| error.to_string())?;
+                            *object = pager.commit_prepared(snapshot, published, &mut invalidated).map_err(|error| error.to_string())?;
                         }
                     }
                     let discarded = pager.discarded - discarded_before;
@@ -1609,8 +1747,11 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                     Ok(discarded > 0)
                 })
             });
+            if !indices.is_empty() {
+                worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned")).finish_batch(&indices, invalidated);
+            }
             for object in objects.into_iter().filter_map(|(_, object)| object) {
-                pool.lock().unwrap_or_else(|_| fatal("store poisoned")).release(object).unwrap_or_else(|error| fatal(error));
+                pool.lock().unwrap_or_else(|_| fatal("store poisoned")).release(*object).unwrap_or_else(|error| fatal(error));
             }
             match committed {
                 Ok(merged) => {
@@ -1630,12 +1771,15 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
                 // counters are current pool-wide values, not VM physical savings.
                 let stats = pool.lock().unwrap_or_else(|_| fatal("store poisoned")).stats().unwrap_or_else(|error| fatal(error));
                 let pager = worker_pager.lock().unwrap_or_else(|_| fatal("pager poisoned"));
-                let cold: u64 = pager.pages.iter().enumerate().filter(|(_, page)| page.cold.is_some()).map(|(index, _)| pager.pages.range(index).len).sum();
+                let cold = pager.pages.cold_bytes();
                 eprintln!("pvisor-cold-linux cold_bytes_current={cold} discarded_bytes_total={} restored_bytes_total={} invalidated_total={} put_rejections_total={} restore_count_total={} restore_time_us_total={} restore_time_us_max={} snapshots_batch={} pool_encoded_bytes_current={} pool_objects_current={} pool_session_references_current={} pool_cross_session_objects_current={} pid={}",
                     pager.discarded, pager.restored, pager.rejected, pager.put_rejections,
                     pager.restore_count, pager.restore_total_us, pager.restore_max_us,
                     batch.0.len(), stats.encoded_bytes, stats.objects, stats.session_references,
                     stats.cross_session_objects, std::process::id());
+                if let Some(shared) = &pager.pages.shared {
+                    shared.report();
+                }
                 if let Some(scanner) = &pager.shared_scan {
                     scanner.report(pager.file_hint_candidates);
                 }
@@ -1864,7 +2008,12 @@ mod tests {
         memory
             .write_slice(&vec![0x5a; size], GuestAddress(0))
             .unwrap();
-        let pages = host_sorted_pages(&ranges(&memory, u64::MAX).unwrap(), Instant::now(), 4096);
+        let pages = host_sorted_pages(
+            &ranges(&memory, u64::MAX).unwrap(),
+            Instant::now(),
+            4096,
+            true,
+        );
         Pager {
             memory,
             shared_scan: Some(pages.shared_scanner(0)),
@@ -1894,12 +2043,11 @@ mod tests {
             }],
             Instant::now(),
             4096,
+            true,
         );
         assert!(pages.checksums.is_empty());
-        assert!(
-            pages.states.capacity() * std::mem::size_of::<Page<Arc<std::fs::File>>>()
-                <= 2 * 1024 * 1024
-        );
+        assert_eq!(pages.states.capacity(), 0);
+        assert!(pages.shared.as_ref().unwrap().index_bytes() <= 2 * 1024 * 1024);
         assert_eq!(pages.range(pages.len() - 1).start, 512 * 1024 * 1024);
     }
     #[test]
@@ -1982,9 +2130,7 @@ mod tests {
             memory.read_obj::<u8>(GuestAddress(BLOCK as u64)).unwrap(),
             0xab
         );
-        assert!(pager.pages[BLOCK / 4096..2 * BLOCK / 4096]
-            .iter()
-            .all(|page| page.cold.is_none()));
+        assert!((BLOCK / 4096..2 * BLOCK / 4096).all(|index| !pager.pages.pinned(index)));
     }
     #[rstest::rstest]
     fn branch_report_budget_counts_pool_remaps_and_retries_after_cooldown() {
@@ -2017,8 +2163,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(retired.len(), 1);
-        assert!(pager.pages[0].cold.is_some());
-        assert!(pager.pages[1].cold.is_none());
+        assert_eq!(pager.pages.cold_bytes(), 4096);
+        assert!(pager.pages.pinned(0));
+        assert!(!pager.pages.pinned(1));
         assert_eq!(pager.memory.read_obj::<u8>(GuestAddress(0)).unwrap(), 0x5a);
         assert_eq!(pager.memory.read_obj::<u8>(GuestAddress(4096)).unwrap(), 0);
         for object in retired {
@@ -2029,7 +2176,7 @@ mod tests {
     #[cfg(not(feature = "tee"))]
     #[rstest::rstest]
     fn shared_balloon_never_reclaims_a_read_only_descriptor() {
-        use crate::devices::virtio::memory_gate::{ColdFaultActivity, SharedFreeReports, register};
+        use crate::devices::virtio::memory_gate::{register, ColdFaultActivity, SharedFreeReports};
         let pager = shared_pager_with_size(3 * BLOCK);
         let memory = &pager.memory;
         let gate = register(memory);
@@ -2060,22 +2207,20 @@ mod tests {
         let mut pager = shared_pager();
         let start = pager.pages.range(0).start;
         // Simulate a raw firmware/device exclusion at the second page.
-        pager.pages = host_sorted_pages(&[Range { start, len: 4096 }], Instant::now(), 4096);
-        assert!(
-            pager
-                .release_free_pages(
-                    &[
-                        (1, 4096),
-                        (0, 4097),
-                        (8192, 4096),
-                        (0, 8192),
-                        (u64::MAX - 4095, 8192)
-                    ],
-                    |_, _| true
-                )
-                .unwrap()
-                .is_empty()
-        );
+        pager.pages = host_sorted_pages(&[Range { start, len: 4096 }], Instant::now(), 4096, true);
+        assert!(pager
+            .release_free_pages(
+                &[
+                    (1, 4096),
+                    (0, 4097),
+                    (8192, 4096),
+                    (0, 8192),
+                    (u64::MAX - 4095, 8192)
+                ],
+                |_, _| true
+            )
+            .unwrap()
+            .is_empty());
         assert_eq!(pager.memory.read_obj::<u8>(GuestAddress(0)).unwrap(), 0x5a);
         assert_eq!(
             pager.memory.read_obj::<u8>(GuestAddress(4096)).unwrap(),
@@ -2125,6 +2270,7 @@ mod tests {
         assert_eq!(batch.0[0].index, 0);
         let object = pager.store.lock().unwrap().put(&batch.0[0].bytes).unwrap();
         let old = pager.commit(&batch.0[0], object).unwrap().unwrap();
+        assert_eq!(pager.pages.cold_bytes(), 8192);
         // The old slot still contains the original page; COW never modified it.
         use std::os::unix::fs::FileExt;
         let mut old_bytes = [0; 4096];
@@ -2187,7 +2333,7 @@ mod tests {
         let mut pager = shared_pager_with_size(4 * 1024 * 1024);
         let start = Instant::now() - Duration::from_secs(1);
         for index in 0..pager.pages.len() {
-            pager.pages[index].eligible_at = deadline(start);
+            pager.pages.cool(index, deadline(start));
         }
         let hint = pager.pages.range(896);
         pager
@@ -2210,7 +2356,9 @@ mod tests {
         let mut pager = shared_pager();
         let hints = pager.read_hints.clone().unwrap();
         let first = pager.pages.range(0);
-        pager.pages[0].eligible_at = deadline(Instant::now() + Duration::from_secs(60));
+        pager
+            .pages
+            .cool(0, deadline(Instant::now() + Duration::from_secs(60)));
         hints.submit(first.start, 4096);
         assert!(pager.hinted_candidates(128, Instant::now()).is_empty());
         assert_eq!(
@@ -2218,7 +2366,7 @@ mod tests {
             Some((first.start, 4096)),
             "cooling hints survive selection"
         );
-        pager.pages[0].eligible_at = 0;
+        pager.pages.cool(0, 0);
         hints.submit(first.start, 4096);
         assert_eq!(pager.hinted_candidates(128, Instant::now()), [0]);
         let empty = pager.pages.range(1);
@@ -2280,10 +2428,7 @@ mod tests {
             0,
             "selection must not fault in a cached file page"
         );
-        assert!(
-            pager.pages[0].cold.is_some(),
-            "the immutable slot stays pinned"
-        );
+        assert!(pager.pages.pinned(0), "the immutable slot stays pinned");
     }
     #[test]
     fn absent_file_pte_during_publication_keeps_old_pool_authority() {
@@ -2305,7 +2450,7 @@ mod tests {
         let published = publish_snapshot(&pager, &store, &snapshot)
             .unwrap()
             .unwrap();
-        assert!(pager.lock().unwrap().pages[0].cold.is_some());
+        assert!(pager.lock().unwrap().pages.pinned(0));
         assert_eq!(
             store.lock().unwrap().releases,
             0,
@@ -2338,7 +2483,7 @@ mod tests {
                 .cow_breaks,
             1
         );
-        assert!(pager.lock().unwrap().pages[snapshot.index].cold.is_none());
+        assert!(!pager.lock().unwrap().pages.pinned(snapshot.index));
         let mut value = [0];
         pager
             .lock()
@@ -2358,6 +2503,8 @@ mod tests {
         pager.store.lock().unwrap().release(unused).unwrap();
         assert!(!pager.file_page(pager.pages.range(0)).unwrap());
         assert_eq!(pager.shared_scan.as_ref().unwrap().unstable, 1);
+        assert_eq!(pager.pages.cold_bytes(), 0);
+        assert!(pager.pages.eligible_at(0) > deadline(Instant::now()));
         let mut bytes = [0];
         pager
             .memory
@@ -2382,7 +2529,7 @@ mod tests {
                 uffd.register(*range).unwrap();
             }
         }
-        let pages = host_sorted_pages(&mappings, Instant::now(), BLOCK);
+        let pages = host_sorted_pages(&mappings, Instant::now(), BLOCK, false);
         Pager {
             memory,
             shared_scan: None,
@@ -2404,7 +2551,7 @@ mod tests {
         }
     }
     fn publish(pager: &mut Pager<CompressedStore>) -> Vec<u8> {
-        pager.pages[0].eligible_at = deadline(Instant::now());
+        pager.pages.cool(0, deadline(Instant::now()));
         let batch = pager.sample();
         assert_eq!(batch.0.len(), 1);
         let snapshot = &batch.0[0];
@@ -2434,13 +2581,11 @@ mod tests {
             ],
             Instant::now(),
             BLOCK,
+            false,
         );
         assert_eq!(
-            pager
-                .pages
-                .iter()
-                .enumerate()
-                .map(|(index, _)| pager.pages.range(index).start)
+            (0..pager.pages.len())
+                .map(|index| pager.pages.range(index).start)
                 .collect::<Vec<_>>(),
             vec![0x10000, 0x20000, 0x80000, 0x90000]
         );
@@ -2503,16 +2648,18 @@ mod tests {
             .is_none());
         resolver.join().unwrap();
         let state = state.lock().unwrap();
-        assert!(state.pages[0].cold.is_none());
-        assert!(state.pages[0].eligible_at > deadline(Instant::now()));
+        assert!(!state.pages.pinned(0));
+        assert!(state.pages.eligible_at(0) > deadline(Instant::now()));
         assert_eq!(state.discarded, 0);
     }
 
     #[test]
     fn empty_or_ineligible_work_never_enters_barriers() {
         let mut pager = pager(2, false);
-        pager.pages[0].cold = Some(Box::new(Vec::new()));
-        pager.pages[1].eligible_at = deadline(Instant::now() + scan::INVALIDATED_RETRY);
+        pager.pages.states[0].cold = Some(Box::new(Vec::new()));
+        pager
+            .pages
+            .cool(1, deadline(Instant::now() + scan::INVALIDATED_RETRY));
         let mut candidates = pager.candidates();
         assert!(candidates.is_empty());
         let sampled = quiesce_nonempty(&mut candidates, |_| -> Result<Option<Batch>, String> {
@@ -2529,7 +2676,7 @@ mod tests {
         .unwrap();
         assert!(committed.is_none());
 
-        pager.pages[1].eligible_at = deadline(Instant::now());
+        pager.pages.cool(1, deadline(Instant::now()));
         let mut candidates = pager.candidates();
         assert_eq!(candidates, vec![1]);
         let sampled = quiesce_nonempty(&mut candidates, |candidates| {
@@ -2541,7 +2688,9 @@ mod tests {
         assert_eq!(sampled.0[0].index, 1);
 
         // A fault restore between selection and the barrier can start cooldown.
-        pager.pages[1].eligible_at = deadline(Instant::now() + scan::INVALIDATED_RETRY);
+        pager
+            .pages
+            .cool(1, deadline(Instant::now() + scan::INVALIDATED_RETRY));
         assert!(pager.sample_candidates(&candidates).0.is_empty());
     }
 
@@ -2553,7 +2702,7 @@ mod tests {
         pager.memory.write_slice(&[0xab], GuestAddress(42)).unwrap();
         let unused = pager.commit(&batch.0[0], object).unwrap().unwrap();
         pager.store.lock().unwrap().release(unused).unwrap();
-        assert!(pager.pages[0].cold.is_none());
+        assert!(!pager.pages.pinned(0));
         assert_eq!(pager.memory.read_obj::<u8>(GuestAddress(42)).unwrap(), 0xab);
         assert_eq!(pager.discarded, 0);
         assert_eq!(pager.rejected, 1);
@@ -2568,21 +2717,21 @@ mod tests {
         let mut pager = pager(1, false);
         let bytes = vec![0x5a; BLOCK];
         let object = pager.store.lock().unwrap().put(&bytes).unwrap();
-        pager.pages[0].cold = Some(Box::new(object));
+        pager.pages.states[0].cold = Some(Box::new(object));
         pager.pages.checksums[0] = digest(&bytes);
         pager.store.lock().unwrap().corrupt = true;
         assert_eq!(
             pager.restore(0).unwrap_err().to_string(),
             "cold RAM restore checksum mismatch"
         );
-        assert!(pager.pages[0].cold.is_some());
+        assert!(pager.pages.pinned(0));
         assert_eq!(pager.store.lock().unwrap().releases, 0);
         assert_eq!(pager.restored, 0);
     }
     #[test]
     fn batch_is_bounded_and_excludes_cold_pages() {
         let mut pager = pager(BATCH_BYTES / BLOCK + 2, false);
-        pager.pages[0].cold = Some(Box::new(Vec::new()));
+        pager.pages.states[0].cold = Some(Box::new(Vec::new()));
         let batch = pager.sample();
         assert!(batch.0.len() <= BATCH_BYTES / BLOCK);
         assert!(!batch.0.is_empty());
@@ -2897,8 +3046,7 @@ mod tests {
     fn page_granular_selection_reclaims_resident_pages_in_sparse_blocks() {
         let mut state = sparse_state();
         let mappings = ranges(&state.memory, u64::MAX).unwrap();
-        state.pages = host_sorted_pages(&mappings, Instant::now(), 4096);
-        state.pages.enable_checksums();
+        state.pages = host_sorted_pages(&mappings, Instant::now(), 4096, false);
         let batch = state.sample();
         assert_eq!(batch.0.len(), 2);
         assert_eq!(batch.0[0].bytes, vec![0x31; 4096]);
@@ -2918,8 +3066,7 @@ mod tests {
         let mut state = pager(1, true);
         let memory = state.memory.clone();
         let mappings = ranges(&memory, u64::MAX).unwrap();
-        state.pages = host_sorted_pages(&mappings, Instant::now(), 4096);
-        state.pages.enable_checksums();
+        state.pages = host_sorted_pages(&mappings, Instant::now(), 4096, false);
         let batch = state.sample();
         let expected: Vec<_> = batch
             .0
@@ -2939,9 +3086,9 @@ mod tests {
         assert_eq!(bytes.as_slice(), expected[1]);
         {
             let state = pager.lock().unwrap();
-            assert!(state.pages[0].cold.is_some());
-            assert!(state.pages[1].cold.is_none());
-            assert!(state.pages[2].cold.is_some());
+            assert!(state.pages.pinned(0));
+            assert!(!state.pages.pinned(1));
+            assert!(state.pages.pinned(2));
             assert_eq!(state.restored, 4096);
         }
         assert_eq!(resident(mappings[0]), 4096);
