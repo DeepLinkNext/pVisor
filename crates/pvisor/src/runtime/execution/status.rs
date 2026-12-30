@@ -1,6 +1,6 @@
 //! Query projections for live and offline status. Frontends only render these values.
 use super::{ExecutionSnapshot, RunRecordState};
-use crate::session_service::{StatusExecution, StatusResponse};
+use crate::session_service::{StatusExecution, StatusResponse, StatusRun};
 use anyhow::ensure;
 use pvisor_core::RunState;
 use serde::{Deserialize, Serialize};
@@ -63,7 +63,7 @@ impl StatusState {
             RunRecordState::Hibernated => Self::Hibernated,
         }
     }
-    pub(crate) fn live(state: RunState) -> Self {
+    fn live(state: RunState) -> Self {
         match state {
             RunState::Created => Self::Created,
             RunState::Starting => Self::Starting,
@@ -78,19 +78,28 @@ impl StatusState {
         }
     }
 }
-impl StatusResponse {
-    pub(crate) fn project_live(&mut self, snapshot: ExecutionSnapshot) -> anyhow::Result<()> {
+impl StatusRun {
+    pub(crate) fn observed_state(
+        &self,
+        status: &pvisor_core::RunStatus,
+    ) -> anyhow::Result<StatusState> {
         ensure!(
-            snapshot.status.run_id.as_str() == self.record.run_id
-                && Some(snapshot.status.execution.execution_id.as_str())
-                    == self.record.execution_id.as_deref(),
+            status.run_id.as_str() == self.run_id
+                && Some(status.execution.execution_id.as_str()) == self.execution_id.as_deref(),
             "foreign or unavailable live status observation"
         );
-        self.state = if snapshot.status.state.is_terminal() {
-            StatusState::recorded(self.record.state)
+        // A terminal notification alone is not a completion receipt.
+        Ok(if status.state.is_terminal() {
+            StatusState::recorded(self.state)
         } else {
-            StatusState::live(snapshot.status.state)
-        };
+            StatusState::live(status.state)
+        })
+    }
+}
+
+impl StatusResponse {
+    pub(crate) fn project_live(&mut self, snapshot: ExecutionSnapshot) -> anyhow::Result<()> {
+        self.state = self.record.observed_state(&snapshot.status)?;
         self.live_execution = Some(StatusExecution::from(&snapshot.status));
         self.execution_progress = Some(snapshot.progress);
         Ok(())
@@ -101,7 +110,6 @@ impl StatusResponse {
 mod tests {
     use super::*;
     use crate::runtime::execution::{ControlOrigin, tests::execution};
-    use crate::session_service::StatusRun;
     use pvisor_core::operation::{OperationKind, Value, VmState};
     fn response() -> StatusResponse {
         StatusResponse {

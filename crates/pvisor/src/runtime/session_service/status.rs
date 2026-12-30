@@ -351,6 +351,32 @@ pub(crate) fn network_activity(
     }
 }
 
+// Both views use the same leased record and completion decision. A busy
+// execution is not evidence of death, and a stale selection cannot settle it.
+fn reconcile_offline(
+    context: &ServiceContext<'_>,
+    record: &mut super::RunRecord,
+) -> anyhow::Result<Option<crate::Session>> {
+    let mut selected = super::lock_selected_session(context, record)?;
+    match record.lock_current() {
+        Ok((mut current, _lease)) => {
+            super::check_selected_record(record, &current)?;
+            context.check(&current)?;
+            super::super::completion::reconcile_session(
+                &mut current,
+                selected.as_mut().map(|(session, _)| session),
+            )?;
+            *record = current;
+        }
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) => {}
+        Err(error) => return Err(error),
+    }
+    Ok(selected.map(|(session, _)| session))
+}
+
 impl SessionService {
     /// Observe lifecycle without enumerating stage, apply or checkpoint files.
     /// Live reads route to the identity-checked owner. Offline reads reconcile
@@ -377,36 +403,14 @@ impl SessionService {
             return Ok(serde_json::from_value(value)?);
         }
         if owner.is_none() && record.completion_protocol.is_some() {
-            let _session = super::lock_selected_session(context, &record)?;
-            match record.lock_current() {
-                Ok((mut current, _lease)) => {
-                    context.check(&current)?;
-                    super::super::completion::reconcile(&mut current)?;
-                    record = current;
-                }
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) => {}
-                Err(error) => return Err(error),
-            }
+            reconcile_offline(context, &mut record)?;
         }
         context.check(&record)?;
+        let run = status_record(record);
         let state = if let Some(owner) = &owner {
-            let snapshot = owner.execution.snapshot();
-            ensure!(
-                snapshot.status.run_id.as_str() == record.run_id
-                    && Some(snapshot.status.execution.execution_id.as_str())
-                        == record.execution_id.as_deref(),
-                "foreign lifecycle observation"
-            );
-            if snapshot.status.state.is_terminal() {
-                crate::StatusState::recorded(record.state)
-            } else {
-                crate::StatusState::live(snapshot.status.state)
-            }
+            run.observed_state(&owner.execution.status())?
         } else {
-            crate::StatusState::recorded(record.state)
+            crate::StatusState::recorded(run.state)
         };
         let exec_supported = owner.as_ref().is_some_and(|owner| owner.exec_supported());
         let response = LifecycleStatus {
@@ -420,7 +424,7 @@ impl SessionService {
                 || owner
                     .as_ref()
                     .is_some_and(|o| o.execution.guest_signal_supported()),
-            run: status_record(record),
+            run,
         };
         ensure!(
             serde_json::to_vec(&response)?.len() <= MAX_STATUS_BYTES,
@@ -468,29 +472,7 @@ impl SessionService {
         }
         let live = owner.is_some();
         let session = if !live && record.completion_protocol.is_some() {
-            let mut selected = super::lock_selected_session(context, &record)?;
-            match record.lock_current() {
-                Ok((mut current, _lease)) => {
-                    context.check(&current)?;
-                    super::super::completion::reconcile_session(
-                        &mut current,
-                        selected.as_mut().map(|(session, _)| session),
-                    )?;
-                    record = current;
-                    // Keep one coherent observation for the response. The
-                    // snapshot is not reused for any later mutation/request.
-                    drop(_lease);
-                    selected.map(|(session, _)| session)
-                }
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
-                {
-                    crate::Session::read(&record)?
-                }
-                Err(error) => return Err(error),
-            }
+            reconcile_offline(context, &mut record)?
         } else {
             crate::Session::read(&record)?
         };

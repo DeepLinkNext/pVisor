@@ -23,6 +23,7 @@ impl SessionService {
     /// `admit` runs under source leases, before new checkpoint or child writes;
     /// it may reject unsupported controls and reserve a child name, not launch it.
     /// The returned reservation is held through publication by the caller.
+    /// A failed copy can leave a pinned partial stage; inspect it before removal.
     pub fn branch_workspace<T>(
         context: &ServiceContext<'_>,
         selected: &RunRecord,
@@ -116,6 +117,7 @@ impl SessionService {
 
     /// Seed a fresh VM with only the stopped project's files and preimages.
     /// The caller selects a fresh offline VM policy, not the parent's credentials.
+    /// A failed copy can leave a pinned partial stage; inspect it before removal.
     pub fn seed_project(parent: &Path, project: &Path, stage: &Path) -> anyhow::Result<RunLineage> {
         let parent = directory(parent)?;
         let project = directory(project)?;
@@ -174,14 +176,15 @@ fn materialize(cp: LogicalCheckpoint, stage: &Path) -> anyhow::Result<RunLineage
         stage.display()
     );
     Persistence::create_dir_all_durable(stage)?;
-    // Competing requests can select the same empty directory. Only the pin winner owns it.
+    // The pin arbitrates competing copies, not ownership of the destination directory.
     checkpoint::pin_checkpoint(&cp, stage)?;
-    if let Err(error) =
-        checkpoint::restore_logical_checkpoint(&cp, &stage.join("upper"), &stage.join("preimages"))
-    {
-        let _ = std::fs::remove_dir_all(stage);
-        return Err(error);
-    }
+    checkpoint::restore_logical_checkpoint(&cp, &stage.join("upper"), &stage.join("preimages"))
+        .with_context(|| {
+            format!(
+                "workspace copy failed; inspect pinned stage {}",
+                stage.display()
+            )
+        })?;
     Ok(RunLineage {
         parent_run_id: cp.run_id,
         checkpoint_id: cp.checkpoint_id,

@@ -214,6 +214,7 @@ impl Completion {
 }
 
 /// Called only under both the Session metadata lock (if present) and Execution lease.
+#[cfg(test)]
 pub(crate) fn reconcile(record: &mut RunRecord) -> anyhow::Result<()> {
     if record.completion_protocol.is_none() {
         return Ok(());
@@ -866,16 +867,18 @@ mod tests {
             }
             let receipt_bytes = committed.then(|| fs::read(&receipt_path).unwrap());
             for _ in 0..2 {
-                let status = SessionService::status(
-                    &ServiceContext::default(),
-                    StatusRequest {
-                        session: SessionSelection {
-                            selector: Some(root.path().into()),
-                            storage: root.path().into(),
-                        },
+                let request = || StatusRequest {
+                    session: SessionSelection {
+                        selector: Some(root.path().into()),
+                        storage: root.path().into(),
                     },
-                )
-                .unwrap();
+                };
+                let context = ServiceContext::default();
+                let status = SessionService::status(&context, request()).unwrap();
+                let lifecycle = SessionService::lifecycle_status(&context, request()).unwrap();
+                assert_eq!(lifecycle.state, status.state);
+                assert_eq!(lifecycle.run.execution_id, status.record.execution_id);
+                assert!(!lifecycle.writeback_checked);
                 assert_eq!(
                     status.record.state,
                     if committed {

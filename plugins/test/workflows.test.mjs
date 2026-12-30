@@ -24,8 +24,14 @@ async function fixture(t) {
   await writeFile(binary, `#!${process.execPath}
 import {readFileSync,writeFileSync,mkdirSync,appendFileSync,existsSync} from "node:fs";
 const args=process.argv.slice(2);
-if(args[0]==="--session-contract")process.exit(125);
 const config=JSON.parse(readFileSync(${JSON.stringify(config)},"utf8"));
+if(args[0]==="--session-contract"){
+ if(!config.session)process.exit(125);
+ console.log(JSON.stringify({schema_version:1,operation:"session_contract",
+  task:["--safe","--no-agent-defaults","--stage","--timeout","--overlaynet-deny-all"],
+  run:[],apply:["--path","--dry-run","--json"],status:["--lifecycle"]}));
+ process.exit(0);
+}
 if(args.includes("--help")){console.log("--workspace-stage --network --safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json "+
  (config.legacy?"":"--reviewed ")+(config.lifecycle?"--lifecycle --session ":"")+
  (config.json_diff?"--json-diff ":"")+(config.approved?"--approved ":""));process.exit(0);}
@@ -43,7 +49,7 @@ let stage=args[1];
 if(args[0]==="run"||args[0]==="spawn"||args[0]==="fork"){
  if(config.vm_launch_failure&&args.includes("vm")){console.error("VM boot failed");process.exit(1);}
  if(args[0]==="fork"&&config.fork_refuse){console.error("workspace fork refused");process.exit(1);}
- stage=args[args.indexOf(args[0]==="run"?"--workspace-stage":"--stage")+1];mkdirSync(stage,{recursive:true});
+ stage=args[args.indexOf(args[0]==="run"&&args[1]!=="--session"?"--workspace-stage":"--stage")+1];mkdirSync(stage,{recursive:true});
  writeFileSync(stage+"/result",args.includes("false")?"7":"0");
  console.log("native launch diagnostic");
  process.exit(args.includes("false")?7:0);
@@ -127,6 +133,21 @@ if(args[0]==="status"&&args.includes("--review")){
     calls: async () => (await readFile(path.join(root, "calls.jsonl"), "utf8")).trim().split("\n").map(JSON.parse),
   };
 }
+
+test("native Session discovery selects the task grammar and keeps the validated execution identity", async (t) => {
+  const f = await fixture(t);
+  await f.configure({ session: true, lifecycle: true });
+  const result = await f.backend.run({ argv: ["true", "--config", "guest.toml"] });
+  assert.equal(result.session_id, "session");
+  assert.equal(result.execution_id, "execution");
+  await f.backend.lifecycle({ selector: result.selector });
+  const calls = (await f.calls()).map(({ args }) => args);
+  assert.deepEqual(calls[0].slice(0, 6), ["run", "--session", "--no-agent-defaults", "--safe", "--executor", "host"]);
+  assert.ok(calls[0].includes("--overlaynet-deny-all"));
+  assert.deepEqual(calls[0].slice(-4), ["--", "true", "--config", "guest.toml"]);
+  assert.deepEqual(calls.at(-1), ["status", result.stage, "--json", "--lifecycle"]);
+  assert.ok(!calls.some(([command]) => command === "spawn"));
+});
 
 test("terminal preparation requires live native exec capability and never launches a shell itself", async (t) => {
   const f = await fixture(t);

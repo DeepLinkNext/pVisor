@@ -285,6 +285,10 @@ impl LaunchPolicy {
                 deny,
                 limits,
             } => {
+                anyhow::ensure!(
+                    default_action != NetworkDefaultAction::Allow || allow.is_empty(),
+                    "workspace fork cannot preserve explicit grants with a default-allow driver"
+                );
                 config.overlaynet.policy = if default_action == NetworkDefaultAction::Allow {
                     OverlayNetPolicy::Public
                 } else {
@@ -550,6 +554,32 @@ mod tests {
         let mut record = save(root.path(), spec(), Default::default());
         record.gateway_listen = Some("127.0.0.1:1234".into());
         assert!(workspace_config(&record).is_err());
+    }
+
+    #[test]
+    fn workspace_launch_policy_rejects_grants_that_would_become_ambient() {
+        let root = tempfile::tempdir().unwrap();
+        let mut parent = spec();
+        parent.capabilities.network = NetworkCapability::Policy {
+            default_action: NetworkDefaultAction::Allow,
+            allow: vec![NetworkAccessRule {
+                host: "api.example".into(),
+                ports: vec![443],
+                transports: vec![],
+                allow_private_ips: false,
+            }],
+            deny: vec![],
+            limits: vec![],
+        };
+        let resolved = PVisor::new().resolve_run(parent).unwrap();
+        let record = record(root.path());
+        persist(&record, &resolved).unwrap();
+        let error = workspace_config(&record).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot preserve explicit grants")
+        );
     }
 
     #[test]

@@ -190,19 +190,11 @@ impl PreparedSession<'_> {
         let cancellation = handle.execution().cancellation();
         // No await between acceptance and completion ownership installation.
         let server = (|| {
-            if let Some(record) = &handle.record {
-                policy.persist(record)?;
-            }
             let Some(prepared) = handle.record.as_ref() else {
                 return Ok(None);
             };
-            let record = RunRecord::read(&prepared.stage_dir())?;
-            super::check_selected_record(prepared, &record)?;
-            anyhow::ensure!(
-                record.run_id == handle.run_id().as_str()
-                    && record.execution_id.as_deref() == Some(handle.execution_id().as_str()),
-                "managed Session handoff Execution identity mismatch"
-            );
+            policy.persist(prepared)?;
+            let record = selected_execution(&handle, prepared)?;
             Session::attach(&record, config, spec).map(Some)
         })();
         let server = match server {
@@ -260,18 +252,18 @@ impl PreparedSession<'_> {
             .storage_path()
             .context("Session discovery requires durable storage")?;
         let running = self.start().await?;
+        let handle = running.handle();
         let publish = || {
-            let handle = running.handle();
-            let record = RunRecord::read(storage)?;
-            anyhow::ensure!(
-                record.run_id == handle.run_id().as_str()
-                    && record.execution_id.as_deref() == Some(handle.execution_id().as_str()),
-                "Session discovery Execution identity mismatch"
-            );
+            let prepared = handle.record.as_ref().context("missing discovery record")?;
+            let record = selected_execution(handle, prepared)?;
             record.register_discovery(home)?;
             register(&record)
         };
         if let Err(error) = publish() {
+            let stage = handle
+                .record
+                .as_ref()
+                .map_or_else(|| storage.to_owned(), RunRecord::stage_dir);
             running.cancel();
             let drained = match running.wait().await {
                 Ok(_) => "confirmed".to_owned(),
@@ -280,11 +272,22 @@ impl PreparedSession<'_> {
             return Err(error).with_context(|| format!(
                 "Session discovery registration failed after launch; workload effects may remain. \
                  Inspect the explicit stage {}. Cancellation/drain: {drained}",
-                storage.display()
+                stage.display()
             ));
         }
         Ok(running)
     }
+}
+
+fn selected_execution(handle: &RunHandle, prepared: &RunRecord) -> anyhow::Result<RunRecord> {
+    let record = RunRecord::read(&prepared.stage_dir())?;
+    super::check_selected_record(prepared, &record)?;
+    anyhow::ensure!(
+        record.run_id == handle.run_id().as_str()
+            && record.execution_id.as_deref() == Some(handle.execution_id().as_str()),
+        "managed Session handoff Execution identity mismatch"
+    );
+    Ok(record)
 }
 
 impl SessionRun {

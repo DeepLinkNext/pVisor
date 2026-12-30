@@ -128,6 +128,8 @@ boundary aborts setup rather than falling back to chroot.
 checkpoints or apply ledgers. A signal-only Guest port does not imply exec.
 It omits inventory counts rather than inventing zero. Offline completion still
 reads and validates the recorded Bundle; this is not an O(1) history index.
+Full and lifecycle-only queries share the same live identity check and offline
+receipt reconciliation. Neither treats a terminal notification as a receipt.
 `pvisor-core` defines Operations, Events and cross-component contracts. This crate
 owns Session lifecycle, scheduling, policy adaptation and execution. The
 `pvisor-cli` application owns Session lifecycle commands, the per-Session owner
@@ -575,6 +577,10 @@ retains the source checkpoint and restores the file branch before returning.
 `seed_project` uses the same pin/copy transaction but requires a stopped,
 unapplied VM proposal for the same project. It never inherits a VM process,
 home directory or parent credentials.
+If copying fails after pinning, inspect the partial child stage before removing
+it. The source checkpoint stays pinned until the child pin is removed.
+Workspace forks reject explicit grants with a default-allow policy because the
+child's driver settings cannot represent that combination without losing grants.
 
 `pvisor spawn` starts a terminal frontend and one owner over an inherited private
 socketpair. The owner stays in the original session, in its own process group;
