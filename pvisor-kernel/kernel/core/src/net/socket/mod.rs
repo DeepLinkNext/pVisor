@@ -28,7 +28,7 @@ pub(crate) mod vsock;
 mod private {
     use core::time::Duration;
 
-    use super::util::RecvFlags;
+    use super::util::{RecvFlags, SendFlags};
     use crate::{events::IoEvents, prelude::*, process::signal::Pollable, util::ioctl::RawIoctl};
 
     /// Common methods for sockets, but private to the network module.
@@ -53,6 +53,23 @@ mod private {
                 try_recv()
             } else {
                 self.block_on(IoEvents::IN, timeout, try_recv)
+            }
+        }
+
+        /// Applies per-call nonblocking send semantics before falling back to the socket wait path.
+        fn send<R>(
+            &self,
+            flags: SendFlags,
+            timeout: Option<Duration>,
+            mut try_send: impl FnMut() -> Result<R>,
+        ) -> Result<R>
+        where
+            Self: Sized,
+        {
+            if flags.contains(SendFlags::MSG_DONTWAIT) {
+                try_send()
+            } else {
+                self.block_on(IoEvents::OUT, timeout, try_send)
             }
         }
 

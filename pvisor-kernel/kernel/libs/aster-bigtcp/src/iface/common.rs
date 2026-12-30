@@ -185,14 +185,13 @@ impl<E: Ext> IfaceCommon<E> {
         config: BindPortConfig,
     ) -> Result<BoundTcpPort<E>, BindError> {
         // Serialize reusable binds with listen(). Backlog allocation already holds sockets.
-        let sockets;
         if config.can_reuse()
             && !config.is_backlog()
             && let Some(port) = config.port()
         {
-            sockets = self.sockets();
+            let sockets = self.sockets();
             let key = ListenerKey::new(config.addr(), port);
-            if sockets.lookup_listener(&key).is_some() {
+            if sockets.listeners_conflict(&key, config.reuse_port()) {
                 return Err(BindError::InUse);
             }
         }
@@ -216,6 +215,7 @@ impl<E: Ext> IfaceCommon<E> {
         protocol: PortProtocol,
     ) -> Result<BoundPort<E>, BindError> {
         let addr = config.addr();
+        let reuse_port = config.reuse_port();
         let (port, can_reuse) = self.used_ports.lock().bind(config, protocol)?;
         Ok(BoundPort {
             iface,
@@ -223,6 +223,7 @@ impl<E: Ext> IfaceCommon<E> {
             port,
             protocol,
             can_reuse: AtomicBool::new(can_reuse),
+            reuse_port,
         })
     }
 
@@ -242,7 +243,7 @@ impl<E: Ext> IfaceCommon<E> {
 
     pub(crate) fn remove_tcp_listener(&self, socket: &Arc<TcpListenerBg<E>>) {
         let mut sockets = self.sockets.lock();
-        let removed = sockets.remove_listener(socket.listener_key());
+        let removed = sockets.remove_listener(socket);
         debug_assert!(removed.is_some());
     }
 
@@ -303,6 +304,7 @@ pub struct BoundPort<E: Ext> {
     port: u16,
     protocol: PortProtocol,
     can_reuse: AtomicBool,
+    reuse_port: bool,
 }
 
 impl<E: Ext> BoundPort<E> {
@@ -329,6 +331,11 @@ impl<E: Ext> BoundPort<E> {
     /// Returns this socket's address reuse flag, not the aggregate port state.
     pub fn can_reuse(&self) -> bool {
         self.can_reuse.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether this bound port enabled SO_REUSEPORT.
+    pub fn reuse_port(&self) -> bool {
+        self.reuse_port
     }
 
     /// Sets whether the port can be reused.

@@ -515,7 +515,7 @@ impl Socket for UnixStreamSocket {
     ) -> Result<usize> {
         // TODO: Deal with flags
         if !flags.is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
+            debug!("unsupported flags: {:?}", flags);
         }
 
         let MessageHeader {
@@ -540,7 +540,7 @@ impl Socket for UnixStreamSocket {
         }
         let mut auxiliary_data = AuxiliaryData::from_control(control_messages, Some(self))?;
 
-        self.block_on(IoEvents::OUT, self.timeouts.send_timeout(), || {
+        self.send(flags, self.timeouts.send_timeout(), || {
             self.try_send(reader, &mut auxiliary_data, flags)
         })
     }
@@ -552,7 +552,7 @@ impl Socket for UnixStreamSocket {
     ) -> Result<(RecvOutput, MessageHeader)> {
         // TODO: Deal with flags
         if !flags.is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
+            debug!("unsupported flags: {:?}", flags);
         }
 
         let (output, control_messages) =
