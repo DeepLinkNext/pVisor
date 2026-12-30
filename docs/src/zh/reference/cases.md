@@ -693,11 +693,11 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 建议场景：适合接入 Gateway、模型路由或记录轨迹的任务。
 
-**语义**：指定文件非空，首行具有 JSON 对象形式。每行应是一个事件；本例只检查文件建立和首行外观。
+**语义**：启用 Gateway 捕获后，任务目录中的 `.capture/events.trace.jsonl` 非空。首行是 JSON 格式头，后续记录按顺序包含本次任务的开始和结束事件。已退役的 `--record-destination` 必须在启动前被拒绝。
 
-**理由**：把本次运行事件写成 JSONL 文件。
+**理由**：即使命令没有发送模型请求，也能从 Gateway 轨迹核对捕获的起止边界，不需要通用执行日志。
 
-**违反示例**：事件文件为空，或首行不是 JSON 对象。
+**违反示例**：事件文件为空、首行不是 JSON 对象、事件缺失或属于其他任务，或旧参数仍可启动命令。
 
 运行与断言：[Scrut S-DOC-042](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md)。
 
@@ -755,9 +755,9 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 建议场景：适合上线前验证多项能力组合的端到端任务。
 
-准备：Linux user/mount namespace 或 macOS Seatbelt 可用。
+准备：Linux user/mount namespace 和 FUSE 可用。
 
-**语义**：原 workspace 不变；stage 记录 `result.txt`，结果保存 stdout 和资源请求，事件写入指定 JSONL 文件，网络标记为禁止连接。
+**语义**：原 workspace 不变；stage 记录 `result.txt`，结果保存 stdout 和资源请求，Gateway 将起止事件写入指定 stage 下的 `.capture/events.trace.jsonl`，网络标记为禁止连接。
 
 **理由**：组合使用 host stage、禁止网络、输出采集、JSON 事件和资源限制。命令在隔离视图中写入一个结果文件。
 
@@ -772,11 +772,11 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 准备：Linux；可访问 /dev/kvm；为脚本设置 PVISOR_CASE_IMAGE；PVISOR_CASE_AGENT 指向 guest 中也可执行的 Agent。
 
-**语义**：VM 以请求的内存运行，保留 stage 和轨迹目录。是否产生模型对话取决于 Agent 是否真的调用 Gateway；当前断言不检查对话内容。
+**语义**：VM 以请求的内存运行，保留 stage 和 `.capture` 轨迹目录，其中包含 Gateway 的起止事件。是否产生模型对话取决于 Agent 是否真的调用 Gateway；当前断言不检查对话内容。
 
-**理由**：在 VM 中运行真实 Agent，同时保留 stage、使用 smoltcp 网络、Gateway 和 JSONL 轨迹记录。需提供含 Agent 及其依赖的镜像，并把示例上游替换为实际服务。
+**理由**：组合验证镜像启动、暂存区、smoltcp 网络和 Gateway 轨迹。CI 使用 `/usr/bin/true` 验证启动和轨迹，不访问示例上游。
 
-**违反示例**：组合 VM 没有保留 stage/trajectory，或丢失 4GiB 内存请求。
+**违反示例**：VM 未保留 stage、`.capture` 目录或起止事件，或丢失 4GiB 内存请求。
 
 运行与断言：[Scrut S-DOC-047](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-047.md)。
 

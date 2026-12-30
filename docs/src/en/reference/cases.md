@@ -673,11 +673,11 @@ Execution and assertions: [Scrut S-DOC-041](https://github.com/DeepLinkNext/pVis
 
 Suggested use: Connect Gateway, route models or record trajectories.
 
-**Semantics**: Selected file is nonempty and first line resembles a JSON object. Each line should be an Event; this case checks only creation and first-line shape.
+**Semantics**: With Gateway capture enabled, `.capture/events.trace.jsonl` in the task directory is nonempty. A JSON header precedes ordered start and end events for the task. The retired `--record-destination` option must be rejected before launch.
 
-**Rationale**: Record Run Events as JSONL.
+**Rationale**: Gateway records capture boundaries even when the command makes no model requests. No general execution journal is needed.
 
-**Violation example**: Create an empty file or a non-object first line.
+**Violation example**: Produce an empty file, a non-object header, missing events or events from another task, or launch the command with the retired option.
 
 Execution and assertions: [Scrut S-DOC-042](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md).
 
@@ -735,9 +735,9 @@ These regress multiple capabilities: J01 host, J02 VM, J03 container. Short test
 
 Suggested use: Validate combined capabilities before deployment.
 
-Preparation: Linux user/mount namespaces or macOS Seatbelt available.
+Preparation: Linux user/mount namespaces and FUSE available.
 
-**Semantics**: Original workspace is unchanged; stage includes result.txt; result retains stdout/resource requests; selected JSONL records Events; networking is denied.
+**Semantics**: The original workspace is unchanged. The stage includes `result.txt`, and the result retains stdout and resource requests. Gateway writes start and end events to `.capture/events.trace.jsonl` under the selected stage. Networking is denied.
 
 **Rationale**: Combine host stage, deny-all, output capture, JSON Events and limits while writing a result in the isolated view.
 
@@ -752,11 +752,11 @@ Suggested use: Validate combined capabilities before deployment.
 
 Preparation: Linux with access to /dev/kvm. Set PVISOR_CASE_IMAGE for the script. PVISOR_CASE_AGENT must execute inside the guest.
 
-**Semantics**: VM uses requested memory and retains stage/trajectory directory. Conversation output depends on actual Gateway calls; current assertions do not inspect conversation contents.
+**Semantics**: The VM uses the requested memory and retains the stage and its `.capture` directory with Gateway start and end events. Conversation output depends on actual Gateway calls; the assertions do not inspect conversation contents.
 
-**Rationale**: Run a real agent in an image with its dependencies, retaining stage, smoltcp, Gateway and JSONL. Replace the placeholder upstream with a real service.
+**Rationale**: Check image startup, staging, smoltcp and Gateway recording together. CI uses `/usr/bin/true` to check startup and recording without contacting the placeholder upstream.
 
-**Violation example**: Lose stage/trajectory or 4GiB memory request.
+**Violation example**: Lose the stage, `.capture` directory, start or end event, or the 4 GiB memory request.
 
 Execution and assertions: [Scrut S-DOC-047](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-047.md).
 
