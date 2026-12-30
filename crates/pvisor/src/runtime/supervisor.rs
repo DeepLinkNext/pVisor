@@ -94,7 +94,8 @@ fn network_config_from_capability(
             deny,
             limits,
         } => pvisor_core::network::NetworkConfig {
-            capability: None,
+            // Public/Allowlist are transport settings, not a lossless encoding of Policy.
+            capability: Some(capability.clone()),
             mode: match default_action {
                 NetworkDefaultAction::Allow => NetworkMode::Public,
                 NetworkDefaultAction::Deny => NetworkMode::Allowlist,

@@ -53,7 +53,7 @@ impl SessionService {
             )?;
             owner.check_selector(selected, config.vm.prepared_rootfs.as_ref())?;
         }
-        let (required, name) = match resolved.descriptor.kind {
+        let (required, name) = match resolved.preparation.executor.kind {
             ExecutorKind::Process => (crate::RunExecutorKind::Host, "host"),
             ExecutorKind::Container => (crate::RunExecutorKind::Container, "container"),
             ExecutorKind::VirtualMachine => (crate::RunExecutorKind::Vm, "vm"),
@@ -61,7 +61,7 @@ impl SessionService {
         anyhow::ensure!(
             config.run.executor == required,
             "bound executor `{}` requires executor={name}, got {:?}",
-            resolved.descriptor.name,
+            resolved.preparation.executor.name,
             config.run.executor,
         );
         if required == crate::RunExecutorKind::Vm {

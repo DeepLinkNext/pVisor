@@ -112,12 +112,12 @@ impl ExecutionContext {
             preparation,
             mut spec,
             executor,
-            descriptor,
             vm_network_executor,
-            operation,
             requested_operation,
             network_policy,
         } = resolved;
+        let descriptor = &preparation.executor;
+        let operation = &preparation.operation;
         #[cfg(feature = "gateway")]
         runtime
             .validate_model_wait(descriptor.kind)
@@ -264,7 +264,7 @@ impl ExecutionContext {
                     }),
                 )
                 .await?;
-            events.begin_execution(&requested_operation, &operation, &descriptor.name).await?;
+            events.begin_execution(&requested_operation, operation, &descriptor.name).await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -286,7 +286,7 @@ impl ExecutionContext {
         let join = tokio::spawn(async move {
             let _owner = owner;
             context
-                .complete(executor, operation, safe_profile_requested)
+                .complete(executor, preparation.operation, safe_profile_requested)
                 .await
         });
 

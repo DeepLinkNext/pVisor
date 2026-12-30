@@ -441,9 +441,7 @@ pub(crate) struct ResolvedRun {
     pub(crate) preparation: PreparedRun,
     pub(crate) spec: RunSpec,
     pub(crate) executor: Arc<dyn RunExecutor>,
-    pub(crate) descriptor: ExecutorPlan,
     pub(crate) vm_network_executor: bool,
-    pub(crate) operation: pvisor_core::operation::Operation,
     pub(crate) requested_operation: pvisor_core::operation::Operation,
     pub(crate) network_policy: pvisor_core::NetworkPolicy,
 }
@@ -482,7 +480,7 @@ impl PVisor {
         &self,
         spec: RunSpec,
     ) -> Result<pvisor_core::operation::Operation, PVisorError> {
-        Ok(self.resolve_run(spec)?.operation)
+        Ok(self.resolve_run(spec)?.preparation.operation)
     }
 
     pub(crate) fn resolve_run(&self, mut spec: RunSpec) -> Result<ResolvedRun, PVisorError> {
@@ -692,8 +690,8 @@ impl PVisor {
         descriptor.capability_plan = capability_plan;
         let mut preparation = PreparedRun::new(
             &spec,
-            descriptor.clone(),
-            operation.clone(),
+            descriptor,
+            operation,
             vm_executor && executor.supports_guest_workspace_overlay(),
             network,
         )
@@ -705,9 +703,7 @@ impl PVisor {
             preparation,
             spec,
             executor,
-            descriptor,
             vm_network_executor,
-            operation,
             requested_operation,
             network_policy,
         })
@@ -750,7 +746,7 @@ impl PVisor {
         #[cfg(unix)]
         let control_server = if self.instance_control {
             if self.control_socket.is_some()
-                && resolved.descriptor.kind != pvisor_core::ExecutorKind::VirtualMachine
+                && resolved.preparation.executor.kind != pvisor_core::ExecutorKind::VirtualMachine
             {
                 return Err(PVisorError::InvalidSpec(
                     "control socket requires a VM executor".into(),
@@ -1226,8 +1222,14 @@ mod tests {
         assert!(!resolved.preparation.guest_workspace_overlay);
         assert!(!resolved.spec.metadata.contains_key("pvisor.executor"));
         assert!(!resolved.spec.metadata.contains_key("pvisor.operation"));
-        assert_eq!(resolved.preparation.operation, resolved.operation);
-        assert_eq!(resolved.preparation.executor.name, resolved.descriptor.name);
+        assert_eq!(
+            resolved.preparation.operation.run_id,
+            resolved.spec.run_id.as_str()
+        );
+        assert_eq!(
+            resolved.preparation.executor.name,
+            resolved.executor.descriptor().name
+        );
     }
 
     #[tokio::test]

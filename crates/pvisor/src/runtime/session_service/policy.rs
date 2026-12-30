@@ -75,9 +75,9 @@ pub(super) fn prepare(resolved: &ResolvedRun, pass_env: &[String]) -> anyhow::Re
         .get("pvisor.filesystem.mode")
         .and_then(|v| v.as_str());
     let defaults = RuntimeConfig::default();
-    let unsupported = if resolved.descriptor.kind != ExecutorKind::Process
+    let unsupported = if resolved.preparation.executor.kind != ExecutorKind::Process
         || !matches!(
-            resolved.descriptor.name.as_str(),
+            resolved.preparation.executor.name.as_str(),
             "local-process-v1" | "local-rootless-v1" | "local-seatbelt-v1"
         ) {
         Some("workspace launch policy cannot reconstruct this executor (VM/container/custom executor)".into())
@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(child.overlaynet.mode, OverlayNetMode::Off);
         assert_eq!(child.policies, SessionPolicies::default());
         record.overlaynet_listen = Some("127.0.0.1:1234".into());
-        resolved.descriptor.kind = ExecutorKind::VirtualMachine;
+        resolved.preparation.executor.kind = ExecutorKind::VirtualMachine;
         persist(&record, &resolved).unwrap();
         assert!(
             workspace_config(&record)
@@ -765,18 +765,20 @@ mod tests {
                 }];
                 let parent = resolve(&config, safe);
                 let mut record = record(root.path());
-                record.executor = Some((&parent.descriptor).into());
+                record.executor = Some((&parent.preparation.executor).into());
                 record.overlaynet_listen = Some("127.0.0.1:1234".into());
                 record.network_policy =
                     Some(serde_json::to_value(&parent.preparation.network).unwrap());
                 persist(&record, &parent).unwrap();
                 let (mut child_config, child_safe) = workspace_config(&record).unwrap();
-                let source = PolicySource::Inherited(parent.descriptor.isolation);
+                let source = PolicySource::Inherited(parent.preparation.executor.isolation);
                 source
                     .load_defaults(&mut child_config, root.path(), None)
                     .unwrap();
                 let child = resolve(&child_config, child_safe);
-                source.validate_executor(&child.descriptor).unwrap();
+                source
+                    .validate_executor(&child.preparation.executor)
+                    .unwrap();
                 let parent_isolation =
                     crate::executor::process::network_isolation(&parent.spec).unwrap();
                 let child_isolation =
@@ -789,8 +791,8 @@ mod tests {
                 if policy == OverlayNetPolicy::Deny {
                     assert_eq!(child.spec.capabilities.network, NetworkCapability::Deny);
                     assert_eq!(child_isolation, NetworkIsolation::LoopbackOnly);
-                    let enforcement =
-                        &child.descriptor.capability_plan.dimensions[&CapabilityDimension::Network];
+                    let enforcement = &child.preparation.executor.capability_plan.dimensions
+                        [&CapabilityDimension::Network];
                     assert_eq!(enforcement.level, EnforcementPlanLevel::Planned);
                     assert!(
                         enforcement
@@ -801,8 +803,8 @@ mod tests {
                 }
                 // Check the complete final plan, including filesystem and resource strength.
                 assert_eq!(
-                    serde_json::to_value(&parent.descriptor.capability_plan).unwrap(),
-                    serde_json::to_value(&child.descriptor.capability_plan).unwrap()
+                    serde_json::to_value(&parent.preparation.executor.capability_plan).unwrap(),
+                    serde_json::to_value(&child.preparation.executor.capability_plan).unwrap()
                 );
                 assert_eq!(
                     parent.spec.runtime.resource_limits,

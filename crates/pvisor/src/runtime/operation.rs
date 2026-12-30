@@ -134,11 +134,20 @@ pub(crate) fn compile(
             }
         }
         NetworkCapability::Policy {
+            default_action,
             allow,
             deny,
             limits,
-            ..
         } => {
+            push(
+                "net.default".into(),
+                CapabilityDimension::Network,
+                "egress".into(),
+                match default_action {
+                    pvisor_core::NetworkDefaultAction::Allow => "allow",
+                    pvisor_core::NetworkDefaultAction::Deny => "deny",
+                },
+            );
             for (index, rule) in allow.iter().enumerate() {
                 push(
                     format!("net.allow.rule.{index}"),

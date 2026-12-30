@@ -844,6 +844,11 @@ and the applicable rule markers from the admitted capability. Explicit process
 values win over these defaults, which in turn override inherited values. Driver
 markers describe interception separately. Neither marker selects or enforces
 policy; drivers use the admitted configuration, not environment variables.
+The admitted executor and effective Operation live in `PreparedRun`; the
+requested Operation is separate audit evidence. Without an overriding driver,
+a structured network policy keeps its default action and scoped grants even
+without denies or limits. `net.default` records that action independently of
+the `net.aggregate` observation counters.
 
 ### Typed VM inputs and executor attachments
 
