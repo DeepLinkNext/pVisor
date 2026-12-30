@@ -525,16 +525,18 @@ mod tests {
             let runtime = pvisor::PVisor::builder()
                 .on_executor_output(move |output| {
                     crate::session::execution::notify_executor_output(output);
-                    let (lock, ready) = &*blocked;
-                    drop(
-                        ready
+                    // Keep the runtime's timer driver available while the hook is blocked.
+                    tokio::task::block_in_place(|| {
+                        let (lock, ready) = &*blocked;
+                        let (_guard, timeout) = ready
                             .wait_timeout_while(
                                 lock.lock().unwrap(),
                                 Duration::from_secs(3),
                                 |done| !*done,
                             )
-                            .unwrap(),
-                    );
+                            .unwrap();
+                        assert!(!timeout.timed_out(), "finalization hook was not released");
+                    });
                 })
                 .build();
             let mut spec = pvisor_core::SessionSpec::process("terminal-hook", "sh", "/bin/sh");
@@ -547,14 +549,19 @@ mod tests {
                     signal: libc::SIGINT
                 }
             ));
+            let mut completion = std::pin::pin!(handle.wait());
             assert!(
-                tokio::time::timeout(Duration::from_millis(100), handle.wait())
+                tokio::time::timeout(Duration::from_millis(100), &mut completion)
                     .await
                     .is_err(),
                 "test finalization must remain blocked after the signal event"
             );
             *release.0.lock().unwrap() = true;
             release.1.notify_all();
+            tokio::time::timeout(Duration::from_secs(3), completion)
+                .await
+                .expect("finalization did not resume")
+                .unwrap();
         });
     }
 
