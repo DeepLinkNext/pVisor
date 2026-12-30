@@ -100,6 +100,57 @@ pub struct MappedImage {
     pub objects: Arc<dyn ImageObjects>,
 }
 
+// These imports already have real files. Registering a projection backend
+// would incorrectly change overlay lookup, copy-up and snapshot behavior.
+struct NativeImage {
+    root: PathBuf,
+    image: MappedImage,
+}
+static NATIVE: RwLock<Vec<Weak<NativeImage>>> = RwLock::new(Vec::new());
+
+/// Keep the native image association visible to builders in this runner.
+pub struct NativeImageLease {
+    _owner: Arc<NativeImage>,
+}
+
+/// Pin an exclusively owned, immutable native root and its complete verified
+/// index for one VM runner. Caller keeps the underlying import leased through
+/// VM shutdown. A conflicting live registration is rejected.
+pub fn attach_native_image(root: &Path, image: MappedImage) -> io::Result<NativeImageLease> {
+    let root = root.canonicalize()?;
+    let mut slot = NATIVE
+        .write()
+        .map_err(|_| io::Error::other("native image registry poisoned"))?;
+    slot.retain(|entry| entry.strong_count() != 0);
+    if slot
+        .iter()
+        .filter_map(Weak::upgrade)
+        .any(|owner| owner.root == root)
+    {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    let owner = Arc::new(NativeImage { root, image });
+    slot.push(Arc::downgrade(&owner));
+    Ok(NativeImageLease { _owner: owner })
+}
+
+/// Acquire the descriptors for an exact, canonical, already authorized native
+/// lower. This does not change host filesystem lookup or grant path access.
+pub fn native_image(root: &Path) -> io::Result<Option<MappedImage>> {
+    let slot = NATIVE
+        .read()
+        .map_err(|_| io::Error::other("native image registry poisoned"))?;
+    Ok(slot
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|owner| owner.root == root)
+        .map(|owner| MappedImage {
+            index: owner.image.index.clone(),
+            len: owner.image.len,
+            objects: owner.image.objects.clone(),
+        }))
+}
+
 pub trait ReadOnlyBackend: Send + Sync {
     /// Stable revision for reopening a file by its original relative path after
     /// owner teardown. Return None unless that revision fixes names and bytes.

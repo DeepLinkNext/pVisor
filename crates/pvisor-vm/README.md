@@ -2872,3 +2872,13 @@ The pool keeps clean shared mappings valid across offload. Rewritten shared
 pages enter the branch delta on offload. Delta-backed pages are excluded from
 subsequent scans. Compressed pools and external fault handlers are unsupported
 in this profile.
+
+### Native OCI index in a fork runner
+
+A Rust-native root WAL branch with one explicitly immutable lower and
+default access rules can consume an exact-root native image lease if it
+has no excluded paths or competing projection. The runner keeps the
+import pinned. The read-only KVM mapping covers the metadata bytes
+(PVIOCIM1 for fresh unpacked OCI imports, PVIMETA1 for older images).
+The fork binding includes the host object table as well. Guest copies of
+mapped file contents still occupy RAM and may add to a branch delta.

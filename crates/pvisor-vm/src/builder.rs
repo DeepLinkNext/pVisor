@@ -507,10 +507,19 @@ impl<B: Backend> Builder<B> {
             && lowers.len() == 1
             && cfg.excluded_paths.is_empty()
         {
-            pvisor_overlay_core::backend::stable_namespace(&lowers[0])?
-                .map(|lease| lease.mapped_image())
-                .transpose()?
-                .flatten()
+            use pvisor_overlay_core::backend;
+            if let Some(lease) = backend::stable_namespace(&lowers[0])? {
+                lease.mapped_image()?
+            } else if branch
+                && matches!(
+                    cfg.lower_mutability.as_slice(),
+                    [pvisor_overlay_core::LayerMutability::Immutable]
+                )
+            {
+                backend::native_image(&lowers[0])?
+            } else {
+                None
+            }
         } else {
             None
         };

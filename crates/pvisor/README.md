@@ -1772,6 +1772,30 @@ layer. Set `PVISOR_OCI_PREFIX_LAYERS` to choose a positive prefix depth and
 any known suffix layer size reaches the given limit. Hosts without accessible
 FUSE and unsupported prefix hardlinks also use ordinary extraction.
 
+##### Experimental OCI guest index on Linux x86-64
+
+Set `PVISOR_OCI_GUEST_INDEX=1` for an ephemeral import in a fresh private
+store. Use a branchable Rust-native guest with root WAL, no network and no
+host mounts. This keeps unpacked files and can reuse the OCI layer prefix.
+Import observes the audited layer operations, caches prefix metadata and
+publishes a complete PVIOCIM1 index plus a host-only object table outside
+the rootfs. Identical children reuse that file until the import is retired.
+A prefix created without metadata or an unsupported tree keeps the normal
+lower. Check the guest command line for `pvisor_image_index=` before measuring.
+
+The import and backing store must remain private, immutable and on the same
+boot. Only use an image fully authorized for that VM. The guest VFS checks
+guest user permissions. Host reads are confined to the pinned directories
+and reject changed regular objects. Failed verification of a published
+index aborts binding. This experiment does not expose mutable mounts or
+change durable Image Pack publication.
+
+Use the matching guest kernel. PVIOCIM1 records carry the unpacked inode's
+512-byte block count. The prefix receipt uses oci-prefix-meta-v2. Prefixes
+without that receipt retain the ordinary lower path. Unmapped reads use
+bounded request buffers and the mount’s bounded prefix cache. Mapping a file
+still opts that inode into the normal Guest page cache.
+
 Published `Image` records require `CachedImage`, binding the pool location and
 immutable handle. There is no directory-root field or fallback. Private builds
 use a distinct backing type in `Image<BuildSource>`/`Instance<BuildSource>`;

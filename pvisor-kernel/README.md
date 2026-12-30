@@ -565,6 +565,14 @@ reports zero data sectors for directories and inline symlinks, matching the
 host projection. A live merged overlay directory reports one link rather
 than exposing the upper layer's partial subdirectory count.
 
+For the experimental unpacked OCI lower (PVIOCIM1), the 32-bit field at byte 56 holds the
+imported sector count and the field at byte 60 must be zero. An unmapped immutable
+object can satisfy read and readv through reusable FUSE reply buffers
+without instantiating a page cache per file. Short initial ranges can use
+the mount's reclaimable 8 MiB prefix cache. A mapping still faults through
+the normal VMO and later reads reuse it. The old PVIMETA1 path retains
+its original caching and packed frame rules.
+
 Linux Rust native writable passthrough devices can negotiate two independent
 optimizations. Neither changes queue topology, mutation ordering requirements
 or the caller's metadata TTL. Managed filesystems, shared memory windows,

@@ -216,7 +216,8 @@ pub struct CachedImage {
 /// Owns a usable root directory and its lazy backend through file/VM access.
 /// Dropping it removes the published image's temporary projection.
 pub struct ImageRoot {
-    _import_lease: Option<File>,
+    // Pin the cold import together with its original OCI pool location.
+    _import_lease: Option<(File, PathBuf)>,
     root: PathBuf,
     _owner: Option<crate::image::cache::DirectImage>,
     #[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), allow(dead_code))]
@@ -3185,6 +3186,17 @@ fn run_vm<Backing>(
     use crate::executor::vm::launcher::{Boot, Filesystem, LaunchPlan};
     use pvisor_vm::api::{OverlayConfig, PermissionSemantics, VmConfig};
     require_native_platform(&instance.image.platform)?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let index = if instance.config.branchable
+        && kernel == GuestKernel::RustNative
+        && let Some((_, pool)) = &image_root._import_lease
+    {
+        live_fork::validate(&instance.config)?;
+        crate::image::oci::guest_index::attach(pool, image_root.rootfs(), &instance.image.digest)
+            .context("bind extracted OCI guest index")?
+    } else {
+        None
+    };
     let _lease = acquire_lease(&store.directory(&instance.id).join("vm.lock"))?;
     let endpoint = socket(&instance)?;
     #[cfg(any(
@@ -3261,6 +3273,10 @@ fn run_vm<Backing>(
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
+        // Only grant reads beneath the backing roots verified by the index.
+        if let Some((_, paths)) = &index {
+            access.read_only.extend_from_slice(paths);
+        }
         access.pager = pager.is_some();
     }
     let mut lowers = vec![image_root.rootfs().to_owned()];
