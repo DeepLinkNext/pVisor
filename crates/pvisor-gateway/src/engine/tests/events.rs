@@ -125,24 +125,11 @@ async fn response_event_appends_single_stream_record() {
     );
 }
 
-#[tokio::test]
-async fn draft_event_does_not_append_to_sink() {
-    let sink = RecordingSink::new();
-    let dir = tempfile::tempdir().unwrap();
-    let engine = test_engine(sink.clone(), dir.path()).await;
-    let ctx = test_context();
-    engine
-        .apply(
-            &ctx,
-            Event::ResponseDraft(DraftEvent {
-                status: 200,
-                assistant_content: "partial".into(),
-            }),
-        )
-        .await
-        .unwrap();
-    flush_engine(&engine).await;
-    assert!(sink.drain().is_empty());
+#[test]
+fn retired_draft_cannot_be_replayed_as_a_completed_response() {
+    let draft =
+        serde_json::json!({"kind":"response_draft","status":200,"assistant_content":"partial"});
+    assert!(serde_json::from_value::<crate::dead_letter::SerializableEvent>(draft).is_err());
 }
 
 #[tokio::test]

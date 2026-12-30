@@ -1,6 +1,6 @@
 //! Read-path: rebuild [`Story`] from persisted records and extract dialogue projections.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
@@ -9,6 +9,30 @@ use pvisor_core::trace::TraceFile;
 use super::story::{RootSessionId, Story, StoryId, TurnKind, TurnMachine};
 use crate::record::CaptureRecord;
 use crate::session::storage::CaptureRoute;
+
+pub(super) fn recorded_story(file: &TraceFile, context: super::StoryContext) -> Result<Story> {
+    let mut seen = HashSet::new();
+    let mut turns = TurnMachine::with_context(
+        context.story_id.clone(),
+        context.agent_id,
+        context.root_session_id.clone(),
+    );
+    file.visit(|record| {
+        let event = record.event;
+        if !crate::record::is_capture_event(&event) {
+            return Ok(());
+        }
+        let data = crate::record::capture_observation(&event)?;
+        if data.story.story_id == context.story_id
+            && data.story.root_session_id == context.root_session_id
+            && seen.insert(event.id.clone())
+        {
+            turns.apply_record(&CaptureRecord::from_observation(&event, data));
+        }
+        Ok(())
+    })?;
+    Ok(turns.snapshot())
+}
 
 /// Rebuild in-memory story state by replaying persisted records (offline egress).
 fn rebuild_story_from_records(

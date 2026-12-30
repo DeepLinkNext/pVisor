@@ -8,8 +8,7 @@ trajectory capture.**
 
 Owns the application-level path from Agent/LLM HTTP exchanges to trajectory
 events: protocol recognition and adaptation, upstream selection, run/session/
-story/call correlation, canonical event emission, and live human-readable
-projections.
+story/call correlation, canonical event emission, and on-demand dialogue reads.
 
 Does not own the proxy data plane. [`pvisor-overlaynet`](../pvisor-overlaynet/README.md)
 owns proxy transport, access enforcement, and generic sink dispatch.
@@ -18,10 +17,13 @@ Capture remains the user-facing capability. It runs through `pvisor spawn`.
 Gateway is an internal pVisor driver and a reusable crate, not a peer product
 or standalone service.
 
-Gateway owns `.capture/events.trace.jsonl` (`pvisor.trace/6`). It restores
-dialogue and request links from that file, independently of Run status.
-Shutdown drains accepted records and flushes the session index without writing
-a second copy of the dialogue. Subagent links use `subagent_id` and
+Gateway owns `.capture/events.trace.jsonl` (`pvisor.trace/6`). Startup restores
+the session index, committed IDs and request links, not dialogue text.
+`CaptureEngine::story_snapshot` reads the selected story on demand from a
+consistent trace prefix, in its FIFO. This scans the trace under its writer
+lock. Live-only capture has no transcript and returns an error for this query.
+Streaming capture records completion or cancellation, never a draft.
+Shutdown drains accepted records and flushes the index. Subagent links use `subagent_id` and
 `refs_subagent_ids`, not paths to Markdown files.
 Capture observers run after the file write. An observer failure is logged and
 attempts a trajectory dead letter containing the already-retained, redacted
@@ -216,8 +218,8 @@ accounted input. Internal backfills use a separate reserved budget of 256 sessio
 and 32 MiB; rejected-event diagnostics have 256 sessions and 8 MiB. Byte accounting
 includes context, raw bodies, semantic inputs and prepared commands, using a
 conservative serialized-size multiplier plus per-session overhead. These are
-admission limits, not an RSS limit: committed story projections and the run
-registry can still grow over the lifetime of a runtime.
+admission limits, not an RSS limit: committed identities and the run registry
+can still grow over the lifetime of a runtime.
 
 Global session/byte/story exhaustion fails immediately rather than waiting for
 permits retained by a child awaiting a main-story backfill. Internal work still

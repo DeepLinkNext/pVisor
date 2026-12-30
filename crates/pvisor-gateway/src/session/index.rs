@@ -112,13 +112,18 @@ pub struct SessionIndexHandle {
 }
 
 impl SessionIndexHandle {
-    pub fn rebuild_from_events(&self, records: &[pvisor_core::trace::Record]) -> Result<()> {
+    pub(crate) fn clear_for_rebuild(&self) -> Result<()> {
         self.inner
             .write()
             .map_err(|_| anyhow::anyhow!("session index lock poisoned"))?
             .sessions
             .clear();
         self.mark_dirty();
+        Ok(())
+    }
+
+    pub fn rebuild_from_events(&self, records: &[pvisor_core::trace::Record]) -> Result<()> {
+        self.clear_for_rebuild()?;
         for record in records {
             self.observe_event(&record.event)?;
         }
@@ -129,32 +134,38 @@ impl SessionIndexHandle {
             return Ok(());
         }
         let data = crate::record::capture_observation(event)?;
-        let text = |key: &str| data.content.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        self.observe_content(event, &data.story, &data.content)
+    }
+
+    pub(crate) fn observe_content(
+        &self,
+        event: &pvisor_core::trace::TraceEntry,
+        story: &crate::engine::StoryContext,
+        content: &serde_json::Value,
+    ) -> Result<()> {
+        let text = |key: &str| content.get(key).and_then(|v| v.as_str()).unwrap_or("");
         let provider = ProviderKind::parse(text("provider"));
         if event.name() == "llm.request" {
             self.record_request(
-                &data.story.agent_id,
-                &data.story.route.session_id,
+                &story.agent_id,
+                &story.route.session_id,
                 provider,
                 text("protocol"),
                 text("model"),
             )?;
         } else if matches!(event.name(), "llm.response" | "llm.response.stream") {
-            let usage = data
-                .content
+            let usage = content
                 .get("usage")
-                .cloned()
-                .map(serde_json::from_value)
+                .map(TokenUsage::deserialize)
                 .transpose()?
                 .unwrap_or_default();
-            let cost = data
-                .content
+            let cost = content
                 .get("estimated_cost_usd")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
             self.record_response(
-                &data.story.agent_id,
-                &data.story.route.session_id,
+                &story.agent_id,
+                &story.route.session_id,
                 provider,
                 text("model"),
                 &usage,
@@ -162,7 +173,7 @@ impl SessionIndexHandle {
             )?;
         }
         if event.name() == "llm.call.cancelled" {
-            self.set_active(&data.story.agent_id, &data.story.route.session_id, false)?;
+            self.set_active(&story.agent_id, &story.route.session_id, false)?;
         }
         if let Some(time) =
             chrono::DateTime::from_timestamp_millis(event.observed_at_unix_ms as i64)
@@ -171,9 +182,11 @@ impl SessionIndexHandle {
                 .inner
                 .write()
                 .map_err(|_| anyhow::anyhow!("session index lock poisoned"))?;
-            if let Some(session) = guard.sessions.iter_mut().find(|s| {
-                s.agent_id == data.story.agent_id && s.session_id == data.story.route.session_id
-            }) {
+            if let Some(session) = guard
+                .sessions
+                .iter_mut()
+                .find(|s| s.agent_id == story.agent_id && s.session_id == story.route.session_id)
+            {
                 if session.request_count == 1 && event.name() == "llm.request" {
                     session.first_seen = time;
                 }

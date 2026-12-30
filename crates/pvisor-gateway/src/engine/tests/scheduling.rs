@@ -160,6 +160,62 @@ async fn gated_engine_with_journal(
 }
 
 #[tokio::test]
+async fn live_only_capture_tracks_usage_without_a_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = SessionIndexStore::open(dir.path()).unwrap().clone_handle();
+    let sink = RecordingSink::new();
+    let output = crate::sink::RunCapture::new(dir.path(), false, Some(sink.clone())).unwrap();
+    let engine = CaptureEngine::new(
+        Arc::new(output),
+        index.clone(),
+        Arc::new(dir.path().to_owned()),
+    )
+    .await
+    .unwrap();
+    let ctx = test_context();
+    engine.apply(&ctx, request("live only")).await.unwrap();
+    engine.apply(&ctx, complete("answer")).await.unwrap();
+    let error = engine.story_snapshot(&ctx.story).await.unwrap_err();
+    assert!(error.to_string().contains("requires recorded capture"));
+    engine.shutdown().await.unwrap();
+    assert_eq!(sink.drain().len(), 2);
+    let session = &index.snapshot().unwrap().sessions[0];
+    assert_eq!(session.request_count, 1);
+    assert!(!session.active);
+    assert!(!dir.path().join(".capture/events.trace.jsonl").exists());
+}
+
+#[tokio::test]
+async fn requested_snapshot_reads_only_its_story_without_publishing_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = RecordingSink::new();
+    let engine = test_engine(sink.clone(), dir.path()).await;
+    let ctx = test_context();
+    let mut other = test_context();
+    let mut route = other.route().clone();
+    route.root_session = Some("another-root".into());
+    other.story = StoryContext::from_route(route, "other-agent");
+    engine.apply(&other, request("unrelated")).await.unwrap();
+    engine.spawn_apply(ctx.clone(), request("one"));
+    let first = engine.story_snapshot(&ctx.story).await.unwrap();
+    assert_eq!(first.turns.len(), 1);
+    assert_eq!(first.turns[0].user.as_ref().unwrap().text, "one");
+    assert!(first.turns[0].assistant.is_none());
+    engine.spawn_apply(ctx.clone(), complete("two"));
+    let second = engine.story_snapshot(&ctx.story).await.unwrap();
+    assert_eq!(second.turns.len(), 1);
+    assert_eq!(second.turns[0].assistant.as_ref().unwrap().text, "two");
+    let json = serde_json::to_value(second).unwrap();
+    assert!(json.get("parent").is_none());
+    for key in ["trace_id", "protocol", "model"] {
+        assert!(json["turns"][0]["calls"][0].get(key).is_none());
+    }
+    assert_eq!(sink.drain().len(), 3);
+    engine.shutdown().await.unwrap();
+    assert_eq!(facts(dir.path()).len(), 3);
+}
+
+#[tokio::test]
 async fn direct_apply_and_snapshot_follow_async_preparation_and_commit() {
     let dir = tempfile::tempdir().unwrap();
     let sink = RecordingSink::new();

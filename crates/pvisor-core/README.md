@@ -23,7 +23,9 @@ resource. A decision does not imply dispatch or completion.
 
 `TraceFile` validates `pvisor.trace/6` headers and line positions. It can
 truncate a bounded incomplete tail, never a corrupt complete line. It does
-not deduplicate submissions or keep a graph. Do not reuse v5 state.
+not deduplicate submissions or keep a graph. `TraceFile::visit` reads a
+consistent prefix one record at a time under the writer lock; the visitor
+must not reenter the same trace. Do not reuse v5 state.
 
 The runtime owns executors and lifecycle resources. Filesystem and
 network drivers own mounts and network resources. Embedding callers supply

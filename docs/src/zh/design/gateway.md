@@ -8,10 +8,10 @@ Gateway 是嵌入 pVisor 的运行时驱动，负责模型调用路由和已观�
 
 ```text
 Agent → 注入的代理或 base URL → OverlayNet HTTP 路径
-      → 协议适配器 → capture engine → 按 story 的 worker/mailbox → JSONL → 投影／观察者
+      → 协议适配器 → capture engine → 按 story 的 worker/mailbox → JSONL → 索引／观察者
 ```
 
-协议适配器把支持的请求和响应转换为捕获记录。每个 story 的准备、轨迹写入及投影 I/O 由一个 worker 和一个有界 FIFO mailbox 统一持有。直接 `apply`、异步捕获与快照／屏障命令共用此所有者。Run registry 锁只覆盖同步 enrichment。
+协议适配器把支持的请求和响应转换为捕获记录。每个 story 的准备、轨迹写入及索引更新由一个 worker 和一个有界 FIFO mailbox 统一持有。直接 `apply`、异步捕获与快照／屏障命令共用此所有者。Run registry 锁只覆盖同步 enrichment。
 
 Gateway 在应用捕获策略和脱敏后写入[轨迹条目](journal.md#format)。流式捕获仅记录最终响应或取消。
 
@@ -41,12 +41,13 @@ ASCII 字母、数字、连字符、下划线和点，但不能是 `.` 或 `..`�
 
 ## 顺序与持久化
 
-story worker 在追加前检查已知 ID。写入后更新 Story 和 SessionIndex，再通知观察者。观察者失败不撤销已保存的记录。
+story worker 在追加前检查已知 ID。写入后更新请求关联和会话索引，再通知观察者。观察者失败不撤销已保存的记录。
 
-启动时从捕获文件重建投影，不重放 HTTP 请求、不重复通知观察者。
+启动时从捕获文件恢复索引、已提交的 ID 和请求关联，不重放 HTTP 请求、不重复通知观察者。worker 不保留完整对话。调用 `story_snapshot` 时才在写入锁下扫描一致的轨迹前缀，重建指定的对话。仅实时转发、不录制轨迹时，无法提供对话快照。
+
 `spawn_apply` 采用非阻塞有界准入；直接 `apply` 等待进入同一 FIFO。接受不等于持久化，准入后取消等待不取消已持有的任务。
 
-flush 等待已接受任务及其等待的 backfill，报告拒绝或失败的工作，但不阻止生产者继续准入，也不是被拒事件诊断 writer 的屏障。子 Agent 链接 backfill 流向主 story；同 story 的 backfill 在所有者内直接执行，不等待自己的 mailbox。缺失 backfill 回执就是捕获缺口。shutdown 停止准入、排空已接受的尾部任务／backfill；即使另一个 story 报告缺口，也持久化最终投影／索引，随后消费者释放 Journal。
+flush 等待已接受任务及其等待的 backfill，报告拒绝或失败的工作，但不阻止生产者继续准入，也不是被拒事件诊断 writer 的屏障。子 Agent 链接 backfill 流向主 story；同 story 的 backfill 在所有者内直接执行，不等待自己的 mailbox。缺失 backfill 回执就是捕获缺口。shutdown 停止准入、排空已接受的尾部任务／backfill；即使另一个 story 报告缺口，也会写入最终索引。
 
 失败的已准备 backfill 保留 `prepared_story`（目标 StoryContext）与 `prepared_record_json`，包含已赋值的 event ID 和 timestamp。恢复将此保留记录提交给目标 story 的同一个有界所有者，绕过准备与 Run re-enrichment，避免已匹配的链接丢失或获得新身份。保留载荷仍受捕获级别过滤和敏感 body 脱敏约束。没有 `prepared_story` 的条目仍通过普通 `apply` 重试旧 source event；诊断是重试输入，不证明 Journal 已提交。
 
@@ -63,7 +64,7 @@ shutdown 显式等待有界被拒事件 writer 中的有序 marker，即使其�
 | 组件 | 源码区域 | 职责 |
 | --- | --- | --- |
 | 协议解析与转发 | `pvisor-gateway` | 模型协议转换与调用观察 |
-| 引擎与 story 调度所有者 | `pvisor-gateway/src/engine` | Journal 提交、因果身份和轮次投影 |
+| 引擎与 story 调度所有者 | `pvisor-gateway/src/engine` | 轨迹写入、因果身份和按需重建对话 |
 | 事件词汇 | `pvisor-core` | 共享序列化记录；sink 实现与接入归运行组件 |
 | 运行时集成 | `pvisor` | Run 生命周期、路由配置、事件 sink 和关闭 |
 | 网络路径 | `pvisor-overlaynet` | 代理传输和策略接入 |

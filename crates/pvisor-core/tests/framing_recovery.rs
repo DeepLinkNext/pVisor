@@ -12,6 +12,46 @@ fn next(state: &mut u64) -> u64 {
 }
 
 #[test]
+fn an_interrupted_visit_does_not_mutate_or_poison_the_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("trace");
+    let file = TraceFile::open(&path).unwrap();
+    let event = |id: &str| TraceEntry {
+        id: id.to_owned(),
+        trace_id: "trace".into(),
+        observed_at_unix_ms: 1,
+        caused_by: vec![],
+        data: Observation {
+            domain: "llm".into(),
+            name: "llm.request".into(),
+            version: 1,
+            payload: serde_json::json!({}),
+        },
+    };
+    file.append(event("one")).unwrap();
+    file.append(event("two")).unwrap();
+    let before = fs::read(&path).unwrap();
+    let mut visited = Vec::new();
+    let error = file
+        .visit(|record| {
+            visited.push(record.event.id);
+            anyhow::bail!("stop reading")
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "stop reading");
+    assert_eq!(visited, ["one"]);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(file.append(event("three")).unwrap().offset, 2);
+    let mut records = Vec::new();
+    file.visit(|record| {
+        records.push(record);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(records, file.records().unwrap());
+}
+
+#[test]
 fn seeded_framing_limits_reject_complete_damage_and_recover_bounded_tails() {
     let first = std::env::var("PVISOR_CHAOS_FIRST_SEED")
         .map(|value| value.parse::<u64>().unwrap())

@@ -117,7 +117,7 @@ impl TraceFile {
                 offset: 0,
             }
         } else {
-            scan(&mut file, true, |_| {})?
+            scan(&mut file, true, |_| Ok(()))?
         };
         Ok(Self(Arc::new(Mutex::new(Writer {
             file,
@@ -167,6 +167,14 @@ impl TraceFile {
     pub fn records(&self) -> Result<Vec<Record>> {
         read_records(&mut self.writer()?.file)
     }
+
+    /// Visit a consistent prefix one validated record at a time, without repair.
+    /// The callback runs under the writer lock and must not reenter this trace.
+    /// On error the file is unchanged; discard any partial projection.
+    pub fn visit(&self, visit: impl FnMut(Record) -> Result<()>) -> Result<()> {
+        scan(&mut self.writer()?.file, false, visit)?;
+        Ok(())
+    }
 }
 
 fn open_file(path: &Path, write: bool) -> Result<File> {
@@ -190,11 +198,18 @@ fn open_file(path: &Path, write: bool) -> Result<File> {
 
 fn read_records(file: &mut File) -> Result<Vec<Record>> {
     let mut records = Vec::new();
-    scan(file, false, |record| records.push(record))?;
+    scan(file, false, |record| {
+        records.push(record);
+        Ok(())
+    })?;
     Ok(records)
 }
 
-fn scan(file: &mut File, repair: bool, mut visit: impl FnMut(Record)) -> Result<Position> {
+fn scan(
+    file: &mut File,
+    repair: bool,
+    mut visit: impl FnMut(Record) -> Result<()>,
+) -> Result<Position> {
     const LIMIT: u64 = MAX_TRACE_BYTES as u64 + 4096;
     file.rewind()?;
     let mut reader = BufReader::new(file);
@@ -222,7 +237,7 @@ fn scan(file: &mut File, repair: bool, mut visit: impl FnMut(Record)) -> Result<
                 serde_json::from_slice(&line).context("corrupt complete trace record")?;
             ensure!(record.position == *position, "trace position discontinuity");
             record.event.validate()?;
-            visit(record);
+            visit(record)?;
             position.offset += 1;
         } else {
             let header: Header = serde_json::from_slice(&line).context("not a trace file")?;

@@ -66,10 +66,10 @@ pub trait CaptureRecordExt {
     /// Internal traffic (e.g. `count_tokens`) — not a dialogue turn.
     fn is_internal_llm_request(&self) -> bool;
 
-    /// Visible user text used by Capture's live dialogue projection.
+    /// Visible user text for on-demand dialogue reconstruction.
     fn visible_user_text(&self) -> Option<String>;
 
-    /// Visible assistant text used by Capture's live dialogue projection.
+    /// Visible assistant text for on-demand dialogue reconstruction.
     fn visible_assistant_text(&self) -> Option<String>;
 }
 
@@ -259,7 +259,11 @@ impl CaptureRecord {
     /// Reconstruct mutable dialogue input from a committed domain observation.
     pub fn from_event(event: &TraceEntry, _offset: u64) -> anyhow::Result<Self> {
         let data = capture_observation(event)?;
-        Ok(Self {
+        Ok(Self::from_observation(event, data))
+    }
+
+    pub(crate) fn from_observation(event: &TraceEntry, data: CaptureObservation) -> Self {
+        Self {
             event_id: Some(event.id.clone()),
             observed_at_unix_ms: Some(event.observed_at_unix_ms),
             kind: event.name().to_string(),
@@ -275,7 +279,7 @@ impl CaptureRecord {
             branch: data.correlation.branch,
             parent_call_id: data.correlation.parent_call_id,
             payload: data.content,
-        })
+        }
     }
 }
 

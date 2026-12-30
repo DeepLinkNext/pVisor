@@ -14,10 +14,6 @@ impl StoryScope {
             context: ctx.story.clone(),
         }
     }
-
-    pub fn agent_id(&self) -> &str {
-        &self.context.agent_id
-    }
 }
 
 /// Reply from [`super::super::actors::StoryActor`].
@@ -30,13 +26,9 @@ pub(crate) enum StoryReply {
 /// Typed commands for the in-process scheduling owner.
 #[derive(Debug, Clone)]
 pub(crate) enum LocalStoryCommand {
-    Restore {
-        scope: StoryScope,
-        record: crate::record::CaptureRecord,
-    },
     PersistRecord {
         scope: StoryScope,
-        record: crate::record::CaptureRecord,
+        record: Box<crate::record::CaptureRecord>,
     },
     Flush,
     Snapshot {
@@ -50,15 +42,9 @@ impl LocalStoryCommand {
         if record.event_id.is_none() {
             record.event_id = Some(uuid::Uuid::new_v4().to_string());
         }
-        Self::PersistRecord { scope, record }
-    }
-
-    pub fn scope(&self) -> &StoryScope {
-        match self {
-            Self::Restore { scope, .. }
-            | Self::PersistRecord { scope, .. }
-            | Self::Snapshot { scope } => scope,
-            Self::Flush => panic!("command has no scope"),
+        Self::PersistRecord {
+            scope,
+            record: Box::new(record),
         }
     }
 }
@@ -122,7 +108,7 @@ mod tests {
         assert!(record.timestamp.is_some());
         let identity = record.event_id.clone();
         let timestamp = record.timestamp.clone();
-        let local = LocalStoryCommand::persist_record(scope, record);
+        let local = LocalStoryCommand::persist_record(scope, *record);
         let LocalStoryCommand::PersistRecord { record, .. } = local else {
             unreachable!()
         };

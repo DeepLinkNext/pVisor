@@ -47,7 +47,7 @@
   "design/experimental/index.md": "cb3e3fa7b402cbc90bb90e50bedfa4c16a3a388d5dba84a73a1f700e31572347",
   "design/experimental/vcpu-idle-offload/index.md": "f13d7a8635037a499cf09b3e3f82cd59383a87bc2b06b0b73ee2a29412f087c2",
   "design/failure-semantics.md": "5106a7c4c38ab1ab2f8d66b5e21080995c6564a518b5497b21d867d85788e30c",
-  "design/gateway.md": "ac63d1f400695077260d99cfba2972deb89e03bab56fdfd0ba79de65aba58d9e",
+  "design/gateway.md": "791127360f335cc59f0118cb08558f8b02da29796281b79a72d2cdaa4ab2993e",
   "design/index.md": "29288427da1e44b624480d141fca837ad5e2e8adc7885805501bfe1a62ac44df",
   "design/isolation.md": "d4dc81ffe224a49ea5ead547f4c719fd08c28281304d24875b22a86221155361",
   "design/journal.md": "0b9e8615a97e69442c67e370f664874352fb4c6b7b3fd1f29227292795da95d2",

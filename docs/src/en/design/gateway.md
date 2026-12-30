@@ -8,10 +8,10 @@ The [sandbox daemon](daemon/index.md) does not embed this Gateway. Its execd/egr
 
 ```text
 Agent → injected proxy or base URL → OverlayNet HTTP path
-      → protocol adapter → capture engine → per-story worker/mailbox → JSONL → projections/observers
+      → protocol adapter → capture engine → per-story worker/mailbox → JSONL → index/observers
 ```
 
-Protocol adapters turn supported requests and responses into capture records. One worker and one bounded FIFO mailbox own each story's preparation, trace writes and projection I/O. Direct `apply`, asynchronous capture and snapshot/barrier commands share that owner. The Run registry lock covers synchronous enrichment only.
+Protocol adapters turn supported requests and responses into capture records. One worker and one bounded FIFO mailbox own each story's preparation, trace writes and index updates. Direct `apply`, asynchronous capture and snapshot/barrier commands share that owner. The Run registry lock covers synchronous enrichment only.
 
 Gateway writes [trace entries](journal.md#format) after applying capture policy and redaction. Streaming capture records only the final response or cancellation.
 
@@ -48,11 +48,13 @@ delegated; WebSocket transport retains its explicit unsupported response.
 
 ## Order and persistence
 
-Story workers check known IDs before appending. They update Story and SessionIndex and notify observers after the write. Observer failures do not roll back stored records.
+Story workers check known IDs before appending. After the write they update request links and the session index, then notify observers. Observer failures do not roll back stored records.
 
-Startup reconstructs projections from the capture file without replaying HTTP requests or notifying observers. `spawn_apply` uses nonblocking bounded admission; direct `apply` waits for admission to the same FIFO. Acceptance does not establish persistence. Cancelling a wait after admission does not cancel accepted work.
+Startup restores the index, committed IDs and request links without replaying HTTP requests or notifying observers. Workers do not keep full conversations. `story_snapshot` scans a consistent trace prefix under the writer lock and reconstructs the selected story on demand. Live-only capture cannot supply a transcript.
 
-Flush waits behind accepted sessions and the backfills they await, reporting rejected/failed work; it neither fences producers still admitting new work nor acts as a rejected-event diagnostic-writer barrier. Subagent link backfills flow to the main story; same-story backfills execute directly under the owner instead of waiting on their own mailbox. A missing backfill receipt is a capture gap. Shutdown stops admission, drains accepted tails/backfills and persists final projections/index even when another story reports a gap; consumers then release the Journal.
+`spawn_apply` uses nonblocking bounded admission; direct `apply` waits for admission to the same FIFO. Acceptance does not establish persistence. Cancelling a wait after admission does not cancel accepted work.
+
+Flush waits behind accepted sessions and the backfills they await, reporting rejected/failed work; it neither fences producers still admitting new work nor acts as a rejected-event diagnostic-writer barrier. Subagent link backfills flow to the main story; same-story backfills execute directly under the owner instead of waiting on their own mailbox. A missing backfill receipt is a capture gap. Shutdown stops admission, drains accepted tails/backfills and flushes the index even when another story reports a gap.
 
 Failed prepared backfills retain `prepared_story` (the target StoryContext) and `prepared_record_json`, including the stamped event ID and timestamp. Recovery submits that retained record to the target story's same bounded owner, bypassing preparation and Run re-enrichment so an already-matched link is not lost or assigned a fresh identity. Capture-level filtering and sensitive-body redaction still apply to retained payloads. Entries without `prepared_story` remain legacy source-event retries through ordinary `apply`; diagnostics are retry input, not proof of a Journal commit.
 
@@ -69,7 +71,7 @@ Capture level controls retained payload. Full payloads can contain prompts, mode
 | Component | Source area | Responsibility |
 | --- | --- | --- |
 | Protocol parsing/forwarding | `pvisor-gateway` | Model protocol conversion and call observation |
-| Engine and story scheduling owners | `pvisor-gateway/src/engine` | Journal commit, causal identity and turn projections |
+| Engine and story scheduling owners | `pvisor-gateway/src/engine` | Trace writes, causal identity and on-demand turn reconstruction |
 | Event vocabulary | `pvisor-core` | Shared serialized records; runtime components own sink implementations and integration |
 | Runtime integration | `pvisor` | Run lifecycle, routes, event sink and shutdown |
 | Network path | `pvisor-overlaynet` | Proxy transport and policy integration |

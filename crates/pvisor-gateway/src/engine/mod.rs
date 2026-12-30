@@ -13,8 +13,8 @@ pub use egress::{
     read_capture_records, rebuild_session_story, story_call_ids, story_user_turn_count,
 };
 pub use story::{
-    Call, CallCaptureConfig, CallContext, CancelEvent, CompleteEvent, DraftEvent, Event,
-    RequestEvent, Story, StoryContext, TurnKind,
+    Call, CallCaptureConfig, CallContext, CancelEvent, CompleteEvent, Event, RequestEvent, Story,
+    StoryContext, TurnKind,
 };
 
 #[cfg(test)]
