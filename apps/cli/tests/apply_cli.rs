@@ -23,7 +23,7 @@ impl Fixture {
         for dir in ["upper", "work", "merged"] {
             fs::create_dir_all(stage.join(dir)).unwrap();
         }
-        let record: pvisor::RunRecord = serde_json::from_value(json!({
+        let record: pvisor::ExecutionRecord = serde_json::from_value(json!({
             "schema_version":1,"run_id":"apply-cli-session","session_id":"apply-cli-session","execution_id":"apply-cli-execution",
             "agent":"test","pid":0,"command":["/bin/true"],"state":"completed",
             "started_at_unix_ms":10,"finished_at_unix_ms":20,"storage":stage,"workspace":target,"network":{},
@@ -99,17 +99,15 @@ impl Fixture {
             .unwrap()
     }
     fn write_review_bundle(&self) {
-        let record = pvisor::RunRecord::read(&self.stage).unwrap();
+        let record = pvisor::ExecutionRecord::read(&self.stage).unwrap();
         let mut bundle: Value = serde_json::from_str(include_str!(
             "../../../crates/pvisor/tests/fixtures/bundles/v1-minimal.json"
         ))
         .unwrap();
         bundle["schema_version"] = json!(4);
-        bundle["run"]["run_id"] = json!(record.run_id);
-        bundle["run"]["session_id"] = json!(record.session_id);
+        bundle["run"]["run_id"] = json!(record.session_id);
+        bundle["run"]["session_id"] = json!(record.owner_session_id);
         bundle["run"]["execution_id"] = json!(record.execution_id);
-        bundle["agentctl"]["run_id"] = json!(record.run_id);
-        bundle["agentctl"]["execution_id"] = json!(record.execution_id);
         bundle["executor_observations"] =
             serde_json::to_value(pvisor_core::ExecutorObservations::default()).unwrap();
         bundle["safety"]["filesystem_changes_staged"] = json!(true);
@@ -117,7 +115,7 @@ impl Fixture {
             "state": "staged", "target": self.target, "upper": self.stage.join("upper"),
             "changed_files": 2, "whiteouts": 0, "changes": [], "sample_paths": []
         });
-        serde_json::from_value::<pvisor::RunBundle>(bundle)
+        serde_json::from_value::<pvisor::ExecutionBundle>(bundle)
             .unwrap()
             .write(&self.stage)
             .unwrap();
@@ -457,7 +455,7 @@ fn picker_inventory_is_unavailable_after_admission_failure() {
         "protected-target",
     ] {
         let f = Fixture::new();
-        let mut record = pvisor::RunRecord::read(&f.stage).unwrap();
+        let mut record = pvisor::ExecutionRecord::read(&f.stage).unwrap();
         match reason {
             "missing-lock" => fs::remove_file(f.stage.join("session.lock")).unwrap(),
             "pending" => {
@@ -511,7 +509,7 @@ fn reviewed_source_rejects_stage_replacement_and_partial_apply_invalidates_it() 
     let id = review["review_context"]["review_id"].as_str().unwrap();
     let text = String::from_utf8(f.invoke("review", &[]).stdout).unwrap();
     assert!(text.contains(&format!("--reviewed {id}")));
-    let original = pvisor::RunRecord::read(&f.stage).unwrap();
+    let original = pvisor::ExecutionRecord::read(&f.stage).unwrap();
     let mut replacement = original.clone();
     replacement.execution_id = Some("replacement".into());
     replacement.write().unwrap();
@@ -819,6 +817,33 @@ fn mutation_admission_rejects_competing_cli_requests_and_releases_for_retry() {
 }
 
 #[test]
+fn review_apply_and_drop_never_switch_to_a_newer_indexed_stage() {
+    let selected = Fixture::new();
+    selected.write_review_bundle();
+    let other = Fixture::new();
+    let mut newer = pvisor::ExecutionRecord::read(&other.stage).unwrap();
+    newer.session_id = "other-session".into();
+    newer.started_at_unix_ms += 1;
+    newer.write().unwrap();
+    other.write_review_bundle();
+    newer.register_discovery(&selected.stage).unwrap();
+    let before = tree_snapshot(other.root.path());
+
+    let review = object(&selected.invoke("review", &["--json"]), 0);
+    assert_eq!(review["run"]["run_id"], "apply-cli-session");
+    let applied = object(&selected.run(&["--path", "keep.txt", "--json"]), 0);
+    assert_eq!(applied["status"], "applied");
+    assert!(selected.invoke("drop", &[]).status.success());
+    assert_eq!(
+        fs::read(selected.target.join("keep.txt")).unwrap(),
+        b"kept\n"
+    );
+    assert!(!selected.target.join("skip.txt").exists());
+    assert_eq!(tree_snapshot(other.root.path()), before);
+    other.unchanged();
+}
+
+#[test]
 fn truncated_run_record_refuses_review_apply_and_drop_until_bytes_are_restored() {
     for prefix in [0, 1, 32] {
         let f = Fixture::new();
@@ -826,7 +851,9 @@ fn truncated_run_record_refuses_review_apply_and_drop_until_bytes_are_restored()
         let path = f.stage.join("run.json");
         let original = fs::read(&path).unwrap();
         fs::write(&path, &original[..prefix]).unwrap();
-        assert!(format!("{:#}", pvisor::RunRecord::read(&f.stage).unwrap_err()).contains("EOF"));
+        assert!(
+            format!("{:#}", pvisor::ExecutionRecord::read(&f.stage).unwrap_err()).contains("EOF")
+        );
         let before = tree_snapshot(f.root.path());
         for (command, args) in [
             ("review", vec!["--json"]),
@@ -1543,7 +1570,7 @@ fn target_type_conflicts_block_the_whole_batch_and_allow_selective_retry_then_dr
             assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
             assert!(!conflict.exists());
             assert_eq!(fs::read(&sentinel).unwrap(), b"must not be overwritten\n");
-            let record = pvisor::RunRecord::read(&f.stage).unwrap();
+            let record = pvisor::ExecutionRecord::read(&f.stage).unwrap();
             assert_eq!(
                 record.overlay.unwrap().state,
                 pvisor_core::overlay::OverlayState::Discarded

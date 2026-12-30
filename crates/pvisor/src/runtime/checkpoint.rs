@@ -1,6 +1,6 @@
 //! Filesystem-backed logical checkpoints for Agent Runs.
 
-use crate::runtime::{OverlayState, RunRecord};
+use crate::runtime::{ExecutionRecord, OverlayState};
 use crate::unix_now_ms;
 use crate::util::write_private_json;
 use pvisor_journal::api::{DurableFiles, Persistence};
@@ -21,8 +21,6 @@ const CHECKPOINT_SCHEMA_VERSION: u32 = 3;
 pub enum CheckpointConsistency {
     /// The process tree was no longer running when the filesystem was copied.
     Stopped,
-    /// Captured at a live AgentCtl cooperative quiescence barrier.
-    AgentQuiesced,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,7 +31,8 @@ pub struct LogicalCheckpoint {
     pub source_execution_id: Option<String>,
     pub workspace_generation: u64,
     pub checkpoint_id: String,
-    pub run_id: String,
+    #[serde(rename = "run_id")]
+    pub session_id: String,
     pub created_at_unix_ms: u64,
     pub consistency: CheckpointConsistency,
     pub source_stage: PathBuf,
@@ -77,57 +76,34 @@ impl LogicalCheckpoint {
     }
 }
 
+/// Capture the selected stopped Execution and workspace generation under lease.
+/// An explicit checkpoint ID names a new checkpoint and cannot replace one.
 pub fn create_logical_checkpoint(
-    record: &RunRecord,
+    record: &ExecutionRecord,
     requested_id: Option<&str>,
 ) -> anyhow::Result<LogicalCheckpoint> {
     if let Some(id) = requested_id {
         validate_checkpoint_id(id)?;
     }
-    let (current, _lease) = record.lock_current()?;
-    create_stopped_checkpoint_locked(&current, requested_id)
+    let (current, _leases) =
+        super::session_service::ServiceContext::default().lock_checkpoint(record)?;
+    create_checkpoint(&current, requested_id)
 }
 
-/// Caller retains the Session lease through publication and any branch pin/copy.
-pub fn create_stopped_checkpoint_locked(
-    record: &RunRecord,
+/// Caller holds the stopped stage and Session leases through publication and branch pinning.
+pub(super) fn create_checkpoint(
+    record: &ExecutionRecord,
     requested_id: Option<&str>,
-) -> anyhow::Result<LogicalCheckpoint> {
-    record.require_stopped()?;
-    create_checkpoint(record, requested_id, CheckpointConsistency::Stopped)
-}
-
-pub(crate) fn create_agent_quiesced_checkpoint(
-    record: &RunRecord,
-    checkpoint_id: &str,
-) -> anyhow::Result<LogicalCheckpoint> {
-    create_checkpoint(
-        record,
-        Some(checkpoint_id),
-        CheckpointConsistency::AgentQuiesced,
-    )
-}
-
-fn create_checkpoint(
-    record: &RunRecord,
-    requested_id: Option<&str>,
-    consistency: CheckpointConsistency,
 ) -> anyhow::Result<LogicalCheckpoint> {
     let overlay = record
         .overlay
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Run {} has no OverlayFS stage", record.run_id))?;
-    let expected_state = match consistency {
-        CheckpointConsistency::Stopped => OverlayState::Staged,
-        CheckpointConsistency::AgentQuiesced => OverlayState::Active,
-    };
+        .ok_or_else(|| anyhow::anyhow!("Run {} has no OverlayFS stage", record.session_id))?;
     anyhow::ensure!(
-        overlay.state == expected_state,
-        "Run {} filesystem is {:?}; {:?} checkpoint requires {:?}",
-        record.run_id,
+        overlay.state == OverlayState::Staged,
+        "Session {} filesystem is {:?}; checkpoint requires a stopped stage",
+        record.session_id,
         overlay.state,
-        consistency,
-        expected_state
     );
     let checkpoint_id = requested_id
         .map(str::to_owned)
@@ -154,9 +130,9 @@ fn create_checkpoint(
             source_execution_id: record.execution_id.clone(),
             workspace_generation: overlay.generation,
             checkpoint_id,
-            run_id: record.run_id.clone(),
+            session_id: record.session_id.clone(),
             created_at_unix_ms: unix_now_ms(),
-            consistency,
+            consistency: CheckpointConsistency::Stopped,
             source_stage: record.stage_dir(),
             upper_snapshot,
             preimages_snapshot,
@@ -182,7 +158,7 @@ fn create_checkpoint(
 
 /// Committed workspace checkpoints only. Corrupt committed records are errors,
 /// whereas unpublished transaction directories are never exposed as savepoints.
-pub fn list_checkpoints(record: &RunRecord) -> anyhow::Result<Vec<LogicalCheckpoint>> {
+pub fn list_checkpoints(record: &ExecutionRecord) -> anyhow::Result<Vec<LogicalCheckpoint>> {
     let root = record.stage_dir().join(CHECKPOINTS_DIR);
     if !root.exists() {
         return Ok(Vec::new());
@@ -211,13 +187,13 @@ pub fn list_checkpoints(record: &RunRecord) -> anyhow::Result<Vec<LogicalCheckpo
 }
 
 fn validate_owned_checkpoint(
-    record: &RunRecord,
+    record: &ExecutionRecord,
     checkpoint: &LogicalCheckpoint,
     root: &Path,
 ) -> anyhow::Result<()> {
     validate_checkpoint_id(&checkpoint.checkpoint_id)?;
     anyhow::ensure!(
-        checkpoint.run_id == record.run_id
+        checkpoint.session_id == record.session_id
             && root.file_name().and_then(|s| s.to_str()) == Some(&checkpoint.checkpoint_id),
         "checkpoint identity or Session ownership mismatch"
     );
@@ -254,7 +230,7 @@ fn validate_owned_checkpoint(
     Ok(())
 }
 
-pub fn resolve_checkpoint(record: &RunRecord, id: &str) -> anyhow::Result<LogicalCheckpoint> {
+pub fn resolve_checkpoint(record: &ExecutionRecord, id: &str) -> anyhow::Result<LogicalCheckpoint> {
     validate_checkpoint_id(id)?;
     let checkpoints = list_checkpoints(record)?;
     if let Some(exact) = checkpoints.iter().find(|cp| cp.checkpoint_id == id) {
@@ -268,7 +244,10 @@ pub fn resolve_checkpoint(record: &RunRecord, id: &str) -> anyhow::Result<Logica
                 .is_some_and(|suffix| suffix.starts_with(id))
     });
     let checkpoint = candidates.next().ok_or_else(|| {
-        anyhow::anyhow!("Session {} has no checkpoint matching {id}", record.run_id)
+        anyhow::anyhow!(
+            "Session {} has no checkpoint matching {id}",
+            record.session_id
+        )
     })?;
     anyhow::ensure!(
         candidates.next().is_none(),
@@ -294,9 +273,9 @@ pub fn checkpoint_branch_refs(checkpoint: &LogicalCheckpoint) -> anyhow::Result<
 
 /// In-memory read-only projection, never a replacement Session/Execution record.
 pub fn workspace_view(
-    record: &RunRecord,
+    record: &ExecutionRecord,
     checkpoint: &LogicalCheckpoint,
-) -> anyhow::Result<RunRecord> {
+) -> anyhow::Result<ExecutionRecord> {
     let mut view = record.clone();
     let overlay = view
         .overlay
@@ -317,10 +296,10 @@ pub fn workspace_view(
     Ok(view)
 }
 
-pub fn latest_logical_checkpoint(record: &RunRecord) -> anyhow::Result<LogicalCheckpoint> {
+pub fn latest_logical_checkpoint(record: &ExecutionRecord) -> anyhow::Result<LogicalCheckpoint> {
     list_checkpoints(record)?
         .pop()
-        .ok_or_else(|| anyhow::anyhow!("Run {} has no logical checkpoints", record.run_id))
+        .ok_or_else(|| anyhow::anyhow!("Run {} has no logical checkpoints", record.session_id))
 }
 
 pub fn restore_logical_checkpoint(
@@ -359,7 +338,7 @@ pub(crate) fn validate_checkpoint_id(id: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::runtime::session_service::{ServiceContext, SessionService};
-    use crate::runtime::{OverlayRecord, OverlayUpper, RunLineage};
+    use crate::runtime::{OverlayRecord, OverlayUpper, SessionLineage};
     use std::os::unix::fs::MetadataExt;
 
     #[test]
@@ -374,12 +353,18 @@ mod tests {
                 recording,
             )
             .unwrap();
-            for (consistency, state) in [
-                (CheckpointConsistency::Stopped, OverlayState::Staged),
-                (CheckpointConsistency::AgentQuiesced, OverlayState::Active),
-            ] {
+            for state in [OverlayState::Staged, OverlayState::Active] {
                 record.overlay.as_mut().unwrap().state = state;
-                let error = create_checkpoint(&record, Some("ephemeral"), consistency).unwrap_err();
+                let error = match state {
+                    OverlayState::Active => {
+                        assert!(create_checkpoint(&record, Some("ephemeral")).is_err());
+                        ImmutableWorkspace::capture(record.overlay.as_ref().unwrap())
+                            .err()
+                            .expect("invalid workspace")
+                            .into()
+                    }
+                    _ => create_checkpoint(&record, Some("ephemeral")).unwrap_err(),
+                };
                 assert!(error.to_string().contains("EPHEMERAL_STAGE"));
                 assert!(!temp.path().join(CHECKPOINTS_DIR).exists());
             }
@@ -402,12 +387,18 @@ mod tests {
             serde_json::to_vec(&ledger).unwrap(),
         )
         .unwrap();
-        for (consistency, state) in [
-            (CheckpointConsistency::Stopped, OverlayState::Staged),
-            (CheckpointConsistency::AgentQuiesced, OverlayState::Active),
-        ] {
+        for state in [OverlayState::Staged, OverlayState::Active] {
             record.overlay.as_mut().unwrap().state = state;
-            let error = create_checkpoint(&record, Some("pending"), consistency).unwrap_err();
+            let error = match state {
+                OverlayState::Active => {
+                    assert!(create_checkpoint(&record, Some("pending")).is_err());
+                    ImmutableWorkspace::capture(record.overlay.as_ref().unwrap())
+                        .err()
+                        .expect("invalid workspace")
+                        .into()
+                }
+                _ => create_checkpoint(&record, Some("pending")).unwrap_err(),
+            };
             assert!(error.to_string().contains("pending apply"), "{error}");
             assert!(!temp.path().join(CHECKPOINTS_DIR).exists());
         }
@@ -415,16 +406,22 @@ mod tests {
 
     #[test]
     fn missing_journal_blocks_stopped_and_live_snapshots_before_allocation() {
-        for (consistency, state) in [
-            (CheckpointConsistency::Stopped, OverlayState::Staged),
-            (CheckpointConsistency::AgentQuiesced, OverlayState::Active),
-        ] {
+        for state in [OverlayState::Staged, OverlayState::Active] {
             let temp = tempfile::tempdir().unwrap();
             let mut record = stopped_record(temp.path());
             let journal = temp.path().join("preimages");
             fs::rename(&journal, temp.path().join("lost")).unwrap();
             record.overlay.as_mut().unwrap().state = state;
-            let error = create_checkpoint(&record, Some("missing"), consistency).unwrap_err();
+            let error = match state {
+                OverlayState::Active => {
+                    assert!(create_checkpoint(&record, Some("missing")).is_err());
+                    ImmutableWorkspace::capture(record.overlay.as_ref().unwrap())
+                        .err()
+                        .expect("invalid workspace")
+                        .into()
+                }
+                _ => create_checkpoint(&record, Some("missing")).unwrap_err(),
+            };
             assert!(error.to_string().contains("STAGE_INCOMPLETE"), "{error}");
             assert!(!journal.exists());
             assert!(!temp.path().join(CHECKPOINTS_DIR).exists());
@@ -432,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn live_checkpoint_seals_its_copy_and_never_seals_the_running_source() {
+    fn live_workspace_copy_seals_its_copy_and_never_seals_the_running_source() {
         use pvisor_overlay_core::{OverlayCore, OverlayLayout, stage};
         let temp = tempfile::tempdir().unwrap();
         let mut record = bare_record(temp.path());
@@ -455,8 +452,14 @@ mod tests {
             b"checkpoint version",
         )
         .unwrap();
-        let cp = create_agent_quiesced_checkpoint(&record, "live-boundary").unwrap();
-        stage::require_sealed(&cp.preimages_snapshot).unwrap();
+        assert!(create_checkpoint(&record, Some("live-boundary")).is_err());
+        let copy = temp.path().join("copy");
+        fs::create_dir(&copy).unwrap();
+        ImmutableWorkspace::capture(record.overlay.as_ref().unwrap())
+            .unwrap()
+            .checkpoint(&copy)
+            .unwrap();
+        stage::require_sealed(&copy.join("preimages")).unwrap();
         assert!(stage::require_sealed(&journal).is_err());
         fs::write(
             core.copy_up(Path::new("value")).unwrap(),
@@ -464,12 +467,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            fs::read(cp.upper_snapshot.join("value")).unwrap(),
+            fs::read(copy.join("upper").join("value")).unwrap(),
             b"checkpoint version"
         );
         let child = temp.path().join("child");
         fs::create_dir(&child).unwrap();
-        restore_logical_checkpoint(&cp, &child.join("upper"), &child.join("preimages")).unwrap();
+        ImmutableWorkspace::branch(
+            &copy.join("upper"),
+            &copy.join("preimages"),
+            &child.join("upper"),
+            &child.join("preimages"),
+        )
+        .unwrap();
         stage::require_sealed(&child.join("preimages")).unwrap();
         stage::resume(
             &child.join("preimages"),
@@ -479,13 +488,10 @@ mod tests {
         .unwrap();
         assert!(stage::require_sealed(&child.join("preimages")).is_err());
         record.overlay.as_mut().unwrap().state = OverlayState::Staged;
-        assert!(
-            create_checkpoint(&record, Some("unconfirmed"), CheckpointConsistency::Stopped)
-                .is_err()
-        );
+        assert!(create_checkpoint(&record, Some("unconfirmed")).is_err());
     }
 
-    fn stopped_record(root: &Path) -> RunRecord {
+    fn stopped_record(root: &Path) -> ExecutionRecord {
         let record = bare_record(root);
         let journal = root.join("preimages");
         pvisor_overlay_core::OverlayCore::new_with_exclusions_and_preimages(
@@ -500,26 +506,26 @@ mod tests {
         record
     }
 
-    fn bare_record(root: &Path) -> RunRecord {
+    fn bare_record(root: &Path) -> ExecutionRecord {
         let target = root.join("target");
         let upper = root.join("upper");
         fs::create_dir_all(&target).unwrap();
         fs::create_dir_all(&upper).unwrap();
-        RunRecord {
+        ExecutionRecord {
             execution_id: None,
             schema_version: 1,
             completion_protocol: None,
             live_control: None,
-            run_id: "run-source".into(),
-            parent_run_id: None,
-            task_id: None,
             session_id: "run-source".into(),
+            parent_session_id: None,
+            task_id: None,
+            owner_session_id: "run-source".into(),
             agent: "codex".into(),
             pid: 0,
             command: vec!["codex".into()],
             executor: None,
             executor_plan: None,
-            state: crate::RunRecordState::Completed,
+            state: crate::ExecutionRecordState::Completed,
             started_at_unix_ms: 1,
             finished_at_unix_ms: Some(2),
             storage: root.to_path_buf(),
@@ -553,8 +559,8 @@ mod tests {
                 state: OverlayState::Staged,
             }),
             overlay_lowers: vec![target],
-            lineage: Some(RunLineage {
-                parent_run_id: "parent".into(),
+            lineage: Some(SessionLineage {
+                parent_session_id: "parent".into(),
                 checkpoint_id: "parent-cp".into(),
             }),
             orchestration: Default::default(),
@@ -608,6 +614,42 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::generation(false)]
+    #[case::execution(true)]
+    fn checkpoint_rejects_stale_selection_before_publication(#[case] new_execution: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut selected = stopped_record(temp.path());
+        selected.execution_id = Some("e1".into());
+        selected.write().unwrap();
+        let mut current = selected.clone();
+        if new_execution {
+            current.execution_id = Some("e2".into());
+        } else {
+            current.overlay.as_mut().unwrap().generation += 1;
+        }
+        current.write().unwrap();
+        for result in [
+            SessionService::create_selected_workspace_checkpoint(
+                &ServiceContext::default(),
+                &selected,
+                None,
+            )
+            .map(|(checkpoint, _)| checkpoint),
+            create_logical_checkpoint(&selected, Some("stale")),
+        ] {
+            assert!(result.unwrap_err().to_string().contains("stale Session"));
+        }
+        assert!(!temp.path().join(CHECKPOINTS_DIR).exists());
+        let checkpoint = create_logical_checkpoint(&current, Some("fresh")).unwrap();
+        assert_eq!(checkpoint.checkpoint_id, "fresh");
+        assert_eq!(checkpoint.source_execution_id, current.execution_id);
+        assert_eq!(
+            checkpoint.workspace_generation,
+            current.overlay.unwrap().generation
+        );
+    }
+
     #[test]
     fn checkpoint_ids_cannot_escape_the_stage() {
         let temp = tempfile::tempdir().unwrap();
@@ -620,7 +662,7 @@ mod tests {
     fn missing_lease_does_not_make_an_unconfirmed_execution_stopped() {
         let temp = tempfile::tempdir().unwrap();
         let mut record = stopped_record(temp.path());
-        record.state = crate::RunRecordState::Running;
+        record.state = crate::ExecutionRecordState::Running;
         record.write().unwrap();
         assert!(
             create_logical_checkpoint(&record, None)
@@ -656,7 +698,7 @@ mod tests {
             fs::read(cp.upper_snapshot.join("file")).unwrap(),
             b"original"
         );
-        let reopened = RunRecord::read(temp.path()).unwrap();
+        let reopened = ExecutionRecord::read(temp.path()).unwrap();
         assert_eq!(checkpoint_branch_refs(&cp).unwrap(), 1);
         let context = ServiceContext::default();
         assert!(

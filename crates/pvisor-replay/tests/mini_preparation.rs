@@ -66,7 +66,7 @@ fn assert_prepared(steps: usize, selected: usize, actions: bool, string_args: bo
         max_steps: None,
         mode: ReplayMode::PrepareOnly,
         allow_stale_observations: false,
-        run_id: Some("mini-contract".into()),
+        playback_id: Some("mini-contract".into()),
         disable_thinking: false,
         boundary_user_prompt: None,
     }

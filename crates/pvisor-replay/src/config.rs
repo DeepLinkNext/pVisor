@@ -32,7 +32,8 @@ struct JsonRequest {
     #[serde(default)]
     disable_thinking: bool,
     boundary_user_prompt: Option<String>,
-    run_id: Option<String>,
+    #[serde(rename = "run_id")]
+    playback_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,7 +92,7 @@ impl ReplayConfiguration for ReplayToml {
             max_steps: replay.max_steps,
             mode,
             allow_stale_observations: replay.allow_stale_observations,
-            run_id: replay.run_id,
+            playback_id: replay.playback_id,
             disable_thinking: replay.disable_thinking,
             boundary_user_prompt: replay.boundary_user_prompt,
         })
@@ -130,7 +131,7 @@ impl ReplayRequest for PlaybackRequest {
             max_steps: request.max_steps,
             mode,
             allow_stale_observations: request.allow_stale_observations,
-            run_id: request.run_id,
+            playback_id: request.playback_id,
             disable_thinking: request.disable_thinking,
             boundary_user_prompt: request.boundary_user_prompt,
         })
@@ -328,7 +329,7 @@ mode = "off"
         assert_eq!(request.workspace, Path::new("/app"));
         assert_eq!(request.max_steps, Some(200));
         assert_eq!(request.session_id.as_deref(), Some("task-291-execution-1"));
-        assert_eq!(request.run_id.as_deref(), Some("sweeval"));
+        assert_eq!(request.playback_id.as_deref(), Some("sweeval"));
         assert_eq!(request.mode, ReplayMode::ReplayAndContinue);
         assert!(!request.disable_thinking);
     }

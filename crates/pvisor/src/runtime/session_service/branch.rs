@@ -1,9 +1,7 @@
 //! Workspace continuation retains files, not a live machine or its credentials.
-use super::{
-    ServiceContext, SessionService, check_selected_record, lock_selected_session, paths, policy,
-};
-use crate::runtime::{RunLineage, RunRecord, checkpoint};
-use crate::{LogicalCheckpoint, OverlayFsSettings, RunConfig};
+use super::{ServiceContext, SessionService, StageAccess, lock_selected_session, paths, policy};
+use crate::runtime::{ExecutionRecord, SessionLineage, checkpoint};
+use crate::{LogicalCheckpoint, OverlayFsSettings, SessionConfig};
 use anyhow::{Context, ensure};
 use pvisor_journal::api::{DurableFiles, Persistence};
 use std::path::{Path, PathBuf};
@@ -11,9 +9,9 @@ use std::path::{Path, PathBuf};
 /// A retained file branch. Source leases are released before launching a child.
 pub struct WorkspaceBranch {
     /// Inherited controls and independent staged overlay, without a command override.
-    pub config: RunConfig,
+    pub config: SessionConfig,
     /// Durable checkpoint pinned by the child's stage.
-    pub lineage: RunLineage,
+    pub lineage: SessionLineage,
     /// Boundary the child executor must preserve.
     pub parent_isolation: pvisor_core::IsolationKind,
 }
@@ -26,11 +24,15 @@ impl SessionService {
     /// A failed copy can leave a pinned partial stage; inspect it before removal.
     pub fn branch_workspace<T>(
         context: &ServiceContext<'_>,
-        selected: &RunRecord,
+        selected: &ExecutionRecord,
         checkpoint_id: Option<&str>,
         destination: Option<&Path>,
-        run_id: &str,
-        admit: impl FnOnce(&RunRecord, &RunConfig, &pvisor_core::FileAccessPolicy) -> anyhow::Result<T>,
+        session_id: &str,
+        admit: impl FnOnce(
+            &ExecutionRecord,
+            &SessionConfig,
+            &pvisor_core::FileAccessPolicy,
+        ) -> anyhow::Result<T>,
     ) -> anyhow::Result<(WorkspaceBranch, T)> {
         let session = lock_selected_session(context, selected)?;
         ensure!(
@@ -41,13 +43,10 @@ impl SessionService {
                 .is_none_or(|o| o.prepared_workspace.is_none())),
             "CAPABILITY_UNSUPPORTED: prepared workspace checkpoint fork is not supported; start a fresh Session with the selector"
         );
-        let (source, _lease) = selected.lock_current()?;
-        check_selected_record(selected, &source)?;
-        context.check(&source)?;
-        source.require_stopped()?;
+        let (source, _lease) = context.lock_stopped(selected, StageAccess::Mutate)?;
         let (mut config, required) = policy::workspace_config(&source)?;
         if required {
-            config.run.profile = pvisor_core::RunProfile::Safe;
+            config.task.profile = pvisor_core::ExecutionProfile::Safe;
         }
         let parent_isolation = source
             .executor
@@ -65,10 +64,13 @@ impl SessionService {
         let reservation = admit(&source, &config, access)?;
         let cp = match saved {
             Some(saved) => saved,
-            None => checkpoint::create_stopped_checkpoint_locked(&source, None)?,
+            None => checkpoint::create_checkpoint(&source, None)?,
         };
-        ensure!(cp.run_id == source.run_id, "foreign workspace checkpoint");
-        config.run.workspace = Some(directory(
+        ensure!(
+            cp.session_id == source.session_id,
+            "foreign workspace checkpoint"
+        );
+        config.task.workspace = Some(directory(
             source.workspace.as_deref().unwrap_or(&cp.target),
         )?);
         let lowers = cp
@@ -78,7 +80,7 @@ impl SessionService {
             .collect::<anyhow::Result<Vec<_>>>()?;
         let stage = match destination {
             Some(path) => paths::fork_stage_candidate(path)?,
-            None => paths::fork_stage_candidate(&paths::default_storage(&lowers, run_id)?)?,
+            None => paths::fork_stage_candidate(&paths::default_storage(&lowers, session_id)?)?,
         };
         ensure!(
             !paths::paths_overlap(&stage, &source.stage_dir())
@@ -118,7 +120,11 @@ impl SessionService {
     /// Seed a fresh VM with only the stopped project's files and preimages.
     /// The caller selects a fresh offline VM policy, not the parent's credentials.
     /// A failed copy can leave a pinned partial stage; inspect it before removal.
-    pub fn seed_project(parent: &Path, project: &Path, stage: &Path) -> anyhow::Result<RunLineage> {
+    pub fn seed_project(
+        parent: &Path,
+        project: &Path,
+        stage: &Path,
+    ) -> anyhow::Result<SessionLineage> {
         let parent = directory(parent)?;
         let project = directory(project)?;
         let stage = directory(stage)?;
@@ -128,9 +134,8 @@ impl SessionService {
                 && std::fs::read_dir(&stage)?.next().is_none(),
             "continuation requires an empty stage outside the source and project"
         );
-        let selected = crate::resolve_run(Some(&parent), &parent)?;
-        let (source, _lease) = selected.lock_current()?;
-        check_selected_record(&selected, &source)?;
+        let selected = crate::resolve_session(Some(&parent), &parent)?;
+        let (source, _leases) = ServiceContext::default().lock_checkpoint(&selected)?;
         let overlay = source
             .overlay
             .as_ref()
@@ -150,10 +155,7 @@ impl SessionService {
                 && pvisor_overlay_core::apply::load_apply_records(&parent)?.is_empty(),
             "expected an unapplied VM proposal for this project"
         );
-        materialize(
-            checkpoint::create_stopped_checkpoint_locked(&source, None)?,
-            &stage,
-        )
+        materialize(checkpoint::create_checkpoint(&source, None)?, &stage)
     }
 }
 
@@ -169,7 +171,7 @@ fn directory(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-fn materialize(cp: LogicalCheckpoint, stage: &Path) -> anyhow::Result<RunLineage> {
+fn materialize(cp: LogicalCheckpoint, stage: &Path) -> anyhow::Result<SessionLineage> {
     ensure!(
         !stage.try_exists()? || std::fs::read_dir(stage)?.next().is_none(),
         "child stage must be empty or absent: {}",
@@ -185,8 +187,8 @@ fn materialize(cp: LogicalCheckpoint, stage: &Path) -> anyhow::Result<RunLineage
                 stage.display()
             )
         })?;
-    Ok(RunLineage {
-        parent_run_id: cp.run_id,
+    Ok(SessionLineage {
+        parent_session_id: cp.session_id,
         checkpoint_id: cp.checkpoint_id,
     })
 }

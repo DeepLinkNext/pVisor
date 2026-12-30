@@ -1,6 +1,6 @@
 //! Operation contracts and external interaction definitions for pVisor, Gateway, OverlayFS, and OverlayNet.
 //!
-//! Operation requests, placements, outcomes, authorization policies, AgentCtl messages, and
+//! Operation requests, placements, outcomes, authorization policies, Session controls, and
 //! recorded events share this dependency-light crate. Execution, transport
 //! servers, and persistence remain owned by the runtime drivers.
 
@@ -21,14 +21,12 @@ pub mod node;
 pub mod operation;
 pub mod overlay;
 pub mod policy;
-pub mod protocol;
 pub mod session;
 mod time;
 
 pub use execution::*;
 pub use overlay::*;
 pub use policy::*;
-pub use protocol::*;
 pub use time::unix_now_ms;
 
 pub use network::{NetworkConfig, NetworkMode, NetworkPolicy};

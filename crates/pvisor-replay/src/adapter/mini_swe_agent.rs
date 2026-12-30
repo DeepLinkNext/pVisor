@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{RunContext, check_boundary, prepared_outcome, run_sdk_bridge};
+use super::{ReplayContext, check_boundary, prepared_outcome, run_sdk_bridge};
 use crate::api::{AgentKind, PlaybackRequest, ReplayMode};
 use crate::api::{ReplayError, ReplayErrorKind};
 use crate::error::ResultExt;
@@ -55,7 +55,7 @@ fn selected_prefix<'a>(
 
 pub(super) fn execute(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
     run_mini(plan, context, journal)
@@ -383,7 +383,7 @@ pub(super) fn validate_observations(
 
 fn run_mini(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
     // A prepare-only artifact must include every result of the selected batch.
@@ -455,7 +455,7 @@ mod tests {
             max_steps: None,
             mode,
             allow_stale_observations: false,
-            run_id: Some("mini-boundary".into()),
+            playback_id: Some("mini-boundary".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         };
@@ -477,7 +477,7 @@ mod tests {
         };
         let mut journal = Journal::open(&request.state_dir).unwrap();
         let before = fs::read(&journal.path).unwrap();
-        let context = RunContext {
+        let context = ReplayContext {
             request: &request,
             state_dir: &request.state_dir,
             output_dir: &request.output_dir,

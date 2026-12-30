@@ -1,7 +1,7 @@
 //! Revalidate persisted suspension evidence using Core alone. The files below
 //! are fake caller-owned storage, not the runtime's completion/outbox protocol.
 use pvisor_core::{
-    RunResult,
+    ExecutionResult,
     operation::{ExecutionSuspension, SnapshotRamStorage},
 };
 use serde_json::{Value, json};
@@ -30,9 +30,12 @@ struct Counts {
 }
 
 fn check(bytes: &[u8], expected: Expected, oracle: &Value, label: &str, counts: &mut Counts) {
-    let decoded = serde_json::from_slice::<RunResult>(bytes);
+    let decoded = serde_json::from_slice::<ExecutionResult>(bytes);
     if matches!(expected, Expected::DecodeRejected) {
-        assert!(decoded.is_err(), "{label}: malformed RunResult accepted");
+        assert!(
+            decoded.is_err(),
+            "{label}: malformed ExecutionResult accepted"
+        );
         counts.decode_rejected += 1;
         return;
     }
@@ -51,7 +54,10 @@ fn check(bytes: &[u8], expected: Expected, oracle: &Value, label: &str, counts: 
             // The oracle was authored as JSON, not by serializing Core objects
             // or calling the same validation routine to compute expectations.
             assert_eq!(serde_json::to_value(&receipt).unwrap(), oracle["value"]);
-            assert_eq!(result.run_id.as_str(), oracle["run_id"].as_str().unwrap());
+            assert_eq!(
+                result.session_id.as_str(),
+                oracle["run_id"].as_str().unwrap()
+            );
             assert_eq!(
                 result.execution_id.as_str(),
                 oracle["execution_id"].as_str().unwrap()
@@ -65,7 +71,7 @@ fn check(bytes: &[u8], expected: Expected, oracle: &Value, label: &str, counts: 
                 }
             );
             let restored = serde_json::to_vec(&result).unwrap();
-            let again: RunResult = serde_json::from_slice(&restored).unwrap();
+            let again: ExecutionResult = serde_json::from_slice(&restored).unwrap();
             assert_eq!(ExecutionSuspension::from_result(&again).unwrap(), receipt);
             counts.accepted += 1;
         }
@@ -326,7 +332,7 @@ fn seed_case(seed: u64, root: &Path, counts: &mut Counts) {
     // JSON delimiters. A proper prefix cannot be a complete outer object.
     for cut in 0..original.len() {
         assert!(
-            serde_json::from_slice::<RunResult>(&original[..cut]).is_err(),
+            serde_json::from_slice::<ExecutionResult>(&original[..cut]).is_err(),
             "seed={seed} cut={cut}: truncated result decoded"
         );
         counts.truncated_prefixes += 1;

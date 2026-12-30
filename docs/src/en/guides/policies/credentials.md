@@ -12,7 +12,7 @@ Fresh CLI launches project a small baseline environment. Credentials in readable
 
 `--safe` clears `run.pass_env` from the config file, so under `--safe` credentials can only be delivered with an explicit `--pass-env` on the command line. The variables actually projected are listed in the Environment and resources section of `status --review`.
 
-pVisor also injects runtime variables such as `PVISOR_RUN_ID` and `PVISOR_AGENTCTL_*`; when a network proxy is enabled it injects `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and their lowercase forms.
+pVisor also injects runtime variables such as `PVISOR_RUN_ID`; when a network proxy is enabled it injects `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and their lowercase forms.
 
 ## HOME and local credential files
 

@@ -134,7 +134,7 @@ fn check_batch_kill(selectors: &[&str], error: Option<&str>, expected: &[&str]) 
     for id in ["one", "two", "busy"] {
         let stage = fixture.root.path().join(id);
         std::fs::create_dir(&stage).unwrap();
-        let record: pvisor::RunRecord = serde_json::from_value(serde_json::json!({
+        let record: pvisor::ExecutionRecord = serde_json::from_value(serde_json::json!({
             "schema_version": 1, "run_id": id, "session_id": id,
             "execution_id": format!("{id}-exec"), "agent": "fixture",
             "pid": 0, "command": ["/bin/true"], "state": "completed",

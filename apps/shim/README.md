@@ -1,5 +1,7 @@
 # pvisor-shim
 
+Each containerd task binds its ID to `SessionLifecycle<SessionProcess>`. The shim retains native processes, VM resources and child exec entries until teardown.
+
 VM shape arithmetic covers the full parsed CPU quota/period and RAM annotation
 ranges without signed casts or overflowing additions. Planning tests retain
 explicit maximum-value regressions and compare generated resource combinations

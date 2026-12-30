@@ -3,7 +3,7 @@ use clap::{Args, ValueEnum};
 use pvisor::session_service::StageLaunch;
 use pvisor::{
     ContainerMount, ContainerNetwork, ContainerPlatform, FilesystemMode, GatewayMode,
-    OverlayNetMode, OverlayNetPolicy, RunExecutorKind, RunStdio,
+    OverlayNetMode, OverlayNetPolicy, TaskExecutorKind, TaskStdio,
 };
 use pvisor_core::gateway::{CaptureLevel, ModelRoute};
 use pvisor_core::network::{NetworkAccessRule, NetworkBandwidthLimit};
@@ -104,7 +104,7 @@ pub(crate) struct ForegroundOptions {
     /// Workload deadline for --workspace-stage, @host or @root (e.g. 500ms, 30s, 5m; bare numbers are ms).
     #[arg(long, value_name = "DURATION")]
     timeout: Option<DurationMs>,
-    /// Write RunResult JSON directly to a new host file outside task storage; not staged, never overwritten (--workspace-stage, @host or @root).
+    /// Write ExecutionResult JSON directly to a new host file outside task storage; not staged, never overwritten (--workspace-stage, @host or @root).
     #[arg(long, value_name = "FILE")]
     result_file: Option<PathBuf>,
     /// Skip personal Agent files and presets on @host. Already the default on @root.
@@ -113,7 +113,7 @@ pub(crate) struct ForegroundOptions {
 }
 
 impl ForegroundOptions {
-    pub(crate) fn apply(self, mut run: RunArgs) -> RunArgs {
+    pub(crate) fn apply(self, mut run: TaskArgs) -> TaskArgs {
         run.run.timeout = self.timeout;
         run.result_file = self.result_file;
         run.no_agent_defaults |= self.no_agent_defaults;
@@ -134,7 +134,7 @@ impl ForegroundOptions {
 
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct RunArgs {
+pub(crate) struct TaskArgs {
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) container_launch: Option<ContainerLaunch>,
@@ -144,10 +144,10 @@ pub(crate) struct RunArgs {
     #[arg(skip)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_from: Option<PathBuf>,
-    /// Prepared JSON RunSpec for delegated execution; requires --result-file and the host executor.
+    /// Prepared JSON task specification for delegated execution. Requires --result-file and the host executor.
     #[arg(long, value_name = "FILE")]
     pub(super) spec: Option<PathBuf>,
-    /// TOML RunConfig layered beneath explicit CLI values; replaces personal Agent defaults.
+    /// TOML task configuration. Explicit CLI values take precedence over the file, which replaces personal Agent defaults.
     #[arg(long, value_name = "FILE")]
     pub(super) config: Option<PathBuf>,
 
@@ -155,7 +155,7 @@ pub(crate) struct RunArgs {
     #[arg(long)]
     pub(super) no_agent_defaults: bool,
 
-    /// Write RunResult JSON directly to a new host file outside task storage; not staged, never overwritten. Required with --spec.
+    /// Write ExecutionResult JSON directly to a new host file outside task storage; not staged, never overwritten. Required with --spec.
     #[arg(long, value_name = "FILE")]
     pub(super) result_file: Option<PathBuf>,
 
@@ -164,7 +164,7 @@ pub(crate) struct RunArgs {
     pub(super) stage: Option<PathBuf>,
 
     #[command(flatten, next_help_heading = "Task options")]
-    pub(super) run: RunOverrides,
+    pub(super) run: TaskOverrides,
     #[command(flatten, next_help_heading = "Container executor options")]
     pub(super) container: ContainerOverrides,
     #[command(flatten, next_help_heading = "VM executor options")]
@@ -183,7 +183,7 @@ pub(crate) struct RunArgs {
     pub(super) command: Vec<String>,
 }
 
-impl RunArgs {
+impl TaskArgs {
     pub(crate) fn host_root(
         launch: StageLaunch,
         command: Vec<String>,
@@ -197,9 +197,9 @@ impl RunArgs {
             stage_launch: Some(launch),
             no_agent_defaults: true,
             stage,
-            run: RunOverrides {
+            run: TaskOverrides {
                 name,
-                executor: Some(RunExecutorKind::Vm),
+                executor: Some(TaskExecutorKind::Vm),
                 memory: Some(ByteSize(u64::from(memory_mib) * 1024 * 1024)),
                 cpu: Some(u16::from(cpus)),
                 ..Default::default()
@@ -219,8 +219,8 @@ impl RunArgs {
 
     pub(crate) fn image_workspace(image: String, command: Vec<String>, stage: PathBuf) -> Self {
         let mut args = Self::safe_host(command, None, false);
-        args.run.executor = Some(RunExecutorKind::Vm);
-        args.run.stdio = Some(RunStdio::Capture);
+        args.run.executor = Some(TaskExecutorKind::Vm);
+        args.run.stdio = Some(TaskStdio::Capture);
         args.no_agent_defaults = true;
         args.stage = Some(stage);
         args.vm.rootfs = Some(format!("image={image}"));
@@ -230,10 +230,10 @@ impl RunArgs {
     pub(crate) fn safe_host(command: Vec<String>, name: Option<String>, interactive: bool) -> Self {
         Self {
             command,
-            run: RunOverrides {
-                executor: Some(RunExecutorKind::Host),
+            run: TaskOverrides {
+                executor: Some(TaskExecutorKind::Host),
                 safe: true,
-                stdio: interactive.then_some(RunStdio::Inherit),
+                stdio: interactive.then_some(TaskStdio::Inherit),
                 name,
                 ..Default::default()
             },
@@ -259,7 +259,7 @@ impl RunArgs {
     pub(crate) fn noninteractive_host(&self) -> bool {
         self.stage_launch.is_none()
             && self.container_launch.is_some()
-            && self.run.stdio != Some(RunStdio::Inherit)
+            && self.run.stdio != Some(TaskStdio::Inherit)
     }
 
     pub(crate) fn inherits_terminal_input(&self) -> anyhow::Result<bool> {
@@ -271,7 +271,7 @@ impl RunArgs {
             }));
         };
         let spec = super::config::load_spec(path)?;
-        let pvisor_core::RunInvocation::Process(process) = &spec.invocation;
+        let pvisor_core::Invocation::Process(process) = &spec.invocation;
         Ok(process.stdin == pvisor_core::StdioMode::Inherit)
     }
 
@@ -290,7 +290,7 @@ impl RunArgs {
             .find_subcommand(name)
             .ok_or_else(|| anyhow::anyhow!("missing spawn command"))?;
         // Check the parser's explicit inputs, including aliases and explicit false values.
-        // New execution options must not silently become valid for a prepared RunSpec.
+        // New execution options must not silently become valid for a prepared SessionSpec.
         for arg in command.get_arguments() {
             let id = arg.get_id().as_str();
             if matches.value_source(id) != Some(clap::parser::ValueSource::CommandLine) {
@@ -298,7 +298,7 @@ impl RunArgs {
             }
             match id {
                 "spec" | "result_file" | "stage" => {}
-                "executor" if self.run.executor == Some(RunExecutorKind::Host) => {}
+                "executor" if self.run.executor == Some(TaskExecutorKind::Host) => {}
                 "config" => anyhow::bail!("--spec and --config are mutually exclusive"),
                 "command" => anyhow::bail!("a command cannot be combined with a JSON --spec"),
                 _ => anyhow::bail!(
@@ -325,7 +325,7 @@ impl RunArgs {
 
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RunOverrides {
+pub(super) struct TaskOverrides {
     /// Require sandbox isolation and apply Agent-aware network/file presets; explicit CLI overrides win. Does not select an executor.
     #[arg(long)]
     pub(super) safe: bool,
@@ -333,7 +333,7 @@ pub(super) struct RunOverrides {
     #[arg(long)]
     pub(super) name: Option<String>,
     #[arg(long, value_parser = super::values::run_executor_kind(), help = EXECUTOR_HELP)]
-    pub(super) executor: Option<RunExecutorKind>,
+    pub(super) executor: Option<TaskExecutorKind>,
     /// Filesystem access policy; independent from OverlayNet and OverlayFS staging.
     #[arg(long, value_parser = super::values::filesystem_mode())]
     pub(super) filesystem: Option<FilesystemMode>,
@@ -342,7 +342,7 @@ pub(super) struct RunOverrides {
     pub(super) timeout: Option<DurationMs>,
     /// Agent stdio: `inherit` keeps the terminal, `capture` saves output in the task record.
     #[arg(long, value_parser = super::values::run_stdio())]
-    pub(super) stdio: Option<RunStdio>,
+    pub(super) stdio: Option<TaskStdio>,
     /// Fail before execution unless every requested capability has a non-bypassable boundary.
     #[arg(long)]
     pub(super) strict: bool,
@@ -872,6 +872,92 @@ mod tests {
     }
 
     #[test]
+    fn spawn_options_are_consumed_before_the_workload() {
+        let cases: &[&[&str]] = &[
+            &["--config", "config.toml"],
+            &["--spec", "run-spec.json"],
+            &["--no-agent-defaults"],
+            &["--result-file", "result.json"],
+            &["--stage", "runs/task"],
+            &["--stage", "drop"],
+            &["--stage", "drop:/tmp/task"],
+            &["--name", "smoke"],
+            &["--executor", "host"],
+            &["--executor", "container"],
+            &["--executor", "vm"],
+            &["--vm"],
+            &["--rootfs", "host"],
+            &["--rootfs", "/tmp/rootfs"],
+            &["--rootfs", "image=/tmp/image"],
+            &["--image-store", "/tmp/images"],
+            &["--vm-library-dir", "/tmp/libkrunfw"],
+            &["--memory", "256MiB"],
+            &["--mem", "256MiB"],
+            &["--cpu", "2"],
+            &["--strict"],
+            &["--safe"],
+            &["--timeout", "1s"],
+            &["--stdio", "capture"],
+            &["--pass-env", "PATH"],
+            &["--clear-pass-env"],
+            &["--max-processes", "8"],
+            &["--max-cpu-time", "5s"],
+            &["--max-open-files", "32"],
+            &["--max-file-size", "1MiB"],
+            &["--overlayfs-max-size", "2GiB"],
+            &["--container-runtime", "runc"],
+            &["--container-image", "alpine:latest"],
+            &["--container-rootfs", "/tmp/rootfs"],
+            &["--container-platform", "linux/amd64"],
+            &["--container-network", "none"],
+            &["--container-workdir", "/workspace"],
+            &["--container-user", "1000:1000"],
+            &["--container-read-only-rootfs"],
+            &["--container-mount", "source=\"/tmp\",target=\"/workspace\""],
+            &["--mount", "/tmp/lower:read"],
+            &["--access", "**/.ssh:deny"],
+            &["--overlaynet", "proxy"],
+            &["--overlaynet", "auto"],
+            &["--overlaynet"],
+            &["--overlaynet-listen", "127.0.0.1:18080"],
+            &["--overlaynet-allow", "example.com:443"],
+            &["--overlaynet-deny", "10.0.0.0/8"],
+            &["--overlaynet-limit", "example.com=1mbps"],
+            &["--overlaynet-deny-all"],
+            &["--gateway-mode", "capture"],
+            &["--gateway-admin-listen", "127.0.0.1:19090"],
+            &["--gateway-level", "full"],
+            &["--gateway-session-header", "X-Session-ID"],
+            &["--gateway-debug"],
+            &[
+                "--gateway-route",
+                "name=\"default\",upstream=\"https://example.com\"",
+            ],
+            &["--record-destination", "/tmp/events.jsonl"],
+        ];
+        for &options in cases {
+            let args = ["pvisor", "spawn"]
+                .into_iter()
+                .chain(options.iter().copied());
+            let help = Cli::try_parse_from(args.clone().chain(["--help"])).unwrap_err();
+            assert_eq!(
+                help.kind(),
+                clap::error::ErrorKind::DisplayHelp,
+                "{options:?}: {help}"
+            );
+            let parsed =
+                Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{options:?}: {error}"));
+            let crate::cli::Command::Spawn(task) = parsed.command else {
+                panic!("expected spawn for {options:?}");
+            };
+            assert!(
+                task.command.is_empty(),
+                "{options:?} became workload arguments"
+            );
+        }
+    }
+
+    #[test]
     fn prepared_spec_accepts_only_host_storage_and_result_options() {
         use clap::{CommandFactory, FromArgMatches};
         for options in [
@@ -898,30 +984,6 @@ mod tests {
             };
             run.validate_spec_options(&command, &matches).unwrap();
         }
-    }
-    #[test]
-    fn companions_reusing_run_args_preserve_guest_boundary() {
-        use clap::Parser;
-        #[derive(clap::Parser)]
-        struct Companion {
-            #[command(subcommand)]
-            action: Action,
-        }
-        #[derive(clap::Subcommand)]
-        enum Action {
-            Spawn(Box<RunArgs>),
-        }
-        let parsed = Companion::try_parse_from([
-            "companion",
-            "spawn",
-            "--",
-            "echo",
-            "--feature",
-            "guest-only",
-        ])
-        .unwrap();
-        let Action::Spawn(args) = parsed.action;
-        assert_eq!(args.command, ["echo", "--feature", "guest-only"]);
     }
 
     #[test]

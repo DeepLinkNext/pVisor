@@ -1,7 +1,7 @@
 # pVisor 命令模型
 
-在 Unix 上，`pvisor run IMAGE` 创建使用独立 VM 的容器型 Session，`pvisor spawn` 创建任务型 Session。`status`、`kill --session`、`inspect --files`、`fork`、`apply`、`drop` 直接操作 Session，`replay` 从已有轨迹创建 Session。Docker 资源查找失败不回退到任务。Session、Run 与 Execution 的关系见[执行模型](../design/execution-model.md)。
-内部仍用 Run 记录保存 Session，配置类型仍是 `RunConfig`；配置文件必须显式传入，
+在 Unix 上，`pvisor run IMAGE` 创建使用独立 VM 的容器型 Session，`pvisor spawn` 创建任务型 Session。`status`、`kill --session`、`inspect --files`、`fork`、`apply`、`drop` 直接操作 Session，`replay` 从已有轨迹创建 Session。Docker 资源查找失败不回退到任务。Session 与 Execution 的关系见[执行模型](../design/execution-model.md)。
+`SessionConfig.task` 对应 TOML 的 `[run]` 表。配置文件必须显式传入，
 不会被当作隐式项目策略。
 
 ## 使用 `spawn` 启动
@@ -28,9 +28,9 @@ Run Bundle 中分别记录实际 capability 与限制。
 | Network | `--overlaynet-deny-all`、`--overlaynet-allow`、`--overlaynet-limit` | 请求 deny、allowlist 或限速策略 |
 | Gateway | `--gateway-mode`、`--gateway-route`、`--gateway-level` | 配置路由，并按需捕获模型流量 |
 | Limits | `--timeout`、`--memory`、`--max-processes`、`--max-open-files` | 在 Provider 支持时限制 Execution |
-| Configuration | `--config`、`--spec`、`--name`、`--pass-env` | 提供 RunConfig 或准备好的 RunSpec、身份和显式环境变量 |
+| Configuration | `--config`、`--spec`、`--name`、`--pass-env` | 提供 SessionConfig 或准备好的 SessionSpec、身份和显式环境变量 |
 
-Provider 选择不会改变 Run 契约，只会改变各 capability 维度的 enforcement 机制；最终
+Provider 选择不会改变 Session 契约，只会改变各 capability 维度的 enforcement 机制；最终
 Evidence 会分维度记录。
 
 ## 查看并决定
@@ -61,18 +61,17 @@ pvisor checkpoint list last --json
 pvisor fork last --state workspace --stage ./stage/branch -- codex
 ```
 
-嵌入式调用方可使用协作式 AgentCtl 协议，让参与的 session
-先进入 quiesce，再保存检查点。
+创建工作区检查点前，须先停止暂存任务。
 
 ## 配置优先级
 
-`--config` 加载 TOML `RunConfig`，替代个人 Agent 默认配置。`--` 后的命令替换
-`run.command`。CLI 先确定实际程序、执行器和 Gateway 路由，再直接向 `RunConfig`
+`--config` 加载 TOML `SessionConfig`，替代个人 Agent 默认配置。`--` 后的命令替换
+`run.command`。CLI 先确定实际程序、执行器和 Gateway 路由，再直接向 `SessionConfig`
 应用安全预设。显式 CLI 选项优先于预设和文件默认值。文件规则默认追加，除非显式清空。
 只有 `--executor` 或其 VM 简写 `--vm` 可以覆盖 `run.executor`（默认 `host`）。
 镜像、rootfs 和资源选项只配置已选定的执行器。
 
-`--spec` 接受准备好的 JSON `RunSpec`，不参与配置合并。必须指定 `--result-file`，
+`--spec` 接受准备好的 JSON `SessionSpec`，不参与配置合并。必须指定 `--result-file`，
 另可指定 `--stage` 和 `--executor host`。
 
 公共工作流保持简单：启动 Session，检查 Evidence，然后明确决定 staged effect 的去向。Provider
@@ -94,7 +93,7 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 
 `status --review` 是快捷形式；`review` 是详细审查入口。Session 操作直接使用顶层命令，没有 `session` 命令层。
 
-原生执行状态捕获、恢复和存储管理使用 Session 命令，能力由实际 VM profile 决定。未知命令名在解析阶段失败。CLI 拒绝 `pvisor ctrl`、`pvisor ctrl --help` 和 `pvisor help ctrl`。要运行名为 `ctrl` 的工作负载，请使用 `pvisor spawn -- ctrl`。
+原生执行状态捕获、恢复和存储管理使用 Session 命令，能力由实际 VM profile 决定。解析器会在创建 Session 或启动工作负载之前拒绝未知命令。
 
 ```bash
 pvisor daemon --help
@@ -116,10 +115,7 @@ Live VM flags 仍是子命令局部选项；pause/offload 互斥，`--vm-ram-fil
 要求 offload。活 resume 继续同一 Execution；已停止 Session 的 resume 恢复封存
 检查点。见 [CLI 参考](../reference/cli.md#vm-instance-control)。
 
-嵌入调用方通过 `RunHandle::execution()` 查询状态和请求取消，通过 `RunHandle` 创建 checkpoint 和订阅 Event。
-Execution 生命周期由 Session 管理；Guest AgentCtl 保留工作负载协作职责，
-与 Host 权限隔离。协议兼容、取消与升级限制见
-[Host 与 Guest AgentCtl](architecture.md#host-agentctl)。
+嵌入调用方通过 `ExecutionHandle::execution()` 查询状态或请求取消，通过 `ExecutionHandle` 等待完成并订阅事件。协议版本、取消和升级限制见 [Session 控制](architecture.md#session-control)。
 具体执行与终态处理见[核心架构](architecture.md)，记录与失败语义见 [Operation 与 Event](operations-events.md)。
 
 
@@ -136,7 +132,7 @@ Execution 生命周期由 Session 管理；Guest AgentCtl 保留工作负载协�
 并启动 `host/owner.rs` 中的 owner。`host/process.rs` 管理进程树与终端交接；
 `host/executable.rs` 校验可执行文件身份，在 macOS 上由 `host/macho.rs`
 核对已加载与磁盘上的 Mach-O UUID。`runtime/host_transport.rs` 共享私有路径、
-有界换行 JSON 与 peer 校验。实例控制使用 `pvisor-instance-control-3`，
+有界换行 JSON 与 peer 校验。实例控制使用 `pvisor-instance-control-4`，
 独立于调用方二进制摘要。只有 `spawn`、`fork`、`resume` 用于启动同一二进制的 owner；
 其他命令直接执行或向 owner
 发送实例协议命令。

@@ -3,10 +3,10 @@ use super::DEFAULT_STORAGE;
 use anyhow::Context;
 use clap::Args;
 use pvisor::session_service::{
-    ApplyCommandRemaining, ApplyCommandRequest, ApplyCommandResponse, SessionSelection,
-    SessionService,
+    ApplyCommandRemaining, ApplyCommandRequest, ApplyCommandResponse, ServiceContext,
+    SessionSelection, SessionService,
 };
-use pvisor::{ApplySelection, RunRecord};
+use pvisor::{ApplySelection, ExecutionRecord};
 use pvisor_core::overlay::ChangeEntryType;
 use pvisor_overlay_core::apply::CompiledApplySelection;
 use std::collections::HashSet;
@@ -22,6 +22,9 @@ pub(crate) struct ApplyArgs {
     #[arg(skip)]
     #[serde(skip)]
     container: Option<super::stage_source::ContainerHint>,
+    #[arg(skip)]
+    #[serde(skip)]
+    target: Option<pvisor_core::host_protocol::SessionTarget>,
     /// Container name/ID, task ID, stage directory or workspace selector; internal stage paths are refused.
     #[arg(value_name = "SOURCE")]
     pub selector: PathBuf,
@@ -147,7 +150,10 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
             args.mount.as_deref(),
             super::stage_source::MountHint::Select,
         )?;
-        args.selector = source.path.context("apply source is required")?;
+        args.selector = source
+            .apply_selector
+            .unwrap_or_else(|| source.record.stage_dir());
+        args.target = Some((&source.record).into());
         args.container = source.container;
         args.mount = None;
         if picker {
@@ -189,15 +195,21 @@ pub(crate) fn render_error(json: bool, dry_run: bool, message: &str) {
     }
 }
 
+impl ApplyArgs {
+    fn context(&self) -> ServiceContext<'_> {
+        ServiceContext {
+            expected_target: self.target.as_ref(),
+            ..Default::default()
+        }
+    }
+}
+
 fn request(
     args: &ApplyArgs,
     dry_run: bool,
     expected_plan: Option<String>,
 ) -> anyhow::Result<ApplyCommandResponse> {
-    SessionService::apply_command(
-        &Default::default(),
-        apply_request(args, dry_run, expected_plan),
-    )
+    SessionService::apply_command(&args.context(), apply_request(args, dry_run, expected_plan))
 }
 
 fn apply_request(
@@ -256,7 +268,7 @@ fn preview_diff(
     let mut text = String::new();
     let mut summary = DiffSummary::default();
     let response = SessionService::observe_apply_preview(
-        &Default::default(),
+        &args.context(),
         apply_request(args, true, expected_plan),
         |record, preview| collect_diff(record, preview, &mut text, &mut summary),
     )?;
@@ -786,7 +798,7 @@ fn interactive(args: &mut ApplyArgs) -> anyhow::Result<i32> {
 }
 
 fn collect_diff(
-    record: &RunRecord,
+    record: &ExecutionRecord,
     response: &ApplyCommandResponse,
     text: &mut String,
     summary: &mut DiffSummary,

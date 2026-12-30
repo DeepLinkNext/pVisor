@@ -84,13 +84,13 @@ fn interrupted_sdk_replay_blocks_uncertain_effect_with_fresh_output_root() {
         max_steps: Some(1),
         mode: ReplayMode::ReplayOnly,
         allow_stale_observations: false,
-        run_id: Some("same-run".into()),
+        playback_id: Some("same-run".into()),
         disable_thinking: false,
         boundary_user_prompt: None,
     };
     let mut preparation = request.clone();
     preparation.mode = ReplayMode::PrepareOnly;
-    preparation.run_id = Some("prepare-only".into());
+    preparation.playback_id = Some("prepare-only".into());
     assert_eq!(PlaybackRequest::execute(preparation).unwrap().exit_code, 0);
     assert!(!marker.exists());
     let first = PlaybackRequest::execute(request.clone()).unwrap();

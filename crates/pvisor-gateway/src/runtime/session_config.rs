@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 
 use crate::config::ProxyConfig;
 use crate::runtime::private_fs::{ensure_private_dir, write_private_file};
-use crate::runtime::run_env::ensure_private_capture_dir;
+use crate::runtime::session_env::ensure_private_capture_dir;
 
 pub const SESSION_PROXY_FILENAME: &str = "proxy.toml";
 pub const LEGACY_SESSION_PROXY_FILENAME: &str = "proxy.yaml";
@@ -22,7 +22,7 @@ pub fn session_proxy_config_path(storage: &Path, session_id: &str) -> PathBuf {
 }
 
 /// Parse source config and write canonical TOML into the session snapshot (used by `capture run`).
-pub fn snapshot_run_proxy_config(
+pub fn snapshot_session_proxy_config(
     storage: &Path,
     session_id: &str,
     source: &Path,
@@ -90,7 +90,7 @@ upstream = "http://127.0.0.1:1"
 "#,
             )
             .unwrap();
-        let dest = snapshot_run_proxy_config(storage, "sess-a", &src).unwrap();
+        let dest = snapshot_session_proxy_config(storage, "sess-a", &src).unwrap();
         assert!(dest.ends_with("proxy.toml"));
         let cfg = load_session_proxy_config(storage, "sess-a").unwrap();
         assert_eq!(cfg.agent_id, "snap-agent");

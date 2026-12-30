@@ -11,7 +11,7 @@ pub(crate) fn container_argument<'a>(name: &'a str, id: &'a str) -> &'a str {
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
         && !present(Path::new(name)).unwrap_or(true)
         && matches!(
-            pvisor::lookup_run_id(Path::new(name), Path::new(super::DEFAULT_STORAGE)),
+            pvisor::lookup_session_id(Path::new(name), Path::new(super::DEFAULT_STORAGE)),
             Ok(None)
         )
     {
@@ -28,8 +28,19 @@ pub(crate) enum MountHint<'a> {
 }
 
 pub(crate) struct Source {
-    pub path: Option<PathBuf>,
+    pub record: pvisor::ExecutionRecord,
+    pub apply_selector: Option<PathBuf>,
     pub container: Option<ContainerHint>,
+}
+
+impl Source {
+    fn selector(selector: Option<PathBuf>, storage: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            record: pvisor::resolve_session(selector.as_deref(), storage)?,
+            apply_selector: selector,
+            container: None,
+        })
+    }
 }
 
 /// Presentation only; never reopen an admitted stage with these arguments.
@@ -53,18 +64,12 @@ pub(crate) fn resolve(
 ) -> anyhow::Result<Source> {
     let Some(selector) = selector else {
         ensure!(mount.is_none(), "--mount requires a container name/id");
-        return Ok(Source {
-            path: None,
-            container: None,
-        });
+        return Source::selector(None, storage);
     };
     if mount.is_none()
         && let Some(source) = session_source(selector, storage)?
     {
-        return Ok(Source {
-            path: Some(source),
-            container: None,
-        });
+        return Ok(source);
     }
     let name = selector
         .to_str()
@@ -103,7 +108,8 @@ pub(crate) fn resolve(
         argument.push_str(&crate::terminal::shell::quote_path(target));
     }
     Ok(Source {
-        path: Some(stage),
+        record: pvisor::ExecutionRecord::read(&stage)?,
+        apply_selector: None,
         container: (!argument.chars().any(char::is_control)).then_some(ContainerHint {
             argument,
             mounted: mount.is_some(),
@@ -113,7 +119,7 @@ pub(crate) fn resolve(
 
 /// Only a confirmed miss permits container selection. Preserve path components
 /// for apply's separate checks on internal stage paths and symlink aliases.
-pub(crate) fn session_source(selector: &Path, storage: &Path) -> anyhow::Result<Option<PathBuf>> {
+pub(crate) fn session_source(selector: &Path, storage: &Path) -> anyhow::Result<Option<Source>> {
     if selector == Path::new("last") {
         if let Some(container) = Store::find_existing_container("last")? {
             anyhow::bail!(
@@ -121,10 +127,10 @@ pub(crate) fn session_source(selector: &Path, storage: &Path) -> anyhow::Result<
                 container.id()
             );
         }
-        return Ok(Some(selector.to_owned()));
+        return Source::selector(Some(selector.to_owned()), storage).map(Some);
     }
     if selector.file_name() != Some(selector.as_os_str()) {
-        return Ok(Some(selector.to_owned()));
+        return Source::selector(Some(selector.to_owned()), storage).map(Some);
     }
     if present(selector)? {
         if let Some(name) = selector.to_str()
@@ -140,32 +146,36 @@ pub(crate) fn session_source(selector: &Path, storage: &Path) -> anyhow::Result<
                 container.id()
             );
         }
-        return Ok(Some(Path::new(".").join(selector)));
+        return Source::selector(Some(Path::new(".").join(selector)), storage).map(Some);
     }
-    let Some(record) = pvisor::lookup_run_id(selector, storage)? else {
+    let Some(record) = pvisor::lookup_session_id(selector, storage)? else {
         return Ok(None);
     };
     let stage = record.stage_dir();
-    if let Some(container) = Store::find_existing_container(&record.run_id)
+    if let Some(container) = Store::find_existing_container(&record.session_id)
         .with_context(|| format!("cannot rule out a container match; use {}", stage.display()))?
     {
         let same_task = matches!(&container, Container::Staged(binding)
-            if container.id() == record.run_id && binding.record()?.stage_dir() == stage);
+            if container.id() == record.session_id && binding.record()?.stage_dir() == stage);
         if !same_task {
-            let hint = if container.id() == record.run_id {
+            let hint = if container.id() == record.session_id {
                 "a unique container ID prefix"
             } else {
                 "the full container ID"
             };
             anyhow::bail!(
                 "ambiguous stage selector {}: use {} for the native task or {hint} for container {}",
-                record.run_id,
+                record.session_id,
                 stage.display(),
                 container.id()
             );
         }
     }
-    Ok(Some(stage))
+    Ok(Some(Source {
+        record,
+        apply_selector: None,
+        container: None,
+    }))
 }
 
 fn present(path: &Path) -> std::io::Result<bool> {

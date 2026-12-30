@@ -19,7 +19,7 @@ Start with a simple task, add limits, staging, VM, container and networking, the
 | Native OCI containers | F01–F04 |
 | Proxy configuration or network denial | G01–G07 |
 | Gateway or trajectory recording | H01–H02 |
-| Configuration files or RunSpec | I01–I03 |
+| Configuration files or SessionSpec | I01–I03 |
 | Combine capabilities | J01–J03 |
 | Review, selective apply, fork or terminate | K01–K04 |
 | Prepare trajectory replay | M01 |
@@ -683,12 +683,12 @@ Execution and assertions: [Scrut S-DOC-042](https://github.com/DeepLinkNext/pVis
 
 ## I. Specs and control plane
 
-Use these for automation/control planes or file-based RunSpec handoff. I01 uses TOML, I02 JSON delegation and I03 an extensionless file.
+Use these for automation/control planes or file-based SessionSpec handoff. I01 uses TOML, I02 JSON delegation and I03 an extensionless file.
 
 ### S-DOC-043: I01 TOML config
 
 
-Suggested use: Execute TOML/JSON configuration or RunSpec through a control plane.
+Suggested use: Execute TOML/JSON configuration or SessionSpec through a control plane.
 
 **Semantics**: Command comes from the file without repeating it on CLI; Run completes normally.
 
@@ -698,16 +698,16 @@ Suggested use: Execute TOML/JSON configuration or RunSpec through a control plan
 
 Execution and assertions: [Scrut S-DOC-043](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/config/S-DOC-043.md).
 
-### S-DOC-044: I02 JSON RunSpec
+### S-DOC-044: I02 JSON SessionSpec
 
 
-Suggested use: Execute TOML/JSON configuration or RunSpec through a control plane.
+Suggested use: Execute TOML/JSON configuration or SessionSpec through a control plane.
 
 Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
 **Semantics**: Name is case-i02 and run-result.json is nonempty. Delegation currently supports host only and does not apply ordinary task rootless safe profiles; this is not an isolation-mode example.
 
-**Rationale**: Execute prepared JSON RunSpec and atomically write its result. Manually supply run_id, agent and process invocation; fixtures use /bin/true named case-i02.
+**Rationale**: Execute prepared JSON SessionSpec and atomically write its result. Manually supply run_id, agent and process invocation; fixtures use /bin/true named case-i02.
 
 **Violation example**: Omit the result or misrepresent delegation as an isolated ordinary task.
 
@@ -716,7 +716,7 @@ Execution and assertions: [Scrut S-DOC-044](https://github.com/DeepLinkNext/pVis
 ### S-DOC-045: I03 Extensionless spec
 
 
-Suggested use: Execute TOML/JSON configuration or RunSpec through a control plane.
+Suggested use: Execute TOML/JSON configuration or SessionSpec through a control plane.
 
 **Semantics**: --config reads TOML and completes without a .toml suffix.
 

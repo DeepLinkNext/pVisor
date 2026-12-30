@@ -734,7 +734,7 @@ charter and conduct reporting channel are not yet established.
 
 **Requirements**
 
-- Automatically generate field tables from RunConfig serde definitions.
+- Automatically generate field tables from SessionConfig serde definitions.
 - Include TOML path, type, default, CLI option, scalar/list merge behavior.
 - Identify values not honored on some CLI paths, such as `run.inherit_env`.
 

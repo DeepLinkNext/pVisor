@@ -15,7 +15,7 @@ pub const SESSION_STATE: &str = "session.state";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureMode {
-    Run,
+    Session,
     Serve,
     Daemon,
 }
@@ -23,7 +23,7 @@ pub enum CaptureMode {
 impl CaptureMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Run => "capture.run",
+            Self::Session => "capture.session",
             Self::Serve => "capture.serve",
             Self::Daemon => "capture.daemon",
         }

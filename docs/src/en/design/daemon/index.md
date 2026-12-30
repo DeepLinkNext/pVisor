@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | Caller | Workload, authorized image, input versions, retries and business effects | Assuming a timeout proves no execution occurred |
 | Daemon | Local admission, ownership, intentions, runtime reconciliation, TTL, authenticated endpoints | Cross-host scheduling or training transactions |
-| Native supervisor | Embedded pVisor/VM, RunHandle, vCPU controls, cgroup identity and guest protocol adaptation | Stage/apply/checkpoint API or automatic node sharing |
+| Native supervisor | Embedded pVisor/VM, ExecutionHandle, vCPU controls, cgroup identity and guest protocol adaptation | Stage/apply/checkpoint API or automatic node sharing |
 | Authorized image | Pin userspace for both SDKs | Replacing lifecycle API authorization |
 | `pvisor-guest` | Shared PID 1, process launch/reaping, file and control protocol | Host HTTP authentication or SDK wire adapters |
 | Native pVisor | VM execution embedded by supervisors; public Session workflow remains separate | Automatic exposure of stage/checkpoint APIs |
@@ -18,7 +18,7 @@
 | Daemon pool component | Optional detached pool enabled by `start --sandbox-server --memory-pool` | Pool-process/host-reboot recovery; node acquire/release |
 | Rust CacheClient / `pvisor daemon start --cache-server` | OCI preparation/publication/reads and cache serving | Sandbox lifecycle |
 
-The Runtime trait has one implementation: VM-only NativeRuntime. Detached supervisors embed `pvisor::PVisor` with only VmExecutor and retain RunHandles across daemon restart. Execution starts through `SessionService`; in-process `Execution` handles live status/pause/resume/termination, while supervisors separately verify ownership, readiness and confirmed deletion. No host/OCI/pull fallback exists. The executable's `start --sandbox-server` command constructs NativeRuntime using required `--sandbox-image`/`--cgroup-root`; synchronous internal VM dispatch runs before Tokio, and the hidden supervisor command is dispatched. See [operations](operations.md#deployment).
+The Runtime trait has one implementation: VM-only NativeRuntime. Detached supervisors embed `pvisor::PVisor` with only VmExecutor and retain Execution handles across daemon restart. Execution starts through `PVisor::start_session`; in-process `Execution` handles live status/pause/resume/termination, while supervisors separately verify ownership, readiness and confirmed deletion. No host/OCI/pull fallback exists. The executable's `start --sandbox-server` command constructs NativeRuntime using required `--sandbox-image`/`--cgroup-root`; synchronous internal VM dispatch runs before Tokio, and the hidden supervisor command is dispatched. See [operations](operations.md#deployment).
 
 Sandbox lifecycle, immutable backing and live RAM have separate owners and failure boundaries. A new path needs acquisition, cancellation, termination and pin-release contracts, evaluated through fixed-budget measurement. Unified packaging, startup or ports do not supply missing runtime adapters. Live-VM takeover, shared cold-pool arbitration and automatic node acquisition each need their own adapters and validation; startup, memory and density gains need separate measurement.
 
@@ -54,7 +54,7 @@ Logical admission totals, installed limits on each supervisor/VM tree and node-w
 
 For platform prerequisites (Linux x86_64, `/dev/kvm`, a delegated cgroup v2 hierarchy) and their checks, see the [operations guide](../../guides/daemon/index.md#prerequisites).
 
-The native supervisor embeds `pvisor::PVisor` in a separate child process outside the daemon's lifecycle, configures only `VmExecutor`, and holds the RunHandle. The sandbox cgroup limits the whole supervisor/VMM/helper tree: total CPU rate **10–8000 millicores**, hard memory, zero swap, `pids.max=512` and group OOM. vCPU count rounds the quota up (at most 8); guest RAM rounds down to MiB; the hard memory limit also covers host-side overhead. Full limit/readiness checks remain at create, Inspect and resume; endpoint resolution authenticates the live Running state and checks deletion fences, without repeating full health/cgroup checks per data request.
+The native supervisor embeds `pvisor::PVisor` in a separate child process outside the daemon's lifecycle, configures only `VmExecutor`, and holds the ExecutionHandle. The sandbox cgroup limits the whole supervisor/VMM/helper tree: total CPU rate **10–8000 millicores**, hard memory, zero swap, `pids.max=512` and group OOM. vCPU count rounds the quota up (at most 8); guest RAM rounds down to MiB; the hard memory limit also covers host-side overhead. Full limit/readiness checks remain at create, Inspect and resume; endpoint resolution authenticates the live Running state and checks deletion fences, without repeating full health/cgroup checks per data request.
 
 The startup callback checks started/delete/tombstone markers under the owner lock and joins the identity-bound cgroup **before exec** through a pre-opened `cgroup.procs` FD. The supervisor verifies membership at startup and does not migrate already-running Tokio processes; supervisor/Tokio allocations and later VM/helper children all count toward the sandbox budget. Invoking the hidden command outside that cgroup fails closed.
 
@@ -101,7 +101,7 @@ Conservative reservations trade utilization for explicit cleanup accounting: pau
 
 ## Independent execution semantics {#integration}
 
-Native pause/resume controls the same Execution's live vCPUs through the RunHandle; it is not cgroup freeze, memory offload, checkpoint/restore or VM reconstruction. Admission accounting is retained. Execd forwarding is not Gateway routing, capture or inference-idle CPU release.
+Native pause/resume controls the same Execution's live vCPUs through the ExecutionHandle; it is not cgroup freeze, memory offload, checkpoint/restore or VM reconstruction. Admission accounting is retained. Execd forwarding is not Gateway routing, capture or inference-idle CPU release.
 
 Ordinary Sessions keep their independent [checkpoint/fork semantics](../execution-model.md). The Sandbox API does not expose stage/apply or VM checkpoint, restore and offload. For caller-owned OCI VMs, the separate Linux pressure service uses explicit enrollment and wait boundaries. See [managed container memory](../../guides/infrastructure/lifecycle.md#container-memory).
 

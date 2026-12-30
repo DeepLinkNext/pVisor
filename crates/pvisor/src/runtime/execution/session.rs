@@ -1,11 +1,11 @@
 //! Persistent Session transitions across Executions; storage and lease acquisition stay outside.
 use super::super::{
-    RunRecord,
+    ExecutionRecord,
     session_execution::{Capture, ForkRequest, Request, ResumeRequest},
 };
 use anyhow::{Context, ensure};
 use pvisor_core::operation::{ExecutionCheckpoint, ExecutionSuspension, SnapshotRamStorage};
-use pvisor_core::{RunResult, RunSpec, RunState};
+use pvisor_core::{ExecutionResult, ExecutionState, SessionSpec};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,7 +31,7 @@ struct ParsedTaskSession {
 }
 
 // Older task records serialized both retired fields even at their defaults.
-// Only persisted sessions may use this layout, never new Run configurations.
+// Only persisted sessions may use this layout, never new Session configurations.
 fn parse_task_session(bytes: &[u8]) -> anyhow::Result<Session> {
     let error = match serde_json::from_slice(bytes) {
         Ok(session) => return Ok(session),
@@ -125,15 +125,14 @@ pub use pvisor_core::SessionState;
 pub struct Session<Profile = TaskProfile> {
     /// Durable record schema version.
     version: u16,
-    /// Logical Session identity shared by its Executions.
-    run_id: String,
+    #[serde(flatten)]
+    lifecycle: pvisor_core::SessionLifecycle,
     /// Canonical Session storage root.
     root: PathBuf,
     /// Execution identity selected by confirmed startup.
     active_execution: String,
     /// Fences one continuous supervisor admission across automatic Executions.
     owner_epoch: String,
-    state: SessionState,
     kind: SessionKind,
     /// Backend-specific admitted environment and capabilities, not another
     /// lifecycle or an independently persisted container identity.
@@ -161,9 +160,9 @@ pub struct TaskProfile {
     /// Previous stage retained during successor admission.
     previous_stage: PathBuf,
     /// Captured execution configuration, not frontend override authority.
-    config: crate::RunConfig,
+    config: crate::SessionConfig,
     /// Captured invocation and policy inputs for continuation.
-    spec: RunSpec,
+    spec: SessionSpec,
     /// Confirmed suspended checkpoint; usable only in Suspended phase.
     head: Option<String>,
     /// Published checkpoints and their retained file branches.
@@ -190,20 +189,72 @@ impl std::ops::DerefMut for Session {
     }
 }
 
+/// Admitted task inputs. Only a Session can consume them to dispatch work.
+/// A managed task also carries the settings needed for durable continuation.
+pub struct TaskLaunch<'a, C = ()> {
+    pub(in crate::runtime) visor: &'a crate::PVisor,
+    pub(in crate::runtime) resolved: crate::runtime::admission::AdmittedExecution,
+    pub(in crate::runtime) config: C,
+}
+
+impl<'a, C> Session<TaskLaunch<'a, C>> {
+    pub(in crate::runtime) fn prepare_task(
+        visor: &'a crate::PVisor,
+        resolved: crate::runtime::admission::AdmittedExecution,
+        config: C,
+    ) -> Self {
+        Self {
+            version: super::super::session_execution::SESSION_SCHEMA_VERSION,
+            lifecycle: pvisor_core::SessionLifecycle::new(
+                resolved.spec.session_id.to_string(),
+                SessionState::Created,
+            ),
+            root: visor.storage_path().map(Path::to_owned).unwrap_or_default(),
+            active_execution: String::new(),
+            owner_epoch: String::new(),
+            kind: SessionKind::Task,
+            profile: TaskLaunch {
+                visor,
+                resolved,
+                config,
+            },
+        }
+    }
+
+    /// Inspect the effective request before starting this Session.
+    pub fn spec(&self) -> &SessionSpec {
+        &self.profile.resolved.spec
+    }
+
+    pub(in crate::runtime) fn begin_execution(
+        mut self,
+    ) -> Result<(pvisor_core::SessionLifecycle, TaskLaunch<'a, C>), crate::PVisorError> {
+        self.lifecycle
+            .start_task(&self.profile.resolved.spec.session_id)
+            .map_err(crate::PVisorError::Prepare)?;
+        Ok((self.lifecycle, self.profile))
+    }
+
+    pub(in crate::runtime) fn enable_foreground_logs(&mut self) {
+        self.profile.resolved.preparation.foreground_logs = true;
+    }
+}
+
 impl<Profile> Session<Profile> {
     /// Read this Session's durable lifecycle phase, not process liveness.
     pub fn state(&self) -> SessionState {
-        self.state
+        self.lifecycle.state
     }
     /// Read the persisted Session schema version.
     pub fn version(&self) -> u16 {
         self.version
     }
     /// Stable identity shared by all admitted Executions.
-    pub fn run_id(&self) -> &str {
-        &self.run_id
+    pub fn session_id(&self) -> &str {
+        &self.lifecycle.id
     }
-    /// Canonical private storage root that owns this Session.
+    /// The selected storage directory. A pending launch without storage has an empty path.
+    /// Persistent Sessions return their canonical storage root.
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -220,6 +271,23 @@ impl<Profile> Session<Profile> {
     pub fn profile(&self) -> &Profile {
         &self.profile
     }
+    pub(crate) fn transition_container(
+        &mut self,
+        change: pvisor_core::ContainerTransition,
+    ) -> anyhow::Result<&mut Profile> {
+        ensure!(
+            self.kind == SessionKind::Container,
+            "not a container Session"
+        );
+        if self.lifecycle.container(change)? == SessionState::Starting {
+            self.active_execution = uuid::Uuid::new_v4().simple().to_string();
+            if !matches!(change, pvisor_core::ContainerTransition::Retry) {
+                self.owner_epoch.clone_from(&self.active_execution);
+            }
+        }
+        Ok(&mut self.profile)
+    }
+
     /// Edit launch resources without granting access to lifecycle identity or phase.
     pub(crate) fn container_profile_mut(&mut self) -> anyhow::Result<&mut Profile> {
         ensure!(
@@ -234,7 +302,7 @@ impl<Profile> Session<Profile> {
     }
 
     pub(crate) fn from_profile(
-        run_id: String,
+        session_id: String,
         root: PathBuf,
         active_execution: String,
         state: SessionState,
@@ -243,7 +311,7 @@ impl<Profile> Session<Profile> {
         profile: Profile,
     ) -> anyhow::Result<Self> {
         ensure!(
-            !run_id.is_empty() && root.is_absolute(),
+            !session_id.is_empty() && root.is_absolute(),
             "invalid Session identity/root"
         );
         ensure!(
@@ -252,10 +320,9 @@ impl<Profile> Session<Profile> {
         );
         Ok(Self {
             version: super::super::session_execution::SESSION_SCHEMA_VERSION,
-            run_id,
+            lifecycle: pvisor_core::SessionLifecycle::new(session_id, state),
             root,
             active_execution,
-            state,
             kind,
             owner_epoch,
             profile,
@@ -267,15 +334,24 @@ impl<Profile> Session<Profile> {
             self.version == super::super::session_execution::SESSION_SCHEMA_VERSION
                 && self.root == root
                 && root.is_absolute()
-                && !self.run_id.is_empty()
-                && (matches!(self.state, SessionState::Created | SessionState::Restoring)
-                    || !self.active_execution.is_empty() && !self.owner_epoch.is_empty()),
+                && !self.lifecycle.id.is_empty()
+                && (matches!(
+                    self.lifecycle.state,
+                    SessionState::Created | SessionState::Restoring
+                ) || !self.active_execution.is_empty() && !self.owner_epoch.is_empty()),
             "unsupported or foreign Session record"
         );
         Ok(())
     }
-    pub(crate) fn into_profile(self) -> Profile {
-        self.profile
+    pub(crate) fn into_container_parts(
+        self,
+    ) -> (pvisor_core::SessionLifecycle, String, String, Profile) {
+        (
+            self.lifecycle,
+            self.active_execution,
+            self.owner_epoch,
+            self.profile,
+        )
     }
 }
 
@@ -291,9 +367,10 @@ impl<Profile: Serialize> Session<Profile> {
         );
         // Session records are machine authority, reread at every admission
         // fence. Do not amplify their I/O and parsing cost with indentation.
-        let body = crate::util::persistence_step(&self.run_id, "session", "serialize", || {
-            serde_json::to_vec(self)
-        })?;
+        let body =
+            crate::util::persistence_step(&self.lifecycle.id, "session", "serialize", || {
+                serde_json::to_vec(self)
+            })?;
         ensure!(
             body.len() as u64 <= MAX_SESSION_BYTES,
             "Session record exceeds 64 MiB"
@@ -303,10 +380,10 @@ impl<Profile: Serialize> Session<Profile> {
 
     pub(crate) fn write(&self) -> anyhow::Result<()> {
         let body = self.record_bytes()?;
-        crate::util::write_run_bytes(
+        crate::util::write_session_bytes(
             &self.root.join(super::super::session_execution::STATE),
             &body,
-            &self.run_id,
+            &self.lifecycle.id,
             "session",
         )
     }
@@ -367,7 +444,7 @@ impl Session {
 
 pub(crate) enum SessionTransition<'a> {
     ExecutionStarted {
-        record: &'a RunRecord,
+        record: &'a ExecutionRecord,
     },
     CaptureAdmitted {
         id: &'a str,
@@ -393,10 +470,10 @@ pub(crate) enum SessionTransition<'a> {
         id: &'a str,
         no_successor: bool,
     },
-    Completed(&'a RunResult),
+    Completed(&'a ExecutionResult),
     CompletionObserved {
-        record: &'a RunRecord,
-        result: Option<&'a RunResult>,
+        record: &'a ExecutionRecord,
+        result: Option<&'a ExecutionResult>,
     },
     StoreBound {
         store: &'a Path,
@@ -430,12 +507,12 @@ impl Session {
     }
 
     /// Read the Session's config; mutation belongs to typed transitions.
-    pub fn config(&self) -> &crate::RunConfig {
+    pub fn config(&self) -> &crate::SessionConfig {
         &self.config
     }
 
     /// Read the Session's spec; mutation belongs to typed transitions.
-    pub fn spec(&self) -> &RunSpec {
+    pub fn spec(&self) -> &SessionSpec {
         &self.spec
     }
 
@@ -469,34 +546,28 @@ impl Session {
         &self.stores
     }
 
-    pub(crate) fn new(
-        run_id: String,
+    pub(crate) fn pending(
+        lifecycle: pvisor_core::SessionLifecycle,
         stage: PathBuf,
-        execution: Option<String>,
-        config: crate::RunConfig,
-        spec: RunSpec,
+        config: crate::SessionConfig,
+        spec: SessionSpec,
     ) -> anyhow::Result<Self> {
         ensure!(
-            !run_id.is_empty() && stage.is_absolute(),
-            "invalid Session identity or stage"
+            !lifecycle.id.is_empty()
+                && lifecycle.id == spec.session_id.as_str()
+                && stage.is_absolute()
+                && matches!(
+                    lifecycle.state,
+                    SessionState::Starting | SessionState::Restoring
+                ),
+            "invalid pending Session identity, phase or stage"
         );
-        ensure!(
-            execution.as_ref().is_none_or(|id| !id.is_empty()),
-            "missing Execution identity"
-        );
-        let state = if execution.is_some() {
-            SessionState::Running
-        } else {
-            SessionState::Restoring
-        };
-        // Restoring may be admitted before the first Execution is materialized.
         Ok(Self {
             version: super::super::session_execution::SESSION_SCHEMA_VERSION,
-            run_id,
+            lifecycle,
             root: stage.clone(),
-            owner_epoch: execution.clone().unwrap_or_default(),
-            active_execution: execution.unwrap_or_default(),
-            state,
+            owner_epoch: String::new(),
+            active_execution: String::new(),
             kind: SessionKind::Task,
             profile: TaskProfile {
                 active_stage: stage.clone(),
@@ -514,7 +585,7 @@ impl Session {
     }
 
     pub(crate) fn owns_restore_transition(&self, admitted: &Self, id: &str) -> bool {
-        self.state == SessionState::Restoring
+        self.lifecycle.state == SessionState::Restoring
             && matches!((serde_json::to_value(self), serde_json::to_value(admitted)), (Ok(a), Ok(b)) if a == b)
             && self
                 .resumes
@@ -562,17 +633,22 @@ impl Session {
         match input {
             SessionTransition::ExecutionStarted { record } => {
                 ensure!(
-                    self.run_id == record.run_id
+                    self.lifecycle.id == record.session_id
                         && self.active_stage == record.stage_dir()
-                        && self.state == SessionState::Restoring,
-                    "invalid resumed Session ownership"
+                        && matches!(
+                            self.lifecycle.state,
+                            SessionState::Starting | SessionState::Restoring
+                        ),
+                    "invalid Session ownership at execution start"
                 );
                 self.active_execution = record
                     .execution_id
-                    .clone()
-                    .context("missing Execution identity")?;
+                    .as_ref()
+                    .filter(|id| !id.is_empty())
+                    .context("missing Execution identity")?
+                    .clone();
                 self.owner_epoch = self.active_execution.clone();
-                self.state = SessionState::Running;
+                self.lifecycle.state = SessionState::Running;
                 self.head = None;
             }
             SessionTransition::CaptureAdmitted {
@@ -581,9 +657,9 @@ impl Session {
                 ram_storage,
             } => {
                 ensure!(
-                    self.state == SessionState::Running,
+                    self.lifecycle.state == SessionState::Running,
                     "SESSION_BUSY: execution state is {}",
-                    self.state
+                    self.lifecycle.state
                 );
                 ensure!(
                     !id.trim().is_empty() && id.len() <= 256 && !self.requests.contains_key(id),
@@ -599,13 +675,13 @@ impl Session {
                     },
                 );
                 if suspend {
-                    self.state = SessionState::Suspending;
+                    self.lifecycle.state = SessionState::Suspending;
                 }
             }
             SessionTransition::CaptureAcknowledged { id, checkpoint } => {
                 checkpoint.validate()?;
                 ensure!(
-                    checkpoint.source_run_id == self.run_id
+                    checkpoint.source_session_id == self.lifecycle.id
                         && checkpoint.source_execution_id == self.active_execution,
                     "native capture owner mismatch"
                 );
@@ -625,8 +701,8 @@ impl Session {
             SessionTransition::CaptureRejected { id, message } => {
                 let request = self.requests.get_mut(id).context("request disappeared")?;
                 request.error = Some(message.chars().take(4096).collect());
-                if request.suspend && self.state == SessionState::Suspending {
-                    self.state = SessionState::Unknown;
+                if request.suspend && self.lifecycle.state == SessionState::Suspending {
+                    self.lifecycle.state = SessionState::Unknown;
                 }
             }
             SessionTransition::RestoreAdmitted {
@@ -635,9 +711,9 @@ impl Session {
                 eager_ram,
             } => {
                 ensure!(
-                    self.state == SessionState::Suspended && self.head.is_some(),
+                    self.lifecycle.state == SessionState::Suspended && self.head.is_some(),
                     "SESSION_BUSY: resume requires a confirmed suspended head (state={})",
-                    self.state
+                    self.lifecycle.state
                 );
                 ensure!(
                     !id.trim().is_empty() && id.len() <= 256 && !self.resumes.contains_key(id),
@@ -656,7 +732,7 @@ impl Session {
                         eager_ram,
                     },
                 );
-                self.state = SessionState::Restoring;
+                self.lifecycle.state = SessionState::Restoring;
             }
             SessionTransition::RestoreAborted {
                 admitted,
@@ -668,12 +744,12 @@ impl Session {
                     return Ok(false);
                 }
                 ensure!(
-                    previous.run_id == self.run_id
+                    previous.lifecycle.id == self.lifecycle.id
                         && previous.root == self.root
                         && previous.active_stage == self.previous_stage
                         && previous.active_execution == admitted.active_execution
                         && previous.head == admitted.head
-                        && previous.state == SessionState::Suspended,
+                        && previous.lifecycle.state == SessionState::Suspended,
                     "invalid restore rollback"
                 );
                 *self = previous.clone();
@@ -686,8 +762,8 @@ impl Session {
                 self.validate_record_target(record)?;
                 match result {
                     Some(result) => return self.complete(result),
-                    None if self.state == SessionState::Unknown => return Ok(false),
-                    None => self.state = SessionState::Unknown,
+                    None if self.lifecycle.state == SessionState::Unknown => return Ok(false),
+                    None => self.lifecycle.state = SessionState::Unknown,
                 }
             }
             SessionTransition::StoreBound { store } => {
@@ -700,7 +776,7 @@ impl Session {
                 ram_storage,
             } => {
                 ensure!(
-                    self.state == SessionState::Suspended,
+                    self.lifecycle.state == SessionState::Suspended,
                     "Session has no suspended continuation"
                 );
                 ensure!(
@@ -726,7 +802,7 @@ impl Session {
                 );
                 ensure!(
                     !request.session_id.is_empty()
-                        && request.session_id != self.run_id
+                        && request.session_id != self.lifecycle.id
                         && request.stage.is_absolute()
                         && !request.stage.starts_with(&self.root)
                         && !self.root.starts_with(&request.stage),
@@ -757,11 +833,11 @@ impl Session {
             }
             SessionTransition::Terminated => {
                 ensure!(
-                    self.state == SessionState::Suspended,
+                    self.lifecycle.state == SessionState::Suspended,
                     "Session has no suspended continuation"
                 );
                 self.head = None;
-                self.state = SessionState::Terminal;
+                self.lifecycle.state = SessionState::Terminal;
             }
         }
         Ok(true)
@@ -775,31 +851,31 @@ impl Session {
         Ok(())
     }
 
-    fn complete(&mut self, result: &RunResult) -> anyhow::Result<bool> {
+    fn complete(&mut self, result: &ExecutionResult) -> anyhow::Result<bool> {
         ensure!(
             result.state.is_terminal(),
             "cannot finish a Session with a nonterminal result"
         );
         ensure!(
-            self.run_id == result.run_id.as_str()
+            self.lifecycle.id == result.session_id.as_str()
                 && self.active_execution == result.execution_id.as_str(),
             "terminal Execution identity mismatch"
         );
         if !matches!(
-            self.state,
+            self.lifecycle.state,
             SessionState::Running | SessionState::Suspending | SessionState::Unknown
         ) {
             return Ok(false);
         }
         if result.completion_error.is_some() {
             // Only a later leased receipt observation can settle persistence.
-            if self.state == SessionState::Unknown {
+            if self.lifecycle.state == SessionState::Unknown {
                 return Ok(false);
             }
-            self.state = SessionState::Unknown;
+            self.lifecycle.state = SessionState::Unknown;
             return Ok(true);
         }
-        if result.state == RunState::Hibernated {
+        if result.state == ExecutionState::Hibernated {
             let receipt = ExecutionSuspension::from_result(result)?;
             let id = receipt.checkpoint.snapshot_id.clone();
             self.requests
@@ -811,9 +887,9 @@ impl Session {
                 branches: BTreeMap::new(),
             });
             self.head = Some(id);
-            self.state = SessionState::Suspended;
+            self.lifecycle.state = SessionState::Suspended;
         } else {
-            self.state = SessionState::Terminal;
+            self.lifecycle.state = SessionState::Terminal;
             self.head = None;
         }
         Ok(true)
@@ -970,11 +1046,11 @@ mod tests {
             assert!(error.to_string().contains("SESSION_CAPACITY"));
             assert_eq!(
                 super::super::super::session_execution::capture_error(error).code,
-                pvisor_core::host_protocol::AgentCtlHostErrorCode::Conflict
+                pvisor_core::host_protocol::SessionControlErrorCode::Conflict
             );
             assert_eq!(serde_json::to_vec(&session).unwrap(), before);
         }
-        session.state = SessionState::Running;
+        session.lifecycle.state = SessionState::Running;
         let running = serde_json::to_vec(&session).unwrap();
         assert!(
             session
@@ -988,7 +1064,7 @@ mod tests {
                 .contains("SESSION_CAPACITY")
         );
         assert_eq!(serde_json::to_vec(&session).unwrap(), running);
-        session.state = SessionState::Suspended;
+        session.lifecycle.state = SessionState::Suspended;
         session.apply(SessionTransition::Terminated).unwrap();
         session.write().unwrap();
         assert_eq!(
@@ -1125,26 +1201,28 @@ mod tests {
     fn fixture() -> (
         tempfile::TempDir,
         Session,
-        RunRecord,
+        ExecutionRecord,
         ExecutionCheckpoint,
-        RunResult,
+        ExecutionResult,
     ) {
         let root = tempfile::tempdir().unwrap();
-        let session = Session::new(
-            "session".into(),
+        let mut session = Session::pending(
+            pvisor_core::SessionLifecycle::new("session".into(), SessionState::Starting),
             root.path().into(),
-            Some("execution".into()),
-            crate::RunConfig::default(),
-            RunSpec::process("session", "test", "true"),
+            crate::SessionConfig::default(),
+            SessionSpec::process("session", "test", "true"),
         )
         .unwrap();
         let record = serde_json::from_value(serde_json::json!({
             "schema_version":1,"run_id":"session","execution_id":"execution","session_id":"session","agent":"test","pid":0,"command":["true"],"state":"running","storage":root.path(),"started_at_unix_ms":1,"network":{},"gateway_listen":null,"overlay":null
         })).unwrap();
+        session
+            .apply(SessionTransition::ExecutionStarted { record: &record })
+            .unwrap();
         let checkpoint = ExecutionCheckpoint {
             snapshot_id: "a".repeat(64),
             store: root.path().join("snapshots"),
-            source_run_id: "session".into(),
+            source_session_id: "session".into(),
             source_execution_id: "execution".into(),
             created_at_unix_ms: 2,
             ram_storage: SnapshotRamStorage::Raw,
@@ -1154,7 +1232,7 @@ mod tests {
         })).unwrap();
         (root, session, record, checkpoint, result)
     }
-    fn suspend(session: &mut Session, checkpoint: &ExecutionCheckpoint, result: &RunResult) {
+    fn suspend(session: &mut Session, checkpoint: &ExecutionCheckpoint, result: &ExecutionResult) {
         session
             .apply(SessionTransition::CaptureAdmitted {
                 id: "suspend",
@@ -1424,7 +1502,7 @@ mod tests {
                 })
                 .unwrap()
         );
-        result.state = RunState::Completed;
+        result.state = ExecutionState::Completed;
         result.value = None;
         result.exit_code = Some(0);
         assert!(

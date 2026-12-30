@@ -367,3 +367,62 @@ fn workspace_import_preserves_owned_metadata_links_and_rejects_external_aliases(
     assert_eq!(fs::read(base.root().join("file")).unwrap(), b"original");
     base.verify().unwrap();
 }
+
+mod lease_child_tests {
+    use super::lease_child::{DIAGNOSTIC_BYTES, exact_marker, retain_tail};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn marker_matching_discards_noise_and_overlong_lines_across_chunks() {
+        let marker = b"WORKSPACE_LEASE_READY";
+        let mut matched = 0;
+        let mut rejected = false;
+        // Finite 8 KiB input, including an unterminated overlong line.
+        for _ in 0..8 {
+            assert!(!exact_marker(
+                &[b'x'; 1024],
+                marker,
+                &mut matched,
+                &mut rejected
+            ));
+            assert!(matched <= marker.len());
+        }
+        assert!(!exact_marker(marker, marker, &mut matched, &mut rejected));
+        assert!(!exact_marker(b"\n", marker, &mut matched, &mut rejected));
+        assert!(!exact_marker(
+            b"test name ... WORKSPACE_LEASE_READY\n",
+            marker,
+            &mut matched,
+            &mut rejected
+        ));
+        assert!(!exact_marker(
+            b"WORKSPACE_",
+            marker,
+            &mut matched,
+            &mut rejected
+        ));
+        assert!(exact_marker(
+            b"LEASE_READY\n",
+            marker,
+            &mut matched,
+            &mut rejected
+        ));
+    }
+
+    #[test]
+    fn diagnostic_tail_stays_capped_without_lines() {
+        let mut tail = VecDeque::with_capacity(DIAGNOSTIC_BYTES);
+        for _ in 0..8 {
+            retain_tail(&mut tail, &[b'x'; 1024]);
+            assert!(tail.len() <= DIAGNOSTIC_BYTES);
+        }
+        retain_tail(&mut tail, b"last bytes");
+        assert_eq!(tail.len(), DIAGNOSTIC_BYTES);
+        assert!(
+            tail.iter()
+                .copied()
+                .collect::<Vec<_>>()
+                .ends_with(b"last bytes")
+        );
+    }
+}

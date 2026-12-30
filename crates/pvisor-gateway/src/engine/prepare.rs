@@ -2,7 +2,7 @@
 //!
 //! Runs in the story scheduling owner, before its typed persistence command.
 
-use super::actors::RunActor;
+use super::actors::SessionActor;
 use anyhow::Result;
 use serde_json::Value;
 use std::sync::Mutex;
@@ -37,7 +37,7 @@ pub(crate) struct PreparedCapture {
 impl CapturePreparer {
     pub async fn prepare(
         &self,
-        run: &Mutex<RunActor>,
+        run: &Mutex<SessionActor>,
         ctx: &CallContext,
         event: Event,
     ) -> Result<PreparedCapture> {
@@ -56,7 +56,7 @@ impl CapturePreparer {
 
     async fn prepare_request(
         &self,
-        run: &Mutex<RunActor>,
+        run: &Mutex<SessionActor>,
         ctx: &CallContext,
         event: RequestEvent,
     ) -> Result<PreparedCapture> {
@@ -129,7 +129,7 @@ impl CapturePreparer {
 
     async fn prepare_completed(
         &self,
-        run: &Mutex<RunActor>,
+        run: &Mutex<SessionActor>,
         ctx: &CallContext,
         event: CompleteEvent,
     ) -> Result<PreparedCapture> {

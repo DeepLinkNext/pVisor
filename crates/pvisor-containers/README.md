@@ -1,5 +1,7 @@
 # Native container profile
 
+Use `Containers::start_session(ContainerSpec)` to create and start a container. The native adapter validates Session transitions under its store lock and retains ownership of the VM and generation.
+
 Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.

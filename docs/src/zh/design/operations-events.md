@@ -6,13 +6,13 @@ Operation 描述请求及有效操作；Event 描述处理过程中发生的事�
 
 ## Operation：处理对象
 
-当前 `OperationKind::RunExecute` 对应 `run.execute`。操作输入是程序、参数和工作目录；策略决定和 Placement 描述它将怎样执行。Operation schema 当前为 1。
+当前 `OperationKind::Execute` 对应 `session.execute`。操作输入是程序、参数和工作目录；策略决定和 Placement 描述它将怎样执行。Operation schema 当前为 2。
 
 | 字段 | 含义 |
 | --- | --- |
 | `version` | 操作 schema 版本；未知版本拒绝 |
 | `kind` | 操作种类及输入 |
-| `run_id` | 运行身份，与实际执行输入一致 |
+| `run_id` | Session 标识，与实际执行输入一致 |
 | `context` | 主体、策略、作用域与执行器资源绑定 |
 | `rules` | 文件、网络、环境和执行维度的 `OperationDecision` |
 | `placements` | 由内到外排列的 VM／Overlay 放置 |
@@ -23,7 +23,7 @@ Operation 不记录环境变量值；程序参数和路径仍可能包含敏感�
 
 ## 改写与 Placement
 
-pvisor 的准入过程选择执行器，应用实际兼容策略和权限约束，保留原始请求与有效操作两个快照。`PVisor::resolve_operation(RunSpec)` 返回有效操作，供执行前审查。
+pvisor 的准入过程选择执行器，应用实际兼容策略和权限约束，保留原始请求与有效操作两个快照。`PVisor::resolve_operation(SessionSpec)` 返回有效操作，供执行前审查。
 
 Requested 快照不含已选 Placement。发布事实时，pvisor 先比较不带 Placement 的请求与有效操作：有变化才发布 Rewritten，并保存 before／after。改写必须保持运行身份和操作种类，不能夹带 Placement 变化。
 
@@ -58,9 +58,9 @@ Outcome 的成功值包含终态和退出码；错误区分 Failed、Denied、Un
 | 信封字段 | 作用 |
 | --- | --- |
 | `id` | 事件身份，用于关联与去重 |
-| `trace_id` | 归属的执行记录；当前运行流按 Run 过滤 |
+| `trace_id` | 归属的执行记录；订阅按 Session ID 过滤 |
 | `producer`、`observed_at_unix_ms` | 生产者与观察时间 |
-| `scope` | 事件作用域；操作事实使用 Run／Execution 范围 |
+| `scope` | 事件作用域；操作事实使用 Session／Execution 范围 |
 | `context`、`operation` | 上下文身份与操作身份；不是完整载荷 |
 | `caused_by` | 已知前置事实的事件 ID |
 | `level`、`granularity` | 展示和筛选信息 |
@@ -75,7 +75,7 @@ pvisor 准备驱动后提交启动事实，成功后才调用执行器。必要�
 
 保留存储的 Execution 在发布 `Completed` 和生命周期终态事件之前提交[完成回执](execution-model.md#execution-completion)。回执已提交而终态事件写入失败时，结果保持有效，事件覆盖存在审计缺口；事件订阅方需要结合持久结果核对完成，不能用缺少事件推断命令未执行。
 
-Journal 使用单写入者和提交回执，支持事件去重及尾部恢复。提交结果未知时，先核对已发生的效果，再决定是否重试外部操作。`RunHandle` 的订阅提供本次 Run 的已提交事件，包括共享 Journal 中的 Gateway 观察；实时接收方还须处理断开与落后，完整历史从 Journal 读取。
+Journal 使用单写入者和提交回执，支持事件去重及尾部恢复。提交结果未知时，先核对已发生的效果，再决定是否重试外部操作。`ExecutionHandle` 的订阅提供当前 Session 的已提交事件，包括共享 Journal 中的 Gateway 观察；实时接收方还须处理断开与落后，完整历史从 Journal 读取。
 
 关闭文件记录时仍可使用内存事件流，但不产生可供重启恢复的文件日志。结构化 Event 是事实格式，`Event::to_text` 只是人读投影。
 

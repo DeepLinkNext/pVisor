@@ -3,20 +3,20 @@
 //! This is not snapshot restart: `resume` resumes the same live Execution. Endpoint
 //! discovery lives in the host Session record; no endpoint is projected into a guest.
 
+use super::admission::ExecutionHandle;
 use super::execution::Execution;
 use super::host_transport::{
     authorize_host_peer, host_authority_root, read_host_frame, validate_host_target,
     write_host_frame,
 };
-use super::run::RunHandle;
 #[cfg(test)]
 use pvisor_core::ExecutionId;
-use pvisor_core::RunStatus;
+use pvisor_core::ExecutionStatus;
 #[cfg(test)]
-use pvisor_core::host_protocol::AgentCtlTarget;
+use pvisor_core::host_protocol::SessionTarget;
 use pvisor_core::host_protocol::{
-    AGENTCTL_HOST_VERSION, AgentCtlHostError, AgentCtlHostErrorCode, AgentCtlHostRequest,
-    AgentCtlHostResponse, HostExecutionCommand, HostVmCommand, HostVmResult,
+    HostExecutionCommand, HostVmCommand, HostVmResult, SESSION_CONTROL_VERSION,
+    SessionControlError, SessionControlErrorCode, SessionControlRequest, SessionControlResponse,
 };
 #[cfg(test)]
 use pvisor_core::operation::OperationKind;
@@ -52,7 +52,7 @@ fn owners() -> &'static Mutex<Owners> {
 
 pub(crate) struct Owner {
     pub(crate) execution: Execution,
-    record: Option<super::RunRecord>,
+    record: Option<super::ExecutionRecord>,
     endpoint: Option<super::host_transport::LiveControlRecord>,
     filesystem: Option<pvisor_overlayfs::api::FsMetrics>,
     network: Option<pvisor_overlaynet::api::InterceptionMetrics>,
@@ -131,7 +131,7 @@ impl Drop for Registration {
         self.owner.close_inspections();
         let status = self.owner.execution.status();
         let key = (
-            status.run_id.to_string(),
+            status.session_id.to_string(),
             status.execution.execution_id.to_string(),
         );
         let mut owners = owners().lock().unwrap_or_else(|e| e.into_inner());
@@ -146,14 +146,14 @@ impl Drop for Registration {
 
 pub(crate) fn register(
     execution: Execution,
-    record: Option<super::RunRecord>,
+    record: Option<super::ExecutionRecord>,
     endpoint: Option<super::host_transport::LiveControlRecord>,
     filesystem: Option<pvisor_overlayfs::api::FsMetrics>,
     network: Option<pvisor_overlaynet::api::InterceptionMetrics>,
 ) -> anyhow::Result<Registration> {
     let status = execution.status();
     let key = (
-        status.run_id.to_string(),
+        status.session_id.to_string(),
         status.execution.execution_id.to_string(),
     );
     let owner = Arc::new(Owner {
@@ -201,8 +201,8 @@ pub(super) fn before_status_filesystem_sample() {
     }
 }
 
-pub(crate) fn local_owner(record: &super::RunRecord) -> Option<Arc<Owner>> {
-    let owner = find(&record.run_id, record.execution_id.as_deref()?)?;
+pub(crate) fn local_owner(record: &super::ExecutionRecord) -> Option<Arc<Owner>> {
+    let owner = find(&record.session_id, record.execution_id.as_deref()?)?;
     let saved = owner.record.as_ref()?;
     (saved.stage_dir() == record.stage_dir()).then_some(owner)
 }
@@ -211,7 +211,7 @@ impl Owner {
     pub(crate) fn exec_supported(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            self.execution.status().state == pvisor_core::RunState::Running
+            self.execution.status().state == pvisor_core::ExecutionState::Running
                 && self
                     .exec
                     .lock()
@@ -242,14 +242,14 @@ pub(crate) fn install_exec(
 ) -> Option<ExecRegistration> {
     let status = execution.status();
     let owner = find(
-        status.run_id.as_str(),
+        status.session_id.as_str(),
         status.execution.execution_id.as_str(),
     )?;
     *owner.exec.lock().unwrap_or_else(|e| e.into_inner()) = Some(broker);
     Some(ExecRegistration(owner))
 }
 
-pub(crate) fn socket(handle: &RunHandle) -> anyhow::Result<PathBuf> {
+pub(crate) fn socket(handle: &ExecutionHandle) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(
         handle.execution().status().execution.executor.kind
             == pvisor_core::ExecutorKind::VirtualMachine,
@@ -259,7 +259,7 @@ pub(crate) fn socket(handle: &RunHandle) -> anyhow::Result<PathBuf> {
         !handle.execution().status().state.is_terminal(),
         "execution control endpoint is no longer available"
     );
-    find(handle.run_id().as_str(), handle.execution_id().as_str())
+    find(handle.session_id().as_str(), handle.execution_id().as_str())
         .and_then(|owner| {
             owner
                 .endpoint
@@ -378,7 +378,7 @@ impl InstanceControlServer {
 
     pub(crate) fn start(
         self,
-        handle: &RunHandle,
+        handle: &ExecutionHandle,
         owner: Arc<Owner>,
     ) -> tokio::task::JoinHandle<()> {
         let mut status = owner.execution.subscribe();
@@ -441,18 +441,18 @@ impl InstanceControlServer {
 }
 
 fn host_operation(
-    request: &AgentCtlHostRequest<HostVmCommand>,
-    status: &RunStatus,
-) -> Result<HostExecutionCommand, AgentCtlHostError> {
+    request: &SessionControlRequest<HostVmCommand>,
+    status: &ExecutionStatus,
+) -> Result<HostExecutionCommand, SessionControlError> {
     request.validate()?;
     validate_host_target(
         request.target.as_ref(),
-        status.run_id.as_str(),
+        status.session_id.as_str(),
         status.execution.execution_id.as_str(),
     )?;
     if status.execution.executor.kind != pvisor_core::ExecutorKind::VirtualMachine {
-        return Err(AgentCtlHostError::new(
-            AgentCtlHostErrorCode::Unsupported,
+        return Err(SessionControlError::new(
+            SessionControlErrorCode::Unsupported,
             "live VM controls require a VM executor",
         ));
     }
@@ -471,7 +471,9 @@ async fn serve(
     // A malformed frame has no trustworthy correlation ID; close without a reply.
     let Ok(Ok(request)) = tokio::time::timeout(
         IO_TIMEOUT,
-        read_host_frame::<AgentCtlHostRequest<super::host_transport::InstanceCommand>>(&mut stream),
+        read_host_frame::<SessionControlRequest<super::host_transport::InstanceCommand>>(
+            &mut stream,
+        ),
     )
     .await
     else {
@@ -506,8 +508,8 @@ async fn serve(
             respond(
                 &mut stream,
                 &request_id,
-                Err(AgentCtlHostError::new(
-                    AgentCtlHostErrorCode::Unavailable,
+                Err(SessionControlError::new(
+                    SessionControlErrorCode::Unavailable,
                     "control response timed out; accepted operation may still complete",
                 )),
             )
@@ -521,31 +523,31 @@ async fn serve(
 }
 
 async fn dispatch(
-    request: AgentCtlHostRequest<super::host_transport::InstanceCommand>,
+    request: SessionControlRequest<super::host_transport::InstanceCommand>,
     owner: Arc<Owner>,
-) -> Result<serde_json::Value, AgentCtlHostError> {
+) -> Result<serde_json::Value, SessionControlError> {
     use super::host_transport::InstanceCommand;
     let controls = &owner.execution;
     let status = controls.status();
     request.validate()?;
     validate_host_target(
         request.target.as_ref(),
-        status.run_id.as_str(),
+        status.session_id.as_str(),
         status.execution.execution_id.as_str(),
     )?;
     let error = |error: anyhow::Error| {
         error
-            .downcast_ref::<AgentCtlHostError>()
+            .downcast_ref::<SessionControlError>()
             .cloned()
             .unwrap_or_else(|| {
-                AgentCtlHostError::new(AgentCtlHostErrorCode::Internal, format!("{error:#}"))
+                SessionControlError::new(SessionControlErrorCode::Internal, format!("{error:#}"))
             })
     };
     let value = match request.command {
         InstanceCommand::Signal { number } => {
-            if !(1..=64).contains(&number) || status.state != pvisor_core::RunState::Running {
-                return Err(AgentCtlHostError::new(
-                    AgentCtlHostErrorCode::InvalidRequest,
+            if !(1..=64).contains(&number) || status.state != pvisor_core::ExecutionState::Running {
+                return Err(SessionControlError::new(
+                    SessionControlErrorCode::InvalidRequest,
                     "signal requires a running workload and a Linux signal in 1..=64",
                 ));
             }
@@ -564,14 +566,14 @@ async fn dispatch(
                     .map_err(error)?;
                 return Ok(serde_json::json!({"signal":number}));
             }
-            return Err(AgentCtlHostError::new(
-                AgentCtlHostErrorCode::Unsupported,
+            return Err(SessionControlError::new(
+                SessionControlErrorCode::Unsupported,
                 "this execution has no workload signal channel",
             ));
         }
         InstanceCommand::Exec { .. } => {
-            return Err(AgentCtlHostError::new(
-                AgentCtlHostErrorCode::Unsupported,
+            return Err(SessionControlError::new(
+                SessionControlErrorCode::Unsupported,
                 "Session exec requires a running Linux Host sandbox",
             ));
         }
@@ -640,7 +642,7 @@ async fn dispatch(
                 InstanceCommand::Offload { file } => HostVmCommand::Offload { file },
                 _ => unreachable!(),
             };
-            let request = AgentCtlHostRequest {
+            let request = SessionControlRequest {
                 version: request.version,
                 request_id: request.request_id,
                 target: request.target,
@@ -651,20 +653,21 @@ async fn dispatch(
             serde_json::to_value(HostVmResult::from(result))
         }
     };
-    value
-        .map_err(|error| AgentCtlHostError::new(AgentCtlHostErrorCode::Internal, error.to_string()))
+    value.map_err(|error| {
+        SessionControlError::new(SessionControlErrorCode::Internal, error.to_string())
+    })
 }
 
 impl Owner {
     pub(crate) fn admit_capture(
         &self,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, AgentCtlHostError> {
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, SessionControlError> {
         self.capture_admission
             .clone()
             .try_acquire_owned()
             .map_err(|_| {
-                AgentCtlHostError::new(
-                    AgentCtlHostErrorCode::Unavailable,
+                SessionControlError::new(
+                    SessionControlErrorCode::Unavailable,
                     "capture request limit reached",
                 )
             })
@@ -679,14 +682,14 @@ impl Owner {
         mounts.clear();
     }
 
-    fn current_record(&self) -> anyhow::Result<super::RunRecord> {
+    fn current_record(&self) -> anyhow::Result<super::ExecutionRecord> {
         let saved = self
             .record
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Session has no durable storage"))?;
-        let current = super::RunRecord::read(&saved.stage_dir())?;
+        let current = super::ExecutionRecord::read(&saved.stage_dir())?;
         anyhow::ensure!(
-            current.run_id == saved.run_id
+            current.session_id == saved.session_id
                 && current.execution_id == saved.execution_id
                 && current.stage_dir() == saved.stage_dir(),
             "stale Session/Execution control record"
@@ -697,10 +700,10 @@ impl Owner {
     pub(crate) fn workspace(
         &self,
         command: super::host_transport::InstanceCommand,
-    ) -> Result<serde_json::Value, AgentCtlHostError> {
+    ) -> Result<serde_json::Value, SessionControlError> {
         use super::host_transport::InstanceCommand;
         let error = |error: anyhow::Error| {
-            AgentCtlHostError::new(AgentCtlHostErrorCode::Internal, format!("{error:#}"))
+            SessionControlError::new(SessionControlErrorCode::Internal, format!("{error:#}"))
         };
         let value = match command {
             InstanceCommand::Ping {} => {
@@ -761,8 +764,8 @@ impl Owner {
                 if !self.inspections_open.load(Ordering::Acquire)
                     || mounts.len() >= MAX_INSPECT_MOUNTS
                 {
-                    return Err(AgentCtlHostError::new(
-                        AgentCtlHostErrorCode::Unavailable,
+                    return Err(SessionControlError::new(
+                        SessionControlErrorCode::Unavailable,
                         "inspect session limit reached",
                     ));
                 }
@@ -785,8 +788,8 @@ impl Owner {
                 Ok(serde_json::Value::Null)
             }
             _ => {
-                return Err(AgentCtlHostError::new(
-                    AgentCtlHostErrorCode::Unsupported,
+                return Err(SessionControlError::new(
+                    SessionControlErrorCode::Unsupported,
                     "not a workspace operation",
                 ));
             }
@@ -798,7 +801,7 @@ impl Owner {
 #[cfg(target_os = "linux")]
 fn serve_exec(
     mut stream: std::os::unix::net::UnixStream,
-    request: AgentCtlHostRequest<super::host_transport::InstanceCommand>,
+    request: SessionControlRequest<super::host_transport::InstanceCommand>,
     owner: Arc<Owner>,
 ) {
     use anyhow::Context;
@@ -806,8 +809,8 @@ fn serve_exec(
     let result = (|| -> anyhow::Result<serde_json::Value> {
         request.validate()?;
         let status = owner.execution.status();
-        validate_host_target(request.target.as_ref(), status.run_id.as_str(), status.execution.execution_id.as_str())?;
-        anyhow::ensure!(status.state == pvisor_core::RunState::Running, "Session exec requires a running Session; no implicit resume");
+        validate_host_target(request.target.as_ref(), status.session_id.as_str(), status.execution.execution_id.as_str())?;
+        anyhow::ensure!(status.state == pvisor_core::ExecutionState::Running, "Session exec requires a running Session; no implicit resume");
         let broker = owner.exec.lock().unwrap_or_else(|e| e.into_inner()).clone()
             .ok_or_else(|| anyhow::anyhow!("CAPABILITY_UNSUPPORTED: exec requires a Linux Host PID-namespace sandbox"))?;
         let super::host_transport::InstanceCommand::Exec { argv, tty } = &request.command else { unreachable!() };
@@ -832,21 +835,21 @@ fn serve_exec(
                 let value: serde_json::Value = super::host_transport::read_host_frame_sync(&mut reply)?;
                 anyhow::ensure!(value.get("error").is_none(), "exec failed: {}", value["error"]);
                 if value["started"].as_bool() == Some(true) {
-                    super::host_transport::write_host_frame_sync(&mut stream, &AgentCtlHostResponse {
-                        version: AGENTCTL_HOST_VERSION, request_id: request.request_id.clone(),
-                        result: Ok(serde_json::json!({"started":true,"session_id":status.run_id,
+                    super::host_transport::write_host_frame_sync(&mut stream, &SessionControlResponse {
+                        version: SESSION_CONTROL_VERSION, request_id: request.request_id.clone(),
+                        result: Ok(serde_json::json!({"started":true,"session_id":status.session_id,
                             "execution_id":status.execution.execution_id})),
                     })?;
                     continue;
                 }
                 let code = value["code"].as_i64().context("exec exit code unavailable")?;
-                return Ok(serde_json::json!({"session_id":status.run_id,"execution_id":status.execution.execution_id,"exit_code":code}));
+                return Ok(serde_json::json!({"session_id":status.session_id,"execution_id":status.execution.execution_id,"exit_code":code}));
             }
             anyhow::ensure!(!owner.execution.status().state.is_terminal(), "Session ended while exec was active");
         }
-    })().map_err(|error| AgentCtlHostError::new(AgentCtlHostErrorCode::Unavailable, format!("{error:#}")));
-    let response = AgentCtlHostResponse {
-        version: AGENTCTL_HOST_VERSION,
+    })().map_err(|error| SessionControlError::new(SessionControlErrorCode::Unavailable, format!("{error:#}")));
+    let response = SessionControlResponse {
+        version: SESSION_CONTROL_VERSION,
         request_id: request.request_id,
         result,
     };
@@ -857,10 +860,10 @@ fn serve_exec(
 async fn respond(
     stream: &mut UnixStream,
     request_id: &str,
-    result: Result<serde_json::Value, AgentCtlHostError>,
+    result: Result<serde_json::Value, SessionControlError>,
 ) {
-    let response = AgentCtlHostResponse {
-        version: AGENTCTL_HOST_VERSION,
+    let response = SessionControlResponse {
+        version: SESSION_CONTROL_VERSION,
         request_id: request_id.to_owned(),
         result,
     };
@@ -871,8 +874,8 @@ async fn respond(
 /// A timeout may follow accepted effects; reconcile state before resubmitting.
 pub async fn exchange(
     path: &Path,
-    request: &AgentCtlHostRequest<HostVmCommand>,
-) -> anyhow::Result<AgentCtlHostResponse<HostVmResult>> {
+    request: &SessionControlRequest<HostVmCommand>,
+) -> anyhow::Result<SessionControlResponse<HostVmResult>> {
     request.validate()?;
     let target = request
         .target
@@ -902,7 +905,7 @@ pub async fn exchange(
     tokio::time::timeout(IO_TIMEOUT, write_host_frame(&mut stream, request))
         .await
         .map_err(|_| anyhow::anyhow!("control request write timed out"))??;
-    let reply: AgentCtlHostResponse<HostVmResult> =
+    let reply: SessionControlResponse<HostVmResult> =
         tokio::time::timeout(OPERATION_TIMEOUT + IO_TIMEOUT, read_host_frame(&mut stream))
             .await
             .map_err(|_| {
@@ -911,7 +914,7 @@ pub async fn exchange(
     reply.validate(&request.request_id)?;
     if let Ok(response) = &reply.result {
         anyhow::ensure!(
-            response.status.run_id.as_str() == target.session_id
+            response.status.session_id.as_str() == target.session_id
                 && response.status.execution.execution_id.as_str() == execution_id,
             "control response identity mismatch"
         );
@@ -924,8 +927,8 @@ mod tests {
     use super::*;
     use crate::executor::process::ProcessExecutor;
     use crate::host_transport::allocate_host_directory;
-    use crate::{ExecutionContext, PVisor, RunExecutor};
-    use pvisor_core::{ExecutorKind, ExecutorPlan, IsolationKind, RunInvocation, RunSpec};
+    use crate::{ExecutionContext, Executor, PVisor};
+    use pvisor_core::{ExecutorKind, ExecutorPlan, Invocation, IsolationKind, SessionSpec};
     use std::sync::Arc;
 
     #[cfg(target_os = "linux")]
@@ -1006,8 +1009,8 @@ mod tests {
         for external in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let stage = directory.path().join("stage");
-            let mut spec = pvisor_core::RunSpec::process("local-query", "test", "/bin/sleep");
-            let pvisor_core::RunInvocation::Process(process) = &mut spec.invocation;
+            let mut spec = pvisor_core::SessionSpec::process("local-query", "test", "/bin/sleep");
+            let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
             process.args = vec!["60".into()];
             let handle = crate::PVisor::builder()
                 .storage(&stage)
@@ -1017,14 +1020,14 @@ mod tests {
                     ..Default::default()
                 })
                 .build()
-                .run(spec)
+                .start_session(spec)
                 .await
                 .unwrap();
             let mut status = handle.execution().subscribe();
-            while status.borrow_and_update().status.state != pvisor_core::RunState::Running {
+            while status.borrow_and_update().status.state != pvisor_core::ExecutionState::Running {
                 status.changed().await.unwrap();
             }
-            let record = crate::RunRecord::read(&stage).unwrap();
+            let record = crate::ExecutionRecord::read(&stage).unwrap();
             let owner = local_owner(&record).unwrap();
             if let Some(endpoint) = &record.live_control {
                 std::fs::remove_file(&endpoint.path).unwrap();
@@ -1078,8 +1081,8 @@ mod tests {
         for corruption in [None, Some("identity"), Some("overlay")] {
             let directory = tempfile::tempdir().unwrap();
             let stage = directory.path().join("stage");
-            let mut spec = RunSpec::process("status-teardown", "test", "/bin/sleep");
-            let RunInvocation::Process(process) = &mut spec.invocation;
+            let mut spec = SessionSpec::process("status-teardown", "test", "/bin/sleep");
+            let Invocation::Process(process) = &mut spec.invocation;
             process.args = vec!["60".into()];
             let handle = PVisor::builder()
                 .storage(&stage)
@@ -1089,19 +1092,19 @@ mod tests {
                     ..Default::default()
                 })
                 .build()
-                .run(spec)
+                .start_session(spec)
                 .await
                 .unwrap();
             let mut status = handle.execution().subscribe();
-            while status.borrow_and_update().status.state != pvisor_core::RunState::Running {
+            while status.borrow_and_update().status.state != pvisor_core::ExecutionState::Running {
                 status.changed().await.unwrap();
             }
-            let mut record = crate::RunRecord::read(&stage).unwrap();
+            let mut record = crate::ExecutionRecord::read(&stage).unwrap();
             for name in ["target", "upper", "work", "merged"] {
                 std::fs::create_dir_all(directory.path().join(name)).unwrap();
             }
             record.overlay = Some(serde_json::from_value(serde_json::json!({
-                "id":record.run_id,"generation":0,"target":directory.path().join("target"),
+                "id":record.session_id,"generation":0,"target":directory.path().join("target"),
                 "upper":{"upper_dir":directory.path().join("upper"),"work_dir":directory.path().join("work")},
                 "merged_dir":directory.path().join("merged"),"stage_dir":stage,
                 "auto_apply":false,"state":"staged"
@@ -1158,14 +1161,15 @@ mod tests {
 
     struct PublishedVm;
     #[async_trait::async_trait]
-    impl RunExecutor for PublishedVm {
+    impl Executor for PublishedVm {
         fn descriptor(&self) -> ExecutorPlan {
             MockVm.descriptor()
         }
         async fn execute(&self, session: &ExecutionContext) -> crate::ExecutorOutput {
-            let record =
-                crate::RunRecord::read(&session.drivers.as_ref().unwrap().record().stage_dir())
-                    .unwrap();
+            let record = crate::ExecutionRecord::read(
+                &session.drivers.as_ref().unwrap().record().stage_dir(),
+            )
+            .unwrap();
             let control = record
                 .live_control
                 .as_ref()
@@ -1173,7 +1177,7 @@ mod tests {
             assert_eq!(
                 control.path,
                 super::super::host_transport::instance_control_path(
-                    &record.run_id,
+                    &record.session_id,
                     record.execution_id.as_deref().unwrap()
                 )
                 .unwrap()
@@ -1200,19 +1204,19 @@ mod tests {
                 ..Default::default()
             })
             .build();
-        let mut spec = RunSpec::process(
+        let mut spec = SessionSpec::process(
             format!("publish-{}", uuid::Uuid::new_v4()),
             "test",
             "/bin/sh",
         );
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
-        let handle = handle.run(spec).await.unwrap();
+        let handle = handle.start_session(spec).await.unwrap();
         let path = handle.control_socket().unwrap();
         let result = handle.wait().await.unwrap();
         assert_eq!(result.exit_code, Some(0), "{result:?}");
         assert!(
-            crate::RunRecord::read(temp.path())
+            crate::ExecutionRecord::read(temp.path())
                 .unwrap()
                 .live_control
                 .is_none()
@@ -1234,7 +1238,7 @@ mod tests {
             binary_digest: "different-binary-digest".into(),
             pid: std::process::id(),
         };
-        let session = handle.run_id().to_string();
+        let session = handle.session_id().to_string();
         let execution = handle.execution_id().to_string();
         let cwd = std::env::current_dir().unwrap();
         let copied = endpoint.clone();
@@ -1271,16 +1275,16 @@ mod tests {
                 ..Default::default()
             })
             .build();
-        let mut spec = RunSpec::process(
+        let mut spec = SessionSpec::process(
             format!("bounded-{}", uuid::Uuid::new_v4()),
             "test",
             "/bin/sleep",
         );
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["30".into()];
-        let handle = runtime.run(spec).await.unwrap();
+        let handle = runtime.start_session(spec).await.unwrap();
         handle.execution().wait_ready().await.unwrap();
-        let mut record = crate::RunRecord::read(root.path()).unwrap();
+        let mut record = crate::ExecutionRecord::read(root.path()).unwrap();
         record.filesystem_observation = Some(FilesystemObservation {
             paths: (0..8192)
                 .map(|index| {
@@ -1305,7 +1309,7 @@ mod tests {
         );
         record.write().unwrap();
         let endpoint = record.live_control.unwrap();
-        let session = handle.run_id().to_string();
+        let session = handle.session_id().to_string();
         let execution = handle.execution_id().to_string();
         let value = tokio::task::spawn_blocking(move || {
             endpoint.exchange(
@@ -1355,7 +1359,7 @@ mod tests {
 
     struct MockVm;
     #[async_trait::async_trait]
-    impl RunExecutor for MockVm {
+    impl Executor for MockVm {
         fn descriptor(&self) -> ExecutorPlan {
             let mut plan = ProcessExecutor::default().descriptor();
             plan.kind = ExecutorKind::VirtualMachine;
@@ -1367,11 +1371,11 @@ mod tests {
         }
     }
 
-    async fn mock() -> RunHandle {
+    async fn mock() -> ExecutionHandle {
         mock_at(None).await
     }
 
-    async fn mock_at(path: Option<&Path>) -> RunHandle {
+    async fn mock_at(path: Option<&Path>) -> ExecutionHandle {
         mock_with_sink(path, None).await
     }
 
@@ -1404,13 +1408,13 @@ mod tests {
     async fn mock_with_sink(
         path: Option<&Path>,
         sink: Option<Arc<dyn crate::EventSink>>,
-    ) -> RunHandle {
-        let mut spec = RunSpec::process(
+    ) -> ExecutionHandle {
+        let mut spec = SessionSpec::process(
             format!("control-test-{}", uuid::Uuid::new_v4()),
             "test",
             "/bin/sleep",
         );
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["60".into()];
         spec.runtime.timeout_ms = Some(10_000);
         // The process-backed fixture does not consume a VM network transport.
@@ -1428,15 +1432,18 @@ mod tests {
         if let Some(sink) = sink {
             builder = builder.event_sink(sink);
         }
-        builder.build().run(spec).await.unwrap()
+        builder.build().start_session(spec).await.unwrap()
     }
 
-    fn request(handle: &RunHandle, command: HostVmCommand) -> AgentCtlHostRequest<HostVmCommand> {
-        AgentCtlHostRequest {
-            version: AGENTCTL_HOST_VERSION,
+    fn request(
+        handle: &ExecutionHandle,
+        command: HostVmCommand,
+    ) -> SessionControlRequest<HostVmCommand> {
+        SessionControlRequest {
+            version: SESSION_CONTROL_VERSION,
             request_id: uuid::Uuid::new_v4().to_string(),
-            target: Some(AgentCtlTarget {
-                session_id: handle.run_id().to_string(),
+            target: Some(SessionTarget {
+                session_id: handle.session_id().to_string(),
                 execution_id: Some(handle.execution_id().to_string()),
                 generation: None,
             }),
@@ -1446,7 +1453,7 @@ mod tests {
 
     async fn exchange(
         path: &std::path::Path,
-        request: &AgentCtlHostRequest<HostVmCommand>,
+        request: &SessionControlRequest<HostVmCommand>,
     ) -> HostVmResult {
         super::exchange(path, request)
             .await
@@ -1471,14 +1478,14 @@ mod tests {
         let result = PVisor::builder()
             .executor(Arc::new(MockVm))
             .build()
-            .run(RunSpec::process(
+            .start_session(SessionSpec::process(
                 "mock-network-admission",
                 "test",
                 "/bin/true",
             ))
             .await;
         assert!(matches!(result,
-            Err(super::super::run::PVisorError::InvalidSpec(message))
+            Err(super::super::admission::PVisorError::InvalidSpec(message))
                 if message.contains("does not support pVisor VM network attachments")
         ));
     }
@@ -1488,7 +1495,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl RunExecutor for PanickingVm {
+    impl Executor for PanickingVm {
         fn descriptor(&self) -> ExecutorPlan {
             MockVm.descriptor()
         }
@@ -1511,7 +1518,11 @@ mod tests {
                 ..Default::default()
             })
             .build()
-            .run(RunSpec::process("panicking-control", "test", "/bin/true"))
+            .start_session(SessionSpec::process(
+                "panicking-control",
+                "test",
+                "/bin/true",
+            ))
             .await
             .unwrap();
         let path = handle.control_socket().unwrap();
@@ -1520,7 +1531,7 @@ mod tests {
         exchange(&path, &request(&handle, HostVmCommand::Status)).await;
         trigger.notify_one();
         assert!(
-            matches!(handle.wait().await, Err(super::super::run::PVisorError::Join(error)) if error.is_panic())
+            matches!(handle.wait().await, Err(super::super::admission::PVisorError::Join(error)) if error.is_panic())
         );
         removed(&path).await;
     }
@@ -1689,17 +1700,17 @@ mod tests {
         client.write_all(&bytes).await.unwrap();
         let waiter = tokio::spawn(serve(
             server,
-            find(handle.run_id().as_str(), handle.execution_id().as_str()).unwrap(),
+            find(handle.session_id().as_str(), handle.execution_id().as_str()).unwrap(),
             Arc::new(AtomicBool::new(false)),
             Duration::from_millis(1),
         ));
-        let response: AgentCtlHostResponse<HostVmResult> =
+        let response: SessionControlResponse<HostVmResult> =
             tokio::time::timeout(IO_TIMEOUT, read_host_frame(&mut client))
                 .await
                 .unwrap()
                 .unwrap();
         let error = response.result.unwrap_err();
-        assert_eq!(error.code, AgentCtlHostErrorCode::Unavailable);
+        assert_eq!(error.code, SessionControlErrorCode::Unavailable);
         assert!(error.message.contains("timed out"));
         drop(client);
         tokio::task::yield_now().await;
@@ -1745,7 +1756,7 @@ mod tests {
     async fn disabled_instance_control_creates_no_endpoint_or_registry_entry() {
         struct NoEndpointVm;
         #[async_trait::async_trait]
-        impl RunExecutor for NoEndpointVm {
+        impl Executor for NoEndpointVm {
             fn descriptor(&self) -> ExecutorPlan {
                 MockVm.descriptor()
             }
@@ -1760,8 +1771,8 @@ mod tests {
             }
         }
         let directory = tempfile::tempdir().unwrap();
-        let mut spec = RunSpec::process("disabled-control", "test", "/bin/sleep");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("disabled-control", "test", "/bin/sleep");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["60".into()];
         // Caller metadata must not substitute for runtime-owned exclusion state.
         spec.metadata.insert(
@@ -1776,12 +1787,12 @@ mod tests {
             })
             .instance_control(false)
             .build()
-            .run(spec)
+            .start_session(spec)
             .await
             .unwrap();
         assert!(handle.control_socket().is_err());
         let identity = (
-            handle.run_id().to_string(),
+            handle.session_id().to_string(),
             handle.execution_id().to_string(),
         );
         assert!(find(&identity.0, &identity.1).is_some_and(|owner| owner.endpoint.is_none()));
@@ -1817,7 +1828,7 @@ mod tests {
             let result = builder
                 .executor(Arc::new(MockVm))
                 .build()
-                .run(RunSpec::process(
+                .start_session(SessionSpec::process(
                     "disabled-custom-control",
                     "test",
                     "/bin/true",
@@ -1825,7 +1836,7 @@ mod tests {
                 .await;
             assert!(matches!(
                 result,
-                Err(super::super::run::PVisorError::InvalidSpec(_))
+                Err(super::super::admission::PVisorError::InvalidSpec(_))
             ));
             assert!(!path.exists());
             assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
@@ -1839,7 +1850,7 @@ mod tests {
         let result = PVisor::builder()
             .control_socket(&path)
             .build()
-            .run(RunSpec::process(
+            .start_session(SessionSpec::process(
                 "non-vm-custom-control",
                 "test",
                 "/bin/true",
@@ -1847,7 +1858,7 @@ mod tests {
             .await;
         assert!(matches!(
             result,
-            Err(super::super::run::PVisorError::InvalidSpec(_))
+            Err(super::super::admission::PVisorError::InvalidSpec(_))
         ));
         assert!(!path.exists());
     }
@@ -1872,10 +1883,10 @@ mod tests {
         assert!(UnixListener::bind(&path).is_err());
         let req = request(&handle, HostVmCommand::Status);
         let reply = exchange(&path, &req).await;
-        assert_eq!(reply.status.run_id, *handle.run_id());
+        assert_eq!(reply.status.session_id, *handle.session_id());
         assert_eq!(reply.status.execution.execution_id, *handle.execution_id());
         let mut invalid = req.clone();
-        invalid.version = AGENTCTL_HOST_VERSION + 1;
+        invalid.version = SESSION_CONTROL_VERSION + 1;
         assert!(
             super::exchange(&path, &invalid)
                 .await
@@ -1895,11 +1906,11 @@ mod tests {
                 .contains("identity")
         );
         for (command, kind) in [
-            (HostVmCommand::Pause, OperationKind::RunPause),
-            (HostVmCommand::Resume, OperationKind::RunResume),
+            (HostVmCommand::Pause, OperationKind::Pause),
+            (HostVmCommand::Resume, OperationKind::Resume),
             (
                 HostVmCommand::Offload { file: None },
-                OperationKind::RunOffload { file: None },
+                OperationKind::Offload { file: None },
             ),
         ] {
             assert_eq!(
@@ -1916,7 +1927,7 @@ mod tests {
             .unwrap()
             .result
             .unwrap_err();
-        assert_eq!(error.code, AgentCtlHostErrorCode::Unavailable);
+        assert_eq!(error.code, SessionControlErrorCode::Unavailable);
         let mut kinds = Vec::new();
         while let Ok(event) = events.try_recv() {
             if let pvisor_core::event::Fact::Observation { name, .. } = event.data {
@@ -1985,11 +1996,11 @@ mod tests {
         for variant in 0..5 {
             let mut request = request(&handle, HostVmCommand::Status);
             let expected = if variant == 0 {
-                AgentCtlHostErrorCode::VersionMismatch
+                SessionControlErrorCode::VersionMismatch
             } else if variant == 4 {
-                AgentCtlHostErrorCode::InvalidRequest
+                SessionControlErrorCode::InvalidRequest
             } else {
-                AgentCtlHostErrorCode::Conflict
+                SessionControlErrorCode::Conflict
             };
             match variant {
                 0 => request.version += 1,
@@ -2000,7 +2011,7 @@ mod tests {
             }
             let mut stream = connect(&path).await.unwrap();
             write_host_frame(&mut stream, &request).await.unwrap();
-            let response: AgentCtlHostResponse<HostVmResult> =
+            let response: SessionControlResponse<HostVmResult> =
                 read_host_frame(&mut stream).await.unwrap();
             assert_eq!(response.request_id, request.request_id);
             assert_eq!(response.result.unwrap_err().code, expected);
@@ -2032,8 +2043,8 @@ mod tests {
         misplaced_file["command"] = serde_json::json!({"operation": "pause", "file": "/tmp/ram"});
         for wire in [
             serde_json::json!({
-                "version": AGENTCTL_HOST_VERSION,
-                "run_id": handle.run_id(),
+                "version": SESSION_CONTROL_VERSION,
+                "run_id": handle.session_id(),
                 "execution_id": handle.execution_id(),
                 "command": "status", "file": null,
             }),
@@ -2086,18 +2097,18 @@ mod tests {
             let mut status = handle.execution().status();
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let request: AgentCtlHostRequest<HostVmCommand> =
+                let request: SessionControlRequest<HostVmCommand> =
                     read_host_frame(&mut stream).await.unwrap();
                 if variant == 2 {
                     status.execution.execution_id = ExecutionId::from("other-execution");
                 } else if variant == 3 {
-                    status.run_id = pvisor_core::RunId::from("other-session");
+                    status.session_id = pvisor_core::SessionId::from("other-session");
                 }
-                let response = AgentCtlHostResponse {
+                let response = SessionControlResponse {
                     version: if variant == 0 {
                         99
                     } else {
-                        AGENTCTL_HOST_VERSION
+                        SESSION_CONTROL_VERSION
                     },
                     request_id: if variant == 1 {
                         "other-request".into()
@@ -2121,7 +2132,7 @@ mod tests {
     #[tokio::test]
     async fn non_vm_discovery_is_explicit() {
         let handle = PVisor::new()
-            .run(RunSpec::process("non-vm-control", "test", "/bin/true"))
+            .start_session(SessionSpec::process("non-vm-control", "test", "/bin/true"))
             .await
             .unwrap();
         assert!(
@@ -2218,14 +2229,14 @@ mod tests {
                     native.child.try_wait().unwrap().is_none(),
                     "native CLI exited; inspect native.log"
                 );
-                if let Ok(record) = super::super::registry::RunRecord::read(&stage)
+                if let Ok(record) = super::super::registry::ExecutionRecord::read(&stage)
                     && let Some(execution_id) = record.execution_id
                 {
-                    let request = AgentCtlHostRequest {
-                        version: AGENTCTL_HOST_VERSION,
+                    let request = SessionControlRequest {
+                        version: SESSION_CONTROL_VERSION,
                         request_id: uuid::Uuid::new_v4().to_string(),
-                        target: Some(AgentCtlTarget {
-                            session_id: record.run_id,
+                        target: Some(SessionTarget {
+                            session_id: record.session_id,
                             execution_id: Some(execution_id),
                             generation: None,
                         }),
@@ -2237,7 +2248,7 @@ mod tests {
                             .ok()
                             .and_then(|reply| reply.result.ok());
                         if response.is_some_and(|response| {
-                            response.status.state == pvisor_core::RunState::Running
+                            response.status.state == pvisor_core::ExecutionState::Running
                         }) {
                             return (endpoint.path, request);
                         }
@@ -2268,7 +2279,7 @@ mod tests {
                     .unwrap()
             );
             if command == (HostVmCommand::Offload { file: None }) {
-                assert_eq!(reply.status.state, pvisor_core::RunState::Suspended);
+                assert_eq!(reply.status.state, pvisor_core::ExecutionState::Suspended);
                 assert!(matches!(
                     reply.value,
                     Some(pvisor_core::operation::Value::Vm {
@@ -2278,7 +2289,7 @@ mod tests {
                 ));
             }
             if command == HostVmCommand::Resume {
-                assert_eq!(reply.status.state, pvisor_core::RunState::Running);
+                assert_eq!(reply.status.state, pvisor_core::ExecutionState::Running);
             }
         }
         let output = std::process::Command::new(&native.binary)

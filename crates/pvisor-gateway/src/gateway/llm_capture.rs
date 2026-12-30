@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
-use pvisor_core::{ModelCallRequest, RunId};
+use pvisor_core::{ModelCallRequest, SessionId};
 use serde_json::Value;
 
 use super::action::{GatewayAction, authorize_action, authorize_upstream_path};
@@ -312,7 +312,7 @@ pub(super) async fn llm_capture(
 
     let model_policy = model_access_policy(&cfg);
     let model_request = ModelCallRequest {
-        run_id: capture_route.root_session.clone().map(RunId::new),
+        session_id: capture_route.root_session.clone().map(SessionId::new),
         execution_id: state
             .execution_id
             .clone()
@@ -341,7 +341,7 @@ pub(super) async fn llm_capture(
             .context("apply denied model control transition")?;
         tracing::warn!(
             target: "pvisor_gateway",
-            run_id = capture_route.root_session.as_deref().unwrap_or("-"),
+            root_session_id = capture_route.root_session.as_deref().unwrap_or("-"),
             call_id = %call.call_id,
             client_model = %client_model,
             upstream_model = %upstream_model,

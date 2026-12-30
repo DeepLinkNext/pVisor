@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use pvisor::RunBundle;
+use pvisor::ExecutionBundle;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -75,8 +75,8 @@ fn fixture(prepared: bool) -> PathBuf {
     fs::create_dir(root.join("h")).unwrap();
     fs::write(root.join("w/sentinel"), b"host unchanged").unwrap();
     if prepared {
-        let mut spec = pvisor_core::RunSpec::process("result-destination", "test", "/bin/sh");
-        let pvisor_core::RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = pvisor_core::SessionSpec::process("result-destination", "test", "/bin/sh");
+        let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
         process.cwd = Some(root.join("w").to_str().unwrap().to_owned());
         process.args = vec!["-c".into(), "printf once >> effects".into()];
         fs::write(root.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
@@ -113,22 +113,25 @@ fn assert_unstarted(root: &Path, destination: &Path, prepared: bool) {
 fn successful_external_retry(root: &Path, destination: &Path, prepared: bool) {
     checked(spawn(root, destination, prepared));
     let wire: serde_json::Value = serde_json::from_slice(&fs::read(destination).unwrap()).unwrap();
-    let exported: pvisor_core::RunResult = if prepared {
+    let exported: pvisor_core::ExecutionResult = if prepared {
         serde_json::from_value(wire["result"].clone()).unwrap()
     } else {
         serde_json::from_value(wire).unwrap()
     };
     let stage = root.join("stage");
-    let bundle = RunBundle::read(&stage).unwrap();
-    assert_eq!(exported.run_id.as_str(), bundle.run.run_id);
-    assert_eq!(exported.execution_id.as_str(), bundle.run.execution_id);
-    assert_eq!(exported.state, pvisor_core::RunState::Completed);
+    let bundle = ExecutionBundle::read(&stage).unwrap();
+    assert_eq!(exported.session_id.as_str(), bundle.execution.session_id);
+    assert_eq!(
+        exported.execution_id.as_str(),
+        bundle.execution.execution_id
+    );
+    assert_eq!(exported.state, pvisor_core::ExecutionState::Completed);
     assert_eq!(exported.exit_code, Some(0));
     let receipt: serde_json::Value =
         serde_json::from_slice(&fs::read(stage.join("completion.json")).unwrap()).unwrap();
-    let committed: pvisor_core::RunResult =
+    let committed: pvisor_core::ExecutionResult =
         serde_json::from_value(receipt["result"].clone()).unwrap();
-    assert_eq!(committed.run_id, exported.run_id);
+    assert_eq!(committed.session_id, exported.session_id);
     assert_eq!(committed.execution_id, exported.execution_id);
     assert_eq!(committed.state, exported.state);
     let status = checked(
@@ -261,7 +264,10 @@ fn result_file_created_by_workload_wins_publication_race() {
                 })
                 .unwrap()
         };
-        assert_eq!(RunBundle::read(&stage).unwrap().run.exit_code, Some(0));
+        assert_eq!(
+            ExecutionBundle::read(&stage).unwrap().execution.exit_code,
+            Some(0)
+        );
         if prepared {
             assert_eq!(fs::read(&receipt).unwrap(), b"once");
         } else {

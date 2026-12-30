@@ -1,6 +1,6 @@
 use std::{net::TcpListener, process::Command};
 
-use pvisor::{RunBundle, RunConfig};
+use pvisor::{ExecutionBundle, SessionConfig};
 use pvisor_journal::api::{Journal, JournalStore};
 
 #[cfg(unix)]
@@ -78,28 +78,28 @@ fn result_file_exports_plain_run_result_for_ordinary_spawn() {
             String::from_utf8_lossy(&output.stderr)
         );
         let result_path = temporary.path().join(destination);
-        let result: pvisor_core::RunResult = serde_json::from_slice(
+        let result: pvisor_core::ExecutionResult = serde_json::from_slice(
             &std::fs::read(&result_path).expect("ordinary spawn must publish its requested result"),
         )
-        .expect("ordinary result-file contains a plain Core RunResult");
+        .expect("ordinary result-file contains a plain Core ExecutionResult");
         let run = only_run_dir(&runs);
-        let record = pvisor::RunRecord::read(&run).unwrap();
-        let bundle = RunBundle::read(&run).unwrap();
+        let record = pvisor::ExecutionRecord::read(&run).unwrap();
+        let bundle = ExecutionBundle::read(&run).unwrap();
         assert!(run.join("completion.json").is_file());
-        assert_eq!(result.run_id.as_str(), record.run_id);
-        assert_eq!(result.run_id.as_str(), bundle.run.run_id);
-        assert_eq!(result.execution_id.as_str(), bundle.run.execution_id);
-        assert_eq!(result.state, bundle.run.state);
+        assert_eq!(result.session_id.as_str(), record.session_id);
+        assert_eq!(result.session_id.as_str(), bundle.execution.session_id);
+        assert_eq!(result.execution_id.as_str(), bundle.execution.execution_id);
+        assert_eq!(result.state, bundle.execution.state);
         assert_eq!(
             result.state,
             if exit_code == 0 {
-                pvisor_core::RunState::Completed
+                pvisor_core::ExecutionState::Completed
             } else {
-                pvisor_core::RunState::Failed
+                pvisor_core::ExecutionState::Failed
             }
         );
         assert_eq!(result.exit_code, Some(exit_code));
-        assert_eq!(result.exit_code, bundle.run.exit_code);
+        assert_eq!(result.exit_code, bundle.execution.exit_code);
         assert_eq!(result.output.stdout.as_deref(), Some("stdout\n"));
         assert_eq!(result.output.stderr.as_deref(), Some("stderr\n"));
         assert_eq!(
@@ -148,13 +148,16 @@ fn result_file_write_failure_preserves_completed_workload() {
         String::from_utf8_lossy(&output.stderr)
     );
     let run = only_run_dir(&runs);
-    let record = pvisor::RunRecord::read(&run).unwrap();
-    let bundle = RunBundle::read(&run).unwrap();
+    let record = pvisor::ExecutionRecord::read(&run).unwrap();
+    let bundle = ExecutionBundle::read(&run).unwrap();
     assert!(run.join("completion.json").is_file());
-    assert_eq!(bundle.run.run_id, record.run_id);
-    assert_eq!(bundle.run.state, pvisor_core::RunState::Completed);
-    assert_eq!(bundle.run.exit_code, Some(0));
-    assert!(bundle.run.failure.is_none());
+    assert_eq!(bundle.execution.session_id, record.session_id);
+    assert_eq!(
+        bundle.execution.state,
+        pvisor_core::ExecutionState::Completed
+    );
+    assert_eq!(bundle.execution.exit_code, Some(0));
+    assert!(bundle.execution.failure.is_none());
     assert_eq!(
         std::fs::read(temporary.path().join("effects")).unwrap(),
         b"once\n"
@@ -165,36 +168,19 @@ fn result_file_write_failure_preserves_completed_workload() {
 #[test]
 #[cfg(unix)]
 fn prepared_spec_rejects_execution_overrides_before_reading_inputs() {
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path();
     let cases: &[(&[&str], &str)] = &[
-        (&["--timeout=30s"], "--timeout"),
-        (&["--mem", "256MiB"], "--memory"),
-        (&["--cpu", "2"], "--cpu"),
-        (&["--max-processes", "8"], "--max-processes"),
-        (&["--max-cpu-time", "2s"], "--max-cpu-time"),
-        (&["--max-open-files", "32"], "--max-open-files"),
-        (&["--max-file-size", "8MiB"], "--max-file-size"),
-        (&["--strict"], "--strict"),
-        (&["--stdio", "capture"], "--stdio"),
-        (&["--name", "other"], "--name"),
-        (&["--pass-env", "PATH"], "--pass-env"),
-        (&["--clear-pass-env"], "--clear-pass-env"),
-        (&["--no-agent-defaults"], "--no-agent-defaults"),
-        (&["--safe"], "--safe"),
-        (&["--filesystem", "sandbox"], "--filesystem"),
-        (&["--executor", "vm"], "--executor"),
-        (&["--vm-ram-dedup=false"], "--vm-ram-dedup"),
-        (&["--container-network", "none"], "--container-network"),
-        (&["--access", "secret:deny"], "--access"),
-        (&["--overlaynet", "off"], "--overlaynet"),
-        (&["--gateway-debug", "false"], "--gateway-debug"),
-        (&["--record-destination", "events"], "--record-destination"),
+        (&["--mem", "256MiB"], "cannot override --memory"),
+        (
+            &["--gateway-debug", "false"],
+            "cannot override --gateway-debug",
+        ),
         (&["--config", "run.toml"], "mutually exclusive"),
         (&["--", "true"], "a command cannot be combined"),
     ];
     for prefix in [&["spawn"][..], &[]] {
         for (options, expected) in cases {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path();
             let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
                 .current_dir(root)
                 .env("PVISOR_RUN_HOME", root.join("runs"))
@@ -211,7 +197,12 @@ fn prepared_spec_rejects_execution_overrides_before_reading_inputs() {
                 .output()
                 .unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(!output.status.success(), "{prefix:?} {options:?}");
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{prefix:?} {options:?}: {stderr}"
+            );
+            assert!(output.stdout.is_empty(), "{prefix:?} {options:?}");
             assert!(
                 stderr.contains("--spec") && stderr.contains(expected),
                 "{prefix:?} {options:?}: {stderr}"
@@ -226,7 +217,8 @@ fn prepared_spec_rejects_execution_overrides_before_reading_inputs() {
 #[cfg(unix)]
 fn result_file_preserves_prepared_spec_envelope() {
     let temporary = tempfile::tempdir().unwrap();
-    let spec = pvisor_core::RunSpec::process("prepared-result-envelope", "test", "/usr/bin/true");
+    let spec =
+        pvisor_core::SessionSpec::process("prepared-result-envelope", "test", "/usr/bin/true");
     let spec_path = temporary.path().join("spec.json");
     std::fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
     let result_path = temporary.path().join("result.json");
@@ -248,12 +240,19 @@ fn result_file_preserves_prepared_spec_envelope() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let result: pvisor::DelegatedRunOutput =
-        serde_json::from_slice(&std::fs::read(result_path).unwrap()).unwrap();
-    assert_eq!(result.result.run_id.as_str(), "prepared-result-envelope");
-    assert_eq!(result.result.state, pvisor_core::RunState::Completed);
+    let output = std::fs::read(result_path).unwrap();
+    let mut envelope: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(envelope.as_object().unwrap().len(), 1);
+    assert_eq!(envelope["result"]["run_id"], "prepared-result-envelope");
+    envelope["agentctl"] = serde_json::json!({});
+    assert!(serde_json::from_value::<pvisor::DelegatedSessionOutput>(envelope).is_err());
+    let result: pvisor::DelegatedSessionOutput = serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        result.result.session_id.as_str(),
+        "prepared-result-envelope"
+    );
+    assert_eq!(result.result.state, pvisor_core::ExecutionState::Completed);
     assert_eq!(result.result.exit_code, Some(0));
-    assert_eq!(result.agentctl.run_id, "prepared-result-envelope");
 }
 
 #[test]
@@ -280,7 +279,7 @@ fn unsupported_memory_limit_preserves_observed_file_size_limit() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let bundle = RunBundle::read(&only_run_dir(&runs)).unwrap();
+    let bundle = ExecutionBundle::read(&only_run_dir(&runs)).unwrap();
     assert_eq!(bundle.resources.requested.memory_bytes, Some(268435456));
     assert_eq!(bundle.resources.effective.memory_bytes, None);
     assert_eq!(bundle.resources.effective.file_size_bytes, Some(1048576));
@@ -350,7 +349,7 @@ fn safe_preset_reaches_the_run_and_reports_its_limits() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("dummy-private-key"));
     assert!(String::from_utf8_lossy(&output.stdout).contains("warn-only-fixture"));
     assert!(stderr.contains("cannot distinguish inference"));
-    let bundle = RunBundle::read(&stage).unwrap();
+    let bundle = ExecutionBundle::read(&stage).unwrap();
     assert!(bundle.safety.safe_profile_requested);
     assert!(
         bundle
@@ -363,7 +362,7 @@ fn safe_preset_reaches_the_run_and_reports_its_limits() {
     );
     assert_eq!(bundle.network.policy["mode"], "allowlist");
     assert!(matches!(
-        bundle.run.executor.unwrap().isolation,
+        bundle.execution.executor.unwrap().isolation,
         pvisor_core::IsolationKind::HostProcess
             | pvisor_core::IsolationKind::RootlessProcess
             | pvisor_core::IsolationKind::SandboxedProcess
@@ -401,8 +400,8 @@ fn network_run_uses_the_current_workspace_and_external_run_home() {
     .expect("decode finalized Run record");
     assert_eq!(record["state"], "completed");
     assert_eq!(record["command"][0], "/usr/bin/true");
-    let bundle = RunBundle::read(&run_dir).expect("read generated Run Bundle");
-    assert_eq!(bundle.run.exit_code, Some(0));
+    let bundle = ExecutionBundle::read(&run_dir).expect("read generated Run Bundle");
+    assert_eq!(bundle.execution.exit_code, Some(0));
     assert!(bundle.network.interception.is_some());
     let capture = bundle
         .artifacts
@@ -421,9 +420,9 @@ fn toml_and_cli_share_one_run_configuration() {
     let run_home = temporary.path().join("runs");
     let config_path = temporary.path().join("run.toml");
 
-    let mut config = RunConfig::default();
-    config.run.agent = "from-toml".into();
-    config.run.command = vec!["/usr/bin/false".into()];
+    let mut config = SessionConfig::default();
+    config.task.agent = "from-toml".into();
+    config.task.command = vec!["/usr/bin/false".into()];
     std::fs::write(&config_path, toml::to_string_pretty(&config).unwrap()).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
@@ -451,9 +450,9 @@ fn toml_and_cli_share_one_run_configuration() {
         record["workspace"],
         workspace.canonicalize().unwrap().display().to_string()
     );
-    let bundle = RunBundle::read(&run_dir).expect("read generated Run Bundle");
-    assert_eq!(bundle.run.run_id, record["run_id"]);
-    assert_eq!(bundle.run.agent, "from-cli");
+    let bundle = ExecutionBundle::read(&run_dir).expect("read generated Run Bundle");
+    assert_eq!(bundle.execution.session_id, record["run_id"]);
+    assert_eq!(bundle.execution.agent, "from-cli");
     assert!(!bundle.safety.safe_profile_requested);
 
     let review = Command::new(env!("CARGO_BIN_EXE_pvisor"))
@@ -470,7 +469,7 @@ fn toml_and_cli_share_one_run_configuration() {
     let reviewed: serde_json::Value = serde_json::from_slice(&review.stdout).unwrap();
     assert_eq!(
         reviewed["schema_version"],
-        pvisor::RUN_BUNDLE_SCHEMA_VERSION
+        pvisor::EXECUTION_BUNDLE_SCHEMA_VERSION
     );
     assert_eq!(reviewed["run"]["agent"], "from-cli");
 }
@@ -550,11 +549,11 @@ fn current_directory_selects_the_host_process_working_directory() {
 
 #[test]
 fn record_destination_survives_toml_round_trip() {
-    let mut config = RunConfig::default();
+    let mut config = SessionConfig::default();
     config.record.destination = Some("/tmp/pvisor/events".into());
 
-    let encoded = toml::to_string_pretty(&config).expect("serialize RunConfig");
-    let decoded: RunConfig = toml::from_str(&encoded).expect("deserialize RunConfig");
+    let encoded = toml::to_string_pretty(&config).expect("serialize SessionConfig");
+    let decoded: SessionConfig = toml::from_str(&encoded).expect("deserialize SessionConfig");
     assert_eq!(
         decoded.record.destination.as_deref(),
         Some(std::path::Path::new("/tmp/pvisor/events"))
@@ -600,13 +599,13 @@ fn container_executor_runs_workload_without_delegation() {
         "pvisor failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let result: pvisor_core::RunResult =
+    let result: pvisor_core::ExecutionResult =
         serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     assert_eq!(result.output.stdout.as_deref(), Some("container-ok ;$"));
     assert_eq!(result.output.stderr.as_deref(), Some("diagnostic"));
     assert_eq!(
         result.failure.unwrap().kind,
-        pvisor_core::RunFailureKind::ProcessExit
+        pvisor_core::ExecutionFailureKind::ProcessExit
     );
 
     let run_dir = only_run_dir(&run_home);
@@ -614,11 +613,11 @@ fn container_executor_runs_workload_without_delegation() {
         serde_json::from_slice(&std::fs::read(run_dir.join("run.json")).unwrap()).unwrap();
     assert_eq!(record["executor"]["kind"], "container");
     assert_eq!(record["executor"]["isolation"], "container");
-    let bundle = RunBundle::read(&run_dir).unwrap();
+    let bundle = ExecutionBundle::read(&run_dir).unwrap();
     assert!(!bundle.safety.host_process);
     assert_eq!(
         bundle
-            .run
+            .execution
             .executor
             .as_ref()
             .map(|executor| executor.name.as_str()),
@@ -647,11 +646,11 @@ fn container_executor_rejects_runtime_success_without_init() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1), "{:?}", output);
-    let bundle = RunBundle::read(&only_run_dir(&run_home)).unwrap();
-    assert_eq!(bundle.run.exit_code, None);
+    let bundle = ExecutionBundle::read(&only_run_dir(&run_home)).unwrap();
+    assert_eq!(bundle.execution.exit_code, None);
     assert_eq!(
-        bundle.run.failure.unwrap().kind,
-        pvisor_core::RunFailureKind::Infrastructure
+        bundle.execution.failure.unwrap().kind,
+        pvisor_core::ExecutionFailureKind::Infrastructure
     );
 }
 
@@ -743,7 +742,7 @@ int main(void) {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(125), "{:?}", output);
-    let result: pvisor_core::RunResult =
+    let result: pvisor_core::ExecutionResult =
         serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
     assert_eq!(result.output.stdout.as_deref(), Some("direct workload\n"));
     assert!(!workspace.join("candidate").exists());
@@ -805,14 +804,18 @@ fn container_executor_deadline_stops_the_runtime_client() {
     );
 
     let run_dir = only_run_dir(&run_home);
-    let bundle = RunBundle::read(&run_dir).unwrap();
-    assert_eq!(bundle.run.state, pvisor_core::RunState::Failed);
-    let failure_kind = bundle.run.failure.as_ref().map(|failure| failure.kind);
+    let bundle = ExecutionBundle::read(&run_dir).unwrap();
+    assert_eq!(bundle.execution.state, pvisor_core::ExecutionState::Failed);
+    let failure_kind = bundle
+        .execution
+        .failure
+        .as_ref()
+        .map(|failure| failure.kind);
     assert_eq!(
         failure_kind,
-        Some(pvisor_core::RunFailureKind::DeadlineExceeded),
+        Some(pvisor_core::ExecutionFailureKind::DeadlineExceeded),
         "the outer owner must classify the timeout: {:?}",
-        bundle.run.failure
+        bundle.execution.failure
     );
     assert!(!bundle.safety.host_process);
 }
@@ -853,11 +856,11 @@ fn container_executor_watchdog_stops_an_unresponsive_runtime() {
         .unwrap();
     assert!(!output.status.success());
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
-    let bundle = RunBundle::read(&only_run_dir(&run_home)).unwrap();
-    assert_eq!(bundle.run.state, pvisor_core::RunState::Failed);
+    let bundle = ExecutionBundle::read(&only_run_dir(&run_home)).unwrap();
+    assert_eq!(bundle.execution.state, pvisor_core::ExecutionState::Failed);
     assert_eq!(
-        bundle.run.failure.unwrap().kind,
-        pvisor_core::RunFailureKind::DeadlineExceeded
+        bundle.execution.failure.unwrap().kind,
+        pvisor_core::ExecutionFailureKind::DeadlineExceeded
     );
     assert!(!bundle.safety.host_process);
     let pid: i32 = std::fs::read_to_string(runtime_pid)
@@ -876,84 +879,27 @@ fn container_executor_watchdog_stops_an_unresponsive_runtime() {
 }
 
 #[test]
-fn every_public_run_option_is_accepted_by_the_real_cli_parser() {
-    let cases: &[&[&str]] = &[
-        &["--config", "config.toml"],
-        &["--spec", "run-spec.json"],
-        &["--no-agent-defaults"],
-        &["--result-file", "result.json"],
-        &["--stage", "runs/task"],
-        &["--stage", "drop"],
-        &["--stage", "drop:/tmp/task"],
-        &["--name", "smoke"],
-        &["--executor", "host"],
-        &["--executor", "container"],
-        &["--executor", "vm"],
-        &["--vm"],
-        &["--rootfs", "host"],
-        &["--rootfs", "/tmp/rootfs"],
-        &["--rootfs", "image=/tmp/image"],
-        &["--image-store", "/tmp/images"],
-        &["--vm-library-dir", "/tmp/libkrunfw"],
-        &["--memory", "256MiB"],
-        &["--mem", "256MiB"],
-        &["--cpu", "2"],
-        &["--strict"],
-        &["--safe"],
-        &["--timeout", "1s"],
-        &["--stdio", "capture"],
-        &["--pass-env", "PATH"],
-        &["--clear-pass-env"],
-        &["--max-processes", "8"],
-        &["--max-cpu-time", "5s"],
-        &["--max-open-files", "32"],
-        &["--max-file-size", "1MiB"],
-        &["--overlayfs-max-size", "2GiB"],
-        &["--container-runtime", "runc"],
-        &["--container-image", "alpine:latest"],
-        &["--container-rootfs", "/tmp/rootfs"],
-        &["--container-platform", "linux/amd64"],
-        &["--container-network", "none"],
-        &["--container-workdir", "/workspace"],
-        &["--container-user", "1000:1000"],
-        &["--container-read-only-rootfs"],
-        &["--container-mount", "source=\"/tmp\",target=\"/workspace\""],
-        &["--mount", "/tmp/lower:read"],
-        &["--access", "**/.ssh:deny"],
-        &["--overlaynet", "proxy"],
-        &["--overlaynet", "auto"],
-        &["--overlaynet"],
-        &["--overlaynet-listen", "127.0.0.1:18080"],
-        &["--overlaynet-allow", "example.com:443"],
-        &["--overlaynet-deny", "10.0.0.0/8"],
-        &["--overlaynet-limit", "example.com=1mbps"],
-        &["--overlaynet-deny-all"],
-        &["--gateway-mode", "capture"],
-        &["--gateway-admin-listen", "127.0.0.1:19090"],
-        &["--gateway-level", "full"],
-        &["--gateway-session-header", "X-Session-ID"],
-        &["--gateway-debug"],
-        &[
-            "--gateway-route",
-            "name=\"default\",upstream=\"https://example.com\"",
-        ],
-        &["--record-destination", "/tmp/events.jsonl"],
-    ];
-    // `--help` short-circuits before execution, so this exercises the parser
-    // over the whole public surface without starting a Run.
-    for options in cases {
+fn spawn_help_accepts_aliases_and_optional_values_but_rejects_invalid_input() {
+    for (options, code) in [
+        (&["--mem", "256MiB"][..], 0),
+        (&["--gateway-debug", "--overlaynet"], 0),
+        (&["--executor", "not-an-executor"], 2),
+        (&["--no-such-option"], 125),
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
             .arg("spawn")
-            .args(*options)
+            .args(options)
             .arg("--help")
             .output()
-            .expect("run pvisor CLI parser");
-        assert!(
-            output.status.success(),
-            "CLI rejected {:?}: {}",
-            options,
-            String::from_utf8_lossy(&output.stderr)
-        );
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{options:?}: {output:?}");
+        if code == 0 {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("Usage:"));
+            assert!(output.stderr.is_empty());
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(!output.stderr.is_empty());
+        }
     }
 }
 

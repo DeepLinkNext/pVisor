@@ -1,13 +1,13 @@
 //! Review presentation contracts, using persisted fixtures without a workload or model account.
 #![cfg(unix)]
 
-use pvisor::{RunBundle, RunRecord};
+use pvisor::{ExecutionBundle, ExecutionRecord};
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
 
 struct Fixture {
     root: tempfile::TempDir,
-    record: RunRecord,
+    record: ExecutionRecord,
     bundle: Value,
 }
 
@@ -16,7 +16,7 @@ impl Fixture {
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let stage = root.path().join("stage");
         fs::create_dir_all(stage.join("upper")).unwrap();
-        let record: RunRecord = serde_json::from_value(json!({
+        let record: ExecutionRecord = serde_json::from_value(json!({
             "schema_version": 1, "run_id": "review-fixture", "session_id": "review-session",
             "execution_id": "review-execution", "agent": "fixture-agent", "pid": 0,
             "command": ["/bin/true"], "state": "completed", "started_at_unix_ms": 10,
@@ -30,8 +30,7 @@ impl Fixture {
         .unwrap();
         bundle["schema_version"] = json!(4);
         bundle["safety"]["filesystem_changes_staged"] = json!(true);
-        bundle["run"]["run_id"] = json!(record.run_id);
-        bundle["agentctl"]["run_id"] = json!(record.run_id);
+        bundle["run"]["run_id"] = json!(record.session_id);
         bundle["executor_observations"] =
             serde_json::to_value(pvisor_core::ExecutorObservations::default()).unwrap();
         bundle["filesystem"] = json!({
@@ -49,7 +48,7 @@ impl Fixture {
         self.record.write().unwrap();
         let mut value = self.bundle.clone();
         value["safety"]["filesystem_changes_staged"] = json!(!value["filesystem"].is_null());
-        let bundle: RunBundle = serde_json::from_value(value).unwrap();
+        let bundle: ExecutionBundle = serde_json::from_value(value).unwrap();
         bundle.write(&self.record.stage_dir()).unwrap();
     }
 
@@ -137,7 +136,7 @@ impl Fixture {
     fn enable_overlay(&mut self) {
         let stage = self.record.stage_dir();
         self.record.overlay = Some(serde_json::from_value(json!({
-            "id": self.record.run_id, "generation": 1, "target": self.bundle["filesystem"]["target"],
+            "id": self.record.session_id, "generation": 1, "target": self.bundle["filesystem"]["target"],
             "upper": {"upper_dir": stage.join("upper"), "work_dir": stage.join("work")},
             "merged_dir": stage.join("merged"), "stage_dir": stage,
             "auto_apply": false, "state": "staged"
@@ -182,7 +181,7 @@ fn root_stage_partitions_by_components_and_preserves_every_bundle_field() {
         "var/lib/packages",
     ]);
     let reviewed = fixture.json();
-    let original: RunBundle = serde_json::from_value(fixture.bundle.clone()).unwrap();
+    let original: ExecutionBundle = serde_json::from_value(fixture.bundle.clone()).unwrap();
     for (key, value) in serde_json::to_value(original).unwrap().as_object().unwrap() {
         assert_eq!(&reviewed[key], value, "changed Bundle field {key}");
     }
@@ -1267,7 +1266,7 @@ fn opaque_ancestor_and_invalid_paths_are_not_exportable_project_results() {
 #[test]
 fn unknown_completion_retains_original_response_without_handoff_promise() {
     let mut fixture = Fixture::new(Some(Path::new("/project")), Path::new("/"));
-    fixture.record.state = pvisor::RunRecordState::Unknown;
+    fixture.record.state = pvisor::ExecutionRecordState::Unknown;
     let reviewed = fixture.json();
     assert_eq!(reviewed["state"], "unknown");
     assert_eq!(reviewed["code"], "COMPLETION_UNCOMMITTED");

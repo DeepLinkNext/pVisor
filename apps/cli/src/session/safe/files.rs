@@ -1,6 +1,6 @@
-use pvisor::{FilesystemAccessLevel, FilesystemAccessRule, FilesystemMode, RunConfig};
+use pvisor::{FilesystemAccessLevel, FilesystemAccessRule, FilesystemMode, SessionConfig};
 
-pub(super) fn apply(config: &mut RunConfig) {
+pub(super) fn apply(config: &mut SessionConfig) {
     config.filesystem = FilesystemMode::Sandbox;
     let rules = &mut config.overlayfs.get_or_insert_default().access;
     for pattern in [

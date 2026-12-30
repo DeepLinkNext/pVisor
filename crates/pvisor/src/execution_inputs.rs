@@ -1,12 +1,12 @@
-//! Typed VM launch inputs and the existing RunSpec wire-format adapter.
+//! Typed VM launch inputs and the existing SessionSpec wire-format adapter.
 #![deny(missing_docs)]
-use pvisor_core::RunSpec;
+use pvisor_core::SessionSpec;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Host-selected VM process inputs, validated before driver preparation.
 /// Defaults preserve the ordinary guest launch. `apply_to` writes the existing
-/// RunSpec metadata encoding, so retained Sessions and JSON callers keep their
+/// SessionSpec metadata encoding, so retained Sessions and JSON callers keep their
 /// wire format. Executors consume the admitted typed value through ExecutionContext.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VmExecutionInputs {
@@ -67,10 +67,10 @@ impl VmExecutionInputs {
         );
         Ok(())
     }
-    /// Replace this complete group of VM launch inputs in a RunSpec. Validates
+    /// Replace this complete group of VM launch inputs in a SessionSpec. Validates
     /// and serializes before changing it; failure leaves the request unchanged.
     /// None/empty fields remove earlier overrides. This performs no execution or IO.
-    pub fn apply_to(&self, spec: &mut RunSpec) -> anyhow::Result<()> {
+    pub fn apply_to(&self, spec: &mut SessionSpec) -> anyhow::Result<()> {
         self.validate()?;
         let values = [
             (
@@ -115,9 +115,9 @@ impl VmExecutionInputs {
         }
         Ok(())
     }
-    pub(crate) fn from_spec(spec: &RunSpec) -> anyhow::Result<Self> {
+    pub(crate) fn from_spec(spec: &SessionSpec) -> anyhow::Result<Self> {
         fn decode<T: serde::de::DeserializeOwned>(
-            spec: &RunSpec,
+            spec: &SessionSpec,
             key: &str,
         ) -> anyhow::Result<Option<T>> {
             use anyhow::Context;

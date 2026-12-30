@@ -24,7 +24,7 @@
 
 `session.json`（版本 4）保存生命周期与请求状态。`execution-session-root.json` 将 Execution
 关联到根 Session。请求接收、检查点发布与原生终止分别提交。重复已接收的请求 ID 不会再次启动 VM
-或捕获；更改已绑定参数会被拒绝。超时不撤销请求。恢复准备在接收 `RunHandle` 前失败时，
+或捕获；更改已绑定参数会被拒绝。超时不撤销请求。恢复准备在接收 `ExecutionHandle` 前失败时，
 挂起恢复点仍可重试。PID 消失不能代替回执。交接中断后重试前，先核对[失败语义](failure-semantics.md)。
 
 工作区清单（schema 3）绑定种类、Execution、代次、文件系统层与访问策略。工作区分支使用同一

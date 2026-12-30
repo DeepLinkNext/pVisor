@@ -7,8 +7,8 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::{
-    LaunchSpec, MAX_TOOL_OUTPUT_BYTES, RunContext, agent_command, check_boundary, prepared_outcome,
-    with_boundary_user_prompt_metadata,
+    LaunchSpec, MAX_TOOL_OUTPUT_BYTES, ReplayContext, agent_command, check_boundary,
+    prepared_outcome, with_boundary_user_prompt_metadata,
 };
 use crate::api::{PlaybackRequest, ReplayMode};
 use crate::api::{ReplayError, ReplayErrorKind};
@@ -60,7 +60,7 @@ fn boundary_action_id(batches: &[ToolBatch]) -> Result<i64, ReplayError> {
 
 pub(super) fn execute(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
     run_openhands(plan, context, journal)
@@ -348,7 +348,7 @@ fn event_id(event: &Value) -> Result<i64, ReplayError> {
 
 fn run_openhands(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
     let events = plan
@@ -799,7 +799,7 @@ mod tests {
             max_steps: None,
             mode: ReplayMode::PrepareOnly,
             allow_stale_observations: false,
-            run_id: Some("openhands-boundary".into()),
+            playback_id: Some("openhands-boundary".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         }
@@ -839,7 +839,7 @@ mod tests {
         corrupt(&mut plan);
         let mut journal = Journal::open(&request.state_dir).unwrap();
         let before = fs::read(&journal.path).unwrap();
-        let context = RunContext {
+        let context = ReplayContext {
             request: &request,
             state_dir: &request.state_dir,
             output_dir: &request.output_dir,
@@ -943,7 +943,7 @@ mod tests {
             runtime_root: Some(root.path().join("runtime")),
         };
         let mut journal = Journal::open(&request.state_dir).unwrap();
-        let context = RunContext {
+        let context = ReplayContext {
             request: &request,
             state_dir: &request.state_dir,
             output_dir: &request.output_dir,

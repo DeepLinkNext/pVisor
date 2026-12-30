@@ -4,6 +4,8 @@
 
 `status --json` 适合看任务状态；`status --review --json` 返回用于评审的完整 Run Bundle。做准入判断时使用后者，并核对[证据字段](run-bundle.md)。
 
+下载的 JSON 样例来自历史 Linux 实测，早于 Session 控制协议 v3 与 Operation v2。可以用它们验证下方筛选条件。当前输出已移除访客协作快照，启动操作使用 `session.execute`。
+
 ## 选择合适的输出
 
 | 命令 | 输出对象 | 适合 |

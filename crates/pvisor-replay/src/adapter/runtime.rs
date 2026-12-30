@@ -647,7 +647,7 @@ Loading global config from '/root/.config/mini-swe-agent/.env'";
                 max_steps: None,
                 mode: ReplayMode::ReplayOnly,
                 allow_stale_observations: false,
-                run_id: None,
+                playback_id: None,
                 disable_thinking: false,
                 boundary_user_prompt: None,
             };
@@ -774,7 +774,7 @@ Loading global config from '/root/.config/mini-swe-agent/.env'";
             max_steps: None,
             mode: ReplayMode::PrepareOnly,
             allow_stale_observations: false,
-            run_id: None,
+            playback_id: None,
             disable_thinking: false,
             boundary_user_prompt: None,
         };

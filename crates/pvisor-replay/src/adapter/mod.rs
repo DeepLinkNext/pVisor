@@ -30,7 +30,7 @@ use runtime::{
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
-pub(crate) struct RunContext<'a> {
+pub(crate) struct ReplayContext<'a> {
     pub(crate) request: &'a PlaybackRequest,
     pub(crate) state_dir: &'a Path,
     pub(crate) output_dir: &'a Path,
@@ -53,7 +53,7 @@ pub(crate) fn build_plan(request: &PlaybackRequest) -> Result<ReplayPlan, Replay
 
 pub(crate) fn run(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
     match plan.agent {
@@ -144,7 +144,7 @@ fn valid_sdk_terminal_status(
 
 fn run_sdk_bridge(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
     agent: AgentKind,
 ) -> Result<ReplayOutcome, ReplayError> {
@@ -607,7 +607,7 @@ fn run_continuation_process(spec: ProcessSpec) -> Result<ProcessOutput, ReplayEr
     Ok(output)
 }
 
-fn agent_command(entrypoint: &Path, context: &RunContext<'_>) -> Command {
+fn agent_command(entrypoint: &Path, context: &ReplayContext<'_>) -> Command {
     let mut command = Command::new(entrypoint);
     command.current_dir(&context.request.workspace);
     sanitized_environment(&mut command, context.request.agent == AgentKind::ClaudeCode);
@@ -667,7 +667,7 @@ mod tests {
             max_steps: None,
             mode,
             allow_stale_observations: false,
-            run_id: None,
+            playback_id: None,
             disable_thinking: false,
             boundary_user_prompt: prompt.map(str::to_owned),
         }

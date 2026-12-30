@@ -5,12 +5,12 @@
 use anyhow::{Context, ensure};
 use clap::{Parser, Subcommand};
 use pvisor::{
-    ExecutionOverlayHint, NetworkDriverConfig, OverlayHint, OverlayNetMode, PVisor, RunConfig,
-    RunExecutorKind, StageDurability, VmExecutor, VmSettings,
+    ExecutionOverlayHint, NetworkDriverConfig, OverlayHint, OverlayNetMode, PVisor, SessionConfig,
+    StageDurability, TaskExecutorKind, VmExecutor, VmSettings,
     environment_snapshot::{BaseReference, SnapshotStore},
     session_service::SessionService,
 };
-use pvisor_core::{RunInvocation, RunSpec};
+use pvisor_core::{Invocation, SessionSpec};
 use pvisor_overlay_core::{LayerMutability, OverlayCore, OverlayLayout};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -263,19 +263,20 @@ async fn run(command: Command) -> anyhow::Result<i32> {
         std::env::var_os("PVISOR_RUN_HOME").context("private PVISOR_RUN_HOME required")?,
     );
     fs::create_dir_all(&run_home)?;
-    let run_id = format!("run-{}", uuid::Uuid::new_v4());
+    let session_id = format!("run-{}", uuid::Uuid::new_v4());
     let runtime = PVisor::builder()
         .executor(Arc::new(executor))
-        .storage(run_home.join(&run_id))
+        .storage(run_home.join(&session_id))
         .network(NetworkDriverConfig {
             mode: OverlayNetMode::Off,
             ..Default::default()
         })
         .overlay(overlay)
         .build();
-    let mut spec = RunSpec::process(run_id.as_str(), "filesystem-owned-inputs", &payload[0]);
+    let mut spec =
+        SessionSpec::process(session_id.as_str(), "filesystem-owned-inputs", &payload[0]);
     spec.runtime.timeout_ms = Some(timeout_ms);
-    let RunInvocation::Process(process) = &mut spec.invocation;
+    let Invocation::Process(process) = &mut spec.invocation;
     process.args = payload[1..].to_vec();
     process.cwd = Some("/work".into());
     process.inherit_env = false;
@@ -294,16 +295,16 @@ async fn run(command: Command) -> anyhow::Result<i32> {
     );
     spec.metadata
         .insert("pvisor.vm.guest_cwd".into(), serde_json::json!("/work"));
-    let mut config = RunConfig {
+    let mut config = SessionConfig {
         vm: settings,
-        ..RunConfig::default()
+        ..SessionConfig::default()
     };
-    config.run.executor = RunExecutorKind::Vm;
-    config.run.command = payload;
-    config.run.workspace = Some(workspace_target.clone());
-    config.run.timeout_ms = Some(timeout_ms);
-    config.run.inherit_env = false;
-    config.run.pass_env = pass_env;
+    config.task.executor = TaskExecutorKind::Vm;
+    config.task.command = payload;
+    config.task.workspace = Some(workspace_target.clone());
+    config.task.timeout_ms = Some(timeout_ms);
+    config.task.inherit_env = false;
+    config.task.pass_env = pass_env;
     config.overlaynet.mode = OverlayNetMode::Off;
     let managed = SessionService::start_managed(&runtime, spec, config).await?;
     let result = managed.wait().await?;
@@ -321,7 +322,7 @@ async fn run(command: Command) -> anyhow::Result<i32> {
             .collect::<String>(),
         "rootfs_lease": true, "workspace_lease": true,
         "runtime": "PVisor/ManagedSession/Overlay/VmExecutor", "cli_host_service": false,
-        "run_id": run_id, "exit_code": result.exit_code, "state": result.state,
+        "run_id": session_id, "exit_code": result.exit_code, "state": result.state,
     });
     let receipt_path = std::env::var_os("PVISOR_FS_OWNED_INPUTS_RECEIPT")
         .map(PathBuf::from)

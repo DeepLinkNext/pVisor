@@ -34,7 +34,7 @@ Default daemon endpoints return a sandbox-scoped `X-PVISOR-SANDBOX-TOKEN` in end
 
 ## Runtime injection
 
-`PVISOR_RUN_ID`, `PVISOR_RUNTIME`, `PVISOR_STORAGE`, `PVISOR_AGENT`, and `PVISOR_ROLE` identify runtime context. `PVISOR_AGENTCTL_ENDPOINT`, `PVISOR_AGENTCTL_TOKEN`, `PVISOR_AGENTCTL_TRANSPORT`, and `PVISOR_AGENTCTL_VERSION` support the optional cooperative Guest AgentCtl channel. The token is a Guest-only credential: it cannot authorize host task, VM or daemon-supervisor operations and should not be logged.
+`PVISOR_RUN_ID`, `PVISOR_RUNTIME`, `PVISOR_STORAGE`, `PVISOR_AGENT` and `PVISOR_ROLE` identify the task context. Session control stays on the host.
 
 Proxy mode also injects upper/lowercase `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY`. These direct cooperating clients; they do not establish mandatory isolation alone. The Bundle `environment` field lists the actual projected names.
 

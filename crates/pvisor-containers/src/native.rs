@@ -133,7 +133,7 @@ fn receive(
     }
 }
 
-fn validate_process_options(request: &Run) -> anyhow::Result<()> {
+fn validate_process_options(request: &ContainerSpec) -> anyhow::Result<()> {
     // Image defaults are not available at preflight. Use the guest root only
     // for omitted cwd; GuestConfig::default intentionally has no launch path.
     let validation = pvisor_guest::api::GuestConfig {
@@ -152,7 +152,7 @@ fn validate_process_options(request: &Run) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(store: &Store, request: Run) -> anyhow::Result<Container> {
+pub(crate) fn start_session(store: &Store, request: ContainerSpec) -> anyhow::Result<Container> {
     ensure!(
         !request.image.is_empty()
             && request.cpus > 0
@@ -238,6 +238,8 @@ pub(crate) fn run(store: &Store, request: Run) -> anyhow::Result<Container> {
     }
     guest.validate()?;
     let id = uuid::Uuid::new_v4().simple().to_string();
+    let mut session =
+        pvisor_core::SessionLifecycle::new(id.clone(), pvisor_core::SessionState::Created);
     let mut info = Container {
         id: id.clone(),
         generation: uuid::Uuid::new_v4().simple().to_string(),
@@ -248,7 +250,7 @@ pub(crate) fn run(store: &Store, request: Run) -> anyhow::Result<Container> {
         image: request.image.clone(),
         image_id: image.summary.id,
         command: guest.argv.clone(),
-        state: State::Starting,
+        state: store::container_state(session.container(pvisor_core::ContainerTransition::Start)?)?,
         exit_code: None,
         network: request.network,
         ipv4: None,
@@ -493,7 +495,7 @@ mod input_tests {
 
     #[test]
     fn process_preflight_defaults_only_an_omitted_cwd_to_the_guest_root() {
-        let mut request = Run::default();
+        let mut request = ContainerSpec::default();
         validate_process_options(&request).unwrap();
         request.tty = Some([37, 91]);
         validate_process_options(&request).unwrap();
@@ -1123,7 +1125,7 @@ fn runner(store: Store, id: &str, generation: &str) -> anyhow::Result<()> {
         let mut config = VmNetworkConfig::new(
             egress,
             EgressContext {
-                run_id: Some(id.into()),
+                root_session_id: Some(id.into()),
                 execution_id: Some(generation.into()),
             },
         );

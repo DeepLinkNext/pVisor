@@ -1,7 +1,7 @@
 use pvisor::{NetworkDriverConfig, OverlayNetMode, PVisor};
 use pvisor_core::{
     EnforcementPlanLevel, NetworkAccessRule, NetworkBandwidthLimit, NetworkCapability,
-    NetworkConfig, NetworkDefaultAction, NetworkMode, NetworkPolicyLayer, RunSpec,
+    NetworkConfig, NetworkDefaultAction, NetworkMode, NetworkPolicyLayer, SessionSpec,
 };
 use rstest::rstest;
 
@@ -11,15 +11,15 @@ fn proxy(config: NetworkConfig) -> PVisor {
         .build()
 }
 
-fn request(capability: NetworkCapability) -> RunSpec {
-    let mut spec = RunSpec::process("network-preview", "agent", "true");
+fn request(capability: NetworkCapability) -> SessionSpec {
+    let mut spec = SessionSpec::process("network-preview", "agent", "true");
     spec.capabilities.network = capability;
     spec
 }
 
 fn check_preview(
     runtime: &PVisor,
-    spec: RunSpec,
+    spec: SessionSpec,
     marker: &str,
     action: &str,
 ) -> pvisor::ImplantPlan {

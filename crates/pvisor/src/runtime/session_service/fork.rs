@@ -5,7 +5,7 @@ use super::{
 };
 use crate::SessionState;
 use crate::VmExecutor;
-use crate::runtime::{RunRecord, default_run_home};
+use crate::runtime::{ExecutionRecord, default_session_home};
 use anyhow::Context;
 use pvisor_core::operation::SnapshotRamStorage;
 use std::{future::Future, path::PathBuf};
@@ -57,7 +57,7 @@ impl SessionService {
         let selection_lease = template.lock()?;
         let selected = template.current()?;
         selected.validate_record_target(&source)?;
-        let current_record = RunRecord::read(selected.active_stage())?;
+        let current_record = ExecutionRecord::read(selected.active_stage())?;
         check_selected_record(&source, &current_record)?;
         context.check(&current_record)?;
         if let Some(previous) = selected.forks().get(&request_id) {
@@ -66,13 +66,13 @@ impl SessionService {
                 "REQUEST_ID_CONFLICT: execution fork options changed"
             );
             let stage = &previous.stage;
-            let child=RunRecord::read(stage).context("EXECUTION_UNKNOWN: branch admitted without a confirmed Execution; inspect retained branch stage")?;
+            let child=ExecutionRecord::read(stage).context("EXECUTION_UNKNOWN: branch admitted without a confirmed Execution; inspect retained branch stage")?;
             anyhow::ensure!(
-                child.run_id == previous.session_id,
+                child.session_id == previous.session_id,
                 "branch Session binding mismatch"
             );
             return Ok(ExecutionForkResponse::AlreadyAdmitted {
-                session_id: child.run_id,
+                session_id: child.session_id,
                 stage: stage.clone(),
             });
         }
@@ -117,7 +117,7 @@ impl SessionService {
 async fn fork_execution_from_checkpoint<F, Fut>(
     context: &ServiceContext<'_>,
     args: ExecutionForkRequest,
-    source: RunRecord,
+    source: ExecutionRecord,
     request_id: String,
     options: crate::runtime::session_execution::ForkOptions,
     checkpoint: pvisor_core::operation::ExecutionCheckpoint,
@@ -132,7 +132,7 @@ where
     let _lease = template.lock()?;
     let mut parent = template.current()?;
     parent.validate_record_target(&source)?;
-    let current_record = RunRecord::read(parent.active_stage())?;
+    let current_record = ExecutionRecord::read(parent.active_stage())?;
     check_selected_record(&source, &current_record)?;
     context.check(&current_record)?;
     if let Some(previous) = parent.forks().get(&request_id) {
@@ -146,11 +146,11 @@ where
         );
     }
     parent.checkpoint(&checkpoint.snapshot_id)?;
-    let run_id = format!("run-{}", uuid::Uuid::new_v4());
+    let session_id = format!("run-{}", uuid::Uuid::new_v4());
     let stage = fork_stage_candidate(
         &args
             .stage
-            .unwrap_or_else(|| default_run_home().join(&run_id)),
+            .unwrap_or_else(|| default_session_home().join(&session_id)),
     )?;
     anyhow::ensure!(
         !paths_overlap(&stage, parent.root()) && !paths_overlap(&stage, &checkpoint.store),
@@ -166,7 +166,7 @@ where
         request: &session_execution::ForkRequest {
             options,
             stage: stage.clone(),
-            session_id: run_id.clone(),
+            session_id: session_id.clone(),
             checkpoint_id: checkpoint.snapshot_id.clone(),
         },
     })?;
@@ -178,11 +178,11 @@ where
     super::preserve_apply_target(&source, &mut overlay);
     let mut spec = parent.spec().clone();
     spec.metadata.remove(session_execution::STORE_KEY);
-    spec.run_id = run_id.clone().into();
-    spec.parent_run_id = Some(parent.run_id().to_owned().into());
+    spec.session_id = session_id.clone().into();
+    spec.parent_session_id = Some(parent.session_id().to_owned().into());
     spec.metadata.insert(
         "pvisor.lineage".into(),
-        serde_json::json!({"parent_run_id":parent.run_id(),"checkpoint_id":checkpoint.snapshot_id}),
+        serde_json::json!({"parent_run_id":parent.session_id(),"checkpoint_id":checkpoint.snapshot_id}),
     );
     if let Some(name) = args.name {
         spec.metadata.insert(
@@ -190,10 +190,9 @@ where
             serde_json::json!(name),
         );
     }
-    let mut child = crate::Session::new(
-        run_id.clone(),
+    let mut child = crate::Session::pending(
+        pvisor_core::SessionLifecycle::new(session_id.clone(), crate::SessionState::Restoring),
         stage.clone(),
-        None,
         parent.config().clone(),
         spec,
     )?;
@@ -205,7 +204,7 @@ where
     parent.write()?;
     drop(_lease);
     let completed_stage = stage.clone();
-    let child_id = child.run_id().to_owned();
+    let child_id = child.session_id().to_owned();
     let exit_code = launch(RestoredExecution {
         config: child.config().clone(),
         spec: child.spec().clone(),

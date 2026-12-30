@@ -1,6 +1,6 @@
 //! Explicit staged-bind routing through the CLI; persisted fixtures need no VM.
 #![cfg(target_os = "linux")]
-use pvisor::{RunBundle, RunRecord};
+use pvisor::{ExecutionBundle, ExecutionRecord};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -37,7 +37,7 @@ impl Fixture {
             let target = format!("/workspace-{index}");
             let binding = json!({"version":1,"store":store,"instance_id":id,"generation":"generation",
                 "mount_index":index,"guest_target":target,"source":source});
-            let record: RunRecord = serde_json::from_value(json!({
+            let record: ExecutionRecord = serde_json::from_value(json!({
                 "schema_version":3,"completion_protocol":2,"run_id":format!("bind-{index}"),
                 "session_id":id,"execution_id":format!("execution-{index}"),"agent":"fixture","pid":0,
                 "command":["/bin/true"],"state":"completed","started_at_unix_ms":10,"finished_at_unix_ms":20,
@@ -75,24 +75,18 @@ impl Fixture {
             drop(core);
             fs::write(stage.join("upper/result"), format!("result-{index}")).unwrap();
             pvisor_overlay_core::stage::seal(&stage.join("upper"), &journal).unwrap();
-            let result = json!({"run_id":record.run_id,"execution_id":record.execution_id,"state":"completed",
+            let result = json!({"run_id":record.session_id,"execution_id":record.execution_id,"state":"completed",
                 "started_at_unix_ms":10,"finished_at_unix_ms":20,"exit_code":0});
-            let snapshot = serde_json::from_value(
-                json!({"run_id":record.run_id,"execution_id":record.execution_id,
-                "directive":{"kind":"continue"},"clients":[]}),
-            )
-            .unwrap();
-            RunBundle::capture(
+            ExecutionBundle::capture(
                 &record,
                 &serde_json::from_value(result.clone()).unwrap(),
-                snapshot,
                 false,
             )
             .unwrap()
             .write(&stage)
             .unwrap();
             fs::write(stage.join("completion.json"), serde_json::to_vec(&json!({"version":2,"result":result,
-                "bundle_blake3":blake3::hash(&fs::read(RunBundle::path(&stage)).unwrap()).to_hex().to_string()})).unwrap()).unwrap();
+                "bundle_blake3":blake3::hash(&fs::read(ExecutionBundle::path(&stage)).unwrap()).to_hex().to_string()})).unwrap()).unwrap();
             mounts.push(json!({"source":source,"target":target,"read_only":false,"staged":true,"volume":null}));
             sources.push(source);
             stages.push(stage);
@@ -366,7 +360,7 @@ fn default_session_corruption_and_ambiguity_never_fall_back() {
             if corrupt {
                 fs::write(storage.join("run.json"), "corrupt").unwrap();
             } else {
-                let record: RunRecord = serde_json::from_value(json!({
+                let record: ExecutionRecord = serde_json::from_value(json!({
                     "schema_version":1,"run_id":"staged","session_id":name,"agent":"fixture",
                     "pid":0,"command":[],"state":"completed","started_at_unix_ms":10,
                     "storage":storage,"network":{}

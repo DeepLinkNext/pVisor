@@ -2,11 +2,11 @@
 
 ## 1. Motivation {#motivation}
 
-一次 Run 会产生准入、改写、放置、派发、执行结果及 Gateway 观察。它们可能来自不同异步任务，观察时间也不保证严格单调。开发者需要一份可恢复的事实序列，回答“哪些事件已经提交、顺序是什么、重试是否重复”，而不是依赖 stderr 或实时订阅是否收到消息。
+一个 Session 会产生准入、改写、放置、派发、执行结果及 Gateway 观察。它们可能来自不同异步任务，观察时间也不保证严格单调。开发者需要一份可恢复的事实序列，回答“哪些事件已经提交、顺序是什么、重试是否重复”，而不是依赖 stderr 或实时订阅是否收到消息。
 
 Journal 选择单写入者、JSONL 和逐条同步。提交接口返回包含事件 ID、Journal position 与 durability 的 Receipt。这样生产者可以在回执之后发布已提交事实，消费方可以在落后时读取历史。代价是每条磁盘事件一次同步，恢复和历史读取需要扫描文件。
 
-它保存执行事实，不把日志追加与外部请求绑成同一事务。LocalSync 不等于跨节点复制，不证明外部副作用 exactly-once，也不使 RunRecord、Bundle 和文件 apply 账本获得共同提交锚点。Event 字段合同见 [Operation 与 Event](operations-events.md)，跨模块的去重与重试边界见[失败语义](failure-semantics.md#idempotency)。
+它保存执行事实，不把日志追加与外部请求绑成同一事务。LocalSync 不等于跨节点复制，不证明外部副作用 exactly-once，也不使 ExecutionRecord、Bundle 和文件 apply 账本获得共同提交锚点。Event 字段合同见 [Operation 与 Event](operations-events.md)，跨模块的去重与重试边界见[失败语义](failure-semantics.md#idempotency)。
 
 ## 2. 核心设计 {#core-design}
 
@@ -141,4 +141,4 @@ live 只在成功提交后 send，重复 receipt 不再次 send，没有 receive
 
 完整历史从 Journal 读取，live 仅用于及时展示。消费端显式处理 Lagged，磁盘运行中的历史查询用已有 Journal.records；独立 read 必须等 writer 关闭。对大型 payload，256 条通知也可能占用可观内存，应同时量事件大小与消费者速度。
 
-保留 damaged 文件及 RunRecord / Bundle / apply ledger 进行联合诊断；它们没有共同原子提交点，缺一项不能自动判定整个 Run 未执行。规模评估应分别测 append 同步、索引增长、历史扫描和恢复。当前不加入 group commit 或分布式日志假设：若需要，先定义更弱 / 更强回执、失败恢复和兼容格式，再改变实现。
+保留 damaged 文件及 ExecutionRecord / Bundle / apply ledger 进行联合诊断；它们没有共同原子提交点，缺一项不能自动判定任务未执行。规模评估应分别测 append 同步、索引增长、历史扫描和恢复。当前不加入 group commit 或分布式日志假设：若需要，先定义更弱 / 更强回执、失败恢复和兼容格式，再改变实现。

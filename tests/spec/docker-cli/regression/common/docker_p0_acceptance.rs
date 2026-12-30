@@ -306,7 +306,7 @@ services:
         "running"
     );
     let session = store.session(&db.id).unwrap();
-    assert_eq!(session.run_id(), db.id);
+    assert_eq!(session.session_id(), db.id);
     assert_eq!(session.owner_epoch(), db.owner_epoch);
     assert_eq!(session.active_execution(), db.generation);
 }

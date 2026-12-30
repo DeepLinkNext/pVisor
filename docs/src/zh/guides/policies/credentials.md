@@ -12,7 +12,7 @@ CLI 新启动默认只投影少量基础环境变量。Agent 仍可能看到可�
 
 `--safe` 会清空配置文件中的 `run.pass_env`，所以使用 `--safe` 时，凭据只能通过命令行上显式的 `--pass-env` 交付。实际投影的变量列在 `status --review` 的 Environment and resources 一节。
 
-pVisor 还会注入运行时变量，例如 `PVISOR_RUN_ID`、`PVISOR_AGENTCTL_*`；启用网络代理时注入 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 及其小写形式。
+pVisor 还会注入运行时变量，例如 `PVISOR_RUN_ID`；启用网络代理时注入 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 及其小写形式。
 
 ## HOME 与本地凭据文件
 

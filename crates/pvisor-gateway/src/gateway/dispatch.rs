@@ -78,7 +78,7 @@ impl OverlaySink for GatewayState {
         let debug_on = is_debug_enabled(&config, self.storage.as_path());
         Ok(OverlayRequestContext {
             policy: NetworkPolicy::from_config(config.as_ref())?,
-            run_id: route.root_session,
+            root_session_id: route.root_session,
             execution_id: self.execution_id.clone(),
             session_id: route.session_id,
             sink: GatewayRequestContext { config, debug_on },

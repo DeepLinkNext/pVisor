@@ -231,7 +231,7 @@ mod tests {
             phase: ReplayPhase::Replayed,
             quality: ReplayQuality::Degraded,
             agent_status: AgentStatus::NotStarted,
-            run_id: "replay-1".into(),
+            playback_id: "replay-1".into(),
             agent: AgentResult {
                 kind: "claude-code".into(),
                 version: "2.1.220".into(),

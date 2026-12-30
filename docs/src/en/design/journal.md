@@ -2,11 +2,11 @@
 
 ## 1. Motivation {#motivation}
 
-A Run produces admission, rewriting, placement, dispatch, results and Gateway observations. They can come from different asynchronous tasks, with timestamps that are not strictly monotonic. Developers need recoverable facts answering which events committed, in what order, and whether retries duplicated them, without relying on stderr or live delivery.
+A Session produces admission, rewriting, placement, dispatch, results and Gateway observations. They can come from different asynchronous tasks, with timestamps that are not strictly monotonic. Developers need recoverable facts answering which events committed, in what order, and whether retries duplicated them, without relying on stderr or live delivery.
 
 Journal chooses one writer, JSONL and per-record synchronization. Each Receipt contains event ID, Journal position and durability. Producers can publish committed facts after receiving it, and lagging consumers can inspect history. The cost is one sync per new disk event and full scans for recovery/history.
 
-It stores execution facts without atomically joining append to external requests. LocalSync is not cross-node replication or external-effect exactly-once, nor a common commit point for RunRecord, Bundle and file apply ledgers. Event fields belong in [Operation and Event](operations-events.md); cross-module deduplication and retry boundaries belong in [Failure semantics](failure-semantics.md#idempotency).
+It stores execution facts without atomically joining append to external requests. LocalSync is not cross-node replication or external-effect exactly-once, nor a common commit point for ExecutionRecord, Bundle and file apply ledgers. Event fields belong in [Operation and Event](operations-events.md); cross-module deduplication and retry boundaries belong in [Failure semantics](failure-semantics.md#idempotency).
 
 ## 2. Core design {#core-design}
 
@@ -143,4 +143,4 @@ Retain a stable ID and complete Event until commit, then keep its Receipt. After
 
 Read complete history from Journal and use live only for timely display. Handle Lagged explicitly. Query history through the existing writer's records method; independent read requires writer closure. Large Events can make even a 256-entry broadcast costly, so measure payload sizes and consumer speed together.
 
-Preserve damaged logs alongside RunRecord, Bundle and apply ledger for joint diagnosis. They have no common atomic commit point, so one missing artifact does not establish that the Run never executed. Measure append sync, index growth, scans and recovery separately. Group commit/distributed logs are not assumed here: define receipt strength, recovery and compatible formats before changing implementation.
+Preserve damaged logs alongside ExecutionRecord, Bundle and apply ledger for joint diagnosis. They have no common atomic commit point, so one missing artifact does not establish that the task never executed. Measure append sync, index growth, scans and recovery separately. Group commit/distributed logs are not assumed here: define receipt strength, recovery and compatible formats before changing implementation.

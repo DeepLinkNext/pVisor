@@ -24,7 +24,8 @@ pub struct ReplayToml {
     pub replay: ReplayConfig,
     #[serde(default)]
     /// Outer runtime settings consumed by the frontend, not installed by replay.
-    pub run: RunConfig,
+    #[serde(rename = "run")]
+    pub task: ReplayTaskConfig,
     #[serde(default)]
     /// Outer filesystem settings consumed by the frontend.
     pub overlayfs: OverlayFsConfig,
@@ -72,7 +73,8 @@ pub struct ReplayConfig {
     /// whitespace-only text is rejected at execution.
     pub boundary_user_prompt: Option<String>,
     /// Optional ASCII alphanumeric, dash or underscore run ID; otherwise generated.
-    pub run_id: Option<String>,
+    #[serde(rename = "run_id")]
+    pub playback_id: Option<String>,
     /// Existing workspace, defaulting to the caller-supplied cwd during conversion.
     pub workspace: Option<PathBuf>,
     /// State root; defaults to /tmp/pvisor-sandbox-replay/state.
@@ -84,7 +86,7 @@ pub struct ReplayConfig {
 /// Outer execution settings. Defaults select no explicit executor, timeout or policy and inherit no environment.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RunConfig {
+pub struct ReplayTaskConfig {
     #[serde(default)]
     /// Request outer runtime safe admission; false by default.
     pub safe: bool,
@@ -169,9 +171,9 @@ pub struct PlaybackRequest {
     pub after_step: usize,
     /// Existing workspace; relative paths use the process cwd.
     pub workspace: PathBuf,
-    /// State root; execution appends run_id and holds an exclusive lock.
+    /// State root; execution appends playback_id and holds an exclusive lock.
     pub state_dir: PathBuf,
-    /// Output root; execution creates a fresh run_id child and refuses reuse.
+    /// Output root; execution creates a fresh playback_id child and refuses reuse.
     pub output_dir: PathBuf,
     /// Optional version-pinned executable; validated by the selected adapter.
     pub agent_entrypoint: Option<PathBuf>,
@@ -190,7 +192,7 @@ pub struct PlaybackRequest {
     /// Permit unavailable fresh observations and report degraded quality.
     pub allow_stale_observations: bool,
     /// Optional ASCII alphanumeric, dash or underscore run ID; otherwise generated.
-    pub run_id: Option<String>,
+    pub playback_id: Option<String>,
     /// Disable thinking in supported continuation requests.
     pub disable_thinking: bool,
     /// Optional user message inserted at the live boundary; empty text is ignored,
@@ -282,7 +284,8 @@ pub struct ReplayResult {
     /// Live agent outcome.
     pub agent_status: AgentStatus,
     /// Execution identity shared with state and output directories.
-    pub run_id: String,
+    #[serde(rename = "run_id")]
+    pub playback_id: String,
     /// Adapter launch identity.
     pub agent: AgentResult,
     /// Requested complete batch boundary.
@@ -360,7 +363,7 @@ pub struct ReplayError {
 #[derive(Debug, Clone)]
 pub struct ReplayLocations {
     /// Attempted run identity.
-    pub run_id: String,
+    pub playback_id: String,
     /// Attempted state directory.
     pub state_dir: PathBuf,
     /// Attempted output directory.

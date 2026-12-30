@@ -1,14 +1,14 @@
 //! Ordinary CLI Sessions own native checkpoints; the VM executor owns capture/restore.
 //! A sealed checkpoint is not suspension evidence. Only the terminal native
 //! receipt grants a new Execution the right to resume.
-use crate::config::{RunConfig, RunExecutorKind};
-use crate::runtime::RunRecord;
+use crate::config::{SessionConfig, TaskExecutorKind};
+use crate::runtime::ExecutionRecord;
 use crate::runtime::execution::{Execution, Session, SessionState, SessionTransition};
-use crate::runtime::registry::RunLease;
+use crate::runtime::registry::StageLease;
 use anyhow::{Context, ensure};
 use pvisor_core::host_protocol::{
-    AGENTCTL_HOST_VERSION, AgentCtlHostError, AgentCtlHostErrorCode, AgentCtlHostRequest,
-    HostExecutionCommand,
+    HostExecutionCommand, SESSION_CONTROL_VERSION, SessionControlError, SessionControlErrorCode,
+    SessionControlRequest,
 };
 use pvisor_core::operation::{ExecutionCheckpoint, OperationKind, SnapshotRamStorage, Value};
 use pvisor_journal::api::{DurableFiles, Persistence};
@@ -132,7 +132,7 @@ pub struct ForkRequest {
 }
 
 impl Session {
-    pub fn read(record: &RunRecord) -> anyhow::Result<Option<Self>> {
+    pub fn read(record: &ExecutionRecord) -> anyhow::Result<Option<Self>> {
         Self::read_stage(&record.stage_dir())
     }
     pub fn read_stage(stage: &Path) -> anyhow::Result<Option<Self>> {
@@ -161,15 +161,15 @@ impl Session {
         );
         Ok(Some(session))
     }
-    pub fn lock(&self) -> anyhow::Result<RunLease> {
-        RunLease::acquire(&self.root.join("execution-operation"))
+    pub fn lock(&self) -> anyhow::Result<StageLease> {
+        StageLease::acquire(&self.root.join("execution-operation"))
     }
-    async fn lock_wait(&self) -> anyhow::Result<RunLease> {
+    async fn lock_wait(&self) -> anyhow::Result<StageLease> {
         self.lock_wait_until(tokio::time::Instant::now() + SESSION_LOCK_TIMEOUT)
             .await
     }
 
-    async fn lock_wait_until(&self, deadline: tokio::time::Instant) -> anyhow::Result<RunLease> {
+    async fn lock_wait_until(&self, deadline: tokio::time::Instant) -> anyhow::Result<StageLease> {
         // Metadata sections never await VM work. Retry contention without
         // treating a second client as a capture/storage failure.
         loop {
@@ -196,19 +196,22 @@ impl Session {
     pub fn current(&self) -> anyhow::Result<Self> {
         let current = Self::read_stage(&self.root)?.context("execution Session disappeared")?;
         ensure!(
-            current.run_id == self.run_id,
+            current.lifecycle.id == self.lifecycle.id,
             "execution Session identity changed"
         );
         Ok(current)
     }
     /// Call on a freshly reread Session while holding its execution-operation lease.
     /// Selection-time validation is not a fence against a concurrent resume.
-    pub fn validate_record_target(&self, record: &RunRecord) -> Result<(), AgentCtlHostError> {
-        if self.run_id != record.run_id
+    pub fn validate_record_target(
+        &self,
+        record: &ExecutionRecord,
+    ) -> Result<(), SessionControlError> {
+        if self.lifecycle.id != record.session_id
             || record.execution_id.as_deref() != Some(self.active_execution.as_str())
         {
-            return Err(AgentCtlHostError::new(
-                AgentCtlHostErrorCode::Conflict,
+            return Err(SessionControlError::new(
+                SessionControlErrorCode::Conflict,
                 "stale Session/Execution record target",
             ));
         }
@@ -222,7 +225,7 @@ impl Session {
             .context("execution checkpoint not found in this Session")?;
         capture.checkpoint.validate()?;
         ensure!(
-            capture.checkpoint.source_run_id == self.run_id,
+            capture.checkpoint.source_session_id == self.lifecycle.id,
             "checkpoint owner mismatch"
         );
         ensure!(
@@ -235,32 +238,32 @@ impl Session {
         snapshot_store(&self.root, &self.spec.metadata)
     }
     pub(crate) fn link_stage(&self, stage: &Path) -> anyhow::Result<()> {
-        crate::util::write_run_json(
+        crate::util::write_execution_json(
             &stage.join(ROOT),
             &self.root,
-            &self.run_id,
+            &self.lifecycle.id,
             "execution_session_root",
         )
     }
 }
 
-pub(crate) fn require_mutable(record: &RunRecord) -> anyhow::Result<()> {
+pub(crate) fn require_mutable(record: &ExecutionRecord) -> anyhow::Result<()> {
     if let Some(session) = Session::read(record)? {
         ensure!(
-            session.run_id == record.run_id,
+            session.lifecycle.id == record.session_id,
             "execution Session owner mismatch"
         );
         ensure!(
             session.state() == SessionState::Terminal,
             "SESSION_BUSY: Session {} is {}; kill a suspended Session before changing its workspace",
-            session.run_id,
+            session.lifecycle.id,
             session.state()
         );
     }
     Ok(())
 }
 
-pub fn session(record: &RunRecord) -> anyhow::Result<Session> {
+pub fn session(record: &ExecutionRecord) -> anyhow::Result<Session> {
     let session = Session::read(record)?
         .context("CAPABILITY_UNSUPPORTED: this Session has no native execution handoff")?;
     require_native_handoff(record, &session)?;
@@ -268,20 +271,23 @@ pub fn session(record: &RunRecord) -> anyhow::Result<Session> {
 }
 
 /// Validate an already-observed profile without loading a second Session.
-pub(crate) fn require_native_handoff(record: &RunRecord, session: &Session) -> anyhow::Result<()> {
+pub(crate) fn require_native_handoff(
+    record: &ExecutionRecord,
+    session: &Session,
+) -> anyhow::Result<()> {
     ensure!(
-        session.run_id == record.run_id,
+        session.lifecycle.id == record.session_id,
         "execution Session owner mismatch"
     );
     ensure!(
-        session.config.run.executor == RunExecutorKind::Vm,
+        session.config.task.executor == TaskExecutorKind::Vm,
         "CAPABILITY_UNSUPPORTED: native execution capture/restore requires a VM profile"
     );
     Ok(())
 }
 
-pub(crate) fn capture_error(error: anyhow::Error) -> AgentCtlHostError {
-    if let Some(error) = error.downcast_ref::<AgentCtlHostError>() {
+pub(crate) fn capture_error(error: anyhow::Error) -> SessionControlError {
+    if let Some(error) = error.downcast_ref::<SessionControlError>() {
         return error.clone();
     }
     let message = format!("{error:#}");
@@ -290,18 +296,18 @@ pub(crate) fn capture_error(error: anyhow::Error) -> AgentCtlHostError {
         || message.contains("SESSION_CAPACITY")
         || message.contains("stale Session/Execution")
     {
-        AgentCtlHostErrorCode::Conflict
+        SessionControlErrorCode::Conflict
     } else {
         // An admitted native operation may have committed; callers must reconcile
         // the durable request ledger rather than retrying with a new identity.
-        AgentCtlHostErrorCode::Unavailable
+        SessionControlErrorCode::Unavailable
     };
-    AgentCtlHostError::new(code, message)
+    SessionControlError::new(code, message)
 }
 
 #[derive(Debug)]
 struct ControlRequest {
-    run_id: String,
+    session_id: String,
     execution_id: String,
     request_id: String,
     suspend: bool,
@@ -310,17 +316,29 @@ struct ControlRequest {
 
 impl Session {
     pub(crate) fn attach(
-        record: &RunRecord,
-        mut config: RunConfig,
-        spec: pvisor_core::RunSpec,
+        lifecycle: pvisor_core::SessionLifecycle,
+        record: &ExecutionRecord,
+        mut config: SessionConfig,
+        spec: pvisor_core::SessionSpec,
     ) -> anyhow::Result<Self> {
+        ensure!(
+            lifecycle.id == record.session_id && lifecycle.state == SessionState::Starting,
+            "invalid Session handoff"
+        );
         let stage = record.stage_dir();
-        let native_vm = config.run.executor == RunExecutorKind::Vm;
+        let native_vm = config.task.executor == TaskExecutorKind::Vm;
+        let existing = Session::read(record)?;
+        if let Some(session) = &existing {
+            ensure!(
+                session.state() == SessionState::Restoring,
+                "invalid resumed Session ownership"
+            );
+        }
         if native_vm && let Some(value) = &mut config.vm.library_dir {
             *value = value.canonicalize()?;
         }
         if native_vm
-            && Session::read(record)?.is_none()
+            && existing.is_none()
             && let Some(root) = &mut config.vm.rootfs
         {
             *root = root.canonicalize()?;
@@ -342,24 +360,11 @@ impl Session {
             crate::environment_snapshot::SnapshotStore::with_filesystem_pool(store, pool)?;
             *pool = pool.canonicalize()?;
         }
-        let mut session = match Session::read(record)? {
-            Some(mut session) => {
-                session.apply(SessionTransition::ExecutionStarted { record })?;
-                session
-            }
-            None => Session::new(
-                record.run_id.clone(),
-                stage.clone(),
-                Some(
-                    record
-                        .execution_id
-                        .clone()
-                        .context("missing Execution identity")?,
-                ),
-                config,
-                spec,
-            )?,
+        let mut session = match existing {
+            Some(session) => session,
+            None => Session::pending(lifecycle, stage.clone(), config, spec)?,
         };
+        session.apply(SessionTransition::ExecutionStarted { record })?;
         if let Some(store) = &store {
             session.apply(SessionTransition::StoreBound { store })?;
         }
@@ -368,7 +373,7 @@ impl Session {
         session.link_stage(&stage)?;
         Ok(session)
     }
-    pub(crate) async fn finish(&self, result: &pvisor_core::RunResult) -> anyhow::Result<()> {
+    pub(crate) async fn finish(&self, result: &pvisor_core::ExecutionResult) -> anyhow::Result<()> {
         let session = self
             .current()
             .context("execution Session missing at completion")?;
@@ -390,14 +395,14 @@ fn validate_capture_binding(
     template: &Session,
     session: &Session,
     request: &ControlRequest,
-) -> Result<(), AgentCtlHostError> {
-    if request.run_id != session.run_id
+) -> Result<(), SessionControlError> {
+    if request.session_id != session.lifecycle.id
         || request.execution_id != session.active_execution
         || template.active_execution != session.active_execution
         || template.active_stage != session.active_stage
     {
-        return Err(AgentCtlHostError::new(
-            AgentCtlHostErrorCode::Conflict,
+        return Err(SessionControlError::new(
+            SessionControlErrorCode::Conflict,
             "stale Session/Execution control request",
         ));
     }
@@ -432,12 +437,12 @@ async fn handle_request(
         );
     }
     let kind = if request.suspend {
-        OperationKind::RunSuspend {
+        OperationKind::Suspend {
             request_id: request.request_id.clone(),
             ram_storage: request.ram_storage,
         }
     } else {
-        OperationKind::RunCheckpoint {
+        OperationKind::Checkpoint {
             request_id: request.request_id.clone(),
             ram_storage: request.ram_storage,
         }
@@ -481,7 +486,7 @@ async fn handle_request(
 /// Timeout abandons only the client's wait, never cancels or repeats capture.
 pub(crate) async fn capture(
     context: &crate::runtime::session_service::ServiceContext<'_>,
-    record: &RunRecord,
+    record: &ExecutionRecord,
     suspend: bool,
     ram_storage: SnapshotRamStorage,
     request_id: Option<String>,
@@ -493,8 +498,8 @@ pub(crate) async fn capture(
         !request_id.trim().is_empty() && request_id.len() <= 256,
         "invalid request id"
     );
-    AgentCtlHostRequest {
-        version: AGENTCTL_HOST_VERSION,
+    SessionControlRequest {
+        version: SESSION_CONTROL_VERSION,
         request_id: request_id.clone(),
         target: None,
         command: (),
@@ -507,7 +512,7 @@ pub(crate) async fn capture(
             let _lease = session.lock_wait().await?;
             let current = session.current()?;
             current.validate_record_target(record)?;
-            let current_record = RunRecord::read(&current.active_stage)?;
+            let current_record = ExecutionRecord::read(&current.active_stage)?;
             crate::runtime::session_service::check_selected_record(record, &current_record)?;
             context.check(&current_record)?;
             current
@@ -555,7 +560,7 @@ pub(crate) async fn capture(
             let _lease = session.lock_wait().await?;
             let mut current = session.current()?;
             current.validate_record_target(record)?;
-            let current_record = RunRecord::read(&current.active_stage)?;
+            let current_record = ExecutionRecord::read(&current.active_stage)?;
             crate::runtime::session_service::check_selected_record(record, &current_record)?;
             context.check(&current_record)?;
             ensure!(
@@ -591,14 +596,14 @@ pub(crate) async fn capture(
             let lease = session.lock_wait().await?;
             let current = session.current()?;
             current.validate_record_target(record)?;
-            let current_record = RunRecord::read(&current.active_stage)?;
+            let current_record = ExecutionRecord::read(&current.active_stage)?;
             crate::runtime::session_service::check_selected_record(record, &current_record)?;
             context.check(&current_record)?;
             let checkpoint =
                 if let Some(owner) = crate::runtime::instance_control::local_owner(record) {
                     let permit = owner.admit_capture()?;
                     let request = ControlRequest {
-                        run_id: record.run_id.clone(),
+                        session_id: record.session_id.clone(),
                         execution_id: record
                             .execution_id
                             .clone()
@@ -621,7 +626,7 @@ pub(crate) async fn capture(
                         endpoint.pid != std::process::id(),
                         "local Session owner unavailable"
                     );
-                    let session_id = current_record.run_id;
+                    let session_id = current_record.session_id;
                     let execution_id = current_record
                         .execution_id
                         .context("missing Execution identity")?;
@@ -639,7 +644,7 @@ pub(crate) async fn capture(
                     let reply: crate::runtime::session_service::CaptureResponse =
                         serde_json::from_value(reply)?;
                     ensure!(
-                        reply.session_id == record.run_id
+                        reply.session_id == record.session_id
                             && reply.request_id == request_id
                             && reply.suspended == suspend,
                         "execution control capture receipt mismatch"
@@ -648,7 +653,7 @@ pub(crate) async fn capture(
                 };
             checkpoint.validate()?;
             ensure!(
-                checkpoint.source_run_id == session.run_id
+                checkpoint.source_session_id == session.lifecycle.id
                     && checkpoint.source_execution_id == session.active_execution,
                 "execution control checkpoint identity mismatch"
             );
@@ -682,7 +687,7 @@ pub(crate) async fn capture(
     tokio::time::timeout(timeout, work).await.with_context(|| format!("EXECUTION_UNKNOWN: timed out waiting for request {request_id}; capture may still complete; inspect status or retry the same request id"))?
 }
 
-pub fn terminate_suspended(record: &RunRecord) -> anyhow::Result<bool> {
+pub fn terminate_suspended(record: &ExecutionRecord) -> anyhow::Result<bool> {
     let Some(template) = Session::read(record)? else {
         return Ok(false);
     };
@@ -692,7 +697,7 @@ pub fn terminate_suspended(record: &RunRecord) -> anyhow::Result<bool> {
     if session.state() != SessionState::Suspended {
         return Ok(false);
     }
-    let _execution = RunLease::acquire(&session.active_stage)?;
+    let _execution = StageLease::acquire(&session.active_stage)?;
     session.apply(SessionTransition::Terminated)?;
     session.write()?;
     Ok(true)
@@ -702,7 +707,7 @@ pub fn terminate_suspended(record: &RunRecord) -> anyhow::Result<bool> {
 mod tests {
     use super::*;
     use crate::runtime::host_transport::{read_host_frame, write_host_frame};
-    use pvisor_core::host_protocol::AgentCtlHostResponse;
+    use pvisor_core::host_protocol::SessionControlResponse;
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -741,8 +746,8 @@ mod tests {
         assert!(session.lock_wait().await.is_ok());
     }
 
-    fn fixture(root: &Path) -> (RunRecord, Session) {
-        let record: RunRecord = serde_json::from_value(serde_json::json!({
+    fn fixture(root: &Path) -> (ExecutionRecord, Session) {
+        let record: ExecutionRecord = serde_json::from_value(serde_json::json!({
             "schema_version":1,"run_id":"session","execution_id":"execution-original","session_id":"session",
             "agent":"probe","pid":0,"command":["probe"],"state":"hibernated",
             "started_at_unix_ms":1,"finished_at_unix_ms":2,"storage":root,
@@ -750,13 +755,13 @@ mod tests {
         }))
         .unwrap();
         record.write().unwrap();
-        let mut config = RunConfig::default();
-        config.run.executor = RunExecutorKind::Vm;
+        let mut config = SessionConfig::default();
+        config.task.executor = TaskExecutorKind::Vm;
         let session: Session = serde_json::from_value(serde_json::json!({
             "version":SESSION_SCHEMA_VERSION,"run_id":"session","root":root,
             "active_execution":"execution-original","owner_epoch":"execution-original","kind":"task","state":"suspended",
             "profile":{"active_stage":root,"previous_stage":root,"config":config,
-            "spec":pvisor_core::RunSpec::process("session", "probe", "probe"),
+            "spec":pvisor_core::SessionSpec::process("session", "probe", "probe"),
             "head":null,"checkpoints":{},"requests":{},"resumes":{},"forks":{},"stores":[root.join("execution-snapshots")]}
         })).unwrap();
         session.write().unwrap();
@@ -766,7 +771,7 @@ mod tests {
         ExecutionCheckpoint {
             snapshot_id: "a".repeat(64),
             store: root.join("execution-snapshots"),
-            source_run_id: "session".into(),
+            source_session_id: "session".into(),
             source_execution_id: "execution-original".into(),
             created_at_unix_ms: 2,
             ram_storage: SnapshotRamStorage::Raw,
@@ -844,7 +849,7 @@ mod tests {
         session = serde_json::from_value(stored).unwrap();
         session.write().unwrap();
         assert_eq!(
-            RunRecord::read(temp.path())
+            ExecutionRecord::read(temp.path())
                 .unwrap()
                 .execution_id
                 .as_deref(),
@@ -857,18 +862,18 @@ mod tests {
         successor.write().unwrap();
         session.link_stage(&stage).unwrap();
         assert_eq!(
-            RunRecord::read(temp.path())
+            ExecutionRecord::read(temp.path())
                 .unwrap()
                 .execution_id
                 .as_deref(),
             Some("execution-new")
         );
-        let archived: RunRecord =
+        let archived: ExecutionRecord =
             serde_json::from_slice(&std::fs::read(temp.path().join("run.json")).unwrap()).unwrap();
         assert_eq!(archived.execution_id.as_deref(), Some("execution-original"));
-        successor.run_id = "other".into();
+        successor.session_id = "other".into();
         successor.write().unwrap();
-        assert!(RunRecord::read(temp.path()).is_err());
+        assert!(ExecutionRecord::read(temp.path()).is_err());
     }
 
     #[tokio::test]
@@ -890,7 +895,7 @@ mod tests {
         );
         session.write().unwrap();
         let server = session.clone();
-        let mut result:pvisor_core::RunResult=serde_json::from_value(serde_json::json!({
+        let mut result:pvisor_core::ExecutionResult=serde_json::from_value(serde_json::json!({
             "run_id":"session","execution_id":"execution-original","state":"hibernated","started_at_unix_ms":1,"finished_at_unix_ms":3,
             "value":{"request_id":"suspend","checkpoint":checkpoint}
         })).unwrap();
@@ -984,8 +989,8 @@ mod tests {
             drop(lease);
             let error = pending.await.unwrap_err();
             assert_eq!(
-                error.downcast_ref::<AgentCtlHostError>().unwrap().code,
-                AgentCtlHostErrorCode::Conflict
+                error.downcast_ref::<SessionControlError>().unwrap().code,
+                SessionControlErrorCode::Conflict
             );
             assert_eq!(std::fs::read(session.root.join(STATE)).unwrap(), before);
         }
@@ -1004,12 +1009,12 @@ mod tests {
             match variant {
                 0 => {}
                 1 => selected.execution_id = None,
-                _ => selected.run_id = "other-session".into(),
+                _ => selected.session_id = "other-session".into(),
             }
             let error = terminate_suspended(&selected).unwrap_err();
             assert_eq!(
-                error.downcast_ref::<AgentCtlHostError>().unwrap().code,
-                AgentCtlHostErrorCode::Conflict
+                error.downcast_ref::<SessionControlError>().unwrap().code,
+                SessionControlErrorCode::Conflict
             );
             assert_eq!(std::fs::read(session.root.join(STATE)).unwrap(), before);
         }
@@ -1027,7 +1032,7 @@ mod tests {
         current.active_stage = temp.path().join("executions/new");
         // Even a caller naming the new durable target cannot use the old server's controls.
         let request = ControlRequest {
-            run_id: current.run_id.clone(),
+            session_id: current.lifecycle.id.clone(),
             execution_id: current.active_execution.clone(),
             request_id: "capture".into(),
             suspend: false,
@@ -1037,7 +1042,7 @@ mod tests {
             validate_capture_binding(&template, &current, &request)
                 .unwrap_err()
                 .code,
-            AgentCtlHostErrorCode::Conflict
+            SessionControlErrorCode::Conflict
         );
         let old_request = ControlRequest {
             execution_id: template.active_execution.clone(),
@@ -1047,7 +1052,9 @@ mod tests {
         assert!(current.requests.is_empty());
     }
 
-    fn remote_endpoint(record: &mut RunRecord) -> (tokio::net::UnixListener, tempfile::TempDir) {
+    fn remote_endpoint(
+        record: &mut ExecutionRecord,
+    ) -> (tokio::net::UnixListener, tempfile::TempDir) {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let directory =
             crate::runtime::host_transport::allocate_host_directory("capture-test-").unwrap();
@@ -1089,8 +1096,9 @@ mod tests {
             let mut checkpoint = checkpoint(temp.path());
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let request: AgentCtlHostRequest<crate::runtime::host_transport::InstanceCommand> =
-                    read_host_frame(&mut stream).await.unwrap();
+                let request: SessionControlRequest<
+                    crate::runtime::host_transport::InstanceCommand,
+                > = read_host_frame(&mut stream).await.unwrap();
                 assert_eq!(
                     request.target.unwrap().execution_id.as_deref(),
                     Some("execution-original")
@@ -1098,11 +1106,11 @@ mod tests {
                 if variant == 2 {
                     checkpoint.source_execution_id = "old-execution".into();
                 }
-                let response = AgentCtlHostResponse {
+                let response = SessionControlResponse {
                     version: if variant == 0 {
                         99
                     } else {
-                        AGENTCTL_HOST_VERSION
+                        SESSION_CONTROL_VERSION
                     },
                     request_id: if variant == 1 {
                         "other".into()
@@ -1158,13 +1166,13 @@ mod tests {
         let server_cancelled = cancelled.clone();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let request: AgentCtlHostRequest<crate::runtime::host_transport::InstanceCommand> =
+            let request: SessionControlRequest<crate::runtime::host_transport::InstanceCommand> =
                 read_host_frame(&mut stream).await.unwrap();
             server_cancelled.store(true, Ordering::SeqCst);
             write_host_frame(
                 &mut stream,
-                &AgentCtlHostResponse {
-                    version: AGENTCTL_HOST_VERSION,
+                &SessionControlResponse {
+                    version: SESSION_CONTROL_VERSION,
                     request_id: request.request_id,
                     result: Ok(crate::runtime::session_service::CaptureResponse {
                         session_id: "session".into(),

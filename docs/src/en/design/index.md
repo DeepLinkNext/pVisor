@@ -36,7 +36,7 @@ Three concepts connect task identity, actual execution and resource management:
 
 An Agent's application task can include multiple model interactions and tool calls; the caller decides how to map them to Sessions. See [Execution model](execution-model.md) for Session/Execution identity changes during checkpoint restoration and branching.
 
-![Sequence from RunSpec through preparation, launch facts, execution, cleanup and terminal publication](assets/execution-sequence.svg)
+![Sequence from SessionSpec through preparation, launch facts, execution, cleanup and terminal publication](assets/execution-sequence.svg)
 
 Execution proceeds through three stages:
 

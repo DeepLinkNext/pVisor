@@ -9,7 +9,7 @@ mod probe {
         CooperativeModelWait, GatewayDriverConfig, MemoryEventSink, OverlayHint, PVisor,
         VmExecutor, VmSettings,
     };
-    use pvisor_core::{RunInvocation, RunSpec, RunState, StdioMode};
+    use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
     use serde_json::{Value, json};
     use std::{path::PathBuf, sync::Arc, time::Duration};
     use tokio::{
@@ -259,13 +259,13 @@ api_key="local-fixture"
                 }),
             )
             .build();
-        let mut spec = RunSpec::process(
+        let mut spec = SessionSpec::process(
             "idle-handoff",
             &mode,
             std::env::var("PVISOR_CASE_VM_PYTHON").unwrap_or("/opt/miniconda3/bin/python".into()),
         );
         spec.runtime.timeout_ms = Some(60_000 + rounds as u64 * 2000);
-        let RunInvocation::Process(p) = &mut spec.invocation;
+        let Invocation::Process(p) = &mut spec.invocation;
         p.args = vec![
             "-B".into(),
             "-u".into(),
@@ -290,7 +290,7 @@ api_key="local-fixture"
         spec.metadata
             .insert("pvisor.vm.guest_cwd".into(), json!("/workspace"));
         spec.runtime.max_output_bytes = 16 * 1024 * 1024;
-        let handle = runtime.run(spec).await?;
+        let handle = runtime.start_session(spec).await?;
         let monitor_sink = sink.clone();
         let monitor = tokio::spawn(async move {
             loop {
@@ -338,7 +338,7 @@ api_key="local-fixture"
             .iter()
             .filter(|v| {
                 v["value"]["vm"]["state"] == "running"
-                    && v["operation"]["kind"]["op"] == "run.resume"
+                    && v["operation"]["kind"]["op"] == "session.resume"
             })
             .count();
         let paused_epochs: std::collections::BTreeSet<_> = controls
@@ -364,7 +364,7 @@ api_key="local-fixture"
         )?;
         println!("{report}");
         ensure!(
-            result.state == RunState::Completed && result.exit_code == Some(0),
+            result.state == ExecutionState::Completed && result.exit_code == Some(0),
             "guest failed: {result:?}"
         );
         ensure!(stdout.contains("idle-guest-ok"), "missing guest completion");

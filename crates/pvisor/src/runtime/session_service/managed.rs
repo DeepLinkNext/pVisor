@@ -1,9 +1,10 @@
 use super::SessionService;
 use crate::Session;
-use crate::runtime::{RunRecord, run::ResolvedRun};
-use crate::{PVisor, RunConfig, RunHandle};
+use crate::TaskLaunch;
+use crate::runtime::ExecutionRecord;
+use crate::{ExecutionHandle, PVisor, SessionConfig};
 use anyhow::Context;
-use pvisor_core::{ExecutorKind, RunResult, RunSpec};
+use pvisor_core::{ExecutionResult, ExecutorKind, SessionSpec};
 #[cfg(test)]
 use pvisor_journal::api::JournalStore;
 use std::future::Future;
@@ -13,22 +14,10 @@ use tokio_util::sync::CancellationToken;
 /// Owns Execution completion and durable Session publication independently of the frontend.
 /// Drop requests cancellation; publication continues while the Tokio runtime lives.
 #[must_use = "wait for the Session or explicitly cancel it"]
-pub struct SessionRun {
-    handle: Option<RunHandle>,
-    completion: Option<JoinHandle<anyhow::Result<RunResult>>>,
+pub struct RunningSession {
+    handle: Option<ExecutionHandle>,
+    completion: Option<JoinHandle<anyhow::Result<ExecutionResult>>>,
     cancellation: CancellationToken,
-}
-
-/// An admitted Session launch, bound to one runtime and consumed by startup.
-/// Preparation performs validation and reads existing inputs, but starts no driver
-/// or workload and publishes no Session state. Executor selection and policy
-/// resolution are retained unchanged through startup. Dropping the plan has no
-/// execution effect; it does not reserve storage or replace startup-time leases.
-#[must_use = "start the admitted Session or drop it without execution"]
-pub struct PreparedSession<'a> {
-    visor: &'a PVisor,
-    resolved: ResolvedRun,
-    config: RunConfig,
 }
 
 impl SessionService {
@@ -39,10 +28,10 @@ impl SessionService {
     /// fail before control sockets, drivers or workload startup.
     pub fn prepare_managed<'a>(
         visor: &'a PVisor,
-        spec: RunSpec,
-        mut config: RunConfig,
-    ) -> anyhow::Result<PreparedSession<'a>> {
-        let resolved = visor.resolve_run(spec)?;
+        spec: SessionSpec,
+        mut config: SessionConfig,
+    ) -> anyhow::Result<Session<TaskLaunch<'a, SessionConfig>>> {
+        let resolved = visor.resolve_session(spec)?;
         if let Some(selected) = config
             .overlayfs
             .as_ref()
@@ -54,20 +43,20 @@ impl SessionService {
             owner.check_selector(selected, config.vm.prepared_rootfs.as_ref())?;
         }
         let (required, name) = match resolved.preparation.executor.kind {
-            ExecutorKind::Process => (crate::RunExecutorKind::Host, "host"),
-            ExecutorKind::Container => (crate::RunExecutorKind::Container, "container"),
-            ExecutorKind::VirtualMachine => (crate::RunExecutorKind::Vm, "vm"),
+            ExecutorKind::Process => (crate::TaskExecutorKind::Host, "host"),
+            ExecutorKind::Container => (crate::TaskExecutorKind::Container, "container"),
+            ExecutorKind::VirtualMachine => (crate::TaskExecutorKind::Vm, "vm"),
         };
         anyhow::ensure!(
-            config.run.executor == required,
+            config.task.executor == required,
             "bound executor `{}` requires executor={name}, got {:?}",
             resolved.preparation.executor.name,
-            config.run.executor,
+            config.task.executor,
         );
-        if required == crate::RunExecutorKind::Vm {
+        if required == crate::TaskExecutorKind::Vm {
             let storage = visor
                 .storage_path()
-                .context("managed VM execution requires a durable prepared Run record")?;
+                .context("managed VM execution requires a durable prepared execution record")?;
             config.vm = resolved
                 .executor
                 .continuation_settings()
@@ -82,8 +71,8 @@ impl SessionService {
             }
             crate::runtime::session_execution::snapshot_store(storage, &resolved.spec.metadata)?;
         }
-        config.run.workspace = resolved.preparation.workspace.clone();
-        config.run.filesystem = resolved.spec.capabilities.filesystem.clone();
+        config.task.workspace = resolved.preparation.workspace.clone();
+        config.task.filesystem = resolved.spec.capabilities.filesystem.clone();
         let limit = resolved.preparation.stage_size_bytes;
         if let Some(requested) = config.overlayfs.as_ref().and_then(|fs| fs.stage_size_bytes) {
             anyhow::ensure!(
@@ -97,96 +86,83 @@ impl SessionService {
         visor.continuation_drivers(&mut config);
         let spec = &resolved.spec;
         config.policies = spec.policies.clone();
-        config.run.profile = spec.runtime.profile;
-        config.run.policy = match spec.runtime.policy_mode {
-            pvisor_core::PolicyMode::Audit => crate::RunPolicy::Observe,
-            pvisor_core::PolicyMode::Enforce => crate::RunPolicy::Enforce,
+        config.task.profile = spec.runtime.profile;
+        config.task.policy = match spec.runtime.policy_mode {
+            pvisor_core::PolicyMode::Audit => crate::TaskPolicy::Observe,
+            pvisor_core::PolicyMode::Enforce => crate::TaskPolicy::Enforce,
         };
-        config.run.timeout_ms = spec.runtime.timeout_ms;
-        config.run.resource_limits = spec.runtime.resource_limits.clone();
-        config.run.agent = spec.agent.name.clone();
-        let pvisor_core::RunInvocation::Process(process) = &spec.invocation;
+        config.task.timeout_ms = spec.runtime.timeout_ms;
+        config.task.resource_limits = spec.runtime.resource_limits.clone();
+        config.task.agent = spec.agent.name.clone();
+        let pvisor_core::Invocation::Process(process) = &spec.invocation;
         // Literal invocation values and image defaults are not host environment grants.
         config
-            .run
+            .task
             .pass_env
             .retain(|key| process.env.contains_key(key));
-        config.run.command = std::iter::once(process.program.clone())
+        config.task.command = std::iter::once(process.program.clone())
             .chain(process.args.clone())
             .collect();
-        config.run.inherit_env = process.inherit_env;
-        config.run.stdio = if process.stdout == pvisor_core::StdioMode::Capture {
-            crate::RunStdio::Capture
+        config.task.inherit_env = process.inherit_env;
+        config.task.stdio = if process.stdout == pvisor_core::StdioMode::Capture {
+            crate::TaskStdio::Capture
         } else {
-            crate::RunStdio::Inherit
+            crate::TaskStdio::Inherit
         };
-        Ok(PreparedSession {
-            visor,
-            resolved,
-            config,
-        })
+        Ok(Session::prepare_task(visor, resolved, config))
     }
 
     /// Prepare and start a Session with runtime-owned completion. Use
-    /// `prepare_managed` and `PreparedSession::start` to inspect admission separately.
+    /// `prepare_managed` and `Session::start` to inspect admission separately.
     pub async fn start_managed(
         visor: &PVisor,
-        spec: RunSpec,
-        config: RunConfig,
-    ) -> anyhow::Result<SessionRun> {
+        spec: SessionSpec,
+        config: SessionConfig,
+    ) -> anyhow::Result<RunningSession> {
         Self::prepare_managed(visor, spec, config)?.start().await
     }
 }
 
-impl PreparedSession<'_> {
+impl Session<TaskLaunch<'_, SessionConfig>> {
     /// Mirror captured stdout and stderr to the caller and retain bounded
     /// private streams for this Execution only. Requires staged Host or VM
     /// capture; the permission to write caller stdio is never serialized.
     /// Stream setup can fail at startup, before the workload is invoked.
     pub fn with_foreground_logs(mut self) -> anyhow::Result<Self> {
-        let pvisor_core::RunInvocation::Process(process) = &self.resolved.spec.invocation;
+        let pvisor_core::Invocation::Process(process) = &self.profile().resolved.spec.invocation;
         anyhow::ensure!(
-            self.config.overlayfs.is_some()
+            self.profile().config.overlayfs.is_some()
                 && matches!(
-                    self.config.run.executor,
-                    crate::RunExecutorKind::Host | crate::RunExecutorKind::Vm
+                    self.profile().config.task.executor,
+                    crate::TaskExecutorKind::Host | crate::TaskExecutorKind::Vm
                 )
                 && process.stdout == pvisor_core::StdioMode::Capture
                 && process.stderr == pvisor_core::StdioMode::Capture,
             "foreground logs require a staged Host or VM with both streams captured"
         );
-        self.resolved.preparation.foreground_logs = true;
+        self.enable_foreground_logs();
         Ok(self)
-    }
-
-    /// The effective request admitted for execution and durable continuation.
-    pub fn spec(&self) -> &RunSpec {
-        &self.resolved.spec
     }
 
     /// Validated VM process inputs captured during admission. No metadata parsing
     /// or driver IO occurs when reading this view.
     pub fn vm_inputs(&self) -> &crate::VmExecutionInputs {
-        &self.resolved.preparation.vm_inputs
+        &self.profile().resolved.preparation.vm_inputs
     }
 
     /// Captured continuation configuration. VM and network/Gateway driver inputs
     /// come from the admitted runtime; frontend selectors cannot override them.
-    pub fn config(&self) -> &RunConfig {
-        &self.config
+    pub fn config(&self) -> &SessionConfig {
+        &self.profile().config
     }
 
     /// Start this exact admitted execution once. Startup rechecks resource ownership;
     /// failures after acceptance cancel and drain it, retaining uncertain records.
-    pub async fn start(self) -> anyhow::Result<SessionRun> {
-        let Self {
-            visor,
-            resolved,
-            config,
-        } = self;
-        let spec = resolved.spec.clone();
-        let policy = super::policy::prepare(&resolved, &config.run.pass_env)?;
-        let mut handle = visor.start_resolved(resolved).await?;
+    pub async fn start(self) -> anyhow::Result<RunningSession> {
+        let spec = self.spec().clone();
+        let policy =
+            super::policy::prepare(&self.profile().resolved, &self.config().task.pass_env)?;
+        let (mut handle, lifecycle, config) = self.dispatch_execution().await?;
         let cancellation = handle.execution().cancellation();
         // No await between acceptance and completion ownership installation.
         let server = (|| {
@@ -195,7 +171,7 @@ impl PreparedSession<'_> {
             };
             policy.persist(prepared)?;
             let record = selected_execution(&handle, prepared)?;
-            Session::attach(&record, config, spec).map(Some)
+            Session::attach(lifecycle, &record, config, spec).map(Some)
         })();
         let server = match server {
             Ok(server) => server,
@@ -218,7 +194,7 @@ impl PreparedSession<'_> {
             tokio::spawn(async move {
                 receiver
                     .await
-                    .expect("completion task ended without a Run result")
+                    .expect("completion task ended without an Execution result")
             }),
         );
         let completion = tokio::spawn(complete(
@@ -231,7 +207,7 @@ impl PreparedSession<'_> {
             },
             sender,
         ));
-        Ok(SessionRun {
+        Ok(RunningSession {
             handle: Some(handle),
             completion: Some(completion),
             cancellation,
@@ -245,9 +221,10 @@ impl PreparedSession<'_> {
     pub async fn start_registered(
         self,
         home: &std::path::Path,
-        register: impl FnOnce(&RunRecord) -> anyhow::Result<()>,
-    ) -> anyhow::Result<SessionRun> {
+        register: impl FnOnce(&ExecutionRecord) -> anyhow::Result<()>,
+    ) -> anyhow::Result<RunningSession> {
         let storage = self
+            .profile()
             .visor
             .storage_path()
             .context("Session discovery requires durable storage")?;
@@ -263,7 +240,7 @@ impl PreparedSession<'_> {
             let stage = handle
                 .record
                 .as_ref()
-                .map_or_else(|| storage.to_owned(), RunRecord::stage_dir);
+                .map_or_else(|| storage.to_owned(), ExecutionRecord::stage_dir);
             running.cancel();
             let drained = match running.wait().await {
                 Ok(_) => "confirmed".to_owned(),
@@ -279,21 +256,24 @@ impl PreparedSession<'_> {
     }
 }
 
-fn selected_execution(handle: &RunHandle, prepared: &RunRecord) -> anyhow::Result<RunRecord> {
-    let record = RunRecord::read(&prepared.stage_dir())?;
+fn selected_execution(
+    handle: &ExecutionHandle,
+    prepared: &ExecutionRecord,
+) -> anyhow::Result<ExecutionRecord> {
+    let record = ExecutionRecord::read(&prepared.stage_dir())?;
     super::check_selected_record(prepared, &record)?;
     anyhow::ensure!(
-        record.run_id == handle.run_id().as_str()
+        record.session_id == handle.session_id().as_str()
             && record.execution_id.as_deref() == Some(handle.execution_id().as_str()),
         "managed Session handoff Execution identity mismatch"
     );
     Ok(record)
 }
 
-impl SessionRun {
+impl RunningSession {
     /// Frontend announcement and cancellation registration happen after the durable
     /// completion owner has taken ownership, and before invoking the wait adapter.
-    pub fn handle(&self) -> &RunHandle {
+    pub fn handle(&self) -> &ExecutionHandle {
         self.handle.as_ref().expect("managed wait has not started")
     }
 
@@ -301,7 +281,7 @@ impl SessionRun {
         self.cancellation.cancel();
     }
 
-    pub async fn wait(self) -> anyhow::Result<RunResult> {
+    pub async fn wait(self) -> anyhow::Result<ExecutionResult> {
         self.wait_with(|handle| async move { Ok(handle.wait().await?) })
             .await
     }
@@ -309,10 +289,10 @@ impl SessionRun {
     /// The callback may implement frontend signal/terminal handling. Its result
     /// is not authority to declare completion: always drain the runtime-owned
     /// task and publish the Session result, even on callback error or early return.
-    pub async fn wait_with<F, Fut>(mut self, wait: F) -> anyhow::Result<RunResult>
+    pub async fn wait_with<F, Fut>(mut self, wait: F) -> anyhow::Result<ExecutionResult>
     where
-        F: FnOnce(RunHandle) -> Fut,
-        Fut: Future<Output = anyhow::Result<RunResult>>,
+        F: FnOnce(ExecutionHandle) -> Fut,
+        Fut: Future<Output = anyhow::Result<ExecutionResult>>,
     {
         let frontend = wait(self.handle.take().expect("managed wait starts once")).await;
         if frontend.is_err() || !self.completion.as_ref().unwrap().is_finished() {
@@ -331,7 +311,7 @@ impl SessionRun {
     }
 }
 
-impl Drop for SessionRun {
+impl Drop for RunningSession {
     fn drop(&mut self) {
         if self.completion.is_some() {
             self.cancellation.cancel();
@@ -340,12 +320,12 @@ impl Drop for SessionRun {
 }
 
 async fn complete<F, Fut>(
-    join: JoinHandle<RunResult>,
+    join: JoinHandle<ExecutionResult>,
     publish: F,
-    sender: tokio::sync::oneshot::Sender<RunResult>,
-) -> anyhow::Result<RunResult>
+    sender: tokio::sync::oneshot::Sender<ExecutionResult>,
+) -> anyhow::Result<ExecutionResult>
 where
-    F: FnOnce(RunResult) -> Fut,
+    F: FnOnce(ExecutionResult) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
     let result = join.await.context("Execution task failed")?;
@@ -356,9 +336,9 @@ where
 }
 
 fn reconcile_wait(
-    frontend: anyhow::Result<RunResult>,
-    completed: anyhow::Result<RunResult>,
-) -> anyhow::Result<RunResult> {
+    frontend: anyhow::Result<ExecutionResult>,
+    completed: anyhow::Result<ExecutionResult>,
+) -> anyhow::Result<ExecutionResult> {
     match (frontend, completed) {
         (Ok(_), result) => result,
         (Err(error), Ok(_)) => Err(error),
@@ -372,10 +352,10 @@ fn reconcile_wait(
 mod tests {
     use super::*;
 
-    use crate::runtime::{RunRecordState, registry::RunLease};
-    use crate::{ExecutionContext, ProcessExecutor, RunExecutor, Session, SessionState};
+    use crate::runtime::{ExecutionRecordState, registry::StageLease};
+    use crate::{ExecutionContext, Executor, ProcessExecutor, Session, SessionState};
     use async_trait::async_trait;
-    use pvisor_core::{ExecutorPlan, IsolationKind, RunInvocation, RunState};
+    use pvisor_core::{ExecutionState, ExecutorPlan, Invocation, IsolationKind};
     use std::{path::Path, sync::Arc};
     use tokio::sync::{oneshot, watch};
 
@@ -412,7 +392,7 @@ mod tests {
     struct GatedProcess(Arc<Gates>, ExecutorKind);
 
     #[async_trait]
-    impl RunExecutor for GatedProcess {
+    impl Executor for GatedProcess {
         fn continuation_settings(&self) -> Option<crate::VmSettings> {
             (self.1 == ExecutorKind::VirtualMachine).then(Default::default)
         }
@@ -440,7 +420,7 @@ mod tests {
             signal(self.0.teardown.subscribe()).await;
             if cancelled {
                 let mut output: crate::ExecutorOutput = result(0).into();
-                output.state = RunState::Cancelled;
+                output.state = ExecutionState::Cancelled;
                 output.exit_code = None;
                 output
             } else {
@@ -449,12 +429,12 @@ mod tests {
         }
     }
 
-    fn config(kind: ExecutorKind) -> RunConfig {
-        let mut config = RunConfig::default();
-        config.run.executor = if kind == ExecutorKind::VirtualMachine {
-            crate::config::RunExecutorKind::Vm
+    fn config(kind: ExecutorKind) -> SessionConfig {
+        let mut config = SessionConfig::default();
+        config.task.executor = if kind == ExecutorKind::VirtualMachine {
+            crate::config::TaskExecutorKind::Vm
         } else {
-            crate::config::RunExecutorKind::Host
+            crate::config::TaskExecutorKind::Host
         };
         config.overlaynet.mode = crate::OverlayNetMode::Off;
         config
@@ -485,9 +465,9 @@ mod tests {
         assert!(!stage.exists());
     }
 
-    fn spec() -> RunSpec {
-        let mut spec = RunSpec::process("managed-session", "test", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+    fn spec() -> SessionSpec {
+        let mut spec = SessionSpec::process("managed-session", "test", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
         // The caller's claimed stage is not authority for handoff.
         spec.metadata.insert(
@@ -497,7 +477,9 @@ mod tests {
         spec
     }
 
-    fn observe_completion(run: &mut SessionRun) -> oneshot::Receiver<anyhow::Result<RunResult>> {
+    fn observe_completion(
+        run: &mut RunningSession,
+    ) -> oneshot::Receiver<anyhow::Result<ExecutionResult>> {
         let owner = run.completion.take().unwrap();
         let (sender, receiver) = oneshot::channel();
         // Observe the real owner without giving the frontend its join handle.
@@ -513,21 +495,24 @@ mod tests {
         receiver
     }
 
-    fn assert_terminal(stage: &Path, state: RunState, execution: bool) {
-        assert_eq!(crate::RunBundle::read(stage).unwrap().run.state, state);
-        let record = RunRecord::read(stage).unwrap();
+    fn assert_terminal(stage: &Path, state: ExecutionState, execution: bool) {
+        assert_eq!(
+            crate::ExecutionBundle::read(stage).unwrap().execution.state,
+            state
+        );
+        let record = ExecutionRecord::read(stage).unwrap();
         assert!(matches!(
             record.state,
-            RunRecordState::Completed | RunRecordState::Cancelled
+            ExecutionRecordState::Completed | ExecutionRecordState::Cancelled
         ));
         assert!(!stage.join("execution.sock").exists());
         assert!(!stage.join("execution.sock").is_symlink());
-        let _lease = RunLease::acquire(stage).expect("Execution must release the stage lease");
+        let _lease = StageLease::acquire(stage).expect("Execution must release the stage lease");
         let session = Session::read(&record).unwrap().unwrap();
         assert_eq!(session.state(), SessionState::Terminal);
         assert_eq!(session.kind(), crate::SessionKind::Task);
         assert_eq!(
-            session.config().run.executor == crate::RunExecutorKind::Vm,
+            session.config().task.executor == crate::TaskExecutorKind::Vm,
             execution
         );
         assert!(stage.join("session.json").is_file());
@@ -551,23 +536,23 @@ mod tests {
             let result = run.wait().await.unwrap();
             assert_eq!(fault.hits(), 1);
             drop(fault);
-            assert_eq!(result.state, RunState::Completed);
+            assert_eq!(result.state, ExecutionState::Completed);
             assert!(result.completion_error.is_some());
-            let mut record = RunRecord::read(&stage).unwrap();
+            let mut record = ExecutionRecord::read(&stage).unwrap();
             assert_eq!(
                 Session::read(&record).unwrap().unwrap().state(),
                 SessionState::Unknown
             );
             let session = Session::read(&record).unwrap().unwrap();
             let _session_lease = session.lock().unwrap();
-            let _execution_lease = RunLease::acquire(&stage).unwrap();
+            let _execution_lease = StageLease::acquire(&stage).unwrap();
             crate::runtime::completion::reconcile(&mut record).unwrap();
             assert_eq!(
                 record.state,
                 if published {
-                    RunRecordState::Completed
+                    ExecutionRecordState::Completed
                 } else {
-                    RunRecordState::Unknown
+                    ExecutionRecordState::Unknown
                 }
             );
             assert_eq!(
@@ -590,10 +575,73 @@ mod tests {
             .await
             .unwrap();
         assert!(run.handle().record.is_some());
-        assert!(run.handle().checkpoint_record.is_none());
+        assert!(run.handle().record.as_ref().unwrap().overlay.is_none());
         let completed = bounded(run.wait()).await.unwrap();
-        assert_eq!(completed.state, RunState::Completed);
-        assert_terminal(&stage, RunState::Completed, false);
+        assert_eq!(completed.state, ExecutionState::Completed);
+        assert_terminal(&stage, ExecutionState::Completed, false);
+    }
+
+    #[rstest::rstest]
+    #[case::existing("existing", true)]
+    #[case::missing("fresh", false)]
+    #[case::nested("fresh/nested", false)]
+    #[tokio::test]
+    async fn managed_relative_storage_is_bound_before_launch(
+        #[case] path: &str,
+        #[case] exists: bool,
+    ) {
+        let temp = tempfile::tempdir_in(".").unwrap();
+        let stage = std::path::PathBuf::from(temp.path().file_name().unwrap()).join(path);
+        if exists {
+            std::fs::create_dir_all(&stage).unwrap();
+        }
+        let runtime = PVisor::builder()
+            .instance_control(false)
+            .storage(&stage)
+            .build();
+        let run = bounded(SessionService::start_managed(
+            &runtime,
+            spec(),
+            config(ExecutorKind::Process),
+        ))
+        .await
+        .unwrap();
+        let absolute = stage.canonicalize().unwrap();
+        assert_eq!(run.handle().record.as_ref().unwrap().stage_dir(), absolute);
+        assert_eq!(
+            bounded(run.wait()).await.unwrap().state,
+            ExecutionState::Completed
+        );
+        assert_terminal(&absolute, ExecutionState::Completed, false);
+    }
+
+    #[tokio::test]
+    async fn invalid_storage_never_dispatches_the_host_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"unchanged").unwrap();
+        let marker = temp.path().join("ran");
+        let runtime = PVisor::builder()
+            .instance_control(false)
+            .storage(file.join("stage"))
+            .build();
+        let mut command = spec();
+        let Invocation::Process(process) = &mut command.invocation;
+        process.args = vec![
+            "-c".into(),
+            "echo ran > \"$1\"".into(),
+            "sh".into(),
+            marker.display().to_string(),
+        ];
+        let result = bounded(SessionService::start_managed(
+            &runtime,
+            command,
+            config(ExecutorKind::Process),
+        ))
+        .await;
+        assert!(result.is_err());
+        assert!(!marker.exists());
+        assert_eq!(std::fs::read(file).unwrap(), b"unchanged");
     }
 
     #[tokio::test]
@@ -607,8 +655,8 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(run.handle().record.as_ref().unwrap().stage_dir(), stage);
-        assert!(run.handle().checkpoint_record.is_none());
-        let record = RunRecord::read(&stage).unwrap();
+        assert!(run.handle().record.as_ref().unwrap().overlay.is_none());
+        let record = ExecutionRecord::read(&stage).unwrap();
         let session = Session::read(&record).unwrap().unwrap();
         assert_eq!(session.state(), SessionState::Running);
         assert_eq!(
@@ -620,8 +668,8 @@ mod tests {
         gates.release.send_replace(true);
         gates.teardown.send_replace(true);
         let completed = bounded(run.wait()).await.unwrap();
-        assert_eq!(completed.state, RunState::Completed);
-        assert_terminal(&stage, RunState::Completed, true);
+        assert_eq!(completed.state, ExecutionState::Completed);
+        assert_terminal(&stage, ExecutionState::Completed, true);
         assert!(crate::runtime::instance_control::local_owner(&record).is_none());
     }
 
@@ -637,7 +685,7 @@ mod tests {
                 .await
                 .unwrap();
         bounded(signal(gates.entered.subscribe())).await;
-        let record = RunRecord::read(&stage).unwrap();
+        let record = ExecutionRecord::read(&stage).unwrap();
         assert!(record.live_control.is_none());
         let error = SessionService::capture_selected_execution(
             &Default::default(),
@@ -681,7 +729,7 @@ mod tests {
         run.cancel();
         assert_eq!(
             bounded(run.wait()).await.unwrap().state,
-            RunState::Cancelled
+            ExecutionState::Cancelled
         );
     }
 
@@ -705,7 +753,7 @@ mod tests {
                 let (entered, entering) = oneshot::channel();
                 let mut waiting = Box::pin(run.wait_with(|_handle| async move {
                     entered.send(()).unwrap();
-                    std::future::pending::<anyhow::Result<RunResult>>().await
+                    std::future::pending::<anyhow::Result<ExecutionResult>>().await
                 }));
                 tokio::select! {
                     _ = &mut waiting => panic!("frontend must remain pending"),
@@ -720,13 +768,13 @@ mod tests {
                 Session::read_stage(&stage).unwrap().unwrap().state(),
                 SessionState::Running
             );
-            assert!(RunLease::acquire(&stage).is_err());
+            assert!(StageLease::acquire(&stage).is_err());
             gates.teardown.send_replace(true);
             assert_eq!(
                 bounded(publication).await.unwrap().unwrap().state,
-                RunState::Cancelled
+                ExecutionState::Cancelled
             );
-            assert_terminal(&stage, RunState::Cancelled, true);
+            assert_terminal(&stage, ExecutionState::Cancelled, true);
         }
     }
 
@@ -776,9 +824,9 @@ mod tests {
                         .contains("frontend failed")
                 );
             } else {
-                assert_eq!(completed.unwrap().state, RunState::Cancelled);
+                assert_eq!(completed.unwrap().state, ExecutionState::Cancelled);
             }
-            assert_terminal(&stage, RunState::Cancelled, true);
+            assert_terminal(&stage, ExecutionState::Cancelled, true);
         }
     }
 
@@ -801,11 +849,14 @@ mod tests {
         let error = bounded(run.wait()).await.unwrap_err();
         assert!(format!("{error:#}").contains("durable Session completion publication failed"));
         assert_eq!(
-            crate::RunBundle::read(&stage).unwrap().run.state,
-            RunState::Completed
+            crate::ExecutionBundle::read(&stage)
+                .unwrap()
+                .execution
+                .state,
+            ExecutionState::Completed
         );
         assert!(!stage.join("execution.sock").is_symlink());
-        let _lease = RunLease::acquire(&stage).unwrap();
+        let _lease = StageLease::acquire(&stage).unwrap();
     }
 
     #[tokio::test]
@@ -827,7 +878,7 @@ mod tests {
         .await
         .err()
         .expect("VM handoff without durable storage must fail");
-        assert!(format!("{error:#}").contains("requires a durable prepared Run record"));
+        assert!(format!("{error:#}").contains("requires a durable prepared execution record"));
     }
 
     struct TerminalGate {
@@ -848,7 +899,7 @@ mod tests {
             event: &pvisor_core::Event,
         ) -> anyhow::Result<pvisor_core::event::Receipt> {
             let receipt = crate::EventSink::append(&self.sink, event).await?;
-            if event.name() == "run.completed" {
+            if event.name() == "execution.completed" {
                 self.entered.send_replace(true);
                 signal(self.release.subscribe()).await;
             }
@@ -859,7 +910,7 @@ mod tests {
     struct CompletedVm;
 
     #[async_trait]
-    impl RunExecutor for CompletedVm {
+    impl Executor for CompletedVm {
         fn continuation_settings(&self) -> Option<crate::VmSettings> {
             Some(Default::default())
         }
@@ -917,17 +968,20 @@ mod tests {
             // The terminal audit follows executor/driver teardown and immutable
             // completion publication, but precedes managed Session completion.
             let receipt = std::fs::read(stage.join("completion.json")).unwrap();
-            let bundle = std::fs::read(stage.join(crate::RUN_BUNDLE_FILENAME)).unwrap();
+            let bundle = std::fs::read(stage.join(crate::EXECUTION_BUNDLE_FILENAME)).unwrap();
             assert_eq!(
-                crate::RunBundle::read(&stage).unwrap().run.state,
-                RunState::Completed
+                crate::ExecutionBundle::read(&stage)
+                    .unwrap()
+                    .execution
+                    .state,
+                ExecutionState::Completed
             );
-            let record = RunRecord::read(&stage).unwrap();
+            let record = ExecutionRecord::read(&stage).unwrap();
             assert_eq!(
                 Session::read_stage(&stage).unwrap().unwrap().state(),
                 SessionState::Running
             );
-            assert!(RunLease::acquire(&stage).is_err());
+            assert!(StageLease::acquire(&stage).is_err());
             assert!(crate::runtime::instance_control::local_owner(&record).is_some());
 
             if discard {
@@ -936,22 +990,25 @@ mod tests {
                 execution.cancel();
             }
             assert!(execution.cancellation().is_cancelled());
-            assert!(RunLease::acquire(&stage).is_err());
+            assert!(StageLease::acquire(&stage).is_err());
             sink.release.send_replace(true);
             if let Some(waiting) = waiting {
-                assert_eq!(bounded(waiting).await.unwrap().state, RunState::Completed);
+                assert_eq!(
+                    bounded(waiting).await.unwrap().state,
+                    ExecutionState::Completed
+                );
             }
             let completed = bounded(publication).await.unwrap().unwrap();
-            assert_eq!(completed.state, RunState::Completed);
-            assert_eq!(execution.status().state, RunState::Completed);
-            assert_terminal(&stage, RunState::Completed, true);
+            assert_eq!(completed.state, ExecutionState::Completed);
+            assert_eq!(execution.status().state, ExecutionState::Completed);
+            assert_terminal(&stage, ExecutionState::Completed, true);
             assert!(crate::runtime::instance_control::local_owner(&record).is_none());
             assert_eq!(
                 std::fs::read(stage.join("completion.json")).unwrap(),
                 receipt
             );
             assert_eq!(
-                std::fs::read(stage.join(crate::RUN_BUNDLE_FILENAME)).unwrap(),
+                std::fs::read(stage.join(crate::EXECUTION_BUNDLE_FILENAME)).unwrap(),
                 bundle
             );
             let terminals: Vec<_> = sink
@@ -961,12 +1018,12 @@ mod tests {
                 .filter(|event| {
                     matches!(
                         event.name(),
-                        "run.completed" | "run.cancelled" | "run.failed"
+                        "execution.completed" | "execution.cancelled" | "execution.failed"
                     )
                 })
                 .map(|event| event.name().to_owned())
                 .collect();
-            assert_eq!(terminals, ["run.completed"]);
+            assert_eq!(terminals, ["execution.completed"]);
         }
     }
 
@@ -976,7 +1033,7 @@ mod tests {
             &self,
             event: &pvisor_core::Event,
         ) -> anyhow::Result<pvisor_core::event::Receipt> {
-            if event.name() == "run.cancelled" {
+            if event.name() == "execution.cancelled" {
                 self.entered.send_replace(true);
                 signal(self.release.subscribe()).await;
             }
@@ -994,16 +1051,31 @@ mod tests {
             let stage = temp.path().join("stage");
             std::fs::create_dir(&stage).unwrap();
             // A corrupt discovery record must fail handoff without rewriting retained evidence.
-            Session::new(
-                "managed-session".into(),
+            let mut previous = Session::pending(
+                pvisor_core::SessionLifecycle::new(
+                    "managed-session".into(),
+                    SessionState::Starting,
+                ),
                 stage.clone(),
-                Some("previous-execution".into()),
                 config(ExecutorKind::VirtualMachine),
                 spec(),
             )
-            .unwrap()
-            .write()
             .unwrap();
+            let record = serde_json::from_value(serde_json::json!({
+                "schema_version":1, "run_id":"managed-session", "execution_id":"previous-execution",
+                "session_id":"managed-session", "agent":"test", "pid":0, "command":["true"],
+                "state":"running", "storage":stage, "started_at_unix_ms":1, "network":{},
+                "gateway_listen":null, "overlay":null
+            }))
+            .unwrap();
+            previous
+                .apply(
+                    crate::runtime::execution::SessionTransition::ExecutionStarted {
+                        record: &record,
+                    },
+                )
+                .unwrap();
+            previous.write().unwrap();
             let retained = std::fs::read(stage.join("session.json")).unwrap();
             std::fs::create_dir(stage.join("execution-session-root.json")).unwrap();
             let sink = Arc::new(TerminalGate {
@@ -1034,7 +1106,7 @@ mod tests {
                 }
             })
             .await;
-            assert!(RunLease::acquire(&stage).is_err());
+            assert!(StageLease::acquire(&stage).is_err());
             assert_eq!(
                 serde_json::from_slice::<Session>(
                     &std::fs::read(stage.join("session.json")).unwrap()
@@ -1049,7 +1121,7 @@ mod tests {
                 // Lease release is the actual drain boundary, not a timing guess.
                 bounded(async {
                     loop {
-                        if let Ok(lease) = RunLease::acquire(&stage) {
+                        if let Ok(lease) = StageLease::acquire(&stage) {
                             break lease;
                         }
                         tokio::task::yield_now().await;
@@ -1063,11 +1135,14 @@ mod tests {
                     .err()
                     .expect("bind conflict must fail handoff");
                 assert!(format!("{error:#}").contains("accepted Execution drained"));
-                let _lease = RunLease::acquire(&stage).unwrap();
+                let _lease = StageLease::acquire(&stage).unwrap();
             }
             assert_eq!(
-                crate::RunBundle::read(&stage).unwrap().run.state,
-                RunState::Cancelled
+                crate::ExecutionBundle::read(&stage)
+                    .unwrap()
+                    .execution
+                    .state,
+                ExecutionState::Cancelled
             );
             // A partially published ledger is not forged into a terminal receipt.
             assert_eq!(
@@ -1083,7 +1158,7 @@ mod tests {
         }
     }
 
-    fn result(code: i32) -> RunResult {
+    fn result(code: i32) -> ExecutionResult {
         serde_json::from_value(serde_json::json!({
             "run_id":"restored-session", "execution_id":"restored-execution", "state":"completed",
             "started_at_unix_ms":1, "finished_at_unix_ms":2, "exit_code":code

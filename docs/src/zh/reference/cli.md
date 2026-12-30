@@ -22,7 +22,10 @@
 用 `pvisor container --help` 查看容器子命令和别名。
 用 `pvisor help container run` 或 `pvisor container run --help` 查看示例和选项。
 每个分区内的选项按长名称的字母顺序排列。多级命令也支持这种查询方式，
-例如 `pvisor help image pull`。未知的 CLI 选项返回[退出码 125](exit-codes.md)。
+例如 `pvisor help image pull`。
+未知子命令返回退出码 `2`，不会启动同名的宿主程序。
+要显式运行程序，请使用 `pvisor spawn -- COMMAND`。
+未知的 CLI 选项返回[退出码 125](exit-codes.md)。
 
 ```bash
 pvisor help run
@@ -43,7 +46,7 @@ pvisor help apply
 | `--cpu N` | 镜像、`@root` | `--cpus N` 的别名。两种写法选一种，指定整数个 vCPU。 |
 | `--memory SIZE` | 镜像、`@root` | 在 Docker 单位之外还接受 `KiB`、`MiB`、`GiB`。迁移时推荐 `MiB` 或 `GiB`：`run` 按二进制解释 `MB`、`GB`，`spawn` 按十进制解释。 |
 | `--timeout DURATION` | `@host`、`@root` | 工作负载执行时限，区别于停止宽限期 `--stop-timeout`。可用 `ms`、`s`、`m`、`h`，纯数字表示毫秒。 |
-| `--result-file FILE` | `@host`、`@root` | 在宿主的任务存储目录之外新建私有文件（`0600`），写入最终 `RunResult` JSON，工作负载非零退出也会写入。该结果文件不经过暂存。 |
+| `--result-file FILE` | `@host`、`@root` | 在宿主的任务存储目录之外新建私有文件（`0600`），写入最终 `ExecutionResult` JSON，工作负载非零退出也会写入。该结果文件不经过暂存。 |
 | `--no-agent-defaults` | `@host`、`@root` | 跳过个人 Agent 配置和预设。`@root` 已默认启用。需要明确禁止出站连接时用 `--network none`。 |
 
 使用 `run`、`spawn` 或 `--spec` 时，每次都为 `--result-file` 选择新路径。
@@ -359,7 +362,7 @@ catalog 标签和容器固定 revision；默认宽限 24 小时，`--all`、`--u
 可达对象，损坏时失败。`pvisor image stats --endpoint tcp://127.0.0.1:PORT` 读取
 进程内缓存服务计数；不带 `--endpoint` 时报告本地存储占用。
 
-## 任务管理进程与持久操作 {#host-agentctl}
+## 任务管理进程与持久操作 {#session-control}
 
 `pvisor spawn` 启动前端和私有任务管理进程。活 status、kill、VM 控制与执行捕获
 连接任务记录中的 owner；普通命令不需要 socket 参数。已停止任务的 status、
@@ -367,8 +370,7 @@ review、apply、drop 和 inspect 在调用方持有 `session.lock` 时直接执
 有效 owner 仍持有 stage 时，apply/drop 拒绝执行。交互执行沿用原终端，允许
 Ctrl-C 到达工作负载，并在退出后恢复前台进程组。
 
-实例协议为 `pvisor-instance-control-3`。同 UID 私有 socket 使用有界换行 JSON，不接收终端描述符或 Guest
-AgentCtl token。响应丢失、超时和取消之后，副作用仍可能已经发生，命令不自动重试。
+实例协议为 `pvisor-instance-control-4`。同 UID 私有 socket 使用有界换行 JSON，不接收终端描述符。响应丢失、超时和取消后，副作用仍可能已经发生，命令不自动重试。
 
 新启动、已启用文件系统隔离的 Linux 宿主任务可用
 `pvisor exec --session -it SELECTOR /bin/sh` 连接 shell。shell 继承现有沙箱，
@@ -377,7 +379,7 @@ AgentCtl token。响应丢失、超时和取消之后，副作用仍可能已经
 `writeback_checked: false` 表示 `completed` 仅指执行结束。用完整 status 或
 `review --history --json` 检查未完成写回。
 
-控制协议所有权见 [Host 与 Guest AgentCtl](../design/architecture.md#host-agentctl)，
+控制协议所有权见 [Session 控制](../design/architecture.md#session-control)，
 持久状态见[记录矩阵](../design/records-and-versions.md)。
 
 ## 迁移运行时实验设置 {#features}
@@ -400,8 +402,6 @@ pvisor daemon stop
 `start` 在后台启动。可在启动时组合 `--cache-server`、`--memory-pool`、`--sandbox-server --cgroup-root DIR` 和 `--pressure-server --pressure-config FILE`。不带服务参数时只启用控制端点。重复执行 `start` 会复用配置兼容的实例；更改服务组合需要先停止再启动。
 
 自定义实例时，三个命令都使用同一绝对路径 `--state DIR`。`status` 显示启用的端点。执行 `stop` 前先释放压力调度预留；独立内存池与运行中的沙箱 VM 会保留。部署前提见 [daemon 指南](../guides/daemon/index.md)。本地镜像使用 `--sandbox-image agent:v1` 或 `--sandbox-image agent=team/agent:v1` 授权。
-
-未知子命令不会启动同名宿主程序。已移除的 `ctrl` 和 `service` 命令会给出迁移提示。要明确运行名为 `ctrl` 的程序，请使用 `pvisor spawn -- ctrl`。
 
 ## 按任务查找命令
 
@@ -476,7 +476,7 @@ pvisor status --review last
 
 `--strict` 要求每个被请求的 capability 维度都有不可绕过的 enforcement 证据，否则在 Agent 启动前失败关闭。当前 host / container / VM 都会请求 Network 与 Subprocess，且无一 claim Subprocess，因此 `--strict` 在这些路径上会以 `UnsupportedPolicy` 退出。该旗标用于验证 fail-closed，不表示「更强沙箱已就绪」。
 
-在 Linux 上，`--filesystem sandbox` 会使用 pVisor 的 rootless launcher，启用 User/mount/PID namespace、最小 bind-projected root、`chroot` 和按内核协商的 Landlock 策略。`--overlaynet-deny-all` 独立增加私有 network namespace；public/allowlist 代理模式仍是协作式。在 macOS 上，host executor 只在请求文件系统 sandbox 或网络隔离时安装生成的 Seatbelt 策略；文件系统策略与网络策略相互独立。对 deny-all Run，它拦截 IP 和 ambient host Unix socket，同时保留精确的 AgentCtl 与 Run 本地 IPC。读取和选择性网络策略仍是 ambient/协作式，并在 Bundle 中单独标注。原生 OCI 和 libkrun executor 保留同样的外层 Run、OverlayFS 和 AgentCtl 状态观察。
+在 Linux 上，`--filesystem sandbox` 会使用 pVisor 的 rootless launcher，启用 User/mount/PID namespace、最小 bind-projected root、`chroot` 和按内核协商的 Landlock 策略。`--overlaynet-deny-all` 独立增加私有 network namespace；public/allowlist 代理模式仍是协作式。在 macOS 上，host executor 只在请求文件系统 sandbox 或网络隔离时安装生成的 Seatbelt 策略；文件系统策略与网络策略相互独立。对 deny-all Run，它拦截 IP 和 ambient host Unix socket，同时保留Session 本地 IPC。读取和选择性网络策略仍是 ambient/协作式，并在 Bundle 中单独标注。原生 OCI 和 libkrun executor 保留同样的Session 和 OverlayFS 观测信息。
 
 完成后：
 
@@ -487,11 +487,7 @@ pvisor apply last --all # or: pvisor drop last
 ```
 
 `fork` 会先为已停止任务的暂存文件系统创建快照，再启动子任务。
-传入 `--checkpoint ID` 可复用已有逻辑检查点。嵌入式 host 可以调用
-`RunHandle::checkpoint`：pVisor 发布 AgentCtl quiesce 指令，要求每个被冻进
-checkpoint 的任务报告匹配的 quiesced 状态，快照 raw upper，再发布
-`continue`。逻辑 checkpoint 保留文件系统和协作客户端 safe-point 边界，不
-保留进程内存。
+传入 `--checkpoint ID` 可复用已有逻辑检查点。检查点保留暂存文件和冲突基线，不保存进程内存。
 
 要结束正在运行的任务，使用 `pvisor kill --session SESSION_ID`。它向任务的监督进程请求正常
 终止；用 `pvisor status SESSION_ID` 查看最终状态。已停止的任务仍可审查并选择应用或丢弃。
@@ -593,7 +589,7 @@ Enter 进入预览，`q` 取消。被排除的路径不能勾选。预览中，�
 
 新的 Linux rootfs stage 在启动时记录 `ProjectApplyScope` version 1：
 非 `/` 的规范项目 `root` 及其 `device`、`inode` 身份。
-RunRecord 与 Run Bundle 携带该 scope，并由完成 receipt 绑定。
+ExecutionRecord 与 Run Bundle 携带该 scope，并由完成 receipt 绑定。
 Apply 重新校验绑定和目录身份；项目目录被替换、契约改变或绑定缺失都会阻塞写回。
 当前目录不能补授缺失的权限。
 项目 apply 要求存在已记录的 scope。
@@ -979,13 +975,13 @@ pVisor Gateway、模型流量 capture store 或 Claude Resume Transport 审计�
 
 ## 一套配置模型
 
-`pvisor spawn` 只有一份规范 `RunConfig`。CLI 新启动统一将 `run.inherit_env` 设为 false，
+`pvisor spawn` 只有一份规范 `SessionConfig`。CLI 新启动统一将 `run.inherit_env` 设为 false，
 不受程序名或 TOML 配置值影响。额外变量请用 `--pass-env NAME` 逐项指定。
-`--config` 读取显式声明的 TOML `RunConfig`。pVisor 不会自动发现隐藏的项目配置文件。
+`--config` 读取显式声明的 TOML `SessionConfig`。pVisor 不会自动发现隐藏的项目配置文件。
 
-`--spec` 在宿主机上执行已准备好的 JSON `RunSpec`，必须指定 `--result-file`，
+`--spec` 在宿主机上执行已准备好的 JSON `SessionSpec`，必须指定 `--result-file`，
 另可指定 `--stage` 和 `--executor host`。与普通 `spawn` 一样，结果文件必须使用任务存储目录之外的新路径。
-输出 JSON 的 `result` 字段包含 `RunResult`，另有同级的 `agentctl` 字段。超时、资源限制和策略请写入 JSON。
+输出 JSON 的 `result` 字段包含 `ExecutionResult`。超时、资源限制和策略请写入 JSON。
 其他选项和替换命令会在执行前被拒绝。
 
 ```bash
@@ -1105,7 +1101,7 @@ backing 文件。普通文件 backing 模式省略时，在用户缓存下创建
 与不可变 Zstd Seekable base/delta sidecar 文件，
 需要 Linux FUSE；压缩在启动时选择。macOS 本地 VM 快照恢复会先校验 RAM，
 将其完整写入私有临时文件后再映射，需要预留完整逻辑大小的磁盘空间；不支持外部 FUSE pager。
-使用下方 live VM 选项或 Rust `RunHandle::pause/resume/offload` 控制
+使用下方 live VM 选项或 Rust `ExecutionHandle::pause/resume/offload` 控制
 live VM。offload 的新目标路径限于当前 backing 的同一文件系统。
 回收结果是驻留页采样，不保证 RAM 全部消失。文件不是完整 VM 快照。
 已有[存储/控制测试与压缩产物](../design/offload/index.md#experiments)

@@ -2,7 +2,7 @@
 #![cfg(target_os = "linux")]
 
 use pvisor::session_service::{ExportRequest, ServiceContext, SessionService};
-use pvisor::{RunBundle, RunRecord};
+use pvisor::{ExecutionBundle, ExecutionRecord};
 use serde_json::json;
 use std::fs;
 use std::os::unix::{
@@ -16,7 +16,7 @@ struct Fixture {
     stage: PathBuf,
     project: PathBuf,
     upper: PathBuf,
-    record: RunRecord,
+    record: ExecutionRecord,
 }
 impl Fixture {
     fn new(rootfs: bool) -> Self {
@@ -33,7 +33,7 @@ impl Fixture {
             stage.join("upper")
         };
         fs::create_dir_all(&upper).unwrap();
-        let record: RunRecord = serde_json::from_value(json!({
+        let record: ExecutionRecord = serde_json::from_value(json!({
             "schema_version":1,"run_id":"handoff-session","session_id":"handoff-session","execution_id":"handoff-execution",
             "agent":"test","pid":0,"command":["/bin/true"],"state":"completed",
             "started_at_unix_ms":10,"finished_at_unix_ms":20,"storage":stage,"workspace":project,"network":{},
@@ -64,8 +64,7 @@ impl Fixture {
             "started_at_unix_ms":10,"finished_at_unix_ms":20,"exit_code":exit_code
         }))
         .unwrap();
-        let agentctl = serde_json::from_value(json!({"run_id":"handoff-session","execution_id":"handoff-execution","directive":{"kind":"continue"},"clients":[]})).unwrap();
-        RunBundle::capture(&self.record, &result, agentctl, false)
+        ExecutionBundle::capture(&self.record, &result, false)
             .unwrap()
             .write(&self.stage)
             .unwrap();
@@ -76,7 +75,7 @@ impl Fixture {
         self.record.completion_protocol = Some(2);
         self.record.write().unwrap();
         let result = self.bundle_outcome(state, exit_code);
-        let bytes = fs::read(RunBundle::path(&self.stage)).unwrap();
+        let bytes = fs::read(ExecutionBundle::path(&self.stage)).unwrap();
         fs::write(self.stage.join("completion.json"), serde_json::to_vec(&json!({
             "version":2, "result":result, "bundle_blake3":blake3::hash(&bytes).to_hex().to_string()
         })).unwrap()).unwrap();
@@ -142,7 +141,7 @@ fn root_stage_exports_only_project_files_and_logical_manifest_without_consuming(
     assert_eq!(response.session_id, "handoff-session");
     assert_eq!(response.schema_version, 1);
     assert_eq!(response.execution_id.as_deref(), Some("handoff-execution"));
-    assert_eq!(response.state, pvisor_core::RunState::Completed);
+    assert_eq!(response.state, pvisor_core::ExecutionState::Completed);
     assert_eq!(response.exit_code, Some(0));
     assert!(!response.partial_results);
     assert_eq!(response.project_root, f.project);
@@ -325,10 +324,10 @@ fn running_unknown_drop_and_scope_disagreement_are_refused() {
         fs::write(f.upper.join("file"), b"artifact").unwrap();
         match case {
             "running" => {
-                f.record.state = pvisor::RunRecordState::Running;
+                f.record.state = pvisor::ExecutionRecordState::Running;
                 f.record.finished_at_unix_ms = None;
             }
-            "unknown" => f.record.state = pvisor::RunRecordState::Unknown,
+            "unknown" => f.record.state = pvisor::ExecutionRecordState::Unknown,
             "discarded" => {
                 f.record.overlay.as_mut().unwrap().state =
                     pvisor_core::overlay::OverlayState::Discarded
@@ -348,7 +347,7 @@ fn running_unknown_drop_and_scope_disagreement_are_refused() {
         }
         f.record.write().unwrap();
         if case == "bundle-spec" {
-            let path = RunBundle::path(&f.stage);
+            let path = ExecutionBundle::path(&f.stage);
             let mut bundle: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             bundle["spec"] = json!({"metadata":{"pvisor.workspace":f.stage}});
@@ -403,7 +402,7 @@ fn committed_failed_cancelled_results_export_but_missing_or_changed_receipts_do_
         assert!(f.export(&[], true).is_err(), "missing {state}");
         f.no_output();
         fs::write(&receipt_path, &receipt).unwrap();
-        let bundle_path = RunBundle::path(&f.stage);
+        let bundle_path = ExecutionBundle::path(&f.stage);
         let bundle = fs::read(&bundle_path).unwrap();
         let mut corrupt = bundle.clone();
         corrupt.push(b' ');
@@ -569,7 +568,7 @@ fn workspace_and_ancestor_symlink_swaps_cannot_relocate_project_scope() {
             f.bundle();
             // Preserve the identical historical spelling: canonicalizing both
             // copies would incorrectly make the post-run alias agree.
-            let bundle_path = RunBundle::path(&f.stage);
+            let bundle_path = ExecutionBundle::path(&f.stage);
             let mut bundle: serde_json::Value =
                 serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
             bundle["spec"] = json!({"metadata":{"pvisor.workspace":project}});
@@ -628,7 +627,7 @@ fn lexical_scope_rejects_traversal_and_target_or_historical_aliases() {
         }
         f.record.write().unwrap();
         if case == "history-alias" {
-            let path = RunBundle::path(&f.stage);
+            let path = ExecutionBundle::path(&f.stage);
             let mut bundle: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             bundle["spec"] = json!({"metadata":{"pvisor.workspace":alias}});

@@ -20,7 +20,7 @@ pub(crate) struct TurnObserveOutcome {
 pub struct TurnMachine {
     story_id: StoryId,
     agent_id: String,
-    run_id: Option<super::ids::RunId>,
+    root_session_id: Option<super::ids::RootSessionId>,
     turns: Vec<Turn>,
     active_turn: Option<TurnId>,
     call_turns: HashMap<CallId, TurnId>,
@@ -32,7 +32,7 @@ impl TurnMachine {
         Self {
             story_id,
             agent_id: String::new(),
-            run_id: None,
+            root_session_id: None,
             turns: Vec::new(),
             active_turn: None,
             call_turns: HashMap::new(),
@@ -43,12 +43,12 @@ impl TurnMachine {
     pub fn with_context(
         story_id: StoryId,
         agent_id: impl Into<String>,
-        run_id: Option<super::ids::RunId>,
+        root_session_id: Option<super::ids::RootSessionId>,
     ) -> Self {
         Self {
             story_id,
             agent_id: agent_id.into(),
-            run_id,
+            root_session_id,
             turns: Vec::new(),
             active_turn: None,
             call_turns: HashMap::new(),
@@ -56,12 +56,16 @@ impl TurnMachine {
         }
     }
 
-    pub fn set_story_meta(&mut self, agent_id: &str, run_id: Option<super::ids::RunId>) {
+    pub fn set_story_meta(
+        &mut self,
+        agent_id: &str,
+        root_session_id: Option<super::ids::RootSessionId>,
+    ) {
         if self.agent_id.is_empty() {
             self.agent_id = agent_id.to_string();
         }
-        if self.run_id.is_none() {
-            self.run_id = run_id;
+        if self.root_session_id.is_none() {
+            self.root_session_id = root_session_id;
         }
     }
 
@@ -74,7 +78,7 @@ impl TurnMachine {
     pub fn snapshot(&self) -> Story {
         Story {
             story_id: self.story_id.clone(),
-            run_id: self.run_id.clone(),
+            root_session_id: self.root_session_id.clone(),
             agent_id: self.agent_id.clone(),
             parent: None,
             turns: self.turns.clone(),
@@ -85,10 +89,10 @@ impl TurnMachine {
     pub fn replay_records(
         story_id: StoryId,
         agent_id: impl Into<String>,
-        run_id: Option<super::ids::RunId>,
+        root_session_id: Option<super::ids::RootSessionId>,
         records: &[CaptureRecord],
     ) -> Self {
-        let mut tm = Self::with_context(story_id, agent_id, run_id);
+        let mut tm = Self::with_context(story_id, agent_id, root_session_id);
         for rec in records {
             let mut r = rec.clone();
             tm.observe_record(&mut r);

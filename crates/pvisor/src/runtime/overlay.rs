@@ -331,12 +331,15 @@ fn is_managed_stage(dir: &Path) -> io::Result<bool> {
     if !LEASE_IDENTITY.starts_with(&identity) {
         return Ok(false);
     }
-    let Ok(bytes) = super::completion::read_file(&dir.join(super::registry::RUN_META_FILENAME))
+    let Ok(bytes) =
+        super::completion::read_file(&dir.join(super::registry::EXECUTION_RECORD_FILENAME))
     else {
         return Ok(false);
     };
-    Ok(serde_json::from_slice::<super::registry::RunRecord>(&bytes)
-        .is_ok_and(|record| record.validate_schema().is_ok() && record.stage_dir() == dir))
+    Ok(
+        serde_json::from_slice::<super::registry::ExecutionRecord>(&bytes)
+            .is_ok_and(|record| record.validate_schema().is_ok() && record.stage_dir() == dir),
+    )
 }
 
 fn copy_tree(source: &Path, destination: &Path, excluded: &Path) -> std::io::Result<()> {
@@ -595,12 +598,12 @@ pub(crate) fn prepare_overlay_record_mountless(
     record: &OverlayRecord,
     lower_dirs: &[PathBuf],
     baseline: MountlessBaseline<'_>,
-    run_id: &str,
+    session_id: &str,
     start: StageStart,
     durability: pvisor_core::overlay::StageDurability,
     recording: pvisor_core::overlay::StageRecording,
 ) -> Result<OverlayRecord, OverlayError> {
-    crate::util::persistence_step(run_id, "overlay", "directory_prepare", || {
+    crate::util::persistence_step(session_id, "overlay", "directory_prepare", || {
         start.prepare_directories(record, lower_dirs, durability, recording)
     })?;
     let layout = pvisor_overlay_core::OverlayLayout::with_baseline(
@@ -629,7 +632,7 @@ pub(crate) fn prepare_overlay_record_mountless(
         .admit(record, durability, recording)
         .map_err(OverlayError::Prepare)?;
     // Share backing validation and journal initialization with the host adapter.
-    crate::util::persistence_step(run_id, "overlay", "backing_and_journal", || {
+    crate::util::persistence_step(session_id, "overlay", "backing_and_journal", || {
         let open = if start == StageStart::ExecutionSnapshot {
             pvisor_overlay_core::OverlayCore::open_existing_for_layout
         } else {
@@ -648,7 +651,7 @@ pub(crate) fn prepare_overlay_record_mountless(
     let mut record = record.clone();
     record.state = OverlayState::Active;
     write_overlay_record_observed(&record, |phase, elapsed, success| {
-        crate::util::persistence_log(run_id, "overlay_record", phase, elapsed, success);
+        crate::util::persistence_log(session_id, "overlay_record", phase, elapsed, success);
     })?;
     Ok(record)
 }
@@ -839,7 +842,7 @@ mod tests {
         std::fs::write(workspace.path().join("user.txt"), b"data").unwrap();
         let sibling = workspace.path().join("sibling");
         std::fs::create_dir_all(&sibling).unwrap();
-        let lease = super::super::registry::RunLease::acquire(&sibling).unwrap();
+        let lease = super::super::registry::StageLease::acquire(&sibling).unwrap();
         std::fs::write(sibling.join("payload"), b"internal").unwrap();
         let own = workspace.path().join("own");
         std::fs::create_dir_all(&own).unwrap();
@@ -883,7 +886,7 @@ mod tests {
             fs::Permissions::from_mode(0o644),
         )
         .unwrap();
-        let _lease = super::super::registry::RunLease::acquire(&stage).unwrap();
+        let _lease = super::super::registry::StageLease::acquire(&stage).unwrap();
         std::os::unix::fs::symlink("managed", workspace.path().join("stage-link")).unwrap();
         let destination = output.path().join("snapshot");
         copy_tree(
@@ -932,7 +935,7 @@ mod tests {
         std::thread::scope(|scope| {
             let sibling = &sibling;
             scope.spawn(move || {
-                let _lease = super::super::registry::RunLease::acquire(sibling).unwrap();
+                let _lease = super::super::registry::StageLease::acquire(sibling).unwrap();
                 ready.send(()).unwrap();
                 for index in 0..64 {
                     let payload = sibling.join(format!("payload-{index}"));

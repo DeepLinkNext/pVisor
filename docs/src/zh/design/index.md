@@ -36,7 +36,7 @@ Runtime 通过 Executor 启动并管理执行环境。在 VM 路径中，VMM 驱
 
 一个 Agent 业务任务可以包含多轮模型交互与工具调用，如何将它们映射到 Session 由调用方决定。检查点恢复与分叉时的 Session／Execution 身份变化见[执行模型](execution-model.md)。
 
-![从 RunSpec 到准备、启动事实、执行、清理和终态的时序](assets/execution-sequence.svg)
+![从 SessionSpec 到准备、启动事实、执行、清理和终态的时序](assets/execution-sequence.svg)
 
 执行按三个阶段推进：
 

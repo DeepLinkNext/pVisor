@@ -838,7 +838,7 @@ fn trace_event_projection_preserves_granularity_levels_and_inputs() {
             Some("operation".into()),
             vec![],
             Fact::Completed {
-                run_id: "run".into(),
+                session_id: "run".into(),
                 outcome: Outcome::Error { failure },
                 origin: Origin::Runtime,
             },

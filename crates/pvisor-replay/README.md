@@ -1,5 +1,7 @@
 # pvisor-replay
 
+Configure replay through `ReplayTaskConfig` in the `task` field. The CLI keeps its `[run]` table and `--run-id` selector.
+
 Implementation guards scan every Rust source recursively and exempt only the
 crate-root `api.rs` and `lib.rs`. Negative fixtures verify that nested files
 with those names and newly added adapters cannot add public inherent methods.

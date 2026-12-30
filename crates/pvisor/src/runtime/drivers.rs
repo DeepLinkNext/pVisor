@@ -1,13 +1,15 @@
 //! Execution-scoped Gateway + OverlayFS session owned by pVisor.
 
-use super::execution::RunRecordState;
+use super::admission::ExecutionPreparation;
+use super::execution::ExecutionRecordState;
 use super::implant::{ImplantPlan, OverlayHint};
 use super::overlay::{
     OverlayMount, OverlayRecord, StageStart, apply_overlay, discard_overlay, hint_from_record,
     lower_stack_from_config, mount_overlay_record_observed, prepare_overlay_record_mountless,
     resolve_overlay_workspace, stage_overlay_record,
 };
-use super::registry::{RunLease, RunRecord};
+use super::registry::{ExecutionRecord, StageLease};
+use super::session_service::paths::canonical_candidate;
 #[cfg(feature = "gateway")]
 use crate::TrajectoryEventSink;
 use anyhow::Context as _;
@@ -15,7 +17,7 @@ use pvisor_core::ControlController;
 #[cfg(feature = "gateway")]
 use pvisor_core::NetworkCapability;
 use pvisor_core::network::{NetworkConfig, NetworkPolicy};
-use pvisor_core::{ProcessInvocation, RunInvocation, RunSpec, RunState};
+use pvisor_core::{ExecutionId, ExecutionState, Invocation, SessionSpec};
 #[cfg(feature = "gateway")]
 use pvisor_gateway::injection::proxy_environment_with_local_auth;
 #[cfg(feature = "gateway")]
@@ -25,9 +27,9 @@ use pvisor_gateway::lifecycle::{
 #[cfg(feature = "gateway")]
 use pvisor_gateway::runtime::in_process::{InProcessCapture, InProcessRuntime};
 #[cfg(feature = "gateway")]
-use pvisor_gateway::runtime::run_config::snapshot_proxy_config;
+use pvisor_gateway::runtime::session_config::snapshot_proxy_config;
 #[cfg(feature = "gateway")]
-use pvisor_gateway::runtime::run_env::write_run_session;
+use pvisor_gateway::runtime::session_env::write_root_session;
 #[cfg(feature = "gateway")]
 use pvisor_gateway::sink::JournalObserver;
 #[cfg(feature = "gateway")]
@@ -49,11 +51,6 @@ use std::time::Instant;
 pub(crate) struct SessionDrivers {
     workspace_overlay: Option<crate::GuestOverlay>,
     proxy: Option<super::proxy::Proxy>,
-    root_session: String,
-    #[cfg(feature = "gateway")]
-    agent_id: String,
-    /// Staging record retained after unmount (for apply / discard).
-    overlay_record: Option<OverlayRecord>,
     stage_size_bytes: Option<u64>,
     #[cfg(feature = "gateway")]
     gateway: Option<InProcessCapture>,
@@ -65,24 +62,83 @@ pub(crate) struct SessionDrivers {
     sink: Option<Arc<dyn TrajectoryEventSink>>,
     #[cfg(feature = "gateway")]
     started_at: Instant,
-    run_record: RunRecord,
-    _lease: RunLease,
+    execution_record: ExecutionRecord,
+    _lease: StageLease,
     _workspace_base: Option<Arc<super::owned_workspace::OwnedWorkspace>>,
 }
 
 impl SessionDrivers {
-    fn record_implant(&mut self, plan: &ImplantPlan) {
-        let environment = &mut self.run_record.environment;
-        // An explicit process value wins; a later proxy augments the storage plan.
-        let keys = &mut environment.runtime_injected_keys;
-        keys.extend(
-            plan.env
-                .keys()
-                .filter(|key| !environment.projected_keys.contains(key))
-                .cloned(),
-        );
-        keys.sort_unstable();
-        keys.dedup();
+    fn assemble(
+        spec: &SessionSpec,
+        preparation: &ExecutionPreparation,
+        storage: &Path,
+        execution_id: &ExecutionId,
+        overlay: PreparedOverlay,
+        network: Option<PreparedNetwork>,
+    ) -> anyhow::Result<(Self, OverlayHint)> {
+        let mut record =
+            initial_execution_record(spec, preparation, storage, execution_id.to_string())?;
+        record.overlay = overlay.record;
+        record.overlay_lowers = overlay.lowers;
+        record.project_apply_scope = overlay.target_scope.or(record.project_apply_scope);
+        let (vm_network, network_metrics) = match network {
+            Some(network) => {
+                record.network_interception = Some(if network.attachment.is_some() {
+                    vm_network_profile(spec)
+                } else {
+                    pvisor_overlaynet::api::InterceptionProfile::explicit_proxy()
+                });
+                record.network_policy = Some(network.policy);
+                (network.attachment, Some(network.metrics))
+            }
+            None => (None, None),
+        };
+        let session = Self {
+            workspace_overlay: workspace_attachment(
+                preparation,
+                &overlay.hint,
+                record.overlay.as_ref(),
+            ),
+            proxy: None,
+            stage_size_bytes: preparation.stage_size_bytes,
+            #[cfg(feature = "gateway")]
+            gateway: None,
+            vm_network,
+            network_metrics,
+            fs_metrics: overlay.fs_metrics,
+            overlay: overlay.mount,
+            #[cfg(feature = "gateway")]
+            sink: None,
+            #[cfg(feature = "gateway")]
+            started_at: Instant::now(),
+            execution_record: record,
+            _lease: overlay.lease,
+            _workspace_base: preparation.workspace_base.clone(),
+        };
+        Ok((session, overlay.hint))
+    }
+
+    fn write_prepared_record(&self) -> anyhow::Result<()> {
+        crate::util::startup_mark_session("storage.record_write_begin", self.root_session());
+        self.execution_record.write()?;
+        crate::util::startup_mark_session("storage.record_write_ready", self.root_session());
+        Ok(())
+    }
+
+    fn publish_implant(
+        &mut self,
+        spec: &mut SessionSpec,
+        plan: &ImplantPlan,
+    ) -> anyhow::Result<()> {
+        apply_implant(spec, plan);
+        let environment = &mut self.execution_record.environment;
+        environment.runtime_injected_keys = plan
+            .env
+            .keys()
+            .filter(|key| !environment.projected_keys.contains(key))
+            .cloned()
+            .collect();
+        self.write_prepared_record()
     }
 
     pub(crate) fn control_metrics(&self) -> (Option<FsMetrics>, Option<InterceptionMetrics>) {
@@ -96,18 +152,12 @@ impl SessionDrivers {
         prepare: impl FnOnce(&mut Self) -> anyhow::Result<()>,
     ) -> anyhow::Result<Self> {
         let prepared = self
-            .run_record
+            .execution_record
             .initialize_apply_observation_locks()
             .and_then(|()| prepare(&mut self));
         if let Err(error) = prepared {
-            let snapshot = crate::AgentCtlSnapshot {
-                run_id: self.run_record.run_id.clone(),
-                execution_id: execution_id.to_string(),
-                directive: pvisor_core::AgentDirective::Continue,
-                clients: Vec::new(),
-            };
             let message = format!("Execution preparation failed: {error:#}");
-            return match self.abort_startup(execution_id, snapshot, safe, message) {
+            return match self.abort_startup(execution_id, safe, message) {
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(error.context(format!("startup cleanup failed: {cleanup:#}"))),
             };
@@ -115,34 +165,28 @@ impl SessionDrivers {
         Ok(self)
     }
 
-    pub(crate) fn start_proxy(
+    fn start_proxy(
         &mut self,
-        spec: &mut RunSpec,
-        network: &crate::NetworkDriverConfig,
+        spec: &mut SessionSpec,
+        plan: &mut ImplantPlan,
+        listen: &str,
+        network: &NetworkConfig,
         controller: Arc<dyn ControlController>,
         execution_id: &pvisor_core::ExecutionId,
     ) -> anyhow::Result<()> {
         let metrics = InterceptionMetrics::default();
         let proxy = super::proxy::Proxy::start(
-            &network.listen,
-            NetworkPolicy::compile(&network.network)?,
+            listen,
+            NetworkPolicy::compile(network)?,
             controller,
             metrics.clone(),
-            spec.run_id.to_string(),
+            spec.session_id.to_string(),
             execution_id.to_string(),
         )?;
         spec.metadata.insert(
             crate::executor::sandbox::SANDBOX_PROXY_KEY.into(),
             proxy.listen.clone().into(),
         );
-        let mut plan = ImplantPlan {
-            overlay: self
-                .overlay_record
-                .as_ref()
-                .map(|record| hint_from_record(record, self.run_record.overlay_lowers.clone()))
-                .unwrap_or_default(),
-            ..Default::default()
-        };
         let url = format!("http://{}", proxy.listen);
         for key in [
             "HTTP_PROXY",
@@ -158,65 +202,47 @@ impl SessionDrivers {
             plan.env
                 .insert(key.into(), "localhost,127.0.0.1,::1".into());
         }
-        mark_proxy_network(&mut plan);
-        let RunInvocation::Process(process) = &mut spec.invocation;
-        apply_implant(process, &plan);
-        self.run_record.overlaynet_listen = Some(proxy.listen.clone());
-        self.run_record.network_interception =
+        mark_proxy_network(plan);
+        self.execution_record.overlaynet_listen = Some(proxy.listen.clone());
+        self.execution_record.network_interception =
             Some(pvisor_overlaynet::api::InterceptionProfile::explicit_proxy());
-        self.run_record.network_policy = Some(serde_json::to_value(&network.network)?);
-        self.record_implant(&plan);
-        self.network_metrics = Some(metrics.clone());
+        self.execution_record.network_policy = Some(serde_json::to_value(network)?);
+        self.network_metrics = Some(metrics);
         self.proxy = Some(proxy);
-        self.run_record.write()?;
-        let metadata = spec
-            .metadata
-            .entry("pvisor.runtime.implant".into())
-            .or_insert_with(|| plan.as_metadata_json());
-        for key in ["env_keys", "notes"] {
-            if let Some(values) = metadata
-                .get_mut(key)
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                for value in plan.as_metadata_json()[key].as_array().unwrap() {
-                    if !values.contains(value) {
-                        values.push(value.clone());
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
     pub(crate) fn root_session(&self) -> &str {
-        &self.root_session
+        &self.execution_record.session_id
     }
 
     pub(crate) fn attachments(&self) -> crate::executor::ExecutionAttachments {
         crate::executor::ExecutionAttachments {
             workspace_overlay: self.workspace_overlay.clone(),
             filesystem: self
-                .overlay_record
+                .execution_record
+                .overlay
                 .as_ref()
                 .map(|record| record.access_policy.clone()),
             vm_network: self.vm_network.clone(),
             workspace_base: self._workspace_base.clone(),
         }
     }
-    pub(crate) fn record(&self) -> RunRecord {
-        self.run_record.clone()
+    pub(crate) fn record(&self) -> ExecutionRecord {
+        self.execution_record.clone()
     }
 
-    pub(crate) fn checkpoint_record(&self) -> Option<RunRecord> {
-        self.overlay_record
+    pub(crate) fn checkpoint_record(&self) -> Option<ExecutionRecord> {
+        self.execution_record
+            .overlay
             .as_ref()
-            .map(|_| self.run_record.clone())
+            .map(|_| self.execution_record.clone())
     }
 
     pub(crate) fn execution_snapshot_store(&self) -> anyhow::Result<PathBuf> {
         super::session_execution::snapshot_store(
-            &self.run_record.stage_dir(),
-            &self.run_record.orchestration,
+            &self.execution_record.stage_dir(),
+            &self.execution_record.orchestration,
         )
     }
 
@@ -235,8 +261,11 @@ impl SessionDrivers {
         allow_apply: bool,
         preserve_backing: bool,
     ) -> ExecutionTeardown {
-        if let Some(execution) = self.run_record.execution_id.as_deref() {
-            super::instance_control::close_inspections(&self.run_record.run_id, execution);
+        if let Some(execution) = self.execution_record.execution_id.as_deref() {
+            super::instance_control::close_inspections(
+                &self.execution_record.session_id,
+                execution,
+            );
         }
         let mut errors = Vec::new();
         if let Some(proxy) = self.proxy.take()
@@ -252,12 +281,12 @@ impl SessionDrivers {
         if let Some(sink) = &self.sink
             && let Err(err) = append_lifecycle(
                 sink.as_ref(),
-                &root_session_route(&self.root_session),
-                &self.agent_id,
+                &root_session_route(&self.execution_record.session_id),
+                &self.execution_record.agent,
                 session_ended_record(
-                    Some(self.root_session.clone()),
-                    Some(self.agent_id.clone()),
-                    CaptureMode::Run,
+                    Some(self.execution_record.session_id.clone()),
+                    Some(self.execution_record.agent.clone()),
+                    CaptureMode::Session,
                     "child_exit",
                     exit_code,
                     Some(duration_ms),
@@ -268,44 +297,36 @@ impl SessionDrivers {
         }
 
         let mut overlay_unmounted = true;
-        let mut record = if let Some(mount) = self.overlay.take() {
-            let fallback = self.overlay_record.take();
+        if let Some(mount) = self.overlay.take() {
             match mount.unmount() {
-                Ok(record) => Some(record),
+                Ok(record) => self.execution_record.overlay = Some(record),
                 Err(err) => {
                     overlay_unmounted = false;
                     errors.push(format!("unmount OverlayFS: {err:#}"));
-                    fallback
                 }
             }
-        } else {
-            let mut record = self.overlay_record.take();
-            if let Some(record) = record.as_mut()
-                && let Err(err) = stage_overlay_record(record)
-            {
-                errors.push(format!("stage OverlayFS: {err:#}"));
-            }
-            record
-        };
-
-        if let Some(ref mut rec) = record
+        } else if let Some(record) = self.execution_record.overlay.as_mut()
+            && let Err(err) = stage_overlay_record(record)
+        {
+            errors.push(format!("stage OverlayFS: {err:#}"));
+        }
+        if let Some(rec) = self.execution_record.overlay.as_mut()
             && !preserve_backing
             && let Err(err) = finalize_overlay(
                 rec,
                 overlay_unmounted,
                 allow_apply,
-                self.run_record.project_apply_scope.as_ref(),
+                self.execution_record.project_apply_scope.as_ref(),
             )
         {
             errors.push(format!("finalize OverlayFS staging: {err:#}"));
         }
-        self.overlay_record = record;
         if let Some(metrics) = &self.fs_metrics {
-            self.run_record.filesystem_observation = Some(metrics.snapshot());
+            self.execution_record.filesystem_observation = Some(metrics.snapshot());
         }
 
         if let Some(metrics) = &self.network_metrics {
-            self.run_record.network_interception_metrics = Some(metrics.snapshot());
+            self.execution_record.network_interception_metrics = Some(metrics.snapshot());
         }
         if let Some(network) = self.vm_network.take() {
             match network.lock() {
@@ -313,7 +334,7 @@ impl SessionDrivers {
                     if let Some(attachment) = attachment.take() {
                         match attachment.shutdown() {
                             Ok(snapshot) => {
-                                self.run_record.network_interception_metrics = Some(snapshot)
+                                self.execution_record.network_interception_metrics = Some(snapshot)
                             }
                             Err(err) => errors.push(format!("shutdown VM OverlayNet: {err:#}")),
                         }
@@ -328,10 +349,9 @@ impl SessionDrivers {
         {
             errors.push(format!("shutdown Gateway: {err:#}"));
         }
-        self.run_record.finished_at_unix_ms = Some(crate::util::unix_now_ms());
-        self.run_record.overlay = self.overlay_record.clone();
+        self.execution_record.finished_at_unix_ms = Some(crate::util::unix_now_ms());
         ExecutionTeardown {
-            run_record: self.run_record,
+            execution_record: self.execution_record,
             stage_size_bytes: self.stage_size_bytes,
             errors,
             _lease: self._lease,
@@ -341,35 +361,34 @@ impl SessionDrivers {
     /// Finalize durable state when pVisor prepared the Execution drivers but
     /// could not hand the Execution to an executor.
     ///
-    /// Preparation writes a live RunRecord and may start an overlay, Gateway,
-    /// or VM network attachment.  A later AgentCtl or event-publisher failure
+    /// Preparation writes a live ExecutionRecord and may start an overlay, Gateway,
+    /// or VM network attachment.  A later event-publisher failure
     /// must therefore take the same teardown path as an executed Execution
     /// instead of leaving a stale `running` record behind.
     pub(crate) fn abort_startup(
         self,
         execution_id: &pvisor_core::ExecutionId,
-        agentctl: crate::AgentCtlSnapshot,
         safe_profile_requested: bool,
         message: String,
     ) -> anyhow::Result<()> {
-        let run_id = pvisor_core::RunId::new(self.run_record.run_id.clone());
-        let started_at_unix_ms = self.run_record.started_at_unix_ms;
+        let session_id = pvisor_core::SessionId::new(self.execution_record.session_id.clone());
+        let started_at_unix_ms = self.execution_record.started_at_unix_ms;
         let mut teardown = self.teardown_inner(None, false, false);
         let mut warnings = Vec::new();
         if let Some(error) = teardown.error_message() {
             warnings.push(format!("execution teardown after startup failure: {error}"));
         }
-        let mut result = pvisor_core::RunResult {
+        let mut result = pvisor_core::ExecutionResult {
             executor_observations: Default::default(),
-            run_id,
+            session_id,
             execution_id: execution_id.clone(),
-            state: RunState::Failed,
+            state: ExecutionState::Failed,
             started_at_unix_ms,
             finished_at_unix_ms: crate::util::unix_now_ms(),
             exit_code: None,
             completion_error: None,
-            failure: Some(pvisor_core::RunFailure {
-                kind: pvisor_core::RunFailureKind::Infrastructure,
+            failure: Some(pvisor_core::ExecutionFailure {
+                kind: pvisor_core::ExecutionFailureKind::Infrastructure,
                 message,
                 retryable: true,
             }),
@@ -380,7 +399,7 @@ impl SessionDrivers {
             event_stream_ref: None,
             warnings,
         };
-        teardown.persist(&mut result, agentctl, safe_profile_requested)?;
+        teardown.persist(&mut result, safe_profile_requested)?;
         teardown.complete(&result)?;
         Ok(())
     }
@@ -415,17 +434,17 @@ fn finalize_overlay(
 }
 
 pub(crate) struct ExecutionTeardown {
-    run_record: RunRecord,
+    execution_record: ExecutionRecord,
     stage_size_bytes: Option<u64>,
     errors: Vec<String>,
-    // Finalization is still a mutation of the Run. Keep its exclusive ownership
+    // Finalization is still a mutation of the Session. Keep its exclusive ownership
     // until both the durable result and terminal events have been committed.
-    _lease: RunLease,
+    _lease: StageLease,
 }
 
 impl ExecutionTeardown {
-    pub(crate) fn run_record(&self) -> &RunRecord {
-        &self.run_record
+    pub(crate) fn execution_record(&self) -> &ExecutionRecord {
+        &self.execution_record
     }
 
     pub(crate) fn error_message(&self) -> Option<String> {
@@ -434,12 +453,11 @@ impl ExecutionTeardown {
 
     pub(crate) fn persist(
         &mut self,
-        result: &mut pvisor_core::RunResult,
-        agentctl: crate::AgentCtlSnapshot,
+        result: &mut pvisor_core::ExecutionResult,
         safe: bool,
     ) -> anyhow::Result<()> {
-        let filesystem = crate::RunBundle::filesystem_summary(self.run_record())?;
-        if result.state == RunState::Completed
+        let filesystem = crate::ExecutionBundle::filesystem_summary(self.execution_record())?;
+        if result.state == ExecutionState::Completed
             && let Some(limit) = self.stage_size_bytes
         {
             let stage = filesystem
@@ -452,30 +470,29 @@ impl ExecutionTeardown {
                 .map(u128::from)
                 .sum();
             if bytes > u128::from(limit) {
-                result.state = RunState::Failed;
+                result.state = ExecutionState::Failed;
                 result.executor_observations.origin = pvisor_core::event::Origin::Runtime;
-                result.failure = Some(pvisor_core::RunFailure {
-                    kind: pvisor_core::RunFailureKind::Workload,
+                result.failure = Some(pvisor_core::ExecutionFailure {
+                    kind: pvisor_core::ExecutionFailureKind::Workload,
                     message: format!("stage size limit exceeded: {bytes} bytes (limit {limit})"),
                     retryable: false,
                 });
             }
         }
-        crate::RunBundle::capture_with_filesystem(
-            self.run_record(),
+        crate::ExecutionBundle::capture_with_filesystem(
+            self.execution_record(),
             result,
-            agentctl,
             safe,
             filesystem,
         )?
-        .write_result(&self.run_record().stage_dir(), result)
+        .write_result(&self.execution_record().stage_dir(), result)
         .context("write durable Run Bundle failed")?;
         Ok(())
     }
 
     pub(crate) fn complete(
         &mut self,
-        result: &pvisor_core::RunResult,
+        result: &pvisor_core::ExecutionResult,
     ) -> Result<(), pvisor_core::CompletionError> {
         use pvisor_core::{CompletionError, CompletionPhase, CompletionPublication};
         let failure = |phase, error: anyhow::Error| CompletionError {
@@ -487,22 +504,22 @@ impl ExecutionTeardown {
             message: format!("{error:#}"),
         };
         self.commit_state(result.state)
-            .map_err(|error| failure(CompletionPhase::RunProjection, error))?;
-        super::completion::Completion::commit(self.run_record(), result)
+            .map_err(|error| failure(CompletionPhase::ExecutionProjection, error))?;
+        super::completion::Completion::commit(self.execution_record(), result)
             .map_err(|error| failure(CompletionPhase::Receipt, error))
     }
 
-    pub(crate) fn commit_state(&mut self, state: RunState) -> anyhow::Result<()> {
-        self.run_record.live_control = None;
-        self.run_record.state = super::execution::record_state(state)?;
-        self.run_record.write()
+    pub(crate) fn commit_state(&mut self, state: ExecutionState) -> anyhow::Result<()> {
+        self.execution_record.live_control = None;
+        self.execution_record.state = super::execution::record_state(state)?;
+        self.execution_record.write()
     }
 }
 
 #[cfg(feature = "gateway")]
-pub(crate) struct ExecutionPrepareOpts<'a> {
+pub(crate) struct GatewayPrepareOpts<'a> {
     pub config: &'a crate::GatewayDriverConfig,
-    /// Durable pVisor Run storage and default OverlayFS stage.
+    /// Durable pVisor Session storage and default OverlayFS stage.
     pub storage: &'a Path,
     pub sink: Option<Arc<dyn TrajectoryEventSink>>,
     /// Extra overlay hint from CLI (overrides paths when set).
@@ -511,14 +528,17 @@ pub(crate) struct ExecutionPrepareOpts<'a> {
     pub bound_model_wait: Option<Arc<dyn pvisor_gateway::model_wait::ModelWaitLifecycle>>,
     pub vm_network: bool,
     pub peers: Option<crate::PeerNetworkSettings>,
-    pub execution_id: &'a str,
+    pub execution_id: &'a ExecutionId,
 }
 
-pub(crate) struct OverlayExecutionPrepareOpts<'a> {
-    pub storage: &'a Path,
-    pub overlay: OverlayHint,
-    pub vm_network: Option<VmNetworkPrepareOpts>,
-    pub execution_id: &'a pvisor_core::ExecutionId,
+pub(crate) enum LocalNetwork {
+    None,
+    Vm(VmNetworkPrepareOpts),
+    Proxy {
+        listen: String,
+        network: NetworkConfig,
+        controller: Arc<dyn ControlController>,
+    },
 }
 
 #[derive(Clone)]
@@ -598,14 +618,14 @@ fn mark_vm_network(plan: &mut ImplantPlan) {
     );
 }
 
-struct PreparedVmNetwork {
-    attachment: Arc<std::sync::Mutex<Option<VmNetworkAttachment>>>,
+struct PreparedNetwork {
+    attachment: Option<Arc<std::sync::Mutex<Option<VmNetworkAttachment>>>>,
     metrics: InterceptionMetrics,
     policy: serde_json::Value,
 }
 
 struct PreparedOverlay {
-    lease: RunLease,
+    lease: StageLease,
     mount: Option<OverlayMount>,
     fs_metrics: Option<FsMetrics>,
     hint: OverlayHint,
@@ -614,31 +634,45 @@ struct PreparedOverlay {
     target_scope: Option<super::session_service::ProjectApplyScope>,
 }
 
-fn initial_run_record(
-    spec: &RunSpec,
-    preparation: &super::run::PreparedRun,
+impl PreparedOverlay {
+    fn storage_only(storage: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            lease: StageLease::acquire_new(storage)?,
+            mount: None,
+            fs_metrics: None,
+            hint: OverlayHint::default(),
+            record: None,
+            lowers: Vec::new(),
+            target_scope: None,
+        })
+    }
+}
+
+fn initial_execution_record(
+    spec: &SessionSpec,
+    preparation: &super::admission::ExecutionPreparation,
     storage: &Path,
     execution_id: String,
-) -> anyhow::Result<RunRecord> {
-    let RunInvocation::Process(process) = &spec.invocation;
+) -> anyhow::Result<ExecutionRecord> {
+    let Invocation::Process(process) = &spec.invocation;
     let command = std::iter::once(process.program.clone())
         .chain(process.args.iter().cloned())
         .collect::<Vec<_>>();
-    Ok(RunRecord {
+    Ok(ExecutionRecord {
         execution_id: Some(execution_id),
         schema_version: 3,
         completion_protocol: Some(super::completion::VERSION),
         live_control: preparation.live_control.clone(),
-        run_id: spec.run_id.as_str().to_string(),
-        parent_run_id: spec.parent_run_id.as_ref().map(ToString::to_string),
+        session_id: spec.session_id.as_str().to_string(),
+        parent_session_id: spec.parent_session_id.as_ref().map(ToString::to_string),
         task_id: spec.task_id.clone(),
-        session_id: spec.run_id.as_str().to_string(),
+        owner_session_id: spec.session_id.as_str().to_string(),
         agent: spec.agent.name.clone(),
         pid: std::process::id(),
         command,
         executor: Some((&preparation.executor).into()),
         executor_plan: Some(preparation.executor.clone()),
-        state: RunRecordState::Running,
+        state: ExecutionRecordState::Running,
         started_at_unix_ms: crate::util::unix_now_ms(),
         finished_at_unix_ms: None,
         storage: storage.to_path_buf(),
@@ -678,22 +712,15 @@ fn initial_run_record(
 
 /// Start pVisor's configured Gateway and OverlayFS drivers, then enrich `spec`.
 #[cfg(feature = "gateway")]
-pub(crate) fn prepare_execution(
-    spec: &mut RunSpec,
-    preparation: &super::run::PreparedRun,
-    opts: ExecutionPrepareOpts<'_>,
+pub(crate) fn prepare_gateway_execution(
+    spec: &mut SessionSpec,
+    preparation: &super::admission::ExecutionPreparation,
+    opts: GatewayPrepareOpts<'_>,
 ) -> anyhow::Result<SessionDrivers> {
     let config = &opts.config.proxy;
     spec.agent.name = config.agent_id.clone();
-    let storage = opts
-        .storage
-        .canonicalize()
-        .unwrap_or_else(|_| opts.storage.to_path_buf());
-    let capture_storage = opts
-        .config
-        .output_dir
-        .canonicalize()
-        .unwrap_or_else(|_| opts.config.output_dir.clone());
+    let storage = canonical_candidate(opts.storage)?;
+    let capture_storage = canonical_candidate(&opts.config.output_dir)?;
 
     let sink = opts.sink.unwrap_or_else(|| {
         Arc::new(JournalObserver {
@@ -715,7 +742,7 @@ pub(crate) fn prepare_execution(
         capture_storage.clone(),
         Arc::clone(&sink),
         InProcessRuntime {
-            run_id: Some(spec.run_id.to_string()),
+            root_session_id: Some(spec.session_id.to_string()),
             client_token: client_token.clone(),
             controller: Arc::clone(&opts.controller),
             interception_metrics: network_metrics.clone(),
@@ -725,7 +752,7 @@ pub(crate) fn prepare_execution(
             } else {
                 pvisor_core::network::ResolvedAddressPolicy::HostConnectorAliases
             },
-            execution_id: Some(opts.execution_id.to_owned()),
+            execution_id: Some(opts.execution_id.to_string()),
             gateway_enabled: opts.config.gateway_enabled,
             model_wait: opts
                 .bound_model_wait
@@ -737,44 +764,27 @@ pub(crate) fn prepare_execution(
         gateway.listen.clone().into(),
     );
 
-    // A Run has one top-level identity across pVisor and Gateway.
+    // A Session has one top-level identity across pVisor and Gateway.
     // Subagent capture sessions remain separate beneath this root.
-    let root_session = spec.run_id.as_str().to_string();
-    write_run_session(&capture_storage, &root_session)?;
+    write_root_session(&capture_storage, spec.session_id.as_str())?;
     // Listener bindings are observations of this Execution, not resolved policy.
     // Only the diagnostic copy carries the actual ports.
     let mut diagnostic_config = config.clone();
     diagnostic_config.listen = gateway.listen.clone();
     diagnostic_config.admin_listen = gateway.admin_listen.clone();
-    let config_snapshot =
-        snapshot_proxy_config(&capture_storage, &root_session, &diagnostic_config)?;
+    let config_snapshot = snapshot_proxy_config(
+        &capture_storage,
+        spec.session_id.as_str(),
+        &diagnostic_config,
+    )?;
 
-    let mut overlay_cfg = config.overlay.clone();
-    apply_overlay_override(&mut overlay_cfg, &opts.overlay_override);
-    overlay_cfg
-        .recording
-        .validate(overlay_cfg.durability)
-        .map_err(anyhow::Error::msg)?;
-
-    crate::util::startup_mark_run("storage.overlay_begin", spec.run_id.as_str());
-    let prepared_overlay = prepare_overlay(
-        &overlay_cfg,
+    let overlay = prepare_overlay(
+        config.overlay.clone(),
         &storage,
         &opts.overlay_override,
         preparation,
         spec,
     )?;
-    crate::util::startup_mark_run("storage.overlay_ready", spec.run_id.as_str());
-    let PreparedOverlay {
-        lease,
-        mount: overlay_mount,
-        fs_metrics,
-        hint: overlay_hint,
-        record: overlay_record,
-        lowers: overlay_lowers,
-        target_scope,
-    } = prepared_overlay;
-
     let vm_network = opts
         .vm_network
         .then(|| {
@@ -784,7 +794,7 @@ pub(crate) fn prepare_execution(
                     peers: opts.peers.clone(),
                     network: config.network.clone(),
                     controller: Arc::clone(&opts.controller),
-                    execution_id: opts.execution_id.to_owned(),
+                    execution_id: opts.execution_id.to_string(),
                 },
                 Some((&gateway.listen, opts.config.gateway_enabled)),
                 network_metrics.clone(),
@@ -792,301 +802,135 @@ pub(crate) fn prepare_execution(
             )
         })
         .transpose()?;
-    let mut run_record =
-        initial_run_record(spec, preparation, &storage, opts.execution_id.to_string())?;
-    run_record.overlaynet_listen = Some(gateway.listen.clone());
-    run_record.network_interception = Some(if opts.vm_network {
-        vm_network_profile(spec)
-    } else {
-        pvisor_overlaynet::api::InterceptionProfile::explicit_proxy()
-    });
-    run_record.gateway_listen = opts.config.gateway_enabled.then(|| gateway.listen.clone());
-    run_record.network_policy = Some(serde_json::to_value(&config.network)?);
-    run_record.overlay = overlay_record.clone();
-    run_record.overlay_lowers = overlay_lowers;
-    run_record.project_apply_scope = target_scope.or(run_record.project_apply_scope);
+    let network = PreparedNetwork {
+        attachment: vm_network,
+        metrics: network_metrics,
+        policy: serde_json::to_value(&config.network)?,
+    };
+    let (mut session, overlay_hint) = SessionDrivers::assemble(
+        spec,
+        preparation,
+        &storage,
+        opts.execution_id,
+        overlay,
+        Some(network),
+    )?;
     let listen = gateway.listen.clone();
-    let session = SessionDrivers {
-        workspace_overlay: None,
-        proxy: None,
-        root_session: root_session.clone(),
-        agent_id: config.agent_id.clone(),
-        overlay_record: overlay_record.clone(),
-        stage_size_bytes: preparation.stage_size_bytes,
-        gateway: Some(gateway),
-        vm_network,
-        network_metrics: Some(network_metrics),
-        fs_metrics,
-        overlay: overlay_mount,
-        sink: Some(sink),
-        #[cfg(feature = "gateway")]
-        started_at: Instant::now(),
-        run_record,
-        _lease: lease,
-        _workspace_base: preparation.workspace_base.clone(),
-    };
-    let safe = spec.runtime.profile == pvisor_core::RunProfile::Safe;
-    session.finish_preparation(
-        &pvisor_core::ExecutionId::new(opts.execution_id),
-        safe,
-        |session| {
-            crate::util::startup_mark_run("storage.record_write_begin", spec.run_id.as_str());
-            session.run_record.write()?;
-            crate::util::startup_mark_run("storage.record_write_ready", spec.run_id.as_str());
-
-            let RunInvocation::Process(ref process) = spec.invocation;
-            let program = process.program.clone();
-            append_lifecycle(
-                session.sink.as_ref().expect("Gateway observer").as_ref(),
-                &root_session_route(&root_session),
-                &config.agent_id,
-                session_started_record(
-                    Some(root_session.clone()),
-                    Some(config.agent_id.clone()),
-                    CaptureMode::Run,
-                    Some(&listen),
-                    Some(program.as_str()),
-                ),
-            )?;
-
-            let implant = enrich_with_session(
-                spec,
-                SessionImplantOpts {
-                    preparation,
-                    listen: &listen,
-                    root_session: &root_session,
-                    overlay: &overlay_hint,
-                    overlay_record: overlay_record.as_ref(),
-                    run_storage: &storage,
-                    capture_storage: &capture_storage,
-                    config_path: &config_snapshot,
-                    gateway_enabled: opts.config.gateway_enabled,
-                    vm_network: opts.vm_network,
-                    local_gateway_token: client_token.as_deref(),
-                },
-            )?;
-            if opts.config.gateway_enabled
-                && let Some(prefix) = opts.config.client_args
-            {
-                let RunInvocation::Process(process) = &mut spec.invocation;
-                process.args.splice(..0, prefix(&process.program, &listen));
-            }
-            session.record_implant(&implant);
-            crate::util::startup_mark_run("storage.record_write_begin", spec.run_id.as_str());
-            session.run_record.write()?;
-            crate::util::startup_mark_run("storage.record_write_ready", spec.run_id.as_str());
-            // VM proxy addresses require guest-reachable rewriting even when LLM capture is disabled.
-            if opts.vm_network {
-                rewrite_vm_gateway_implant(spec, &listen);
-            }
-            session.workspace_overlay =
-                workspace_attachment(preparation, &overlay_hint, overlay_record.as_ref());
-
-            Ok(())
-        },
-    )
-}
-
-/// Prepare a durable OverlayFS Run without enabling the optional Gateway.
-pub(crate) fn prepare_overlay_execution(
-    spec: &mut RunSpec,
-    preparation: &super::run::PreparedRun,
-    opts: OverlayExecutionPrepareOpts<'_>,
-) -> anyhow::Result<SessionDrivers> {
-    let storage = opts
-        .storage
-        .canonicalize()
-        .unwrap_or_else(|_| opts.storage.to_path_buf());
-    let root_session = spec.run_id.as_str().to_string();
-    let mut overlay_cfg = pvisor_core::overlay::OverlayConfig::default();
-    apply_overlay_override(&mut overlay_cfg, &opts.overlay);
-    overlay_cfg
-        .recording
-        .validate(overlay_cfg.durability)
-        .map_err(anyhow::Error::msg)?;
-    crate::util::startup_mark_run("storage.overlay_begin", spec.run_id.as_str());
-    let prepared_overlay =
-        prepare_overlay(&overlay_cfg, &storage, &opts.overlay, preparation, spec)?;
-    crate::util::startup_mark_run("storage.overlay_ready", spec.run_id.as_str());
-    let PreparedOverlay {
-        lease,
-        mount: overlay_mount,
-        fs_metrics,
-        hint: overlay_hint,
-        record: overlay_record,
-        lowers: overlay_lowers,
-        target_scope,
-    } = prepared_overlay;
-    let overlay_record = overlay_record.ok_or_else(|| {
-        anyhow::anyhow!("overlay preparation requested without a target or lower directory")
-    })?;
-
-    let prepared_network = opts
-        .vm_network
-        .map(|network| prepare_vm_network(spec, network, None))
-        .transpose()?;
-    let vm_network = prepared_network
-        .as_ref()
-        .map(|network| Arc::clone(&network.attachment));
-    let network_metrics = prepared_network
-        .as_ref()
-        .map(|network| network.metrics.clone());
-    let network_policy = prepared_network.map(|network| network.policy);
-    let mut run_record =
-        initial_run_record(spec, preparation, &storage, opts.execution_id.to_string())?;
-    run_record.network_interception = vm_network.as_ref().map(|_| vm_network_profile(spec));
-    run_record.network_policy = network_policy;
-    run_record.overlay = Some(overlay_record.clone());
-    run_record.overlay_lowers = overlay_lowers;
-    run_record.project_apply_scope = target_scope.or(run_record.project_apply_scope);
-    let session = SessionDrivers {
-        workspace_overlay: None,
-        proxy: None,
-        root_session: root_session.clone(),
-        #[cfg(feature = "gateway")]
-        agent_id: spec.agent.name.clone(),
-        overlay_record: Some(overlay_record.clone()),
-        stage_size_bytes: preparation.stage_size_bytes,
-        #[cfg(feature = "gateway")]
-        gateway: None,
-        vm_network,
-        network_metrics,
-        fs_metrics,
-        overlay: overlay_mount,
-        #[cfg(feature = "gateway")]
-        sink: None,
-        #[cfg(feature = "gateway")]
-        started_at: Instant::now(),
-        run_record,
-        _lease: lease,
-        _workspace_base: preparation.workspace_base.clone(),
-    };
-    let safe = spec.runtime.profile == pvisor_core::RunProfile::Safe;
+    session.execution_record.overlaynet_listen = Some(listen.clone());
+    session.execution_record.gateway_listen = opts.config.gateway_enabled.then(|| listen.clone());
+    session.gateway = Some(gateway);
+    session.sink = Some(sink);
+    let safe = spec.runtime.profile == pvisor_core::ExecutionProfile::Safe;
     session.finish_preparation(opts.execution_id, safe, |session| {
-        let mut plan = ImplantPlan {
-            cwd: overlay_cwd(spec, preparation, &overlay_hint, Some(&overlay_record)),
-            overlay: overlay_hint,
-            notes: vec![format!(
-                "filesystem: overlay target={} staging={} (apply later unless auto_apply)",
-                overlay_record.target.display(),
-                overlay_record.stage_dir.display()
-            )],
-            ..ImplantPlan::for_run(spec, &spec.capabilities.network)
-        };
-        plan.env
-            .insert("PVISOR_STORAGE".into(), storage.display().to_string());
-        plan.env.insert(
-            "PVISOR_OVERLAY_TARGET".into(),
-            overlay_record.target.display().to_string(),
-        );
-        plan.env.insert(
-            "PVISOR_OVERLAY_STAGE".into(),
-            overlay_record.stage_dir.display().to_string(),
-        );
-        plan.env
-            .insert("PVISOR_OVERLAY_ID".into(), overlay_record.id.clone());
-        if session.vm_network.is_some() {
-            mark_vm_network(&mut plan);
-        }
-        plan.env.insert(
-            "PVISOR_OVERLAY_UPPER".into(),
-            overlay_record.upper.path().display().to_string(),
-        );
-        let RunInvocation::Process(ref mut process) = spec.invocation;
-        apply_implant(process, &plan);
-        session.record_implant(&plan);
-        crate::util::startup_mark_run("storage.record_write_begin", spec.run_id.as_str());
-        session.run_record.write()?;
-        crate::util::startup_mark_run("storage.record_write_ready", spec.run_id.as_str());
-        spec.metadata
-            .insert("pvisor.runtime.implant".into(), plan.as_metadata_json());
-        session.workspace_overlay =
-            workspace_attachment(preparation, &plan.overlay, Some(&overlay_record));
+        // Capture observers may read the record as soon as the start event arrives.
+        session.write_prepared_record()?;
+        let Invocation::Process(ref process) = spec.invocation;
+        append_lifecycle(
+            session.sink.as_ref().expect("Gateway observer").as_ref(),
+            &root_session_route(session.root_session()),
+            &session.execution_record.agent,
+            session_started_record(
+                Some(session.execution_record.session_id.clone()),
+                Some(session.execution_record.agent.clone()),
+                CaptureMode::Session,
+                Some(&listen),
+                Some(&process.program),
+            ),
+        )?;
 
+        let implant = gateway_implant(
+            spec,
+            SessionImplantOpts {
+                preparation,
+                listen: &listen,
+                root_session: session.root_session(),
+                overlay: overlay_hint,
+                overlay_record: session.execution_record.overlay.as_ref(),
+                run_storage: &storage,
+                capture_storage: &capture_storage,
+                config_path: &config_snapshot,
+                gateway_enabled: opts.config.gateway_enabled,
+                vm_network: opts.vm_network,
+                local_gateway_token: client_token.as_deref(),
+            },
+        );
+        if opts.config.gateway_enabled
+            && let Some(prefix) = opts.config.client_args
+        {
+            let Invocation::Process(process) = &mut spec.invocation;
+            process.args.splice(..0, prefix(&process.program, &listen));
+        }
+        session.publish_implant(spec, &implant)?;
+        // VM proxy addresses require guest-reachable rewriting even when LLM capture is disabled.
+        if opts.vm_network {
+            rewrite_vm_gateway_implant(spec, &listen);
+        }
         Ok(())
     })
 }
 
-/// Prepare metadata-only durable Run storage without Gateway or OverlayFS.
-pub(crate) fn prepare_storage_execution(
-    spec: &mut RunSpec,
-    preparation: &super::run::PreparedRun,
+pub(crate) fn prepare_local_execution(
+    spec: &mut SessionSpec,
+    preparation: &ExecutionPreparation,
     storage: &Path,
-    execution_id: &pvisor_core::ExecutionId,
-    vm_network_opts: Option<VmNetworkPrepareOpts>,
+    execution_id: &ExecutionId,
+    overlay: Option<&OverlayHint>,
+    network: LocalNetwork,
 ) -> anyhow::Result<SessionDrivers> {
-    let storage = storage
-        .canonicalize()
-        .unwrap_or_else(|_| storage.to_path_buf());
-    let root_session = spec.run_id.as_str().to_string();
-    let lease = RunLease::acquire_new(&storage)?;
-    let prepared_network = vm_network_opts
-        .map(|network| prepare_vm_network(spec, network, None))
-        .transpose()?;
-    let vm_network = prepared_network
-        .as_ref()
-        .map(|network| Arc::clone(&network.attachment));
-    let network_metrics = prepared_network
-        .as_ref()
-        .map(|network| network.metrics.clone());
-    let network_policy = prepared_network.map(|network| network.policy);
-    let mut run_record = initial_run_record(spec, preparation, &storage, execution_id.to_string())?;
-    run_record.network_interception = vm_network.as_ref().map(|_| vm_network_profile(spec));
-    run_record.network_policy = network_policy;
-    let session = SessionDrivers {
-        workspace_overlay: None,
-        proxy: None,
-        root_session,
-        #[cfg(feature = "gateway")]
-        agent_id: spec.agent.name.clone(),
-        overlay_record: None,
-        stage_size_bytes: preparation.stage_size_bytes,
-        #[cfg(feature = "gateway")]
-        gateway: None,
-        vm_network,
-        network_metrics,
-        fs_metrics: None,
-        overlay: None,
-        #[cfg(feature = "gateway")]
-        sink: None,
-        #[cfg(feature = "gateway")]
-        started_at: Instant::now(),
-        run_record,
-        _lease: lease,
-        _workspace_base: preparation.workspace_base.clone(),
+    let storage = canonical_candidate(storage)?;
+    let overlay = match overlay {
+        Some(hint) => {
+            let prepared = prepare_overlay(Default::default(), &storage, hint, preparation, spec)?;
+            anyhow::ensure!(
+                prepared.record.is_some(),
+                "overlay preparation requested without a target or lower directory"
+            );
+            prepared
+        }
+        None => PreparedOverlay::storage_only(&storage)?,
     };
-    let safe = spec.runtime.profile == pvisor_core::RunProfile::Safe;
+    let (network, proxy) = match network {
+        LocalNetwork::Vm(opts) => (Some(prepare_vm_network(spec, opts)?), None),
+        LocalNetwork::Proxy {
+            listen,
+            network,
+            controller,
+        } => (None, Some((listen, network, controller))),
+        LocalNetwork::None => (None, None),
+    };
+    let (session, hint) =
+        SessionDrivers::assemble(spec, preparation, &storage, execution_id, overlay, network)?;
+    let safe = spec.runtime.profile == pvisor_core::ExecutionProfile::Safe;
     session.finish_preparation(execution_id, safe, |session| {
-        let mut plan = ImplantPlan {
-            notes: vec![format!("durable Run storage: {}", storage.display())],
-            ..ImplantPlan::for_run(spec, &spec.capabilities.network)
-        };
+        let mut plan = ImplantPlan::for_session(spec, &spec.capabilities.network);
         plan.env
             .insert("PVISOR_STORAGE".into(), storage.display().to_string());
+        if let Some(record) = &session.execution_record.overlay {
+            plan.cwd = overlay_cwd(spec, preparation, &hint, Some(record));
+            plan.overlay = hint;
+            mark_overlay(&mut plan, record);
+        } else {
+            plan.notes
+                .push(format!("durable Session storage: {}", storage.display()));
+        }
         if session.vm_network.is_some() {
             mark_vm_network(&mut plan);
         }
-        let RunInvocation::Process(ref mut process) = spec.invocation;
-        apply_implant(process, &plan);
-        session.record_implant(&plan);
-        crate::util::startup_mark_run("storage.record_write_begin", spec.run_id.as_str());
-        session.run_record.write()?;
-        crate::util::startup_mark_run("storage.record_write_ready", spec.run_id.as_str());
-        spec.metadata
-            .insert("pvisor.runtime.implant".into(), plan.as_metadata_json());
-
-        Ok(())
+        if let Some((listen, network, controller)) = proxy {
+            session.start_proxy(spec, &mut plan, &listen, &network, controller, execution_id)?;
+        }
+        session.publish_implant(spec, &plan)
     })
 }
 
-fn vm_network_profile(spec: &RunSpec) -> pvisor_overlaynet::api::InterceptionProfile {
+fn vm_network_profile(spec: &SessionSpec) -> pvisor_overlaynet::api::InterceptionProfile {
     let mut profile = pvisor_overlaynet::api::InterceptionProfile::vm_smoltcp();
     profile.peer_ipv4 = spec.metadata.contains_key("pvisor.network.peers");
     profile
 }
 
 fn start_vm_network(
-    spec: &mut RunSpec,
+    spec: &mut SessionSpec,
     opts: VmNetworkPrepareOpts,
     gateway: Option<(&str, bool)>,
     metrics: InterceptionMetrics,
@@ -1102,7 +946,7 @@ fn start_vm_network(
     let mut config = pvisor_overlaynet::api::VmNetworkConfig::new(
         egress,
         EgressContext {
-            run_id: Some(spec.run_id.as_str().to_owned()),
+            root_session_id: Some(spec.session_id.as_str().to_owned()),
             execution_id: Some(opts.execution_id),
         },
     );
@@ -1169,28 +1013,27 @@ fn start_vm_network(
 }
 
 fn prepare_vm_network(
-    spec: &mut RunSpec,
+    spec: &mut SessionSpec,
     opts: VmNetworkPrepareOpts,
-    gateway: Option<(&str, bool)>,
-) -> anyhow::Result<PreparedVmNetwork> {
+) -> anyhow::Result<PreparedNetwork> {
     let metrics = InterceptionMetrics::default();
     let policy = serde_json::to_value(&opts.network)?;
     let attachment = start_vm_network(
         spec,
         opts,
-        gateway,
+        None,
         metrics.clone(),
         BandwidthRegistry::default(),
     )?;
-    Ok(PreparedVmNetwork {
-        attachment,
+    Ok(PreparedNetwork {
+        attachment: Some(attachment),
         metrics,
         policy,
     })
 }
 
 #[cfg(any(feature = "gateway", test))]
-fn rewrite_vm_gateway_implant(spec: &mut RunSpec, listen: &str) {
+fn rewrite_vm_gateway_implant(spec: &mut SessionSpec, listen: &str) {
     let listen = listen.trim_end_matches('/');
     let listen_authority = listen
         .strip_prefix("http://")
@@ -1218,7 +1061,7 @@ fn rewrite_vm_gateway_implant(spec: &mut RunSpec, listen: &str) {
         source_bases.push(format!("http://127.0.0.1:{gateway_port}"));
         source_bases.push(format!("https://127.0.0.1:{gateway_port}"));
     }
-    let RunInvocation::Process(process) = &mut spec.invocation;
+    let Invocation::Process(process) = &mut spec.invocation;
     for value in process.env.values_mut() {
         for source in &source_bases {
             if value.contains(source) {
@@ -1242,7 +1085,7 @@ fn rewrite_vm_gateway_implant(spec: &mut RunSpec, listen: &str) {
 }
 
 fn orchestration_from_spec(
-    spec: &RunSpec,
+    spec: &SessionSpec,
 ) -> std::collections::BTreeMap<String, serde_json::Value> {
     spec.metadata
         .iter()
@@ -1341,13 +1184,31 @@ fn validated_lower_mutability(
 }
 
 fn prepare_overlay(
+    mut config: pvisor_core::overlay::OverlayConfig,
+    storage: &Path,
+    declaration: &OverlayHint,
+    preparation: &ExecutionPreparation,
+    spec: &SessionSpec,
+) -> anyhow::Result<PreparedOverlay> {
+    apply_overlay_override(&mut config, declaration);
+    config
+        .recording
+        .validate(config.durability)
+        .map_err(anyhow::Error::msg)?;
+    crate::util::startup_mark_session("storage.overlay_begin", spec.session_id.as_str());
+    let overlay = open_overlay(&config, storage, declaration, preparation, spec)?;
+    crate::util::startup_mark_session("storage.overlay_ready", spec.session_id.as_str());
+    Ok(overlay)
+}
+
+fn open_overlay(
     overlay_cfg: &pvisor_core::overlay::OverlayConfig,
     storage: &Path,
     declaration: &OverlayHint,
-    preparation: &super::run::PreparedRun,
-    spec: &RunSpec,
+    preparation: &super::admission::ExecutionPreparation,
+    spec: &SessionSpec,
 ) -> anyhow::Result<PreparedOverlay> {
-    let root_session = spec.run_id.as_str();
+    let root_session = spec.session_id.as_str();
     let mountless = preparation.guest_workspace_overlay;
     let workspace_base = preparation.workspace_base.as_deref();
     let execution_snapshot = declaration.execution_snapshot.as_ref();
@@ -1359,15 +1220,7 @@ fn prepare_overlay(
         StageStart::Fresh
     };
     if !overlay_cfg.enabled && overlay_cfg.target.is_none() {
-        return Ok(PreparedOverlay {
-            lease: RunLease::acquire_new(storage)?,
-            mount: None,
-            fs_metrics: None,
-            hint: OverlayHint::default(),
-            record: None,
-            lowers: Vec::new(),
-            target_scope: None,
-        });
+        return PreparedOverlay::storage_only(storage);
     }
     anyhow::ensure!(
         mountless || cfg!(target_os = "linux"),
@@ -1384,7 +1237,7 @@ fn prepare_overlay(
             }
             let lease =
                 crate::util::persistence_step(root_session, "overlay", "lease_prepare", || {
-                    RunLease::acquire_new(&record.stage_dir)
+                    StageLease::acquire_new(&record.stage_dir)
                 })?;
             let target_scope = if record.protect_target || execution_snapshot.is_some() {
                 None
@@ -1444,7 +1297,7 @@ fn prepare_overlay(
             } else {
                 #[cfg(target_os = "linux")]
                 let private_mount = if crate::executor::sandbox::sandbox_required(spec) {
-                    let RunInvocation::Process(process) = &spec.invocation;
+                    let Invocation::Process(process) = &spec.invocation;
                     super::overlay::private_host_mount(&mut record, process)?
                 } else {
                     None
@@ -1486,20 +1339,12 @@ fn prepare_overlay(
                 target_scope,
             })
         }
-        None => Ok(PreparedOverlay {
-            lease: RunLease::acquire_new(storage)?,
-            mount: None,
-            fs_metrics: None,
-            hint: OverlayHint::default(),
-            record: None,
-            lowers: Vec::new(),
-            target_scope: None,
-        }),
+        None => PreparedOverlay::storage_only(storage),
     }
 }
 
 fn workspace_attachment(
-    preparation: &super::run::PreparedRun,
+    preparation: &super::admission::ExecutionPreparation,
     hint: &OverlayHint,
     record: Option<&OverlayRecord>,
 ) -> Option<crate::GuestOverlay> {
@@ -1516,10 +1361,10 @@ fn workspace_attachment(
 
 #[cfg(feature = "gateway")]
 struct SessionImplantOpts<'a> {
-    preparation: &'a super::run::PreparedRun,
+    preparation: &'a super::admission::ExecutionPreparation,
     listen: &'a str,
     root_session: &'a str,
-    overlay: &'a OverlayHint,
+    overlay: OverlayHint,
     overlay_record: Option<&'a OverlayRecord>,
     run_storage: &'a Path,
     capture_storage: &'a Path,
@@ -1530,10 +1375,7 @@ struct SessionImplantOpts<'a> {
 }
 
 #[cfg(feature = "gateway")]
-fn enrich_with_session(
-    spec: &mut RunSpec,
-    opts: SessionImplantOpts<'_>,
-) -> anyhow::Result<ImplantPlan> {
+fn gateway_implant(spec: &SessionSpec, opts: SessionImplantOpts<'_>) -> ImplantPlan {
     let SessionImplantOpts {
         preparation,
         listen,
@@ -1548,9 +1390,9 @@ fn enrich_with_session(
         local_gateway_token,
     } = opts;
     let mut plan = ImplantPlan {
-        cwd: overlay_cwd(spec, preparation, overlay, overlay_record),
-        overlay: overlay.clone(),
-        ..ImplantPlan::for_run(spec, &spec.capabilities.network)
+        cwd: overlay_cwd(spec, preparation, &overlay, overlay_record),
+        overlay,
+        ..ImplantPlan::for_session(spec, &spec.capabilities.network)
     };
 
     plan.env.insert(
@@ -1626,41 +1468,41 @@ fn enrich_with_session(
     });
 
     if let Some(rec) = overlay_record {
-        plan.env.insert(
-            "PVISOR_OVERLAY_TARGET".into(),
-            rec.target.display().to_string(),
-        );
-        plan.env.insert(
-            "PVISOR_OVERLAY_UPPER".into(),
-            rec.upper.path().display().to_string(),
-        );
-        plan.env.insert(
-            "PVISOR_OVERLAY_STAGE".into(),
-            rec.stage_dir.display().to_string(),
-        );
-        plan.env.insert("PVISOR_OVERLAY_ID".into(), rec.id.clone());
-        plan.notes.push(format!(
-            "filesystem: overlay target={} staging={} (apply later unless auto_apply)",
-            rec.target.display(),
-            rec.stage_dir.display()
-        ));
-    } else if overlay.merged_dir.is_some() {
+        mark_overlay(&mut plan, rec);
+    } else if plan.overlay.merged_dir.is_some() {
         plan.notes
             .push("filesystem: embedded overlay merged root as cwd".into());
     } else {
         plan.notes.push("filesystem: host view (no overlay)".into());
     }
 
-    let RunInvocation::Process(process) = &mut spec.invocation;
-    apply_implant(process, &plan);
-    spec.metadata
-        .insert("pvisor.runtime.implant".into(), plan.as_metadata_json());
-    Ok(plan)
+    plan
 }
 
-fn process_cwd(spec: &RunSpec) -> Option<PathBuf> {
+fn mark_overlay(plan: &mut ImplantPlan, rec: &OverlayRecord) {
+    plan.env.insert(
+        "PVISOR_OVERLAY_TARGET".into(),
+        rec.target.display().to_string(),
+    );
+    plan.env.insert(
+        "PVISOR_OVERLAY_UPPER".into(),
+        rec.upper.path().display().to_string(),
+    );
+    plan.env.insert(
+        "PVISOR_OVERLAY_STAGE".into(),
+        rec.stage_dir.display().to_string(),
+    );
+    plan.env.insert("PVISOR_OVERLAY_ID".into(), rec.id.clone());
+    plan.notes.push(format!(
+        "filesystem: overlay target={} staging={} (apply later unless auto_apply)",
+        rec.target.display(),
+        rec.stage_dir.display()
+    ));
+}
+
+fn process_cwd(spec: &SessionSpec) -> Option<PathBuf> {
     match &spec.invocation {
-        RunInvocation::Process(process) => process
+        Invocation::Process(process) => process
             .cwd
             .as_ref()
             .map(PathBuf::from)
@@ -1669,8 +1511,8 @@ fn process_cwd(spec: &RunSpec) -> Option<PathBuf> {
 }
 
 fn overlay_cwd(
-    spec: &RunSpec,
-    preparation: &super::run::PreparedRun,
+    spec: &SessionSpec,
+    preparation: &super::admission::ExecutionPreparation,
     overlay: &OverlayHint,
     record: Option<&OverlayRecord>,
 ) -> Option<PathBuf> {
@@ -1686,7 +1528,8 @@ fn overlay_cwd(
     overlay.merged_dir.clone().or_else(|| process_cwd(spec))
 }
 
-pub(crate) fn apply_implant(process: &mut ProcessInvocation, plan: &ImplantPlan) {
+pub(super) fn apply_implant(spec: &mut SessionSpec, plan: &ImplantPlan) {
+    let Invocation::Process(process) = &mut spec.invocation;
     for (key, value) in &plan.env {
         process
             .env
@@ -1698,6 +1541,8 @@ pub(crate) fn apply_implant(process: &mut ProcessInvocation, plan: &ImplantPlan)
     {
         process.cwd = Some(cwd.display().to_string());
     }
+    spec.metadata
+        .insert("pvisor.runtime.implant".into(), plan.as_metadata_json());
 }
 
 #[cfg(test)]
@@ -1709,7 +1554,7 @@ mod tests {
         let project = root.path().canonicalize().unwrap();
         let scope = ProjectApplyScope::capture(&project).unwrap();
         for workspace in [None, Some(project.join("other")), Some(project.clone())] {
-            let mut spec = pvisor_core::RunSpec::process("scope-binding", "test", "true");
+            let mut spec = pvisor_core::SessionSpec::process("scope-binding", "test", "true");
             spec.metadata.insert(
                 PROJECT_APPLY_SCOPE_KEY.into(),
                 serde_json::to_value(&scope).unwrap(),
@@ -1721,10 +1566,10 @@ mod tests {
                 );
             }
             let preparation = crate::PVisor::new()
-                .resolve_run(spec.clone())
+                .resolve_session(spec.clone())
                 .unwrap()
                 .preparation;
-            let result = super::initial_run_record(
+            let result = super::initial_execution_record(
                 &spec,
                 &preparation,
                 root.path(),
@@ -1743,12 +1588,12 @@ mod tests {
                 );
             }
         }
-        let spec = pvisor_core::RunSpec::process("no-scope", "test", "true");
+        let spec = pvisor_core::SessionSpec::process("no-scope", "test", "true");
         let preparation = crate::PVisor::new()
-            .resolve_run(spec.clone())
+            .resolve_session(spec.clone())
             .unwrap()
             .preparation;
-        let record = super::initial_run_record(
+        let record = super::initial_execution_record(
             &spec,
             &preparation,
             root.path(),
@@ -1788,11 +1633,11 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::exact(7, pvisor_core::RunState::Completed)]
-    #[case::over(6, pvisor_core::RunState::Failed)]
+    #[case::exact(7, pvisor_core::ExecutionState::Completed)]
+    #[case::over(6, pvisor_core::ExecutionState::Failed)]
     fn staged_size_uses_the_changeset_before_publishing_completion(
         #[case] limit: u64,
-        #[case] expected: pvisor_core::RunState,
+        #[case] expected: pvisor_core::ExecutionState,
     ) {
         let temp = tempfile::tempdir().unwrap();
         let target = temp.path().join("project");
@@ -1804,17 +1649,23 @@ mod tests {
             stage_size_bytes: Some(limit),
             ..Default::default()
         };
-        let mut spec = pvisor_core::RunSpec::process("limited", "test", "true");
+        let mut spec = pvisor_core::SessionSpec::process("limited", "test", "true");
         let preparation = crate::PVisor::builder()
             .overlay(overlay)
             .build()
-            .resolve_run(spec.clone())
+            .resolve_session(spec.clone())
             .unwrap()
             .preparation;
         let execution = pvisor_core::ExecutionId::new("limited-execution");
-        let mut session =
-            super::prepare_storage_execution(&mut spec, &preparation, &storage, &execution, None)
-                .unwrap();
+        let mut session = super::prepare_local_execution(
+            &mut spec,
+            &preparation,
+            &storage,
+            &execution,
+            None,
+            super::LocalNetwork::None,
+        )
+        .unwrap();
         // Supply the sealed upper that a successful unmount hands to completion.
         let mut record = crate::runtime::overlay::new_stage_record(
             "limited",
@@ -1827,30 +1678,24 @@ mod tests {
         std::fs::write(upper.join("one"), b"123").unwrap();
         std::fs::write(upper.join("two"), b"4567").unwrap();
         std::fs::write(storage.join("events.jsonl"), [0u8; 1024]).unwrap();
-        session.run_record.overlay_lowers = vec![record.target.clone()];
-        session.overlay_record = Some(record);
+        session.execution_record.overlay_lowers = vec![record.target.clone()];
+        session.execution_record.overlay = Some(record);
         let mut teardown = session.teardown(Some(0), true, false);
         assert!(teardown.error_message().is_none());
-        let mut result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
-            "run_id":spec.run_id,"execution_id":execution,"state":"completed",
-            "started_at_unix_ms":teardown.run_record().started_at_unix_ms,
+        let mut result: pvisor_core::ExecutionResult = serde_json::from_value(serde_json::json!({
+            "run_id":spec.session_id,"execution_id":execution,"state":"completed",
+            "started_at_unix_ms":teardown.execution_record().started_at_unix_ms,
             "finished_at_unix_ms":pvisor_core::unix_now_ms(),"exit_code":0
         }))
         .unwrap();
-        let agentctl = crate::AgentCtlSnapshot {
-            run_id: spec.run_id.to_string(),
-            execution_id: execution.to_string(),
-            directive: crate::AgentDirective::Continue,
-            clients: vec![],
-        };
-        teardown.persist(&mut result, agentctl, false).unwrap();
+        teardown.persist(&mut result, false).unwrap();
         teardown.complete(&result).unwrap();
         drop(teardown);
         assert_eq!(result.state, expected);
-        let bundle = crate::RunBundle::read(&storage).unwrap();
-        assert_eq!(bundle.run.state, expected);
-        assert_eq!(bundle.run.exit_code, Some(0));
-        let record = crate::RunRecord::read(&storage).unwrap();
+        let bundle = crate::ExecutionBundle::read(&storage).unwrap();
+        assert_eq!(bundle.execution.state, expected);
+        assert_eq!(bundle.execution.exit_code, Some(0));
+        let record = crate::ExecutionRecord::read(&storage).unwrap();
         assert_eq!(
             record.state,
             super::super::execution::record_state(expected).unwrap()
@@ -1859,8 +1704,8 @@ mod tests {
             std::fs::read(record.overlay.unwrap().upper.path().join("two")).unwrap(),
             b"4567"
         );
-        if expected == pvisor_core::RunState::Failed {
-            let failure = bundle.run.failure.unwrap();
+        if expected == pvisor_core::ExecutionState::Failed {
+            let failure = bundle.execution.failure.unwrap();
             assert!(!failure.retryable);
             assert!(failure.message.contains("7 bytes (limit 6)"));
         }
@@ -1874,18 +1719,19 @@ mod tests {
             let storage = temporary.path().join("storage");
             std::fs::create_dir(&target).unwrap();
             std::fs::write(target.join("value"), b"original").unwrap();
-            let mut spec = pvisor_core::RunSpec::process("hibernated", "agent", "true");
+            let mut spec = pvisor_core::SessionSpec::process("hibernated", "agent", "true");
             let preparation = crate::PVisor::new()
-                .resolve_run(spec.clone())
+                .resolve_session(spec.clone())
                 .unwrap()
                 .preparation;
             let execution = pvisor_core::ExecutionId::new("hibernated-execution");
-            let mut session = super::prepare_storage_execution(
+            let mut session = super::prepare_local_execution(
                 &mut spec,
                 &preparation,
                 &storage,
                 &execution,
                 None,
+                super::LocalNetwork::None,
             )
             .unwrap();
             let config = pvisor_core::overlay::OverlayConfig {
@@ -1910,37 +1756,32 @@ mod tests {
             std::fs::write(record.upper.path().join("value"), b"partial").unwrap();
             record.auto_apply = !discard;
             record.auto_discard = discard;
-            session.overlay_record = Some(record);
+            session.execution_record.overlay = Some(record);
             let mut teardown = session.teardown(None, true, true);
             assert!(teardown.error_message().is_none());
             teardown
-                .commit_state(pvisor_core::RunState::Hibernated)
+                .commit_state(pvisor_core::ExecutionState::Hibernated)
                 .unwrap();
             assert_eq!(
-                crate::RunRecord::read(&storage).unwrap().state,
-                crate::RunRecordState::Unknown
+                crate::ExecutionRecord::read(&storage).unwrap().state,
+                crate::ExecutionRecordState::Unknown
             );
-            let mut result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
-                "run_id":spec.run_id, "execution_id":execution, "state":"hibernated",
-                "started_at_unix_ms":teardown.run_record().started_at_unix_ms,
-                "finished_at_unix_ms":pvisor_core::unix_now_ms(),
-                "value":{"request_id":"suspend", "checkpoint":{
-                    "snapshot_id":"a".repeat(64), "store":temporary.path(),
-                    "source_run_id":spec.run_id, "source_execution_id":execution,
-                    "created_at_unix_ms":1, "ram_storage":"compressed"
-                }}
-            }))
-            .unwrap();
-            let agentctl = crate::AgentCtlSnapshot {
-                run_id: spec.run_id.to_string(),
-                execution_id: execution.to_string(),
-                directive: pvisor_core::AgentDirective::Continue,
-                clients: vec![],
-            };
-            teardown.persist(&mut result, agentctl, false).unwrap();
+            let mut result: pvisor_core::ExecutionResult =
+                serde_json::from_value(serde_json::json!({
+                    "run_id":spec.session_id, "execution_id":execution, "state":"hibernated",
+                    "started_at_unix_ms":teardown.execution_record().started_at_unix_ms,
+                    "finished_at_unix_ms":pvisor_core::unix_now_ms(),
+                    "value":{"request_id":"suspend", "checkpoint":{
+                        "snapshot_id":"a".repeat(64), "store":temporary.path(),
+                        "source_run_id":spec.session_id, "source_execution_id":execution,
+                        "created_at_unix_ms":1, "ram_storage":"compressed"
+                    }}
+                }))
+                .unwrap();
+            teardown.persist(&mut result, false).unwrap();
             teardown.complete(&result).unwrap();
-            let record = crate::RunRecord::read(&storage).unwrap();
-            assert_eq!(record.state, crate::RunRecordState::Hibernated);
+            let record = crate::ExecutionRecord::read(&storage).unwrap();
+            assert_eq!(record.state, crate::ExecutionRecordState::Hibernated);
             assert_eq!(
                 record.overlay.as_ref().unwrap().state,
                 pvisor_core::overlay::OverlayState::Staged
@@ -2006,13 +1847,13 @@ mod tests {
             auto_apply: true,
             ..Default::default()
         };
-        let spec = pvisor_core::RunSpec::process("auto-apply", "test", "true");
+        let spec = pvisor_core::SessionSpec::process("auto-apply", "test", "true");
         let mut preparation = crate::PVisor::new()
-            .resolve_run(spec.clone())
+            .resolve_session(spec.clone())
             .unwrap()
             .preparation;
         preparation.guest_workspace_overlay = true;
-        let prepared = super::prepare_overlay(
+        let prepared = super::open_overlay(
             &config,
             &root,
             &crate::OverlayHint::default(),
@@ -2060,46 +1901,48 @@ mod tests {
     }
 
     use super::rewrite_vm_gateway_implant;
-    use pvisor_core::{RunInvocation, RunSpec};
+    use pvisor_core::{Invocation, SessionSpec};
 
     #[test]
     fn teardown_holds_the_lease_and_preparation_errors_commit_failure() {
         let temporary = tempfile::tempdir().unwrap();
-        let mut spec = RunSpec::process("owned-run", "agent", "true");
+        let mut spec = SessionSpec::process("owned-run", "agent", "true");
         let preparation = crate::PVisor::new()
-            .resolve_run(spec.clone())
+            .resolve_session(spec.clone())
             .unwrap()
             .preparation;
         let execution_id = pvisor_core::ExecutionId::new("execution-owned");
-        let session = super::prepare_storage_execution(
+        let session = super::prepare_local_execution(
             &mut spec,
             &preparation,
             temporary.path(),
             &execution_id,
             None,
+            super::LocalNetwork::None,
         )
         .unwrap();
         let mut teardown = session.teardown(None, false, false);
         assert!(
             teardown
-                .commit_state(pvisor_core::RunState::Running)
+                .commit_state(pvisor_core::ExecutionState::Running)
                 .is_err()
         );
         assert!(crate::runtime::is_live(temporary.path()).unwrap());
         teardown
-            .commit_state(pvisor_core::RunState::Failed)
+            .commit_state(pvisor_core::ExecutionState::Failed)
             .unwrap();
         assert!(crate::runtime::is_live(temporary.path()).unwrap());
         drop(teardown);
         assert!(!crate::runtime::is_live(temporary.path()).unwrap());
 
         let failed_storage = temporary.path().join("failed");
-        let session = super::prepare_storage_execution(
+        let session = super::prepare_local_execution(
             &mut spec,
             &preparation,
             &failed_storage,
             &execution_id,
             None,
+            super::LocalNetwork::None,
         )
         .unwrap();
         assert!(
@@ -2109,21 +1952,24 @@ mod tests {
                 })
                 .is_err()
         );
-        let record = crate::RunRecord::read(&failed_storage).unwrap();
-        assert_eq!(record.state, crate::RunRecordState::Failed);
+        let record = crate::ExecutionRecord::read(&failed_storage).unwrap();
+        assert_eq!(record.state, crate::ExecutionRecordState::Failed);
         assert!(record.finished_at_unix_ms.is_some());
         assert_eq!(
-            crate::RunBundle::read(&failed_storage).unwrap().run.state,
-            pvisor_core::RunState::Failed
+            crate::ExecutionBundle::read(&failed_storage)
+                .unwrap()
+                .execution
+                .state,
+            pvisor_core::ExecutionState::Failed
         );
         assert!(!crate::runtime::is_live(&failed_storage).unwrap());
     }
 
     #[test]
     fn safe_overlay_cwd_uses_original_path_only_on_linux() {
-        let mut spec = RunSpec::process("run-1", "agent", "sh");
+        let mut spec = SessionSpec::process("run-1", "agent", "sh");
         let preparation = crate::PVisor::new()
-            .resolve_run(spec.clone())
+            .resolve_session(spec.clone())
             .unwrap()
             .preparation;
         spec.metadata.insert(
@@ -2189,7 +2035,7 @@ mod tests {
         use pvisor_core::{NetworkAccessRule, NetworkBandwidthLimit, NetworkDefaultAction};
 
         let runtime = crate::PVisor::new();
-        let mut spec = RunSpec::process("network-markers", "agent", "true");
+        let mut spec = SessionSpec::process("network-markers", "agent", "true");
         spec.capabilities.network = super::NetworkCapability::Policy {
             default_action: NetworkDefaultAction::Allow,
             allow: vec![],
@@ -2206,15 +2052,15 @@ mod tests {
             }],
         };
         let preview = runtime.plan_for(&spec);
-        let mut resolved = runtime.resolve_run(spec).unwrap();
+        let mut resolved = runtime.resolve_session(spec).unwrap();
         let root = tempfile::tempdir().unwrap();
-        let plan = super::enrich_with_session(
-            &mut resolved.spec,
+        let plan = super::gateway_implant(
+            &resolved.spec,
             super::SessionImplantOpts {
                 preparation: &resolved.preparation,
                 listen: "127.0.0.1:19081",
                 root_session: "network-markers",
-                overlay: &super::OverlayHint::default(),
+                overlay: super::OverlayHint::default(),
                 overlay_record: None,
                 run_storage: root.path(),
                 capture_storage: root.path(),
@@ -2223,9 +2069,9 @@ mod tests {
                 vm_network,
                 local_gateway_token: None,
             },
-        )
-        .unwrap();
-        let RunInvocation::Process(process) = &resolved.spec.invocation;
+        );
+        super::apply_implant(&mut resolved.spec, &plan);
+        let Invocation::Process(process) = &resolved.spec.invocation;
         for key in [
             "PVISOR_NETWORK_POLICY",
             "PVISOR_NETWORK_RULES",
@@ -2242,8 +2088,8 @@ mod tests {
 
     #[test]
     fn gateway_loopback_urls_and_embedded_arguments_are_rewritten() {
-        let mut spec = RunSpec::process("run-1", "agent", "codex");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-1", "agent", "codex");
+        let Invocation::Process(process) = &mut spec.invocation;
         process
             .env
             .insert("OPENAI_BASE_URL".into(), "http://127.0.0.1:19081/v1".into());
@@ -2253,7 +2099,7 @@ mod tests {
 
         rewrite_vm_gateway_implant(&mut spec, "127.0.0.1:19081");
 
-        let RunInvocation::Process(process) = &spec.invocation;
+        let Invocation::Process(process) = &spec.invocation;
         assert_eq!(
             process.env.get("OPENAI_BASE_URL").map(String::as_str),
             Some("http://192.0.2.1:19081/v1")
@@ -2281,7 +2127,7 @@ mod peer_attachment_tests {
             gateway: pvisor_overlaynet::api::ROUTER_IPV4,
             aliases: vec![],
         };
-        let mut spec = RunSpec::process("peer-attachment", "test", "/bin/true");
+        let mut spec = SessionSpec::process("peer-attachment", "test", "/bin/true");
         let attachment = start_vm_network(
             &mut spec,
             VmNetworkPrepareOpts {

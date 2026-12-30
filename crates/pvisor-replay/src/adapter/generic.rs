@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 
 use super::{
-    MAX_TOOL_OUTPUT_BYTES, RunContext, agent_command, check_boundary, prepared_outcome,
+    MAX_TOOL_OUTPUT_BYTES, ReplayContext, agent_command, check_boundary, prepared_outcome,
     with_boundary_user_prompt_metadata,
 };
 use crate::api::{AgentKind, PlaybackRequest, ReplayMode};
@@ -152,7 +152,7 @@ pub(super) fn build(
 
 pub(super) fn execute(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
     agent: NativeJsonlAgent,
 ) -> Result<ReplayOutcome, ReplayError> {
@@ -703,7 +703,7 @@ fn append_text(target: &mut String, value: Option<&str>) {
 
 fn execute_call(
     call: &ToolCall,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
 ) -> Result<FreshObservation, ReplayError> {
     let started = Instant::now();
     let mut is_error = false;
@@ -745,7 +745,7 @@ fn execute_call(
 fn execute_tool_value(
     name: &str,
     arguments: &Value,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     ordinal: usize,
 ) -> Result<(Value, Option<i32>), ReplayError> {
     let mut arguments = arguments.clone();
@@ -890,7 +890,7 @@ fn normalized_name(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-fn tool_path(value: Option<&Value>, context: &RunContext<'_>) -> Result<PathBuf, ReplayError> {
+fn tool_path(value: Option<&Value>, context: &ReplayContext<'_>) -> Result<PathBuf, ReplayError> {
     let rendered = value
         .and_then(Value::as_str)
         .ok_or_else(|| ReplayError::trajectory("native file tool has no path"))?;
@@ -997,7 +997,7 @@ fn write_jsonl(path: &Path, values: &[Value]) -> Result<(), ReplayError> {
 }
 
 fn write_comparison(
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     plan: &ReplayPlan,
     observations: &[FreshObservation],
 ) -> Result<(), ReplayError> {
@@ -1016,7 +1016,7 @@ fn write_comparison(
 
 fn continue_native_cli(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
     agent: NativeJsonlAgent,
     prefix: &[Value],
@@ -1533,7 +1533,7 @@ fn opencode_event_is_nonce(event: &Value, nonce: &str) -> bool {
 fn continuation_session_id(
     agent: NativeJsonlAgent,
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
 ) -> Result<String, ReplayError> {
     let native = plan
         .native
@@ -2157,7 +2157,7 @@ mod tests {
     };
 
     use super::{
-        CallRecord, NativeJsonlAgent, RunContext, TurnRecord, codex_native_session_id,
+        CallRecord, NativeJsonlAgent, ReplayContext, TurnRecord, codex_native_session_id,
         codex_session_path, codex_staged_events, continuation_session_id, is_actionable_turn,
         opencode_event_is_nonce, opencode_provider_config, parse_codex, parse_jsonl,
         parse_opencode, redact_codex_transport_nonce, validate_codex_continuation, write_jsonl,
@@ -2551,11 +2551,11 @@ mod tests {
             max_steps: None,
             mode: ReplayMode::ReplayAndContinue,
             allow_stale_observations: false,
-            run_id: None,
+            playback_id: None,
             disable_thinking: false,
             boundary_user_prompt: None,
         };
-        let context = RunContext {
+        let context = ReplayContext {
             request: &request,
             state_dir: std::path::Path::new("/state"),
             output_dir: std::path::Path::new("/output"),

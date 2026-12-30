@@ -136,9 +136,12 @@ launches can still select a prepared base by store and ID.
 
 These rows refer to `pvisor daemon image`.
 
-Daemon help omits `image`. Invoking `pvisor daemon image` fails with a
-`pvisor image` migration diagnostic before creating state or starting a
-service. `image prepare` and `image registry` are retired. `daemon start/status/stop` remain available.
+The CLI treats `daemon image` and `daemon image-manage` as unknown subcommands.
+Both exit with code 2, leave stdout empty and report `unrecognized subcommand`
+on stderr without a migration hint. Neither command creates state or starts a
+service. `daemon image --help` and `help daemon image` produce the same error.
+Daemon help omits both names. `image prepare` and `image registry` are retired.
+`daemon start`, `daemon status` and `daemon stop` remain available.
 
 CID import, visibility policy and pin changes leave with the old command.
 The daemon no longer accepts `serve --ipfs`. The cache rejects the old
@@ -156,7 +159,7 @@ Push and pull ignore old per-image policy records and create none.
 | [S-LAZY-003](S-LAZY-003.md) | Equivalent push entry points, idempotence and explicit-target selection | PASS |
 | [S-LAZY-004](S-LAZY-004.md) | Lazy HTTP import, exact data and atomic failure | PASS |
 | [S-LAZY-005](S-LAZY-005.md) | OCI publication, immutable identity and rejection of template selection | PASS; amd64 prerequisite |
-| [S-LAZY-006](S-LAZY-006.md) | Direct/forwarded daemon image and IPFS service retirement | PASS |
+| [S-LAZY-006](S-LAZY-006.md) | Unknown daemon image subcommands, help parity and IPFS refusal | PASS |
 | [S-LAZY-007](S-LAZY-007.md) | Legacy shared-pool readers, read-only behavior and corruption refusal | PASS |
 | [S-LAZY-008](S-LAZY-008.md) | Destination/source admission and no implicit S3 push | PASS |
 | [S-LAZY-009](S-LAZY-009.md) | Standalone publication, explicit import and local queries | PASS |

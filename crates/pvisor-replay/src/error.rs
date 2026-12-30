@@ -61,13 +61,13 @@ impl ReplayError {
 
     pub(crate) fn with_default_locations(
         mut self,
-        run_id: impl Into<String>,
+        playback_id: impl Into<String>,
         state_dir: PathBuf,
         output_dir: PathBuf,
     ) -> Self {
         if self.locations.is_none() {
             self.locations = Some(ReplayLocations {
-                run_id: run_id.into(),
+                playback_id: playback_id.into(),
                 state_dir,
                 output_dir,
             });

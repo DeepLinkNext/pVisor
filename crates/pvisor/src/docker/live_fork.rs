@@ -227,7 +227,7 @@ impl RunningRecord {
         let current = store.selected_session(selected)?;
         ensure!(
             current.state() == crate::SessionState::Starting
-                && current.run_id() == running.id
+                && current.session_id() == running.id
                 && current.active_execution() == running.generation
                 && current.owner_epoch() == running.owner_epoch,
             "stale fork readiness"
@@ -1027,7 +1027,7 @@ mod tests {
     fn starting_record_is_private_until_publication() -> anyhow::Result<()> {
         let (_tmp, store, _) = super::super::tests::fixture();
         let source = store.create(super::super::tests::request())?;
-        let mut profile = store.selected_session(&source)?.into_profile();
+        let (_, _, _, mut profile) = store.selected_session(&source)?.into_container_parts();
         profile.name = "fork-record".into();
         let session = ContainerSession::created(&store, format!("{}{}", uuid(), uuid()), profile)?
             .transition(Transition::Start)?;
@@ -1036,7 +1036,7 @@ mod tests {
         let abandoned = StartingRecord::prepare(&session)?;
         let path = abandoned.file.path().to_owned();
         assert!(!state.exists());
-        assert!(!store.all()?.iter().any(|v| v.id == session.run_id()));
+        assert!(!store.all()?.iter().any(|v| v.id == session.session_id()));
         drop(abandoned);
         assert!(!path.exists());
         let first = StartingRecord::prepare(&session)?;
@@ -1047,7 +1047,7 @@ mod tests {
         assert!(stale.publish().is_err());
         assert_eq!(state.metadata()?.ino(), inode);
         let saved = store
-            .load_instance::<CachedImage>(session.run_id())?
+            .load_instance::<CachedImage>(session.session_id())?
             .unwrap();
         assert_eq!(saved.generation, session.active_execution());
         assert_eq!(saved.state, "starting");

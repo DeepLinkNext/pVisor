@@ -95,7 +95,7 @@ fn startup_logs_are_opt_in_correlated_and_route_to_frontend() {
         .filter(|line| line.starts_with("pvisor-persistence "))
         .collect();
     assert!(!persistence.is_empty());
-    for object in ["run_record", "run_index"] {
+    for object in ["execution_record", "run_index"] {
         for phase in [
             "serialize",
             "file_write",

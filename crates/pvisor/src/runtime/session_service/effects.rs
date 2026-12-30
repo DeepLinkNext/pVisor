@@ -1,7 +1,5 @@
 //! Drop orchestration and recorded-target authorization shared with apply_command.
-use super::{
-    ServiceContext, SessionSelection, SessionService, check_selected_record, lock_selected_session,
-};
+use super::{ServiceContext, SessionSelection, SessionService, StageAccess, lock_selected_session};
 use crate::runtime::{OverlayState, discard_overlay};
 use anyhow::{Context, bail};
 use std::path::{Path, PathBuf};
@@ -47,10 +45,7 @@ impl SessionService {
     ) -> anyhow::Result<MutationResponse> {
         let selected = Self::resolve(context, &request.session)?;
         let _session = lock_selected_session(context, &selected)?;
-        let (mut record, _lease) = selected.lock_current()?;
-        check_selected_record(&selected, &record)?;
-        context.check(&record)?;
-        record.require_stopped()?;
+        let (mut record, _lease) = context.lock_stopped(&selected, StageAccess::Mutate)?;
         let overlay = record
             .overlay
             .as_ref()
@@ -58,7 +53,7 @@ impl SessionService {
         if pvisor_overlay_core::apply::has_pending_applies(overlay)? {
             bail!(
                 "Session {} has a pending apply; explicit reconciliation is required before drop",
-                record.run_id
+                record.session_id
             );
         }
         if let Some(expected) = review_id
@@ -81,7 +76,7 @@ impl SessionService {
             OverlayState::Discarded => (overlay.generation, MutationOutcome::AlreadyDropped),
             OverlayState::Applied => bail!(
                 "Session {} was already applied; drop cannot undo changes written to {}",
-                record.run_id,
+                record.session_id,
                 overlay.target.display()
             ),
             OverlayState::Active | OverlayState::Staged => (
@@ -100,7 +95,7 @@ impl SessionService {
             .write()
             .context("discard committed; retry drop to publish the Run record")?;
         Ok(MutationResponse {
-            session_id: record.run_id,
+            session_id: record.session_id,
             target,
             outcome,
         })
@@ -168,14 +163,14 @@ mod tests {
     use super::super::tests::stage_files;
     use super::*;
     use crate::runtime::session_service::{ApplyCommandRequest, ApplyCommandResponse};
-    use crate::runtime::{ApplySelection, RunRecord};
+    use crate::runtime::{ApplySelection, ExecutionRecord};
     use pvisor_overlay_core::apply::apply_overlay_selected;
 
-    fn fixture(root: &Path) -> RunRecord {
+    fn fixture(root: &Path) -> ExecutionRecord {
         for dir in ["target", "upper", "work", "merged"] {
             std::fs::create_dir(root.join(dir)).unwrap();
         }
-        let record: RunRecord = serde_json::from_value(serde_json::json!({
+        let record: ExecutionRecord = serde_json::from_value(serde_json::json!({
             "schema_version":1,"run_id":"effects-gap","session_id":"session",
             "execution_id":"execution","agent":"sh","pid":0,"command":["/bin/sh"],
             "state":"completed","started_at_unix_ms":1,"finished_at_unix_ms":2,
@@ -187,13 +182,13 @@ mod tests {
         record.write().unwrap();
         record
     }
-    fn session(record: &RunRecord) -> SessionSelection {
+    fn session(record: &ExecutionRecord) -> SessionSelection {
         SessionSelection {
             selector: Some(record.stage_dir()),
             storage: record.storage.clone(),
         }
     }
-    fn apply(record: &RunRecord, rootfs: bool) -> ApplyCommandResponse {
+    fn apply(record: &ExecutionRecord, rootfs: bool) -> ApplyCommandResponse {
         SessionService::apply_command(
             &ServiceContext::default(),
             ApplyCommandRequest {
@@ -362,7 +357,7 @@ mod tests {
             ApplyRecordState::TargetApplied
         );
         assert!(has_pending_applies(&overlay).unwrap());
-        let current = RunRecord::read(root.path()).unwrap();
+        let current = ExecutionRecord::read(root.path()).unwrap();
         assert_eq!(
             current.overlay.as_ref().unwrap().state,
             OverlayState::Applied
@@ -388,7 +383,7 @@ mod tests {
         assert!(recover_pending_applies(&mut overlay, &lowers).is_err());
         assert!(has_pending_applies(&overlay).unwrap());
         assert_eq!(
-            RunRecord::read(root.path())
+            ExecutionRecord::read(root.path())
                 .unwrap()
                 .overlay
                 .unwrap()
@@ -404,7 +399,7 @@ mod tests {
         assert_eq!(committed[0].state, ApplyRecordState::Committed);
         assert_eq!(committed[0].overlay_generation, 7);
         assert_eq!(
-            RunRecord::read(root.path())
+            ExecutionRecord::read(root.path())
                 .unwrap()
                 .overlay
                 .unwrap()
@@ -415,7 +410,7 @@ mod tests {
             assert_eq!(apply(&record, false).status, "no_changes");
         }
         assert_eq!(
-            RunRecord::read(root.path())
+            ExecutionRecord::read(root.path())
                 .unwrap()
                 .overlay
                 .unwrap()
@@ -435,7 +430,7 @@ mod tests {
 
         if let Some(step) = crash_process::child() {
             let root = std::env::current_dir().unwrap();
-            let record = RunRecord::read(&root).unwrap();
+            let record = ExecutionRecord::read(&root).unwrap();
             if root.join("drop-request").exists() {
                 SessionService::drop(
                     &ServiceContext::default(),
@@ -467,7 +462,7 @@ mod tests {
                     fs::write(root.join("drop-request"), b"").unwrap();
                 }
                 crash_process::run(&root, step, true);
-                let raw: RunRecord =
+                let raw: ExecutionRecord =
                     serde_json::from_slice(&fs::read(root.join("run.json")).unwrap()).unwrap();
                 assert_eq!(
                     raw.overlay.unwrap().generation,
@@ -482,7 +477,7 @@ mod tests {
                 fs::write(&target, b"later host edit").unwrap();
                 for _ in 0..2 {
                     crash_process::run(&root, "retry", false);
-                    let current = RunRecord::read(&root).unwrap().overlay.unwrap();
+                    let current = ExecutionRecord::read(&root).unwrap().overlay.unwrap();
                     assert_eq!(current.generation, 8);
                     assert_eq!(
                         current.state,
@@ -523,7 +518,7 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(response.outcome, MutationOutcome::AlreadyDropped));
-            let saved: RunRecord =
+            let saved: ExecutionRecord =
                 serde_json::from_slice(&std::fs::read(root.path().join("run.json")).unwrap())
                     .unwrap();
             let overlay = saved.overlay.unwrap();
@@ -545,7 +540,7 @@ mod tests {
         let mut overlay = record.overlay.clone().unwrap();
         let lowers = vec![overlay.target.clone()];
         apply_overlay_selected(&mut overlay, &lowers, &ApplySelection::default()).unwrap();
-        let current = RunRecord::read(root.path()).unwrap();
+        let current = ExecutionRecord::read(root.path()).unwrap();
         assert_eq!(
             current.overlay.as_ref().unwrap().state,
             OverlayState::Applied
@@ -567,7 +562,11 @@ mod tests {
             b"staged"
         );
         assert_eq!(
-            RunRecord::read(root.path()).unwrap().overlay.unwrap().state,
+            ExecutionRecord::read(root.path())
+                .unwrap()
+                .overlay
+                .unwrap()
+                .state,
             OverlayState::Applied
         );
     }

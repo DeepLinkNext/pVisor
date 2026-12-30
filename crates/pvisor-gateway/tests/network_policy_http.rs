@@ -364,8 +364,8 @@ fn spawn_proxy_with_controller(
 
 #[tokio::test]
 async fn session_snapshot_cannot_replace_the_running_network_or_model_policy() {
-    use pvisor_gateway::runtime::run_config::snapshot_proxy_config;
-    use pvisor_gateway::runtime::run_env::write_run_session;
+    use pvisor_gateway::runtime::session_config::snapshot_proxy_config;
+    use pvisor_gateway::runtime::session_env::write_root_session;
 
     let original = r#"
 listen = "{{LISTEN}}"
@@ -378,7 +378,7 @@ name = "original-model"
 upstream = "http://127.0.0.1:9/v1"
 "#;
     let (proxy, storage, stop) = spawn_proxy(original).await;
-    write_run_session(storage.path(), "tamper-test").unwrap();
+    write_root_session(storage.path(), "tamper-test").unwrap();
     let (upstream, upstream_stop) = spawn_mock_http().await;
     let target = format!("127.0.0.1:{upstream}");
     assert_eq!(raw_connect(&proxy, &target).await.0, StatusCode::FORBIDDEN);

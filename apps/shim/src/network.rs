@@ -187,16 +187,20 @@ impl VmNetworkAttachment {
     /// opt-in, mirroring the annotation path's semantics.
     pub(crate) fn from_egress_rules(
         rules: &EgressRules,
-        run_id: &str,
+        session_id: &str,
         allow_private: bool,
         netns: Option<String>,
     ) -> anyhow::Result<Self> {
-        Self::from_config(egress_rules_config(rules, allow_private)?, run_id, netns)
+        Self::from_config(
+            egress_rules_config(rules, allow_private)?,
+            session_id,
+            netns,
+        )
     }
 
     fn from_config(
         config: pvisor_core::NetworkConfig,
-        run_id: &str,
+        session_id: &str,
         netns: Option<String>,
     ) -> anyhow::Result<Self> {
         let policy = pvisor_core::NetworkPolicy::compile(&config)?;
@@ -209,7 +213,7 @@ impl VmNetworkAttachment {
         let vm_config = pvisor_overlaynet::api::VmNetworkConfig::new(
             egress.clone(),
             pvisor_overlaynet::api::EgressContext {
-                run_id: Some(run_id.to_string()),
+                root_session_id: Some(session_id.to_string()),
                 execution_id: Some("containerd-shim".to_string()),
             },
         );
@@ -480,7 +484,7 @@ mod tests {
 
     fn request(host: &str) -> NetworkAccessRequest {
         NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: host.into(),
             port: Some(443),

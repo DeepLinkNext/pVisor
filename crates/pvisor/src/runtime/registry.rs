@@ -1,5 +1,5 @@
 //! Durable Run identity, project association, and liveness metadata.
-use super::execution::RunRecordState;
+use super::execution::ExecutionRecordState;
 
 use super::overlay::{OverlayRecord, load_overlay_record};
 #[cfg(test)]
@@ -17,10 +17,10 @@ use std::path::{Path, PathBuf};
 use pvisor_core::overlay::OverlayStatus as ControlOverlayStatus;
 use pvisor_core::{ExecutorIdentity, ExecutorPlan, ResourceLimits};
 
-pub const RUN_META_FILENAME: &str = "run.json";
+pub const EXECUTION_RECORD_FILENAME: &str = "run.json";
 pub const LEASE_FILENAME: &str = "lease.lock";
 pub(super) const LEASE_IDENTITY: &[u8] = b"pvisor-run-lease/v1\n";
-pub fn default_run_home() -> PathBuf {
+pub fn default_session_home() -> PathBuf {
     if let Some(root) = std::env::var_os("PVISOR_RUN_HOME") {
         return PathBuf::from(root);
     }
@@ -32,8 +32,9 @@ pub fn default_run_home() -> PathBuf {
 
 /// Provenance for a Run started from a logical or full execution checkpoint.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct RunLineage {
-    pub parent_run_id: String,
+pub struct SessionLineage {
+    #[serde(rename = "parent_run_id")]
+    pub parent_session_id: String,
     pub checkpoint_id: String,
 }
 
@@ -49,7 +50,7 @@ pub struct EnvironmentProjection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RunRecord {
+pub struct ExecutionRecord {
     pub schema_version: u32,
     /// Completion protocol required by this Execution. Legacy records omit it.
     /// Protocol 1 requires a result/Bundle receipt before a terminal state is trusted.
@@ -57,14 +58,17 @@ pub struct RunRecord {
     pub completion_protocol: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_control: Option<super::host_transport::LiveControlRecord>,
-    pub run_id: String,
+    #[serde(rename = "run_id")]
+    pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_run_id: Option<String>,
+    #[serde(rename = "parent_run_id")]
+    pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    pub session_id: String,
+    #[serde(rename = "session_id")]
+    pub owner_session_id: String,
     pub agent: String,
     pub pid: u32,
     pub command: Vec<String>,
@@ -73,11 +77,11 @@ pub struct RunRecord {
     /// Admission-only data carried in memory to the authoritative Bundle.
     #[serde(skip)]
     pub executor_plan: Option<ExecutorPlan>,
-    pub state: RunRecordState,
+    pub state: ExecutionRecordState,
     pub started_at_unix_ms: u64,
     pub finished_at_unix_ms: Option<u64>,
     pub storage: PathBuf,
-    /// Project path associated with this Run; CLI launches record its canonical path.
+    /// Project path associated with this Session; CLI launches record its canonical path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<PathBuf>,
     /// Launch-time writeback directory, bound to the completion Bundle. Ordinary
@@ -104,7 +108,7 @@ pub struct RunRecord {
     #[serde(default)]
     pub overlay_lowers: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lineage: Option<RunLineage>,
+    pub lineage: Option<SessionLineage>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub orchestration: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(skip)]
@@ -131,22 +135,22 @@ impl SessionDirectoryLock {
     /// Lock a recognized Session without following a lock symlink or accepting hard
     /// links/foreign ownership. Refuses a live owner, busy lock, unknown schema,
     /// or residual diagnostic owner whose process has not died. No retries.
-    pub fn acquire(record: &RunRecord, operation: &str) -> anyhow::Result<Self> {
+    pub fn acquire(record: &ExecutionRecord, operation: &str) -> anyhow::Result<Self> {
         Self::lock(record, operation, false)
     }
 
     /// Exclusively observe an existing Session lock without creating it, updating its
     /// owner record, syncing or truncating it on release. Missing locks fail closed.
     /// Uses the same inode, validation and lock order as mutation ownership.
-    pub fn observe_existing(record: &RunRecord) -> anyhow::Result<Self> {
+    pub fn observe_existing(record: &ExecutionRecord) -> anyhow::Result<Self> {
         Self::lock(record, "apply-preview", true)
     }
 
-    fn lock(record: &RunRecord, operation: &str, observe: bool) -> anyhow::Result<Self> {
+    fn lock(record: &ExecutionRecord, operation: &str, observe: bool) -> anyhow::Result<Self> {
         use std::io::{Read, Seek, Write};
         use std::os::unix::fs::OpenOptionsExt;
         const PROTOCOL: &str = "pvisor-session-lock-1";
-        let current = RunRecord::read(&record.stage_dir())?;
+        let current = ExecutionRecord::read(&record.stage_dir())?;
         super::session_service::check_selected_record(record, &current)?;
         anyhow::ensure!(
             !current
@@ -208,7 +212,7 @@ impl SessionDirectoryLock {
                 owner.pid
             );
         }
-        let latest = RunRecord::read(&record.stage_dir())?;
+        let latest = ExecutionRecord::read(&record.stage_dir())?;
         super::session_service::check_selected_record(record, &latest)?;
         anyhow::ensure!(
             !latest
@@ -242,7 +246,7 @@ impl Drop for SessionDirectoryLock {
     }
 }
 
-impl RunRecord {
+impl ExecutionRecord {
     pub(super) fn validate_schema(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(
@@ -261,34 +265,34 @@ impl RunRecord {
         anyhow::ensure!(
             self.state.is_stopped() && self.finished_at_unix_ms.is_some(),
             "EXECUTION_UNKNOWN: Session {} has no confirmed stopped Execution (state={}); refuse workspace mutation or capture",
-            self.run_id,
+            self.session_id,
             self.state.as_str()
         );
         Ok(())
     }
     /// Read the authoritative record only after obtaining mutation ownership.
     /// A selector's earlier snapshot is not safe input to apply/drop/recovery.
-    pub fn lock_current(&self) -> anyhow::Result<(Self, RunLease)> {
+    pub fn lock_current(&self) -> anyhow::Result<(Self, StageLease)> {
         self.lock_current_mode(false)
     }
     /// Observe the current Execution under its existing exclusive lease, without
     /// creating directories or lease files. Completion validation remains mandatory.
-    pub fn observe_current(&self) -> anyhow::Result<(Self, RunLease)> {
+    pub fn observe_current(&self) -> anyhow::Result<(Self, StageLease)> {
         self.lock_current_mode(true)
     }
-    fn lock_current_mode(&self, observe: bool) -> anyhow::Result<(Self, RunLease)> {
+    fn lock_current_mode(&self, observe: bool) -> anyhow::Result<(Self, StageLease)> {
         let stage = self.stage_dir();
         let lease = if observe {
-            RunLease::observe_existing(&stage)?
+            StageLease::observe_existing(&stage)?
         } else {
-            RunLease::acquire(&stage)?
+            StageLease::acquire(&stage)?
         };
         let current = Self::read_with_lease(&stage, true)?;
         // Our own exclusive lease makes is_live true. It must not suppress the
         // completion gate for a stopped Execution about to be reviewed or mutated.
         // The owned-lease read validates completion once, not a second time here.
         anyhow::ensure!(
-            current.run_id == self.run_id,
+            current.session_id == self.session_id,
             "Run identity changed while acquiring its lease"
         );
         anyhow::ensure!(
@@ -329,9 +333,9 @@ impl RunRecord {
             "session.lock must be an owned 0600 file with one link"
         );
         file.sync_all()?;
-        // All native ExecutionSession mutators use this same RunLease inode. Initialize
+        // All native ExecutionSession mutators use this same StageLease inode. Initialize
         // it before Session publication, not on the first read-only command.
-        drop(RunLease::acquire(&stage.join("execution-operation"))?);
+        drop(StageLease::acquire(&stage.join("execution-operation"))?);
         Persistence::sync_directory(&stage)?;
         Ok(())
     }
@@ -339,19 +343,19 @@ impl RunRecord {
     pub fn write(&self) -> anyhow::Result<()> {
         self.validate_schema()?;
         let stage = self.stage_dir();
-        let path = stage.join(RUN_META_FILENAME);
+        let path = stage.join(EXECUTION_RECORD_FILENAME);
         #[cfg(test)]
         crash_process::interrupt("before-run");
-        crate::util::write_run_json(&path, self, &self.run_id, "run_record")?;
+        crate::util::write_execution_json(&path, self, &self.session_id, "execution_record")?;
         #[cfg(test)]
         crash_process::interrupt("after-run");
 
-        let index_path = run_index_path(&self.storage, &self.run_id);
+        let index_path = session_index_path(&self.storage, &self.session_id);
         let index_dir = index_path.parent().expect("Run index has a parent");
         let contents =
-            crate::util::persistence_step(&self.run_id, "run_index", "serialize", || {
-                serde_json::to_vec_pretty(&RunIndex {
-                    run_id: self.run_id.clone(),
+            crate::util::persistence_step(&self.session_id, "run_index", "serialize", || {
+                serde_json::to_vec_pretty(&SessionIndex {
+                    session_id: self.session_id.clone(),
                     stage_dir: stage,
                 })
             })?;
@@ -368,14 +372,19 @@ impl RunRecord {
             Err(error) => return Err(error.into()),
         };
         if unchanged {
-            crate::util::persistence_step(&self.run_id, "run_index", "file_sync", || {
+            crate::util::persistence_step(&self.session_id, "run_index", "file_sync", || {
                 File::open(&index_path)?.sync_all()
             })?;
-            crate::util::persistence_step(&self.run_id, "run_index", "directory_sync", || {
+            crate::util::persistence_step(&self.session_id, "run_index", "directory_sync", || {
                 Persistence::sync_directory(index_dir)
             })?;
         } else {
-            crate::util::write_run_bytes(&index_path, &contents, &self.run_id, "run_index")?;
+            crate::util::write_session_bytes(
+                &index_path,
+                &contents,
+                &self.session_id,
+                "run_index",
+            )?;
         }
         Ok(())
     }
@@ -404,14 +413,14 @@ impl RunRecord {
         let stage = self.stage_dir().canonicalize()?;
         let current = Self::read(&stage)?;
         anyhow::ensure!(
-            current.run_id == self.run_id,
+            current.session_id == self.session_id,
             "Run discovery owner mismatch"
         );
-        let index = RunIndex {
-            run_id: self.run_id.clone(),
+        let index = SessionIndex {
+            session_id: self.session_id.clone(),
             stage_dir: stage,
         };
-        let path = run_index_path(root, &self.run_id);
+        let path = session_index_path(root, &self.session_id);
         let directory = path.parent().expect("Run index has a parent");
         Persistence::create_dir_all_durable(directory)?;
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
@@ -434,9 +443,9 @@ impl RunRecord {
                     .take(65537)
                     .read_to_end(&mut bytes)?;
                 anyhow::ensure!(bytes.len() <= 65536, "Run discovery index is oversized");
-                let existing: RunIndex = serde_json::from_slice(&bytes)?;
+                let existing: SessionIndex = serde_json::from_slice(&bytes)?;
                 anyhow::ensure!(
-                    existing.run_id == index.run_id
+                    existing.session_id == index.session_id
                         && existing.stage_dir.canonicalize()? == index.stage_dir,
                     "Run discovery index conflicts with {}",
                     path.display()
@@ -458,19 +467,22 @@ impl RunRecord {
         let active = crate::Session::read_stage(stage)?;
         let stage = active.as_ref().map_or(stage, |session| {
             if session.state() == crate::SessionState::Restoring
-                && !session.active_stage().join(RUN_META_FILENAME).exists()
+                && !session
+                    .active_stage()
+                    .join(EXECUTION_RECORD_FILENAME)
+                    .exists()
             {
                 session.previous_stage()
             } else {
                 session.active_stage()
             }
         });
-        let path = stage.join(RUN_META_FILENAME);
+        let path = stage.join(EXECUTION_RECORD_FILENAME);
         let mut record: Self = serde_json::from_slice(&fs::read(&path)?)?;
         record.validate_schema()?;
         if let Some(session) = &active {
             anyhow::ensure!(
-                record.run_id == session.run_id(),
+                record.session_id == session.session_id(),
                 "execution Session record owner mismatch"
             );
         }
@@ -500,7 +512,7 @@ impl RunRecord {
     }
 
     pub fn remove_index(&self) -> anyhow::Result<()> {
-        let path = run_index_path(&self.storage, &self.run_id);
+        let path = session_index_path(&self.storage, &self.session_id);
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -510,27 +522,28 @@ impl RunRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RunIndex {
-    run_id: String,
+struct SessionIndex {
+    #[serde(rename = "run_id")]
+    session_id: String,
     stage_dir: PathBuf,
 }
 
 /// Exclusive process-lifetime lease. Its file is intentionally retained.
-pub struct RunLease {
+pub struct StageLease {
     file: File,
 }
 
-impl RunLease {
+impl StageLease {
     /// Reserve a new Run's backing before any mount or metadata mutation.
     /// Invalid existing metadata is an error, never permission to overwrite it.
     pub fn acquire_new(stage_dir: &Path) -> anyhow::Result<Self> {
         let lease = Self::acquire(stage_dir)?;
-        if stage_dir.join(RUN_META_FILENAME).try_exists()? {
-            let existing = RunRecord::read(stage_dir)?;
+        if stage_dir.join(EXECUTION_RECORD_FILENAME).try_exists()? {
+            let existing = ExecutionRecord::read(stage_dir)?;
             anyhow::bail!(
-                "Run storage {} already belongs to Run {}; choose unique storage",
+                "Session storage {} already belongs to Run {}; choose unique storage",
                 stage_dir.display(),
-                existing.run_id
+                existing.session_id
             );
         }
         Ok(lease)
@@ -593,8 +606,9 @@ impl RunLease {
         );
         let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if result != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("acquire Run storage lease: {}", stage_dir.display()));
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!("acquire Session storage lease: {}", stage_dir.display())
+            });
         }
         let mut identity = Vec::new();
         (&mut file)
@@ -604,7 +618,7 @@ impl RunLease {
             LEASE_IDENTITY.starts_with(&identity),
             "unrecognized Run lease identity"
         );
-        if !stage_dir.join(RUN_META_FILENAME).try_exists()?
+        if !stage_dir.join(EXECUTION_RECORD_FILENAME).try_exists()?
             && (identity != LEASE_IDENTITY || metadata.mode() & 0o777 != 0o600)
         {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -617,7 +631,7 @@ impl RunLease {
     }
 }
 
-impl Drop for RunLease {
+impl Drop for StageLease {
     fn drop(&mut self) {
         let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
@@ -627,7 +641,7 @@ fn control_request(
     stage: &Path,
     command: super::host_transport::InstanceCommand,
 ) -> anyhow::Result<serde_json::Value> {
-    let record = RunRecord::read(stage)?;
+    let record = ExecutionRecord::read(stage)?;
     if let Some(owner) = super::instance_control::local_owner(&record) {
         return Ok(owner.workspace(command)?);
     }
@@ -640,7 +654,7 @@ fn control_request(
         "local Session owner unavailable"
     );
     endpoint.exchange(
-        &record.run_id,
+        &record.session_id,
         record
             .execution_id
             .as_deref()
@@ -718,15 +732,15 @@ pub fn is_live(stage_dir: &Path) -> anyhow::Result<bool> {
 /// Includes corrupt records/indexes, conflicting identities, ambiguity and I/O
 /// failures. The source retains diagnostic context; no discovery state is changed.
 #[derive(Debug)]
-pub struct RunLookupError(anyhow::Error);
+pub struct SessionLookupError(anyhow::Error);
 
-impl std::fmt::Display for RunLookupError {
+impl std::fmt::Display for SessionLookupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "cannot safely resolve Session identity: {:#}", self.0)
     }
 }
 
-impl std::error::Error for RunLookupError {
+impl std::error::Error for SessionLookupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(self.0.as_ref())
     }
@@ -740,19 +754,25 @@ impl std::error::Error for RunLookupError {
 /// readable; index and record owners must agree. Multiple canonical stages for
 /// one ID are errors, even if selected storage contains a matching index.
 /// This read-only lookup neither locks nor reserves the result against changes.
-pub fn lookup_run_id(id: &Path, storage: &Path) -> Result<Option<RunRecord>, RunLookupError> {
+pub fn lookup_session_id(
+    id: &Path,
+    storage: &Path,
+) -> Result<Option<ExecutionRecord>, SessionLookupError> {
     let roots = default_run_roots();
-    lookup_run_id_in(id, storage, &roots).map_err(RunLookupError)
+    lookup_run_id_in(id, storage, &roots).map_err(SessionLookupError)
 }
 
 fn default_run_roots() -> Vec<PathBuf> {
-    let mut roots = vec![default_run_home(), std::env::temp_dir().join("pvisor-runs")];
+    let mut roots = vec![
+        default_session_home(),
+        std::env::temp_dir().join("pvisor-runs"),
+    ];
     roots.sort();
     roots.dedup();
     roots
 }
 
-fn run_index_path(storage: &Path, id: &str) -> PathBuf {
+fn session_index_path(storage: &Path, id: &str) -> PathBuf {
     storage
         .join(".pvisor/runs")
         .join(format!("{}.json", crate::util::encode_hex(id.as_bytes())))
@@ -766,11 +786,24 @@ fn discovery_present(path: &Path) -> anyhow::Result<bool> {
     }
 }
 
+fn indexed_session(storage: &Path, id: &str) -> anyhow::Result<Option<ExecutionRecord>> {
+    let path = session_index_path(storage, id);
+    if !discovery_present(&path)? {
+        return Ok(None);
+    }
+    let index: SessionIndex = serde_json::from_slice(&fs::read(&path)?)
+        .with_context(|| format!("read Session index {}", path.display()))?;
+    anyhow::ensure!(index.session_id == id, "Session index owner mismatch");
+    let record = ExecutionRecord::read(&index.stage_dir)?;
+    anyhow::ensure!(record.session_id == id, "Session record owner mismatch");
+    Ok(Some(record))
+}
+
 fn lookup_run_id_in(
     id: &Path,
     storage: &Path,
     roots: &[PathBuf],
-) -> anyhow::Result<Option<RunRecord>> {
+) -> anyhow::Result<Option<ExecutionRecord>> {
     let id = id.to_str().context("Session ID must be UTF-8")?;
     anyhow::ensure!(
         !id.is_empty() && Path::new(id).file_name().and_then(|name| name.to_str()) == Some(id),
@@ -791,21 +824,15 @@ fn lookup_run_id_in(
     }
     let mut matches = std::collections::BTreeMap::new();
     for store in stores {
-        let metadata = store.join(RUN_META_FILENAME);
+        let metadata = store.join(EXECUTION_RECORD_FILENAME);
         if discovery_present(&metadata)? {
-            let record = RunRecord::read(&store)
+            let record = ExecutionRecord::read(&store)
                 .with_context(|| format!("read Session {}", store.display()))?;
-            if record.run_id == id {
+            if record.session_id == id {
                 matches.insert(record.stage_dir().canonicalize()?, record);
             }
         }
-        let path = run_index_path(&store, id);
-        if discovery_present(&path)? {
-            let index: RunIndex = serde_json::from_slice(&fs::read(&path)?)
-                .with_context(|| format!("read Session index {}", path.display()))?;
-            anyhow::ensure!(index.run_id == id, "Session index owner mismatch");
-            let record = RunRecord::read(&index.stage_dir)?;
-            anyhow::ensure!(record.run_id == id, "Session record owner mismatch");
+        if let Some(record) = indexed_session(&store, id)? {
             matches.insert(record.stage_dir().canonicalize()?, record);
         }
     }
@@ -816,10 +843,10 @@ fn lookup_run_id_in(
     Ok(matches.into_values().next())
 }
 
-/// Resolve a Run from its ID, stage, or view path. `last` and an omitted
-/// selector select the enclosing stage, or the nearest registered workspace.
-/// Both require a current working directory.
-pub fn resolve_run(selector: Option<&Path>, storage: &Path) -> anyhow::Result<RunRecord> {
+/// Resolve a unique Session ID, stage or view path. A stage takes precedence
+/// over its discovery index. `last` and omitted selectors use the enclosing
+/// stage or nearest registered workspace in the current working directory.
+pub fn resolve_session(selector: Option<&Path>, storage: &Path) -> anyhow::Result<ExecutionRecord> {
     let Some(selector) = selector.filter(|selector| *selector != Path::new("last")) else {
         let current = std::env::current_dir().context("resolve current workspace for `last`")?;
         return resolve_last(&current);
@@ -827,25 +854,14 @@ pub fn resolve_run(selector: Option<&Path>, storage: &Path) -> anyhow::Result<Ru
     if selector.exists() || selector.components().count() > 1 {
         return resolve_path(selector);
     }
-    let id = selector.to_string_lossy();
-    let index = run_index_path(storage, &id);
-    if index.exists() {
-        let index: RunIndex = serde_json::from_slice(&fs::read(index)?)?;
-        return RunRecord::read(&index.stage_dir);
-    }
-    if let Some(record) = discover_runs(None)?
-        .into_iter()
-        .find(|record| record.run_id == id)
-    {
-        return Ok(record);
-    }
-    anyhow::bail!("pVisor Run not found: {}", selector.display())
+    lookup_session_id(selector, storage)?
+        .with_context(|| format!("pVisor Run not found: {}", selector.display()))
 }
 
-fn resolve_last(current: &Path) -> anyhow::Result<RunRecord> {
+fn resolve_last(current: &Path) -> anyhow::Result<ExecutionRecord> {
     for stage in current.ancestors() {
-        if stage.join(RUN_META_FILENAME).is_file() {
-            let record = RunRecord::read(stage)?;
+        if stage.join(EXECUTION_RECORD_FILENAME).is_file() {
+            let record = ExecutionRecord::read(stage)?;
             let recorded_stage = record.stage_dir();
             anyhow::ensure!(
                 recorded_stage == stage || recorded_stage.starts_with(stage.join("executions")),
@@ -855,7 +871,7 @@ fn resolve_last(current: &Path) -> anyhow::Result<RunRecord> {
             return Ok(record);
         }
     }
-    let matching_depth = |record: &RunRecord| {
+    let matching_depth = |record: &ExecutionRecord| {
         let root = record.workspace.as_deref()?;
         // Resolving a stored root again could follow a replacement symlink.
         if !root.is_absolute() || !current.starts_with(root) {
@@ -887,7 +903,7 @@ fn resolve_last(current: &Path) -> anyhow::Result<RunRecord> {
     );
 }
 
-fn discover_runs(mut local_index: Option<&Path>) -> anyhow::Result<Vec<RunRecord>> {
+fn discover_runs(mut local_index: Option<&Path>) -> anyhow::Result<Vec<ExecutionRecord>> {
     let strict = local_index.is_some();
     let mut records = Vec::new();
     for root in default_run_roots() {
@@ -907,7 +923,7 @@ fn discover_runs(mut local_index: Option<&Path>) -> anyhow::Result<Vec<RunRecord
         records.extend(read_run_index(&root, strict)?);
         for entry in entries {
             let storage = entry?.path();
-            if let Ok(record) = RunRecord::read(&storage) {
+            if let Ok(record) = ExecutionRecord::read(&storage) {
                 records.push(record);
             } else if storage.is_dir() {
                 records.extend(read_run_index(&storage, strict)?);
@@ -924,9 +940,9 @@ fn discover_runs(mut local_index: Option<&Path>) -> anyhow::Result<Vec<RunRecord
 }
 
 fn latest_workspace_run(
-    records: Vec<RunRecord>,
-    matching_depth: impl Fn(&RunRecord) -> Option<usize>,
-) -> Option<RunRecord> {
+    records: Vec<ExecutionRecord>,
+    matching_depth: impl Fn(&ExecutionRecord) -> Option<usize>,
+) -> Option<ExecutionRecord> {
     records
         .into_iter()
         .filter_map(|record| {
@@ -938,16 +954,23 @@ fn latest_workspace_run(
         .map(|(_, record)| record)
 }
 
-fn resolve_path(path: &Path) -> anyhow::Result<RunRecord> {
+fn resolve_path(path: &Path) -> anyhow::Result<ExecutionRecord> {
     let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if absolute.join(".pvisor").join("runs").is_dir() {
-        return latest_run(&absolute);
+    if absolute.join(".pvisor/runs").is_dir() {
+        // A damaged stage must never fall through to another registered Session.
+        let selected = if discovery_present(&absolute.join(EXECUTION_RECORD_FILENAME))? {
+            ExecutionRecord::read(&absolute).ok()
+        } else {
+            all_executions(&absolute)?.into_iter().next()
+        };
+        return selected
+            .with_context(|| format!("no pVisor Runs found under {}", absolute.display()));
     }
     let mut candidates = Vec::new();
     if absolute.is_file() {
         if absolute
             .file_name()
-            .is_some_and(|name| name == RUN_META_FILENAME)
+            .is_some_and(|name| name == EXECUTION_RECORD_FILENAME)
         {
             candidates.push(absolute.parent().unwrap_or(Path::new(".")).to_path_buf());
         } else if let Some(parent) = absolute.parent() {
@@ -963,12 +986,12 @@ fn resolve_path(path: &Path) -> anyhow::Result<RunRecord> {
     }
     candidates.extend(absolute.ancestors().map(Path::to_path_buf));
     for stage in candidates {
-        if stage.join(RUN_META_FILENAME).is_file() {
-            return RunRecord::read(&stage);
+        if stage.join(EXECUTION_RECORD_FILENAME).is_file() {
+            return ExecutionRecord::read(&stage);
         }
         if stage.join("overlay.json").is_file() {
             let overlay = load_overlay_record(&stage)?;
-            if let Ok(record) = RunRecord::read(&overlay.stage_dir) {
+            if let Ok(record) = ExecutionRecord::read(&overlay.stage_dir) {
                 return Ok(record);
             }
         }
@@ -989,7 +1012,7 @@ fn resolve_path(path: &Path) -> anyhow::Result<RunRecord> {
     for ancestor in absolute.ancestors() {
         let storage = ancestor.join(".pvisor").join("capture");
         if storage.is_dir() {
-            for record in all_runs(&storage)? {
+            for record in all_executions(&storage)? {
                 if record.overlay.as_ref().is_some_and(|overlay| {
                     path_within(&absolute, &overlay.target)
                         || path_within(&absolute, &overlay.merged_dir)
@@ -1008,11 +1031,11 @@ fn path_within(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
 }
 
-pub fn all_runs(storage: &Path) -> anyhow::Result<Vec<RunRecord>> {
+pub fn all_executions(storage: &Path) -> anyhow::Result<Vec<ExecutionRecord>> {
     read_run_index(storage, false)
 }
 
-fn read_run_index(storage: &Path, strict: bool) -> anyhow::Result<Vec<RunRecord>> {
+fn read_run_index(storage: &Path, strict: bool) -> anyhow::Result<Vec<ExecutionRecord>> {
     let dir = storage.join(".pvisor").join("runs");
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -1039,12 +1062,12 @@ fn read_run_index(storage: &Path, strict: bool) -> anyhow::Result<Vec<RunRecord>
                         .with_context(|| format!("read Run index entry {}", path.display()));
                 }
             };
-            let index: RunIndex = match serde_json::from_slice(&bytes) {
+            let index: SessionIndex = match serde_json::from_slice(&bytes) {
                 Ok(index) => index,
                 Err(_) => continue,
             };
-            match RunRecord::read(&index.stage_dir) {
-                Ok(record) if record.run_id == index.run_id => records.push(record),
+            match ExecutionRecord::read(&index.stage_dir) {
+                Ok(record) if record.session_id == index.session_id => records.push(record),
                 Err(error)
                     if strict
                         && error
@@ -1063,35 +1086,28 @@ fn read_run_index(storage: &Path, strict: bool) -> anyhow::Result<Vec<RunRecord>
     Ok(records)
 }
 
-fn latest_run(storage: &Path) -> anyhow::Result<RunRecord> {
-    all_runs(storage)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no pVisor Runs found under {}", storage.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host_transport::allocate_host_directory;
     use crate::runtime::OverlayUpper;
 
-    fn record(storage: &Path, stage: &Path, upper: &Path) -> RunRecord {
-        RunRecord {
+    fn record(storage: &Path, stage: &Path, upper: &Path) -> ExecutionRecord {
+        ExecutionRecord {
             execution_id: None,
             schema_version: 1,
             completion_protocol: None,
             live_control: None,
-            run_id: "run-test".into(),
-            parent_run_id: None,
+            session_id: "run-test".into(),
+            parent_session_id: None,
             task_id: None,
-            session_id: "session-test".into(),
+            owner_session_id: "session-test".into(),
             agent: "test".into(),
             pid: 1,
             command: vec!["true".into()],
             executor: None,
             executor_plan: None,
-            state: RunRecordState::Completed,
+            state: ExecutionRecordState::Completed,
             started_at_unix_ms: 1,
             finished_at_unix_ms: Some(2),
             storage: storage.to_path_buf(),
@@ -1147,13 +1163,13 @@ mod tests {
                 thread.join().unwrap();
             }
         });
-        let path = run_index_path(&root, &original.run_id);
+        let path = session_index_path(&root, &original.session_id);
         let bytes = fs::read(&path).unwrap();
         let inode = fs::metadata(&path).unwrap().ino();
         original.register_discovery(&root).unwrap();
         assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
-        let alias = RunIndex {
-            run_id: original.run_id.clone(),
+        let alias = SessionIndex {
+            session_id: original.session_id.clone(),
             stage_dir: stage.join("."),
         };
         fs::write(&path, serde_json::to_vec(&alias).unwrap()).unwrap();
@@ -1165,10 +1181,10 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(all_runs(&root).unwrap()[0].stage_dir(), stage);
+        assert_eq!(all_executions(&root).unwrap()[0].stage_dir(), stage);
         assert_eq!(
             lookup_run_id_in(
-                Path::new(&original.run_id),
+                Path::new(&original.session_id),
                 &temp.path().join("unused"),
                 std::slice::from_ref(&root)
             )
@@ -1184,7 +1200,7 @@ mod tests {
         assert!(collision.register_discovery(&root).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::remove_dir_all(&stage).unwrap();
-        assert!(all_runs(&root).unwrap().is_empty());
+        assert!(all_executions(&root).unwrap().is_empty());
         assert!(collision.register_discovery(&root).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
@@ -1199,16 +1215,19 @@ mod tests {
         let run = record(&stage, &stage, &stage.join("upper"));
         run.write().unwrap();
         let root = temp.path().join("discovery");
-        let path = run_index_path(&root, &run.run_id);
+        let path = session_index_path(&root, &run.session_id);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"malformed").unwrap();
         assert!(run.register_discovery(&root).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"malformed");
         fs::remove_file(&path).unwrap();
-        symlink(stage.join(RUN_META_FILENAME), &path).unwrap();
-        let authority = fs::read(stage.join(RUN_META_FILENAME)).unwrap();
+        symlink(stage.join(EXECUTION_RECORD_FILENAME), &path).unwrap();
+        let authority = fs::read(stage.join(EXECUTION_RECORD_FILENAME)).unwrap();
         assert!(run.register_discovery(&root).is_err());
-        assert_eq!(fs::read(stage.join(RUN_META_FILENAME)).unwrap(), authority);
+        assert_eq!(
+            fs::read(stage.join(EXECUTION_RECORD_FILENAME)).unwrap(),
+            authority
+        );
         assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
@@ -1216,7 +1235,7 @@ mod tests {
         assert!(path.is_dir());
         fs::remove_dir(&path).unwrap();
         let mut wrong_owner = run.clone();
-        wrong_owner.run_id = "different".into();
+        wrong_owner.session_id = "different".into();
         assert!(wrong_owner.register_discovery(&root).is_err());
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
         let nondirectory = temp.path().join("file");
@@ -1239,7 +1258,7 @@ mod tests {
         drop(listener);
         for pid in [std::process::id(), unsafe { libc::getppid() } as u32] {
             let mut run = record(temp.path(), &stage, &stage.join("upper"));
-            run.state = RunRecordState::Running;
+            run.state = ExecutionRecordState::Running;
             run.finished_at_unix_ms = None;
             run.pid = pid;
             run.execution_id = Some("old-execution".into());
@@ -1265,7 +1284,7 @@ mod tests {
             .unwrap();
             assert!(!status.live);
             assert!(status.live_execution.is_none());
-            assert_eq!(status.record.state, RunRecordState::Running);
+            assert_eq!(status.record.state, ExecutionRecordState::Running);
         }
     }
 
@@ -1285,7 +1304,7 @@ mod tests {
         let metadata = fs::symlink_metadata(&path).unwrap();
         let mut run = record(temp.path(), &stage, &stage.join("upper"));
         run.execution_id = Some("orphan-execution".into());
-        run.state = RunRecordState::Running;
+        run.state = ExecutionRecordState::Running;
         run.finished_at_unix_ms = None;
         run.live_control = Some(super::super::host_transport::LiveControlRecord {
             path,
@@ -1367,7 +1386,7 @@ mod tests {
         let mut unknown = run.clone();
         unknown.schema_version = 99;
         fs::write(
-            stage.join(RUN_META_FILENAME),
+            stage.join(EXECUTION_RECORD_FILENAME),
             serde_json::to_vec(&unknown).unwrap(),
         )
         .unwrap();
@@ -1395,7 +1414,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let stage = temp.path().join("stage");
         let run = record(temp.path(), &stage, &stage.join("upper"));
-        let _lease = RunLease::acquire_new(&stage).unwrap();
+        let _lease = StageLease::acquire_new(&stage).unwrap();
         assert!(run.project_apply_scope.is_none());
         run.initialize_apply_observation_locks().unwrap();
         for path in [
@@ -1412,7 +1431,7 @@ mod tests {
             fs::metadata(stage.join("session.lock")).unwrap().mode() & 0o7777,
             0o600
         );
-        drop(RunLease::observe_existing(&stage.join("execution-operation")).unwrap());
+        drop(StageLease::observe_existing(&stage.join("execution-operation")).unwrap());
     }
 
     #[test]
@@ -1433,10 +1452,10 @@ mod tests {
         run.write().unwrap();
         assert!(SessionDirectoryLock::observe_existing(&run).is_err());
         assert!(!stage.join("session.lock").exists());
-        assert!(RunLease::observe_existing(&stage.join("missing")).is_err());
+        assert!(StageLease::observe_existing(&stage.join("missing")).is_err());
         assert!(!stage.join("missing").exists());
         drop(SessionDirectoryLock::acquire(&run, "seed").unwrap());
-        drop(RunLease::acquire(&stage).unwrap());
+        drop(StageLease::acquire(&stage).unwrap());
         let mut child = std::process::Command::new("/bin/sh")
             .args(["-c", "exit 0"])
             .spawn()
@@ -1471,9 +1490,9 @@ mod tests {
         let lease_before = snapshot(&lease_path);
         {
             let _owner = SessionDirectoryLock::observe_existing(&run).unwrap();
-            let _lease = RunLease::observe_existing(&stage).unwrap();
+            let _lease = StageLease::observe_existing(&stage).unwrap();
             assert!(SessionDirectoryLock::acquire(&run, "contender").is_err());
-            assert!(RunLease::acquire(&stage).is_err());
+            assert!(StageLease::acquire(&stage).is_err());
         }
         assert_eq!(owner_before, snapshot(&path));
         assert_eq!(lease_before, snapshot(&lease_path));
@@ -1483,10 +1502,10 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"unknown-owner");
         fs::remove_file(&lease_path).unwrap();
         std::os::unix::fs::symlink(&path, &lease_path).unwrap();
-        assert!(RunLease::observe_existing(&stage).is_err());
+        assert!(StageLease::observe_existing(&stage).is_err());
         fs::remove_file(&lease_path).unwrap();
         fs::hard_link(&path, &lease_path).unwrap();
-        assert!(RunLease::observe_existing(&stage).is_err());
+        assert!(StageLease::observe_existing(&stage).is_err());
     }
 
     #[test]
@@ -1526,20 +1545,20 @@ mod tests {
         run.write().unwrap();
         let index = temp.path().join(".pvisor/runs").join(format!(
             "{}.json",
-            crate::util::encode_hex(run.run_id.as_bytes())
+            crate::util::encode_hex(run.session_id.as_bytes())
         ));
         let original = fs::metadata(&index).unwrap().ino();
-        run.state = RunRecordState::Failed;
+        run.state = ExecutionRecordState::Failed;
         run.write().unwrap();
         assert_eq!(fs::metadata(&index).unwrap().ino(), original);
         assert_eq!(
-            RunRecord::read(&stage).unwrap().state,
-            RunRecordState::Failed
+            ExecutionRecord::read(&stage).unwrap().state,
+            ExecutionRecordState::Failed
         );
         let moved = temp.path().join("moved");
         run.overlay.as_mut().unwrap().stage_dir = moved.clone();
         run.write().unwrap();
-        let updated: RunIndex = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        let updated: SessionIndex = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
         assert_eq!(updated.stage_dir, moved);
         // An otherwise identical index with public permissions must be repaired.
         fs::set_permissions(&index, fs::Permissions::from_mode(0o644)).unwrap();
@@ -1550,15 +1569,15 @@ mod tests {
         );
         fs::write(&index, b"broken").unwrap();
         run.write().unwrap();
-        assert!(serde_json::from_slice::<RunIndex>(&fs::read(&index).unwrap()).is_ok());
+        assert!(serde_json::from_slice::<SessionIndex>(&fs::read(&index).unwrap()).is_ok());
     }
 
     #[tokio::test]
     async fn local_control_serves_shared_overlay_contracts_without_a_socket() {
         let temp = tempfile::tempdir().unwrap();
         let stage = temp.path().join("stage");
-        let mut spec = pvisor_core::RunSpec::process("local-overlay", "test", "/bin/sleep");
-        let pvisor_core::RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = pvisor_core::SessionSpec::process("local-overlay", "test", "/bin/sleep");
+        let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["60".into()];
         let handle = crate::PVisor::builder()
             .storage(&stage)
@@ -1568,14 +1587,14 @@ mod tests {
                 ..Default::default()
             })
             .build()
-            .run(spec)
+            .start_session(spec)
             .await
             .unwrap();
         let upper = stage.join("upper");
         fs::create_dir_all(&upper).unwrap();
         fs::write(upper.join("new.txt"), b"new").unwrap();
         fs::write(upper.join(".wh.removed.txt"), b"").unwrap();
-        let mut selected = RunRecord::read(&stage).unwrap();
+        let mut selected = ExecutionRecord::read(&stage).unwrap();
         selected.overlay = record(temp.path(), &stage, &upper).overlay;
         selected.write().unwrap();
         assert!(selected.live_control.is_none());
@@ -1600,7 +1619,7 @@ mod tests {
     fn lease_reports_live_only_while_held() {
         let temp = tempfile::tempdir().unwrap();
         assert!(!is_live(temp.path()).unwrap());
-        let lease = RunLease::acquire(temp.path()).unwrap();
+        let lease = StageLease::acquire(temp.path()).unwrap();
         assert!(is_live(temp.path()).unwrap());
         drop(lease);
         assert!(!is_live(temp.path()).unwrap());
@@ -1612,15 +1631,15 @@ mod tests {
         let path = temp.path().join(LEASE_FILENAME);
         for length in 0..=LEASE_IDENTITY.len() {
             fs::write(&path, &LEASE_IDENTITY[..length]).unwrap();
-            let lease = RunLease::acquire(temp.path()).unwrap();
+            let lease = StageLease::acquire(temp.path()).unwrap();
             assert_eq!(fs::read(&path).unwrap(), LEASE_IDENTITY);
-            assert!(RunLease::acquire(temp.path()).is_err());
+            assert!(StageLease::acquire(temp.path()).is_err());
             drop(lease);
             assert!(!is_live(temp.path()).unwrap());
-            drop(RunLease::acquire(temp.path()).unwrap());
+            drop(StageLease::acquire(temp.path()).unwrap());
         }
         fs::write(&path, b"foreign lease").unwrap();
-        assert!(RunLease::acquire(temp.path()).is_err());
+        assert!(StageLease::acquire(temp.path()).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"foreign lease");
     }
 
@@ -1633,11 +1652,11 @@ mod tests {
         fs::create_dir(&stage).unwrap();
         let lease = stage.join(LEASE_FILENAME);
         std::os::unix::fs::symlink(&target, &lease).unwrap();
-        assert!(RunLease::acquire(&stage).is_err());
+        assert!(StageLease::acquire(&stage).is_err());
         assert!(fs::read(&target).unwrap().is_empty());
         fs::remove_file(&lease).unwrap();
         fs::hard_link(&target, &lease).unwrap();
-        assert!(RunLease::acquire(&stage).is_err());
+        assert!(StageLease::acquire(&stage).is_err());
         assert!(fs::read(&target).unwrap().is_empty());
     }
 
@@ -1653,7 +1672,7 @@ mod tests {
         fs::write(&path, b"").unwrap();
         let before = fs::metadata(&path).unwrap();
         for _ in 0..3 {
-            drop(RunLease::acquire(&stage).unwrap());
+            drop(StageLease::acquire(&stage).unwrap());
             let after = fs::metadata(&path).unwrap();
             assert!(fs::read(&path).unwrap().is_empty());
             assert_eq!(
@@ -1710,24 +1729,24 @@ mod tests {
         let mut current = record(temp.path(), temp.path(), &temp.path().join("upper"));
         current.write().unwrap();
         let selected = current.clone();
-        current.state = RunRecordState::Failed;
+        current.state = ExecutionRecordState::Failed;
         current.write().unwrap();
         let (locked, lease) = selected.lock_current().unwrap();
-        assert_eq!(locked.state, RunRecordState::Failed);
+        assert_eq!(locked.state, ExecutionRecordState::Failed);
         assert!(selected.lock_current().is_err());
         drop(lease);
-        assert!(RunLease::acquire_new(temp.path()).is_err());
+        assert!(StageLease::acquire_new(temp.path()).is_err());
 
-        let path = temp.path().join(RUN_META_FILENAME);
+        let path = temp.path().join(EXECUTION_RECORD_FILENAME);
         let mut wire = serde_json::to_value(&current).unwrap();
         wire["state"] = "unrecognized-state".into();
         fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
-        assert!(RunRecord::read(temp.path()).is_err());
+        assert!(ExecutionRecord::read(temp.path()).is_err());
         wire["state"] = "completed".into();
         wire["schema_version"] = 99.into();
         fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
-        assert!(RunRecord::read(temp.path()).is_err());
-        assert!(RunLease::acquire_new(temp.path()).is_err());
+        assert!(ExecutionRecord::read(temp.path()).is_err());
+        assert!(StageLease::acquire_new(temp.path()).is_err());
     }
 
     #[test]
@@ -1779,57 +1798,175 @@ mod tests {
             .write()
             .unwrap();
         assert!(lookup_run_id_in(id, &storage, &roots).is_err());
-        fs::write(other.join(RUN_META_FILENAME), b"corrupt").unwrap();
+        fs::write(other.join(EXECUTION_RECORD_FILENAME), b"corrupt").unwrap();
         assert!(lookup_run_id_in(Path::new("absent"), &storage, &roots).is_err());
     }
 
     #[test]
-    fn strict_session_lookup_rejects_corrupt_dangling_and_wrong_owner_indexes() {
-        let temp = tempfile::tempdir().unwrap();
+    fn strict_session_lookup_rejects_corrupt_and_dangling_indexes() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
         let storage = temp.path().join("storage");
-        let path = run_index_path(&storage, "run-test");
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let path = session_index_path(&storage, "run-test");
+        fs::create_dir_all(path.parent().unwrap())?;
         let id = Path::new("run-test");
-        fs::write(&path, b"corrupt").unwrap();
-        assert!(lookup_run_id_in(id, &storage, &[]).is_err());
-        let index = RunIndex {
-            run_id: "run-test".into(),
+        fs::write(&path, b"corrupt")?;
+        let error = lookup_run_id_in(id, &storage, &[]).unwrap_err();
+        assert!(
+            error.to_string().contains("read Session index"),
+            "{error:#}"
+        );
+        let index = SessionIndex {
+            session_id: "run-test".into(),
             stage_dir: temp.path().join("missing"),
         };
-        fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
-        assert!(lookup_run_id_in(id, &storage, &[]).is_err());
-        let stage = temp.path().join("stage");
-        fs::create_dir_all(stage.join("upper")).unwrap();
-        let mut other = record(&storage, &stage, &stage.join("upper"));
-        other.run_id = "other".into();
-        other.write().unwrap();
-        let index = RunIndex {
-            stage_dir: stage,
-            ..index
+        fs::write(&path, serde_json::to_vec(&index)?)?;
+        let error = lookup_run_id_in(id, &storage, &[]).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        Ok(())
+    }
+
+    // Public selectors consult the working directory and both default discovery roots.
+    fn isolated_discovery(check: impl FnOnce(PathBuf) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        use std::time::{Duration, Instant};
+
+        let thread = std::thread::current();
+        let test = thread.name().unwrap();
+        const CHILD: &str = "PVISOR_TEST_DISCOVERY_CHILD";
+        if let Ok(name) = std::env::var(CHILD) {
+            assert_eq!(name, test);
+            return check(std::env::current_dir()?.join("storage"));
+        }
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .current_dir(&root)
+            .env(CHILD, test)
+            .env("HOME", &root)
+            .env("PVISOR_RUN_HOME", root.join("runs"))
+            .env("TMPDIR", &root)
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait()?;
+                anyhow::bail!("{test} timed out");
+            }
+            std::thread::sleep(Duration::from_millis(5));
         };
-        fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
-        assert!(lookup_run_id_in(id, &storage, &[]).is_err());
+        anyhow::ensure!(status.success(), "{test}: {status}");
+        anyhow::ensure!(root.join("storage").is_dir(), "{test} did not run");
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::matching("run-test", "run-test", None)]
+    #[case::foreign_index("other", "run-test", Some("Session index owner mismatch"))]
+    #[case::foreign_stage("run-test", "other", Some("Session record owner mismatch"))]
+    #[case::foreign_pair("other", "other", Some("Session index owner mismatch"))]
+    fn exact_session_selection_checks_both_owners(
+        #[case] index_id: &str,
+        #[case] record_id: &str,
+        #[case] expected_error: Option<&str>,
+        #[values(1, 3)] schema: u32,
+    ) -> anyhow::Result<()> {
+        use crate::session_service::{ServiceContext, SessionSelection, SessionService};
+
+        isolated_discovery(|storage| {
+            let stage = storage.join("stage");
+            fs::create_dir_all(stage.join("upper"))?;
+            let mut stored = record(&storage, &stage, &stage.join("upper"));
+            stored.schema_version = schema;
+            if schema == 3 {
+                stored.completion_protocol = Some(super::super::completion::VERSION);
+                stored.execution_id = Some("execution-test".into());
+            }
+            stored.session_id = record_id.into();
+            stored.write()?;
+            let selection = SessionSelection {
+                selector: Some("run-test".into()),
+                storage,
+            };
+            fs::write(
+                session_index_path(&selection.storage, "run-test"),
+                serde_json::to_vec(&SessionIndex {
+                    session_id: index_id.into(),
+                    stage_dir: stage.clone(),
+                })?,
+            )?;
+            let id = selection.selector.as_deref().unwrap();
+            for result in [
+                lookup_run_id_in(id, &selection.storage, &[])
+                    .and_then(|record| record.context("missing Session")),
+                resolve_session(Some(id), &selection.storage),
+                SessionService::resolve(&ServiceContext::default(), &selection),
+            ] {
+                if let Some(expected) = expected_error {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.root_cause().to_string(), expected, "{error:#}");
+                } else {
+                    let resolved = result?;
+                    assert_eq!(resolved.session_id, "run-test");
+                    assert_eq!(resolved.stage_dir(), stage);
+                    assert_eq!(resolved.execution_id, stored.execution_id);
+                }
+            }
+            Ok(())
+        })
     }
 
     #[test]
-    fn run_resolves_from_id_stage_and_upper() {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = temp.path().join("store");
-        let stage = storage.join(".overlay/session-test");
-        let upper = stage.join("upper");
-        fs::create_dir_all(&upper).unwrap();
-        let record = record(&storage, &stage, &upper);
-        record.write().unwrap();
+    fn exact_session_selection_rejects_conflicting_stage_and_index() -> anyhow::Result<()> {
+        use crate::session_service::{ServiceContext, SessionSelection, SessionService};
+        isolated_discovery(|storage| {
+            let other = storage.join("other");
+            for stage in [&storage, &other] {
+                fs::create_dir_all(stage.join("upper"))?;
+                record(&storage, stage, &stage.join("upper")).write()?;
+            }
+            let selection = SessionSelection {
+                selector: Some("run-test".into()),
+                storage,
+            };
+            let id = selection.selector.as_deref().unwrap();
+            for error in [
+                anyhow::Error::from(lookup_session_id(id, &selection.storage).unwrap_err()),
+                SessionService::resolve(&ServiceContext::default(), &selection).unwrap_err(),
+            ] {
+                assert_eq!(
+                    error.root_cause().to_string(),
+                    "ambiguous existing Session selector: run-test",
+                    "{error:#}"
+                );
+            }
+            Ok(())
+        })
+    }
 
-        assert_eq!(
-            resolve_run(Some(Path::new("run-test")), &storage)
-                .unwrap()
-                .run_id,
-            "run-test"
-        );
-        assert_eq!(resolve_path(&stage).unwrap().run_id, "run-test");
-        assert_eq!(resolve_path(&upper).unwrap().run_id, "run-test");
-        assert_eq!(resolve_path(&storage).unwrap().run_id, "run-test");
+    #[test]
+    fn run_resolves_from_id_stage_and_upper() -> anyhow::Result<()> {
+        isolated_discovery(|storage| {
+            let stage = storage.join(".overlay/session-test");
+            let upper = stage.join("upper");
+            fs::create_dir_all(&upper)?;
+            record(&storage, &stage, &upper).write()?;
+            assert_eq!(
+                resolve_session(Some(Path::new("run-test")), &storage)?.session_id,
+                "run-test"
+            );
+            for path in [&stage, &upper, &storage] {
+                assert_eq!(resolve_path(path)?.session_id, "run-test");
+            }
+            Ok(())
+        })
     }
 
     #[test]
@@ -1848,25 +1985,25 @@ mod tests {
             let upper = stage.join("upper");
             fs::create_dir_all(&upper).unwrap();
             let mut run = record(&storage, &stage, &upper);
-            run.run_id = id.into();
+            run.session_id = id.into();
             run.workspace = Some(launch_dir.clone());
             run.started_at_unix_ms = started_at;
             run.write().unwrap();
             run.register_discovery(&workspace).unwrap();
         }
-        let stale = RunIndex {
-            run_id: "stale".into(),
+        let stale = SessionIndex {
+            session_id: "stale".into(),
             stage_dir: temp.path().join("removed-stage"),
         };
         fs::write(
-            run_index_path(&workspace, &stale.run_id),
+            session_index_path(&workspace, &stale.session_id),
             serde_json::to_vec(&stale).unwrap(),
         )
         .unwrap();
-        assert_eq!(resolve_last(&workspace).unwrap().run_id, "newer-outer");
-        assert_eq!(resolve_path(&workspace).unwrap().run_id, "nested");
+        assert_eq!(resolve_last(&workspace).unwrap().session_id, "newer-outer");
+        assert_eq!(resolve_path(&workspace).unwrap().session_id, "nested");
 
-        let unreadable = run_index_path(&workspace, "unreadable");
+        let unreadable = session_index_path(&workspace, "unreadable");
         fs::create_dir(&unreadable).unwrap();
         let error = resolve_last(&workspace).unwrap_err();
         assert!(
@@ -1877,7 +2014,7 @@ mod tests {
         assert_eq!(
             resolve_path(&temp.path().join("newer-outer/stage"))
                 .unwrap()
-                .run_id,
+                .session_id,
             "newer-outer"
         );
     }

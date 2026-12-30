@@ -16,7 +16,7 @@ Session 准备文件和网络资源，提交必要启动事实，再派发执行
 | --- | --- | --- | --- |
 | 准入 / 驱动准备 / 启动事实提交 | 工作负载尚未派发；准备可能已创建目录、挂载或 socket | Session 清理结果与准备错误 | 先处理资源与能力问题；启动事实失败时不能绕过该门直接派发 |
 | 执行后记录或清理失败 | 工作负载已经运行；upper、网络请求等效果可能存在 | Execution、实际退出、Bundle/日志和 stage 完整性 | 不为补齐记录自动重跑命令 |
-| 完成回执提交前中断或提交结果不明 | Bundle 或 Run 终态投影可能已保存，回执可能存在 | 原 Execution 的回执、Bundle 摘要与身份；核对前确认 owner 和租约状态 | 有效回执用于恢复投影；缺少回执保留 Unknown 和 stage，不重跑工作负载 |
+| 完成回执提交前中断或提交结果不明 | Bundle 或 执行终态投影可能已保存，回执可能存在 | 原 Execution 的回执、Bundle 摘要与身份；核对前确认 owner 和租约状态 | 有效回执用于恢复投影；缺少回执保留 Unknown 和 stage，不重跑工作负载 |
 | 完成回执已提交，终态事件发布失败 | 结果与 Bundle 已绑定，Journal 可能缺少终态事件 | 完成回执与事件审计缺口分别核对 | 保留已提交结果，不改写 Bundle 或补发相反终态 |
 | Host CLI 超时、断连或取消 | Session owner 或调用方的持久操作可能已产生效果，清理仍可能进行 | 固定目标的 Session 状态、产物与原 request 关联 | Host envelope 不提供通用去重；前端不自动重试 |
 | Journal append 返回 Unknown | 无字节、部分尾部或完整记录均可能存在；句柄 poisoned | 释放 clone 和活跃写任务后，reopen 恢复并查原 Event ID | 用同一 Event ID 和完整内容重试 append；不重做外部操作 |
@@ -41,7 +41,7 @@ Journal 重试要保留原 Event 对象。再次调用 `Trace::event()` 会生�
 
 ## 恢复不是重新派发 {#reconciliation}
 
-持久 Execution 的结果核对以[完成回执](execution-model.md#execution-completion)为依据。缺失回执不能用 Run 终态字段或 Bundle 存在替代；回执有效时只修复属于该 Execution 的状态投影，不重新执行命令或撤销之后的 Session 迁移。
+持久 Execution 的结果核对以[完成回执](execution-model.md#execution-completion)为依据。缺失回执不能用 执行终态字段或 Bundle 存在替代；回执有效时只修复属于该 Execution 的状态投影，不重新执行命令或撤销之后的 Session 迁移。
 
 以 suspend 为例：接收请求、发布机器对象、确认源 runner 退出、写入 suspended head 是不同步骤。只有匹配 Session/Execution/request 的 `ExecutionSuspension` 终态回执才提供对应终止证明。仅看到 snapshot 目录或 PID 消失，不能据此启动第二个 VM。
 
@@ -51,7 +51,7 @@ Journal 恢复只修复合法完整前缀后的未完成尾部。已完成但损
 
 ## 等待取消、执行取消与资源终止 {#cancellation}
 
-取消等待只改变观察方。已提交到阻塞池的 Journal append 可以继续完成；已接受的持久 Session 由 `SessionRun` 保留 Execution join 和完成发布。前端掉线会请求取消，但取消请求、进程退出、设备停止和资源清理是不同事实。runtime 的继续存活也是异步收尾能完成的前提。
+取消等待只改变观察方。已提交到阻塞池的 Journal append 可以继续完成；已接受的持久 Session 由 `RunningSession` 保留 Execution join 和完成发布。前端掉线会请求取消，但取消请求、进程退出、设备停止和资源清理是不同事实。runtime 的继续存活也是异步收尾能完成的前提。
 
 调用方应先核对终态和清理结果，再决定是否释放 stage、快照租约或共享页引用。网络对端已接受的内容不会随取消撤销，文件 `drop` 也只处置候选文件。不同执行器的进程控制范围见[隔离机制](isolation.md)，VM 的失败停止边界见[冻结与恢复](vm-runtime.md#freeze)。
 
@@ -64,7 +64,7 @@ Journal 恢复只修复合法完整前缀后的未完成尾部。已完成但损
 | `pvisor/src/runtime/completion.rs`、`session_service/views.rs` | 结果与 Bundle 绑定、状态投影核对和 Unknown 的审查边界 |
 | `apps/cli/src/host/` | 前端/owner 启动、私有取消通道、直接持久操作路由与进程清理 |
 | `pvisor/src/runtime/host_transport.rs`、`instance_control.rs` | 按记录校验端点、owner 命令与响应不确定性 |
-| `pvisor/src/runtime/registry.rs` | `session.lock`、Run 记录与仍在使用的 Overlay 内部控制 |
+| `pvisor/src/runtime/registry.rs` | `session.lock`、执行记录与仍在使用的 Overlay 内部控制 |
 | `pvisor-journal/src/journal.rs` | Rejected/Unknown、poisoned、去重和 reopen |
 | `pvisor/src/runtime/session_execution.rs`、`runtime/session_service/lifecycle.rs`、`fork.rs` | 持久请求、恢复与分支核对 |
 | `pvisor-overlay-core/src/apply.rs`、`stage.rs` | apply 前向恢复与 stage 完整性 |

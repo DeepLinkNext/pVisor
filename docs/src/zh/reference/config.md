@@ -6,7 +6,7 @@
 
 ## 当前可用的配置入口
 
-`--config` 读取 TOML `RunConfig`；`--spec` 读取已解析的 JSON `RunSpec`，两者不是同一种文件。配置必须显式传入，不会自动读取项目里的 `run.toml`。工作区 `policy.toml` 则会自动加载，见[策略字段](policy.md)。
+`--config` 读取 TOML `SessionConfig`；`--spec` 读取已解析的 JSON `SessionSpec`，两者不是同一种文件。配置必须显式传入，不会自动读取项目里的 `run.toml`。工作区 `policy.toml` 则会自动加载，见[策略字段](policy.md)。
 
 下面的配置在宿主执行一个不需要网络的任务，捕获标准输出，并把改动保留在项目外：
 
@@ -53,7 +53,7 @@ observe_vcpu_waits = true
 
 ## Daemon 配置 {#daemon}
 
-`pvisor daemon start --sandbox-server` 使用命令行设置，不读取这里的原生 `RunConfig` TOML 或已解析 `RunSpec`。`OPEN_SANDBOX_API_KEY` 使用至少 32 字节的受保护秘密。见 [daemon 启动](../guides/daemon/index.md#install)。
+`pvisor daemon start --sandbox-server` 使用命令行设置，不读取这里的原生 `SessionConfig` TOML 或已解析 `SessionSpec`。`OPEN_SANDBOX_API_KEY` 使用至少 32 字节的受保护秘密。见 [daemon 启动](../guides/daemon/index.md#install)。
 
 | 选项 | 默认值 / 含义 |
 | --- | --- |
@@ -292,7 +292,7 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 <!-- config-fields:start -->
 | TOML 路径 / 条目字段 | Rust 类型 | 默认值 | 用途 |
 | --- | --- | --- | --- |
-| `run` | `RunSettings` | `{}` | 命令与进程设置 |
+| `run` | `TaskSettings` | `{}` | 命令与进程设置 |
 | `container` | `ContainerSettings` | `{}` | 选择 OCI 执行器时使用 |
 | `vm` | `VmSettings` | `{}` | VM 执行器设置 |
 | `filesystem` | `FilesystemMode` | `"host"` | `host` 或 `sandbox`；访问控制独立于暂存 |
@@ -302,11 +302,11 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `record` | `RecordSettings` | `{}` | Trace Event journal 目的地 |
 | `policies` | `pvisor_core::SessionPolicies` | `{}` | 额外的 session、workspace、user 约束 |
 | `run.agent` | `String` | `"agent"` | `--name`；保持默认时 CLI 取命令名 |
-| `run.executor` | `RunExecutorKind` | `"host"` | `--executor`：host、container、vm |
-| `run.profile` | `pvisor_core::RunProfile` | `"default"` | `default` 或 `safe`；safe 请求沙箱准入与 CLI safe 预设，不表示选择性代理网络不可绕过 |
+| `run.executor` | `TaskExecutorKind` | `"host"` | `--executor`：host、container、vm |
+| `run.profile` | `pvisor_core::ExecutionProfile` | `"default"` | `default` 或 `safe`；safe 请求沙箱准入与 CLI safe 预设，不表示选择性代理网络不可绕过 |
 | `run.timeout_ms` | `Option<u64>` | `未设置` | 实际经过时间，毫秒；`--timeout 30s` |
-| `run.stdio` | `RunStdio` | `"inherit"` | inherit 或 capture；`--stdio` |
-| `run.policy` | `RunPolicy` | `"observe"` | observe 或 enforce；`--strict` 选择 enforce |
+| `run.stdio` | `TaskStdio` | `"inherit"` | inherit 或 capture；`--stdio` |
+| `run.policy` | `TaskPolicy` | `"observe"` | observe 或 enforce；`--strict` 选择 enforce |
 | `run.inherit_env` | `bool` | `true` | TOML/SDK 原始默认值；CLI 新启动对所有命令设为 false |
 | `run.pass_env` | `Vec<String>` | `[]` | 环境变量名；`--pass-env KEY` 替换列表 |
 | `run.filesystem` | `Vec<FilesystemCapability>` | `[]` | 工作区以外的宿主权限；条目字段见下方 |

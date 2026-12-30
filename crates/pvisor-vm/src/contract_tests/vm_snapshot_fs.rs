@@ -10,13 +10,13 @@ use crate::devices::legacy::{GicV3, VcpuList};
 use crate::devices::{
     legacy::IrqChipDevice,
     virtio::{
-        fs::{fuse, passthrough::PermissionSemantics, Fs},
         DeviceQueue, DeviceSnapshot, InterruptTransport, Queue, VirtioDevice,
+        fs::{Fs, fuse, passthrough::PermissionSemantics},
     },
 };
-use crate::utils::eventfd::{EventFd, EFD_NONBLOCK};
+use crate::utils::eventfd::{EFD_NONBLOCK, EventFd};
 use std::{
-    sync::{atomic::AtomicI32, Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicI32},
     time::{Duration, Instant},
 };
 use vm_memory::{ByteValued, Bytes, GuestAddress, GuestMemoryMmap};
@@ -433,7 +433,7 @@ fn frozen_backing_verification_preserves_writable_handles_and_rejects_changed_or
 
 #[test]
 fn overlay_rebinds_owned_layers_handles_cookies_and_future_hard_link_copy_up() {
-    use crate::devices::virtio::{fs::OverlayConfig, DeviceSnapshotState};
+    use crate::devices::virtio::{DeviceSnapshotState, fs::OverlayConfig};
     use pvisor::environment_snapshot::{copy_owned_tree, verify_tree};
     use std::{os::unix::fs::MetadataExt, path::Path};
 
@@ -566,7 +566,7 @@ fn overlay_rebinds_owned_layers_handles_cookies_and_future_hard_link_copy_up() {
     )
     .unwrap();
     assert!(rebound_policy.same_rules(&pvisor_overlay_core::FileAccessPolicy::default()));
-    assert_eq!(rebound_policy.context().unwrap().run_id, "restored-run");
+    assert_eq!(rebound_policy.context().unwrap().session_id, "restored-run");
     assert_eq!(
         rebound_policy.context().unwrap().execution_id,
         "restored-execution"
@@ -640,9 +640,11 @@ fn overlay_rebinds_owned_layers_handles_cookies_and_future_hard_link_copy_up() {
         vec![original.join("missing")],
         vec![original.join("toolkit"), original.join("toolkit")],
     ] {
-        assert!(server
-            .rebind_shared_readonly_layers(&copies, &shared)
-            .is_err());
+        assert!(
+            server
+                .rebind_shared_readonly_layers(&copies, &shared)
+                .is_err()
+        );
         assert_eq!(serde_json::to_vec(server).unwrap(), pristine);
     }
     for flags in [libc::O_RDWR, libc::O_WRONLY, libc::O_RDONLY | libc::O_TRUNC] {
@@ -665,9 +667,11 @@ fn overlay_rebinds_owned_layers_handles_cookies_and_future_hard_link_copy_up() {
         let mut malformed: crate::devices::virtio::fs::snapshot::ServerSnapshot =
             serde_json::from_value(malformed).unwrap();
         let before = serde_json::to_vec(&malformed).unwrap();
-        assert!(malformed
-            .rebind_shared_readonly_layers(&copies, &[original.join("toolkit")])
-            .is_err());
+        assert!(
+            malformed
+                .rebind_shared_readonly_layers(&copies, &[original.join("toolkit")])
+                .is_err()
+        );
         assert_eq!(serde_json::to_vec(&malformed).unwrap(), before);
     }
     let mut shared = server.clone();
@@ -733,7 +737,7 @@ fn overlay_rebinds_owned_layers_handles_cookies_and_future_hard_link_copy_up() {
 
 #[test]
 fn shared_lower_restores_keep_handles_cookies_and_hard_link_copy_up_private() {
-    use crate::devices::virtio::{fs::OverlayConfig, DeviceSnapshotState};
+    use crate::devices::virtio::{DeviceSnapshotState, fs::OverlayConfig};
     use pvisor::environment_snapshot::copy_owned_tree;
     use std::{
         os::unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -829,20 +833,26 @@ fn shared_lower_restores_keep_handles_cookies_and_hard_link_copy_up_private() {
     };
     let before = serde_json::to_value(&*server).unwrap();
     for private in ["upper", "work", "preimages"] {
-        assert!(server
-            .rebind_shared_lower_copies(&[(original.join(private), lower.clone())])
-            .is_err());
+        assert!(
+            server
+                .rebind_shared_lower_copies(&[(original.join(private), lower.clone())])
+                .is_err()
+        );
         assert_eq!(serde_json::to_value(&*server).unwrap(), before);
     }
     for private in ["upper", "work", "preimages"] {
-        assert!(server
-            .rebind_shared_lower_copies(&[(original.join("lower"), original.join(private))])
-            .is_err());
+        assert!(
+            server
+                .rebind_shared_lower_copies(&[(original.join("lower"), original.join(private))])
+                .is_err()
+        );
         assert_eq!(serde_json::to_value(&*server).unwrap(), before);
     }
-    assert!(server
-        .rebind_shared_lower_copies(&[(original.join("lower"), workspace.path().to_owned())])
-        .is_err());
+    assert!(
+        server
+            .rebind_shared_lower_copies(&[(original.join("lower"), workspace.path().to_owned())])
+            .is_err()
+    );
     assert_eq!(serde_json::to_value(&*server).unwrap(), before);
     server
         .rebind_shared_lower_copies(&[(original.join("lower"), lower.clone())])
@@ -993,9 +1003,11 @@ fn shared_lower_restores_keep_handles_cookies_and_hard_link_copy_up_private() {
         let mut malformed: crate::devices::virtio::fs::snapshot::ServerSnapshot =
             serde_json::from_value(malformed).unwrap();
         let malformed_before = serde_json::to_vec(&malformed).unwrap();
-        assert!(malformed
-            .rebind_shared_readonly_layers(&copies, std::slice::from_ref(&lower))
-            .is_err());
+        assert!(
+            malformed
+                .rebind_shared_readonly_layers(&copies, std::slice::from_ref(&lower))
+                .is_err()
+        );
         assert_eq!(serde_json::to_vec(&malformed).unwrap(), malformed_before);
         server
             .rebind_shared_readonly_layers(&copies, std::slice::from_ref(&lower))
@@ -1053,7 +1065,7 @@ fn shared_lower_restores_keep_handles_cookies_and_hard_link_copy_up_private() {
 #[test]
 fn fs_rebinds_verified_copy_after_original_tree_is_removed() {
     use crate::devices::virtio::DeviceSnapshotState;
-    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::os::unix::fs::{MetadataExt, symlink};
 
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path().join("original");
@@ -1083,25 +1095,29 @@ fn fs_rebinds_verified_copy_after_original_tree_is_removed() {
     let handle = u64::from_ne_bytes(opened[..8].try_into().unwrap());
     let mut state = source.freeze();
     let copied = workspace.path().join("copied");
-    assert!(std::process::Command::new("/bin/cp")
-        .args(["-pR"])
-        .arg(&root)
-        .arg(&copied)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        std::process::Command::new("/bin/cp")
+            .args(["-pR"])
+            .arg(&root)
+            .arg(&copied)
+            .status()
+            .unwrap()
+            .success()
+    );
     assert_ne!(
         std::fs::metadata(root.join("data")).unwrap().ino(),
         std::fs::metadata(copied.join("data")).unwrap().ino()
     );
     let damaged = workspace.path().join("damaged");
-    assert!(std::process::Command::new("/bin/cp")
-        .arg("-pR")
-        .arg(&root)
-        .arg(&damaged)
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        std::process::Command::new("/bin/cp")
+            .arg("-pR")
+            .arg(&root)
+            .arg(&damaged)
+            .status()
+            .unwrap()
+            .success()
+    );
     let mem = source.mem.clone();
     let next = source.next;
     drop(source);
@@ -1158,13 +1174,13 @@ fn fs_restores_inode_and_open_handle_without_a_new_fuse_init() {
         let mut value = original.clone();
         match corruption {
             "path" => {
-                value["state"]["state"]["server"]["fs"]["state"]["inner"]["state"]["inodes"][1]
-                    ["path"] = serde_json::json!(b"../outside".to_vec())
+                value["state"]["state"]["server"]["fs"]["state"]["inner"]["state"]["inodes"][1]["path"] =
+                    serde_json::json!(b"../outside".to_vec())
             }
             "allocator" => value["state"]["state"]["server"]["next_inode"] = 1.into(),
             "flags" => {
-                value["state"]["state"]["server"]["fs"]["state"]["inner"]["state"]["handles"][0]
-                    ["flags"] = 0x200.into()
+                value["state"]["state"]["server"]["fs"]["state"]["inner"]["state"]["handles"][0]["flags"] =
+                    0x200.into()
             } // native O_TRUNC
             "tag" => value["state"]["state"]["tag"] = serde_json::json!([1]),
             _ => unreachable!(),
@@ -1242,16 +1258,18 @@ fn fs_restores_inode_and_open_handle_without_a_new_fuse_init() {
             )
         })
         .collect();
-    assert!(fresh
-        .activate(destination.mem.clone(), interrupt, queues)
-        .is_err());
+    assert!(
+        fresh
+            .activate(destination.mem.clone(), interrupt, queues)
+            .is_err()
+    );
 }
 
 #[test]
 fn overlay_preserves_directory_cookies_and_consumed_virtual_names() {
     use crate::devices::virtio::fs::{
-        virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent},
         OverlayConfig,
+        virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent},
     };
     let lower = tempfile::tempdir().unwrap();
     let upper = tempfile::tempdir().unwrap();
@@ -1348,11 +1366,13 @@ fn overlay_preserves_directory_cookies_and_consumed_virtual_names() {
     let value = serde_json::to_value(server).unwrap();
     let names = value["fs"]["state"]["names"].as_array().unwrap();
     assert!(names.is_empty());
-    assert!(value["fs"]["state"]["inodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|i| i[0] == virtual_inode));
+    assert!(
+        value["fs"]["state"]["inodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i[0] == virtual_inode)
+    );
 }
 
 #[test]
@@ -1444,7 +1464,7 @@ fn fs_restore_in_new_process_keeps_the_old_guest_handle() {
 #[test]
 fn virtiofs_content_open_preserves_target_preimage_across_restore_and_composed_lowers() {
     use crate::devices::virtio::fs::OverlayConfig;
-    use pvisor_overlay_core::apply::{apply_overlay, OverlayRecord, OverlayState, OverlayUpper};
+    use pvisor_overlay_core::apply::{OverlayRecord, OverlayState, OverlayUpper, apply_overlay};
     for frozen in [false, true] {
         for restore in [false, true] {
             let temp = tempfile::tempdir().unwrap();
@@ -1591,7 +1611,7 @@ fn virtiofs_content_open_preserves_target_preimage_across_restore_and_composed_l
 
 #[test]
 fn overlay_stage_retains_lower_and_restores_open_handles_and_future_alias_copy_up() {
-    use crate::devices::virtio::{fs::OverlayConfig, DeviceSnapshotState};
+    use crate::devices::virtio::{DeviceSnapshotState, fs::OverlayConfig};
     use pvisor::environment_snapshot::copy_owned_tree;
     use std::{os::unix::fs::MetadataExt, path::Path};
     let temp = tempfile::tempdir().unwrap();
@@ -1692,17 +1712,23 @@ fn overlay_stage_retains_lower_and_restores_open_handles_and_future_alias_copy_u
         base.to_str().unwrap().into();
     let mut writable_base: crate::devices::virtio::fs::snapshot::ServerSnapshot =
         serde_json::from_value(writable_base).unwrap();
-    assert!(writable_base
-        .rebind_stage(&copies, std::slice::from_ref(&base))
-        .is_err());
+    assert!(
+        writable_base
+            .rebind_stage(&copies, std::slice::from_ref(&base))
+            .is_err()
+    );
 
     assert!(server.rebind_owned_layers(&copies).is_err());
-    assert!(server
-        .rebind_stage(&copies, &[copied.join("upper")])
-        .is_err());
-    assert!(server
-        .rebind_stage(&copies[..1], std::slice::from_ref(&base))
-        .is_err());
+    assert!(
+        server
+            .rebind_stage(&copies, &[copied.join("upper")])
+            .is_err()
+    );
+    assert!(
+        server
+            .rebind_stage(&copies[..1], std::slice::from_ref(&base))
+            .is_err()
+    );
     assert_eq!(serde_json::to_vec(server).unwrap(), pristine);
     server
         .rebind_stage(&copies, std::slice::from_ref(&base))

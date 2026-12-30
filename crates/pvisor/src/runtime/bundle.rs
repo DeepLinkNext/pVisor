@@ -1,12 +1,13 @@
-//! Durable, versioned summary of one pVisor Run.
+//! Durable, versioned summary of one Session execution.
 
 use crate::runtime::{
-    ChangeEntry, OverlayState, RunLineage, RunRecord, overlay_changes, overlay_status,
+    ChangeEntry, ExecutionRecord, OverlayState, SessionLineage, overlay_changes, overlay_status,
 };
-use crate::{AgentCtlSnapshot, unix_now_ms};
+use crate::unix_now_ms;
 use pvisor_core::{
-    ArtifactRef, CapabilityDimension, ExecutorIdentity, ExecutorObservations, ExecutorPlan,
-    IsolationKind, ProcessOutput, ResourceLimits, RunFailure, RunResult, RunState,
+    ArtifactRef, CapabilityDimension, ExecutionFailure, ExecutionResult, ExecutionState,
+    ExecutorIdentity, ExecutorObservations, ExecutorPlan, IsolationKind, ProcessOutput,
+    ResourceLimits,
 };
 use pvisor_journal::api::{DurableFiles, Persistence};
 use pvisor_overlaynet::api::{InterceptionProfile, InterceptionSnapshot};
@@ -15,20 +16,21 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-pub const RUN_BUNDLE_SCHEMA_VERSION: u32 = 6;
-const LEGACY_RUN_BUNDLE_SCHEMA_VERSION: u32 = 4;
-pub const RUN_BUNDLE_FILENAME: &str = "run-bundle.json";
+pub const EXECUTION_BUNDLE_SCHEMA_VERSION: u32 = 6;
+const LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION: u32 = 4;
+pub const EXECUTION_BUNDLE_FILENAME: &str = "run-bundle.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunBundle {
+pub struct ExecutionBundle {
     pub schema_version: u32,
     pub generated_at_unix_ms: u64,
     /// Launch-time project authority; immutable once the completion receipt commits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_apply_scope: Option<super::session_service::ProjectApplyScope>,
-    pub run: BundleRun,
+    #[serde(rename = "run")]
+    pub execution: BundleExecution,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lineage: Option<RunLineage>,
+    pub lineage: Option<SessionLineage>,
     /// Sole authoritative evidence: emitted by the executor at teardown.
     pub executor_observations: ExecutorObservations,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,38 +43,41 @@ pub struct RunBundle {
     pub environment: crate::runtime::EnvironmentProjection,
     #[serde(default)]
     pub resources: ResourceSummary,
-    pub agentctl: AgentCtlSnapshot,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub orchestration: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<pvisor_core::operation::Operation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_observation: Option<pvisor_core::operation::OperationObservation>,
+    #[serde(rename = "run_observation")]
+    pub execution_observation: Option<pvisor_core::operation::OperationObservation>,
     #[serde(default)]
     pub artifacts: Vec<BundleArtifact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BundleRun {
-    pub run_id: String,
+pub struct BundleExecution {
+    #[serde(rename = "run_id")]
+    pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_run_id: Option<String>,
+    #[serde(rename = "parent_run_id")]
+    pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     pub execution_id: String,
-    pub session_id: String,
+    #[serde(rename = "session_id")]
+    pub owner_session_id: String,
     pub agent: String,
     pub command: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<ExecutorIdentity>,
-    pub state: RunState,
+    pub state: ExecutionState,
     pub started_at_unix_ms: u64,
     pub finished_at_unix_ms: u64,
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<RunFailure>,
+    pub failure: Option<ExecutionFailure>,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]
@@ -158,24 +163,22 @@ pub struct BundleArtifact {
     pub path: PathBuf,
 }
 
-impl RunBundle {
+impl ExecutionBundle {
     pub fn capture(
-        record: &RunRecord,
-        result: &RunResult,
-        agentctl: AgentCtlSnapshot,
+        record: &ExecutionRecord,
+        result: &ExecutionResult,
         safe_profile_requested: bool,
     ) -> anyhow::Result<Self> {
         Self::capture_with_filesystem(
             record,
             result,
-            agentctl,
             safe_profile_requested,
             Self::filesystem_summary(record)?,
         )
     }
 
     pub(super) fn filesystem_summary(
-        record: &RunRecord,
+        record: &ExecutionRecord,
     ) -> anyhow::Result<Option<FilesystemSummary>> {
         record
             .overlay
@@ -205,12 +208,19 @@ impl RunBundle {
     }
 
     pub(super) fn capture_with_filesystem(
-        record: &RunRecord,
-        result: &RunResult,
-        agentctl: AgentCtlSnapshot,
+        record: &ExecutionRecord,
+        result: &ExecutionResult,
         safe_profile_requested: bool,
         filesystem: Option<FilesystemSummary>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            record.session_id == result.session_id.as_str()
+                && record
+                    .execution_id
+                    .as_deref()
+                    .is_none_or(|id| id == result.execution_id.as_str()),
+            "Execution result identity mismatch"
+        );
         let filesystem_changes_staged = filesystem
             .as_ref()
             .is_some_and(|fs| fs.state == OverlayState::Staged);
@@ -304,20 +314,20 @@ impl RunBundle {
 
         Ok(Self {
             schema_version: if record.completion_protocol.is_some() {
-                RUN_BUNDLE_SCHEMA_VERSION
+                EXECUTION_BUNDLE_SCHEMA_VERSION
             } else {
-                LEGACY_RUN_BUNDLE_SCHEMA_VERSION
+                LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION
             },
             generated_at_unix_ms: unix_now_ms(),
             project_apply_scope: record.project_apply_scope.clone(),
             executor_observations: result.executor_observations.clone(),
             executor_plan: record.executor_plan.clone(),
-            run: BundleRun {
-                run_id: record.run_id.clone(),
-                parent_run_id: record.parent_run_id.clone(),
+            execution: BundleExecution {
+                session_id: record.session_id.clone(),
+                parent_session_id: record.parent_session_id.clone(),
                 task_id: record.task_id.clone(),
                 execution_id: result.execution_id.as_str().to_string(),
-                session_id: record.session_id.clone(),
+                owner_session_id: record.owner_session_id.clone(),
                 agent: record.agent.clone(),
                 command: record.command.clone(),
                 executor: record.executor.clone(),
@@ -357,10 +367,9 @@ impl RunBundle {
             },
             environment: environment_summary(record),
             resources,
-            agentctl,
             orchestration: record.orchestration.clone(),
             operation: record.operation.clone(),
-            run_observation: record
+            execution_observation: record
                 .operation
                 .as_ref()
                 .map(|plan| {
@@ -377,20 +386,20 @@ impl RunBundle {
     }
 
     pub fn path(stage_dir: &Path) -> PathBuf {
-        stage_dir.join(RUN_BUNDLE_FILENAME)
+        stage_dir.join(EXECUTION_BUNDLE_FILENAME)
     }
 
     pub fn write(&self, stage_dir: &Path) -> anyhow::Result<PathBuf> {
         self.validate()?;
         let path = Self::path(stage_dir);
-        super::completion::write_file(&path, self, &self.run.run_id, "run_bundle")?;
+        super::completion::write_file(&path, self, &self.execution.session_id, "run_bundle")?;
         Ok(path)
     }
 
     pub(super) fn write_result(
         mut self,
         stage: &Path,
-        result: &mut RunResult,
+        result: &mut ExecutionResult,
     ) -> anyhow::Result<()> {
         match self.write(stage) {
             Err(error) if error.is::<super::completion::SizeLimit>() => {}
@@ -398,7 +407,7 @@ impl RunBundle {
         }
 
         // Only a pre-publication size rejection permits changing the representation.
-        let output = &mut self.run.output;
+        let output = &mut self.execution.output;
         for (name, stream, truncated) in [
             ("stdout", &mut output.stdout, &mut output.stdout_truncated),
             ("stderr", &mut output.stderr, &mut output.stderr_truncated),
@@ -408,13 +417,13 @@ impl RunBundle {
             };
             let digest = blake3::hash(text.as_bytes()).to_hex();
             let uri = format!("captured-{name}-{digest}.txt");
-            crate::util::write_run_bytes(
+            crate::util::write_session_bytes(
                 &stage.join(&uri),
                 text.as_bytes(),
-                &self.run.run_id,
+                &self.execution.session_id,
                 name,
             )?;
-            self.run.result_artifacts.push(ArtifactRef {
+            self.execution.result_artifacts.push(ArtifactRef {
                 name: name.into(),
                 uri,
                 media_type: Some("text/plain; charset=utf-8".into()),
@@ -423,16 +432,16 @@ impl RunBundle {
             *stream = None;
             *truncated = true;
         }
-        if self.run.result_artifacts.len() == result.artifacts.len() {
+        if self.execution.result_artifacts.len() == result.artifacts.len() {
             return Err(super::completion::SizeLimit.into());
         }
-        self.run.warnings.push(
+        self.execution.warnings.push(
             "captured output stored in stage artifacts because the encoded Bundle exceeded its size limit".into(),
         );
         self.write(stage)?;
-        result.output = self.run.output;
-        result.artifacts = self.run.result_artifacts;
-        result.warnings = self.run.warnings;
+        result.output = self.execution.output;
+        result.artifacts = self.execution.result_artifacts;
+        result.warnings = self.execution.warnings;
         Ok(())
     }
 
@@ -441,16 +450,16 @@ impl RunBundle {
         let bytes = super::completion::read_file(&path)?;
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
         anyhow::ensure!(
-            value["schema_version"] == RUN_BUNDLE_SCHEMA_VERSION
-                || value["schema_version"] == LEGACY_RUN_BUNDLE_SCHEMA_VERSION,
+            value["schema_version"] == EXECUTION_BUNDLE_SCHEMA_VERSION
+                || value["schema_version"] == LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION,
             "unsupported Run Bundle schema {}; expected {} or {}",
             value["schema_version"],
-            RUN_BUNDLE_SCHEMA_VERSION,
-            LEGACY_RUN_BUNDLE_SCHEMA_VERSION
+            EXECUTION_BUNDLE_SCHEMA_VERSION,
+            LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION
         );
-        let record_path = stage_dir.join(super::registry::RUN_META_FILENAME);
-        if value["schema_version"] == RUN_BUNDLE_SCHEMA_VERSION || record_path.try_exists()? {
-            let record: RunRecord =
+        let record_path = stage_dir.join(super::registry::EXECUTION_RECORD_FILENAME);
+        if value["schema_version"] == EXECUTION_BUNDLE_SCHEMA_VERSION || record_path.try_exists()? {
+            let record: ExecutionRecord =
                 serde_json::from_slice(&super::completion::read_file(&record_path)?)?;
             record.validate_schema()?;
             let scope = value
@@ -463,7 +472,7 @@ impl RunBundle {
                 record.project_apply_scope == scope,
                 "project apply scope contradicts Run Bundle"
             );
-            if value["schema_version"] == RUN_BUNDLE_SCHEMA_VERSION {
+            if value["schema_version"] == EXECUTION_BUNDLE_SCHEMA_VERSION {
                 anyhow::ensure!(
                     record.completion_protocol == Some(super::completion::VERSION),
                     "EXECUTION_UNKNOWN: protocol-aware Bundle requires an Execution completion binding"
@@ -487,15 +496,13 @@ impl RunBundle {
         anyhow::ensure!(
             matches!(
                 self.schema_version,
-                RUN_BUNDLE_SCHEMA_VERSION | LEGACY_RUN_BUNDLE_SCHEMA_VERSION
+                EXECUTION_BUNDLE_SCHEMA_VERSION | LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION
             ),
             "unsupported Run Bundle schema"
         );
         anyhow::ensure!(
-            !self.run.run_id.trim().is_empty()
-                && !self.run.execution_id.trim().is_empty()
-                && self.agentctl.run_id == self.run.run_id
-                && self.agentctl.execution_id == self.run.execution_id,
+            !self.execution.session_id.trim().is_empty()
+                && !self.execution.execution_id.trim().is_empty(),
             "Run Bundle identity mismatch"
         );
         // Unix timestamps are adjustable wall-clock samples, not monotonic
@@ -520,7 +527,7 @@ impl RunBundle {
                     .is_some_and(|filesystem| filesystem.state == OverlayState::Staged)
                 && self.safety.host_process
                     == self
-                        .run
+                        .execution
                         .executor
                         .as_ref()
                         .is_none_or(|executor| executor.isolation == IsolationKind::HostProcess),
@@ -539,7 +546,7 @@ impl RunBundle {
     }
 }
 
-fn resource_summary(record: &RunRecord, result: &RunResult) -> ResourceSummary {
+fn resource_summary(record: &ExecutionRecord, result: &ExecutionResult) -> ResourceSummary {
     let isolation = record.executor.as_ref().map(|executor| executor.isolation);
     let mut effective = record.resource_limits.clone();
     let mut mechanisms = Vec::new();
@@ -661,15 +668,11 @@ fn effective_native_limits(_requested: &ResourceLimits) -> ResourceLimits {
     ResourceLimits::default()
 }
 
-fn environment_summary(record: &RunRecord) -> crate::runtime::EnvironmentProjection {
+fn environment_summary(record: &ExecutionRecord) -> crate::runtime::EnvironmentProjection {
     let mut summary = record.environment.clone();
     summary.runtime_injected_keys.extend(
         [
             "PVISOR_AGENT",
-            "PVISOR_AGENTCTL_ENDPOINT",
-            "PVISOR_AGENTCTL_TOKEN",
-            "PVISOR_AGENTCTL_TRANSPORT",
-            "PVISOR_AGENTCTL_VERSION",
             "PVISOR_ROLE",
             "PVISOR_RUNTIME",
             "PVISOR_STORAGE",
@@ -687,7 +690,7 @@ fn environment_summary(record: &RunRecord) -> crate::runtime::EnvironmentProject
 mod tests {
     use super::*;
     use crate::runtime::{OverlayRecord, OverlayUpper};
-    use pvisor_core::{CapabilityEnforcementEvidence, ExecutionId, NetworkCapability, RunId};
+    use pvisor_core::{CapabilityEnforcementEvidence, ExecutionId, NetworkCapability, SessionId};
     use pvisor_overlaynet::api::InterceptionCoverage;
     use std::os::unix::fs::PermissionsExt;
 
@@ -699,22 +702,26 @@ mod tests {
     #[test]
     fn bundle_without_executor_observations_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join(RUN_BUNDLE_FILENAME), V1_MINIMAL_FIXTURE).unwrap();
-        assert!(RunBundle::read(temp.path()).is_err());
+        fs::write(
+            temp.path().join(EXECUTION_BUNDLE_FILENAME),
+            V1_MINIMAL_FIXTURE,
+        )
+        .unwrap();
+        assert!(ExecutionBundle::read(temp.path()).is_err());
     }
 
     #[test]
     fn unsupported_bundle_schema_is_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let mut fixture: serde_json::Value = serde_json::from_slice(V1_MINIMAL_FIXTURE).unwrap();
-        fixture["schema_version"] = serde_json::json!(LEGACY_RUN_BUNDLE_SCHEMA_VERSION - 1);
+        fixture["schema_version"] = serde_json::json!(LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION - 1);
         fs::write(
-            temp.path().join(RUN_BUNDLE_FILENAME),
+            temp.path().join(EXECUTION_BUNDLE_FILENAME),
             serde_json::to_vec_pretty(&fixture).unwrap(),
         )
         .unwrap();
 
-        let error = RunBundle::read(temp.path()).unwrap_err();
+        let error = ExecutionBundle::read(temp.path()).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -728,21 +735,21 @@ mod tests {
         let upper = temp.path().join("upper");
         fs::create_dir(&upper).unwrap();
         fs::write(upper.join("changed.txt"), b"changed").unwrap();
-        let mut record = RunRecord {
+        let mut record = ExecutionRecord {
             execution_id: None,
             schema_version: 1,
             completion_protocol: None,
             live_control: None,
-            run_id: "run-1".into(),
-            parent_run_id: Some("session-1".into()),
-            task_id: Some("task-1".into()),
             session_id: "run-1".into(),
+            parent_session_id: Some("session-1".into()),
+            task_id: Some("task-1".into()),
+            owner_session_id: "run-1".into(),
             agent: "codex".into(),
             pid: 1,
             command: vec!["codex".into()],
             executor: None,
             executor_plan: None,
-            state: crate::RunRecordState::Completed,
+            state: crate::ExecutionRecordState::Completed,
             started_at_unix_ms: 10,
             finished_at_unix_ms: Some(20),
             storage: temp.path().to_path_buf(),
@@ -783,11 +790,11 @@ mod tests {
             )]),
             operation: None,
         };
-        let mut result = RunResult {
+        let mut result = ExecutionResult {
             executor_observations: Default::default(),
-            run_id: RunId::new("run-1"),
+            session_id: SessionId::new("run-1"),
             execution_id: ExecutionId::new("execution-1"),
-            state: RunState::Completed,
+            state: ExecutionState::Completed,
             started_at_unix_ms: 10,
             finished_at_unix_ms: 20,
             exit_code: Some(0),
@@ -800,17 +807,26 @@ mod tests {
             event_stream_ref: None,
             warnings: vec![],
         };
-        let agentctl = AgentCtlSnapshot {
-            run_id: "run-1".into(),
-            execution_id: "execution-1".into(),
-            directive: crate::AgentDirective::Continue,
-            clients: vec![],
-        };
-        let bundle = RunBundle::capture(&record, &result, agentctl.clone(), true).unwrap();
-        assert_eq!(bundle.schema_version, LEGACY_RUN_BUNDLE_SCHEMA_VERSION);
+        let bundle = ExecutionBundle::capture(&record, &result, true).unwrap();
+        assert_eq!(
+            bundle.schema_version,
+            LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION
+        );
         let path = bundle.write(temp.path()).unwrap();
-        assert_eq!(RunBundle::read(temp.path()).unwrap().run.run_id, "run-1");
+        assert_eq!(
+            ExecutionBundle::read(temp.path())
+                .unwrap()
+                .execution
+                .session_id,
+            "run-1"
+        );
         let valid = serde_json::to_value(&bundle).unwrap();
+        assert!(valid.get("agentctl").is_none());
+        let mut bound = record.clone();
+        bound.execution_id = Some(result.execution_id.to_string());
+        let mut other = result.clone();
+        other.execution_id = pvisor_core::ExecutionId::new("other-execution");
+        assert!(ExecutionBundle::capture(&bound, &other, true).is_err());
         let duplicate = serde_json::to_string(&valid).unwrap().replace(
             &format!("\"schema_version\":{}", bundle.schema_version),
             &format!(
@@ -820,7 +836,7 @@ mod tests {
         );
         fs::write(&path, duplicate).unwrap();
         assert!(
-            RunBundle::read(temp.path())
+            ExecutionBundle::read(temp.path())
                 .unwrap_err()
                 .to_string()
                 .contains("duplicate field")
@@ -837,35 +853,34 @@ mod tests {
                 "filesystem_changes_staged",
                 serde_json::json!(false),
             ),
-            (
-                "agentctl",
-                "execution_id",
-                serde_json::json!("other-execution"),
-            ),
+            ("run", "execution_id", serde_json::json!("")),
         ] {
             let mut invalid = valid.clone();
             invalid[section][field] = replacement;
             fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
             assert!(
-                RunBundle::read(temp.path()).is_err(),
+                ExecutionBundle::read(temp.path()).is_err(),
                 "accepted {section}.{field}"
             );
-            let invalid: RunBundle = serde_json::from_value(invalid).unwrap();
+            let invalid: ExecutionBundle = serde_json::from_value(invalid).unwrap();
             assert!(invalid.write(temp.path()).is_err());
         }
         let mut clock_adjusted_result = result.clone();
         clock_adjusted_result.finished_at_unix_ms = result.started_at_unix_ms - 1;
         let clock_adjusted =
-            RunBundle::capture(&record, &clock_adjusted_result, agentctl.clone(), true).unwrap();
-        assert_eq!(clock_adjusted.run.duration_ms, 0);
+            ExecutionBundle::capture(&record, &clock_adjusted_result, true).unwrap();
+        assert_eq!(clock_adjusted.execution.duration_ms, 0);
         clock_adjusted.write(temp.path()).unwrap();
-        let restored = RunBundle::read(temp.path()).unwrap();
-        assert_eq!(restored.run.started_at_unix_ms, result.started_at_unix_ms);
+        let restored = ExecutionBundle::read(temp.path()).unwrap();
         assert_eq!(
-            restored.run.finished_at_unix_ms,
+            restored.execution.started_at_unix_ms,
+            result.started_at_unix_ms
+        );
+        assert_eq!(
+            restored.execution.finished_at_unix_ms,
             clock_adjusted_result.finished_at_unix_ms
         );
-        assert_eq!(restored.run.duration_ms, 0);
+        assert_eq!(restored.execution.duration_ms, 0);
         bundle.write(temp.path()).unwrap();
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
@@ -873,8 +888,11 @@ mod tests {
         );
         assert_eq!(bundle.filesystem.unwrap().changed_files, 1);
         assert!(!bundle.safety.network_non_bypassable);
-        assert_eq!(bundle.run.parent_run_id.as_deref(), Some("session-1"));
-        assert_eq!(bundle.run.task_id.as_deref(), Some("task-1"));
+        assert_eq!(
+            bundle.execution.parent_session_id.as_deref(),
+            Some("session-1")
+        );
+        assert_eq!(bundle.execution.task_id.as_deref(), Some("task-1"));
         assert_eq!(
             bundle.orchestration["pvisor.orchestration.session_id"],
             "session-1"
@@ -884,7 +902,7 @@ mod tests {
                 .environment
                 .runtime_injected_keys
                 .iter()
-                .any(|key| key == "PVISOR_AGENTCTL_VERSION")
+                .all(|key| !key.starts_with("PVISOR_AGENTCTL_"))
         );
 
         result.executor_observations = Default::default();
@@ -894,7 +912,7 @@ mod tests {
             isolation: IsolationKind::VirtualMachine,
         });
         record.network_interception = Some(InterceptionProfile::explicit_proxy());
-        let cooperative_vm = RunBundle::capture(&record, &result, agentctl.clone(), true).unwrap();
+        let cooperative_vm = ExecutionBundle::capture(&record, &result, true).unwrap();
         assert!(!cooperative_vm.safety.network_non_bypassable);
         record.network_interception = Some(InterceptionProfile::vm_smoltcp());
         record.executor_plan = Some(ExecutorPlan {
@@ -913,7 +931,7 @@ mod tests {
         assert!(registry_json.get("operation").is_none());
         assert!(registry_json["executor"].get("capability_plan").is_none());
 
-        let label_only_vm = RunBundle::capture(&record, &result, agentctl.clone(), true).unwrap();
+        let label_only_vm = ExecutionBundle::capture(&record, &result, true).unwrap();
         assert!(!label_only_vm.safety.filesystem_non_bypassable);
         assert!(!label_only_vm.safety.network_non_bypassable);
         result.executor_observations.enforcement = CapabilityEnforcementEvidence::default()
@@ -923,13 +941,12 @@ mod tests {
                 "test-vm-write-boundary",
             )
             .enforced(CapabilityDimension::Network, "test-vm-network-boundary");
-        let intercepted_vm = RunBundle::capture(&record, &result, agentctl.clone(), true).unwrap();
+        let intercepted_vm = ExecutionBundle::capture(&record, &result, true).unwrap();
         assert!(intercepted_vm.safety.filesystem_non_bypassable);
         assert!(intercepted_vm.safety.network_non_bypassable);
         let mut vm_without_stage = record.clone();
         vm_without_stage.overlay = None;
-        let vm_without_stage =
-            RunBundle::capture(&vm_without_stage, &result, agentctl.clone(), true).unwrap();
+        let vm_without_stage = ExecutionBundle::capture(&vm_without_stage, &result, true).unwrap();
         assert!(vm_without_stage.safety.filesystem_non_bypassable);
 
         result.executor_observations = Default::default();
@@ -939,8 +956,7 @@ mod tests {
             isolation: IsolationKind::RootlessProcess,
         });
         record.network = serde_json::to_value(NetworkCapability::Deny).unwrap();
-        let label_only_rootless =
-            RunBundle::capture(&record, &result, agentctl.clone(), true).unwrap();
+        let label_only_rootless = ExecutionBundle::capture(&record, &result, true).unwrap();
         assert!(!label_only_rootless.safety.filesystem_non_bypassable);
         assert!(!label_only_rootless.safety.network_non_bypassable);
         result.executor_observations.enforcement = CapabilityEnforcementEvidence::default()
@@ -956,7 +972,7 @@ mod tests {
                 CapabilityDimension::Network,
                 "test-rootless-network-boundary",
             );
-        let denied = RunBundle::capture(&record, &result, agentctl.clone(), true).unwrap();
+        let denied = ExecutionBundle::capture(&record, &result, true).unwrap();
         assert!(denied.safety.filesystem_non_bypassable);
         assert!(denied.safety.network_non_bypassable);
         assert!(
@@ -983,7 +999,7 @@ mod tests {
                 "test-seatbelt-network-boundary",
             );
         result.warnings.push("sandbox_setup_failed".into());
-        let seatbelt = RunBundle::capture(&record, &result, agentctl, true).unwrap();
+        let seatbelt = ExecutionBundle::capture(&record, &result, true).unwrap();
         assert!(!seatbelt.safety.filesystem_non_bypassable);
         assert!(!seatbelt.safety.filesystem_read_non_bypassable);
         assert!(seatbelt.safety.filesystem_write_non_bypassable);

@@ -24,53 +24,6 @@ fn hidden_owner_mode_requires_private_inherited_socketpair() {
 }
 
 #[test]
-fn removed_ctrl_is_not_a_builtin() {
-    let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .arg("--help")
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("  ctrl "));
-    let root = tempfile::tempdir().unwrap();
-    let tools = root.path().join("tools");
-    std::fs::create_dir(&tools).unwrap();
-    let marker = root.path().join("accidental-agent");
-    let ctrl = tools.join("ctrl");
-    std::fs::write(
-        &ctrl,
-        format!("#!/bin/sh\nprintf invoked > '{}'\n", marker.display()),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&ctrl, std::fs::Permissions::from_mode(0o755)).unwrap();
-    for args in [
-        vec!["ctrl", "--socket", "/retired.sock", "status"],
-        vec!["ctrl", "--help"],
-        vec!["help", "ctrl"],
-    ] {
-        let rejected = command(root.path())
-            .env("PATH", &tools)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(!rejected.status.success());
-        assert!(
-            String::from_utf8_lossy(&rejected.stderr).contains("`pvisor ctrl` has been retired"),
-            "{}",
-            String::from_utf8_lossy(&rejected.stderr)
-        );
-        assert!(
-            !marker.exists(),
-            "retired ctrl must not be normalized to an Agent execution"
-        );
-        assert!(
-            !root.path().join("runs").exists(),
-            "retired ctrl must not admit a Session"
-        );
-    }
-}
-
-#[test]
 fn stdin_and_large_output_use_descriptors_and_preserve_exit_code() {
     let root = tempfile::tempdir().unwrap();
     let mut child = command(root.path())
@@ -256,7 +209,7 @@ fn recorded_owner_routes_live_commands_and_legacy_records_stay_disk_only() {
         .map(|entry| entry.path())
         .find(|path| path.join("run.json").exists())
         .unwrap();
-    let record = pvisor::RunRecord::read(&stage).unwrap();
+    let record = pvisor::ExecutionRecord::read(&stage).unwrap();
     let endpoint = record.live_control.as_ref().unwrap();
     assert_eq!(endpoint.pid, owner);
     assert_ne!(endpoint.pid, running.0.id());
@@ -266,7 +219,7 @@ fn recorded_owner_routes_live_commands_and_legacy_records_stay_disk_only() {
     });
     assert!(
         endpoint.path.ends_with(
-            std::path::Path::new(&record.run_id)
+            std::path::Path::new(&record.session_id)
                 .join(record.execution_id.as_ref().unwrap())
                 .join("control.sock")
         )
@@ -361,7 +314,7 @@ fn recorded_owner_routes_live_commands_and_legacy_records_stay_disk_only() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        pvisor::RunRecord::read(&stage)
+        pvisor::ExecutionRecord::read(&stage)
             .unwrap()
             .live_control
             .is_none()

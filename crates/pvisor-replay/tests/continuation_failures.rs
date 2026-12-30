@@ -72,7 +72,7 @@ PY
             max_steps: Some(2),
             mode: ReplayMode::ReplayAndContinue,
             allow_stale_observations: false,
-            run_id: Some("audit".into()),
+            playback_id: Some("audit".into()),
             disable_thinking: false,
             boundary_user_prompt: Some("audit continuation".into()),
         };

@@ -37,7 +37,7 @@ credential and requires it before model dispatch. Missing/foreign tokens receive
 401. Gateway consumes that credential before forwarding and resolves the supplier
 key from its frozen routes. This scopes access to the token holder; it does not
 isolate an unsandboxed process from other processes running as the same host UID.
-Embedded users can supply `InProcessRuntime.client_token` and `run_id` explicitly.
+Embedded users can supply `InProcessRuntime.client_token` and `root_session_id` explicitly.
 HTTP upstreams use a ten-minute read-inactivity timeout rather than a ten-minute
 total-stream deadline, so active long streams can continue.
 Shutdown allows one second for existing cancellation responses, then closes

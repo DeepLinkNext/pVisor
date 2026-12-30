@@ -3,7 +3,7 @@ use anyhow::Context;
 use clap::Args;
 use pvisor::host_transport::{InstanceCommand, LiveControlRecord};
 use pvisor_core::host_protocol::{
-    AGENTCTL_HOST_VERSION, AgentCtlHostRequest, AgentCtlTarget, HostVmCommand,
+    HostVmCommand, SESSION_CONTROL_VERSION, SessionControlRequest, SessionTarget,
 };
 use std::path::{Path, PathBuf};
 
@@ -57,17 +57,17 @@ enum Endpoint {
 #[derive(Debug)]
 pub(crate) struct VmRequest {
     endpoint: Endpoint,
-    target: AgentCtlTarget,
+    target: SessionTarget,
     pub(crate) command: HostVmCommand,
 }
 
 impl VmRequest {
-    pub(crate) fn target(&self) -> anyhow::Result<AgentCtlTarget> {
+    pub(crate) fn target(&self) -> anyhow::Result<SessionTarget> {
         self.target.validate()?;
         Ok(self.target.clone())
     }
 
-    pub(crate) fn validate_target(&self, target: Option<&AgentCtlTarget>) -> anyhow::Result<()> {
+    pub(crate) fn validate_target(&self, target: Option<&SessionTarget>) -> anyhow::Result<()> {
         pvisor::host_transport::validate_host_target(
             target,
             &self.target.session_id,
@@ -107,8 +107,8 @@ impl VmRequest {
             Endpoint::Debug(socket) => {
                 let response = rt.block_on(pvisor::host_vm_exchange(
                     socket,
-                    &AgentCtlHostRequest {
-                        version: AGENTCTL_HOST_VERSION,
+                    &SessionControlRequest {
+                        version: SESSION_CONTROL_VERSION,
                         request_id: uuid::Uuid::new_v4().to_string(),
                         target: Some(self.target.clone()),
                         command: self.command.clone(),
@@ -127,7 +127,7 @@ fn print_result(result: &impl serde::Serialize) -> anyhow::Result<i32> {
 
 pub(crate) fn resume_record(
     rt: &tokio::runtime::Runtime,
-    record: &pvisor::RunRecord,
+    record: &pvisor::ExecutionRecord,
     check_cancelled: &(dyn Fn() -> anyhow::Result<()> + Send + Sync),
 ) -> anyhow::Result<i32> {
     request_for_record(HostVmCommand::Resume, record)?.execute(rt, check_cancelled)
@@ -160,7 +160,7 @@ impl VmOptions {
         );
         Ok(Some(VmRequest {
             endpoint: Endpoint::Debug(socket.clone()),
-            target: AgentCtlTarget {
+            target: SessionTarget {
                 session_id: session_id.clone(),
                 execution_id: Some(execution_id.clone()),
                 generation: None,
@@ -181,7 +181,7 @@ fn recorded_vm(
 
 fn request_for_record(
     command: HostVmCommand,
-    record: &pvisor::RunRecord,
+    record: &pvisor::ExecutionRecord,
 ) -> anyhow::Result<VmRequest> {
     let endpoint = record
         .live_control
@@ -190,8 +190,8 @@ fn request_for_record(
         .context("Session has no valid recorded owner")?;
     Ok(VmRequest {
         endpoint: Endpoint::Recorded(endpoint.clone()),
-        target: AgentCtlTarget {
-            session_id: record.run_id.clone(),
+        target: SessionTarget {
+            session_id: record.session_id.clone(),
             execution_id: Some(
                 record
                     .execution_id
@@ -258,7 +258,7 @@ mod tests {
     use super::*;
     use pvisor::host_transport::{read_host_frame_sync, write_host_frame_sync};
     use pvisor_core::host_protocol::{
-        AgentCtlHostError, AgentCtlHostErrorCode, AgentCtlHostResponse,
+        SessionControlError, SessionControlErrorCode, SessionControlResponse,
     };
     use std::os::unix::{
         fs::{MetadataExt, PermissionsExt},
@@ -309,8 +309,8 @@ mod tests {
         (directory, endpoint, listener)
     }
 
-    fn target() -> AgentCtlTarget {
-        AgentCtlTarget {
+    fn target() -> SessionTarget {
+        SessionTarget {
             session_id: "session-one".into(),
             execution_id: Some("execution-one".into()),
             generation: None,
@@ -346,15 +346,15 @@ mod tests {
             let (_directory, endpoint, listener) = listener();
             let server = std::thread::spawn(move || {
                 let mut stream = accept_request(&listener);
-                let request: AgentCtlHostRequest<InstanceCommand> =
+                let request: SessionControlRequest<InstanceCommand> =
                     read_host_frame_sync(&mut stream).unwrap();
                 request.validate().unwrap();
                 assert_eq!(request.target, Some(target()));
                 assert_eq!(serde_json::to_value(&request.command).unwrap(), expected);
                 write_host_frame_sync(
                     &mut stream,
-                    &AgentCtlHostResponse {
-                        version: AGENTCTL_HOST_VERSION,
+                    &SessionControlResponse {
+                        version: SESSION_CONTROL_VERSION,
                         request_id: request.request_id,
                         result: Ok(serde_json::json!({"status": "fixture", "value": null})),
                     },
@@ -380,18 +380,18 @@ mod tests {
         let (_directory, endpoint, listener) = listener();
         let server = std::thread::spawn(move || {
             let mut stream = accept_request(&listener);
-            let request: AgentCtlHostRequest<HostVmCommand> =
+            let request: SessionControlRequest<HostVmCommand> =
                 read_host_frame_sync(&mut stream).unwrap();
             request.validate().unwrap();
             assert_eq!(request.target, Some(target()));
             assert!(matches!(request.command, HostVmCommand::Pause));
             write_host_frame_sync(
                 &mut stream,
-                &AgentCtlHostResponse::<serde_json::Value> {
-                    version: AGENTCTL_HOST_VERSION,
+                &SessionControlResponse::<serde_json::Value> {
+                    version: SESSION_CONTROL_VERSION,
                     request_id: request.request_id,
-                    result: Err(AgentCtlHostError::new(
-                        AgentCtlHostErrorCode::Unsupported,
+                    result: Err(SessionControlError::new(
+                        SessionControlErrorCode::Unsupported,
                         "not a VM",
                     )),
                 },
@@ -406,10 +406,10 @@ mod tests {
         let error = request.execute(&rt, &|| Ok(())).unwrap_err();
         assert_eq!(
             error
-                .downcast_ref::<AgentCtlHostError>()
+                .downcast_ref::<SessionControlError>()
                 .unwrap_or_else(|| panic!("{error:#}"))
                 .code,
-            AgentCtlHostErrorCode::Unsupported
+            SessionControlErrorCode::Unsupported
         );
         server.join().unwrap();
     }

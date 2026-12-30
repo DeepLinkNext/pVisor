@@ -5,6 +5,44 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+/// One Session identity and its current phase. The adapter retains native
+/// resources, storage leases and the selected generation. A shim task uses
+/// single-process ordering because it cannot cold restart.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionLifecycle<Phase = SessionState> {
+    /// Logical identity, stable across executions of the same Session.
+    #[serde(rename = "run_id")]
+    pub id: String,
+    /// Last confirmed phase under the owner's execution fence.
+    pub state: Phase,
+}
+
+impl<Phase> SessionLifecycle<Phase> {
+    /// Bind the selected identity and observed phase without doing I/O.
+    pub fn new(id: String, state: Phase) -> Self {
+        Self { id, state }
+    }
+}
+
+impl SessionLifecycle {
+    /// Admit one fresh task before binding control endpoints. Rejections have no effect.
+    pub fn start_task(&mut self, id: &crate::SessionId) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.id.is_empty() && self.id == id.as_str() && self.state == SessionState::Created,
+            "task does not match the pending Session"
+        );
+        self.state = SessionState::Starting;
+        Ok(())
+    }
+
+    /// Apply one container observation, preserving the current phase on error.
+    pub fn container(&mut self, change: ContainerTransition) -> anyhow::Result<SessionState> {
+        anyhow::ensure!(!self.id.is_empty(), "missing container Session identity");
+        self.state = self.state.container_transition(change)?;
+        Ok(self.state)
+    }
+}
+
 /// Durable Session phase. A live VM pause is not a durable suspension.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -197,6 +235,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn task_admission_is_bound_to_identity_and_single_use() {
+        let mut session = SessionLifecycle::new("owner".into(), SessionState::Created);
+        assert!(session.start_task(&crate::SessionId::new("other")).is_err());
+        assert_eq!(session.state, SessionState::Created);
+        let id = crate::SessionId::new("owner");
+        session.start_task(&id).unwrap();
+        assert!(session.start_task(&id).is_err());
+        assert_eq!(session.state, SessionState::Starting);
+    }
+
+    #[test]
     fn session_profiles_reject_out_of_order_acknowledgements() {
         use ContainerTransition::*;
         let starting = SessionState::Created.container_transition(Start).unwrap();
@@ -276,7 +325,7 @@ mod tests {
         })
         .unwrap();
         let mut request = NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: "session.example".into(),
             port: Some(443),
@@ -388,7 +437,7 @@ mod tests {
             .unwrap()
         };
         let mut request = NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: "evil.example".into(),
             port: Some(443),

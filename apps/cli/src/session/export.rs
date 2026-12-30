@@ -66,11 +66,15 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
         None,
         super::stage_source::MountHint::Unsupported("export"),
     )?;
+    let target = (&source.record).into();
     let response = SessionService::export(
-        &Default::default(),
+        &pvisor::session_service::ServiceContext {
+            expected_target: Some(&target),
+            ..Default::default()
+        },
         ExportRequest {
             session: SessionSelection {
-                selector: source.path,
+                selector: Some(source.record.stage_dir()),
                 storage: args.storage,
             },
             output: args

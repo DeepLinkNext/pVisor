@@ -31,7 +31,7 @@ See [CLI limits](../reference/cli.md#full-vm-execution-checkpoints).
 Request admission, checkpoint publication and native termination are separate
 commits. Repeating an accepted request ID cannot start a second VM or capture;
 changing bound options is rejected. A timeout does not withdraw the request.
-If resume preparation fails before a `RunHandle` is accepted, the suspended
+If resume preparation fails before an `ExecutionHandle` is accepted, the suspended
 head remains retryable. A missing PID is not a receipt. Check
 [failure semantics](failure-semantics.md) before retrying an interrupted handoff.
 

@@ -1,6 +1,6 @@
 //! Restart decisions, signals and exact-generation lifecycle observations.
 use super::*;
-use crate::RunRecord;
+use crate::ExecutionRecord;
 use crate::runtime::completion::Completion as Receipt;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -273,7 +273,7 @@ impl Store {
 // Bind every Execution before waiting for the first member of a batch.
 enum WaitTarget {
     Image(Box<Instance>),
-    Staged(Box<RunRecord>),
+    Staged(Box<ExecutionRecord>),
 }
 
 impl WaitTarget {
@@ -317,13 +317,13 @@ impl WaitTarget {
     }
 }
 
-fn send_signal(record: &RunRecord, number: i32) -> anyhow::Result<()> {
+fn send_signal(record: &ExecutionRecord, number: i32) -> anyhow::Result<()> {
     let endpoint = record
         .live_control
         .as_ref()
         .context("container has no live signal channel")?;
     let ack = endpoint.exchange(
-        &record.run_id,
+        &record.session_id,
         record
             .execution_id
             .as_deref()
@@ -343,7 +343,7 @@ impl StagedContainer {
         &self,
         grace: Duration,
         requested: Option<&str>,
-    ) -> anyhow::Result<RunRecord> {
+    ) -> anyhow::Result<ExecutionRecord> {
         let signal = GuestSignal::parse_signal(requested.unwrap_or("TERM"))?;
         let record = self.record()?;
         if record.state.is_stopped() {

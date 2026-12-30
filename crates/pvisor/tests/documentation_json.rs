@@ -1,24 +1,24 @@
 //! Real, normalized documentation samples remain readable by the product reader.
-use pvisor::{RUN_BUNDLE_FILENAME, RunBundle};
+use pvisor::{EXECUTION_BUNDLE_FILENAME, ExecutionBundle};
 use serde_json::Value;
 
 fn sample() -> Value {
     serde_json::from_str(include_str!("fixtures/bundles/v4-review.json")).unwrap()
 }
 
-fn read(value: &Value) -> anyhow::Result<RunBundle> {
+fn read(value: &Value) -> anyhow::Result<ExecutionBundle> {
     let directory = tempfile::tempdir()?;
     std::fs::write(
-        directory.path().join(RUN_BUNDLE_FILENAME),
+        directory.path().join(EXECUTION_BUNDLE_FILENAME),
         serde_json::to_vec(value)?,
     )?;
-    RunBundle::read(directory.path())
+    ExecutionBundle::read(directory.path())
 }
 
 #[test]
 fn real_review_sample_is_readable_and_distinguishes_deletion_from_success() {
     let bundle = read(&sample()).expect("documented schema-4 review output");
-    assert_eq!(bundle.run.exit_code, Some(0));
+    assert_eq!(bundle.execution.exit_code, Some(0));
     assert!(bundle.safety.filesystem_read_non_bypassable);
     assert!(bundle.safety.filesystem_write_non_bypassable);
     assert!(bundle.safety.network_non_bypassable);
@@ -45,10 +45,10 @@ fn bundle_timing_roundtrips_without_cross_clock_constraints() {
         let bundle = read(&value).expect("wall-clock samples do not constrain elapsed duration");
         let directory = tempfile::tempdir().unwrap();
         bundle.write(directory.path()).unwrap();
-        let restored = RunBundle::read(directory.path()).unwrap();
-        assert_eq!(restored.run.started_at_unix_ms, started);
-        assert_eq!(restored.run.finished_at_unix_ms, finished);
-        assert_eq!(restored.run.duration_ms, duration);
+        let restored = ExecutionBundle::read(directory.path()).unwrap();
+        assert_eq!(restored.execution.started_at_unix_ms, started);
+        assert_eq!(restored.execution.finished_at_unix_ms, finished);
+        assert_eq!(restored.execution.duration_ms, duration);
     }
     for field in ["started_at_unix_ms", "finished_at_unix_ms", "duration_ms"] {
         let mut value = sample();

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 
-use super::actors::{RunActor, StoryActor, StoryActorDeps};
+use super::actors::{SessionActor, StoryActor, StoryActorDeps};
 use super::apply_queue::ApplyDispatcher;
 use super::egress::persist_story_snapshots;
 use super::prepare::CapturePreparer;
@@ -22,7 +22,7 @@ pub(crate) struct CaptureRuntimeInner {
     preparer: CapturePreparer,
     // Enrichment is synchronous. Never hold this lock over a Journal wait or
     // a cross-story dispatch; the registry cannot become a scheduling cycle.
-    run: Mutex<RunActor>,
+    run: Mutex<SessionActor>,
     shutdown: tokio::sync::Mutex<()>,
     pub(crate) story_deps: StoryActorDeps,
 }
@@ -52,7 +52,7 @@ impl CaptureRuntime {
             preparer: CapturePreparer {
                 storage: Arc::clone(&storage),
             },
-            run: Mutex::new(RunActor::new()),
+            run: Mutex::new(SessionActor::new()),
             shutdown: tokio::sync::Mutex::new(()),
             story_deps: StoryActorDeps::new(sink, storage, journal, index),
         });

@@ -1,6 +1,6 @@
 #![cfg(target_os = "macos")]
 
-use pvisor::RunBundle;
+use pvisor::ExecutionBundle;
 use pvisor_core::IsolationKind;
 use std::fs;
 use std::net::TcpListener;
@@ -144,9 +144,7 @@ fn deny_all_blocks_ip_and_host_unix_sockets_on_macos() {
 denied = (errno.EPERM, errno.EACCES)
 assert os.environ["PVISOR_SANDBOX_FILESYSTEM"] == "seatbelt-write"
 assert os.environ["PVISOR_SANDBOX_NETWORK"] == "deny"
-agentctl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-agentctl.connect(os.environ["PVISOR_AGENTCTL_ENDPOINT"])
-agentctl.close()
+assert not any(k.startswith("PVISOR_AGENTCTL_") for k in os.environ)
 
 try:
     inet = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -180,10 +178,10 @@ raise SystemExit(0 if inet_code in denied and loopback_code == 0 and host_code i
     );
 
     let run = only_run(&run_home);
-    let bundle = RunBundle::read(&run).unwrap();
+    let bundle = ExecutionBundle::read(&run).unwrap();
     assert_eq!(
         bundle
-            .run
+            .execution
             .executor
             .as_ref()
             .map(|executor| executor.isolation),

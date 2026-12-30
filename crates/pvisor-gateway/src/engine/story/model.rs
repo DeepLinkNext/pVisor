@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::ids::{CallId, RunId, StoryId, TurnId};
+use super::ids::{CallId, RootSessionId, StoryId, TurnId};
 use crate::protocol::ProtocolKind;
 
 /// Link from a subagent story back to the spawn point in a parent story.
@@ -30,7 +30,7 @@ pub enum StoryLinkRelation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Story {
     pub story_id: StoryId,
-    pub run_id: Option<RunId>,
+    pub root_session_id: Option<RootSessionId>,
     pub agent_id: String,
     pub parent: Option<StoryLink>,
     pub turns: Vec<Turn>,

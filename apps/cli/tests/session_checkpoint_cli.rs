@@ -14,7 +14,7 @@ fn invoke(args: &[&str], stage: Option<&Path>) -> Output {
     }
     command.env("PATH", "").output().unwrap()
 }
-fn fixture(root: &Path) -> pvisor::RunRecord {
+fn fixture(root: &Path) -> pvisor::ExecutionRecord {
     let stage = root.join("stage");
     let target = root.join("target");
     std::fs::create_dir_all(stage.join("upper")).unwrap();
@@ -32,7 +32,7 @@ fn fixture(root: &Path) -> pvisor::RunRecord {
     std::fs::write(stage.join("upper/file"), b"staged").unwrap();
     drop(core);
     pvisor_overlay_core::stage::seal(&stage.join("upper"), &journal).unwrap();
-    let record: pvisor::RunRecord = serde_json::from_value(serde_json::json!({
+    let record: pvisor::ExecutionRecord = serde_json::from_value(serde_json::json!({
         "schema_version":1,"run_id":"session-test","session_id":"session-test","agent":"sh",
         "pid":0,"command":["/bin/sh"],"state":"completed", "started_at_unix_ms":1,
         "finished_at_unix_ms":2,"storage":stage,"network":{},"gateway_listen":null,
@@ -98,8 +98,8 @@ fn registered_container_uses_only_confirmed_execution_state() {
     let root = temp.path().canonicalize().unwrap();
     let id = format!("run-{}", uuid::Uuid::new_v4());
     let mut record = fixture(&root);
-    record.run_id = id.clone();
     record.session_id = id.clone();
+    record.owner_session_id = id.clone();
     record.schema_version = 3;
     record.completion_protocol = Some(2);
     record.execution_id = Some("execution-test".into());
@@ -236,8 +236,8 @@ fn status_review_unknown_is_structured_and_preserves_stage_and_apply_fence() {
         String::from_utf8_lossy(&status.stderr)
     );
     assert_eq!(
-        pvisor::RunRecord::read(&stage).unwrap().state,
-        pvisor::RunRecordState::Unknown
+        pvisor::ExecutionRecord::read(&stage).unwrap().state,
+        pvisor::ExecutionRecordState::Unknown
     );
     let apply = invoke(&["apply", "--all"], Some(&stage));
     assert!(!apply.status.success());
@@ -247,7 +247,7 @@ fn status_review_unknown_is_structured_and_preserves_stage_and_apply_fence() {
 }
 
 #[cfg(target_os = "linux")]
-fn managed_fixture(root: &Path) -> pvisor::RunRecord {
+fn managed_fixture(root: &Path) -> pvisor::ExecutionRecord {
     let stage = root.join("stage");
     let target = root.join("target");
     std::fs::create_dir_all(&target).unwrap();
@@ -279,7 +279,7 @@ fn managed_fixture(root: &Path) -> pvisor::RunRecord {
     assert!(stage.join("workspace-launch-policy.json").is_file());
     assert_eq!(std::fs::read(stage.join("upper/file")).unwrap(), b"staged");
     assert!(!target.join("file").exists());
-    pvisor::RunRecord::read(&stage).unwrap()
+    pvisor::ExecutionRecord::read(&stage).unwrap()
 }
 
 fn filesystem_snapshot(
@@ -425,8 +425,8 @@ fn workspace_checkpoint_and_fork_keep_the_registered_parent_identity() {
     let dir = home.join(".pvisor/containers");
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     pvisor::write_private_json(
-        &dir.join(format!("{}.json", record.run_id)),
-        &serde_json::json!({"name":"coding","id":record.run_id,"root":record.stage_dir()}),
+        &dir.join(format!("{}.json", record.session_id)),
+        &serde_json::json!({"name":"coding","id":record.session_id,"root":record.stage_dir()}),
     )
     .unwrap();
     let cli = |args: &[&str]| {
@@ -441,7 +441,7 @@ fn workspace_checkpoint_and_fork_keep_the_registered_parent_identity() {
             .unwrap()
     };
     let saved = parsed(cli(&["checkpoint", "create", "coding", "--json"]));
-    assert_eq!(saved["session_id"], record.run_id);
+    assert_eq!(saved["session_id"], record.session_id);
     assert_eq!(saved["kind"], "workspace");
     let id = saved["checkpoint_id"].as_str().unwrap();
     let conflict = cli(&["fork", "coding", "--name", "coding", "--stage", "../child"]);
@@ -462,13 +462,16 @@ fn workspace_checkpoint_and_fork_keep_the_registered_parent_identity() {
         "/bin/true",
     ]);
     assert!(branch.status.success(), "{branch:?}");
-    let child = pvisor::RunRecord::read(&root.join("child")).unwrap();
-    assert_ne!(child.run_id, record.run_id);
-    assert_eq!(child.lineage.unwrap().parent_run_id, record.run_id);
+    let child = pvisor::ExecutionRecord::read(&root.join("child")).unwrap();
+    assert_ne!(child.session_id, record.session_id);
+    assert_eq!(child.lineage.unwrap().parent_session_id, record.session_id);
     let listed = cli(&["ps", "-a", "--no-trunc", "--format", "{{.ID}} {{.Names}}"]);
     assert!(listed.status.success(), "{listed:?}");
     let rows = String::from_utf8(listed.stdout).unwrap();
-    for (name, id) in [("coding", &record.run_id), ("branch", &child.run_id)] {
+    for (name, id) in [
+        ("coding", &record.session_id),
+        ("branch", &child.session_id),
+    ] {
         assert!(
             rows.lines().any(|line| line == format!("{id} {name}")),
             "{rows}"
@@ -718,7 +721,7 @@ fn workspace_fork_copies_files_and_preimages_and_retains_source_checkpoint() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let child_record = pvisor::RunRecord::read(&child).unwrap();
+    let child_record = pvisor::ExecutionRecord::read(&child).unwrap();
     let child_listen: std::net::SocketAddr = child_record
         .overlaynet_listen
         .as_deref()
@@ -727,7 +730,7 @@ fn workspace_fork_copies_files_and_preimages_and_retains_source_checkpoint() {
         .unwrap();
     assert!(child_listen.ip().is_loopback());
     assert_ne!(child_listen.port(), 0);
-    assert_ne!(child_record.run_id, record.run_id);
+    assert_ne!(child_record.session_id, record.session_id);
     assert_eq!(child_record.lineage.as_ref().unwrap().checkpoint_id, id);
     assert_eq!(std::fs::read(child.join("upper/file")).unwrap(), b"child");
     assert_eq!(std::fs::read(stage.join("upper/file")).unwrap(), b"staged");

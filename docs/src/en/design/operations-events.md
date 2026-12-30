@@ -6,13 +6,13 @@ Operation describes the requested and effective operation; Event describes facts
 
 ## Operation: the object being processed
 
-`OperationKind::RunExecute` currently corresponds to `run.execute`. Inputs are the program, arguments and working directory; policy decisions and Placement describe how it will execute. Operation schema is currently 1.
+`OperationKind::Execute` currently corresponds to `session.execute`. Inputs are the program, arguments and working directory; policy decisions and Placement describe how it will execute. The Operation schema version is 2.
 
 | Field | Meaning |
 | --- | --- |
 | `version` | Operation schema version; unknown versions are rejected |
 | `kind` | Operation kind and inputs |
-| `run_id` | Run identity, consistent with actual execution inputs |
+| `run_id` | Session identity, consistent with actual execution inputs |
 | `context` | Subject, policy, scope and executor resource bindings |
 | `rules` | `OperationDecision` values for file, network, environment and execution dimensions |
 | `placements` | VM/Overlay placements ordered from inner to outer |
@@ -23,9 +23,9 @@ Operations omit environment variable values. Arguments and paths can still conta
 
 ## Rewrites and Placement
 
-Admission selects an executor, applies actual compatibility policies/permission constraints and retains snapshots of original and effective operations. `PVisor::resolve_operation(RunSpec)` returns the effective operation for review before execution.
+Admission selects an executor, applies actual compatibility policies/permission constraints and retains snapshots of original and effective operations. `PVisor::resolve_operation(SessionSpec)` returns the effective operation for review before execution.
 
-Requested has no selected Placement. When publishing facts, pvisor compares requested/effective operations without Placement. It publishes Rewritten only when they differ, preserving before/after. Rewrites must preserve Run identity and operation kind and cannot include Placement changes.
+Requested has no selected Placement. When publishing facts, pvisor compares requested/effective operations without Placement. It publishes Rewritten only when they differ, preserving before/after. Rewrites must preserve Session identity and operation kind and cannot include Placement changes.
 
 Placed then stores the effective operation including its ordered placement list. A host run without VM or Overlay can have an empty list and still publishes Placed. This records selected placement; executor observations determine whether actual controls were installed.
 
@@ -39,7 +39,7 @@ The Event envelope and Journal currently use version 5. Event `data` contains a 
 | Requested | Immutable snapshot of the requested Operation |
 | Rewritten | Before/after snapshots of an actual rewrite of the same operation |
 | Placed | Effective Operation with final placement |
-| Dispatched | Selected backend and Run identity; entry into dispatch |
+| Dispatched | Selected backend and Session identity; entry into dispatch |
 | Completed | Outcome and result provenance |
 | Observation | Domain, name, version and JSON observation payload |
 
@@ -58,9 +58,9 @@ A successful Outcome includes terminal state and exit code. Errors distinguish F
 | Envelope field | Purpose |
 | --- | --- |
 | `id` | Event identity for correlation and deduplication |
-| `trace_id` | Owning execution record; current run streams filter by Run |
+| `trace_id` | Owning execution record; subscriptions filter by Session ID |
 | `producer`, `observed_at_unix_ms` | Producer and observation time |
-| `scope` | Event scope; operation facts use Run/Execution scope |
+| `scope` | Event scope; operation facts use Session/Execution scope |
 | `context`, `operation` | Context/operation identities, not complete payloads |
 | `caused_by` | Event IDs of known prerequisite facts |
 | `level`, `granularity` | Display/filter information |
@@ -75,7 +75,7 @@ After preparing drivers, pvisor commits startup facts before calling the executo
 
 An Execution with retained storage commits its [completion receipt](execution-model.md#execution-completion) before publishing `Completed` and lifecycle terminal events. If terminal-event writing then fails, the result remains valid while event coverage has an audit gap. Subscribers reconcile completion against durable results; a missing event does not establish that a command never ran.
 
-Journal uses one writer and commit receipts, with event deduplication and tail recovery. When commit status is unknown, reconcile effects already performed before deciding whether to retry an external operation. `RunHandle` subscriptions provide committed events for this Run, including Gateway observations in the shared Journal. Live consumers must handle disconnection and lag; read complete history from Journal.
+Journal uses one writer and commit receipts, with event deduplication and tail recovery. When commit status is unknown, reconcile effects already performed before deciding whether to retry an external operation. `ExecutionHandle` subscriptions provide committed events for this Session, including Gateway observations in the shared Journal. Live consumers must handle disconnection and lag; read complete history from Journal.
 
 Disabling file recording still permits an in-memory event stream, but produces no file log for recovery after restart. Structured Event is the fact format; `Event::to_text` is only a human-readable projection.
 

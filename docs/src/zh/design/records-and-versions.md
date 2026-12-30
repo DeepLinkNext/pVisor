@@ -6,12 +6,12 @@ pVisor 的执行身份、事实日志、文件发布和机器快照分别持有�
 
 | 记录或协议 | 回答的问题 | 不能据此推断 |
 | --- | --- | --- |
-| RunSpec / Operation | 请求执行什么，有效策略与放置是什么？ | 控制已经安装、工作负载已经启动 |
+| SessionSpec / Operation | 请求执行什么，有效策略与放置是什么？ | 控制已经安装、工作负载已经启动 |
 | `run.json` / execution Session | 当前 Execution、生命周期、head 与请求归属是什么？ | 所有外部效果都成功，或所有记录共同原子提交 |
 | Bundle / Event Journal | 观察到了什么，哪些事实已经提交？ | 完整机器可恢复，或外部请求 exactly-once |
 | stage / preimage / apply ledger | 候选文件基于什么，哪些目标更新已执行？ | 多文件更新对外部读者原子可见 |
 | checkpoint / snapshot manifest | 哪些文件或机器状态可以按指定 profile 恢复？ | 可跨任意宿主、binary 或架构恢复 |
-| Host / Guest AgentCtl | 哪个端点接收哪一类控制或协作请求？ | 版本数字相同就具有相同权限或载荷 |
+| Session 控制 | 谁可以控制某次执行？ | 仅凭 ID 获取控制权限 |
 
 Event 的 ID 与 Journal position、Host `request_id`、Session 生命周期请求 ID、checkpoint ID 各自属于不同命名空间。关联记录要同时检查 Session、Execution、generation 和目标归属，不能只比较一个字符串。身份模型见[执行模型](execution-model.md)，事件关联见[Operation 与 Event](operations-events.md)。
 
@@ -21,13 +21,13 @@ Event 的 ID 与 Journal position、Host `request_id`、Session 生命周期请�
 
 | 对象 | 当前写入版本 | 读取校验 | 源码所有者（`crates/` 下） |
 | --- | --- | --- | --- |
-| RunSpec | `schema_version = 1` | runtime 拒绝不匹配版本；输入校验不等于执行成功 | `pvisor-core/src/execution.rs`、`pvisor/src/runtime/run.rs` |
-| Operation | `version = 1` | `OPERATION_VERSION` 精确检查，并校验身份、种类与改写关系 | `pvisor-core/src/operation.rs` |
+| SessionSpec | `schema_version = 1` | runtime 拒绝不匹配版本；输入校验不等于执行成功 | `pvisor-core/src/execution.rs`、`pvisor/src/runtime/run.rs` |
+| Operation | `version = 2` | `OPERATION_VERSION` 精确检查，并校验身份、种类与改写关系 | `pvisor-core/src/operation.rs` |
 | Event | `version = 5` | `VERSION` 精确检查；Observation 的 `domain/name/version` 是独立载荷身份 | `pvisor-core/src/event.rs` |
 | Journal Header / Record | `pvisor.trace/5` | 校验 Header 与每条 Event | `pvisor-journal/src/journal.rs` |
-| Run Bundle | `schema_version = 6` | 要求匹配 Run/Execution 的完成回执与 Bundle 摘要 | `pvisor/src/runtime/bundle.rs` |
-| RunRecord（`run.json`） | `schema_version = 3` | 完成协议 2 绑定终态结果与 Bundle；owner 退出且无回执时为 Unknown；终态清除 live control | `pvisor/src/runtime/registry.rs` |
-| Execution 完成回执（`completion.json`） | `version = 2` | 绑定 `RunResult` 与 Bundle BLAKE3；缺失或不一致不能推断成功 | `pvisor/src/runtime/completion.rs` |
+| Run Bundle | `schema_version = 6` | 要求匹配 Session/Execution 的完成回执与 Bundle 摘要 | `pvisor/src/runtime/bundle.rs` |
+| ExecutionRecord（`run.json`） | `schema_version = 3` | 完成协议 2 绑定终态结果与 Bundle；owner 退出且无回执时为 Unknown；终态清除 live control | `pvisor/src/runtime/registry.rs` |
+| Execution 完成回执（`completion.json`） | `version = 2` | 绑定 `ExecutionResult` 与 Bundle BLAKE3；缺失或不一致不能推断成功 | `pvisor/src/runtime/completion.rs` |
 | 任务 / Unix 容器 Session（`session.json`） | `version = 4` | 校验版本、profile 与所有权绑定 | `pvisor/src/runtime/execution/session.rs`、`pvisor/src/docker/session.rs` |
 
 Event version 5 与 Journal format 5 在当前实现中共用 Event 的版本常量；其他版本没有这种关系。一个领域 Observation 的载荷版本变化，也不能仅靠外层 Event version 5 判断业务兼容性。JSON 可被解析，只说明语法可读；还要经过具体记录的校验。
@@ -55,14 +55,13 @@ Session 的检查点入口与兼容 profile 见[Session 检查点设计](session
 | 镜像索引／内容池 | `format_version=2`、`pvisor-radix-v2`、`pvisor-v2:` | 条件更新 HEAD 提交发布 | `pvisor/src/image/cache/portable.rs`、`portable/`、`pool.rs` |
 | 协议 | 版本与额外绑定 | 权限范围 |
 | --- | --- | --- |
-| Host AgentCtl envelope | `AGENTCTL_HOST_VERSION = 2` | Session/Execution/generation 目标由端点 owner 检查；Guest token 不授予 Host 权限 |
-| Guest AgentCtl | `AGENTCTL_VERSION = 1` | 工作负载 `Hello`/`Sync`、状态与协作；和 Host 是两套协议 |
-| Session owner 实例控制 | `pvisor-instance-control-3`，version-2 Host envelope，精确 Session/Execution 与记录的 socket device/inode | 同 UID 调用方访问记录中的 owner socket |
+| Session 控制 | `SESSION_CONTROL_VERSION = 3` | 持有端点的进程校验 Session、Execution 和 generation 绑定 |
+| Session owner 实例控制 | `pvisor-instance-control-4`，version-3 Host envelope，精确 Session/Execution 与记录的 socket device/inode | 同 UID 调用方访问记录中的 owner socket |
 | CLI owner 启动 | 继承的私有 socketpair、内部 DTO 与同一二进制 BLAKE3 校验 | 仅前端启动自己的 owner；后续命令不使用该 DTO |
 | 持久 Session 操作锁 | `session.lock` 诊断协议 `pvisor-session-lock-1`，PID 与操作名 | 独占 flock、0600、单硬链接 |
-| daemon native supervisor | version-2 Host envelope，加 owner/token 与精确目标 | 凭据与准入独立于 Session owner 协议 |
+| daemon native supervisor | version-3 Host envelope，加 owner/token 与精确目标 | 凭据与准入独立于 Session owner 协议 |
 
-[Host AgentCtl](architecture.md#host-wire)定义消息 framing 与 socket 权限。
+[Session control](architecture.md#host-wire)定义消息 framing 与 socket 权限。
 [Rust API 边界](architecture.md#api-boundaries)列出 crate 的公开入口。
 
 ## 校验记录绑定 {#evolution}

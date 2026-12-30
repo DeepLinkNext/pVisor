@@ -1,10 +1,10 @@
 //! One fact journal shared by Run and Gateway producers.
 use anyhow::{Context, ensure};
-use pvisor::{GatewayMode, OverlayNetMode, RunConfig};
+use pvisor::{GatewayMode, OverlayNetMode, SessionConfig};
 use pvisor_journal::api::{Journal, JournalStore};
 use std::path::Path;
 
-pub(super) fn open(config: &RunConfig, storage: &Path) -> anyhow::Result<Journal> {
+pub(super) fn open(config: &SessionConfig, storage: &Path) -> anyhow::Result<Journal> {
     let destination = match &config.record.destination {
         Some(path) => {
             ensure!(
@@ -36,7 +36,7 @@ mod tests {
     #[test]
     fn recording_selection_and_destination_shape() {
         let root = tempfile::tempdir().unwrap();
-        let mut config = RunConfig::default();
+        let mut config = SessionConfig::default();
         drop(open(&config, root.path()).unwrap());
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
         config.overlaynet.mode = OverlayNetMode::Proxy;

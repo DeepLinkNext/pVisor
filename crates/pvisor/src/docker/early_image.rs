@@ -41,7 +41,7 @@ impl Store {
     /// import stays pinned by the instance. A separate process publishes the
     /// durable image unless the caller sets `PVISOR_OCI_EPHEMERAL=1` for a
     /// one-shot run. One-shot instances require the import on the current boot.
-    pub fn create_for_run(
+    pub fn create_for_session(
         &self,
         config: Create,
         progress: &mut dyn FnMut(PullProgress),

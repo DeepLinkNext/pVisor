@@ -110,7 +110,7 @@ pub(crate) mod publication_fault {
 
 /// Persistence diagnostics carry durations, not additional startup checkpoints.
 pub(crate) fn persistence_log(
-    run_id: &str,
+    session_id: &str,
     object: &str,
     phase: &str,
     elapsed: std::time::Duration,
@@ -134,7 +134,7 @@ pub(crate) fn persistence_log(
         unix_now_ms(),
         std::process::id(),
         tid,
-        serde_json::to_string(run_id).unwrap_or_default(),
+        serde_json::to_string(session_id).unwrap_or_default(),
         object,
         phase,
         elapsed.as_micros(),
@@ -143,21 +143,21 @@ pub(crate) fn persistence_log(
 }
 
 pub(crate) fn persistence_step<T, E>(
-    run_id: &str,
+    session_id: &str,
     object: &str,
     phase: &str,
     operation: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
     let start = std::time::Instant::now();
     let result = operation();
-    persistence_log(run_id, object, phase, start.elapsed(), result.is_ok());
+    persistence_log(session_id, object, phase, start.elapsed(), result.is_ok());
     result
 }
 
-pub(crate) fn write_run_json(
+pub(crate) fn write_execution_json(
     path: &Path,
     value: &impl serde::Serialize,
-    run_id: &str,
+    session_id: &str,
     object: &str,
 ) -> anyhow::Result<()> {
     if !startup_logging_enabled() {
@@ -167,19 +167,19 @@ pub(crate) fn write_run_json(
         path,
         value,
         Some(&mut |phase, elapsed, success| {
-            persistence_log(run_id, object, phase, elapsed, success);
+            persistence_log(session_id, object, phase, elapsed, success);
         }),
     )
 }
 
-pub(crate) fn write_run_bytes(
+pub(crate) fn write_session_bytes(
     path: &Path,
     body: &[u8],
-    run_id: &str,
+    session_id: &str,
     object: &str,
 ) -> anyhow::Result<()> {
     atomic_write(path, body, |phase, elapsed, success| {
-        persistence_log(run_id, object, phase, elapsed, success);
+        persistence_log(session_id, object, phase, elapsed, success);
     })
 }
 
@@ -194,25 +194,29 @@ pub fn startup_mark(stage: &str) {
     startup_checkpoint(stage, None);
 }
 
-pub fn startup_mark_run(stage: &str, run_id: &str) {
-    startup_checkpoint(stage, Some(run_id));
+pub fn startup_mark_session(stage: &str, session_id: &str) {
+    startup_checkpoint(stage, Some(session_id));
 }
 
 /// Host work counters accompanying startup/lifecycle timing, without guest data.
 #[cfg(target_os = "linux")]
-pub(crate) fn startup_detail_run(stage: &str, run_id: &str, fields: std::fmt::Arguments<'_>) {
+pub(crate) fn startup_detail_session(
+    stage: &str,
+    session_id: &str,
+    fields: std::fmt::Arguments<'_>,
+) {
     if startup_logging_enabled() {
         crate::diagnostics::diagnostic(format_args!(
             "pvisor-startup-detail level=info pid={} run_id={} stage={} {}",
             std::process::id(),
-            serde_json::to_string(run_id).unwrap_or_default(),
+            serde_json::to_string(session_id).unwrap_or_default(),
             stage,
             fields,
         ));
     }
 }
 
-fn startup_checkpoint(stage: &str, run_id: Option<&str>) {
+fn startup_checkpoint(stage: &str, session_id: Option<&str>) {
     #[cfg(unix)]
     {
         use std::sync::OnceLock;
@@ -228,7 +232,7 @@ fn startup_checkpoint(stage: &str, run_id: Option<&str>) {
                 unix_now_ms(),
                 std::process::id(),
                 unsafe { libc::getppid() },
-                serde_json::to_string(run_id.unwrap_or("-")).unwrap_or_default(),
+                serde_json::to_string(session_id.unwrap_or("-")).unwrap_or_default(),
                 stage,
                 timestamp / 1_000,
                 start.elapsed().as_micros()
@@ -236,7 +240,7 @@ fn startup_checkpoint(stage: &str, run_id: Option<&str>) {
         }
     }
     #[cfg(not(unix))]
-    let _ = (stage, run_id);
+    let _ = (stage, session_id);
 }
 
 #[cfg(unix)]

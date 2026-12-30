@@ -57,11 +57,14 @@ safe = {safe}
         let args = std::fs::read_to_string(core.with_extension("args")).unwrap();
         assert_eq!(args.lines().next(), Some("spawn"));
         assert_eq!(args.lines().any(|arg| arg == "--safe"), safe);
-        let resolved: pvisor::RunConfig =
+        let resolved: pvisor::SessionConfig =
             toml::from_str(&std::fs::read_to_string(core.with_extension("config")).unwrap())
                 .unwrap();
-        assert_eq!(resolved.run.profile == pvisor_core::RunProfile::Safe, safe);
-        assert_eq!(resolved.run.timeout_ms, Some(1234));
-        assert!(resolved.run.command.iter().any(|arg| arg == "replay"));
+        assert_eq!(
+            resolved.task.profile == pvisor_core::ExecutionProfile::Safe,
+            safe
+        );
+        assert_eq!(resolved.task.timeout_ms, Some(1234));
+        assert!(resolved.task.command.iter().any(|arg| arg == "replay"));
     }
 }

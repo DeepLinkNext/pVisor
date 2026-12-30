@@ -168,10 +168,10 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use pvisor::{RunBundle, RunRecord};
+    use pvisor::{ExecutionBundle, ExecutionRecord};
 
     // Minimal persisted fixture following runtime_export.rs; no owner or workload.
-    fn fixture(root: &Path, rootfs: bool) -> (RunRecord, std::path::PathBuf) {
+    fn fixture(root: &Path, rootfs: bool) -> (ExecutionRecord, std::path::PathBuf) {
         fixture_with_outcome(root, rootfs, "completed", Some(0))
     }
 
@@ -180,7 +180,7 @@ mod linux {
         rootfs: bool,
         state: &str,
         exit_code: Option<i32>,
-    ) -> (RunRecord, std::path::PathBuf) {
+    ) -> (ExecutionRecord, std::path::PathBuf) {
         let project = root.join("project");
         let stage = root.join("stage");
         fs::create_dir(&project).unwrap();
@@ -197,7 +197,7 @@ mod linux {
         fs::write(upper.join("unselected"), "dependency").unwrap();
         fs::write(project.join("old"), "keep").unwrap();
         fs::write(upper.join(".wh.old"), "").unwrap();
-        let record: RunRecord = serde_json::from_value(json!({
+        let record: ExecutionRecord = serde_json::from_value(json!({
             "schema_version":1,"run_id":"handoff-session","session_id":"handoff-session","execution_id":"handoff-execution",
             "agent":"test","pid":0,"command":["/bin/true"],"state":state,
             "started_at_unix_ms":10,"finished_at_unix_ms":20,"storage":stage,"workspace":project,"network":{},
@@ -211,8 +211,7 @@ mod linux {
             "started_at_unix_ms":10,"finished_at_unix_ms":20,"exit_code":exit_code
         }))
         .unwrap();
-        let agentctl = serde_json::from_value(json!({"run_id":"handoff-session","execution_id":"handoff-execution","directive":{"kind":"continue"},"clients":[]})).unwrap();
-        RunBundle::capture(&record, &result, agentctl, false)
+        ExecutionBundle::capture(&record, &result, false)
             .unwrap()
             .write(&stage)
             .unwrap();
@@ -340,16 +339,11 @@ mod linux {
                 "started_at_unix_ms": 10, "finished_at_unix_ms": 20, "exit_code": exit_code
             });
             let run_result = serde_json::from_value(result.clone()).unwrap();
-            let agentctl = serde_json::from_value(json!({
-                "run_id": "handoff-session", "execution_id": "handoff-execution",
-                "directive": {"kind": "continue"}, "clients": []
-            }))
-            .unwrap();
-            RunBundle::capture(&record, &run_result, agentctl, false)
+            ExecutionBundle::capture(&record, &run_result, false)
                 .unwrap()
                 .write(&stage)
                 .unwrap();
-            let bundle_bytes = fs::read(RunBundle::path(&stage)).unwrap();
+            let bundle_bytes = fs::read(ExecutionBundle::path(&stage)).unwrap();
             fs::write(
                 stage.join("completion.json"),
                 serde_json::to_vec(&json!({
@@ -361,7 +355,7 @@ mod linux {
             )
             .unwrap();
 
-            RunRecord::read(&stage).unwrap();
+            ExecutionRecord::read(&stage).unwrap();
             for json_output in [false, true] {
                 let destination = if json_output { "json" } else { "human" };
                 let mut args = vec![
@@ -448,7 +442,7 @@ mod linux {
             let stage = record.stage_dir();
             let mut selection = "src";
             match case {
-                "missing" => fs::remove_file(RunBundle::path(&stage)).unwrap(),
+                "missing" => fs::remove_file(ExecutionBundle::path(&stage)).unwrap(),
                 "symlink" => {
                     fs::remove_file(upper.join("src/result")).unwrap();
                     std::os::unix::fs::symlink("/etc/passwd", upper.join("src/result")).unwrap();
@@ -459,7 +453,7 @@ mod linux {
                     record.write().unwrap();
                 }
                 "unknown" => {
-                    record.state = pvisor::RunRecordState::Unknown;
+                    record.state = pvisor::ExecutionRecordState::Unknown;
                     record.write().unwrap();
                 }
                 "absolute" => selection = "/src",

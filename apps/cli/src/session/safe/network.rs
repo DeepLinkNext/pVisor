@@ -1,10 +1,10 @@
 use super::super::config::network_driver;
-use pvisor::{OverlayNetPolicy, RunConfig};
+use pvisor::{OverlayNetPolicy, SessionConfig};
 use pvisor_core::network::NetworkAccessRule;
 
-pub(super) fn apply(config: &mut RunConfig, grants: Vec<NetworkAccessRule>) {
+pub(super) fn apply(config: &mut SessionConfig, grants: Vec<NetworkAccessRule>) {
     let network = &mut config.overlaynet;
-    network.mode = network_driver(config.run.executor);
+    network.mode = network_driver(config.task.executor);
     // Replace positive grants, retaining configured denials and bandwidth limits.
     network.policy = if grants.is_empty() {
         OverlayNetPolicy::Deny
@@ -22,8 +22,8 @@ mod tests {
 
     #[test]
     fn empty_grants_replace_allows_but_preserve_restrictions() {
-        let mut config = RunConfig::default();
-        config.run.command = vec!["sh".into()];
+        let mut config = SessionConfig::default();
+        config.task.command = vec!["sh".into()];
         let rule = NetworkAccessRule {
             host: "blocked.example".into(),
             ports: vec![443],

@@ -17,14 +17,14 @@ pub const REQUIRED_SANDBOX_KEY: &str = "pvisor.sandbox.required";
 pub const LANDLOCK_SANDBOX_KEY: &str = "pvisor.sandbox.landlock";
 pub(crate) const SANDBOX_PROXY_KEY: &str = "pvisor.sandbox.proxy";
 
-pub(crate) fn sandbox_required(spec: &pvisor_core::RunSpec) -> bool {
+pub(crate) fn sandbox_required(spec: &pvisor_core::SessionSpec) -> bool {
     spec.metadata
         .get(REQUIRED_SANDBOX_KEY)
         .and_then(serde_json::Value::as_bool)
         == Some(true)
 }
 
-pub(crate) fn landlock_required(spec: &pvisor_core::RunSpec) -> bool {
+pub(crate) fn landlock_required(spec: &pvisor_core::SessionSpec) -> bool {
     spec.metadata
         .get(LANDLOCK_SANDBOX_KEY)
         .and_then(serde_json::Value::as_bool)
@@ -2225,7 +2225,7 @@ mod tests {
             let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let endpoint = proxy.local_addr().unwrap();
-            let socket_path = temp.path().join("agentctl.sock");
+            let socket_path = temp.path().join("private.sock");
             let _unix = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
             let local_root = temp.path().join("ipc");
             std::fs::create_dir(&local_root).unwrap();

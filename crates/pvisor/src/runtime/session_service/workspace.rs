@@ -1,10 +1,10 @@
 use super::{
-    ServiceContext, SessionSelection, SessionService, check_selected_record, lock_selected_session,
+    ServiceContext, SessionSelection, SessionService, StageAccess, lock_selected_session,
     validate_request_id,
 };
-use crate::runtime::RunRecord;
+use crate::runtime::ExecutionRecord;
 use crate::runtime::checkpoint::{
-    checkpoint_branch_refs, create_stopped_checkpoint_locked, list_checkpoints, resolve_checkpoint,
+    checkpoint_branch_refs, create_checkpoint, list_checkpoints, resolve_checkpoint,
 };
 use anyhow::Context;
 use pvisor_journal::api::{DurableFiles, Persistence};
@@ -53,14 +53,14 @@ impl SessionService {
     }
     pub fn create_selected_workspace_checkpoint(
         context: &ServiceContext<'_>,
-        selected: &RunRecord,
+        selected: &ExecutionRecord,
         request_id: Option<&str>,
     ) -> anyhow::Result<(crate::LogicalCheckpoint, bool)> {
         create_fenced_workspace_request(context, selected, request_id)
     }
     pub fn delete_selected_workspace_checkpoint(
         context: &ServiceContext<'_>,
-        selected: &RunRecord,
+        selected: &ExecutionRecord,
         id: &str,
     ) -> anyhow::Result<String> {
         delete_workspace_checkpoint(context, selected, id)
@@ -68,7 +68,7 @@ impl SessionService {
     // The mixed workspace/execution CLI operation already owns the Session lease.
     pub fn collect_selected_workspace_transactions(
         context: &ServiceContext<'_>,
-        selected: &RunRecord,
+        selected: &ExecutionRecord,
     ) -> anyhow::Result<usize> {
         collect_fenced_workspace_transactions(context, selected)
     }
@@ -83,16 +83,12 @@ struct WorkspaceReceipt {
 
 fn create_fenced_workspace_request(
     context: &ServiceContext<'_>,
-    selected: &RunRecord,
+    selected: &ExecutionRecord,
     request_id: Option<&str>,
 ) -> anyhow::Result<(crate::LogicalCheckpoint, bool)> {
-    let _session = lock_selected_session(context, selected)?;
-    let (record, _lease) = selected.lock_current()?;
-    check_selected_record(selected, &record)?;
-    context.check(&record)?;
-    record.require_stopped()?;
+    let (record, _leases) = context.lock_checkpoint(selected)?;
     let Some(key) = request_id else {
-        return Ok((create_stopped_checkpoint_locked(&record, None)?, false));
+        return Ok((create_checkpoint(&record, None)?, false));
     };
     validate_request_id(key)?;
     use sha2::Digest;
@@ -109,7 +105,7 @@ fn create_fenced_workspace_request(
         let prior: WorkspaceReceipt = serde_json::from_slice(&std::fs::read(&receipt)?)?;
         anyhow::ensure!(
             prior.schema_version == 1
-                && prior.session_id == record.run_id
+                && prior.session_id == record.session_id
                 && prior.checkpoint_id == id,
             "workspace request receipt identity mismatch"
         );
@@ -123,14 +119,14 @@ fn create_fenced_workspace_request(
     let reused = prior.is_some();
     let checkpoint = match prior {
         Some(cp) => cp,
-        None => create_stopped_checkpoint_locked(&record, Some(&id))?,
+        None => create_checkpoint(&record, Some(&id))?,
     };
     Persistence::create_dir_all_durable(&requests)?;
     crate::util::write_private_json(
         &receipt,
         &WorkspaceReceipt {
             schema_version: 1,
-            session_id: record.run_id,
+            session_id: record.session_id,
             checkpoint_id: id,
         },
     )?;
@@ -140,13 +136,10 @@ fn create_fenced_workspace_request(
 // Caller holds the Session lease; the stage lease protects the manifest and transaction.
 fn delete_workspace_checkpoint(
     context: &ServiceContext<'_>,
-    selected: &RunRecord,
+    selected: &ExecutionRecord,
     id: &str,
 ) -> anyhow::Result<String> {
-    let (current, _lease) = selected.lock_current()?;
-    check_selected_record(selected, &current)?;
-    context.check(&current)?;
-    current.require_stopped()?;
+    let (current, _lease) = context.lock_stopped(selected, StageAccess::Mutate)?;
     let checkpoint = resolve_checkpoint(&current, id)?;
     anyhow::ensure!(
         checkpoint_branch_refs(&checkpoint)? == 0,
@@ -166,12 +159,9 @@ fn delete_workspace_checkpoint(
 
 fn collect_fenced_workspace_transactions(
     context: &ServiceContext<'_>,
-    selected: &RunRecord,
+    selected: &ExecutionRecord,
 ) -> anyhow::Result<usize> {
-    let (current, _lease) = selected.lock_current()?;
-    check_selected_record(selected, &current)?;
-    context.check(&current)?;
-    current.require_stopped()?;
+    let (current, _lease) = context.lock_stopped(selected, StageAccess::Mutate)?;
     let root = current.stage_dir().join(crate::CHECKPOINTS_DIR);
     if !root.exists() {
         return Ok(0);

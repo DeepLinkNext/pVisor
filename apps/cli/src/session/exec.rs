@@ -3,7 +3,7 @@
 use anyhow::{Context, ensure};
 use std::path::Path;
 
-pub(crate) fn select(selector: &Path) -> anyhow::Result<pvisor::RunRecord> {
+pub(crate) fn select(selector: &Path) -> anyhow::Result<pvisor::ExecutionRecord> {
     super::selected(
         &Default::default(),
         Some(selector),
@@ -12,7 +12,7 @@ pub(crate) fn select(selector: &Path) -> anyhow::Result<pvisor::RunRecord> {
 }
 
 pub(crate) fn run(
-    select: impl FnOnce() -> anyhow::Result<pvisor::RunRecord>,
+    select: impl FnOnce() -> anyhow::Result<pvisor::ExecutionRecord>,
     argv: &[String],
     interactive: bool,
     tty: bool,
@@ -30,14 +30,14 @@ pub(crate) fn run(
 
 #[cfg(target_os = "linux")]
 fn linux(
-    record: &pvisor::RunRecord,
+    record: &pvisor::ExecutionRecord,
     argv: &[String],
     interactive: bool,
     tty: bool,
 ) -> anyhow::Result<i32> {
     use pvisor::host_transport::{InstanceCommand, read_host_frame_sync, write_host_frame_sync};
     use pvisor::{
-        AGENTCTL_HOST_VERSION, AgentCtlHostRequest, AgentCtlHostResponse, AgentCtlTarget,
+        SESSION_CONTROL_VERSION, SessionControlRequest, SessionControlResponse, SessionTarget,
     };
     use std::os::fd::{AsFd, BorrowedFd};
     ensure!(!argv.is_empty(), "Session exec requires a command");
@@ -55,11 +55,11 @@ fn linux(
     let mut stream = endpoint.connect()?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-    let request = AgentCtlHostRequest {
-        version: AGENTCTL_HOST_VERSION,
+    let request = SessionControlRequest {
+        version: SESSION_CONTROL_VERSION,
         request_id: uuid::Uuid::new_v4().to_string(),
-        target: Some(AgentCtlTarget {
-            session_id: record.run_id.clone(),
+        target: Some(SessionTarget {
+            session_id: record.session_id.clone(),
             execution_id: Some(execution.into()),
             generation: None,
         }),
@@ -89,31 +89,34 @@ fn linux(
     if let Some(pty) = &mut pty {
         pty.slave.take();
     }
-    let started: AgentCtlHostResponse<serde_json::Value> = read_host_frame_sync(&mut stream)
+    let started: SessionControlResponse<serde_json::Value> = read_host_frame_sync(&mut stream)
         .context("Session exec startup reply unavailable; not retried")?;
     started.validate(&request.request_id)?;
     let started = started.result?;
     ensure!(
         started["started"] == true
-            && started["session_id"].as_str() == Some(&record.run_id)
+            && started["session_id"].as_str() == Some(&record.session_id)
             && started["execution_id"].as_str() == Some(execution),
         "exec startup identity mismatch"
     );
     stream.set_read_timeout(None)?;
     if tty {
-        eprintln!("pvisor exec: connected to {} ({execution})", record.run_id);
+        eprintln!(
+            "pvisor exec: connected to {} ({execution})",
+            record.session_id
+        );
     }
     // No replay after this point. Closing this connection cancels only this
     // exec process range, not the owning Session or main workload.
     if let Some(pty) = &mut pty {
         pty.relay_until_reply(&stream)?;
     }
-    let response: AgentCtlHostResponse<serde_json::Value> = read_host_frame_sync(&mut stream)
+    let response: SessionControlResponse<serde_json::Value> = read_host_frame_sync(&mut stream)
         .context("Session exec response unavailable; not retried")?;
     response.validate(&request.request_id)?;
     let value = response.result?;
     ensure!(
-        value["session_id"].as_str() == Some(&record.run_id)
+        value["session_id"].as_str() == Some(&record.session_id)
             && value["execution_id"].as_str() == Some(execution),
         "exec result identity mismatch"
     );

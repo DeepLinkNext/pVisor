@@ -62,7 +62,7 @@ impl IdleClient {
         &self,
         stream: tokio::net::UnixStream,
         cancel: CancellationToken,
-        events: crate::runtime::event::RunEventPublisher,
+        events: crate::runtime::event::ExecutionEventPublisher,
     ) {
         let (read, write) = stream.into_split();
         *self.writer.lock().await = Some(write);
@@ -292,7 +292,7 @@ impl IdleClient {
 
 // Diagnostics never publish synchronously on the heartbeat/status read task.
 fn host_failure(
-    events: &crate::runtime::event::RunEventPublisher,
+    events: &crate::runtime::event::ExecutionEventPublisher,
     phase: &str,
     error: &anyhow::Error,
 ) {

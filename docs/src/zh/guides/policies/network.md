@@ -159,7 +159,7 @@ IP/CIDR 策略时，应使用能返回具体地址的 resolver。
 `safety.network_non_bypassable = false`。如果必须
 阻止直接出口，使用 `pvisor spawn --overlaynet-deny-all -- COMMAND`：Linux 会创建私有
 network namespace；macOS 会用 Seatbelt 阻断非 loopback IP 与宿主 ambient Unix socket，同时保留
-loopback proxy、精确的 AgentCtl 和 Run 私有目录内 IPC。Container Run 也可以使用 `--container-network none`。
+loopback proxy 和 Session 私有目录内 IPC。Container Run 也可以使用 `--container-network none`。
 VM executor 默认使用 `[overlaynet] mode = "auto"`，guest 使用静态 IPv4 地址，由 smoltcp
 提供合成 DNS 与受策略控制的 IPv4 TCP；`mode = "off"` 会让 VM 离线。Gateway capture
 通过 guest 虚拟路由器暴露；container executor 使用进程内 proxy 时仍要求
@@ -208,7 +208,7 @@ deny = ["generated/private/**"]
 文件层策略在未配置暂存工作区时创建暂存视图。VM `auto` 使用不可绕过的网络
 驱动；`off` 保持离线。
 
-嵌入 API 使用 `RunSpec.policies`，并须通过 `PVisorBuilder` 配置对应的
+嵌入 API 使用 `SessionSpec.policies`，并须通过 `PVisorBuilder` 配置对应的
 OverlayFS 视图和网络驱动；缺少驱动时拒绝启动。
 
 ## 检查运行结果

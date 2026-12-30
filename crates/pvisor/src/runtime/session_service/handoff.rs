@@ -32,7 +32,7 @@ pub struct ExportResponse {
     /// Execution identity from the validated historical Bundle, or None if absent.
     pub execution_id: Option<String>,
     /// Execution outcome from the validated historical Bundle, not export success.
-    pub state: pvisor_core::RunState,
+    pub state: pvisor_core::ExecutionState,
     /// Recorded process exit code; None when the Bundle has no exit code.
     pub exit_code: Option<i32>,
     /// True for Failed, Cancelled, or Completed with a recorded nonzero exit code.
@@ -311,7 +311,7 @@ mod linux {
                 .upper
                 .path(),
         )?;
-        // review owns the sole RunLease and performs completion/Bundle validation.
+        // review owns the sole StageLease and performs completion/Bundle validation.
         let review = SessionService::review(
             context,
             ReviewRequest {
@@ -324,9 +324,9 @@ mod linux {
         ensure!(
             matches!(
                 record.state,
-                crate::RunRecordState::Completed
-                    | crate::RunRecordState::Failed
-                    | crate::RunRecordState::Cancelled
+                crate::ExecutionRecordState::Completed
+                    | crate::ExecutionRecordState::Failed
+                    | crate::ExecutionRecordState::Cancelled
             ),
             "export requires a completed, failed or cancelled Execution"
         );
@@ -361,9 +361,10 @@ mod linux {
         }
         // Older/extended Bundles can carry spec metadata even though today's typed
         // Bundle does not retain it. Read only the already validated historical file.
-        let historical: serde_json::Value = serde_json::from_slice(
-            &crate::runtime::completion::read_file(&crate::RunBundle::path(&record.stage_dir()))?,
-        )?;
+        let historical: serde_json::Value =
+            serde_json::from_slice(&crate::runtime::completion::read_file(
+                &crate::ExecutionBundle::path(&record.stage_dir()),
+            )?)?;
         if let Some(value) = historical.pointer("/spec/metadata/pvisor.workspace") {
             let path: PathBuf = serde_json::from_value(value.clone())?;
             ensure!(
@@ -553,7 +554,7 @@ mod linux {
             !entries.is_empty() || !deletions.is_empty(),
             "no selected project changes"
         );
-        let run = &review.bundle.run;
+        let run = &review.bundle.execution;
         let response = ExportResponse {
             schema_version: 1,
             execution_id: (!run.execution_id.is_empty()).then(|| run.execution_id.clone()),
@@ -561,10 +562,10 @@ mod linux {
             exit_code: run.exit_code,
             partial_results: matches!(
                 run.state,
-                pvisor_core::RunState::Failed | pvisor_core::RunState::Cancelled
-            ) || (run.state == pvisor_core::RunState::Completed
+                pvisor_core::ExecutionState::Failed | pvisor_core::ExecutionState::Cancelled
+            ) || (run.state == pvisor_core::ExecutionState::Completed
                 && run.exit_code.is_some_and(|code| code != 0)),
-            session_id: run.run_id.clone(),
+            session_id: run.session_id.clone(),
             destination,
             project_root: project.clone(),
             entries,

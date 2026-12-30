@@ -162,7 +162,7 @@ impl StagedContainer {
                 streams.drain(stdout, stderr)?;
             } else if active
                 && crate::Session::read(&record)?
-                    .is_some_and(|s| s.config().run.stdio == crate::RunStdio::Inherit)
+                    .is_some_and(|s| s.config().task.stdio == crate::TaskStdio::Inherit)
             {
                 bail!("interactive output was not recorded");
             }

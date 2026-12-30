@@ -51,7 +51,7 @@ pub fn spawn_link_backfill_record(
     }
 }
 pub fn main_route_for_backfill(route: &CaptureRoute, registry: &SubagentRegistry) -> CaptureRoute {
-    let run_key = run_registry_key(route);
+    let run_key = session_registry_key(route);
     let storage_session_id = registry
         .runs
         .get(&run_key)
@@ -66,7 +66,7 @@ pub fn main_route_for_backfill(route: &CaptureRoute, registry: &SubagentRegistry
     }
 }
 
-pub fn run_registry_key(route: &CaptureRoute) -> String {
+pub fn session_registry_key(route: &CaptureRoute) -> String {
     route
         .root_session
         .clone()
@@ -100,7 +100,7 @@ pub fn enrich_record(
         .transpose()?
         .unwrap_or_default();
     let mut outcome = EnrichOutcome::default();
-    let run_key = run_registry_key(route);
+    let run_key = session_registry_key(route);
     registry.register_route(
         &run_key,
         route,

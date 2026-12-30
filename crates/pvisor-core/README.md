@@ -8,17 +8,17 @@ Core definitions for pVisor operations and external interactions. pVisor owns sc
 | `event` | Requested, Rewritten, Placed, Dispatched, Completed and domain observations |
 | `execution` | Execution input, identities, capability plans and results |
 | `policy`, `network` | Shared authorization definitions and pure evaluation |
-| `protocol`, `session` | Cooperative guest AgentCtl messages, Session phases, container transitions, process ordering and scoped policy |
+| `session` | Session identity, task admission, container transitions, process ordering and scoped policy |
 | `host_protocol` | Versioned Host envelopes, target/correlation validation, `HostVmCommand`/`HostVmResult` and typed private supervisor contracts |
 | `overlay` | Review/apply records, preimages and local inspection messages |
 | `audit` | Approval request/decision contracts and injected approval channel |
 | `cpu`, `memory` | Native CPU QoS, usage and memory observation contracts; not scheduler reservations |
 | `node` | Immutable local image revision identity (`EnvironmentLayer`) |
 
-The only production operation is `run.execute`. There is no text language or generic rewrite interpreter. Rewritten records actual before/after snapshots; Placement is separate. Events preserve observed causality, not deterministic replay of arbitrary external effects.
+Operation version 2 defines `session.execute`, `session.pause`, `session.resume`, `session.offload`, `session.checkpoint` and `session.suspend`. Events preserve observed causality. Placement records execution decisions.
 
-Executors, AgentCtl clients/servers and lifecycle ownership reside in `pvisor`;
-mount/network implementations reside in their drivers. Embedding callers supply
+The runtime owns executors and lifecycle resources. Filesystem and
+network drivers own mounts and network resources. Embedding callers supply
 Core's injected approval channels. Core does not start processes or open
 control sockets. Policy evaluation does not itself prove enforcement.
 `SessionState::container_transition` checks phase order for Unix and WHP.
@@ -47,9 +47,9 @@ Without a channel, approval requests deny and ordinary Ask file-access checks
 fail closed; Warn checks still emit a warning and permit access. This extension
 does not mean interactive approval is supported by the shipped CLI or runtime.
 
-Host and Guest AgentCtl use isolated schemas, credentials and endpoints, not shared guest privileges. The optional authenticated cooperative guest endpoint retains `AgentRequest`: Hello opens a Session, Sync exchanges state and directives. It cannot acquire host lifecycle authority and is not enforcement evidence. See [the cooperative wire contract](src/protocol.rs). The concrete `AgentCtlClient` is exported by `pvisor`, not core.
+`SessionLifecycle` binds a Session ID to its phase. Task admission checks the requested identity before opening endpoints. Container transitions validate the current phase. Shim tasks use single-process ordering. Native adapters retain leases, generation checks and resource ownership.
 
-The separate host-authority endpoint uses [`host_protocol`](src/host_protocol.rs): version 2 generic request/response envelopes with request correlation, optional Session/Execution/generation targets and a common 1 MiB JSON payload limit. Pure validation bounds correlation/target identities to 1–256 bytes and rejects control characters; it neither authenticates nor resolves a target. Private supervisor commands require explicit Session, Execution and generation binding at the endpoint, with namespace owner and secret credentials separate from public host authentication tokens. Core also defines `HostVmCommand` (`Pause`, `Resume`, `Offload`, `Status`) and `HostVmResult` (`status`, `value`) for live VM controls. There is no `Load` wire operation: `--vm-load` selects `Resume`. Core defines structured commands/states/results only; transport, peer authentication and runtime controls remain outside core. `pvisor::host_vm_exchange` exchanges typed Host request/response envelopes for embedded callers.
+The [Session control protocol](src/host_protocol.rs) uses version 3 request/response envelopes with request correlation, optional Session/Execution/generation targets and a common 1 MiB JSON payload limit. Pure validation bounds correlation/target identities to 1–256 bytes and rejects control characters; it neither authenticates nor resolves a target. Private supervisor commands require explicit Session, Execution and generation binding at the endpoint, with namespace owner and secret credentials separate from public host authentication tokens. Core also defines `HostVmCommand` (`Pause`, `Resume`, `Offload`, `Status`) and `HostVmResult` (`status`, `value`) for live VM controls. There is no `Load` wire operation: `--vm-load` selects `Resume`. Core defines structured commands/states/results only; transport, peer authentication and runtime controls remain outside core. `pvisor::host_vm_exchange` exchanges typed Host request/response envelopes for embedded callers.
 
 Supervisor command variants reject unknown fields, including parameterless
 inspect/pause/resume/terminate operations. This strict wire-shape check does not
@@ -62,7 +62,7 @@ native kernel sizing checks. The VMM checks platform support before boot.
 
 ## Local resource contracts
 
-`execution::RunProfile` is a typed execution request shared by frontends and
+`execution::ExecutionProfile` is a typed execution request shared by frontends and
 embedded callers. `RuntimeConfig.profile` defaults to `Default`; `Safe` requires
 runtime sandbox admission before execution. Network non-bypassability is checked
 separately through `PolicyMode::Enforce` and executor installation observations.
@@ -140,8 +140,8 @@ and Overlay; it does not depend on a host filesystem implementation.
 ## Suspension receipt validation
 
 `operation::ExecutionSuspension::from_result` accepts native hibernation evidence
-only when a Hibernated `RunResult` has no guest exit/failure and its checkpoint
-binds the same Run and Execution. The request and checkpoint identities retain
+only when a Hibernated `ExecutionResult` has no guest exit/failure and its checkpoint
+binds the same Session and Execution. The request and checkpoint identities retain
 their byte-length and shape constraints. Validation does not authenticate the
 producer, resolve the snapshot store or implement completion/outbox persistence.
 
@@ -155,9 +155,9 @@ contracts, not VM suspension or runtime crash recovery.
 
 ## Completion persistence diagnostics
 
-`RunResult.completion_error` is an optional return-time diagnostic distinct from
+`ExecutionResult.completion_error` is an optional return-time diagnostic distinct from
 workload `state`, `exit_code`, timestamps and `failure`. `CompletionPhase` locates
-the Run projection, receipt or owner task; `CompletionPublication` distinguishes
+the execution projection, receipt or owner task; `CompletionPublication` distinguishes
 Rejected from Unknown for that step, not for the workload's external effects.
 When present, reconcile retained execution state; do not rerun the workload even
 if its own failure was marked retryable. Missing fields in older records default

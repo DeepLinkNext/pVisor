@@ -1,13 +1,13 @@
 use pvisor_replay::api::{
     AgentKind, AgentProfile, OverlayFsConfig, OverlayNetConfig, PlaybackRequest,
     REQUEST_SCHEMA_VERSION, ReplayConfiguration, ReplayError, ReplayErrorClassification,
-    ReplayErrorKind, ReplayMode, ReplayRequest, ReplayToml, RunConfig,
+    ReplayErrorKind, ReplayMode, ReplayRequest, ReplayTaskConfig, ReplayToml,
 };
 use std::{fs, path::Path};
 
 #[test]
 fn defaults_and_loading_preserve_paths_without_initializing_runtime_state() {
-    let run = RunConfig::default();
+    let run = ReplayTaskConfig::default();
     assert!(!run.safe && !run.inherit_env && run.pass_env.is_empty());
     assert!(run.executor.is_none() && run.timeout_ms.is_none() && run.policy.is_none());
     let overlay = OverlayFsConfig::default();
@@ -97,12 +97,12 @@ fn error_categories_and_diagnostic_locations_are_owned_values() {
     assert!(error.locations.is_none());
     assert_eq!(error.kind.exit_code(), 2);
     error.locations = Some(pvisor_replay::api::ReplayLocations {
-        run_id: "run".into(),
+        playback_id: "run".into(),
         state_dir: "/state".into(),
         output_dir: "/output".into(),
     });
     let locations = error.locations.as_ref().unwrap();
-    assert_eq!(locations.run_id, "run");
+    assert_eq!(locations.playback_id, "run");
     assert_eq!(locations.state_dir, Path::new("/state"));
     assert_eq!(locations.output_dir, Path::new("/output"));
     assert_eq!(error.to_string(), "invalid");

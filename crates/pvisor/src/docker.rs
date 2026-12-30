@@ -650,7 +650,7 @@ impl Store {
         private_directory(&root)?;
         let mut store =
             Self::open_with_images(root, crate::image::store::LocalStore::discover(None)?)?;
-        store.run_home = Some(crate::default_run_home());
+        store.run_home = Some(crate::default_session_home());
         Ok(store)
     }
     /// Open isolated storage for this UID, including images beneath `root/images`.
@@ -1580,7 +1580,7 @@ impl Store {
         let default_end = started + Duration::from_secs(30);
         let deadline = budget.readiness_end(default_end);
         let mut warned = false;
-        crate::util::startup_mark_run("oci.start.wait.begin", &instance.generation);
+        crate::util::startup_mark_session("oci.start.wait.begin", &instance.generation);
         let ready = self
             .directory(&instance.id)
             .join(format!("ready-{}", instance.generation));
@@ -1599,7 +1599,7 @@ impl Store {
             let completion = self.completion(&instance)?;
             budget.check()?;
             if !warned && deadline > default_end && Instant::now() >= default_end {
-                crate::util::startup_mark_run("oci.start.wait.30s", &instance.generation);
+                crate::util::startup_mark_session("oci.start.wait.30s", &instance.generation);
                 warned = true;
             }
             if let Some(result) = completion {
@@ -1625,7 +1625,7 @@ impl Store {
                 "container owner exited without a completion receipt"
             );
             if ready_observed {
-                crate::util::startup_mark_run("oci.start.ready.observed", &instance.generation);
+                crate::util::startup_mark_session("oci.start.ready.observed", &instance.generation);
                 return Ok(current);
             }
             if current.state == "exited" {
@@ -1906,11 +1906,15 @@ impl Store {
     /// Rechecks identity and stopped state under the catalog and Session locks.
     /// A renamed, replaced or missing binding is never resolved as a new target.
     /// Failure does not undo the earlier discard.
-    pub fn release_discarded(&self, selected: &crate::RunRecord, name: &str) -> anyhow::Result<()> {
+    pub fn release_discarded(
+        &self,
+        selected: &crate::ExecutionRecord,
+        name: &str,
+    ) -> anyhow::Result<()> {
         let _guard = self.lock()?;
-        let container = self.resolve_container(&selected.run_id)?;
+        let container = self.resolve_container(&selected.session_id)?;
         ensure!(
-            container.id() == selected.run_id && container.name() == name,
+            container.id() == selected.session_id && container.name() == name,
             "foreground binding changed after discard"
         );
         let Container::Staged(binding) = container else {
@@ -2766,7 +2770,7 @@ fn run_owner_generation(
                 && endpoint.exists()
                 && let Ok(Reply::Ready) = store.request(instance, &Request::Ping {})
             {
-                crate::util::startup_mark_run("oci.start.ping.ready", &instance.generation);
+                crate::util::startup_mark_session("oci.start.ping.ready", &instance.generation);
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if prepared_running.is_some() {
                     live_fork::reseed_linux(store, instance)?;
@@ -2793,7 +2797,10 @@ fn run_owner_generation(
                     b"ready",
                 )?;
                 drop(guard);
-                crate::util::startup_mark_run("oci.start.ready.published", &instance.generation);
+                crate::util::startup_mark_session(
+                    "oci.start.ready.published",
+                    &instance.generation,
+                );
                 if let Some(check) = instance.config.healthcheck.clone() {
                     health = Some(health::Monitor::start(
                         store.clone(),
@@ -3115,7 +3122,7 @@ fn spawn_vm<Backing>(
         let mut config = VmNetworkConfig::new(
             egress,
             EgressContext {
-                run_id: Some(instance.id.clone()),
+                root_session_id: Some(instance.id.clone()),
                 execution_id: Some(instance.generation.clone()),
             },
         );
@@ -4208,7 +4215,7 @@ mod tests {
         staging::complete(&mut stages, 0).unwrap();
         drop(stages);
         finish_instance(&store, &mut instance, 0, None).unwrap();
-        let record = crate::RunRecord::read(&stage).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
         let mut overlay = record.overlay.clone().unwrap();
         // Obstruct terminal cleanup after the target is published.
         fs::write(&overlay.merged_dir, b"obstruction").unwrap();
@@ -4322,7 +4329,7 @@ mod tests {
             assert_eq!(snapshot(), before);
         }
 
-        let record = crate::RunRecord::read(&stage).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
         let directory = SessionDirectoryLock::observe_existing(&record).unwrap();
         assert!(store.staged_mount_stage(&instance.id, None).is_err());
         drop(directory);
@@ -4367,7 +4374,7 @@ mod tests {
             .stage
             .clone()
             .unwrap();
-        let record = crate::RunRecord::read(&stage).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
         assert_eq!(record.workspace.as_deref(), Some(source.path()));
         assert!(record.lock_current().is_err());
         assert!(Store::check_bound_staged_record(&record).is_err());
@@ -4393,14 +4400,14 @@ mod tests {
             store.staged_mount_stage(&instance.name, None).unwrap(),
             stage
         );
-        let record = crate::RunRecord::read(&stage).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
         let (record, lease) = record.lock_current().unwrap();
         record.require_stopped().unwrap();
         Store::check_bound_staged_record(&record).unwrap();
         assert!(staging::lock_previous(&store, &instance).is_err());
         assert!(store.remove(&instance.id, false).is_err());
         drop(lease);
-        let bundle = crate::RunBundle::read(&stage).unwrap();
+        let bundle = crate::ExecutionBundle::read(&stage).unwrap();
         assert!(!bundle.safety.filesystem_non_bypassable);
         assert!(staging::lock_previous(&store, &instance).is_ok());
         let session = SessionSelection {
@@ -4444,7 +4451,7 @@ mod tests {
             .stage
             .clone()
             .unwrap();
-        let record = crate::RunRecord::read(&stage).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
         let overlay = record.overlay.as_ref().unwrap();
         {
             let core = pvisor_overlay_core::OverlayCore::open_existing_for_layout(

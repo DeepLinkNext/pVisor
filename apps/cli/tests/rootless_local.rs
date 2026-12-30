@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
-use pvisor::RunBundle;
+use pvisor::ExecutionBundle;
 use pvisor::sandbox::SANDBOX_SETUP_EXIT_CODE;
-use pvisor_core::{IsolationKind, RunFailureKind};
+use pvisor_core::{ExecutionFailureKind, IsolationKind};
 use std::fs;
 use std::fs::OpenOptions;
 use std::net::{TcpListener, TcpStream};
@@ -41,15 +41,15 @@ fn setup_failure(root: &Path) -> Option<String> {
         stage_root(root)
     };
     if root.join("run-bundle.json").is_file() {
-        return RunBundle::read(&root).ok()?.run.output.stderr;
+        return ExecutionBundle::read(&root).ok()?.execution.output.stderr;
     }
     let run = fs::read_dir(root)
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .find(|path| path.join("run-bundle.json").is_file())?;
-    let bundle = RunBundle::read(&run).ok()?;
-    bundle.run.output.stderr
+    let bundle = ExecutionBundle::read(&run).ok()?;
+    bundle.execution.output.stderr
 }
 
 fn user_namespaces_are_unavailable(stderr: &str) -> bool {
@@ -269,7 +269,7 @@ fn ordinary_shell_writes_lower_and_safe_shell_stages_home_and_workspace() {
     assert_eq!(fs::read(home.join(".codex/state")).unwrap(), b"lower");
     assert!(!workspace.join("project-state").exists());
     assert!(!workspace.join("alias-state").exists());
-    let bundle = RunBundle::read(&temporary.path().join("stage")).unwrap();
+    let bundle = ExecutionBundle::read(&temporary.path().join("stage")).unwrap();
     let filesystem = bundle.filesystem.expect("safe workspace stage");
     assert!(filesystem.upper.join("project-state").is_file());
     assert!(filesystem.upper.join("alias-state").is_file());
@@ -374,16 +374,20 @@ printf private > "$HOME/state"
             .arg(if nested_stage { "nested" } else { "external" })
             .output()
             .unwrap();
-        let bundle = RunBundle::read(&stage);
+        let bundle = ExecutionBundle::read(&stage);
         assert!(
             output.status.success(),
             "{name}: stdout: {}\nstderr: {}\ncaptured workload: {:?}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
-            bundle.as_ref().map(|bundle| &bundle.run.output)
+            bundle.as_ref().map(|bundle| &bundle.execution.output)
         );
         let bundle = bundle.unwrap();
-        assert!(bundle.run.failure.is_none(), "{name}: {:?}", bundle.run);
+        assert!(
+            bundle.execution.failure.is_none(),
+            "{name}: {:?}",
+            bundle.execution
+        );
         assert!(bundle.safety.filesystem_non_bypassable, "{name}");
         assert!(bundle.safety.network_non_bypassable, "{name}");
         assert_eq!(fs::read(home.join("state")).unwrap(), b"lower", "{name}");
@@ -392,7 +396,7 @@ printf private > "$HOME/state"
         assert!(!stage.join("management-probe").exists(), "{name}");
         let overlay: serde_json::Value =
             serde_json::from_slice(&fs::read(stage.join("overlay.json")).unwrap()).unwrap();
-        let stdout = bundle.run.output.stdout.as_deref().unwrap();
+        let stdout = bundle.execution.output.stdout.as_deref().unwrap();
         let mut lines = stdout.lines();
         assert_eq!(
             lines.next(),
@@ -496,18 +500,18 @@ fn safe_abnormal_exits_retain_reviewable_stages_and_release_owners_before_retry(
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let bundle = RunBundle::read(&stage).unwrap();
-        assert_eq!(bundle.run.exit_code, Some(code));
+        let bundle = ExecutionBundle::read(&stage).unwrap();
+        assert_eq!(bundle.execution.exit_code, Some(code));
         assert!(bundle.safety.safe_profile_requested);
         assert!(bundle.safety.filesystem_non_bypassable);
         assert!(bundle.safety.filesystem_changes_staged);
         if code != 0 {
             assert_eq!(
-                bundle.run.failure.as_ref().unwrap().kind,
-                RunFailureKind::ProcessExit
+                bundle.execution.failure.as_ref().unwrap().kind,
+                ExecutionFailureKind::ProcessExit
             );
         } else {
-            assert!(bundle.run.failure.is_none());
+            assert!(bundle.execution.failure.is_none());
         }
         assert!(!workspace.join("result.txt").exists());
         let upper = &bundle.filesystem.as_ref().unwrap().upper;
@@ -634,10 +638,10 @@ printf '%s:%s:%s\n' "$PVISOR_SANDBOX_FILESYSTEM" "$PVISOR_SANDBOX_LANDLOCK_ABI" 
     assert!(!workspace.join("staged.txt").exists());
 
     let run = only_run(&stage_root(&run_home));
-    let bundle = RunBundle::read(&run).unwrap();
+    let bundle = ExecutionBundle::read(&run).unwrap();
     assert_eq!(
         bundle
-            .run
+            .execution
             .executor
             .as_ref()
             .map(|executor| executor.isolation),
@@ -668,13 +672,13 @@ printf '%s:%s:%s\n' "$PVISOR_SANDBOX_FILESYSTEM" "$PVISOR_SANDBOX_LANDLOCK_ABI" 
     assert!(filesystem.changed_files >= 1);
     assert!(
         bundle
-            .run
+            .execution
             .output
             .stdout
             .as_deref()
             .is_some_and(|stdout| stdout.contains("landlock:") && stdout.ends_with(":1\n")),
         "captured output: {:?}",
-        bundle.run.output.stdout
+        bundle.execution.output.stdout
     );
 }
 
@@ -741,12 +745,12 @@ printf metadata-denied
     assert!(!workspace.join("hardlink.txt").exists());
     assert!(!workspace.join("timestamp-copy").exists());
 
-    let bundle = RunBundle::read(&only_run(&stage_root(&run_home))).unwrap();
+    let bundle = ExecutionBundle::read(&only_run(&stage_root(&run_home))).unwrap();
     assert!(bundle.safety.filesystem_read_non_bypassable);
     assert!(bundle.safety.filesystem_write_non_bypassable);
     assert!(
         bundle
-            .run
+            .execution
             .output
             .stdout
             .as_deref()
@@ -912,7 +916,7 @@ fn safe_apply_refuses_to_overwrite_a_concurrently_changed_target() {
         fs::read(workspace.join("value.txt")).unwrap(),
         b"concurrent"
     );
-    let bundle = RunBundle::read(&run).unwrap();
+    let bundle = ExecutionBundle::read(&run).unwrap();
     assert_eq!(
         fs::read(bundle.filesystem.as_ref().unwrap().upper.join("value.txt")).unwrap(),
         b"staged"
@@ -986,11 +990,11 @@ fn safe_launcher_closes_inherited_host_file_descriptors() {
         String::from_utf8_lossy(&output.stderr),
         setup_failure(&stage_root(&run_home)).unwrap_or_default()
     );
-    let bundle = RunBundle::read(&only_run(&stage_root(&run_home))).unwrap();
+    let bundle = ExecutionBundle::read(&only_run(&stage_root(&run_home))).unwrap();
     assert!(bundle.safety.filesystem_non_bypassable);
     assert!(
         bundle
-            .run
+            .execution
             .output
             .stdout
             .as_deref()
@@ -1079,17 +1083,17 @@ printf 'network:%s\n' "$PVISOR_SANDBOX_NETWORK"
     assert_eq!(fs::read_to_string(&host_write).unwrap(), "host-visible");
 
     let run = only_run(&stage_root(&run_home));
-    let bundle = RunBundle::read(&run).unwrap();
+    let bundle = ExecutionBundle::read(&run).unwrap();
     assert!(bundle.safety.network_non_bypassable);
     assert!(
         bundle
-            .run
+            .execution
             .output
             .stdout
             .as_deref()
             .is_some_and(|stdout| stdout.contains("network:deny")),
         "captured output: {:?}",
-        bundle.run.output.stdout
+        bundle.execution.output.stdout
     );
     assert!(
         bundle
@@ -1139,7 +1143,7 @@ fn synthetic_root_hides_ungranted_host_unix_sockets() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let bundle = RunBundle::read(&only_run(&stage_root(&run_home))).unwrap();
+    let bundle = ExecutionBundle::read(&only_run(&stage_root(&run_home))).unwrap();
     assert!(bundle.safety.filesystem_non_bypassable);
 }
 
@@ -1176,7 +1180,7 @@ fn safe_run_reaps_setsid_double_fork_descendants_after_success() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let bundle = RunBundle::read(&only_run(&stage_root(&run_home))).unwrap();
+    let bundle = ExecutionBundle::read(&only_run(&stage_root(&run_home))).unwrap();
     let socket = bundle
         .filesystem
         .as_ref()
@@ -1249,15 +1253,19 @@ fn sandboxed_agent_may_legitimately_exit_with_reserved_launcher_code() {
     require_rootless_execution(&run_home, &output);
 
     assert!(!output.status.success());
-    let bundle = RunBundle::read(&only_run(&stage_root(&run_home))).unwrap();
-    assert_eq!(bundle.run.exit_code, Some(SANDBOX_SETUP_EXIT_CODE));
+    let bundle = ExecutionBundle::read(&only_run(&stage_root(&run_home))).unwrap();
+    assert_eq!(bundle.execution.exit_code, Some(SANDBOX_SETUP_EXIT_CODE));
     assert_eq!(
-        bundle.run.failure.as_ref().map(|failure| failure.kind),
-        Some(RunFailureKind::ProcessExit)
+        bundle
+            .execution
+            .failure
+            .as_ref()
+            .map(|failure| failure.kind),
+        Some(ExecutionFailureKind::ProcessExit)
     );
     assert!(
         bundle
-            .run
+            .execution
             .warnings
             .iter()
             .all(|warning| warning != "pvisor.sandbox.setup_failed")
@@ -1281,9 +1289,7 @@ fn unix_socket_probe_agent() {
         .expect_err("ambient SSH signing authority must not be projected");
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 
-    let agentctl = std::env::var_os(pvisor::AGENTCTL_ENDPOINT_ENV)
-        .expect("pVisor must inject its Run-scoped AgentCtl endpoint");
-    UnixStream::connect(agentctl).expect("the explicitly projected AgentCtl socket must work");
+    assert!(std::env::var_os("PVISOR_AGENTCTL_ENDPOINT").is_none());
 }
 
 #[test]

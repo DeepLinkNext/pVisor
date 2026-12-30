@@ -713,7 +713,7 @@ mod tests {
 
     fn network_request(host: &str) -> NetworkAccessRequest {
         NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: host.into(),
             port: Some(443),
@@ -986,7 +986,7 @@ mod tests {
             allowed_providers: vec!["anthropic".into()],
         };
         let request = ModelCallRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             call_id: "call-1".into(),
             client_model: "claude-sonnet".into(),
@@ -1047,7 +1047,7 @@ mod tests {
             controller.authorize(ControlRequest::Network {
                 policy: &guard,
                 request: &NetworkAccessRequest {
-                    run_id: None,
+                    session_id: None,
                     execution_id: None,
                     host: "api.example.com".into(),
                     port: Some(port),
@@ -1123,7 +1123,7 @@ mod tests {
             let transition = controller.authorize(ControlRequest::Network {
                 policy: &guard,
                 request: &NetworkAccessRequest {
-                    run_id: None,
+                    session_id: None,
                     execution_id: None,
                     host,
                     port: Some(8080),

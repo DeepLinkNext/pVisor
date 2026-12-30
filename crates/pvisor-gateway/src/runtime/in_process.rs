@@ -27,7 +27,7 @@ pub struct InProcessCapture {
 #[derive(Clone)]
 pub struct InProcessRuntime {
     /// Host-owned Run identity for capture routing. Client headers identify only sub-sessions.
-    pub run_id: Option<String>,
+    pub root_session_id: Option<String>,
     /// Execution-local model Gateway credential, kept in memory and never snapshotted.
     /// When set, SDK requests must supply it as Bearer, x-api-key or x-goog-api-key;
     /// Gateway consumes it before upstream forwarding. Plain proxy traffic is unchanged.
@@ -52,7 +52,7 @@ impl Default for InProcessRuntime {
 impl InProcessRuntime {
     pub(crate) fn with_controller(controller: Arc<dyn ControlController>) -> Self {
         Self {
-            run_id: None,
+            root_session_id: None,
             client_token: None,
             controller,
             interception_metrics: InterceptionMetrics::default(),

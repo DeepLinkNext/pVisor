@@ -26,19 +26,19 @@ pub(crate) mod status;
 mod trajectory;
 mod values;
 
-use pvisor::RunRecord;
+use pvisor::ExecutionRecord;
 pub(crate) use pvisor::session_service::paths::canonical_candidate;
 use pvisor::session_service::{ServiceContext, SessionSelection, SessionService};
 use std::path::Path;
 
 const DEFAULT_STORAGE: &str = ".pvisor/capture";
 
-fn exit_code(state: pvisor_core::RunState, code: Option<i32>) -> i32 {
-    use pvisor_core::RunState;
+fn exit_code(state: pvisor_core::ExecutionState, code: Option<i32>) -> i32 {
+    use pvisor_core::ExecutionState;
     match state {
-        RunState::Completed => code.unwrap_or(0),
-        RunState::Hibernated => 0,
-        RunState::Cancelled => 130,
+        ExecutionState::Completed => code.unwrap_or(0),
+        ExecutionState::Hibernated => 0,
+        ExecutionState::Cancelled => 130,
         _ => code.filter(|code| *code != 0).unwrap_or(1),
     }
 }
@@ -47,7 +47,7 @@ fn selected(
     context: &ServiceContext<'_>,
     selector: Option<&Path>,
     output_dir: &Path,
-) -> anyhow::Result<RunRecord> {
+) -> anyhow::Result<ExecutionRecord> {
     SessionService::resolve(
         context,
         &SessionSelection {
@@ -59,11 +59,11 @@ fn selected(
 
 #[cfg(test)]
 mod test_support {
-    use super::args::RunArgs;
+    use super::args::TaskArgs;
     use crate::cli::Cli;
     use clap::Parser;
 
-    pub(super) fn preset_args(values: &[&str]) -> RunArgs {
+    pub(super) fn preset_args(values: &[&str]) -> TaskArgs {
         let crate::cli::Command::Spawn(args) = Cli::try_parse_from(
             ["pvisor", "spawn"]
                 .into_iter()
@@ -79,7 +79,7 @@ mod test_support {
 
     #[test]
     fn session_exit_codes_preserve_outcomes_and_supply_missing_codes() {
-        use pvisor_core::RunState::*;
+        use pvisor_core::ExecutionState::*;
         for (state, code, expected) in [
             (Completed, None, 0),
             (Completed, Some(17), 17),

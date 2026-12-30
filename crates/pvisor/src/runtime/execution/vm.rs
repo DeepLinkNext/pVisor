@@ -1,14 +1,15 @@
 //! Native control effects; state changes are committed through the execution owner.
 use super::{ControlOrigin, Execution, error_message};
 use pvisor_core::host_protocol::{
-    AgentCtlHostError, AgentCtlHostErrorCode, HostExecutionCommand, HostExecutionResult,
+    HostExecutionCommand, HostExecutionResult, SessionControlError, SessionControlErrorCode,
 };
 use pvisor_core::operation::{OperationKind, Value};
 use tokio_util::sync::CancellationToken;
 
 impl Execution {
     pub(crate) fn guest_signal_supported(&self) -> bool {
-        self.status().state == pvisor_core::RunState::Running && self.vm_control.signal_supported()
+        self.status().state == pvisor_core::ExecutionState::Running
+            && self.vm_control.signal_supported()
     }
 
     pub(crate) async fn signal_guest(&self, number: i32) -> anyhow::Result<()> {
@@ -21,7 +22,7 @@ impl Execution {
                 .map_err(|_| anyhow::anyhow!("VM transition in progress"))?;
             execution.ensure_live()?;
             anyhow::ensure!(
-                execution.status().state == pvisor_core::RunState::Running,
+                execution.status().state == pvisor_core::ExecutionState::Running,
                 "guest signals require a running VM"
             );
             execution.vm_control.signal_workload(number).await
@@ -35,7 +36,7 @@ impl Execution {
     pub async fn dispatch(
         &self,
         command: HostExecutionCommand,
-    ) -> Result<HostExecutionResult, AgentCtlHostError> {
+    ) -> Result<HostExecutionResult, SessionControlError> {
         let value = match command {
             HostExecutionCommand::Status => None,
             HostExecutionCommand::Terminate => {
@@ -43,28 +44,31 @@ impl Execution {
                 None
             }
             HostExecutionCommand::Operation { kind } => {
-                if matches!(kind, OperationKind::RunExecute { .. }) {
-                    return Err(AgentCtlHostError::new(
-                        AgentCtlHostErrorCode::Unsupported,
-                        "run.execute cannot control an existing Execution",
+                if matches!(kind, OperationKind::Execute { .. }) {
+                    return Err(SessionControlError::new(
+                        SessionControlErrorCode::Unsupported,
+                        "session.execute cannot control an existing Execution",
                     ));
                 }
                 if self.status().execution.executor.kind
                     != pvisor_core::ExecutorKind::VirtualMachine
                 {
-                    return Err(AgentCtlHostError::new(
-                        AgentCtlHostErrorCode::Unsupported,
+                    return Err(SessionControlError::new(
+                        SessionControlErrorCode::Unsupported,
                         "live VM controls require a VM executor",
                     ));
                 }
                 kind.validate().map_err(|error| {
-                    AgentCtlHostError::new(
-                        AgentCtlHostErrorCode::InvalidRequest,
+                    SessionControlError::new(
+                        SessionControlErrorCode::InvalidRequest,
                         format!("{error:#}"),
                     )
                 })?;
                 Some(self.control(kind).await.map_err(|error| {
-                    AgentCtlHostError::new(AgentCtlHostErrorCode::Unavailable, format!("{error:#}"))
+                    SessionControlError::new(
+                        SessionControlErrorCode::Unavailable,
+                        format!("{error:#}"),
+                    )
                 })?)
             }
         };
@@ -83,7 +87,7 @@ impl Execution {
         ram_storage: pvisor_core::operation::SnapshotRamStorage,
     ) -> anyhow::Result<pvisor_core::operation::ExecutionCheckpoint> {
         let value = self
-            .control(pvisor_core::operation::OperationKind::RunCheckpoint {
+            .control(pvisor_core::operation::OperationKind::Checkpoint {
                 request_id: request_id.into(),
                 ram_storage,
             })
@@ -97,7 +101,7 @@ impl Execution {
     /// Pause all vCPUs and await native acknowledgement. Device I/O and the wall-time
     /// deadline remain active. Unsupported executors reject; uncertain effects fail closed.
     pub async fn pause(&self) -> anyhow::Result<()> {
-        self.control(pvisor_core::operation::OperationKind::RunPause)
+        self.control(pvisor_core::operation::OperationKind::Pause)
             .await
             .map(|_| ())
     }
@@ -105,7 +109,7 @@ impl Execution {
     /// Resume the same live Execution and await native acknowledgement. Repeated calls
     /// are idempotent while available; this does not restore a terminated VM.
     pub async fn resume(&self) -> anyhow::Result<()> {
-        self.control(pvisor_core::operation::OperationKind::RunResume)
+        self.control(pvisor_core::operation::OperationKind::Resume)
             .await
             .map(|_| ())
     }
@@ -117,7 +121,7 @@ impl Execution {
         file: Option<std::path::PathBuf>,
     ) -> anyhow::Result<pvisor_core::operation::VmMemory> {
         let value = self
-            .control(pvisor_core::operation::OperationKind::RunOffload { file })
+            .control(pvisor_core::operation::OperationKind::Offload { file })
             .await?;
         let pvisor_core::operation::Value::Vm {
             memory: Some(memory),
@@ -161,7 +165,7 @@ impl Execution {
 
     /// Read-only physical observations never acquire the native control exchange
     /// lock, modify VM state, or retain snapshot RAM/pager ownership.
-    pub async fn memory_sample(&self) -> pvisor_core::memory::RunMemorySample {
+    pub async fn memory_sample(&self) -> pvisor_core::memory::ExecutionMemorySample {
         let status = self.status();
         let started = pvisor_core::unix_now_ms();
         let result = if status.execution.executor.kind != pvisor_core::ExecutorKind::VirtualMachine
@@ -177,8 +181,8 @@ impl Execution {
             Ok(usage) => (Some(usage), None),
             Err(error) => (None, Some(error_message(&error))),
         };
-        pvisor_core::memory::RunMemorySample {
-            run_id: status.run_id,
+        pvisor_core::memory::ExecutionMemorySample {
+            session_id: status.session_id,
             execution_id: status.execution.execution_id,
             sampled_at_unix_ms: started,
             usage,
@@ -188,7 +192,7 @@ impl Execution {
 
     /// Read-only CPU observations never acquire the native control exchange
     /// lock, modify VM state, or retain snapshot RAM/pager ownership.
-    pub async fn cpu_sample(&self) -> pvisor_core::cpu::RunCpuSample {
+    pub async fn cpu_sample(&self) -> pvisor_core::cpu::ExecutionCpuSample {
         let status = self.status();
         let started = pvisor_core::unix_now_ms();
         let result = if status.execution.executor.kind != pvisor_core::ExecutorKind::VirtualMachine
@@ -202,8 +206,8 @@ impl Execution {
             Ok(usage) => (Some(usage), None),
             Err(error) => (None, Some(error_message(&error))),
         };
-        pvisor_core::cpu::RunCpuSample {
-            run_id: status.run_id,
+        pvisor_core::cpu::ExecutionCpuSample {
+            session_id: status.session_id,
             execution_id: status.execution.execution_id,
             sampled_at_unix_ms: started,
             usage,
@@ -224,12 +228,12 @@ impl Execution {
             anyhow::ensure!(
                 !self.cancellation.is_cancelled()
                     && !state.is_terminal()
-                    && state != pvisor_core::RunState::Cancelling,
+                    && state != pvisor_core::ExecutionState::Cancelling,
                 "execution ended before control readiness"
             );
             if matches!(
                 state,
-                pvisor_core::RunState::Running | pvisor_core::RunState::Suspended
+                pvisor_core::ExecutionState::Running | pvisor_core::ExecutionState::Suspended
             ) {
                 return Ok(());
             }
@@ -259,7 +263,7 @@ impl Execution {
         anyhow::ensure!(
             matches!(
                 self.status().state,
-                pvisor_core::RunState::Running | pvisor_core::RunState::Suspended
+                pvisor_core::ExecutionState::Running | pvisor_core::ExecutionState::Suspended
             ),
             "execution is not running or suspended"
         );
@@ -324,7 +328,7 @@ impl Execution {
                     .ok_or_else(|| anyhow::anyhow!("VM control returned no state"))?;
                 let value = if let Some(checkpoint) = reply.checkpoint {
                     anyhow::ensure!(
-                        checkpoint.source_run_id == operation.run_id
+                        checkpoint.source_session_id == operation.session_id
                             && checkpoint.source_execution_id
                                 == self.status().execution.execution_id.as_str(),
                         "checkpoint belongs to another execution"
@@ -382,7 +386,7 @@ impl crate::runtime::wait_coordinator::WaitControl for Execution {
             .resume_prepare(wake, async {
                 let (_, next) = self
                     .exchange(
-                        pvisor_core::operation::OperationKind::RunResume,
+                        pvisor_core::operation::OperationKind::Resume,
                         Some(epoch),
                         ControlOrigin::ModelWait,
                     )
@@ -400,7 +404,7 @@ impl crate::runtime::wait_coordinator::WaitControl for Execution {
     async fn idle_pause(&self, epoch: u64) -> anyhow::Result<bool> {
         let value = self
             .exchange(
-                pvisor_core::operation::OperationKind::RunPause,
+                pvisor_core::operation::OperationKind::Pause,
                 Some(epoch),
                 ControlOrigin::ModelWait,
             )
@@ -417,7 +421,7 @@ impl crate::runtime::wait_coordinator::WaitControl for Execution {
     async fn idle_offload(&self, epoch: u64) -> anyhow::Result<bool> {
         let value = self
             .exchange(
-                pvisor_core::operation::OperationKind::RunOffload { file: None },
+                pvisor_core::operation::OperationKind::Offload { file: None },
                 Some(epoch),
                 ControlOrigin::ModelWait,
             )
@@ -431,7 +435,7 @@ impl crate::runtime::wait_coordinator::WaitControl for Execution {
             }
         ))
     }
-    fn state(&self) -> pvisor_core::RunState {
+    fn state(&self) -> pvisor_core::ExecutionState {
         self.status().state
     }
     fn can_offload(&self) -> bool {

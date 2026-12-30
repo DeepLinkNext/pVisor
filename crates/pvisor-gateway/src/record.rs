@@ -223,7 +223,7 @@ impl CaptureRecord {
             .event_id
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let trace_id = story
-            .run_id
+            .root_session_id
             .as_ref()
             .map(|id| id.as_str().to_string())
             .unwrap_or_else(|| story.story_id.as_str().to_string());

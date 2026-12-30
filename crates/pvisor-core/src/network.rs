@@ -501,7 +501,7 @@ mod tests {
                 "192.0.2.1",
             ] {
                 let request = NetworkAccessRequest {
-                    run_id: None,
+                    session_id: None,
                     execution_id: None,
                     host: host.into(),
                     port: Some(80),
@@ -535,7 +535,7 @@ mod tests {
             ("198.18.0.1", "198.18.0.1", false),
         ] {
             let request = NetworkAccessRequest {
-                run_id: None,
+                session_id: None,
                 execution_id: None,
                 host: host.into(),
                 port: Some(80),
@@ -555,7 +555,7 @@ mod tests {
             );
         }
         let request = NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: "::1".into(),
             port: Some(80),
@@ -592,7 +592,7 @@ mod tests {
         })
         .unwrap();
         let mut request = NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: "new.example".into(),
             port: Some(443),
@@ -667,7 +667,7 @@ mod tests {
                 ..NetworkConfig::default()
             }).unwrap();
             let request = NetworkAccessRequest {
-                run_id: None,
+                session_id: None,
                 execution_id: None,
                 host,
                 port,
@@ -700,7 +700,7 @@ mod tests {
                 ..NetworkConfig::default()
             }).unwrap();
             let request = |port| NetworkAccessRequest {
-                run_id: None,
+                session_id: None,
                 execution_id: None,
                 host: "api.example.com".into(),
                 port: Some(port),
@@ -784,7 +784,7 @@ mod tests {
         })
         .unwrap();
         let request = |host: &str| NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: host.into(),
             port: Some(443),
@@ -873,7 +873,7 @@ mod tests {
         })
         .unwrap();
         let mut request = NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: "service.example.com".into(),
             port: Some(443),

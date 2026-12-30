@@ -37,7 +37,7 @@ pub(crate) struct PendingMainSpawn {
 }
 
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RunSubagents {
+pub(crate) struct SessionSubagents {
     pub(crate) agents: HashMap<String, AgentEntry>,
     pub(crate) pending_mains: Vec<PendingMainSpawn>,
     pub(crate) main_storage_session_id: Option<String>,
@@ -46,7 +46,7 @@ pub(crate) struct RunSubagents {
 /// Tracks subagent instances seen during one `capture run` root session.
 #[derive(Debug, Default)]
 pub struct SubagentRegistry {
-    pub(crate) runs: HashMap<String, RunSubagents>,
+    pub(crate) runs: HashMap<String, SessionSubagents>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -2,14 +2,16 @@
 //!
 //! Native effects run outside the state lock. The existing VM transition/idle
 //! fences still order those effects; this owner records admission and results.
-use super::event::RunEventPublisher;
+use super::event::ExecutionEventPublisher;
 use crate::util::unix_now_ms;
 use anyhow::{Context, ensure};
 #[cfg(test)]
 use pvisor_core::event::Record;
 use pvisor_core::event::{Event, Fact, Position};
 use pvisor_core::operation::{OperationKind, Value, VmState};
-use pvisor_core::{RunFailure, RunFailureKind, RunResult, RunState, RunStatus};
+use pvisor_core::{
+    ExecutionFailure, ExecutionFailureKind, ExecutionResult, ExecutionState, ExecutionStatus,
+};
 use pvisor_journal::api::{Journal, JournalStore, Trace, TraceProducer};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -38,7 +40,7 @@ pub struct ExecutionProgress {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecutionSnapshot {
     /// Status at `progress.applied`, including any explicitly marked local history gap.
-    pub status: RunStatus,
+    pub status: ExecutionStatus,
     /// Pending controls and uncertainty sampled under the same lock as `status`.
     pub progress: ExecutionProgress,
 }
@@ -54,10 +56,10 @@ pub(crate) enum ControlOrigin {
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 enum Input {
     Initialized {
-        status: RunStatus,
+        status: ExecutionStatus,
     },
     Lifecycle {
-        state: RunState,
+        state: ExecutionState,
         message: Option<String>,
         at: u64,
     },
@@ -87,7 +89,7 @@ enum Input {
         at: u64,
     },
     Finished {
-        state: RunState,
+        state: ExecutionState,
         message: Option<String>,
         at: u64,
     },
@@ -101,7 +103,7 @@ struct Operation {
 
 #[derive(Clone)]
 struct State {
-    status: RunStatus,
+    status: ExecutionStatus,
     pending: BTreeMap<String, Operation>,
     applied: Option<Position>,
     history_gap: bool,
@@ -109,7 +111,7 @@ struct State {
 }
 
 impl State {
-    fn new(status: RunStatus) -> Self {
+    fn new(status: ExecutionStatus) -> Self {
         Self {
             status,
             pending: BTreeMap::new(),
@@ -145,7 +147,10 @@ impl State {
                 "execution outcome requires reconciliation"
             );
             ensure!(
-                matches!(self.status.state, RunState::Running | RunState::Suspended),
+                matches!(
+                    self.status.state,
+                    ExecutionState::Running | ExecutionState::Suspended
+                ),
                 "execution is not running or suspended"
             );
         }
@@ -161,11 +166,11 @@ impl State {
                 ensure!(
                     matches!(
                         kind,
-                        OperationKind::RunPause
-                            | OperationKind::RunResume
-                            | OperationKind::RunOffload { .. }
-                            | OperationKind::RunCheckpoint { .. }
-                            | OperationKind::RunSuspend { .. }
+                        OperationKind::Pause
+                            | OperationKind::Resume
+                            | OperationKind::Offload { .. }
+                            | OperationKind::Checkpoint { .. }
+                            | OperationKind::Suspend { .. }
                     ),
                     "unsupported live VM control primitive"
                 );
@@ -207,35 +212,38 @@ impl State {
                 );
                 match (&operation.kind, value) {
                     (
-                        OperationKind::RunCheckpoint { .. } | OperationKind::RunSuspend { .. },
+                        OperationKind::Checkpoint { .. } | OperationKind::Suspend { .. },
                         Value::ExecutionCheckpoint { checkpoint },
                     ) => {
                         checkpoint.validate()?;
                         ensure!(
-                            checkpoint.source_run_id == self.status.run_id.as_str()
+                            checkpoint.source_session_id == self.status.session_id.as_str()
                                 && checkpoint.source_execution_id
                                     == self.status.execution.execution_id.as_str(),
                             "checkpoint belongs to another execution"
                         );
                     }
                     (
-                        OperationKind::RunPause
-                        | OperationKind::RunResume
-                        | OperationKind::RunOffload { .. },
+                        OperationKind::Pause
+                        | OperationKind::Resume
+                        | OperationKind::Offload { .. },
                         Value::Vm { .. },
                     ) => {}
                     _ => anyhow::bail!("execution result does not match operation"),
                 }
-                if matches!(self.status.state, RunState::Running | RunState::Suspended) {
-                    if matches!(operation.kind, OperationKind::RunSuspend { .. }) {
-                        self.status.state = RunState::Checkpointing;
+                if matches!(
+                    self.status.state,
+                    ExecutionState::Running | ExecutionState::Suspended
+                ) {
+                    if matches!(operation.kind, OperationKind::Suspend { .. }) {
+                        self.status.state = ExecutionState::Checkpointing;
                         self.status.message =
                             Some("snapshot sealed; waiting for native termination".into());
                     } else if let Value::Vm { state, .. } = value {
                         self.status.state = if *state == VmState::Running {
-                            RunState::Running
+                            ExecutionState::Running
                         } else {
-                            RunState::Suspended
+                            ExecutionState::Suspended
                         };
                         self.status.message = Some(format!("VM {state:?}"));
                     }
@@ -260,11 +268,14 @@ impl State {
                         matches!(state, VmState::Running | VmState::Paused),
                         "invalid rejection state"
                     );
-                    if matches!(self.status.state, RunState::Running | RunState::Suspended) {
+                    if matches!(
+                        self.status.state,
+                        ExecutionState::Running | ExecutionState::Suspended
+                    ) {
                         self.status.state = if *state == VmState::Running {
-                            RunState::Running
+                            ExecutionState::Running
                         } else {
-                            RunState::Suspended
+                            ExecutionState::Suspended
                         };
                         self.status.updated_at_unix_ms = *at;
                         self.status.message = Some(format!("VM control rejected; VM {state:?}"));
@@ -279,28 +290,35 @@ impl State {
                 ensure!(
                     matches!(
                         state,
-                        RunState::Starting | RunState::Running | RunState::Cancelling
+                        ExecutionState::Starting
+                            | ExecutionState::Running
+                            | ExecutionState::Cancelling
                     ),
                     "lifecycle cannot change native VM state"
                 );
                 // Late startup notifications remain facts, but cannot undo a
                 // native pause, cancellation or terminal publication.
                 let advances = match state {
-                    RunState::Starting => {
-                        matches!(self.status.state, RunState::Created | RunState::Starting)
+                    ExecutionState::Starting => {
+                        matches!(
+                            self.status.state,
+                            ExecutionState::Created | ExecutionState::Starting
+                        )
                     }
-                    RunState::Running => matches!(
+                    ExecutionState::Running => matches!(
                         self.status.state,
-                        RunState::Created | RunState::Starting | RunState::Running
+                        ExecutionState::Created
+                            | ExecutionState::Starting
+                            | ExecutionState::Running
                     ),
-                    RunState::Cancelling => !self.status.state.is_terminal(),
+                    ExecutionState::Cancelling => !self.status.state.is_terminal(),
                     _ => false,
                 };
                 if advances {
                     self.status.state = *state;
                     self.status.message = message.clone();
                     self.status.updated_at_unix_ms = *at;
-                    if matches!(state, RunState::Starting | RunState::Running)
+                    if matches!(state, ExecutionState::Starting | ExecutionState::Running)
                         && self.status.execution.started_at_unix_ms.is_none()
                     {
                         self.status.execution.started_at_unix_ms = Some(*at);
@@ -314,7 +332,7 @@ impl State {
             } => {
                 if *cancelling {
                     self.apply(&Input::Lifecycle {
-                        state: RunState::Cancelling,
+                        state: ExecutionState::Cancelling,
                         message: Some(message.clone()),
                         at: *at,
                     })?;
@@ -350,7 +368,7 @@ pub struct Execution {
     status: watch::Sender<ExecutionSnapshot>,
     vm_control: crate::executor::vm::control::VmControl,
     control_operation: pvisor_core::operation::Operation,
-    events: RunEventPublisher,
+    events: ExecutionEventPublisher,
     cancellation: CancellationToken,
     #[cfg(feature = "gateway")]
     pub(crate) wait_coordinator: Option<Arc<super::wait_coordinator::WaitCoordinator>>,
@@ -359,11 +377,11 @@ pub struct Execution {
 impl Execution {
     pub(crate) fn normalize_result(
         &self,
-        spec: &pvisor_core::RunSpec,
-        result: &mut pvisor_core::RunResult,
+        spec: &pvisor_core::SessionSpec,
+        result: &mut pvisor_core::ExecutionResult,
     ) {
-        use pvisor_core::{PolicyMode, RunFailure, RunFailureKind};
-        if result.state == RunState::Hibernated
+        use pvisor_core::{ExecutionFailure, ExecutionFailureKind, PolicyMode};
+        if result.state == ExecutionState::Hibernated
             && let Err(error) = pvisor_core::operation::ExecutionSuspension::from_result(result)
         {
             fail_finalization(
@@ -372,24 +390,26 @@ impl Execution {
             );
         }
         if !result.state.is_terminal()
-            || (result.state == RunState::Completed && result.failure.is_some())
+            || (result.state == ExecutionState::Completed && result.failure.is_some())
         {
             fail_finalization(
                 result,
                 "backend returned an inconsistent terminal outcome".into(),
             );
-        } else if result.state == RunState::Completed
+        } else if result.state == ExecutionState::Completed
             && result.exit_code.is_some_and(|code| code != 0)
         {
-            result.state = RunState::Failed;
-            result.failure = Some(RunFailure {
-                kind: RunFailureKind::ProcessExit,
+            result.state = ExecutionState::Failed;
+            result.failure = Some(ExecutionFailure {
+                kind: ExecutionFailureKind::ProcessExit,
                 message: format!("workload exited with code {}", result.exit_code.unwrap()),
                 retryable: false,
             });
         }
         // Cancellation leaves installation unknown without changing its terminal meaning.
-        if spec.runtime.policy_mode == PolicyMode::Enforce && result.state != RunState::Cancelled {
+        if spec.runtime.policy_mode == PolicyMode::Enforce
+            && result.state != ExecutionState::Cancelled
+        {
             let missing = result
                 .executor_observations
                 .enforcement
@@ -411,15 +431,15 @@ impl Execution {
     }
 
     pub(crate) fn new(
-        initial: RunStatus,
+        initial: ExecutionStatus,
         vm_control: crate::executor::vm::control::VmControl,
         control_operation: pvisor_core::operation::Operation,
-        events: RunEventPublisher,
+        events: ExecutionEventPublisher,
         cancellation: CancellationToken,
     ) -> anyhow::Result<Self> {
         let trace = Trace::with_id(
             Journal::memory(),
-            initial.run_id.as_str(),
+            initial.session_id.as_str(),
             "pvisor-execution",
         );
         let input = Input::Initialized {
@@ -448,7 +468,7 @@ impl Execution {
     }
 
     /// Read the current projection without waiting for a native control exchange.
-    pub fn status(&self) -> RunStatus {
+    pub fn status(&self) -> ExecutionStatus {
         self.status.borrow().status.clone()
     }
 
@@ -460,7 +480,10 @@ impl Execution {
 
     /// Fresh Executions only. A retained stage gets its own per-Execution journal;
     /// prior histories are never truncated or silently reused.
-    pub(crate) async fn retain(&self, record: Option<&super::RunRecord>) -> anyhow::Result<()> {
+    pub(crate) async fn retain(
+        &self,
+        record: Option<&super::ExecutionRecord>,
+    ) -> anyhow::Result<()> {
         let Some(record) = record else { return Ok(()) };
         let path = record.stage_dir().join(format!(
             "execution-{}.jsonl",
@@ -477,12 +500,12 @@ impl Execution {
         .await??;
         let mut owner = self.owner.lock().await;
         ensure!(
-            owner.state.status.state == RunState::Created && owner.state.pending.is_empty(),
+            owner.state.status.state == ExecutionState::Created && owner.state.pending.is_empty(),
             "execution history must be retained before startup"
         );
         let trace = Trace::with_id(
             journal,
-            owner.state.status.run_id.as_str(),
+            owner.state.status.session_id.as_str(),
             "pvisor-execution",
         );
         let input = Input::Initialized {
@@ -543,7 +566,7 @@ impl Execution {
         }
     }
 
-    async fn transition(&self, state: RunState, message: Option<String>) {
+    async fn transition(&self, state: ExecutionState, message: Option<String>) {
         if !state.is_terminal() {
             self.observe(Input::Lifecycle {
                 state,
@@ -554,7 +577,7 @@ impl Execution {
             let _ = self
                 .events
                 .publish(
-                    "run.state_changed",
+                    "execution.state_changed",
                     "runtime",
                     serde_json::json!({"state":state,"message":self.status().message}),
                 )
@@ -564,20 +587,24 @@ impl Execution {
 
     /// Observe executor startup. A late notification cannot undo cancellation or native state.
     pub async fn starting(&self, message: impl Into<Option<String>>) {
-        self.transition(RunState::Starting, message.into()).await;
+        self.transition(ExecutionState::Starting, message.into())
+            .await;
     }
 
     /// Observe that the executor is ready. This does not resume a paused VM.
     pub async fn ready(&self) {
-        self.transition(RunState::Running, None).await;
+        self.transition(ExecutionState::Running, None).await;
     }
 
     pub(crate) async fn cancelling(&self) {
-        self.transition(RunState::Cancelling, Some("cancellation requested".into()))
-            .await;
+        self.transition(
+            ExecutionState::Cancelling,
+            Some("cancellation requested".into()),
+        )
+        .await;
     }
 
-    pub(crate) async fn finish(&self, state: RunState, message: Option<String>, at: u64) {
+    pub(crate) async fn finish(&self, state: ExecutionState, message: Option<String>, at: u64) {
         self.observe(Input::Finished { state, message, at }).await;
     }
 
@@ -613,7 +640,7 @@ impl Execution {
             error
                 .downcast_ref::<crate::executor::vm::control::ControlFailure>()
                 .is_none()
-                || owner.state.status.state != RunState::Running
+                || owner.state.status.state != ExecutionState::Running
                 || owner.state.history_gap
                 || owner.state.outcome_unknown
         };
@@ -633,7 +660,7 @@ impl Execution {
         let owner = self.owner.lock().await;
         if owner.state.outcome_unknown
             || (origin == ControlOrigin::ModelWait
-                && owner.state.status.state == RunState::Suspended)
+                && owner.state.status.state == ExecutionState::Suspended)
         {
             self.cancellation.cancel();
         }
@@ -670,26 +697,21 @@ fn error_message(error: &anyhow::Error) -> String {
     message
 }
 
-pub(crate) fn fail_finalization(result: &mut RunResult, message: String) {
+pub(crate) fn fail_finalization(result: &mut ExecutionResult, message: String) {
     result.warnings.push(message.clone());
-    result.state = RunState::Failed;
+    result.state = ExecutionState::Failed;
     result.executor_observations.origin = pvisor_core::event::Origin::Runtime;
     result.finished_at_unix_ms = unix_now_ms();
-    result.failure = Some(RunFailure {
-        kind: RunFailureKind::Infrastructure,
+    result.failure = Some(ExecutionFailure {
+        kind: ExecutionFailureKind::Infrastructure,
         message,
         retryable: true,
     });
 }
 
-fn event(trace: &Trace, status: &RunStatus, input: &Input) -> anyhow::Result<Event> {
+fn event(trace: &Trace, status: &ExecutionStatus, input: &Input) -> anyhow::Result<Event> {
     Ok(trace.event(
-        vec![
-            "run".into(),
-            status.run_id.to_string(),
-            "execution".into(),
-            status.execution.execution_id.to_string(),
-        ],
+        super::event::execution_scope(&status.session_id, &status.execution.execution_id),
         None,
         None,
         vec![],
@@ -728,11 +750,11 @@ fn replay(records: &[Record]) -> anyhow::Result<State> {
         }
         let state = state.as_mut().unwrap();
         ensure!(
-            record.event.trace_id == state.status.run_id.as_str()
+            record.event.trace_id == state.status.session_id.as_str()
                 && record.event.scope
                     == [
-                        "run",
-                        state.status.run_id.as_str(),
+                        "session",
+                        state.status.session_id.as_str(),
                         "execution",
                         state.status.execution.execution_id.as_str()
                     ],
@@ -749,10 +771,10 @@ mod vm;
 
 mod session;
 pub(crate) use session::SessionTransition;
-pub use session::{Session, SessionKind, SessionState, TaskProfile, session_execution};
+pub use session::{Session, SessionKind, SessionState, TaskLaunch, TaskProfile, session_execution};
 
 mod record;
-pub use record::RunRecordState;
+pub use record::ExecutionRecordState;
 pub(crate) use record::{project_record, record_state};
 
 mod status;

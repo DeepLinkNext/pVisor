@@ -24,7 +24,7 @@ mod linux {
         OverlayHint, PVisor, VmExecutor, VmSettings,
         ram_backing::ipc::{PoolClient, SealedClient},
     };
-    use pvisor_core::{RunInvocation, RunSpec, RunState, StdioMode};
+    use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
     use serde_json::json;
     use std::{
         fs,
@@ -193,9 +193,9 @@ print('daemon-pool-guest-ok', index, flush=True)
                     .storage(root.join(format!("s{index}")))
                     .overlay(OverlayHint { lower_dirs: vec![workspace.clone()], stage_dir: Some(stage.clone()), ..Default::default() })
                     .build();
-                let mut spec = RunSpec::process(format!("compressed-pool-{index}"), "pool-case",
+                let mut spec = SessionSpec::process(format!("compressed-pool-{index}"), "pool-case",
                     std::env::var("PVISOR_CASE_VM_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into()));
-                let RunInvocation::Process(process) = &mut spec.invocation;
+                let Invocation::Process(process) = &mut spec.invocation;
                 process.args = vec!["-c".into(), GUEST.into(), index.to_string(),
                     if mode == PoolMode::Physical { "physical" } else { "compressed" }.into()];
                 process.cwd = Some("/workspace".into());
@@ -204,7 +204,7 @@ print('daemon-pool-guest-ok', index, flush=True)
                 spec.metadata.insert("pvisor.workspace".into(), json!(workspace));
                 spec.metadata.insert("pvisor.vm.overlay_target".into(), json!("/workspace"));
                 spec.metadata.insert("pvisor.vm.guest_cwd".into(), json!("/workspace"));
-                workers.push((runtime.run(spec).await?, workspace, stage.join("upper")));
+                workers.push((runtime.start_session(spec).await?, workspace, stage.join("upper")));
             }
             while workers.iter().any(|(_, _, upper)| !upper.join("ready").exists()) {
                 ensure!(workers.iter().all(|(h, _, _)| !h.execution().status().state.is_terminal()), "guest exited before readiness");
@@ -292,7 +292,7 @@ print('daemon-pool-guest-ok', index, flush=True)
             && results.len() == 2
             && results.iter().all(|r| {
                 r.as_ref().is_ok_and(|r| {
-                    r.state == RunState::Completed
+                    r.state == ExecutionState::Completed
                         && r.exit_code == Some(0)
                         && r.output
                             .stdout

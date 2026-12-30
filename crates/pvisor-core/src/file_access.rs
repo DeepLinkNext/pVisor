@@ -13,7 +13,8 @@ use std::{
 /// Identity and approval endpoint bound to one Session view.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileAccessContext {
-    pub run_id: String,
+    #[serde(rename = "run_id")]
+    pub session_id: String,
     pub execution_id: String,
     pub view: String,
     pub audit_socket: Option<PathBuf>,
@@ -185,13 +186,13 @@ impl FileAccessPolicy {
         })
     }
 
-    pub fn bind_session(&mut self, run_id: &str, execution_id: &str, view: &str) {
+    pub fn bind_session(&mut self, session_id: &str, execution_id: &str, view: &str) {
         #[cfg(unix)]
         let audit_socket = crate::audit::socket();
         #[cfg(not(unix))]
         let audit_socket = None;
         self.binding.context = Some(FileAccessContext {
-            run_id: run_id.into(),
+            session_id: session_id.into(),
             execution_id: execution_id.into(),
             view: view.into(),
             audit_socket,
@@ -428,7 +429,7 @@ impl FileAccessPolicy {
                     let prompt = crate::audit::AuditRequest {
                         scope: self.binding.context.as_ref().map(|context| {
                             crate::audit::AuditScope {
-                                run_id: context.run_id.clone(),
+                                session_id: context.session_id.clone(),
                                 execution_id: context.execution_id.clone(),
                                 view: context.view.clone(),
                             }
@@ -449,7 +450,7 @@ impl FileAccessPolicy {
                         };
                         let key = format!(
                             "{}:{}:{}",
-                            context.run_id, context.execution_id, context.view
+                            context.session_id, context.execution_id, context.view
                         );
                         crate::audit::request_at(socket, &key, &prompt)
                     } else {

@@ -31,7 +31,8 @@ pub struct LifecycleStatus {
     #[serde(default)]
     pub signal_supported: bool,
     /// Bounded recorded command and workspace identity.
-    pub run: StatusRun,
+    #[serde(rename = "run")]
+    pub task: StatusTask,
 }
 
 /// Select one Session using the same admission fences as mutation requests.
@@ -66,17 +67,19 @@ pub struct StatusOverlay {
     pub upper: PathBuf,
 }
 
-/// A display projection, not a serialized RunRecord or an executable RunSpec.
+/// A display projection, not a serialized ExecutionRecord or an executable SessionSpec.
 #[derive(Serialize, Deserialize)]
-pub struct StatusRun {
+pub struct StatusTask {
     /// Selected logical Session identity.
-    pub run_id: String,
+    #[serde(rename = "run_id")]
+    pub session_id: String,
     /// Selected Execution identity, absent on legacy records.
     pub execution_id: Option<String>,
     /// Recorded session identity.
-    pub session_id: String,
+    #[serde(rename = "session_id")]
+    pub owner_session_id: String,
     /// Current state of the containing summary; only authoritative operations may mutate runtime state.
-    pub state: crate::RunRecordState,
+    pub state: crate::ExecutionRecordState,
     /// Recorded owner PID; callers must not use it as signal authority.
     pub pid: u32,
     /// Display agent name, at most 256 UTF-8 bytes.
@@ -107,12 +110,12 @@ pub struct StatusExecution {
     /// Selected Execution identity, absent on legacy records.
     pub execution_id: String,
     /// Current state of the containing summary; only authoritative operations may mutate runtime state.
-    pub state: pvisor_core::RunState,
+    pub state: pvisor_core::ExecutionState,
     /// Owner observation wall-clock time in milliseconds.
     pub updated_at_unix_ms: u64,
 }
-impl From<&pvisor_core::RunStatus> for StatusExecution {
-    fn from(status: &pvisor_core::RunStatus) -> Self {
+impl From<&pvisor_core::ExecutionStatus> for StatusExecution {
+    fn from(status: &pvisor_core::ExecutionStatus) -> Self {
         Self {
             execution_id: status.execution.execution_id.to_string(),
             state: status.state,
@@ -245,8 +248,8 @@ pub struct StatusResponse {
     pub state: crate::StatusState,
     /// Summary contract version; currently 3.
     pub schema_version: u16,
-    /// Display-only projection, never a full RunRecord or writeback authority.
-    pub record: StatusRun,
+    /// Display-only projection, never a full ExecutionRecord or writeback authority.
+    pub record: StatusTask,
     /// A valid recorded owner currently owns this Execution.
     pub live: bool,
     /// State sampled by that owner; absent for offline queries.
@@ -355,7 +358,7 @@ pub(crate) fn network_activity(
 // execution is not evidence of death, and a stale selection cannot settle it.
 fn reconcile_offline(
     context: &ServiceContext<'_>,
-    record: &mut super::RunRecord,
+    record: &mut super::ExecutionRecord,
 ) -> anyhow::Result<Option<crate::Session>> {
     let mut selected = super::lock_selected_session(context, record)?;
     match record.lock_current() {
@@ -392,7 +395,7 @@ impl SessionService {
             && endpoint.pid != std::process::id()
         {
             let value = endpoint.exchange_checked(
-                &record.run_id,
+                &record.session_id,
                 record
                     .execution_id
                     .as_deref()
@@ -406,11 +409,11 @@ impl SessionService {
             reconcile_offline(context, &mut record)?;
         }
         context.check(&record)?;
-        let run = status_record(record);
+        let task = status_record(record);
         let state = if let Some(owner) = &owner {
-            run.observed_state(&owner.execution.status())?
+            task.observed_state(&owner.execution.status())?
         } else {
-            crate::StatusState::recorded(run.state)
+            crate::StatusState::recorded(task.state)
         };
         let exec_supported = owner.as_ref().is_some_and(|owner| owner.exec_supported());
         let response = LifecycleStatus {
@@ -424,7 +427,7 @@ impl SessionService {
                 || owner
                     .as_ref()
                     .is_some_and(|o| o.execution.guest_signal_supported()),
-            run,
+            task,
         };
         ensure!(
             serde_json::to_vec(&response)?.len() <= MAX_STATUS_BYTES,
@@ -451,7 +454,7 @@ impl SessionService {
             && endpoint.pid != std::process::id()
         {
             match endpoint.exchange_checked(
-                &record.run_id,
+                &record.session_id,
                 record
                     .execution_id
                     .as_deref()
@@ -585,7 +588,7 @@ impl SessionService {
     }
 }
 
-fn status_record(record: super::RunRecord) -> StatusRun {
+fn status_record(record: super::ExecutionRecord) -> StatusTask {
     let mut command_truncated = record.command.len() > 32;
     let command = record
         .command
@@ -597,11 +600,11 @@ fn status_record(record: super::RunRecord) -> StatusRun {
             arg
         })
         .collect();
-    StatusRun {
+    StatusTask {
         stage: record.stage_dir(),
-        run_id: record.run_id,
-        execution_id: record.execution_id,
         session_id: record.session_id,
+        execution_id: record.execution_id,
+        owner_session_id: record.owner_session_id,
         state: record.state,
         pid: record.pid,
         agent: excerpt(&record.agent, 256).0,

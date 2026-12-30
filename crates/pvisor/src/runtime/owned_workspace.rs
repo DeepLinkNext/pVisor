@@ -1,6 +1,6 @@
 //! Explicit ownership and admission for a new workspace over a sealed baseline.
 use crate::environment_snapshot::SnapshotBase;
-use crate::{OverlayHint, RunExecutor, VmExecutor};
+use crate::{Executor, OverlayHint, VmExecutor};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use std::{fs, os::unix::fs::OpenOptionsExt};
@@ -31,7 +31,7 @@ pub(crate) struct OwnedWorkspace {
     workspace_store: PathBuf,
     rootfs_store: PathBuf,
     _rootfs: SnapshotBase,
-    executor: Arc<dyn RunExecutor>,
+    executor: Arc<dyn Executor>,
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
@@ -92,11 +92,11 @@ impl OwnedWorkspace {
         Ok(owner)
     }
 
-    pub(crate) fn executor(&self) -> Arc<dyn RunExecutor> {
+    pub(crate) fn executor(&self) -> Arc<dyn Executor> {
         Arc::clone(&self.executor)
     }
 
-    pub(crate) fn check_executor(&self, executor: &Arc<dyn RunExecutor>) -> anyhow::Result<()> {
+    pub(crate) fn check_executor(&self, executor: &Arc<dyn Executor>) -> anyhow::Result<()> {
         ensure!(
             Arc::ptr_eq(&self.executor, executor),
             "owned workspace requires the exact bound native VM executor; an executor replacement or wrapper is unsupported"
@@ -189,7 +189,7 @@ impl OwnedWorkspace {
             "owned workspace stage overlaps its apply target"
         );
         // An existing sealed stage belongs to a different admission path. This
-        // check precedes RunLease/Core initialization and never repairs it.
+        // check precedes StageLease/Core initialization and never repairs it.
         for name in [
             "upper",
             "work",
@@ -309,7 +309,7 @@ pub(crate) fn reject_checkpoint_reconstruction(
 /// Retain a checked lease across the entire stopped-Session apply operation. A
 /// normal composed or unauthenticated frozen lower is never admitted here.
 pub(crate) fn apply_owner(
-    record: &super::registry::RunRecord,
+    record: &super::registry::ExecutionRecord,
     overlay: &super::overlay::OverlayRecord,
 ) -> anyhow::Result<Option<ApplyWorkspaceOwner>> {
     if !exists(&overlay.stage_dir.join(RECEIPT))? {

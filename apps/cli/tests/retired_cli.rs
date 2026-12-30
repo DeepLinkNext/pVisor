@@ -3,14 +3,10 @@
 use std::process::Command;
 
 #[test]
-fn retired_commands_and_options_fail_before_launch() {
+fn removed_spawn_options_fail_before_launch() {
     for (args, hint) in [
-        (&["feature", "list", "--json"][..], "vm.observe_vcpu_waits"),
-        (&["help", "feature"], "retired"),
-        (&["vm-check", "--json"], "doctor --json"),
-        (&["help", "vm-check"], "doctor --json"),
         (
-            &["spawn", "--feature", "vm-vcpu-observe", "--", "true"],
+            &["spawn", "--feature", "vm-vcpu-observe", "--", "true"][..],
             "--feature",
         ),
         (
@@ -43,7 +39,7 @@ fn retired_commands_and_options_fail_before_launch() {
             .args(args)
             .output()
             .unwrap();
-        assert!(!output.status.success(), "{args:?}");
+        assert_eq!(output.status.code(), Some(125), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty());
         assert!(
             String::from_utf8_lossy(&output.stderr).contains(hint),

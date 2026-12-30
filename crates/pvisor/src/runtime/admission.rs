@@ -1,6 +1,6 @@
-//! pVisor — foreground Agent Run manager and portable execution runtime.
+//! Session admission and execution dispatch.
 //!
-//! Embedded callers configure a [`PVisor`] and invoke [`PVisor::run`]. CLI Session
+//! Embedded callers configure a [`PVisor`] and invoke [`PVisor::start_session`]. CLI Session
 //! execution enters directly through a per-Session owner.
 
 #[cfg(test)]
@@ -11,9 +11,9 @@ use crate::GatewayDriverConfig;
 #[cfg(feature = "gateway")]
 use crate::TrajectoryEventSink;
 use crate::config::{NetworkDriverConfig, PVisorConfig};
-use crate::executor::RunExecutor;
+use crate::executor::Executor;
 use crate::executor::process::ProcessExecutor;
-use crate::runtime::event::{EventSink, NoopEventSink, RunEventPublisher};
+use crate::runtime::event::{EventSink, ExecutionEventPublisher, NoopEventSink};
 use crate::runtime::{
     ImplantPlan, OverlayHint, RuntimeCapabilities, RuntimeSupervisor, RuntimeSupervisorBuilder,
 };
@@ -24,8 +24,8 @@ use pvisor_core::event::Event;
 use pvisor_core::event::Receipt;
 use pvisor_core::{
     CapabilityDimension, CapabilityEnforcementPlan, EnforcementPlanLevel, ExecutionId,
-    ExecutorPlan, IsolationKind, NetworkCapability, PolicyMode, RUNTIME_SCHEMA_VERSION,
-    RunInvocation, RunResult, RunSpec,
+    ExecutionResult, ExecutorPlan, Invocation, IsolationKind, NetworkCapability, PolicyMode,
+    RUNTIME_SCHEMA_VERSION, SessionSpec,
 };
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -33,12 +33,10 @@ use tokio::task::JoinHandle;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PVisorError {
-    #[error("invalid RunSpec: {0}")]
+    #[error("invalid SessionSpec: {0}")]
     InvalidSpec(String),
     #[error("runtime prepare failed: {0}")]
     Prepare(#[source] anyhow::Error),
-    #[error("AgentCtl setup failed: {0}")]
-    AgentCtl(#[source] anyhow::Error),
     #[error(
         "executor `{executor}` lacks enforced evidence for requested capability dimensions: {dimensions}"
     )]
@@ -52,12 +50,12 @@ pub enum PVisorError {
     Join(#[from] tokio::task::JoinError),
 }
 
-/// Run-filtered post-commit events, including its embedded Gateway observations.
-pub struct RunEventStream {
+/// Session-filtered post-commit events, including its embedded Gateway observations.
+pub struct ExecutionEventStream {
     pub(crate) trace_id: String,
     pub(crate) receiver: broadcast::Receiver<Event>,
 }
-impl RunEventStream {
+impl ExecutionEventStream {
     pub async fn recv(&mut self) -> Result<Event, broadcast::error::RecvError> {
         loop {
             let event = self.receiver.recv().await?;
@@ -76,21 +74,19 @@ impl RunEventStream {
     }
 }
 
-/// Completion and retained-artifact handle for one Run.
+/// Completion and retained-artifact handle for one Execution.
 /// Select [`Self::execution`] for status, subscriptions, cancellation and controls.
-pub struct RunHandle {
-    pub(crate) run_id: pvisor_core::RunId,
+pub struct ExecutionHandle {
+    pub(crate) session_id: pvisor_core::SessionId,
     pub(crate) execution_id: ExecutionId,
     pub(crate) execution: super::execution::Execution,
-    pub(crate) events: RunEventPublisher,
-    pub(crate) agentctl: crate::AgentCtlControl,
-    pub(crate) record: Option<crate::runtime::RunRecord>,
-    pub(crate) checkpoint_record: Option<crate::runtime::RunRecord>,
-    pub(crate) join: JoinHandle<RunResult>,
+    pub(crate) events: ExecutionEventPublisher,
+    pub(crate) record: Option<crate::runtime::ExecutionRecord>,
+    pub(crate) join: JoinHandle<ExecutionResult>,
     pub(crate) instance_control: Option<JoinHandle<()>>,
 }
 
-impl RunHandle {
+impl ExecutionHandle {
     /// Host Unix endpoint for this live VM execution; never forwarded to the
     /// guest. Non-VM and terminal executions return explicit errors.
     #[cfg(unix)]
@@ -103,49 +99,19 @@ impl RunHandle {
         &self.execution
     }
 
-    pub fn run_id(&self) -> &pvisor_core::RunId {
-        &self.run_id
+    pub fn session_id(&self) -> &pvisor_core::SessionId {
+        &self.session_id
     }
 
     pub fn execution_id(&self) -> &ExecutionId {
         &self.execution_id
     }
 
-    pub fn subscribe_events(&self) -> RunEventStream {
+    pub fn subscribe_events(&self) -> ExecutionEventStream {
         self.events.subscribe()
     }
 
-    /// Run-scoped cooperative AgentCtl desired-state and observation surface.
-    pub fn agentctl(&self) -> crate::AgentCtlControl {
-        self.agentctl.clone()
-    }
-
-    /// Cooperatively quiesce every connected AgentCtl client and snapshot the upper.
-    pub async fn checkpoint(
-        &self,
-        checkpoint_id: &str,
-        timeout: std::time::Duration,
-    ) -> anyhow::Result<crate::LogicalCheckpoint> {
-        super::checkpoint::validate_checkpoint_id(checkpoint_id)?;
-        let record = self
-            .checkpoint_record
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Run {} has no OverlayFS stage", self.run_id))?;
-        let deadline = crate::unix_now_ms().saturating_add(timeout.as_millis() as u64);
-        let checkpoint = self
-            .agentctl
-            .begin_checkpoint(checkpoint_id.to_owned(), Some(deadline))?;
-        loop {
-            if let Some(captured) = checkpoint.try_capture(|| {
-                crate::runtime::checkpoint::create_agent_quiesced_checkpoint(record, checkpoint_id)
-            })? {
-                return Ok(captured);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
-
-    pub async fn wait(self) -> Result<RunResult, PVisorError> {
+    pub async fn wait(self) -> Result<ExecutionResult, PVisorError> {
         let result = self.join.await?;
         if let Some(server) = self.instance_control {
             server.await?;
@@ -159,7 +125,7 @@ impl RunHandle {
 pub struct PVisorBuilder {
     runtime: RuntimeSupervisorBuilder,
     event_sink: Option<Arc<dyn EventSink>>,
-    executor: Option<Arc<dyn RunExecutor>>,
+    executor: Option<Arc<dyn Executor>>,
     control_socket: Option<std::path::PathBuf>,
     instance_control: bool,
     workspace_base: Option<Arc<super::owned_workspace::OwnedWorkspace>>,
@@ -190,7 +156,7 @@ impl std::fmt::Debug for PVisorBuilder {
                 "event_sink",
                 &self.event_sink.as_ref().map(|_| "<EventSink>"),
             )
-            .field("executor", &self.executor.as_ref().map(|_| "<RunExecutor>"))
+            .field("executor", &self.executor.as_ref().map(|_| "<Executor>"))
             .field("instance_control", &self.instance_control)
             .field("owned_workspace", &self.workspace_base.is_some())
             .field("output_observer", &self.output_observer.is_some())
@@ -254,7 +220,7 @@ impl PVisorBuilder {
     ///
     /// Configure durable storage and a fresh mountless stage with `storage` and
     /// `overlay`; an empty lower list defaults to `target`, while compose or a
-    /// different lower is rejected at Run admission. Replacing/wrapping the bound
+    /// different lower is rejected at Session admission. Replacing/wrapping the bound
     /// executor later is rejected before stage writes. Clones and admitted
     /// Executions retain the owner through native teardown. No existing stage is
     /// restored, no CLI selector or VM cache switch is implied, and failed
@@ -281,7 +247,7 @@ impl PVisorBuilder {
     /// The most recently registered observer runs synchronously once after an
     /// invoked executor returns, before stage sealing/teardown. It receives no
     /// mutable output or ExecutionContext authority. It must not block, panic or reenter
-    /// runtime operations. Cloned runtimes/Executions retain the callback; a Run
+    /// runtime operations. Clones retain the callback. A task
     /// rejected before execution or cancelled before invocation does not call it.
     pub fn on_executor_output<F>(mut self, observer: F) -> Self
     where
@@ -291,7 +257,7 @@ impl PVisorBuilder {
         self
     }
 
-    /// Set durable Run storage independently of the optional Gateway.
+    /// Set durable Session storage independently of the optional Gateway.
     pub fn storage(mut self, storage: impl Into<std::path::PathBuf>) -> Self {
         self.runtime = self.runtime.storage(storage.into());
         self
@@ -325,7 +291,7 @@ impl PVisorBuilder {
     /// Bind the single executor used by this runtime. Defaults to a local process.
     /// Managed launches must specify the same kind in their continuation config.
     /// Replacing an owned workspace's bound executor fails admission.
-    pub fn executor(mut self, executor: Arc<dyn RunExecutor>) -> Self {
+    pub fn executor(mut self, executor: Arc<dyn Executor>) -> Self {
         self.executor = Some(executor);
         self
     }
@@ -363,11 +329,11 @@ impl PVisorBuilder {
 
 /// Portable Agent execution runtime.
 ///
-/// Owns Execution prepare (capture / network / overlay), process execution, and
-/// Run lifecycle. Hosts call [`Self::run`] directly — no forwarding control plane.
+/// Use [`Self::session`] for validation without starting drivers or
+/// [`Self::start_session`] to start the admitted task immediately.
 #[derive(Clone)]
 pub struct PVisor {
-    executor: Arc<dyn RunExecutor>,
+    executor: Arc<dyn Executor>,
     event_sink: Arc<dyn EventSink>,
     runtime: RuntimeSupervisor,
     control_socket: Option<std::path::PathBuf>,
@@ -379,12 +345,12 @@ pub struct PVisor {
 /// Typed preparation inputs resolved before any runtime side effects.
 /// Legacy caller metadata is decoded once at admission, never reinterpreted by drivers.
 #[derive(Clone)]
-pub(crate) struct PreparedRun {
+pub(crate) struct ExecutionPreparation {
     pub live_control: Option<super::host_transport::LiveControlRecord>,
     pub vm_inputs: crate::VmExecutionInputs,
     pub executor: ExecutorPlan,
     pub operation: pvisor_core::operation::Operation,
-    pub lineage: Option<crate::runtime::RunLineage>,
+    pub lineage: Option<crate::runtime::SessionLineage>,
     pub environment: crate::runtime::EnvironmentProjection,
     pub stage_size_bytes: Option<u64>,
     pub workspace: Option<std::path::PathBuf>,
@@ -395,9 +361,9 @@ pub(crate) struct PreparedRun {
     pub foreground_logs: bool,
 }
 
-impl PreparedRun {
+impl ExecutionPreparation {
     pub(crate) fn new(
-        spec: &RunSpec,
+        spec: &SessionSpec,
         executor: ExecutorPlan,
         operation: pvisor_core::operation::Operation,
         guest_workspace_overlay: bool,
@@ -408,7 +374,7 @@ impl PreparedRun {
             .get("pvisor.lineage")
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?;
-        let RunInvocation::Process(process) = &spec.invocation;
+        let Invocation::Process(process) = &spec.invocation;
         let environment = crate::runtime::EnvironmentProjection {
             inherits_host: process.inherit_env,
             projected_keys: process.env.keys().cloned().collect(),
@@ -437,10 +403,10 @@ impl PreparedRun {
     }
 }
 
-pub(crate) struct ResolvedRun {
-    pub(crate) preparation: PreparedRun,
-    pub(crate) spec: RunSpec,
-    pub(crate) executor: Arc<dyn RunExecutor>,
+pub(crate) struct AdmittedExecution {
+    pub(crate) preparation: ExecutionPreparation,
+    pub(crate) spec: SessionSpec,
+    pub(crate) executor: Arc<dyn Executor>,
     pub(crate) vm_network_executor: bool,
     pub(crate) requested_operation: pvisor_core::operation::Operation,
     pub(crate) network_policy: pvisor_core::NetworkPolicy,
@@ -470,7 +436,7 @@ impl PVisor {
     }
 
     /// Dry-run implant plan (env / network markers) without starting capture.
-    pub fn plan_for(&self, spec: &RunSpec) -> ImplantPlan {
+    pub fn plan_for(&self, spec: &SessionSpec) -> ImplantPlan {
         self.runtime.plan_for(spec)
     }
 
@@ -478,12 +444,15 @@ impl PVisor {
     /// an Execution or mounting filesystems.
     pub fn resolve_operation(
         &self,
-        spec: RunSpec,
+        spec: SessionSpec,
     ) -> Result<pvisor_core::operation::Operation, PVisorError> {
-        Ok(self.resolve_run(spec)?.preparation.operation)
+        Ok(self.resolve_session(spec)?.preparation.operation)
     }
 
-    pub(crate) fn resolve_run(&self, mut spec: RunSpec) -> Result<ResolvedRun, PVisorError> {
+    pub(crate) fn resolve_session(
+        &self,
+        mut spec: SessionSpec,
+    ) -> Result<AdmittedExecution, PVisorError> {
         validate_spec(&spec)?;
         if spec.metadata.contains_key("pvisor.vm.workspace_overlay") {
             return Err(PVisorError::InvalidSpec("workspace overlays are runtime-owned attachments; configure the runtime overlay instead".into()));
@@ -502,7 +471,7 @@ impl PVisor {
                 .map_err(PVisorError::Prepare)?;
             let storage = self.runtime.storage_path().ok_or_else(|| {
                 PVisorError::InvalidSpec(
-                    "owned workspace requires explicit durable Run storage".into(),
+                    "owned workspace requires explicit durable Session storage".into(),
                 )
             })?;
             owner
@@ -542,7 +511,7 @@ impl PVisor {
                 ));
             }
         }
-        if spec.runtime.profile == pvisor_core::RunProfile::Safe {
+        if spec.runtime.profile == pvisor_core::ExecutionProfile::Safe {
             if spec
                 .metadata
                 .get("pvisor.filesystem.mode")
@@ -688,7 +657,7 @@ impl PVisor {
         requested_operation.placements.clear();
         // Plans stay typed; caller metadata cannot supply trusted runtime decisions.
         descriptor.capability_plan = capability_plan;
-        let mut preparation = PreparedRun::new(
+        let mut preparation = ExecutionPreparation::new(
             &spec,
             descriptor,
             operation,
@@ -699,7 +668,7 @@ impl PVisor {
         preparation.workspace_base = self.workspace_base.clone();
         preparation.stage_size_bytes = overlay.stage_size_bytes;
         preparation.output_observer = self.output_observer.clone();
-        Ok(ResolvedRun {
+        Ok(AdmittedExecution {
             preparation,
             spec,
             executor,
@@ -709,29 +678,53 @@ impl PVisor {
         })
     }
 
-    /// Start one Run: resolve Operation → prepare controls → execute → teardown.
-    pub async fn run(&self, spec: RunSpec) -> Result<RunHandle, PVisorError> {
-        if !self.instance_control && self.control_socket.is_some() {
-            return Err(PVisorError::InvalidSpec(
-                "custom control socket conflicts with disabled instance control".into(),
-            ));
-        }
-        self.start_resolved(self.resolve_run(spec)?).await
+    /// Admit a task without binding control endpoints or starting a workload.
+    /// Starting the returned Session consumes the prepared executor and policy once.
+    pub fn session(
+        &self,
+        spec: SessionSpec,
+    ) -> Result<crate::Session<crate::TaskLaunch<'_>>, PVisorError> {
+        Ok(crate::Session::prepare_task(
+            self,
+            self.resolve_session(spec)?,
+            (),
+        ))
     }
 
-    pub(crate) fn continuation_drivers(&self, config: &mut crate::RunConfig) {
+    /// Start a Session whose caller owns completion and any external registration.
+    pub async fn start_session(&self, spec: SessionSpec) -> Result<ExecutionHandle, PVisorError> {
+        self.session(spec)?.start().await
+    }
+
+    pub(crate) fn continuation_drivers(&self, config: &mut crate::SessionConfig) {
         self.runtime.continuation_drivers(config);
     }
 
     pub(crate) fn storage_path(&self) -> Option<&std::path::Path> {
         self.runtime.storage_path()
     }
+}
+impl crate::Session<crate::TaskLaunch<'_>> {
+    /// Start an admitted Session with caller-owned completion and no discovery entry.
+    pub async fn start(self) -> Result<ExecutionHandle, PVisorError> {
+        let (handle, _, ()) = self.dispatch_execution().await?;
+        Ok(handle)
+    }
+}
 
-    pub(crate) async fn start_resolved(
-        &self,
-        mut resolved: ResolvedRun,
-    ) -> Result<RunHandle, PVisorError> {
-        if !self.instance_control && self.control_socket.is_some() {
+impl<C> crate::Session<crate::TaskLaunch<'_, C>> {
+    pub(super) async fn dispatch_execution(
+        self,
+    ) -> Result<(ExecutionHandle, pvisor_core::SessionLifecycle, C), PVisorError> {
+        let (
+            lifecycle,
+            crate::TaskLaunch {
+                visor,
+                mut resolved,
+                config,
+            },
+        ) = self.begin_execution()?;
+        if !visor.instance_control && visor.control_socket.is_some() {
             return Err(PVisorError::InvalidSpec(
                 "custom control socket conflicts with disabled instance control".into(),
             ));
@@ -744,8 +737,8 @@ impl PVisor {
         let execution_id = ExecutionId::new(format!("execution-{}", uuid::Uuid::new_v4()));
         // Bind and persist before starting any execution task.
         #[cfg(unix)]
-        let control_server = if self.instance_control {
-            if self.control_socket.is_some()
+        let control_server = if visor.instance_control {
+            if visor.control_socket.is_some()
                 && resolved.preparation.executor.kind != pvisor_core::ExecutorKind::VirtualMachine
             {
                 return Err(PVisorError::InvalidSpec(
@@ -754,18 +747,13 @@ impl PVisor {
             }
             Some(
                 super::instance_control::InstanceControlServer::bind(
-                    self.control_socket.as_deref(),
-                    resolved.spec.run_id.as_str(),
+                    visor.control_socket.as_deref(),
+                    &lifecycle.id,
                     execution_id.as_str(),
                 )
                 .map_err(PVisorError::Prepare)?,
             )
         } else {
-            if self.control_socket.is_some() {
-                return Err(PVisorError::InvalidSpec(
-                    "control socket requires a VM executor".into(),
-                ));
-            }
             None
         };
         #[cfg(unix)]
@@ -779,8 +767,8 @@ impl PVisor {
             );
         }
         let (mut handle, owner) = crate::ExecutionContext::start(
-            &self.runtime,
-            Arc::clone(&self.event_sink),
+            &visor.runtime,
+            Arc::clone(&visor.event_sink),
             resolved,
             execution_id,
         )
@@ -789,14 +777,14 @@ impl PVisor {
         if let Some(server) = control_server {
             handle.instance_control = Some(server.start(&handle, owner));
         }
-        Ok(handle)
+        Ok((handle, lifecycle, config))
     }
 }
 
 fn effective_capability_plan(
     descriptor: &ExecutorPlan,
     mut plan: CapabilityEnforcementPlan,
-    spec: &RunSpec,
+    spec: &SessionSpec,
     proxy_network_configured: bool,
     vm_network_enforcing: bool,
 ) -> CapabilityEnforcementPlan {
@@ -830,7 +818,7 @@ fn effective_capability_plan(
     plan
 }
 
-pub(super) fn validate_spec(spec: &RunSpec) -> Result<(), PVisorError> {
+pub(super) fn validate_spec(spec: &SessionSpec) -> Result<(), PVisorError> {
     if spec.schema_version != RUNTIME_SCHEMA_VERSION {
         return Err(PVisorError::InvalidSpec(format!(
             "unsupported schema_version {}; expected {}",
@@ -845,11 +833,15 @@ pub(super) fn validate_spec(spec: &RunSpec) -> Result<(), PVisorError> {
             )));
         }
     }
-    if spec.run_id.is_empty() {
+    if spec.session_id.is_empty() {
         return Err(PVisorError::InvalidSpec("run_id must not be empty".into()));
     }
-    let run_id = spec.run_id.as_str().trim();
-    if run_id == "." || run_id == ".." || run_id.contains('/') || run_id.contains('\\') {
+    let session_id = spec.session_id.as_str().trim();
+    if session_id == "."
+        || session_id == ".."
+        || session_id.contains('/')
+        || session_id.contains('\\')
+    {
         return Err(PVisorError::InvalidSpec(
             "run_id must be one non-empty path-safe segment".into(),
         ));
@@ -859,7 +851,7 @@ pub(super) fn validate_spec(spec: &RunSpec) -> Result<(), PVisorError> {
             "agent.name must not be empty".into(),
         ));
     }
-    let pvisor_core::RunInvocation::Process(process) = &spec.invocation;
+    let pvisor_core::Invocation::Process(process) = &spec.invocation;
     if process.program.trim().is_empty() {
         return Err(PVisorError::InvalidSpec(
             "process program must not be empty".into(),
@@ -900,7 +892,8 @@ mod tests {
     use crate::{EventSink, ExecutionContext, MemoryEventSink};
     use async_trait::async_trait;
     use pvisor_core::{
-        ExecutorKind, NetworkCapability, RunFailureKind, RunInvocation, RunState, StdioMode,
+        ExecutionFailureKind, ExecutionState, ExecutorKind, Invocation, NetworkCapability,
+        StdioMode,
     };
     use std::sync::Mutex;
 
@@ -961,12 +954,12 @@ mod tests {
             .build();
         // Admission canonicalizes the target, including macOS's /var alias.
         let target = target.canonicalize().unwrap();
-        let mut spec = RunSpec::process("owned-workspace-stage", "sh", "/bin/true");
+        let mut spec = SessionSpec::process("owned-workspace-stage", "sh", "/bin/true");
         spec.metadata
             .insert("pvisor.vm.overlay_target".into(), "/".into());
         spec.metadata
             .insert("pvisor.vm.guest_cwd".into(), "/wrong".into());
-        let mut resolved = runtime.resolve_run(spec).unwrap();
+        let mut resolved = runtime.resolve_session(spec).unwrap();
         assert_eq!(
             resolved.spec.metadata["pvisor.vm.overlay_target"],
             serde_json::to_value(&target).unwrap()
@@ -976,7 +969,7 @@ mod tests {
             serde_json::to_value(&target).unwrap()
         );
         let execution_id = ExecutionId::new("owned-stage-execution");
-        let held = super::super::registry::RunLease::acquire_new(&stage).unwrap();
+        let held = super::super::registry::StageLease::acquire_new(&stage).unwrap();
         let blocked = runtime.runtime.prepare(
             &mut resolved.spec,
             &resolved.preparation,
@@ -999,7 +992,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let record = session.record();
-        let RunInvocation::Process(process) = &resolved.spec.invocation;
+        let Invocation::Process(process) = &resolved.spec.invocation;
         assert_eq!(
             process.env["PVISOR_NETWORK_POLICY"],
             runtime.plan_for(&resolved.spec).env["PVISOR_NETWORK_POLICY"]
@@ -1088,7 +1081,7 @@ mod tests {
 
     struct PreparationExecutor(&'static str, ExecutorKind, bool);
     #[async_trait]
-    impl RunExecutor for PreparationExecutor {
+    impl Executor for PreparationExecutor {
         fn descriptor(&self) -> ExecutorPlan {
             let mut plan = ProcessExecutor::default().descriptor();
             plan.name = self.0.into();
@@ -1122,7 +1115,7 @@ mod tests {
                 .executor(Arc::new(PreparationExecutor(name, kind, opt_in)))
                 .build();
             let resolved = runtime
-                .resolve_run(RunSpec::process("overlay-preparation", "agent", "true"))
+                .resolve_session(SessionSpec::process("overlay-preparation", "agent", "true"))
                 .unwrap();
             assert_eq!(
                 resolved.preparation.guest_workspace_overlay, expected,
@@ -1146,7 +1139,7 @@ mod tests {
                 },
             ))
             .build();
-        let mut spec = RunSpec::process("network-preparation", "agent", "true");
+        let mut spec = SessionSpec::process("network-preparation", "agent", "true");
         spec.capabilities.network = NetworkCapability::Deny;
         assert_eq!(
             runtime.plan_for(&spec).env["PVISOR_NETWORK_POLICY"],
@@ -1167,7 +1160,7 @@ mod tests {
             runtime.plan_for(&spec).env["PVISOR_NETWORK_POLICY"],
             "scoped"
         );
-        let resolved = runtime.resolve_run(spec).unwrap();
+        let resolved = runtime.resolve_session(spec).unwrap();
         assert_eq!(resolved.spec.capabilities.network, expected);
         assert_eq!(
             resolved.preparation.network.capability.as_ref(),
@@ -1178,7 +1171,7 @@ mod tests {
         for policy in [&resolved.network_policy, &driver_policy] {
             for (host, allowed) in [("blocked.example", false), ("allowed.example", true)] {
                 let request = NetworkAccessRequest {
-                    run_id: None,
+                    session_id: None,
                     execution_id: None,
                     host: host.into(),
                     port: Some(443),
@@ -1193,11 +1186,11 @@ mod tests {
     #[test]
     fn preparation_rejects_malformed_provenance_and_ignores_metadata_plans() {
         for key in ["pvisor.lineage", "pvisor.workspace"] {
-            let mut spec = RunSpec::process("admission", "agent", "true");
+            let mut spec = SessionSpec::process("admission", "agent", "true");
             spec.metadata.insert(key.into(), serde_json::json!(42));
-            assert!(PVisor::new().resolve_run(spec).is_err(), "{key}");
+            assert!(PVisor::new().resolve_session(spec).is_err(), "{key}");
         }
-        let mut spec = RunSpec::process("admission", "agent", "true");
+        let mut spec = SessionSpec::process("admission", "agent", "true");
         spec.metadata.insert(
             "pvisor.executor".into(),
             serde_json::json!({"name": "libkrun-forged"}),
@@ -1209,10 +1202,10 @@ mod tests {
         }));
         spec.metadata
             .insert("pvisor.stage".into(), serde_json::json!("/stale"));
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.inherit_env = false;
         process.env.insert("ADDED".into(), "value".into());
-        let resolved = PVisor::new().resolve_run(spec).unwrap();
+        let resolved = PVisor::new().resolve_session(spec).unwrap();
         assert!(!resolved.spec.metadata.contains_key("pvisor.environment"));
         assert!(!resolved.spec.metadata.contains_key("pvisor.stage"));
         let environment = &resolved.preparation.environment;
@@ -1223,8 +1216,8 @@ mod tests {
         assert!(!resolved.spec.metadata.contains_key("pvisor.executor"));
         assert!(!resolved.spec.metadata.contains_key("pvisor.operation"));
         assert_eq!(
-            resolved.preparation.operation.run_id,
-            resolved.spec.run_id.as_str()
+            resolved.preparation.operation.session_id,
+            resolved.spec.session_id.as_str()
         );
         assert_eq!(
             resolved.preparation.executor.name,
@@ -1235,10 +1228,10 @@ mod tests {
     #[tokio::test]
     async fn cancellation_finishes_the_execution() {
         let runtime = PVisor::builder().build();
-        let mut spec = RunSpec::process("cancellation", "agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("cancellation", "agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "sleep 30".into()];
-        let handle = runtime.run(spec).await.unwrap();
+        let handle = runtime.start_session(spec).await.unwrap();
         assert!(handle.execution().pause().await.is_err());
         assert!(handle.execution().resume().await.is_err());
         assert!(handle.execution().offload(None).await.is_err());
@@ -1248,7 +1241,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(result.state, RunState::Cancelled);
+        assert_eq!(result.state, ExecutionState::Cancelled);
     }
 
     #[rstest::rstest]
@@ -1271,14 +1264,14 @@ mod tests {
             ));
         }
         let runtime = builder.build();
-        let mut spec = RunSpec::process("prepared-markers", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("prepared-markers", "agent", "/bin/true");
         let key = "PVISOR_NETWORK_POLICY";
         if let Some(value) = explicit {
-            let RunInvocation::Process(process) = &mut spec.invocation;
+            let Invocation::Process(process) = &mut spec.invocation;
             process.env.insert(key.into(), value.into());
         }
         let preview = runtime.plan_for(&spec);
-        let mut resolved = runtime.resolve_run(spec).unwrap();
+        let mut resolved = runtime.resolve_session(spec).unwrap();
         let session = runtime
             .runtime
             .prepare(
@@ -1290,7 +1283,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let RunInvocation::Process(process) = &resolved.spec.invocation;
+        let Invocation::Process(process) = &resolved.spec.invocation;
         assert_eq!(preview.env[key], if proxy { "deny" } else { "ambient" });
         assert_eq!(process.env[key], explicit.unwrap_or(&preview.env[key]));
         assert_eq!(process.env.contains_key("HTTP_PROXY"), proxy);
@@ -1326,8 +1319,8 @@ mod tests {
                 },
             ))
             .build();
-        let mut spec = RunSpec::process("proxy-execution", "agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("proxy-execution", "agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.inherit_env = false;
         process.args = vec![
             "-c".into(),
@@ -1339,11 +1332,20 @@ mod tests {
         process
             .env
             .insert("PRIVATE_KEY".into(), "operation-secret-value".into());
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Completed, "{result:?}");
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Completed, "{result:?}");
         assert_eq!(
-            crate::RunBundle::read(storage.path()).unwrap().run.state,
-            RunState::Completed
+            crate::ExecutionBundle::read(storage.path())
+                .unwrap()
+                .execution
+                .state,
+            ExecutionState::Completed
         );
         let events = sink.events();
         let phases = events
@@ -1396,15 +1398,15 @@ mod tests {
         for pair in events.windows(2) {
             assert_eq!(pair[1].caused_by, [pair[0].id.clone()]);
         }
-        let record = crate::RunRecord::read(storage.path()).unwrap();
+        let record = crate::ExecutionRecord::read(storage.path()).unwrap();
         assert!(record.network_interception_metrics.is_some());
         assert!(!storage.path().join("control.sock").exists());
-        let _lease = crate::runtime::registry::RunLease::acquire(storage.path()).unwrap();
+        let _lease = crate::runtime::registry::StageLease::acquire(storage.path()).unwrap();
     }
 
     #[test]
     fn isolation_labels_cannot_promote_uninstalled_network_controls() {
-        let mut spec = RunSpec::process("deny", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("deny", "agent", "/bin/true");
         spec.capabilities.network = NetworkCapability::Deny;
         spec.metadata.insert(
             crate::executor::sandbox::REQUIRED_SANDBOX_KEY.into(),
@@ -1443,7 +1445,7 @@ mod tests {
             supports_checkpoint: false,
             supports_migration: false,
         };
-        let mut process_spec = RunSpec::process("host-fs", "agent", "/bin/true");
+        let mut process_spec = SessionSpec::process("host-fs", "agent", "/bin/true");
         process_spec.metadata.insert(
             "pvisor.filesystem.mode".into(),
             serde_json::Value::String("host".into()),
@@ -1479,7 +1481,7 @@ mod tests {
     #[async_trait]
     impl EventSink for RejectCompletedSink {
         async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-            if event.name() == "run.completed" {
+            if event.name() == "execution.completed" {
                 anyhow::bail!("simulated terminal commit failure");
             }
             self.kinds.lock().unwrap().push(event.name().to_string());
@@ -1503,7 +1505,7 @@ mod tests {
     impl EventSink for CommitThenLoseAcknowledgementSink {
         async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
             self.kinds.lock().unwrap().push(event.name().to_string());
-            if event.name() == "run.completed" {
+            if event.name() == "execution.completed" {
                 anyhow::bail!("simulated acknowledgement loss after commit");
             }
             Ok(JournalStore::append(
@@ -1520,7 +1522,7 @@ mod tests {
         async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
             if matches!(
                 event.name(),
-                "run.completed" | "run.cancelled" | "run.failed"
+                "execution.completed" | "execution.cancelled" | "execution.failed"
             ) {
                 anyhow::bail!("simulated terminal rejection");
             }
@@ -1539,14 +1541,14 @@ mod tests {
     #[async_trait]
     impl EventSink for RejectCompletionFact {
         async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-            if matches!(event.name(), "completed" | "run.completed") {
+            if matches!(event.name(), "completed" | "execution.completed") {
                 // Both completion notifications must already have a readable,
                 // receipt-validated Bundle, even when the fact sink rejects.
-                let bundle = crate::RunBundle::read(&self.0)?;
-                anyhow::ensure!(bundle.run.state == RunState::Completed);
+                let bundle = crate::ExecutionBundle::read(&self.0)?;
+                anyhow::ensure!(bundle.execution.state == ExecutionState::Completed);
                 anyhow::ensure!(
                     !bundle
-                        .run
+                        .execution
                         .warnings
                         .iter()
                         .any(|warning| warning.contains("execution completion audit gap")),
@@ -1570,22 +1572,28 @@ mod tests {
             .storage(storage.path())
             .event_sink(Arc::new(RejectCompletionFact(storage.path().to_path_buf())))
             .build();
-        let mut spec = RunSpec::process("audit-gap", "agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("audit-gap", "agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Completed);
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Completed);
         assert!(
             result
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("execution completion audit gap"))
         );
-        let bundle = crate::RunBundle::read(storage.path()).unwrap();
-        assert_eq!(bundle.run.state, result.state);
+        let bundle = crate::ExecutionBundle::read(storage.path()).unwrap();
+        assert_eq!(bundle.execution.state, result.state);
         assert!(
             !bundle
-                .run
+                .execution
                 .warnings
                 .iter()
                 .any(|warning| warning.contains("execution completion audit gap"))
@@ -1596,7 +1604,7 @@ mod tests {
         assert_eq!(receipt["result"]["state"], "completed");
         assert_eq!(
             receipt["result"]["warnings"],
-            serde_json::json!(bundle.run.warnings)
+            serde_json::json!(bundle.execution.warnings)
         );
     }
 
@@ -1608,16 +1616,19 @@ mod tests {
     #[async_trait]
     impl EventSink for FailCommittedTerminal {
         async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-            if matches!(event.name(), "completed" | "run.completed" | "run.failed") {
+            if matches!(
+                event.name(),
+                "completed" | "execution.completed" | "execution.failed"
+            ) {
                 assert_eq!(
-                    crate::RunBundle::read(&self.stage)?.run.state,
-                    RunState::Completed
+                    crate::ExecutionBundle::read(&self.stage)?.execution.state,
+                    ExecutionState::Completed
                 );
                 self.executions
                     .lock()
                     .unwrap()
                     .push(event.name().to_owned());
-                if event.name() == "run.completed" {
+                if event.name() == "execution.completed" {
                     anyhow::bail!("simulated terminal publication failure");
                 }
             }
@@ -1648,7 +1659,7 @@ mod tests {
                 .event_sink(sink.clone())
                 .build();
             let result = runtime
-                .run(RunSpec::process(
+                .start_session(SessionSpec::process(
                     "committed-terminal",
                     "agent",
                     "/usr/bin/true",
@@ -1658,7 +1669,7 @@ mod tests {
                 .wait()
                 .await
                 .unwrap();
-            assert_eq!(result.state, RunState::Completed);
+            assert_eq!(result.state, ExecutionState::Completed);
             assert!(result.failure.is_none());
             assert!(
                 result
@@ -1668,17 +1679,17 @@ mod tests {
             );
             assert_eq!(
                 sink.executions.lock().unwrap().as_slice(),
-                ["completed", "run.completed"]
+                ["completed", "execution.completed"]
             );
             assert_eq!(
-                crate::RunRecord::read(storage.path()).unwrap().state,
-                crate::RunRecordState::Completed
+                crate::ExecutionRecord::read(storage.path()).unwrap().state,
+                crate::ExecutionRecordState::Completed
             );
-            let bundle = crate::RunBundle::read(storage.path()).unwrap();
-            assert_eq!(bundle.run.state, RunState::Completed);
+            let bundle = crate::ExecutionBundle::read(storage.path()).unwrap();
+            assert_eq!(bundle.execution.state, ExecutionState::Completed);
             assert!(
                 !bundle
-                    .run
+                    .execution
                     .warnings
                     .iter()
                     .any(|warning| warning.contains("terminal event audit gap"))
@@ -1695,14 +1706,14 @@ mod tests {
                 .flat_map(|published| [0, 7].map(|code| (published, code)))
             {
                 let expected = if code == 0 {
-                    RunState::Completed
+                    ExecutionState::Completed
                 } else {
-                    RunState::Failed
+                    ExecutionState::Failed
                 };
                 let expected_record = if code == 0 {
-                    crate::RunRecordState::Completed
+                    crate::ExecutionRecordState::Completed
                 } else {
-                    crate::RunRecordState::Failed
+                    crate::ExecutionRecordState::Failed
                 };
                 let storage = tempfile::tempdir().unwrap();
                 let effect = storage.path().join("effect-count");
@@ -1715,15 +1726,22 @@ mod tests {
                     .storage(storage.path())
                     .event_sink(sink.clone())
                     .build();
-                let mut spec = RunSpec::process("completion-publication-fault", "test", "/bin/sh");
-                let RunInvocation::Process(process) = &mut spec.invocation;
+                let mut spec =
+                    SessionSpec::process("completion-publication-fault", "test", "/bin/sh");
+                let Invocation::Process(process) = &mut spec.invocation;
                 process.args = vec![
                     "-c".into(),
                     format!("printf x >> \"$1\"; exit {code}"),
                     "sh".into(),
                     effect.to_string_lossy().into_owned(),
                 ];
-                let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
+                let result = runtime
+                    .start_session(spec)
+                    .await
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
                 assert_eq!(fault.hits(), 1);
                 drop(fault);
                 assert_eq!(
@@ -1733,14 +1751,14 @@ mod tests {
                 assert!(
                     !sink.events().iter().any(|event| matches!(
                         event.name(),
-                        "completed" | "run.completed" | "run.failed"
+                        "completed" | "execution.completed" | "execution.failed"
                     )),
                     "unconfirmed persistence must suppress completion notifications"
                 );
                 assert_eq!(result.exit_code, Some(code));
                 assert_eq!(result.failure.is_none(), code == 0);
                 if let Some(failure) = &result.failure {
-                    assert_eq!(failure.kind, RunFailureKind::ProcessExit);
+                    assert_eq!(failure.kind, ExecutionFailureKind::ProcessExit);
                     assert!(!failure.retryable);
                 }
                 let error = result
@@ -1750,7 +1768,7 @@ mod tests {
                 assert_eq!(
                     error.phase,
                     if filename == "run.json" {
-                        CompletionPhase::RunProjection
+                        CompletionPhase::ExecutionProjection
                     } else {
                         CompletionPhase::Receipt
                     }
@@ -1783,18 +1801,18 @@ mod tests {
                         assert_eq!(stored["result"][key], observed[key], "{key}");
                     }
                 }
-                let bundle_path = crate::RunBundle::path(storage.path());
+                let bundle_path = crate::ExecutionBundle::path(storage.path());
                 let bundle = std::fs::read(&bundle_path).unwrap();
-                let mut record = crate::RunRecord::read(storage.path()).unwrap();
+                let mut record = crate::ExecutionRecord::read(storage.path()).unwrap();
                 assert_eq!(
                     record.state,
                     if visible {
                         expected_record
                     } else {
-                        crate::RunRecordState::Unknown
+                        crate::ExecutionRecordState::Unknown
                     }
                 );
-                let _lease = crate::runtime::registry::RunLease::acquire(storage.path()).unwrap();
+                let _lease = crate::runtime::registry::StageLease::acquire(storage.path()).unwrap();
                 for _ in 0..2 {
                     crate::runtime::completion::reconcile(&mut record).unwrap();
                     assert_eq!(
@@ -1802,7 +1820,7 @@ mod tests {
                         if visible {
                             expected_record
                         } else {
-                            crate::RunRecordState::Unknown
+                            crate::ExecutionRecordState::Unknown
                         }
                     );
                 }
@@ -1820,7 +1838,7 @@ mod tests {
     #[async_trait]
     impl EventSink for RejectCreatedSink {
         async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-            if event.name() == "run.created" {
+            if event.name() == "execution.created" {
                 anyhow::bail!("simulated creation rejection");
             }
             Ok(JournalStore::append(
@@ -1843,26 +1861,30 @@ mod tests {
             .storage(&storage)
             .event_sink(Arc::new(RejectCreatedSink))
             .build();
-        let spec = RunSpec::process("run-created-rejected", "test-agent", "/bin/true");
+        let spec = SessionSpec::process("run-created-rejected", "test-agent", "/bin/true");
 
-        let error = match runtime.run(spec).await {
+        let error = match runtime.start_session(spec).await {
             Ok(_) => panic!("run creation unexpectedly succeeded"),
             Err(error) => error,
         };
         assert!(matches!(error, PVisorError::EventSink(_)));
 
-        let record = crate::runtime::RunRecord::read(&storage).unwrap();
-        assert_eq!(record.state, crate::RunRecordState::Failed);
+        let record = crate::runtime::ExecutionRecord::read(&storage).unwrap();
+        assert_eq!(record.state, crate::ExecutionRecordState::Failed);
         assert!(record.finished_at_unix_ms.is_some());
-        let bundle = crate::RunBundle::read(&storage).unwrap();
-        assert_eq!(bundle.run.state, RunState::Failed);
+        let bundle = crate::ExecutionBundle::read(&storage).unwrap();
+        assert_eq!(bundle.execution.state, ExecutionState::Failed);
         assert_eq!(
-            bundle.run.failure.as_ref().map(|failure| failure.kind),
-            Some(RunFailureKind::Infrastructure)
+            bundle
+                .execution
+                .failure
+                .as_ref()
+                .map(|failure| failure.kind),
+            Some(ExecutionFailureKind::Infrastructure)
         );
         assert!(
             bundle
-                .run
+                .execution
                 .failure
                 .as_ref()
                 .unwrap()
@@ -1870,12 +1892,12 @@ mod tests {
                 .contains("event sink rejected run creation")
         );
         assert!(!storage.join("control.sock").exists());
-        let _lease = crate::runtime::registry::RunLease::acquire(&storage).unwrap();
+        let _lease = crate::runtime::registry::StageLease::acquire(&storage).unwrap();
     }
 
     struct InconsistentExecutor;
     #[async_trait]
-    impl RunExecutor for InconsistentExecutor {
+    impl Executor for InconsistentExecutor {
         fn descriptor(&self) -> ExecutorPlan {
             ProcessExecutor::default().descriptor()
         }
@@ -1883,7 +1905,7 @@ mod tests {
             let mut output = ProcessExecutor::default().execute(context).await;
             // Backends cannot publish a terminal state or declare a nonzero exit successful.
             assert!(!context.execution().status().state.is_terminal());
-            output.state = RunState::Completed;
+            output.state = ExecutionState::Completed;
             output.exit_code = Some(7);
             output.failure = None;
             output
@@ -1896,18 +1918,27 @@ mod tests {
             .storage(storage.path())
             .executor(Arc::new(InconsistentExecutor))
             .build();
-        let spec = RunSpec::process("session-outcome", "agent", "/bin/true");
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Failed);
+        let spec = SessionSpec::process("session-outcome", "agent", "/bin/true");
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Failed);
         assert_eq!(result.exit_code, Some(7));
-        assert_eq!(result.failure.unwrap().kind, RunFailureKind::ProcessExit);
-        let bundle = crate::RunBundle::read(storage.path()).unwrap();
-        assert_eq!(bundle.run.state, RunState::Failed);
+        assert_eq!(
+            result.failure.unwrap().kind,
+            ExecutionFailureKind::ProcessExit
+        );
+        let bundle = crate::ExecutionBundle::read(storage.path()).unwrap();
+        assert_eq!(bundle.execution.state, ExecutionState::Failed);
     }
 
     struct PlannedNetworkExecutor;
     #[async_trait]
-    impl RunExecutor for PlannedNetworkExecutor {
+    impl Executor for PlannedNetworkExecutor {
         fn descriptor(&self) -> ExecutorPlan {
             let mut plan = ProcessExecutor::default().descriptor();
             plan.capability_plan = plan
@@ -1928,16 +1959,16 @@ mod tests {
             .storage(storage.path())
             .executor(Arc::new(PlannedNetworkExecutor))
             .build();
-        let mut spec = RunSpec::process("cancel-session", "agent", "/bin/sh");
+        let mut spec = SessionSpec::process("cancel-session", "agent", "/bin/sh");
         spec.runtime.policy_mode = PolicyMode::Enforce;
         spec.capabilities.network = NetworkCapability::Deny;
         spec.capabilities.allow_subprocess = true;
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), format!("touch {}", marker.display())];
-        let handle = runtime.run(spec).await.unwrap();
+        let handle = runtime.start_session(spec).await.unwrap();
         handle.execution().cancel();
         let result = handle.wait().await.unwrap();
-        assert_eq!(result.state, RunState::Cancelled);
+        assert_eq!(result.state, ExecutionState::Cancelled);
         assert!(!marker.exists());
         assert!(
             !result
@@ -1946,8 +1977,11 @@ mod tests {
                 .is_enforced(CapabilityDimension::Network)
         );
         assert_eq!(
-            crate::RunBundle::read(storage.path()).unwrap().run.state,
-            RunState::Cancelled
+            crate::ExecutionBundle::read(storage.path())
+                .unwrap()
+                .execution
+                .state,
+            ExecutionState::Cancelled
         );
     }
 
@@ -1959,12 +1993,18 @@ mod tests {
             .storage(storage.path())
             .executor(Arc::new(PlannedNetworkExecutor))
             .build();
-        let mut spec = RunSpec::process("missing-proof", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("missing-proof", "agent", "/bin/true");
         spec.runtime.policy_mode = PolicyMode::Enforce;
         spec.capabilities.network = NetworkCapability::Deny;
         spec.capabilities.allow_subprocess = true;
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Failed);
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Failed);
         assert!(
             result
                 .failure
@@ -1972,7 +2012,7 @@ mod tests {
                 .message
                 .contains("lack executor observations")
         );
-        let bundle = crate::RunBundle::read(storage.path()).unwrap();
+        let bundle = crate::ExecutionBundle::read(storage.path()).unwrap();
         assert!(!bundle.safety.network_non_bypassable);
         assert!(
             bundle
@@ -1995,7 +2035,7 @@ mod tests {
         let sink = Arc::new(MemoryEventSink::default());
         let runtime = PVisor::builder().event_sink(sink.clone()).build();
         let result = runtime
-            .run(RunSpec::process(
+            .start_session(SessionSpec::process(
                 "startup-observations",
                 "agent",
                 "/missing/pvisor-agent",
@@ -2005,7 +2045,7 @@ mod tests {
             .wait()
             .await
             .unwrap();
-        assert_eq!(result.state, RunState::Failed);
+        assert_eq!(result.state, ExecutionState::Failed);
         assert!(
             result
                 .executor_observations
@@ -2027,16 +2067,16 @@ mod tests {
     async fn process_run_completes_and_emits_lifecycle() {
         let sink = Arc::new(MemoryEventSink::default());
         let runtime = PVisor::builder().event_sink(sink.clone()).build();
-        let mut spec = RunSpec::process("run-success", "test-agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-success", "test-agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "printf pvisor".into()];
         process.stdout = StdioMode::Capture;
         process.stderr = StdioMode::Capture;
 
-        let handle = runtime.run(spec).await.unwrap();
-        assert_eq!(handle.execution().status().state, RunState::Created);
+        let handle = runtime.start_session(spec).await.unwrap();
+        assert_eq!(handle.execution().status().state, ExecutionState::Created);
         let result = handle.wait().await.unwrap();
-        assert_eq!(result.state, RunState::Completed);
+        assert_eq!(result.state, ExecutionState::Completed);
         assert_eq!(result.output.stdout.as_deref(), Some("pvisor"));
         assert_eq!(
             result.executor_observations.origin,
@@ -2057,11 +2097,11 @@ mod tests {
         assert!(matches!(
             &phases[0].data,
             pvisor_core::event::Fact::Requested { operation }
-                if operation.run_id == "run-success" && operation.placements.is_empty()
+                if operation.session_id == "run-success" && operation.placements.is_empty()
         ));
         assert!(matches!(
             &phases.iter().find(|event| event.name() == "dispatched").unwrap().data,
-            pvisor_core::event::Fact::Dispatched { run_id, .. } if run_id == "run-success"
+            pvisor_core::event::Fact::Dispatched { session_id, .. } if session_id == "run-success"
         ));
         assert!(matches!(
             phases.last().unwrap().data,
@@ -2080,30 +2120,28 @@ mod tests {
             .into_iter()
             .map(|event| event.name().to_string())
             .collect();
-        assert_eq!(kinds.first().map(String::as_str), Some("run.created"));
-        assert_eq!(kinds.last().map(String::as_str), Some("run.completed"));
-        assert!(kinds.iter().any(|kind| kind == "run.state_changed"));
+        assert_eq!(kinds.first().map(String::as_str), Some("execution.created"));
+        assert_eq!(
+            kinds.last().map(String::as_str),
+            Some("execution.completed")
+        );
+        assert!(kinds.iter().any(|kind| kind == "execution.state_changed"));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn process_receives_live_agentctl_endpoint() {
+    async fn process_has_no_cooperative_control_channel() {
         let runtime = PVisor::new();
-        let mut spec = RunSpec::process("run-agentctl", "test-agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("session-only", "test-agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec![
             "-c".into(),
-            "test -S \"$PVISOR_AGENTCTL_ENDPOINT\" && \
-             test -n \"$PVISOR_AGENTCTL_TOKEN\" && \
-             test \"$PVISOR_AGENTCTL_VERSION\" = 1 && \
-             test \"$PVISOR_AGENTCTL_TRANSPORT\" = unix"
-                .into(),
+            r#"test -z "$(env | grep ^PVISOR_AGENTCTL_)" "#.into(),
         ];
 
-        let handle = runtime.run(spec).await.unwrap();
-        assert_eq!(handle.agentctl().snapshot().run_id, "run-agentctl");
+        let handle = runtime.start_session(spec).await.unwrap();
         let result = handle.wait().await.unwrap();
-        assert_eq!(result.state, RunState::Completed);
+        assert_eq!(result.state, ExecutionState::Completed);
     }
 
     #[cfg(unix)]
@@ -2111,15 +2149,21 @@ mod tests {
     async fn terminal_sink_failure_prevents_completed_result() {
         let sink = Arc::new(RejectCompletedSink::default());
         let runtime = PVisor::builder().event_sink(sink.clone()).build();
-        let mut spec = RunSpec::process("run-terminal-failure", "test-agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-terminal-failure", "test-agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
 
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Failed);
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Failed);
         assert_eq!(
             result.failure.as_ref().map(|failure| failure.kind),
-            Some(RunFailureKind::Infrastructure)
+            Some(ExecutionFailureKind::Infrastructure)
         );
         assert!(
             result
@@ -2130,8 +2174,8 @@ mod tests {
                 .contains("terminal event sink failed")
         );
         let kinds = sink.kinds.lock().unwrap().clone();
-        assert!(!kinds.iter().any(|kind| kind == "run.completed"));
-        assert_eq!(kinds.last().map(String::as_str), Some("run.failed"));
+        assert!(!kinds.iter().any(|kind| kind == "execution.completed"));
+        assert_eq!(kinds.last().map(String::as_str), Some("execution.failed"));
     }
 
     #[cfg(unix)]
@@ -2139,12 +2183,18 @@ mod tests {
     async fn unknown_terminal_append_does_not_publish_a_conflicting_terminal() {
         let sink = Arc::new(CommitThenLoseAcknowledgementSink::default());
         let runtime = PVisor::builder().event_sink(sink.clone()).build();
-        let mut spec = RunSpec::process("run-terminal-unknown", "test-agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-terminal-unknown", "test-agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
 
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Failed);
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Failed);
         assert!(
             result
                 .warnings
@@ -2159,12 +2209,12 @@ mod tests {
             .filter(|kind| {
                 matches!(
                     kind.as_str(),
-                    "run.completed" | "run.cancelled" | "run.failed"
+                    "execution.completed" | "execution.cancelled" | "execution.failed"
                 )
             })
             .cloned()
             .collect::<Vec<_>>();
-        assert_eq!(terminal_kinds, vec!["run.completed"]);
+        assert_eq!(terminal_kinds, vec!["execution.completed"]);
     }
 
     #[cfg(unix)]
@@ -2173,12 +2223,18 @@ mod tests {
         let runtime = PVisor::builder()
             .event_sink(Arc::new(RejectAllTerminalEventsSink))
             .build();
-        let mut spec = RunSpec::process("run-terminal-double-reject", "test-agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-terminal-double-reject", "test-agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
 
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Failed);
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Failed);
         assert!(
             result
                 .warnings
@@ -2197,8 +2253,8 @@ mod tests {
             .storage(&storage)
             .event_sink(sink.clone())
             .build();
-        let mut spec = RunSpec::process("run-bundle-failure", "test-agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-bundle-failure", "test-agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec![
             "-c".into(),
             "mkdir -p \"$1\" && mkdir \"$1/run-bundle.json\"".into(),
@@ -2206,8 +2262,14 @@ mod tests {
             storage.display().to_string(),
         ];
 
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Failed);
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Failed);
         assert!(
             result
                 .failure
@@ -2223,7 +2285,7 @@ mod tests {
             .filter(|kind| {
                 matches!(
                     kind.as_str(),
-                    "run.completed" | "run.cancelled" | "run.failed"
+                    "execution.completed" | "execution.cancelled" | "execution.failed"
                 )
             })
             .collect::<Vec<_>>();
@@ -2235,8 +2297,8 @@ mod tests {
                 .any(|event| event.name() == "completed")
         );
         assert!(!storage.join("completion.json").exists());
-        let record = crate::RunRecord::read(&storage).unwrap();
-        assert_eq!(record.state, crate::RunRecordState::Unknown);
+        let record = crate::ExecutionRecord::read(&storage).unwrap();
+        assert_eq!(record.state, crate::ExecutionRecordState::Unknown);
         assert!(record.require_stopped().is_err());
         assert!(storage.is_dir());
     }
@@ -2250,9 +2312,9 @@ mod tests {
             pvisor_core::CpuQosClass::BestEffort,
             pvisor_core::CpuQosClass::LatencySensitive,
         ] {
-            let mut spec = RunSpec::process("unsupported-qos", "test-agent", "/bin/true");
+            let mut spec = SessionSpec::process("unsupported-qos", "test-agent", "/bin/true");
             spec.runtime.cpu_qos = Some(class);
-            let error = match runtime.run(spec).await {
+            let error = match runtime.start_session(spec).await {
                 Ok(_) => panic!("unsupported executor accepted explicit CPU QoS"),
                 Err(error) => error,
             };
@@ -2266,8 +2328,8 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let storage = temporary.path().join("storage");
         let runtime = PVisor::builder().storage(&storage).build();
-        let mut spec = RunSpec::process("run-storage-only", "test-agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-storage-only", "test-agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.inherit_env = false;
         process.args = vec![
             "-c".into(),
@@ -2275,15 +2337,26 @@ mod tests {
                 .into(),
         ];
 
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Completed);
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Completed);
         assert_eq!(
-            crate::RunBundle::read(&storage).unwrap().run.state,
-            RunState::Completed
+            crate::ExecutionBundle::read(&storage)
+                .unwrap()
+                .execution
+                .state,
+            ExecutionState::Completed
         );
         assert_eq!(
-            crate::runtime::RunRecord::read(&storage).unwrap().state,
-            crate::runtime::RunRecordState::Completed
+            crate::runtime::ExecutionRecord::read(&storage)
+                .unwrap()
+                .state,
+            crate::runtime::ExecutionRecordState::Completed
         );
     }
 
@@ -2294,22 +2367,29 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let storage = temporary.path().join("storage");
         let runtime = PVisor::builder().storage(&storage).build();
-        let mut spec = RunSpec::process("run-secret-projection", "test-agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-secret-projection", "test-agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
         process.inherit_env = false;
         process
             .env
             .insert("PRIVATE_API_TOKEN".into(), SECRET.into());
 
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Completed);
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Completed);
 
-        let bundle_raw = std::fs::read_to_string(storage.join(crate::RUN_BUNDLE_FILENAME)).unwrap();
+        let bundle_raw =
+            std::fs::read_to_string(storage.join(crate::EXECUTION_BUNDLE_FILENAME)).unwrap();
         let record_raw = std::fs::read_to_string(storage.join("run.json")).unwrap();
         assert!(!bundle_raw.contains(SECRET));
         assert!(!record_raw.contains(SECRET));
-        let bundle = crate::RunBundle::read(&storage).unwrap();
+        let bundle = crate::ExecutionBundle::read(&storage).unwrap();
         assert!(!bundle.environment.inherits_host);
         assert!(
             bundle
@@ -2322,12 +2402,12 @@ mod tests {
 
     #[tokio::test]
     async fn required_sandbox_refuses_an_unsandboxed_executor_before_launch() {
-        let mut spec = RunSpec::process("required-no-fallback", "test", "/bin/true");
+        let mut spec = SessionSpec::process("required-no-fallback", "test", "/bin/true");
         spec.metadata.insert(
             crate::executor::sandbox::REQUIRED_SANDBOX_KEY.into(),
             true.into(),
         );
-        let error = match PVisor::new().run(spec).await {
+        let error = match PVisor::new().start_session(spec).await {
             Ok(_) => panic!("required sandbox silently fell back"),
             Err(error) => error,
         };
@@ -2337,8 +2417,8 @@ mod tests {
     #[tokio::test]
     async fn run_id_must_be_a_capture_safe_path_segment() {
         for invalid in ["../escape", "nested/run", r"nested\run", ".", ".."] {
-            let spec = RunSpec::process(invalid, "agent", "echo");
-            let error = match PVisor::new().run(spec).await {
+            let spec = SessionSpec::process(invalid, "agent", "echo");
+            let error = match PVisor::new().start_session(spec).await {
                 Ok(_) => panic!("invalid run id was accepted: {invalid}"),
                 Err(error) => error,
             };
@@ -2350,48 +2430,54 @@ mod tests {
     #[tokio::test]
     async fn process_run_cancels_the_process_tree() {
         let runtime = PVisor::new();
-        let mut spec = RunSpec::process("run-cancel", "test-agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-cancel", "test-agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "sleep 30 & wait".into()];
         process.stdout = StdioMode::Capture;
         process.stderr = StdioMode::Capture;
 
-        let handle = runtime.run(spec).await.unwrap();
+        let handle = runtime.start_session(spec).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         handle.execution().cancel();
         let result = tokio::time::timeout(std::time::Duration::from_secs(3), handle.wait())
             .await
             .expect("process tree did not terminate")
             .unwrap();
-        assert_eq!(result.state, RunState::Cancelled);
+        assert_eq!(result.state, ExecutionState::Cancelled);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn process_deadline_is_a_typed_failure() {
         let runtime = PVisor::new();
-        let mut spec = RunSpec::process("run-timeout", "test-agent", "/bin/sleep");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-timeout", "test-agent", "/bin/sleep");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["30".into()];
         process.stdout = StdioMode::Null;
         process.stderr = StdioMode::Null;
         spec.runtime.timeout_ms = Some(20);
 
-        let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Failed);
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Failed);
         assert_eq!(
             result.failure.unwrap().kind,
-            RunFailureKind::DeadlineExceeded
+            ExecutionFailureKind::DeadlineExceeded
         );
     }
 
     #[tokio::test]
     async fn host_process_refuses_enforced_policy() {
         let runtime = PVisor::new();
-        let mut spec = RunSpec::process("run-enforce", "test-agent", "echo");
+        let mut spec = SessionSpec::process("run-enforce", "test-agent", "echo");
         spec.runtime.policy_mode = PolicyMode::Enforce;
         spec.capabilities.network = NetworkCapability::Deny;
-        let error = match runtime.run(spec).await {
+        let error = match runtime.start_session(spec).await {
             Ok(_) => panic!("host process must not claim capability enforcement"),
             Err(error) => error,
         };
@@ -2405,15 +2491,15 @@ mod tests {
     #[tokio::test]
     async fn typed_safe_profile_rejects_an_unconfined_embedded_executor_before_start() {
         let marker = tempfile::tempdir().unwrap();
-        let mut spec = RunSpec::process("safe-embedded", "agent", "/bin/sh");
-        spec.runtime.profile = pvisor_core::RunProfile::Safe;
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("safe-embedded", "agent", "/bin/sh");
+        spec.runtime.profile = pvisor_core::ExecutionProfile::Safe;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec![
             "-c".into(),
             format!("touch {}/started", marker.path().display()),
         ];
         assert!(matches!(
-            PVisor::new().run(spec).await,
+            PVisor::new().start_session(spec).await,
             Err(PVisorError::UnsupportedPolicy { .. })
         ));
         assert!(!marker.path().join("started").exists());
@@ -2421,7 +2507,7 @@ mod tests {
 
     #[test]
     fn ambient_network_requires_an_enforced_boundary() {
-        let spec = RunSpec::process("run-ambient", "test-agent", "echo");
+        let spec = SessionSpec::process("run-ambient", "test-agent", "echo");
         assert_eq!(
             pvisor_core::requested_enforcement_dimensions(
                 &spec.capabilities,
@@ -2452,7 +2538,7 @@ upstream = "https://example.com"
         let runtime = PVisor::builder()
             .gateway(GatewayDriverConfig::new(proxy))
             .build();
-        let mut spec = RunSpec::process("run-enforce-capture", "test-agent", "echo");
+        let mut spec = SessionSpec::process("run-enforce-capture", "test-agent", "echo");
         spec.runtime.policy_mode = PolicyMode::Enforce;
         spec.capabilities.network = NetworkCapability::Deny;
         let plan = runtime.plan_for(&spec);
@@ -2466,7 +2552,7 @@ upstream = "https://example.com"
                 .map(String::as_str),
             Some("cooperative")
         );
-        let error = match runtime.run(spec).await {
+        let error = match runtime.start_session(spec).await {
             Ok(_) => panic!("explicit proxy capture cannot enforce host process capabilities"),
             Err(error) => error,
         };
@@ -2494,22 +2580,30 @@ upstream = "https://example.com"
                 ..OverlayHint::default()
             })
             .build();
-        let mut spec = RunSpec::process("run-overlay-only", "agent", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-overlay-only", "agent", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec![
             "-c".into(),
             "test \"$(cat base.txt)\" = base && printf changed > base.txt && printf new > new.txt"
                 .into(),
         ];
 
-        let result = pvisor.run(spec).await.unwrap().wait().await.unwrap();
-        assert_eq!(result.state, RunState::Completed);
+        let result = pvisor
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Completed);
         assert_eq!(std::fs::read(target.join("base.txt")).unwrap(), b"base");
         assert!(!target.join("new.txt").exists());
 
-        let record =
-            crate::runtime::resolve_run(Some(std::path::Path::new("run-overlay-only")), &storage)
-                .unwrap();
+        let record = crate::runtime::resolve_session(
+            Some(std::path::Path::new("run-overlay-only")),
+            &storage,
+        )
+        .unwrap();
         assert!(record.gateway_listen.is_none());
         let mut overlay = record.overlay.unwrap();
         assert_eq!(format!("{:?}", overlay.state), "Staged");
@@ -2521,7 +2615,7 @@ upstream = "https://example.com"
     #[test]
     fn builder_injects_runtime_and_network_markers() {
         let pvisor = PVisor::builder().build();
-        let mut spec = RunSpec::process("run-implant", "agent", "echo");
+        let mut spec = SessionSpec::process("run-implant", "agent", "echo");
         spec.capabilities.network = NetworkCapability::Deny;
         let plan = pvisor.plan_for(&spec);
         assert_eq!(

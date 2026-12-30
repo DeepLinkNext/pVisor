@@ -22,7 +22,7 @@ fn request(root: &Path, after_step: usize) -> PlaybackRequest {
         max_steps: None,
         mode: ReplayMode::PrepareOnly,
         allow_stale_observations: false,
-        run_id: Some("openhands-contract".into()),
+        playback_id: Some("openhands-contract".into()),
         disable_thinking: false,
         boundary_user_prompt: None,
     }

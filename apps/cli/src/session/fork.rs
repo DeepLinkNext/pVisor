@@ -7,7 +7,7 @@ use pvisor::docker::{Container, ContainerAdmission, Store};
 use pvisor::session_service::{
     ServiceContext, SessionService, check_selected_record, lock_selected_session,
 };
-use pvisor::{RunBundle, RunRecord};
+use pvisor::{ExecutionBundle, ExecutionRecord};
 
 use clap::Args;
 use std::{
@@ -82,27 +82,27 @@ pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow
     if args.state == crate::session::checkpoint::Kind::Execution {
         return fork_execution(context, args, source).await;
     }
-    let run_id = format!("run-{}", uuid::Uuid::new_v4());
+    let session_id = format!("run-{}", uuid::Uuid::new_v4());
     let (branch, (admission, label, agent, command)) = SessionService::branch_workspace(
         context,
         &source,
         args.checkpoint.as_deref(),
         args.stage.as_deref(),
-        &run_id,
+        &session_id,
         |current, config, access| {
             super::config::reject_ask_config(config)?;
             super::config::reject_ask_file_policy(access)?;
-            let (admission, label) = reserve_workspace_child(current, &run_id, args.name)?;
+            let (admission, label) = reserve_workspace_child(current, &session_id, args.name)?;
             let (agent, command) = fork_command(&current.agent, &current.command, args.command);
             Ok((admission, label, agent, command))
         },
     )?;
     let mut config = branch.config;
-    config.run.agent = label.unwrap_or(agent);
-    config.run.command = command;
+    config.task.agent = label.unwrap_or(agent);
+    config.task.command = command;
     execute_config(
         config,
-        run_id,
+        session_id,
         Launch::WorkspaceFork {
             admission,
             lineage: branch.lineage,
@@ -113,13 +113,13 @@ pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow
 }
 
 fn reserve_workspace_child(
-    source: &RunRecord,
+    source: &ExecutionRecord,
     child_id: &str,
     name: Option<String>,
 ) -> anyhow::Result<(Option<ContainerAdmission>, Option<String>)> {
     // The owner holds the source directory lock. Never resolve a reusable parent name again.
-    let parent =
-        Store::find_existing_container(&source.run_id)?.filter(|entry| entry.id() == source.run_id);
+    let parent = Store::find_existing_container(&source.session_id)?
+        .filter(|entry| entry.id() == source.session_id);
     let Some(parent @ Container::Staged(staged)) = parent.as_ref() else {
         return Ok((None, name));
     };
@@ -154,7 +154,7 @@ fn fork_command(
 
 pub(crate) async fn resume_execution(
     context: &ServiceContext<'_>,
-    source: RunRecord,
+    source: ExecutionRecord,
     request_id: Option<String>,
     eager_ram: bool,
 ) -> anyhow::Result<i32> {
@@ -187,7 +187,7 @@ pub(crate) async fn resume_execution(
 async fn fork_execution(
     context: &ServiceContext<'_>,
     args: ForkArgs,
-    source: RunRecord,
+    source: ExecutionRecord,
 ) -> anyhow::Result<i32> {
     use pvisor::session_service::{
         ExecutionForkRequest, ExecutionForkResponse, SessionSelection, SessionService,
@@ -225,13 +225,13 @@ async fn fork_execution(
 
 fn reject_ask_restore_source(
     context: &ServiceContext<'_>,
-    source: &RunRecord,
+    source: &ExecutionRecord,
 ) -> anyhow::Result<()> {
     let session = lock_selected_session(context, source)?;
     // Policy inspection does not mutate the Execution. The execution-operation
     // lease above fences its identity/config while a live source keeps its RAM
     // and workspace lease. Restore/fork admission takes its own runtime locks.
-    let current = RunRecord::read(&source.stage_dir())?;
+    let current = ExecutionRecord::read(&source.stage_dir())?;
     check_selected_record(source, &current)?;
     context.check(&current)?;
     if let Some(overlay) = &current.overlay {
@@ -260,7 +260,7 @@ async fn execute_restored(
         .await?;
     execution::announce(managed.handle());
     let result = execution::wait(managed).await?;
-    run_log!("Run Bundle: {}", RunBundle::path(&stage).display());
+    run_log!("Run Bundle: {}", ExecutionBundle::path(&stage).display());
     if let Some(failure) = &result.failure {
         run_log!(
             "pVisor task failed: {:?}: {}",
@@ -277,7 +277,7 @@ mod tests {
     use pvisor::session_execution::{
         ForkOptions, ForkRequest, ResumeRequest, SESSION_SCHEMA_VERSION,
     };
-    use pvisor::{OverlayFsSettings, RunConfig, RunExecutorKind, Session, SessionState};
+    use pvisor::{OverlayFsSettings, Session, SessionConfig, SessionState, TaskExecutorKind};
 
     #[test]
     fn workspace_child_registration_follows_the_bound_parent_not_its_label() {
@@ -299,7 +299,7 @@ mod tests {
             let id = format!("run-{}", uuid::Uuid::new_v4());
             let stage = temp.path().canonicalize().unwrap().join(&id);
             std::fs::create_dir_all(stage.join("upper")).unwrap();
-            let record: RunRecord = serde_json::from_value(serde_json::json!({
+            let record: ExecutionRecord = serde_json::from_value(serde_json::json!({
                 "schema_version":3, "completion_protocol":2, "run_id":id, "session_id":id,
                 "execution_id":"execution-test","agent":"label","command":["true"],
                 "executor":{"name":"test","kind":"process","isolation":"rootless_process"},
@@ -315,11 +315,11 @@ mod tests {
         let parent = make_record();
         let child = make_record();
         let reserve =
-            |name: &str| reserve_workspace_child(&parent, &child.run_id, Some(name.into()));
+            |name: &str| reserve_workspace_child(&parent, &child.session_id, Some(name.into()));
         let (native, label) = reserve("legacy label").unwrap();
         assert!(native.is_none());
         assert_eq!(label.as_deref(), Some("legacy label"));
-        ContainerAdmission::reserve(&parent.run_id, Some("coding"))
+        ContainerAdmission::reserve(&parent.session_id, Some("coding"))
             .unwrap()
             .publish(&parent)
             .unwrap();
@@ -328,20 +328,20 @@ mod tests {
         assert!(label.is_none());
         admission.unwrap().publish(&child).unwrap();
         let lookup = |name| Store::find_existing_container(name).unwrap().unwrap();
-        assert_eq!(lookup("coding").id(), parent.run_id);
-        assert_eq!(lookup("branch").id(), child.run_id);
-        assert_eq!(lookup(&child.run_id).name(), "branch");
+        assert_eq!(lookup("coding").id(), parent.session_id);
+        assert_eq!(lookup("branch").id(), child.session_id);
+        assert_eq!(lookup(&child.session_id).name(), "branch");
 
         let unnamed = make_record();
-        let (admission, _) = reserve_workspace_child(&parent, &unnamed.run_id, None).unwrap();
+        let (admission, _) = reserve_workspace_child(&parent, &unnamed.session_id, None).unwrap();
         admission.unwrap().publish(&unnamed).unwrap();
         let next = make_record();
         let (admission, label) =
-            reserve_workspace_child(&unnamed, &next.run_id, Some("branch".into())).unwrap();
+            reserve_workspace_child(&unnamed, &next.session_id, Some("branch".into())).unwrap();
         assert_eq!(label.as_deref(), Some("branch"));
         admission.unwrap().publish(&next).unwrap();
-        assert_eq!(lookup(&next.run_id).name(), next.run_id);
-        assert_eq!(lookup("branch").id(), child.run_id);
+        assert_eq!(lookup(&next.session_id).name(), next.session_id);
+        assert_eq!(lookup("branch").id(), child.session_id);
     }
 
     #[test]
@@ -367,21 +367,21 @@ mod tests {
         *session = serde_json::from_value(value).unwrap();
     }
 
-    fn fixture(root: &Path) -> (RunRecord, Session) {
-        let record: RunRecord = serde_json::from_value(serde_json::json!({
+    fn fixture(root: &Path) -> (ExecutionRecord, Session) {
+        let record: ExecutionRecord = serde_json::from_value(serde_json::json!({
             "schema_version":1,"run_id":"session-fence","execution_id":"execution-old","session_id":"session-fence",
             "agent":"probe","pid":0,"command":["probe"],"state":"hibernated",
             "started_at_unix_ms":1,"finished_at_unix_ms":2,"storage":root,"network":{},"gateway_listen":null,"overlay":null
         })).unwrap();
         record.write().unwrap();
-        let mut config = RunConfig::default();
-        config.run.executor = RunExecutorKind::Vm;
+        let mut config = SessionConfig::default();
+        config.task.executor = TaskExecutorKind::Vm;
         config.overlaynet.mode = pvisor::OverlayNetMode::Off;
         let session: Session = serde_json::from_value(serde_json::json!({
-            "version":SESSION_SCHEMA_VERSION,"run_id":record.run_id,"root":root,
+            "version":SESSION_SCHEMA_VERSION,"run_id":record.session_id,"root":root,
             "active_execution":"execution-current","owner_epoch":"execution-current","kind":"task","state":"suspended",
             "profile":{"active_stage":root,"previous_stage":root,
-            "config":config,"spec":pvisor_core::RunSpec::process("session-fence", "probe", "probe"),
+            "config":config,"spec":pvisor_core::SessionSpec::process("session-fence", "probe", "probe"),
             "head":null,"checkpoints":{},"requests":{},"resumes":{},"forks":{},"stores":[root.join("execution-snapshots")]}
         })).unwrap();
         (record, session)
@@ -389,10 +389,10 @@ mod tests {
     fn assert_conflict(error: anyhow::Error) {
         assert_eq!(
             error
-                .downcast_ref::<pvisor_core::host_protocol::AgentCtlHostError>()
+                .downcast_ref::<pvisor_core::host_protocol::SessionControlError>()
                 .unwrap()
                 .code,
-            pvisor_core::host_protocol::AgentCtlHostErrorCode::Conflict
+            pvisor_core::host_protocol::SessionControlErrorCode::Conflict
         );
     }
 
@@ -454,7 +454,7 @@ mod tests {
             b"unchanged checkpoint backing"
         );
         assert_eq!(
-            serde_json::to_value(RunRecord::read(root.path()).unwrap()).unwrap(),
+            serde_json::to_value(ExecutionRecord::read(root.path()).unwrap()).unwrap(),
             before_record
         );
         assert_eq!(

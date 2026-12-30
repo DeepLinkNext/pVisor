@@ -57,21 +57,14 @@ impl<B> Session<ContainerProfile<B>> {
         )
     }
 
-    pub(super) fn transition(self, change: Transition) -> anyhow::Result<Self> {
+    pub(super) fn transition(mut self, change: Transition) -> anyhow::Result<Self> {
         use Transition::*;
-        let mut generation = self.active_execution().to_owned();
-        let mut epoch = self.owner_epoch().to_owned();
-        let id = self.run_id().to_owned();
-        let root = self.root().to_owned();
-        let next = self.state().container_transition(change)?;
-        let mut profile = self.into_profile();
+        let profile = self.transition_container(change)?;
         match change {
             Start | ReplaceAbandoned | Retry => {
-                generation = uuid();
                 if matches!(change, Retry) {
                     profile.restart_count = profile.restart_count.saturating_add(1);
                 } else {
-                    epoch = generation.clone();
                     profile.restart_count = 0;
                 }
                 profile.started_ms = crate::unix_now_ms();
@@ -80,19 +73,12 @@ impl<B> Session<ContainerProfile<B>> {
             Exit(code) => profile.exit_code = Some(code),
             Ready | Backoff | CancelRetry => {}
         }
-        Self::from_profile(
-            id,
-            root,
-            generation,
-            next,
-            SessionKind::Container,
-            epoch,
-            profile,
-        )
+        Ok(self)
     }
 
     pub(super) fn into_instance(self) -> anyhow::Result<Instance<B>> {
-        let state = match self.state() {
+        let (lifecycle, generation, owner_epoch, profile) = self.into_container_parts();
+        let state = match lifecycle.state {
             SessionState::Created => "created",
             SessionState::Starting => "starting",
             SessionState::Running => "running",
@@ -100,13 +86,9 @@ impl<B> Session<ContainerProfile<B>> {
             SessionState::Terminal => "exited",
             other => bail!("unsupported container Session phase: {other}"),
         };
-        let id = self.run_id().to_owned();
-        let generation = self.active_execution().to_owned();
-        let owner_epoch = self.owner_epoch().to_owned();
-        let profile = self.into_profile();
         Ok(Instance {
             schema: 1,
-            id,
+            id: lifecycle.id,
             generation,
             owner_epoch,
             state: state.into(),
@@ -163,7 +145,7 @@ impl Store {
         let session = Session::<ContainerProfile<Backing>>::read_profile(&root)?;
         if let Some(session) = &session {
             ensure!(
-                session.kind() == SessionKind::Container && session.run_id() == id,
+                session.kind() == SessionKind::Container && session.session_id() == id,
                 "foreign container Session binding"
             );
         }
@@ -281,7 +263,7 @@ impl ContainerSession {
         store: &Store,
         admission: Admission<'_>,
     ) -> anyhow::Result<Instance> {
-        let root = store.directory(self.run_id());
+        let root = store.directory(self.session_id());
         ensure!(self.root() == root, "foreign container store");
         let (change, deadline) = match admission {
             Admission::AutomaticRetry => (Transition::Retry, StartupDeadline::default()),
@@ -326,6 +308,7 @@ mod tests {
             .selected_session(&created)?
             .admit_generation(&store, Admission::NewOwner(&lease, Default::default()))?;
         assert_eq!(first.owner_epoch, first.generation);
+        let generation = first.generation.clone();
         if ready {
             store.transition(&mut first, Transition::Ready)?;
         }
@@ -333,6 +316,9 @@ mod tests {
         let results = store.root.join("results");
         assert!(!results.join(format!("{}.json", first.id)).exists());
         store.transition(&mut first, Transition::Backoff)?;
+        assert_eq!(first.generation, generation);
+        assert_eq!(first.owner_epoch, generation);
+        assert_eq!(first.exit_code, Some(7));
         let mut next = store
             .selected_session(&first)?
             .admit_generation(&store, Admission::AutomaticRetry)?;
@@ -341,6 +327,10 @@ mod tests {
         assert_eq!(first.owner_epoch, next.owner_epoch);
         assert_eq!(next.restart_count, 1);
         assert_eq!(next.exit_code, None);
+        let saved = store.selected_session(&next)?;
+        assert_eq!(saved.active_execution(), next.generation);
+        assert_eq!(saved.owner_epoch(), first.owner_epoch);
+        assert_eq!(saved.profile().restart_count, 1);
         assert_eq!(store.completion(&first)?.unwrap().code, 7);
         assert!(store.completion(&next)?.is_none());
         finish_instance(&store, &mut next, 3, None)?;

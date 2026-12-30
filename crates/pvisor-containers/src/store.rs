@@ -30,7 +30,7 @@ pub(crate) struct ImageRecord {
 pub(crate) struct Record {
     pub schema: u32,
     pub info: Container,
-    pub request: Run,
+    pub request: ContainerSpec,
     pub guest: GuestConfig,
     #[serde(default = "default_stop_signal")]
     pub stop_signal: i32,
@@ -43,6 +43,17 @@ pub(crate) struct Record {
 
 fn default_stop_signal() -> i32 {
     15
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn container_state(phase: pvisor_core::SessionState) -> anyhow::Result<State> {
+    use pvisor_core::SessionState as Phase;
+    Ok(match phase {
+        Phase::Starting => State::Starting,
+        Phase::Running => State::Running,
+        Phase::Terminal => State::Exited,
+        _ => anyhow::bail!("unsupported WHP phase"),
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -63,12 +74,8 @@ impl Record {
             State::Exited => Phase::Terminal,
             State::Unknown => Phase::Unknown,
         };
-        let next = match phase.container_transition(event)? {
-            Phase::Starting => State::Starting,
-            Phase::Running => State::Running,
-            Phase::Terminal => State::Exited,
-            _ => anyhow::bail!("unsupported WHP phase"),
-        };
+        let mut session = pvisor_core::SessionLifecycle::new(self.info.id.clone(), phase);
+        let next = container_state(session.container(event)?)?;
         match event {
             Event::Start => {
                 ensure!(
@@ -103,7 +110,7 @@ pub(crate) fn restarted(previous: &Record) -> anyhow::Result<Record> {
     Ok(record)
 }
 
-impl Default for Run {
+impl Default for ContainerSpec {
     fn default() -> Self {
         Self {
             network: Network::Bridge,
@@ -499,10 +506,10 @@ impl Containers for Store {
         removed.sort_by(|a, b| a.reference.cmp(&b.reference));
         Ok(removed)
     }
-    fn run(&self, request: Run) -> anyhow::Result<Container> {
+    fn start_session(&self, request: ContainerSpec) -> anyhow::Result<Container> {
         #[cfg(windows)]
         {
-            crate::native::run(self, request)
+            crate::native::start_session(self, request)
         }
         #[cfg(not(windows))]
         {
@@ -901,7 +908,7 @@ mod tests {
                 network: Network::None,
                 ipv4: None,
             },
-            request: Run::default(),
+            request: ContainerSpec::default(),
             guest: GuestConfig::default(),
             stop_signal: 10,
             prepared: true,
@@ -1140,7 +1147,7 @@ mod tests {
                     network: Network::None,
                     ipv4: None,
                 },
-                request: Run::default(),
+                request: ContainerSpec::default(),
                 guest: GuestConfig::default(),
                 stop_signal: 15,
                 prepared: true,

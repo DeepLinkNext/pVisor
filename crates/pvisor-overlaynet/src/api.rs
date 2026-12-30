@@ -168,7 +168,7 @@ pub struct TargetCounters {
 #[derive(Debug, Clone, Default)]
 pub struct EgressContext {
     /// Optional run identity; does not authorize access.
-    pub run_id: Option<String>,
+    pub root_session_id: Option<String>,
     /// Optional current execution identity; does not authorize access.
     pub execution_id: Option<String>,
 }
@@ -223,7 +223,7 @@ pub struct OverlayRequestContext<T> {
     /// Compiled Core policy snapshot used for this request.
     pub policy: NetworkPolicy,
     /// Optional run identity for control requests.
-    pub run_id: Option<String>,
+    pub root_session_id: Option<String>,
     /// Optional current execution identity for control requests.
     pub execution_id: Option<String>,
     /// Sink correlation identity; not an authorization token.
@@ -325,11 +325,11 @@ pub trait EgressControl: Sized {
 ///     Arc::new(PolicyControlController), BandwidthRegistry::default(),
 /// );
 /// let config = VmNetworkConfig::new(egress, EgressContext {
-///     run_id: Some("run-1".into()), execution_id: Some("execution-1".into()),
+///     root_session_id: Some("run-1".into()), execution_id: Some("execution-1".into()),
 /// });
 /// assert_eq!(config.max_flows, 1024);
 /// assert!(config.gateway.is_none() && config.peer_network.is_none());
-/// assert_eq!(config.context.run_id.as_deref(), Some("run-1"));
+/// assert_eq!(config.context.root_session_id.as_deref(), Some("run-1"));
 /// assert_eq!(config.metrics.snapshot(), InterceptionSnapshot::default());
 /// assert_eq!(VmNetworkConfig::guest_mac(GUEST_IPV4), [2, 80, 86, 0, 0, 2]);
 /// # Ok::<(), anyhow::Error>(())
@@ -545,7 +545,7 @@ pub trait OverlaySink: Clone + Send + Sync + 'static {
 ///     type RequestContext = ();
 ///     fn request_context(&self, _: &Request) -> anyhow::Result<OverlayRequestContext<()>> {
 ///         Ok(OverlayRequestContext {
-///             policy: self.0.clone(), run_id: None, execution_id: None,
+///             policy: self.0.clone(), root_session_id: None, execution_id: None,
 ///             session_id: "health".into(), sink: (),
 ///         })
 ///     }

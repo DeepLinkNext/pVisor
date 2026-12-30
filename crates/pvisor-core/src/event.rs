@@ -58,10 +58,12 @@ pub enum Fact {
     },
     Dispatched {
         backend: String,
-        run_id: String,
+        #[serde(rename = "run_id")]
+        session_id: String,
     },
     Completed {
-        run_id: String,
+        #[serde(rename = "run_id")]
+        session_id: String,
         outcome: Outcome,
         origin: Origin,
     },
@@ -159,7 +161,8 @@ impl Event {
                 before.validate()?;
                 after.validate()?;
                 ensure!(
-                    before.run_id == after.run_id && before.kind.name() == after.kind.name(),
+                    before.session_id == after.session_id
+                        && before.kind.name() == after.kind.name(),
                     "rewrite changes operation identity or kind"
                 );
                 ensure!(
@@ -167,14 +170,19 @@ impl Event {
                     "rewrite changes placement"
                 );
             }
-            Fact::Dispatched { backend, run_id } => {
+            Fact::Dispatched {
+                backend,
+                session_id,
+            } => {
                 ensure!(!backend.trim().is_empty(), "invalid backend");
-                ensure!(!run_id.is_empty(), "empty Run identity");
+                ensure!(!session_id.is_empty(), "empty Run identity");
             }
             Fact::Completed {
-                run_id, outcome, ..
+                session_id,
+                outcome,
+                ..
             } => {
-                ensure!(!run_id.is_empty(), "empty Run identity");
+                ensure!(!session_id.is_empty(), "empty Run identity");
                 outcome.validate()?;
             }
             Fact::Observation {
@@ -220,18 +228,21 @@ impl Event {
                 serde_json::to_string(after)?
             ),
             Fact::Placed { operation } => format!("placed {}", serde_json::to_string(operation)?),
-            Fact::Dispatched { backend, run_id } => format!(
+            Fact::Dispatched {
+                backend,
+                session_id,
+            } => format!(
                 "dispatched backend={} run={}",
                 serde_json::to_string(backend)?,
-                serde_json::to_string(run_id)?
+                serde_json::to_string(session_id)?
             ),
             Fact::Completed {
-                run_id,
+                session_id,
                 outcome,
                 origin,
             } => format!(
                 "completed run={} => {} origin={}",
-                serde_json::to_string(run_id)?,
+                serde_json::to_string(session_id)?,
                 serde_json::to_string(outcome)?,
                 serde_json::to_string(origin)?
             ),

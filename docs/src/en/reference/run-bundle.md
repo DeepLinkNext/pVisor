@@ -10,7 +10,7 @@ Start with `pvisor status --review STAGE` for a summary. Automation can use `--j
 | --- | --- |
 | `schema_version` / `generated_at_unix_ms` | Format and generation time; current version 5 |
 | `project_apply_scope` | Optional launch-time project writeback authority; omitted without explicit opt-in |
-| `run` | Run/Execution/Session identity, command, terminal state, times, exit/failure, output, metrics, result artifacts |
+| `run` | Session/Execution identity, command, terminal state, times, exit/failure, output, metrics, result artifacts |
 | `executor_plan` | Optional admission plan; not installation evidence |
 | `executor_observations` | Required executor observations; sole enforcement source |
 | `safety` | Derived file/network booleans and warnings |
@@ -18,7 +18,6 @@ Start with `pvisor status --review STAGE` for a summary. Automation can use `--j
 | `network` | Policy, optional interception profile/final counters |
 | `environment` | Inheritance and projected/injected names; no variable values |
 | `resources` | Requested/effective budgets, mechanisms, limitations |
-| `agentctl` | Cooperation snapshot, not an installation receipt |
 | `lineage` / `orchestration` | Optional fork ancestry and orchestration metadata |
 | `operation` / `run_observation` | Optional effective operation and result/rule/boundary observations |
 | `artifacts` | Local references such as capture; contents are not embedded |
@@ -32,7 +31,7 @@ pvisor status --review --json ../stage-001 > ../bundle-001.json
 jq '{schema_version, run: {id: .run.run_id, state: .run.state}, safety, resources}' ../bundle-001.json
 ```
 
-Bundles are written with mode `0600`. Schema-6 Bundles require the matching schema-3 Run/Execution and protocol-2 `completion.json` receipt, including the Bundle digest. The reader validates bindings and required observations. After owner exit, an Execution without a committed receipt remains Unknown and cannot apply workspace effects.
+Bundles are written with mode `0600`. Schema-6 Bundles require the matching schema-3 Session/Execution and protocol-2 `completion.json` receipt, including the Bundle digest. The reader validates bindings and required observations. After owner exit, an Execution without a committed receipt remains Unknown and cannot apply workspace effects.
 
 Arguments, paths, stdout/stderr, and capture may contain secrets. Omitting environment values does not redact the entire Bundle. Inspect it and referenced artifacts before sharing. Types: `crates/pvisor/src/runtime/bundle.rs`; retention: [Sessions](../concepts/sessions.md).
 
@@ -47,8 +46,8 @@ Arguments, paths, stdout/stderr, and capture may contain secrets. Omitting envir
 | `schema_version` | `u32` | required | 6 |
 | `generated_at_unix_ms` | `u64` | required | Bundle generation wall-clock time, Unix milliseconds |
 | `project_apply_scope` | `Option<super::session_service::ProjectApplyScope>` | defaulted; omitted when None | Launch-time project writeback scope; absence defaults to None and grants no project authority |
-| `run` | `BundleRun` | required | Execution outcome and identity |
-| `lineage` | `Option<RunLineage>` | omitted when empty | Parent Run and checkpoint identity, when forked |
+| `run` | `BundleExecution` | required | Execution outcome and identity |
+| `lineage` | `Option<SessionLineage>` | omitted when empty | Parent Session and checkpoint identity, when forked |
 | `executor_observations` | `ExecutorObservations` | required | Executor receipt; authoritative installed controls |
 | `executor_plan` | `Option<ExecutorPlan>` | omitted when empty | Admission plan, never an enforcement receipt |
 | `safety` | `SafetySummary` | required | Booleans derived from receipts and staging state |
@@ -56,7 +55,6 @@ Arguments, paths, stdout/stderr, and capture may contain secrets. Omitting envir
 | `network` | `NetworkSummary` | required | Base policy and available interception evidence |
 | `environment` | `crate::runtime::EnvironmentProjection` | defaulted | Variable names only; see nested fields |
 | `resources` | `ResourceSummary` | defaulted | Requested/effective limits and implementation notes |
-| `agentctl` | `AgentCtlSnapshot` | required | Cooperating clients and directive snapshot |
 | `orchestration` | `std::collections::BTreeMap<String, serde_json::Value>` | omitted when empty | Application-specific metadata; absent when empty |
 | `operation` | `Option<pvisor_core::operation::Operation>` | omitted when empty | Effective operation contract |
 | `run_observation` | `Option<pvisor_core::operation::OperationObservation>` | omitted when empty | Operation outcomes and access observations |
@@ -64,20 +62,20 @@ Arguments, paths, stdout/stderr, and capture may contain secrets. Omitting envir
 
 | JSON path | Rust type | Presence | Meaning |
 | --- | --- | --- | --- |
-| `run.run_id` | `String` | required | Run identity |
+| `run.run_id` | `String` | required | Session or staged mount selected for review |
 | `run.parent_run_id` | `Option<String>` | omitted when empty | Parent identity when supplied |
 | `run.task_id` | `Option<String>` | omitted when empty | Task identity when supplied |
 | `run.execution_id` | `String` | required | Execution identity |
-| `run.session_id` | `String` | required | Session identity |
+| `run.session_id` | `String` | required | Owning Session identity |
 | `run.agent` | `String` | required | Agent label |
 | `run.command` | `Vec<String>` | required | Exact argument vector |
 | `run.executor` | `Option<ExecutorIdentity>` | omitted when empty | Selected executor identity; not installation evidence |
-| `run.state` | `RunState` | required | Execution state; completed, failed, cancelled are terminal |
+| `run.state` | `ExecutionState` | required | Execution state; completed, failed, cancelled are terminal |
 | `run.started_at_unix_ms` | `u64` | required | Execution start, Unix milliseconds |
 | `run.finished_at_unix_ms` | `u64` | required | Execution finish, Unix milliseconds |
 | `run.duration_ms` | `u64` | required | Execution duration, milliseconds |
 | `run.exit_code` | `Option<i32>` | omitted when empty | Workload exit status when available |
-| `run.failure` | `Option<RunFailure>` | omitted when empty | Typed execution failure when available |
+| `run.failure` | `Option<ExecutionFailure>` | omitted when empty | Typed execution failure when available |
 | `run.warnings` | `Vec<String>` | defaulted | Execution warnings; default empty |
 | `run.output` | `ProcessOutput` | defaulted | Captured stdout/stderr and truncation flags; default empty |
 | `run.metrics` | `std::collections::BTreeMap<String, f64>` | defaulted | Named numeric execution metrics; default empty |
@@ -156,7 +154,7 @@ Arguments, paths, stdout/stderr, and capture may contain secrets. Omitting envir
 
 `project_apply_scope` is an explicit opt-in contract for project writeback from
 a root-filesystem stage. The runtime captures it before launch from
-`pvisor.project_apply_scope` RunSpec metadata, validates it and requires its
+`pvisor.project_apply_scope` SessionSpec metadata, validates it and requires its
 `root` to match the recorded workspace. Without opt-in, the field is omitted
 on write and reads as `None`; it is not inferred from the current directory or filesystem summary.
 
@@ -169,7 +167,7 @@ When present, the object has these required fields; unknown fields are rejected:
 | `project_apply_scope.device` | `u64` | Device identity captured from the opened directory without following symlinks |
 | `project_apply_scope.inode` | `u64` | Inode identity captured from that same directory |
 
-The Bundle copies the scope from RunRecord. The reader checks agreement
+The Bundle copies the scope from ExecutionRecord. The reader checks agreement
 with that record and the committed completion receipt whose Bundle digest binds
 these bytes. Once completion commits, the scope cannot be changed independently
 of that binding. Apply revalidates the version, canonical root and device/inode
@@ -187,4 +185,4 @@ The [recorded macOS Host sample](../assets/examples/json/run-bundle.json) contai
 
 `path` is for display. If `path_bytes` exists, use those Unix bytes for path identity; do not authorize a mutation by the display text alone. Directory changes and `opaque` entries have subtree effects and must be considered when selecting files to apply. Use the CLI's selective apply rather than copying raw upper-layer whiteouts into the project.
 
-The saved `run-bundle.json` describes execution at capture time. `review --json` additionally supplies `review_context` and refreshes the selected filesystem view; it does not recreate the executor observations. The downloadable sample is normalized review output. Keep the actual Stage, RunRecord and completion receipt for lifecycle or recovery operations. [JSON envelopes](json-output.md#envelopes)
+The saved `run-bundle.json` describes execution at capture time. `review --json` additionally supplies `review_context` and refreshes the selected filesystem view; it does not recreate the executor observations. The downloadable sample is normalized review output. Keep the actual Stage, ExecutionRecord and completion receipt for lifecycle or recovery operations. [JSON envelopes](json-output.md#envelopes)

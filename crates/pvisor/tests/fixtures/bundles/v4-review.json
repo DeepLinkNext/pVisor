@@ -1,12 +1,4 @@
 {
-  "agentctl": {
-    "execution_id": "run-bundle-execution_id",
-    "clients": [],
-    "directive": {
-      "kind": "continue"
-    },
-    "run_id": "run-bundle-run_id"
-  },
   "artifacts": [
     {
       "kind": "run-record",
@@ -33,10 +25,6 @@
       "HTTP_PROXY",
       "NO_PROXY",
       "PVISOR_AGENT",
-      "PVISOR_AGENTCTL_ENDPOINT",
-      "PVISOR_AGENTCTL_TOKEN",
-      "PVISOR_AGENTCTL_TRANSPORT",
-      "PVISOR_AGENTCTL_VERSION",
       "PVISOR_OVERLAYNET_DRIVER",
       "PVISOR_OVERLAYNET_STRENGTH",
       "PVISOR_ROLE",
@@ -228,7 +216,7 @@
       "principal": "sh",
       "revision": 0,
       "scope": [
-        "run",
+        "session",
         "run-bundle-run_id"
       ]
     },
@@ -238,7 +226,7 @@
         "mkdir -p src; printf \"ready\\n\" > src/result.txt; rm obsolete.txt"
       ],
       "cwd": null,
-      "op": "run.execute",
+      "op": "session.execute",
       "program": "/bin/sh"
     },
     "placements": [
@@ -255,7 +243,7 @@
           "level": "unsupported",
           "mechanisms": []
         },
-        "id": "run.execute",
+        "id": "session.execute",
         "target": "run-bundle-run_id"
       },
       {
@@ -611,7 +599,7 @@
       }
     ],
     "run_id": "run-bundle-run_id",
-    "version": 1
+    "version": 2
   },
   "resources": {
     "effective": {},
@@ -799,7 +787,7 @@
     "outcome": {
       "status": "success",
       "value": {
-        "run": {
+        "execution": {
           "exit_code": 0,
           "state": "completed"
         }
@@ -1116,7 +1104,7 @@
         "succeeded": null,
         "uncertain_effects": null
       },
-      "run.execute": {
+      "session.execute": {
         "allowed": 1,
         "bytes_read": null,
         "bytes_written": null,

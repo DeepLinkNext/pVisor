@@ -149,7 +149,7 @@ pathlib.Path(request['result']).write_text(json.dumps({
             ReplayMode::ReplayAndContinue
         },
         allow_stale_observations: false,
-        run_id: Some("sdk-guard".into()),
+        playback_id: Some("sdk-guard".into()),
         disable_thinking: false,
         boundary_user_prompt: None,
     }

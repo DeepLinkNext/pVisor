@@ -174,7 +174,7 @@ fn inspect_reads_controlling_terminal_ctrl_c_and_restores_foreground() {
     let target = root.path().join("target");
     std::fs::create_dir_all(stage.join("upper")).unwrap();
     std::fs::create_dir(&target).unwrap();
-    let record: pvisor::RunRecord = serde_json::from_value(serde_json::json!({
+    let record: pvisor::ExecutionRecord = serde_json::from_value(serde_json::json!({
         "schema_version":1,"run_id":"session-pty-inspect","session_id":"session-pty","agent":"sh",
         "pid":0,"command":["/bin/sh"],"state":"completed","started_at_unix_ms":1,
         "finished_at_unix_ms":2,"storage":stage,"network":{},"gateway_listen":null,

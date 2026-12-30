@@ -62,7 +62,7 @@ impl StoryActor {
     fn sync_scope(&mut self, scope: &super::super::wire::StoryScope) {
         self.storage_session_id = Some(scope.route().storage_session_id.clone());
         self.turns
-            .set_story_meta(scope.agent_id(), scope.context.run_id.clone());
+            .set_story_meta(scope.agent_id(), scope.context.root_session_id.clone());
     }
 
     fn remember_request(
@@ -74,7 +74,7 @@ impl StoryActor {
             && let (Some(call), Some(id)) = (&rec.call_id, &rec.event_id)
         {
             let root = story
-                .run_id
+                .root_session_id
                 .as_ref()
                 .map(|id| id.as_str())
                 .unwrap_or(story.story_id.as_str());

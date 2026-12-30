@@ -17,7 +17,7 @@ fn bounded_control_sequences_preserve_authorization_and_terminal_outcomes() {
     // terminal states. No external effects are implied by authorization.
     let policy = ModelAccessPolicy::default();
     let request = ModelCallRequest {
-        run_id: None,
+        session_id: None,
         execution_id: None,
         call_id: "bounded-control".into(),
         client_model: "test".into(),

@@ -45,7 +45,7 @@ pub(crate) enum Command {
         long_about = args::RUN_COMMAND_LONG_ABOUT,
         before_help = SPAWN_INTRO
     )]
-    Spawn(Box<args::RunArgs>),
+    Spawn(Box<args::TaskArgs>),
     /// Preview or apply selected staged changes.
     #[command(
         long_about = "Apply selected staged changes. SOURCE is required: a container name or ID, task ID, stage directory, or workspace selector (including last). Use --mount to select among staged binds. Upper directories and internal stage paths are not apply sources.\n\nExplicit --path, --include or --all executes without prompting. --all permits --exclude, but not --path or --include. Exclusions alone require --interactive. With no selection, a picker opens only when both stdin and stdout are terminals; otherwise selection is required.\n\nUse --dry-run for a read-only plan, optionally with --diff for bounded text diffs. --json requires an explicit positive selection and never opens a picker. --interactive conflicts with --dry-run and --json.\n\nOrdinary apply is project-scoped. --rootfs explicitly requests privileged system changes; it is not an atomic system upgrade. Exit codes: 0 success, 1 execution/service error, 2 invalid arguments, 3 blocked, 125 unknown option, 130 quit."
@@ -178,34 +178,6 @@ fn root_command(mut command: clap::Command) -> anyhow::Result<clap::Command> {
         .after_help(ROOT_EXAMPLES))
 }
 
-fn reject_retired_command(args: &[OsString]) -> anyhow::Result<()> {
-    let target = match args.first().and_then(|arg| arg.to_str()) {
-        Some("help") => args.get(1).and_then(|arg| arg.to_str()),
-        name => name,
-    };
-    match target {
-        Some("vm-check") => anyhow::bail!(
-            "`pvisor vm-check` has been retired; read the vm field of `pvisor doctor --json`"
-        ),
-        Some("feature") => anyhow::bail!(
-            "`pvisor feature` has been retired; use vm.observe_vcpu_waits in Run configuration for vCPU wait observation"
-        ),
-        Some("stage") => anyhow::bail!(
-            "`pvisor stage` has been retired; use `pvisor run [OPTIONS] @root [COMMAND ...]` on Linux x86_64/KVM. \
-             Replace `--stage PATH` with `-v PATH:/:stage` before @root. \
-             Networking defaults to none; pass `--network bridge` to retain the old default."
-        ),
-        Some("ctrl") => anyhow::bail!(
-            "`pvisor ctrl` has been retired; use status SESSION, suspend SESSION --vm-pause/--vm-offload, or resume SESSION"
-        ),
-        Some("service") => anyhow::bail!(
-            "`pvisor service` has been retired; use pvisor daemon to manage shared services and the memory pool"
-        ),
-        _ => {}
-    }
-    Ok(())
-}
-
 fn normalize_builtin(
     args: &mut Vec<OsString>,
     command: &mut clap::Command,
@@ -300,7 +272,6 @@ pub(crate) fn main() -> anyhow::Result<()> {
         !matches!(&args[1..], [separator] if separator == "--"),
         "pvisor -- requires a command; use pvisor run -it @root for a VM shell"
     );
-    reject_retired_command(&args[1..])?;
     crate::help::normalize(&core, &mut args);
     companions::dispatch_if_installed(&args[1..])?;
 
@@ -358,30 +329,6 @@ fn report_parse_error(error: clap::Error, args: &[OsString]) -> anyhow::Result<(
     }
     let unknown = crate::help::unknown_option(&error);
     let options = crate::help::options(args);
-    if matches!(options, [group, child, ..] if group == "image" && child == "prepare") {
-        eprintln!(
-            "Use pvisor pull or pvisor build, then pvisor daemon start --sandbox-server --sandbox-image NAME=IMAGE --cgroup-root DIR."
-        );
-    }
-    if let [group, child, ..] = options
-        && group == "daemon"
-    {
-        let replacement = match child.to_str() {
-            Some("image") => Some("pvisor image --help"),
-            Some("prepare-image") => Some(
-                "pvisor daemon start --sandbox-server --sandbox-image NAME=IMAGE --cgroup-root DIR",
-            ),
-            Some("registry") => Some("pvisor image pull IMAGE --from SOURCE"),
-            Some("serve" | "protocol") => Some("pvisor daemon start --help"),
-            Some("pressure-serve") => {
-                Some("pvisor daemon start --pressure-server --pressure-config FILE")
-            }
-            _ => None,
-        };
-        if let Some(command) = replacement {
-            eprintln!("Use {command} instead.");
-        }
-    }
     if options.first().is_some_and(|name| name == "apply")
         && options.iter().any(|arg| arg == "--json")
     {
@@ -781,6 +728,74 @@ mod parser_tests {
             ));
         }
     }
+
+    #[rstest::rstest]
+    #[case::explicit(&["pvisor", "spawn"])]
+    #[case::implicit(&["pvisor"])]
+    #[case::run_spec(&["pvisor", "run"])]
+    fn prepared_spec_rejects_execution_overrides(#[case] entry: &[&str]) {
+        let spec = [
+            "--spec",
+            "absent.json",
+            "--result-file",
+            "result.json",
+            "--stage",
+            "stage",
+        ];
+        let reject = |options: &[&str], expected: &str| {
+            let mut args = [entry, &spec, options]
+                .concat()
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+            let mut command = Cli::command();
+            let matches = normalize_builtin(&mut args, &mut command)
+                .unwrap_or_else(|| command.try_get_matches_from_mut(&args).unwrap());
+            let Command::Spawn(task) = Cli::from_arg_matches(&matches).unwrap().command else {
+                panic!("expected spawn for {args:?}");
+            };
+            let error = task
+                .validate_spec_options(&command, &matches)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("--spec") && error.contains(expected),
+                "{args:?}: {error}"
+            );
+            assert!(!error.contains("absent.json"), "{args:?}: {error}");
+        };
+        let overrides: &[&[&str]] = &[
+            &["--timeout=30s"],
+            &["--cpu", "2"],
+            &["--max-processes", "8"],
+            &["--max-cpu-time", "2s"],
+            &["--max-open-files", "32"],
+            &["--max-file-size", "8MiB"],
+            &["--strict"],
+            &["--stdio", "capture"],
+            &["--name", "other"],
+            &["--pass-env", "PATH"],
+            &["--clear-pass-env"],
+            &["--no-agent-defaults"],
+            &["--safe"],
+            &["--filesystem", "sandbox"],
+            &["--executor", "vm"],
+            &["--vm-ram-dedup=false"],
+            &["--container-network", "none"],
+            &["--access", "secret:deny"],
+            &["--overlaynet", "off"],
+            &["--gateway-debug", "false"],
+            &["--record-destination", "events"],
+        ];
+        for &options in overrides {
+            let flag = options[0].split('=').next().unwrap();
+            reject(options, &format!("cannot override {flag}"));
+        }
+        reject(&["--mem", "256MiB"], "cannot override --memory");
+        reject(&["--config", "run.toml"], "mutually exclusive");
+        reject(&["--", "true"], "a command cannot be combined");
+    }
+
     #[test]
     fn implicit_spawn_reuses_literal_workload_and_explicit_spec_conflicts() {
         let mut command = Cli::command();
@@ -885,34 +900,25 @@ mod parser_tests {
     }
 
     #[test]
-    fn retired_stage_is_still_a_valid_workload() {
-        assert!(Cli::command().find_subcommand("stage").is_none());
+    fn spawn_preserves_literal_workload_options() {
         for args in [
-            vec!["pvisor", "spawn", "--", "stage"],
-            vec!["pvisor", "spawn", "echo", "stage"],
+            &["--", "stage"][..],
+            &["echo", "stage"],
+            &["--", "echo", "--feature", "guest-only"],
         ] {
-            assert!(
-                matches!(parse(&args).command, Command::Spawn(_)),
-                "{args:?}"
-            );
+            let parsed = parse(&[&["pvisor", "spawn"][..], args].concat());
+            let Command::Spawn(run) = parsed.command else {
+                panic!("expected spawn for {args:?}")
+            };
+            let value = serde_json::to_value(host::SessionCommand::Run(run)).unwrap();
+            assert!(value["args"].get("features").is_none());
+            let expected = args.strip_prefix(&["--"]).unwrap_or(args);
+            assert_eq!(value["args"]["command"], serde_json::json!(expected));
+            let roundtrip: host::SessionCommand = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(roundtrip).unwrap(), value);
         }
     }
 
-    #[test]
-    fn spawn_preserves_literal_workload_options() {
-        let parsed = parse(&["pvisor", "spawn", "--", "echo", "--feature", "guest-only"]);
-        let Command::Spawn(run) = parsed.command else {
-            panic!("spawn")
-        };
-        let value = serde_json::to_value(host::SessionCommand::Run(run)).unwrap();
-        assert!(value["args"].get("features").is_none());
-        assert_eq!(
-            value["args"]["command"],
-            serde_json::json!(["echo", "--feature", "guest-only"])
-        );
-        let roundtrip: host::SessionCommand = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(roundtrip).unwrap(), value);
-    }
     #[test]
     fn extensions_are_not_implicit_workloads() {
         for name in [

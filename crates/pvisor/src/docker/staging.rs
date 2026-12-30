@@ -1,6 +1,6 @@
 //! Generation-scoped bind stages. Catalog admission never waits for a Session lock.
 use super::*;
-use crate::runtime::{self, RunRecord, SessionDirectoryLock, StagedRunLease};
+use crate::runtime::{self, ExecutionRecord, SessionDirectoryLock, StageLease};
 pub(super) use crate::session_service::stage::Stage;
 use crate::session_service::stage::StageOwner;
 use pvisor_core::overlay::{ApplyRecordState, OverlayState};
@@ -60,7 +60,7 @@ struct MountChanges<'a> {
 }
 
 impl<'a> Changes<'a> {
-    pub(super) fn foreground(selected: &RunRecord) -> Self {
+    pub(super) fn foreground(selected: &ExecutionRecord) -> Self {
         let state = if selected.state.is_stopped() {
             observe_changes(selected, None).unwrap_or(ChangeState::Unknown)
         } else {
@@ -83,7 +83,7 @@ impl<'a> Changes<'a> {
                 return ChangeState::Unknown;
             }
             let stage = path(store, &instance.id, &instance.generation, index);
-            RunRecord::read(&stage)
+            ExecutionRecord::read(&stage)
                 .and_then(|record| {
                     observe_changes(&record, Some(&binding(store, instance, index, mount)))
                 })
@@ -117,7 +117,10 @@ impl<'a> Changes<'a> {
     }
 }
 
-fn observe_changes(selected: &RunRecord, bound: Option<&Binding>) -> anyhow::Result<ChangeState> {
+fn observe_changes(
+    selected: &ExecutionRecord,
+    bound: Option<&Binding>,
+) -> anyhow::Result<ChangeState> {
     let stage = observe_stage(selected, bound)?;
     let overlay = stage
         .record
@@ -338,7 +341,7 @@ impl Store {
         );
         stopped(self, &instance)?;
         let stage = path(self, &instance.id, &instance.generation, index);
-        let selected_record = RunRecord::read(&stage)?;
+        let selected_record = ExecutionRecord::read(&stage)?;
         observe_stage(
             &selected_record,
             Some(&binding(self, &instance, index, selected)),
@@ -349,7 +352,7 @@ impl Store {
     /// invoke this automatically, including when given a stage path directly.
     /// Native Sessions without a Docker binding are unaffected. Never hold this lock
     /// over frontend interaction; start/remove take nonblocking Session locks.
-    pub fn check_bound_staged_record(record: &RunRecord) -> anyhow::Result<()> {
+    pub fn check_bound_staged_record(record: &ExecutionRecord) -> anyhow::Result<()> {
         let Some(value) = record.orchestration.get(BINDING) else {
             return Ok(());
         };
@@ -388,7 +391,7 @@ fn stopped(store: &Store, instance: &Instance) -> anyhow::Result<()> {
         .context("container generation completion missing or stale")?;
     Ok(())
 }
-fn validate_record(record: &RunRecord, bound: &Binding) -> anyhow::Result<()> {
+fn validate_record(record: &ExecutionRecord, bound: &Binding) -> anyhow::Result<()> {
     ensure!(bound.version == 1, "unsupported staged bind contract");
     ensure!(
         record.stage_dir()
@@ -433,7 +436,7 @@ fn validate_record(record: &RunRecord, bound: &Binding) -> anyhow::Result<()> {
         "container stage requires completion receipt"
     );
     if runtime::completion::Completion::load(record)?.is_some() {
-        let bundle = runtime::bundle::RunBundle::read(&record.stage_dir())?;
+        let bundle = runtime::bundle::ExecutionBundle::read(&record.stage_dir())?;
         ensure!(
             bundle.orchestration == record.orchestration
                 && bundle.project_apply_scope == record.project_apply_scope,
@@ -443,7 +446,7 @@ fn validate_record(record: &RunRecord, bound: &Binding) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn observe_stage(selected: &RunRecord, bound: Option<&Binding>) -> anyhow::Result<Stage> {
+fn observe_stage(selected: &ExecutionRecord, bound: Option<&Binding>) -> anyhow::Result<Stage> {
     let stage = Stage::observe(selected)?;
     if let Some(bound) = bound {
         validate_record(&stage.record, bound)?;
@@ -501,7 +504,7 @@ pub(super) fn failed_admission(store: &Store, instance: &Instance) -> anyhow::Re
 
 pub(super) struct PreviousStages {
     _stages: Vec<Stage>,
-    _partial: Vec<StagedRunLease>,
+    _partial: Vec<StageLease>,
 }
 
 /// A stopped container still owns changes. The identifiers describe the
@@ -521,7 +524,7 @@ pub struct PendingStage {
 }
 
 pub(super) fn require_resolved(
-    record: &RunRecord,
+    record: &ExecutionRecord,
     id: &str,
     name: &str,
     mount: Option<&Path>,
@@ -592,7 +595,7 @@ pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Resul
                 continue;
             }
             if !stage.join("run.json").try_exists()? {
-                let lease = StagedRunLease::acquire(&stage)?;
+                let lease = StageLease::acquire(&stage)?;
                 for entry in fs::read_dir(&stage)? {
                     let entry = entry?;
                     let name = entry.file_name();
@@ -619,7 +622,7 @@ pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Resul
                 continue;
             }
         }
-        let selected = RunRecord::read(&stage)?;
+        let selected = ExecutionRecord::read(&stage)?;
         let directory = SessionDirectoryLock::acquire(&selected, "docker-generation-transition")?;
         let (record, lease) = selected.lock_current()?;
         validate_record(&record, &binding(store, instance, index, mount))?;
@@ -651,7 +654,7 @@ pub(super) fn overlay(
     index: usize,
     mount: &Mount,
 ) -> anyhow::Result<pvisor_vm::api::OverlayConfig> {
-    let record = RunRecord::read(&path(store, id, generation, index))?;
+    let record = ExecutionRecord::read(&path(store, id, generation, index))?;
     validate_record(
         &record,
         &Binding {
@@ -782,9 +785,9 @@ mod tests {
         check(state, "unknown", "unknown");
         store.transition(&mut instance, Transition::Start).unwrap();
         let mut stages = prepare(&store, &instance).unwrap();
-        assert_ne!(stages[0].record.run_id, stages[1].record.run_id);
+        assert_ne!(stages[0].record.session_id, stages[1].record.session_id);
         for stage in &stages {
-            assert_eq!(stage.record.session_id, instance.id);
+            assert_eq!(stage.record.owner_session_id, instance.id);
             assert_eq!(
                 stage.record.execution_id.as_ref(),
                 Some(&instance.generation)

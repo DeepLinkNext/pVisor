@@ -1,7 +1,7 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use pvisor_core::event::{Durability, Event, Fact, Position, Receipt};
-use pvisor_core::{ExecutionId, RunId};
+use pvisor_core::{ExecutionId, SessionId};
 use pvisor_journal::api::{AppendError, Journal, JournalStore, Trace, TraceProducer};
 use serde_json::Value;
 use std::sync::Arc;
@@ -113,9 +113,18 @@ impl EventSink for MemoryEventSink {
     }
 }
 
+pub(super) fn execution_scope(session: &SessionId, execution: &ExecutionId) -> Vec<String> {
+    vec![
+        "session".into(),
+        session.to_string(),
+        "execution".into(),
+        execution.to_string(),
+    ]
+}
+
 /// One ordered producer; positions and durability belong to the fact journal.
 #[derive(Clone)]
-pub struct RunEventPublisher {
+pub struct ExecutionEventPublisher {
     trace: Trace,
     scope: Vec<String>,
     context_id: String,
@@ -124,23 +133,18 @@ pub struct RunEventPublisher {
     sink: Arc<dyn EventSink>,
     live: broadcast::Sender<Event>,
 }
-impl RunEventPublisher {
+impl ExecutionEventPublisher {
     pub(crate) fn new(
-        run_id: RunId,
+        session_id: SessionId,
         execution_id: ExecutionId,
         producer: impl Into<String>,
         sink: Arc<dyn EventSink>,
         live: broadcast::Sender<Event>,
     ) -> Self {
-        let trace = Trace::with_id(Journal::memory(), run_id.to_string(), producer);
+        let trace = Trace::with_id(Journal::memory(), session_id.to_string(), producer);
         Self {
             trace,
-            scope: vec![
-                "run".into(),
-                run_id.to_string(),
-                "execution".into(),
-                execution_id.to_string(),
-            ],
+            scope: execution_scope(&session_id, &execution_id),
             context_id: uuid::Uuid::new_v4().to_string(),
             operation_id: uuid::Uuid::new_v4().to_string(),
             cause: Arc::new(Mutex::new(None)),
@@ -148,12 +152,12 @@ impl RunEventPublisher {
             live,
         }
     }
-    pub fn subscribe(&self) -> super::run::RunEventStream {
+    pub fn subscribe(&self) -> super::admission::ExecutionEventStream {
         let receiver = match self.sink.subscribe() {
             Some(receiver) => receiver,
             None => self.live.subscribe(),
         };
-        super::run::RunEventStream {
+        super::admission::ExecutionEventStream {
             trace_id: self.trace.id().to_owned(),
             receiver,
         }
@@ -247,7 +251,7 @@ impl RunEventPublisher {
         .await?;
         self.publish_fact(Fact::Dispatched {
             backend: backend.to_string(),
-            run_id: operation.run_id.clone(),
+            session_id: operation.session_id.clone(),
         })
         .await?;
         Ok(())
@@ -296,7 +300,7 @@ mod tests {
     async fn run_subscription_includes_gateway_but_filters_other_runs_and_retries() {
         let journal = Journal::memory();
         let (live, _) = broadcast::channel(4);
-        let publisher = RunEventPublisher::new(
+        let publisher = ExecutionEventPublisher::new(
             "run".into(),
             "execution".into(),
             "runtime",

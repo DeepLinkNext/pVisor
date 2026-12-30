@@ -398,56 +398,54 @@ fn daemon_is_builtin_and_never_executes_a_sibling() {
     assert!(!marker.exists() && !state.exists());
 }
 
-#[test]
-fn retired_daemon_and_upstream_guest_entries_fail_before_creating_state() {
+fn assert_rejected_without_storage(args: &[&str], code: i32, diagnostic: &str) {
     let temp = tempfile::tempdir().unwrap();
-    let state = temp.path().join("state");
-    for args in [
-        &["daemon", "pressure-request", "--help"][..],
-        &["daemon", "pressure-serve", "--help"],
-        &["daemon", "serve", "--help"],
-        &["daemon", "protocol"],
-        &["daemon", "registry", "--help"],
-        &["daemon", "prepare-image", "--help"],
-        &["daemon", "start", "--cache"],
-        &["daemon", "start", "--sandbox", "--cgroup-root", "/groups"],
-        &["image", "registry", "list"],
-        &["image", "registry", "--help"],
-        &[
-            "image",
-            "publish",
-            "old",
-            "--images-dir",
-            "legacy",
-            "--to",
-            "file:///unused",
-        ],
-        &["image", "prepare", "--help"],
-        &["image", "prepare", "--name", "base", "--image", "ubuntu"],
-        &["image", "prepare", "--execd", "old", "--help"],
-        &["image", "prepare", "--envd", "old", "--help"],
-        &["image", "prepare", "--envd-version", "0.10.2", "--help"],
-    ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-            .args(args)
-            .current_dir(temp.path())
-            .env("PVISOR_DAEMON_HOME", &state)
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr)
-                .contains(args[if args[1] == "start" { 2 } else { 1 }]),
-            "{args:?}: {output:?}"
+    let root = temp.path();
+    let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+        .args(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("PVISOR_DAEMON_HOME", root.join("daemon"))
+        .env("PVISOR_IMAGE_STORE", root.join("images"))
+        .env("PVISOR_DOCKER_HOME", root.join("docker"))
+        .env("PVISOR_RUN_HOME", root.join("runs"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+    assert!(output.stdout.is_empty(), "{args:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.starts_with(diagnostic), "{args:?}: {error}");
+    assert!(root.read_dir().unwrap().next().is_none(), "{args:?}");
+}
+
+#[test]
+fn unknown_daemon_and_image_arguments_leave_storage_untouched() {
+    for name in ["serve", "image"] {
+        assert_rejected_without_storage(
+            &["daemon", name, "--help"],
+            2,
+            &format!("error: unrecognized subcommand '{name}'"),
         );
-        assert!(!state.exists());
-        assert!(!temp.path().join(".pvisor").exists());
     }
+    assert_rejected_without_storage(
+        &["image", "prepare", "--name", "base", "--image", "ubuntu"],
+        2,
+        "error: unrecognized subcommand 'prepare'",
+    );
+    assert_rejected_without_storage(
+        &["daemon", "start", "--cache"],
+        125,
+        "error: unexpected argument '--cache'",
+    );
+    assert_rejected_without_storage(
+        &["daemon", "start", "--sandbox", "--cgroup-root", "/groups"],
+        125,
+        "error: unexpected argument '--sandbox'",
+    );
 }
 
 #[test]
 fn retired_catalog_selection_cannot_read_or_create_a_store() {
-    let tmp = tempfile::tempdir().unwrap();
     for args in [
         &["pull", "test"][..],
         &["push", "test"],
@@ -468,21 +466,11 @@ fn retired_catalog_selection_cannot_read_or_create_a_store() {
             "/groups",
         ],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-            .current_dir(tmp.path())
-            .env("PVISOR_DOCKER_HOME", tmp.path().join("docker"))
-            .env("PVISOR_DAEMON_HOME", tmp.path().join("daemon"))
-            .env("PVISOR_IMAGE_STORE", tmp.path().join("pool"))
-            .args(args)
-            .args(["--images-dir", "retired"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("--images-dir"),
-            "{args:?}: {output:?}"
+        assert_rejected_without_storage(
+            &[args, &["--images-dir", "retired"]].concat(),
+            125,
+            "error: unexpected argument '--images-dir'",
         );
-        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 }
 
@@ -504,10 +492,6 @@ fn daemon_help_lists_only_lifecycle_commands_and_selects_services_at_start() {
         ["start", "status", "stop"]
     );
     for internal in [
-        "pressure-serve ",
-        "daemon serve",
-        "prepare-image",
-        "pressure-request",
         "cache-worker",
         "native-supervisor",
         "resolve-memory-pool",
@@ -952,7 +936,7 @@ fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
     ]
     .map(|heading| help.find(heading).expect(&help));
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{help}");
-    for name in ["service", "memory-pool", "cache"] {
+    for name in ["memory-pool", "cache"] {
         assert!(!help.contains(&format!("\n  {name} ")), "{help}");
     }
     for heading in [
@@ -1007,91 +991,6 @@ fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
 }
 
 #[test]
-fn retired_services_have_no_aliases_or_help_forwarding() {
-    let temporary = tempfile::tempdir().unwrap();
-    let kernel = temporary.path().join("pvisor");
-    fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
-    let marker = temporary.path().join("executed");
-    for name in ["service", "memory-pool", "cluster", "worker"] {
-        let companion = temporary.path().join(format!("pvisor-{name}"));
-        fs::write(
-            &companion,
-            format!("#!/bin/sh\n: > '{}'\nexit 42\n", marker.display()),
-        )
-        .unwrap();
-        fs::set_permissions(companion, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    // A PATH workload named service must not turn a retired command into a Session.
-    let workload = temporary.path().join("service");
-    fs::write(
-        &workload,
-        format!("#!/bin/sh\n: > '{}'\nexit 42\n", marker.display()),
-    )
-    .unwrap();
-    fs::set_permissions(workload, fs::Permissions::from_mode(0o755)).unwrap();
-    for args in [vec![], vec!["--help"], vec!["-h"], vec!["help"]] {
-        let output = Command::new(&kernel).args(args).output().unwrap();
-        assert!(output.status.success());
-        let help = String::from_utf8_lossy(&output.stdout);
-        assert!(!help.contains("Extensions:"), "{help}");
-        for name in ["service", "memory-pool", "cluster", "worker"] {
-            assert!(!help.contains(&format!("\n  {name} ")), "{help}");
-        }
-    }
-    let mut retired = vec![
-        vec!["service"],
-        vec!["service", "--help"],
-        vec!["service", "-h"],
-        vec!["help", "service"],
-    ];
-    for name in [
-        "run",
-        "status",
-        "restart",
-        "stop",
-        "node",
-        "daemon",
-        "cache",
-        "memory-pool",
-        "cluster",
-        "worker",
-    ] {
-        retired.push(vec!["service", name]);
-        retired.push(vec!["service", name, "--help"]);
-        retired.push(vec!["help", "service", name, "submit"]);
-    }
-    for args in retired {
-        let output = Command::new(&kernel)
-            .args(&args)
-            .env("PATH", temporary.path())
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(1), "{args:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("`pvisor service` has been retired")
-        );
-        assert!(output.stdout.is_empty(), "{args:?}");
-    }
-    for name in ["memory-pool"] {
-        for args in [vec!["help", name], vec![name, "--help"]] {
-            let output = Command::new(&kernel)
-                .args(&args)
-                .env("PATH", temporary.path())
-                .output()
-                .unwrap();
-            if args[0] == "help" {
-                assert!(!output.status.success(), "{args:?}");
-            }
-            assert_ne!(output.status.code(), Some(42), "{args:?}");
-        }
-    }
-    assert!(
-        !marker.exists(),
-        "a retired route executed a companion or workload"
-    );
-}
-
-#[test]
 fn explicit_host_execution_remains_available() {
     let temporary = tempfile::tempdir().unwrap();
     let kernel = temporary.path().join("pvisor");
@@ -1117,19 +1016,6 @@ fn explicit_host_execution_remains_available() {
 }
 
 #[test]
-fn retired_cache_command_is_rejected() {
-    for args in [["cache", "--help"], ["help", "cache"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
-    }
-}
-
-#[test]
 fn isolated_core_keeps_session_commands_and_runs_without_extensions() {
     let temporary = tempfile::tempdir().unwrap();
     let kernel = temporary.path().join("pvisor");
@@ -1146,7 +1032,7 @@ fn isolated_core_keeps_session_commands_and_runs_without_extensions() {
     ] {
         assert!(help.contains(&format!("\n  {name} ")), "{help}");
     }
-    for name in ["env", "service", "memory-pool", "tui", "replay", "cache"] {
+    for name in ["env", "memory-pool", "tui", "replay", "cache"] {
         assert!(!help.contains(&format!("\n  {name} ")), "{help}");
     }
     let output = Command::new(&kernel)
@@ -1183,34 +1069,53 @@ fn path_cannot_supply_companions_and_unknown_commands_are_not_discovered() {
     let untrusted = tempfile::tempdir().unwrap();
     let kernel = installation.path().join("pvisor");
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
-    for name in ["replay", "tui", "probe"] {
-        let path = untrusted.path().join(format!("pvisor-{name}"));
-        fs::write(&path, "#!/bin/sh\nexit 42\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        let output = Command::new(&kernel)
-            .args(["help", name])
+    let invoke = |args: &[&str]| {
+        Command::new(&kernel)
+            .current_dir(installation.path())
+            .env("HOME", installation.path())
+            .env("PVISOR_RUN_HOME", installation.path().join("runs"))
             .env("PATH", untrusted.path())
+            .args(args)
             .output()
-            .unwrap();
-        assert!(!output.status.success());
-        let error = String::from_utf8_lossy(&output.stderr);
-        if name == "replay" {
-            assert!(error.contains("companion is not installed"), "{error}");
-        } else {
-            assert!(!error.contains("was removed"), "{error}");
+            .unwrap()
+    };
+    let unknown = ["probe", "cache", "memory-pool", "cluster", "worker"];
+    for name in ["replay", "tui"].into_iter().chain(unknown) {
+        let file = format!("pvisor-{name}");
+        let path = untrusted.path().join(&file);
+        fs::write(&path, "#!/bin/sh\n: > executed\nexit 42\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        if unknown.contains(&name) {
+            fs::copy(path, installation.path().join(file)).unwrap();
         }
     }
-    fs::copy(
-        untrusted.path().join("pvisor-probe"),
-        installation.path().join("pvisor-probe"),
-    )
-    .unwrap();
-    let output = Command::new(&kernel).arg("--help").output().unwrap();
-    assert!(output.status.success());
-    let help = String::from_utf8_lossy(&output.stdout);
-    for name in ["tui", "probe", "extensions"] {
-        assert!(!help.contains(&format!("\n  {name} ")), "{help}");
+    let output = invoke(&["help", "replay"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("companion is not installed"));
+    for args in [
+        ["help", "tui"],
+        ["help", "probe"],
+        ["help", "cache"],
+        ["cache", "--help"],
+        ["help", "memory-pool"],
+        ["memory-pool", "--help"],
+    ] {
+        let output = invoke(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
     }
+    for args in [&[][..], &["--help"], &["-h"], &["help"]] {
+        let output = invoke(args);
+        assert!(output.status.success());
+        let help = String::from_utf8_lossy(&output.stdout);
+        assert!(!help.contains("Extensions:"), "{help}");
+        for name in ["tui", "extensions"].into_iter().chain(unknown) {
+            assert!(!help.contains(&format!("\n  {name} ")), "{help}");
+        }
+    }
+    assert!(!installation.path().join("runs").exists());
+    assert!(!installation.path().join("executed").exists());
 }
 
 #[test]
@@ -1233,25 +1138,24 @@ fn unregistered_names_fail_closed_and_explicit_spawn_preserves_workload_argument
         let workload = temporary.path().join(name);
         fs::write(&workload, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 42\n").unwrap();
         fs::set_permissions(&workload, fs::Permissions::from_mode(0o755)).unwrap();
-        let output = Command::new(&kernel)
-            .args([name, "space argument", "--literal", ""])
-            .env("PATH", temporary.path())
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "{name}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let root = tempfile::tempdir().unwrap();
+        let invoke = |args: &[&str]| {
+            Command::new(&kernel)
+                .args(args)
+                .current_dir(root.path())
+                .env("HOME", root.path())
+                .env("PVISOR_RUN_HOME", root.path().join("runs"))
+                .env("PATH", temporary.path())
+                .output()
+                .unwrap()
+        };
+        let output = invoke(&[name, "space argument", "--literal", ""]);
+        assert_eq!(output.status.code(), Some(2), "{name}: {output:?}");
         assert!(output.stdout.is_empty(), "{name}");
-        let output = Command::new(&kernel)
-            .args(["spawn", name, "space argument", "--literal", ""])
-            .current_dir(temporary.path())
-            .env("PVISOR_RUN_HOME", temporary.path().join("runs"))
-            .env("PATH", temporary.path())
-            .output()
-            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("unrecognized subcommand"), "{name}: {error}");
+        assert!(root.path().read_dir().unwrap().next().is_none(), "{name}");
+        let output = invoke(&["spawn", name, "space argument", "--literal", ""]);
         assert_eq!(output.status.code(), Some(42), "{name}: {output:?}");
         assert_eq!(output.stdout, b"space argument\n--literal\n\n", "{name}");
     }

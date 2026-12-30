@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | `pvisor run` CLI | 容器用户与多服务工具负载 | 容器名和 ID，实验性 Compose 管理项目资源 | [镜像容器](../../reference/cli.md#container-commands)需要 VM 支持和兼容镜像。Linux `@host` 使用本机工具，不启动 VM。 |
 | `pvisor spawn` CLI | 开发者、脚本、CI、通过子进程集成的 evaluator | 用任务 ID 和暂存目录管理运行、审查和检查点 | 按所选 host、OCI 或 VM 执行器准备环境；用机器可读输出关联任务 |
-| Rust `pvisor` Runtime | 需要直接控制执行与清理的 Rust 应用 | `PVisor`、`RunHandle` 与 Session service；应用持有运行时并完成等待与清理 | 固定 crate 版本，配置 executor/drivers，并遵守生命周期与持久化合同 |
+| Rust `pvisor` Runtime | 需要直接控制执行与清理的 Rust 应用 | `PVisor`、`ExecutionHandle` 与 Session service；应用持有运行时并完成等待与清理 | 固定 crate 版本，配置 executor/drivers，并遵守生命周期与持久化合同 |
 | `pvisor daemon start --sandbox-server` | 使用 HTTP 生命周期 API 的平台服务 | daemon sandbox ID；本机准入、TTL、supervisor 与持久状态 | Linux x86_64、KVM、委派 cgroup v2、可信 prepared image 与受支持的 guest 执行引擎 |
 | `containerd-shim-pvisor-v2` | containerd / CRI 调用链 | containerd task / exec 身份及相应任务生命周期 | Linux 与 containerd 配置；VM 路径另需 `vm` 构建特性及 KVM |
 

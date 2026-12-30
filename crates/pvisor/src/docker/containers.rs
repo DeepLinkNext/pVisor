@@ -2,7 +2,7 @@
 use super::*;
 use crate::runtime::completion::Completion as Receipt;
 use crate::session_service::{ServiceContext, SessionSelection, SessionService, StatusRequest};
-use crate::{RunRecord, StatusState};
+use crate::{ExecutionRecord, StatusState};
 use serde_json::{Value, json};
 
 /// A selected container. Image operations require the image profile; staged
@@ -76,7 +76,7 @@ impl ContainerAdmission {
     /// the workload. Uses the selected Run home without requiring an image store.
     pub fn reserve(id: &str, name: Option<&str>) -> anyhow::Result<Self> {
         Self::reserve_in(
-            &crate::default_run_home(),
+            &crate::default_session_home(),
             &Store::default_root()?,
             id,
             name,
@@ -137,9 +137,9 @@ impl ContainerAdmission {
 
     /// Publish the accepted Session's canonical root atomically. An error after
     /// launch leaves cancellation and draining to the Session owner.
-    pub fn publish(self, record: &RunRecord) -> anyhow::Result<()> {
+    pub fn publish(self, record: &ExecutionRecord) -> anyhow::Result<()> {
         ensure!(
-            record.run_id == self.id,
+            record.session_id == self.id,
             "container admission identity changed"
         );
         let binding = StagedContainer {
@@ -242,7 +242,7 @@ impl Store {
         } else {
             Vec::new()
         };
-        let entries = Self::container_entries(images, Some(&crate::default_run_home()))?;
+        let entries = Self::container_entries(images, Some(&crate::default_session_home()))?;
         Ok(Container::select(&entries, selector)?.cloned())
     }
 
@@ -306,7 +306,7 @@ impl StagedContainer {
         &self,
         store: &Store,
         volumes: bool,
-        selected: &RunRecord,
+        selected: &ExecutionRecord,
     ) -> anyhow::Result<()> {
         ensure!(!volumes, "staged containers have no anonymous volumes");
         crate::session_service::check_selected_record(selected, &self.record()?)?;
@@ -343,11 +343,11 @@ impl StagedContainer {
 
     /// Read the active Execution from the registered root, never from a workspace,
     /// path-like selector or an Agent label. Reject replacement and legacy records.
-    pub fn record(&self) -> anyhow::Result<RunRecord> {
-        let record = RunRecord::read(&self.root)?;
+    pub fn record(&self) -> anyhow::Result<ExecutionRecord> {
+        let record = ExecutionRecord::read(&self.root)?;
         ensure!(
-            record.run_id == self.id
-                && record.session_id == self.id
+            record.session_id == self.id
+                && record.owner_session_id == self.id
                 && record.completion_protocol.is_some()
                 && record.execution_id.is_some()
                 && record.executor.is_some()
@@ -378,7 +378,7 @@ impl StagedContainer {
             _ => bail!("unexpected staged container executor"),
         };
         let (phase, exec_supported, signal_supported) = if record.live_control.is_some() {
-            let check = |current: &RunRecord| {
+            let check = |current: &ExecutionRecord| {
                 crate::session_service::check_selected_record(&record, current)
             };
             let status = SessionService::lifecycle_status(
@@ -394,7 +394,8 @@ impl StagedContainer {
                 },
             )?;
             ensure!(
-                status.run.run_id == self.id && status.run.execution_id == record.execution_id,
+                status.task.session_id == self.id
+                    && status.task.execution_id == record.execution_id,
                 "stale container lifecycle observation"
             );
             (status.state, status.exec_supported, status.signal_supported)
@@ -431,7 +432,7 @@ impl StagedContainer {
 
 /// A single observation shared by `ps`, filters and `inspect`.
 pub struct StagedStatus {
-    record: Box<RunRecord>,
+    record: Box<ExecutionRecord>,
     name: String,
     backend: &'static str,
     isolation: pvisor_core::IsolationKind,
@@ -467,12 +468,12 @@ impl StagedStatus {
         let started = super::metadata::timestamp(self.started_ms());
         let record = &self.record;
         json!({
-            "Id": record.run_id, "Name": format!("/{}", self.name), "Created": started,
+            "Id": record.session_id, "Name": format!("/{}", self.name), "Created": started,
             "Path": record.command.first(), "Args": record.command.get(1..).unwrap_or_default(),
             "Config": {"Image": self.image, "Cmd": record.command, "Labels": {}},
             "State": {"Status": self.state, "Running": self.running(),
                 "ExitCode": self.exit_code, "StartedAt": started},
-            "Pvisor": {"Kind": "container", "SessionId": record.run_id, "ExecutionId": record.execution_id,
+            "Pvisor": {"Kind": "container", "SessionId": record.session_id, "ExecutionId": record.execution_id,
                 "Changes": staging::Changes::foreground(record),
                 "Executor": self.backend, "Isolation": self.isolation, "Phase": self.phase,
                 "ExecSupported": self.exec_supported, "SignalSupported": self.signal_supported, "Filesystem": "staged"}
@@ -488,8 +489,8 @@ mod tests {
         format!("run-{}", uuid::Uuid::new_v4())
     }
 
-    fn completed(root: &Path, id: &str, kind: &str, isolation: &str) -> RunRecord {
-        let record: RunRecord = serde_json::from_value(json!({
+    fn completed(root: &Path, id: &str, kind: &str, isolation: &str) -> ExecutionRecord {
+        let record: ExecutionRecord = serde_json::from_value(json!({
             "schema_version":3, "completion_protocol":2, "run_id":id, "session_id":id,
             "execution_id":"execution-test", "agent":"label", "command":["sh","-c","exit 7"],
             "executor":{"name":"test","kind":kind,"isolation":isolation},
@@ -504,13 +505,8 @@ mod tests {
             "started_at_unix_ms":1,"finished_at_unix_ms":2,"exit_code":7
         }))
         .unwrap();
-        let agentctl = serde_json::from_value(json!({
-            "run_id":id,"execution_id":record.execution_id,
-            "directive":crate::AgentDirective::Continue,"clients":[]
-        }))
-        .unwrap();
         fs::create_dir_all(record.overlay.as_ref().unwrap().upper.path()).unwrap();
-        crate::RunBundle::capture(&record, &result, agentctl, false)
+        crate::ExecutionBundle::capture(&record, &result, false)
             .unwrap()
             .write(root)
             .unwrap();
@@ -610,7 +606,7 @@ mod tests {
         }]});
         record.write().unwrap();
         record.initialize_apply_observation_locks().unwrap();
-        let lease = crate::runtime::StagedRunLease::acquire(&root).unwrap();
+        let lease = crate::runtime::StageLease::acquire(&root).unwrap();
         let path = root.join("apply-ledger.json");
         let bytes = serde_json::to_vec(&ledger).unwrap();
         fs::write(&path, &bytes).unwrap();
@@ -647,7 +643,7 @@ mod tests {
         record.overlay.as_mut().unwrap().state = crate::runtime::OverlayState::Staged;
         record.write().unwrap();
         record.initialize_apply_observation_locks().unwrap();
-        drop(crate::runtime::StagedRunLease::acquire(&stage).unwrap());
+        drop(crate::runtime::StageLease::acquire(&stage).unwrap());
         record.register_discovery(&home).unwrap();
         admission.publish(&record).unwrap();
         let mut store = Store::open(docker.clone()).unwrap();
@@ -676,7 +672,7 @@ mod tests {
         store.remove("worker", false).unwrap();
         assert!(store.find_container("worker").unwrap().is_none());
         assert!(stage.join("completion.json").exists());
-        assert_eq!(RunRecord::read(&stage).unwrap().run_id, run);
+        assert_eq!(ExecutionRecord::read(&stage).unwrap().session_id, run);
         ContainerAdmission::reserve_in(&home, &docker, &id(), Some("worker")).unwrap();
     }
 
@@ -706,7 +702,7 @@ mod tests {
         assert!(store.release_discarded(&first, "build").is_err());
         assert_eq!(
             store.resolve_container("build").unwrap().id(),
-            replacement.run_id
+            replacement.session_id
         );
     }
 

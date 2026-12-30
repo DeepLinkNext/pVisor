@@ -7,23 +7,23 @@ pub(super) fn paths_overlap(left: &Path, right: &Path) -> bool {
 
 /// Prefer Run home unless it would overlap one of the selected lower layers.
 /// Resolves no leases or files. The ID must be a single ordinary path component.
-pub fn default_storage(lower_dirs: &[PathBuf], run_id: &str) -> anyhow::Result<PathBuf> {
+pub fn default_storage(lower_dirs: &[PathBuf], session_id: &str) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(
-        Path::new(run_id).file_name() == Some(run_id.as_ref()),
+        Path::new(session_id).file_name() == Some(session_id.as_ref()),
         "invalid child Run ID"
     );
-    let home = crate::default_run_home();
+    let home = crate::default_session_home();
     let preferred = if home.is_absolute() {
         home
     } else {
         std::env::current_dir()?.join(home)
     }
-    .join(run_id);
+    .join(session_id);
     if lower_dirs
         .iter()
         .any(|layer| paths_overlap(layer, &preferred))
     {
-        Ok(std::env::temp_dir().join("pvisor-runs").join(run_id))
+        Ok(std::env::temp_dir().join("pvisor-runs").join(session_id))
     } else {
         Ok(preferred)
     }

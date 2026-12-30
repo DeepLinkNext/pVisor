@@ -1,15 +1,17 @@
 //! Independently leased file effects of one Session execution. The Run and
 //! Bundle on disk are compatibility projections for existing review clients.
 use super::{ProjectApplyScope, check_selected_record};
-use crate::runtime::{self, RunRecord, RunRecordState, SessionDirectoryLock, StagedRunLease};
+use crate::runtime::{
+    self, ExecutionRecord, ExecutionRecordState, SessionDirectoryLock, StageLease,
+};
 use anyhow::{Context, ensure};
 use pvisor_core::overlay::{OverlayState, StageDurability, StageRecording};
 use std::path::PathBuf;
 
 pub(crate) struct Stage {
-    pub(crate) record: RunRecord,
+    pub(crate) record: ExecutionRecord,
     _directory: SessionDirectoryLock,
-    _lease: StagedRunLease,
+    _lease: StageLease,
 }
 
 pub(crate) struct StageOwner<'a> {
@@ -30,7 +32,7 @@ impl Stage {
             !owner.session.is_empty() && !owner.execution.is_empty(),
             "missing stage owner"
         );
-        let lease = StagedRunLease::acquire_new(&directory)?;
+        let lease = StageLease::acquire_new(&directory)?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let scope = ProjectApplyScope::capture(&target)?;
         let lowers = vec![target.clone()];
@@ -48,15 +50,15 @@ impl Stage {
             &lowers,
             &[pvisor_overlay_core::LayerMutability::Mutable],
         )?;
-        let record = RunRecord {
+        let record = ExecutionRecord {
             schema_version: 3,
             completion_protocol: Some(runtime::completion::VERSION),
-            run_id: id,
-            session_id: owner.session.into(),
+            session_id: id,
+            owner_session_id: owner.session.into(),
             execution_id: Some(owner.execution.into()),
             command: owner.command.to_vec(),
             started_at_unix_ms: owner.started_ms,
-            state: RunRecordState::Running,
+            state: ExecutionRecordState::Running,
             pid: std::process::id(),
             agent: "docker-staged-bind-owner".into(),
             storage: directory,
@@ -76,7 +78,7 @@ impl Stage {
             executor_plan: None,
             operation: None,
             lineage: None,
-            parent_run_id: None,
+            parent_session_id: None,
             task_id: None,
             finished_at_unix_ms: None,
             live_control: None,
@@ -90,9 +92,9 @@ impl Stage {
     }
 
     pub(crate) fn leased(
-        record: RunRecord,
+        record: ExecutionRecord,
         directory: SessionDirectoryLock,
-        lease: StagedRunLease,
+        lease: StageLease,
     ) -> Self {
         Self {
             record,
@@ -101,7 +103,7 @@ impl Stage {
         }
     }
 
-    pub(crate) fn observe(selected: &RunRecord) -> anyhow::Result<Self> {
+    pub(crate) fn observe(selected: &ExecutionRecord) -> anyhow::Result<Self> {
         let directory = SessionDirectoryLock::observe_existing(selected)?;
         let (record, lease) = selected.observe_current()?;
         check_selected_record(selected, &record)?;
@@ -124,7 +126,7 @@ impl Stage {
 // The existing receipt format binds a reviewable inventory to its owner and
 // project scope. It is not a second process, agent or isolation attestation.
 fn publish_review_evidence(
-    record: &mut RunRecord,
+    record: &mut ExecutionRecord,
     code: i32,
     finished_ms: u64,
 ) -> anyhow::Result<()> {
@@ -132,18 +134,12 @@ fn publish_review_evidence(
         .execution_id
         .as_ref()
         .context("missing stage execution")?;
-    let result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
-        "run_id":record.run_id, "execution_id":execution, "state":if code == 0 {"completed"} else {"failed"},
+    let result: pvisor_core::ExecutionResult = serde_json::from_value(serde_json::json!({
+        "run_id":record.session_id, "execution_id":execution, "state":if code == 0 {"completed"} else {"failed"},
         "started_at_unix_ms":record.started_at_unix_ms, "finished_at_unix_ms":finished_ms, "exit_code":code,
         "warnings":["Container owner observed VMM exit and sealed this bind stage; no executor isolation attestation is claimed."]
     }))?;
-    let snapshot = crate::AgentCtlSnapshot {
-        run_id: record.run_id.clone(),
-        execution_id: execution.clone(),
-        directive: pvisor_core::protocol::AgentDirective::Continue,
-        clients: vec![],
-    };
-    crate::RunBundle::capture(record, &result, snapshot, false)?.write(&record.stage_dir())?;
+    crate::ExecutionBundle::capture(record, &result, false)?.write(&record.stage_dir())?;
     runtime::completion::Completion::commit(record, &result)?;
     runtime::completion::Completion::observe_record(record)?
         .context("completion receipt missing")?;

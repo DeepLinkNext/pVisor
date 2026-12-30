@@ -12,7 +12,7 @@ use super::policy::{Action, Policy};
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use pvisor::host_transport::{authorize_host_peer, read_host_frame, write_host_frame};
-use pvisor_core::host_protocol::{AGENTCTL_HOST_VERSION, AgentCtlHostRequest, HostVmCommand};
+use pvisor_core::host_protocol::{HostVmCommand, SESSION_CONTROL_VERSION, SessionControlRequest};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -405,8 +405,8 @@ impl Bound {
         };
         let response = pvisor::host_vm_exchange(
             &self.binding.socket,
-            &AgentCtlHostRequest {
-                version: AGENTCTL_HOST_VERSION,
+            &SessionControlRequest {
+                version: SESSION_CONTROL_VERSION,
                 request_id: uuid::Uuid::new_v4().to_string(),
                 target: Some(target.clone()),
                 command,
@@ -417,7 +417,7 @@ impl Bound {
         ensure!(!response.status.state.is_terminal(), "execution has ended");
         if status_only {
             ensure!(
-                response.status.state == pvisor_core::RunState::Running,
+                response.status.state == pvisor_core::ExecutionState::Running,
                 "initial execution is not Running"
             );
         }
@@ -961,7 +961,7 @@ mod tests {
                 binding: Binding {
                     cgroup: group.clone(),
                     socket: "/unused".into(),
-                    target: Target::Session(pvisor_core::host_protocol::AgentCtlTarget {
+                    target: Target::Session(pvisor_core::host_protocol::SessionTarget {
                         session_id: "s".into(),
                         execution_id: Some("e".into()),
                         generation: None,
@@ -1057,7 +1057,7 @@ mod tests {
         Binding {
             socket,
             cgroup: group.canonicalize().unwrap(),
-            target: Target::Session(pvisor_core::host_protocol::AgentCtlTarget {
+            target: Target::Session(pvisor_core::host_protocol::SessionTarget {
                 session_id: "pressure-session".into(),
                 execution_id: Some("pressure-execution".into()),
                 generation: None,
@@ -1167,8 +1167,8 @@ mod tests {
         fs::remove_file(path).unwrap();
     }
 
-    fn reply(request: &AgentCtlHostRequest<HostVmCommand>, state: &str) -> serde_json::Value {
-        serde_json::json!({"version": AGENTCTL_HOST_VERSION, "request_id": request.request_id,
+    fn reply(request: &SessionControlRequest<HostVmCommand>, state: &str) -> serde_json::Value {
+        serde_json::json!({"version": SESSION_CONTROL_VERSION, "request_id": request.request_id,
             "result": {"Ok": {"status": {"run_id": "pressure-session", "state": "running",
                 "updated_at_unix_ms": 1, "execution": {"execution_id": "pressure-execution", "number": 1,
                     "executor": {"name": "vm", "kind": "virtual_machine", "isolation": "virtual_machine",
@@ -1206,7 +1206,7 @@ mod tests {
         );
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let request: AgentCtlHostRequest<HostVmCommand> =
+            let request: SessionControlRequest<HostVmCommand> =
                 read_host_frame(&mut stream).await.unwrap();
             assert_eq!(request.command, HostVmCommand::Status);
             write_host_frame(&mut stream, &reply(&request, "running"))
@@ -1251,7 +1251,7 @@ mod tests {
         let server_gate = gate.clone();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let request: AgentCtlHostRequest<HostVmCommand> =
+            let request: SessionControlRequest<HostVmCommand> =
                 read_host_frame(&mut stream).await.unwrap();
             assert_eq!(request.command, HostVmCommand::Status);
             observed_tx.send(()).unwrap();
@@ -1311,7 +1311,7 @@ mod tests {
                 .enumerate()
             {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let request: AgentCtlHostRequest<HostVmCommand> =
+                let request: SessionControlRequest<HostVmCommand> =
                     read_host_frame(&mut stream).await.unwrap();
                 assert_eq!(
                     request.command,

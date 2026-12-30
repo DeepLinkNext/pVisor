@@ -9,17 +9,17 @@ use super::match_::{
     find_agent_for_spawn, first_user_message_from_json, merge_spawn_hints, spawn_hint_matches_link,
 };
 use super::types::{
-    AgentEntry, PendingMainSpawn, RunSubagents, SpawnHint, SpawnLink, SpawnLinkBackfill,
+    AgentEntry, PendingMainSpawn, SessionSubagents, SpawnHint, SpawnLink, SpawnLinkBackfill,
     SubagentRegistry, subagent_trajectory_path,
 };
 use crate::session::storage::CaptureRoute;
 
 impl SubagentRegistry {
-    pub fn tracked_run_count(&self) -> usize {
+    pub fn tracked_session_count(&self) -> usize {
         self.runs.len()
     }
 
-    fn run_mut(&mut self, run_key: &str) -> &mut RunSubagents {
+    fn run_mut(&mut self, run_key: &str) -> &mut SessionSubagents {
         self.runs.entry(run_key.to_string()).or_default()
     }
 

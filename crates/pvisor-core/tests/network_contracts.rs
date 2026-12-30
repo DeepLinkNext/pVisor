@@ -12,7 +12,7 @@ mod controllers;
 
 fn request(host: &str) -> NetworkAccessRequest {
     NetworkAccessRequest {
-        run_id: None,
+        session_id: None,
         execution_id: None,
         host: host.into(),
         port: Some(443),

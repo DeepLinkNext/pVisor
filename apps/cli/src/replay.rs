@@ -8,14 +8,14 @@ use clap::Args;
 use pvisor_replay::api::{
     AgentKind, OverlayFsConfig as ReplayOverlayFsConfig,
     OverlayNetConfig as ReplayOverlayNetConfig, PlaybackRequest, RESULT_SCHEMA_VERSION,
-    ReplayConfig, ReplayError, ReplayMode, ReplayToml, RunConfig as ReplayRunConfig,
+    ReplayConfig, ReplayError, ReplayMode, ReplayTaskConfig, ReplayToml,
 };
 use serde_json::json;
 
 use pvisor::{
     OverlayFsCommit as PVisorOverlayFsCommit, OverlayFsSettings,
     OverlayNetMode as PVisorOverlayNetMode, OverlayNetPolicy as PVisorOverlayNetPolicy,
-    RunConfig as PVisorRunConfig, RunExecutorKind, RunPolicy,
+    SessionConfig, TaskExecutorKind, TaskPolicy,
 };
 
 #[derive(Debug, Clone, Args)]
@@ -97,8 +97,8 @@ struct ReplayArgs {
     #[arg(long, value_name = "TEXT")]
     boundary_user_prompt: Option<String>,
 
-    #[arg(long)]
-    run_id: Option<String>,
+    #[arg(long = "run-id")]
+    playback_id: Option<String>,
 
     /// Use an outer pVisor Run with the platform safe profile.
     #[arg(long)]
@@ -207,12 +207,12 @@ fn managed_if_requested(
 }
 
 fn needs_managed_run(config: &ReplayToml) -> bool {
-    config.run.safe
-        || config.run.executor.is_some()
-        || config.run.timeout_ms.is_some()
-        || config.run.policy.is_some()
-        || config.run.inherit_env
-        || !config.run.pass_env.is_empty()
+    config.task.safe
+        || config.task.executor.is_some()
+        || config.task.timeout_ms.is_some()
+        || config.task.policy.is_some()
+        || config.task.inherit_env
+        || !config.task.pass_env.is_empty()
         || config.overlayfs.path.is_some()
         || !config.overlayfs.compose.is_empty()
         || config.overlayfs.commit.is_some()
@@ -262,12 +262,12 @@ fn direct_managed_config(args: &ReplayArgs) -> Result<ReplayToml, ReplayError> {
             allow_stale_observations: args.allow_stale_observations,
             disable_thinking: args.disable_thinking,
             boundary_user_prompt: args.boundary_user_prompt.clone(),
-            run_id: args.run_id.clone(),
+            playback_id: args.playback_id.clone(),
             workspace: args.workspace.clone(),
             state_dir: args.state_dir.clone(),
             output_dir: args.output_dir.clone(),
         },
-        run: ReplayRunConfig {
+        task: ReplayTaskConfig {
             safe: args.safe,
             executor: args.executor.clone(),
             timeout_ms: args.timeout_ms,
@@ -291,34 +291,34 @@ fn run_managed(config: &ReplayToml) -> Result<i32, ReplayError> {
     let executable = crate::companions::core_executable().map_err(|error| {
         configuration_error(format!("cannot resolve the pVisor executable: {error}"))
     })?;
-    let mut outer = PVisorRunConfig::default();
-    if config.run.safe {
-        outer.run.profile = pvisor_core::RunProfile::Safe;
+    let mut outer = SessionConfig::default();
+    if config.task.safe {
+        outer.task.profile = pvisor_core::ExecutionProfile::Safe;
     }
-    outer.run.agent = format!("replay-{}", config.replay.agent);
-    outer.run.executor = match config.run.executor.as_deref().unwrap_or("host") {
-        "host" => RunExecutorKind::Host,
-        "container" => RunExecutorKind::Container,
-        "vm" | "kvm" => RunExecutorKind::Vm,
+    outer.task.agent = format!("replay-{}", config.replay.agent);
+    outer.task.executor = match config.task.executor.as_deref().unwrap_or("host") {
+        "host" => TaskExecutorKind::Host,
+        "container" => TaskExecutorKind::Container,
+        "vm" | "kvm" => TaskExecutorKind::Vm,
         other => {
             return Err(configuration_error(format!(
                 "unsupported run.executor {other:?}"
             )));
         }
     };
-    outer.run.timeout_ms = config.run.timeout_ms;
-    outer.run.policy = match config.run.policy.as_deref().unwrap_or("observe") {
-        "observe" => RunPolicy::Observe,
-        "enforce" => RunPolicy::Enforce,
+    outer.task.timeout_ms = config.task.timeout_ms;
+    outer.task.policy = match config.task.policy.as_deref().unwrap_or("observe") {
+        "observe" => TaskPolicy::Observe,
+        "enforce" => TaskPolicy::Enforce,
         other => {
             return Err(configuration_error(format!(
                 "unsupported run.policy {other:?}"
             )));
         }
     };
-    outer.run.inherit_env = config.run.inherit_env;
-    outer.run.pass_env = config.run.pass_env.clone();
-    outer.run.command = inner_replay_command(config, &executable)?;
+    outer.task.inherit_env = config.task.inherit_env;
+    outer.task.pass_env = config.task.pass_env.clone();
+    outer.task.command = inner_replay_command(config, &executable)?;
 
     if config.overlayfs.path.is_some()
         || !config.overlayfs.compose.is_empty()
@@ -389,7 +389,7 @@ fn run_managed(config: &ReplayToml) -> Result<i32, ReplayError> {
         })?;
     let mut command = Command::new(&executable);
     command.args(["spawn", "--config"]).arg(file.path());
-    if config.run.safe {
+    if config.task.safe {
         command.arg("--safe");
     }
     command.current_dir(&working_dir);
@@ -463,8 +463,8 @@ fn inner_replay_command(
     if let Some(prompt) = &replay.boundary_user_prompt {
         command.extend(["--boundary-user-prompt".into(), prompt.clone()]);
     }
-    if let Some(run_id) = &replay.run_id {
-        command.extend(["--run-id".into(), run_id.clone()]);
+    if let Some(playback_id) = &replay.playback_id {
+        command.extend(["--run-id".into(), playback_id.clone()]);
     }
     Ok(command)
 }
@@ -521,7 +521,7 @@ fn normalize(args: ReplayArgs) -> Result<PlaybackRequest, ReplayError> {
             ReplayMode::ReplayAndContinue
         },
         allow_stale_observations: args.allow_stale_observations,
-        run_id: args.run_id,
+        playback_id: args.playback_id,
         disable_thinking: args.disable_thinking,
         boundary_user_prompt: args.boundary_user_prompt,
     })
@@ -545,7 +545,7 @@ fn reject_direct(args: &ReplayArgs) -> Result<(), ReplayError> {
         || args.allow_stale_observations
         || args.disable_thinking
         || args.boundary_user_prompt.is_some()
-        || args.run_id.is_some()
+        || args.playback_id.is_some()
         || args.safe
         || args.executor.is_some()
         || args.timeout_ms.is_some()
@@ -578,12 +578,12 @@ fn print_error(error: &ReplayError) {
 }
 
 fn failure_json(error: &ReplayError) -> serde_json::Value {
-    let (run_id, state_dir, output_dir) = error
+    let (playback_id, state_dir, output_dir) = error
         .locations
         .as_ref()
         .map(|locations| {
             (
-                json!(locations.run_id),
+                json!(locations.playback_id),
                 json!(locations.state_dir),
                 json!(locations.output_dir),
             )
@@ -598,7 +598,7 @@ fn failure_json(error: &ReplayError) -> serde_json::Value {
         "phase": null,
         "quality": null,
         "agent_status": "not_started",
-        "run_id": run_id,
+        "run_id": playback_id,
         "state_dir": state_dir,
         "output_dir": output_dir,
         "artifacts": [],
@@ -717,7 +717,7 @@ agent_entrypoint = "/usr/bin/claude"
         )
         .unwrap();
         assert!(!needs_managed_run(&config));
-        config.run.inherit_env = true;
+        config.task.inherit_env = true;
         assert!(needs_managed_run(&config));
     }
 
@@ -751,7 +751,7 @@ allow_stale_observations = true
     fn failure_json_keeps_run_locations() {
         let mut error = configuration_error("invalid request");
         error.locations = Some(pvisor_replay::api::ReplayLocations {
-            run_id: "replay-1".into(),
+            playback_id: "replay-1".into(),
             state_dir: PathBuf::from("/state/replay-1"),
             output_dir: PathBuf::from("/output/replay-1"),
         });

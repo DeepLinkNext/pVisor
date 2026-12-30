@@ -45,7 +45,7 @@ fn config() -> VmNetworkConfig {
 fn configuration_keeps_default_resources_and_attribution(config: VmNetworkConfig) {
     assert_eq!(config.max_flows, 1024);
     assert!(config.gateway.is_none() && config.peer_network.is_none());
-    assert!(config.context.run_id.is_none() && config.context.execution_id.is_none());
+    assert!(config.context.root_session_id.is_none() && config.context.execution_id.is_none());
     assert_eq!(config.metrics.snapshot(), InterceptionSnapshot::default());
     assert_eq!(
         serde_json::from_str::<InterceptionSnapshot>("{}").unwrap(),

@@ -18,7 +18,7 @@
 <text x="952.0" y="130.0" font-size="17" font-weight="600" text-anchor="middle">Durable records</text>
 <path d="M952 148 V690" stroke="#416080" stroke-dasharray="4 4"/>
 <polyline points="128,185 405,185" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
-<text x="210" y="175" font-size="14">RunSpec</text>
+<text x="210" y="175" font-size="14">SessionSpec</text>
 <rect x="315" y="205" width="180" height="58" rx="2" fill="#142840" stroke="#6485a8" stroke-width="1.4"/>
 <text x="405.0" y="228.0" font-size="17" font-weight="600" text-anchor="middle">Admission</text>
 <text x="405.0" y="252.0" font-size="14" text-anchor="middle">effective configuration</text>
@@ -41,5 +41,5 @@
 <polyline points="405,632 952,632" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <text x="450" y="621" font-size="14">5 Bundle → receipt → terminal events (retained storage)</text>
 <polyline points="405,676 128,676" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
-<text x="220" y="666" font-size="14">RunResult</text>
-<text x="28" y="727" font-size="15">SessionRun retains the Execution join and Session publication; the frontend does not own the final commit.</text></g></svg>
+<text x="220" y="666" font-size="14">ExecutionResult</text>
+<text x="28" y="727" font-size="15">RunningSession retains the Execution join and Session publication; the frontend does not own the final commit.</text></g></svg>

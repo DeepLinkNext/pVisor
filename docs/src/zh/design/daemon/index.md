@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 调用方 | 工作负载、授权镜像、输入版本、重试与业务副作用 | 从超时推断执行没有发生 |
 | Daemon | 本机准入、归属、意图、运行时对账、TTL、鉴权端点 | 跨主机调度或训练事务 |
-| 原生 supervisor | 嵌入 pVisor/VM、RunHandle、vCPU 控制、cgroup 身份与 guest 协议适配 | Stage/apply/checkpoint API 或自动 node 共享 |
+| 原生 supervisor | 嵌入 pVisor/VM、ExecutionHandle、vCPU 控制、cgroup 身份与 guest 协议适配 | Stage/apply/checkpoint API 或自动 node 共享 |
 | 授权镜像 | 为两种 SDK 固定用户空间 | 替代生命周期 API 授权 |
 | `pvisor-guest` | 统一 PID 1、进程启动／回收、文件与控制协议 | 宿主 HTTP 鉴权或 SDK 协议适配 |
 | 原生 pVisor | Supervisor 嵌入 VM 执行；公开 Session 工作流仍独立 | 自动暴露 stage/checkpoint API |
@@ -18,7 +18,7 @@
 | Daemon 池组件 | `start --sandbox-server --memory-pool` 启用的可选独立池 | 池进程／宿主重启恢复；node acquire/release |
 | Rust CacheClient / `pvisor daemon start --cache-server` | OCI 准备／发布／读取与缓存服务 | Sandbox 生命周期 |
 
-Runtime trait 只有一个实现：VM-only NativeRuntime。独立 supervisor 嵌入 `pvisor::PVisor`，只配置 VmExecutor，跨 daemon 重启保留 RunHandle。执行经 `SessionService` 启动；live status/pause/resume/termination 复用进程内 `Execution`，supervisor 另行校验归属、就绪与确认删除。没有 host/OCI/pull 降级。可执行程序的 `start --sandbox-server` 命令使用必需的 `--sandbox-image`/`--cgroup-root` 构造 NativeRuntime；同步内部 VM 派发先于 Tokio，隐藏 supervisor 命令负责 supervisor 派发。见[运维](operations.md#deployment)。
+Runtime trait 只有一个实现：VM-only NativeRuntime。独立 supervisor 嵌入 `pvisor::PVisor`，只配置 VmExecutor，跨 daemon 重启保留 ExecutionHandle。执行经 `PVisor::start_session` 启动；live status/pause/resume/termination 复用进程内 `Execution`，supervisor 另行校验归属、就绪与确认删除。没有 host/OCI/pull 降级。可执行程序的 `start --sandbox-server` 命令使用必需的 `--sandbox-image`/`--cgroup-root` 构造 NativeRuntime；同步内部 VM 派发先于 Tokio，隐藏 supervisor 命令负责 supervisor 派发。见[运维](operations.md#deployment)。
 
 Sandbox 生命周期、不可变 backing 和活动 RAM 分别由各自的所有者管理，具有不同的故障边界。接入新路径时，需要明确获取、取消、终止与 pin 释放的合同，并通过固定预算测量评估。统一打包、启动入口或端口本身不会补齐 runtime 适配器；接管 live VM、仲裁共享 cold-pool 和自动获取 node 资源都需要各自的适配器与验证，启动、内存与密度收益也需单独测量。
 
@@ -54,7 +54,7 @@ OpenSandbox 创建必须在 `image.uri` 提供已授权的本地镜像名、非�
 
 平台前提（Linux x86_64、`/dev/kvm`、委派的 cgroup v2 层级）与检查方式见[运维指南的前提条件](../../guides/daemon/index.md#prerequisites)。
 
-原生 supervisor 在独立、脱离 daemon 生命周期的子进程中嵌入 `pvisor::PVisor`，只配置 `VmExecutor` 并持有 RunHandle。Sandbox cgroup 限制整个 supervisor/VMM/helper 树：总 CPU 速率 **10–8000 millicores**、硬内存、零 swap、`pids.max=512` 与 group OOM。vCPU 数按 quota 向上取整（最多 8），guest RAM 向下取整到 MiB；硬内存上限还包含宿主侧开销。完整限制／就绪检查保留在 create、Inspect 和 resume；端点解析认证 live Running 状态并检查删除屏障，不为每次数据请求重复完整 health/cgroup 检查。
+原生 supervisor 在独立、脱离 daemon 生命周期的子进程中嵌入 `pvisor::PVisor`，只配置 `VmExecutor` 并持有 ExecutionHandle。Sandbox cgroup 限制整个 supervisor/VMM/helper 树：总 CPU 速率 **10–8000 millicores**、硬内存、零 swap、`pids.max=512` 与 group OOM。vCPU 数按 quota 向上取整（最多 8），guest RAM 向下取整到 MiB；硬内存上限还包含宿主侧开销。完整限制／就绪检查保留在 create、Inspect 和 resume；端点解析认证 live Running 状态并检查删除屏障，不为每次数据请求重复完整 health/cgroup 检查。
 
 启动 callback 在 owner 锁内检查 started／删除／tombstone marker，通过预先打开的 `cgroup.procs` FD 在 **exec 之前**加入身份绑定的 cgroup。Supervisor 启动时核验成员关系，不迁移已运行的 Tokio 进程；supervisor/Tokio 分配与后续 VM/helper 子进程均计入 sandbox 预算。直接在该 cgroup 外调用隐藏命令会失败关闭。
 
@@ -101,7 +101,7 @@ OpenSandbox 发布 44772/18080 两个逻辑端点，E2B 发布 49983。它们均
 
 ## 独立执行语义 {#integration}
 
-原生 pause/resume 通过 RunHandle 控制同一 Execution 的 live vCPU，不是 cgroup freeze、内存 offload、checkpoint/restore 或重建 VM。准入记账保留。Execd 转发不是 Gateway 路由、捕获或推理空闲 CPU 释放。
+原生 pause/resume 通过 ExecutionHandle 控制同一 Execution 的 live vCPU，不是 cgroup freeze、内存 offload、checkpoint/restore 或重建 VM。准入记账保留。Execd 转发不是 Gateway 路由、捕获或推理空闲 CPU 释放。
 
 普通 Session 保持独立的[checkpoint/fork 语义](../execution-model.md)。Sandbox API 不提供 stage/apply、VM 检查点、恢复或 offload。对于调用方持有的 OCI VM，独立的 Linux 压力服务要求显式登记与上报安全等待点。见[受管容器内存](../../guides/infrastructure/lifecycle.md#container-memory)。
 

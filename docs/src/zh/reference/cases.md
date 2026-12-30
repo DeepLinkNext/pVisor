@@ -21,7 +21,7 @@
 | 使用原生 OCI 容器 | F01–F04 |
 | 配置网络代理或禁止网络 | G01–G07 |
 | 接入 Gateway 或记录轨迹 | H01–H02 |
-| 从配置文件或 RunSpec 执行 | I01–I03 |
+| 从配置文件或 SessionSpec 执行 | I01–I03 |
 | 参考多能力组合 | J01–J03 |
 | 审查、选择性提交、分支或终止任务 | K01–K04 |
 | 准备轨迹回放 | M01 |
@@ -703,12 +703,12 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 ## I. Spec 与控制面
 
-已有自动化控制面或需要把 RunSpec 作为文件传递时使用这一组。I01 是 TOML 配置，I02 是 JSON 委托，I03 验证无扩展名文件。
+已有自动化控制面或需要把 SessionSpec 作为文件传递时使用这一组。I01 是 TOML 配置，I02 是 JSON 委托，I03 验证无扩展名文件。
 
 ### S-DOC-043：I01 TOML config
 
 
-建议场景：适合从 TOML/JSON 文件或控制面执行 RunSpec 的任务。
+建议场景：适合从 TOML/JSON 文件或控制面执行 SessionSpec 的任务。
 
 **语义**：命令来自配置文件，无需在 CLI 重复；运行正常结束。
 
@@ -718,16 +718,16 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 运行与断言：[Scrut S-DOC-043](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/config/S-DOC-043.md)。
 
-### S-DOC-044：I02 JSON RunSpec
+### S-DOC-044：I02 JSON SessionSpec
 
 
-建议场景：适合从 TOML/JSON 文件或控制面执行 RunSpec 的任务。
+建议场景：适合从 TOML/JSON 文件或控制面执行 SessionSpec 的任务。
 
 准备：Linux user/mount namespace 或 macOS Seatbelt 可用。
 
 **语义**：运行名称为 `case-i02`，`run-result.json` 非空。该委托路径当前只支持 host executor，不套用普通任务的 rootless safe profile；不要把此例视为隔离模式示例。
 
-**理由**：执行已准备好的 JSON RunSpec，并把结果原子写入指定文件。手工运行前准备包含 run_id、agent 和 process invocation 的 `run-spec.json`；脚本预置的是运行 `/bin/true` 的 `case-i02`。
+**理由**：执行已准备好的 JSON SessionSpec，并把结果原子写入指定文件。手工运行前准备包含 run_id、agent 和 process invocation 的 `run-spec.json`；脚本预置的是运行 `/bin/true` 的 `case-i02`。
 
 **违反示例**：委托运行没有生成结果文件，或被误记成隔离的普通任务。
 
@@ -736,7 +736,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 ### S-DOC-045：I03 无扩展名 spec
 
 
-建议场景：适合从 TOML/JSON 文件或控制面执行 RunSpec 的任务。
+建议场景：适合从 TOML/JSON 文件或控制面执行 SessionSpec 的任务。
 
 **语义**：`--config` 正常读取 TOML 并完成运行，不要求文件名以 `.toml` 结尾。
 

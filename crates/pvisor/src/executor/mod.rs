@@ -27,12 +27,12 @@ pub(crate) struct ExecutionAttachments {
 
 pub(crate) use crate::execution_context::ExecutionContext;
 
-/// The production execution boundary: consumes the resolved RunSpec and controls.
+/// The production execution boundary: consumes the resolved SessionSpec and controls.
 /// Operation is an audit projection, not an arbitrary-expression dispatch API.
 // async_trait adds #[must_use] to the already must-use boxed future.
 #[allow(clippy::double_must_use)]
 #[async_trait]
-pub trait RunExecutor: Send + Sync {
+pub trait Executor: Send + Sync {
     fn descriptor(&self) -> ExecutorPlan;
     /// Plan controls this backend will install for the resolved request.
     /// The default uses the descriptor unchanged. Wrappers must delegate to retain
@@ -40,7 +40,7 @@ pub trait RunExecutor: Send + Sync {
     /// This is admission intent, not evidence of successful installation.
     fn capability_plan(
         &self,
-        _spec: &pvisor_core::RunSpec,
+        _spec: &pvisor_core::SessionSpec,
         _proxy_network_configured: bool,
     ) -> pvisor_core::CapabilityEnforcementPlan {
         self.descriptor().capability_plan

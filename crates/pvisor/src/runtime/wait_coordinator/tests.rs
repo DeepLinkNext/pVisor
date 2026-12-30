@@ -5,7 +5,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 pub(super) struct FakeControl {
-    state: SyncMutex<RunState>,
+    state: SyncMutex<ExecutionState>,
     calls: watch::Sender<Vec<&'static str>>,
     gate: SyncMutex<Option<(&'static str, Arc<Semaphore>)>>,
     fail: SyncMutex<Option<&'static str>>,
@@ -22,7 +22,7 @@ pub(super) struct FakeControl {
 impl FakeControl {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: SyncMutex::new(RunState::Running),
+            state: SyncMutex::new(ExecutionState::Running),
             calls: watch::channel(Vec::new()).0,
             gate: SyncMutex::new(None),
             fail: SyncMutex::new(None),
@@ -76,7 +76,7 @@ impl WaitControl for FakeControl {
         let next = self.idle_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         *self.idle_wake.lock().unwrap() = Some(wake.clone());
         self.calls.send_modify(|calls| calls.push("arm.next"));
-        self.execute(OperationKind::RunResume, ControlOrigin::ModelWait)
+        self.execute(OperationKind::Resume, ControlOrigin::ModelWait)
             .await?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send((!wake.is_cancelled()).then_some(next)).unwrap();
@@ -85,7 +85,7 @@ impl WaitControl for FakeControl {
     fn pending_host_reads(&self) -> u64 {
         self.host_reads.load(Ordering::Acquire)
     }
-    fn state(&self) -> RunState {
+    fn state(&self) -> ExecutionState {
         *self.state.lock().unwrap()
     }
     async fn idle_permit(&self, wake: CancellationToken) -> anyhow::Result<Option<u64>> {
@@ -100,18 +100,18 @@ impl WaitControl for FakeControl {
         if !self.idle.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        self.execute(OperationKind::RunPause, ControlOrigin::ModelWait)
+        self.execute(OperationKind::Pause, ControlOrigin::ModelWait)
             .await?;
         Ok(true)
     }
     async fn idle_offload(&self, epoch: u64) -> anyhow::Result<bool> {
         assert_eq!(epoch, self.idle_epoch.load(Ordering::SeqCst));
-        assert_eq!(self.state(), RunState::Suspended);
+        assert_eq!(self.state(), ExecutionState::Suspended);
         if !self.idle_offload_allowed.load(Ordering::Relaxed) {
             return Ok(false);
         }
         self.execute(
-            OperationKind::RunOffload { file: None },
+            OperationKind::Offload { file: None },
             ControlOrigin::ModelWait,
         )
         .await?;
@@ -143,15 +143,15 @@ impl WaitControl for FakeControl {
             anyhow::bail!("uncertain native transition");
         }
         let state = match operation {
-            OperationKind::RunPause => VmState::Paused,
-            OperationKind::RunOffload { .. } => VmState::Offloaded,
-            OperationKind::RunResume => VmState::Running,
+            OperationKind::Pause => VmState::Paused,
+            OperationKind::Offload { .. } => VmState::Offloaded,
+            OperationKind::Resume => VmState::Running,
             _ => anyhow::bail!("unsupported fake operation"),
         };
         *self.state.lock().unwrap() = if state == VmState::Running {
-            RunState::Running
+            ExecutionState::Running
         } else {
-            RunState::Suspended
+            ExecutionState::Suspended
         };
         Ok(Value::Vm {
             state,
@@ -204,7 +204,7 @@ async fn fast_reply_and_cancel_before_entry_never_pause() {
 #[tokio::test(start_paused = true)]
 async fn early_startup_call_forwards_without_issuing_unready_controls() {
     let (coordinator, control) = fixture();
-    *control.state.lock().unwrap() = RunState::Starting;
+    *control.state.lock().unwrap() = ExecutionState::Starting;
     let entry = entered(&coordinator).await;
     tokio::time::advance(Duration::from_secs(2)).await;
     entry.before_delivery().await.unwrap();
@@ -219,22 +219,22 @@ async fn long_wait_pauses_offloads_and_resumes_before_delivery() {
     entry.before_delivery().await.unwrap();
     assert_eq!(
         control.recorded(),
-        ["run.pause", "run.offload", "run.resume"]
+        ["session.pause", "session.offload", "session.resume"]
     );
-    assert_eq!(control.state(), RunState::Running);
+    assert_eq!(control.state(), ExecutionState::Running);
 }
 
 #[tokio::test(start_paused = true)]
 async fn response_during_offload_waits_for_commit_then_resume_ack() {
     let (coordinator, control) = fixture();
-    let gate = control.block("run.offload");
+    let gate = control.block("session.offload");
     let entry = entered(&coordinator).await;
     control.called(2).await;
     let delivery = tokio::spawn(async move { entry.before_delivery().await });
     tokio::task::yield_now().await;
     assert!(!delivery.is_finished());
-    assert_eq!(control.recorded(), ["run.pause", "run.offload"]);
-    let resume = control.block("run.resume");
+    assert_eq!(control.recorded(), ["session.pause", "session.offload"]);
+    let resume = control.block("session.resume");
     gate.add_permits(1);
     control.called(3).await;
     assert!(!delivery.is_finished());
@@ -247,13 +247,16 @@ async fn human_pause_blocks_delivery_until_explicit_resume() {
     let (coordinator, control) = fixture();
     let entry = entered(&coordinator).await;
     control.called(1).await;
-    coordinator.control(OperationKind::RunPause).await.unwrap();
+    coordinator.control(OperationKind::Pause).await.unwrap();
     let delivery = tokio::spawn(async move { entry.before_delivery().await });
     tokio::task::yield_now().await;
     assert!(!delivery.is_finished());
-    coordinator.control(OperationKind::RunResume).await.unwrap();
+    coordinator.control(OperationKind::Resume).await.unwrap();
     delivery.await.unwrap().unwrap();
-    assert_eq!(control.recorded(), ["run.pause", "run.pause", "run.resume"]);
+    assert_eq!(
+        control.recorded(),
+        ["session.pause", "session.pause", "session.resume"]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -261,19 +264,24 @@ async fn delivery_rechecks_human_pause_after_early_manual_resume() {
     let (coordinator, control) = fixture();
     let entry = entered(&coordinator).await;
     control.called(1).await;
-    coordinator.control(OperationKind::RunResume).await.unwrap();
+    coordinator.control(OperationKind::Resume).await.unwrap();
     entry.cleanup_completed().await.unwrap();
     // The supplier still has not replied: the call slot must remain reserved.
     assert!(coordinator.reserve().is_err());
-    coordinator.control(OperationKind::RunPause).await.unwrap();
+    coordinator.control(OperationKind::Pause).await.unwrap();
     let delivery = tokio::spawn(async move { entry.before_delivery().await });
     tokio::task::yield_now().await;
     assert!(!delivery.is_finished());
-    coordinator.control(OperationKind::RunResume).await.unwrap();
+    coordinator.control(OperationKind::Resume).await.unwrap();
     delivery.await.unwrap().unwrap();
     assert_eq!(
         control.recorded(),
-        ["run.pause", "run.resume", "run.pause", "run.resume"]
+        [
+            "session.pause",
+            "session.resume",
+            "session.pause",
+            "session.resume"
+        ]
     );
 }
 
@@ -282,11 +290,11 @@ async fn delivery_rechecks_termination_after_early_manual_resume() {
     let (coordinator, control) = fixture();
     let entry = entered(&coordinator).await;
     control.called(1).await;
-    coordinator.control(OperationKind::RunResume).await.unwrap();
+    coordinator.control(OperationKind::Resume).await.unwrap();
     entry.cleanup_completed().await.unwrap();
     coordinator.cancellation.cancel();
     assert!(entry.before_delivery().await.is_err());
-    assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -294,7 +302,7 @@ async fn explicit_resume_invalidates_old_timers_and_stale_cancel_cannot_wake_new
     let (coordinator, control) = fixture();
     let old = entered(&coordinator).await;
     control.called(1).await;
-    coordinator.control(OperationKind::RunResume).await.unwrap();
+    coordinator.control(OperationKind::Resume).await.unwrap();
     old.before_delivery().await.unwrap();
     let next = entered(&coordinator).await;
     old.cancel();
@@ -303,11 +311,11 @@ async fn explicit_resume_invalidates_old_timers_and_stale_cancel_cannot_wake_new
     assert_eq!(
         control.recorded(),
         [
-            "run.pause",
-            "run.resume",
-            "run.pause",
-            "run.offload",
-            "run.resume"
+            "session.pause",
+            "session.resume",
+            "session.pause",
+            "session.offload",
+            "session.resume"
         ]
     );
 }
@@ -315,7 +323,7 @@ async fn explicit_resume_invalidates_old_timers_and_stale_cancel_cannot_wake_new
 #[tokio::test(start_paused = true)]
 async fn cancelled_delivery_future_does_not_strand_paused_vm() {
     let (coordinator, control) = fixture();
-    let gate = control.block("run.offload");
+    let gate = control.block("session.offload");
     let entry = entered(&coordinator).await;
     control.called(2).await;
     let task_entry = entry.clone();
@@ -327,20 +335,20 @@ async fn cancelled_delivery_future_does_not_strand_paused_vm() {
     entry.cleanup_completed().await.unwrap();
     assert_eq!(
         control.recorded(),
-        ["run.pause", "run.offload", "run.resume"]
+        ["session.pause", "session.offload", "session.resume"]
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancellation_during_offload_finishes_transition_without_resuming_execution() {
     let (coordinator, control) = fixture();
-    let gate = control.block("run.offload");
+    let gate = control.block("session.offload");
     let entry = entered(&coordinator).await;
     control.called(2).await;
     coordinator.cancellation.cancel();
     gate.add_permits(1);
     assert!(entry.before_delivery().await.is_err());
-    assert_eq!(control.recorded(), ["run.pause", "run.offload"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.offload"]);
     assert!(coordinator.reserve().is_err());
 }
 
@@ -353,17 +361,17 @@ async fn unsupported_offload_keeps_pause_only_and_overlap_wakes_existing_wait() 
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(coordinator.reserve().is_err());
     entry.before_delivery().await.unwrap();
-    assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn uncertain_pause_offload_or_resume_cancels_execution_without_delivery() {
-    for failed in ["run.pause", "run.offload", "run.resume"] {
+    for failed in ["session.pause", "session.offload", "session.resume"] {
         let (coordinator, control) = fixture();
         *control.fail.lock().unwrap() = Some(failed);
         let entry = entered(&coordinator).await;
         control
-            .called(if failed == "run.pause" { 1 } else { 2 })
+            .called(if failed == "session.pause" { 1 } else { 2 })
             .await;
         assert!(entry.before_delivery().await.is_err());
         assert!(coordinator.cancellation.is_cancelled());
@@ -373,16 +381,16 @@ async fn uncertain_pause_offload_or_resume_cancels_execution_without_delivery() 
 #[tokio::test(start_paused = true)]
 async fn manual_control_survives_caller_cancellation() {
     let (coordinator, control) = fixture();
-    let gate = control.block("run.pause");
+    let gate = control.block("session.pause");
     let caller_coordinator = coordinator.clone();
     let caller =
-        tokio::spawn(async move { caller_coordinator.control(OperationKind::RunPause).await });
+        tokio::spawn(async move { caller_coordinator.control(OperationKind::Pause).await });
     control.called(1).await;
     caller.abort();
     gate.add_permits(1);
-    coordinator.control(OperationKind::RunResume).await.unwrap();
-    assert_eq!(control.state(), RunState::Running);
-    assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+    coordinator.control(OperationKind::Resume).await.unwrap();
+    assert_eq!(control.state(), ExecutionState::Running);
+    assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -390,7 +398,7 @@ async fn snapshot_conflict_does_not_override_wait_ownership() {
     let (coordinator, control) = fixture();
     let entry = entered(&coordinator).await;
     let result = coordinator
-        .control(OperationKind::RunCheckpoint {
+        .control(OperationKind::Checkpoint {
             request_id: "capture".into(),
             ram_storage: pvisor_core::operation::SnapshotRamStorage::Raw,
         })
@@ -411,7 +419,7 @@ async fn gateway_adapter_binds_execution_and_cancel_uses_same_resume_barrier() {
         execution_id: pvisor_core::ExecutionId::new("execution-a"),
     };
     let mut request = pvisor_core::ModelCallRequest {
-        run_id: None,
+        session_id: None,
         execution_id: Some(pvisor_core::ExecutionId::new("execution-b")),
         call_id: "call".into(),
         client_model: "test".into(),
@@ -428,13 +436,13 @@ async fn gateway_adapter_binds_execution_and_cancel_uses_same_resume_barrier() {
     wait.cancel();
     control.called(2).await;
     assert!(wait.before_delivery().await.is_err());
-    assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn response_during_pause_waits_for_pause_ack_then_resumes() {
     let (coordinator, control) = fixture();
-    let gate = control.block("run.pause");
+    let gate = control.block("session.pause");
     let entry = entered(&coordinator).await;
     control.called(1).await;
     let delivery = tokio::spawn(async move { entry.before_delivery().await });
@@ -442,17 +450,17 @@ async fn response_during_pause_waits_for_pause_ack_then_resumes() {
     assert!(!delivery.is_finished());
     gate.add_permits(1);
     delivery.await.unwrap().unwrap();
-    assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancellation_unblocks_delivery_held_by_human_pause() {
     let (coordinator, control) = fixture();
     let entry = entered(&coordinator).await;
-    coordinator.control(OperationKind::RunPause).await.unwrap();
+    coordinator.control(OperationKind::Pause).await.unwrap();
     coordinator.cancellation.cancel();
     assert!(entry.before_delivery().await.is_err());
-    assert_eq!(control.recorded(), ["run.pause"]);
+    assert_eq!(control.recorded(), ["session.pause"]);
 }
 
 #[tokio::test]
@@ -492,7 +500,7 @@ async fn actual_gateway_http_delivery_waits_for_native_adapter_resume() {
         });
         let control = FakeControl::new();
         control.idle.store(true, Ordering::Relaxed);
-        let gate = control.block("run.resume");
+        let gate = control.block("session.resume");
         let coordinator = WaitCoordinator::new(
             control.clone(),
             CooperativeModelWait {
@@ -524,9 +532,9 @@ api_key = "test-key"
         let storage = tempfile::tempdir().unwrap();
         // This test owns the HTTP client. Supply its normal run metadata rather
         // than making the delivery barrier depend on a host-wide lsof scan.
-        pvisor_gateway::runtime::run_env::write_run_session(storage.path(), "http-session")
+        pvisor_gateway::runtime::session_env::write_root_session(storage.path(), "http-session")
             .unwrap();
-        pvisor_gateway::runtime::run_env::write_run_child_info(
+        pvisor_gateway::runtime::session_env::write_session_child_info(
             storage.path(),
             std::process::id(),
             &["gateway-resume-test".into()],
@@ -567,7 +575,7 @@ api_key = "test-key"
         assert!(body.contains("hello"));
         assert_eq!(
             control.recorded(),
-            ["run.pause", "run.offload", "run.resume"]
+            ["session.pause", "session.offload", "session.resume"]
         );
         gateway.shutdown().unwrap();
         server.abort();
@@ -595,7 +603,7 @@ async fn gateway_runtime_shutdown_cannot_abort_owned_cleanup() {
     control.called(1).await;
     entry.cancel();
     entry.cleanup_completed().await.unwrap();
-    assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
 }
 
 fn idle_fixture() -> (Arc<WaitCoordinator>, Arc<FakeControl>) {
@@ -632,7 +640,7 @@ async fn external_wake_resumes_before_model_delivery() {
     control.called(1).await;
     control.idle_wake.lock().unwrap().as_ref().unwrap().cancel();
     entry.cleanup_completed().await.unwrap();
-    assert_eq!(control.recorded(), vec!["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), vec!["session.pause", "session.resume"]);
     assert!(
         coordinator.reserve().is_err(),
         "HTTP call still owns serial slot"
@@ -643,15 +651,15 @@ async fn external_wake_resumes_before_model_delivery() {
 async fn wake_during_native_idle_pause_is_latched_until_ack() {
     let (coordinator, control) = idle_fixture();
     control.idle.store(true, Ordering::Relaxed);
-    let pause = control.block("run.pause");
+    let pause = control.block("session.pause");
     let entry = coordinator.reserve().unwrap();
     entry.enter();
     control.called(1).await;
     control.idle_wake.lock().unwrap().as_ref().unwrap().cancel();
-    assert_eq!(control.recorded(), vec!["run.pause"]);
+    assert_eq!(control.recorded(), vec!["session.pause"]);
     pause.add_permits(1);
     entry.cleanup_completed().await.unwrap();
-    assert_eq!(control.recorded(), vec!["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), vec!["session.pause", "session.resume"]);
     entry.before_delivery().await.unwrap();
 }
 
@@ -677,7 +685,7 @@ fn idle_offload_fixture() -> (Arc<WaitCoordinator>, Arc<FakeControl>) {
 async fn guest_idle_wake_during_offload_waits_for_commit_and_resume() {
     for response in [false, true] {
         let (coordinator, control) = idle_offload_fixture();
-        let commit = control.block("run.offload");
+        let commit = control.block("session.offload");
         let entry = entered(&coordinator).await;
         control.called(2).await;
         let delivery = if response {
@@ -688,8 +696,8 @@ async fn guest_idle_wake_during_offload_waits_for_commit_and_resume() {
             None
         };
         tokio::task::yield_now().await;
-        assert_eq!(control.recorded(), ["run.pause", "run.offload"]);
-        let resumed = control.block("run.resume");
+        assert_eq!(control.recorded(), ["session.pause", "session.offload"]);
+        let resumed = control.block("session.resume");
         commit.add_permits(1);
         control.called(3).await;
         if let Some(delivery) = &delivery {
@@ -708,7 +716,7 @@ async fn guest_idle_wake_during_offload_waits_for_commit_and_resume() {
         }
         assert_eq!(
             control.recorded(),
-            ["run.pause", "run.offload", "run.resume"]
+            ["session.pause", "session.offload", "session.resume"]
         );
     }
 }
@@ -716,7 +724,7 @@ async fn guest_idle_wake_during_offload_waits_for_commit_and_resume() {
 #[tokio::test(start_paused = true)]
 async fn guest_idle_wake_before_offload_skips_reclaim() {
     let (coordinator, control) = idle_offload_fixture();
-    let pause = control.block("run.pause");
+    let pause = control.block("session.pause");
     let entry = entered(&coordinator).await;
     control.called(1).await;
     control.idle_wake.lock().unwrap().as_ref().unwrap().cancel();
@@ -724,7 +732,7 @@ async fn guest_idle_wake_before_offload_skips_reclaim() {
     entry.cleanup_completed().await.unwrap();
     tokio::time::advance(Duration::from_secs(2)).await;
     entry.before_delivery().await.unwrap();
-    assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -736,15 +744,15 @@ async fn guest_idle_offload_denial_keeps_pause_until_real_wake_or_delivery() {
         control.called(1).await;
         tokio::time::advance(Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
-        assert_eq!(control.recorded(), ["run.pause"]);
-        assert_eq!(control.state(), RunState::Suspended);
+        assert_eq!(control.recorded(), ["session.pause"]);
+        assert_eq!(control.state(), ExecutionState::Suspended);
         assert!(coordinator.state.lock().await.next_offload_at.is_none());
         if external {
             control.idle_wake.lock().unwrap().as_ref().unwrap().cancel();
             entry.cleanup_completed().await.unwrap();
         }
         entry.before_delivery().await.unwrap();
-        assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+        assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
         assert!(!coordinator.cancellation.is_cancelled());
     }
 }
@@ -766,7 +774,7 @@ async fn guest_idle_offload_needs_evidence_and_supported_backing() {
         assert_eq!(
             control.recorded(),
             if evidence {
-                vec!["run.pause", "run.resume"]
+                vec!["session.pause", "session.resume"]
             } else {
                 vec![]
             }
@@ -778,18 +786,18 @@ async fn guest_idle_offload_needs_evidence_and_supported_backing() {
 async fn guest_idle_offload_failure_or_termination_never_resumes() {
     for fail in [false, true] {
         let (coordinator, control) = idle_offload_fixture();
-        let commit = control.block("run.offload");
+        let commit = control.block("session.offload");
         let entry = entered(&coordinator).await;
         control.called(2).await;
         if fail {
-            *control.fail.lock().unwrap() = Some("run.offload");
+            *control.fail.lock().unwrap() = Some("session.offload");
         } else {
             coordinator.cancellation.cancel();
         }
         commit.add_permits(1);
         assert!(entry.cleanup_completed().await.is_err());
         assert!(coordinator.cancellation.is_cancelled());
-        assert_eq!(control.recorded(), ["run.pause", "run.offload"]);
+        assert_eq!(control.recorded(), ["session.pause", "session.offload"]);
     }
 }
 
@@ -798,15 +806,20 @@ async fn manual_pause_after_guest_idle_offload_retains_delivery_ownership() {
     let (coordinator, control) = idle_offload_fixture();
     let entry = entered(&coordinator).await;
     control.called(2).await;
-    coordinator.control(OperationKind::RunPause).await.unwrap();
+    coordinator.control(OperationKind::Pause).await.unwrap();
     let delivery = tokio::spawn(async move { entry.before_delivery().await });
     tokio::task::yield_now().await;
     assert!(!delivery.is_finished());
-    coordinator.control(OperationKind::RunResume).await.unwrap();
+    coordinator.control(OperationKind::Resume).await.unwrap();
     delivery.await.unwrap().unwrap();
     assert_eq!(
         control.recorded(),
-        ["run.pause", "run.offload", "run.pause", "run.resume"]
+        [
+            "session.pause",
+            "session.offload",
+            "session.pause",
+            "session.resume"
+        ]
     );
 }
 
@@ -837,7 +850,7 @@ async fn host_observed_overlap_forwards_after_cleanup_and_disables_future_pauses
         execution_id: pvisor_core::ExecutionId::new("host-observed"),
     };
     let request = pvisor_core::ModelCallRequest {
-        run_id: None,
+        session_id: None,
         execution_id: Some(pvisor_core::ExecutionId::new("host-observed")),
         call_id: "one".into(),
         client_model: "test".into(),
@@ -846,7 +859,7 @@ async fn host_observed_overlap_forwards_after_cleanup_and_disables_future_pauses
         protocol: "chat_completions".into(),
         upstream_host: "localhost".into(),
     };
-    let commit = control.block("run.offload");
+    let commit = control.block("session.offload");
     let mut first = adapter.reserve(request.clone()).unwrap();
     first.enter().await.unwrap();
     control.called(2).await;
@@ -855,7 +868,7 @@ async fn host_observed_overlap_forwards_after_cleanup_and_disables_future_pauses
     let second_delivery = tokio::spawn(async move { second.before_delivery().await });
     tokio::task::yield_now().await;
     assert!(!second_delivery.is_finished());
-    assert_eq!(control.recorded(), ["run.pause", "run.offload"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.offload"]);
     commit.add_permits(1);
     second_delivery.await.unwrap().unwrap();
     first.before_delivery().await.unwrap();
@@ -863,7 +876,7 @@ async fn host_observed_overlap_forwards_after_cleanup_and_disables_future_pauses
     third.enter().await.unwrap();
     assert!(
         coordinator
-            .control(OperationKind::RunCheckpoint {
+            .control(OperationKind::Checkpoint {
                 request_id: "during-passive-wait".into(),
                 ram_storage: pvisor_core::operation::SnapshotRamStorage::Raw,
             })
@@ -876,7 +889,7 @@ async fn host_observed_overlap_forwards_after_cleanup_and_disables_future_pauses
     assert_eq!(coordinator.passive_waits.load(Ordering::Acquire), 0);
     assert_eq!(
         control.recorded(),
-        ["run.pause", "run.offload", "run.resume"]
+        ["session.pause", "session.offload", "session.resume"]
     );
 }
 
@@ -887,15 +900,15 @@ async fn passive_host_wait_retains_manual_pause_and_drop_releases_observation() 
     assert!(coordinator.observe().unwrap().is_none());
     first.cancel();
     first.cleanup_completed().await.unwrap();
-    coordinator.control(OperationKind::RunPause).await.unwrap();
+    coordinator.control(OperationKind::Pause).await.unwrap();
     let c = coordinator.clone();
     let delivery = tokio::spawn(async move { c.passive_delivery().await });
     tokio::task::yield_now().await;
     assert!(!delivery.is_finished());
-    coordinator.control(OperationKind::RunResume).await.unwrap();
+    coordinator.control(OperationKind::Resume).await.unwrap();
     delivery.await.unwrap().unwrap();
     coordinator.finish_passive();
-    assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -905,7 +918,7 @@ async fn stream_wake_is_visible_during_offload_but_delivery_waits_for_publicatio
         max_bytes: 4096,
         max_wait: Duration::from_secs(1),
     });
-    let commit = control.block("run.offload");
+    let commit = control.block("session.offload");
     let entry = entered(&coordinator).await;
     assert_eq!(entry.stream_buffer().unwrap().max_bytes, 4096);
     control.called(2).await;
@@ -914,8 +927,8 @@ async fn stream_wake_is_visible_during_offload_but_delivery_waits_for_publicatio
     let delivery = tokio::spawn(async move { entry.before_delivery().await });
     tokio::task::yield_now().await;
     assert!(!delivery.is_finished());
-    assert_eq!(control.recorded(), ["run.pause", "run.offload"]);
-    let resume = control.block("run.resume");
+    assert_eq!(control.recorded(), ["session.pause", "session.offload"]);
+    let resume = control.block("session.resume");
     commit.add_permits(1);
     control.called(3).await;
     assert!(!delivery.is_finished());
@@ -955,18 +968,23 @@ async fn wake_rearms_with_fresh_evidence_and_old_wake_cannot_end_new_round() {
     let old_wake = control.idle_wake.lock().unwrap().clone().unwrap();
     old_wake.cancel(); // Both timer and external-event notification use this latch.
     old_round.completed().await.unwrap();
-    assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
     control.called(3).await;
     assert_eq!(control.idle_epoch.load(Ordering::SeqCst), 2);
     assert!(entry.current_round().generation > old_round.generation);
     old_wake.cancel();
     tokio::task::yield_now().await;
     assert!(!entry.current_round().wake.is_cancelled());
-    assert_eq!(control.state(), RunState::Suspended);
+    assert_eq!(control.state(), ExecutionState::Suspended);
     entry.before_delivery().await.unwrap();
     assert_eq!(
         control.recorded(),
-        ["run.pause", "run.resume", "run.pause", "run.resume"]
+        [
+            "session.pause",
+            "session.resume",
+            "session.pause",
+            "session.resume"
+        ]
     );
 }
 
@@ -978,7 +996,7 @@ async fn batch_hold_blocks_rearming_until_drain_then_rechecks() {
     control.called(1).await;
     let mut cursor = entry.before_batch().await.unwrap();
     tokio::time::advance(Duration::from_secs(10)).await;
-    assert_eq!(control.recorded(), ["run.pause", "run.resume"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
     entry.after_batch();
     assert!(
         tokio::time::timeout(
@@ -1009,7 +1027,7 @@ async fn offload_cooldown_spans_rounds_and_requests_without_disabling_pause() {
         control
             .recorded()
             .iter()
-            .filter(|c| **c == "run.offload")
+            .filter(|c| **c == "session.offload")
             .count(),
         1
     );
@@ -1022,7 +1040,7 @@ async fn offload_cooldown_spans_rounds_and_requests_without_disabling_pause() {
         control
             .recorded()
             .iter()
-            .filter(|c| **c == "run.offload")
+            .filter(|c| **c == "session.offload")
             .count(),
         1
     );
@@ -1034,7 +1052,7 @@ async fn offload_cooldown_spans_rounds_and_requests_without_disabling_pause() {
         control
             .recorded()
             .iter()
-            .filter(|c| **c == "run.offload")
+            .filter(|c| **c == "session.offload")
             .count(),
         2
     );
@@ -1044,7 +1062,7 @@ async fn offload_cooldown_spans_rounds_and_requests_without_disabling_pause() {
 #[tokio::test(start_paused = true)]
 async fn stream_batch_waits_for_inflight_offload_and_resume_before_delivery() {
     let (coordinator, control) = rounds_fixture();
-    let commit = control.block("run.offload");
+    let commit = control.block("session.offload");
     let entry = entered(&coordinator).await;
     control.called(2).await;
     let e = entry.clone();
@@ -1055,7 +1073,7 @@ async fn stream_batch_waits_for_inflight_offload_and_resume_before_delivery() {
     batch.await.unwrap().unwrap();
     assert_eq!(
         control.recorded(),
-        ["run.pause", "run.offload", "run.resume"]
+        ["session.pause", "session.offload", "session.resume"]
     );
     tokio::time::advance(Duration::from_secs(10)).await;
     assert_eq!(control.recorded().len(), 3);
@@ -1068,12 +1086,12 @@ async fn manual_resume_permanently_ends_automatic_rounds_for_this_request() {
     let (coordinator, control) = rounds_fixture();
     let entry = entered(&coordinator).await;
     control.called(2).await;
-    coordinator.control(OperationKind::RunResume).await.unwrap();
+    coordinator.control(OperationKind::Resume).await.unwrap();
     entry.cleanup_completed().await.unwrap();
     tokio::time::advance(Duration::from_secs(10)).await;
     assert_eq!(
         control.recorded(),
-        ["run.pause", "run.offload", "run.resume"]
+        ["session.pause", "session.offload", "session.resume"]
     );
     entry.before_delivery().await.unwrap();
 }
@@ -1102,11 +1120,11 @@ async fn host_filesystem_read_uses_the_same_offload_and_resume_path() {
     control.host_reads.store(1, Ordering::Release);
     coordinator.start_host_reads();
     control.called(2).await;
-    assert_eq!(control.recorded(), ["run.pause", "run.offload"]);
+    assert_eq!(control.recorded(), ["session.pause", "session.offload"]);
     control.host_reads.store(0, Ordering::Release);
     control.idle_wake.lock().unwrap().as_ref().unwrap().cancel();
     control.called(3).await;
-    assert_eq!(control.recorded()[2], "run.resume");
+    assert_eq!(control.recorded()[2], "session.resume");
     coordinator.cancellation.cancel();
 }
 
@@ -1126,13 +1144,13 @@ async fn download_wait_uses_common_ownership_and_cancels_safely() {
     download.ready().await.unwrap();
     assert_eq!(
         control.recorded(),
-        ["run.pause", "run.offload", "run.resume"]
+        ["session.pause", "session.offload", "session.resume"]
     );
     download.waiting().await.unwrap();
     control.called(4).await;
     drop(download);
     control.called(5).await;
-    assert_eq!(control.recorded()[4], "run.resume");
+    assert_eq!(control.recorded()[4], "session.resume");
     coordinator.cancellation.cancel();
 }
 
@@ -1149,11 +1167,11 @@ async fn resume_rearm_precedes_release_without_recheck_gap_and_preserves_cooldow
     assert_eq!(
         control.recorded(),
         [
-            "run.pause",
-            "run.offload",
+            "session.pause",
+            "session.offload",
             "arm.next",
-            "run.resume",
-            "run.pause"
+            "session.resume",
+            "session.pause"
         ]
     );
     assert!(Instant::now() - start < Duration::from_millis(100));
@@ -1166,12 +1184,12 @@ async fn resume_rearm_precedes_release_without_recheck_gap_and_preserves_cooldow
         control
             .recorded()
             .iter()
-            .filter(|c| **c == "run.offload")
+            .filter(|c| **c == "session.offload")
             .count(),
         1
     );
     entry.before_delivery().await.unwrap();
-    assert_eq!(control.recorded().last(), Some(&"run.resume"));
+    assert_eq!(control.recorded().last(), Some(&"session.resume"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1181,7 +1199,7 @@ async fn stream_delivery_during_resume_rearm_revokes_new_generation_and_complete
     control.rearm.store(true, Ordering::Release);
     let entry = entered(&coordinator).await;
     control.called(1).await;
-    let resume = control.block("run.resume");
+    let resume = control.block("session.resume");
     entry.current_round().wake.cancel();
     control.called(3).await;
     let e = entry.clone();
@@ -1192,8 +1210,11 @@ async fn stream_delivery_during_resume_rearm_revokes_new_generation_and_complete
     resume.add_permits(1);
     batch.await.unwrap().unwrap();
     tokio::time::advance(Duration::from_secs(10)).await;
-    assert_eq!(control.recorded(), ["run.pause", "arm.next", "run.resume"]);
-    assert_eq!(control.state(), RunState::Running);
+    assert_eq!(
+        control.recorded(),
+        ["session.pause", "arm.next", "session.resume"]
+    );
+    assert_eq!(control.state(), ExecutionState::Running);
     entry.before_delivery().await.unwrap();
 }
 
@@ -1204,7 +1225,7 @@ async fn failed_resume_rearm_completes_new_round_with_error_and_cancels_executio
     control.rearm.store(true, Ordering::Release);
     let entry = entered(&coordinator).await;
     control.called(1).await;
-    *control.fail.lock().unwrap() = Some("run.resume");
+    *control.fail.lock().unwrap() = Some("session.resume");
     entry.current_round().wake.cancel();
     assert!(entry.cleanup_completed().await.is_err());
     assert!(entry.current_round().completed().await.is_err());

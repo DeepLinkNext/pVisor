@@ -1323,9 +1323,7 @@ class ReleasePackagingTests(unittest.TestCase):
                     assert ["pvisor", "daemon", "start", "--help"] in commands
                     assert ["pvisor", "image", "publish", "--help"] in commands
                     assert not any(
-                        "cache" in command
-                        or "service" in command
-                        or "pvisor-memory-pool" in command
+                        "cache" in command or "pvisor-memory-pool" in command
                         for command in commands
                     )
 

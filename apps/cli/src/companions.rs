@@ -145,7 +145,7 @@ mod tests {
         assert!(check_executable(&link).is_err());
         assert!(find("../escape").unwrap().is_none());
         assert!(find("status").unwrap().is_none());
-        for name in ["service", "cache", "memory-pool"] {
+        for name in ["cache", "memory-pool"] {
             assert!(find(name).unwrap().is_none(), "{name} is not a companion");
         }
     }

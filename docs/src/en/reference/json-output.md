@@ -4,6 +4,8 @@ Use JSON to connect tasks to scripts: check the outcome, inspect the actual boun
 
 `status --json` is useful for task status; `status --review --json` returns the full review Run Bundle. Use the Bundle to review completed execution and check the [evidence fields](run-bundle.md).
 
+The downloadable JSON samples are historical Linux captures. They predate Session control v3 and Operation v2. Use them to test the filters below. New output omits the guest cooperation snapshot and uses `session.execute` for launch.
+
 ## Choose the right output
 
 | Command | Object | Use |

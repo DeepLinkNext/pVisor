@@ -8,7 +8,7 @@ use bytes::Bytes;
 use super::chain::{ephemeral_session_id, extract_claude_agent_id, extract_session_from_headers};
 use super::markdown_path::{is_subagent_session_storage_key, session_markdown_write_path_for_key};
 use crate::dialogue_extract::{is_main_agent_continuation, is_subagent_shape_payload};
-use crate::runtime::run_env::read_run_session;
+use crate::runtime::session_env::read_root_session;
 
 /// Where to append captures for one proxied LLM request.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -58,7 +58,7 @@ impl CaptureRoute {
     }
 
     /// Route for live run markdown frontmatter refresh (`root_session` always set).
-    pub fn for_run_markdown_stem(root_session: &str, stem: &str) -> Self {
+    pub fn for_session_markdown_stem(root_session: &str, stem: &str) -> Self {
         let subagent_id = is_subagent_session_storage_key(stem)
             .then(|| stem.strip_prefix("agent-").unwrap_or(stem).to_string());
         Self {
@@ -74,8 +74,10 @@ fn subagent_storage_leaf(claude_agent_id: &str) -> String {
     format!("agent-{claude_agent_id}")
 }
 
-fn main_storage_session_id(header_session: &Option<String>, run_id: &str) -> String {
-    header_session.clone().unwrap_or_else(|| run_id.to_string())
+fn main_storage_session_id(header_session: &Option<String>, root_session_id: &str) -> String {
+    header_session
+        .clone()
+        .unwrap_or_else(|| root_session_id.to_string())
 }
 
 /// Resolve routing: header session wins for filename; subagents use `agent-{id}.md` siblings.
@@ -85,7 +87,7 @@ pub fn resolve_capture_route(
     session_header: &str,
     storage: &Path,
 ) -> CaptureRoute {
-    let root_session = read_run_session(storage);
+    let root_session = read_root_session(storage);
     resolve_capture_route_with_root(headers, body, session_header, root_session)
 }
 
@@ -151,7 +153,7 @@ fn is_subagent_request_body(body: &Bytes) -> bool {
 }
 
 /// Run directory under `{storage}/{agent_id}/…` (all sessions in one capture run share this dir).
-pub fn trajectory_run_dir(storage: &Path, agent_id: &str, route: &CaptureRoute) -> PathBuf {
+pub fn trajectory_session_dir(storage: &Path, agent_id: &str, route: &CaptureRoute) -> PathBuf {
     use super::markdown_path::session_filename_stem;
 
     let base = storage.join(session_filename_stem(agent_id));
@@ -164,7 +166,7 @@ pub fn trajectory_run_dir(storage: &Path, agent_id: &str, route: &CaptureRoute) 
 
 /// Full path to the session markdown file (`{run_dir}/{storage_session_id}.md`).
 pub fn trajectory_markdown_path(storage: &Path, agent_id: &str, route: &CaptureRoute) -> PathBuf {
-    let run_dir = trajectory_run_dir(storage, agent_id, route);
+    let run_dir = trajectory_session_dir(storage, agent_id, route);
     session_markdown_write_path_for_key(&run_dir, &route.storage_session_id)
 }
 
@@ -189,7 +191,7 @@ mod tests {
                 storage_session_id: key.into(),
                 subagent_id: None,
             };
-            let run = trajectory_run_dir(storage, "../agent", &route);
+            let run = trajectory_session_dir(storage, "../agent", &route);
             let relative = run.strip_prefix(storage).unwrap();
             assert_eq!(relative.components().count(), 2);
             assert!(
@@ -236,7 +238,7 @@ mod tests {
         assert_eq!(route.storage_session_id, header_session);
         assert_eq!(route.session_id, header_session);
         assert!(route.subagent_id.is_none());
-        let run = trajectory_run_dir(dir.path(), "agent", &route);
+        let run = trajectory_session_dir(dir.path(), "agent", &route);
         assert_eq!(run, dir.path().join("agent/my-run"));
         let md = trajectory_markdown_path(dir.path(), "agent", &route);
         assert_eq!(md, run.join(format!("{header_session}.md")));
@@ -291,7 +293,7 @@ mod tests {
             let route = resolve_capture_route(&h, &body, "x-pvisor-session-id", dir.path());
             assert_eq!(route.subagent_id.as_deref(), Some(agent));
             assert_eq!(route.storage_session_id, format!("agent-{agent}"));
-            let run = trajectory_run_dir(dir.path(), "agent", &route);
+            let run = trajectory_session_dir(dir.path(), "agent", &route);
             assert_eq!(run, dir.path().join("agent/my-run"));
             let md = trajectory_markdown_path(dir.path(), "agent", &route);
             assert_eq!(md, run.join(format!("agent-{agent}.md")));

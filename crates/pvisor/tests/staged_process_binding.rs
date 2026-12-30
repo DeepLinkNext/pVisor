@@ -2,10 +2,11 @@
 #![cfg(target_os = "linux")]
 
 use pvisor::{
-    NetworkDriverConfig, OverlayHint, OverlayNetMode, PVisor, ProcessExecutor, RunBundle,
+    ExecutionBundle, NetworkDriverConfig, OverlayHint, OverlayNetMode, PVisor, ProcessExecutor,
 };
 use pvisor_core::{
-    NetworkConfig, NetworkMode, RunFailureKind, RunInvocation, RunProfile, RunSpec, RunState,
+    ExecutionFailureKind, ExecutionProfile, ExecutionState, Invocation, NetworkConfig, NetworkMode,
+    SessionSpec,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -37,13 +38,13 @@ async fn safe_overlay_without_workspace_binding_never_launches_write_through() {
             },
         ))
         .build();
-    let mut spec = RunSpec::process("unbound-stage", "test", "/bin/sh");
-    spec.runtime.profile = RunProfile::Safe;
+    let mut spec = SessionSpec::process("unbound-stage", "test", "/bin/sh");
+    spec.runtime.profile = ExecutionProfile::Safe;
     spec.runtime.timeout_ms = Some(4500);
-    let RunInvocation::Process(process) = &mut spec.invocation;
+    let Invocation::Process(process) = &mut spec.invocation;
     process.cwd = Some(project.display().to_string());
     process.args = vec!["-ec".into(), "printf modified > state".into()];
-    let handle = tokio::time::timeout(Duration::from_secs(5), runtime.run(spec))
+    let handle = tokio::time::timeout(Duration::from_secs(5), runtime.start_session(spec))
         .await
         .unwrap()
         .unwrap();
@@ -51,9 +52,9 @@ async fn safe_overlay_without_workspace_binding_never_launches_write_through() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(result.state, RunState::Failed);
+    assert_eq!(result.state, ExecutionState::Failed);
     let failure = result.failure.unwrap();
-    assert_eq!(failure.kind, RunFailureKind::Spawn);
+    assert_eq!(failure.kind, ExecutionFailureKind::Spawn);
     assert!(
         failure.message.contains("staged workspace requires"),
         "{failure:?}"
@@ -63,5 +64,8 @@ async fn safe_overlay_without_workspace_binding_never_launches_write_through() {
         "original"
     );
     assert!(!stage.join("upper/state").exists());
-    assert_eq!(RunBundle::read(&stage).unwrap().run.state, RunState::Failed);
+    assert_eq!(
+        ExecutionBundle::read(&stage).unwrap().execution.state,
+        ExecutionState::Failed
+    );
 }

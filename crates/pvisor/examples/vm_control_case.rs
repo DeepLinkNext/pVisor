@@ -1,7 +1,7 @@
 //! Black-box SDK driver for S-DOC-059..062. Invoke via `mise run cases -- --suite vm`.
 use anyhow::{Context, ensure};
-use pvisor::{MemoryEventSink, OverlayHint, PVisor, RunHandle, VmExecutor, VmSettings};
-use pvisor_core::{RunInvocation, RunSpec, RunState};
+use pvisor::{ExecutionHandle, MemoryEventSink, OverlayHint, PVisor, VmExecutor, VmSettings};
+use pvisor_core::{ExecutionState, Invocation, SessionSpec};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -39,7 +39,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn await_heartbeat(
-    handle: &RunHandle,
+    handle: &ExecutionHandle,
     path: &Path,
     previous: Option<&[u8]>,
 ) -> anyhow::Result<Vec<u8>> {
@@ -55,7 +55,7 @@ async fn await_heartbeat(
                 && previous != Some(bytes.as_slice())
             {
                 ensure!(
-                    handle.execution().status().state == RunState::Running,
+                    handle.execution().status().state == ExecutionState::Running,
                     "resumed VM must be running"
                 );
                 return Ok(bytes);
@@ -67,9 +67,9 @@ async fn await_heartbeat(
     .context("guest heartbeat timed out")?
 }
 
-async fn parked(handle: &RunHandle, heartbeat: &Path) -> anyhow::Result<Vec<u8>> {
+async fn parked(handle: &ExecutionHandle, heartbeat: &Path) -> anyhow::Result<Vec<u8>> {
     ensure!(
-        handle.execution().status().state == RunState::Suspended,
+        handle.execution().status().state == ExecutionState::Suspended,
         "VM must be suspended"
     );
     // Let already submitted virtio-fs writes finish before sampling. This checks
@@ -124,13 +124,13 @@ async fn run() -> anyhow::Result<()> {
             ..Default::default()
         })
         .build();
-    let mut spec = RunSpec::process(
+    let mut spec = SessionSpec::process(
         "vm-control-case",
         "ram-check",
         std::env::var("PVISOR_CASE_VM_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into()),
     );
     spec.runtime.timeout_ms = Some(240_000);
-    let RunInvocation::Process(process) = &mut spec.invocation;
+    let Invocation::Process(process) = &mut spec.invocation;
     process.args = vec!["-c".into(), GUEST.into()];
     process.cwd = Some("/workspace".into());
     process.stdout = pvisor_core::StdioMode::Capture;
@@ -145,7 +145,7 @@ async fn run() -> anyhow::Result<()> {
         "pvisor.vm.guest_cwd".into(),
         serde_json::json!("/workspace"),
     );
-    let handle = runtime.run(spec).await?;
+    let handle = runtime.start_session(spec).await?;
     let cancellation = handle.execution().cancellation();
     let heartbeat = stage.join("upper/heartbeat");
     let check = async {
@@ -160,7 +160,7 @@ async fn run() -> anyhow::Result<()> {
             );
             ensure!(std::fs::read(occupied)? == b"keep", "existing file changed");
             ensure!(
-                handle.execution().status().state == RunState::Running,
+                handle.execution().status().state == ExecutionState::Running,
                 "rejection changed state"
             );
             ensure!(!cancellation.is_cancelled(), "rejection cancelled VM");
@@ -239,7 +239,7 @@ async fn run() -> anyhow::Result<()> {
     let result = handle.wait().await?;
     check.with_context(|| format!("VM run result: {result:?}"))?;
     ensure!(
-        result.state == RunState::Completed && result.exit_code == Some(0),
+        result.state == ExecutionState::Completed && result.exit_code == Some(0),
         "guest failed: {result:?}"
     );
     ensure!(
@@ -258,23 +258,26 @@ async fn run() -> anyhow::Result<()> {
         .collect::<Vec<_>>();
     let operations = if mode == "reject" {
         vec![
-            ("run.offload", "failed"),
-            ("run.pause", "paused"),
-            ("run.resume", "running"),
+            ("session.offload", "failed"),
+            ("session.pause", "paused"),
+            ("session.resume", "running"),
         ]
     } else {
         let mut operations = vec![
-            ("run.pause", "paused"),
-            ("run.pause", "paused"),
-            ("run.resume", "running"),
-            ("run.resume", "running"),
+            ("session.pause", "paused"),
+            ("session.pause", "paused"),
+            ("session.resume", "running"),
+            ("session.resume", "running"),
         ];
         for _ in 0..if mode == "compressed" {
             COMPRESSED_CYCLES
         } else {
             2
         } {
-            operations.extend([("run.offload", "offloaded"), ("run.resume", "running")]);
+            operations.extend([
+                ("session.offload", "offloaded"),
+                ("session.resume", "running"),
+            ]);
         }
         operations
     };

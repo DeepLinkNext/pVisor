@@ -88,7 +88,7 @@ fn ignored_signals_and_double_fork_sessions_are_bounded_on_exit_cancel_and_disco
             .args(["-c", CANCEL, env!("CARGO_BIN_EXE_pvisor")])
             .arg(root.path())
             .arg(kind)
-            .arg(pvisor_core::host_protocol::AGENTCTL_HOST_VERSION.to_string())
+            .arg(pvisor_core::host_protocol::SESSION_CONTROL_VERSION.to_string())
             .output()
             .unwrap();
         assert!(

@@ -5,11 +5,11 @@
 //! Parent owns randomized pairing, repetitions, resource limits and monitoring.
 use anyhow::{Context, ensure};
 use clap::{Parser, ValueEnum};
-use pvisor::{OverlayHint, PVisor, RunHandle, VmExecutor, VmSettings};
+use pvisor::{ExecutionHandle, OverlayHint, PVisor, VmExecutor, VmSettings};
 use pvisor_core::operation::{
     ExecutionCheckpoint, ExecutionSuspension, OperationKind, SnapshotRamStorage,
 };
-use pvisor_core::{RunInvocation, RunSpec, RunState, StdioMode};
+use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -259,15 +259,16 @@ while True:
 struct Worker {
     id: usize,
     upper: PathBuf,
-    handle: Option<RunHandle>,
-    waiter: Option<tokio::task::JoinHandle<Result<pvisor_core::RunResult, pvisor::PVisorError>>>,
+    handle: Option<ExecutionHandle>,
+    waiter:
+        Option<tokio::task::JoinHandle<Result<pvisor_core::ExecutionResult, pvisor::PVisorError>>>,
     cancellation: tokio_util::sync::CancellationToken,
     startup_heartbeat: u64,
     heartbeat: u64,
     reaped: bool,
 }
 impl Worker {
-    fn handle(&self) -> anyhow::Result<&RunHandle> {
+    fn handle(&self) -> anyhow::Result<&ExecutionHandle> {
         self.handle.as_ref().context("worker already reaping")
     }
     fn alive(&self) -> bool {
@@ -361,7 +362,7 @@ impl Worker {
         &mut self,
         root: &Path,
         report: &mut Value,
-    ) -> anyhow::Result<pvisor_core::RunResult> {
+    ) -> anyhow::Result<pvisor_core::ExecutionResult> {
         self.begin_wait();
         // Keep the JoinHandle in Worker if this caller's deadline expires.
         let waited = self.waiter.as_mut().context("already reaped")?.await;
@@ -383,10 +384,10 @@ impl Worker {
         Ok(result)
     }
 }
-fn spec(a: &Args, workspace: &Path, id: usize) -> RunSpec {
-    let mut s = RunSpec::process("memory-scale", "integrity", "/usr/bin/python3");
+fn spec(a: &Args, workspace: &Path, id: usize) -> SessionSpec {
+    let mut s = SessionSpec::process("memory-scale", "integrity", "/usr/bin/python3");
     s.runtime.timeout_ms = Some(165_000);
-    let RunInvocation::Process(p) = &mut s.invocation;
+    let Invocation::Process(p) = &mut s.invocation;
     p.args = vec![
         "-c".into(),
         GUEST.into(),
@@ -503,7 +504,7 @@ async fn start(
         .overlay(overlay)
         .build();
     let handle = runtime
-        .run(spec(
+        .start_session(spec(
             a,
             workspace,
             if checkpoint.is_some() { 0 } else { id },
@@ -805,7 +806,7 @@ async fn experiment(
         let value = producer
             .handle()?
             .execution()
-            .control(OperationKind::RunSuspend {
+            .control(OperationKind::Suspend {
                 request_id: "memory-scale-baseline".into(),
                 ram_storage: SnapshotRamStorage::Raw,
             })
@@ -1025,7 +1026,7 @@ async fn experiment(
                     "incomplete RAM offload"
                 );
                 ensure!(
-                    w.handle()?.execution().status().state == RunState::Suspended,
+                    w.handle()?.execution().status().state == ExecutionState::Suspended,
                     "offload did not suspend VM {}",
                     w.id
                 );
@@ -1077,7 +1078,7 @@ async fn experiment(
     group[0].cancellation.cancel();
     let result = group[0].reap(root, report).await?;
     ensure!(
-        result.state == RunState::Cancelled,
+        result.state == ExecutionState::Cancelled,
         "cancel did not reap VM: {:?}",
         result.state
     );
@@ -1119,7 +1120,7 @@ async fn experiment(
         check(report, "orderly_exit_digest", ack);
         let result = w.reap(root, report).await?;
         ensure!(
-            result.state == RunState::Completed && result.exit_code == Some(0),
+            result.state == ExecutionState::Completed && result.exit_code == Some(0),
             "guest did not terminate orderly"
         );
     }

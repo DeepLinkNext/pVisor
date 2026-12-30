@@ -134,7 +134,7 @@ fn openhands_request(root: &Path, mode: ReplayMode, max_steps: usize) -> Playbac
         max_steps: Some(max_steps),
         mode,
         allow_stale_observations: false,
-        run_id: Some("contract".into()),
+        playback_id: Some("contract".into()),
         disable_thinking: false,
         boundary_user_prompt: None,
     }
@@ -518,7 +518,7 @@ fn corrupt_native_jsonl_rejects_without_consuming_a_run_then_repairs_cleanly() {
             max_steps: None,
             mode: ReplayMode::PrepareOnly,
             allow_stale_observations: false,
-            run_id: Some("repair-run".into()),
+            playback_id: Some("repair-run".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         };
@@ -692,7 +692,7 @@ fn pi_replay_only_executes_native_tool_prefix_without_a_model_request() {
         max_steps: Some(1),
         mode: ReplayMode::ReplayOnly,
         allow_stale_observations: false,
-        run_id: Some("pi-contract".into()),
+        playback_id: Some("pi-contract".into()),
         disable_thinking: false,
         boundary_user_prompt: None,
     };
@@ -761,7 +761,7 @@ fn native_jsonl_prepare_only_never_executes_tools_or_replaces_observations() {
             max_steps: None,
             mode: ReplayMode::PrepareOnly,
             allow_stale_observations: false,
-            run_id: None,
+            playback_id: None,
             disable_thinking: false,
             boundary_user_prompt: None,
         })
@@ -859,7 +859,7 @@ fn native_jsonl_replay_records_effects_and_preserves_uncertain_failures() {
                 max_steps: None,
                 mode: ReplayMode::ReplayOnly,
                 allow_stale_observations: false,
-                run_id: Some("receipt-contract".into()),
+                playback_id: Some("receipt-contract".into()),
                 disable_thinking: false,
                 boundary_user_prompt: None,
             })
@@ -942,7 +942,7 @@ fn reused_native_call_id_does_not_resolve_a_later_failed_operation() {
         max_steps: None,
         mode: ReplayMode::ReplayOnly,
         allow_stale_observations: false,
-        run_id: Some("reused-call".into()),
+        playback_id: Some("reused-call".into()),
         disable_thinking: false,
         boundary_user_prompt: None,
     };
@@ -1042,7 +1042,7 @@ fn publication_failure_preserves_completed_operation_counts_and_admission() {
             max_steps: None,
             mode: ReplayMode::ReplayOnly,
             allow_stale_observations: false,
-            run_id: Some("publication".into()),
+            playback_id: Some("publication".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         };
@@ -1157,7 +1157,7 @@ fn native_json_prepare_only_preserves_complete_batch_observations() {
             max_steps: None,
             mode: ReplayMode::PrepareOnly,
             allow_stale_observations: false,
-            run_id: None,
+            playback_id: None,
             disable_thinking: false,
             boundary_user_prompt: None,
         })

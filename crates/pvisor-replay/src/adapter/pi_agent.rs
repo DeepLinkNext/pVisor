@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
-use super::{RunContext, check_boundary, prepared_outcome, run_sdk_bridge};
+use super::{ReplayContext, check_boundary, prepared_outcome, run_sdk_bridge};
 use crate::api::{AgentKind, PlaybackRequest, ReplayMode};
 use crate::api::{ReplayError, ReplayErrorKind};
 use crate::error::ResultExt;
@@ -14,7 +14,7 @@ const SUPPORTED_TOOLS: &[&str] = &["read", "bash", "edit", "write"];
 
 pub(super) fn execute(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
     let events = plan.native.as_array().ok_or_else(|| {
@@ -377,7 +377,7 @@ mod tests {
             max_steps: None,
             mode: ReplayMode::ReplayOnly,
             allow_stale_observations: false,
-            run_id: Some("pi-boundary".into()),
+            playback_id: Some("pi-boundary".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         }
@@ -426,7 +426,7 @@ mod tests {
         corrupt(&mut plan);
         let mut journal = Journal::open(&request.state_dir).unwrap();
         let before = fs::read(&journal.path).unwrap();
-        let context = RunContext {
+        let context = ReplayContext {
             request: &request,
             state_dir: &request.state_dir,
             output_dir: &request.output_dir,

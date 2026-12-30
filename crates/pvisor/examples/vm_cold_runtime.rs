@@ -1,8 +1,8 @@
 //! B-COLD-RUNTIME-ENG: fresh live VM, local cold store, no snapshots/offload.
 use anyhow::{Context, ensure};
 use clap::{Parser, ValueEnum};
-use pvisor::{OverlayHint, PVisor, RunHandle, VmExecutor, VmSettings};
-use pvisor_core::{RunInvocation, RunSpec, StdioMode};
+use pvisor::{ExecutionHandle, OverlayHint, PVisor, VmExecutor, VmSettings};
+use pvisor_core::{Invocation, SessionSpec, StdioMode};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -168,15 +168,16 @@ while True:
 struct Worker {
     id: usize,
     upper: PathBuf,
-    handle: Option<RunHandle>,
-    waiter: Option<tokio::task::JoinHandle<Result<pvisor_core::RunResult, pvisor::PVisorError>>>,
+    handle: Option<ExecutionHandle>,
+    waiter:
+        Option<tokio::task::JoinHandle<Result<pvisor_core::ExecutionResult, pvisor::PVisorError>>>,
     cancellation: tokio_util::sync::CancellationToken,
     startup_heartbeat: u64,
     heartbeat: u64,
     reaped: bool,
 }
 impl Worker {
-    fn handle(&self) -> anyhow::Result<&RunHandle> {
+    fn handle(&self) -> anyhow::Result<&ExecutionHandle> {
         self.handle.as_ref().context("worker already reaping")
     }
     fn alive(&self) -> bool {
@@ -270,7 +271,7 @@ impl Worker {
         &mut self,
         root: &Path,
         report: &mut Value,
-    ) -> anyhow::Result<pvisor_core::RunResult> {
+    ) -> anyhow::Result<pvisor_core::ExecutionResult> {
         self.begin_wait();
         // Keep the JoinHandle in Worker if this caller's deadline expires.
         let waited = self.waiter.as_mut().context("already reaped")?.await;
@@ -292,10 +293,10 @@ impl Worker {
         Ok(result)
     }
 }
-fn spec(a: &Args, workspace: &Path, id: usize) -> RunSpec {
-    let mut s = RunSpec::process("memory-scale", "integrity", "/usr/bin/python3");
+fn spec(a: &Args, workspace: &Path, id: usize) -> SessionSpec {
+    let mut s = SessionSpec::process("memory-scale", "integrity", "/usr/bin/python3");
     s.runtime.timeout_ms = Some(165_000);
-    let RunInvocation::Process(p) = &mut s.invocation;
+    let Invocation::Process(p) = &mut s.invocation;
     p.args = vec![
         "-c".into(),
         GUEST.into(),
@@ -378,7 +379,7 @@ async fn start(a: &Args, root: &Path, workspace: &Path, id: usize) -> anyhow::Re
         .storage(storage)
         .overlay(overlay)
         .build();
-    let handle = runtime.run(spec(a, workspace, id)).await?;
+    let handle = runtime.start_session(spec(a, workspace, id)).await?;
     let cancellation = handle.execution().cancellation();
     Ok(Worker {
         id,
@@ -614,7 +615,7 @@ async fn experiment(
     check(report, "exit", ack);
     let result = workers[0].reap(root, report).await?;
     ensure!(
-        result.state == pvisor_core::RunState::Completed && result.exit_code == Some(0),
+        result.state == pvisor_core::ExecutionState::Completed && result.exit_code == Some(0),
         "guest exit failure: {result:?}"
     );
     Ok(())

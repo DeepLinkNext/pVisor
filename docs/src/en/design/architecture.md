@@ -26,9 +26,9 @@ For the overall diagram and an end-to-end task walkthrough see [Design and inter
 | `pvisor-vm` | VMs, devices, freezing, snapshots and RAM mappings; uniform api and private platform implementations |
 | `pvisor-replay` | Agent trajectory replay mechanisms; consumes Core/Journal contracts, with frontends in CLI |
 
-The [daemon](daemon/index.md) VM-only `NativeRuntime` starts execution through durable `SessionService` in independent supervisors and reuses in-process `Execution` for controls on the same live Execution. It retains RunHandles and VMs across API restart; the daemon separately owns SDK authentication, admission and confirmed cleanup. Native Session stage/apply, checkpoint/fork and Gateway interfaces keep separate ownership and are not automatically exposed through runtime reuse.
+The [daemon](daemon/index.md) VM-only `NativeRuntime` starts execution through `PVisor::start_session` in independent supervisors and reuses in-process `Execution` for controls on the same live Execution. It retains Execution handles and VMs across API restart; the daemon separately owns SDK authentication, admission and confirmed cleanup. Native Session stage/apply, checkpoint/fork and Gateway interfaces keep separate ownership and are not automatically exposed through runtime reuse.
 
-Core neither owns the execution loop nor starts processes or opens control sockets. pvisor implements AgentCtl clients/servers; embedding callers supply Core approval channels. Drivers implement file, network and isolation boundaries. The default core does not depend on Gateway or replay; the `gateway` feature enables capture.
+Core defines Session lifecycle rules and control messages. The runtime owns admission and host sockets. Embedding callers supply approval channels. Drivers enforce file, network and isolation policies. The `gateway` feature enables capture.
 
 ## Technical layers and resource ownership {#technical-layers}
 
@@ -65,7 +65,7 @@ Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `pvisor-overla
 | Crate | Current public boundary | Implementation and resource ownership |
 | --- | --- | --- |
 | `pvisor-vm` | `pvisor_vm::api`; trait-based use of `VmBuilder` and `VmmHandle` | Private backend, VMM, devices, RAM and platform dispatch |
-| `pvisor-overlayfs` | `pvisor_overlayfs::api`; configuration, mount, session and metrics contracts | Private `fs`, `mount` and `observation`; owns neither apply nor Run lifecycle |
+| `pvisor-overlayfs` | `pvisor_overlayfs::api`; configuration, mount, session and metrics contracts | Private `fs`, `mount` and `observation`; owns neither apply nor Session lifecycle |
 | `pvisor-journal` | `pvisor_journal::api`; `JournalStore`, `TraceProducer`, `DurableFiles` | Private `journal`, `trace`, `persistence`; Core owns Event/Receipt |
 | `pvisor-guest` | `pvisor_guest::api`; pure validation, frame I/O, signal parsing and exit encoding | Private command construction and Linux supervisor; message decoding grants no authority |
 | `pvisor-core` | Domain modules and root re-exports | Shared identities, protocols, pure validation and policy definitions; no execution resources |
@@ -82,14 +82,12 @@ Import contracts from the owning crate. An `api` module declares public data and
 
 Stored formats and control envelopes have explicit ownership bindings. See the [record matrix](records-and-versions.md).
 
-## Host and Guest AgentCtl {#host-agentctl}
+## Session control {#session-control}
 
-Host AgentCtl is the authority path for built-in Session CLI operations. Guest
-AgentCtl is the per-Execution cooperation path for workload `Hello`/`Sync`, client
-state, directives and checkpoint quiescence. They have separate schemas,
-credentials and endpoints: a guest cooperation token never authorizes host Session,
-VM, staged-file or daemon-supervisor controls. The Bundle's `agentctl` snapshot
-still describes Guest cooperation, not a Host authorization receipt.
+Live CLI requests go to the Session owner. The owner authenticates the caller,
+checks the selected Session and Execution, and dispatches to the live Execution.
+The workload receives no control credentials. Workspace snapshots require a
+stopped stage. Native VM capture uses a separate execution checkpoint.
 
 ### Session owner and request ownership {#host-session-service}
 
@@ -130,7 +128,7 @@ Mutable for missing or rebound declarations; freshness is not guaranteed.
 Each Execution has one host instance listener. Local calls select its owner by exact
 Session/Execution and stage identity without connecting to that listener. The Execution
 task owns registration; its teardown removes discovery even if callers retain
-owner references. Guest AgentCtl retains its separate trust boundary.
+owner references.
 
 | Path | Implementation and ownership |
 | --- | --- |
@@ -140,11 +138,11 @@ owner references. Guest AgentCtl retains its separate trust boundary.
 
 ### Wire contract {#host-wire}
 
-The instance contract is named `pvisor-instance-control-3`. Core's version-2 Host
+The instance contract is named `pvisor-instance-control-4`. Core's version-3 Host
 envelopes carry correlation, exact Session/Execution targets and typed results/errors.
 `runtime/host_transport.rs` retains newline JSON framing with a 1 MiB frame limit.
 The owner admits at most eight connections and uses existing operation locks for
-mutations. The public socket receives no terminal descriptors or guest tokens.
+mutations. The public socket receives no terminal descriptors.
 Internal CLI DTOs bootstrap only the self-executed owner.
 
 The CLI locates live owners through the recorded socket identity. See the
@@ -169,7 +167,7 @@ Transport/process tests do not establish guest correctness or real-VM terminal c
 
 ## A production execution path
 
-The runtime resolves RunSpec, effective policy and executor capabilities before preparing filesystem, network and execution attachments. It calls `RunExecutor::execute` only after required launch facts commit successfully. Preparation may already have created directories or sockets, so a commit failure still requires resource cleanup.
+The runtime resolves SessionSpec, effective policy and executor capabilities before preparing filesystem, network and execution attachments. It calls `Executor::execute` only after required launch facts commit successfully. Preparation may already have created directories or sockets, so a commit failure still requires resource cleanup.
 
 The executor returns `ExecutorOutput`; the Session continues with cleanup, observation checks and result storage.
 
@@ -177,7 +175,7 @@ For example, when a request allows networking but workspace policy denies it, ad
 
 Source entry points: `pvisor/src/runtime/run.rs::resolve_run`, `pvisor/src/execution_context.rs` and `pvisor/src/runtime/session_service/managed.rs`.
 
-`RunSpec` is execution configuration supplied by the caller; `Operation` is the structured operation description. The only current production operation is `run.execute`, with program, arguments and working directory. Executors consume the effective RunSpec and prepared driver attachments. `PVisor::resolve_operation` uses the same admission path for pre-launch review; it cannot replace execution or evidence that controls were installed.
+`SessionSpec` supplies the task inputs. `PVisor::resolve_operation` lets callers inspect admission before launch. The resulting `session.execute` Operation records the program, arguments, working directory and placement. Driver observations report which controls actually took effect.
 
 Admission preserves snapshots of requested and effective operations. Actual policy changes are recorded as Rewritten; selected VM/Overlay placement as Placed. Interception happens at driver boundaries: file operations enter OverlayFS/OverlayCore and traffic enters OverlayNet. They share policy definitions, but individual file and network operations are not currently promoted to separate public Operations.
 
@@ -185,11 +183,11 @@ For example, the network driver narrows requested Ambient capability to Deny. Re
 
 ## One lifecycle owner
 
-Each current `PVisor::run` creates one Execution managed through pvisor's `ExecutionContext`. See [Execution model](execution-model.md) for Session, Run and Execution identities.
+`PVisor::session` and `SessionService::prepare_managed` construct an admitted Session. Calling `start` on it assigns the Execution ID and binds control before driver preparation. See the [execution model](execution-model.md).
 
-ExecutionContext owns driver preparation, the Guest AgentCtl server, cancellation/timeouts, cleanup, observation checks, Bundle storage and terminal publication. Executors return `ExecutorOutput`; they neither assign Session/Execution identities nor publish terminal state. `RunHandle` retains completion, checkpoints and event subscriptions; `RunHandle::execution()` supplies the shared Execution owner for status, cancellation and controls. Requesting cancellation does not mean execution has stopped.
+`ExecutionContext` coordinates drivers, cancellation, timeouts, cleanup, observations and terminal publication. Executors return `ExecutorOutput`. Callers can wait on `ExecutionHandle` or subscribe to events. `ExecutionHandle::execution()` supplies status and live controls. Cancellation only requests termination.
 
-Process/VM executors clean up their managed process groups; containers use the runtime termination interface. See [Isolation design](isolation.md) for descendants outside the group and platform gaps. Guest AgentCtl provides workload cooperation and checkpoint quiescence, not mandatory enforcement; Host AgentCtl is the separate host-authority path described above.
+Process and VM executors clean up their managed process groups. Containers use the runtime termination interface. See [isolation design](isolation.md) for descendants outside the group and platform gaps.
 
 ## Event is the observation interface
 
@@ -211,6 +209,6 @@ Core shares file/network policy evaluation. User, workspace, session and executo
 | Event Journal/Trace | Which facts were published and how are they related? |
 | Overlay diff/preimages | Which changes await review and what original state must apply check? |
 
-A durable Execution's completion receipt binds its result and Bundle. Run and execution Session records retain state projections; Events supply fact observations. [Execution completion](execution-model.md#execution-completion) owns commit ordering and reconciliation when a receipt is absent. Reconstructing external state also requires the corresponding inputs and execution mechanisms. [Replay design](replay.md) owns native agent trajectory recovery scope.
+A durable Execution's completion receipt binds its result and Bundle. Execution and Session records retain state projections; Events supply fact observations. [Execution completion](execution-model.md#execution-completion) owns commit ordering and reconciliation when a receipt is absent. Reconstructing external state also requires the corresponding inputs and execution mechanisms. [Replay design](replay.md) owns native agent trajectory recovery scope.
 
 Review staged files before applying them. OverlayCore validates targets, persists apply intent, updates files and recovers. A batch is not an atomic filesystem transaction. See [Capabilities and evidence](../concepts/capabilities-and-evidence.md) for `apply`/`drop`/checkpoint recovery and irreversible effects; see [Review and apply](../guides/review-apply.md) for the workflow.

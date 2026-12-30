@@ -21,7 +21,7 @@ None of the three implies another: enabling staging does not restrict reads, and
 | Platform | Filesystem controls | Network boundary | Stage mounting |
 | --- | --- | --- | --- |
 | Linux | rootless launcher: user/mount/PID namespaces, a projected root, `chroot`, and a kernel-negotiated Landlock | `--overlaynet-deny-all` creates a private network namespace | FUSE |
-| macOS | Seatbelt write restrictions | `--overlaynet-deny-all` blocks non-loopback IPs and the host's ambient Unix sockets with Seatbelt, keeping loopback proxies, AgentCtl, and Run-private IPC | Unsupported |
+| macOS | Seatbelt write restrictions | `--overlaynet-deny-all` blocks non-loopback IPs and the host's ambient Unix sockets with Seatbelt, keeping loopback proxies and Session-private IPC | Unsupported |
 
 Where to run a staged workload:
 

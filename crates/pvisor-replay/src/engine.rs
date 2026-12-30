@@ -5,7 +5,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::adapter::{LaunchSpec, RunContext, build_plan, resolve_launch_spec, run};
+use crate::adapter::{LaunchSpec, ReplayContext, build_plan, resolve_launch_spec, run};
 use crate::api::{
     AgentKind, AgentResult, AgentStatus, Artifact, ExecutionReport, PlaybackRequest,
     RESULT_SCHEMA_VERSION, ReplayFailure, ReplayMode, ReplayPhase, ReplayQuality, ReplayResult,
@@ -21,7 +21,7 @@ use crate::model::{
 
 fn execute_with_run_id(
     mut request: PlaybackRequest,
-    run_id: String,
+    playback_id: String,
 ) -> Result<ExecutionReport, ReplayError> {
     validate(&request)?;
     request.workspace = canonicalize(&request.workspace, ReplayErrorKind::Workspace, "workspace")?;
@@ -32,8 +32,8 @@ fn execute_with_run_id(
     )?;
     let state_root = absolute_or_current(&request.state_dir)?;
     let output_root = absolute_or_current(&request.output_dir)?;
-    let state_dir = state_root.join(&run_id);
-    let output_dir = output_root.join(&run_id);
+    let state_dir = state_root.join(&playback_id);
+    let output_dir = output_root.join(&playback_id);
     let plan = build_plan(&request)?;
     validate_step_budget(request.mode, request.max_steps, plan.prefix_model_turns)?;
     let launch = resolve_launch_spec(&request)?;
@@ -74,7 +74,7 @@ fn execute_with_run_id(
     match execute_allocated(
         &request,
         ExecutionPaths {
-            run_id: &run_id,
+            playback_id: &playback_id,
             state_dir: &state_dir,
             output_dir: &output_dir,
         },
@@ -89,7 +89,7 @@ fn execute_with_run_id(
         Err(error) => finalize_failure(
             &request,
             ExecutionPaths {
-                run_id: &run_id,
+                playback_id: &playback_id,
                 state_dir: &state_dir,
                 output_dir: &output_dir,
             },
@@ -102,7 +102,7 @@ fn execute_with_run_id(
 }
 
 struct ExecutionPaths<'a> {
-    run_id: &'a str,
+    playback_id: &'a str,
     state_dir: &'a Path,
     output_dir: &'a Path,
 }
@@ -115,14 +115,14 @@ fn execute_allocated(
     journal: &mut Journal,
 ) -> Result<ReplayResult, ReplayError> {
     let ExecutionPaths {
-        run_id,
+        playback_id,
         state_dir,
         output_dir,
     } = paths;
     journal.append(
         "run_started",
         [
-            ("run_id".into(), json!(run_id)),
+            ("run_id".into(), json!(playback_id)),
             ("agent".into(), json!(request.agent.as_str())),
             ("source_sha256".into(), json!(plan.source_sha256)),
             ("after_step".into(), json!(plan.after_step)),
@@ -152,9 +152,9 @@ fn execute_allocated(
     let session_id = request
         .session_id
         .clone()
-        .unwrap_or_else(|| run_id.to_owned());
+        .unwrap_or_else(|| playback_id.to_owned());
     let nonce = format!("__PVISOR_NATIVE_REPLAY_{}__", uuid::Uuid::new_v4().simple());
-    let context = RunContext {
+    let context = ReplayContext {
         request,
         state_dir,
         output_dir,
@@ -199,7 +199,7 @@ fn execute_allocated(
         phase: phase_for_mode(request.mode),
         quality: quality_for_outcome(&outcome),
         agent_status: agent_status_for_outcome(request.mode, &outcome),
-        run_id: run_id.to_owned(),
+        playback_id: playback_id.to_owned(),
         agent: agent_result(request, launch),
         after_step: plan.after_step,
         replayed_tool_calls: outcome.observations.len(),
@@ -225,7 +225,7 @@ fn finalize_failure(
     error: ReplayError,
 ) -> Result<ExecutionReport, ReplayError> {
     let ExecutionPaths {
-        run_id,
+        playback_id,
         state_dir,
         output_dir,
     } = paths;
@@ -258,7 +258,7 @@ fn finalize_failure(
         request,
         launch,
         plan,
-        run_id.to_owned(),
+        playback_id.to_owned(),
         state_dir.to_path_buf(),
         output_dir.to_path_buf(),
         &error,
@@ -324,7 +324,7 @@ fn failure_result(
     request: &PlaybackRequest,
     launch: Option<&LaunchSpec>,
     plan: &ReplayPlan,
-    run_id: String,
+    playback_id: String,
     state_dir: std::path::PathBuf,
     output_dir: std::path::PathBuf,
     error: &ReplayError,
@@ -349,7 +349,7 @@ fn failure_result(
         } else {
             AgentStatus::NotStarted
         },
-        run_id,
+        playback_id,
         agent: agent_result(request, launch),
         after_step: plan.after_step,
         replayed_tool_calls: completed_tool_calls(&state_dir.join("replay-events.jsonl")),
@@ -429,9 +429,9 @@ fn validate(request: &PlaybackRequest) -> Result<(), ReplayError> {
             request.trajectory.display()
         )));
     }
-    if let Some(run_id) = &request.run_id
-        && (run_id.is_empty()
-            || !run_id.chars().all(|character| {
+    if let Some(playback_id) = &request.playback_id
+        && (playback_id.is_empty()
+            || !playback_id.chars().all(|character| {
                 character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
             }))
     {
@@ -508,13 +508,13 @@ fn absolute_or_current(path: &Path) -> Result<std::path::PathBuf, ReplayError> {
     }
 }
 
-fn location_hint(path: &Path, run_id: &str) -> std::path::PathBuf {
+fn location_hint(path: &Path, playback_id: &str) -> std::path::PathBuf {
     if path.is_absolute() {
-        path.join(run_id)
+        path.join(playback_id)
     } else {
         std::env::current_dir()
-            .map(|cwd| cwd.join(path).join(run_id))
-            .unwrap_or_else(|_| path.join(run_id))
+            .map(|cwd| cwd.join(path).join(playback_id))
+            .unwrap_or_else(|_| path.join(playback_id))
     }
 }
 
@@ -791,14 +791,14 @@ fn artifact(role: &str, format: &str, path: std::path::PathBuf) -> Artifact {
 }
 
 pub(crate) fn execute(request: PlaybackRequest) -> Result<ExecutionReport, ReplayError> {
-    let run_id = request
-        .run_id
+    let playback_id = request
+        .playback_id
         .clone()
         .unwrap_or_else(|| format!("replay-{}", uuid::Uuid::new_v4().simple()));
-    let state_dir = location_hint(&request.state_dir, &run_id);
-    let output_dir = location_hint(&request.output_dir, &run_id);
-    execute_with_run_id(request, run_id.clone())
-        .map_err(|error| error.with_default_locations(run_id, state_dir, output_dir))
+    let state_dir = location_hint(&request.state_dir, &playback_id);
+    let output_dir = location_hint(&request.output_dir, &playback_id);
+    execute_with_run_id(request, playback_id.clone())
+        .map_err(|error| error.with_default_locations(playback_id, state_dir, output_dir))
 }
 
 #[cfg(test)]
@@ -845,19 +845,19 @@ mod tests {
             max_steps: None,
             mode: ReplayMode::PrepareOnly,
             allow_stale_observations: false,
-            run_id: Some("replay-1".into()),
+            playback_id: Some("replay-1".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         };
 
         let error = PlaybackRequest::execute(request).unwrap_err();
         let locations = error.locations.as_ref().unwrap();
-        let (run_id, state_dir, output_dir) = (
-            locations.run_id.as_str(),
+        let (playback_id, state_dir, output_dir) = (
+            locations.playback_id.as_str(),
             locations.state_dir.as_path(),
             locations.output_dir.as_path(),
         );
-        assert_eq!(run_id, "replay-1");
+        assert_eq!(playback_id, "replay-1");
         assert_eq!(state_dir, Path::new("/state/replay-1"));
         assert_eq!(output_dir, Path::new("/output/replay-1"));
     }
@@ -879,7 +879,7 @@ mod tests {
             max_steps: None,
             mode: ReplayMode::ReplayAndContinue,
             allow_stale_observations: false,
-            run_id: Some("prompt-validation".into()),
+            playback_id: Some("prompt-validation".into()),
             disable_thinking: false,
             boundary_user_prompt: Some(" \n\t".into()),
         };
@@ -916,7 +916,7 @@ mod tests {
             max_steps: None,
             mode: ReplayMode::PrepareOnly,
             allow_stale_observations: false,
-            run_id: Some("reserved-run".into()),
+            playback_id: Some("reserved-run".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         };

@@ -3,7 +3,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::runtime::safe_relative;
-use super::{RunContext, check_boundary, prepared_outcome, run_sdk_bridge};
+use super::{ReplayContext, check_boundary, prepared_outcome, run_sdk_bridge};
 use crate::api::{AgentKind, PlaybackRequest, ReplayMode};
 use crate::api::{ReplayError, ReplayErrorKind};
 use crate::error::ResultExt;
@@ -13,7 +13,7 @@ use crate::model::{ReplayOutcome, ReplayPlan, ToolBatch, ToolCall};
 
 pub(super) fn execute(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
     run_swe(plan, context, journal)
@@ -177,7 +177,7 @@ fn resolve_swe_problem_asset(value: &mut Value, assets: Option<&Path>) -> Result
 
 fn run_swe(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
     if plan.after_step == 0 {
@@ -277,7 +277,7 @@ mod tests {
             max_steps: None,
             mode,
             allow_stale_observations: false,
-            run_id: Some("swe-boundary".into()),
+            playback_id: Some("swe-boundary".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         };
@@ -295,7 +295,7 @@ mod tests {
         corrupt(&mut plan);
         let mut journal = Journal::open(&request.state_dir).unwrap();
         let before = fs::read(&journal.path).unwrap();
-        let context = RunContext {
+        let context = ReplayContext {
             request: &request,
             state_dir: &request.state_dir,
             output_dir: &request.output_dir,

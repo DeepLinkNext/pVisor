@@ -6,11 +6,11 @@ use crate::subagent_link::{SubagentRegistry, enrich_record, main_route_for_backf
 use super::super::wire::headers_to_header_map;
 
 /// Run-level subagent spawn links for one proxy instance.
-pub(crate) struct RunActor {
+pub(crate) struct SessionActor {
     registry: SubagentRegistry,
 }
 
-impl RunActor {
+impl SessionActor {
     pub fn new() -> Self {
         Self {
             registry: SubagentRegistry::default(),
@@ -44,7 +44,7 @@ impl RunActor {
     }
 }
 
-impl Default for RunActor {
+impl Default for SessionActor {
     fn default() -> Self {
         Self::new()
     }

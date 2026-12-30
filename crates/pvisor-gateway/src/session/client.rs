@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::injection::host_identity::machine_fingerprint_for_client;
 use crate::injection::peer::resolve_peer_client;
-use crate::runtime::run_env::{read_run_child_info, read_run_session};
+use crate::runtime::session_env::{read_root_session, read_session_child_info};
 
-use super::storage::{CaptureRoute, trajectory_run_dir};
+use super::storage::{CaptureRoute, trajectory_session_dir};
 
 /// Sidecar metadata for `capture serve` (no `run_session`). `capture run` uses `run_child.yaml` + markdown frontmatter instead.
 pub const SESSION_CLIENT_META_FILENAME: &str = "session-meta.yaml";
@@ -79,48 +79,43 @@ pub fn write_session_client_meta(path: &Path, meta: &SessionClientMeta) -> Resul
     fs::write(path, yaml).with_context(|| format!("write {}", path.display()))
 }
 
-/// Client metadata for markdown frontmatter on a capture run directory.
-pub fn resolve_client_meta_for_run_dir(
+/// Prefer the Session sidecar, then the active capture child snapshot.
+pub fn resolve_client_meta_for_session_dir(
     storage: &Path,
-    run_dir: &Path,
+    session_dir: &Path,
 ) -> Option<SessionClientMeta> {
-    if let Ok(Some(m)) = load_session_client_meta(&session_client_meta_path_in_dir(run_dir)) {
+    if let Ok(Some(m)) = load_session_client_meta(&session_client_meta_path_in_dir(session_dir)) {
         let peer = peer_for_finalize(&m);
         return Some(finalize_client_meta(m, peer));
     }
-    let run_id = run_dir.file_name()?.to_str()?;
+    let root_session_id = session_dir.file_name()?.to_str()?;
     let route = CaptureRoute {
-        root_session: Some(run_id.to_string()),
-        session_id: run_id.to_string(),
-        storage_session_id: run_id.to_string(),
+        root_session: Some(root_session_id.to_string()),
+        session_id: root_session_id.to_string(),
+        storage_session_id: root_session_id.to_string(),
         subagent_id: None,
     };
-    client_meta_from_run_child(storage, &route).map(|m| {
+    client_meta_from_session_child(storage, &route).map(|m| {
         let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         finalize_client_meta(m, peer)
     })
 }
 
-/// Client metadata for markdown frontmatter: sidecar file, else `capture run` child snapshot.
-pub fn resolve_client_meta_for_session_dir(
-    storage: &Path,
-    session_dir: &Path,
-) -> Option<SessionClientMeta> {
-    resolve_client_meta_for_run_dir(storage, session_dir)
-}
-
-fn is_capture_run_active(storage: &Path, route: &CaptureRoute) -> bool {
-    read_run_session(storage)
+fn is_capture_active(storage: &Path, route: &CaptureRoute) -> bool {
+    read_root_session(storage)
         .as_deref()
         .zip(route.root_session.as_deref())
         .is_some_and(|(a, b)| a == b)
 }
 
-fn client_meta_from_run_child(storage: &Path, route: &CaptureRoute) -> Option<SessionClientMeta> {
-    if !is_capture_run_active(storage, route) {
+fn client_meta_from_session_child(
+    storage: &Path,
+    route: &CaptureRoute,
+) -> Option<SessionClientMeta> {
+    if !is_capture_active(storage, route) {
         return None;
     }
-    let run_child = read_run_child_info(storage)?;
+    let run_child = read_session_child_info(storage)?;
     Some(SessionClientMeta {
         peer: String::new(),
         peer_port: 0,
@@ -131,7 +126,7 @@ fn client_meta_from_run_child(storage: &Path, route: &CaptureRoute) -> Option<Se
 }
 
 fn should_persist_session_meta_file(storage: &Path, route: &CaptureRoute) -> bool {
-    !is_capture_run_active(storage, route)
+    !is_capture_active(storage, route)
 }
 
 /// Records client metadata once per session (best-effort; ignores lookup failures).
@@ -202,13 +197,13 @@ impl SessionClientRegistry {
         route: &CaptureRoute,
         peer: SocketAddr,
     ) -> Option<SessionClientMeta> {
-        let session_dir = trajectory_run_dir(storage, agent_id, route);
+        let session_dir = trajectory_session_dir(storage, agent_id, route);
         let path = session_client_meta_path_in_dir(&session_dir);
         if should_persist_session_meta_file(storage, route) {
             if let Ok(Some(existing)) = load_session_client_meta(&path) {
                 return Some(finalize_client_meta(existing, peer));
             }
-        } else if let Some(m) = client_meta_from_run_child(storage, route) {
+        } else if let Some(m) = client_meta_from_session_child(storage, route) {
             return Some(finalize_client_meta(
                 SessionClientMeta {
                     peer: peer.to_string(),
@@ -229,7 +224,7 @@ impl SessionClientRegistry {
                         .flatten()
                         .map(|m| finalize_client_meta(m, peer));
                 }
-                return client_meta_from_run_child(storage, route).map(|m| {
+                return client_meta_from_session_child(storage, route).map(|m| {
                     finalize_client_meta(
                         SessionClientMeta {
                             peer: peer.to_string(),
@@ -242,8 +237,8 @@ impl SessionClientRegistry {
             }
         }
 
-        let mut meta = if is_capture_run_active(storage, route) {
-            read_run_child_info(storage).map(|run_child| SessionClientMeta {
+        let mut meta = if is_capture_active(storage, route) {
+            read_session_child_info(storage).map(|run_child| SessionClientMeta {
                 peer: peer.to_string(),
                 peer_port: peer.port(),
                 pid: run_child.pid,
@@ -378,7 +373,7 @@ mod tests {
         let storage = dir.path();
         std::fs::create_dir_all(storage.join(".capture")).unwrap();
         std::fs::write(storage.join(".capture/run_session"), "sess-a").unwrap();
-        crate::runtime::run_env::write_run_child_info(
+        crate::runtime::session_env::write_session_child_info(
             storage,
             4242,
             &["claude".into(), "--model".into()],
@@ -407,12 +402,12 @@ mod tests {
     }
 
     #[test]
-    fn resolve_client_meta_from_run_child() {
+    fn resolve_client_meta_from_session_child() {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path();
         std::fs::create_dir_all(storage.join(".capture")).unwrap();
         std::fs::write(storage.join(".capture/run_session"), "sess-b").unwrap();
-        crate::runtime::run_env::write_run_child_info(
+        crate::runtime::session_env::write_session_child_info(
             storage,
             99,
             &["python3".into(), "agent.py".into()],

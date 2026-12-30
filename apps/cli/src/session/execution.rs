@@ -1,17 +1,17 @@
 //! Shared runtime wiring, owner notifications and cancellation for managed Sessions.
 use crate::host::owner;
-use pvisor::{OverlayHint, PVisor, PVisorConfig, RunConfig};
-use pvisor_core::RunState;
+use pvisor::{OverlayHint, PVisor, PVisorConfig, SessionConfig};
+use pvisor_core::ExecutionState;
 use std::path::Path;
 
 pub(super) fn builder(
-    config: &RunConfig,
+    config: &SessionConfig,
     storage: &Path,
     overlay: OverlayHint,
     agent_defaults: bool,
 ) -> anyhow::Result<pvisor::PVisorBuilder> {
     #[allow(unused_mut)]
-    let mut drivers = PVisorConfig::from_run_config(config, storage, overlay)?;
+    let mut drivers = PVisorConfig::from_session_config(config, storage, overlay)?;
     #[cfg(feature = "gateway")]
     if agent_defaults && let Some(gateway) = &mut drivers.gateway {
         gateway.client_args = Some(pvisor_gateway::injection::client_gateway_config_args);
@@ -28,14 +28,14 @@ pub(super) fn builder(
     Ok(builder)
 }
 
-pub(super) fn announce(handle: &pvisor::RunHandle) {
+pub(super) fn announce(handle: &pvisor::ExecutionHandle) {
     if let Some(owner) = owner::current() {
-        owner.observe_run(handle);
+        owner.observe_execution(handle);
     }
     if handle.execution().status().execution.executor.kind
         == pvisor_core::ExecutorKind::VirtualMachine
     {
-        let session = handle.run_id();
+        let session = handle.session_id();
         eprintln!(
             "VM controls: pvisor status {session}; pvisor suspend {session} --vm-pause; pvisor resume {session}"
         );
@@ -55,22 +55,22 @@ pub(crate) fn notify_executor_output(output: &pvisor::ExecutorOutput) {
     if output
         .failure
         .as_ref()
-        .is_some_and(|f| f.kind == pvisor_core::RunFailureKind::ProcessExit)
+        .is_some_and(|f| f.kind == pvisor_core::ExecutionFailureKind::ProcessExit)
         && let Some(signal) = output.executor_observations.termination_signal
         && [libc::SIGINT, libc::SIGTERM, libc::SIGHUP].contains(&signal)
     {
         owner.cancel(signal);
     }
-    if output.state == RunState::Cancelled {
+    if output.state == ExecutionState::Cancelled {
         owner.begin_cleanup();
     }
 }
 
 pub(super) async fn wait(
-    managed: pvisor::session_service::SessionRun,
-) -> anyhow::Result<pvisor_core::RunResult> {
+    managed: pvisor::session_service::RunningSession,
+) -> anyhow::Result<pvisor_core::ExecutionResult> {
     let result = managed.wait_with(wait_cli_run).await?;
-    if result.state == pvisor_core::RunState::Cancelled
+    if result.state == pvisor_core::ExecutionState::Cancelled
         && let Some(owner) = owner::current()
     {
         owner.cancel(libc::SIGTERM);
@@ -78,7 +78,9 @@ pub(super) async fn wait(
     Ok(result)
 }
 
-async fn wait_cli_run(handle: pvisor::RunHandle) -> anyhow::Result<pvisor_core::RunResult> {
+async fn wait_cli_run(
+    handle: pvisor::ExecutionHandle,
+) -> anyhow::Result<pvisor_core::ExecutionResult> {
     let cancellation = handle.execution().cancellation();
     let wait = handle.wait();
     tokio::pin!(wait);
@@ -124,8 +126,8 @@ async fn delegated_shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvisor::{OverlayNetMode, OverlayNetPolicy, RunExecutor};
-    use pvisor_core::RunSpec;
+    use pvisor::{Executor, OverlayNetMode, OverlayNetPolicy};
+    use pvisor_core::SessionSpec;
     use std::sync::Arc;
     #[test]
     fn runtime_builder_passes_resolved_network_and_proxy_to_executor_planning() {
@@ -134,12 +136,16 @@ mod tests {
         #[derive(Default)]
         struct RequestPlan(std::sync::Mutex<Vec<CapabilityEnforcementPlan>>);
         #[async_trait::async_trait]
-        impl RunExecutor for RequestPlan {
+        impl Executor for RequestPlan {
             fn descriptor(&self) -> pvisor_core::ExecutorPlan {
                 pvisor::ProcessExecutor::default().descriptor()
             }
-            fn capability_plan(&self, spec: &RunSpec, proxy: bool) -> CapabilityEnforcementPlan {
-                assert_eq!(spec.run_id.as_str(), "network-plan");
+            fn capability_plan(
+                &self,
+                spec: &SessionSpec,
+                proxy: bool,
+            ) -> CapabilityEnforcementPlan {
+                assert_eq!(spec.session_id.as_str(), "network-plan");
                 let mut plan = CapabilityEnforcementPlan::default();
                 if matches!(spec.capabilities.network, NetworkCapability::Deny) {
                     plan = plan.planned(CapabilityDimension::Network, "request-deny");
@@ -157,7 +163,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         for policy in [OverlayNetPolicy::Public, OverlayNetPolicy::Deny] {
             for proxy in [false, true] {
-                let mut config = RunConfig::default();
+                let mut config = SessionConfig::default();
                 config.overlaynet.mode = if proxy {
                     OverlayNetMode::Proxy
                 } else {
@@ -170,7 +176,7 @@ mod tests {
                     .executor(executor.clone())
                     .build();
                 visor
-                    .resolve_operation(RunSpec::process("network-plan", "test", "true"))
+                    .resolve_operation(SessionSpec::process("network-plan", "test", "true"))
                     .unwrap();
                 let mut expected = CapabilityEnforcementPlan::default();
                 if policy == OverlayNetPolicy::Deny {

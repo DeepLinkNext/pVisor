@@ -77,7 +77,7 @@ pub(crate) struct PressureBinding {
 #[serde(untagged)]
 pub(crate) enum PressureTarget {
     /// Existing Session/Execution HostVm protocol.
-    Session(pvisor_core::host_protocol::AgentCtlTarget),
+    Session(pvisor_core::host_protocol::SessionTarget),
     /// Ordinary `pvisor run --managed-memory` launch generation.
     Container(pvisor::docker::managed::Target),
 }

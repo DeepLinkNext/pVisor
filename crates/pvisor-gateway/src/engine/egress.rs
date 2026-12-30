@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use pvisor_journal::api::{Journal, JournalStore};
 use serde::{Deserialize, Serialize};
 
-use super::story::{RunId, Story, StoryId, TurnKind, TurnMachine};
+use super::story::{RootSessionId, Story, StoryId, TurnKind, TurnMachine};
 use crate::record::CaptureRecord;
 use crate::session::storage::CaptureRoute;
 
@@ -25,10 +25,10 @@ pub(crate) struct StorySnapshotsFile {
 fn rebuild_story_from_records(
     story_id: StoryId,
     agent_id: impl Into<String>,
-    run_id: Option<RunId>,
+    root_session_id: Option<RootSessionId>,
     records: &[CaptureRecord],
 ) -> Story {
-    TurnMachine::replay_records(story_id, agent_id, run_id, records).snapshot()
+    TurnMachine::replay_records(story_id, agent_id, root_session_id, records).snapshot()
 }
 
 /// Rebuild story for one session markdown stem from recorded events.
@@ -43,8 +43,8 @@ pub fn rebuild_session_story(
         .find_map(|r| r.agent_id.clone())
         .unwrap_or_else(|| "unknown".into());
     let story_id = StoryId::from_seq_key(route.seq_key());
-    let run_id = route.root_session.clone().map(RunId);
-    rebuild_story_from_records(story_id, agent_id, run_id, records)
+    let root_session_id = route.root_session.clone().map(RootSessionId);
+    rebuild_story_from_records(story_id, agent_id, root_session_id, records)
 }
 
 /// Visible call ids from the story read model.
@@ -234,7 +234,10 @@ mod tests {
         );
         let story = rebuild_session_story("agent-sub", "run-root", &[req]);
         assert_eq!(story.story_id.as_str(), "run-root|agent-sub");
-        assert_eq!(story.run_id.as_ref().map(|r| r.as_str()), Some("run-root"));
+        assert_eq!(
+            story.root_session_id.as_ref().map(|r| r.as_str()),
+            Some("run-root")
+        );
     }
 
     #[test]

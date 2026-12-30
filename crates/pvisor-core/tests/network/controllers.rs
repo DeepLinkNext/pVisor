@@ -53,7 +53,7 @@ fn resolved_controller_failures_do_not_leak_into_later_requests() {
     let blocked_alias: IpAddr = "198.18.0.2".parse().unwrap();
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     let legal = NetworkAccessRequest {
-        run_id: None,
+        session_id: None,
         execution_id: None,
         host: "service.example".into(),
         port: Some(443),

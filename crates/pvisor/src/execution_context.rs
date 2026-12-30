@@ -2,30 +2,28 @@
 pub(crate) mod lifecycle;
 
 use crate::executor::ExecutionAttachments;
-use crate::runtime::event::RunEventPublisher;
-use pvisor_core::{ExecutionId, RunSpec};
+use crate::runtime::event::ExecutionEventPublisher;
+use pvisor_core::{ExecutionId, SessionSpec};
 use std::sync::Arc;
 
 /// Executor-facing identity, policy, controls and resources for one Session execution.
 pub struct ExecutionContext {
     pub(crate) vm_inputs: crate::VmExecutionInputs,
-    pub(crate) spec: Arc<RunSpec>,
+    pub(crate) spec: Arc<SessionSpec>,
     pub(crate) created_at_unix_ms: u64,
     pub(crate) network_policy: pvisor_core::NetworkPolicy,
     pub(crate) execution_id: ExecutionId,
     pub(crate) vm_control: crate::executor::vm::control::VmControl,
     pub(crate) execution: crate::runtime::execution::Execution,
-    pub(crate) events: RunEventPublisher,
-    pub(crate) agentctl: crate::AgentCtlControl,
+    pub(crate) events: ExecutionEventPublisher,
     pub(crate) attachments: ExecutionAttachments,
     pub(crate) drivers: Option<crate::runtime::SessionDrivers>,
-    pub(crate) server: Option<crate::AgentCtlServer>,
-    pub(crate) output_observer: Option<crate::runtime::run::ExecutorOutputObserver>,
+    pub(crate) output_observer: Option<crate::runtime::admission::ExecutorOutputObserver>,
     pub(crate) foreground_logs: bool,
 }
 
 impl ExecutionContext {
-    pub fn spec(&self) -> &RunSpec {
+    pub fn spec(&self) -> &SessionSpec {
         &self.spec
     }
 
@@ -83,7 +81,7 @@ impl ExecutionContext {
         &self.execution
     }
 
-    pub(crate) fn events(&self) -> &RunEventPublisher {
+    pub(crate) fn events(&self) -> &ExecutionEventPublisher {
         &self.events
     }
 }

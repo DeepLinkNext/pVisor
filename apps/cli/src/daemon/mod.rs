@@ -770,29 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_image_subcommand_is_rejected_and_services_still_parse() {
-        for options in [
-            vec![],
-            vec!["--public", "--to", "s3://images/releases"],
-            vec!["--private"],
-            vec!["--pull"],
-            vec!["--from", "https://mirror.example/releases/revision"],
-            vec!["--from", &"b".repeat(59)],
-        ] {
-            let mut command = vec!["pvisor daemon", "image", "python"];
-            command.extend(options);
-            assert_eq!(
-                Args::try_parse_from(command).err().unwrap().kind(),
-                clap::error::ErrorKind::InvalidSubcommand,
-            );
-        }
-        assert_eq!(
-            Args::try_parse_from(["pvisor daemon", "image-manage", "--help"])
-                .err()
-                .unwrap()
-                .kind(),
-            clap::error::ErrorKind::InvalidSubcommand,
-        );
+    fn start_rejects_ipfs_and_validates_image_options_by_service() {
         for option in ["--ipfs", "--ipfs-repo"] {
             let error = Args::try_parse_from(["pvisor daemon", "start", "--cache-server", option])
                 .err()

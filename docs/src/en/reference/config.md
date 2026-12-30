@@ -6,7 +6,7 @@ Use the [CLI reference](cli.md) for command-line options and the [policy referen
 
 ## Configuration entry points available today
 
-`--config` reads TOML `RunConfig`; `--spec` reads resolved JSON `RunSpec`. They are different formats. Run files are explicit inputs; a project `run.toml` is not auto-loaded. Workspace `policy.toml` is automatic; see [policy fields](policy.md).
+`--config` reads TOML `SessionConfig`; `--spec` reads resolved JSON `SessionSpec`. They are different formats. Run files are explicit inputs; a project `run.toml` is not auto-loaded. Workspace `policy.toml` is automatic; see [policy fields](policy.md).
 
 This host task writes a staged result outside the project and captures stdio:
 
@@ -53,7 +53,7 @@ observe_vcpu_waits = true
 
 ## Daemon configuration {#daemon}
 
-`pvisor daemon start --sandbox-server` accepts command-line settings, not this native `RunConfig` TOML or resolved `RunSpec`. Set `OPEN_SANDBOX_API_KEY` to a protected secret of at least 32 bytes. See [daemon startup](../guides/daemon/index.md#install).
+`pvisor daemon start --sandbox-server` accepts command-line settings, not this native `SessionConfig` TOML or resolved `SessionSpec`. Set `OPEN_SANDBOX_API_KEY` to a protected secret of at least 32 bytes. See [daemon startup](../guides/daemon/index.md#install).
 
 | Option | Default / meaning |
 | --- | --- |
@@ -316,7 +316,7 @@ Field names and types are checked against the Rust serde structures during the d
 <!-- config-fields:start -->
 | TOML path / entry field | Rust type | Default | Purpose |
 | --- | --- | --- | --- |
-| `run` | `RunSettings` | `{}` | Command and process settings |
+| `run` | `TaskSettings` | `{}` | Command and process settings |
 | `container` | `ContainerSettings` | `{}` | OCI executor settings; used when selected |
 | `vm` | `VmSettings` | `{}` | VM executor settings |
 | `filesystem` | `FilesystemMode` | `"host"` | `host` or `sandbox`; access control independent of staging |
@@ -326,11 +326,11 @@ Field names and types are checked against the Rust serde structures during the d
 | `record` | `RecordSettings` | `{}` | Trace Event journal destination |
 | `policies` | `pvisor_core::SessionPolicies` | `{}` | Additional session, workspace and user restrictions |
 | `run.agent` | `String` | `"agent"` | `--name`; CLI derives command name when left at default |
-| `run.executor` | `RunExecutorKind` | `"host"` | `--executor`: host, container, vm |
-| `run.profile` | `pvisor_core::RunProfile` | `"default"` | `default` or `safe`; safe requests sandbox admission and the CLI safe preset, without implying non-bypassable selective proxy networking |
+| `run.executor` | `TaskExecutorKind` | `"host"` | `--executor`: host, container, vm |
+| `run.profile` | `pvisor_core::ExecutionProfile` | `"default"` | `default` or `safe`; safe requests sandbox admission and the CLI safe preset, without implying non-bypassable selective proxy networking |
 | `run.timeout_ms` | `Option<u64>` | `unset` | Wall time in ms; `--timeout 30s` |
-| `run.stdio` | `RunStdio` | `"inherit"` | inherit or capture; `--stdio` |
-| `run.policy` | `RunPolicy` | `"observe"` | observe or enforce; `--strict` selects enforce |
+| `run.stdio` | `TaskStdio` | `"inherit"` | inherit or capture; `--stdio` |
+| `run.policy` | `TaskPolicy` | `"observe"` | observe or enforce; `--strict` selects enforce |
 | `run.inherit_env` | `bool` | `true` | Raw TOML/SDK default; fresh CLI launches set false for all commands |
 | `run.pass_env` | `Vec<String>` | `[]` | Environment names; `--pass-env KEY` replaces the list |
 | `run.filesystem` | `Vec<FilesystemCapability>` | `[]` | Host capabilities outside the workspace; entry fields below |

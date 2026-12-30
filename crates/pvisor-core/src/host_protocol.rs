@@ -1,43 +1,43 @@
-//! Host-authority AgentCtl envelopes. These do not extend cooperative guest authority.
+//! Versioned Session control envelopes for the host owner.
 //! Transport and authentication remain endpoint responsibilities.
 use serde::{Deserialize, Serialize};
 
-pub const AGENTCTL_HOST_VERSION: u32 = 2;
-pub const AGENTCTL_HOST_MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const SESSION_CONTROL_VERSION: u32 = 3;
+pub const SESSION_CONTROL_MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Byte bound for correlation and target identities, independent of frame size.
-pub const AGENTCTL_HOST_MAX_ID_BYTES: usize = 256;
+pub const SESSION_CONTROL_MAX_ID_BYTES: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentCtlHostRequest<C> {
+pub struct SessionControlRequest<C> {
     pub version: u32,
     pub request_id: String,
-    pub target: Option<AgentCtlTarget>,
+    pub target: Option<SessionTarget>,
     pub command: C,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentCtlTarget {
+pub struct SessionTarget {
     pub session_id: String,
     pub execution_id: Option<String>,
     pub generation: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentCtlHostResponse<R> {
+pub struct SessionControlResponse<R> {
     pub version: u32,
     pub request_id: String,
-    pub result: Result<R, AgentCtlHostError>,
+    pub result: Result<R, SessionControlError>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct AgentCtlHostError {
-    pub code: AgentCtlHostErrorCode,
+pub struct SessionControlError {
+    pub code: SessionControlErrorCode,
     pub message: String,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AgentCtlHostErrorCode {
+pub enum SessionControlErrorCode {
     InvalidRequest,
     Unauthorized,
     VersionMismatch,
@@ -46,44 +46,44 @@ pub enum AgentCtlHostErrorCode {
     Internal,
     Unavailable,
 }
-impl AgentCtlHostError {
-    pub fn new(code: AgentCtlHostErrorCode, message: impl Into<String>) -> Self {
+impl SessionControlError {
+    pub fn new(code: SessionControlErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
         }
     }
 }
-impl std::fmt::Display for AgentCtlHostError {
+impl std::fmt::Display for SessionControlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
 }
-impl std::error::Error for AgentCtlHostError {}
+impl std::error::Error for SessionControlError {}
 
-fn validate_identity(value: &str) -> Result<(), AgentCtlHostError> {
+fn validate_identity(value: &str) -> Result<(), SessionControlError> {
     if value.is_empty()
-        || value.len() > AGENTCTL_HOST_MAX_ID_BYTES
+        || value.len() > SESSION_CONTROL_MAX_ID_BYTES
         || value.chars().any(char::is_control)
     {
-        return Err(AgentCtlHostError::new(
-            AgentCtlHostErrorCode::InvalidRequest,
+        return Err(SessionControlError::new(
+            SessionControlErrorCode::InvalidRequest,
             "invalid host identity",
         ));
     }
     Ok(())
 }
-fn validate_envelope(version: u32, request_id: &str) -> Result<(), AgentCtlHostError> {
-    if version != AGENTCTL_HOST_VERSION {
-        return Err(AgentCtlHostError::new(
-            AgentCtlHostErrorCode::VersionMismatch,
+fn validate_envelope(version: u32, request_id: &str) -> Result<(), SessionControlError> {
+    if version != SESSION_CONTROL_VERSION {
+        return Err(SessionControlError::new(
+            SessionControlErrorCode::VersionMismatch,
             "unsupported host protocol version",
         ));
     }
     validate_identity(request_id)
 }
-impl AgentCtlTarget {
-    pub fn validate(&self) -> Result<(), AgentCtlHostError> {
+impl SessionTarget {
+    pub fn validate(&self) -> Result<(), SessionControlError> {
         validate_identity(&self.session_id)?;
         for value in [&self.execution_id, &self.generation].into_iter().flatten() {
             validate_identity(value)?;
@@ -91,9 +91,9 @@ impl AgentCtlTarget {
         Ok(())
     }
 }
-impl<C> AgentCtlHostRequest<C> {
+impl<C> SessionControlRequest<C> {
     /// Pure envelope validation; does not authorize a command or resolve a target.
-    pub fn validate(&self) -> Result<(), AgentCtlHostError> {
+    pub fn validate(&self) -> Result<(), SessionControlError> {
         validate_envelope(self.version, &self.request_id)?;
         if let Some(target) = &self.target {
             target.validate()?;
@@ -101,13 +101,13 @@ impl<C> AgentCtlHostRequest<C> {
         Ok(())
     }
 }
-impl<R> AgentCtlHostResponse<R> {
-    pub fn validate(&self, request_id: &str) -> Result<(), AgentCtlHostError> {
+impl<R> SessionControlResponse<R> {
+    pub fn validate(&self, request_id: &str) -> Result<(), SessionControlError> {
         validate_envelope(self.version, &self.request_id)?;
         validate_identity(request_id)?;
         if self.request_id != request_id {
-            return Err(AgentCtlHostError::new(
-                AgentCtlHostErrorCode::Conflict,
+            return Err(SessionControlError::new(
+                SessionControlErrorCode::Conflict,
                 "host response request ID mismatch",
             ));
         }
@@ -149,7 +149,7 @@ impl<'de> Deserialize<'de> for HostExecutionCommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostExecutionResult {
-    pub status: crate::RunStatus,
+    pub status: crate::ExecutionStatus,
     pub value: Option<crate::operation::Value>,
 }
 
@@ -190,13 +190,13 @@ impl From<HostVmCommand> for HostExecutionCommand {
         match command {
             HostVmCommand::Status => Self::Status,
             HostVmCommand::Pause => Self::Operation {
-                kind: OperationKind::RunPause,
+                kind: OperationKind::Pause,
             },
             HostVmCommand::Resume => Self::Operation {
-                kind: OperationKind::RunResume,
+                kind: OperationKind::Resume,
             },
             HostVmCommand::Offload { file } => Self::Operation {
-                kind: OperationKind::RunOffload { file },
+                kind: OperationKind::Offload { file },
             },
         }
     }
@@ -214,7 +214,7 @@ impl From<HostExecutionResult> for HostVmResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostVmResult {
-    pub status: crate::RunStatus,
+    pub status: crate::ExecutionStatus,
     pub value: Option<crate::operation::Value>,
 }
 
@@ -277,14 +277,14 @@ pub enum HostSupervisorState {
 /// Project a confirmed VM Execution status, not a cached sandbox observation.
 /// Missing can only be established by resource reconciliation, never by a
 /// failed status request, a transient transition or an absent IPC response.
-pub fn supervisor_state(status: crate::RunStatus) -> anyhow::Result<HostSupervisorState> {
+pub fn supervisor_state(status: crate::ExecutionStatus) -> anyhow::Result<HostSupervisorState> {
     anyhow::ensure!(
         status.execution.executor.kind == crate::ExecutorKind::VirtualMachine,
         "run is not a VM"
     );
     match status.state {
-        crate::RunState::Running => Ok(HostSupervisorState::Running),
-        crate::RunState::Suspended => Ok(HostSupervisorState::Paused),
+        crate::ExecutionState::Running => Ok(HostSupervisorState::Running),
+        crate::ExecutionState::Suspended => Ok(HostSupervisorState::Paused),
         state if state.is_terminal() => Ok(HostSupervisorState::Stopped),
         _ => anyhow::bail!("native run is transitioning"),
     }
@@ -293,7 +293,7 @@ pub fn supervisor_state(status: crate::RunStatus) -> anyhow::Result<HostSupervis
 #[serde(deny_unknown_fields)]
 pub struct HostSupervisorResult {
     pub owner: String,
-    pub target: AgentCtlTarget,
+    pub target: SessionTarget,
     pub state: HostSupervisorState,
     pub endpoint: Option<String>,
 }
@@ -301,11 +301,11 @@ pub struct HostSupervisorResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn request() -> AgentCtlHostRequest<()> {
-        AgentCtlHostRequest {
-            version: AGENTCTL_HOST_VERSION,
+    fn request() -> SessionControlRequest<()> {
+        SessionControlRequest {
+            version: SESSION_CONTROL_VERSION,
             request_id: "request".into(),
-            target: Some(AgentCtlTarget {
+            target: Some(SessionTarget {
                 session_id: "session".into(),
                 execution_id: Some("execution".into()),
                 generation: Some("generation".into()),
@@ -317,12 +317,17 @@ mod tests {
     fn envelope_bounds_and_version() {
         let mut r = request();
         assert!(r.validate().is_ok());
-        r.version = AGENTCTL_HOST_VERSION + 1;
+        r.version = 2;
         assert_eq!(
             r.validate().unwrap_err().code,
-            AgentCtlHostErrorCode::VersionMismatch
+            SessionControlErrorCode::VersionMismatch
         );
-        r.version = AGENTCTL_HOST_VERSION;
+        r.version = SESSION_CONTROL_VERSION + 1;
+        assert_eq!(
+            r.validate().unwrap_err().code,
+            SessionControlErrorCode::VersionMismatch
+        );
+        r.version = SESSION_CONTROL_VERSION;
         for id in [String::new(), "x".repeat(257), "bad\nidentity".into()] {
             r.request_id = id;
             assert!(r.validate().is_err());
@@ -342,17 +347,17 @@ mod tests {
     }
     #[test]
     fn response_correlation_including_errors() {
-        let mut r = AgentCtlHostResponse::<()> {
-            version: AGENTCTL_HOST_VERSION,
+        let mut r = SessionControlResponse::<()> {
+            version: SESSION_CONTROL_VERSION,
             request_id: "request".into(),
-            result: Err(AgentCtlHostError::new(
-                AgentCtlHostErrorCode::Unavailable,
+            result: Err(SessionControlError::new(
+                SessionControlErrorCode::Unavailable,
                 "reconcile",
             )),
         };
         assert!(r.validate("request").is_ok());
         assert!(r.validate("other").is_err());
-        r.version = AGENTCTL_HOST_VERSION + 1;
+        r.version = SESSION_CONTROL_VERSION + 1;
         assert!(r.validate("request").is_err());
     }
     #[test]
@@ -407,21 +412,21 @@ mod tests {
     fn execution_commands_use_strict_operation_tagged_wire() {
         use crate::operation::{OperationKind, SnapshotRamStorage};
         for kind in [
-            OperationKind::RunPause,
-            OperationKind::RunResume,
-            OperationKind::RunOffload {
+            OperationKind::Pause,
+            OperationKind::Resume,
+            OperationKind::Offload {
                 file: Some("/private/ram".into()),
             },
-            OperationKind::RunCheckpoint {
+            OperationKind::Checkpoint {
                 request_id: "checkpoint".into(),
                 ram_storage: SnapshotRamStorage::Raw,
             },
-            OperationKind::RunSuspend {
+            OperationKind::Suspend {
                 request_id: "suspend".into(),
                 ram_storage: SnapshotRamStorage::Compressed,
             },
             // The shared core kind stays intact; rejecting execution is runtime policy.
-            OperationKind::RunExecute {
+            OperationKind::Execute {
                 program: "/bin/true".into(),
                 args: vec![],
                 cwd: None,
@@ -445,9 +450,9 @@ mod tests {
             ),
             (
                 HostExecutionCommand::Operation {
-                    kind: OperationKind::RunPause,
+                    kind: OperationKind::Pause,
                 },
-                serde_json::json!({"operation": "operation", "kind": {"op": "run.pause"}}),
+                serde_json::json!({"operation": "operation", "kind": {"op": "session.pause"}}),
             ),
         ] {
             assert_eq!(serde_json::to_value(&command).unwrap(), wire);
@@ -460,8 +465,8 @@ mod tests {
             serde_json::json!({"operation": "status", "kind": null}),
             serde_json::json!({"operation": "terminate", "extra": true}),
             serde_json::json!({"operation": "operation"}),
-            serde_json::json!({"operation": "operation", "kind": {"op": "run.pause"}, "extra": true}),
-            serde_json::json!({"operation": "operation", "kind": {"op": "run.pause", "extra": true}}),
+            serde_json::json!({"operation": "operation", "kind": {"op": "session.pause"}, "extra": true}),
+            serde_json::json!({"operation": "operation", "kind": {"op": "session.pause", "extra": true}}),
             serde_json::json!({"operation": "pause"}),
             serde_json::json!({"operation": "load"}),
         ] {
@@ -473,18 +478,18 @@ mod tests {
     fn strict_wire_contracts() {
         let mut value = serde_json::to_value(request()).unwrap();
         value["extra"] = true.into();
-        assert!(serde_json::from_value::<AgentCtlHostRequest<()>>(value).is_err());
+        assert!(serde_json::from_value::<SessionControlRequest<()>>(value).is_err());
         assert!(
-            serde_json::from_str::<AgentCtlTarget>(r#"{"session_id":"j","extra":true}"#).is_err()
+            serde_json::from_str::<SessionTarget>(r#"{"session_id":"j","extra":true}"#).is_err()
         );
         assert!(
-            serde_json::from_str::<AgentCtlHostError>(
+            serde_json::from_str::<SessionControlError>(
                 r#"{"code":"internal","message":"m","extra":true}"#
             )
             .is_err()
         );
         assert!(
-            serde_json::from_str::<AgentCtlHostResponse<()>>(
+            serde_json::from_str::<SessionControlResponse<()>>(
                 r#"{"version":1,"request_id":"r","result":{"Ok":null},"extra":true}"#
             )
             .is_err()

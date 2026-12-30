@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{
-    MAX_TOOL_OUTPUT_BYTES, RunContext, agent_command, check_boundary, sanitized_environment,
+    MAX_TOOL_OUTPUT_BYTES, ReplayContext, agent_command, check_boundary, sanitized_environment,
     with_boundary_user_prompt_metadata,
 };
 use crate::api::{PlaybackRequest, ReplayMode};
@@ -54,7 +54,7 @@ fn required_str<'a>(value: &'a Value, field: &str, context: &str) -> Result<&'a 
 
 pub(super) fn execute(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
     run_claude(plan, context, journal)
@@ -895,7 +895,7 @@ fn claude_session_artifacts(
 
 fn run_claude(
     plan: &ReplayPlan,
-    context: &RunContext<'_>,
+    context: &ReplayContext<'_>,
     journal: &mut Journal,
 ) -> Result<ReplayOutcome, ReplayError> {
     let session_id = plan.native["session_id"]
@@ -2454,7 +2454,7 @@ mod tests {
         valid_claude_resume_attachment, valid_claude_resume_preamble, validate_claude_tool_policy,
         wildcard_match,
     };
-    use crate::adapter::{MAX_TOOL_OUTPUT_BYTES, RunContext, build_plan, run};
+    use crate::adapter::{MAX_TOOL_OUTPUT_BYTES, ReplayContext, build_plan, run};
     use crate::api::{AgentKind, PlaybackRequest, ReplayErrorKind, ReplayMode};
     use crate::bridge::claude_resume::ResumeTransportManifest;
     use crate::io::BoundedFileRead;
@@ -3621,13 +3621,13 @@ mod tests {
             max_steps: None,
             mode: ReplayMode::PrepareOnly,
             allow_stale_observations: false,
-            run_id: Some("test".into()),
+            playback_id: Some("test".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         };
         let plan = build_plan(&request).unwrap();
         let mut journal = Journal::open(&state).unwrap();
-        let context = RunContext {
+        let context = ReplayContext {
             request: &request,
             state_dir: &state,
             output_dir: &output,
@@ -3856,7 +3856,7 @@ mod tests {
             max_steps: None,
             mode: ReplayMode::PrepareOnly,
             allow_stale_observations: false,
-            run_id: Some("test".into()),
+            playback_id: Some("test".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         };
@@ -3965,7 +3965,7 @@ mod tests {
             max_steps: None,
             mode: ReplayMode::PrepareOnly,
             allow_stale_observations: false,
-            run_id: Some("test".into()),
+            playback_id: Some("test".into()),
             disable_thinking: false,
             boundary_user_prompt: None,
         };

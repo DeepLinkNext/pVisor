@@ -1,13 +1,15 @@
 use super::*;
-use pvisor_core::{ExecutionId, ExecutionInfo, ExecutorKind, ExecutorPlan, IsolationKind, RunId};
+use pvisor_core::{
+    ExecutionId, ExecutionInfo, ExecutorKind, ExecutorPlan, IsolationKind, SessionId,
+};
 
 pub(super) fn execution() -> Execution {
-    execution_with(RunState::Created, ExecutorKind::VirtualMachine)
+    execution_with(ExecutionState::Created, ExecutorKind::VirtualMachine)
 }
 
-fn execution_with(state: RunState, kind: ExecutorKind) -> Execution {
-    let status = RunStatus {
-        run_id: RunId::from("execution-test"),
+fn execution_with(state: ExecutionState, kind: ExecutorKind) -> Execution {
+    let status = ExecutionStatus {
+        session_id: SessionId::from("execution-test"),
         state,
         execution: ExecutionInfo {
             execution_id: ExecutionId::from("execution-test"),
@@ -28,8 +30,8 @@ fn execution_with(state: RunState, kind: ExecutorKind) -> Execution {
     };
     let cancellation = CancellationToken::new();
     let (live, _) = tokio::sync::broadcast::channel(16);
-    let events = RunEventPublisher::new(
-        status.run_id.clone(),
+    let events = ExecutionEventPublisher::new(
+        status.session_id.clone(),
         status.execution.execution_id.clone(),
         "test",
         Arc::new(super::super::event::NoopEventSink::default()),
@@ -39,7 +41,7 @@ fn execution_with(state: RunState, kind: ExecutorKind) -> Execution {
         status,
         crate::executor::vm::control::VmControl::new(cancellation.clone()),
         crate::PVisor::new()
-            .resolve_operation(pvisor_core::RunSpec::process(
+            .resolve_operation(pvisor_core::SessionSpec::process(
                 "execution-test",
                 "test",
                 "/bin/true",
@@ -54,14 +56,14 @@ fn execution_with(state: RunState, kind: ExecutorKind) -> Execution {
 fn native_controls() -> [OperationKind; 5] {
     use pvisor_core::operation::SnapshotRamStorage;
     [
-        OperationKind::RunPause,
-        OperationKind::RunResume,
-        OperationKind::RunOffload { file: None },
-        OperationKind::RunCheckpoint {
+        OperationKind::Pause,
+        OperationKind::Resume,
+        OperationKind::Offload { file: None },
+        OperationKind::Checkpoint {
             request_id: "checkpoint".into(),
             ram_storage: SnapshotRamStorage::Raw,
         },
-        OperationKind::RunSuspend {
+        OperationKind::Suspend {
             request_id: "suspend".into(),
             ram_storage: SnapshotRamStorage::Raw,
         },
@@ -96,15 +98,16 @@ async fn requested_event_failure_or_cancellation_never_dispatches_an_admitted_co
 
     for reject in [true, false] {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let mut execution = execution_with(RunState::Running, ExecutorKind::VirtualMachine);
+            let mut execution =
+                execution_with(ExecutionState::Running, ExecutorKind::VirtualMachine);
             let gate = Arc::new(RequestGate {
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
                 reject,
                 sink: NoopEventSink::default(),
             });
-            execution.events = RunEventPublisher::new(
-                execution.status().run_id,
+            execution.events = ExecutionEventPublisher::new(
+                execution.status().session_id,
                 execution.status().execution.execution_id,
                 "request-gate",
                 gate.clone(),
@@ -126,7 +129,7 @@ async fn requested_event_failure_or_cancellation_never_dispatches_an_admitted_co
                 "execution is cancelling"
             }));
             let snapshot = execution.snapshot();
-            assert_eq!(snapshot.status.state, RunState::Running);
+            assert_eq!(snapshot.status.state, ExecutionState::Running);
             assert_eq!(snapshot.progress.queued, 0);
             assert_eq!(snapshot.progress.in_flight, 0);
             assert!(!snapshot.progress.outcome_unknown);
@@ -157,7 +160,7 @@ async fn requested_event_failure_or_cancellation_never_dispatches_an_admitted_co
             if reject {
                 // Failure before native dispatch does not poison later admission.
                 let id = execution
-                    .enqueue(OperationKind::RunPause, ControlOrigin::Manual)
+                    .enqueue(OperationKind::Pause, ControlOrigin::Manual)
                     .await
                     .unwrap();
                 execution
@@ -172,14 +175,14 @@ async fn requested_event_failure_or_cancellation_never_dispatches_an_admitted_co
 
 #[tokio::test]
 async fn execution_dispatch_status_and_terminate_work_without_vm_authority() {
-    use pvisor_core::host_protocol::{AgentCtlHostErrorCode, HostExecutionCommand};
-    let controls = execution_with(RunState::Created, ExecutorKind::Process);
+    use pvisor_core::host_protocol::{HostExecutionCommand, SessionControlErrorCode};
+    let controls = execution_with(ExecutionState::Created, ExecutorKind::Process);
     controls.ready().await;
     let reply = controls
         .dispatch(HostExecutionCommand::Status)
         .await
         .unwrap();
-    assert_eq!(reply.status.run_id, controls.status().run_id);
+    assert_eq!(reply.status.session_id, controls.status().session_id);
     assert_eq!(
         reply.status.execution.execution_id,
         controls.status().execution.execution_id
@@ -187,7 +190,7 @@ async fn execution_dispatch_status_and_terminate_work_without_vm_authority() {
     assert!(reply.value.is_none());
     for kind in native_controls()
         .into_iter()
-        .chain([OperationKind::RunExecute {
+        .chain([OperationKind::Execute {
             program: "/bin/true".into(),
             args: vec![],
             cwd: None,
@@ -197,7 +200,7 @@ async fn execution_dispatch_status_and_terminate_work_without_vm_authority() {
             .dispatch(HostExecutionCommand::Operation { kind })
             .await
             .unwrap_err();
-        assert_eq!(error.code, AgentCtlHostErrorCode::Unsupported);
+        assert_eq!(error.code, SessionControlErrorCode::Unsupported);
     }
     assert!(!controls.cancellation.is_cancelled());
     let reply = controls
@@ -207,8 +210,8 @@ async fn execution_dispatch_status_and_terminate_work_without_vm_authority() {
     assert!(controls.cancellation.is_cancelled());
     assert!(reply.value.is_none());
     // A cancellation acknowledgement must not claim terminal publication.
-    assert_eq!(reply.status.state, RunState::Running);
-    controls.finish(RunState::Completed, None, 10).await;
+    assert_eq!(reply.status.state, ExecutionState::Running);
+    controls.finish(ExecutionState::Completed, None, 10).await;
     assert_eq!(
         controls
             .dispatch(HostExecutionCommand::Status)
@@ -216,21 +219,21 @@ async fn execution_dispatch_status_and_terminate_work_without_vm_authority() {
             .unwrap()
             .status
             .state,
-        RunState::Completed
+        ExecutionState::Completed
     );
 }
 
 #[tokio::test]
 async fn execution_dispatch_routes_all_native_primitives_through_control_checks() {
-    use pvisor_core::host_protocol::{AgentCtlHostErrorCode, HostExecutionCommand};
+    use pvisor_core::host_protocol::{HostExecutionCommand, SessionControlErrorCode};
     use pvisor_core::operation::{OperationKind, SnapshotRamStorage};
-    let controls = execution_with(RunState::Starting, ExecutorKind::VirtualMachine);
+    let controls = execution_with(ExecutionState::Starting, ExecutorKind::VirtualMachine);
     for kind in native_controls() {
         let error = controls
             .dispatch(HostExecutionCommand::Operation { kind })
             .await
             .unwrap_err();
-        assert_eq!(error.code, AgentCtlHostErrorCode::Unavailable);
+        assert_eq!(error.code, SessionControlErrorCode::Unavailable);
         assert!(
             error
                 .message
@@ -239,7 +242,7 @@ async fn execution_dispatch_routes_all_native_primitives_through_control_checks(
     }
     let error = controls
         .dispatch(HostExecutionCommand::Operation {
-            kind: OperationKind::RunExecute {
+            kind: OperationKind::Execute {
                 program: "/bin/true".into(),
                 args: vec![],
                 cwd: None,
@@ -247,31 +250,31 @@ async fn execution_dispatch_routes_all_native_primitives_through_control_checks(
         })
         .await
         .unwrap_err();
-    assert_eq!(error.code, AgentCtlHostErrorCode::Unsupported);
+    assert_eq!(error.code, SessionControlErrorCode::Unsupported);
     let error = controls
         .dispatch(HostExecutionCommand::Operation {
-            kind: OperationKind::RunCheckpoint {
+            kind: OperationKind::Checkpoint {
                 request_id: String::new(),
                 ram_storage: SnapshotRamStorage::Raw,
             },
         })
         .await
         .unwrap_err();
-    assert_eq!(error.code, AgentCtlHostErrorCode::InvalidRequest);
+    assert_eq!(error.code, SessionControlErrorCode::InvalidRequest);
     controls.cancel();
     let error = controls
         .dispatch(HostExecutionCommand::Operation {
-            kind: OperationKind::RunPause,
+            kind: OperationKind::Pause,
         })
         .await
         .unwrap_err();
-    assert_eq!(error.code, AgentCtlHostErrorCode::Unavailable);
+    assert_eq!(error.code, SessionControlErrorCode::Unavailable);
     assert!(error.message.contains("execution is cancelling"));
 }
 
 #[tokio::test(start_paused = true)]
 async fn execution_readiness_waits_for_start_and_is_fenced_by_cancellation() {
-    let controls = execution_with(RunState::Starting, ExecutorKind::VirtualMachine);
+    let controls = execution_with(ExecutionState::Starting, ExecutorKind::VirtualMachine);
     let pending = controls.clone();
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(1), pending.wait_ready())
@@ -281,7 +284,7 @@ async fn execution_readiness_waits_for_start_and_is_fenced_by_cancellation() {
     controls.ready().await;
     pending.wait_ready().await.unwrap();
     let id = controls
-        .enqueue(OperationKind::RunPause, ControlOrigin::Manual)
+        .enqueue(OperationKind::Pause, ControlOrigin::Manual)
         .await
         .unwrap();
     controls.mark_dispatched(&id).await.unwrap();
@@ -300,7 +303,7 @@ async fn execution_readiness_waits_for_start_and_is_fenced_by_cancellation() {
     assert!(pending.wait_ready().await.is_err());
 
     // Cancellation must wake a waiter even before any status update.
-    let controls = execution_with(RunState::Starting, ExecutorKind::VirtualMachine);
+    let controls = execution_with(ExecutionState::Starting, ExecutorKind::VirtualMachine);
     let pending = controls.clone();
     let waiter = tokio::spawn(async move { pending.wait_ready().await });
     tokio::task::yield_now().await;
@@ -316,10 +319,10 @@ async fn execution_readiness_waits_for_start_and_is_fenced_by_cancellation() {
 
 #[tokio::test]
 async fn execution_readiness_rejects_terminal_and_non_vm_executions() {
-    let controls = execution_with(RunState::Starting, ExecutorKind::VirtualMachine);
-    controls.finish(RunState::Completed, None, 10).await;
+    let controls = execution_with(ExecutionState::Starting, ExecutorKind::VirtualMachine);
+    controls.finish(ExecutionState::Completed, None, 10).await;
     assert!(controls.wait_ready().await.is_err());
-    let controls = execution_with(RunState::Created, ExecutorKind::Process);
+    let controls = execution_with(ExecutionState::Created, ExecutorKind::Process);
     controls.ready().await;
     assert!(controls.wait_ready().await.is_err());
 }
@@ -338,10 +341,10 @@ async fn records(execution: &Execution) -> Vec<Record> {
 #[tokio::test]
 async fn execution_history_replays_the_same_pause_resume_state() {
     let execution = execution();
-    execution.transition(RunState::Running, None).await;
+    execution.transition(ExecutionState::Running, None).await;
     for (kind, state) in [
-        (OperationKind::RunPause, VmState::Paused),
-        (OperationKind::RunResume, VmState::Running),
+        (OperationKind::Pause, VmState::Paused),
+        (OperationKind::Resume, VmState::Running),
     ] {
         let id = execution
             .enqueue(kind, ControlOrigin::Manual)
@@ -377,17 +380,17 @@ async fn execution_rejection_does_not_advance_the_cursor_or_launch_work() {
     let before = execution.snapshot().progress.applied;
     assert!(
         execution
-            .enqueue(OperationKind::RunPause, ControlOrigin::Manual)
+            .enqueue(OperationKind::Pause, ControlOrigin::Manual)
             .await
             .is_err()
     );
     assert_eq!(execution.snapshot().progress.applied, before);
-    execution.transition(RunState::Running, None).await;
+    execution.transition(ExecutionState::Running, None).await;
     let before = execution.snapshot().progress.applied;
     assert!(
         execution
             .enqueue(
-                OperationKind::RunExecute {
+                OperationKind::Execute {
                     program: "true".into(),
                     args: vec![],
                     cwd: None
@@ -402,7 +405,7 @@ async fn execution_rejection_does_not_advance_the_cursor_or_launch_work() {
     assert!(
         execution
             .commit(Input::Lifecycle {
-                state: RunState::Running,
+                state: ExecutionState::Running,
                 message: Some("x".repeat(pvisor_core::event::MAX_EVENT_BYTES)),
                 at: 9
             })
@@ -426,21 +429,21 @@ async fn execution_failed_history_write_keeps_observations_and_allows_completion
     // A real journal rejection, without depending on OS disk-failure hooks.
     execution
         .transition(
-            RunState::Running,
+            ExecutionState::Running,
             Some("x".repeat(pvisor_core::event::MAX_EVENT_BYTES)),
         )
         .await;
-    assert_eq!(execution.status().state, RunState::Running);
+    assert_eq!(execution.status().state, ExecutionState::Running);
     assert!(execution.snapshot().progress.history_gap);
     assert_eq!(execution.snapshot().progress.applied, before);
     assert!(
         execution
-            .enqueue(OperationKind::RunPause, ControlOrigin::Manual)
+            .enqueue(OperationKind::Pause, ControlOrigin::Manual)
             .await
             .is_err()
     );
-    execution.finish(RunState::Cancelled, None, 10).await;
-    assert_eq!(execution.status().state, RunState::Cancelled);
+    execution.finish(ExecutionState::Cancelled, None, 10).await;
+    assert_eq!(execution.status().state, ExecutionState::Cancelled);
     assert_eq!(execution.status().execution.finished_at_unix_ms, Some(10));
     assert!(execution.snapshot().progress.history_gap);
 }
@@ -448,12 +451,12 @@ async fn execution_failed_history_write_keeps_observations_and_allows_completion
 #[tokio::test]
 async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_controls() {
     let execution = execution();
-    execution.transition(RunState::Running, None).await;
+    execution.transition(ExecutionState::Running, None).await;
     let mut ids = Vec::new();
     for _ in 0..MAX_PENDING {
         ids.push(
             execution
-                .enqueue(OperationKind::RunPause, ControlOrigin::Manual)
+                .enqueue(OperationKind::Pause, ControlOrigin::Manual)
                 .await
                 .unwrap(),
         );
@@ -461,7 +464,7 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
     let before = execution.snapshot().progress.applied;
     assert!(
         execution
-            .enqueue(OperationKind::RunPause, ControlOrigin::Manual)
+            .enqueue(OperationKind::Pause, ControlOrigin::Manual)
             .await
             .is_err()
     );
@@ -471,7 +474,7 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
         .await;
     assert!(!execution.snapshot().progress.outcome_unknown);
     execution
-        .enqueue(OperationKind::RunResume, ControlOrigin::Manual)
+        .enqueue(OperationKind::Resume, ControlOrigin::Manual)
         .await
         .unwrap();
     execution.mark_dispatched(&ids[1]).await.unwrap();
@@ -487,7 +490,7 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
     assert!(!execution.snapshot().progress.outcome_unknown);
     let rejected = execution
         .enqueue(
-            OperationKind::RunCheckpoint {
+            OperationKind::Checkpoint {
                 request_id: "rejected".into(),
                 ram_storage: pvisor_core::operation::SnapshotRamStorage::Raw,
             },
@@ -506,18 +509,18 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
             .into(),
         )
         .await;
-    assert_eq!(execution.status().state, RunState::Suspended);
+    assert_eq!(execution.status().state, ExecutionState::Suspended);
     execution
-        .transition(RunState::Running, Some("late ready".into()))
+        .transition(ExecutionState::Running, Some("late ready".into()))
         .await;
-    assert_eq!(execution.status().state, RunState::Suspended);
+    assert_eq!(execution.status().state, ExecutionState::Suspended);
     assert!(!execution.snapshot().progress.outcome_unknown);
     assert_eq!(
         replay(&records(&execution).await).unwrap().status.state,
-        RunState::Suspended
+        ExecutionState::Suspended
     );
     execution
-        .enqueue(OperationKind::RunResume, ControlOrigin::Manual)
+        .enqueue(OperationKind::Resume, ControlOrigin::Manual)
         .await
         .unwrap();
     execution.mark_dispatched(&ids[2]).await.unwrap();
@@ -527,7 +530,7 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
     assert!(execution.snapshot().progress.outcome_unknown);
     assert!(
         execution
-            .enqueue(OperationKind::RunResume, ControlOrigin::Manual)
+            .enqueue(OperationKind::Resume, ControlOrigin::Manual)
             .await
             .is_err()
     );
@@ -537,16 +540,16 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
 #[tokio::test]
 async fn execution_termination_remains_available_during_a_native_wait() {
     let execution = execution();
-    execution.transition(RunState::Running, None).await;
+    execution.transition(ExecutionState::Running, None).await;
     let id = execution
-        .enqueue(OperationKind::RunPause, ControlOrigin::Manual)
+        .enqueue(OperationKind::Pause, ControlOrigin::Manual)
         .await
         .unwrap();
     execution.mark_dispatched(&id).await.unwrap();
     execution
-        .transition(RunState::Cancelling, Some("cancelled".into()))
+        .transition(ExecutionState::Cancelling, Some("cancelled".into()))
         .await;
-    execution.finish(RunState::Cancelled, None, 50).await;
+    execution.finish(ExecutionState::Cancelled, None, 50).await;
     execution
         .succeeded(
             &id,
@@ -557,13 +560,13 @@ async fn execution_termination_remains_available_during_a_native_wait() {
         )
         .await
         .unwrap();
-    execution.transition(RunState::Running, None).await;
-    assert_eq!(execution.status().state, RunState::Cancelled);
+    execution.transition(ExecutionState::Running, None).await;
+    assert_eq!(execution.status().state, ExecutionState::Cancelled);
     assert_eq!(execution.status().execution.finished_at_unix_ms, Some(50));
     assert_eq!(execution.snapshot().progress.in_flight, 0);
     assert_eq!(
         replay(&records(&execution).await).unwrap().status.state,
-        RunState::Cancelled
+        ExecutionState::Cancelled
     );
 }
 
@@ -571,9 +574,9 @@ async fn execution_termination_remains_available_during_a_native_wait() {
 async fn confirmed_control_result_survives_rejected_execution_history_append() {
     for reject in [false, true] {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let execution = execution_with(RunState::Running, ExecutorKind::VirtualMachine);
+            let execution = execution_with(ExecutionState::Running, ExecutorKind::VirtualMachine);
             let id = execution
-                .enqueue(OperationKind::RunPause, ControlOrigin::Manual)
+                .enqueue(OperationKind::Pause, ControlOrigin::Manual)
                 .await
                 .unwrap();
             execution.mark_dispatched(&id).await.unwrap();
@@ -622,7 +625,7 @@ async fn confirmed_control_result_survives_rejected_execution_history_append() {
                 result.unwrap();
             }
             let observed = execution.snapshot();
-            assert_eq!(observed.status.state, RunState::Suspended);
+            assert_eq!(observed.status.state, ExecutionState::Suspended);
             assert_eq!(observed.progress.queued, 0);
             assert_eq!(observed.progress.in_flight, 0);
             assert_eq!(observed.progress.history_gap, reject);
@@ -636,9 +639,9 @@ async fn confirmed_control_result_survives_rejected_execution_history_append() {
             assert_eq!(
                 replayed.status.state,
                 if reject {
-                    RunState::Running
+                    ExecutionState::Running
                 } else {
-                    RunState::Suspended
+                    ExecutionState::Suspended
                 }
             );
             assert_eq!(replayed.snapshot().progress.in_flight, usize::from(reject));
@@ -653,7 +656,7 @@ async fn confirmed_control_result_survives_rejected_execution_history_append() {
             // silently re-executing the effect or by admitting another control.
             execution.owner.lock().await.trace = original;
             let next = execution
-                .enqueue(OperationKind::RunResume, ControlOrigin::Manual)
+                .enqueue(OperationKind::Resume, ControlOrigin::Manual)
                 .await;
             if reject {
                 assert!(
@@ -670,15 +673,15 @@ async fn confirmed_control_result_survives_rejected_execution_history_append() {
             // Missing control history cannot prevent cancellation or terminal
             // publication after the separate completion owner finishes teardown.
             execution.cancel();
-            execution.finish(RunState::Cancelled, None, 50).await;
+            execution.finish(ExecutionState::Cancelled, None, 50).await;
             let terminal = execution.snapshot();
-            assert_eq!(terminal.status.state, RunState::Cancelled);
+            assert_eq!(terminal.status.state, ExecutionState::Cancelled);
             assert_eq!(terminal.status.execution.finished_at_unix_ms, Some(50));
             assert_eq!(terminal.progress.history_gap, reject);
             assert!(!terminal.progress.outcome_unknown);
             assert_eq!(
                 replay(&records(&execution).await).unwrap().status.state,
-                RunState::Cancelled
+                ExecutionState::Cancelled
             );
         })
         .await
@@ -694,7 +697,7 @@ async fn execution_commit_outlives_its_waiter_and_projects_the_committed_fact() 
         let before = execution.snapshot().progress.applied;
         let guard = execution.owner.lock().await;
         let mut pending = Box::pin(execution.commit(Input::Lifecycle {
-            state: RunState::Running,
+            state: ExecutionState::Running,
             message: rejected.then(|| "x".repeat(pvisor_core::event::MAX_EVENT_BYTES)),
             at: 5,
         }));
@@ -710,7 +713,7 @@ async fn execution_commit_outlives_its_waiter_and_projects_the_committed_fact() 
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(execution.status().state, RunState::Running);
+        assert_eq!(execution.status().state, ExecutionState::Running);
         let snapshot = execution.snapshot();
         assert_eq!(snapshot.progress.history_gap, rejected);
         if rejected {
@@ -719,9 +722,9 @@ async fn execution_commit_outlives_its_waiter_and_projects_the_committed_fact() 
         assert_eq!(
             replay(&records(&execution).await).unwrap().status.state,
             if rejected {
-                RunState::Created
+                ExecutionState::Created
             } else {
-                RunState::Running
+                ExecutionState::Running
             }
         );
     }
@@ -745,23 +748,23 @@ async fn query_snapshot_stays_coherent_while_a_transition_waits_for_history() {
     );
     drop(guard);
     pending.await;
-    assert_eq!(execution.snapshot().status.state, RunState::Running);
+    assert_eq!(execution.snapshot().status.state, ExecutionState::Running);
 }
 
 #[tokio::test]
 async fn execution_retained_history_recovers_a_torn_tail_without_reexecuting() {
     use std::io::Write;
     let root = tempfile::tempdir().unwrap();
-    let record: super::super::RunRecord = serde_json::from_value(serde_json::json!({
+    let record: super::super::ExecutionRecord = serde_json::from_value(serde_json::json!({
         "schema_version":1,"run_id":"execution-test","execution_id":"execution-test","session_id":"session",
         "agent":"test","pid":0,"command":["true"],"state":"running","started_at_unix_ms":1,
         "storage":root.path(),"network":{},"gateway_listen":null,"overlay":null
     })).unwrap();
     let execution = execution();
     execution.retain(Some(&record)).await.unwrap();
-    execution.transition(RunState::Running, None).await;
+    execution.transition(ExecutionState::Running, None).await;
     let id = execution
-        .enqueue(OperationKind::RunPause, ControlOrigin::Manual)
+        .enqueue(OperationKind::Pause, ControlOrigin::Manual)
         .await
         .unwrap();
     execution.mark_dispatched(&id).await.unwrap();
@@ -780,7 +783,7 @@ async fn execution_retained_history_recovers_a_torn_tail_without_reexecuting() {
     let recovered = Journal::open(&path).unwrap();
     let state = replay(&recovered.records().unwrap()).unwrap();
     assert!(state.pending[&id].dispatched);
-    assert_eq!(state.status.state, RunState::Running);
+    assert_eq!(state.status.state, ExecutionState::Running);
     assert_eq!(state.pending.len(), 1);
     let mut records = recovered.records().unwrap();
     records.last_mut().unwrap().event.scope[3] = "foreign-execution".into();
@@ -795,8 +798,8 @@ async fn snapshots_match_a_single_history_prefix_during_native_results() {
     let writes = tokio::spawn(async move {
         for _ in 0..24 {
             for (kind, state) in [
-                (OperationKind::RunPause, VmState::Paused),
-                (OperationKind::RunResume, VmState::Running),
+                (OperationKind::Pause, VmState::Paused),
+                (OperationKind::Resume, VmState::Running),
             ] {
                 let id = writer.enqueue(kind, ControlOrigin::Manual).await.unwrap();
                 writer.mark_dispatched(&id).await.unwrap();
@@ -858,7 +861,7 @@ async fn cooperative_manual_rejection_keeps_the_execution_and_delivery_available
     );
     assert!(!execution.cancellation().is_cancelled());
     let snapshot = execution.snapshot();
-    assert_eq!(snapshot.status.state, RunState::Running);
+    assert_eq!(snapshot.status.state, ExecutionState::Running);
     assert!(!snapshot.progress.outcome_unknown);
     assert_eq!(snapshot.progress.queued + snapshot.progress.in_flight, 0);
     tokio::time::timeout(
@@ -884,7 +887,7 @@ async fn only_unknown_controls_or_unreleased_automatic_pauses_cancel_execution()
             let execution = execution();
             execution.ready().await;
             let id = execution
-                .enqueue(OperationKind::RunPause, origin)
+                .enqueue(OperationKind::Pause, origin)
                 .await
                 .unwrap();
             execution.mark_dispatched(&id).await.unwrap();
@@ -923,8 +926,11 @@ async fn idle_failures_are_recorded_and_only_execution_chooses_cancellation() {
         .await;
     let after = execution.snapshot();
     assert!(execution.cancellation().is_cancelled());
-    assert_eq!(after.status.state, RunState::Cancelling);
+    assert_eq!(after.status.state, ExecutionState::Cancelling);
     assert_ne!(before.progress.applied, after.progress.applied);
     let history = records(&execution).await;
-    assert_eq!(replay(&history).unwrap().status.state, RunState::Cancelling);
+    assert_eq!(
+        replay(&history).unwrap().status.state,
+        ExecutionState::Cancelling
+    );
 }

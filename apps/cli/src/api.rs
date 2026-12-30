@@ -4,7 +4,7 @@
 //! terminal adapters are implementation details, not embeddable services.
 //!
 //! ```compile_fail
-//! use pvisor_cli::cli::RunArgs;
+//! use pvisor_cli::cli::TaskArgs;
 //! ```
 //! ```compile_fail
 //! use pvisor_cli::companions::find;

@@ -1,7 +1,7 @@
 //! Two full Linux VMs: baseline, whole-file offload and opt-in cold pager cases.
 use anyhow::{Context, ensure};
-use pvisor::{OverlayHint, PVisor, RunHandle, VmExecutor, VmSettings};
-use pvisor_core::{RunInvocation, RunSpec, RunState, StdioMode};
+use pvisor::{ExecutionHandle, OverlayHint, PVisor, VmExecutor, VmSettings};
+use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     tokio::runtime::Runtime::new()?.block_on(run())
 }
 async fn heartbeat(
-    handle: &RunHandle,
+    handle: &ExecutionHandle,
     path: &Path,
     previous: Option<&[u8]>,
 ) -> anyhow::Result<Vec<u8>> {
@@ -134,10 +134,11 @@ async fn run() -> anyhow::Result<()> {
             builder
         }
         .build();
-        let mut spec = RunSpec::process(format!("memory-{identity}"), "baseline", "/memory-case");
+        let mut spec =
+            SessionSpec::process(format!("memory-{identity}"), "baseline", "/memory-case");
         spec.runtime.timeout_ms = Some((stress_rounds * 12 + 120) * 1000);
         spec.runtime.max_output_bytes = 8 * 1024 * 1024;
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec![
             identity.to_string(),
             if mode.starts_with("cold-stress") {
@@ -174,7 +175,7 @@ async fn run() -> anyhow::Result<()> {
             "pvisor.vm.guest_cwd".into(),
             serde_json::json!("/workspace"),
         );
-        handles.push(runtime.run(spec).await?);
+        handles.push(runtime.start_session(spec).await?);
         stages.push(stage.join("upper"));
         runtimes.push(runtime);
     }
@@ -244,7 +245,7 @@ async fn run() -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_secs(30)).await;
             if !matches!(mode.as_str(), "cold-baseline" | "cold-net-baseline" | "cold-stress-baseline") {
                 ensure!(handles[0].execution().offload(None).await.is_err(), "cold pager accepted incompatible whole-VM offload");
-                ensure!(handles[0].execution().status().state == RunState::Running, "rejected offload changed VM state");
+                ensure!(handles[0].execution().status().state == ExecutionState::Running, "rejected offload changed VM state");
             }
         }
         for stage in &stages {
@@ -286,7 +287,7 @@ async fn run() -> anyhow::Result<()> {
         ensure!(
             results
                 .iter()
-                .all(|result| result.state == RunState::Failed),
+                .all(|result| result.state == ExecutionState::Failed),
             "pool loss was not reported as failure"
         );
         println!("vm-memory-pair-pool-loss-ok");
@@ -299,7 +300,7 @@ async fn run() -> anyhow::Result<()> {
             "VM trace truncated"
         );
         ensure!(
-            result.state == RunState::Completed && result.exit_code == Some(0),
+            result.state == ExecutionState::Completed && result.exit_code == Some(0),
             "guest failed: {result:?}"
         );
         let output = result.output.stdout.unwrap_or_default();

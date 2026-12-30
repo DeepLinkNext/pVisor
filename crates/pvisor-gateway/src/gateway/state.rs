@@ -259,8 +259,8 @@ async fn serve_with_bound_listeners(
     }
     let state = GatewayState {
         root_session: runtime
-            .run_id
-            .or_else(|| crate::runtime::run_env::read_run_session(storage.as_path())),
+            .root_session_id
+            .or_else(|| crate::runtime::session_env::read_root_session(storage.as_path())),
         client_token: runtime.client_token,
         stop: stop_rx.clone(),
         config: Arc::new(config.clone()),

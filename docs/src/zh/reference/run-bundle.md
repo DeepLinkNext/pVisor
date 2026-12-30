@@ -10,7 +10,7 @@ Run Bundle 是一次任务的交接记录：执行了什么、如何结束、留
 | --- | --- |
 | `schema_version` / `generated_at_unix_ms` | 格式版本与生成时间；当前版本 5 |
 | `project_apply_scope` | 可选的启动时项目写回授权；未显式 opt-in 时省略 |
-| `run` | Run/Execution/Session 身份、命令、终态、时间、退出码、失败、输出、指标和结果产物 |
+| `run` | Session/Execution 身份、命令、终态、时间、退出码、失败、输出、指标和结果产物 |
 | `executor_plan` | 可选准入计划；不能作为控制已安装的证明 |
 | `executor_observations` | 必需的实际执行器观察；强制力证据唯一来源 |
 | `safety` | 从实际观察派生的文件/网络边界布尔值与警告 |
@@ -18,7 +18,6 @@ Run Bundle 是一次任务的交接记录：执行了什么、如何结束、留
 | `network` | 策略、可选拦截 profile 与可选最终计数 |
 | `environment` | 是否继承宿主、投影/注入的变量名；不记录变量值 |
 | `resources` | 请求额度、有效额度、机制与限制 |
-| `agentctl` | 协作通道快照；不是控制安装回执 |
 | `lineage` / `orchestration` | 可选分叉来源及编排元数据 |
 | `operation` / `run_observation` | 可选的有效操作与结果/规则/边界观察 |
 | `artifacts` | 捕获等本地文件引用；引用不等于文件内容被嵌入 |
@@ -32,7 +31,7 @@ pvisor status --review --json ../stage-001 > ../bundle-001.json
 jq '{schema_version, run: {id: .run.run_id, state: .run.state}, safety, resources}' ../bundle-001.json
 ```
 
-Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Run/Execution 及协议 2 的 `completion.json` 回执，包括 Bundle 摘要。读取器校验绑定与必需的观察字段。owner 退出后缺少已提交回执的 Execution 保持 Unknown，并拒绝应用工作区变更。
+Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Session/Execution 及协议 2 的 `completion.json` 回执，包括 Bundle 摘要。读取器校验绑定与必需的观察字段。owner 退出后缺少已提交回执的 Execution 保持 Unknown，并拒绝应用工作区变更。
 
 命令参数、路径、stdout/stderr、捕获载荷仍可能含秘密；变量值未记录不代表整个 Bundle 已脱敏。分享前检查 Bundle 和它引用的产物。源码类型见 `crates/pvisor/src/runtime/bundle.rs`；目录与清理规则见 [Session 与存储](../concepts/sessions.md)。
 
@@ -47,8 +46,8 @@ Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Run/Execution �
 | `schema_version` | `u32` | 必需 | 6 |
 | `generated_at_unix_ms` | `u64` | 必需 | Bundle 生成时间，Unix 毫秒 |
 | `project_apply_scope` | `Option<super::session_service::ProjectApplyScope>` | 可省略，默认 None；None 时省略 | 启动时的项目写回范围；缺失时为 None，不授予项目写回权限 |
-| `run` | `BundleRun` | 必需 | 执行结果与身份 |
-| `lineage` | `Option<RunLineage>` | 空时省略 | fork 时的父 Run 与 checkpoint 身份 |
+| `run` | `BundleExecution` | 必需 | 执行结果与身份 |
+| `lineage` | `Option<SessionLineage>` | 空时省略 | fork 时的父 Session 与 checkpoint 身份 |
 | `executor_observations` | `ExecutorObservations` | 必需 | 执行器回执；实际安装控制的权威来源 |
 | `executor_plan` | `Option<ExecutorPlan>` | 空时省略 | 准入计划，不是强制控制回执 |
 | `safety` | `SafetySummary` | 必需 | 从回执与暂存状态派生的布尔值 |
@@ -56,7 +55,6 @@ Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Run/Execution �
 | `network` | `NetworkSummary` | 必需 | 基础策略与可用的拦截证据 |
 | `environment` | `crate::runtime::EnvironmentProjection` | 可省略，有默认值 | 仅记录变量名；字段见下方 |
 | `resources` | `ResourceSummary` | 可省略，有默认值 | 请求/有效额度与实现说明 |
-| `agentctl` | `AgentCtlSnapshot` | 必需 | 协作客户端与 directive 快照 |
 | `orchestration` | `std::collections::BTreeMap<String, serde_json::Value>` | 空时省略 | 应用特定元数据；空时省略 |
 | `operation` | `Option<pvisor_core::operation::Operation>` | 空时省略 | 实际生效的 Operation 契约 |
 | `run_observation` | `Option<pvisor_core::operation::OperationObservation>` | 空时省略 | Operation 结果与访问观察 |
@@ -64,20 +62,20 @@ Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Run/Execution �
 
 | JSON 路径 | Rust 类型 | 出现规则 | 含义 |
 | --- | --- | --- | --- |
-| `run.run_id` | `String` | 必需 | Run 身份 |
-| `run.parent_run_id` | `Option<String>` | 空时省略 | 提供时的父 Run 身份 |
+| `run.run_id` | `String` | 必需 | 本次审查选中的 Session 或暂存挂载标识 |
+| `run.parent_run_id` | `Option<String>` | 空时省略 | 提供时的父 Session 身份 |
 | `run.task_id` | `Option<String>` | 空时省略 | 提供时的 Task 身份 |
 | `run.execution_id` | `String` | 必需 | Execution 身份 |
-| `run.session_id` | `String` | 必需 | Session 身份 |
+| `run.session_id` | `String` | 必需 | 所属 Session 标识 |
 | `run.agent` | `String` | 必需 | Agent 标签 |
 | `run.command` | `Vec<String>` | 必需 | 实际命令参数数组 |
 | `run.executor` | `Option<ExecutorIdentity>` | 空时省略 | 所选执行器身份；不是安装证据 |
-| `run.state` | `RunState` | 必需 | 执行状态；completed、failed、cancelled 为终态 |
+| `run.state` | `ExecutionState` | 必需 | 执行状态；completed、failed、cancelled 为终态 |
 | `run.started_at_unix_ms` | `u64` | 必需 | 执行开始时间，Unix 毫秒 |
 | `run.finished_at_unix_ms` | `u64` | 必需 | 执行结束时间，Unix 毫秒 |
 | `run.duration_ms` | `u64` | 必需 | 执行时长，毫秒 |
 | `run.exit_code` | `Option<i32>` | 空时省略 | 有结果时的任务退出码 |
-| `run.failure` | `Option<RunFailure>` | 空时省略 | 有失败时的分类执行错误 |
+| `run.failure` | `Option<ExecutionFailure>` | 空时省略 | 有失败时的分类执行错误 |
 | `run.warnings` | `Vec<String>` | 可省略，有默认值 | 执行警告；默认空 |
 | `run.output` | `ProcessOutput` | 可省略，有默认值 | 捕获的 stdout/stderr 与截断标志；默认空 |
 | `run.metrics` | `std::collections::BTreeMap<String, f64>` | 可省略，有默认值 | 有名称的数值执行指标；默认空 |
@@ -155,7 +153,7 @@ Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Run/Execution �
 ## 启动时的项目 apply 范围 {#project-apply-scope}
 
 `project_apply_scope` 是从 rootfs stage 写回项目时显式 opt-in 的契约。
-运行时在启动前从 RunSpec 的 `pvisor.project_apply_scope` 元数据取得该契约并校验，
+运行时在启动前从 SessionSpec 的 `pvisor.project_apply_scope` 元数据取得该契约并校验，
 要求 `root` 与记录中的 workspace 一致。
 未 opt-in 时，写出时没有此字段，读取时为 `None`；
 不会从当前目录或文件系统摘要推断授权。
@@ -169,7 +167,7 @@ Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Run/Execution �
 | `project_apply_scope.device` | `u64` | 不跟随符号链接打开目录后取得的设备身份 |
 | `project_apply_scope.inode` | `u64` | 从同一目录取得的 inode 身份 |
 
-Bundle 从 RunRecord 复制 scope。读取时要核对它与该记录一致，
+Bundle 从 ExecutionRecord 复制 scope。读取时要核对它与该记录一致，
 并要求已提交的 completion receipt；回执中的 Bundle 摘要绑定这些字节。
 完成提交后，不能脱离该绑定单独改变 scope。
 Apply 会重新校验版本、规范根路径及 device/inode 身份；仅反序列化对象不授予权限。
@@ -185,4 +183,4 @@ Apply 会重新校验版本、规范根路径及 device/inode 身份；仅反序
 
 `path` 用于展示。如果存在 `path_bytes`，路径身份应使用这组 Unix 字节，不要只按展示文本授权修改。目录变更与 `opaque` 条目有子树影响，选择 apply 路径时需一并考虑。使用 CLI 的选择性 apply，不要把 upper 层的 whiteout 原样复制进项目。
 
-已保存的 `run-bundle.json` 描述采集时的执行结果。`review --json` 额外提供 `review_context` 并刷新所选文件视图，不会重新生成执行器观察。可下载样例为归一化的审查输出。生命周期与恢复操作应使用实际暂存区、RunRecord 和完成回执。[JSON 响应结构](json-output.md#envelopes)
+已保存的 `run-bundle.json` 描述采集时的执行结果。`review --json` 额外提供 `review_context` 并刷新所选文件视图，不会重新生成执行器观察。可下载样例为归一化的审查输出。生命周期与恢复操作应使用实际暂存区、ExecutionRecord 和完成回执。[JSON 响应结构](json-output.md#envelopes)

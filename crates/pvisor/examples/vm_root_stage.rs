@@ -4,7 +4,7 @@ use pvisor::{
     NetworkDriverConfig, OverlayHint, OverlayNetMode, PVisor, PreparedRootfs, VmExecutor,
     VmSettings,
 };
-use pvisor_core::{RunInvocation, RunSpec, StdioMode};
+use pvisor_core::{Invocation, SessionSpec, StdioMode};
 use serde_json::json;
 use std::{env, fs, path::PathBuf, sync::Arc};
 
@@ -68,9 +68,9 @@ async fn run() -> anyhow::Result<()> {
             ..Default::default()
         })
         .build();
-    let mut spec = RunSpec::process(generation, "root-stage", "/probe");
+    let mut spec = SessionSpec::process(generation, "root-stage", "/probe");
     spec.runtime.timeout_ms = Some(60000);
-    let RunInvocation::Process(process) = &mut spec.invocation;
+    let Invocation::Process(process) = &mut spec.invocation;
     process.cwd = Some("/".into());
     process.inherit_env = false;
     process.stdout = StdioMode::Inherit;
@@ -81,7 +81,7 @@ async fn run() -> anyhow::Result<()> {
         .insert("pvisor.vm.overlay_target".into(), json!("/work"));
     spec.metadata
         .insert("pvisor.vm.guest_cwd".into(), json!("/"));
-    let result = runtime.run(spec).await?.wait().await?;
+    let result = runtime.start_session(spec).await?.wait().await?;
     ensure!(result.exit_code == Some(0), "guest failed: {result:?}");
     Ok(())
 }
