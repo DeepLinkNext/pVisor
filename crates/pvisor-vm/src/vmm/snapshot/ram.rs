@@ -189,6 +189,26 @@ pub(super) fn capture_branch_ram(
     Ok((mappings, Some(extents)))
 }
 
+// Keep the large read buffer, but don't allocate a whole MiB for one dirty
+// page. Coalesce adjacent nonzero blocks so dense buffers still take one write.
+fn write_sparse_buffer(file: &File, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+    const BLOCK: usize = 64 * 1024;
+    static ZERO: [u8; BLOCK] = [0; BLOCK];
+    let mut start = None;
+    for (index, block) in bytes.chunks(BLOCK).enumerate() {
+        let at = index * BLOCK;
+        if block != &ZERO[..block.len()] {
+            start.get_or_insert(at);
+        } else if let Some(begin) = start.take() {
+            file.write_all_at(&bytes[begin..at], offset + begin as u64)?;
+        }
+    }
+    if let Some(begin) = start {
+        file.write_all_at(&bytes[begin..], offset + begin as u64)?;
+    }
+    Ok(())
+}
+
 // The caller holds the full-machine freeze. Reading a shared backing file sees
 // guest writes without faulting untouched tmpfs holes into the live RAM map.
 // Private mappings must instead be read through memory to include COW writes.
@@ -197,16 +217,26 @@ pub(super) fn capture_ram(
     file: &File,
 ) -> Result<Vec<RamMappingSnapshot>, String> {
     let mut ram = Vec::new();
-    let mut file_offset = 0u64;
-    let mut buffer = vec![0; 1024 * 1024];
+    let mut size = 0u64;
     for region in memory.iter() {
-        let base = region.start_addr().raw_value();
-        let len = region.len();
         ram.push(RamMappingSnapshot {
+            base: region.start_addr().raw_value(),
+            len: region.len(),
+            file_offset: size,
+        });
+        size = size
+            .checked_add(region.len())
+            .ok_or("RAM snapshot size overflow")?;
+    }
+    // Establish all zero-filled holes before writing, including any leading gap.
+    file.set_len(size).map_err(|e| e.to_string())?;
+    let mut buffer = vec![0; 1024 * 1024];
+    for (region, mapping) in memory.iter().zip(&ram) {
+        let RamMappingSnapshot {
             base,
             len,
             file_offset,
-        });
+        } = *mapping;
         let shared_backing = region.file_offset().filter(|_| {
             region.flags() & libc::MAP_SHARED != 0 && region.flags() & libc::MAP_PRIVATE == 0
         });
@@ -215,15 +245,12 @@ pub(super) fn capture_ram(
             if capture_sparse_shared(
                 backing,
                 len,
-                |at, data| file.write_all_at(data, at),
+                |at, data| write_sparse_buffer(file, at, data),
                 file_offset,
                 &mut buffer,
             )
             .map_err(|e| e.to_string())?
             {
-                file_offset = file_offset
-                    .checked_add(len)
-                    .ok_or("RAM snapshot size overflow")?;
                 continue;
             }
         }
@@ -244,19 +271,11 @@ pub(super) fn capture_ram(
                     .read_slice(&mut buffer[..count], GuestAddress(base + offset))
                     .map_err(|e| e.to_string())?;
             }
-            // A fresh destination has zero-filled holes. Preserve logical
-            // bytes and length while avoiding a resident copy of zero RAM.
-            if buffer[..count].iter().any(|byte| *byte != 0) {
-                file.write_all_at(&buffer[..count], file_offset + offset)
-                    .map_err(|e| e.to_string())?;
-            }
+            write_sparse_buffer(file, file_offset + offset, &buffer[..count])
+                .map_err(|e| e.to_string())?;
             offset += count as u64;
         }
-        file_offset = file_offset
-            .checked_add(len)
-            .ok_or("RAM snapshot size overflow")?;
     }
-    file.set_len(file_offset).map_err(|e| e.to_string())?;
     Ok(ram)
 }
 
@@ -538,8 +557,10 @@ mod tests {
         assert_eq!(bytes, [0; 8]);
     }
 
-    #[test]
-    fn capture_private_ram_keeps_cow_writes_and_cleared_bytes() {
+    #[rstest::rstest]
+    #[case::single_write(false)]
+    #[case::across_buffers(true)]
+    fn capture_private_ram_keeps_cow_writes_and_cleared_bytes(#[case] across_buffers: bool) {
         let source = Artifact::new();
         let output = Artifact::new();
         let size = 4 * 1024 * 1024;
@@ -560,16 +581,29 @@ mod tests {
         memory
             .write_slice(b"private", GuestAddress(2 * 1024 * 1024))
             .unwrap();
-        capture_ram(&memory, &output.1).unwrap();
-        let mut bytes = vec![0; size];
-        output.1.read_exact_at(&mut bytes, 0).unwrap();
         let mut expected = vec![0; size];
         expected[2 * 1024 * 1024..2 * 1024 * 1024 + 7].copy_from_slice(b"private");
+        let boundary = 1024 * 1024 - 1;
+        if across_buffers {
+            memory
+                .write_slice(b"xy", GuestAddress(boundary as u64))
+                .unwrap();
+            expected[boundary..boundary + 2].copy_from_slice(b"xy");
+        }
+        capture_ram(&memory, &output.1).unwrap();
+        output.1.sync_all().unwrap();
+        assert_eq!(output.1.metadata().unwrap().len(), size as u64);
+        let mut bytes = vec![0; size];
+        output.1.read_exact_at(&mut bytes, 0).unwrap();
         assert_eq!(bytes, expected);
         let mut original = [0; 8];
         source.1.read_exact_at(&mut original, 0).unwrap();
         assert_eq!(&original, b"erase me");
-        assert!(output.1.metadata().unwrap().blocks() * 512 < size as u64 / 2);
+        let allocated = output.1.metadata().unwrap().blocks() * 512;
+        assert!(
+            allocated < size as u64 / 2,
+            "sparse COW snapshot allocated {allocated} of {size} bytes"
+        );
     }
     #[cfg(target_os = "linux")]
     fn baseline(file: &File) -> RamDeltaSpec {
