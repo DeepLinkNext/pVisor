@@ -41,6 +41,16 @@ impl ListenerKey {
     }
 }
 
+fn listener_key_overlaps(other: &ListenerKey, key: &ListenerKey) -> bool {
+    other.port == key.port
+        && match (key.addr, other.addr) {
+            (IpAddress::Ipv4(a), IpAddress::Ipv4(b)) => {
+                a == b || a.is_unspecified() || b.is_unspecified()
+            }
+            _ => key.addr == other.addr,
+        }
+}
+
 impl From<IpListenEndpoint> for ListenerKey {
     fn from(listen_endpoint: IpListenEndpoint) -> Self {
         let addr = listen_endpoint
@@ -211,10 +221,11 @@ impl<E: Ext> SocketTable<E> {
             &mut self.listener_buckets[bucket_index as usize]
         };
 
-        if bucket
+        if let Some(existing) = bucket
             .listeners
             .iter()
-            .any(|tcp_listener| tcp_listener.listener_key() == listener.listener_key())
+            .find(|tcp_listener| tcp_listener.listener_key() == listener.listener_key())
+            && !(listener.reuse_port() && existing.reuse_port())
         {
             return Err(listener);
         }
@@ -275,16 +286,51 @@ impl<E: Ext> SocketTable<E> {
             &self.listener_buckets[bucket_index as usize]
         };
 
-        bucket.listeners.iter().find(|listener| {
-            let other = listener.listener_key();
-            other.port == key.port
-                && match (key.addr, other.addr) {
-                    (IpAddress::Ipv4(a), IpAddress::Ipv4(b)) => {
-                        a == b || a.is_unspecified() || b.is_unspecified()
-                    }
-                    _ => key.addr == other.addr,
-                }
-        })
+        bucket
+            .listeners
+            .iter()
+            .find(|listener| listener_key_overlaps(listener.listener_key(), key))
+    }
+
+    pub(crate) fn listeners_conflict(&self, key: &ListenerKey, allow_reuse_port: bool) -> bool {
+        let bucket = {
+            let hash = key.hash();
+            let bucket_index = hash & LISTENER_BUCKET_MASK;
+            &self.listener_buckets[bucket_index as usize]
+        };
+        bucket
+            .listeners
+            .iter()
+            .filter(|listener| listener_key_overlaps(listener.listener_key(), key))
+            .any(|listener| !allow_reuse_port || !listener.reuse_port())
+    }
+
+    pub(crate) fn lookup_listener_for(
+        &self,
+        key: &ListenerKey,
+        selector: u32,
+    ) -> Option<&Arc<TcpListenerBg<E>>> {
+        let bucket = {
+            let hash = key.hash();
+            let bucket_index = hash & LISTENER_BUCKET_MASK;
+            &self.listener_buckets[bucket_index as usize]
+        };
+        let mut matches = bucket
+            .listeners
+            .iter()
+            .filter(|listener| listener_key_overlaps(listener.listener_key(), key));
+        let first = matches.next()?;
+        let mut count = 1;
+        for _ in matches {
+            count += 1;
+        }
+        let index = (selector as usize) % count;
+        bucket
+            .listeners
+            .iter()
+            .filter(|listener| listener_key_overlaps(listener.listener_key(), key))
+            .nth(index)
+            .or(Some(first))
     }
 
     pub(crate) fn lookup_connection(
@@ -303,7 +349,11 @@ impl<E: Ext> SocketTable<E> {
             .find(|connection| connection.connection_key() == key)
     }
 
-    pub(crate) fn remove_listener(&mut self, key: &ListenerKey) -> Option<Arc<TcpListenerBg<E>>> {
+    pub(crate) fn remove_listener(
+        &mut self,
+        listener: &Arc<TcpListenerBg<E>>,
+    ) -> Option<Arc<TcpListenerBg<E>>> {
+        let key = listener.listener_key();
         let bucket = {
             let hash = key.hash();
             let bucket_index = hash & LISTENER_BUCKET_MASK;
@@ -313,7 +363,7 @@ impl<E: Ext> SocketTable<E> {
         let index = bucket
             .listeners
             .iter()
-            .position(|tcp_listener| tcp_listener.listener_key() == key)?;
+            .position(|tcp_listener| Arc::ptr_eq(tcp_listener, listener))?;
         Some(bucket.listeners.swap_remove(index))
     }
 

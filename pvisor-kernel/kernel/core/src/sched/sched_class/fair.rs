@@ -141,6 +141,24 @@ impl FairAttr {
         self.weight() > current.weight()
     }
 
+    pub(super) fn wakeup_preempts(&self, current: &Self, current_elapsed: u64) -> bool {
+        let weight = self.weight();
+        let current_weight = current.weight();
+        if weight != current_weight {
+            return weight > current_weight;
+        }
+        if weight == IDLE_WEIGHT {
+            return false;
+        }
+        let incoming = self.vruntime.load(Ordering::Relaxed);
+        let inflight = current_elapsed.saturating_mul(WEIGHT_0) / current_weight.max(1);
+        let running = current
+            .vruntime
+            .load(Ordering::Relaxed)
+            .saturating_add(inflight);
+        incoming < running
+    }
+
     pub(super) fn eligible_for_handoff(&self, current: &Self) -> bool {
         let weight = self.weight();
         weight != IDLE_WEIGHT
@@ -361,6 +379,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[ktest]
+    fn equal_weight_wakeup_preempts_a_sleeper_ahead_of_busy_runtime() {
+        let incoming = FairAttr::new(SchedPolicy::default());
+        let current = FairAttr::new(SchedPolicy::default());
+        let granularity = base_slice_clocks();
+        current.vruntime.store(1, Ordering::Relaxed);
+        assert!(incoming.wakeup_preempts(&current, 0));
+        current.vruntime.store(0, Ordering::Relaxed);
+        assert!(!incoming.wakeup_preempts(&current, 0));
+        assert!(incoming.wakeup_preempts(&current, granularity));
+        incoming.vruntime.store(3, Ordering::Relaxed);
+        current.vruntime.store(2, Ordering::Relaxed);
+        assert!(!incoming.wakeup_preempts(&current, 0));
+        assert!(!FairAttr::new(SchedPolicy::UserIdle(Nice::default())).wakeup_preempts(
+            &FairAttr::new(SchedPolicy::UserIdle(Nice::default())),
+            0
+        ));
     }
 
     #[ktest]

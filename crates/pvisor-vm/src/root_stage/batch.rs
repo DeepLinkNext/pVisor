@@ -18,33 +18,95 @@ pub(super) enum Versions<'a> {
 
 const MAX_REPLAY_FILES: usize = 8;
 const MAX_WRITE_BYTES: usize = 64 * 1024;
+// Bound deferred sparse writes while keeping their footprint proportional to
+// the data received rather than to the holes between writes.
+const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PENDING_EXTENTS: usize = 128 * 1024;
 const _: () = assert!(model::CHUNK_BYTES <= MAX_WRITE_BYTES);
+
+#[derive(Clone, Copy)]
+struct PendingExtent {
+    offset: u64,
+    len: usize,
+}
 
 struct ReplayFile {
     file: File,
-    offset: u64,
     data: Vec<u8>,
+    extents: Vec<PendingExtent>,
 }
 
 impl ReplayFile {
+    fn new(file: File) -> Self {
+        Self {
+            file,
+            data: Vec::new(),
+            extents: Vec::new(),
+        }
+    }
+
     fn write(&mut self, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        if offset != self.offset + self.data.len() as u64
-            || self.data.len() + bytes.len() > MAX_WRITE_BYTES
-        {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() > MAX_PENDING_BYTES {
+            self.flush()?;
+            return self.file.write_all_at(bytes, offset);
+        }
+        let can_merge = self.extents.last().is_some_and(|last| {
+            last.offset.checked_add(last.len as u64) == Some(offset)
+                && last.len.saturating_add(bytes.len()) <= MAX_WRITE_BYTES
+        });
+        let over_bytes = self.data.len().saturating_add(bytes.len()) > MAX_PENDING_BYTES;
+        let over_extents = !can_merge && self.extents.len() >= MAX_PENDING_EXTENTS;
+        if over_bytes || over_extents {
             self.flush()?;
         }
-        if self.data.is_empty() {
-            self.offset = offset;
+        let merged = self.extents.last_mut().filter(|last| {
+            last.offset.checked_add(last.len as u64) == Some(offset)
+                && last.len.saturating_add(bytes.len()) <= MAX_WRITE_BYTES
+        });
+        if let Some(last) = merged {
+            last.len += bytes.len();
+        } else {
+            self.extents.push(PendingExtent {
+                offset,
+                len: bytes.len(),
+            });
         }
         self.data.extend_from_slice(bytes);
         Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if !self.data.is_empty() {
-            self.file.write_all_at(&self.data, self.offset)?;
-            self.data.clear();
+        if self.data.is_empty() {
+            return Ok(());
         }
+        let mut start = 0;
+        let mut run_start = 0;
+        let mut run_offset = 0;
+        let mut run_len = 0;
+        for extent in &self.extents {
+            let extent_start = start;
+            start += extent.len;
+            if run_len != 0 && run_offset + run_len as u64 == extent.offset {
+                run_len += extent.len;
+                continue;
+            }
+            if run_len != 0 {
+                self.file
+                    .write_all_at(&self.data[run_start..run_start + run_len], run_offset)?;
+            }
+            run_start = extent_start;
+            run_offset = extent.offset;
+            run_len = extent.len;
+        }
+        if run_len != 0 {
+            self.file
+                .write_all_at(&self.data[run_start..run_start + run_len], run_offset)?;
+        }
+        self.data.clear();
+        self.extents.clear();
         Ok(())
     }
 }
@@ -77,14 +139,7 @@ impl Changes {
             let (_, mut evicted) = self.writable.pop_front().unwrap();
             evicted.flush()?;
         }
-        self.writable.push_back((
-            id,
-            ReplayFile {
-                file,
-                offset: 0,
-                data: Vec::new(),
-            },
-        ));
+        self.writable.push_back((id, ReplayFile::new(file)));
         Ok(&mut self.writable.back_mut().unwrap().1)
     }
 
@@ -919,12 +974,8 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn replay_flushes_a_full_64_kib_run_before_buffering_the_tail() -> io::Result<()> {
-        let mut file = ReplayFile {
-            file: tempfile::tempfile()?,
-            offset: 0,
-            data: Vec::new(),
-        };
+    fn replay_buffers_contiguous_runs_and_flushes_pending_writes() -> io::Result<()> {
+        let mut file = ReplayFile::new(tempfile::tempfile()?);
         let mut expected = vec![0; 64 * 1024];
         for (i, chunk) in expected.chunks_mut(model::CHUNK_BYTES).enumerate() {
             chunk.fill(i as u8 + 1);
@@ -932,13 +983,36 @@ mod tests {
         }
         assert_eq!(file.file.metadata()?.len(), 0);
         file.write(expected.len() as u64, b"tail")?;
-        assert_eq!(file.file.metadata()?.len(), expected.len() as u64);
-        assert_eq!(file.data, b"tail");
+        assert_eq!(file.file.metadata()?.len(), 0);
+        assert_eq!(file.data.len(), expected.len() + 4);
+        assert_eq!(file.extents.len(), 2);
+        assert_eq!(file.extents[0].offset, 0);
+        assert_eq!(file.extents[0].len, expected.len());
+        assert_eq!(file.extents[1].offset, expected.len() as u64);
+        assert_eq!(file.extents[1].len, 4);
         file.flush()?;
+        assert!(file.data.is_empty());
+        assert!(file.extents.is_empty());
         expected.extend_from_slice(b"tail");
         let mut actual = vec![0; expected.len()];
         file.file.read_exact_at(&mut actual, 0)?;
         assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn replay_preserves_sparse_write_order_until_flush() -> io::Result<()> {
+        let mut file = ReplayFile::new(tempfile::tempfile()?);
+        file.write(4096, b"x")?;
+        file.write(0, b"abcd")?;
+        file.write(1, b"ZZ")?;
+        assert_eq!(file.file.metadata()?.len(), 0);
+        file.flush()?;
+        let mut actual = vec![0; 4097];
+        file.file.read_exact_at(&mut actual, 0)?;
+        assert_eq!(&actual[..4], b"aZZd");
+        assert_eq!(actual[4096], b'x');
+        assert!(actual[4..4096].iter().all(|&byte| byte == 0));
         Ok(())
     }
 
@@ -1222,6 +1296,78 @@ mod tests {
         assert_eq!(pinned.metadata()?.len(), if alias { 7 } else { 0 });
         if alias {
             assert_eq!(fs::read(replica.upper().join("alias"))?, b"pending");
+        }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::last_name(false)]
+    #[case::surviving_alias(true)]
+    fn replay_defers_sparse_writes_and_drops_unlinked_objects(
+        #[case] alias: bool,
+    ) -> io::Result<()> {
+        let (_temp, root, mut writer) = super::super::tests::fixture()?;
+        let mut replica = Replica::new(&root.template)?;
+        let mut changes = Changes::default();
+        let upper = replica.upper();
+        let mut apply = |op, changes: &mut Changes| {
+            writer.commit(op).unwrap();
+            replica.apply(writer.view().records().last().unwrap(), changes)
+        };
+        apply(
+            Operation::Create {
+                directory: 2,
+                name: b"temp".to_vec(),
+                mode: 0o644,
+                owner: None,
+            },
+            &mut changes,
+        )?;
+        let pinned = File::open(upper.join("temp"))?;
+        apply(
+            Operation::Write {
+                object: 3,
+                offset: 0,
+                data: b"pending".to_vec(),
+            },
+            &mut changes,
+        )?;
+        apply(
+            Operation::Write {
+                object: 3,
+                offset: 4096,
+                data: b"x".to_vec(),
+            },
+            &mut changes,
+        )?;
+        assert_eq!(pinned.metadata()?.len(), 0);
+        if alias {
+            apply(
+                Operation::Link {
+                    object: 3,
+                    directory: 2,
+                    name: b"alias".to_vec(),
+                },
+                &mut changes,
+            )?;
+        }
+        apply(
+            Operation::Unlink {
+                directory: 2,
+                name: b"temp".to_vec(),
+            },
+            &mut changes,
+        )?;
+        assert_eq!(pinned.metadata()?.len(), 0);
+        changes.flush_writes()?;
+        if alias {
+            let data = fs::read(replica.upper().join("alias"))?;
+            assert_eq!(data.len(), 4097);
+            assert_eq!(&data[..7], b"pending");
+            assert_eq!(data[4096], b'x');
+            assert!(data[7..4096].iter().all(|&byte| byte == 0));
+        } else {
+            assert_eq!(pinned.metadata()?.len(), 0);
         }
         Ok(())
     }

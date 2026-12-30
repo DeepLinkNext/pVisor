@@ -77,12 +77,12 @@ static void check_copyup(void)
 
 static void touch_large(void)
 {
-    /* Two resident 5 MiB files exceed the 256 MiB fixture VM's idle cache budget. */
+    /* Two resident 20 MiB files exceed the 256 MiB fixture VM's idle budget. */
     unsigned char buffer[32768];
     for (int i = 0; i < 2; ++i) {
         int fd = open(i ? "large1" : "large0", O_RDONLY);
         assert(fd >= 0);
-        for (int offset = 0; offset < (5 << 20); offset += sizeof(buffer)) {
+        for (int offset = 0; offset < (20 << 20); offset += sizeof(buffer)) {
             assert(pread(fd, buffer, sizeof(buffer), offset) == sizeof(buffer));
             for (unsigned j = 0; j < sizeof(buffer); ++j)
                 assert(buffer[j] == 0);

@@ -163,7 +163,10 @@ impl SocketPrivate for DatagramSocket {
 impl Socket for DatagramSocket {
     fn bind(&self, socket_addr: SocketAddr) -> Result<()> {
         let endpoint = socket_addr.try_into()?;
-        let can_reuse = self.options.read().socket.reuse_addr();
+        let can_reuse = {
+            let options = self.options.read();
+            options.socket.reuse_addr() || options.socket.reuse_port()
+        };
 
         self.inner
             .write()
@@ -210,7 +213,7 @@ impl Socket for DatagramSocket {
     ) -> Result<usize> {
         // TODO: Deal with flags
         if !flags.is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
+            debug!("unsupported flags: {:?}", flags);
         }
 
         let MessageHeader {
@@ -249,7 +252,7 @@ impl Socket for DatagramSocket {
     ) -> Result<(RecvOutput, MessageHeader)> {
         // TODO: Deal with flags
         if !flags.is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
+            debug!("unsupported flags: {:?}", flags);
         }
 
         let (output, peer_addr) = self.receive(flags, self.timeouts.recv_timeout(), || {

@@ -49,7 +49,6 @@ use crate::{
 const ROOT: u64 = 1;
 const MAX_ENTRIES: usize = 4096;
 const FRAME_BUFFER_BYTES: usize = 1024 * 1024;
-const MAX_CLEAN_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const IMPORT_BYTES: u32 = 64 * 1024;
 pub(super) const TAG: &str = "pvisor-wal-stage";
 
@@ -805,10 +804,13 @@ impl WalStage {
                 queue: Mutex::new(CleanPages::default()),
                 read_ahead: Mutex::new(ReadAhead::default()),
                 scratch: Mutex::new(Vec::new()),
-                base_pages: (ram / 32).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
-                max_pages: (ram / 8).min(MAX_CLEAN_CACHE_BYTES) / PAGE_SIZE,
+                // Scale each budget with guest usable RAM rather than a fixed
+                // instance shape: 1/32 protected, up to 1/8 retained, 1/8 free
+                // reserve, and mapped-page protection up to 1/4.
+                base_pages: ram / 32 / PAGE_SIZE,
+                max_pages: ram / 8 / PAGE_SIZE,
                 active_pages: ram / 4 / PAGE_SIZE,
-                reserve_pages: (ram / 8).max(16 << 20) / PAGE_SIZE,
+                reserve_pages: ram / 8 / PAGE_SIZE,
                 journal: Arc::new(Journal::new(fs.session().clone())),
             }),
             baseline_objects,

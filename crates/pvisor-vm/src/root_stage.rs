@@ -77,6 +77,28 @@ fn spawn_refresh(
 }
 
 impl Publication {
+    fn wait_for_spare_blocking(&mut self) -> io::Result<Option<Replica>> {
+        if let Some(spare) = self.ready.take() {
+            return Ok(Some(spare));
+        }
+        let Some(receiver) = &self.refresh else {
+            return Ok(None);
+        };
+        let spare = match receiver.recv() {
+            Ok(Ok(spare)) => Some(spare),
+            Ok(Err(err)) => {
+                log::warn!("root WAL refresh failed: {err}");
+                None
+            }
+            Err(mpsc::RecvError) => {
+                log::warn!("root WAL refresh thread panicked");
+                None
+            }
+        };
+        self.refresh = None;
+        Ok(spare)
+    }
+
     fn wait_for_spare(&mut self, timeout: Duration) -> io::Result<Option<Replica>> {
         if let Some(spare) = self.ready.take() {
             return Ok(Some(spare));
@@ -293,7 +315,7 @@ impl RootStage {
         if last.recovery.as_ref().is_none_or(|base| base.end < through) {
             // The refresh worker may still be reading the prefix. Its completed
             // spare also protects the previous checkpoint while advancing it.
-            let spare = match last.wait_for_spare(REFRESH_TIMEOUT)? {
+            let spare = match last.wait_for_spare_blocking()? {
                 Some(spare) => spare,
                 None if self
                     .template
@@ -349,7 +371,7 @@ impl RootStage {
         if !self.target.symlink_metadata()?.is_dir() {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
-        let mut candidate = match last.wait_for_spare(REFRESH_TIMEOUT)? {
+        let mut candidate = match last.wait_for_spare_blocking()? {
             Some(spare) => spare,
             None => match &last.recovery {
                 Some(base) => base.fork(&self.template)?,
