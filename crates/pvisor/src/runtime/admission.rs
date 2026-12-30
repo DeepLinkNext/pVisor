@@ -1558,7 +1558,7 @@ mod tests {
         std::fs::create_dir(&storage).unwrap();
         std::fs::write(storage.join("events.trace.jsonl"), b"unrelated").unwrap();
         let runtime = PVisor::builder().storage(&storage).build();
-        let spec = SessionSpec::process("no-recording", "test-agent", "/bin/true");
+        let spec = SessionSpec::process("no-recording", "test-agent", "true");
         let result = runtime
             .start_session(spec)
             .await
@@ -1566,7 +1566,7 @@ mod tests {
             .wait()
             .await
             .unwrap();
-        assert_eq!(result.state, ExecutionState::Completed);
+        assert_eq!(result.state, ExecutionState::Completed, "{result:?}");
         assert_eq!(
             std::fs::read(storage.join("events.trace.jsonl")).unwrap(),
             b"unrelated"
@@ -1603,7 +1603,7 @@ mod tests {
             .storage(storage.path())
             .executor(Arc::new(InconsistentExecutor))
             .build();
-        let spec = SessionSpec::process("session-outcome", "agent", "/bin/true");
+        let spec = SessionSpec::process("session-outcome", "agent", "true");
         let result = runtime
             .start_session(spec)
             .await
@@ -1678,7 +1678,7 @@ mod tests {
             .storage(storage.path())
             .executor(Arc::new(PlannedNetworkExecutor))
             .build();
-        let mut spec = SessionSpec::process("missing-proof", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("missing-proof", "agent", "true");
         spec.runtime.policy_mode = PolicyMode::Enforce;
         spec.capabilities.network = NetworkCapability::Deny;
         spec.capabilities.allow_subprocess = true;

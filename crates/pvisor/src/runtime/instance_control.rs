@@ -2143,7 +2143,7 @@ mod tests {
     #[tokio::test]
     async fn non_vm_discovery_is_explicit() {
         let handle = PVisor::new()
-            .start_session(SessionSpec::process("non-vm-control", "test", "/bin/true"))
+            .start_session(SessionSpec::process("non-vm-control", "test", "true"))
             .await
             .unwrap();
         assert!(
@@ -2153,7 +2153,12 @@ mod tests {
                 .to_string()
                 .contains("VM executor")
         );
-        handle.wait().await.unwrap();
+        let result = handle.wait().await.unwrap();
+        assert_eq!(
+            result.state,
+            pvisor_core::ExecutionState::Completed,
+            "{result:?}"
+        );
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
