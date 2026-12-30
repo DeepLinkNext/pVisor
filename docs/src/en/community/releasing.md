@@ -18,8 +18,8 @@ The release set contains Linux x86_64 and Apple Silicon macOS wheels, native `.t
 1. Create a GitHub environment named `pypi`. Do not require reviewers; allow tags matching `v*` and the `main` branch, which runs channel recovery.
 2. Add a pending Trusted Publisher in PyPI settings:
     - PyPI project: `pvisor-sandbox`
-    - GitHub owner: `DeepLink-org`
-    - Repository: `pvisor`
+    - GitHub owner: `DeepLinkNext`
+    - Repository: `pVisor`
     - Workflow: `release.yml`
     - Environment: `pypi`
 

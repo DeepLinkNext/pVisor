@@ -24,8 +24,8 @@ Python 源码分发包（sdist）不在发布集中。
    的 tag，以及用于渠道恢复的 `main` 分支。
 2. 在 PyPI 发布设置中添加 pending Trusted Publisher：
    - PyPI project: `pvisor-sandbox`
-   - GitHub owner: `DeepLink-org`
-   - Repository: `pvisor`
+   - GitHub owner: `DeepLinkNext`
+   - Repository: `pVisor`
    - Workflow: `release.yml`
    - Environment: `pypi`
 
