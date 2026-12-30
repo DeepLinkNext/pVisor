@@ -46,21 +46,60 @@ fn default_stop_signal() -> i32 {
 }
 
 #[cfg(any(windows, test))]
+impl Record {
+    pub(crate) fn transition(
+        &mut self,
+        generation: &str,
+        event: pvisor_core::ContainerTransition,
+    ) -> anyhow::Result<()> {
+        use pvisor_core::{ContainerTransition as Event, SessionState as Phase};
+        ensure!(
+            self.info.generation == generation,
+            "stale container generation"
+        );
+        let phase = match self.info.state {
+            State::Starting => Phase::Starting,
+            State::Running => Phase::Running,
+            State::Exited => Phase::Terminal,
+            State::Unknown => Phase::Unknown,
+        };
+        let next = match phase.container_transition(event)? {
+            Phase::Starting => State::Starting,
+            Phase::Running => State::Running,
+            Phase::Terminal => State::Exited,
+            _ => anyhow::bail!("unsupported WHP phase"),
+        };
+        match event {
+            Event::Start => {
+                ensure!(
+                    self.prepared,
+                    "container preparation was not confirmed; remove it and create a new instance"
+                );
+                ensure!(
+                    !self.request.auto_remove,
+                    "auto-remove instances cannot be restarted"
+                );
+                self.info.generation = uuid::Uuid::new_v4().simple().to_string();
+                self.info.exit_code = None;
+                self.startup_error = None;
+            }
+            Event::Ready => self.prepared = true,
+            Event::Exit(code) => self.info.exit_code = Some(code),
+            _ => anyhow::bail!("unsupported WHP transition"),
+        }
+        self.info.state = next;
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn restarted(previous: &Record) -> anyhow::Result<Record> {
-    ensure!(
-        previous.info.state == State::Exited && previous.prepared,
-        "container preparation was not confirmed; remove it and create a new instance"
-    );
-    ensure!(
-        !previous.request.auto_remove,
-        "auto-remove instances cannot be restarted"
-    );
     let mut record = previous.clone();
-    record.info.generation = uuid::Uuid::new_v4().simple().to_string();
-    record.info.state = State::Starting;
-    record.info.exit_code = None;
+    record.transition(
+        &previous.info.generation,
+        pvisor_core::ContainerTransition::Start,
+    )?;
     record.request.detach = true;
-    record.startup_error = None;
     Ok(record)
 }
 
@@ -872,6 +911,24 @@ mod tests {
         fs::write(dir.join("stdout.log"), b"initial-out\n").unwrap();
         fs::write(dir.join("stderr.log"), b"initial-err\n").unwrap();
         (dir, record)
+    }
+
+    #[test]
+    fn late_whp_readiness_cannot_revive_a_completed_generation() {
+        use pvisor_core::ContainerTransition as Event;
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(temp.path().join("store"))).unwrap();
+        let (_, mut record) = logs_fixture(&store);
+        record.info.state = State::Starting;
+        record.prepared = false;
+        let generation = record.info.generation.clone();
+        assert!(record.transition("other", Event::Ready).is_err());
+        record.transition(&generation, Event::Exit(7)).unwrap();
+        assert!(record.transition(&generation, Event::Ready).is_err());
+        assert!(record.transition(&generation, Event::Exit(0)).is_err());
+        assert!(!record.prepared);
+        assert_eq!(record.info.exit_code, Some(7));
+        assert!(restarted(&record).is_err());
     }
 
     #[test]

@@ -29,6 +29,9 @@ limits subset (pids/memory/cpu), and the CRI stats RPCs
 API is described below. Pause/resume and checkpointing are not implemented —
 the generated ttrpc trait defaults report them as unsupported, which
 containerd tolerates.
+Init and exec both use Core's `SessionProcess` start/exit ordering. An exec
+is a child process, not another restartable Session; containerd retains its
+existing task identifiers, acknowledgement and notification contracts.
 
 `Task.Stats` reads the task's cgroup v2 directory and returns the
 `io.containerd.cgroups.v2.Metrics` payload containerd CRI expects.

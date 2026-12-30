@@ -65,12 +65,7 @@ mod starts {
 #[cfg(any(feature = "vm", test))]
 pub(crate) use starts::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TaskStatus {
-    Created,
-    Running,
-    Stopped,
-}
+pub(crate) use pvisor_core::SessionProcess as TaskStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExitInfo {
@@ -121,20 +116,18 @@ impl ExecEntry {
 
     /// Transition Created -> Running.
     pub(crate) fn mark_started(&mut self, pid: u32) -> bool {
-        if self.status != TaskStatus::Created {
+        if !self.status.start() {
             return false;
         }
-        self.status = TaskStatus::Running;
         self.pid = Some(pid);
         true
     }
 
     /// Record the process exit; repeated notifications are no-ops.
     pub(crate) fn mark_exited(&mut self, status: u32, exited_at: SystemTime) -> bool {
-        if self.status == TaskStatus::Stopped {
+        if !self.status.stop() {
             return false;
         }
-        self.status = TaskStatus::Stopped;
         self.exit = Some(ExitInfo { status, exited_at });
         true
     }
@@ -185,10 +178,9 @@ impl TaskEntry {
 
     /// Transition Created -> Running. Returns whether the transition applied.
     pub(crate) fn mark_started(&mut self, pid: u32) -> bool {
-        if self.status != TaskStatus::Created {
+        if !self.status.start() {
             return false;
         }
-        self.status = TaskStatus::Running;
         self.pid = Some(pid);
         true
     }
@@ -196,10 +188,9 @@ impl TaskEntry {
     /// Record the init process exit. Transitions from Created (killed
     /// before start) and Running are both legal; repeats are no-ops.
     pub(crate) fn mark_exited(&mut self, status: u32, exited_at: SystemTime) -> bool {
-        if self.status == TaskStatus::Stopped {
+        if !self.status.stop() {
             return false;
         }
-        self.status = TaskStatus::Stopped;
         self.exit = Some(ExitInfo { status, exited_at });
         true
     }

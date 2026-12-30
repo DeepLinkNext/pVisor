@@ -37,16 +37,7 @@ pub(super) enum Admission<'a> {
     AutomaticRetry,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Transition {
-    Start,
-    ReplaceAbandoned,
-    Ready,
-    Exit(i32),
-    Backoff,
-    Retry,
-    CancelRetry,
-}
+pub(super) use pvisor_core::ContainerTransition as Transition;
 
 impl<B> Session<ContainerProfile<B>> {
     pub(super) fn created(
@@ -67,18 +58,15 @@ impl<B> Session<ContainerProfile<B>> {
     }
 
     pub(super) fn transition(self, change: Transition) -> anyhow::Result<Self> {
-        use SessionState::*;
         use Transition::*;
         let mut generation = self.active_execution().to_owned();
         let mut epoch = self.owner_epoch().to_owned();
         let id = self.run_id().to_owned();
         let root = self.root().to_owned();
-        let phase = self.state();
+        let next = self.state().container_transition(change)?;
         let mut profile = self.into_profile();
-        let next = match (phase, change) {
-            (Created | Terminal, Start)
-            | (Starting | Running | Restarting, ReplaceAbandoned)
-            | (Restarting, Retry) => {
+        match change {
+            Start | ReplaceAbandoned | Retry => {
                 generation = uuid();
                 if matches!(change, Retry) {
                     profile.restart_count = profile.restart_count.saturating_add(1);
@@ -88,17 +76,10 @@ impl<B> Session<ContainerProfile<B>> {
                 }
                 profile.started_ms = crate::unix_now_ms();
                 profile.exit_code = None;
-                Starting
             }
-            (Starting, Ready) => Running,
-            (Starting | Running, Exit(code)) => {
-                profile.exit_code = Some(code);
-                Terminal
-            }
-            (Terminal, Backoff) => Restarting,
-            (Restarting, CancelRetry) => Terminal,
-            _ => bail!("invalid container transition {change:?} from {phase}"),
-        };
+            Exit(code) => profile.exit_code = Some(code),
+            Ready | Backoff | CancelRetry => {}
+        }
         Self::from_profile(
             id,
             root,

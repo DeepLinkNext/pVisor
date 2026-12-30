@@ -47,6 +47,9 @@ crate-root `api.rs` and `lib.rs`. Negative fixtures verify that nested files
 with those names and newly added adapters cannot add public inherent methods.
 
 Private Docker and sandbox dispatchers borrow the same unmodified OS argument vector before CLI parsing.
+The daemon consumes the checked Core supervisor response directly. Its registry
+owns sandbox intent, TTL and reservations, not another VM lifecycle; only
+reconciliation can establish that an instance is missing.
 Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.

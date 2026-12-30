@@ -98,44 +98,7 @@ fn decode_task_session(bytes: &[u8]) -> anyhow::Result<Session> {
     Ok(session)
 }
 
-/// Durable continuation phase of a Session, independent of an Execution's live pause state.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionState {
-    /// A persistent instance exists without an admitted Execution.
-    Created,
-    /// A cold Execution was admitted but has not acknowledged readiness.
-    Starting,
-    /// The Session owner is retaining resources while waiting to restart.
-    Restarting,
-    /// The selected Execution owns live execution.
-    Running,
-    /// Suspension was admitted; native termination is not yet confirmed.
-    Suspending,
-    /// A completion receipt grants continuation from the sealed head.
-    Suspended,
-    /// A successor was admitted but has not confirmed startup.
-    Restoring,
-    /// Execution ended or continuation rights were explicitly withdrawn.
-    Terminal,
-    /// An admitted outcome lacks sufficient completion evidence.
-    Unknown,
-}
-impl std::fmt::Display for SessionState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Created => "created",
-            Self::Starting => "starting",
-            Self::Restarting => "restarting",
-            Self::Running => "running",
-            Self::Suspending => "suspending",
-            Self::Suspended => "suspended",
-            Self::Restoring => "restoring",
-            Self::Terminal => "terminal",
-            Self::Unknown => "unknown",
-        })
-    }
-}
+pub use pvisor_core::SessionState;
 
 /// Persistent execution aggregate. State changes require typed transitions; callers
 /// retain the Session lease through applying a transition and writing the resulting record.

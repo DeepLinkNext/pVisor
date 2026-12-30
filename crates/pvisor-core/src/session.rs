@@ -1,9 +1,117 @@
-//! Immutable policy inputs for one execution Session.
+//! Pure Session lifecycle and policy contracts. Owners provide leases and persistence.
 use crate::{
     FileAccessPolicy, NetworkAccessRule, NetworkBandwidthLimit, NetworkCapability,
     NetworkDefaultAction,
 };
 use serde::{Deserialize, Serialize};
+
+/// Durable Session phase. A live VM pause is not a durable suspension.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// A persistent instance exists without an admitted Execution.
+    Created,
+    /// A cold Execution was admitted but has not acknowledged readiness.
+    Starting,
+    /// The Session owner is retaining resources while waiting to restart.
+    Restarting,
+    /// The selected Execution owns live execution.
+    Running,
+    /// Suspension was admitted; native termination is not yet confirmed.
+    Suspending,
+    /// A completion receipt grants continuation from the sealed head.
+    Suspended,
+    /// A successor was admitted but has not confirmed startup.
+    Restoring,
+    /// Execution ended or continuation rights were explicitly withdrawn.
+    Terminal,
+    /// An admitted outcome lacks sufficient completion evidence.
+    Unknown,
+}
+
+impl std::fmt::Display for SessionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Created => "created",
+            Self::Starting => "starting",
+            Self::Restarting => "restarting",
+            Self::Running => "running",
+            Self::Suspending => "suspending",
+            Self::Suspended => "suspended",
+            Self::Restoring => "restoring",
+            Self::Terminal => "terminal",
+            Self::Unknown => "unknown",
+        })
+    }
+}
+
+/// Events admitted by a container owner after checking its generation and lease.
+#[derive(Clone, Copy, Debug)]
+pub enum ContainerTransition {
+    /// Explicit cold start with a new owner.
+    Start,
+    /// Replacement after proving the old owner is gone.
+    ReplaceAbandoned,
+    /// The current guest acknowledged launch.
+    Ready,
+    /// Observed exit, including an exit before readiness.
+    Exit(i32),
+    /// Retain the supervisor while waiting to retry.
+    Backoff,
+    /// New generation of the same supervisor.
+    Retry,
+    /// Stop during retry backoff.
+    CancelRetry,
+}
+
+impl SessionState {
+    /// Check phase ordering only. Never grants control or proves completion.
+    pub fn container_transition(self, change: ContainerTransition) -> anyhow::Result<Self> {
+        use ContainerTransition::*;
+        use SessionState::*;
+        Ok(match (self, change) {
+            (Created | Terminal, Start)
+            | (Starting | Running | Restarting, ReplaceAbandoned)
+            | (Restarting, Retry) => Starting,
+            (Starting, Ready) => Running,
+            (Starting | Running, Exit(_)) | (Restarting, CancelRetry) => Terminal,
+            (Terminal, Backoff) => Restarting,
+            _ => anyhow::bail!("invalid container transition {change:?} from {self}"),
+        })
+    }
+}
+
+/// Single process inside a Session. Unlike a restartable container, a stopped
+/// process cannot be admitted again. Used for both init and attached execs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionProcess {
+    /// Created, possibly with a preallocated PID.
+    Created,
+    /// A start acknowledgement was received.
+    Running,
+    /// The first exit notification was received.
+    Stopped,
+}
+
+impl SessionProcess {
+    /// Record start once. A late acknowledgement cannot revive a stopped process.
+    pub fn start(&mut self) -> bool {
+        if *self != Self::Created {
+            return false;
+        }
+        *self = Self::Running;
+        true
+    }
+
+    /// Record exit even before startup. Repeats must not replace the first result.
+    pub fn stop(&mut self) -> bool {
+        if *self == Self::Stopped {
+            return false;
+        }
+        *self = Self::Stopped;
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +195,24 @@ impl SessionPolicies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_profiles_reject_out_of_order_acknowledgements() {
+        use ContainerTransition::*;
+        let starting = SessionState::Created.container_transition(Start).unwrap();
+        let ended = starting.container_transition(Exit(7)).unwrap();
+        assert_eq!(ended, SessionState::Terminal);
+        assert!(ended.container_transition(Ready).is_err());
+        assert!(ended.container_transition(Retry).is_err());
+        assert!(SessionState::Unknown.container_transition(Start).is_err());
+        let retry = ended.container_transition(Backoff).unwrap();
+        assert_eq!(retry.container_transition(Retry).unwrap(), starting);
+        assert_eq!(retry.container_transition(CancelRetry).unwrap(), ended);
+        let mut child = SessionProcess::Created;
+        assert!(child.stop());
+        assert!(!child.start());
+        assert!(!child.stop());
+    }
     use crate::{
         FileAccessDecision, NetworkAccessRequest, NetworkConfig, NetworkPolicy, NetworkTransport,
         PolicyControlController,

@@ -9,7 +9,8 @@ policy records remain owned by `pvisor_core::network`.
 
 Owns the native Windows Docker-style container profile. Public callers use
 `api` only. The existing Unix Docker profile keeps its richer cache, network and
-staging implementation; this crate does not port Sessions or expose that state.
+staging implementation. WHP shares Core's Session transition rules, but
+retains its own catalog format, generation checks, Jobs and named pipes.
 
 Image launch data and guest commands use `pvisor-guest`'s shared contracts and
 supervisor. OCI files are extracted by PID 1 onto a private ext4 disk, never into

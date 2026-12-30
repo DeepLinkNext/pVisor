@@ -231,6 +231,8 @@ Unix image containers admit starts, readiness, completion and retry backoff
 through `Session<ContainerProfile>`. The Docker `Instance` is a compatibility
 view, not a writable state record. Before publishing an owner update, the
 store checks the selected Execution and owner epoch against the durable Session.
+`pvisor::SessionState` re-exports the Core phase contract. WHP uses the same
+ordering rules for supported transitions without sharing the Unix store.
 An inactive owner's inferred exit is a display value, not a completion receipt.
 Task checkpoint transitions remain private to their profile. Review/apply do not
 become mandatory for ordinary container writable layers.

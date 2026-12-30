@@ -8,7 +8,7 @@ Core definitions for pVisor operations and external interactions. pVisor owns sc
 | `event` | Requested, Rewritten, Placed, Dispatched, Completed and domain observations |
 | `execution` | Execution input, identities, capability plans and results |
 | `policy`, `network` | Shared authorization definitions and pure evaluation |
-| `protocol`, `session` | Cooperative guest AgentCtl wire messages and session identities |
+| `protocol`, `session` | Cooperative guest AgentCtl messages, Session phases, container transitions, process ordering and scoped policy |
 | `host_protocol` | Versioned Host envelopes, target/correlation validation, `HostVmCommand`/`HostVmResult` and typed private supervisor contracts |
 | `overlay` | Review/apply records, preimages and local inspection messages |
 | `audit` | Approval request/decision contracts and injected approval channel |
@@ -21,6 +21,11 @@ Executors, AgentCtl clients/servers and lifecycle ownership reside in `pvisor`;
 mount/network implementations reside in their drivers. Embedding callers supply
 Core's injected approval channels. Core does not start processes or open
 control sockets. Policy evaluation does not itself prove enforcement.
+`SessionState::container_transition` checks phase order for Unix and WHP.
+The owner must separately fence the generation, verify leases and publish
+the outcome. `SessionProcess` covers one init or attached process, not a cold
+restart. `host_protocol::supervisor_state` projects a confirmed VM observation;
+transport failure never proves resource absence.
 
 Executor records distinguish `process` (Host), `virtual_machine` (including
 OCI images run in a VM) and `container` (forwarded to an external OCI runtime).

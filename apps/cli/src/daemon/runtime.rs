@@ -54,7 +54,7 @@ use pvisor_core::host_protocol::{
     AGENTCTL_HOST_MAX_FRAME_BYTES, AGENTCTL_HOST_VERSION, AgentCtlHostError, AgentCtlHostErrorCode,
     AgentCtlHostRequest, AgentCtlHostResponse, AgentCtlTarget, HostExecutionCommand,
     HostSupervisorAuth, HostSupervisorCommand as Operation, HostSupervisorRequest,
-    HostSupervisorResult, HostSupervisorState,
+    HostSupervisorResult, supervisor_state as native_status,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -198,32 +198,6 @@ struct RunRecord {
 type Request = AgentCtlHostRequest<HostSupervisorRequest>;
 type Response = AgentCtlHostResponse<HostSupervisorResult>;
 
-// Local adapter preserves RuntimeState's existing persisted representation.
-struct Reply {
-    state: Option<RuntimeState>,
-    endpoint: Option<String>,
-}
-impl From<RuntimeState> for HostSupervisorState {
-    fn from(state: RuntimeState) -> Self {
-        match state {
-            RuntimeState::Running => Self::Running,
-            RuntimeState::Paused => Self::Paused,
-            RuntimeState::Stopped => Self::Stopped,
-            RuntimeState::Missing => Self::Missing,
-        }
-    }
-}
-impl From<HostSupervisorState> for RuntimeState {
-    fn from(state: HostSupervisorState) -> Self {
-        match state {
-            HostSupervisorState::Running => Self::Running,
-            HostSupervisorState::Paused => Self::Paused,
-            HostSupervisorState::Stopped => Self::Stopped,
-            HostSupervisorState::Missing => Self::Missing,
-        }
-    }
-}
-
 fn supervisor_request(identity: &Identity, execution_id: &str, operation: Operation) -> Request {
     Request {
         version: AGENTCTL_HOST_VERSION,
@@ -243,17 +217,18 @@ fn supervisor_request(identity: &Identity, execution_id: &str, operation: Operat
     }
 }
 
-fn validate_reply(identity: &Identity, request: &Request, response: Response) -> Result<Reply> {
+fn validate_reply(
+    identity: &Identity,
+    request: &Request,
+    response: Response,
+) -> Result<HostSupervisorResult> {
     response.validate(&request.request_id)?;
     let result = response.result?;
     ensure!(
         result.owner == identity.owner && Some(&result.target) == request.target.as_ref(),
         "supervisor identity mismatch"
     );
-    Ok(Reply {
-        state: Some(result.state.into()),
-        endpoint: result.endpoint,
-    })
+    Ok(result)
 }
 
 /// Opaque owner of native sandbox identity, controls and resource enforcement.
@@ -468,13 +443,21 @@ impl NativeRuntime {
         self.reclaim(&directory, tombstone)
     }
 
-    async fn request(&self, identity: &Identity, operation: Operation) -> Result<Reply> {
+    async fn request(
+        &self,
+        identity: &Identity,
+        operation: Operation,
+    ) -> Result<HostSupervisorResult> {
         timeout(CONTROL_TIMEOUT, self.exchange(identity, operation))
             .await
             .context("supervisor control timed out; retain sandbox and reconcile")?
     }
 
-    async fn exchange(&self, identity: &Identity, operation: Operation) -> Result<Reply> {
+    async fn exchange(
+        &self,
+        identity: &Identity,
+        operation: Operation,
+    ) -> Result<HostSupervisorResult> {
         let directory = self.directory(&identity.spec.id)?;
         let mut stream = UnixStream::connect(directory.join("control.sock"))
             .await
@@ -597,7 +580,7 @@ impl NativeRuntime {
             bail!("native deletion pending; retain reservation and retry delete");
         }
         let reply = self.request(&identity, Operation::Inspect).await?;
-        reply.state.context("supervisor omitted native state")
+        Ok(reply.state)
     }
 }
 
@@ -773,11 +756,7 @@ impl Runtime for NativeRuntime {
         let _lease = self.operations.lock(id).await?;
         let identity = self.identity(id)?.context("sandbox is Missing")?;
         ensure_not_deleting(&self.directory(id)?)?;
-        let state = self
-            .request(&identity, Operation::Pause)
-            .await?
-            .state
-            .context("supervisor omitted pause state")?;
+        let state = self.request(&identity, Operation::Pause).await?.state;
         ensure!(
             state == RuntimeState::Paused,
             "native pause was not confirmed"
@@ -788,11 +767,7 @@ impl Runtime for NativeRuntime {
         let _lease = self.operations.lock(id).await?;
         let identity = self.identity(id)?.context("sandbox is Missing")?;
         ensure_not_deleting(&self.directory(id)?)?;
-        let state = self
-            .request(&identity, Operation::Resume)
-            .await?
-            .state
-            .context("supervisor omitted resume state")?;
+        let state = self.request(&identity, Operation::Resume).await?.state;
         ensure!(
             state == RuntimeState::Running,
             "native resume/readiness was not confirmed"
@@ -821,7 +796,7 @@ impl Runtime for NativeRuntime {
             .request(&identity, Operation::Endpoint { port })
             .await?;
         ensure!(
-            reply.state == Some(RuntimeState::Running),
+            reply.state == RuntimeState::Running,
             "sandbox is not running"
         );
         let endpoint = reply.endpoint.context("supervisor omitted endpoint")?;
@@ -1148,7 +1123,7 @@ impl NativeRuntime {
                         version: AGENTCTL_HOST_VERSION, request_id: request.request_id,
                         result: result.map(|(state, endpoint)| HostSupervisorResult {
                             owner: identity.owner.clone(), target,
-                            state: state.into(), endpoint,
+                            state, endpoint,
                         }).map_err(|_| AgentCtlHostError::new(AgentCtlHostErrorCode::Unavailable,
                             "native control or service readiness failed; reconcile")),
                     };
@@ -1270,7 +1245,7 @@ async fn confirm_startup(
     // The caller's overall readiness deadline covers the single exchange.
     let reply = runtime.exchange(identity, Operation::Inspect).await?;
     ensure!(
-        reply.state == Some(RuntimeState::Running),
+        reply.state == RuntimeState::Running,
         "native run not running after startup notification"
     );
     Ok(())
@@ -1426,20 +1401,6 @@ async fn observe_control<Probe: std::future::Future<Output = Result<()>>>(
 
 fn native_state(service: &pvisor::Execution) -> Result<RuntimeState> {
     native_status(service.status())
-}
-
-fn native_status(status: pvisor_core::RunStatus) -> Result<RuntimeState> {
-    use pvisor_core::{ExecutorKind, RunState};
-    ensure!(
-        status.execution.executor.kind == ExecutorKind::VirtualMachine,
-        "run is not a VM"
-    );
-    match status.state {
-        RunState::Running => Ok(RuntimeState::Running),
-        RunState::Suspended => Ok(RuntimeState::Paused),
-        state if state.is_terminal() => Ok(RuntimeState::Stopped),
-        _ => bail!("native run is transitioning"),
-    }
 }
 
 fn make_run_spec(identity: &Identity) -> Result<pvisor_core::RunSpec> {
@@ -2621,11 +2582,13 @@ mod tests {
 
     #[tokio::test]
     async fn startup_signal_triggers_inspect_but_does_not_prove_readiness() {
-        for state in [HostSupervisorState::Running, HostSupervisorState::Stopped] {
-            // macOS TMPDIR plus state/<sandbox UUID>/control.sock can exceed SUN_LEN.
-            let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for state in [RuntimeState::Running, RuntimeState::Stopped] {
+            // Relative socket paths stay below SUN_LEN even in long build directories.
+            let temp = tempfile::tempdir_in(".").unwrap();
             let (identity, directory) = identity_fixture(temp.path());
-            let runtime = runtime_fixture(&identity, &directory);
+            let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let directory = directory.strip_prefix(cwd).unwrap();
+            let runtime = runtime_fixture(&identity, directory);
             publish_new(
                 &directory.join("run.json"),
                 &RunRecord {
@@ -2641,7 +2604,7 @@ mod tests {
             assert!(futures_util::poll!(confirmation.as_mut()).is_pending());
             assert!(futures_util::poll!(std::pin::pin!(control.accept())).is_pending());
 
-            notify_startup(&directory).await;
+            notify_startup(directory).await;
             let (confirmed, ()) = timeout(Duration::from_secs(5), async {
                 tokio::join!(confirmation, async {
                     let (mut stream, _) = control.accept().await.unwrap();
@@ -2663,7 +2626,7 @@ mod tests {
             })
             .await
             .unwrap();
-            assert_eq!(confirmed.is_ok(), state == HostSupervisorState::Running);
+            assert_eq!(confirmed.is_ok(), state == RuntimeState::Running);
         }
     }
 
@@ -3326,7 +3289,7 @@ mod tests {
             result: Ok(HostSupervisorResult {
                 owner: identity.owner.clone(),
                 target: request.target.clone().unwrap(),
-                state: HostSupervisorState::Running,
+                state: RuntimeState::Running,
                 endpoint: None,
             }),
         };
@@ -3853,7 +3816,7 @@ mod tests {
             result: Ok(HostSupervisorResult {
                 owner: identity.owner.clone(),
                 target: received.target.clone().unwrap(),
-                state: HostSupervisorState::Running,
+                state: RuntimeState::Running,
                 endpoint: None,
             }),
         };
@@ -3861,7 +3824,7 @@ mod tests {
         let response = client.await.unwrap();
         assert_eq!(
             validate_reply(&identity, &request, response).unwrap().state,
-            Some(RuntimeState::Running)
+            RuntimeState::Running
         );
     }
 

@@ -273,6 +273,22 @@ pub enum HostSupervisorState {
     Stopped,
     Missing,
 }
+
+/// Project a confirmed VM Execution status, not a cached sandbox observation.
+/// Missing can only be established by resource reconciliation, never by a
+/// failed status request, a transient transition or an absent IPC response.
+pub fn supervisor_state(status: crate::RunStatus) -> anyhow::Result<HostSupervisorState> {
+    anyhow::ensure!(
+        status.execution.executor.kind == crate::ExecutorKind::VirtualMachine,
+        "run is not a VM"
+    );
+    match status.state {
+        crate::RunState::Running => Ok(HostSupervisorState::Running),
+        crate::RunState::Suspended => Ok(HostSupervisorState::Paused),
+        state if state.is_terminal() => Ok(HostSupervisorState::Stopped),
+        _ => anyhow::bail!("native run is transitioning"),
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostSupervisorResult {

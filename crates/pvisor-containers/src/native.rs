@@ -1012,11 +1012,7 @@ fn owner(store: Store, id: &str, generation: &str) -> anyhow::Result<()> {
                 let _catalog = lock(&store.root.join("catalog.lock"))?;
                 let path = store.directory(&id)?.join("record.json");
                 let mut r: Record = read(&path)?;
-                ensure!(r.info.generation == generation, "stale readiness response");
-                r.prepared = true;
-                if r.info.state == State::Starting {
-                    r.info.state = State::Running;
-                }
+                r.transition(&generation, pvisor_core::ContainerTransition::Ready)?;
                 store.save(&r)?;
                 ready.store(true, Ordering::Release);
                 Ok(())
@@ -1049,19 +1045,15 @@ fn owner(store: Store, id: &str, generation: &str) -> anyhow::Result<()> {
     {
         let _catalog = lock(&store.root.join("catalog.lock"))?;
         let mut record: Record = read(&dir.join("record.json"))?;
-        ensure!(
-            record.info.generation == generation,
-            "stale runner completion"
-        );
-        record.info.state = State::Exited;
-        record.info.exit_code = Some(if forced {
+        let code = if forced {
             137
         } else {
             status
                 .code()
                 .filter(|c| (0..=255).contains(c))
                 .unwrap_or(125)
-        });
+        };
+        record.transition(generation, pvisor_core::ContainerTransition::Exit(code))?;
         if !ready.load(Ordering::Acquire) {
             record.startup_error = Some(format!(
                 "guest supervisor did not confirm launch; runner status {:?}",
