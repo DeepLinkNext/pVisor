@@ -93,20 +93,42 @@ impl Fixture {
 }
 
 fn finish(mut command: Command) -> Output {
-    let mut child = command.spawn().unwrap();
+    use std::io::{Read, Seek};
+    fn read(mut file: std::fs::File) -> Vec<u8> {
+        file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    // Full review JSON and profiling spans can fill a pipe before try_wait succeeds.
+    let stdout = tempfile::tempfile().unwrap();
+    let stderr = tempfile::tempfile().unwrap();
+    let mut child = command
+        .stdout(stdout.try_clone().unwrap())
+        .stderr(stderr.try_clone().unwrap())
+        .spawn()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if Instant::now() >= deadline {
             child.kill().unwrap();
-            let output = child.wait_with_output().unwrap();
+            child.wait().unwrap();
             panic!(
                 "CLI did not finish: {}",
-                String::from_utf8_lossy(&output.stderr)
+                String::from_utf8_lossy(&read(stderr))
             );
         }
         std::thread::sleep(Duration::from_millis(10));
+    };
+    Output {
+        status,
+        stdout: read(stdout),
+        stderr: read(stderr),
     }
-    child.wait_with_output().unwrap()
 }
 
 #[test]
