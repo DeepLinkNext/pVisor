@@ -115,9 +115,7 @@ cp "$ARTIFACTS/$file" "$2"
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path)
-    parser.add_argument(
-        "--channel", required=True, choices=("stable", "prerelease", "nightly")
-    )
+    parser.add_argument("--channel", required=True, choices=("stable", "prerelease", "nightly"))
     parser.add_argument("--version", required=True)
     args = parser.parse_args()
     smoke(args.artifacts, args.channel, args.version)

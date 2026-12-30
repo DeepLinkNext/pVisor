@@ -117,8 +117,7 @@ def github_publish(
         else f"Install from PyPI: `python -m pip install pvisor-sandbox=={version}`.\n\n"
     )
     notes = (
-        install
-        + "Native downloads need neither Python nor Rust. Download the matching "
+        install + "Native downloads need neither Python nor Rust. Download the matching "
         f"`pvisor-{version}-linux-x86_64.tar.gz` or "
         f"`pvisor-{version}-macos-arm64.tar.gz` and `SHA256SUMS`. "
         "Verify the archive SHA-256, extract it, then add its `bin` directory "

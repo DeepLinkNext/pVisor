@@ -745,9 +745,8 @@ def install_smoke(
                         raise RuntimeError(f"{executable} does not match the wheel")
                 output = cli("--version", name=name).strip()
                 printed_name, _, printed_version = output.partition(" ")
-                if (
-                    printed_name != name
-                    or canonical_version(printed_version) != canonical_version(version)
+                if printed_name != name or canonical_version(printed_version) != canonical_version(
+                    version
                 ):
                     raise RuntimeError(f"{name}: expected version {version}, got {output!r}")
                 cli("--help", name=name)

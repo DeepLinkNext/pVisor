@@ -1,13 +1,13 @@
 # Release notes
 
-## pVisor 0.5.0a2 {#v050a2}
+## pVisor 0.5.0a3 {#v050a3}
 
 This alpha previews the container-first CLI, Image Pack V1, the embedded
 experimental Rust native guest kernel (RNGK) and expanded agent workflows.
-Install it with `python -m pip install --pre pvisor-sandbox==0.5.0a2` or
-`sh scripts/install.sh --version 0.5.0a2`. CLI binaries report the SemVer form
-`0.5.0-alpha.2`; package metadata and installers use the canonical PEP 440 form
-`0.5.0a2`. Homebrew remains on stable releases.
+Install it with `python -m pip install --pre pvisor-sandbox==0.5.0a3` or
+`sh scripts/install.sh --version 0.5.0a3`. CLI binaries report the SemVer form
+`0.5.0-alpha.3`; package metadata and installers use the canonical PEP 440 form
+`0.5.0a3`. Homebrew remains on stable releases.
 [Release process](releasing.md) · [Platform support](../reference/platforms.md)
 
 | Workflow | What you can do |

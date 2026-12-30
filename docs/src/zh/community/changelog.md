@@ -1,12 +1,12 @@
 # 发布说明
 
-## pVisor 0.5.0a2 {#v050a2}
+## pVisor 0.5.0a3 {#v050a3}
 
 这个 alpha 版本预览以容器为主的 CLI、Image Pack V1、内嵌的实验性 Rust 原生
 guest kernel（RNGK）以及扩展的 Agent 工作流。安装命令为
-`python -m pip install --pre pvisor-sandbox==0.5.0a2` 或
-`sh scripts/install.sh --version 0.5.0a2`。CLI 二进制显示 SemVer 形式
-`0.5.0-alpha.2`；包元数据和安装器使用规范 PEP 440 形式 `0.5.0a2`。
+`python -m pip install --pre pvisor-sandbox==0.5.0a3` 或
+`sh scripts/install.sh --version 0.5.0a3`。CLI 二进制显示 SemVer 形式
+`0.5.0-alpha.3`；包元数据和安装器使用规范 PEP 440 形式 `0.5.0a3`。
 Homebrew 继续跟踪稳定版。
 [发布流程](releasing.md) · [平台支持](../reference/platforms.md)
 

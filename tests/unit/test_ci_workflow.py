@@ -103,9 +103,7 @@ class CiWorkflowTests(unittest.TestCase):
         version = next(step for step in jobs["validate"]["steps"] if step.get("id") == "version")
         self.assertIn('echo "prerelease=$prerelease"', version["run"])
         self.assertIn('echo "prerelease=false"', version["run"])
-        distribution = yaml.safe_load(
-            (ROOT / ".github/workflows/distribution.yml").read_text()
-        )
+        distribution = yaml.safe_load((ROOT / ".github/workflows/distribution.yml").read_text())
         self.assertIn("prerelease", distribution[True]["workflow_call"]["inputs"])
         installer = next(
             step
