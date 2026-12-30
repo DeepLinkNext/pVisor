@@ -32,7 +32,7 @@ pub(super) fn restore(dir: &Path, destination: &Path, minimum: u64) -> io::Resul
     let limit = m.branch_bytes.unwrap_or(BRANCH_BYTES);
     if limit == 0
         || limit > i64::MAX as u64
-        || limit % (1 << 30) != 0
+        || !limit.is_multiple_of(1 << 30)
         || m.format != 3
         || m.abi != wal_abi_version()
         || !m.epoch.starts_with("branch-")
