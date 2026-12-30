@@ -254,6 +254,7 @@ notes. These are not published as site pages:
 
 - [Containerd shim VM testing](notes/containerd-shim-vm-report.md)
 - [OpenSandbox on Kubernetes](notes/opensandbox-k8s-deployment.md)
+- [Sparse Pager in a 192-VM replay under a 128 GiB limit](notes/sparse-pager-replay-128g.md)
 
 ## Information architecture
 
