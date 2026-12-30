@@ -187,7 +187,7 @@ mod tests {
     use super::*;
     use pvisor_core::network::{NetworkConfig, NetworkMode};
 
-    use pvisor_core::{ControlReason, ControlRequest, ControlTransition, PolicyControlController};
+    use pvisor_core::{ControlDecision, ControlReason, ControlRequest, PolicyControlController};
     use pvisor_core::{NetworkAccessRule, NetworkTransport};
 
     #[rstest::rstest]
@@ -483,11 +483,11 @@ mod tests {
     struct PerAddressController;
 
     impl ControlController for PerAddressController {
-        fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+        fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
             if let ControlRequest::Network { request, .. } = &request
                 && request.resolved_ip == Some("93.184.216.34".parse().unwrap())
             {
-                return ControlTransition::denied(ControlReason::ExplicitlyDenied);
+                return ControlDecision::denied(ControlReason::ExplicitlyDenied);
             }
             PolicyControlController.authorize(request)
         }
@@ -510,13 +510,13 @@ mod tests {
     struct DenyHostController;
 
     impl ControlController for DenyHostController {
-        fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+        fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
             if let ControlRequest::Network { request, .. } = request
                 && request.host == "controller-denied.invalid"
             {
-                return ControlTransition::denied(ControlReason::ExplicitlyDenied);
+                return ControlDecision::denied(ControlReason::ExplicitlyDenied);
             }
-            ControlTransition::allowed(ControlReason::AmbientNetwork)
+            ControlDecision::allowed(ControlReason::AmbientNetwork)
         }
     }
 
@@ -555,8 +555,8 @@ mod tests {
     struct AllowEverythingController;
 
     impl ControlController for AllowEverythingController {
-        fn authorize(&self, _request: ControlRequest<'_>) -> ControlTransition {
-            ControlTransition::allowed(ControlReason::AmbientNetwork)
+        fn authorize(&self, _request: ControlRequest<'_>) -> ControlDecision {
+            ControlDecision::allowed(ControlReason::AmbientNetwork)
         }
     }
 

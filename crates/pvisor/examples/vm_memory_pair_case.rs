@@ -167,14 +167,8 @@ async fn run() -> anyhow::Result<()> {
         process.stderr = StdioMode::Capture;
         spec.metadata
             .insert("pvisor.workspace".into(), serde_json::json!(workspace));
-        spec.metadata.insert(
-            "pvisor.vm.overlay_target".into(),
-            serde_json::json!("/workspace"),
-        );
-        spec.metadata.insert(
-            "pvisor.vm.guest_cwd".into(),
-            serde_json::json!("/workspace"),
-        );
+        spec.vm_inputs.overlay_target = Some("/workspace".into());
+        spec.vm_inputs.guest_cwd = Some("/workspace".into());
         handles.push(runtime.start_session(spec).await?);
         stages.push(stage.join("upper"));
         runtimes.push(runtime);

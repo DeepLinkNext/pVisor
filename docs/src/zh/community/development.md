@@ -22,24 +22,23 @@ CI 和 wheel 构建使用 mise 2026.10.18、已提交的工具版本和锁文件
 
 ## 仓库结构与代码归属
 
-Cargo workspace 包含按产品职责划分的 13 个 crate，默认成员是 `pvisor-cli`。Python `pvisor/` 是可安装的版本标记，不是启动器或运行时实现。
+Cargo workspace 按产品职责划分，默认成员是 `pvisor-cli`。Python `pvisor/` 是可安装的版本标记，不是启动器或运行时实现。
 wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python 启动器及其二进制覆盖方式已废弃。
 
 | 目录 | 职责 |
 |---|---|
 | `crates/pvisor/` | 可嵌入运行时、Session/Execution 编排、执行器、持久化 Session 服务、镜像准备和缓存机制 |
-| `apps/cli/` | 两个应用二进制、CLI 命令、终端适配和 replay 伴随程序分派 |
+| `apps/cli/` | `pvisor` 命令、终端适配和 replay 伴随程序分派 |
+| `apps/replay/` | `pvisor-replay` 命令、托管启动、回放引擎、原生 Agent 适配器和续跑协议桥 |
 | `crates/pvisor-vm/` | 原生 VM 运行时、跨平台 API、私有 VMM／平台实现、内嵌 guest 和内核／固件接入 |
 | `apps/cli/src/daemon/` | Linux x86_64 sandbox API、原生 guest 协议适配，以及跨平台缓存/池组件 |
-| `crates/pvisor-core/` | Operation、Placement、策略、对外交互和 Event 契约 |
-| `crates/pvisor-journal/` | 共享事实 Journal 存储与读取 |
+| `crates/pvisor-core/` | Operation、Placement、策略、对外交互、文件发布和轨迹格式 |
 | `crates/pvisor-gateway/` | Agent 协议转发、转换、采集与投影 |
 | `crates/pvisor-overlay-core/` | 不依赖 FUSE 的 OverlayFS 操作和文件访问控制 |
 | `crates/pvisor-overlayfs/` | FUSE 适配及挂载 |
 | `crates/pvisor-overlaynet/` | 出站策略、HTTP 代理和 VM virtio-net 数据通路 |
 | `crates/pvisor-guest/` | Linux PID 1、启动契约与原生进程/文件控制引擎 |
 | `apps/shim/` | containerd Runtime v2 shim，可选 VM 执行 |
-| `crates/pvisor-replay/` | 回放规划、原生 Agent 适配器和续跑协议桥 |
 | `pvisor/`、`setup.py`、`scripts/packaging/` | Python 版本标记和原生脚本 wheel 打包 |
 | `apps/*/tests/`、`crates/*/tests/` | Rust 集成测试；单元测试跟随所属模块 |
 | `tests/unit/`、`tests/regression/`、`tests/hardware/` | Python 单元、真实进程回归和显式硬件测试；共享 driver 与资源留在 `tests/` |
@@ -51,13 +50,14 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 workspace 内的直接普通依赖关系（包含目标平台限定的边；以下名称省略 `pvisor-` 前缀）：
 
 ```text
-cli ──> pvisor, core, journal, replay, overlaynet, overlay-core, vm
+cli ──> pvisor, core, journal, overlaynet, overlay-core, vm
 pvisor ──> core, journal, overlaynet, overlayfs, overlay-core, guest, vm
 cli --features gateway ──> gateway, pvisor/gateway
 pvisor --features gateway ──> gateway
 vm ──> overlay-core, guest
 daemon ──> pvisor, core, guest
 replay ──> core, journal
+replay --features cli（Unix 默认启用）──> pvisor
 shim ──> guest, overlay-core
 shim --features vm ──> vm, overlaynet, core
 gateway ──> core, journal, overlaynet
@@ -69,7 +69,7 @@ core, guest ──> 不依赖其他 workspace crate
 ```
 
 `pvisor` 没有 CLI 或 Clap 普通依赖；Clap 仅作为示例使用的开发依赖。
-`pvisor-replay` 引擎没有对 `pvisor` 或 Clap 的普通依赖。
+用 `cargo build --locked -p pvisor-cli -p pvisor-replay` 同时构建两个 Unix 程序。用 `cargo build --locked -p pvisor-replay --lib --no-default-features` 单独构建不依赖 `pvisor` 或 Clap 的回放库。
 
 ### pVisor 源码模块
 
@@ -85,7 +85,7 @@ core, guest ──> 不依赖其他 workspace crate
 | `pvisor/src/docker.rs`、`image/` | 逐容器 VM、镜像目录与共享压缩镜像池；普通 OCI 执行器仍是独立路径 |
 | `apps/cli/src/daemon/sandbox/`、`runtime.rs` | API、准入、记录、supervisor 与 cgroup/VM 归属 |
 | `apps/cli/src/daemon/native/` | OpenSandbox/E2B guest 协议适配 |
-| `pvisor-replay/src/adapter/`、`bridge/` | 轨迹规划、Agent 选择与原生续跑协议桥 |
+| `apps/replay/src/adapter/`、`bridge/` | 轨迹规划、Agent 选择与原生续跑协议桥 |
 
 CLI 拥有参数和展示；runtime 拥有执行与持久 Session；VM、文件系统和网络实现分别留在所属 crate。共享策略与 wire DTO 由 Core 定义，普通 Session 与 daemon 复用进程内控制，但保留各自鉴权、准入、存储与确认清理。
 
@@ -93,16 +93,15 @@ CLI 拥有参数和展示；runtime 拥有执行与持久 Session；VM、文件�
 
 ### 核心实现边界
 
-core 定义 Operation、Event 和共享策略；pvisor 实现准入、实际改写、Placement 和调度。
+core 定义操作与共享策略；pvisor 实现准入、Placement 和调度。
 Session 统一拥有 Execution 的资源与终态；执行器负责执行并返回观察，OverlayCore 负责文件应用与恢复。
 运行时持有 Session 控制端点。嵌入调用方提供 Core 审批通道。完整职责见[核心架构](../design/architecture.md)，
-字段和事件顺序见 [Operation 与 Event](../design/operations-events.md)。
+字段见[操作与结果](../design/operations-events.md)。
 
 ## 核心规模统计与依赖边界 {#core-reduction-budget}
 
 运行 `mise run check-application-boundaries` 检查默认运行时和应用的依赖边界。CI 另传入 `target/release/pvisor` 来报告二进制大小。
-`scripts/ci/check_application_boundaries.py` 拒绝应用和终端界面依赖进入 `pvisor` 的普通依赖闭包，并拒绝 Gateway 和终端界面依赖进入默认应用闭包。
-默认 `pvisor-cli` 应用包含 replay 引擎，Gateway 仍为可选。
+`scripts/ci/check_application_boundaries.py` 拒绝应用和终端界面依赖进入 `pvisor` 的普通依赖闭包，并拒绝 Replay、Gateway 和终端界面依赖进入默认 `pvisor-cli` 闭包。
 脚本记录工具链、运行时／应用依赖数、运行时闭包源码行数、Core 公开声明数和应用二进制字节数。
 这些指标只用于报告：增长不会导致 CI 失败，不再维护已提交的预算基线或规模、数量上限参数。
 禁止的依赖关系仍会导致架构检查失败。统计结果保存在 CI 报告中，比较时使用相同平台和工具链。

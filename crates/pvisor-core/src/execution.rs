@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 pub const RUNTIME_SCHEMA_VERSION: u32 = 1;
 
@@ -117,6 +118,9 @@ pub struct SessionSpec {
     pub capabilities: CapabilitySet,
     #[serde(default)]
     pub policies: crate::SessionPolicies,
+    /// Typed guest process overrides, independent of extension metadata.
+    #[serde(default, skip_serializing_if = "VmExecutionInputs::is_empty")]
+    pub vm_inputs: VmExecutionInputs,
     #[serde(default)]
     pub metadata: BTreeMap<String, Value>,
 }
@@ -138,8 +142,85 @@ impl SessionSpec {
             runtime: RuntimeConfig::default(),
             capabilities: CapabilitySet::default(),
             policies: crate::SessionPolicies::default(),
+            vm_inputs: VmExecutionInputs::default(),
             metadata: BTreeMap::new(),
         }
+    }
+}
+
+/// VM launch overrides validated before preparing drivers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct VmExecutionInputs {
+    /// Absolute host workspace target. None keeps the default mount.
+    pub overlay_target: Option<PathBuf>,
+    /// Absolute guest Linux path. None uses the default working directory.
+    pub guest_cwd: Option<PathBuf>,
+    /// Names to remove after applying the explicit process environment.
+    pub env_unset: Vec<String>,
+    /// None uses ordinary session IO.
+    pub stage_stdio: Option<VmStageStdio>,
+}
+
+/// Attached guest process IO. Terminal size is `[rows, columns]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmStageStdio {
+    /// Retain pipe input instead of supplying EOF.
+    pub interactive: bool,
+    /// Nonzero terminal dimensions, or None for pipes.
+    pub tty: Option<[u16; 2]>,
+}
+
+impl VmExecutionInputs {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Reject invalid paths, environment names or terminal dimensions without performing IO.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(path) = &self.overlay_target {
+            anyhow::ensure!(path.is_absolute(), "VM overlay_target must be absolute");
+        }
+        if let Some(path) = &self.guest_cwd {
+            anyhow::ensure!(
+                path.as_os_str().as_encoded_bytes().starts_with(b"/"),
+                "VM guest_cwd must be an absolute Linux path"
+            );
+        }
+        for path in self.overlay_target.iter().chain(&self.guest_cwd) {
+            anyhow::ensure!(
+                path.to_str().is_some_and(|s| !s.contains('\0')),
+                "VM launch path must be UTF-8 without NUL"
+            );
+            anyhow::ensure!(
+                !path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir),
+                "VM launch path contains parent traversal"
+            );
+        }
+        anyhow::ensure!(
+            self.env_unset
+                .iter()
+                .all(|name| !name.is_empty() && !name.contains(['=', '\0'])),
+            "invalid VM env_unset name"
+        );
+        anyhow::ensure!(
+            self.stage_stdio
+                .as_ref()
+                .and_then(|s| s.tty)
+                .is_none_or(|size| !size.contains(&0)),
+            "VM terminal dimensions must be nonzero"
+        );
+        Ok(())
+    }
+
+    /// Replace all VM overrides only after validation succeeds.
+    pub fn apply_to(&self, spec: &mut SessionSpec) -> anyhow::Result<()> {
+        self.validate()?;
+        spec.vm_inputs.clone_from(self);
+        Ok(())
     }
 }
 
@@ -768,6 +849,16 @@ impl CapabilityEnforcementPlan {
     }
 }
 
+/// Component responsible for the observed outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Backend,
+    Policy,
+    Replay,
+    Runtime,
+}
+
 /// Executor-owned observations carried to the sole authoritative Run Bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -784,7 +875,7 @@ pub struct ExecutorObservations {
         deserialize_with = "deserialize_termination_signal"
     )]
     pub termination_signal: Option<i32>,
-    pub origin: crate::event::Origin,
+    pub origin: Origin,
     pub enforcement: CapabilityEnforcementEvidence,
 }
 impl Default for ExecutorObservations {
@@ -793,7 +884,7 @@ impl Default for ExecutorObservations {
             cpu_usage: None,
             cpu_qos: None,
             termination_signal: None,
-            origin: crate::event::Origin::Runtime,
+            origin: Origin::Runtime,
             enforcement: Default::default(),
         }
     }
@@ -1007,8 +1098,6 @@ pub struct ExecutionResult {
     pub metrics: BTreeMap<String, f64>,
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_stream_ref: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]

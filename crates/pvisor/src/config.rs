@@ -29,10 +29,7 @@ pub struct SessionConfig {
     /// Transactional OverlayFS configuration. Absence means no staged OverlayFS view.
     pub overlayfs: Option<OverlayFsSettings>,
     pub overlaynet: OverlayNetSettings,
-    #[serde(deserialize_with = "deserialize_gateway")]
     pub gateway: GatewaySettings,
-    /// Durable Trace Event journal recording.
-    pub record: RecordSettings,
     /// Session, workspace and user policy layers; resolved once per Execution.
     pub policies: pvisor_core::SessionPolicies,
 }
@@ -690,22 +687,6 @@ pub struct GatewaySettings {
     pub routes: Vec<ModelRoute>,
 }
 
-// Old Session configs serialized unused client options as null. Never accept
-// active settings that would silently lose their routing contract.
-fn deserialize_gateway<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<GatewaySettings, D::Error> {
-    let mut value = serde_json::Value::deserialize(input)?;
-    if let Some(fields) = value.as_object_mut() {
-        for key in ["profile", "zcode_builtin_config"] {
-            if fields.get(key).is_some_and(serde_json::Value::is_null) {
-                fields.remove(key);
-            }
-        }
-    }
-    serde_json::from_value(value).map_err(serde::de::Error::custom)
-}
-
 impl Default for GatewaySettings {
     fn default() -> Self {
         Self {
@@ -725,13 +706,6 @@ pub enum GatewayMode {
     #[default]
     Off,
     Capture,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RecordSettings {
-    /// Local directory or file for Trace Event journal.
-    pub destination: Option<PathBuf>,
 }
 
 /// Resolved configuration for the internal OverlayNet + optional Gateway sink.
@@ -1050,22 +1024,6 @@ impl PVisorConfig {
             gateway,
         })
     }
-
-    #[cfg(feature = "gateway")]
-    pub fn with_gateway(mut self, gateway: GatewayDriverConfig) -> Self {
-        self.gateway = Some(gateway);
-        self
-    }
-
-    pub fn with_overlay(mut self, overlay: OverlayHint) -> Self {
-        self.overlay = overlay;
-        self
-    }
-
-    pub fn with_network(mut self, network: NetworkDriverConfig) -> Self {
-        self.network = network;
-        self
-    }
 }
 
 #[cfg(test)]
@@ -1073,13 +1031,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn removed_gateway_options_accept_only_unused_legacy_fields() {
-        let legacy =
-            serde_json::json!({"gateway": {"profile": null, "zcode_builtin_config": null}});
-        let config: SessionConfig = serde_json::from_value(legacy).unwrap();
-        let wire = serde_json::to_value(config).unwrap();
-        assert!(wire["gateway"].get("profile").is_none());
-        assert!(wire["gateway"].get("zcode_builtin_config").is_none());
+    fn removed_gateway_options_are_rejected_even_when_null() {
+        for key in ["profile", "zcode_builtin_config"] {
+            let config = serde_json::json!({"gateway": {key: null}});
+            assert!(serde_json::from_value::<SessionConfig>(config).is_err());
+        }
         for setting in [
             "profile = 'zcode-bigmodel'",
             "zcode_builtin_config = '/tmp/catalog'",
@@ -1174,9 +1130,6 @@ bytes_per_second = 1250000
 [gateway]
 mode = "capture"
 
-[record]
-destination = "/tmp/events"
-
 [[gateway.routes]]
 name = "openai"
 upstream = "https://api.openai.com/v1"
@@ -1198,10 +1151,6 @@ upstream = "https://api.openai.com/v1"
         assert_eq!(config.overlaynet.deny.len(), 1);
         assert_eq!(config.overlaynet.limits[0].bytes_per_second, 1_250_000);
         assert_eq!(config.gateway.routes.len(), 1);
-        assert_eq!(
-            config.record.destination.as_deref(),
-            Some(Path::new("/tmp/events"))
-        );
         assert_eq!(config.task.command, ["codex"]);
     }
 

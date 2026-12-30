@@ -1,6 +1,6 @@
 # Core design principles
 
-Operation is the object being processed, pvisor owns the execution lifecycle, and Event provides the observation interface.
+Operation describes the request. pVisor owns execution and publishes status and results.
 
 ![Requests, effective decisions, installed controls and observations retain separate authority](assets/evidence-flow.svg)
 
@@ -14,7 +14,7 @@ Requests describe intent, policy decisions describe effective constraints, Place
 
 ## Preserve known causal dependencies
 
-If a step depends on an earlier result, it must wait for that result. Placement, forwarding and recording cannot reverse the dependency. Causal references express known dependencies, Journal positions express commit order, and timestamps express observation time. None replaces another or establishes a global order of effects across Sessions.
+If a step depends on an earlier result, it must wait for that result. Capture positions and timestamps do not establish a global order of effects across Sessions.
 
 ## One lifecycle owner
 
@@ -30,6 +30,6 @@ With staging enabled, workspace changes stay in the Overlay; explicit review and
 
 ## Records reconstruct facts
 
-Public records should explain requests, actual rewrites, placement, results and provenance. Snapshots and causal chains make facts reviewable. Deterministic replay of effects also requires initial state, external inputs and the corresponding execution mechanism; Event records alone are insufficient.
+Public records should explain effective requests, placement, results and provenance. Deterministic replay also requires initial state, external inputs and the corresponding execution mechanism.
 
 See [Core architecture](architecture.md), [Operation and Event](operations-events.md) and [Isolation design](isolation.md) for mechanisms.

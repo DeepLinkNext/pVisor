@@ -47,7 +47,7 @@ Requested permissions → admission plan → installed controls → execution an
 
 `status --review` displays the Run Bundle's controls, warnings and staged changes. File observations cover only operations that reach OverlayFS; network observations cover only traffic that reaches OverlayNet. `null` means unobserved; zero means observed with no hits. Operation counts are not a substitute for the final file diff.
 
-Optional Event Journals record lifecycle and facts actually published by Gateway, linked by identity and causal references. They do not contain the full Bundle's file changes, outputs, artifacts, and control inventory. Event order is not a global ordering of external side effects across tasks. See [Operation and Event](../design/operations-events.md).
+Optional Gateway capture records model traffic. It does not contain the Bundle's file changes, outputs, artifacts or control inventory. See [Operations and outcomes](../design/operations-events.md).
 
 ## Guarantee scope
 

@@ -73,7 +73,7 @@ pub struct StatusTask {
     /// Selected logical Session identity.
     #[serde(rename = "run_id")]
     pub session_id: String,
-    /// Selected Execution identity, absent on legacy records.
+    /// Selected Execution identity.
     pub execution_id: Option<String>,
     /// Recorded session identity.
     #[serde(rename = "session_id")]
@@ -107,7 +107,7 @@ pub struct StatusTask {
 /// Owner-sampled Execution state without its unbounded admission plan.
 #[derive(Serialize, Deserialize)]
 pub struct StatusExecution {
-    /// Selected Execution identity, absent on legacy records.
+    /// Selected Execution identity.
     pub execution_id: String,
     /// Current state of the containing summary; only authoritative operations may mutate runtime state.
     pub state: pvisor_core::ExecutionState,
@@ -360,21 +360,28 @@ fn reconcile_offline(
     context: &ServiceContext<'_>,
     record: &mut super::ExecutionRecord,
 ) -> anyhow::Result<Option<crate::Session>> {
-    let mut selected = super::lock_selected_session(context, record)?;
-    match record.lock_current() {
-        Ok((mut current, _lease)) => {
+    let mut selected = super::lock_session_metadata(record, super::StageAccess::Mutate)?;
+    match record.lock_with_evidence(false) {
+        Ok((current, _lease, observation)) => {
             super::check_selected_record(record, &current)?;
             context.check(&current)?;
             super::super::completion::reconcile_session(
-                &mut current,
+                &current,
                 selected.as_mut().map(|(session, _)| session),
+                observation,
             )?;
             *record = current;
         }
         Err(error)
             if error
                 .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) => {}
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
+        {
+            let current = super::ExecutionRecord::read(&record.stage_dir())?;
+            super::check_selected_record(record, &current)?;
+            context.check(&current)?;
+            *record = current;
+        }
         Err(error) => return Err(error),
     }
     Ok(selected.map(|(session, _)| session))
@@ -388,7 +395,7 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: StatusRequest,
     ) -> anyhow::Result<LifecycleStatus> {
-        let mut record = Self::resolve(context, &request.session)?;
+        let mut record = Self::resolve_query(context, &request.session)?;
         let owner = super::super::instance_control::local_owner(&record);
         if let Some(endpoint) = record.live_control.as_ref().filter(|e| e.is_available())
             && owner.is_none()
@@ -405,7 +412,7 @@ impl SessionService {
             )?;
             return Ok(serde_json::from_value(value)?);
         }
-        if owner.is_none() && record.completion_protocol.is_some() {
+        if owner.is_none() {
             reconcile_offline(context, &mut record)?;
         }
         context.check(&record)?;
@@ -443,7 +450,7 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: StatusRequest,
     ) -> anyhow::Result<StatusResponse> {
-        let mut record = Self::resolve(context, &request.session)?;
+        let mut record = Self::resolve_query(context, &request.session)?;
         let owner = super::super::instance_control::local_owner(&record);
         let endpoint = record
             .live_control
@@ -474,7 +481,7 @@ impl SessionService {
             }
         }
         let live = owner.is_some();
-        let session = if !live && record.completion_protocol.is_some() {
+        let session = if !live {
             reconcile_offline(context, &mut record)?
         } else {
             crate::Session::read(&record)?
@@ -489,21 +496,17 @@ impl SessionService {
             .overlay
             .as_ref()
             .map(|overlay| {
-                let (changed_files, whiteouts, samples) = if let Some(owner) = &owner {
+                let status = if let Some(owner) = &owner {
                     #[cfg(test)]
                     super::super::instance_control::before_status_filesystem_sample();
                     // Discovery may end during this request. The selected
                     // owner remains valid for this read and still checks
                     // the current Session/Execution binding itself.
-                    let status: pvisor_core::overlay::OverlayStatus = serde_json::from_value(
-                        owner
-                            .workspace(crate::host_transport::InstanceCommand::OverlayStatus {})?,
-                    )?;
-                    (status.changed_files, status.whiteouts, status.sample_paths)
+                    owner.overlay_status()?
                 } else {
-                    let status = overlay_status(overlay)?;
-                    (status.changed_files, status.whiteouts, status.sample_paths)
+                    overlay_status(overlay)?
                 };
+                let samples = status.sample_paths;
                 let mut samples_truncated = samples.len() > MAX_SAMPLES;
                 let sample_paths = samples
                     .iter()
@@ -515,20 +518,17 @@ impl SessionService {
                     })
                     .collect();
                 Ok::<_, anyhow::Error>(FilesystemSummary {
-                    changed_files,
-                    whiteouts,
+                    changed_files: status.changed_files,
+                    whiteouts: status.whiteouts,
                     sample_paths,
                     samples_truncated,
                 })
             })
             .transpose()?;
-        let observations: Option<Activity> = owner.as_ref().and_then(|owner| {
-            owner
-                .workspace(crate::host_transport::InstanceCommand::StatusObservations {})
-                .ok()
-                .and_then(|value| serde_json::from_value(value).ok())
-        });
-        let observations = observations.unwrap_or_default();
+        let observations = owner
+            .as_ref()
+            .map(|owner| owner.status_observations())
+            .unwrap_or_default();
         let filesystem_observation = observations.filesystem.or_else(|| {
             record
                 .filesystem_observation

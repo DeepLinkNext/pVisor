@@ -46,7 +46,7 @@ function fixture() {
       calls.push([action, input]);
       if (input.selector !== "/state/one/stage") throw new Error("Selector does not belong to project");
       if (action === "status") return { exit_code: 0, stdout: JSON.stringify({
-        schema_version: 3, state: "failed", live: false,
+        schema_version: 1, detail: "lifecycle", state: "failed", live: false,
         run: { stage: input.selector, overlay: { target: "/project", state: "staged", generation: 2 } },
       }) };
       if (action === "review") return { review_status: "complete",
@@ -152,7 +152,7 @@ test("running and unknown tasks do not masquerade as empty candidates or capture
     f.backend.operate = async (action, input) => {
       assert.equal(action, "status");
       return { exit_code: 0, stdout: JSON.stringify({
-        schema_version: 3, state, live: state === "running",
+        schema_version: 1, detail: "lifecycle", state, live: state === "running",
         run: { stage: input.selector, overlay: { target: "/project", state: "staged" } },
       }) };
     };
@@ -171,6 +171,8 @@ test("native identity/truncation failures are explicit and stored Sessions resol
   for (const observed of [
     { exit_code: 1 }, { exit_code: 0, truncated: true },
     { exit_code: 0, stdout: "{}" }, { exit_code: 0, stdout: "invalid" },
+    { exit_code: 0, stdout: JSON.stringify({ schema_version: 3, state: "completed", live: false,
+      run: { stage: "/state/one/stage", overlay: { target: "/project", state: "staged" } } }) },
   ]) {
     f.backend.operate = async () => observed;
     assert.equal((await f.request("session=stored&selector=/state/one/stage")).status, 422);

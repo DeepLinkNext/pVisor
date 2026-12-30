@@ -140,7 +140,6 @@ impl Executor for VmExecutor {
             value: None,
             metrics: Default::default(),
             artifacts: Vec::new(),
-            event_stream_ref: None,
             warnings: Vec::new(),
         }
     }

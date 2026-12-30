@@ -23,10 +23,10 @@ RUNTIME_FORBIDDEN = {
     "vt100",
     "unicode-width",
 }
-# The replay executable lives in the app and needs the replay engine. Gateway
-# remains opt-in; terminal UI dependencies do not belong in the application.
+# Replay is an adjacent executable. Gateway remains opt-in.
 APP_FORBIDDEN = {
     "pvisor-gateway",
+    "pvisor-replay",
     "pvisor-tui",
     "ratatui",
     "crossterm",
@@ -61,7 +61,7 @@ def check_boundaries(runtime_packages, app_packages):
         raise AssertionError(f"application tools entered the runtime closure: {sorted(forbidden)}")
     if forbidden := APP_FORBIDDEN & app_names:
         raise AssertionError(
-            f"optional Gateway or terminal UI dependency entered the default app closure: {sorted(forbidden)}"
+            f"optional dependency entered the default app closure: {sorted(forbidden)}"
         )
 
 

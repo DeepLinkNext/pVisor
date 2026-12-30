@@ -8,7 +8,6 @@ pub(crate) mod bundle;
 pub mod checkpoint;
 pub(crate) mod completion;
 mod drivers;
-pub(crate) mod event;
 pub(crate) mod execution;
 #[cfg(unix)]
 pub mod host_transport;

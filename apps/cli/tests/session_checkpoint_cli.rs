@@ -1,3 +1,5 @@
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -15,6 +17,12 @@ fn invoke(args: &[&str], stage: Option<&Path>) -> Output {
     command.env("PATH", "").output().unwrap()
 }
 fn fixture(root: &Path) -> pvisor::ExecutionRecord {
+    let record = uncommitted(root);
+    execution_fixture::publish(&record, None);
+    record
+}
+
+fn uncommitted(root: &Path) -> pvisor::ExecutionRecord {
     let stage = root.join("stage");
     let target = root.join("target");
     std::fs::create_dir_all(stage.join("upper")).unwrap();
@@ -32,16 +40,13 @@ fn fixture(root: &Path) -> pvisor::ExecutionRecord {
     std::fs::write(stage.join("upper/file"), b"staged").unwrap();
     drop(core);
     pvisor_overlay_core::stage::seal(&stage.join("upper"), &journal).unwrap();
-    let record: pvisor::ExecutionRecord = serde_json::from_value(serde_json::json!({
-        "schema_version":1,"run_id":"session-test","session_id":"session-test","agent":"sh",
-        "pid":0,"command":["/bin/sh"],"state":"completed", "started_at_unix_ms":1,
-        "finished_at_unix_ms":2,"storage":stage,"network":{},"gateway_listen":null,
-        "overlay":{"id":"session-test","generation":7,"target":target,
-            "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-            "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"staged"}
-    }))
-    .unwrap();
-    record.write().unwrap();
+    let mut record =
+        execution_fixture::record(&stage, "session-test", "execution-test", Some(&target));
+    record.workspace = None;
+    record.agent = "sh".into();
+    record.command = vec!["/bin/sh".into()];
+    record.started_at_unix_ms = 1;
+    record.finished_at_unix_ms = Some(2);
     record
 }
 #[test]
@@ -97,12 +102,9 @@ fn registered_container_uses_only_confirmed_execution_state() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let id = format!("run-{}", uuid::Uuid::new_v4());
-    let mut record = fixture(&root);
+    let mut record = uncommitted(&root);
     record.session_id = id.clone();
     record.owner_session_id = id.clone();
-    record.schema_version = 3;
-    record.completion_protocol = Some(2);
-    record.execution_id = Some("execution-test".into());
     record.executor = Some(pvisor_core::ExecutorIdentity {
         name: "test".into(),
         kind: pvisor_core::ExecutorKind::Process,
@@ -199,9 +201,7 @@ fn registered_container_uses_only_confirmed_execution_state() {
 #[test]
 fn status_review_unknown_is_structured_and_preserves_stage_and_apply_fence() {
     let root = tempfile::tempdir().unwrap();
-    let mut record = fixture(root.path());
-    record.schema_version = 3;
-    record.completion_protocol = Some(2);
+    let mut record = uncommitted(root.path());
     record.execution_id = Some("interrupted-execution".into());
     record.write().unwrap();
     let stage = record.stage_dir();

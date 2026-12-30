@@ -252,9 +252,8 @@ async fn execute_restored(
     let stage = execution.stage.clone();
     let managed = execution
         .start_with(|config, stage, executor, overlay| {
-            let builder = execution::builder(config, stage, overlay, false)?
-                .executor(Arc::new(executor))
-                .event_sink(Arc::new(super::trajectory::open(config, stage)?));
+            let builder =
+                execution::builder(config, stage, overlay, false)?.executor(Arc::new(executor));
             Ok(builder.build())
         })
         .await?;
@@ -299,16 +298,16 @@ mod tests {
             let id = format!("run-{}", uuid::Uuid::new_v4());
             let stage = temp.path().canonicalize().unwrap().join(&id);
             std::fs::create_dir_all(stage.join("upper")).unwrap();
-            let record: ExecutionRecord = serde_json::from_value(serde_json::json!({
-                "schema_version":3, "completion_protocol":2, "run_id":id, "session_id":id,
-                "execution_id":"execution-test","agent":"label","command":["true"],
-                "executor":{"name":"test","kind":"process","isolation":"rootless_process"},
-                "pid":0,"state":"running","started_at_unix_ms":1,"storage":stage,
-                "network":{},"gateway_listen":null,
-                "overlay":{"id":id,"generation":0,"target":temp.path(),
-                    "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-                    "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"staged"}
-            })).unwrap();
+            let mut record =
+                crate::execution_fixture::record(&stage, &id, "execution-test", Some(temp.path()));
+            record.agent = "label".into();
+            record.executor = Some(pvisor_core::ExecutorIdentity {
+                name: "test".into(),
+                kind: pvisor_core::ExecutorKind::Process,
+                isolation: pvisor_core::IsolationKind::RootlessProcess,
+            });
+            record.state = pvisor::ExecutionRecordState::Running;
+            record.finished_at_unix_ms = None;
             record.write().unwrap();
             record
         };
@@ -368,11 +367,11 @@ mod tests {
     }
 
     fn fixture(root: &Path) -> (ExecutionRecord, Session) {
-        let record: ExecutionRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":1,"run_id":"session-fence","execution_id":"execution-old","session_id":"session-fence",
-            "agent":"probe","pid":0,"command":["probe"],"state":"hibernated",
-            "started_at_unix_ms":1,"finished_at_unix_ms":2,"storage":root,"network":{},"gateway_listen":null,"overlay":null
-        })).unwrap();
+        let mut record =
+            crate::execution_fixture::record(root, "session-fence", "execution-old", None);
+        record.state = pvisor::ExecutionRecordState::Hibernated;
+        record.agent = "probe".into();
+        record.command = vec!["probe".into()];
         record.write().unwrap();
         let mut config = SessionConfig::default();
         config.task.executor = TaskExecutorKind::Vm;
@@ -422,7 +421,8 @@ mod tests {
         )
         .unwrap();
         let child = root.path().join("uncreated-child");
-        let before_record = serde_json::to_value(&source).unwrap();
+        let before_record = std::fs::read(root.path().join("run.json")).unwrap();
+        let before_projection = ExecutionRecord::read(root.path()).unwrap();
         let before_session = serde_json::to_value(&session).unwrap();
         let error = fork(
             &ServiceContext::default(),
@@ -454,8 +454,12 @@ mod tests {
             b"unchanged checkpoint backing"
         );
         assert_eq!(
-            serde_json::to_value(ExecutionRecord::read(root.path()).unwrap()).unwrap(),
+            std::fs::read(root.path().join("run.json")).unwrap(),
             before_record
+        );
+        assert_eq!(
+            serde_json::to_value(ExecutionRecord::read(root.path()).unwrap()).unwrap(),
+            serde_json::to_value(before_projection).unwrap()
         );
         assert_eq!(
             serde_json::to_value(session.current().unwrap()).unwrap(),

@@ -17,7 +17,6 @@ pub use extract::{
     extract_spawn_hints_from_assistant, extract_subagent_ids_from_request,
     extract_subagent_ids_from_text,
 };
-pub use types::subagent_trajectory_path;
 pub use types::{
     AgentEntry, EnrichOutcome, SpawnHint, SpawnLink, SpawnLinkBackfill, SubagentRegistry,
 };

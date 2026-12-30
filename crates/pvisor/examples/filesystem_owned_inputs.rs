@@ -289,12 +289,8 @@ async fn run(command: Command) -> anyhow::Result<i32> {
         "pvisor.workspace".into(),
         serde_json::json!(workspace_target),
     );
-    spec.metadata.insert(
-        "pvisor.vm.overlay_target".into(),
-        serde_json::json!("/work"),
-    );
-    spec.metadata
-        .insert("pvisor.vm.guest_cwd".into(), serde_json::json!("/work"));
+    spec.vm_inputs.overlay_target = Some("/work".into());
+    spec.vm_inputs.guest_cwd = Some("/work".into());
     let mut config = SessionConfig {
         vm: settings,
         ..SessionConfig::default()

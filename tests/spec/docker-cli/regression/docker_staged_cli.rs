@@ -1,6 +1,7 @@
 //! Explicit staged-bind routing through the CLI; persisted fixtures need no VM.
 #![cfg(target_os = "linux")]
-use pvisor::{ExecutionBundle, ExecutionRecord};
+#[path = "../../../execution_fixture.rs"]
+mod execution_fixture;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -37,18 +38,20 @@ impl Fixture {
             let target = format!("/workspace-{index}");
             let binding = json!({"version":1,"store":store,"instance_id":id,"generation":"generation",
                 "mount_index":index,"guest_target":target,"source":source});
-            let record: ExecutionRecord = serde_json::from_value(json!({
-                "schema_version":3,"completion_protocol":2,"run_id":format!("bind-{index}"),
-                "session_id":id,"execution_id":format!("execution-{index}"),"agent":"fixture","pid":0,
-                "command":["/bin/true"],"state":"completed","started_at_unix_ms":10,"finished_at_unix_ms":20,
-                "storage":stage,"workspace":source,"network":{},"overlay_lowers":[source],
-                "project_apply_scope":pvisor::session_service::ProjectApplyScope::capture(&source).unwrap(),
-                "orchestration":{"pvisor.docker_staged_bind":binding},
-                "overlay":{"id":format!("bind-{index}"),"generation":0,"target":source,
-                    "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-                    "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"staged"}
-            })).unwrap();
-            record.write().unwrap();
+            let mut record = execution_fixture::record(
+                &stage,
+                &format!("bind-{index}"),
+                "generation",
+                Some(&source),
+            );
+            record.owner_session_id.clone_from(&id);
+            record.overlay.as_mut().unwrap().generation = 0;
+            record.overlay_lowers = vec![source.clone()];
+            record.project_apply_scope =
+                Some(pvisor::session_service::ProjectApplyScope::capture(&source).unwrap());
+            record
+                .orchestration
+                .insert("pvisor.docker_staged_bind".into(), binding);
             for name in ["session.lock", "lease.lock"] {
                 fs::OpenOptions::new()
                     .write(true)
@@ -75,18 +78,7 @@ impl Fixture {
             drop(core);
             fs::write(stage.join("upper/result"), format!("result-{index}")).unwrap();
             pvisor_overlay_core::stage::seal(&stage.join("upper"), &journal).unwrap();
-            let result = json!({"run_id":record.session_id,"execution_id":record.execution_id,"state":"completed",
-                "started_at_unix_ms":10,"finished_at_unix_ms":20,"exit_code":0});
-            ExecutionBundle::capture(
-                &record,
-                &serde_json::from_value(result.clone()).unwrap(),
-                false,
-            )
-            .unwrap()
-            .write(&stage)
-            .unwrap();
-            fs::write(stage.join("completion.json"), serde_json::to_vec(&json!({"version":2,"result":result,
-                "bundle_blake3":blake3::hash(&fs::read(ExecutionBundle::path(&stage)).unwrap()).to_hex().to_string()})).unwrap()).unwrap();
+            execution_fixture::publish(&record, None);
             mounts.push(json!({"source":source,"target":target,"read_only":false,"staged":true,"volume":null}));
             sources.push(source);
             stages.push(stage);
@@ -100,7 +92,7 @@ impl Fixture {
                 "user":null,"mounts":mounts,"ports":[],"cpus":1,"memory_mib":128,"auto_remove":false,
                 "interactive":false,"tty":null,"network":false}});
         fs::write(
-            store.join("results").join(format!("{id}.json")),
+            store.join("results").join(format!("{id}-generation.json")),
             serde_json::to_vec(&json!({"generation":"generation","code":0})).unwrap(),
         )
         .unwrap();
@@ -360,13 +352,9 @@ fn default_session_corruption_and_ambiguity_never_fall_back() {
             if corrupt {
                 fs::write(storage.join("run.json"), "corrupt").unwrap();
             } else {
-                let record: ExecutionRecord = serde_json::from_value(json!({
-                    "schema_version":1,"run_id":"staged","session_id":name,"agent":"fixture",
-                    "pid":0,"command":[],"state":"completed","started_at_unix_ms":10,
-                    "storage":storage,"network":{}
-                }))
-                .unwrap();
-                record.write().unwrap();
+                let mut record = execution_fixture::record(&storage, "staged", "execution", None);
+                record.owner_session_id = name.into();
+                execution_fixture::publish(&record, None);
             }
         }
         let output = f.named("apply", &["--all", "--json"]);

@@ -1,6 +1,6 @@
-# Session、Operation、Execution 与 Event
+# Session、Operation 与 Execution
 
-Session 持有任务及其持久状态。每次执行都有独立的 Execution ID，Event 记录执行过程中发生的事实。执行结束后，执行记录与待接受的文件仍会保留。
+Session 持有任务及其持久状态。每次执行都有独立的 Execution ID。执行结束后，执行记录与待接受的文件仍会保留。
 
 创建和查找 Session 的方法见[Session 与存储](../concepts/sessions.md)。CLI 沿用 `run-*` ID、`run.json` 与 Run Bundle 文件名。
 
@@ -12,7 +12,7 @@ Session 持有任务及其持久状态。每次执行都有独立的 Execution I
 
 Operation 描述针对 Session 的请求。`session.execute` 包含程序、参数、工作目录、生效策略和执行位置，其他操作用于控制在线 VM。Core 定义记录，运行时负责准入和执行。
 
-Event 是外部观察到的事实，Trace 是这些事实的记录。它们描述请求、实际改写、放置及结果，不等于操作本身，也不保证仅凭日志就能重放外部副作用。字段及因果关系见[Operation 与 Event](operations-events.md)。
+Run Bundle 记录生效计划和观察结果。参见[操作与结果](operations-events.md)。
 
 ## 任务身份与存储
 
@@ -34,11 +34,11 @@ Session 生命周期与在线 VM 控制共享一个 `Execution` owner，通过 `
 
 准入、派发、成功、失败与完成事实通过唯一的状态转移函数；status 与待处理控制是这些事实的投影。原生副作用在状态锁之外执行，使用转移锁、模型等待仲裁与 guest idle epoch 排序。最多保留 32 个待处理控制；等待原生结果期间仍可取消。迟到的启动通知与控制响应不能撤销暂停、取消或终态发布。
 
-保留存储的 Execution 通过 `pvisor-journal` 向 `execution-EXECUTION_ID.jsonl` 追加事实；无存储运行使用内存日志。调用方停止等待后，已接受的日志追加与状态更新仍会继续。runner 明确拒绝并确认健康在线状态时，记录该状态并允许后续控制；原生结果不明则阻止进一步控制。历史写入失败会标记缺口，同时保留已确认结果并继续清理。重放测试可在不调用后端的情况下重建投影；owner 丢失后不会自动重试未完成操作。完成与检查点回执继续拥有结果确认权。
+待处理的 VM 控制只保存在执行 owner 的内存中。调用方停止等待后，已接受的控制仍会继续。runner 明确拒绝时保留健康状态。结果不明时阻止进一步控制，仍允许清理。owner 丢失后不会自动重试，也不会将待处理的命令移交给新 owner。
 
-`status --json` 展示已应用日志位置、有界执行进度、计数与少量观察样本，不包含完整请求历史与启动计划。schema 3 详见[机器可读输出](../reference/json-output.md#envelopes)。
+`status --json` 展示本地修订号、有界执行进度、计数与少量观察样本，不包含完整请求历史与启动计划。schema 3 详见[机器可读输出](../reference/json-output.md#envelopes)。
 
-`Execution::snapshot()` 同步读取最近的一致状态／进度投影，`subscribe()` 发布同一个 `ExecutionSnapshot`。日志写入在转移锁下发布投影，因此本地查询无需等待自己的运行时任务或建立 socket 连接。等待协调器复用 Execution 的取消 token，不再把所有控制拒绝都解释为结果不明。明确的人工控制拒绝保留健康执行；无法释放的自动暂停与不明结果仍会触发取消。
+`Execution::snapshot()` 一起读取状态和进度，`subscribe()` 在转移锁下发布同一个 `ExecutionSnapshot`。本地查询无需建立 socket 连接。等待协调器复用 Execution 的取消 token。无法释放的自动暂停和不明结果会触发取消。
 
 `Session` 负责跨 Execution 的持久阶段，状态字段私有，捕获、恢复、完成与终结均应用带类型的转移。存储模块负责获取 lease 并持久化结果。普通记录读取与持锁恢复共用唯一的完成投影；迟到回执不能覆盖恢复后的后继，也不能恢复已撤销的继续执行权。查询模型统一生成有效 `state`，CLI 文本与 JSON 只负责渲染，不再从存活推断运行。`paused` 表示在线 VM 暂停，`hibernated` 表示原生终止已确认。
 
@@ -59,7 +59,7 @@ Session 生命周期与在线 VM 控制共享一个 `Execution` owner，通过 `
 
 owner 退出且 Execution 不再被持有时，读取与恢复检查回执。回执有效则按其结果核对 执行记录和仍指向该 Execution 的 Session；已经推进到后续 Execution 或撤销恢复权的 Session 不被旧结果覆盖。缺少回执时保留 stage 并显示 Unknown；`review` 不提供未确认的执行结果，`apply`、`drop` 和需要已停止状态的捕获拒绝执行。损坏、摘要不符或身份不匹配返回错误，不能改写记录来制造成功。
 
-回执把 Execution 的结果与 Bundle 绑定，不覆盖 Journal、apply ledger、快照发布及外部服务的一笔总事务。内存运行没有这份磁盘回执。旧记录的读取规则见[记录与版本矩阵](records-and-versions.md#execution-records)，响应丢失后的处理见[失败语义](failure-semantics.md#reconciliation)。
+回执把 Execution 的结果与 Bundle 绑定，不覆盖 Journal、apply ledger、快照发布及外部服务的一笔总事务。内存运行没有这份磁盘回执。读取时要求版本与[记录与版本矩阵](records-and-versions.md#execution-records)一致，不迁移旧格式。响应丢失后的处理见[失败语义](failure-semantics.md#reconciliation)。
 
 源码入口：`pvisor/src/execution_context/lifecycle.rs`、`runtime/execution/mod.rs`、`runtime/completion.rs`、`runtime/registry.rs` 和 `runtime/session_service/views.rs`。`completion.rs` 的测试覆盖重复提交、身份与摘要校验、缺失回执和状态投影；平台与进程故障覆盖须单独验收。
 

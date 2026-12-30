@@ -2,20 +2,17 @@
 pub(crate) mod lifecycle;
 
 use crate::executor::ExecutionAttachments;
-use crate::runtime::event::ExecutionEventPublisher;
 use pvisor_core::{ExecutionId, SessionSpec};
 use std::sync::Arc;
 
 /// Executor-facing identity, policy, controls and resources for one Session execution.
 pub struct ExecutionContext {
-    pub(crate) vm_inputs: crate::VmExecutionInputs,
     pub(crate) spec: Arc<SessionSpec>,
     pub(crate) created_at_unix_ms: u64,
     pub(crate) network_policy: pvisor_core::NetworkPolicy,
     pub(crate) execution_id: ExecutionId,
     pub(crate) vm_control: crate::executor::vm::control::VmControl,
     pub(crate) execution: crate::runtime::execution::Execution,
-    pub(crate) events: ExecutionEventPublisher,
     pub(crate) attachments: ExecutionAttachments,
     pub(crate) drivers: Option<crate::runtime::SessionDrivers>,
     pub(crate) output_observer: Option<crate::runtime::admission::ExecutorOutputObserver>,
@@ -67,7 +64,7 @@ impl ExecutionContext {
 
     /// Validated VM launch inputs, independent of metadata annotations.
     pub fn vm_inputs(&self) -> &crate::VmExecutionInputs {
-        &self.vm_inputs
+        &self.spec.vm_inputs
     }
 
     /// Prepared mountless workspace, available only after explicit executor opt-in.
@@ -79,9 +76,5 @@ impl ExecutionContext {
     /// The Execution's sole status and live-control owner.
     pub fn execution(&self) -> &crate::Execution {
         &self.execution
-    }
-
-    pub(crate) fn events(&self) -> &ExecutionEventPublisher {
-        &self.events
     }
 }

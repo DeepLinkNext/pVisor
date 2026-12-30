@@ -244,7 +244,10 @@ fn recorded_owner_routes_live_commands_and_legacy_records_stay_disk_only() {
         std::thread::sleep(Duration::from_millis(10));
     };
     assert_eq!(observed["state"], "running");
-    assert!(!observed["execution_progress"]["applied"].is_null());
+    assert_eq!(
+        observed["execution_progress"],
+        serde_json::json!({"queued":0,"in_flight":0,"outcome_unknown":false})
+    );
     for operation in ["apply", "drop"] {
         let mut request = command(root.path());
         request.args([operation, "last"]);

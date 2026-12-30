@@ -4,12 +4,13 @@ use crate::runtime::{
     ChangeEntry, ExecutionRecord, OverlayState, SessionLineage, overlay_changes, overlay_status,
 };
 use crate::unix_now_ms;
+use anyhow::Context as _;
+use pvisor_core::persistence::Persistence;
 use pvisor_core::{
     ArtifactRef, CapabilityDimension, ExecutionFailure, ExecutionResult, ExecutionState,
     ExecutorIdentity, ExecutorObservations, ExecutorPlan, IsolationKind, ProcessOutput,
     ResourceLimits,
 };
-use pvisor_journal::api::{DurableFiles, Persistence};
 use pvisor_overlaynet::api::{InterceptionProfile, InterceptionSnapshot};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -17,10 +18,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const EXECUTION_BUNDLE_SCHEMA_VERSION: u32 = 6;
-const LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION: u32 = 4;
 pub const EXECUTION_BUNDLE_FILENAME: &str = "run-bundle.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExecutionBundle {
     pub schema_version: u32,
     pub generated_at_unix_ms: u64,
@@ -86,8 +87,6 @@ pub struct BundleExecution {
     pub metrics: std::collections::BTreeMap<String, f64>,
     #[serde(default)]
     pub result_artifacts: Vec<ArtifactRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_stream_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,12 +212,10 @@ impl ExecutionBundle {
         safe_profile_requested: bool,
         filesystem: Option<FilesystemSummary>,
     ) -> anyhow::Result<Self> {
+        record.validate_schema()?;
         anyhow::ensure!(
             record.session_id == result.session_id.as_str()
-                && record
-                    .execution_id
-                    .as_deref()
-                    .is_none_or(|id| id == result.execution_id.as_str()),
+                && record.execution_id.as_deref() == Some(result.execution_id.as_str()),
             "Execution result identity mismatch"
         );
         let filesystem_changes_staged = filesystem
@@ -313,11 +310,7 @@ impl ExecutionBundle {
         }
 
         Ok(Self {
-            schema_version: if record.completion_protocol.is_some() {
-                EXECUTION_BUNDLE_SCHEMA_VERSION
-            } else {
-                LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION
-            },
+            schema_version: EXECUTION_BUNDLE_SCHEMA_VERSION,
             generated_at_unix_ms: unix_now_ms(),
             project_apply_scope: record.project_apply_scope.clone(),
             executor_observations: result.executor_observations.clone(),
@@ -343,7 +336,6 @@ impl ExecutionBundle {
                 output: result.output.clone(),
                 metrics: result.metrics.clone(),
                 result_artifacts: result.artifacts.clone(),
-                event_stream_ref: result.event_stream_ref.clone(),
             },
             lineage: record.lineage.clone(),
             safety: SafetySummary {
@@ -448,57 +440,19 @@ impl ExecutionBundle {
     pub fn read(stage_dir: &Path) -> anyhow::Result<Self> {
         let path = Self::path(stage_dir);
         let bytes = super::completion::read_file(&path)?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-        anyhow::ensure!(
-            value["schema_version"] == EXECUTION_BUNDLE_SCHEMA_VERSION
-                || value["schema_version"] == LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION,
-            "unsupported Run Bundle schema {}; expected {} or {}",
-            value["schema_version"],
-            EXECUTION_BUNDLE_SCHEMA_VERSION,
-            LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION
-        );
         let record_path = stage_dir.join(super::registry::EXECUTION_RECORD_FILENAME);
-        if value["schema_version"] == EXECUTION_BUNDLE_SCHEMA_VERSION || record_path.try_exists()? {
-            let record: ExecutionRecord =
-                serde_json::from_slice(&super::completion::read_file(&record_path)?)?;
-            record.validate_schema()?;
-            let scope = value
-                .get("project_apply_scope")
-                .filter(|value| !value.is_null())
-                .cloned()
-                .map(serde_json::from_value::<super::session_service::ProjectApplyScope>)
-                .transpose()?;
-            anyhow::ensure!(
-                record.project_apply_scope == scope,
-                "project apply scope contradicts Run Bundle"
-            );
-            if value["schema_version"] == EXECUTION_BUNDLE_SCHEMA_VERSION {
-                anyhow::ensure!(
-                    record.completion_protocol == Some(super::completion::VERSION),
-                    "EXECUTION_UNKNOWN: protocol-aware Bundle requires an Execution completion binding"
-                );
-            }
-            if record.completion_protocol.is_some() {
-                anyhow::ensure!(
-                    super::completion::Completion::load(&record)?.is_some(),
-                    "EXECUTION_UNKNOWN: Execution completion is not committed; stage retained"
-                );
-            }
-        }
-        // Deserialize the original bytes so duplicate typed fields are rejected,
-        // rather than silently collapsed by the schema-inspection Value above.
-        let bundle: Self = serde_json::from_slice(&bytes)?;
-        bundle.validate()?;
-        Ok(bundle)
+        let record: ExecutionRecord =
+            serde_json::from_slice(&super::completion::read_file(&record_path)?)?;
+        super::completion::Completion::load_with_bundle(&record, Some(&bytes))?
+            .map(|(_, bundle)| bundle)
+            .context("EXECUTION_UNKNOWN: Execution completion is not committed; stage retained")
     }
 
     pub(super) fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            matches!(
-                self.schema_version,
-                EXECUTION_BUNDLE_SCHEMA_VERSION | LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION
-            ),
-            "unsupported Run Bundle schema"
+            self.schema_version == EXECUTION_BUNDLE_SCHEMA_VERSION,
+            "unsupported execution Bundle schema {}; expected {EXECUTION_BUNDLE_SCHEMA_VERSION}",
+            self.schema_version
         );
         anyhow::ensure!(
             !self.execution.session_id.trim().is_empty()
@@ -711,34 +665,15 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_bundle_schema_is_rejected() {
-        let temp = tempfile::tempdir().unwrap();
-        let mut fixture: serde_json::Value = serde_json::from_slice(V1_MINIMAL_FIXTURE).unwrap();
-        fixture["schema_version"] = serde_json::json!(LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION - 1);
-        fs::write(
-            temp.path().join(EXECUTION_BUNDLE_FILENAME),
-            serde_json::to_vec_pretty(&fixture).unwrap(),
-        )
-        .unwrap();
-
-        let error = ExecutionBundle::read(temp.path()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unsupported Run Bundle schema 3")
-        );
-    }
-
-    #[test]
     fn bundle_is_private_and_roundtrips() {
         let temp = tempfile::tempdir().unwrap();
         let upper = temp.path().join("upper");
         fs::create_dir(&upper).unwrap();
         fs::write(upper.join("changed.txt"), b"changed").unwrap();
         let mut record = ExecutionRecord {
-            execution_id: None,
-            schema_version: 1,
-            completion_protocol: None,
+            execution_id: Some("execution-1".into()),
+            schema_version: super::super::registry::EXECUTION_RECORD_SCHEMA_VERSION,
+            completion_protocol: super::super::completion::VERSION,
             live_control: None,
             session_id: "run-1".into(),
             parent_session_id: Some("session-1".into()),
@@ -804,15 +739,27 @@ mod tests {
             value: None,
             metrics: Default::default(),
             artifacts: vec![],
-            event_stream_ref: None,
             warnings: vec![],
         };
         let bundle = ExecutionBundle::capture(&record, &result, true).unwrap();
-        assert_eq!(
-            bundle.schema_version,
-            LEGACY_EXECUTION_BUNDLE_SCHEMA_VERSION
-        );
+        assert_eq!(bundle.schema_version, EXECUTION_BUNDLE_SCHEMA_VERSION);
+        record.write().unwrap();
         let path = bundle.write(temp.path()).unwrap();
+        assert!(ExecutionBundle::read(temp.path()).is_err());
+        super::super::completion::Completion::commit(&record, &result).unwrap();
+        for version in [3, 4, EXECUTION_BUNDLE_SCHEMA_VERSION + 1] {
+            let mut unsupported = bundle.clone();
+            unsupported.schema_version = version;
+            assert!(unsupported.write(temp.path()).is_err());
+            fs::write(&path, serde_json::to_vec(&unsupported).unwrap()).unwrap();
+            let error = ExecutionBundle::read(temp.path()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unsupported execution Bundle schema {version}"))
+            );
+        }
+        bundle.write(temp.path()).unwrap();
         assert_eq!(
             ExecutionBundle::read(temp.path())
                 .unwrap()
@@ -822,11 +769,9 @@ mod tests {
         );
         let valid = serde_json::to_value(&bundle).unwrap();
         assert!(valid.get("agentctl").is_none());
-        let mut bound = record.clone();
-        bound.execution_id = Some(result.execution_id.to_string());
         let mut other = result.clone();
         other.execution_id = pvisor_core::ExecutionId::new("other-execution");
-        assert!(ExecutionBundle::capture(&bound, &other, true).is_err());
+        assert!(ExecutionBundle::capture(&record, &other, true).is_err());
         let duplicate = serde_json::to_string(&valid).unwrap().replace(
             &format!("\"schema_version\":{}", bundle.schema_version),
             &format!(
@@ -870,7 +815,9 @@ mod tests {
         let clock_adjusted =
             ExecutionBundle::capture(&record, &clock_adjusted_result, true).unwrap();
         assert_eq!(clock_adjusted.execution.duration_ms, 0);
+        fs::remove_file(temp.path().join("completion.json")).unwrap();
         clock_adjusted.write(temp.path()).unwrap();
+        super::super::completion::Completion::commit(&record, &clock_adjusted_result).unwrap();
         let restored = ExecutionBundle::read(temp.path()).unwrap();
         assert_eq!(
             restored.execution.started_at_unix_ms,

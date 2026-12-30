@@ -5,7 +5,7 @@ use super::{
     path_digest, published_fingerprint, read_owned_directory, recovery_fingerprint_matches,
 };
 use crate::sys::{exchange_leaf, move_leaf};
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

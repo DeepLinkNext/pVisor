@@ -307,14 +307,10 @@ impl Execution {
             .placements
             .retain(|placement| matches!(placement, pvisor_core::operation::Placement::Vm { .. }));
         operation.validate()?;
-        let events = &self.events;
-        events
-            .publish(
-                "vm.control_requested",
-                "runtime",
-                serde_json::json!({"operation": operation, "control_id": id}),
-            )
-            .await?;
+        #[cfg(test)]
+        self.test_boundary("vm.control_requested").await?;
+        let command = kind.name();
+        log::debug!(target: "pvisor::vm_control", "vm.control_requested {}", serde_json::json!({"command":command}));
         self.ensure_live()?;
         self.mark_dispatched(id).await?;
         match if idle_epoch.is_some() {
@@ -341,26 +337,15 @@ impl Execution {
                     }
                 };
                 self.succeeded(id, value.clone()).await?;
-                events
-                    .publish(
-                        "vm.control_completed",
-                        "runtime",
-                        serde_json::json!({"operation": operation, "value": value, "control_id": id, "guest_idle_epoch": idle_epoch, "next_guest_idle_epoch": reply.idle_epoch}),
-                    )
-                    .await
-                    .map_err(|error| {
-                        anyhow::anyhow!("VM control completed but observation failed: {error}")
-                    })?;
+                log::debug!(target: "pvisor::vm_control", "vm.control_completed {}", serde_json::json!({"command":command, "state":state, "guest_idle_epoch":idle_epoch, "next_guest_idle_epoch":reply.idle_epoch}));
+                #[cfg(test)]
+                self.test_boundary("vm.control_completed").await?;
                 Ok((value, reply.idle_epoch))
             }
             Err(error) => {
-                let _ = events
-                    .publish(
-                        "vm.control_failed",
-                        "runtime",
-                        serde_json::json!({"operation": operation, "error": error.to_string(), "control_id": id}),
-                    )
-                    .await;
+                log::debug!(target: "pvisor::vm_control", "vm.control_failed {}", serde_json::json!({"command":command}));
+                #[cfg(test)]
+                self.test_boundary("vm.control_failed").await?;
                 Err(error)
             }
         }

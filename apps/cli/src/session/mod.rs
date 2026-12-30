@@ -23,7 +23,6 @@ pub(crate) mod spawn;
 mod spec;
 pub(crate) mod stage_source;
 pub(crate) mod status;
-mod trajectory;
 mod values;
 
 use pvisor::ExecutionRecord;

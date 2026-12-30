@@ -108,7 +108,7 @@ Live VM flags remain command-local; pause/offload conflict and `--vm-ram-file`
 requires offload. Live resume continues the same Execution, while stopped resume
 restores a sealed checkpoint. See the [CLI reference](../reference/cli.md#vm-instance-control).
 
-Embedded callers use `ExecutionHandle::execution()` for status and cancellation, and `ExecutionHandle` for completion and event subscriptions. See [Session control](architecture.md#session-control) for upgrades and [Operation and Event](operations-events.md) for failure semantics.
+Embedded callers use `ExecutionHandle::execution()` for status, subscriptions and cancellation, and `ExecutionHandle::wait()` for completion. See [Session control](architecture.md#session-control) and [Operations and outcomes](operations-events.md).
 
 See [Session checkpoint support](session-checkpoint-cli.md#10-当前实现与验收边界) for workspace and native VM capture and restoration. [Environment snapshots](environment-snapshot.md) explains the storage SDK.
 

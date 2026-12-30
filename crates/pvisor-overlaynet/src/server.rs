@@ -1425,7 +1425,7 @@ mod tests {
             fn authorize(
                 &self,
                 request: pvisor_core::ControlRequest<'_>,
-            ) -> pvisor_core::ControlTransition {
+            ) -> pvisor_core::ControlDecision {
                 if let pvisor_core::ControlRequest::Network { request, .. } = &request {
                     // Fail before resolution if URI brackets leaked into the
                     // logical host. This also prevents accidental DNS in the repro.

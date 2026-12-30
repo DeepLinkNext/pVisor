@@ -314,7 +314,7 @@ fn vm_without_nic(bundle: &ExecutionBundle) -> bool {
         .executor
         .as_ref()
         .is_some_and(|executor| executor.isolation == pvisor_core::IsolationKind::VirtualMachine)
-        && bundle.executor_observations.origin == pvisor_core::event::Origin::Backend
+        && bundle.executor_observations.origin == pvisor_core::Origin::Backend
         && !bundle.safety.network_non_bypassable
         && bundle.network.interception.is_none()
         && bundle

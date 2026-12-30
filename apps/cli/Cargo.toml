@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "pVisor command-line application frontends"
+description = "pVisor command-line application"
 readme = "README.md"
 default-run = "pvisor"
 
@@ -28,12 +28,11 @@ base64.workspace = true
 blake3.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 dirs.workspace = true
+env_logger.workspace = true
 fs2.workspace = true
 futures-util.workspace = true
 globset.workspace = true
 libc.workspace = true
-pvisor-journal.workspace = true
-pvisor-replay.workspace = true
 pvisor-gateway = { workspace = true, default-features = false, optional = true }
 
 pvisor-overlaynet.workspace = true
@@ -75,10 +74,6 @@ vm-memory = { version = "=0.17.1", features = ["backend-mmap"] }
 [[bin]]
 name = "pvisor"
 path = "src/bin/pvisor.rs"
-
-[[bin]]
-name = "pvisor-replay"
-path = "src/bin/pvisor-replay.rs"
 
 [[test]]
 name = "docker_cli"

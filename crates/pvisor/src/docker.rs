@@ -2142,7 +2142,7 @@ impl Store {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn prepare_retired_images(&self, instance: &Instance, directory: &Path) -> anyhow::Result<()> {
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
 
         let plan = RetiredImages {
             collect_cold_imports: instance.image.cache.handle.starts_with(early_image::PREFIX),
@@ -2161,7 +2161,7 @@ impl Store {
         directory: &Path,
         deferred: Option<&mut Vec<early_image::RetiredImport>>,
     ) -> anyhow::Result<bool> {
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
 
         let file = match OpenOptions::new()
             .read(true)
@@ -2227,7 +2227,7 @@ impl Store {
         _catalog: Option<File>,
     ) -> anyhow::Result<()> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
 
         let retry = || format!("container cleanup incomplete; retry pvisor rm --retired {id}");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -4419,7 +4419,7 @@ mod tests {
             &store
                 .root
                 .join("results")
-                .join(format!("{}.json", instance.id)),
+                .join(format!("{}-{}.json", instance.id, instance.generation)),
             &Completion {
                 generation: instance.generation.clone(),
                 code: 0,
@@ -4515,7 +4515,7 @@ mod tests {
             &store
                 .root
                 .join("results")
-                .join(format!("{}.json", instance.id)),
+                .join(format!("{}-{}.json", instance.id, instance.generation)),
             &Completion {
                 generation: instance.generation.clone(),
                 code: 0,
@@ -5221,7 +5221,7 @@ mod tests {
             &store
                 .root
                 .join("results")
-                .join(format!("{}.json", instance.id)),
+                .join(format!("{}-{}.json", instance.id, instance.generation)),
             &Completion {
                 generation: instance.generation.clone(),
                 code: 125,
@@ -5249,7 +5249,7 @@ mod tests {
             &store
                 .root
                 .join("results")
-                .join(format!("{}.json", instance.id)),
+                .join(format!("{}-{}.json", instance.id, instance.generation)),
             &Completion {
                 generation: instance.generation.clone(),
                 code: 17,
@@ -5446,7 +5446,7 @@ mod tests {
         let receipt = store
             .root
             .join("results")
-            .join(format!("{}.json", instance.id));
+            .join(format!("{}-{}.json", instance.id, instance.generation));
         fs::write(
             store.directory(&instance.id).join("stdout.log"),
             b"last output",

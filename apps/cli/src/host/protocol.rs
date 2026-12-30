@@ -127,6 +127,9 @@ impl SessionCommand {
         if matches!(self, Self::Fork(args) if args.restores_execution()) {
             return Ok(None);
         }
+        if matches!(self, Self::Status(_) | Self::Review(_)) {
+            return pvisor::SessionDirectoryLock::acquire_read(record).map(Some);
+        }
         pvisor::SessionDirectoryLock::acquire(record, self.operation()).map(Some)
     }
     fn selection(&self) -> Option<(Option<&Path>, &Path)> {
@@ -242,14 +245,8 @@ mod tests {
     #[test]
     fn execution_fork_delegates_source_locking_but_workspace_fork_remains_exclusive() {
         let root = tempfile::tempdir().unwrap();
-        let record: pvisor::ExecutionRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":1, "run_id":"source", "session_id":"source",
-            "agent":"probe", "pid":0, "command":["probe"], "state":"completed",
-            "started_at_unix_ms":1, "finished_at_unix_ms":2,
-            "storage":root.path(), "network":{}, "gateway_listen":null, "overlay":null
-        }))
-        .unwrap();
-        record.write().unwrap();
+        let record = crate::execution_fixture::record(root.path(), "source", "execution", None);
+        crate::execution_fixture::publish(&record, None);
         let owner = pvisor::SessionDirectoryLock::acquire(&record, "test-owner").unwrap();
         for (state, checkpoint) in [
             ("workspace", None),

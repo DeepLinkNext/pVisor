@@ -1,4 +1,4 @@
-//! Process entry contracts for the installed command-line applications.
+//! Process entry contract for the installed `pvisor` command.
 //!
 //! Embed `pvisor` for runtime APIs. Command parsers, companion discovery and
 //! terminal adapters are implementation details, not embeddable services.
@@ -10,7 +10,7 @@
 //! use pvisor_cli::companions::find;
 //! ```
 
-/// Stateless owner of the installed command-line process entry points.
+/// Stateless owner of the `pvisor` process entry point.
 pub struct Application;
 
 /// Startup contracts shared across platforms and feature selections.
@@ -24,13 +24,4 @@ pub trait CommandLine {
     /// Returned errors may follow partial setup; runtime-owned cleanup and
     /// recovery rules still apply. This is not a reentrant embedding interface.
     fn run() -> anyhow::Result<()>;
-
-    /// Run `pvisor-replay` using the process arguments and standard streams.
-    ///
-    /// Call once at process entry, before starting threads or an async runtime.
-    /// May launch a managed `pvisor` process from the trusted installation and
-    /// create replay artifacts. Parser and replay failures may exit the process;
-    /// returned errors do not roll back published artifacts. Windows returns an
-    /// explicit unsupported error without parsing or starting a replay.
-    fn replay() -> anyhow::Result<()>;
 }

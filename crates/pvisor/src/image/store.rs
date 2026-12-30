@@ -1,7 +1,7 @@
 //! One local image namespace for container commands, Sessions and the cache service.
 use anyhow::{Context, ensure};
 use fs2::FileExt;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;

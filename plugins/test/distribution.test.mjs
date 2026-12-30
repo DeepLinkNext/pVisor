@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { resolveRuntime, resolveRuntimeInfo } from "../runtime.mjs";
-
-const flags = "--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json ";
+import { resolveRuntime } from "../runtime.mjs";
+import { contract } from "./session-contract.mjs";
 
 async function fixture(t) {
   const root = await mkdtemp(path.join(tmpdir(), "pvisor-runtime-test-"));
@@ -13,26 +12,34 @@ async function fixture(t) {
   const bin = path.join(root, "bin with spaces");
   await mkdir(bin);
   const binary = path.join(bin, "pvisor");
-  const write = (output = flags) => writeFile(binary,
-    `#!${process.execPath}\nif(process.argv[2]==="--session-contract")process.exit(125);\nconsole.log(${JSON.stringify(output)});\n`, { mode: 0o755 });
+  const write = (output = contract) => writeFile(binary,
+    `#!${process.execPath}\nif(process.argv[2]!=="--session-contract")process.exit(1);\nconsole.log(JSON.stringify(${JSON.stringify(output)}));\n`, { mode: 0o755 });
   await write();
   return { root, bin, binary, write };
 }
 
-test("Session contract replaces help probes and malformed replies never downgrade", async (t) => {
+test("only the versioned Session contract can establish native capabilities", async (t) => {
   const f = await fixture(t);
-  const publish = (value) => writeFile(f.binary,
-    `#!${process.execPath}\nconsole.log(process.argv[2]==="--session-contract"?${JSON.stringify(value)}:${JSON.stringify(flags)});\n`);
-  const contract = { schema_version: 1, operation: "session_contract", task: flags.trim().split(" "),
-    run: ["--workspace-stage", "--network", "--timeout", "--workspace-from"], status: ["--lifecycle"],
-    apply: ["--path", "--dry-run", "--json", "--reviewed", "--approved"] };
-  await publish(JSON.stringify(contract));
-  const info = await resolveRuntimeInfo(f.binary, { reviewedApply: true });
-  assert.ok(info.session && info.lifecycle && info.approvedSelection && info.workspaceFrom);
-  for (const invalid of ["null", "{", JSON.stringify({ ...contract, schema_version: 2 }),
-    JSON.stringify({ ...contract, task: [] })]) {
-    await publish(invalid);
+  assert.equal(await resolveRuntime(f.binary, { selecting: true, terminal: true }), f.binary);
+  for (const invalid of [null, { ...contract, schema_version: 2 }, { ...contract, task: [] },
+    { ...contract, operation: "other" }, { ...contract, status: ["--json"] }, { ...contract, exec: "--session" }]) {
+    await f.write(invalid);
     await assert.rejects(resolveRuntime(f.binary), /Incompatible pVisor/);
+  }
+});
+
+test("exit 125 and malformed JSON never trigger help probes", async (t) => {
+  const f = await fixture(t);
+  const log = path.join(f.root, "calls");
+  for (const fail of ["process.exit(125)", 'console.log("{")']) {
+    await writeFile(log, "");
+    await writeFile(f.binary, `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ")+"\\n");
+if(process.argv[2]==="--session-contract"){${fail}}
+else console.log(${JSON.stringify(Object.values(contract).flat().join(" "))});`);
+    await assert.rejects(resolveRuntime(f.binary), /Incompatible pVisor/);
+    assert.equal(await readFile(log, "utf8"), "--session-contract\n");
   }
 });
 
@@ -76,14 +83,14 @@ test("operator override wins and invalid overrides never fall back to PATH", asy
 test("incompatible runtime is refused for PATH and overrides without fallback, including after upgrade", async (t) => {
   const f = await fixture(t);
   assert.equal(await resolveRuntime(f.binary), f.binary);
-  await f.write("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all ");
+  await f.write({ ...contract, apply: [] });
   await assert.rejects(resolveRuntime(f.binary), /apply lacks --path.*Homebrew or pip/);
   const good = path.join(f.root, "good");
   await mkdir(good);
-  await writeFile(path.join(good, "pvisor"), `#!${process.execPath}\nconsole.log(${JSON.stringify(flags)});\n`, { mode: 0o755 });
+  await writeFile(path.join(good, "pvisor"), `#!${process.execPath}\nconsole.log(JSON.stringify(${JSON.stringify(contract)}));\n`, { mode: 0o755 });
   await assert.rejects(resolveRuntime(undefined, { searchPath: `${f.bin}${path.delimiter}${good}` }), /apply lacks --path/);
-  await f.write("--path --dry-run --json ");
-  await assert.rejects(resolveRuntime(f.binary), /spawn lacks --safe/);
+  await f.write({ ...contract, task: [] });
+  await assert.rejects(resolveRuntime(f.binary), /task lacks --safe/);
   await f.write();
   assert.equal(await resolveRuntime(f.binary), f.binary);
 });

@@ -77,10 +77,8 @@ async fn run() -> anyhow::Result<()> {
     process.stderr = StdioMode::Inherit;
     spec.metadata
         .insert("pvisor.workspace".into(), json!(dir.join("repo")));
-    spec.metadata
-        .insert("pvisor.vm.overlay_target".into(), json!("/work"));
-    spec.metadata
-        .insert("pvisor.vm.guest_cwd".into(), json!("/"));
+    spec.vm_inputs.overlay_target = Some("/work".into());
+    spec.vm_inputs.guest_cwd = Some("/".into());
     let result = runtime.start_session(spec).await?.wait().await?;
     ensure!(result.exit_code == Some(0), "guest failed: {result:?}");
     Ok(())

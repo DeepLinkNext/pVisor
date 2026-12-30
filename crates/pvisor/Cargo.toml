@@ -30,7 +30,7 @@ lru = "0.12.5"
 object_store = { version = "=0.13.2", default-features = false, features = ["aws", "tls-webpki-roots"] }
 opendal = { version = "=0.59.5", default-features = false, features = ["services-gcs"] }
 pvisor-core.workspace = true
-pvisor-journal.workspace = true
+log.workspace = true
 pvisor-gateway = { workspace = true, default-features = false, optional = true }
 pvisor-overlaynet.workspace = true
 pvisor-overlayfs = { workspace = true, default-features = false }

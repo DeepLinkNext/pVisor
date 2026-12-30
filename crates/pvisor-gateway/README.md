@@ -18,7 +18,12 @@ Capture remains the user-facing capability. It runs through `pvisor spawn`.
 Gateway is an internal pVisor driver and a reusable crate, not a peer product
 or standalone service.
 
-Capture observers run after Journal commit. An observer failure is logged and
+Gateway owns `.capture/events.trace.jsonl` (`pvisor.trace/6`). It restores
+dialogue and request links from that file, independently of Run status.
+Shutdown drains accepted records and flushes the session index without writing
+a second copy of the dialogue. Subagent links use `subagent_id` and
+`refs_subagent_ids`, not paths to Markdown files.
+Capture observers run after the file write. An observer failure is logged and
 attempts a trajectory dead letter containing the already-retained, redacted
 event; it does not undo or retry that append or fail an otherwise successful
 HTTP call. Diagnostic-write failures are also warning-only. These post-commit
@@ -27,7 +32,9 @@ failures alone do not turn flush/shutdown into capture-admission gap errors.
 Gateway does not bundle a mock upstream service; HTTP tests own their controlled
 upstream fixtures.
 
-Online network/model policy is fixed in memory at startup. Session `proxy.toml`
+Gateway compiles the configured egress rules before signaling readiness. Requests
+share those immutable rules, not authorization outcomes. Each destination still
+passes policy, controller and resolved-address checks. Session `proxy.toml`
 files are diagnostic snapshots, omit inline API keys, and cannot change policy or
 credential routes. Embedded Executions bind the capture root to a host-owned Run
 identity; client headers identify sub-sessions within that root.
@@ -103,7 +110,7 @@ forward the exact upstream bytes; translated routes return the decoding error.
 Capture preparation propagates usage errors. Redacted dead-letter writing also
 returns an error instead of retaining false zero usage or disallowed response
 text. These failures do not authorize another model invocation. Token overflow
-does not roll back already-committed Journal events; session index updates are
+does not roll back existing capture records; session index updates are
 post-commit and can report failure independently of the retained response.
 `tests/usage_contracts.rs` covers arithmetic boundaries, atomic merges and index
 updates, provider conversion, transparent streams and generated counter sequences.
@@ -245,7 +252,7 @@ identities or fallback routes.
 
 Diagnostic-thread creation errors propagate through the existing
 `CaptureRuntime::new` result before projection rebuild. Startup failure may leave
-newly created Journal storage on disk; it does not publish a runtime without a
+newly created trace storage on disk; it does not publish a runtime without a
 writer. The writer exclusively owns its join handle, without a separate mutex.
 Drain markers still report preceding append failures without stopping the writer;
 the final owner sends Finish and joins, including during unwinding. Worker panic
@@ -261,7 +268,7 @@ Index reads, updates and persistence reject a poisoned lock; a clean dirty flag
 does not suppress that failure. Request-count overflow returns an error before
 changing session metadata. Admin endpoints return HTTP 500 for an unavailable
 index instead of publishing an empty or potentially inconsistent snapshot.
-Already-committed Journal events are not rolled back by projection errors.
+Existing capture records are not rolled back by projection errors.
 
 Subagent extraction, route registration and enrichment return `Result` for
 matcher initialization failure. Successful extraction retains its existing

@@ -80,7 +80,6 @@ Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Session/Executi
 | `run.output` | `ProcessOutput` | 可省略，有默认值 | 捕获的 stdout/stderr 与截断标志；默认空 |
 | `run.metrics` | `std::collections::BTreeMap<String, f64>` | 可省略，有默认值 | 有名称的数值执行指标；默认空 |
 | `run.result_artifacts` | `Vec<ArtifactRef>` | 可省略，有默认值 | 执行器结果引用；默认空 |
-| `run.event_stream_ref` | `Option<String>` | 空时省略 | 提供时的 Trace Event 流引用 |
 
 | JSON 路径 | Rust 类型 | 出现规则 | 含义 |
 | --- | --- | --- | --- |

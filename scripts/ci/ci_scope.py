@@ -141,14 +141,13 @@ def select(path):
         if owner == "pvisor-gateway":
             return common | {"core", "rust-gateway"}
         if owner in {
-            "pvisor-journal",
             "pvisor-guest",
             "pvisor-containers",
             "pvisor-core",
             "pvisor-overlay-core",
             "pvisor-overlayfs",
             "pvisor-overlaynet",
-            "pvisor-replay",
+            "replay",
         }:
             jobs = common | {"core", "rust-core"}
             if owner == "pvisor-guest":

@@ -1,10 +1,18 @@
 //! pVisor — embeddable execution runtime and durable Session service.
 //!
 //! Hosts call [`PVisor::start_session`] directly; pVisor assembles execution, control,
-//! network, filesystem, and the optional internal Gateway driver. Durable
-//! Trace Event output uses the shared Journal when recording is enabled.
+//! network, filesystem, and the optional internal Gateway driver.
 
 #![cfg_attr(all(target_os = "macos", target_arch = "x86_64"), allow(dead_code))]
+
+#[cfg(test)]
+extern crate self as pvisor;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../tests/apply_fixture.rs"]
+mod apply_fixture;
+#[cfg(test)]
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[doc(hidden)]
@@ -16,11 +24,11 @@ pub use runtime::execution::{
 };
 pub mod execution_context;
 mod startup_profile;
-pub mod trace;
 pub use execution_context::ExecutionContext;
 pub use runtime::VmNetworkAttachment;
 mod execution_inputs;
-pub use execution_inputs::{GuestOverlay, VmExecutionInputs, VmStageStdio};
+pub use execution_inputs::GuestOverlay;
+pub use pvisor_core::{VmExecutionInputs, VmStageStdio};
 
 mod config;
 #[doc(hidden)]
@@ -44,8 +52,8 @@ pub use config::{
     BaseReference, ContainerMount, ContainerNetwork, ContainerPlatform, ContainerSettings,
     FilesystemMode, GatewayMode, GatewaySettings, NetworkDriverConfig, OverlayFsCommit,
     OverlayFsSettings, OverlayNetMode, OverlayNetPolicy, OverlayNetSettings, PVisorConfig,
-    PeerNetworkSettings, PreparedBase, PreparedRootfs, RecordSettings, SessionConfig,
-    TaskExecutorKind, TaskPolicy, TaskSettings, TaskStdio, VmSettings,
+    PeerNetworkSettings, PreparedBase, PreparedRootfs, SessionConfig, TaskExecutorKind, TaskPolicy,
+    TaskSettings, TaskStdio, VmSettings,
 };
 #[cfg(feature = "gateway")]
 pub use config::{CooperativeModelWait, GatewayDriverConfig, ModelWaitRounds};
@@ -72,21 +80,18 @@ pub use pvisor_core::host_protocol::{
 };
 pub use pvisor_core::overlay::StageDurability;
 pub use pvisor_core::{
-    ControlController, ControlEffect, ControlMachine, ControlReason, ControlRequest, ControlState,
-    ControlTransition, NetworkGuard, NetworkHostRule, NetworkRule, PolicyControlController,
-    host_matches, is_public_egress_ip, normalize_host, parse_network_rule,
+    ControlController, ControlDecision, ControlEffect, ControlReason, ControlRequest, NetworkGuard,
+    NetworkHostRule, NetworkRule, PolicyControlController, host_matches, is_public_egress_ip,
+    normalize_host, parse_network_rule,
 };
 pub use pvisor_core::{
-    Event, Fact, Operation, OperationDecision, OperationKind, OperationObservation, Outcome,
-    Placement,
+    Operation, OperationDecision, OperationKind, OperationObservation, Outcome, Placement,
 };
 #[cfg(feature = "gateway")]
 pub use pvisor_gateway::model_wait::ModelStreamBuffer;
 #[cfg(feature = "gateway")]
 pub use pvisor_gateway::sink::CaptureEventObserver as TrajectoryEventSink;
-pub use runtime::admission::{
-    ExecutionEventStream, ExecutionHandle, PVisor, PVisorBuilder, PVisorError,
-};
+pub use runtime::admission::{ExecutionHandle, PVisor, PVisorBuilder, PVisorError};
 pub use runtime::bundle::{
     BundleArtifact, BundleExecution, EXECUTION_BUNDLE_FILENAME, EXECUTION_BUNDLE_SCHEMA_VERSION,
     ExecutionBundle, FilesystemSummary, NetworkSummary, ResourceSummary, SafetySummary,
@@ -94,9 +99,6 @@ pub use runtime::bundle::{
 pub use runtime::checkpoint::{
     CHECKPOINTS_DIR, CheckpointConsistency, LogicalCheckpoint, WorkspaceCheckpointKind,
     create_logical_checkpoint, latest_logical_checkpoint, restore_logical_checkpoint,
-};
-pub use runtime::event::{
-    EventAppendErrorKind, EventSink, ExecutionEventPublisher, MemoryEventSink, NoopEventSink,
 };
 #[cfg(unix)]
 pub use runtime::host_transport;

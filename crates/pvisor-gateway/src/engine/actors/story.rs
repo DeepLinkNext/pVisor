@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use pvisor_journal::api::{Journal, JournalStore};
+use pvisor_core::trace::TraceFile;
 
 use super::super::story::{StoryId, TurnMachine};
 use super::super::wire::{LocalStoryCommand, StoryReply};
@@ -16,7 +16,7 @@ use crate::sink::CaptureEventObserver;
 pub(crate) struct StoryActorDeps {
     pub sink: Arc<dyn CaptureEventObserver>,
     pub storage: Arc<PathBuf>,
-    pub journal: Journal,
+    pub recording: Option<TraceFile>,
     pub index: crate::session::index::SessionIndexHandle,
     requests: Arc<std::sync::Mutex<HashMap<(String, String), String>>>,
 }
@@ -25,13 +25,13 @@ impl StoryActorDeps {
     pub fn new(
         sink: Arc<dyn CaptureEventObserver>,
         storage: Arc<PathBuf>,
-        journal: Journal,
+        recording: Option<TraceFile>,
         index: crate::session::index::SessionIndexHandle,
     ) -> Self {
         Self {
             sink,
             storage,
-            journal,
+            recording,
             index,
             requests: Default::default(),
         }
@@ -40,27 +40,22 @@ impl StoryActorDeps {
 
 /// Story state and I/O maintained by its single scheduling owner.
 pub(crate) struct StoryActor {
-    story_id: StoryId,
     deps: StoryActorDeps,
     turns: TurnMachine,
-    storage_session_id: Option<String>,
     seen: HashSet<String>,
 }
 
 impl StoryActor {
     pub fn new(story_id: StoryId, deps: StoryActorDeps) -> Self {
-        let turns = TurnMachine::new(story_id.clone());
+        let turns = TurnMachine::new(story_id);
         Self {
-            story_id,
             deps,
             turns,
-            storage_session_id: None,
             seen: HashSet::new(),
         }
     }
 
     fn sync_scope(&mut self, scope: &super::super::wire::StoryScope) {
-        self.storage_session_id = Some(scope.route().storage_session_id.clone());
         self.turns
             .set_story_meta(scope.agent_id(), scope.context.root_session_id.clone());
     }
@@ -91,16 +86,6 @@ impl StoryActor {
         match cmd {
             LocalStoryCommand::Flush => {
                 return Ok(StoryReply::Ack);
-            }
-            LocalStoryCommand::LocalSnapshot => {
-                let storage_session_id = self
-                    .storage_session_id
-                    .clone()
-                    .unwrap_or_else(|| self.story_id.as_str().to_string());
-                return Ok(StoryReply::LocalSnapshot {
-                    storage_session_id,
-                    story: self.turns.snapshot(),
-                });
             }
             LocalStoryCommand::Snapshot { scope } => {
                 self.sync_scope(&scope);
@@ -143,17 +128,21 @@ impl StoryActor {
                 if let Some(cause) = cause {
                     event.caused_by.push(cause);
                 }
-                let receipt = self
-                    .deps
-                    .journal
-                    .append_async(event.clone())
-                    .await
-                    .context("capture commit")?;
-                if !self.seen.insert(event.id.clone()) {
+                if self.seen.contains(&event.id) {
                     return Ok(StoryReply::Ack);
                 }
-                let mut committed =
-                    crate::record::CaptureRecord::from_event(&event, receipt.position.offset)?;
+                let offset = if let Some(file) = self.deps.recording.clone() {
+                    let saved = event.clone();
+                    tokio::task::spawn_blocking(move || file.append(saved))
+                        .await?
+                        .context("capture commit")?
+                        .offset
+                } else {
+                    event.validate()?;
+                    0
+                };
+                self.seen.insert(event.id.clone());
+                let mut committed = crate::record::CaptureRecord::from_event(&event, offset)?;
                 self.remember_request(&committed, &scope.context)?;
                 self.turns.observe_record(&mut committed);
                 self.deps.index.observe_event(&event)?;
@@ -183,9 +172,7 @@ impl StoryActor {
                     tracing::warn!("post-commit observer diagnostics failed: {error:#}");
                 }
             }
-            LocalStoryCommand::Flush
-            | LocalStoryCommand::Snapshot { .. }
-            | LocalStoryCommand::LocalSnapshot => {
+            LocalStoryCommand::Flush | LocalStoryCommand::Snapshot { .. } => {
                 unreachable!()
             }
         }
@@ -203,12 +190,12 @@ mod tests {
     #[tokio::test]
     async fn poisoned_request_registry_rejects_before_commit(#[case] parent: Option<&str>) {
         let dir = tempfile::tempdir().unwrap();
-        let journal = Journal::open(&dir.path().join("events.trace.jsonl")).unwrap();
+        let journal = TraceFile::open(&dir.path().join("events.trace.jsonl")).unwrap();
         let index = crate::session::index::SessionIndexStore::open(dir.path()).unwrap();
         let deps = StoryActorDeps::new(
             Arc::new(crate::sink::NoopCaptureObserver::new()),
             Arc::new(dir.path().to_path_buf()),
-            journal.clone(),
+            Some(journal.clone()),
             index.clone_handle(),
         );
         assert!(

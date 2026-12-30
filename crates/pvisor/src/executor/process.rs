@@ -1569,7 +1569,6 @@ impl Executor for ProcessExecutor {
                     value: None,
                     metrics: Default::default(),
                     artifacts: Vec::new(),
-                    event_stream_ref: None,
                     warnings: Vec::new(),
                 };
             }
@@ -1624,7 +1623,6 @@ impl Executor for ProcessExecutor {
                     value: None,
                     metrics: Default::default(),
                     artifacts: Vec::new(),
-                    event_stream_ref: None,
                     warnings: Vec::new(),
                 };
             }
@@ -1660,7 +1658,6 @@ impl Executor for ProcessExecutor {
                     value: None,
                     metrics: Default::default(),
                     artifacts: Vec::new(),
-                    event_stream_ref: None,
                     warnings: Vec::new(),
                 };
             }
@@ -1732,7 +1729,7 @@ impl Executor for ProcessExecutor {
         let sandbox_setup_failed = self.is_sandboxed() && !sandbox_attested;
         let mut executor_observations = ExecutorObservations::default();
         if !sandbox_setup_failed {
-            executor_observations.origin = pvisor_core::event::Origin::Backend;
+            executor_observations.origin = pvisor_core::Origin::Backend;
             executor_observations.enforcement = installed_controls.unwrap_or_default();
             // Report installed rlimits even when macOS cannot enforce requested memory.
             // The aggregate Resources evidence below still requires every requested limit.
@@ -1817,7 +1814,6 @@ impl Executor for ProcessExecutor {
             value: None,
             metrics,
             artifacts: Vec::new(),
-            event_stream_ref: None,
             warnings: {
                 if sandbox_setup_failed {
                     warnings.push(SANDBOX_SETUP_FAILED_WARNING.into());

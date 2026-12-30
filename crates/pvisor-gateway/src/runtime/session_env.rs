@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
 
 use crate::runtime::private_fs::{ensure_private_dir, write_private_file};
 
@@ -31,36 +30,6 @@ pub fn read_root_session(storage: &Path) -> Option<String> {
     } else {
         Some(s.to_string())
     }
-}
-
-pub const SESSION_CHILD_FILENAME: &str = "run_child.yaml";
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SessionChildInfo {
-    pub pid: u32,
-    pub command: String,
-}
-
-pub fn session_child_file(storage: &Path) -> PathBuf {
-    storage.join(".capture").join(SESSION_CHILD_FILENAME)
-}
-
-/// Written at `capture run` child spawn — authoritative client command (not the proxy).
-pub fn write_session_child_info(storage: &Path, pid: u32, command: &[String]) -> Result<()> {
-    let path = session_child_file(storage);
-    ensure_private_capture_dir(storage)?;
-    let info = SessionChildInfo {
-        pid,
-        command: command.join(" "),
-    };
-    let yaml = serde_yaml::to_string(&info).context("serialize run_child.yaml")?;
-    write_private_file(&path, yaml.as_bytes()).context("write run_child.yaml")
-}
-
-pub(crate) fn read_session_child_info(storage: &Path) -> Option<SessionChildInfo> {
-    let path = session_child_file(storage);
-    let text = fs::read_to_string(&path).ok()?;
-    serde_yaml::from_str(&text).ok()
 }
 
 pub(crate) fn ensure_private_capture_dir(storage: &Path) -> Result<PathBuf> {

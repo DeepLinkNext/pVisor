@@ -7,7 +7,7 @@ use crate::runtime::checkpoint::{
     checkpoint_branch_refs, create_checkpoint, list_checkpoints, resolve_checkpoint,
 };
 use anyhow::Context;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 
 pub struct WorkspaceCreateRequest {
     pub session: SessionSelection,

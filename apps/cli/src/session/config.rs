@@ -337,9 +337,6 @@ pub(super) fn apply_task_options(config: &mut SessionConfig, args: TaskArgs) -> 
     }
     apply_filesystem(config, args.stage, args.overlayfs)?;
     apply_network(config, args.overlaynet);
-    if let Some(value) = args.record.record_destination {
-        config.record.destination = Some(value);
-    }
     anyhow::ensure!(
         !config.vm.observe_vcpu_waits || config.task.executor == TaskExecutorKind::Vm,
         "vm.observe_vcpu_waits requires --executor vm"
@@ -1834,18 +1831,10 @@ sandbox = "required""#
     }
 
     #[test]
-    fn cli_record_destination_is_the_only_persistence_selection() {
-        let args = preset_args(&["--record-destination", "/tmp/events", "--", "codex"]);
-        assert_eq!(
-            args.record.record_destination.as_deref(),
-            Some(std::path::Path::new("/tmp/events"))
-        );
+    fn retired_record_table_is_rejected() {
         assert!(
-            toml::from_str::<SessionConfig>(
-                "[record]\nformat = \"json\"\ndestination = \"/tmp/e\"\n"
-            )
-            .is_err(),
-            "record.format must be rejected by deny_unknown_fields"
+            toml::from_str::<SessionConfig>("[record]\ndestination = \"/tmp/e\"\n").is_err(),
+            "the retired record table must not silently disable recording"
         );
     }
 

@@ -51,9 +51,9 @@ The agent modifies the Run-owned view. Writes outside that view may be recorded 
 
 ## Capture output is missing
 
-A run can have a complete execution record without any model traffic logs. Check that the task finished and you can read the Run Bundle. Then check whether you enabled capture and where `--record-destination` points.
+A run can have a complete execution record without any model traffic logs. Check the Run Bundle, then confirm that Gateway capture was enabled and inspect `.capture/events.trace.jsonl` under the Run directory.
 
-If the target directory is empty, check proxy or base-URL configuration using the [model traffic capture steps](capture.md), then start a new task. Use the Run Bundle to inspect execution results; with capture enabled, model requests and responses are recorded in the Gateway Journal in the capture directory.
+If model calls are missing, check proxy or base-URL configuration using the [model traffic capture steps](capture.md), then start a new task.
 
 ## Before filing an issue
 

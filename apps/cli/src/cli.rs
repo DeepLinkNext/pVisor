@@ -2,7 +2,7 @@
 use crate::container_args::HOST_ROOT_SELECTOR;
 use crate::host::{SessionCommand, frontend::Frontend};
 use crate::session::{apply, args, checkpoint, export, fork, live_vm, review, status};
-use crate::{companions, docker, host, terminal::unix};
+use crate::{companions, docker, host};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::ffi::OsString;
 
@@ -178,17 +178,20 @@ fn root_command(mut command: clap::Command) -> anyhow::Result<clap::Command> {
         .after_help(ROOT_EXAMPLES))
 }
 
+fn task_selector(args: &[OsString]) -> bool {
+    matches!(args, [command, selector, ..] if command == "run"
+        && selector.to_str().is_some_and(|flag| flag == "--session"
+            || matches!(flag.split('=').next(), Some("--config" | "--spec"))))
+}
+
 fn normalize_builtin(
     args: &mut Vec<OsString>,
     command: &mut clap::Command,
 ) -> Option<clap::ArgMatches> {
     // Select the task grammar only at the command boundary. Everything
     // following an image, @host or @root belongs to the workload.
-    if args.get(1).is_some_and(|arg| arg == "run")
-        && let Some(flag) = args.get(2).and_then(|arg| arg.to_str())
-        && (flag == "--session" || matches!(flag.split('=').next(), Some("--config" | "--spec")))
-    {
-        if flag == "--session" {
+    if task_selector(&args[1..]) {
+        if args[2] == "--session" {
             args.remove(2);
         }
         args[1] = "spawn".into();
@@ -246,7 +249,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     pvisor::diagnostics::init_inherited();
-    unix::init_output();
+    crate::options::init_output();
     match pvisor::sandbox::run_internal_if_requested(&args) {
         Ok(true) => return Ok(()),
         Ok(false) => {}
@@ -261,7 +264,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
     }
     let core = Cli::command();
     if matches!(&args[1..], [flag] if flag == "--session-contract") {
-        println!("{}", session_contract(&core));
+        println!("{}", serde_json::to_string(&session_contract(&core))?);
         return Ok(());
     }
     if args.len() <= 1 {
@@ -291,7 +294,18 @@ pub(crate) fn main() -> anyhow::Result<()> {
 }
 
 // Parser support, not a claim about the host's isolation or VM readiness.
-fn session_contract(core: &clap::Command) -> serde_json::Value {
+#[derive(serde::Serialize)]
+struct SessionContract {
+    schema_version: u32,
+    operation: &'static str,
+    task: Vec<String>,
+    run: Vec<String>,
+    apply: Vec<String>,
+    status: Vec<String>,
+    exec: Vec<String>,
+}
+
+fn session_contract(core: &clap::Command) -> SessionContract {
     let flags = |name: &str| {
         core.find_subcommand(name)
             .into_iter()
@@ -300,17 +314,27 @@ fn session_contract(core: &clap::Command) -> serde_json::Value {
             .map(|flag| format!("--{flag}"))
             .collect::<Vec<_>>()
     };
-    serde_json::json!({
-        "schema_version": 1,
-        "operation": "session_contract",
-        "task": flags("spawn"),
-        "run": flags("run"),
-        "apply": flags("apply"),
-        "status": flags("status"),
-    })
+    SessionContract {
+        schema_version: 1,
+        operation: "session_contract",
+        task: flags("spawn"),
+        run: flags("run"),
+        apply: flags("apply"),
+        status: flags("status"),
+        exec: flags("exec"),
+    }
 }
 
 fn parser_for(core: clap::Command, args: &[OsString]) -> anyhow::Result<clap::Command> {
+    let core = if task_selector(args) {
+        core.mut_subcommand("spawn", |task| {
+            task.bin_name("pvisor run --session")
+                .override_usage("pvisor run --session [OPTIONS] [COMMAND]...")
+                .before_help(None)
+        })
+    } else {
+        core
+    };
     let help = |arg: &OsString| arg == "--help" || arg == "-h" || arg == "help";
     if args.first().is_some_and(help) {
         return Ok(crate::help::prepare(root_command(core)?));
@@ -327,7 +351,6 @@ fn report_parse_error(error: clap::Error, args: &[OsString]) -> anyhow::Result<(
     if !error.use_stderr() {
         error.exit();
     }
-    let unknown = crate::help::unknown_option(&error);
     let options = crate::help::options(args);
     if options.first().is_some_and(|name| name == "apply")
         && options.iter().any(|arg| arg == "--json")
@@ -339,17 +362,21 @@ fn report_parse_error(error: clap::Error, args: &[OsString]) -> anyhow::Result<(
             message.push_str("\nFor a JSON preview with text diffs use --dry-run --json --json-diff instead of --diff.");
         }
         apply::render_error(true, options.iter().any(|arg| arg == "--dry-run"), &message);
-        finish(if unknown { 125 } else { 2 });
+        finish(if crate::options::unknown_option(&error) {
+            125
+        } else {
+            2
+        });
         return Ok(());
     }
     let docker_run = matches!(options, [name, ..] if name == "run")
         || matches!(options, [group, name, ..] if group == "container" && name == "run");
-    if unknown || docker_run {
+    if docker_run {
         error.print()?;
         finish(125);
         return Ok(());
     }
-    error.exit()
+    crate::options::exit(error)
 }
 
 fn mark_session_start(startup_entry: Option<std::time::Instant>) {
@@ -466,12 +493,16 @@ mod parser_tests {
 
     #[test]
     fn session_contract_reports_parser_support_without_running_doctor() {
-        let schema = session_contract(&Cli::command());
+        let schema = serde_json::to_value(session_contract(&Cli::command())).unwrap();
+        assert_eq!(schema["schema_version"], 1);
+        assert_eq!(schema["operation"], "session_contract");
         for (name, flag) in [
             ("task", "--overlaynet-deny-all"),
             ("run", "--workspace-from"),
             ("status", "--lifecycle"),
             ("apply", "--approved"),
+            ("apply", "--json-diff"),
+            ("exec", "--session"),
         ] {
             assert!(
                 schema[name]
@@ -785,7 +816,6 @@ mod parser_tests {
             &["--access", "secret:deny"],
             &["--overlaynet", "off"],
             &["--gateway-debug", "false"],
-            &["--record-destination", "events"],
         ];
         for &options in overrides {
             let flag = options[0].split('=').next().unwrap();

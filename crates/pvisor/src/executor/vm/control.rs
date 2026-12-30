@@ -1132,13 +1132,11 @@ mod tests {
 
     #[tokio::test]
     async fn confirmed_control_survives_completion_sink_failure_and_dropped_waiter() {
-        use crate::runtime::event::{EventSink, ExecutionEventPublisher};
-        use pvisor_core::event::{Event, Fact, Receipt};
+        use crate::runtime::execution::{TestGate, TestPhases};
         use pvisor_core::{
             ExecutionId, ExecutionInfo, ExecutionState, ExecutionStatus, ExecutorKind,
             ExecutorPlan, IsolationKind, SessionId,
         };
-        use pvisor_journal::api::{Journal, JournalStore};
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct CompletionGate {
@@ -1146,30 +1144,30 @@ mod tests {
             entered: tokio::sync::Notify,
             release: tokio::sync::Notify,
             first: AtomicBool,
-            journal: Journal,
+            phases: TestPhases,
         }
 
         #[async_trait::async_trait]
-        impl EventSink for CompletionGate {
-            async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-                let gated = matches!(&event.data, Fact::Observation { name, .. } if name == "vm.control_completed")
-                    && self.first.swap(false, Ordering::SeqCst);
+        impl TestGate for CompletionGate {
+            async fn reach(&self, phase: &str) -> anyhow::Result<()> {
+                let gated =
+                    phase == "vm.control_completed" && self.first.swap(false, Ordering::SeqCst);
                 if gated {
                     self.entered.notify_one();
                     self.release.notified().await;
                     if self.fault == "reject" {
-                        return Err(pvisor_journal::api::AppendError::Rejected(
-                            "injected control-completion rejection".into(),
-                        )
-                        .into());
+                        anyhow::bail!(
+                            "VM control completed but observation failed before acknowledgement"
+                        );
                     }
                 }
-                let mut receipt = self.journal.append_async(event.clone()).await?;
+                self.phases.reach(phase).await?;
                 if gated && self.fault == "receipt" {
-                    // The event exists, but its returned acknowledgement is invalid.
-                    receipt.event = "wrong-event".into();
+                    anyhow::bail!(
+                        "VM control completed but observation failed after acknowledgement"
+                    );
                 }
-                Ok(receipt)
+                Ok(())
             }
         }
 
@@ -1190,7 +1188,7 @@ mod tests {
                     entered: tokio::sync::Notify::new(),
                     release: tokio::sync::Notify::new(),
                     first: AtomicBool::new(true),
-                    journal: Journal::memory(),
+                    phases: TestPhases::default(),
                 });
                 let status = ExecutionStatus {
                     session_id: SessionId::from("completion-boundary"),
@@ -1212,13 +1210,6 @@ mod tests {
                     updated_at_unix_ms: 1,
                     message: None,
                 };
-                let events = ExecutionEventPublisher::new(
-                    status.session_id.clone(),
-                    status.execution.execution_id.clone(),
-                    "completion-boundary",
-                    gate.clone(),
-                    tokio::sync::broadcast::channel(16).0,
-                );
                 let execution = crate::runtime::execution::Execution::new(
                     status,
                     control.clone(),
@@ -1229,7 +1220,7 @@ mod tests {
                             "/bin/true",
                         ))
                         .unwrap(),
-                    events,
+                    Some(gate.clone()),
                     cancellation.clone(),
                 )
                 .unwrap();
@@ -1262,9 +1253,8 @@ mod tests {
                 assert_eq!(confirmed.progress.queued, 0);
                 assert_eq!(confirmed.progress.in_flight, 0);
                 assert!(!confirmed.progress.outcome_unknown);
-                assert!(!confirmed.progress.history_gap);
                 assert!(confirmed.status.execution.finished_at_unix_ms.is_none());
-                assert_eq!(gate.journal.records().unwrap().len(), 1);
+                assert_eq!(gate.phases.phases().len(), 1);
                 if fault == "drop" {
                     waiting.abort();
                     assert!(waiting.await.unwrap_err().is_cancelled());
@@ -1278,12 +1268,14 @@ mod tests {
                         "{fault}: {error:#}"
                     );
                     let after = execution.snapshot();
-                    assert_eq!(after.progress.applied, confirmed.progress.applied);
+                    assert_eq!(
+                        serde_json::to_value(&after.progress).unwrap(),
+                        serde_json::to_value(&confirmed.progress).unwrap()
+                    );
                     assert_eq!(after.status.state, ExecutionState::Suspended);
-                    assert!(!after.progress.history_gap);
                     assert!(!after.progress.outcome_unknown);
                     assert_eq!(
-                        gate.journal.records().unwrap().len(),
+                        gate.phases.phases().len(),
                         if fault == "reject" { 1 } else { 2 }
                     );
                 }
@@ -1298,16 +1290,8 @@ mod tests {
                 assert_eq!(resumed.progress.queued, 0);
                 assert_eq!(resumed.progress.in_flight, 0);
                 assert!(!resumed.progress.outcome_unknown);
-                assert!(!resumed.progress.history_gap);
                 assert!(!cancellation.is_cancelled());
-                let records = gate.journal.records().unwrap();
-                let names: Vec<&str> = records
-                    .iter()
-                    .map(|record| match &record.event.data {
-                        Fact::Observation { name, .. } => name.as_str(),
-                        _ => panic!("unexpected control fact"),
-                    })
-                    .collect();
+                let names = gate.phases.phases();
                 assert_eq!(
                     names,
                     if fault == "reject" {
@@ -2369,15 +2353,8 @@ mod tests {
                     crate::Executor::descriptor(&crate::ProcessExecutor::default());
                 descriptor.kind = ExecutorKind::VirtualMachine;
                 descriptor.isolation = IsolationKind::VirtualMachine;
-                let sink = Arc::new(crate::MemoryEventSink::default());
+                let sink = Arc::new(crate::runtime::execution::TestPhases::default());
                 let execution_id = pvisor_core::ExecutionId::from("queued-execution");
-                let events = crate::runtime::event::ExecutionEventPublisher::new(
-                    spec.session_id.clone(),
-                    execution_id.clone(),
-                    "test",
-                    sink.clone(),
-                    tokio::sync::broadcast::channel(16).0,
-                );
                 let execution = crate::Execution::new(
                     ExecutionStatus {
                         session_id: spec.session_id.clone(),
@@ -2394,7 +2371,7 @@ mod tests {
                     },
                     control.clone(),
                     crate::PVisor::new().resolve_operation(spec).unwrap(),
-                    events,
+                    Some(sink.clone()),
                     cancellation,
                 )
                 .unwrap();
@@ -2415,7 +2392,7 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                let admitted = execution.snapshot().progress.applied;
+                let admitted = execution.snapshot().progress;
                 if cancel {
                     execution.cancel();
                     execution.cancelling().await;
@@ -2447,17 +2424,16 @@ mod tests {
                 assert_eq!(execution.cancellation().is_cancelled(), cancel);
                 assert_eq!(snapshot.progress.queued, 0);
                 assert_eq!(snapshot.progress.in_flight, 0);
-                assert!(!snapshot.progress.history_gap);
                 assert!(!snapshot.progress.outcome_unknown);
-                assert_ne!(snapshot.progress.applied, admitted);
+                assert_eq!((admitted.queued, admitted.in_flight), (1, 1));
                 // Both owned control tasks have drained, so a nonblocking read
                 // checks absence of a second command without a timing window.
                 let error = runner.try_read(&mut [0; 1]).unwrap_err();
                 assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
                 let requests = sink
-                    .events()
+                    .phases()
                     .into_iter()
-                    .filter(|event| event.name() == "vm.control_requested")
+                    .filter(|name| name == "vm.control_requested")
                     .count();
                 assert_eq!(requests, 1);
                 execution.finish(ExecutionState::Cancelled, None, 100).await;

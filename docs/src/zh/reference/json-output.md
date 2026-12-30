@@ -108,7 +108,7 @@ schema 数字属于输出格式，而非整个 CLI。`status --json` 使用 `sch
 | `run` | 展示身份、已存储生命周期、stage 与工作区路径；有效阶段以顶层 `state` 为准；command 最多 32 个参数，每个最多 512 UTF-8 字节，以 `command_truncated` 标记截断 |
 | `live` | 布尔值，存活观察 |
 | `live_execution` | owner 提供的当前 Execution 身份、状态与更新时间；只读磁盘状态时为 null |
-| `execution_progress` | 已应用日志位置、排队/执行中计数、`history_gap` 与 `outcome_unknown`，与 `live_execution` 原子采样；没有 owner 观察时为 null |
+| `execution_progress` | 排队数 `queued`、执行中计数 `in_flight` 与 `outcome_unknown`，与 `live_execution` 原子采样；没有 owner 观察时为 null |
 | `checkpoint_capability` | `workspace`、`workspace_capture_requires`、`execution`、`execution_blocker` |
 | `workspace_checkpoint_count` | workspace checkpoint 数量 |
 | `execution` | 持久化 Session 状态、suspended head、当前 Execution，以及 checkpoint/capture/resume/fork 请求计数；没有原生交接时为 null |

@@ -2,6 +2,9 @@
 //! CASE_ROOT and rootfs/firmware environment match vm_idle_handoff.
 //! Args: long|timer|network|stream|race|short|sched|psi|psi-late|psi-stats baseline|pause|offload seconds.
 #[cfg(feature = "gateway")]
+#[path = "support/vm_log.rs"]
+mod vm_log;
+#[cfg(feature = "gateway")]
 mod probe {
     use anyhow::{Context, ensure};
     use axum::{
@@ -12,8 +15,8 @@ mod probe {
         routing::{get, post},
     };
     use pvisor::{
-        CooperativeModelWait, GatewayDriverConfig, MemoryEventSink, ModelStreamBuffer,
-        ModelWaitRounds, OverlayHint, PVisor, VmExecutor, VmSettings,
+        CooperativeModelWait, GatewayDriverConfig, ModelStreamBuffer, ModelWaitRounds, OverlayHint,
+        PVisor, VmExecutor, VmSettings,
     };
     use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
     use serde_json::{Value, json};
@@ -528,7 +531,7 @@ api_key="local-fixture"
             (1..=60_000).contains(&buffer_wait_ms),
             "buffer wait 1..60000 ms"
         );
-        let mut gateway = GatewayDriverConfig::new(proxy);
+        let mut gateway = GatewayDriverConfig::new(proxy).output_dir(root.join("run"));
         if policy != "baseline" {
             gateway = gateway.cooperative_model_wait(CooperativeModelWait {
                 require_guest_idle: true,
@@ -546,7 +549,7 @@ api_key="local-fixture"
                 }),
             });
         }
-        let sink = Arc::new(MemoryEventSink::default());
+        crate::vm_log::install();
         let settings = VmSettings {
             rootfs: Some(
                 std::env::var_os("PVISOR_CASE_ROOTFS")
@@ -607,7 +610,6 @@ api_key="local-fixture"
         let runtime = PVisor::builder()
             .executor(Arc::new(vm))
             .storage(root.join("run"))
-            .event_sink(sink.clone())
             .overlay(OverlayHint {
                 lower_dirs: lowers,
                 stage_dir: Some(root.join("stage")),
@@ -651,22 +653,17 @@ api_key="local-fixture"
         p.stderr = StdioMode::Capture;
         spec.metadata
             .insert("pvisor.workspace".into(), json!(workspace));
-        spec.metadata
-            .insert("pvisor.vm.overlay_target".into(), json!("/workspace"));
-        spec.metadata
-            .insert("pvisor.vm.guest_cwd".into(), json!("/workspace"));
+        spec.vm_inputs.overlay_target = Some("/workspace".into());
+        spec.vm_inputs.guest_cwd = Some("/workspace".into());
         let handle = runtime.start_session(spec).await?;
-        let monitor_sink = sink.clone();
         let monitor = tokio::spawn(async move {
             let (mut cursor, mut pause_count, mut reclaim_count) = (0, 0, 0);
             let mut reclaim_candidate = false;
             loop {
-                let events = monitor_sink.events();
+                let events = crate::vm_log::rows();
                 for event in events.iter().skip(cursor) {
-                    let Some(value) = event.observation_payload() else {
-                        continue;
-                    };
-                    match event.name() {
+                    let value = &event.payload;
+                    match event.name.as_str() {
                         "vm.guest_idle" => {
                             // Observation selects the race injection window only.
                             // Native admission still independently validates the lease.
@@ -677,14 +674,13 @@ api_key="local-fixture"
                                     .is_some_and(|ns| ns > minimum_ms * 1_000_000);
                         }
                         "vm.control_completed"
-                            if value["value"]["vm"]["state"] == "paused"
-                                && value["operation"]["kind"]["op"] == "session.pause" =>
+                            if value["state"] == "paused"
+                                && value["command"] == "session.pause" =>
                         {
                             pause_count += 1
                         }
                         "vm.control_requested"
-                            if reclaim_candidate
-                                && value["operation"]["kind"]["op"] == "session.offload" =>
+                            if reclaim_candidate && value["command"] == "session.offload" =>
                         {
                             reclaim_count += 1
                         }
@@ -705,7 +701,7 @@ api_key="local-fixture"
         monitor.abort();
         net_task.abort();
         model_task.abort();
-        let events = sink.events();
+        let events = crate::vm_log::rows();
         std::fs::write(
             root.join("events.json"),
             serde_json::to_vec_pretty(&events)?,
@@ -725,31 +721,25 @@ api_key="local-fixture"
         std::fs::write(root.join("runner-stderr.txt"), stderr)?;
         let controls: Vec<_> = events
             .iter()
-            .filter(|e| e.name() == "vm.control_completed")
-            .filter_map(|e| e.observation_payload())
+            .filter(|e| e.name == "vm.control_completed")
+            .map(|e| &e.payload)
             .collect();
         let pauses = controls
             .iter()
-            .filter(|v| {
-                v["value"]["vm"]["state"] == "paused"
-                    && v["operation"]["kind"]["op"] == "session.pause"
-            })
+            .filter(|v| v["state"] == "paused" && v["command"] == "session.pause")
             .count();
         let resumes = controls
             .iter()
-            .filter(|v| {
-                v["value"]["vm"]["state"] == "running"
-                    && v["operation"]["kind"]["op"] == "session.resume"
-            })
+            .filter(|v| v["state"] == "running" && v["command"] == "session.resume")
             .count();
         let offloads = controls
             .iter()
-            .filter(|v| v["value"]["vm"]["state"] == "offloaded")
+            .filter(|v| v["state"] == "offloaded")
             .count();
         let deadline_skips = events
             .iter()
-            .filter(|e| e.name() == "vm.guest_idle")
-            .filter_map(|e| e.observation_payload())
+            .filter(|e| e.name == "vm.guest_idle")
+            .map(|e| &e.payload)
             .filter_map(|p| p["offload_deadline_skips"].as_u64())
             .max()
             .unwrap_or(0);
@@ -800,16 +790,20 @@ api_key="local-fixture"
         );
         ensure!(pauses == resumes, "unbalanced pause/resume");
         if matches!(scenario.as_str(), "stream" | "race") {
+            let capture =
+                pvisor_core::trace::TraceFile::read(&root.join("run/.capture/events.trace.jsonl"))?;
             ensure!(
-                events
+                capture
                     .iter()
-                    .filter(|e| e.name() == "llm.response.stream")
+                    .filter(|e| e.event.name() == "llm.response.stream")
                     .count()
                     == 1,
                 "stream must have exactly one successful Gateway completion"
             );
             ensure!(
-                !events.iter().any(|e| e.name() == "llm.call.cancelled"),
+                !capture
+                    .iter()
+                    .any(|e| e.event.name() == "llm.call.cancelled"),
                 "guest completion disagrees with Gateway cancellation"
             );
         }

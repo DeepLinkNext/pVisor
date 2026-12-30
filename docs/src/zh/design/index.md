@@ -197,19 +197,11 @@ VMM 先停止 vCPU，协调设备完成在途处理，使机器状态可以一�
 
 工作区检查点只保存文件进展，不续接 CPU 与内存中的执行位置；两者的适用场景见[状态保存与分支复用](../concepts/resource-reuse.md)。模型上下文与工具历史的复用见[轨迹回放](replay.md)。
 
-## 9. 执行事件与持久记录 {#boundaries}
+## 9. 执行状态与持久记录 {#boundaries}
 
-任务执行过程中，Runtime、Gateway 等组件会产生策略决定、执行结果和模型交互等事件。Event 描述这些已观察到的事实，Journal 按提交顺序保存事件，并返回提交回执，供调用方确认事件身份、记录位置与持久化状态。记录提交成功不等于任务执行成功；一条失败事件也可以被成功保存。
+执行期间查看[实时状态](operations-events.md)。[完成回执](execution-model.md#execution-completion)将持久结果与 Bundle 绑定。[捕获与回放文件](journal.md#format)分别用于核对模型流量和回放准入。
 
-![Event 从验证、写入、同步到回执，失败后以相同身份恢复](assets/journal-commit.svg)
-
-磁盘 Journal 校验事件、写入记录并完成本地同步后，返回 LocalSync 回执。实时通知用于及时展示，完整历史从 Journal 读取。事件 ID 标识同一事件，position 表示同一 Journal 内的提交顺序，因果引用描述已知依赖；提交顺序不等于事件实际发生的顺序。事件字段见[Operation 与 Event](operations-events.md)，写入与回执机制见[Journal 设计](journal.md#append)。
-
-记录可能已经写入，但调用方没有收到回执，此时不能直接认定记录未提交。恢复后使用原事件 ID 和相同内容重试：已有记录返回原位置，尚未保存的事件可以重新追加，同 ID 不同内容则被拒绝。提交结果未知时的句柄处理与文件恢复规则见[Journal 恢复](journal.md#recovery)。
-
-Journal 提交回执确认一条事件的记录位置与持久化状态；Execution 完成回执则绑定执行结果与 Bundle，两者用途不同。Execution 回执不覆盖 Journal、文件接受记录和外部效果的一笔总事务；缺少终态事件不能直接推断任务未完成，应核对[Execution 完成协议](execution-model.md#execution-completion)。事件去重只约束记录追加，不保证命令或远程请求只执行一次。发生故障时需分别核对记录与实际效果，见[失败语义与重试](failure-semantics.md#reconciliation)及[记录与版本矩阵](records-and-versions.md)。
-
-检查点保存可恢复的执行状态，Journal 保存已观察到的执行事件；读取事件历史本身不会恢复 VM，也不会重做外部操作。
+缺少诊断消息不能证明命令没有产生效果。重试前需核对[持久记录](records-and-versions.md)和[外部效果](failure-semantics.md#reconciliation)。
 
 ## 10. 设计取舍与效果验证 {#principles}
 

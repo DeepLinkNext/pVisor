@@ -55,7 +55,7 @@ Ask the Agent to call `pvisor_spawn`, for example with:
 }
 ```
 
-The tool calls native `pvisor spawn` with the operator-selected environment, `--safe`, deny-all networking, captured stdio and a deadline. Source builds default to VM-first, with no unauthorized Host downgrade; configure the environment below before running examples. It does not load personal Agent presets. The deadline is 1–600 seconds, defaulting to 120. Each spawn creates an independent task: put dependent edits/tests in one call or explicitly fork a stopped retained candidate. Fresh sibling spawns cannot see unaccepted results.
+The plugin in this checkout requires schema 1 `pvisor --session-contract` and `status --lifecycle`. It starts tasks with `pvisor run --session --safe` or image VMs with `pvisor run --workspace-stage`. Both paths deny network access, capture stdio and enforce a deadline. Source builds default to VM-first, with no unauthorized Host downgrade; configure the environment below before running examples. The deadline is 1–600 seconds, defaulting to 120. Each spawn creates an independent task: put dependent edits/tests in one call or explicitly fork a stopped retained candidate. Fresh sibling spawns cannot see unaccepted results.
 
 Keep the returned absolute stage selector. Plugin tools `pvisor_status`, `pvisor_review` and `pvisor_apply_preview` take the same selector as the native CLI; there is no plugin ID to translate. Never use `last`. Failures, cancellation and unknown completion can leave candidates; do not retry or clean up automatically.
 
@@ -284,7 +284,7 @@ Pi also offers commands; apply requires interactive confirmation, while drop doe
 
 DSH's `pvisor_apply` requires Harness `Allow once` after a native preview. Rejection, cancellation or unavailable approval cannot publish files. Single and batch drop do not request approval, including Pi commands without an interactive UI. They discard explicitly selected candidates directly, while retaining project ownership, selector and native lifecycle checks. No automatic drop is introduced. Codex MCP exposes neither publication nor discard: the user runs the native terminal commands above. Unrelated host permissions remain unchanged; a skill cannot constrain an Agent that already has host shell access.
 
-Before preview, the adapter calls native status to reconcile task control state, then `apply --dry-run`. It never creates internal lock files directly or accepts project files during this preflight.
+The adapter requests the plan and selected diff together with `apply --dry-run --json --json-diff`. It never creates internal lock files directly or accepts project files during preview.
 
 ### Understand the apply summary {#apply-summary}
 
@@ -292,7 +292,7 @@ The approval card is a short paragraph that remains readable when the host colla
 
 The separate preview result retains project/stage, requested paths, actual selected changes by kind, required dependencies, remaining counts and scoped text detail. Unselected inventory is not presented as an approved change set. A blocked preview lists candidate inventory and blockers and states that this request wrote no project files; no approval is requested.
 
-The adapter reads native JSON and scoped text dry runs separately. It rechecks the plan after collecting text. A changed plan, malformed response, mismatched source/project or failed/truncated detail collection cannot open an approval prompt. This checks display consistency during collection, not a transaction or a reservation while the user decides. Execution still performs native conflict checks.
+A malformed or truncated response, mismatched source/project or missing selection approval ID cannot open an approval prompt. After confirmation the adapter passes the original paths and `approval_id` to `apply --approved`. The inventory ID alone is insufficient. Preview does not reserve the files; native execution checks for changes and conflicts again.
 
 Machine-readable JSON remains in `stdout`; human display uses `summary`. `diff`, `preview_state` and `approval_ready` are separate fields. Large inventories and excerpts explicitly say when display is truncated. Missing text diff is not evidence that content is unchanged, and preview does not run tests.
 

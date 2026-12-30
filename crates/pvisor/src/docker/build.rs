@@ -2,7 +2,7 @@
 //! only its private overlay is writable. No Docker daemon or host shell is used.
 #![deny(missing_docs)]
 use super::*;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use pvisor_overlay_core::OverlayCore;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

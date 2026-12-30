@@ -2,12 +2,14 @@
 //! Usage: CASE_ROOT=... PVISOR_CASE_ROOTFS=... IDLE_FIXTURE_HOST=10.0.0.2
 //! cargo run -p pvisor --features gateway --example vm_idle_handoff -- timer 10
 #[cfg(feature = "gateway")]
+#[path = "support/vm_log.rs"]
+mod vm_log;
+#[cfg(feature = "gateway")]
 mod probe {
     use anyhow::{Context, ensure};
     use axum::{Json, Router, extract::State, routing::post};
     use pvisor::{
-        CooperativeModelWait, GatewayDriverConfig, MemoryEventSink, OverlayHint, PVisor,
-        VmExecutor, VmSettings,
+        CooperativeModelWait, GatewayDriverConfig, OverlayHint, PVisor, VmExecutor, VmSettings,
     };
     use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
     use serde_json::{Value, json};
@@ -217,7 +219,7 @@ provider="openai"
 api_key="local-fixture"
 "#
         ))?;
-        let sink = Arc::new(MemoryEventSink::default());
+        crate::vm_log::install();
         let settings = VmSettings {
             rootfs: Some(
                 std::env::var_os("PVISOR_CASE_ROOTFS")
@@ -233,7 +235,6 @@ api_key="local-fixture"
         let runtime = PVisor::builder()
             .executor(Arc::new(vm))
             .storage(root.join("run"))
-            .event_sink(sink.clone())
             .overlay(OverlayHint {
                 lower_dirs: vec![workspace.clone()],
                 stage_dir: Some(root.join("stage")),
@@ -248,15 +249,17 @@ api_key="local-fixture"
                 },
             ))
             .gateway(
-                GatewayDriverConfig::new(proxy).cooperative_model_wait(CooperativeModelWait {
-                    require_guest_idle: true,
-                    downloads: false,
-                    filesystem_reads: false,
-                    stream_buffer: None,
-                    rounds: (cpus == 2).then(pvisor::ModelWaitRounds::default),
-                    pause_after: Duration::from_millis(20),
-                    offload_after: None,
-                }),
+                GatewayDriverConfig::new(proxy)
+                    .output_dir(root.join("run"))
+                    .cooperative_model_wait(CooperativeModelWait {
+                        require_guest_idle: true,
+                        downloads: false,
+                        filesystem_reads: false,
+                        stream_buffer: None,
+                        rounds: (cpus == 2).then(pvisor::ModelWaitRounds::default),
+                        pause_after: Duration::from_millis(20),
+                        offload_after: None,
+                    }),
             )
             .build();
         let mut spec = SessionSpec::process(
@@ -285,23 +288,15 @@ api_key="local-fixture"
         p.stderr = StdioMode::Capture;
         spec.metadata
             .insert("pvisor.workspace".into(), json!(workspace));
-        spec.metadata
-            .insert("pvisor.vm.overlay_target".into(), json!("/workspace"));
-        spec.metadata
-            .insert("pvisor.vm.guest_cwd".into(), json!("/workspace"));
+        spec.vm_inputs.overlay_target = Some("/workspace".into());
+        spec.vm_inputs.guest_cwd = Some("/workspace".into());
         spec.runtime.max_output_bytes = 16 * 1024 * 1024;
         let handle = runtime.start_session(spec).await?;
-        let monitor_sink = sink.clone();
         let monitor = tokio::spawn(async move {
             loop {
-                let count = monitor_sink
-                    .events()
+                let count = crate::vm_log::rows()
                     .iter()
-                    .filter(|e| {
-                        e.name() == "vm.control_completed"
-                            && e.observation_payload()
-                                .is_some_and(|v| v["value"]["vm"]["state"] == "paused")
-                    })
+                    .filter(|e| e.name == "vm.control_completed" && e.payload["state"] == "paused")
                     .count();
                 if count > *paused.borrow() {
                     paused.send_replace(count);
@@ -313,7 +308,7 @@ api_key="local-fixture"
         monitor.abort();
         net_task.abort();
         model_task.abort();
-        let events = sink.events();
+        let events = crate::vm_log::rows();
         std::fs::write(
             root.join("events.json"),
             serde_json::to_vec_pretty(&events)?,
@@ -327,29 +322,23 @@ api_key="local-fixture"
         println!("{stdout}");
         let controls: Vec<_> = events
             .iter()
-            .filter(|e| e.name() == "vm.control_completed")
-            .filter_map(|e| e.observation_payload())
+            .filter(|e| e.name == "vm.control_completed")
+            .map(|e| &e.payload)
             .collect();
-        let pauses = controls
-            .iter()
-            .filter(|v| v["value"]["vm"]["state"] == "paused")
-            .count();
+        let pauses = controls.iter().filter(|v| v["state"] == "paused").count();
         let resumes = controls
             .iter()
-            .filter(|v| {
-                v["value"]["vm"]["state"] == "running"
-                    && v["operation"]["kind"]["op"] == "session.resume"
-            })
+            .filter(|v| v["state"] == "running" && v["command"] == "session.resume")
             .count();
         let paused_epochs: std::collections::BTreeSet<_> = controls
             .iter()
-            .filter(|v| v["value"]["vm"]["state"] == "paused")
+            .filter(|v| v["state"] == "paused")
             .filter_map(|v| v["guest_idle_epoch"].as_u64())
             .collect();
         let wake_reasons: Vec<_> = events
             .iter()
-            .filter(|e| e.name() == "vm.guest_idle")
-            .filter_map(|e| e.observation_payload())
+            .filter(|e| e.name == "vm.guest_idle")
+            .map(|e| &e.payload)
             .filter(|v| {
                 v["epoch"]
                     .as_u64()

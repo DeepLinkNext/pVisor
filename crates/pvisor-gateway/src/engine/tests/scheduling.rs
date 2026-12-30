@@ -4,12 +4,13 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use pvisor_journal::api::{Journal, JournalStore};
+use crate::sink::CaptureOutput;
+use pvisor_core::trace::TraceFile;
 use tokio::sync::oneshot;
 
 use super::fixtures::{RecordingSink, test_context, test_engine};
 use super::support::*;
-use crate::engine::{CancelEvent, CaptureEngine, StoryContext, load_story_snapshots};
+use crate::engine::{CancelEvent, CaptureEngine, StoryContext};
 use crate::record::CaptureRecord;
 use crate::session::index::SessionIndexStore;
 use crate::sink::CaptureEventObserver;
@@ -50,16 +51,34 @@ fn complete(text: &str) -> Event {
     })
 }
 
-fn facts(storage: &std::path::Path) -> Vec<pvisor_core::event::Record> {
-    Journal::read(&storage.join(".capture/events.trace.jsonl")).unwrap()
+fn facts(storage: &std::path::Path) -> Vec<pvisor_core::trace::Record> {
+    TraceFile::read(&storage.join(".capture/events.trace.jsonl")).unwrap()
+}
+
+fn restored_turns(storage: &std::path::Path, key: &str) -> usize {
+    let records: Vec<_> = facts(storage)
+        .into_iter()
+        .filter(|r| {
+            crate::record::capture_observation(&r.event)
+                .unwrap()
+                .story
+                .route
+                .storage_session_id
+                == key
+        })
+        .map(|r| CaptureRecord::from_event(&r.event, r.position.offset).unwrap())
+        .collect();
+    crate::engine::rebuild_session_story(key, "run-test", &records)
+        .turns
+        .len()
 }
 
 struct GatedSink {
     entered: Mutex<Option<oneshot::Sender<()>>>,
     released: Mutex<bool>,
     wake: Condvar,
-    journal: Option<Journal>,
-    observed: Mutex<Vec<pvisor_core::event::Event>>,
+    journal: Option<TraceFile>,
+    observed: Mutex<Vec<pvisor_core::trace::TraceEntry>>,
     observed_ready: tokio::sync::Notify,
 }
 
@@ -81,11 +100,13 @@ impl GatedSink {
 }
 
 impl CaptureEventObserver for GatedSink {
-    fn journal(&self) -> Option<Journal> {
-        self.journal.clone()
+    fn output(&self) -> CaptureOutput {
+        self.journal
+            .clone()
+            .map_or(CaptureOutput::Local, CaptureOutput::Shared)
     }
 
-    fn observe(&self, event: &pvisor_core::event::Event) -> anyhow::Result<()> {
+    fn observe(&self, event: &pvisor_core::trace::TraceEntry) -> anyhow::Result<()> {
         if CaptureRecord::from_event(event, 0)?.call_id.as_deref() == Some("hold") {
             if let Some(entered) = self.entered.lock().unwrap().take() {
                 let _ = entered.send(());
@@ -115,7 +136,7 @@ async fn gated_engine(storage: &std::path::Path) -> (CaptureEngine, ReleaseOnDro
 
 async fn gated_engine_with_journal(
     storage: &std::path::Path,
-    journal: Option<Journal>,
+    journal: Option<TraceFile>,
 ) -> (CaptureEngine, ReleaseOnDrop) {
     let (entered, ready) = oneshot::channel();
     let sink = Arc::new(GatedSink {
@@ -233,7 +254,7 @@ async fn cancelled_flush_does_not_cancel_accepted_work_or_poison_later_barriers(
 #[tokio::test]
 async fn dropping_last_runtime_without_shutdown_still_commits_accepted_tail() {
     let dir = tempfile::tempdir().unwrap();
-    let journal = Journal::open(&dir.path().join(".capture/events.trace.jsonl")).unwrap();
+    let journal = TraceFile::open(&dir.path().join(".capture/events.trace.jsonl")).unwrap();
     let (engine, release) = gated_engine_with_journal(dir.path(), Some(journal.clone())).await;
     let ctx = test_context();
     engine.spawn_apply(ctx.clone(), request("owned tail"));
@@ -320,8 +341,7 @@ async fn one_bounded_fifo_reports_overload_and_shutdown_drains_accepted_tail() {
             Some(format!("accepted-{i}"))
         );
     }
-    let snapshots = load_story_snapshots(dir.path()).unwrap();
-    assert_eq!(snapshots["sess-1"].turns.len(), 257);
+    assert_eq!(restored_turns(dir.path(), "sess-1"), 257);
     let dead_letters = crate::dead_letter::read_dead_letter_entries(dir.path()).unwrap();
     assert_eq!(dead_letters.len(), 1);
     assert_eq!(dead_letters[0].context.call.call_id, "rejected");
@@ -332,7 +352,7 @@ async fn rejected_journal_write_is_not_an_apply_or_flush_receipt() {
     let dir = tempfile::tempdir().unwrap();
     let engine = test_engine(RecordingSink::new(), dir.path()).await;
     let ctx = test_context();
-    let oversized = "x".repeat(pvisor_core::event::MAX_EVENT_BYTES);
+    let oversized = "x".repeat(pvisor_core::trace::MAX_TRACE_BYTES);
     assert!(engine.apply(&ctx, request(&oversized)).await.is_err());
     assert!(
         engine
@@ -377,12 +397,7 @@ async fn failed_preparation_is_reported_without_abandoning_another_story() {
             .payload["user_content"],
         "must still drain"
     );
-    assert_eq!(
-        load_story_snapshots(dir.path()).unwrap()["other"]
-            .turns
-            .len(),
-        1
-    );
+    assert_eq!(restored_turns(dir.path(), "other"), 1);
     assert_eq!(
         crate::dead_letter::read_dead_letter_entries(dir.path())
             .unwrap()
@@ -392,7 +407,7 @@ async fn failed_preparation_is_reported_without_abandoning_another_story() {
 }
 
 #[tokio::test]
-async fn shutdown_cancellation_still_joins_and_saves_final_snapshots() {
+async fn shutdown_cancellation_still_joins_and_commits_the_tail() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, release) = gated_engine(dir.path()).await;
     engine.spawn_apply(test_context(), request("tail"));
@@ -408,16 +423,11 @@ async fn shutdown_cancellation_still_joins_and_saves_final_snapshots() {
         .unwrap()
         .unwrap();
     assert_eq!(facts(dir.path()).len(), 2);
-    assert_eq!(
-        load_story_snapshots(dir.path()).unwrap()["sess-1"]
-            .turns
-            .len(),
-        2
-    );
+    assert_eq!(restored_turns(dir.path(), "sess-1"), 2);
 }
 
 #[tokio::test]
-async fn shutdown_commits_cross_story_backfill_before_child_and_snapshots_main() {
+async fn shutdown_commits_cross_story_backfill_before_child_and_restores_main() {
     backfill_before_child(false).await;
 }
 
@@ -486,9 +496,8 @@ async fn backfill_before_child(shared_story: bool) {
         records[2].event.caused_by,
         vec![records[0].event.id.clone()]
     );
-    let snapshots = load_story_snapshots(dir.path()).unwrap();
-    assert!(snapshots.contains_key("sess-1"));
-    assert!(snapshots.contains_key(&child.route().storage_session_id));
+    assert!(restored_turns(dir.path(), "sess-1") > 0);
+    assert!(restored_turns(dir.path(), &child.route().storage_session_id) > 0);
 }
 
 #[tokio::test]
@@ -508,7 +517,7 @@ async fn failed_backfill_retains_prepared(shared_story: bool) {
     let mut main = test_context();
     // Normal facts carry this id once and fit the real size limit. A backfill
     // repeats it in call_id, parent_call_id and payload, so only the link fails.
-    main.call.call_id = "p".repeat(pvisor_core::event::MAX_EVENT_BYTES / 2);
+    main.call.call_id = "p".repeat(pvisor_core::trace::MAX_TRACE_BYTES / 2);
     engine.apply(&main, request("delegate")).await.unwrap();
     engine.apply(&main, complete("```tool:Agent\n{\"description\":\"Review capture\",\"prompt\":\"Review docs/src/design/capture.md\",\"subagent_type\":\"general-purpose\"}\n```"))
         .await.unwrap();
@@ -620,8 +629,7 @@ async fn failed_backfill_retains_prepared(shared_story: bool) {
     assert!(retained.event_id.is_some());
     assert!(retained.timestamp.is_some());
     assert!(entries[0].error.contains("event exceeds size limit"));
-    let snapshots = load_story_snapshots(dir.path()).unwrap();
-    assert!(snapshots.contains_key(&child.route().storage_session_id));
+    assert!(restored_turns(dir.path(), &child.route().storage_session_id) > 0);
 }
 
 #[tokio::test]

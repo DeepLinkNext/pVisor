@@ -607,6 +607,11 @@ races, composed lowers, remote backing and hardlink ordering.
 
 ## Apply inventory and publication
 
+`apply-ledger.json` and individual records accept only schemas 2 and 3.
+Every record requires an explicit transaction state. Unreadable evidence blocks
+writeback and recovery without rewriting the ledger. A missing ledger still
+means no batches have been recorded.
+
 Every publishable stage owns a `preimages/` directory. Under the stage lease,
 `stage::begin` creates it exclusively. `stage::resume` requires a matching
 persistent policy, a verified baseline and a durable seal before consuming
@@ -900,7 +905,7 @@ projection without advancing its generation again. A retry must not clean
 a replacement workspace or undo already accepted target files.
 
 Run the process-death matrix with
-`mise run test -- pvisor-overlay-core pvisor-journal pvisor -- --lib -E 'test(process_death)'`.
+`mise run test -- pvisor-overlay-core pvisor-core pvisor -- --lib -E 'test(process_death)'`.
 It kills test children at atomic file publication, apply ledger, target,
 view construction, exchange, discard and Run publication boundaries. Fresh processes reopen
 the stage and repeat recovery; confirmed targets must retain later edits.

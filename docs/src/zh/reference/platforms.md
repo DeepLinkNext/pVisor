@@ -12,13 +12,13 @@ macOS 托管 runner 保留构建和常规测试，暂不运行 HVF 实机用例�
 
 ## 安装组件 {#binaries}
 
-Linux/macOS 的完整 wheel 和 native archive 包含三个同版本、同目录的宿主程序。
+Linux/macOS 的完整 wheel 和 native archive 包含两个同版本、同目录的宿主程序。
 普通非交互任务不要求常驻 Daemon；其他组件按所用功能调用。
 
 | 程序与归属 | 何时使用 | Windows 状态 |
 | --- | --- | --- |
 | `pvisor` / `pvisor-cli` | Docker 兼容和 Agent 命令；自行启动普通任务管理进程 | `pvisor.exe`：原生容器命令子集；不支持任务 |
-| `pvisor-replay` / `pvisor-cli` | `pvisor replay`；managed replay 再调用同目录 `pvisor`，沿用任务/轨迹契约 | 未移植 |
+| `pvisor-replay` / `pvisor-replay` | `pvisor replay`；managed replay 再调用同目录 `pvisor`，沿用任务/轨迹契约 | 未移植 |
 | `pvisor daemon` / 内置子命令 | `pvisor daemon`、cache/sandbox 服务；`--vm-memory-pool auto` 通过它发现或启动共享内存池 | 未移植 |
 
 只复制主程序会使依赖 companion 的命令不可用。Windows CI 使用 `--bin pvisor`；
@@ -32,7 +32,7 @@ Linux payload，不需要安装宿主 `pvisor-guest.exe`。`whp_smoke.exe` 和 `
 须为 Linux 程序。
 
 参见[产品程序清单](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/product-binaries.txt)和[构建目标](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/stage_wheel_binaries.py)。
-同目录程序的权限检查和派发见[companion 查找与信任检查](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/companions.rs)，
+同目录程序的[权限检查](https://github.com/DeepLinkNext/pVisor/blob/main/apps/shared/installation.rs)和[伴随程序分派](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/companions.rs)由两个模块负责，
 内存池调用见[自动池发现](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/host/daemon.rs)。
 
 ## 当前机制与准备条件

@@ -1,13 +1,13 @@
-//! Claude Code HTTP routing: main run dir + `{session_id}.md` siblings.
+//! Claude Code HTTP routing: root-scoped main and subagent stories.
 
 use super::support::{
     CLAUDE_SESSION, PROXY_AGENT, RUN_ROOT, body_bytes, claude_run_storage, fixture_body, headers,
-    main_trajectory_dir, resolve_claude_route, subagent_markdown_path,
+    main_trajectory_dir, resolve_claude_route,
 };
 use pvisor_gateway::session::storage::resolve_capture_route;
 
 #[test]
-fn main_agent_pro_turn_writes_header_session_md() {
+fn main_agent_pro_turn_uses_header_session() {
     let dir = claude_run_storage();
     let body = fixture_body("main_user_pro.json");
     let route = resolve_claude_route(
@@ -23,11 +23,11 @@ fn main_agent_pro_turn_writes_header_session_md() {
         main_trajectory_dir(dir.path(), &route),
         dir.path().join(format!("{PROXY_AGENT}/{RUN_ROOT}"))
     );
-    assert!(subagent_markdown_path(dir.path(), &route).ends_with(format!("{CLAUDE_SESSION}.md")));
+    assert_eq!(route.seq_key(), format!("{RUN_ROOT}|{CLAUDE_SESSION}"));
 }
 
 #[test]
-fn flash_session_probe_without_agent_id_writes_header_session_md() {
+fn flash_session_probe_without_agent_id_uses_header_session() {
     let dir = claude_run_storage();
     let body = fixture_body("flash_session_probe.json");
     let header_session = "884e189a-9433-4996-a809-3a8232a8967d";
@@ -39,11 +39,11 @@ fn flash_session_probe_without_agent_id_writes_header_session_md() {
     assert_eq!(route.storage_session_id, header_session);
     assert!(route.subagent_id.is_none());
     assert_eq!(route.session_id, header_session);
-    assert!(subagent_markdown_path(dir.path(), &route).ends_with(format!("{header_session}.md")));
+    assert_eq!(route.seq_key(), format!("{RUN_ROOT}|{header_session}"));
 }
 
 #[test]
-fn explore_subagent_with_agent_id_writes_sibling_md() {
+fn explore_subagent_with_agent_id_has_own_story() {
     let dir = claude_run_storage();
     let body = fixture_body("subagent_explore_flash.json");
     let agent = "ad20bef53147678d4";
@@ -61,15 +61,11 @@ fn explore_subagent_with_agent_id_writes_sibling_md() {
         main_trajectory_dir(dir.path(), &route),
         dir.path().join(format!("{PROXY_AGENT}/{RUN_ROOT}"))
     );
-    assert_eq!(
-        subagent_markdown_path(dir.path(), &route),
-        dir.path()
-            .join(format!("{PROXY_AGENT}/{RUN_ROOT}/agent-{agent}.md"))
-    );
+    assert_eq!(route.seq_key(), format!("{RUN_ROOT}|agent-{agent}"));
 }
 
 #[test]
-fn parallel_subagents_get_isolated_md_files() {
+fn parallel_subagents_get_isolated_stories() {
     let dir = claude_run_storage();
     let body = fixture_body("subagent_explore_flash.json");
     for agent in [
@@ -86,16 +82,12 @@ fn parallel_subagents_get_isolated_md_files() {
             &body,
         );
         assert_eq!(route.storage_session_id, format!("agent-{agent}"));
-        assert_eq!(
-            subagent_markdown_path(dir.path(), &route),
-            dir.path()
-                .join(format!("{PROXY_AGENT}/{RUN_ROOT}/agent-{agent}.md"))
-        );
+        assert_eq!(route.seq_key(), format!("{RUN_ROOT}|agent-{agent}"));
     }
 }
 
 #[test]
-fn task_notification_with_agent_id_header_routes_to_main_session_md() {
+fn task_notification_with_agent_id_header_routes_to_main_session() {
     let dir = claude_run_storage();
     let body = fixture_body("task_notification.json");
     let agent = "aeb40a1230926b4a8";
@@ -109,7 +101,7 @@ fn task_notification_with_agent_id_header_routes_to_main_session_md() {
     );
     assert_eq!(route.storage_session_id, CLAUDE_SESSION);
     assert!(route.subagent_id.is_none());
-    assert!(subagent_markdown_path(dir.path(), &route).ends_with(format!("{CLAUDE_SESSION}.md")));
+    assert_eq!(route.seq_key(), format!("{RUN_ROOT}|{CLAUDE_SESSION}"));
 }
 
 #[test]

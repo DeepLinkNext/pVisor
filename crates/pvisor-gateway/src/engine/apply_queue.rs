@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use anyhow::Context;
 
 use super::actors::StoryActor;
-use super::story::{Story, StoryId};
+use super::story::StoryId;
 use super::wire::{LocalStoryCommand, StoryReply};
 use tokio::sync::{mpsc, oneshot};
 
@@ -284,10 +284,7 @@ enum ApplyTask {
         command: Box<LocalStoryCommand>,
         ack: oneshot::Sender<anyhow::Result<StoryReply>>,
     },
-    Stop {
-        owner: Arc<SchedulingOwner>,
-        ack: oneshot::Sender<anyhow::Result<StoryReply>>,
-    },
+    Stop,
 }
 
 impl ApplyTask {
@@ -301,11 +298,11 @@ impl ApplyTask {
                         payload_bytes(&(&scope.context, record))
                     }
                     LocalStoryCommand::Snapshot { scope } => payload_bytes(&scope.context),
-                    LocalStoryCommand::Flush | LocalStoryCommand::LocalSnapshot => 0,
+                    LocalStoryCommand::Flush => 0,
                 };
                 bytes.saturating_add(4096)
             }
-            Self::Stop { .. } => 4096,
+            Self::Stop => 4096,
         }
     }
 }
@@ -561,8 +558,8 @@ impl ApplyDispatcher {
     }
 
     /// Close external admission first, but leave internal backfill admission
-    /// open until accepted captures finish. Stop replies contain final snapshots.
-    pub(crate) async fn shutdown(&self) -> (anyhow::Result<()>, HashMap<String, Story>) {
+    /// open until accepted captures finish.
+    pub(crate) async fn shutdown(&self) -> anyhow::Result<()> {
         // Recover ownership only for draining; poisoning continues to reject admission.
         match self.owner.state.lock() {
             Ok(mut state) => state.accepting = false,
@@ -583,36 +580,9 @@ impl ApplyDispatcher {
                 std::mem::take(&mut state.workers),
             )
         };
-        let mut snapshots = HashMap::new();
         for (_, tx) in queues {
-            let (ack, done) = oneshot::channel();
-            let stopped = async {
-                tx.send(
-                    ApplyTask::Stop {
-                        owner: Arc::clone(&self.owner),
-                        ack,
-                    }
-                    .into(),
-                )
-                .await
-                .map_err(|_| anyhow::anyhow!("story queue closed while stopping"))?;
-                done.await
-                    .map_err(|_| anyhow::anyhow!("story stop reply dropped"))?
-            }
-            .await;
-            match stopped {
-                Ok(StoryReply::LocalSnapshot {
-                    storage_session_id,
-                    story,
-                }) => {
-                    snapshots.insert(storage_session_id, story);
-                }
-                Ok(_) => {
-                    result = Err(anyhow::anyhow!("unexpected story stop reply"));
-                }
-                Err(error) => {
-                    result = Err(error);
-                }
+            if tx.send(ApplyTask::Stop.into()).await.is_err() {
+                result = Err(anyhow::anyhow!("story queue closed while stopping"));
             }
         }
         for worker in workers {
@@ -633,7 +603,7 @@ impl ApplyDispatcher {
                 result = Err(error);
             }
         }
-        (result, snapshots)
+        result
     }
 
     fn queue(
@@ -685,10 +655,7 @@ impl ApplyDispatcher {
                         }
                         let _ = ack.send(result);
                     }
-                    ApplyTask::Stop { owner: _owner, ack } => {
-                        let _ = ack.send(story.handle(LocalStoryCommand::LocalSnapshot).await);
-                        break;
-                    }
+                    ApplyTask::Stop => break,
                 }
             }
         });
@@ -741,7 +708,7 @@ mod tests {
     struct SlowSink;
 
     impl CaptureEventObserver for SlowSink {
-        fn observe(&self, _event: &pvisor_core::event::Event) -> anyhow::Result<()> {
+        fn observe(&self, _event: &pvisor_core::trace::TraceEntry) -> anyhow::Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(400));
             Ok(())
         }
@@ -760,7 +727,7 @@ mod tests {
     }
 
     impl CaptureEventObserver for OrderRecordingSink {
-        fn observe(&self, event: &pvisor_core::event::Event) -> anyhow::Result<()> {
+        fn observe(&self, event: &pvisor_core::trace::TraceEntry) -> anyhow::Result<()> {
             let record = CaptureRecord::from_event(event, 0)?;
             self.order.lock().unwrap().push(format!(
                 "{}:{}",

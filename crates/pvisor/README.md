@@ -197,9 +197,8 @@ Guest injection uses the core `pvisor` execution runtime.
 
 Client compatibility belongs to the frontend. The runtime does not infer
 environment inheritance, filesystem grants or arguments from a program name.
-Use explicit `GatewaySettings.routes` instead of `GatewayProfile`. Old Session
-records with unused null profile fields remain readable. Active legacy profiles
-are rejected. `GatewayDriverConfig::client_args` optionally supplies an argument
+Use explicit `GatewaySettings.routes` instead of `GatewayProfile`. Retired
+settings are rejected even when null. `GatewayDriverConfig::client_args` optionally supplies an argument
 prefix using the actual listener address, without access to the mutable SessionSpec.
 
 The public lifecycle is a Session. `Session<Profile>` owns one stable identity,
@@ -256,7 +255,7 @@ flowchart TD
     Session --> Context[ExecutionContext: current execution]
     Context --> Executor[Host / OCI container / pvisor-vm]
     Context --> Drivers[OverlayFS / OverlayNet / optional Gateway]
-    Session --> Records[execution record / Run Bundle / optional Event Journal]
+    Session --> Records[execution record / Run Bundle / completion receipt]
     Records --> Review[status / inspect / apply / drop]
 ```
 
@@ -284,9 +283,9 @@ the staged workspace; Landlock grants the rebound workspace rather than a hidden
 backing path. This does not expose Session management files or permit recursive
 backing layouts.
 
-New Executions use execution record schema 3, Bundle schema 6 and completion protocol 2.
-Older readers reject these schemas instead of bypassing the completion check.
-Schema-1 execution records and schema-4 Bundles remain readable with their legacy rules.
+Durable Executions require execution record schema 3, Bundle schema 6 and
+completion protocol 2. Readers reject other versions and missing protocol fields
+without migrating or rewriting the records.
 ExecutionContext durably prepares the Bundle and terminal execution projection, then atomically
 publishes `completion.json` binding the typed result to the Bundle's BLAKE3 digest.
 Only after that receipt commits does it publish the Completed fact and terminal
@@ -320,8 +319,7 @@ Execution's lease or infers success from owner death. Review and mutation reader
 also validate completion after acquiring their own Execution lease; that lease is
 not evidence of another live execution. Review returns a typed `ReviewUnavailable`
 for uncommitted completion; corruption and unsupported schemas remain errors.
-Legacy records without the
-protocol marker retain their original read rules. This is local crash consistency,
+This is local crash consistency,
 not authentication against another process with unrestricted access as the host UID.
 Session metadata lock waits are bounded to five seconds and preserve uncertain outcomes.
 Publishing a sealed execution snapshot appends a new immutable object and can
@@ -340,15 +338,13 @@ The stage is retained.
 Readers reserve the bounded size reported by the opened file to avoid repeated
 small reads and buffer growth. That size is only an allocation hint; a bounded
 read and final length check still reject growth beyond the limit.
-Each load, including after locking, opens current files and verifies the receipt's
-protocol, record identity and Bundle digest. A process retains at most one pair of
-receipt/Bundle BLAKE3 hashes and the validated Bundle's optional project scope to
-reuse successful, deterministic Bundle semantic validation for identical bytes.
-Every load compares the current record's scope against that exact-byte binding,
-including absent scopes, without reopening or reparsing the Bundle. Changed bytes
-require full validation; file metadata,
-record projections, leases and authorization are never cached. This memo is neither
-persisted nor shared between processes.
+Stopped queries validate the selected execution and read fresh evidence under
+the Execution lease. Intermediate routing and directory-lock checks recheck
+ownership and generation without treating a stored terminal state as proof.
+Each evidence load checks the receipt protocol, Execution identity, Bundle digest
+and project scope, including absent scopes. Status reconciles the leased receipt;
+review uses the Bundle decoded from the same verified bytes. No evidence is
+cached across requests or lease acquisitions.
 
 Local sandbox evidence comes from individual control installation receipts on a
 parent-retained inode. The launcher unlinks its pathname and closes the descriptor
@@ -462,8 +458,8 @@ Rootstage project apply requires explicit launch-time opt-in: capture
 non-symlink, non-`/` directory plus its device/inode. The runtime validates it at
 Execution preparation, requires its root to match the recorded workspace, persists
 `ExecutionRecord.project_apply_scope` and the same optional
-field in the completion-bound Run Bundle, and compares that binding on reads even
-when Bundle semantic validation was memoized. Workspace/cwd does not grant
+field in the completion-bound Run Bundle, and compares that binding on each
+evidence load. Workspace/cwd does not grant
 rootstage project apply authority. A replaced root or symlink ancestor fails closed.
 
 Only rootstage project apply uses OverlayCore's scoped boundary API: the original
@@ -713,10 +709,10 @@ The state retains at most 32 unfinished controls, not completed request history.
 Cancellation remains latched and does not wait behind an unfinished VM operation.
 
 `Execution::snapshot()` synchronously reads the last coherent projection of status,
-pending controls, uncertainty and applied journal position. `subscribe()` publishes
+pending controls and uncertainty. `subscribe()` publishes
 that same `ExecutionSnapshot`; subscribers read its `status` field. Publication
-occurs under the transition lock, so local queries need neither socket I/O nor
-waiting on journal writes. The independently sampled progress accessor is removed. Controls record their manual/model-wait origin. Only Execution decides
+occurs under the transition lock, so local queries need no socket or file I/O.
+Only Execution decides
 failure policy: known manual rejection preserves the live Execution; uncertain
 effects or an automatic pause that cannot be released latch cancellation. The
 wait coordinator retains arbitration, not a second generic-error cancellation rule.
@@ -725,25 +721,18 @@ wait coordinator retains arbitration, not a second generic-error cancellation ru
 is private and queried with `state()`; capture admission/acknowledgement/failure,
 restore admission/start/rollback, completion recovery and continuation withdrawal
 apply typed transitions before storage writes. The old storage-owned Session type and
-mutable phase field are removed. Journal, metadata and Execution lease boundaries
+mutable phase field are removed. Metadata and Execution lease boundaries
 are unchanged. execution record reads and locked reconciliation both validate completion
 receipts then use the same pure execution projection; missing receipts remain
 Unknown and an old Execution cannot overwrite a successor or withdrawn continuation.
 
-Retained Executions write `execution-EXECUTION_ID.jsonl` through `pvisor-journal`;
-unstored Executions use a memory journal. Each record has its own event identity
-and ordered journal position. Accepted commits retain both append and projection
-ownership after their caller stops waiting. Replaying transition facts rebuilds
-state without invoking a backend. Incomplete operations are not automatically
-retried after owner loss. Existing completion and capture receipts remain the
-authority for durable outcomes; this journal is not a replacement receipt or an
-automatic VM recovery engine. A failed native exchange with possible effects
+Pending controls belong to the live owner and are not persisted. Dropping a waiter does
+not cancel accepted work. Incomplete operations are never automatically retried.
+Completion and capture receipts remain authoritative. A failed native exchange with possible effects
 blocks further controls until reconciliation or cancellation. Preparation errors
 before native transmission retain a known non-dispatched result. A complete
 runner rejection with a confirmed healthy live state records that state and
 allows later controls.
-Failed history writes do not prevent resource teardown or replace a confirmed
-native result; local progress explicitly marks the history gap.
 
 Session status is schema 3 and uses a dedicated summary rather than ExecutionRecord and
 historical maps. Its top-level `state` is projected by the execution query model:
@@ -753,8 +742,8 @@ CLI text and JSON render the same projected state. It returns checkpoint/request
 or destination samples of 512 UTF-8 bytes each, and a command excerpt of at most
 32 arguments / 512 bytes each. Shortened samples and commands are marked.
 Observations identify live versus durable sources; absence means unavailable,
-not zero. Owner responses include bounded execution progress and the applied
-journal position. Base summaries are capped at 256 KiB before the 1 MiB Host
+not zero. Owner responses include bounded execution progress and the local
+revision. Base summaries are capped at 256 KiB before the 1 MiB Host
 envelope limit. Text/JSON rendering uses the same summary. Full launch settings,
 request receipts and per-path observations remain in their owning records.
 Control version 3 rejects previous live owners. Persisted Operations must use
@@ -771,8 +760,9 @@ ambiguity remain; this is not a universal exactly-once dispatcher.
 
 `lookup_session_id` and `resolve_session` use the same strict lookup for bare
 IDs across the selected storage and default Session roots. Only `Ok(None)` from
-`lookup_session_id` permits trying another selector namespace. Corrupt records
-or indexes, conflicting owners, multiple distinct stages for one ID and discovery
+`lookup_session_id` permits trying another selector namespace. Discovery reads
+the identity of each candidate but validates completion only for matching IDs.
+Unreadable identities, corrupt matches or indexes, conflicting owners, multiple distinct stages for one ID and discovery
 I/O failures return `SessionLookupError`. An explicit stage selects its own
 record even when it also indexes other Sessions. A discovery directory alone
 selects its newest entry. Workspace and `last` selection retain their usual scope.
@@ -880,14 +870,13 @@ the `net.aggregate` observation counters.
 
 Construct `VmExecutionInputs` and call `apply_to(&mut spec)` for guest cwd,
 workspace target, environment removals and attached process IO (`VmStageStdio`).
-The adapter validates before updating the request and preserves the existing
-SessionSpec JSON/Session encoding. Existing metadata requests for these four keys
-remain readable; admission decodes and validates them once. Invalid names, paths,
+The adapter validates before updating `SessionSpec.vm_inputs`. JSON callers use
+the `vm_inputs` object. Admission rejects the four former `pvisor.vm.*` metadata
+overrides rather than silently ignoring them. Invalid names, paths,
 terminal dimensions or JSON types fail before driver/workload startup. Executors
 read `ExecutionContext::vm_inputs()`; prepared callers can inspect the same value
 through `PreparedSession::vm_inputs()`. General annotations, Agent-specific policy
-and existing orchestration/restore records retain their current contracts; this
-is a focused VM-input change, not a new SessionSpec schema.
+and existing orchestration/restore records retain their current contracts.
 
 External `Executor` implementations can opt into two runtime-owned attachments:
 
@@ -970,8 +959,7 @@ Execution. Before a receipt is confirmed, an owner lost to a crash is `Unknown`:
 retained files are not approved, and review/apply/drop/checkpoint refuse mutation.
 A Bundle or terminal execution record alone does not prove completion. A failed final
 sync may leave a receipt visible; reopening validates its full binding before
-projecting it. Legacy Run schema 1 and Bundle schema 4 remain readable with their
-original guarantees. These local receipts do not make remote side effects or
+projecting it. These local receipts do not make remote side effects or
 event delivery exactly once, and are not power-loss acceptance evidence.
 
 The private completion/status regression also obstructs Session JSON replacement
@@ -1387,10 +1375,8 @@ death `inspect` can report exit 137 without a receipt; `wait` then reports
 the missing receipt rather than certifying a workload exit.
 New exits publish only `results/ID-GENERATION.json`, before the terminal
 Session projection. Waiters, output followers and staged bind checks use
-the same generation lookup. A legacy `results/ID.json` is read only if the
-exact file is absent and its generation must match. Older binaries that
-require the legacy mirror for staged binds cannot manage newly completed
-binds; keep using the current runtime for those stores.
+the same exact generation lookup. A per-ID file cannot replace a missing
+generation receipt.
 
 `docker::Store::discover()` presents image VMs and explicitly registered
 `run @host` / `run @root` Sessions through `containers` and `find_container`.
@@ -2216,12 +2202,9 @@ are defined in private `src/env.rs`. Domain validation remains with the owning
 configuration/source types. Existing public cache constant import paths remain
 compatible; this is not a global environment registry or a new cross-crate API.
 
-Journal storage and trace production use `pvisor_journal::api::{JournalStore,
-TraceProducer}` alongside the opaque `Journal` and `Trace` owners. The existing
-`trace` module explicitly re-exports these contracts; trace identity is immutable
-and supplied through `Trace::with_id` when it must match a Run. Durable filesystem
-barriers call `Persistence` through `DurableFiles` directly, while runtime JSON
-publication and Run persistence diagnostics retain their own helpers.
+Use `Execution::subscribe()` for live status, `ExecutionHandle::wait()` for
+the result and `log` for diagnostics. Only Gateway capture and Replay keep
+domain-specific traces. Durable metadata uses `pvisor_core::persistence::Persistence`.
 
 Application sources live under `../../apps/cli/`: `src/cli.rs`, `src/session/`,
 `src/docker/`, `src/host/`, `src/terminal/`, `src/companions.rs`,

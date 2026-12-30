@@ -130,9 +130,11 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: ReviewRequest,
     ) -> anyhow::Result<ReviewResponse> {
-        let selected = Self::resolve(context, &request.session)?;
-        let (mut record, _lease) = context.lock_selected(&selected, StageAccess::Mutate)?;
-        if record.state == crate::ExecutionRecordState::Unknown {
+        let selected = Self::resolve_query(context, &request.session)?;
+        let (mut record, _lease, observation) = selected.lock_with_evidence(false)?;
+        super::check_selected_record(&selected, &record)?;
+        context.check(&record)?;
+        let Some((_, mut bundle)) = observation.committed else {
             return Err(ReviewUnavailable {
                 session_id: record.session_id.clone(),
                 execution_id: record.execution_id.clone(),
@@ -140,8 +142,7 @@ impl SessionService {
                 reason: "Execution completion is not committed; execution outcome is unknown",
             }
             .into());
-        }
-        let bundle_stage = record.stage_dir();
+        };
         let checkpoint_id = if let Some(id) = &request.checkpoint {
             let checkpoint = crate::runtime::checkpoint::resolve_checkpoint(&record, id)?;
             record = crate::runtime::checkpoint::workspace_view(&record, &checkpoint)?;
@@ -150,12 +151,6 @@ impl SessionService {
             record.require_stopped()?;
             None
         };
-        let mut bundle = ExecutionBundle::read(&bundle_stage).with_context(|| {
-            format!(
-                "Session {} has no readable Run Bundle; re-run it with this pVisor version",
-                record.session_id
-            )
-        })?;
         // Refresh files after apply/drop while retaining the Bundle's execution evidence.
         let mut review_id = None;
         let mut unavailable_reason = Some("no_retained_stage");

@@ -231,7 +231,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
     let command = crate::help::prepare(command);
     let matches = command
         .try_get_matches_from(args)
-        .unwrap_or_else(|error| crate::help::exit(error));
+        .unwrap_or_else(|error| crate::options::exit(error));
     let command = Cli::from_arg_matches(&matches)?.command.ungroup();
     let failure = if matches!(&command, Command::Run(_)) {
         125

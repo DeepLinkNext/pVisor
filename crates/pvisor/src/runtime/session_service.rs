@@ -131,6 +131,28 @@ pub struct SessionSelection {
 /// Stateless facade. No CLI argument, output or transport dependencies.
 pub struct SessionService;
 impl SessionService {
+    // The CLI has already resolved a selector and pinned the target. For a
+    // direct stage, only recheck routing here; never give an admission hook
+    // a partial projection in place of the usual fully resolved record.
+    fn resolve_query(
+        context: &ServiceContext<'_>,
+        selection: &SessionSelection,
+    ) -> anyhow::Result<ExecutionRecord> {
+        if context.expected_target.is_some()
+            && context.check_record.is_none()
+            && let Some(stage) = selection.selector.as_deref()
+            && stage.is_absolute()
+            && stage
+                .join(super::registry::EXECUTION_RECORD_FILENAME)
+                .is_file()
+        {
+            let record = ExecutionRecord::read_query_target(stage)?;
+            context.check(&record)?;
+            return Ok(record);
+        }
+        Self::resolve(context, selection)
+    }
+
     pub fn resolve(
         context: &ServiceContext<'_>,
         selection: &SessionSelection,
@@ -203,6 +225,20 @@ fn lock_selected_session_mode(
     record: &ExecutionRecord,
     access: StageAccess,
 ) -> anyhow::Result<Option<(Session, super::registry::StageLease)>> {
+    let Some((current, lease)) = lock_session_metadata(record, access)? else {
+        return Ok(None);
+    };
+    let current_record = ExecutionRecord::read(current.active_stage())?;
+    check_selected_record(record, &current_record)?;
+    context.check(&current_record)?;
+    Ok(Some((current, lease)))
+}
+
+// The caller must still check the current Execution and its generation.
+fn lock_session_metadata(
+    record: &ExecutionRecord,
+    access: StageAccess,
+) -> anyhow::Result<Option<(Session, super::registry::StageLease)>> {
     let Some(template) = Session::read(record)? else {
         return Ok(None);
     };
@@ -214,9 +250,6 @@ fn lock_selected_session_mode(
     };
     let current = template.current()?;
     current.validate_record_target(record)?;
-    let current_record = ExecutionRecord::read(current.active_stage())?;
-    check_selected_record(record, &current_record)?;
-    context.check(&current_record)?;
     Ok(Some((current, lease)))
 }
 

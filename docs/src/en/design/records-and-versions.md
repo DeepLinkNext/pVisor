@@ -23,16 +23,15 @@ The matrix follows current source declarations and reader branches. Format chang
 | --- | --- | --- | --- |
 | SessionSpec | `schema_version = 1` | Runtime rejects mismatched versions; input validation does not establish execution success | `pvisor-core/src/execution.rs`, `pvisor/src/runtime/run.rs` |
 | Operation | `version = 2` | Exact `OPERATION_VERSION` check plus identity, kind and rewrite validation | `pvisor-core/src/operation.rs` |
-| Event | `version = 5` | Exact `VERSION` check; Observation `domain/name/version` separately identifies its payload | `pvisor-core/src/event.rs` |
-| Journal Header / Record | `pvisor.trace/5` | Validates the Header and each Event | `pvisor-journal/src/journal.rs` |
+| Gateway / Replay trace | `pvisor.trace/6` | Header, positions and bounded observations | `pvisor-core/src/trace.rs` |
 | Run Bundle | `schema_version = 6` | Requires matching Session/Execution completion receipt and Bundle digest | `pvisor/src/runtime/bundle.rs` |
 | ExecutionRecord (`run.json`) | `schema_version = 3` | Completion protocol 2 binds the terminal result and Bundle; a dead owner without a receipt yields Unknown; live control is cleared at termination | `pvisor/src/runtime/registry.rs` |
 | Execution completion receipt (`completion.json`) | `version = 2` | Binds `ExecutionResult` and Bundle BLAKE3; missing or inconsistent data cannot establish success | `pvisor/src/runtime/completion.rs` |
 | Task / Unix container Session (`session.json`) | `version = 4` | Validates version, profile and ownership bindings | `pvisor/src/runtime/execution/session.rs`, `pvisor/src/docker/session.rs` |
 
-Event version 5 and Journal format 5 currently share the Event version constant. Other versions have no such relationship. An Observation payload change also cannot be judged compatible solely from outer Event version 5. Successful JSON parsing establishes syntax; each record still needs its own validation.
+Trace headers and domain observations have separate versions. A valid header alone does not establish that the payload is usable.
 
-Public persisted fields are in [Run Bundle](../reference/run-bundle.md); event bytes, receipts and recovery are in [Journal](journal.md#format).
+Public persisted fields are in [Run Bundle](../reference/run-bundle.md); see [capture and replay files](journal.md#format) for trace framing.
 
 ## File state and restore payloads {#state-records}
 

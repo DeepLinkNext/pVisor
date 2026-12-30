@@ -1,7 +1,7 @@
 //! Main agent ↔ subagent cross-reference (`spawn_links`, `refs_subagent_ids`).
 
 use axum::http::HeaderMap;
-use pvisor_gateway::projection::dialogue::skip_markdown_block;
+use pvisor_gateway::projection::should_skip_record;
 use pvisor_gateway::record::CaptureRecord;
 use pvisor_gateway::session::storage::CaptureRoute;
 use pvisor_gateway::subagent_link::{
@@ -86,10 +86,7 @@ fn matches_spawn_hint_to_registered_subagent_by_doc_target() {
     let links = rec.payload["spawn_links"].as_array().expect("spawn_links");
     assert_eq!(links.len(), 1);
     assert_eq!(links[0]["subagent_id"], "ad20bef53147678d4");
-    assert_eq!(
-        links[0]["subagent_trajectory"],
-        "agent-ad20bef53147678d4.md"
-    );
+    assert!(links[0].get("subagent_trajectory").is_none());
 }
 
 #[test]
@@ -126,7 +123,7 @@ fn ignores_documentation_cli_agent_id_flag() {
 }
 
 #[test]
-fn spawn_link_records_are_never_skipped_in_markdown() {
+fn spawn_link_records_are_visible_in_dialogue() {
     let rec = CaptureRecord {
         event_id: None,
         observed_at_unix_ms: None,
@@ -143,8 +140,8 @@ fn spawn_link_records_are_never_skipped_in_markdown() {
         branch: None,
         parent_call_id: Some("call-parent".into()),
         payload: json!({
-            "spawn_links": [{"subagent_id": "abc1234", "subagent_trajectory": "agent-abc1234.md"}]
+            "spawn_links": [{"subagent_id": "abc1234"}]
         }),
     };
-    assert!(!skip_markdown_block(&rec));
+    assert!(!should_skip_record(&rec));
 }

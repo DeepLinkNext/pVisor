@@ -1191,14 +1191,12 @@ pvisor spawn \
   --gateway-level dialogue \
   --gateway-route \
     'name="openai", provider="openai", upstream="https://api.openai.com/v1", api_key_env="OPENAI_API_KEY"' \
-  --record-destination ./capture \
   -- my-agent
 ```
 
-`--record-destination` writes a local `pvisor_core::event::Event` Journal to
-`events.trace.jsonl`. Journal positions define
-append order and `caused_by` defines causal links; `observed_at_unix_ms` is
-observation metadata, not an ordering source of truth.
+Gateway capture writes `.capture/events.trace.jsonl` under the Run directory.
+Use the Run Bundle for execution results and `RUST_LOG=pvisor::execution=info`
+for startup and completion diagnostics on stderr.
 
 The equivalent TOML is:
 
@@ -1240,8 +1238,6 @@ provider = "openai"
 upstream = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 
-[record]
-destination = "./capture"
 ```
 
 Run it with `pvisor spawn --config run.toml`. Explicit CLI scalars replace TOML
@@ -1620,8 +1616,8 @@ project/                         # reusable workspace / default base
     ├── checkpoints/
     ├── lease.lock
     ├── control.sock             # while a live OverlayFS Run is available
-    ├── .capture/                # when OverlayNet/Gateway is enabled
-    └── events.trace.jsonl       # when --record-destination is set
+    └── .capture/                # Gateway capture
+        └── events.trace.jsonl
 ```
 
 Shared lifecycle selectors used by `status` and `inspect --files` accept a Run id,

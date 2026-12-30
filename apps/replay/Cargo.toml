@@ -1,0 +1,43 @@
+[package]
+name = "pvisor-replay"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Agent-native sandbox replay and continuation for pVisor"
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:env_logger", "dep:pvisor"]
+
+[[bin]]
+name = "pvisor-replay"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+tempfile.workspace = true
+anyhow.workspace = true
+pvisor-core.workspace = true
+chrono.workspace = true
+fs2.workspace = true
+libc.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
+reqwest = { workspace = true, features = ["rustls-tls"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time"] }
+toml.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+clap = { workspace = true, features = ["derive"], optional = true }
+env_logger = { workspace = true, optional = true }
+pvisor = { path = "../../crates/pvisor", default-features = false, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+rstest.workspace = true
+syn = { version = "2", features = ["full", "visit"] }
+axum = { workspace = true, features = ["json"] }

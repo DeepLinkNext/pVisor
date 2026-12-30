@@ -216,7 +216,6 @@ fn prepared_guest_sources(config: &SessionConfig) -> anyhow::Result<Vec<PathBuf>
     independent.extend(config.vm.ram_backing.iter().cloned());
     independent.extend(config.vm.control_socket.iter().cloned());
     independent.extend(config.vm.snapshot_filesystem_pool.iter().cloned());
-    independent.extend(config.record.destination.iter().cloned());
     Ok(independent)
 }
 

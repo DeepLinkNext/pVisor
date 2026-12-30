@@ -170,10 +170,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
     p.stdout = StdioMode::Capture;
     p.stderr = StdioMode::Capture;
     spec.metadata.insert("pvisor.workspace".into(), json!(ws));
-    spec.metadata
-        .insert("pvisor.vm.overlay_target".into(), json!("/workspace"));
-    spec.metadata
-        .insert("pvisor.vm.guest_cwd".into(), json!("/workspace"));
+    spec.vm_inputs.overlay_target = Some("/workspace".into());
+    spec.vm_inputs.guest_cwd = Some("/workspace".into());
     let handle = runtime.start_session(spec).await?;
     let check = async {
         let heartbeat = upper.join("heartbeat");

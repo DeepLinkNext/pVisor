@@ -58,18 +58,12 @@ impl IdleClient {
             .as_ref()
             .map_or(0, |s| s.pending_host_reads)
     }
-    pub(super) async fn attach(
-        &self,
-        stream: tokio::net::UnixStream,
-        cancel: CancellationToken,
-        events: crate::runtime::event::ExecutionEventPublisher,
-    ) {
+    pub(super) async fn attach(&self, stream: tokio::net::UnixStream, cancel: CancellationToken) {
         let (read, write) = stream.into_split();
         *self.writer.lock().await = Some(write);
         let mut observations = self.status.subscribe();
         let observation_cancel = cancel.clone();
-        let observation_events = events.clone();
-        // Diagnostics may coalesce; journal latency must never block wake delivery.
+        // Diagnostics may coalesce; logging must never block wake delivery.
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -78,9 +72,7 @@ impl IdleClient {
                 }
                 let value = observations.borrow_and_update().clone();
                 if let Some(value) = value {
-                    let _ = observation_events
-                        .publish("vm.guest_idle", "runtime", serde_json::json!(value))
-                        .await;
+                    log::debug!(target: "pvisor::vm_control", "vm.guest_idle {}", serde_json::json!(value));
                 } else {
                     break;
                 }
@@ -90,7 +82,6 @@ impl IdleClient {
         {
             let client = self.clone();
             let stop = cancel.clone();
-            let events = events.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -99,7 +90,7 @@ impl IdleClient {
                     }
                     if let Err(error) = client.send(&Request::Heartbeat).await {
                         stop.cancel();
-                        host_failure(&events, "heartbeat_write", &error);
+                        host_failure("heartbeat_write", &error);
                         break;
                     }
                 }
@@ -142,7 +133,7 @@ impl IdleClient {
             status.send_replace(None);
             if let Err(error) = result {
                 cancel.cancel();
-                host_failure(&events, "status_read", &error);
+                host_failure("status_read", &error);
             }
         });
     }
@@ -291,20 +282,9 @@ impl IdleClient {
 }
 
 // Diagnostics never publish synchronously on the heartbeat/status read task.
-fn host_failure(
-    events: &crate::runtime::event::ExecutionEventPublisher,
-    phase: &str,
-    error: &anyhow::Error,
-) {
+fn host_failure(phase: &str, error: &anyhow::Error) {
     let row = failure_row("host", phase, error, serde_json::Value::Null);
-    let events = events.clone();
-    tokio::spawn(async move {
-        let stderr = row.clone();
-        tokio::task::spawn_blocking(move || eprintln!("pvisor idle channel failure: {stderr}"));
-        let _ = events
-            .publish("vm.idle_channel_failure", "runtime", row)
-            .await;
-    });
+    tokio::task::spawn_blocking(move || eprintln!("pvisor idle channel failure: {row}"));
 }
 fn failure_row(
     side: &str,

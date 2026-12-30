@@ -14,14 +14,14 @@ pvisor spawn \
   -- claude
 ```
 
-pVisor starts an embedded Gateway, injects proxy or base-URL configuration into the child process, waits for execution, drains capture, and stops the Gateway. Use `--record-destination ./capture` to write the Trace Event journal to a chosen directory.
+pVisor starts an embedded Gateway, injects proxy or base-URL configuration into the child process, waits for execution, drains capture and stops the Gateway. Find the trace in `.capture/` under the Run directory.
 
 ### Event timestamps and order
 
-The default output is `events.trace.jsonl`: it first writes a `pvisor.trace/5` header, then records containing an Event and its `{journal, offset}`. Observation time is `event.observed_at_unix_ms`; cross-producer causality uses `event.caused_by` and cannot be inferred from timestamps.
+`events.trace.jsonl` starts with a `pvisor.trace/6` header. `position.offset` orders records in the file. `event.observed_at_unix_ms` is the observation time and `event.caused_by` links a response to its known request.
 
-Gateway content lives in `event.data.payload.content`, story/session routing in `event.data.payload.story`, and call linkage in `event.data.payload.correlation`. A Run and its embedded Gateway share one Journal. Entering the queue is not persistence; `LocalSync` is returned only after the file is synchronized. Only formal Event Journals are supported; older JSONL is no longer read.
+Gateway content lives in `event.data.payload.content`, story/session routing in `event.data.payload.story`, and call linkage in `event.data.payload.correlation`. Ordinary runs have no trace. Use a fresh directory for v6; the writer refuses older files.
 
 A client is observable only when it uses the injected proxy or base URL. Whether a direct socket is restricted depends on the executor, and the Run Bundle defines the actual isolation boundary.
 
-Use the Gateway Journal to inspect model traffic and event relationships. [Continuing from a historical boundary](replay.md) uses the agent's own native trajectory; retain the native session files required by the selected replay adapter too.
+Use Gateway capture to inspect model traffic. [Continuing from a historical boundary](replay.md) uses the agent's own native trajectory; retain the native session files required by the selected replay adapter too.

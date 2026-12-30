@@ -258,7 +258,7 @@ pub(super) fn collect_imports(
     store: &Store,
     mut deferred: Option<&mut Vec<RetiredImport>>,
 ) -> anyhow::Result<()> {
-    use pvisor_journal::api::{DurableFiles, Persistence};
+    use pvisor_core::persistence::Persistence;
     let root = imports(store);
     if !root.try_exists()? {
         return Ok(());
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn retired_cold_import_collection_resumes_after_reopen() {
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("docker");

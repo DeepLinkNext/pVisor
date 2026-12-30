@@ -15,8 +15,8 @@ and `run --session [TASK OPTIONS]` select the existing Session task grammar.
 Put the selector first. `spawn` remains compatible. Plain Host tasks write
 directly unless staging is requested. After an image or target these flags
 are workload arguments, not a switch to Host execution.
-`pvisor --session-contract` prints the schema-1 Unix task, run, apply and
-status option sets for adapters without probing host resources. This is CLI
+`pvisor --session-contract` prints the schema-1 Unix task, run, apply, status
+and exec option sets for adapters without probing host resources. This is CLI
 syntax support only; use `doctor --json` for actual host prerequisites.
 
 On Unix, `pvisor agent` requires an explicit provider. `pvisor agent codex`
@@ -59,13 +59,9 @@ the guest supervisor.
 Network data-plane callers use `pvisor_overlaynet::api` and its declared traits;
 policy records remain owned by `pvisor_core::network`.
 
-`pvisor-cli` owns two executables: `pvisor` and
-`pvisor-replay`, with their argument parsing, terminal adapters, rendering and
-companion lookup.
-
-The replay frontend imports only `pvisor_replay::api` and its declared traits;
-one `ReplayRequest` trait owns JSON loading and execution. Error classification
-uses `ReplayErrorKind`; message and locations are read from the error record.
+`pvisor-cli` builds only `pvisor`. On Unix it discovers the separately built
+[`pvisor-replay`](../replay/README.md) beside the installed executable and
+forwards arguments without linking the replay engine or parsing its options.
 
 ## Check local prerequisites
 
@@ -141,10 +137,9 @@ the updated native binary, not just an updated JavaScript plugin.
 Embed [`pvisor`](../../crates/pvisor/README.md) for `PVisor`, Session/Execution execution and
 `session_service::SessionService`. This application library exposes only `api`:
 the stateless `Application` and its `CommandLine` process-entry trait. Call
-`Application::run` or `Application::replay` once before creating threads or an
-async runtime. These entries consume process arguments/environment, own terminal
-and signal setup, and may replace or exit the process. They are not reentrant
-embedding APIs. Windows replay returns an explicit unsupported error. Public
+`Application::run` once before creating threads or an async runtime. This entry
+consumes process arguments/environment, owns terminal and signal setup, and may
+replace or exit the process. It is not a reentrant embedding API. Public
 declarations are platform- and feature-independent; parsers, parameter records,
 companion discovery and terminal adapters remain private. Frontends call explicit
 runtime APIs and retain request-local cancellation, admission fences and terminal
@@ -153,7 +148,7 @@ The CLI observes terminal outcomes with `PVisorBuilder::on_executor_output`
 before teardown, without wrapping the selected executor. Session
 state is read through immutable accessors, and native checkpoint deletion delegates
 to the runtime service with the same request-local admission hooks. VM launch options are assembled through
-`VmExecutionInputs`; SessionSpec's existing wire encoding remains compatible, while
+`SessionSpec.vm_inputs` (`VmExecutionInputs`), and
 runtime admission validates the typed inputs before starting any drivers. Each running Session owns its recorded private control socket; stopped Session operations
 run directly in the caller. Stopped `status` and `review` retain exclusive Session
 locking and owner validation without rewriting the diagnostic lock owner or syncing
@@ -209,8 +204,8 @@ under HOME or an XDG state root on Linux `--safe`. `--pass-env` alone does not
 mount an external directory. If a tool needs libraries outside the projected
 roots, grant the required path explicitly with `--safe --mount PATH:read`.
 
-Recording callers import `Journal` and `JournalStore` from `pvisor_journal::api`;
-durable stage preparation uses its `Persistence` and `DurableFiles` contracts.
+The Unix CLI uses `env_logger` when `RUST_LOG` is set. Use
+`RUST_LOG=pvisor::execution=info` for brief startup and terminal diagnostics.
 
 ## Agent presets, Gateway and replay
 
@@ -231,8 +226,8 @@ or a running daemon. These features serve different purposes:
 - **Gateway** optionally captures model traffic in builds with `gateway`.
   `--gateway-mode capture` with configured routes suppresses direct Agent
   grants. A route selects an upstream, not a general workload allowlist.
-  Run and Gateway events share a journal; `--record-destination` selects a
-  local trace destination.
+  Capture writes `.capture/events.trace.jsonl` in the Run directory. Ordinary
+  tasks and network-only proxies do not create an execution trace.
 - **Evidence** describes what happened. `status` and `review` summarize execution
   and staged changes. The Run Bundle and completion receipt support completion
   checks; a trace is not a substitute for them or approval to apply files.
@@ -317,7 +312,7 @@ release fails after discard, check `ps -a --no-trunc` before retrying plain `rm`
 Image containers, multiple names, force and volume removal are not supported by `-i`.
 
 `spawn` is planned for retirement, with no removal date set. Keep it available
-for experiments, replay and plugin capability probes. The notice appears in
+for experiments and replay. The notice appears in
 help only, not in workload output. Prefer `run` for new workloads; see the
 [migration table](../../docs/src/en/reference/cli.md#spawn-migration).
 
@@ -417,7 +412,7 @@ Status JSON uses `schema_version: 3`: `run` is a display summary, with an explic
 rather than capture/resume/fork receipt maps. Observations contain aggregate
 counters, their live/durable source and at most five bounded denied samples.
 Full execution records and per-path tables are not returned. Live owners also provide
-`execution_progress` (applied position, queued/in-flight counts and uncertainty).
+`execution_progress` (queued/in-flight counts and uncertainty).
 `apply_batch_count` includes pending attempts; `apply_summary` distinguishes
 committed and pending records. `review SOURCE --history [--json]` lists
 batch IDs, phases and paths without recovering or retrying writes. A missing
@@ -1015,6 +1010,8 @@ Session resources. Unsupported commands fail closed. An alias does not redirect
 SDK sockets or executable lookup in subprocesses, and no Docker Engine API is supplied.
 
 Persistent container and task records use Session schema 4 `session.json`.
+Task storage requires schema 3 `run.json` with completion protocol 2 and
+schema 6 `run-bundle.json`. The CLI does not migrate older storage.
 
 ```bash
 pvisor run -d --name worker --label purpose=test --restart on-failure:3 \
@@ -1617,7 +1614,7 @@ JSON `--spec`, host/container execution, staged compose layers, additional share
 custom guest workspace positions, workspace checkpoint fork, and native execution
 restore. The default live
 workspace path is preserved inside the guest. Stores must be disjoint from that
-live target, stage, root share, mutable VM backing, recording output and any
+live target, stage, root share, mutable VM backing and any
 guest-visible sources, including canonical symlink aliases. Existing stage or
 Run metadata is not permission to reopen or overwrite a previous Session.
 
@@ -1663,9 +1660,7 @@ semantics. These interface changes do not establish a performance result.
   cache workers, pressure scheduling and detached memory pools.
 - `src/api.rs`: uniform process-entry contracts; implementations live in
   `src/application.rs`.
-- `src/replay.rs`: replay argument parsing and managed-run frontend;
-  the independent replay engine remains in `pvisor-replay`.
-- `src/bin/`: executable entry points.
+- `src/bin/pvisor.rs`: executable entry point.
 - `tests/`: executable/frontend integration tests, including tests that combine
   runtime APIs with command execution. Runtime-only tests remain in `pvisor`.
 
@@ -1676,7 +1671,6 @@ The CLI resolves the policy workspace once, reuses its canonical path for the
 workspace overlay, and selects storage from the same ordered lowers. Whole-root
 stages keep the host project separate from the guest root. `LaunchFilesystem`
 transfers image and prepared-base leases into the runtime before startup.
-Fresh and restored executions share `session/trajectory.rs` for Journal selection.
 Prepared specs remain host-only; restored execution retains its existing
 network restrictions. Sharing field assembly
 does not grant additional restore or checkpoint capabilities.

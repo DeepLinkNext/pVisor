@@ -1,10 +1,5 @@
-//! Ordinary terminal availability and process output initialization.
+//! Ordinary terminal availability and settings.
 use anyhow::ensure;
-
-pub(crate) fn init_output() {
-    pvisor::cache::progress::init_output(None);
-    pvisor::diagnostics::init(None);
-}
 
 pub(crate) fn available() -> bool {
     (unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 })

@@ -170,16 +170,15 @@ mod tests {
         for dir in ["target", "upper", "work", "merged"] {
             std::fs::create_dir(root.join(dir)).unwrap();
         }
-        let record: ExecutionRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":1,"run_id":"effects-gap","session_id":"session",
-            "execution_id":"execution","agent":"sh","pid":0,"command":["/bin/sh"],
-            "state":"completed","started_at_unix_ms":1,"finished_at_unix_ms":2,
-            "storage":root,"network":{},"gateway_listen":null,
-            "overlay":{"id":"effects-gap","generation":7,"target":root.join("target"),
-                "upper":{"upper_dir":root.join("upper"),"work_dir":root.join("work")},
-                "merged_dir":root.join("merged"),"stage_dir":root,"auto_apply":false,"state":"staged"}
-        })).unwrap();
-        record.write().unwrap();
+        let mut record = crate::execution_fixture::record(
+            root,
+            "effects-gap",
+            "execution",
+            Some(&root.join("target")),
+        );
+        record.owner_session_id = "session".into();
+        record.workspace = None;
+        crate::execution_fixture::publish(&record, None);
         record
     }
     fn session(record: &ExecutionRecord) -> SessionSelection {
@@ -270,7 +269,7 @@ mod tests {
             let reason = response.blockers.join(" ");
             assert!(
                 reason.contains(if recorded_root && !rootfs {
-                    "completion-bound launch contract"
+                    "no launch-time project apply contract"
                 } else if recorded_root && unsafe { libc::geteuid() } != 0 {
                     "effective UID 0"
                 } else if recorded_root {

@@ -1,6 +1,8 @@
 //! Black-box SDK driver for S-DOC-059..062. Invoke via `mise run cases -- --suite vm`.
 use anyhow::{Context, ensure};
-use pvisor::{ExecutionHandle, MemoryEventSink, OverlayHint, PVisor, VmExecutor, VmSettings};
+use pvisor::{ExecutionHandle, OverlayHint, PVisor, VmExecutor, VmSettings};
+#[path = "support/vm_log.rs"]
+mod vm_log;
 use pvisor_core::{ExecutionState, Invocation, SessionSpec};
 use std::{
     collections::BTreeSet,
@@ -113,11 +115,10 @@ async fn run() -> anyhow::Result<()> {
         cpus: 2,
         ..Default::default()
     };
-    let sink = Arc::new(MemoryEventSink::default());
+    vm_log::install();
     let runtime = PVisor::builder()
         .executor(Arc::new(VmExecutor::new(settings)?))
         .storage(root.join("sdk-run"))
-        .event_sink(sink.clone())
         .overlay(OverlayHint {
             lower_dirs: vec![workspace.clone()],
             stage_dir: Some(stage.clone()),
@@ -137,14 +138,8 @@ async fn run() -> anyhow::Result<()> {
     process.stderr = pvisor_core::StdioMode::Capture;
     spec.metadata
         .insert("pvisor.workspace".into(), serde_json::json!(workspace));
-    spec.metadata.insert(
-        "pvisor.vm.overlay_target".into(),
-        serde_json::json!("/workspace"),
-    );
-    spec.metadata.insert(
-        "pvisor.vm.guest_cwd".into(),
-        serde_json::json!("/workspace"),
-    );
+    spec.vm_inputs.overlay_target = Some("/workspace".into());
+    spec.vm_inputs.guest_cwd = Some("/workspace".into());
     let handle = runtime.start_session(spec).await?;
     let cancellation = handle.execution().cancellation();
     let heartbeat = stage.join("upper/heartbeat");
@@ -251,10 +246,10 @@ async fn run() -> anyhow::Result<()> {
             .contains("guest-memory-ok"),
         "missing guest integrity check"
     );
-    let events = sink.events();
+    let events = vm_log::rows();
     let controls = events
         .iter()
-        .filter(|event| event.name().starts_with("vm.control_"))
+        .filter(|event| event.name.starts_with("vm.control_"))
         .collect::<Vec<_>>();
     let operations = if mode == "reject" {
         vec![
@@ -287,11 +282,11 @@ async fn run() -> anyhow::Result<()> {
     );
     for (pair, (operation, state)) in controls.as_chunks::<2>().0.iter().zip(&operations) {
         ensure!(
-            pair[0].name() == "vm.control_requested",
+            pair[0].name == "vm.control_requested",
             "missing request event"
         );
         ensure!(
-            pair[0].observation_payload().unwrap()["operation"]["kind"]["op"] == *operation,
+            pair[0].payload["command"] == *operation,
             "wrong request primitive"
         );
         let name = if *state == "failed" {
@@ -299,12 +294,9 @@ async fn run() -> anyhow::Result<()> {
         } else {
             "vm.control_completed"
         };
-        ensure!(pair[1].name() == name, "wrong completion event");
+        ensure!(pair[1].name == name, "wrong completion event");
         if *state != "failed" {
-            ensure!(
-                pair[1].observation_payload().unwrap()["value"]["vm"]["state"] == *state,
-                "wrong completion state"
-            );
+            ensure!(pair[1].payload["state"] == *state, "wrong completion state");
         }
     }
     println!("vm-control-case-ok {mode}");

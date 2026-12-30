@@ -35,16 +35,16 @@ jobs:
           shared-key: ci-macos-core
       - name: Scrut fixtures
         run: mise run test-spec-fixtures
-      - name: Test Journal without workspace feature unification
+      - name: Test Core persistence and trace framing without feature unification
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: mise run test -- pvisor-journal
+        run: mise run test -- pvisor-core
       - name: Test public API documentation
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: mise run test-doc
       - name: Core Rust tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: >-
-          mise run test-rust -- pvisor-journal pvisor-guest pvisor-containers pvisor-shim
+          mise run test-rust -- pvisor-guest pvisor-containers pvisor-shim
           pvisor-core pvisor-gateway pvisor-overlay-core pvisor-overlayfs pvisor-overlaynet pvisor-replay
       - name: Agent plugins / Node 22
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}

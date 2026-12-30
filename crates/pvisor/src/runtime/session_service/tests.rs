@@ -4,18 +4,26 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn fixture(root: &Path) -> ExecutionRecord {
+    let record = uncommitted(root);
+    crate::execution_fixture::publish(&record, None);
+    record
+}
+
+fn uncommitted(root: &Path) -> ExecutionRecord {
     for dir in ["target", "upper", "work", "merged"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
-    let record: ExecutionRecord = serde_json::from_value(serde_json::json!({
-        "schema_version":1,"run_id":"session-service","session_id":"session-service","execution_id":"execution-service",
-        "agent":"sh","pid":0,"command":["/bin/sh"],"state":"completed",
-        "started_at_unix_ms":1,"finished_at_unix_ms":2,"storage":root,"network":{},"gateway_listen":null,
-        "overlay":{"id":"session-service","generation":7,"target":root.join("target"),
-            "upper":{"upper_dir":root.join("upper"),"work_dir":root.join("work")},
-            "merged_dir":root.join("merged"),"stage_dir":root,"auto_apply":false,"state":"staged"}
-    })).unwrap();
-    record.write().unwrap();
+    let mut record = crate::execution_fixture::record(
+        root,
+        "session-service",
+        "execution-service",
+        Some(&root.join("target")),
+    );
+    record.workspace = None;
+    record.agent = "sh".into();
+    record.command = vec!["/bin/sh".into()];
+    record.started_at_unix_ms = 1;
+    record.finished_at_unix_ms = Some(2);
     record
 }
 
@@ -154,6 +162,7 @@ fn stopped_stage_checks_identity_under_lease_and_releases_on_failure(
 
     let mut current = selected.clone();
     current.execution_id = Some("successor".into());
+    std::fs::remove_file(root.path().join("completion.json"))?;
     current.write()?;
     conflict(context.lock_stopped(&selected, access).err().unwrap());
     assert!(!crate::runtime::is_live(root.path())?);
@@ -429,9 +438,7 @@ fn embedded_selective_apply_retains_remaining_effects_and_advances_generation() 
 #[test]
 fn uncommitted_review_returns_typed_unknown_and_status_cannot_invent_completion() {
     let root = tempfile::tempdir().unwrap();
-    let mut record = fixture(root.path());
-    record.schema_version = 3;
-    record.completion_protocol = Some(super::super::completion::VERSION);
+    let record = uncommitted(root.path());
     record.write().unwrap();
     std::fs::write(root.path().join("upper/change"), b"retained").unwrap();
     // Exercise mutation directly while raw disk state still says Completed,
@@ -501,9 +508,7 @@ fn sealed_storage_without_completion_receipt_refuses_recovery_and_reuse() {
     use std::{fs, os::unix::fs::MetadataExt};
 
     let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let mut record = fixture(root.path());
-    record.schema_version = 3;
-    record.completion_protocol = Some(super::super::completion::VERSION);
+    let record = uncommitted(root.path());
     record.write().unwrap();
     let overlay = record.overlay.as_ref().unwrap();
     let journal = root.path().join("preimages");
@@ -662,24 +667,8 @@ fn embedded_review_refreshes_files_without_rewriting_historical_evidence() {
     let root = tempfile::tempdir().unwrap();
     let record = fixture(root.path());
     std::fs::write(root.path().join("upper/new-file"), "new contents").unwrap();
-    let mut historical: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/bundles/v1-minimal.json"
-    )))
-    .unwrap();
-    // This fixture is a legacy Run (schema 1), so its historical Bundle is v4.
-    // Protocol-aware v5 Bundles require a matching completion receipt.
-    historical["schema_version"] = serde_json::json!(4);
-    historical["run"]["run_id"] = serde_json::json!(record.session_id);
-    historical["safety"]["filesystem_changes_staged"] = serde_json::json!(true);
-    historical["executor_observations"] =
-        serde_json::to_value(pvisor_core::ExecutorObservations::default()).unwrap();
-    historical["filesystem"] = serde_json::json!({
-        "state":"staged", "target":root.path().join("target"), "upper":root.path().join("upper"),
-        "changed_files":0, "whiteouts":0, "changes":[], "sample_paths":[]
-    });
-    let bundle: crate::ExecutionBundle = serde_json::from_value(historical).unwrap();
-    bundle.write(root.path()).unwrap();
+    let bundle = crate::ExecutionBundle::read(root.path()).unwrap();
+    assert_eq!(bundle.filesystem.unwrap().changed_files, 0);
     let before = std::fs::read(crate::ExecutionBundle::path(root.path())).unwrap();
     let response = SessionService::review(
         &ServiceContext::default(),
@@ -801,6 +790,70 @@ fn workspace_transactions_recheck_selection_under_stage_lease() {
             .generation,
         8
     );
+}
+
+#[test]
+fn queries_recheck_changed_evidence_after_selection() {
+    for query in ["status", "lifecycle", "review"] {
+        for change in ["bundle", "scope", "generation"] {
+            let root = tempfile::tempdir().unwrap();
+            let record = fixture(root.path());
+            let first = AtomicBool::new(true);
+            let on_check = |selected: &ExecutionRecord| {
+                if first.swap(false, Ordering::SeqCst) {
+                    assert_eq!(selected.state, crate::ExecutionRecordState::Completed);
+                    let mut changed = selected.clone();
+                    match change {
+                        "bundle" => {
+                            let path = crate::ExecutionBundle::path(root.path());
+                            let mut bytes = std::fs::read(&path)?;
+                            bytes.push(b' ');
+                            std::fs::write(path, bytes)?;
+                        }
+                        "scope" => {
+                            changed.project_apply_scope =
+                                Some(ProjectApplyScope::capture(root.path())?);
+                            changed.write()?;
+                        }
+                        _ => {
+                            changed.overlay.as_mut().unwrap().generation += 1;
+                            changed.write()?;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let context = ServiceContext {
+                check_record: Some(&on_check),
+                ..Default::default()
+            };
+            let session = selection(&record);
+            let error = match query {
+                "status" => SessionService::status(&context, StatusRequest { session }).err(),
+                "lifecycle" => {
+                    SessionService::lifecycle_status(&context, StatusRequest { session }).err()
+                }
+                _ => SessionService::review(
+                    &context,
+                    ReviewRequest {
+                        session,
+                        checkpoint: None,
+                    },
+                )
+                .err(),
+            }
+            .expect("selection must not authorize changed evidence");
+            match change {
+                "bundle" => assert!(error.to_string().contains("digest mismatch"), "{error:#}"),
+                "scope" => assert!(
+                    error.to_string().contains("project apply scope"),
+                    "{error:#}"
+                ),
+                _ => conflict(error),
+            }
+            assert!(!crate::runtime::is_live(root.path()).unwrap());
+        }
+    }
 }
 
 #[test]

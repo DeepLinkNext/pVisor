@@ -742,7 +742,7 @@ charter and conduct reporting channel are not yet established.
 **Acceptance criteria**
 
 - Generate at `mise run docs-build`, or check the generated result against the code in CI.
-- Cover `[run]`, top-level `filesystem`, `[overlayfs]`, `[overlaynet]`, `[gateway]`, `[record]`, `[policies.*]`, `[container]` and `[vm]`.
+- Cover `[run]`, top-level `filesystem`, `[overlayfs]`, `[overlaynet]`, `[gateway]`, `[policies.*]`, `[container]` and `[vm]`.
 
 ### reference/env-vars.md
 

@@ -1,7 +1,6 @@
 use std::{net::TcpListener, process::Command};
 
 use pvisor::{ExecutionBundle, SessionConfig};
-use pvisor_journal::api::{Journal, JournalStore};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -403,13 +402,14 @@ fn network_run_uses_the_current_workspace_and_external_run_home() {
     let bundle = ExecutionBundle::read(&run_dir).expect("read generated Run Bundle");
     assert_eq!(bundle.execution.exit_code, Some(0));
     assert!(bundle.network.interception.is_some());
-    let capture = bundle
-        .artifacts
-        .iter()
-        .find(|artifact| artifact.kind == "capture")
-        .expect("proxy run retains its event journal");
-    let journal = Journal::open(&capture.path.join("events.trace.jsonl")).unwrap();
-    assert!(!journal.records().unwrap().is_empty());
+    assert!(!run_dir.join(".capture/events.trace.jsonl").exists());
+    assert!(!run_dir.read_dir().unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".jsonl")
+    }));
 }
 
 #[test]
@@ -548,15 +548,12 @@ fn current_directory_selects_the_host_process_working_directory() {
 }
 
 #[test]
-fn record_destination_survives_toml_round_trip() {
-    let mut config = SessionConfig::default();
-    config.record.destination = Some("/tmp/pvisor/events".into());
-
-    let encoded = toml::to_string_pretty(&config).expect("serialize SessionConfig");
-    let decoded: SessionConfig = toml::from_str(&encoded).expect("deserialize SessionConfig");
-    assert_eq!(
-        decoded.record.destination.as_deref(),
-        Some(std::path::Path::new("/tmp/pvisor/events"))
+fn removed_record_table_cannot_be_silently_ignored() {
+    assert!(toml::from_str::<SessionConfig>("[record]\ndestination = '/tmp/events'").is_err());
+    assert!(
+        !toml::to_string(&SessionConfig::default())
+            .unwrap()
+            .contains("[record]")
     );
 }
 
@@ -934,6 +931,7 @@ fn removed_run_options_stay_off_the_cli_surface() {
     for option in [
         "--workspace",
         "--record-format",
+        "--record-destination",
         "--overlayfs-mode",
         "--overlayfs-lower",
         "--run-spec",
@@ -958,33 +956,19 @@ fn removed_run_options_stay_off_the_cli_surface() {
 }
 
 #[test]
-fn recording_uses_one_fact_journal_with_execution_phases() {
+fn retired_record_destination_is_rejected_before_launch() {
     let dir = tempfile::tempdir().unwrap();
     let recording = dir.path().join("recording");
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args(["spawn", "--record-destination"])
+        .args(["run", "--session", "--record-destination"])
         .arg(&recording)
-        .args(["--", "/bin/sh", "-c", "exit 0"])
+        .args(["--", "/bin/sh", "-c", "touch invoked"])
         .current_dir(dir.path())
         .env("PVISOR_RUN_HOME", dir.path().join("runs"))
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let records = Journal::read(&recording.join("events.trace.jsonl")).unwrap();
-    assert!(
-        records
-            .iter()
-            .any(|r| matches!(r.event.data, pvisor_core::event::Fact::Requested { .. }))
-    );
-    assert!(
-        records
-            .iter()
-            .any(|r| matches!(r.event.data, pvisor_core::event::Fact::Completed { .. }))
-    );
-    assert!(!recording.join("events.jsonl").exists());
-    assert!(!recording.join("events.wal.jsonl").exists());
+    assert_eq!(output.status.code(), Some(125));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--record-destination"));
+    assert!(!recording.exists());
+    assert!(!dir.path().join("invoked").exists());
 }

@@ -12,8 +12,6 @@ use pvisor::host_transport::{
 use pvisor_core::host_protocol::{
     SESSION_CONTROL_VERSION, SessionControlError, SessionControlErrorCode, SessionControlResponse,
 };
-#[cfg(all(test, target_os = "linux"))]
-use pvisor_journal::api::JournalStore;
 use std::{
     os::{
         fd::FromRawFd,
@@ -190,7 +188,7 @@ fn run_owner(mut channel: UnixStream, request: Request) -> anyhow::Result<()> {
         }
     }
     pvisor::diagnostics::init_inherited();
-    crate::terminal::unix::init_output();
+    crate::options::init_output();
     // Do this after self-exec and before Tokio shares the descriptor table.
     // It is optional: a low RLIMIT_NOFILE must not prevent ordinary host Sessions.
     let _ = pvisor::VmExecutor::prepare_process();
@@ -510,32 +508,34 @@ mod tests {
             assert!(status.success());
             return;
         }
-        struct HangingTerminalSink(pvisor::trace::Journal);
-        #[async_trait::async_trait]
-        impl pvisor::EventSink for HangingTerminalSink {
-            async fn append(
-                &self,
-                event: &pvisor_core::event::Event,
-            ) -> anyhow::Result<pvisor_core::event::Receipt> {
-                if event.name() == "execution.failed" {
-                    std::future::pending::<()>().await;
-                }
-                Ok(self.0.append_async(event.clone()).await?)
-            }
-        }
         let (events, mut receiver) = UnixStream::pair().unwrap();
         receiver
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let owner = Owner::install(events).unwrap();
         owner.ready.store(true, Ordering::SeqCst);
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
+            let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let blocked = release.clone();
             let runtime = pvisor::PVisor::builder()
-                .event_sink(Arc::new(HangingTerminalSink(
-                    pvisor::trace::Journal::memory(),
-                )))
-                .on_executor_output(crate::session::execution::notify_executor_output)
+                .on_executor_output(move |output| {
+                    crate::session::execution::notify_executor_output(output);
+                    let (lock, ready) = &*blocked;
+                    drop(
+                        ready
+                            .wait_timeout_while(
+                                lock.lock().unwrap(),
+                                Duration::from_secs(3),
+                                |done| !*done,
+                            )
+                            .unwrap(),
+                    );
+                })
                 .build();
             let mut spec = pvisor_core::SessionSpec::process("terminal-hook", "sh", "/bin/sh");
             let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
@@ -553,6 +553,8 @@ mod tests {
                     .is_err(),
                 "test finalization must remain blocked after the signal event"
             );
+            *release.0.lock().unwrap() = true;
+            release.1.notify_all();
         });
     }
 

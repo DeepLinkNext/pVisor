@@ -15,7 +15,7 @@ use super::implant::OverlayHint;
 use super::registry::{LEASE_FILENAME, LEASE_IDENTITY};
 use pvisor_core::overlay::OverlayConfig;
 pub use pvisor_core::overlay::{OverlayRecord, OverlayState, OverlayUpper};
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 pub use pvisor_overlay_core::apply::*;
 use pvisor_overlayfs::api::{
     FsMetrics, OverlayConfiguration, OverlayFs, OverlayMountConfig, OverlayMounting,

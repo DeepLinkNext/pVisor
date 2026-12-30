@@ -2,7 +2,7 @@
 use super::*;
 use crate::environment_snapshot::{TreeInventory, copy_live_tree};
 use crate::image::cache::RetainedImage;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use pvisor_vm::api::{
     MachineRestore, MachineSnapshot, RamRestoreExtent, SnapshotCapture, SnapshotControl,
     SnapshotState, VmmHandle,

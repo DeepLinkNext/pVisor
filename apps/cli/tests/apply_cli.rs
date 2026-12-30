@@ -1,5 +1,9 @@
 //! External apply contracts, including real keyboard input and terminal restoration.
 #![cfg(unix)]
+#[path = "../../../tests/apply_fixture.rs"]
+mod apply_fixture;
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -23,17 +27,14 @@ impl Fixture {
         for dir in ["upper", "work", "merged"] {
             fs::create_dir_all(stage.join(dir)).unwrap();
         }
-        let record: pvisor::ExecutionRecord = serde_json::from_value(json!({
-            "schema_version":1,"run_id":"apply-cli-session","session_id":"apply-cli-session","execution_id":"apply-cli-execution",
-            "agent":"test","pid":0,"command":["/bin/true"],"state":"completed",
-            "started_at_unix_ms":10,"finished_at_unix_ms":20,"storage":stage,"workspace":target,"network":{},
-            "overlay":{"id":"apply-cli-session","generation":7,"target":target,
-                "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-                "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"staged"}
-        })).unwrap();
-        record.write().unwrap();
-        // Launch initializes observation locks; legacy fixtures must do the same
-        // before preview, which must never create or initialize lock files.
+        let record = execution_fixture::record(
+            &stage,
+            "apply-cli-session",
+            "apply-cli-execution",
+            Some(&target),
+        );
+        execution_fixture::publish(&record, None);
+        // Launch initializes observation locks; preview must never create them.
         for name in ["session.lock", "lease.lock"] {
             fs::OpenOptions::new()
                 .write(true)
@@ -100,25 +101,7 @@ impl Fixture {
     }
     fn write_review_bundle(&self) {
         let record = pvisor::ExecutionRecord::read(&self.stage).unwrap();
-        let mut bundle: Value = serde_json::from_str(include_str!(
-            "../../../crates/pvisor/tests/fixtures/bundles/v1-minimal.json"
-        ))
-        .unwrap();
-        bundle["schema_version"] = json!(4);
-        bundle["run"]["run_id"] = json!(record.session_id);
-        bundle["run"]["session_id"] = json!(record.owner_session_id);
-        bundle["run"]["execution_id"] = json!(record.execution_id);
-        bundle["executor_observations"] =
-            serde_json::to_value(pvisor_core::ExecutorObservations::default()).unwrap();
-        bundle["safety"]["filesystem_changes_staged"] = json!(true);
-        bundle["filesystem"] = json!({
-            "state": "staged", "target": self.target, "upper": self.stage.join("upper"),
-            "changed_files": 2, "whiteouts": 0, "changes": [], "sample_paths": []
-        });
-        serde_json::from_value::<pvisor::ExecutionBundle>(bundle)
-            .unwrap()
-            .write(&self.stage)
-            .unwrap();
+        execution_fixture::publish(&record, None);
     }
     fn unchanged(&self) {
         assert_eq!(fs::read_dir(&self.target).unwrap().count(), 0);
@@ -444,8 +427,58 @@ fn lost_journal_blocks_new_and_previously_approved_deletions() {
 }
 
 #[test]
+fn invalid_apply_evidence_never_confirms_a_batch_or_authorizes_more_writes() {
+    let f = Fixture::new();
+    let applied = object(&f.run(&["--path", "keep.txt", "--json"]), 0);
+    assert_eq!(applied["status"], "applied");
+    let ledger = f.stage.join("apply-ledger.json");
+    let original = fs::read(&ledger).unwrap();
+    let valid: Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(valid["schema_version"], 2);
+    assert_eq!(valid["records"][0]["state"], "committed");
+    for invalid in [
+        "ledger-v1",
+        "ledger-future",
+        "record-v1",
+        "record-future",
+        "missing-state",
+    ] {
+        let mut value = valid.clone();
+        match invalid {
+            "ledger-v1" => value["schema_version"] = 1.into(),
+            "ledger-future" => value["schema_version"] = 4.into(),
+            "record-v1" => value["records"][0]["schema_version"] = 1.into(),
+            "record-future" => value["records"][0]["schema_version"] = 4.into(),
+            _ => {
+                value["records"][0].as_object_mut().unwrap().remove("state");
+            }
+        }
+        let bytes = serde_json::to_vec(&value).unwrap();
+        fs::write(&ledger, &bytes).unwrap();
+        for output in [
+            f.invoke("status", &["--json"]),
+            f.invoke("review", &["--history", "--json"]),
+            f.run(&["--all", "--dry-run", "--json"]),
+            f.run(&["--all", "--json"]),
+            f.invoke("drop", &[]),
+        ] {
+            assert!(!output.status.success(), "{invalid}: {output:?}");
+        }
+        assert_eq!(fs::read(&ledger).unwrap(), bytes);
+        assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
+        assert!(!f.target.join("skip.txt").exists());
+        assert_eq!(
+            fs::read(f.stage.join("upper/skip.txt")).unwrap(),
+            b"skipped\n"
+        );
+    }
+    fs::write(&ledger, original).unwrap();
+    let history = object(&f.invoke("review", &["--history", "--json"]), 0);
+    assert_eq!(history["summary"]["committed"], 1);
+}
+
+#[test]
 fn picker_inventory_is_unavailable_after_admission_failure() {
-    use pvisor_core::overlay::{ApplyRecord, ApplyRecordState};
     for reason in [
         "missing-lock",
         "pending",
@@ -460,25 +493,7 @@ fn picker_inventory_is_unavailable_after_admission_failure() {
             "missing-lock" => fs::remove_file(f.stage.join("session.lock")).unwrap(),
             "pending" => {
                 let overlay = record.overlay.as_ref().unwrap();
-                let intent = ApplyRecord {
-                    schema_version: 1,
-                    apply_id: "picker-pending".into(),
-                    created_at_unix_ms: 1,
-                    overlay_id: overlay.id.clone(),
-                    overlay_generation: overlay.generation,
-                    target: f.target.clone(),
-                    selection: Default::default(),
-                    changes: vec![],
-                    planned_paths: vec![],
-                    preimages: vec![],
-                    state: ApplyRecordState::Prepared,
-                    remaining_changes: 0,
-                };
-                fs::write(
-                    f.stage.join("apply-ledger.json"),
-                    serde_json::to_vec(&json!({"schema_version":1,"records":[intent]})).unwrap(),
-                )
-                .unwrap();
+                apply_fixture::write_pending(overlay, "picker-pending");
             }
             "dropped" => {
                 record.overlay.as_mut().unwrap().state =
@@ -512,7 +527,7 @@ fn reviewed_source_rejects_stage_replacement_and_partial_apply_invalidates_it() 
     let original = pvisor::ExecutionRecord::read(&f.stage).unwrap();
     let mut replacement = original.clone();
     replacement.execution_id = Some("replacement".into());
-    replacement.write().unwrap();
+    execution_fixture::publish(&replacement, None);
     for options in [
         vec!["--reviewed", id, "--all", "--json"],
         vec!["--reviewed", id, "--all", "--json", "--dry-run"],
@@ -526,7 +541,7 @@ fn reviewed_source_rejects_stage_replacement_and_partial_apply_invalidates_it() 
         );
         f.unchanged();
     }
-    original.write().unwrap();
+    execution_fixture::publish(&original, None);
     let applied = object(
         &f.run(&["--reviewed", id, "--path", "keep.txt", "--json"]),
         0,
@@ -824,8 +839,7 @@ fn review_apply_and_drop_never_switch_to_a_newer_indexed_stage() {
     let mut newer = pvisor::ExecutionRecord::read(&other.stage).unwrap();
     newer.session_id = "other-session".into();
     newer.started_at_unix_ms += 1;
-    newer.write().unwrap();
-    other.write_review_bundle();
+    execution_fixture::publish(&newer, None);
     newer.register_discovery(&selected.stage).unwrap();
     let before = tree_snapshot(other.root.path());
 
@@ -867,12 +881,10 @@ fn truncated_run_record_refuses_review_apply_and_drop_until_bytes_are_restored()
                 Some(1),
                 "{prefix}, {command}: {output:?}"
             );
-            // This fixture also has a discovery index. A corrupt indexed record
-            // is omitted by legacy discovery, which reports no readable Runs
-            // rather than exposing the underlying serde error.
+            // A damaged explicit stage must report its own error, never fall back.
             assert!(
                 String::from_utf8_lossy(&output.stderr)
-                    .contains(&format!("no pVisor Runs found under {}", f.stage.display())),
+                    .contains(&format!("read Session {}", f.stage.display())),
                 "{prefix}, {command}: {output:?}"
             );
             assert_eq!(tree_snapshot(f.root.path()), before, "{prefix}, {command}");

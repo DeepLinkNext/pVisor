@@ -697,6 +697,71 @@ impl Owner {
         Ok(current)
     }
 
+    pub(super) fn overlay_status(&self) -> anyhow::Result<pvisor_core::overlay::OverlayStatus> {
+        let record = self.current_record()?;
+        let overlay = record
+            .overlay
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Session has no OverlayFS workspace"))?;
+        Ok(super::overlay_status(overlay)?)
+    }
+
+    pub(super) fn status_observations(&self) -> super::session_service::status::Activity {
+        use super::session_service::status::{
+            Activity, ObservationSource, filesystem_activity, network_activity,
+        };
+        Activity {
+            filesystem: self
+                .filesystem
+                .as_ref()
+                .map(|metrics| filesystem_activity(&metrics.snapshot(), ObservationSource::Live)),
+            network: self
+                .network
+                .as_ref()
+                .map(|metrics| network_activity(&metrics.snapshot(), ObservationSource::Live)),
+        }
+    }
+
+    pub(super) fn mount_inspect(
+        &self,
+        checkpoint: Option<&str>,
+    ) -> Result<(String, PathBuf), SessionControlError> {
+        let error = |error: anyhow::Error| {
+            SessionControlError::new(SessionControlErrorCode::Internal, format!("{error:#}"))
+        };
+        let mut record = self.current_record().map_err(error)?;
+        let inspect_root = record.stage_dir().join("inspect");
+        if let Some(id) = checkpoint {
+            let checkpoint = super::checkpoint::resolve_checkpoint(&record, id).map_err(error)?;
+            record = super::checkpoint::workspace_view(&record, &checkpoint).map_err(error)?;
+        }
+        let overlay = record
+            .overlay
+            .as_ref()
+            .ok_or_else(|| error(anyhow::anyhow!("Session has no OverlayFS workspace")))?;
+        let lowers = if record.overlay_lowers.is_empty() {
+            vec![overlay.target.clone()]
+        } else {
+            record.overlay_lowers.clone()
+        };
+        let mut mounts = self
+            .mounts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.inspections_open.load(Ordering::Acquire) || mounts.len() >= MAX_INSPECT_MOUNTS {
+            return Err(SessionControlError::new(
+                SessionControlErrorCode::Unavailable,
+                "inspect session limit reached",
+            ));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let mount =
+            InspectionMount::create(overlay, &lowers, inspect_root.join(&id)).map_err(error)?;
+        let mountpoint = mount.mountpoint().to_owned();
+        mounts.insert(id.clone(), mount);
+        Ok((id, mountpoint))
+    }
+
     pub(crate) fn workspace(
         &self,
         command: super::host_transport::InstanceCommand,
@@ -715,65 +780,17 @@ impl Owner {
                 Ok(serde_json::Value::Null)
             }
             InstanceCommand::OverlayStatus {} => {
-                let record = self.current_record().map_err(error)?;
-                let overlay = record
-                    .overlay
-                    .as_ref()
-                    .ok_or_else(|| error(anyhow::anyhow!("Session has no OverlayFS workspace")))?;
-                serde_json::to_value(super::overlay_status(overlay).map_err(|e| error(e.into()))?)
+                serde_json::to_value(self.overlay_status().map_err(error)?)
             }
             InstanceCommand::Observations {} => Ok(serde_json::json!({
                 "filesystem": self.filesystem.as_ref().map(|metrics| metrics.snapshot()),
                 "network": self.network.as_ref().map(|metrics| metrics.snapshot()),
             })),
             InstanceCommand::StatusObservations {} => {
-                use super::session_service::status::{
-                    Activity, ObservationSource, filesystem_activity, network_activity,
-                };
-                serde_json::to_value(Activity {
-                    filesystem: self.filesystem.as_ref().map(|metrics| {
-                        filesystem_activity(&metrics.snapshot(), ObservationSource::Live)
-                    }),
-                    network: self.network.as_ref().map(|metrics| {
-                        network_activity(&metrics.snapshot(), ObservationSource::Live)
-                    }),
-                })
+                serde_json::to_value(self.status_observations())
             }
             InstanceCommand::Inspect { checkpoint } => {
-                let mut record = self.current_record().map_err(error)?;
-                let inspect_root = record.stage_dir().join("inspect");
-                if let Some(id) = checkpoint {
-                    let checkpoint =
-                        super::checkpoint::resolve_checkpoint(&record, &id).map_err(error)?;
-                    record =
-                        super::checkpoint::workspace_view(&record, &checkpoint).map_err(error)?;
-                }
-                let overlay = record
-                    .overlay
-                    .as_ref()
-                    .ok_or_else(|| error(anyhow::anyhow!("Session has no OverlayFS workspace")))?;
-                let lowers = if record.overlay_lowers.is_empty() {
-                    vec![overlay.target.clone()]
-                } else {
-                    record.overlay_lowers.clone()
-                };
-                let mut mounts = self
-                    .mounts
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                if !self.inspections_open.load(Ordering::Acquire)
-                    || mounts.len() >= MAX_INSPECT_MOUNTS
-                {
-                    return Err(SessionControlError::new(
-                        SessionControlErrorCode::Unavailable,
-                        "inspect session limit reached",
-                    ));
-                }
-                let id = uuid::Uuid::new_v4().to_string();
-                let mount = InspectionMount::create(overlay, &lowers, inspect_root.join(&id))
-                    .map_err(error)?;
-                let mountpoint = mount.mountpoint().to_owned();
-                mounts.insert(id.clone(), mount);
+                let (id, mountpoint) = self.mount_inspect(checkpoint.as_deref())?;
                 Ok(serde_json::json!({ "id": id, "mountpoint": mountpoint }))
             }
             InstanceCommand::UnmountInspect { id } => {
@@ -1327,7 +1344,10 @@ mod tests {
         assert_eq!(value["filesystem_observation"]["observed_paths"], 8192);
         assert!(value["record"].get("orchestration").is_none());
         assert!(value["filesystem_observation"].get("paths").is_none());
-        assert!(value["execution_progress"]["applied"].is_object());
+        assert_eq!(
+            value["execution_progress"],
+            serde_json::json!({"queued":0,"in_flight":0,"outcome_unknown":false})
+        );
         handle.execution().cancel();
         handle.wait().await.unwrap();
     }
@@ -1381,33 +1401,27 @@ mod tests {
 
     struct ControlGate {
         release: tokio_util::sync::CancellationToken,
-        sink: crate::NoopEventSink,
     }
     impl Default for ControlGate {
         fn default() -> Self {
             Self {
                 release: tokio_util::sync::CancellationToken::new(),
-                sink: Default::default(),
             }
         }
     }
     #[async_trait::async_trait]
-    impl crate::EventSink for ControlGate {
-        async fn append(
-            &self,
-            event: &pvisor_core::Event,
-        ) -> anyhow::Result<pvisor_core::event::Receipt> {
-            if matches!(&event.data, pvisor_core::Fact::Observation { name, .. } if name == "vm.control_requested")
-            {
+    impl crate::runtime::execution::TestGate for ControlGate {
+        async fn reach(&self, phase: &str) -> anyhow::Result<()> {
+            if phase == "vm.control_requested" {
                 self.release.cancelled().await;
             }
-            self.sink.append(event).await
+            Ok(())
         }
     }
 
     async fn mock_with_sink(
         path: Option<&Path>,
-        sink: Option<Arc<dyn crate::EventSink>>,
+        sink: Option<Arc<dyn crate::runtime::execution::TestGate>>,
     ) -> ExecutionHandle {
         let mut spec = SessionSpec::process(
             format!("control-test-{}", uuid::Uuid::new_v4()),
@@ -1430,7 +1444,7 @@ mod tests {
             builder = builder.control_socket(path);
         }
         if let Some(sink) = sink {
-            builder = builder.event_sink(sink);
+            builder = builder.test_gate(sink);
         }
         builder.build().start_session(spec).await.unwrap()
     }
@@ -1865,7 +1879,8 @@ mod tests {
 
     #[tokio::test]
     async fn mock_protocol_identity_errors_permissions_and_terminal_cleanup() {
-        let handle = mock().await;
+        let phases = Arc::new(crate::runtime::execution::TestPhases::default());
+        let handle = mock_with_sink(None, Some(phases.clone())).await;
         let path = handle.control_socket().unwrap();
         assert_eq!(
             std::fs::metadata(path.parent().unwrap())
@@ -1919,7 +1934,6 @@ mod tests {
             );
         }
         handle.execution().wait_ready().await.unwrap();
-        let mut events = handle.subscribe_events();
         // No native endpoint is attached to the mock. Failure is explicit and
         // still follows the existing serialized lifecycle/event path.
         let error = super::exchange(&path, &request(&handle, HostVmCommand::Pause))
@@ -1928,12 +1942,7 @@ mod tests {
             .result
             .unwrap_err();
         assert_eq!(error.code, SessionControlErrorCode::Unavailable);
-        let mut kinds = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            if let pvisor_core::event::Fact::Observation { name, .. } = event.data {
-                kinds.push(name);
-            }
-        }
+        let kinds = phases.phases();
         assert!(kinds.iter().any(|kind| kind == "vm.control_requested"));
         assert!(kinds.iter().any(|kind| kind == "vm.control_failed"));
         // Closing the client after submission does not cancel accepted control.
@@ -1942,14 +1951,16 @@ mod tests {
         bytes.push(b'\n');
         stream.write_all(&bytes).await.unwrap();
         drop(stream);
+        let mut progress = handle.execution().subscribe();
         tokio::time::timeout(IO_TIMEOUT, async {
-            loop {
-                let event = events.recv().await.unwrap();
-                if let pvisor_core::event::Fact::Observation { name, .. } = event.data
-                    && name == "vm.control_failed"
-                {
-                    break;
-                }
+            while phases
+                .phases()
+                .iter()
+                .filter(|s| s.as_str() == "vm.control_failed")
+                .count()
+                < 2
+            {
+                progress.changed().await.unwrap();
             }
         })
         .await

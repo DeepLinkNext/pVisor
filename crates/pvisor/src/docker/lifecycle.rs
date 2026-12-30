@@ -191,16 +191,11 @@ impl Store {
         id: &str,
         generation: &str,
     ) -> anyhow::Result<Option<Completion>> {
-        let results = self.root.join("results");
-        let exact = results.join(format!("{id}-{generation}.json"));
-        let current = results.join(format!("{id}.json"));
-        let file = match File::open(exact).or_else(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                File::open(current)
-            } else {
-                Err(error)
-            }
-        }) {
+        let path = self
+            .root
+            .join("results")
+            .join(format!("{id}-{generation}.json"));
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),

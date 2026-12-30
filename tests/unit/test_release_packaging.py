@@ -771,7 +771,7 @@ class ReleasePackagingTests(unittest.TestCase):
         assert "daemon" not in wheel_stage.BUILD_COMPONENTS
         assert "pvisor-daemon" not in wheel_stage.EXPECTED_BINARIES
 
-    def test_wheel_build_uses_one_cli_package(self):
+    def test_wheel_build_stages_both_commands_in_one_build(self):
         with workspace() as (tmp_path, resources):
             resources.enter_context(
                 mock.patch.object(wheel_stage, "_is_macos", lambda options: False)
@@ -841,7 +841,8 @@ class ReleasePackagingTests(unittest.TestCase):
             )
             command = wheel_stage._cargo_command(wheel_stage.BuildOptions())
             assert [command[index + 1] for index, arg in enumerate(command) if arg == "-p"] == [
-                "pvisor-cli"
+                "pvisor-cli",
+                "pvisor-replay",
             ]
             assert [
                 command[index + 1] for index, arg in enumerate(command) if arg == "--bin"

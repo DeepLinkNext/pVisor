@@ -54,10 +54,8 @@ Requested permissions → admission plan → installed controls → execution an
 OverlayFS 的操作，网络观察只覆盖到达 OverlayNet 的流量。`null` 表示未观测，
 零表示已观测且没有命中；操作次数不能替代最终文件 diff。
 
-可选的 Event Journal 记录生命周期与 Gateway 实际发布的事实，通过身份和因果引用
-关联执行。它不包含完整 Bundle 的全部文件改动、输出、产物和控制清单；
-事件顺序不能当作跨任务的外部副作用顺序。具体契约见
-[Operation 与 Event](../design/operations-events.md)。
+可选的 Gateway 捕获记录模型流量，不包含 Bundle 的文件改动、输出、产物或控制清单。
+参见[操作与结果](../design/operations-events.md)。
 
 ## 保证范围
 

@@ -348,8 +348,6 @@ impl StagedContainer {
         ensure!(
             record.session_id == self.id
                 && record.owner_session_id == self.id
-                && record.completion_protocol.is_some()
-                && record.execution_id.is_some()
                 && record.executor.is_some()
                 && record.overlay.is_some(),
             "invalid staged container binding: {}",
@@ -403,10 +401,7 @@ impl StagedContainer {
             (StatusState::recorded(record.state), false, false)
         };
         let state = match phase {
-            StatusState::Completed
-            | StatusState::Failed
-            | StatusState::Cancelled
-            | StatusState::Terminated => "exited",
+            StatusState::Completed | StatusState::Failed | StatusState::Cancelled => "exited",
             StatusState::Checkpointing | StatusState::Cancelling => "running",
             phase => phase.as_str(),
         };

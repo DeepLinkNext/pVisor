@@ -30,10 +30,6 @@ use pvisor_gateway::runtime::in_process::{InProcessCapture, InProcessRuntime};
 use pvisor_gateway::runtime::session_config::snapshot_proxy_config;
 #[cfg(feature = "gateway")]
 use pvisor_gateway::runtime::session_env::write_root_session;
-#[cfg(feature = "gateway")]
-use pvisor_gateway::sink::JournalObserver;
-#[cfg(feature = "gateway")]
-use pvisor_journal::api::JournalStore;
 use pvisor_overlayfs::api::{FilesystemMetrics, FsMetrics};
 use pvisor_overlaynet::api::{
     BandwidthRegistry, EgressContext, EgressRuntime, InterceptionMetrics,
@@ -396,7 +392,6 @@ impl SessionDrivers {
             value: None,
             metrics: Default::default(),
             artifacts: Vec::new(),
-            event_stream_ref: None,
             warnings,
         };
         teardown.persist(&mut result, safe_profile_requested)?;
@@ -471,7 +466,7 @@ impl ExecutionTeardown {
                 .sum();
             if bytes > u128::from(limit) {
                 result.state = ExecutionState::Failed;
-                result.executor_observations.origin = pvisor_core::event::Origin::Runtime;
+                result.executor_observations.origin = pvisor_core::Origin::Runtime;
                 result.failure = Some(pvisor_core::ExecutionFailure {
                     kind: pvisor_core::ExecutionFailureKind::Workload,
                     message: format!("stage size limit exceeded: {bytes} bytes (limit {limit})"),
@@ -660,8 +655,8 @@ fn initial_execution_record(
         .collect::<Vec<_>>();
     Ok(ExecutionRecord {
         execution_id: Some(execution_id),
-        schema_version: 3,
-        completion_protocol: Some(super::completion::VERSION),
+        schema_version: super::registry::EXECUTION_RECORD_SCHEMA_VERSION,
+        completion_protocol: super::completion::VERSION,
         live_control: preparation.live_control.clone(),
         session_id: spec.session_id.as_str().to_string(),
         parent_session_id: spec.parent_session_id.as_ref().map(ToString::to_string),
@@ -722,12 +717,11 @@ pub(crate) fn prepare_gateway_execution(
     let storage = canonical_candidate(opts.storage)?;
     let capture_storage = canonical_candidate(&opts.config.output_dir)?;
 
-    let sink = opts.sink.unwrap_or_else(|| {
-        Arc::new(JournalObserver {
-            journal: crate::trace::Journal::memory(),
-        }) as Arc<dyn TrajectoryEventSink>
-    });
-    let sink = super::supervisor::execution_observer(sink);
+    let sink: Arc<dyn TrajectoryEventSink> = Arc::new(pvisor_gateway::sink::RunCapture::new(
+        &capture_storage,
+        opts.config.gateway_enabled,
+        opts.sink,
+    )?);
 
     let network_metrics = InterceptionMetrics::default();
     let bandwidth_registry = BandwidthRegistry::default();
@@ -1246,7 +1240,7 @@ fn open_overlay(
                     && workspace_base.is_none()
                     && !record.target.try_exists()?
                 {
-                    use pvisor_journal::api::{DurableFiles, Persistence};
+                    use pvisor_core::persistence::Persistence;
                     Persistence::create_dir_all_durable(&record.target)?;
                 }
                 let target = record.target.canonicalize()?;

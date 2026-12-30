@@ -2,9 +2,9 @@
 
 When a worker starts an OCI image with `pvisor run`, the guest kernel executes the tool while the host supplies image data, memory and virtual devices. Separate containers can reuse read-only content without sharing their kernels. A staged bind adds a separate decision about which file changes reach the project.
 
-Internally, Sessions organize execution state. Operations describe requests; Events describe facts observed while processing them. Native host tasks can use the same review machinery without a guest kernel.
+Sessions organize execution state. Operations describe requests; the Run Bundle records the result. Native host tasks can use the same review machinery without a guest kernel.
 
-There are two responsibilities: **core provides definitions; pvisor provides implementation.** External callers submit execution requests, control execution through a run handle and observe progress and results through Events.
+Core defines the contracts. The runtime admits requests and provides a handle for status, control and completion.
 
 For the overall diagram and an end-to-end task walkthrough see [Design and internals](index.md). The contracts below cover crate ownership, API boundaries and the host authority path.
 
@@ -12,19 +12,18 @@ For the overall diagram and an end-to-end task walkthrough see [Design and inter
 
 | Owner | Responsibility |
 | --- | --- |
-| `pvisor-core` | Operation, policy decisions, Placement, Outcome, Event and shared interaction contracts; pure validation and policy evaluation |
+| `pvisor-core` | Operation, policy decisions, Placement, Outcome, validation, file publication and trace framing |
 | `pvisor` | Request parsing, capability admission, actual policy rewrites, placement selection, scheduling, execution and Execution lifecycle |
-| `pvisor-journal` | Event commit, receipts, deduplication, causal reference validation and recovery |
 | `pvisor-overlay-core` | File authorization integration, copy-on-write, preimages, review/apply/recovery/drop |
 | `pvisor-overlayfs` | Host FUSE mounts and file operation integration |
 | `pvisor-overlaynet` | Network parsing, proxy forwarding and VM networking; enforcement of core policy definitions |
 | `pvisor-guest` | VM PID 1 and command launch contract |
 | `pvisor-gateway` | Optional model protocol routing, conversion and call observation |
 | `pvisor daemon` | Separate single-node sandbox admission, durable ownership, native VM supervisor lifecycle and endpoint proxy |
-| `pvisor-cli` | CLI, cache/replay frontends and Host Session application adapters; consumes the runtime |
+| `pvisor-cli` | Main CLI, cache frontend, Host Session adapters and companion dispatch |
 | `pvisor-shim` | containerd Runtime v2 shim (`io.containerd.pvisor.v2`); lifecycle, exec and FIFO/PTY IO for OCI container and optional VM execution tiers |
 | `pvisor-vm` | VMs, devices, freezing, snapshots and RAM mappings; uniform api and private platform implementations |
-| `pvisor-replay` | Agent trajectory replay mechanisms; consumes Core/Journal contracts, with frontends in CLI |
+| `pvisor-replay` | Independent CLI and replay engine; checks tool receipts and launches managed Sessions through the adjacent `pvisor` |
 
 The [daemon](daemon/index.md) VM-only `NativeRuntime` starts execution through `PVisor::start_session` in independent supervisors and reuses in-process `Execution` for controls on the same live Execution. It retains Execution handles and VMs across API restart; the daemon separately owns SDK authentication, admission and confirmed cleanup. Native Session stage/apply, checkpoint/fork and Gateway interfaces keep separate ownership and are not automatically exposed through runtime reuse.
 
@@ -66,7 +65,6 @@ Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `pvisor-overla
 | --- | --- | --- |
 | `pvisor-vm` | `pvisor_vm::api`; trait-based use of `VmBuilder` and `VmmHandle` | Private backend, VMM, devices, RAM and platform dispatch |
 | `pvisor-overlayfs` | `pvisor_overlayfs::api`; configuration, mount, session and metrics contracts | Private `fs`, `mount` and `observation`; owns neither apply nor Session lifecycle |
-| `pvisor-journal` | `pvisor_journal::api`; `JournalStore`, `TraceProducer`, `DurableFiles` | Private `journal`, `trace`, `persistence`; Core owns Event/Receipt |
 | `pvisor-guest` | `pvisor_guest::api`; pure validation, frame I/O, signal parsing and exit encoding | Private command construction and Linux supervisor; message decoding grants no authority |
 | `pvisor-core` | Domain modules and root re-exports | Shared identities, protocols, pure validation and policy definitions; no execution resources |
 | `pvisor-overlay-core` | Public modules and root interfaces | File semantics and dual-entry file service |
@@ -189,9 +187,9 @@ For example, the network driver narrows requested Ambient capability to Deny. Re
 
 Process and VM executors clean up their managed process groups. Containers use the runtime termination interface. See [isolation design](isolation.md) for descendants outside the group and platform gaps.
 
-## Event is the observation interface
+## Observing execution
 
-External callers observe Events without depending on Session's internal fields. See [Operation and Event](operations-events.md) for chains, identities, causal references and recording boundaries.
+Use `Execution::subscribe()` for live status and `ExecutionHandle::wait()` for completion. See [Operations and outcomes](operations-events.md).
 
 ## Policy, controls and evidence
 
@@ -206,9 +204,9 @@ Core shares file/network policy evaluation. User, workspace, session and executo
 | `run.json` | What are the Session's identity, state, executor and local resources? |
 | `completion.json` | Which result and exact Bundle bytes have committed together for this Execution? |
 | Run Bundle | What are the result, control observations, artifacts and file/network summaries? |
-| Event Journal/Trace | Which facts were published and how are they related? |
+| Gateway trace | Which model requests and responses passed through Gateway? |
 | Overlay diff/preimages | Which changes await review and what original state must apply check? |
 
-A durable Execution's completion receipt binds its result and Bundle. Execution and Session records retain state projections; Events supply fact observations. [Execution completion](execution-model.md#execution-completion) owns commit ordering and reconciliation when a receipt is absent. Reconstructing external state also requires the corresponding inputs and execution mechanisms. [Replay design](replay.md) owns native agent trajectory recovery scope.
+A durable Execution's completion receipt binds its result and Bundle. [Execution completion](execution-model.md#execution-completion) covers commit ordering and reconciliation when a receipt is absent. [Replay design](replay.md) covers native agent trajectory recovery.
 
 Review staged files before applying them. OverlayCore validates targets, persists apply intent, updates files and recovers. A batch is not an atomic filesystem transaction. See [Capabilities and evidence](../concepts/capabilities-and-evidence.md) for `apply`/`drop`/checkpoint recovery and irreversible effects; see [Review and apply](../guides/review-apply.md) for the workflow.

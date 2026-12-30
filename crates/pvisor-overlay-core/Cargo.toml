@@ -9,7 +9,6 @@ description = "FUSE-neutral portable overlay filesystem core for pVisor"
 [dependencies]
 fs2.workspace = true
 globset.workspace = true
-pvisor-journal.workspace = true
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v4"] }

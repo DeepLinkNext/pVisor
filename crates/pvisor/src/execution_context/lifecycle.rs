@@ -1,14 +1,10 @@
 //! Executor reports and the single Execution completion path.
 use super::ExecutionContext;
 use crate::executor::Executor;
+use crate::runtime::RuntimeSupervisor;
 use crate::runtime::admission::{AdmittedExecution, ExecutionHandle, PVisorError};
 use crate::runtime::execution::fail_finalization;
-use crate::runtime::{
-    RuntimeSupervisor,
-    event::{EventSink, ExecutionEventPublisher},
-};
 use pvisor_core::{ExecutionInfo, ExecutionStatus};
-use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::runtime::ExecutionTeardown;
@@ -17,7 +13,6 @@ use pvisor_core::{
     ArtifactRef, ExecutionFailure, ExecutionFailureKind, ExecutionId, ExecutionResult,
     ExecutionState, ExecutorObservations, ProcessOutput, SessionSpec,
 };
-use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Backend report. Identity and terminal publication belong to ExecutionContext.
@@ -30,7 +25,6 @@ pub struct ExecutorOutput {
     pub value: Option<serde_json::Value>,
     pub metrics: BTreeMap<String, f64>,
     pub artifacts: Vec<ArtifactRef>,
-    pub event_stream_ref: Option<String>,
     pub warnings: Vec<String>,
     pub executor_observations: ExecutorObservations,
 }
@@ -54,7 +48,6 @@ impl ExecutorOutput {
             value: self.value,
             metrics: self.metrics,
             artifacts: self.artifacts,
-            event_stream_ref: self.event_stream_ref,
             warnings: self.warnings,
             executor_observations: self.executor_observations,
         }
@@ -70,7 +63,6 @@ impl From<ExecutionResult> for ExecutorOutput {
             value: result.value,
             metrics: result.metrics,
             artifacts: result.artifacts,
-            event_stream_ref: result.event_stream_ref,
             warnings: result.warnings,
             executor_observations: result.executor_observations,
         }
@@ -102,7 +94,7 @@ pub(crate) fn exit_outcome(
 impl ExecutionContext {
     pub(crate) async fn start(
         runtime: &RuntimeSupervisor,
-        event_sink: Arc<dyn EventSink>,
+        #[cfg(test)] gate: Option<Arc<dyn crate::runtime::execution::TestGate>>,
         resolved: AdmittedExecution,
         execution_id: ExecutionId,
     ) -> Result<
@@ -118,7 +110,6 @@ impl ExecutionContext {
             spec,
             executor,
             vm_network_executor,
-            requested_operation,
             network_policy,
         } = resolved;
         let descriptor = &preparation.executor;
@@ -146,19 +137,12 @@ impl ExecutionContext {
             updated_at_unix_ms: now,
             message: None,
         };
-        let (live_tx, _) = broadcast::channel(256);
-        let events = ExecutionEventPublisher::new(
-            session_id.clone(),
-            execution_id.clone(),
-            "pvisor",
-            event_sink,
-            live_tx,
-        );
         let execution = crate::Execution::new(
             initial,
             vm_control.clone(),
             operation.clone(),
-            events.clone(),
+            #[cfg(test)]
+            gate,
             cancellation.clone(),
         )
         .map_err(PVisorError::Prepare)?;
@@ -171,13 +155,11 @@ impl ExecutionContext {
             execution
         };
         let mut context = ExecutionContext {
-            vm_inputs: preparation.vm_inputs.clone(),
             spec: Arc::new(spec),
             created_at_unix_ms: now,
             execution_id: execution_id.clone(),
             vm_control: vm_control.clone(),
             execution,
-            events: events.clone(),
             attachments: Default::default(),
             drivers: None,
             output_observer: preparation.output_observer.clone(),
@@ -213,10 +195,6 @@ impl ExecutionContext {
             context.spec.session_id.as_str(),
         );
         let record = context.drivers.as_ref().map(|session| session.record());
-        if let Err(error) = context.execution.retain(record.as_ref()).await {
-            context.abort_startup(&error, safe_profile_requested).await;
-            return Err(PVisorError::Prepare(error));
-        }
         let (filesystem, network) = context
             .drivers
             .as_ref()
@@ -235,34 +213,7 @@ impl ExecutionContext {
                 return Err(PVisorError::Prepare(error));
             }
         };
-        let creation = async {
-            events
-                .publish(
-                    "execution.created",
-                    "runtime",
-                    json!({
-                        "agent": context.spec.agent,
-                        "task_id": context.spec.task_id,
-                        "executor": descriptor,
-                        "policy_mode": context.spec.runtime.policy_mode,
-                        "capture_session": context.drivers.as_ref().map(|session| session.root_session()),
-                    }),
-                )
-                .await?;
-            events.begin_execution(&requested_operation, operation, &descriptor.name).await?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if let Err(error) = creation {
-            context
-                .abort_startup(
-                    &anyhow::anyhow!("event sink rejected run creation: {error:#}"),
-                    safe_profile_requested,
-                )
-                .await;
-            return Err(PVisorError::EventSink(error));
-        }
-        crate::util::startup_mark_session("session.events_ready", context.spec.session_id.as_str());
+        log::info!(target: "pvisor::execution", "execution.created");
         #[cfg(feature = "gateway")]
         if wait_coordinator.is_some() {
             execution.monitor_wait_termination();
@@ -281,7 +232,6 @@ impl ExecutionContext {
                 session_id,
                 execution_id,
                 execution,
-                events,
                 record,
                 join,
                 instance_control: None,
@@ -348,7 +298,6 @@ impl ExecutionContext {
                 value: None,
                 metrics: Default::default(),
                 artifacts: Vec::new(),
-                event_stream_ref: None,
                 warnings: Vec::new(),
                 executor_observations: Default::default(),
             }
@@ -413,67 +362,18 @@ impl ExecutionContext {
         let durable = teardown.is_some();
         result.finished_at_unix_ms = unix_now_ms();
         persist_result(&mut teardown, result, safe_profile_requested).await;
-        let warnings_before_observation = result.warnings.len();
-        let execution_observation = match crate::runtime::operation::observe(
-            operation,
-            result,
-            teardown.as_ref().and_then(|teardown| {
-                teardown
-                    .execution_record()
-                    .network_interception_metrics
-                    .as_ref()
-            }),
-            teardown
-                .as_ref()
-                .and_then(|teardown| teardown.execution_record().filesystem_observation.as_ref()),
-        ) {
-            Ok(observation) => observation,
-            Err(error) => {
-                let known_effects = json!({
-                    "result": result,
-                    "filesystem": teardown.as_ref().and_then(|t| t.execution_record().filesystem_observation.as_ref()),
-                });
-                fail_finalization(result, format!("invalid Run observation: {error:#}"));
-                pvisor_core::operation::OperationObservation {
-                    outcome: pvisor_core::operation::Outcome::Error {
-                        failure: pvisor_core::operation::Failure::Unknown {
-                            reason: error.to_string(),
-                            known_effects,
-                        },
-                    },
-                    rules: operation
-                        .rules
-                        .iter()
-                        .map(|rule| (rule.id.clone(), Default::default()))
-                        .collect(),
-                    filesystem: None,
-                }
-            }
-        };
-        if let Some(filesystem) = &execution_observation.filesystem
-            && let Err(error) = self
-                .events()
-                .publish("filesystem.observed", "filesystem", json!(filesystem))
-                .await
+        // Retained runs validate observations when constructing their Bundle.
+        if !durable
+            && let Err(error) = crate::runtime::operation::observe(operation, result, None, None)
         {
-            result
-                .warnings
-                .push(format!("filesystem observation audit gap: {error:#}"));
+            fail_finalization(result, format!("invalid Run observation: {error:#}"));
         }
-        if let Some(network) = teardown
+        if teardown
             .as_ref()
             .and_then(|t| t.execution_record().network_interception_metrics.as_ref())
-            && let Err(error) = self
-                .events()
-                .publish("network.observed", "network", json!(network))
-                .await
+            .is_some()
         {
-            result
-                .warnings
-                .push(format!("network observation audit gap: {error:#}"));
-        }
-        if result.warnings.len() != warnings_before_observation {
-            persist_result(&mut teardown, result, safe_profile_requested).await;
+            log::debug!(target: "pvisor::execution", "network.observed");
         }
         if durable {
             let Some(mut owned) = teardown.take() else {
@@ -507,69 +407,16 @@ impl ExecutionContext {
                 }
             }
         }
-        if let Err(error) = self
-            .events()
-            .publish_fact(pvisor_core::event::Fact::Completed {
-                session_id: operation.session_id.clone(),
-                outcome: execution_observation.outcome.clone(),
-                origin: result.executor_observations.origin,
-            })
-            .await
-        {
-            tracing::warn!(session_id = %result.session_id, %error, "execution completion audit gap");
-            result
-                .warnings
-                .push(format!("execution completion audit gap: {error:#}"));
-        }
+        log::debug!(target: "pvisor::execution", "completed");
         let kind = match result.state {
             ExecutionState::Completed => "execution.completed",
             ExecutionState::Cancelled => "execution.cancelled",
             ExecutionState::Hibernated => "execution.hibernated",
             _ => "execution.failed",
         };
-        if let Err(error) = self
-            .events()
-            .publish(
-                kind,
-                "runtime",
-                terminal_payload(result, &execution_observation),
-            )
-            .await
-        {
-            let append_error_kind = self.events().classify_append_error(&error);
-            if durable {
-                tracing::warn!(session_id = %result.session_id, ?append_error_kind, %error,
-                    "terminal event audit gap; completion receipt remains authoritative");
-                result.warnings.push(format!(
-                    "terminal event audit gap ({append_error_kind:?}); completion receipt remains authoritative: {error:#}"
-                ));
-                // No replacement terminal and no changes to committed Bundle bytes.
-                return;
-            }
-            fail_finalization(result, format!("terminal event sink failed: {error:#}"));
-            if append_error_kind == crate::EventAppendErrorKind::Unknown {
-                result.warnings.push(
-                    "terminal event append outcome is unknown; a replacement terminal event was suppressed"
-                        .into(),
-                );
-            }
-            persist_result(&mut teardown, result, safe_profile_requested).await;
-            if append_error_kind == crate::EventAppendErrorKind::Rejected
-                && let Err(error) = self
-                    .events()
-                    .publish(
-                        "execution.failed",
-                        "runtime",
-                        terminal_payload(result, &execution_observation),
-                    )
-                    .await
-            {
-                result.warnings.push(format!(
-                    "publish finalization failure event failed: {error:#}"
-                ));
-                persist_result(&mut teardown, result, safe_profile_requested).await;
-            }
-        }
+        log::info!(target: "pvisor::execution", "{kind}");
+        #[cfg(test)]
+        self.execution.test_boundary(kind).await.unwrap();
         drop(teardown);
     }
 
@@ -608,25 +455,9 @@ fn failed_output(message: String) -> ExecutorOutput {
         value: None,
         metrics: Default::default(),
         artifacts: Vec::new(),
-        event_stream_ref: None,
         warnings: Vec::new(),
         executor_observations: Default::default(),
     }
-}
-
-fn terminal_payload(
-    result: &ExecutionResult,
-    observation: &pvisor_core::operation::OperationObservation,
-) -> serde_json::Value {
-    json!({
-        "state": result.state,
-        "origin": result.executor_observations.origin,
-        "exit_code": result.exit_code,
-        "failure": result.failure,
-        "started_at_unix_ms": result.started_at_unix_ms,
-        "finished_at_unix_ms": result.finished_at_unix_ms,
-        "rule_observations": observation.rules,
-    })
 }
 
 async fn persist_result(

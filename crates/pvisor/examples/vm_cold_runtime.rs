@@ -314,10 +314,8 @@ fn spec(a: &Args, workspace: &Path, id: usize) -> SessionSpec {
     p.stderr = StdioMode::Inherit;
     s.metadata
         .insert("pvisor.workspace".into(), json!(workspace));
-    s.metadata
-        .insert("pvisor.vm.overlay_target".into(), json!("/workspace"));
-    s.metadata
-        .insert("pvisor.vm.guest_cwd".into(), json!("/workspace"));
+    s.vm_inputs.overlay_target = Some("/workspace".into());
+    s.vm_inputs.guest_cwd = Some("/workspace".into());
     s
 }
 fn network_profile() -> pvisor::NetworkDriverConfig {

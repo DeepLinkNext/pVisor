@@ -115,7 +115,7 @@ Live VM flags 仍是子命令局部选项；pause/offload 互斥，`--vm-ram-fil
 要求 offload。活 resume 继续同一 Execution；已停止 Session 的 resume 恢复封存
 检查点。见 [CLI 参考](../reference/cli.md#vm-instance-control)。
 
-嵌入调用方通过 `ExecutionHandle::execution()` 查询状态或请求取消，通过 `ExecutionHandle` 等待完成并订阅事件。协议版本、取消和升级限制见 [Session 控制](architecture.md#session-control)。
+嵌入调用方通过 `ExecutionHandle::execution()` 查询或订阅状态、请求取消，通过 `ExecutionHandle::wait()` 等待完成。参见 [Session 控制](architecture.md#session-control)与[操作和结果](operations-events.md)。
 具体执行与终态处理见[核心架构](architecture.md)，记录与失败语义见 [Operation 与 Event](operations-events.md)。
 
 

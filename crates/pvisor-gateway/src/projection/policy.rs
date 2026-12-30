@@ -1,4 +1,4 @@
-//! Markdown eligibility rules for [`CaptureRecord`] (storage layer only).
+//! Visibility rules for dialogue projections.
 
 use crate::dialogue_extract::is_subagent_shape_payload;
 use crate::record::{CaptureRecord, CaptureRecordExt};
@@ -25,13 +25,6 @@ pub fn should_skip_record(rec: &CaptureRecord) -> bool {
         k if k.starts_with("session.") => true,
         _ => false,
     }
-}
-
-pub fn should_refresh_frontmatter(rec: &CaptureRecord) -> bool {
-    matches!(
-        rec.kind.as_str(),
-        "llm.request" | "llm.response" | "llm.response.stream"
-    )
 }
 
 fn should_skip_main_flash_companion_request(rec: &CaptureRecord) -> bool {

@@ -289,7 +289,7 @@ mod tests {
     use crate::api::EgressControl;
     use pvisor_core::network::{DenyReason, NetworkConfig, NetworkMode, NetworkPolicy};
     use pvisor_core::{
-        ControlController, ControlRequest, ControlTransition, PolicyControlController,
+        ControlController, ControlDecision, ControlRequest, PolicyControlController,
     };
     use std::sync::{
         Arc,
@@ -300,7 +300,7 @@ mod tests {
     struct CountingController(AtomicUsize);
 
     impl ControlController for CountingController {
-        fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+        fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
             self.0.fetch_add(1, Ordering::Relaxed);
             PolicyControlController.authorize(request)
         }

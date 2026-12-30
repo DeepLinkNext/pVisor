@@ -191,7 +191,7 @@ fn configured_host_request_preserves_policy_stdio_limits_and_lineage_without_sta
         serde_json::to_value(lineage).unwrap()
     );
     assert!(!spec.metadata.contains_key("pvisor.frontend"));
-    assert!(!spec.metadata.contains_key("pvisor.vm.guest_cwd"));
+    assert!(spec.vm_inputs.guest_cwd.is_none());
     assert!(!storage.exists());
 }
 
@@ -249,15 +249,18 @@ fn configured_stage_keeps_project_scope_separate_from_guest_cwd() {
         spec.metadata[pvisor::session_service::PROJECT_APPLY_SCOPE_KEY]["root"],
         serde_json::json!(workspace)
     );
-    assert_eq!(spec.metadata["pvisor.vm.guest_cwd"], "/work");
     assert_eq!(
-        spec.metadata["pvisor.vm.stage_stdio"],
-        serde_json::json!({"interactive":false,"tty":[25,90]})
+        spec.vm_inputs.guest_cwd.as_deref(),
+        Some(Path::new("/work"))
     );
     assert_eq!(
-        spec.metadata["pvisor.vm.env_unset"],
-        serde_json::json!(["REMOVED"])
+        spec.vm_inputs.stage_stdio,
+        Some(pvisor::VmStageStdio {
+            interactive: false,
+            tty: Some([25, 90])
+        })
     );
+    assert_eq!(spec.vm_inputs.env_unset, ["REMOVED"]);
     assert!(
         !spec
             .metadata
@@ -303,8 +306,14 @@ fn configured_image_uses_vm_environment_and_selects_an_external_snapshot_store()
     assert_eq!(process.env["HOME"], "/image/home");
     assert_eq!(process.cwd, None);
     assert!(!spec.metadata.contains_key("pvisor.environment"));
-    assert_eq!(spec.metadata["pvisor.vm.overlay_target"], "/project");
-    assert_eq!(spec.metadata["pvisor.vm.guest_cwd"], "/project");
+    assert_eq!(
+        spec.vm_inputs.overlay_target.as_deref(),
+        Some(Path::new("/project"))
+    );
+    assert_eq!(
+        spec.vm_inputs.guest_cwd.as_deref(),
+        Some(Path::new("/project"))
+    );
     assert_eq!(spec.metadata["pvisor.vm.image_digest"], "image-digest");
     let store = Path::new(
         spec.metadata[pvisor::session_execution::STORE_KEY]

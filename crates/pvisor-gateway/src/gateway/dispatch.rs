@@ -6,7 +6,6 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use pvisor_core::network::NetworkPolicy;
 use pvisor_overlaynet::api::OverlayProxy;
 
 use pvisor_overlaynet::api::{OverlayRequestContext, OverlayServerState, OverlaySink};
@@ -77,7 +76,7 @@ impl OverlaySink for GatewayState {
         let config = std::sync::Arc::clone(&self.config);
         let debug_on = is_debug_enabled(&config, self.storage.as_path());
         Ok(OverlayRequestContext {
-            policy: NetworkPolicy::from_config(config.as_ref())?,
+            policy: self.network_policy.clone(),
             root_session_id: route.root_session,
             execution_id: self.execution_id.clone(),
             session_id: route.session_id,

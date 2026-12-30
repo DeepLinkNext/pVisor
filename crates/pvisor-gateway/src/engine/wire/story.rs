@@ -15,10 +15,6 @@ impl StoryScope {
         }
     }
 
-    pub fn route(&self) -> &crate::session::storage::CaptureRoute {
-        &self.context.route
-    }
-
     pub fn agent_id(&self) -> &str {
         &self.context.agent_id
     }
@@ -28,13 +24,7 @@ impl StoryScope {
 #[derive(Debug, Clone)]
 pub(crate) enum StoryReply {
     Ack,
-    Snapshot {
-        story: Story,
-    },
-    LocalSnapshot {
-        storage_session_id: String,
-        story: Story,
-    },
+    Snapshot { story: Story },
 }
 
 /// Typed commands for the in-process scheduling owner.
@@ -52,7 +42,6 @@ pub(crate) enum LocalStoryCommand {
     Snapshot {
         scope: StoryScope,
     },
-    LocalSnapshot,
 }
 
 impl LocalStoryCommand {
@@ -69,7 +58,7 @@ impl LocalStoryCommand {
             Self::Restore { scope, .. }
             | Self::PersistRecord { scope, .. }
             | Self::Snapshot { scope } => scope,
-            Self::Flush | Self::LocalSnapshot => panic!("command has no scope"),
+            Self::Flush => panic!("command has no scope"),
         }
     }
 }

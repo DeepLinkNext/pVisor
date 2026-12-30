@@ -1,45 +1,36 @@
-//! Execution-local execution facts and their single state projection.
+//! Execution state, control admission and cancellation.
 //!
 //! Native effects run outside the state lock. The existing VM transition/idle
 //! fences still order those effects; this owner records admission and results.
-use super::event::ExecutionEventPublisher;
 use crate::util::unix_now_ms;
 use anyhow::{Context, ensure};
-#[cfg(test)]
-use pvisor_core::event::Record;
-use pvisor_core::event::{Event, Fact, Position};
 use pvisor_core::operation::{OperationKind, Value, VmState};
 use pvisor_core::{
     ExecutionFailure, ExecutionFailureKind, ExecutionResult, ExecutionState, ExecutionStatus,
 };
-use pvisor_journal::api::{Journal, JournalStore, Trace, TraceProducer};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 
 const MAX_PENDING: usize = 32;
-const EVENT_NAME: &str = "execution.transition";
+const MAX_STATUS_MESSAGE: usize = 1024 * 1024;
 
-/// Bounded execution progress; positions identify committed facts, not native effects.
+/// Bounded execution progress sampled with status.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecutionProgress {
-    /// Last applied fact, absent before initialization.
-    pub applied: Option<Position>,
     /// Accepted controls that have not entered the native exchange.
     pub queued: usize,
     /// Controls awaiting a native result; physical transitions remain serialized.
     pub in_flight: usize,
-    /// A local observation could not be committed to the history.
-    pub history_gap: bool,
-    /// A dispatched control failed without proof that it had no effect.
+    /// A dispatched effect or an observation could not be confirmed. Blocks new controls.
     pub outcome_unknown: bool,
 }
 
-/// One coherent observation of an Execution and the history position that produced it.
+/// Status and control progress sampled under the same lock.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExecutionSnapshot {
-    /// Status at `progress.applied`, including any explicitly marked local history gap.
+    /// Latest observed state, including confirmed effects during cancellation.
     pub status: ExecutionStatus,
     /// Pending controls and uncertainty sampled under the same lock as `status`.
     pub progress: ExecutionProgress,
@@ -52,9 +43,9 @@ pub(crate) enum ControlOrigin {
     ModelWait,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug)]
 enum Input {
+    #[cfg(test)]
     Initialized {
         status: ExecutionStatus,
     },
@@ -66,7 +57,6 @@ enum Input {
     Queued {
         id: String,
         kind: OperationKind,
-        origin: ControlOrigin,
     },
     Dispatched {
         id: String,
@@ -78,11 +68,11 @@ enum Input {
     },
     Failed {
         id: String,
-        message: String,
         effect_unknown: bool,
         state: Option<VmState>,
         at: u64,
     },
+    #[cfg(any(feature = "gateway", test))]
     WaitFailed {
         message: String,
         cancelling: bool,
@@ -95,18 +85,14 @@ enum Input {
     },
 }
 
-#[derive(Clone)]
 struct Operation {
     kind: OperationKind,
     dispatched: bool,
 }
 
-#[derive(Clone)]
 struct State {
     status: ExecutionStatus,
     pending: BTreeMap<String, Operation>,
-    applied: Option<Position>,
-    history_gap: bool,
     outcome_unknown: bool,
 }
 
@@ -115,8 +101,6 @@ impl State {
         Self {
             status,
             pending: BTreeMap::new(),
-            applied: None,
-            history_gap: false,
             outcome_unknown: false,
         }
     }
@@ -130,20 +114,17 @@ impl State {
         ExecutionSnapshot {
             status: self.status.clone(),
             progress: ExecutionProgress {
-                applied: self.applied.clone(),
                 queued: self.pending.len() - in_flight,
                 in_flight,
-                history_gap: self.history_gap,
                 outcome_unknown: self.outcome_unknown,
             },
         }
     }
 
-    // Pure transition rules, also used when replaying committed records.
     fn apply(&mut self, input: &Input) -> anyhow::Result<()> {
         if matches!(input, Input::Queued { .. } | Input::Dispatched { .. }) {
             ensure!(
-                !self.history_gap && !self.outcome_unknown,
+                !self.outcome_unknown,
                 "execution outcome requires reconciliation"
             );
             ensure!(
@@ -155,8 +136,9 @@ impl State {
             );
         }
         match input {
+            #[cfg(test)]
             Input::Initialized { .. } => anyhow::bail!("execution is already initialized"),
-            Input::Queued { id, kind, .. } => {
+            Input::Queued { id, kind } => {
                 ensure!(
                     self.status.execution.executor.kind
                         == pvisor_core::ExecutorKind::VirtualMachine,
@@ -256,30 +238,29 @@ impl State {
                 effect_unknown,
                 state,
                 at,
-                ..
             } => {
+                ensure!(
+                    state.is_none_or(|state| matches!(state, VmState::Running | VmState::Paused)),
+                    "invalid rejection state"
+                );
                 let operation = self
                     .pending
                     .remove(id)
                     .context("unknown execution operation failure")?;
                 self.outcome_unknown |= operation.dispatched && *effect_unknown;
-                if let Some(state) = state {
-                    ensure!(
-                        matches!(state, VmState::Running | VmState::Paused),
-                        "invalid rejection state"
-                    );
-                    if matches!(
+                if let Some(state) = state
+                    && matches!(
                         self.status.state,
                         ExecutionState::Running | ExecutionState::Suspended
-                    ) {
-                        self.status.state = if *state == VmState::Running {
-                            ExecutionState::Running
-                        } else {
-                            ExecutionState::Suspended
-                        };
-                        self.status.updated_at_unix_ms = *at;
-                        self.status.message = Some(format!("VM control rejected; VM {state:?}"));
-                    }
+                    )
+                {
+                    self.status.state = if *state == VmState::Running {
+                        ExecutionState::Running
+                    } else {
+                        ExecutionState::Suspended
+                    };
+                    self.status.updated_at_unix_ms = *at;
+                    self.status.message = Some(format!("VM control rejected; VM {state:?}"));
                 }
             }
             Input::Lifecycle { state, message, at } => {
@@ -316,7 +297,10 @@ impl State {
                 };
                 if advances {
                     self.status.state = *state;
-                    self.status.message = message.clone();
+                    self.status.message = message
+                        .as_ref()
+                        .filter(|message| message.len() < MAX_STATUS_MESSAGE)
+                        .cloned();
                     self.status.updated_at_unix_ms = *at;
                     if matches!(state, ExecutionState::Starting | ExecutionState::Running)
                         && self.status.execution.started_at_unix_ms.is_none()
@@ -324,7 +308,14 @@ impl State {
                         self.status.execution.started_at_unix_ms = Some(*at);
                     }
                 }
+                ensure!(
+                    message
+                        .as_ref()
+                        .is_none_or(|s| s.len() < MAX_STATUS_MESSAGE),
+                    "execution message too large"
+                );
             }
+            #[cfg(any(feature = "gateway", test))]
             Input::WaitFailed {
                 message,
                 cancelling,
@@ -354,27 +345,62 @@ impl State {
 
 struct Owner {
     state: State,
-    trace: Trace,
+    #[cfg(test)]
+    inputs: Vec<Input>,
 }
 
-/// Execution-local execution owner for status, history, cancellation and native controls.
+/// Execution-local owner for status, cancellation and native controls.
 /// Clones share one state projection and the same native transition fence. Accepted
 /// controls continue after a dropped waiter while the Tokio runtime remains alive.
-/// Terminal publication follows resource teardown and completion evidence; history
-/// gaps or unknown native outcomes fence further controls without preventing cancellation.
+/// Terminal publication follows resource teardown and completion evidence.
+/// Unknown outcomes fence further controls without preventing cancellation.
 #[derive(Clone)]
 pub struct Execution {
     owner: Arc<Mutex<Owner>>,
     status: watch::Sender<ExecutionSnapshot>,
     vm_control: crate::executor::vm::control::VmControl,
     control_operation: pvisor_core::operation::Operation,
-    events: ExecutionEventPublisher,
+    #[cfg(test)]
+    gate: Option<Arc<dyn TestGate>>,
     cancellation: CancellationToken,
     #[cfg(feature = "gateway")]
     pub(crate) wait_coordinator: Option<Arc<super::wait_coordinator::WaitCoordinator>>,
 }
 
+#[cfg(test)]
+#[async_trait::async_trait]
+pub(crate) trait TestGate: Send + Sync {
+    async fn reach(&self, phase: &str) -> anyhow::Result<()>;
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestPhases(std::sync::Mutex<Vec<String>>);
+
+#[cfg(test)]
+impl TestPhases {
+    pub(crate) fn phases(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl TestGate for TestPhases {
+    async fn reach(&self, phase: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().push(phase.to_owned());
+        Ok(())
+    }
+}
+
 impl Execution {
+    #[cfg(test)]
+    pub(crate) async fn test_boundary(&self, phase: &str) -> anyhow::Result<()> {
+        if let Some(gate) = &self.gate {
+            gate.reach(phase).await?;
+        }
+        Ok(())
+    }
     pub(crate) fn normalize_result(
         &self,
         spec: &pvisor_core::SessionSpec,
@@ -434,35 +460,33 @@ impl Execution {
         initial: ExecutionStatus,
         vm_control: crate::executor::vm::control::VmControl,
         control_operation: pvisor_core::operation::Operation,
-        events: ExecutionEventPublisher,
+        #[cfg(test)] gate: Option<Arc<dyn TestGate>>,
         cancellation: CancellationToken,
     ) -> anyhow::Result<Self> {
-        let trace = Trace::with_id(
-            Journal::memory(),
-            initial.session_id.as_str(),
-            "pvisor-execution",
-        );
-        let input = Input::Initialized {
+        #[cfg(test)]
+        let inputs = vec![Input::Initialized {
             status: initial.clone(),
-        };
-        let receipt = trace.journal().append(event(&trace, &initial, &input)?)?;
-        let mut state = State::new(initial.clone());
-        state.applied = Some(receipt.position);
+        }];
+        let state = State::new(initial);
         let (status, _) = watch::channel(state.snapshot());
         Ok(Self {
-            owner: Arc::new(Mutex::new(Owner { state, trace })),
+            owner: Arc::new(Mutex::new(Owner {
+                state,
+                #[cfg(test)]
+                inputs,
+            })),
             status,
             vm_control,
             control_operation,
-            events,
+            #[cfg(test)]
+            gate,
             cancellation,
             #[cfg(feature = "gateway")]
             wait_coordinator: None,
         })
     }
 
-    /// Subscribe to coherent status and progress projections. Notifications may coalesce;
-    /// read the journal for the full timeline. Local history gaps are explicit in progress.
+    /// Subscribe to coherent status and progress. Notifications may coalesce.
     pub fn subscribe(&self) -> watch::Receiver<ExecutionSnapshot> {
         self.status.subscribe()
     }
@@ -472,89 +496,28 @@ impl Execution {
         self.status.borrow().status.clone()
     }
 
-    /// Read the latest coherent projection without waiting for journal I/O.
-    /// Status, position and uncertainty are published together after each transition.
+    /// Read the latest coherent projection without waiting for control I/O.
+    /// Status, pending counts and uncertainty are published together after each transition.
     pub fn snapshot(&self) -> ExecutionSnapshot {
         self.status.borrow().clone()
     }
 
-    /// Fresh Executions only. A retained stage gets its own per-Execution journal;
-    /// prior histories are never truncated or silently reused.
-    pub(crate) async fn retain(
-        &self,
-        record: Option<&super::ExecutionRecord>,
-    ) -> anyhow::Result<()> {
-        let Some(record) = record else { return Ok(()) };
-        let path = record.stage_dir().join(format!(
-            "execution-{}.jsonl",
-            self.status().execution.execution_id
-        ));
-        let journal = tokio::task::spawn_blocking(move || {
-            let journal = Journal::open(&path)?;
-            ensure!(
-                journal.records()?.is_empty(),
-                "execution history already exists"
-            );
-            Ok::<_, anyhow::Error>(journal)
-        })
-        .await??;
-        let mut owner = self.owner.lock().await;
-        ensure!(
-            owner.state.status.state == ExecutionState::Created && owner.state.pending.is_empty(),
-            "execution history must be retained before startup"
-        );
-        let trace = Trace::with_id(
-            journal,
-            owner.state.status.session_id.as_str(),
-            "pvisor-execution",
-        );
-        let input = Input::Initialized {
-            status: owner.state.status.clone(),
-        };
-        let receipt = trace
-            .journal()
-            .append_async(event(&trace, &owner.state.status, &input)?)
-            .await?;
-        owner.state.applied = Some(receipt.position);
-        owner.trace = trace;
-        self.status.send_replace(owner.state.snapshot());
-        Ok(())
-    }
-
     async fn commit(&self, input: Input) -> anyhow::Result<()> {
         let execution = self.clone();
-        // Journal appends already outlive a dropped waiter. Retain projection
-        // ownership too, so a committed append cannot leave a live owner behind.
+        // A dropped waiter cannot cancel an accepted native result.
         tokio::spawn(async move { execution.commit_owned(input).await }).await?
     }
 
     async fn commit_owned(&self, input: Input) -> anyhow::Result<()> {
         let mut owner = self.owner.lock().await;
-        let mut next = owner.state.clone();
-        let observation = !matches!(input, Input::Queued { .. } | Input::Dispatched { .. });
-        if let Err(error) = next.apply(&input) {
-            owner.state.history_gap |= observation;
-            self.status.send_replace(owner.state.snapshot());
-            return Err(error);
-        }
-        let result: anyhow::Result<()> = async {
-            let record = event(&owner.trace, &owner.state.status, &input)?;
-            next.applied = Some(owner.trace.journal().append_async(record).await?.position);
-            Ok(())
-        }
-        .await;
-        if let Err(error) = &result {
-            owner.state.history_gap |= observation
-                || matches!(
-                    error.downcast_ref::<pvisor_journal::api::AppendError>(),
-                    Some(pvisor_journal::api::AppendError::Unknown(_))
-                );
-            next.history_gap = owner.state.history_gap;
-        }
-        // Confirmed effects and cleanup survive failed writes and dropped waiters.
-        // Admissions remain unapplied unless their append succeeds.
-        if result.is_ok() || observation {
-            owner.state = next;
+        let result = owner.state.apply(&input);
+        if result.is_err() {
+            // Rejected admission has no native effect. Lost observations are different.
+            owner.state.outcome_unknown |=
+                !matches!(input, Input::Queued { .. } | Input::Dispatched { .. });
+        } else {
+            #[cfg(test)]
+            owner.inputs.push(input);
         }
         self.status.send_replace(owner.state.snapshot());
         result
@@ -562,7 +525,7 @@ impl Execution {
 
     async fn observe(&self, input: Input) {
         if let Err(error) = self.commit(input).await {
-            tracing::warn!(%error, "execution history gap");
+            tracing::warn!(%error, "invalid execution observation");
         }
     }
 
@@ -574,14 +537,7 @@ impl Execution {
                 at: crate::unix_now_ms(),
             })
             .await;
-            let _ = self
-                .events
-                .publish(
-                    "execution.state_changed",
-                    "runtime",
-                    serde_json::json!({"state":state,"message":self.status().message}),
-                )
-                .await;
+            log::debug!(target: "pvisor::execution", "execution.state_changed {state:?}");
         }
     }
 
@@ -610,10 +566,10 @@ impl Execution {
 
     async fn enqueue(&self, kind: OperationKind, origin: ControlOrigin) -> anyhow::Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
+        tracing::debug!(?origin, command = kind.name(), "queue VM control");
         self.commit(Input::Queued {
             id: id.clone(),
             kind,
-            origin,
         })
         .await?;
         Ok(id)
@@ -630,7 +586,7 @@ impl Execution {
             at: crate::unix_now_ms(),
         })
         .await
-        .context("VM control completed but execution history failed")
+        .context("invalid VM control result")
     }
 
     #[cfg(any(feature = "gateway", test))]
@@ -641,7 +597,6 @@ impl Execution {
                 .downcast_ref::<crate::executor::vm::control::ControlFailure>()
                 .is_none()
                 || owner.state.status.state != ExecutionState::Running
-                || owner.state.history_gap
                 || owner.state.outcome_unknown
         };
         if cancelling {
@@ -670,12 +625,10 @@ impl Execution {
         if !self.owner.lock().await.state.pending.contains_key(id) {
             return;
         }
-        let message = error_message(error);
         use crate::executor::vm::control::ControlFailure;
         let failure = error.downcast_ref::<ControlFailure>();
         self.observe(Input::Failed {
             id: id.into(),
-            message,
             effect_unknown: failure.is_none(),
             state: match failure {
                 Some(ControlFailure::Rejected { state, .. }) => Some(*state),
@@ -700,69 +653,13 @@ fn error_message(error: &anyhow::Error) -> String {
 pub(crate) fn fail_finalization(result: &mut ExecutionResult, message: String) {
     result.warnings.push(message.clone());
     result.state = ExecutionState::Failed;
-    result.executor_observations.origin = pvisor_core::event::Origin::Runtime;
+    result.executor_observations.origin = pvisor_core::Origin::Runtime;
     result.finished_at_unix_ms = unix_now_ms();
     result.failure = Some(ExecutionFailure {
         kind: ExecutionFailureKind::Infrastructure,
         message,
         retryable: true,
     });
-}
-
-fn event(trace: &Trace, status: &ExecutionStatus, input: &Input) -> anyhow::Result<Event> {
-    Ok(trace.event(
-        super::event::execution_scope(&status.session_id, &status.execution.execution_id),
-        None,
-        None,
-        vec![],
-        Fact::Observation {
-            domain: "execution".into(),
-            name: EVENT_NAME.into(),
-            version: 1,
-            payload: serde_json::to_value(input)?,
-        },
-    ))
-}
-
-/// Replay validates typed execution facts and identity; it never invokes a backend.
-#[cfg(test)]
-fn replay(records: &[Record]) -> anyhow::Result<State> {
-    let mut state: Option<State> = None;
-    for record in records {
-        let Fact::Observation {
-            domain,
-            name,
-            version: 1,
-            payload,
-        } = &record.event.data
-        else {
-            anyhow::bail!("invalid execution history record")
-        };
-        ensure!(
-            domain == "execution" && name == EVENT_NAME,
-            "invalid execution history fact"
-        );
-        let input: Input = serde_json::from_value(payload.clone())?;
-        match (&mut state, &input) {
-            (None, Input::Initialized { status }) => state = Some(State::new(status.clone())),
-            (Some(state), _) => state.apply(&input)?,
-            _ => anyhow::bail!("execution history is not initialized"),
-        }
-        let state = state.as_mut().unwrap();
-        ensure!(
-            record.event.trace_id == state.status.session_id.as_str()
-                && record.event.scope
-                    == [
-                        "session",
-                        state.status.session_id.as_str(),
-                        "execution",
-                        state.status.execution.execution_id.as_str()
-                    ],
-            "foreign execution history record"
-        );
-        state.applied = Some(record.position.clone());
-    }
-    state.context("empty execution history")
 }
 
 #[cfg(test)]

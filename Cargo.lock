@@ -3105,6 +3105,7 @@ dependencies = [
  "globset",
  "httpdate",
  "libc",
+ "log",
  "lru",
  "object_store",
  "opendal",
@@ -3112,7 +3113,6 @@ dependencies = [
  "pvisor-core",
  "pvisor-gateway",
  "pvisor-guest",
- "pvisor-journal",
  "pvisor-overlay-core",
  "pvisor-overlayfs",
  "pvisor-overlaynet",
@@ -3149,6 +3149,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "env_logger",
  "fs2",
  "futures-util",
  "globset",
@@ -3159,10 +3160,8 @@ dependencies = [
  "pvisor-core",
  "pvisor-gateway",
  "pvisor-guest",
- "pvisor-journal",
  "pvisor-overlay-core",
  "pvisor-overlaynet",
- "pvisor-replay",
  "pvisor-vm",
  "reqwest",
  "rstest",
@@ -3214,10 +3213,14 @@ dependencies = [
  "anyhow",
  "globset",
  "ipnet",
+ "libc",
+ "log",
  "proptest",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.18",
+ "uuid",
 ]
 
 [[package]]
@@ -3235,7 +3238,6 @@ dependencies = [
  "hostname",
  "proptest",
  "pvisor-core",
- "pvisor-journal",
  "pvisor-overlaynet",
  "regex",
  "reqwest",
@@ -3269,24 +3271,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pvisor-journal"
-version = "0.5.0-alpha.3"
-dependencies = [
- "anyhow",
- "fs2",
- "libc",
- "pvisor-core",
- "serde",
- "serde_json",
- "sha2 0.11.0",
- "syn 2.0.117",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "pvisor-linux-compat"
 version = "0.5.0-alpha.3"
 dependencies = [
@@ -3311,7 +3295,6 @@ dependencies = [
  "log",
  "proptest",
  "pvisor-core",
- "pvisor-journal",
  "rstest",
  "serde",
  "serde_json",
@@ -3376,11 +3359,13 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "clap",
+ "env_logger",
  "fs2",
  "libc",
  "proptest",
+ "pvisor",
  "pvisor-core",
- "pvisor-journal",
  "reqwest",
  "rstest",
  "serde",

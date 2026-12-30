@@ -359,19 +359,6 @@ mod linux {
                 "historical spec workspace disagrees with Run record"
             );
         }
-        // Older/extended Bundles can carry spec metadata even though today's typed
-        // Bundle does not retain it. Read only the already validated historical file.
-        let historical: serde_json::Value =
-            serde_json::from_slice(&crate::runtime::completion::read_file(
-                &crate::ExecutionBundle::path(&record.stage_dir()),
-            )?)?;
-        if let Some(value) = historical.pointer("/spec/metadata/pvisor.workspace") {
-            let path: PathBuf = serde_json::from_value(value.clone())?;
-            ensure!(
-                validate_absolute(&path).is_ok() && path == project,
-                "Bundle spec workspace disagrees with Run record"
-            );
-        }
         validate_absolute(&overlay.target)?;
         let target = &overlay.target;
         let prefix = if target == Path::new("/") {

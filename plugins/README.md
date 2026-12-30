@@ -38,12 +38,11 @@ Follow the [installation guide](https://deeplinknext.github.io/pVisor/start/inst
 for platform prerequisites. Launch your Agent host with `pvisor` on its PATH.
 Desktop apps may not inherit your terminal PATH; set `PVISOR_PLUGIN_BINARY` in
 the host environment to the absolute installed CLI path if needed. The plugin
-never downloads a runtime or installs packages. It checks required CLI flags
-before work and refuses incompatible runtimes; older releases such as 0.3.1
-without selective apply are insufficient. Plugin and runtime versions are independent.
-New Unix runtimes expose `--session-contract` for structured option discovery.
-Only an unsupported-option exit (125) selects the legacy help probes and
-`spawn` syntax. Task output reports the native Session and Execution IDs;
+never downloads a runtime or installs packages. This checkout requires a Unix
+CLI with schema 1 `--session-contract` and `status --lifecycle`. An unsupported
+option, malformed response or missing required flag stops the operation.
+The plugin does not parse CLI help or retry with older commands.
+Task output reports the native Session and Execution IDs;
 the plugin directory remains a project-local lookup key, not lifecycle authority.
 
 Activate only the Agent hosts you use.
@@ -133,8 +132,8 @@ The view caps file rows at 200 and rendered diff lines at 2000 with notices.
 Discarded file candidates cannot
 be recovered from the now-empty stage. Diff and inventory are separate reads.
 
-With a source-built runtime that provides `exec --session` and
-`status --lifecycle`, a running Linux Host task exposes an **打开终端** action.
+With a runtime advertising `exec --session` in the Session contract, a
+running Linux Host task with live exec support exposes an **打开终端** action.
 It opens DSH's own terminal and replaces its bootstrap Bash with
 `pvisor exec --session -it STAGE /bin/sh`. The command starts inside the
 existing sandbox, with its original cwd, environment and isolation policy.
@@ -145,9 +144,9 @@ This requires a newly started task and the new runtime, not merely reinstalling
 the plugin against the existing released 0.3.2 binary. DSH must expose its
 public `webTerminals` and `sidebarRight` services and offer Bash.
 
-Task polling uses the optional native `status --lifecycle --json` projection,
+Task polling uses the native `status --lifecycle --json` projection,
 which does not enumerate stage files, checkpoints or apply ledgers. Missing
-counts remain unknown. Older runtimes retain their full-status fallback.
+counts remain unknown. Full status is not a substitute for this projection.
 Offline completion still validates its Bundle; this is not constant-cost
 history lookup. Review currently remains a bounded whole-inventory operation,
 not native pagination or single-file diff retrieval.
@@ -260,8 +259,8 @@ Do not remove safety flags to make a failed task work.
 ### Choose the execution environment
 
 The plugin reads the `vm` field of `pvisor doctor --json`.
-An older runtime is refused in `auto`/`vm` mode. On Linux, explicitly selecting
-`host` retains the old Host workflow without requiring the new preflight command.
+On Linux, explicitly selecting `host` skips VM preflight but still requires the
+native Session contract.
 On macOS neither explicit Host staging nor Host fallback is available.
 
 ```sh
@@ -348,7 +347,7 @@ the adapters never use `last`.
 | Tool | Effect |
 | --- | --- |
 | `pvisor_doctor` | Check CLI and environment; optional `probe: true` starts one real safe task and retains its selector. Startup success is not isolation certification |
-| `pvisor_spawn` | Call native `pvisor spawn` for one new staged task and retain its Session |
+| `pvisor_spawn` | Start one staged task via `pvisor run --session` or an image VM via `pvisor run --workspace-stage` and retain its Session |
 | `pvisor_fork` | Start a new command from retained Host file state; explicit source/argv, inherited native policy and timeout, independent child selector and lineage |
 | `pvisor_export` | Call native export for explicit paths to a new child directory under the operator artifact root; no acceptance, source consumption or extra approval |
 | `pvisor_output` | Recover bounded captured output from a terminal task, without rerunning it |
@@ -513,16 +512,12 @@ and bounded text diff stay in the preview result.
 Conflicts appear as readable blockers, not a JSON dump; blocked/invalid previews
 never ask for approval. Native JSON stays in `stdout`, with `summary`, `diff`,
 `preview_state` and `approval_ready` available separately.
-In this checkout, apply previews and Pi/DSH acceptance require a runtime with
-`apply --reviewed`. Other tools do not require this flag. When `apply --help`
-lists `--json-diff`, a single dry run returns the plan and bounded selected
-diff under the same locks. A failed or malformed response stops approval
-without retrying. Older runtimes with `--reviewed` use a JSON preview, a
-plan-checked text dry run and a second JSON plan check before prompting.
-If `--approved` is advertised, the adapter requires a selection-bound
-`approval_id` from the preview and submits it with the original paths once.
-Missing proof or a capability change stops the operation. Older CLIs use
-`--reviewed` with the retained inventory ID and the same frozen selection.
+Apply preview and acceptance require `--json-diff` and `--approved`. A single
+dry run returns the plan and bounded selected diff under the same locks.
+For a nonempty selection, the adapter requires a selection-bound `approval_id`
+and submits it once with the original paths after confirmation. An inventory
+ID alone is never sufficient. Missing proof, a failed response or loss of a
+required capability stops the operation without retrying.
 If the stage changes while you decide, review it again and start a new request.
 The plugin never refreshes the plan under an existing approval.
 The summary does not certify tests or provide a transaction across files.

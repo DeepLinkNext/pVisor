@@ -205,6 +205,10 @@ async fn attachments_are_absent_without_executor_opt_in() {
 #[test]
 fn malformed_legacy_vm_inputs_are_rejected_before_startup() {
     for (key, value) in [
+        (
+            "pvisor.vm.overlay_target",
+            serde_json::json!("/valid-but-retired"),
+        ),
         ("pvisor.vm.guest_cwd", serde_json::json!(42)),
         ("pvisor.vm.env_unset", serde_json::json!(["INVALID=NAME"])),
         (
@@ -235,6 +239,24 @@ fn malformed_legacy_vm_inputs_are_rejected_before_startup() {
 }
 
 #[test]
+fn typed_vm_inputs_are_checked_even_without_apply_to() {
+    for inputs in [
+        serde_json::json!({"guest_cwd":"/work/../outside"}),
+        serde_json::json!({"overlay_target":"relative"}),
+        serde_json::json!({"env_unset":["BAD=NAME"]}),
+        serde_json::json!({"stage_stdio":{"interactive":true,"tty":[24,0]}}),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("uncreated");
+        let runtime = PVisor::builder().storage(&stage).build();
+        let mut spec = SessionSpec::process("invalid-input", "test", "/bin/true");
+        spec.vm_inputs = serde_json::from_value(inputs).unwrap();
+        assert!(runtime.resolve_operation(spec).is_err());
+        assert!(!stage.exists());
+    }
+}
+
+#[test]
 fn typed_input_updates_are_transactional_and_clear_old_overrides() {
     let mut spec = SessionSpec::process("typed-input", "test", "true");
     let valid = VmExecutionInputs {
@@ -244,6 +266,13 @@ fn typed_input_updates_are_transactional_and_clear_old_overrides() {
     };
     valid.apply_to(&mut spec).unwrap();
     let before = serde_json::to_value(&spec).unwrap();
+    assert_eq!(before["vm_inputs"]["guest_cwd"], "/work");
+    assert_eq!(
+        serde_json::from_value::<SessionSpec>(before.clone())
+            .unwrap()
+            .vm_inputs,
+        valid
+    );
     let invalid = VmExecutionInputs {
         guest_cwd: Some("relative".into()),
         ..Default::default()
@@ -251,6 +280,13 @@ fn typed_input_updates_are_transactional_and_clear_old_overrides() {
     assert!(invalid.apply_to(&mut spec).is_err());
     assert_eq!(before, serde_json::to_value(&spec).unwrap());
     VmExecutionInputs::default().apply_to(&mut spec).unwrap();
+    assert_eq!(spec.vm_inputs, VmExecutionInputs::default());
+    assert!(
+        serde_json::to_value(&spec)
+            .unwrap()
+            .get("vm_inputs")
+            .is_none()
+    );
     assert!(!spec.metadata.contains_key("pvisor.vm.guest_cwd"));
     assert!(!spec.metadata.contains_key("pvisor.vm.env_unset"));
 }

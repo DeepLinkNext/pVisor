@@ -22,23 +22,22 @@ Platform package managers still provide native dependencies: Linux build librari
 
 ## Repository layout and ownership
 
-The Cargo workspace has 13 crates organized by product responsibility. Its default member is `pvisor-cli`. Python `pvisor/` is an installable version marker, not a launcher or runtime implementation. Wheels install native executable scripts directly into the environment's bin directory; the old Python launcher and its binary override are obsolete.
+The Cargo workspace is organized by product responsibility. Its default member is `pvisor-cli`. Python `pvisor/` is an installable version marker, not a launcher or runtime implementation. Wheels install native executable scripts directly into the environment's bin directory; the old Python launcher and its binary override are obsolete.
 
 | Directory | Responsibility |
 | --- | --- |
 | `crates/pvisor/` | Embeddable runtime, Session/Execution orchestration, executors, durable Session service, image preparation and cache mechanisms |
-| `apps/cli/` | Two application binaries, CLI commands, terminal adapters and replay companion dispatch |
+| `apps/cli/` | `pvisor` commands, terminal adapters and replay companion dispatch |
+| `apps/replay/` | `pvisor-replay` command, managed launch, replay engine, native agent adapters and continuation bridges |
 | `crates/pvisor-vm/` | Native VM runtime, portable API, private VMM/platform implementations, embedded guest and kernel/firmware integration |
 | `apps/cli/src/daemon/` | Linux x86_64 sandbox API, native guest protocol adapters and cross-platform cache/pool components |
-| `crates/pvisor-core/` | Operation, Placement, policies, external interactions and Event contracts |
-| `crates/pvisor-journal/` | Shared fact Journal storage and readers |
+| `crates/pvisor-core/` | Operation, Placement, policies, external interactions, file publication and trace framing |
 | `crates/pvisor-gateway/` | Agent protocol forwarding/conversion, capture and projections |
 | `crates/pvisor-overlay-core/` | FUSE-independent OverlayFS operations and file access controls |
 | `crates/pvisor-overlayfs/` | FUSE adaptation and mounts |
 | `crates/pvisor-overlaynet/` | Egress policy, HTTP proxy and VM virtio-net path |
 | `crates/pvisor-guest/` | Linux PID 1, shared launch contracts and native process/file control engine |
 | `apps/shim/` | containerd Runtime v2 shim; optional VM execution |
-| `crates/pvisor-replay/` | Replay planning, native agent adapters and continuation protocol bridges |
 | `pvisor/`, `setup.py`, `scripts/packaging/` | Python version marker and native-script wheel packaging |
 | `apps/*/tests/`, `crates/*/tests/` | Rust integration tests; unit tests stay with their modules |
 | `tests/unit/`, `tests/regression/`, `tests/hardware/` | Python unit, real-process regression and explicit hardware tests; shared drivers/resources stay in `tests/` |
@@ -50,13 +49,14 @@ The Cargo workspace has 13 crates organized by product responsibility. Its defau
 Direct normal workspace dependencies (including target-specific edges; names below omit the `pvisor-` prefix):
 
 ```text
-cli ──> pvisor, core, journal, replay, overlaynet, overlay-core, vm
+cli ──> pvisor, core, journal, overlaynet, overlay-core, vm
 pvisor ──> core, journal, overlaynet, overlayfs, overlay-core, guest, vm
 cli --features gateway ──> gateway, pvisor/gateway
 pvisor --features gateway ──> gateway
 vm ──> overlay-core, guest
 daemon ──> pvisor, core, guest
 replay ──> core, journal
+replay --features cli (default on Unix) ──> pvisor
 shim ──> guest, overlay-core
 shim --features vm ──> vm, overlaynet, core
 gateway ──> core, journal, overlaynet
@@ -67,7 +67,7 @@ journal ──> core
 core, guest ──> no other workspace crates
 ```
 
-`pvisor` has no CLI or Clap normal dependency; Clap is a development dependency for examples only. The `pvisor-replay` engine has no normal dependency on `pvisor` or Clap.
+`pvisor` has no CLI or Clap normal dependency; Clap is a development dependency for examples only. Build both Unix programs with `cargo build --locked -p pvisor-cli -p pvisor-replay`. Build the replay library without `pvisor` or Clap with `cargo build --locked -p pvisor-replay --lib --no-default-features`.
 
 ### pVisor source modules
 
@@ -83,7 +83,7 @@ core, guest ──> no other workspace crates
 | `pvisor/src/docker.rs`, `image/` | Per-container VMs, image catalog and shared compressed image pool; ordinary OCI execution remains separate |
 | `apps/cli/src/daemon/sandbox/`, `runtime.rs` | APIs, admission, records, supervisors and cgroup/VM ownership |
 | `apps/cli/src/daemon/native/` | OpenSandbox/E2B guest protocol adaptation |
-| `pvisor-replay/src/adapter/`, `bridge/` | Trajectory planning, agent selection and native continuation bridges |
+| `apps/replay/src/adapter/`, `bridge/` | Trajectory planning, agent selection and native continuation bridges |
 
 The CLI owns arguments/display; the runtime owns execution and durable Sessions. VM, filesystem and network implementations stay in their owning crates. Core defines shared policies and wire DTOs. Sessions and daemon reuse in-process control while retaining their own authentication, admission, storage and confirmed cleanup.
 
@@ -91,11 +91,11 @@ See [Core architecture](../design/architecture.md#api-boundaries) for public int
 
 ### Core implementation boundaries
 
-Core defines Operation, Event and shared policies; pvisor implements admission, actual rewrites, Placement and scheduling. Session owns Execution resources/terminal states; executors execute and return observations; OverlayCore owns file application/recovery. The runtime owns Session control. The embedding callers supply Core approval channels. See [Core architecture](../design/architecture.md) for ownership and [Operation and Event](../design/operations-events.md) for fields/order.
+Core defines operations and shared policies; pvisor implements admission, Placement and scheduling. Session owns Execution resources and terminal states; executors return observations; OverlayCore owns file application and recovery. The runtime owns Session control. Embedding callers supply Core approval channels. See [Core architecture](../design/architecture.md) for ownership and [Operations and outcomes](../design/operations-events.md) for fields.
 
 ## Core metrics and dependency boundaries {#core-reduction-budget}
 
-Run `mise run check-application-boundaries` to check the default runtime and application dependencies. CI passes `target/release/pvisor` to also report the binary size. `scripts/ci/check_application_boundaries.py` rejects application and terminal UI dependencies in the normal `pvisor` closure, and Gateway and terminal UI dependencies in the default application closure. The default `pvisor-cli` application includes the replay engine, while Gateway remains optional. The script reports the toolchain, runtime/application dependency counts, runtime-closure source lines, public Core declarations and application binary bytes. These metrics are informational: growth does not fail CI, and no committed baseline or maximum-size/count options are maintained. Forbidden dependency edges still fail the architecture check. Compare the reported metrics on the same platform/toolchain.
+Run `mise run check-application-boundaries` to check the default runtime and application dependencies. CI passes `target/release/pvisor` to also report the binary size. `scripts/ci/check_application_boundaries.py` rejects application and terminal UI dependencies in the normal `pvisor` closure, and Replay, Gateway and terminal UI dependencies in the default `pvisor-cli` closure. The script reports the toolchain, runtime/application dependency counts, runtime-closure source lines, public Core declarations and application binary bytes. These metrics are informational: growth does not fail CI, and no committed baseline or maximum-size/count options are maintained. Forbidden dependency edges still fail the architecture check. Compare the reported metrics on the same platform/toolchain.
 
 ## Contributor commands
 

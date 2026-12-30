@@ -8,13 +8,12 @@ Gateway 是嵌入 pVisor 的运行时驱动，负责模型调用路由和已观�
 
 ```text
 Agent → 注入的代理或 base URL → OverlayNet HTTP 路径
-      → 协议适配器 → capture engine → 按 story 的 worker/mailbox → Journal → 投影／观察者
+      → 协议适配器 → capture engine → 按 story 的 worker/mailbox → JSONL → 投影／观察者
 ```
 
-协议适配器把支持的请求和响应转换为 `pvisor-core` 共享事件词汇。引擎携带 Run、Execution、agent、session 和 story 身份。每个 story 的准备、Journal 提交及投影 I/O 由一个 worker 和一个有界 FIFO mailbox 统一持有。直接 `apply`、异步捕获与快照／屏障命令共用此所有者。本地 story 命令与 Run enrichment 使用类型化记录／状态。Run registry 锁只覆盖同步 enrichment，不跨 Journal 等待或跨 story 派发。
+协议适配器把支持的请求和响应转换为捕获记录。每个 story 的准备、轨迹写入及投影 I/O 由一个 worker 和一个有界 FIFO mailbox 统一持有。直接 `apply`、异步捕获与快照／屏障命令共用此所有者。Run registry 锁只覆盖同步 enrichment。
 
-公开捕获输出使用 `pvisor_core::event::Event` 与共享 Journal。可变 capture 输入只用于对话投影，
-不是第二套正式事件信封。流式捕获只发出最终响应或取消事件；公开草稿输入仍作为兼容性 no-op 接受。Markdown 参数仍仅作兼容。
+Gateway 在应用捕获策略和脱敏后写入[轨迹条目](journal.md#format)。流式捕获仅记录最终响应或取消。
 
 ## 委托凭据的动作范围 {#delegated-credential-actions}
 
@@ -42,12 +41,9 @@ ASCII 字母、数字、连字符、下划线和点，但不能是 `.` 或 `..`�
 
 ## 顺序与持久化
 
-Journal 位置表示提交顺序；稳定事件 ID 支持幂等重试，因果引用表示已知依赖。
-Run 与内嵌 Gateway 共用 Journal。story worker 先提交事实，再更新 Story、SessionIndex
-和通知观察者；观察者失败不撤销已提交事实。
+story worker 在追加前检查已知 ID。写入后更新 Story 和 SessionIndex，再通知观察者。观察者失败不撤销已保存的记录。
 
-启动时从已提交事实重建投影，不重放 HTTP 请求、不重复通知观察者，
-也不重写日志。有界输入队列仍是尽力而为的，Journal 回执通过 durability 字段区分保证：`LocalSync` 确认本地文件同步，内存 Journal 的 `Volatile` 不提供落盘持久性。
+启动时从捕获文件重建投影，不重放 HTTP 请求、不重复通知观察者。
 `spawn_apply` 采用非阻塞有界准入；直接 `apply` 等待进入同一 FIFO。接受不等于持久化，准入后取消等待不取消已持有的任务。
 
 flush 等待已接受任务及其等待的 backfill，报告拒绝或失败的工作，但不阻止生产者继续准入，也不是被拒事件诊断 writer 的屏障。子 Agent 链接 backfill 流向主 story；同 story 的 backfill 在所有者内直接执行，不等待自己的 mailbox。缺失 backfill 回执就是捕获缺口。shutdown 停止准入、排空已接受的尾部任务／backfill；即使另一个 story 报告缺口，也持久化最终投影／索引，随后消费者释放 Journal。

@@ -23,16 +23,15 @@ Event 的 ID 与 Journal position、Host `request_id`、Session 生命周期请�
 | --- | --- | --- | --- |
 | SessionSpec | `schema_version = 1` | runtime 拒绝不匹配版本；输入校验不等于执行成功 | `pvisor-core/src/execution.rs`、`pvisor/src/runtime/run.rs` |
 | Operation | `version = 2` | `OPERATION_VERSION` 精确检查，并校验身份、种类与改写关系 | `pvisor-core/src/operation.rs` |
-| Event | `version = 5` | `VERSION` 精确检查；Observation 的 `domain/name/version` 是独立载荷身份 | `pvisor-core/src/event.rs` |
-| Journal Header / Record | `pvisor.trace/5` | 校验 Header 与每条 Event | `pvisor-journal/src/journal.rs` |
+| Gateway / Replay 轨迹 | `pvisor.trace/6` | 文件头、位置和有大小限制的观察记录 | `pvisor-core/src/trace.rs` |
 | Run Bundle | `schema_version = 6` | 要求匹配 Session/Execution 的完成回执与 Bundle 摘要 | `pvisor/src/runtime/bundle.rs` |
 | ExecutionRecord（`run.json`） | `schema_version = 3` | 完成协议 2 绑定终态结果与 Bundle；owner 退出且无回执时为 Unknown；终态清除 live control | `pvisor/src/runtime/registry.rs` |
 | Execution 完成回执（`completion.json`） | `version = 2` | 绑定 `ExecutionResult` 与 Bundle BLAKE3；缺失或不一致不能推断成功 | `pvisor/src/runtime/completion.rs` |
 | 任务 / Unix 容器 Session（`session.json`） | `version = 4` | 校验版本、profile 与所有权绑定 | `pvisor/src/runtime/execution/session.rs`、`pvisor/src/docker/session.rs` |
 
-Event version 5 与 Journal format 5 在当前实现中共用 Event 的版本常量；其他版本没有这种关系。一个领域 Observation 的载荷版本变化，也不能仅靠外层 Event version 5 判断业务兼容性。JSON 可被解析，只说明语法可读；还要经过具体记录的校验。
+轨迹文件头与领域观察记录独立版本化。文件头有效不能证明载荷可用。
 
-持久记录的公开字段见 [Run Bundle](../reference/run-bundle.md)，事件字节布局、回执与恢复见 [Journal](journal.md#format)。
+持久记录的公开字段见 [Run Bundle](../reference/run-bundle.md)，轨迹格式见[捕获与回放文件](journal.md#format)。
 
 ## 文件状态与恢复载荷 {#state-records}
 

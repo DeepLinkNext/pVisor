@@ -5,8 +5,8 @@ use crate::environment_snapshot::{Compatibility, SnapshotStore, file_hash};
 use crate::startup_profile;
 use anyhow::{Context, ensure};
 use pvisor_core::operation::{ExecutionCheckpoint, OperationKind, SnapshotRamStorage};
+use pvisor_core::persistence::Persistence;
 use pvisor_guest::api::GuestValidation;
-use pvisor_journal::api::{DurableFiles, Persistence};
 use pvisor_vm::api::{RamDeltaState, RestoreState, RuntimeSupport, SnapshotCapture, SnapshotState};
 use serde::{Deserialize, Serialize};
 use std::{

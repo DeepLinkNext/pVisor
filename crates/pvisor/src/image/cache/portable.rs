@@ -4,7 +4,7 @@ use super::{ImageTotals, MAX_READ, Request, Response, hash};
 pub(super) use aggregate::ImageFrame;
 use anyhow::{Context, bail, ensure};
 use lru::LruCache;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;

@@ -2,7 +2,6 @@
 
 use serde_json::{Value, json};
 
-use super::router::model_matches;
 use crate::config::{ModelRoute, ProxyConfig};
 
 /// Build model ids exposed to clients (OpenAI list format).
@@ -59,16 +58,6 @@ fn push_id(out: &mut Vec<String>, id: &str) {
         return;
     }
     out.push(id.to_string());
-}
-
-/// Match patterns that would answer for a given model id (for stub validation).
-pub fn config_lists_model(cfg: &ProxyConfig, model_id: &str) -> bool {
-    cfg.models.iter().any(|r| {
-        if r.name == model_id && r.upstream.is_some() {
-            return true;
-        }
-        model_matches(&r.name, model_id) && r.upstream.is_some()
-    })
 }
 
 #[cfg(test)]

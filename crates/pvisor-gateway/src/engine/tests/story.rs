@@ -35,9 +35,7 @@ async fn story_snapshot_reflects_applied_turns() {
 }
 
 #[tokio::test]
-async fn shutdown_persists_story_snapshots_for_active_stories() {
-    use crate::engine::load_story_snapshots;
-
+async fn restart_recovers_active_stories_from_the_trace_alone() {
     let sink = RecordingSink::new();
     let dir = tempfile::tempdir().unwrap();
     let engine = test_engine(sink.clone(), dir.path()).await;
@@ -62,15 +60,16 @@ async fn shutdown_persists_story_snapshots_for_active_stories() {
     flush_engine(&engine).await;
     engine.shutdown().await.unwrap();
 
-    let snapshots = load_story_snapshots(dir.path()).unwrap();
-    assert!(snapshots.contains_key("sess-1"));
-    assert_eq!(snapshots["sess-1"].turns.len(), 1);
+    assert!(!dir.path().join(".capture/story_snapshots.json").exists());
+    let restarted = test_engine(RecordingSink::new(), dir.path()).await;
+    let story = restarted.story_snapshot(&ctx.story).await.unwrap();
+    assert_eq!(story.turns.len(), 1);
+    assert_eq!(story.turns[0].user.as_ref().unwrap().text, "hello");
+    restarted.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn shutdown_drains_spawned_apply_before_snapshot() {
-    use crate::engine::load_story_snapshots;
-
+async fn shutdown_drains_spawned_apply_to_trace() {
     let sink = RecordingSink::new();
     let dir = tempfile::tempdir().unwrap();
     let engine = test_engine(sink.clone(), dir.path()).await;
@@ -92,12 +91,12 @@ async fn shutdown_drains_spawned_apply_before_snapshot() {
 
     engine.shutdown().await.unwrap();
 
-    let snapshots = load_story_snapshots(dir.path()).unwrap();
+    let records =
+        crate::engine::read_capture_records(&dir.path().join(".capture/events.trace.jsonl"))
+            .unwrap();
+    let story = crate::engine::rebuild_session_story("sess-1", "run-test", &records);
     assert_eq!(
-        snapshots["sess-1"].turns[0]
-            .user
-            .as_ref()
-            .map(|b| b.text.as_str()),
+        story.turns[0].user.as_ref().map(|b| b.text.as_str()),
         Some("queued hello")
     );
 }

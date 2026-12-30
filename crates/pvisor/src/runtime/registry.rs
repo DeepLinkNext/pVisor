@@ -1,4 +1,5 @@
 //! Durable Run identity, project association, and liveness metadata.
+use super::completion::{Completion, Observation};
 use super::execution::ExecutionRecordState;
 
 use super::overlay::{OverlayRecord, load_overlay_record};
@@ -6,7 +7,7 @@ use super::overlay::{OverlayRecord, load_overlay_record};
 #[path = "../../../../tests/crash_process.rs"]
 pub(super) mod crash_process;
 use anyhow::Context;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -18,6 +19,7 @@ use pvisor_core::overlay::OverlayStatus as ControlOverlayStatus;
 use pvisor_core::{ExecutorIdentity, ExecutorPlan, ResourceLimits};
 
 pub const EXECUTION_RECORD_FILENAME: &str = "run.json";
+pub(crate) const EXECUTION_RECORD_SCHEMA_VERSION: u32 = 3;
 pub const LEASE_FILENAME: &str = "lease.lock";
 pub(super) const LEASE_IDENTITY: &[u8] = b"pvisor-run-lease/v1\n";
 pub fn default_session_home() -> PathBuf {
@@ -52,10 +54,8 @@ pub struct EnvironmentProjection {
 #[serde(deny_unknown_fields)]
 pub struct ExecutionRecord {
     pub schema_version: u32,
-    /// Completion protocol required by this Execution. Legacy records omit it.
-    /// Protocol 1 requires a result/Bundle receipt before a terminal state is trusted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completion_protocol: Option<u16>,
+    /// Required version of the receipt binding the result to the Bundle.
+    pub completion_protocol: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_control: Option<super::host_transport::LiveControlRecord>,
     #[serde(rename = "run_id")]
@@ -124,6 +124,13 @@ pub struct SessionDirectoryLock {
     clear_owner: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectoryAccess {
+    Mutation,
+    Preview,
+    Query,
+}
+
 #[derive(Serialize, Deserialize)]
 struct SessionLockOwner {
     protocol: String,
@@ -136,37 +143,58 @@ impl SessionDirectoryLock {
     /// links/foreign ownership. Refuses a live owner, busy lock, unknown schema,
     /// or residual diagnostic owner whose process has not died. No retries.
     pub fn acquire(record: &ExecutionRecord, operation: &str) -> anyhow::Result<Self> {
-        Self::lock(record, operation, false)
+        Self::lock(record, operation, DirectoryAccess::Mutation)
+    }
+
+    /// Exclude mutations for status or review. Checks identity, generation and
+    /// liveness, not completion. The query must validate evidence under its own
+    /// Execution lease. May create a missing lock inode; never writes an owner.
+    pub fn acquire_read(record: &ExecutionRecord) -> anyhow::Result<Self> {
+        Self::lock(record, "query", DirectoryAccess::Query)
     }
 
     /// Exclusively observe an existing Session lock without creating it, updating its
     /// owner record, syncing or truncating it on release. Missing locks fail closed.
     /// Uses the same inode, validation and lock order as mutation ownership.
     pub fn observe_existing(record: &ExecutionRecord) -> anyhow::Result<Self> {
-        Self::lock(record, "apply-preview", true)
+        Self::lock(record, "apply-preview", DirectoryAccess::Preview)
     }
 
-    fn lock(record: &ExecutionRecord, operation: &str, observe: bool) -> anyhow::Result<Self> {
+    fn lock(
+        record: &ExecutionRecord,
+        operation: &str,
+        access: DirectoryAccess,
+    ) -> anyhow::Result<Self> {
         use std::io::{Read, Seek, Write};
         use std::os::unix::fs::OpenOptionsExt;
         const PROTOCOL: &str = "pvisor-session-lock-1";
-        let current = ExecutionRecord::read(&record.stage_dir())?;
-        super::session_service::check_selected_record(record, &current)?;
-        anyhow::ensure!(
-            !current
-                .live_control
-                .as_ref()
-                .is_some_and(|endpoint| endpoint.is_available()),
-            "Session owner still holds stage; operation {operation} refused"
-        );
+        let check_owner = || -> anyhow::Result<ExecutionRecord> {
+            let stage = record.stage_dir();
+            let current = if access == DirectoryAccess::Query {
+                ExecutionRecord::read_query_target(&stage)?
+            } else {
+                ExecutionRecord::read(&stage)?
+            };
+            super::session_service::check_selected_record(record, &current)?;
+            anyhow::ensure!(
+                !current
+                    .live_control
+                    .as_ref()
+                    .is_some_and(|endpoint| endpoint.is_available()),
+                "Session owner still holds stage; operation {operation} refused"
+            );
+            Ok(current)
+        };
+        let current = check_owner()?;
         let root = crate::Session::read(&current)?
             .map(|session| session.root().to_path_buf())
             .unwrap_or_else(|| current.stage_dir());
         let path = root.join("session.lock");
+        let create = access != DirectoryAccess::Preview;
         let mut file = OpenOptions::new()
             .read(true)
-            .write(!observe)
-            .create(!observe)
+            .write(create)
+            .create(create)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -212,16 +240,8 @@ impl SessionDirectoryLock {
                 owner.pid
             );
         }
-        let latest = ExecutionRecord::read(&record.stage_dir())?;
-        super::session_service::check_selected_record(record, &latest)?;
-        anyhow::ensure!(
-            !latest
-                .live_control
-                .as_ref()
-                .is_some_and(|endpoint| endpoint.is_available()),
-            "Session owner still holds stage"
-        );
-        if !observe {
+        check_owner()?;
+        if access == DirectoryAccess::Mutation {
             file.rewind()?;
             file.set_len(0)?;
             file.write_all(&serde_json::to_vec(&SessionLockOwner {
@@ -233,7 +253,7 @@ impl SessionDirectoryLock {
         }
         Ok(Self {
             file,
-            clear_owner: !observe,
+            clear_owner: access == DirectoryAccess::Mutation,
         })
     }
 }
@@ -249,13 +269,18 @@ impl Drop for SessionDirectoryLock {
 impl ExecutionRecord {
     pub(super) fn validate_schema(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            matches!(
-                (self.schema_version, self.completion_protocol),
-                (1, None) | (3, Some(super::completion::VERSION))
-            ),
-            "unsupported Run record schema {} / completion protocol {:?}",
+            self.schema_version == EXECUTION_RECORD_SCHEMA_VERSION
+                && self.completion_protocol == super::completion::VERSION,
+            "unsupported execution record schema {} / completion protocol {}; expected {EXECUTION_RECORD_SCHEMA_VERSION}/{}",
             self.schema_version,
-            self.completion_protocol
+            self.completion_protocol,
+            super::completion::VERSION
+        );
+        anyhow::ensure!(
+            self.execution_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty()),
+            "missing Execution identity"
         );
         Ok(())
     }
@@ -273,24 +298,26 @@ impl ExecutionRecord {
     /// Read the authoritative record only after obtaining mutation ownership.
     /// A selector's earlier snapshot is not safe input to apply/drop/recovery.
     pub fn lock_current(&self) -> anyhow::Result<(Self, StageLease)> {
-        self.lock_current_mode(false)
+        let (record, lease, _) = self.lock_with_evidence(false)?;
+        Ok((record, lease))
     }
     /// Observe the current Execution under its existing exclusive lease, without
     /// creating directories or lease files. Completion validation remains mandatory.
     pub fn observe_current(&self) -> anyhow::Result<(Self, StageLease)> {
-        self.lock_current_mode(true)
+        let (record, lease, _) = self.lock_with_evidence(true)?;
+        Ok((record, lease))
     }
-    fn lock_current_mode(&self, observe: bool) -> anyhow::Result<(Self, StageLease)> {
+    pub(super) fn lock_with_evidence(
+        &self,
+        observe: bool,
+    ) -> anyhow::Result<(Self, StageLease, Observation)> {
         let stage = self.stage_dir();
         let lease = if observe {
             StageLease::observe_existing(&stage)?
         } else {
             StageLease::acquire(&stage)?
         };
-        let current = Self::read_with_lease(&stage, true)?;
-        // Our own exclusive lease makes is_live true. It must not suppress the
-        // completion gate for a stopped Execution about to be reviewed or mutated.
-        // The owned-lease read validates completion once, not a second time here.
+        let (mut current, _) = Self::read_metadata(&stage)?;
         anyhow::ensure!(
             current.session_id == self.session_id,
             "Run identity changed while acquiring its lease"
@@ -299,7 +326,10 @@ impl ExecutionRecord {
             current.stage_dir() == stage,
             "Run backing changed while acquiring its lease"
         );
-        Ok((current, lease))
+        // Our own lease is not evidence of liveness. Always check the current files.
+        let observation = Completion::observe_record(&mut current)?;
+        current.reconcile_overlay()?;
+        Ok((current, lease, observation))
     }
     pub fn stage_dir(&self) -> PathBuf {
         self.overlay
@@ -458,10 +488,30 @@ impl ExecutionRecord {
     }
 
     pub fn read(stage: &Path) -> anyhow::Result<Self> {
-        Self::read_with_lease(stage, false)
+        let (mut record, active_stage) = Self::read_metadata(stage)?;
+        if record.state.is_stopped() || !is_live(&active_stage)? {
+            Completion::observe_record(&mut record)?;
+        }
+        record.reconcile_overlay()?;
+        Ok(record)
     }
 
-    fn read_with_lease(stage: &Path, owns_execution_lease: bool) -> anyhow::Result<Self> {
+    /// Recheck a pinned query's routing fields without claiming an offline result.
+    /// Live queries may not take the lease, so a terminal publication in progress
+    /// still needs the normal receipt check here.
+    pub(super) fn read_query_target(stage: &Path) -> anyhow::Result<Self> {
+        let (mut record, active_stage) = Self::read_metadata(stage)?;
+        if !is_live(&active_stage)? {
+            super::execution::project_record(&mut record, None)?;
+        } else if record.state.is_stopped() {
+            Completion::observe_record(&mut record)?;
+        }
+        record.reconcile_overlay()?;
+        Ok(record)
+    }
+
+    /// Raw terminal fields are not evidence. Only for routing and lease acquisition.
+    fn read_metadata(stage: &Path) -> anyhow::Result<(Self, PathBuf)> {
         // A Session's original stage remains a stable selector across Executions.
         // The active Execution owns its own run.json, Bundle and storage lease.
         let active = crate::Session::read_stage(stage)?;
@@ -478,7 +528,7 @@ impl ExecutionRecord {
             }
         });
         let path = stage.join(EXECUTION_RECORD_FILENAME);
-        let mut record: Self = serde_json::from_slice(&fs::read(&path)?)?;
+        let record: Self = serde_json::from_slice(&super::completion::read_file(&path)?)?;
         record.validate_schema()?;
         if let Some(session) = &active {
             anyhow::ensure!(
@@ -486,14 +536,11 @@ impl ExecutionRecord {
                 "execution Session record owner mismatch"
             );
         }
-        // A writer may have published the terminal projection immediately before
-        // committing its receipt. A live lease is not proof of that completion.
-        if record.completion_protocol.is_some()
-            && (owns_execution_lease || record.state.is_stopped() || !is_live(stage)?)
-        {
-            super::completion::Completion::observe_record(&mut record)?;
-        }
-        if let Some(overlay) = record.overlay.as_mut()
+        Ok((record, stage.to_owned()))
+    }
+
+    fn reconcile_overlay(&mut self) -> anyhow::Result<()> {
+        if let Some(overlay) = self.overlay.as_mut()
             && pvisor_overlay_core::apply::reconcile_terminal_overlay(overlay)?
         {
             // Applied is published before ledger commit. Preserve its original
@@ -504,11 +551,11 @@ impl ExecutionRecord {
                     .checked_add(1)
                     .context("workspace generation exhausted")?;
             }
-            if let Some(lower) = record.overlay_lowers.last_mut() {
+            if let Some(lower) = self.overlay_lowers.last_mut() {
                 *lower = overlay.target.clone();
             }
         }
-        Ok(record)
+        Ok(())
     }
 
     pub fn remove_index(&self) -> anyhow::Result<()> {
@@ -645,6 +692,13 @@ fn control_request(
     if let Some(owner) = super::instance_control::local_owner(&record) {
         return Ok(owner.workspace(command)?);
     }
+    remote_control_request(&record, command)
+}
+
+fn remote_control_request(
+    record: &ExecutionRecord,
+    command: super::host_transport::InstanceCommand,
+) -> anyhow::Result<serde_json::Value> {
     let endpoint = record
         .live_control
         .as_ref()
@@ -668,8 +722,12 @@ pub fn control_ping(stage: &Path) -> bool {
 }
 
 pub fn control_mount_inspect(stage: &Path) -> anyhow::Result<(String, PathBuf)> {
-    let value = control_request(
-        stage,
+    let record = ExecutionRecord::read(stage)?;
+    if let Some(owner) = super::instance_control::local_owner(&record) {
+        return Ok(owner.mount_inspect(None)?);
+    }
+    let value = remote_control_request(
+        &record,
         super::host_transport::InstanceCommand::Inspect { checkpoint: None },
     )?;
     Ok((
@@ -683,8 +741,12 @@ pub fn control_mount_inspect(stage: &Path) -> anyhow::Result<(String, PathBuf)> 
 
 #[cfg(test)]
 fn control_overlay_status(stage: &Path) -> anyhow::Result<ControlOverlayStatus> {
-    Ok(serde_json::from_value(control_request(
-        stage,
+    let record = ExecutionRecord::read(stage)?;
+    if let Some(owner) = super::instance_control::local_owner(&record) {
+        return owner.overlay_status();
+    }
+    Ok(serde_json::from_value(remote_control_request(
+        &record,
         super::host_transport::InstanceCommand::OverlayStatus {},
     )?)?)
 }
@@ -750,7 +812,7 @@ impl std::error::Error for SessionLookupError {
 ///
 /// Searches the selected storage and both default roots (including storage
 /// indexes beneath those roots). `Ok(None)` alone establishes absence and
-/// permits a caller to try another namespace. All discoverable records must be
+/// permits a caller to try another namespace. All candidate identities must be
 /// readable; index and record owners must agree. Multiple canonical stages for
 /// one ID are errors, even if selected storage contains a matching index.
 /// This read-only lookup neither locks nor reserves the result against changes.
@@ -786,7 +848,7 @@ fn discovery_present(path: &Path) -> anyhow::Result<bool> {
     }
 }
 
-fn indexed_session(storage: &Path, id: &str) -> anyhow::Result<Option<ExecutionRecord>> {
+fn indexed_stage(storage: &Path, id: &str) -> anyhow::Result<Option<PathBuf>> {
     let path = session_index_path(storage, id);
     if !discovery_present(&path)? {
         return Ok(None);
@@ -794,9 +856,7 @@ fn indexed_session(storage: &Path, id: &str) -> anyhow::Result<Option<ExecutionR
     let index: SessionIndex = serde_json::from_slice(&fs::read(&path)?)
         .with_context(|| format!("read Session index {}", path.display()))?;
     anyhow::ensure!(index.session_id == id, "Session index owner mismatch");
-    let record = ExecutionRecord::read(&index.stage_dir)?;
-    anyhow::ensure!(record.session_id == id, "Session record owner mismatch");
-    Ok(Some(record))
+    Ok(Some(index.stage_dir))
 }
 
 fn lookup_run_id_in(
@@ -822,19 +882,34 @@ fn lookup_run_id_in(
             }
         }
     }
-    let mut matches = std::collections::BTreeMap::new();
+    // Multiple indexes and the Run directory can name the same stage. Check
+    // every index owner, then validate each distinct path's evidence once.
+    let mut candidates = std::collections::BTreeSet::new();
     for store in stores {
         let metadata = store.join(EXECUTION_RECORD_FILENAME);
         if discovery_present(&metadata)? {
-            let record = ExecutionRecord::read(&store)
-                .with_context(|| format!("read Session {}", store.display()))?;
-            if record.session_id == id {
-                matches.insert(record.stage_dir().canonicalize()?, record);
+            // Discovery needs the ID, not the completion evidence of every
+            // unrelated workload. A missing or ambiguous ID is still an error.
+            #[derive(Deserialize)]
+            struct Identity {
+                run_id: String,
+            }
+            let identity: Identity =
+                serde_json::from_slice(&super::completion::read_file(&metadata)?)
+                    .with_context(|| format!("read Session identity {}", store.display()))?;
+            anyhow::ensure!(!identity.run_id.trim().is_empty(), "empty Session identity");
+            if identity.run_id == id {
+                candidates.insert(store.clone());
             }
         }
-        if let Some(record) = indexed_session(&store, id)? {
-            matches.insert(record.stage_dir().canonicalize()?, record);
-        }
+        candidates.extend(indexed_stage(&store, id)?);
+    }
+    let mut matches = std::collections::BTreeMap::new();
+    for stage in candidates {
+        let record = ExecutionRecord::read(&stage)
+            .with_context(|| format!("read Session {}", stage.display()))?;
+        anyhow::ensure!(record.session_id == id, "Session record owner mismatch");
+        matches.insert(record.stage_dir().canonicalize()?, record);
     }
     anyhow::ensure!(
         matches.len() <= 1,
@@ -955,15 +1030,22 @@ fn latest_workspace_run(
 }
 
 fn resolve_path(path: &Path) -> anyhow::Result<ExecutionRecord> {
-    let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // Preserve the recorded spelling of an explicit stage. A rebound workspace
+    // must be rejected by the project scope check, not retarget the Session.
+    let absolute = if path.is_absolute() && path.join(EXECUTION_RECORD_FILENAME).is_file() {
+        path.to_owned()
+    } else {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    };
     if absolute.join(".pvisor/runs").is_dir() {
         // A damaged stage must never fall through to another registered Session.
-        let selected = if discovery_present(&absolute.join(EXECUTION_RECORD_FILENAME))? {
-            ExecutionRecord::read(&absolute).ok()
-        } else {
-            all_executions(&absolute)?.into_iter().next()
-        };
-        return selected
+        if discovery_present(&absolute.join(EXECUTION_RECORD_FILENAME))? {
+            return ExecutionRecord::read(&absolute)
+                .with_context(|| format!("read Session {}", absolute.display()));
+        }
+        return all_executions(&absolute)?
+            .into_iter()
+            .next()
             .with_context(|| format!("no pVisor Runs found under {}", absolute.display()));
     }
     let mut candidates = Vec::new();
@@ -1090,61 +1172,24 @@ fn read_run_index(storage: &Path, strict: bool) -> anyhow::Result<Vec<ExecutionR
 mod tests {
     use super::*;
     use crate::host_transport::allocate_host_directory;
-    use crate::runtime::OverlayUpper;
 
     fn record(storage: &Path, stage: &Path, upper: &Path) -> ExecutionRecord {
-        ExecutionRecord {
-            execution_id: None,
-            schema_version: 1,
-            completion_protocol: None,
-            live_control: None,
-            session_id: "run-test".into(),
-            parent_session_id: None,
-            task_id: None,
-            owner_session_id: "session-test".into(),
-            agent: "test".into(),
-            pid: 1,
-            command: vec!["true".into()],
-            executor: None,
-            executor_plan: None,
-            state: ExecutionRecordState::Completed,
-            started_at_unix_ms: 1,
-            finished_at_unix_ms: Some(2),
-            storage: storage.to_path_buf(),
-            workspace: None,
-            project_apply_scope: None,
-            overlaynet_listen: None,
-            network_interception: None,
-            network_interception_metrics: None,
-            filesystem_observation: None,
-            gateway_listen: None,
-            network: serde_json::json!({"mode": "ambient"}),
-            network_policy: None,
-            environment: Default::default(),
-            resource_limits: Default::default(),
-            overlay: Some(OverlayRecord {
-                id: "session-test".into(),
-                generation: 0,
-                target: storage.join("target"),
-                baseline_lower: None,
-                upper: OverlayUpper {
-                    upper_dir: upper.to_path_buf(),
-                    work_dir: stage.join("work"),
-                },
-                merged_dir: stage.join("merged"),
-                stage_dir: stage.to_path_buf(),
-                excluded_paths: Vec::new(),
-                access_policy: Default::default(),
-                auto_apply: false,
-                auto_discard: false,
-                protect_target: false,
-                state: super::super::overlay::OverlayState::Staged,
-            }),
-            overlay_lowers: vec![storage.join("target")],
-            lineage: None,
-            orchestration: Default::default(),
-            operation: None,
-        }
+        let target = storage.join("target");
+        let mut record =
+            crate::execution_fixture::record(stage, "run-test", "execution-test", Some(&target));
+        record.owner_session_id = "session-test".into();
+        record.pid = 1;
+        record.command = vec!["true".into()];
+        record.started_at_unix_ms = 1;
+        record.finished_at_unix_ms = Some(2);
+        record.storage = storage.to_owned();
+        record.workspace = None;
+        record.overlay_lowers = vec![target];
+        let overlay = record.overlay.as_mut().unwrap();
+        overlay.id.clone_from(&record.owner_session_id);
+        overlay.generation = 0;
+        overlay.upper.upper_dir = upper.to_owned();
+        record
     }
 
     #[test]
@@ -1251,6 +1296,7 @@ mod tests {
         fs::create_dir_all(stage.join("upper")).unwrap();
         fs::create_dir_all(temp.path().join("target")).unwrap();
         let private = allocate_host_directory("stale-control-").unwrap();
+        let _lease = StageLease::acquire_new(&stage).unwrap();
         let path = private.path().join("control.sock");
         let listener = super::super::host_transport::bind_instance_socket(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1297,6 +1343,7 @@ mod tests {
         fs::create_dir_all(stage.join("upper")).unwrap();
         fs::create_dir_all(temp.path().join("target")).unwrap();
         let directory = allocate_host_directory("orphan-control-").unwrap();
+        let _lease = StageLease::acquire_new(&stage).unwrap();
         let path = directory.path().join("control.sock");
         let listener = super::super::host_transport::bind_instance_socket(&path).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1394,19 +1441,27 @@ mod tests {
     }
 
     #[test]
-    fn session_identity_formats_reject_previous_modern_records() {
+    fn execution_records_require_exact_versions_and_identity() {
         let temp = tempfile::tempdir().unwrap();
         let stage = temp.path().join("stage");
         let mut run = record(temp.path(), &stage, &stage.join("upper"));
         assert!(run.validate_schema().is_ok());
-        run.schema_version = 3;
-        run.completion_protocol = Some(super::super::completion::VERSION);
-        assert!(run.validate_schema().is_ok());
-        run.schema_version = 2;
-        assert!(run.validate_schema().is_err());
-        run.schema_version = 3;
-        run.completion_protocol = Some(1);
-        assert!(run.validate_schema().is_err());
+        let mut value = serde_json::to_value(&run).unwrap();
+        value.as_object_mut().unwrap().remove("completion_protocol");
+        assert!(serde_json::from_value::<ExecutionRecord>(value).is_err());
+        for version in [1, 2, EXECUTION_RECORD_SCHEMA_VERSION + 1] {
+            run.schema_version = version;
+            assert!(run.write().is_err());
+        }
+        run.schema_version = EXECUTION_RECORD_SCHEMA_VERSION;
+        for version in [1, super::super::completion::VERSION + 1] {
+            run.completion_protocol = version;
+            assert!(run.write().is_err());
+        }
+        run.completion_protocol = super::super::completion::VERSION;
+        run.execution_id = None;
+        assert!(run.write().is_err());
+        assert!(!stage.exists());
     }
 
     #[test]
@@ -1496,9 +1551,15 @@ mod tests {
         }
         assert_eq!(owner_before, snapshot(&path));
         assert_eq!(lease_before, snapshot(&lease_path));
+        {
+            let _query = SessionDirectoryLock::acquire_read(&run).unwrap();
+            assert!(SessionDirectoryLock::acquire(&run, "contender").is_err());
+        }
+        assert_eq!(owner_before, snapshot(&path));
         // Observation retains legacy owner validation, without clearing bad bytes.
         fs::write(&path, b"unknown-owner").unwrap();
         assert!(SessionDirectoryLock::observe_existing(&run).is_err());
+        assert!(SessionDirectoryLock::acquire_read(&run).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"unknown-owner");
         fs::remove_file(&lease_path).unwrap();
         std::os::unix::fs::symlink(&path, &lease_path).unwrap();
@@ -1549,7 +1610,8 @@ mod tests {
         ));
         let original = fs::metadata(&index).unwrap().ino();
         run.state = ExecutionRecordState::Failed;
-        run.write().unwrap();
+        fs::create_dir_all(stage.join("upper")).unwrap();
+        crate::execution_fixture::publish(&run, None);
         assert_eq!(fs::metadata(&index).unwrap().ino(), original);
         assert_eq!(
             ExecutionRecord::read(&stage).unwrap().state,
@@ -1730,7 +1792,8 @@ mod tests {
         current.write().unwrap();
         let selected = current.clone();
         current.state = ExecutionRecordState::Failed;
-        current.write().unwrap();
+        fs::create_dir_all(temp.path().join("upper")).unwrap();
+        crate::execution_fixture::publish(&current, None);
         let (locked, lease) = selected.lock_current().unwrap();
         assert_eq!(locked.state, ExecutionRecordState::Failed);
         assert!(selected.lock_current().is_err());
@@ -1800,6 +1863,38 @@ mod tests {
         assert!(lookup_run_id_in(id, &storage, &roots).is_err());
         fs::write(other.join(EXECUTION_RECORD_FILENAME), b"corrupt").unwrap();
         assert!(lookup_run_id_in(Path::new("absent"), &storage, &roots).is_err());
+    }
+
+    #[test]
+    fn exact_lookup_does_not_decode_other_sessions_or_accept_an_unsupported_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = temp.path().join("storage");
+        let root = temp.path().join("default");
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let stage = storage.join("stage");
+        record(&storage, &stage, &stage.join("upper"))
+            .write()
+            .unwrap();
+        let path = other.join(EXECUTION_RECORD_FILENAME);
+        let roots = [root];
+        for version in [1, EXECUTION_RECORD_SCHEMA_VERSION + 1] {
+            fs::write(
+                &path,
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version":version, "run_id":"other"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let selected = lookup_run_id_in(Path::new("run-test"), &storage, &roots)
+                .unwrap()
+                .unwrap();
+            assert_eq!(selected.stage_dir(), stage);
+            assert!(lookup_run_id_in(Path::new("other"), &storage, &roots).is_err());
+        }
+        fs::write(path, br#"{"run_id":"other","run_id":"run-test"}"#).unwrap();
+        assert!(lookup_run_id_in(Path::new("run-test"), &storage, &roots).is_err());
     }
 
     #[test]
@@ -1876,7 +1971,6 @@ mod tests {
         #[case] index_id: &str,
         #[case] record_id: &str,
         #[case] expected_error: Option<&str>,
-        #[values(1, 3)] schema: u32,
     ) -> anyhow::Result<()> {
         use crate::session_service::{ServiceContext, SessionSelection, SessionService};
 
@@ -1884,11 +1978,6 @@ mod tests {
             let stage = storage.join("stage");
             fs::create_dir_all(stage.join("upper"))?;
             let mut stored = record(&storage, &stage, &stage.join("upper"));
-            stored.schema_version = schema;
-            if schema == 3 {
-                stored.completion_protocol = Some(super::super::completion::VERSION);
-                stored.execution_id = Some("execution-test".into());
-            }
             stored.session_id = record_id.into();
             stored.write()?;
             let selection = SessionSelection {

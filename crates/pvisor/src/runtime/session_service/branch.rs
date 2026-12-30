@@ -3,7 +3,7 @@ use super::{ServiceContext, SessionService, StageAccess, lock_selected_session, 
 use crate::runtime::{ExecutionRecord, SessionLineage, checkpoint};
 use crate::{LogicalCheckpoint, OverlayFsSettings, SessionConfig};
 use anyhow::{Context, ensure};
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use std::path::{Path, PathBuf};
 
 /// A retained file branch. Source leases are released before launching a child.

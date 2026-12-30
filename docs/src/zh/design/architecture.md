@@ -2,9 +2,9 @@
 
 执行节点用 `pvisor run` 启动 OCI 镜像时，客户机内核执行工具，宿主提供镜像数据、内存和虚拟设备。不同容器可以复用只读内容，不必共用内核。使用暂存挂载后，还能单独决定哪些文件改动写回项目。
 
-运行时内部用 Session 管理执行状态，Operation 描述处理请求，Event 描述处理过程中发生的事实。原生宿主任务不需要客户机内核，也能使用同一套文件审查机制。
+运行时用 Session 管理执行状态，Operation 描述请求，Run Bundle 记录结果。原生宿主任务不需要客户机内核，也能使用同一套文件审查机制。
 
-这条主线分成两个职责：**core 提供定义，pvisor 提供实现。** 外部调用方提交执行请求，通过运行句柄控制一次执行，通过 Event 观察它的过程和结果。
+Core 定义合同。运行时负责准入，并提供查询状态、控制执行和等待完成的句柄。
 
 总体框图与一次任务的端到端走读见[设计与底层原理](index.md)。下列合同覆盖 crate 所有权、API 边界与宿主权限路径。
 
@@ -12,19 +12,18 @@
 
 | 所有者 | 职责 |
 | --- | --- |
-| `pvisor-core` | Operation、策略决定、Placement、Outcome、Event，以及跨组件交互契约；共享纯校验与策略求值 |
+| `pvisor-core` | Operation、策略决定、Placement、Outcome、校验、文件发布与轨迹格式 |
 | `pvisor` | 请求解析、能力准入、实际策略改写、放置选择、调度、执行和 Execution 生命周期 |
-| `pvisor-journal` | Event 提交、回执、去重、因果引用校验和恢复 |
 | `pvisor-overlay-core` | 文件授权接入、写时复制、preimage、review/apply/recovery/drop |
 | `pvisor-overlayfs` | 宿主 FUSE 挂载与文件操作接入 |
 | `pvisor-overlaynet` | 网络解析、代理转发和 VM 网络接入；落实 core 定义的策略 |
 | `pvisor-guest` | VM 内 PID 1 与命令启动契约 |
 | `pvisor-gateway` | 可选的模型协议路由、转换和调用观察 |
 | `pvisor daemon` | 单节点 sandbox API、持久归属、原生 VM supervisor 与 guest 协议适配 |
-| `pvisor-cli` | CLI、cache/replay 前端与 Host Session 应用适配；消费 runtime |
+| `pvisor-cli` | 主 CLI、缓存前端、Host Session 适配与伴随程序分派 |
 | `pvisor-shim` | containerd Runtime v2 shim（`io.containerd.pvisor.v2`）；OCI container 与可选 VM 两种执行层的生命周期、exec 与 FIFO/PTY IO |
 | `pvisor-vm` | VM、设备、冻结、snapshot 与 RAM 映射；统一 api、私有平台实现 |
-| `pvisor-replay` | Agent 轨迹回放机制；消费 Core/Journal 合同，前端位于 CLI |
+| `pvisor-replay` | 独立 CLI 与回放引擎；检查工具回执，通过同目录 `pvisor` 启动托管 Session |
 
 [Daemon](daemon/index.md) 的 VM-only `NativeRuntime` 在独立 supervisor 中通过 `PVisor::start_session` 启动执行，并复用进程内 `Execution` 控制同一 live Execution。它保留 ExecutionHandle，可跨 API 重启继续持有 VM；daemon 自行负责 SDK 鉴权、准入和确认清理。原生 Session 的 stage/apply、checkpoint/fork 和 Gateway 接口仍有独立归属，不因复用 runtime 自动暴露给 SDK。
 
@@ -66,7 +65,6 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 | --- | --- | --- |
 | `pvisor-vm` | `pvisor_vm::api`；`VmBuilder`、`VmmHandle` 通过 trait 使用 | backend、VMM、设备、RAM 和平台分派私有 |
 | `pvisor-overlayfs` | `pvisor_overlayfs::api`；配置、mount、session 与 metrics 契约 | `fs`、`mount`、`observation` 私有；不拥有 apply 或 Session 生命周期 |
-| `pvisor-journal` | `pvisor_journal::api`；`JournalStore`、`TraceProducer`、`DurableFiles` | `journal`、`trace`、`persistence` 私有；Event/Receipt 由 Core 定义 |
 | `pvisor-guest` | `pvisor_guest::api`；纯校验、帧读写、信号解析和退出编码 | 命令构造与 Linux supervisor 私有；消息解码不授予权限 |
 | `pvisor-core` | 领域模块与根级 re-export | 共享身份、协议、纯校验与策略定义；不拥有执行资源 |
 | `pvisor-overlay-core` | 公开模块与根级接口 | 文件语义与双入口文件服务 |
@@ -177,9 +175,9 @@ owner 子进程；owner 负责取消、断线和后代清理。Linux 使用 subr
 
 进程和 VM 执行器清理受管理的进程组，容器使用运行时的终止接口。进程组之外的后代和平台差异见[隔离设计](isolation.md)。
 
-## Event 是观察接口
+## 观察执行
 
-外部观察的是 Event，不需要依赖 Session 的内部字段。事件链、身份、因果引用与记录边界见 [Operation 与 Event](operations-events.md)。
+使用 `Execution::subscribe()` 订阅实时状态，使用 `ExecutionHandle::wait()` 等待完成。参见[操作与结果](operations-events.md)。
 
 ## 策略、控制与证据
 
@@ -194,9 +192,9 @@ core 共享文件／网络策略求值。user、workspace、session 和执行器
 | `run.json` | 这项 Session 的身份、状态、执行器及本地资源是什么？ |
 | `completion.json` | 当前 Execution 的哪个结果与哪一份 Bundle 字节已经绑定提交？ |
 | Run Bundle | 结果、控制观察、产物及文件／网络摘要是什么？ |
-| Event Journal／Trace | 已发布了哪些事实，它们如何关联？ |
+| Gateway 轨迹 | 哪些模型请求和响应经过了 Gateway？ |
 | Overlay diff／preimage | 哪些文件仍待审查，应用时应检查什么原始状态？ |
 
-持久 Execution 的完成回执绑定结果与 Bundle，Execution 和 Session 记录 保存状态投影，Event 提供事实观察。提交顺序与缺失回执时的核对见[Execution 完成协议](execution-model.md#execution-completion)。Event 可以重建已观察到的操作过程；恢复外部状态还需要对应的输入与执行机制。Agent 原生轨迹 replay 的恢复范围由 [Replay 设计](replay.md)维护。
+持久 Execution 的完成回执绑定结果与 Bundle。提交顺序与缺失回执时的核对见[Execution 完成协议](execution-model.md#execution-completion)。Agent 原生轨迹的恢复范围见 [Replay 设计](replay.md)。
 
 暂存文件先审查再应用。OverlayCore 负责目标校验、持久化应用意图、更新及恢复；一个批次不是原子文件系统事务。`apply`、`drop` 与文件检查点的恢复范围及不能撤销的外部副作用见[能力与证据](../concepts/capabilities-and-evidence.md)，操作流程见[审查与应用](../guides/review-apply.md)。

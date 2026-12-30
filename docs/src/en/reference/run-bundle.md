@@ -80,7 +80,6 @@ Arguments, paths, stdout/stderr, and capture may contain secrets. Omitting envir
 | `run.output` | `ProcessOutput` | defaulted | Captured stdout/stderr and truncation flags; default empty |
 | `run.metrics` | `std::collections::BTreeMap<String, f64>` | defaulted | Named numeric execution metrics; default empty |
 | `run.result_artifacts` | `Vec<ArtifactRef>` | defaulted | Executor result references; default empty |
-| `run.event_stream_ref` | `Option<String>` | omitted when empty | Trace Event stream reference when supplied |
 
 | JSON path | Rust type | Presence | Meaning |
 | --- | --- | --- | --- |

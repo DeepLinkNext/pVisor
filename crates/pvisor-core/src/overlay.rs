@@ -1,7 +1,7 @@
 //! Shared Overlay review/apply records.
 //!
 //! Filesystem operations, journal storage, mount ownership, and request handling
-//! remain in the Overlay drivers and pVisor. Optional fields extend old records;
+//! remain in the Overlay drivers and pVisor.
 //! UTF-8 paths retain their JSON strings, other Unix paths use explicit bytes.
 
 use serde::{Deserialize, Serialize};
@@ -187,8 +187,24 @@ impl ApplySelection {
     }
 }
 
+/// Ordinary Overlay writeback, without a project boundary.
+pub const APPLY_LEDGER_SCHEMA_VERSION: u32 = 2;
+/// Project-scoped writeback; the ledger must also bind the project boundary.
+pub const PROJECT_APPLY_SCHEMA_VERSION: u32 = 3;
+
+fn apply_record_version<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u32, D::Error> {
+    let version = u32::deserialize(input)?;
+    match version {
+        APPLY_LEDGER_SCHEMA_VERSION | PROJECT_APPLY_SCHEMA_VERSION => Ok(version),
+        _ => Err(serde::de::Error::custom(format!(
+            "unsupported apply record schema {version}"
+        ))),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplyRecord {
+    #[serde(deserialize_with = "apply_record_version")]
     pub schema_version: u32,
     pub apply_id: String,
     pub created_at_unix_ms: u64,
@@ -205,9 +221,7 @@ pub struct ApplyRecord {
     /// first mutation when no earlier observation exists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preimages: Vec<PathPreimage>,
-    /// Old ledgers contain only successful records and therefore deserialize
-    /// as committed.
-    #[serde(default = "committed_apply_state")]
+    /// Required transaction phase. Absence cannot establish a committed write.
     pub state: ApplyRecordState,
     pub remaining_changes: usize,
 }
@@ -268,10 +282,6 @@ pub enum ApplyRecordState {
     Prepared,
     TargetApplied,
     Committed,
-}
-
-fn committed_apply_state() -> ApplyRecordState {
-    ApplyRecordState::Committed
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -3,7 +3,7 @@ use super::canonical_candidate;
 use anyhow::Context;
 use pvisor::session_service::paths::default_storage;
 use pvisor::{OverlayFsCommit, OverlayFsSettings, OverlayHint, SessionConfig, TaskExecutorKind};
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 

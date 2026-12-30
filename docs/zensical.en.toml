@@ -162,8 +162,8 @@ nav = [
       { "Replay design" = "design/replay.md" },
     ] },
     { "Records, versions and failure semantics" = [
-      { "Operation and Event" = "design/operations-events.md" },
-      { "Journal design" = "design/journal.md" },
+      { "Operations and outcomes" = "design/operations-events.md" },
+      { "Capture and replay files" = "design/journal.md" },
       { "Records and version matrix" = "design/records-and-versions.md" },
       { "Failure semantics and retries" = "design/failure-semantics.md" },
     ] },

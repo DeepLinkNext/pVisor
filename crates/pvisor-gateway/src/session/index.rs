@@ -1,6 +1,5 @@
 //! Session index on disk for `capture list` without replaying the full event log.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,7 +112,7 @@ pub struct SessionIndexHandle {
 }
 
 impl SessionIndexHandle {
-    pub fn rebuild_from_events(&self, records: &[pvisor_core::event::Record]) -> Result<()> {
+    pub fn rebuild_from_events(&self, records: &[pvisor_core::trace::Record]) -> Result<()> {
         self.inner
             .write()
             .map_err(|_| anyhow::anyhow!("session index lock poisoned"))?
@@ -125,7 +124,7 @@ impl SessionIndexHandle {
         }
         Ok(())
     }
-    pub fn observe_event(&self, event: &pvisor_core::event::Event) -> Result<()> {
+    pub fn observe_event(&self, event: &pvisor_core::trace::TraceEntry) -> Result<()> {
         if !crate::record::is_capture_event(event) {
             return Ok(());
         }
@@ -331,53 +330,6 @@ impl SessionIndexHandle {
             .map_err(|_| anyhow::anyhow!("session index lock poisoned"))?
             .clone())
     }
-}
-
-/// Scan session layout dirs and merge with index file.
-pub fn discover_sessions(storage: &Path) -> Result<Vec<SessionSummary>> {
-    let mut by_key: HashMap<(String, String), SessionSummary> = HashMap::new();
-    if let Ok(index) = SessionIndexStore::load(storage) {
-        for s in index.sessions {
-            by_key.insert((s.agent_id.clone(), s.session_id.clone()), s);
-        }
-    }
-    if storage.is_dir() {
-        for agent_entry in fs::read_dir(storage)? {
-            let agent_entry = agent_entry?;
-            if !agent_entry.file_type()?.is_dir() {
-                continue;
-            }
-            let name = agent_entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
-                continue;
-            }
-            for sess_entry in fs::read_dir(agent_entry.path())? {
-                let sess_entry = sess_entry?;
-                if !sess_entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let sid = sess_entry.file_name().to_string_lossy().to_string();
-                by_key
-                    .entry((name.clone(), sid.clone()))
-                    .or_insert_with(|| SessionSummary {
-                        agent_id: name.clone(),
-                        session_id: sid,
-                        provider: "unknown".into(),
-                        protocol: "unknown".into(),
-                        model: "unknown".into(),
-                        first_seen: Utc::now(),
-                        last_seen: Utc::now(),
-                        request_count: 0,
-                        usage: TokenUsage::default(),
-                        estimated_cost_usd: 0.0,
-                        active: false,
-                    });
-            }
-        }
-    }
-    let mut out: Vec<_> = by_key.into_values().collect();
-    out.sort_by_key(|b| std::cmp::Reverse(b.last_seen));
-    Ok(out)
 }
 
 #[cfg(test)]

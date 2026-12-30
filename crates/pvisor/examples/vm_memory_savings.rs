@@ -309,10 +309,8 @@ async fn run() -> anyhow::Result<()> {
     p.stderr = StdioMode::Capture;
     spec.metadata
         .insert("pvisor.workspace".into(), json!(workspace));
-    spec.metadata
-        .insert("pvisor.vm.overlay_target".into(), json!("/workspace"));
-    spec.metadata
-        .insert("pvisor.vm.guest_cwd".into(), json!("/workspace"));
+    spec.vm_inputs.overlay_target = Some("/workspace".into());
+    spec.vm_inputs.guest_cwd = Some("/workspace".into());
     phase(&root, &mut report, "before", start)?;
     let handle = runtime.start_session(spec).await?;
     let upper = stage.join("upper");

@@ -55,7 +55,7 @@ Codex marketplace 安装工作流 skill，原生 `codex mcp add` 用当前项目
 }
 ```
 
-该工具调用原生 `pvisor spawn`，使用操作员配置的运行环境、`--safe`、拒绝全部出站网络、捕获 stdio 和执行期限。源码版默认优先 VM，不会未经授权降级到 Host；运行示例前先完成下方环境配置。不加载个人 Agent 预设。期限为 1–600 秒，默认 120 秒。每次 spawn 创建独立任务，相关编辑/测试放在同一次调用中，或显式 fork 已停止且仍保留的候选；全新的兄弟 spawn 看不到未接收成果。
+本仓库的插件要求原生 CLI 支持 schema 1 的 `pvisor --session-contract` 和 `status --lifecycle`。普通任务使用 `pvisor run --session --safe`，镜像 VM 使用 `pvisor run --workspace-stage`。两条路径均拒绝网络访问、捕获 stdio 并设置执行期限。源码版默认优先 VM，不会未经授权降级到 Host；运行示例前先完成下方环境配置。期限为 1–600 秒，默认 120 秒。每次 spawn 创建独立任务，相关编辑/测试放在同一次调用中，或显式 fork 已停止且仍保留的候选；全新的兄弟 spawn 看不到未接收成果。
 
 保存返回的绝对 stage selector。插件工具 `pvisor_status`、`pvisor_review`、`pvisor_apply_preview` 与原生 CLI 使用同一个 selector，无需转换插件 ID。不要使用 `last`。失败、取消或未知完成状态仍可能留下候选文件，不自动重试或清理。
 
@@ -271,7 +271,7 @@ Pi 也提供命令；apply 要求交互确认，drop 不再询问：
 
 DSH 的 `pvisor_apply` 在展示原生预览后要求 Harness 的 `Allow once`，拒绝、取消或审批不可用时不写回。单次和批量 drop 不再请求审批，Pi 命令在没有交互 UI 时也可执行 drop；它们直接丢弃显式选择的候选，但仍保留项目归属、selector 和原生生命周期检查。不引入自动 drop。Codex MCP 不提供发布或丢弃工具，由用户在终端执行上面的原生命令。不改变宿主的其他权限设置，skill 不能限制已有宿主 Shell 权限的 Agent。
 
-插件预览前先调用原生 status 核对并恢复任务控制状态，再调用 `apply --dry-run`；不会直接创建内部锁文件，也不会接受项目文件。
+插件通过一次 `apply --dry-run --json --json-diff` 同时获取计划和选中范围的差异；预览期间不会直接创建内部锁文件，也不会接受项目文件。
 
 ### 理解 apply 摘要 {#apply-summary}
 
@@ -279,7 +279,7 @@ DSH 的 `pvisor_apply` 在展示原生预览后要求 Harness 的 `Allow once`�
 
 独立的预览结果仍保留项目/stage、请求路径、按类型列出的实际选中变更、必需依赖、剩余数量及所选范围的文本详情。未选中的 inventory 不会被显示为已获准的变更集合。被阻塞的预览列出候选 inventory 和 blocker，明确说明本次请求未写入项目文件，不发起审批。
 
-适配器分别读取原生 JSON 和所选范围的文本 dry run，收集文本后再核对计划。计划变化、响应损坏、来源/项目不匹配，以及详情收集失败或截断，都不会打开审批框。这只检查收集期间的展示一致性，不是事务，也不在用户决定期间保留写入权。执行时仍进行原生冲突检查。
+响应损坏或被截断、来源与项目不匹配、缺少选集审批 ID 时，均不会打开审批框。确认后，适配器将原始路径和 `approval_id` 交给 `apply --approved`，仅有清单 ID 不足以执行。预览不会预留文件，执行时原生运行时仍会重新检查变更与冲突。
 
 机器可读 JSON 保留在 `stdout`，人工展示使用 `summary`，另有独立的 `diff`、`preview_state` 和 `approval_ready` 字段。大量变更和节选会明确标注显示截断；缺少文本 diff 不代表内容未变化，预览也不会运行测试。
 

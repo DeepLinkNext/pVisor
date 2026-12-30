@@ -1,43 +1,46 @@
 //! Kill the owner before the receipt and at both terminal publication boundaries.
 
-use async_trait::async_trait;
 use pvisor::session_service::{ServiceContext, SessionSelection, SessionService, StatusRequest};
-use pvisor::{EventSink, ExecutionBundle, ExecutionRecordState, PVisor};
+use pvisor::{ExecutionBundle, ExecutionRecordState, PVisor};
 use pvisor_core::SessionSpec;
-use pvisor_core::event::{Event, Receipt};
-use pvisor_journal::api::{Journal, JournalStore};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 struct StopAtPublication {
     root: PathBuf,
-    journal: Journal,
     phase: String,
 }
 
-#[async_trait]
-impl EventSink for StopAtPublication {
-    async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-        if event.name() == self.phase {
+impl log::Log for StopAtPublication {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "pvisor::execution"
+    }
+    fn flush(&self) {}
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let name = record.args().to_string();
+        if name == self.phase {
             assert!(ExecutionBundle::path(&self.root.join("stage")).is_file());
             if self.phase == "network.observed" {
                 assert!(!self.root.join("stage/completion.json").exists());
             } else {
                 assert_eq!(
-                    ExecutionBundle::read(&self.root.join("stage"))?
+                    ExecutionBundle::read(&self.root.join("stage"))
+                        .unwrap()
                         .execution
                         .state,
                     pvisor_core::ExecutionState::Completed
                 );
             }
-            std::fs::write(self.root.join("prepared"), b"boundary reached")?;
-            std::future::pending::<()>().await;
+            std::fs::write(self.root.join("prepared"), b"boundary reached").unwrap();
+            std::thread::park_timeout(Duration::from_secs(15));
+            panic!("parent did not kill the blocked child");
         }
-        let receipt = JournalStore::append(&self.journal, event.clone())?;
         if matches!(
-            event.name(),
+            name.as_str(),
             "completed" | "execution.completed" | "execution.failed"
         ) {
             use std::io::Write;
@@ -45,12 +48,13 @@ impl EventSink for StopAtPublication {
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(self.root.join("notifications"))?,
+                    .open(self.root.join("notifications"))
+                    .unwrap(),
                 "{}",
-                event.name()
-            )?;
+                name
+            )
+            .unwrap();
         }
-        Ok(receipt)
     }
 }
 
@@ -60,6 +64,12 @@ fn completion_crash_child() {
         return;
     };
     let root = PathBuf::from(root);
+    log::set_logger(Box::leak(Box::new(StopAtPublication {
+        root: root.clone(),
+        phase: std::env::var("PVISOR_COMPLETION_CRASH_PHASE").unwrap(),
+    })))
+    .unwrap();
+    log::set_max_level(log::LevelFilter::Debug);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -75,11 +85,6 @@ fn completion_crash_child() {
                         ..Default::default()
                     },
                 ))
-                .event_sink(Arc::new(StopAtPublication {
-                    root: root.clone(),
-                    journal: Journal::memory(),
-                    phase: std::env::var("PVISOR_COMPLETION_CRASH_PHASE").unwrap(),
-                }))
                 .build();
             let handle = runtime
                 .start_session(SessionSpec::process(

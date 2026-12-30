@@ -1,5 +1,8 @@
 //! Real controlling-terminal regressions, not isatty-only socket/pipe tests.
 #![cfg(unix)]
+#[cfg(target_os = "linux")]
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
 use std::process::Command;
 
 const PTY: &str = r#"
@@ -174,15 +177,15 @@ fn inspect_reads_controlling_terminal_ctrl_c_and_restores_foreground() {
     let target = root.path().join("target");
     std::fs::create_dir_all(stage.join("upper")).unwrap();
     std::fs::create_dir(&target).unwrap();
-    let record: pvisor::ExecutionRecord = serde_json::from_value(serde_json::json!({
-        "schema_version":1,"run_id":"session-pty-inspect","session_id":"session-pty","agent":"sh",
-        "pid":0,"command":["/bin/sh"],"state":"completed","started_at_unix_ms":1,
-        "finished_at_unix_ms":2,"storage":stage,"network":{},"gateway_listen":null,
-        "overlay":{"id":"session-pty-inspect","generation":7,"target":target,
-            "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-            "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"staged"}
-    }))
-    .unwrap();
-    record.write().unwrap();
+    let mut record = execution_fixture::record(
+        &stage,
+        "session-pty-inspect",
+        "execution-pty",
+        Some(&target),
+    );
+    record.workspace = None;
+    record.agent = "sh".into();
+    record.command = vec!["/bin/sh".into()];
+    execution_fixture::publish(&record, None);
     run_pty(root.path(), "inspect");
 }

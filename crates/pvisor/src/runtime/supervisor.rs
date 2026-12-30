@@ -11,8 +11,6 @@ use crate::TrajectoryEventSink;
 use crate::{NetworkDriverConfig, OverlayNetMode};
 use pvisor_core::{ControlController, PolicyControlController};
 use pvisor_core::{ExecutionId, NetworkCapability, SessionSpec};
-#[cfg(feature = "gateway")]
-use pvisor_journal::api::JournalStore;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -112,7 +110,6 @@ pub struct RuntimeSupervisorBuilder {
     gateway: Option<GatewayDriverConfig>,
     storage: Option<PathBuf>,
     #[cfg(feature = "gateway")]
-    #[cfg(feature = "gateway")]
     sink: Option<Arc<dyn TrajectoryEventSink>>,
     overlay: OverlayHint,
     controller: Option<Arc<dyn ControlController>>,
@@ -129,79 +126,11 @@ impl std::fmt::Debug for RuntimeSupervisorBuilder {
     }
 }
 
-#[cfg(feature = "gateway")]
-struct SharedJournalObserver {
-    journal: crate::trace::Journal,
-    observer: Option<Arc<dyn TrajectoryEventSink>>,
-}
-/// Gateway lifecycle and capture must commit into the same Execution journal.
-/// A live-only observer must not cause a journal to survive across Runs.
-#[cfg(feature = "gateway")]
-pub(crate) fn execution_observer(
-    observer: Arc<dyn TrajectoryEventSink>,
-) -> Arc<dyn TrajectoryEventSink> {
-    if observer.journal().is_some() {
-        return observer;
-    }
-    Arc::new(SharedJournalObserver {
-        journal: crate::trace::Journal::memory(),
-        observer: Some(observer),
-    })
-}
-#[cfg(feature = "gateway")]
-struct LiveEventObserver {
-    sink: Arc<super::event::NoopEventSink>,
-    observer: Option<Arc<dyn TrajectoryEventSink>>,
-}
-#[cfg(feature = "gateway")]
-impl pvisor_gateway::sink::CaptureEventObserver for LiveEventObserver {
-    fn observe(&self, event: &pvisor_core::event::Event) -> anyhow::Result<()> {
-        self.sink.observe(event)?;
-        if let Some(observer) = &self.observer {
-            observer.observe(event)?;
-        }
-        Ok(())
-    }
-    fn journal(&self) -> Option<crate::trace::Journal> {
-        self.observer
-            .as_ref()
-            .and_then(|observer| observer.journal())
-    }
-}
-#[cfg(feature = "gateway")]
-impl pvisor_gateway::sink::CaptureEventObserver for SharedJournalObserver {
-    fn observe(&self, event: &pvisor_core::event::Event) -> anyhow::Result<()> {
-        match &self.observer {
-            Some(observer) => observer.observe(event),
-            None => Ok(()),
-        }
-    }
-    fn journal(&self) -> Option<crate::trace::Journal> {
-        Some(self.journal.clone())
-    }
-}
-
 impl RuntimeSupervisorBuilder {
     pub(crate) fn workspace_target(mut self, target: &std::path::Path) -> Self {
         if self.overlay.lower_dirs.is_empty() {
             self.overlay.lower_dirs.push(target.to_owned());
         }
-        self
-    }
-    #[cfg(feature = "gateway")]
-    pub(crate) fn live_events(mut self, sink: Arc<super::event::NoopEventSink>) -> Self {
-        self.sink = Some(Arc::new(LiveEventObserver {
-            sink,
-            observer: self.sink.take(),
-        }));
-        self
-    }
-    #[cfg(feature = "gateway")]
-    pub(crate) fn journal(mut self, journal: crate::trace::Journal) -> Self {
-        self.sink = Some(Arc::new(SharedJournalObserver {
-            journal,
-            observer: self.sink.take(),
-        }));
         self
     }
 
@@ -249,7 +178,6 @@ impl RuntimeSupervisorBuilder {
             bound_model_wait: None,
             storage: self.storage,
             #[cfg(feature = "gateway")]
-            #[cfg(feature = "gateway")]
             sink: self.sink,
             overlay: self.overlay,
             custom_controller: self.controller.is_some(),
@@ -270,7 +198,6 @@ pub struct RuntimeSupervisor {
     #[cfg(feature = "gateway")]
     bound_model_wait: Option<Arc<dyn pvisor_gateway::model_wait::ModelWaitLifecycle>>,
     storage: Option<PathBuf>,
-    #[cfg(feature = "gateway")]
     #[cfg(feature = "gateway")]
     sink: Option<Arc<dyn TrajectoryEventSink>>,
     overlay: OverlayHint,
@@ -672,37 +599,6 @@ mod tests {
     use super::*;
     #[cfg(feature = "gateway")]
     use pvisor_gateway::config::ProxyConfig;
-
-    #[cfg(feature = "gateway")]
-    #[test]
-    fn default_gateway_observations_reach_the_volatile_run_stream() {
-        use crate::EventSink;
-        use pvisor_journal::api::TraceProducer;
-        let sink = Arc::new(super::super::event::NoopEventSink::default());
-        let mut receiver = sink.subscribe().unwrap();
-        let builder = RuntimeSupervisorBuilder::default().live_events(Arc::clone(&sink));
-        let trace = crate::trace::Trace::new(crate::trace::Journal::memory(), "pvisor-gateway");
-        let event = trace.event(
-            vec!["capture".into()],
-            None,
-            None,
-            vec![],
-            pvisor_core::event::Fact::Observation {
-                domain: "llm".into(),
-                name: "request".into(),
-                version: 1,
-                payload: serde_json::Value::Null,
-            },
-        );
-        let observer = builder.sink.unwrap();
-        assert!(observer.journal().is_none());
-        let observer = execution_observer(observer);
-        let journal = observer.journal().unwrap();
-        JournalStore::append(&journal, event.clone()).unwrap();
-        observer.observe(&event).unwrap();
-        assert_eq!(receiver.try_recv().unwrap(), event);
-        assert_eq!(journal.records().unwrap().len(), 1);
-    }
 
     #[cfg(feature = "gateway")]
     fn test_proxy() -> ProxyConfig {

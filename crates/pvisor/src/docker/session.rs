@@ -332,6 +332,10 @@ mod tests {
         assert_eq!(saved.owner_epoch(), first.owner_epoch);
         assert_eq!(saved.profile().restart_count, 1);
         assert_eq!(store.completion(&first)?.unwrap().code, 7);
+        crate::util::write_private_json(
+            &results.join(format!("{}.json", next.id)),
+            &serde_json::json!({"generation":next.generation,"code":0}),
+        )?;
         assert!(store.completion(&next)?.is_none());
         finish_instance(&store, &mut next, 3, None)?;
         store.transition(&mut next, Transition::Backoff)?;

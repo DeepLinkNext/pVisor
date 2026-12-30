@@ -11,7 +11,7 @@ use pvisor_core::host_protocol::{
     SessionControlRequest,
 };
 use pvisor_core::operation::{ExecutionCheckpoint, OperationKind, SnapshotRamStorage, Value};
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -747,13 +747,13 @@ mod tests {
     }
 
     fn fixture(root: &Path) -> (ExecutionRecord, Session) {
-        let record: ExecutionRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":1,"run_id":"session","execution_id":"execution-original","session_id":"session",
-            "agent":"probe","pid":0,"command":["probe"],"state":"hibernated",
-            "started_at_unix_ms":1,"finished_at_unix_ms":2,"storage":root,
-            "network":{},"gateway_listen":null,"overlay":null
-        }))
-        .unwrap();
+        let mut record =
+            crate::execution_fixture::record(root, "session", "execution-original", None);
+        record.state = crate::ExecutionRecordState::Hibernated;
+        record.agent = "probe".into();
+        record.command = vec!["probe".into()];
+        record.started_at_unix_ms = 1;
+        record.finished_at_unix_ms = Some(2);
         record.write().unwrap();
         let mut config = SessionConfig::default();
         config.task.executor = TaskExecutorKind::Vm;
@@ -1054,8 +1054,11 @@ mod tests {
 
     fn remote_endpoint(
         record: &mut ExecutionRecord,
-    ) -> (tokio::net::UnixListener, tempfile::TempDir) {
+    ) -> (tokio::net::UnixListener, tempfile::TempDir, StageLease) {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let lease = StageLease::acquire(&record.stage_dir()).unwrap();
+        record.state = crate::ExecutionRecordState::Running;
+        record.finished_at_unix_ms = None;
         let directory =
             crate::runtime::host_transport::allocate_host_directory("capture-test-").unwrap();
         let path = directory.path().join("control.sock");
@@ -1076,6 +1079,7 @@ mod tests {
         (
             tokio::net::UnixListener::from_std(listener).unwrap(),
             directory,
+            lease,
         )
     }
 
@@ -1088,7 +1092,7 @@ mod tests {
         session = serde_json::from_value(stored).unwrap();
         session.write().unwrap();
         for variant in 0..4 {
-            let (listener, directory) = remote_endpoint(&mut record);
+            let (listener, directory, _lease) = remote_endpoint(&mut record);
             if variant == 3 {
                 record.live_control.as_mut().unwrap().pid = std::process::id();
                 record.write().unwrap();
@@ -1159,7 +1163,7 @@ mod tests {
         stored["state"] = serde_json::to_value(SessionState::Running).unwrap();
         session = serde_json::from_value(stored).unwrap();
         session.write().unwrap();
-        let (listener, _directory) = remote_endpoint(&mut record);
+        let (listener, _directory, _lease) = remote_endpoint(&mut record);
         let captured = checkpoint(temp.path());
         let expected = captured.snapshot_id.clone();
         let cancelled = Arc::new(AtomicBool::new(false));

@@ -209,19 +209,11 @@ Execution checkpoints restore only the captured machine and filesystem state; th
 
 Workspace checkpoints preserve file progress without continuing the execution position held in CPU and memory. See [State preservation and branch reuse](../concepts/resource-reuse.md) for when to use each kind, and [Trajectory replay](replay.md) for reusing model context and tool history.
 
-## 9. Execution events and durable records {#boundaries}
+## 9. Execution status and durable records {#boundaries}
 
-During task execution, components such as Runtime and Gateway produce events describing policy decisions, execution results and model interactions. An Event describes an observed fact. Journal stores events in commit order and returns a receipt identifying the event, its record position and durability. Successfully committing a record does not mean the task succeeded; a failure event can also be saved successfully.
+Use [live status](operations-events.md) during execution. The [completion receipt](execution-model.md#execution-completion) binds a retained result to its Bundle. [Capture and replay files](journal.md#format) serve model traffic inspection and replay admission independently.
 
-![Event validation, append, sync, receipt and recovery using a stable identity](assets/journal-commit.svg)
-
-A disk Journal validates an event, writes its record and completes local synchronization before returning a LocalSync receipt. Live notifications support timely display, while complete history is read from Journal. The event ID identifies the same event, position gives commit order within one Journal, and causal references describe known dependencies. Commit order is not necessarily the order in which events occurred. See [Operation and Event](operations-events.md) for event fields and [Journal design](journal.md#append) for appends and receipts.
-
-A record may have been written even if the caller did not receive its receipt. The caller therefore cannot assume it was not committed. After recovery, retrying the original event ID with identical content returns the original position if the record exists, or appends the event if it does not. Reusing an ID with different content is rejected. See [Journal recovery](journal.md#recovery) for handling unknown commit outcomes, handles and file recovery.
-
-A Journal receipt confirms an event's record position and durability; an Execution completion receipt binds the execution result to its Bundle. The Execution receipt does not form one transaction covering Journal, file acceptance records and external effects. A missing terminal event does not establish that the task never completed; consult the [Execution completion protocol](execution-model.md#execution-completion). Event deduplication covers record appends, not exactly-once execution of commands or remote requests. Recovery must reconcile records with actual effects; see [Failure semantics and retries](failure-semantics.md#reconciliation) and the [Records and version matrix](records-and-versions.md).
-
-Checkpoints preserve recoverable execution state, while Journal preserves observed execution events. Reading event history alone neither restores a VM nor repeats external operations.
+Missing diagnostics do not prove that a command had no effect. Before retrying, reconcile the [retained records](records-and-versions.md) and [external effects](failure-semantics.md#reconciliation).
 
 ## 10. Design tradeoffs and outcome evaluation {#principles}
 

@@ -1,11 +1,12 @@
 # pvisor-core
 
-Core definitions for pVisor operations and external interactions. pVisor owns scheduling and execution; observers receive Events describing what happened.
+Core definitions for pVisor operations and external interactions. pVisor owns scheduling and execution.
 
 | Module | Responsibility |
 | --- | --- |
 | `operation` | Operation input, policy decisions, ordered Placement, Outcome and observations |
-| `event` | Requested, Rewritten, Placed, Dispatched, Completed and domain observations |
+| `trace` | Unix JSONL framing for Gateway capture and Replay observations |
+| `persistence` | Unix atomic file replacement and directory sync |
 | `execution` | Execution input, identities, capability plans and results |
 | `policy`, `network` | Shared authorization definitions and pure evaluation |
 | `session` | Session identity, task admission, container transitions, process ordering and scoped policy |
@@ -13,9 +14,16 @@ Core definitions for pVisor operations and external interactions. pVisor owns sc
 | `overlay` | Review/apply records, preimages and local inspection messages |
 | `audit` | Approval request/decision contracts and injected approval channel |
 | `cpu`, `memory` | Native CPU QoS, usage and memory observation contracts; not scheduler reservations |
-| `node` | Immutable local image revision identity (`EnvironmentLayer`) |
 
-Operation version 2 defines `session.execute`, `session.pause`, `session.resume`, `session.offload`, `session.checkpoint` and `session.suspend`. Events preserve observed causality. Placement records execution decisions.
+Operation version 2 defines `session.execute`, `session.pause`, `session.resume`, `session.offload`, `session.checkpoint` and `session.suspend`. Placement records execution decisions.
+
+`ControlController::authorize` returns one `ControlDecision` per request.
+`ControlRequest::decide` rejects contradictory effects and reasons for another
+resource. A decision does not imply dispatch or completion.
+
+`TraceFile` validates `pvisor.trace/6` headers and line positions. It can
+truncate a bounded incomplete tail, never a corrupt complete line. It does
+not deduplicate submissions or keep a graph. Do not reuse v5 state.
 
 The runtime owns executors and lifecycle resources. Filesystem and
 network drivers own mounts and network resources. Embedding callers supply
@@ -68,8 +76,7 @@ runtime sandbox admission before execution. Network non-bypassability is checked
 separately through `PolicyMode::Enforce` and executor installation observations.
 
 Core defines native CPU QoS and telemetry through `cpu`, `memory` and execution
-contracts, not distributed scheduling or admission. `node::EnvironmentLayer`
-identifies local image revisions with `handle` / `manifest_digest`; node image/RAM
+contracts, not distributed scheduling or admission. Local image/RAM
 ownership and snapshot implementation belong to `pvisor`. The separate
 `pvisor daemon` owns node-local sandbox admission and lifecycle.
 
@@ -90,6 +97,9 @@ mise run test -- pvisor-core -- --test network_contracts -E 'test(addresses::)'
 ```
 
 [Operation and Event design](../../docs/src/zh/design/operations-events.md) · [System architecture](../../docs/src/zh/design/architecture.md)
+
+Cloning `NetworkPolicy` shares the immutable compiled rules. A one-time grant
+compiles an independent policy without changing other requests.
 
 `NetworkPolicy::allows_unrestricted_packets` is a conservative admission predicate
 for packet transports that cannot enforce proxy flow/port rules or bandwidth
@@ -120,6 +130,10 @@ enforces preflight before the injected controller; no decision is cached across
 requests or DNS addresses.
 
 ## Stage durability
+
+`overlay::ApplyRecord` requires an explicit transaction `state` and a supported
+schema: 2 for ordinary writeback or 3 for project-scoped writeback. A missing
+phase is invalid, not evidence that the batch committed.
 
 `overlay::StageDurability` defaults to `Checkpoint`; `Strict` additionally persists
 first-mutation observations. Explicit `Ephemeral` omits the automatic completion

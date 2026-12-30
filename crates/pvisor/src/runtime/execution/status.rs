@@ -30,8 +30,6 @@ pub enum StatusState {
     Failed,
     /// A validated completion reports cancellation.
     Cancelled,
-    /// A legacy durable record confirms explicit termination.
-    Terminated,
     /// No authoritative live or completed outcome is available.
     Unknown,
 }
@@ -49,7 +47,6 @@ impl StatusState {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
-            Self::Terminated => "terminated",
             Self::Unknown => "unknown",
         }
     }
@@ -59,7 +56,6 @@ impl StatusState {
             ExecutionRecordState::Completed => Self::Completed,
             ExecutionRecordState::Failed => Self::Failed,
             ExecutionRecordState::Cancelled => Self::Cancelled,
-            ExecutionRecordState::Terminated => Self::Terminated,
             ExecutionRecordState::Hibernated => Self::Hibernated,
         }
     }
@@ -146,7 +142,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn live_query_projects_pause_cancellation_and_cursor_from_one_snapshot() {
+    async fn live_query_projects_pause_cancellation_and_progress_from_one_snapshot() {
         let owner = execution();
         let mut response = response();
         response.project_live(owner.snapshot()).unwrap();
@@ -168,7 +164,7 @@ mod tests {
             .await
             .unwrap();
         let snapshot = owner.snapshot();
-        let position = snapshot.progress.applied.clone();
+        let progress = serde_json::to_value(&snapshot.progress).unwrap();
         response.project_live(snapshot).unwrap();
         assert_eq!(response.state, StatusState::Paused);
         assert_eq!(response.state.as_str(), "paused");
@@ -177,8 +173,8 @@ mod tests {
             ExecutionState::Suspended
         );
         assert_eq!(
-            response.execution_progress.as_ref().unwrap().applied,
-            position
+            serde_json::to_value(response.execution_progress.as_ref().unwrap()).unwrap(),
+            progress
         );
         assert_eq!(serde_json::to_value(&response).unwrap()["state"], "paused");
         owner.cancelling().await;

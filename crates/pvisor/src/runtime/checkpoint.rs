@@ -3,7 +3,7 @@
 use crate::runtime::{ExecutionRecord, OverlayState};
 use crate::unix_now_ms;
 use crate::util::write_private_json;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use pvisor_overlay_core::apply::ImmutableWorkspace;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -338,7 +338,7 @@ pub(crate) fn validate_checkpoint_id(id: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::runtime::session_service::{ServiceContext, SessionService};
-    use crate::runtime::{OverlayRecord, OverlayUpper, SessionLineage};
+    use crate::runtime::{OverlayUpper, SessionLineage};
     use std::os::unix::fs::MetadataExt;
 
     #[test]
@@ -511,61 +511,18 @@ mod tests {
         let upper = root.join("upper");
         fs::create_dir_all(&target).unwrap();
         fs::create_dir_all(&upper).unwrap();
-        ExecutionRecord {
-            execution_id: None,
-            schema_version: 1,
-            completion_protocol: None,
-            live_control: None,
-            session_id: "run-source".into(),
-            parent_session_id: None,
-            task_id: None,
-            owner_session_id: "run-source".into(),
-            agent: "codex".into(),
-            pid: 0,
-            command: vec!["codex".into()],
-            executor: None,
-            executor_plan: None,
-            state: crate::ExecutionRecordState::Completed,
-            started_at_unix_ms: 1,
-            finished_at_unix_ms: Some(2),
-            storage: root.to_path_buf(),
-            workspace: None,
-            project_apply_scope: None,
-            overlaynet_listen: None,
-            network_interception: None,
-            network_interception_metrics: None,
-            filesystem_observation: None,
-            gateway_listen: None,
-            network: serde_json::json!({"mode": "ambient"}),
-            network_policy: None,
-            environment: Default::default(),
-            resource_limits: Default::default(),
-            overlay: Some(OverlayRecord {
-                id: "run-source".into(),
-                generation: 0,
-                target: target.clone(),
-                baseline_lower: None,
-                upper: OverlayUpper {
-                    upper_dir: upper,
-                    work_dir: root.join("work"),
-                },
-                merged_dir: root.join("merged"),
-                stage_dir: root.to_path_buf(),
-                excluded_paths: Vec::new(),
-                access_policy: Default::default(),
-                auto_apply: false,
-                auto_discard: false,
-                protect_target: false,
-                state: OverlayState::Staged,
-            }),
-            overlay_lowers: vec![target],
-            lineage: Some(SessionLineage {
-                parent_session_id: "parent".into(),
-                checkpoint_id: "parent-cp".into(),
-            }),
-            orchestration: Default::default(),
-            operation: None,
-        }
+        let mut record =
+            crate::execution_fixture::record(root, "run-source", "execution-source", Some(&target));
+        record.agent = "codex".into();
+        record.command = vec!["codex".into()];
+        record.workspace = None;
+        record.overlay.as_mut().unwrap().generation = 0;
+        record.overlay_lowers = vec![target];
+        record.lineage = Some(SessionLineage {
+            parent_session_id: "parent".into(),
+            checkpoint_id: "parent-cp".into(),
+        });
+        record
     }
 
     #[test]
@@ -581,7 +538,7 @@ mod tests {
         std::os::unix::fs::symlink("one", upper.join("link")).unwrap();
         pvisor_overlay_core::stage::seal(upper, &temp.path().join("preimages")).unwrap();
 
-        record.write().unwrap();
+        crate::execution_fixture::publish(&record, None);
         let checkpoint = create_logical_checkpoint(&record, Some("before-refactor")).unwrap();
         assert!(checkpoint.protect_target);
         assert_eq!(checkpoint.access_policy.deny(), ["**/.ssh"]);
@@ -628,7 +585,7 @@ mod tests {
         } else {
             current.overlay.as_mut().unwrap().generation += 1;
         }
-        current.write().unwrap();
+        crate::execution_fixture::publish(&current, None);
         for result in [
             SessionService::create_selected_workspace_checkpoint(
                 &ServiceContext::default(),
@@ -677,7 +634,7 @@ mod tests {
     fn branch_pin_survives_reopen_and_prevents_deletion() {
         let temp = tempfile::tempdir().unwrap();
         let record = stopped_record(temp.path());
-        record.write().unwrap();
+        crate::execution_fixture::publish(&record, None);
         fs::write(
             record.overlay.as_ref().unwrap().upper.path().join("file"),
             b"original",
@@ -721,7 +678,7 @@ mod tests {
     fn committed_corruption_and_ambiguous_prefix_are_not_hidden() {
         let temp = tempfile::tempdir().unwrap();
         let record = stopped_record(temp.path());
-        record.write().unwrap();
+        crate::execution_fixture::publish(&record, None);
         create_logical_checkpoint(&record, Some("checkpoint-abcdef1")).unwrap();
         create_logical_checkpoint(&record, Some("checkpoint-abcdef2")).unwrap();
         assert!(
@@ -759,7 +716,7 @@ mod tests {
     fn workspace_manifests_require_current_schema_and_explicit_fields() {
         let temp = tempfile::tempdir().unwrap();
         let record = stopped_record(temp.path());
-        record.write().unwrap();
+        crate::execution_fixture::publish(&record, None);
         let cp = create_logical_checkpoint(&record, None).unwrap();
         for field in [
             "kind",
@@ -806,7 +763,7 @@ mod tests {
         drop(core);
         pvisor_overlay_core::stage::seal(overlay.upper.path(), &temp.path().join("preimages"))
             .unwrap();
-        parent.write().unwrap();
+        crate::execution_fixture::publish(&parent, None);
         let checkpoint = create_logical_checkpoint(&parent, Some("read-baseline")).unwrap();
         fs::write(target.join("value"), b"host edit").unwrap();
         let stage = temp.path().join("child");
@@ -877,7 +834,7 @@ mod tests {
         pvisor_overlay_core::stage::seal(overlay.upper.path(), &journal).unwrap();
         let original = overlay_changes(overlay, &lower).unwrap();
         assert_eq!(original.len(), 2);
-        parent.write().unwrap();
+        crate::execution_fixture::publish(&parent, None);
         let checkpoint = create_logical_checkpoint(&parent, Some("original")).unwrap();
         let result = apply_overlay_selected(
             parent.overlay.as_mut().unwrap(),
@@ -917,7 +874,7 @@ mod tests {
         fs::write(upper.join("value"), b"staged").unwrap();
         drop(core);
         pvisor_overlay_core::stage::seal(&upper, &temp.path().join("preimages")).unwrap();
-        parent.write().unwrap();
+        crate::execution_fixture::publish(&parent, None);
         let checkpoint = create_logical_checkpoint(&parent, Some("baseline")).unwrap();
         assert!(create_logical_checkpoint(&parent, Some("baseline")).is_err());
         fs::write(target.join("value"), b"external-edit").unwrap();

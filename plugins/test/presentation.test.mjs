@@ -5,20 +5,21 @@ import { registerDsh } from "../dsh.mjs";
 import registerPi from "../pi.mjs";
 
 const input = { selector: "/state/task/stage", paths: ["src/main.py"] };
+const diff = "--- src/main.py\n+++ src/main.py\n@@ -1 +1 @@\n-old\n+new\n";
 const base = {
   schema_version: 1, operation: "apply", mode: "preview", status: "ready",
+  approval_id: `selection-v1:${"a".repeat(64)}`, diff,
   source: { stage: input.selector, session_id: "session", execution_id: "execution", generation: 0 },
   scope: { kind: "project", target: "/project" },
   selected: [{ path: "src/main.py", kind: "modified", old_type: "file", new_type: "file", size_bytes: 14 }],
   required: [], blockers: [], candidates: [{ path: "scratch.txt", kind: "added" }],
   remaining: { in_scope: 1, outside_scope: 0 }, execution: null, plan: "native-plan-token",
 };
-const diff = "--- src/main.py\n+++ src/main.py\n@@ -1 +1 @@\n-old\n+new\n";
 function preview(plan = base, options = {}) {
   return presentApplyPreview({
     project: "/project", selector: input.selector, exit_code: 0, interrupted: false, signal: null,
     truncated: false, stderr: "", stdout: JSON.stringify(plan), ...options,
-  }, input, { diff });
+  }, input);
 }
 
 test("readable apply summary separates requested/selected/dependencies/remaining and selected diff", () => {
@@ -32,7 +33,7 @@ test("readable apply summary separates requested/selected/dependencies/remaining
   assert.ok(!shown.summary.includes("scratch.txt"), "Unselected inventory must not appear as approved changes");
   assert.ok(!shown.summary.includes("schema_version"));
   assert.ok(!shown.summary.includes("native-plan-token"));
-  assert.deepEqual(JSON.parse(shown.stdout), base, "Keep machine-readable JSON separate from the native diff");
+  assert.deepEqual(JSON.parse(shown.stdout), base, "Preserve the native combined preview");
   assert.equal(shown.diff, diff);
 });
 
@@ -56,6 +57,9 @@ test("malformed, foreign, interrupted or truncated previews cannot authorize app
     preview(base, { interrupted: true }),
     preview(base, { truncated: true }),
     ...[undefined, null, "", " ", "bad\0token", 1].map((plan) => preview({ ...base, plan })),
+    ...[undefined, null, "native-plan-token", `selection-v1:${"0".repeat(63)}`]
+      .map((approval_id) => preview({ ...base, approval_id })),
+    preview({ ...base, status: "preview" }),
     preview({ ...base, schema_version: 2 }),
     preview({ ...base, scope: { kind: "rootfs", target: "/" } }),
     preview({ ...base, source: { ...base.source, stage: "/foreign/stage" } }),
@@ -68,9 +72,7 @@ test("malformed, foreign, interrupted or truncated previews cannot authorize app
 
 test("summary bounds long inventories and diffs without hiding that display is incomplete", () => {
   const selected = Array.from({ length: 100 }, (_, i) => ({ path: `file-${i}`, kind: "added" }));
-  const shown = presentApplyPreview({
-    project: "/project", exit_code: 0, stdout: JSON.stringify({ ...base, selected }),
-  }, input, { diff: "+line\n".repeat(10_000) });
+  const shown = preview({ ...base, selected, diff: "+line\n".repeat(10_000) });
   assert.match(shown.summary, /80 more changes/);
   assert.match(shown.summary, /\[truncated\]/);
   assert.ok(Buffer.byteLength(shown.summary) < 25 * 1024);
@@ -78,7 +80,7 @@ test("summary bounds long inventories and diffs without hiding that display is i
 });
 
 test("empty plans are informational no-ops, not approval requests", () => {
-  const shown = preview({ ...base, selected: [], candidates: [] });
+  const shown = preview({ ...base, selected: [], candidates: [], approval_id: null, diff: "" });
   assert.equal(shown.approval_ready, false);
   assert.equal(shown.preview_state, "no_changes");
   assert.match(shown.summary, /nothing to apply/);

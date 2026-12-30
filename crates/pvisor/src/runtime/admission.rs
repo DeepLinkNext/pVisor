@@ -3,9 +3,6 @@
 //! Embedded callers configure a [`PVisor`] and invoke [`PVisor::start_session`]. CLI Session
 //! execution enters directly through a per-Session owner.
 
-#[cfg(test)]
-use pvisor_journal::api::JournalStore;
-
 #[cfg(feature = "gateway")]
 use crate::GatewayDriverConfig;
 #[cfg(feature = "gateway")]
@@ -13,22 +10,17 @@ use crate::TrajectoryEventSink;
 use crate::config::{NetworkDriverConfig, PVisorConfig};
 use crate::executor::Executor;
 use crate::executor::process::ProcessExecutor;
-use crate::runtime::event::{EventSink, ExecutionEventPublisher, NoopEventSink};
 use crate::runtime::{
     ImplantPlan, OverlayHint, RuntimeCapabilities, RuntimeSupervisor, RuntimeSupervisorBuilder,
 };
 
 use pvisor_core::ControlController;
-use pvisor_core::event::Event;
-#[cfg(test)]
-use pvisor_core::event::Receipt;
 use pvisor_core::{
     CapabilityDimension, CapabilityEnforcementPlan, EnforcementPlanLevel, ExecutionId,
     ExecutionResult, ExecutorPlan, Invocation, IsolationKind, NetworkCapability, PolicyMode,
     RUNTIME_SCHEMA_VERSION, SessionSpec,
 };
 use std::sync::Arc;
-use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
 #[derive(Debug, thiserror::Error)]
@@ -44,34 +36,8 @@ pub enum PVisorError {
         executor: String,
         dimensions: String,
     },
-    #[error("event sink rejected run creation: {0}")]
-    EventSink(#[source] anyhow::Error),
     #[error("run task failed to join: {0}")]
     Join(#[from] tokio::task::JoinError),
-}
-
-/// Session-filtered post-commit events, including its embedded Gateway observations.
-pub struct ExecutionEventStream {
-    pub(crate) trace_id: String,
-    pub(crate) receiver: broadcast::Receiver<Event>,
-}
-impl ExecutionEventStream {
-    pub async fn recv(&mut self) -> Result<Event, broadcast::error::RecvError> {
-        loop {
-            let event = self.receiver.recv().await?;
-            if event.trace_id == self.trace_id {
-                return Ok(event);
-            }
-        }
-    }
-    pub fn try_recv(&mut self) -> Result<Event, broadcast::error::TryRecvError> {
-        loop {
-            let event = self.receiver.try_recv()?;
-            if event.trace_id == self.trace_id {
-                return Ok(event);
-            }
-        }
-    }
 }
 
 /// Completion and retained-artifact handle for one Execution.
@@ -80,7 +46,6 @@ pub struct ExecutionHandle {
     pub(crate) session_id: pvisor_core::SessionId,
     pub(crate) execution_id: ExecutionId,
     pub(crate) execution: super::execution::Execution,
-    pub(crate) events: ExecutionEventPublisher,
     pub(crate) record: Option<crate::runtime::ExecutionRecord>,
     pub(crate) join: JoinHandle<ExecutionResult>,
     pub(crate) instance_control: Option<JoinHandle<()>>,
@@ -107,10 +72,6 @@ impl ExecutionHandle {
         &self.execution_id
     }
 
-    pub fn subscribe_events(&self) -> ExecutionEventStream {
-        self.events.subscribe()
-    }
-
     pub async fn wait(self) -> Result<ExecutionResult, PVisorError> {
         let result = self.join.await?;
         if let Some(server) = self.instance_control {
@@ -124,7 +85,8 @@ impl ExecutionHandle {
 #[derive(Clone)]
 pub struct PVisorBuilder {
     runtime: RuntimeSupervisorBuilder,
-    event_sink: Option<Arc<dyn EventSink>>,
+    #[cfg(test)]
+    gate: Option<Arc<dyn super::execution::TestGate>>,
     executor: Option<Arc<dyn Executor>>,
     control_socket: Option<std::path::PathBuf>,
     instance_control: bool,
@@ -138,7 +100,8 @@ impl Default for PVisorBuilder {
     fn default() -> Self {
         Self {
             runtime: RuntimeSupervisorBuilder::default(),
-            event_sink: None,
+            #[cfg(test)]
+            gate: None,
             executor: None,
             control_socket: None,
             instance_control: true,
@@ -152,10 +115,6 @@ impl std::fmt::Debug for PVisorBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PVisorBuilder")
             .field("runtime", &self.runtime)
-            .field(
-                "event_sink",
-                &self.event_sink.as_ref().map(|_| "<EventSink>"),
-            )
             .field("executor", &self.executor.as_ref().map(|_| "<Executor>"))
             .field("instance_control", &self.instance_control)
             .field("owned_workspace", &self.workspace_base.is_some())
@@ -268,8 +227,9 @@ impl PVisorBuilder {
         self
     }
 
-    pub fn event_sink(mut self, event_sink: Arc<dyn EventSink>) -> Self {
-        self.event_sink = Some(event_sink);
+    #[cfg(test)]
+    pub(crate) fn test_gate(mut self, gate: Arc<dyn super::execution::TestGate>) -> Self {
+        self.gate = Some(gate);
         self
     }
 
@@ -297,28 +257,13 @@ impl PVisorBuilder {
     }
 
     pub fn build(self) -> PVisor {
-        let (event_sink, runtime) = match self.event_sink {
-            Some(sink) => (sink, self.runtime),
-            None => {
-                let sink = Arc::new(NoopEventSink::default());
-                #[cfg(feature = "gateway")]
-                let runtime = self.runtime.live_events(Arc::clone(&sink));
-                #[cfg(not(feature = "gateway"))]
-                let runtime = self.runtime;
-                (sink as Arc<dyn EventSink>, runtime)
-            }
-        };
-        #[cfg(feature = "gateway")]
-        let runtime = match event_sink.journal() {
-            Some(journal) => runtime.journal(journal),
-            None => runtime,
-        };
         PVisor {
             executor: self
                 .executor
                 .unwrap_or_else(|| Arc::new(ProcessExecutor::default())),
-            event_sink,
-            runtime: runtime.build(),
+            #[cfg(test)]
+            gate: self.gate,
+            runtime: self.runtime.build(),
             control_socket: self.control_socket,
             instance_control: self.instance_control,
             workspace_base: self.workspace_base,
@@ -334,7 +279,8 @@ impl PVisorBuilder {
 #[derive(Clone)]
 pub struct PVisor {
     executor: Arc<dyn Executor>,
-    event_sink: Arc<dyn EventSink>,
+    #[cfg(test)]
+    gate: Option<Arc<dyn super::execution::TestGate>>,
     runtime: RuntimeSupervisor,
     control_socket: Option<std::path::PathBuf>,
     instance_control: bool,
@@ -347,7 +293,6 @@ pub struct PVisor {
 #[derive(Clone)]
 pub(crate) struct ExecutionPreparation {
     pub live_control: Option<super::host_transport::LiveControlRecord>,
-    pub vm_inputs: crate::VmExecutionInputs,
     pub executor: ExecutorPlan,
     pub operation: pvisor_core::operation::Operation,
     pub lineage: Option<crate::runtime::SessionLineage>,
@@ -386,7 +331,6 @@ impl ExecutionPreparation {
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?;
         Ok(Self {
-            vm_inputs: crate::VmExecutionInputs::from_spec(spec)?,
             executor,
             operation,
             lineage,
@@ -408,7 +352,6 @@ pub(crate) struct AdmittedExecution {
     pub(crate) spec: SessionSpec,
     pub(crate) executor: Arc<dyn Executor>,
     pub(crate) vm_network_executor: bool,
-    pub(crate) requested_operation: pvisor_core::operation::Operation,
     pub(crate) network_policy: pvisor_core::NetworkPolicy,
 }
 
@@ -419,10 +362,6 @@ impl Default for PVisor {
 }
 
 impl PVisor {
-    /// Shared fact journal, when the configured sink provides durable storage.
-    pub fn journal(&self) -> Option<crate::trace::Journal> {
-        self.event_sink.journal()
-    }
     pub fn new() -> Self {
         Self::builder().build()
     }
@@ -462,7 +401,6 @@ impl PVisor {
         spec.metadata.remove("pvisor.operation");
         spec.metadata.remove("pvisor.environment");
         spec.metadata.remove("pvisor.stage");
-        let requested_spec = spec.clone();
         let executor = Arc::clone(&self.executor);
         let mut descriptor = executor.descriptor();
         if let Some(owner) = &self.workspace_base {
@@ -489,14 +427,8 @@ impl PVisor {
                 "pvisor.workspace".into(),
                 serde_json::to_value(&owner.target).map_err(|e| PVisorError::Prepare(e.into()))?,
             );
-            spec.metadata.insert(
-                "pvisor.vm.overlay_target".into(),
-                serde_json::to_value(&owner.target).map_err(|e| PVisorError::Prepare(e.into()))?,
-            );
-            spec.metadata.insert(
-                "pvisor.vm.guest_cwd".into(),
-                serde_json::to_value(&owner.target).map_err(|e| PVisorError::Prepare(e.into()))?,
-            );
+            spec.vm_inputs.overlay_target = Some(owner.target.clone());
+            spec.vm_inputs.guest_cwd = Some(owner.target.clone());
             // Execution-restore metadata cannot override a fresh owned source.
             if spec
                 .metadata
@@ -647,14 +579,6 @@ impl PVisor {
             self.runtime.overlay_hint(),
         )
         .map_err(PVisorError::Prepare)?;
-        let mut requested_operation = crate::runtime::operation::compile(
-            &requested_spec,
-            &descriptor,
-            &capability_plan,
-            self.runtime.overlay_hint(),
-        )
-        .map_err(PVisorError::Prepare)?;
-        requested_operation.placements.clear();
         // Plans stay typed; caller metadata cannot supply trusted runtime decisions.
         descriptor.capability_plan = capability_plan;
         let mut preparation = ExecutionPreparation::new(
@@ -673,7 +597,6 @@ impl PVisor {
             spec,
             executor,
             vm_network_executor,
-            requested_operation,
             network_policy,
         })
     }
@@ -768,7 +691,8 @@ impl<C> crate::Session<crate::TaskLaunch<'_, C>> {
         }
         let (mut handle, owner) = crate::ExecutionContext::start(
             &visor.runtime,
-            Arc::clone(&visor.event_sink),
+            #[cfg(test)]
+            visor.gate.clone(),
             resolved,
             execution_id,
         )
@@ -819,6 +743,22 @@ fn effective_capability_plan(
 }
 
 pub(super) fn validate_spec(spec: &SessionSpec) -> Result<(), PVisorError> {
+    if let Some(key) = spec.metadata.keys().find(|key| {
+        matches!(
+            key.as_str(),
+            "pvisor.vm.overlay_target"
+                | "pvisor.vm.guest_cwd"
+                | "pvisor.vm.env_unset"
+                | "pvisor.vm.stage_stdio"
+        )
+    }) {
+        return Err(PVisorError::InvalidSpec(format!(
+            "retired metadata key {key}; use vm_inputs"
+        )));
+    }
+    spec.vm_inputs
+        .validate()
+        .map_err(|e| PVisorError::InvalidSpec(e.to_string()))?;
     if spec.schema_version != RUNTIME_SCHEMA_VERSION {
         return Err(PVisorError::InvalidSpec(format!(
             "unsupported schema_version {}; expected {}",
@@ -889,13 +829,13 @@ pub(super) fn validate_spec(spec: &SessionSpec) -> Result<(), PVisorError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EventSink, ExecutionContext, MemoryEventSink};
+    use crate::ExecutionContext;
+    use crate::runtime::execution::TestPhases;
     use async_trait::async_trait;
     use pvisor_core::{
         ExecutionFailureKind, ExecutionState, ExecutorKind, Invocation, NetworkCapability,
         StdioMode,
     };
-    use std::sync::Mutex;
 
     #[test]
     #[cfg(any(
@@ -955,19 +895,14 @@ mod tests {
         // Admission canonicalizes the target, including macOS's /var alias.
         let target = target.canonicalize().unwrap();
         let mut spec = SessionSpec::process("owned-workspace-stage", "sh", "/bin/true");
-        spec.metadata
-            .insert("pvisor.vm.overlay_target".into(), "/".into());
-        spec.metadata
-            .insert("pvisor.vm.guest_cwd".into(), "/wrong".into());
+        spec.vm_inputs.overlay_target = Some("/".into());
+        spec.vm_inputs.guest_cwd = Some("/wrong".into());
         let mut resolved = runtime.resolve_session(spec).unwrap();
         assert_eq!(
-            resolved.spec.metadata["pvisor.vm.overlay_target"],
-            serde_json::to_value(&target).unwrap()
+            resolved.spec.vm_inputs.overlay_target.as_ref(),
+            Some(&target)
         );
-        assert_eq!(
-            resolved.spec.metadata["pvisor.vm.guest_cwd"],
-            serde_json::to_value(&target).unwrap()
-        );
+        assert_eq!(resolved.spec.vm_inputs.guest_cwd.as_ref(), Some(&target));
         let execution_id = ExecutionId::new("owned-stage-execution");
         let held = super::super::registry::StageLease::acquire_new(&stage).unwrap();
         let blocked = runtime.runtime.prepare(
@@ -1307,9 +1242,7 @@ mod tests {
     #[tokio::test]
     async fn plain_proxy_execution_commits_results_and_releases_resources() {
         let storage = tempfile::tempdir().unwrap();
-        let sink = Arc::new(MemoryEventSink::default());
         let runtime = PVisor::builder()
-            .event_sink(sink.clone())
             .storage(storage.path())
             .network(NetworkDriverConfig::new(
                 crate::OverlayNetMode::Proxy,
@@ -1332,6 +1265,7 @@ mod tests {
         process
             .env
             .insert("PRIVATE_KEY".into(), "operation-secret-value".into());
+        assert_eq!(spec.capabilities.network, NetworkCapability::Ambient);
         let result = runtime
             .start_session(spec)
             .await
@@ -1340,49 +1274,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.state, ExecutionState::Completed, "{result:?}");
+        let bundle = crate::ExecutionBundle::read(storage.path()).unwrap();
+        assert_eq!(bundle.execution.state, ExecutionState::Completed);
+        let record = crate::ExecutionRecord::read(storage.path()).unwrap();
         assert_eq!(
-            crate::ExecutionBundle::read(storage.path())
+            bundle
+                .operation
+                .as_ref()
                 .unwrap()
-                .execution
-                .state,
-            ExecutionState::Completed
-        );
-        let events = sink.events();
-        let phases = events
-            .iter()
-            .filter(|event| event.operation.is_some())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            phases.iter().map(|event| event.name()).collect::<Vec<_>>(),
-            [
-                "requested",
-                "rewritten",
-                "placed",
-                "dispatched",
-                "completed"
-            ]
-        );
-        let pvisor_core::event::Fact::Requested {
-            operation: requested,
-        } = &phases[0].data
-        else {
-            panic!("requested");
-        };
-        let pvisor_core::event::Fact::Rewritten { before, after } = &phases[1].data else {
-            panic!("rewritten");
-        };
-        assert_eq!(requested, before);
-        assert_eq!(
-            requested
-                .rules
-                .iter()
-                .find(|rule| rule.id == "net.aggregate")
-                .unwrap()
-                .action,
-            "ambient"
-        );
-        assert_eq!(
-            after
                 .rules
                 .iter()
                 .find(|rule| rule.id == "net.aggregate")
@@ -1391,14 +1290,16 @@ mod tests {
             "deny"
         );
         assert!(
-            !serde_json::to_string(&events)
+            !serde_json::to_string(&bundle)
                 .unwrap()
                 .contains("operation-secret-value")
         );
-        for pair in events.windows(2) {
-            assert_eq!(pair[1].caused_by, [pair[0].id.clone()]);
-        }
-        let record = crate::ExecutionRecord::read(storage.path()).unwrap();
+        assert!(
+            !serde_json::to_string(&record)
+                .unwrap()
+                .contains("operation-secret-value")
+        );
+        assert!(!storage.path().join(".capture/events.trace.jsonl").exists());
         assert!(record.network_interception_metrics.is_some());
         assert!(!storage.path().join("control.sock").exists());
         let _lease = crate::runtime::registry::StageLease::acquire(storage.path()).unwrap();
@@ -1473,104 +1374,24 @@ mod tests {
         assert!(vm_evidence.is_planned(CapabilityDimension::FilesystemWrite));
     }
 
-    #[derive(Default)]
-    struct RejectCompletedSink {
-        kinds: Mutex<Vec<String>>,
-    }
-
+    struct CheckCompletion(std::path::PathBuf);
     #[async_trait]
-    impl EventSink for RejectCompletedSink {
-        async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-            if event.name() == "execution.completed" {
-                anyhow::bail!("simulated terminal commit failure");
-            }
-            self.kinds.lock().unwrap().push(event.name().to_string());
-            Ok(JournalStore::append(
-                &crate::trace::Journal::memory(),
-                event.clone(),
-            )?)
-        }
-
-        fn classify_append_error(&self, _error: &anyhow::Error) -> crate::EventAppendErrorKind {
-            crate::EventAppendErrorKind::Rejected
-        }
-    }
-
-    #[derive(Default)]
-    struct CommitThenLoseAcknowledgementSink {
-        kinds: Mutex<Vec<String>>,
-    }
-
-    #[async_trait]
-    impl EventSink for CommitThenLoseAcknowledgementSink {
-        async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-            self.kinds.lock().unwrap().push(event.name().to_string());
-            if event.name() == "execution.completed" {
-                anyhow::bail!("simulated acknowledgement loss after commit");
-            }
-            Ok(JournalStore::append(
-                &crate::trace::Journal::memory(),
-                event.clone(),
-            )?)
-        }
-    }
-
-    struct RejectAllTerminalEventsSink;
-
-    #[async_trait]
-    impl EventSink for RejectAllTerminalEventsSink {
-        async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-            if matches!(
-                event.name(),
-                "execution.completed" | "execution.cancelled" | "execution.failed"
-            ) {
-                anyhow::bail!("simulated terminal rejection");
-            }
-            Ok(JournalStore::append(
-                &crate::trace::Journal::memory(),
-                event.clone(),
-            )?)
-        }
-
-        fn classify_append_error(&self, _error: &anyhow::Error) -> crate::EventAppendErrorKind {
-            crate::EventAppendErrorKind::Rejected
-        }
-    }
-
-    struct RejectCompletionFact(std::path::PathBuf);
-    #[async_trait]
-    impl EventSink for RejectCompletionFact {
-        async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-            if matches!(event.name(), "completed" | "execution.completed") {
-                // Both completion notifications must already have a readable,
-                // receipt-validated Bundle, even when the fact sink rejects.
+    impl crate::runtime::execution::TestGate for CheckCompletion {
+        async fn reach(&self, phase: &str) -> anyhow::Result<()> {
+            if phase == "execution.completed" {
                 let bundle = crate::ExecutionBundle::read(&self.0)?;
                 anyhow::ensure!(bundle.execution.state == ExecutionState::Completed);
-                anyhow::ensure!(
-                    !bundle
-                        .execution
-                        .warnings
-                        .iter()
-                        .any(|warning| warning.contains("execution completion audit gap")),
-                    "post-commit audit failure rewrote the immutable Bundle"
-                );
             }
-            if event.name() == "completed" {
-                anyhow::bail!("completion audit unavailable");
-            }
-            Ok(JournalStore::append(
-                &crate::trace::Journal::memory(),
-                event.clone(),
-            )?)
+            Ok(())
         }
     }
 
     #[tokio::test]
-    async fn completion_receipt_precedes_both_notifications_and_fact_failure_preserves_bundle() {
+    async fn completion_receipt_precedes_terminal_publication() {
         let storage = tempfile::tempdir().unwrap();
         let runtime = PVisor::builder()
             .storage(storage.path())
-            .event_sink(Arc::new(RejectCompletionFact(storage.path().to_path_buf())))
+            .test_gate(Arc::new(CheckCompletion(storage.path().to_path_buf())))
             .build();
         let mut spec = SessionSpec::process("audit-gap", "agent", "/bin/sh");
         let Invocation::Process(process) = &mut spec.invocation;
@@ -1583,21 +1404,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.state, ExecutionState::Completed);
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("execution completion audit gap"))
-        );
         let bundle = crate::ExecutionBundle::read(storage.path()).unwrap();
         assert_eq!(bundle.execution.state, result.state);
-        assert!(
-            !bundle
-                .execution
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("execution completion audit gap"))
-        );
+        assert_eq!(bundle.execution.warnings, result.warnings);
         let receipt: serde_json::Value =
             serde_json::from_slice(&std::fs::read(storage.path().join("completion.json")).unwrap())
                 .unwrap();
@@ -1606,95 +1415,6 @@ mod tests {
             receipt["result"]["warnings"],
             serde_json::json!(bundle.execution.warnings)
         );
-    }
-
-    struct FailCommittedTerminal {
-        stage: std::path::PathBuf,
-        kind: crate::EventAppendErrorKind,
-        executions: Mutex<Vec<String>>,
-    }
-    #[async_trait]
-    impl EventSink for FailCommittedTerminal {
-        async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-            if matches!(
-                event.name(),
-                "completed" | "execution.completed" | "execution.failed"
-            ) {
-                assert_eq!(
-                    crate::ExecutionBundle::read(&self.stage)?.execution.state,
-                    ExecutionState::Completed
-                );
-                self.executions
-                    .lock()
-                    .unwrap()
-                    .push(event.name().to_owned());
-                if event.name() == "execution.completed" {
-                    anyhow::bail!("simulated terminal publication failure");
-                }
-            }
-            Ok(JournalStore::append(
-                &crate::trace::Journal::memory(),
-                event.clone(),
-            )?)
-        }
-        fn classify_append_error(&self, _: &anyhow::Error) -> crate::EventAppendErrorKind {
-            self.kind
-        }
-    }
-
-    #[tokio::test]
-    async fn committed_completion_survives_rejected_or_unknown_terminal_append() {
-        for kind in [
-            crate::EventAppendErrorKind::Rejected,
-            crate::EventAppendErrorKind::Unknown,
-        ] {
-            let storage = tempfile::tempdir().unwrap();
-            let sink = Arc::new(FailCommittedTerminal {
-                stage: storage.path().to_path_buf(),
-                kind,
-                executions: Mutex::new(Vec::new()),
-            });
-            let runtime = PVisor::builder()
-                .storage(storage.path())
-                .event_sink(sink.clone())
-                .build();
-            let result = runtime
-                .start_session(SessionSpec::process(
-                    "committed-terminal",
-                    "agent",
-                    "/usr/bin/true",
-                ))
-                .await
-                .unwrap()
-                .wait()
-                .await
-                .unwrap();
-            assert_eq!(result.state, ExecutionState::Completed);
-            assert!(result.failure.is_none());
-            assert!(
-                result
-                    .warnings
-                    .iter()
-                    .any(|warning| warning.contains("terminal event audit gap"))
-            );
-            assert_eq!(
-                sink.executions.lock().unwrap().as_slice(),
-                ["completed", "execution.completed"]
-            );
-            assert_eq!(
-                crate::ExecutionRecord::read(storage.path()).unwrap().state,
-                crate::ExecutionRecordState::Completed
-            );
-            let bundle = crate::ExecutionBundle::read(storage.path()).unwrap();
-            assert_eq!(bundle.execution.state, ExecutionState::Completed);
-            assert!(
-                !bundle
-                    .execution
-                    .warnings
-                    .iter()
-                    .any(|warning| warning.contains("terminal event audit gap"))
-            );
-        }
     }
 
     #[tokio::test]
@@ -1721,10 +1441,10 @@ mod tests {
                     storage.path().join(filename),
                     published,
                 );
-                let sink = Arc::new(MemoryEventSink::default());
+                let sink = Arc::new(TestPhases::default());
                 let runtime = PVisor::builder()
                     .storage(storage.path())
-                    .event_sink(sink.clone())
+                    .test_gate(sink.clone())
                     .build();
                 let mut spec =
                     SessionSpec::process("completion-publication-fault", "test", "/bin/sh");
@@ -1749,10 +1469,7 @@ mod tests {
                     "{filename}, published={published}: {result:?}"
                 );
                 assert!(
-                    !sink.events().iter().any(|event| matches!(
-                        event.name(),
-                        "completed" | "execution.completed" | "execution.failed"
-                    )),
+                    sink.phases().is_empty(),
                     "unconfirmed persistence must suppress completion notifications"
                 );
                 assert_eq!(result.exit_code, Some(code));
@@ -1833,64 +1550,32 @@ mod tests {
         }
     }
 
-    struct RejectCreatedSink;
-
-    #[async_trait]
-    impl EventSink for RejectCreatedSink {
-        async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-            if event.name() == "execution.created" {
-                anyhow::bail!("simulated creation rejection");
-            }
-            Ok(JournalStore::append(
-                &crate::trace::Journal::memory(),
-                event.clone(),
-            )?)
-        }
-
-        fn classify_append_error(&self, _error: &anyhow::Error) -> crate::EventAppendErrorKind {
-            crate::EventAppendErrorKind::Rejected
-        }
-    }
-
     #[cfg(unix)]
     #[tokio::test]
-    async fn rejected_creation_finalizes_prepared_run_storage() {
+    async fn ordinary_runs_do_not_open_or_overwrite_traces() {
         let temporary = tempfile::tempdir().unwrap();
         let storage = temporary.path().join("storage");
-        let runtime = PVisor::builder()
-            .storage(&storage)
-            .event_sink(Arc::new(RejectCreatedSink))
-            .build();
-        let spec = SessionSpec::process("run-created-rejected", "test-agent", "/bin/true");
-
-        let error = match runtime.start_session(spec).await {
-            Ok(_) => panic!("run creation unexpectedly succeeded"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, PVisorError::EventSink(_)));
-
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::write(storage.join("events.trace.jsonl"), b"unrelated").unwrap();
+        let runtime = PVisor::builder().storage(&storage).build();
+        let spec = SessionSpec::process("no-recording", "test-agent", "/bin/true");
+        let result = runtime
+            .start_session(spec)
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(result.state, ExecutionState::Completed);
+        assert_eq!(
+            std::fs::read(storage.join("events.trace.jsonl")).unwrap(),
+            b"unrelated"
+        );
         let record = crate::runtime::ExecutionRecord::read(&storage).unwrap();
-        assert_eq!(record.state, crate::ExecutionRecordState::Failed);
+        assert_eq!(record.state, crate::ExecutionRecordState::Completed);
         assert!(record.finished_at_unix_ms.is_some());
         let bundle = crate::ExecutionBundle::read(&storage).unwrap();
-        assert_eq!(bundle.execution.state, ExecutionState::Failed);
-        assert_eq!(
-            bundle
-                .execution
-                .failure
-                .as_ref()
-                .map(|failure| failure.kind),
-            Some(ExecutionFailureKind::Infrastructure)
-        );
-        assert!(
-            bundle
-                .execution
-                .failure
-                .as_ref()
-                .unwrap()
-                .message
-                .contains("event sink rejected run creation")
-        );
+        assert_eq!(bundle.execution.state, ExecutionState::Completed);
         assert!(!storage.join("control.sock").exists());
         let _lease = crate::runtime::registry::StageLease::acquire(&storage).unwrap();
     }
@@ -2032,8 +1717,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn startup_failure_has_runtime_origin_and_no_enforced_claims() {
-        let sink = Arc::new(MemoryEventSink::default());
-        let runtime = PVisor::builder().event_sink(sink.clone()).build();
+        let runtime = PVisor::new();
         let result = runtime
             .start_session(SessionSpec::process(
                 "startup-observations",
@@ -2053,20 +1737,16 @@ mod tests {
                 .dimensions
                 .is_empty()
         );
-        assert!(sink.events().iter().any(|event| matches!(
-            event.data,
-            pvisor_core::event::Fact::Completed {
-                origin: pvisor_core::event::Origin::Runtime,
-                ..
-            }
-        )));
+        assert_eq!(
+            result.executor_observations.origin,
+            pvisor_core::Origin::Runtime
+        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn process_run_completes_and_emits_lifecycle() {
-        let sink = Arc::new(MemoryEventSink::default());
-        let runtime = PVisor::builder().event_sink(sink.clone()).build();
+    async fn process_run_completes_and_publishes_status() {
+        let runtime = PVisor::new();
         let mut spec = SessionSpec::process("run-success", "test-agent", "/bin/sh");
         let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "printf pvisor".into()];
@@ -2075,57 +1755,17 @@ mod tests {
 
         let handle = runtime.start_session(spec).await.unwrap();
         assert_eq!(handle.execution().status().state, ExecutionState::Created);
+        let status = handle.execution().subscribe();
         let result = handle.wait().await.unwrap();
         assert_eq!(result.state, ExecutionState::Completed);
         assert_eq!(result.output.stdout.as_deref(), Some("pvisor"));
         assert_eq!(
             result.executor_observations.origin,
-            pvisor_core::event::Origin::Backend
+            pvisor_core::Origin::Backend
         );
 
-        let emitted = sink.events();
-        assert!(emitted.iter().all(|event| {
-            !event.id.is_empty()
-                && event.trace_id == "run-success"
-                && event.scope.len() == 4
-                && event.producer == "pvisor"
-        }));
-        let phases: Vec<_> = emitted
-            .iter()
-            .filter(|event| event.operation.is_some())
-            .collect();
-        assert!(matches!(
-            &phases[0].data,
-            pvisor_core::event::Fact::Requested { operation }
-                if operation.session_id == "run-success" && operation.placements.is_empty()
-        ));
-        assert!(matches!(
-            &phases.iter().find(|event| event.name() == "dispatched").unwrap().data,
-            pvisor_core::event::Fact::Dispatched { session_id, .. } if session_id == "run-success"
-        ));
-        assert!(matches!(
-            phases.last().unwrap().data,
-            pvisor_core::event::Fact::Completed { .. }
-        ));
-        assert!(
-            phases
-                .iter()
-                .all(|event| event.operation == phases[0].operation
-                    && event.context == phases[0].context)
-        );
-        for pair in emitted.windows(2) {
-            assert_eq!(pair[1].caused_by, vec![pair[0].id.clone()]);
-        }
-        let kinds: Vec<_> = emitted
-            .into_iter()
-            .map(|event| event.name().to_string())
-            .collect();
-        assert_eq!(kinds.first().map(String::as_str), Some("execution.created"));
-        assert_eq!(
-            kinds.last().map(String::as_str),
-            Some("execution.completed")
-        );
-        assert!(kinds.iter().any(|kind| kind == "execution.state_changed"));
+        assert_eq!(status.borrow().status.state, result.state);
+        assert_eq!(status.borrow().status.session_id.as_str(), "run-success");
     }
 
     #[cfg(unix)]
@@ -2146,112 +1786,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn terminal_sink_failure_prevents_completed_result() {
-        let sink = Arc::new(RejectCompletedSink::default());
-        let runtime = PVisor::builder().event_sink(sink.clone()).build();
-        let mut spec = SessionSpec::process("run-terminal-failure", "test-agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
-        process.args = vec!["-c".into(), "exit 0".into()];
-
-        let result = runtime
-            .start_session(spec)
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap();
-        assert_eq!(result.state, ExecutionState::Failed);
-        assert_eq!(
-            result.failure.as_ref().map(|failure| failure.kind),
-            Some(ExecutionFailureKind::Infrastructure)
-        );
-        assert!(
-            result
-                .failure
-                .as_ref()
-                .unwrap()
-                .message
-                .contains("terminal event sink failed")
-        );
-        let kinds = sink.kinds.lock().unwrap().clone();
-        assert!(!kinds.iter().any(|kind| kind == "execution.completed"));
-        assert_eq!(kinds.last().map(String::as_str), Some("execution.failed"));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn unknown_terminal_append_does_not_publish_a_conflicting_terminal() {
-        let sink = Arc::new(CommitThenLoseAcknowledgementSink::default());
-        let runtime = PVisor::builder().event_sink(sink.clone()).build();
-        let mut spec = SessionSpec::process("run-terminal-unknown", "test-agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
-        process.args = vec!["-c".into(), "exit 0".into()];
-
-        let result = runtime
-            .start_session(spec)
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap();
-        assert_eq!(result.state, ExecutionState::Failed);
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("outcome is unknown"))
-        );
-        let terminal_kinds = sink
-            .kinds
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|kind| {
-                matches!(
-                    kind.as_str(),
-                    "execution.completed" | "execution.cancelled" | "execution.failed"
-                )
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        assert_eq!(terminal_kinds, vec!["execution.completed"]);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn replacement_terminal_failure_is_reported_in_the_result() {
-        let runtime = PVisor::builder()
-            .event_sink(Arc::new(RejectAllTerminalEventsSink))
-            .build();
-        let mut spec = SessionSpec::process("run-terminal-double-reject", "test-agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
-        process.args = vec!["-c".into(), "exit 0".into()];
-
-        let result = runtime
-            .start_session(spec)
-            .await
-            .unwrap()
-            .wait()
-            .await
-            .unwrap();
-        assert_eq!(result.state, ExecutionState::Failed);
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("publish finalization failure event failed"))
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn bundle_failure_retains_unknown_and_suppresses_completion_notifications() {
         let temporary = tempfile::tempdir().unwrap();
         let storage = temporary.path().join("storage");
-        let sink = Arc::new(MemoryEventSink::default());
+        let sink = Arc::new(TestPhases::default());
         let runtime = PVisor::builder()
             .storage(&storage)
-            .event_sink(sink.clone())
+            .test_gate(sink.clone())
             .build();
         let mut spec = SessionSpec::process("run-bundle-failure", "test-agent", "/bin/sh");
         let Invocation::Process(process) = &mut spec.invocation;
@@ -2278,24 +1819,7 @@ mod tests {
                 .message
                 .contains("write durable Run Bundle failed")
         );
-        let terminal_kinds = sink
-            .events()
-            .into_iter()
-            .map(|event| event.name().to_string())
-            .filter(|kind| {
-                matches!(
-                    kind.as_str(),
-                    "execution.completed" | "execution.cancelled" | "execution.failed"
-                )
-            })
-            .collect::<Vec<_>>();
-        assert!(terminal_kinds.is_empty());
-        assert!(
-            !sink
-                .events()
-                .iter()
-                .any(|event| event.name() == "completed")
-        );
+        assert!(sink.phases().is_empty());
         assert!(!storage.join("completion.json").exists());
         let record = crate::ExecutionRecord::read(&storage).unwrap();
         assert_eq!(record.state, crate::ExecutionRecordState::Unknown);

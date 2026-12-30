@@ -1,6 +1,6 @@
 //! Project-scoped authority for completing a container retirement.
 use super::*;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 
 #[derive(PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

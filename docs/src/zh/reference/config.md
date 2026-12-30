@@ -94,7 +94,6 @@ observe_vcpu_waits = true
 | `overlayfs.mount` / `access` | 表数组 | `--mount` / `--access`；规则语法见[文件策略](../guides/policies/files.md) |
 | `overlaynet` | 网络模式、策略和规则 | `mode` 默认 `auto`，`listen` 默认 `127.0.0.1:0`，`policy` 默认 `public` |
 | `gateway` | 可选捕获与路由 | `mode` 默认 `off`；capture 需要编译 Gateway feature |
-| `record.destination` | 可选路径 | `--record-destination`；文件或目录 |
 | `policies.session/workspace/user` | 策略层 | 不同层取最严格约束 |
 | `container` | OCI 参数 | runtime 默认 `runc`、network 默认 `host`；image/rootfs 二选一 |
 | `vm` | VM 参数 | `memory_mib = 2048`、`cpus = 2`；macOS 必须提供 Linux rootfs/image |
@@ -279,7 +278,7 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 
 `[gateway]` 默认 `mode = "off"`，捕获模式为 `capture`。默认 `admin_listen = "127.0.0.1:0"`、`level = "dialogue"`、`session_header = "x-pvisor-session-id"`、`debug = false`、`routes = []`。请移除已停用的 `profile` 和 `zcode_builtin_config`，自行设置客户端端点并[显式配置 Gateway 路由](../guides/capture.md)。
 
-`[record].destination` 是可选路径。Gateway 的模型通信记录与 Trace Event journal 有不同数据职责，按[记录概念](../concepts/sessions.md)保留所需产物。
+捕获写入 Run 目录下的 `.capture/events.trace.jsonl`。请从旧配置移除已退役的 `record` 表。参见[Session 与存储](../concepts/sessions.md)。
 
 ## 完整配置字段表 {#all-fields}
 
@@ -299,7 +298,6 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `overlayfs` | `Option<OverlayFsSettings>` | `未设置` | 省略时直接写入；即使是空表也请求暂存 |
 | `overlaynet` | `OverlayNetSettings` | `{}` | 网络驱动与基础策略 |
 | `gateway` | `GatewaySettings` | `{}` | 模型流量捕获与路由 |
-| `record` | `RecordSettings` | `{}` | Trace Event journal 目的地 |
 | `policies` | `pvisor_core::SessionPolicies` | `{}` | 额外的 session、workspace、user 约束 |
 | `run.agent` | `String` | `"agent"` | `--name`；保持默认时 CLI 取命令名 |
 | `run.executor` | `TaskExecutorKind` | `"host"` | `--executor`：host、container、vm |
@@ -373,7 +371,6 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `gateway.session_header` | `String` | `"x-pvisor-session-id"` | Session 关联头；`--gateway-session-header` |
 | `gateway.debug` | `bool` | `false` | Gateway 调试；`--gateway-debug` |
 | `gateway.routes` | `Vec<ModelRoute>` | `[]` | 模型路由条目；`--gateway-route` 替换列表 |
-| `record.destination` | `Option<PathBuf>` | `未设置` | Trace Event 文件/目录；`--record-destination` |
 | `run.resource_limits.memory_bytes` | `Option<u64>` | `未设置` | 字节；`--memory` |
 | `run.resource_limits.processes` | `Option<u64>` | `未设置` | 进程/线程数量；`--max-processes` |
 | `run.resource_limits.cpu_time_ms` | `Option<u64>` | `未设置` | CPU 毫秒；`--max-cpu-time`；独立于任务超时 |

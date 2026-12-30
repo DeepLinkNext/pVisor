@@ -1,7 +1,6 @@
 use proptest::prelude::*;
 use pvisor_core::{
     CapabilityDimension, EnforcementPlan, ExecutionState,
-    event::{Event, Fact, Granularity, Level, Origin, VERSION},
     operation::{
         Context, OPERATION_VERSION, Operation, OperationDecision, OperationKind,
         OperationObservation, Outcome, Placement, Value,
@@ -165,23 +164,6 @@ fn execution_checkpoint_is_bound_to_its_run_encoding_and_capture_operation() {
     );
 }
 
-fn event(data: Fact) -> Event {
-    Event {
-        version: VERSION,
-        id: "fact".into(),
-        trace_id: "run-test".into(),
-        producer: "test".into(),
-        observed_at_unix_ms: 0,
-        scope: vec!["run".into()],
-        context: Some("context".into()),
-        operation: Some("operation".into()),
-        caused_by: vec![],
-        level: Level::Info,
-        granularity: Granularity::Operation,
-        data,
-    }
-}
-
 #[test]
 fn removed_language_and_old_schemas_are_rejected() {
     for op in [
@@ -213,46 +195,14 @@ fn removed_language_and_old_schemas_are_rejected() {
     value["version"] = serde_json::json!(OPERATION_VERSION);
     value["rewrites"] = serde_json::json!([]);
     assert!(serde_json::from_value::<Operation>(value).is_err());
-    assert!(serde_json::from_str::<Fact>(r#"{"fact":"rewritten"}"#).is_err());
     assert!(serde_json::from_str::<Placement>(r#"{"placement":"mock","value":0}"#).is_err());
     assert!(serde_json::from_str::<Placement>(r#"{"placement":"deny","reason":"test"}"#).is_err());
     assert!(serde_json::from_str::<Value>(r#"{"bytes":[1]}"#).is_err());
 }
 
 #[test]
-fn events_retain_operation_dispatch_and_terminal_result_contracts() {
+fn operation_observation_requires_terminal_result_and_complete_rules() {
     let plan = plan();
-    for fact in [
-        Fact::Requested {
-            operation: plan.clone(),
-        },
-        Fact::Dispatched {
-            backend: "process".into(),
-            session_id: plan.session_id.clone(),
-        },
-        Fact::Completed {
-            session_id: plan.session_id.clone(),
-            outcome: Outcome::success(Value::Execution {
-                state: ExecutionState::Completed,
-                exit_code: Some(0),
-            }),
-            origin: Origin::Backend,
-        },
-    ] {
-        let mut fact = event(fact);
-        fact.validate().unwrap();
-        assert_eq!(fact.data.domain(), "run");
-        assert_eq!(
-            serde_json::from_slice::<Event>(&serde_json::to_vec(&fact).unwrap()).unwrap(),
-            fact
-        );
-        fact.to_text().unwrap();
-        fact.version = VERSION - 1;
-        assert!(fact.validate().is_err());
-        fact.version = VERSION;
-        fact.context = None;
-        assert!(fact.validate().is_err());
-    }
     let mut observation = OperationObservation {
         outcome: Outcome::success(Value::Execution {
             state: ExecutionState::Running,
@@ -284,44 +234,6 @@ proptest! {
         decoded.validate().unwrap();
         prop_assert_eq!(decoded, plan);
     }
-}
-
-#[test]
-fn rewrite_preserves_identity_and_placement_is_a_separate_fact() {
-    let before = plan();
-    let mut after = before.clone();
-    let OperationKind::Execute { args, .. } = &mut after.kind else {
-        panic!("expected session.execute")
-    };
-    args.push("--adapted".into());
-    event(Fact::Rewritten {
-        before: before.clone(),
-        after: Box::new(after.clone()),
-    })
-    .validate()
-    .unwrap();
-    after.session_id = "different".into();
-    assert!(
-        event(Fact::Rewritten {
-            before: before.clone(),
-            after: Box::new(after.clone())
-        })
-        .validate()
-        .is_err()
-    );
-    after.session_id = before.session_id.clone();
-    after.placements.push(Placement::Overlay {
-        name: "stage".into(),
-    });
-    assert!(
-        event(Fact::Rewritten {
-            before,
-            after: Box::new(after.clone())
-        })
-        .validate()
-        .is_err()
-    );
-    event(Fact::Placed { operation: after }).validate().unwrap();
 }
 
 #[test]

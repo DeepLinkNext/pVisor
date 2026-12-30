@@ -14,13 +14,13 @@ use crate::executor::{ExecutionContext, Executor, ExecutorOutput, SessionEnd as 
 use crate::executor::{drain_output, join_capture, stdio};
 use anyhow::Context as _;
 use async_trait::async_trait;
+use pvisor_core::persistence::Persistence;
 use pvisor_core::{
     CapabilityDimension, CapabilityEnforcementEvidence, CapabilityEnforcementPlan,
     ExecutionFailure, ExecutionFailureKind, ExecutionState, ExecutorKind, ExecutorObservations,
     ExecutorPlan, Invocation, IsolationKind, ProcessOutput, ResourceLimits,
 };
 use pvisor_guest::api::GuestValidation;
-use pvisor_journal::api::{DurableFiles, Persistence};
 use pvisor_vm::api::RuntimeSupport;
 use pvisor_vm::api::{RamDedupControl, SnapshotControl, VmControl};
 use serde::{Deserialize, Serialize};
@@ -1462,7 +1462,7 @@ impl Executor for VmExecutor {
             });
         }
         if let Some(options) = stage_stdio {
-            options.configure(&mut guest, &root);
+            configure_stage_stdio(options, &mut guest, &root);
         } else if env_unset.iter().any(|name| name == "HOME") {
             // An explicit process contract preserves an absent HOME even when
             // callers request environment removal without stage attachment.
@@ -2087,11 +2087,7 @@ impl Executor for VmExecutor {
             context
                 .vm_control
                 .idle
-                .attach(
-                    host,
-                    context.execution().cancellation(),
-                    context.events.clone(),
-                )
+                .attach(host, context.execution().cancellation())
                 .await;
         }
         context.execution().ready().await;
@@ -2262,7 +2258,7 @@ impl Executor for VmExecutor {
         }
         if runner_exited && receipt_valid {
             executor_observations.cpu_qos = qos;
-            executor_observations.origin = pvisor_core::event::Origin::Backend;
+            executor_observations.origin = pvisor_core::Origin::Backend;
             executor_observations.enforcement = CapabilityEnforcementEvidence::default()
                 .enforced(
                     CapabilityDimension::FilesystemRead,
@@ -2317,7 +2313,6 @@ impl Executor for VmExecutor {
                 f64::from(runner.memory_mib) * 1024.0 * 1024.0,
             )]),
             artifacts: Vec::new(),
-            event_stream_ref: None,
             warnings,
         }
     }
@@ -3411,22 +3406,23 @@ fn receive_warm_assignment(
 
 use crate::VmStageStdio as StageStdio;
 
-impl StageStdio {
-    fn configure(self, guest: &mut pvisor_guest::api::GuestConfig, root: &Path) {
-        guest.workload_signals =
-            cfg!(target_os = "linux") && root == Path::new("/") && !guest.control;
-        guest.process = Some(pvisor_guest::api::ProcessConfig {
-            attached: true,
-            new_session: true,
-            stdin: if self.interactive {
-                pvisor_guest::api::StdinMode::Pipe
-            } else {
-                pvisor_guest::api::StdinMode::Closed
-            },
-            tty: self.tty,
-            ..Default::default()
-        });
-    }
+fn configure_stage_stdio(
+    options: StageStdio,
+    guest: &mut pvisor_guest::api::GuestConfig,
+    root: &Path,
+) {
+    guest.workload_signals = cfg!(target_os = "linux") && root == Path::new("/") && !guest.control;
+    guest.process = Some(pvisor_guest::api::ProcessConfig {
+        attached: true,
+        new_session: true,
+        stdin: if options.interactive {
+            pvisor_guest::api::StdinMode::Pipe
+        } else {
+            pvisor_guest::api::StdinMode::Closed
+        },
+        tty: options.tty,
+        ..Default::default()
+    });
 }
 
 fn prepare_guest_environment(
@@ -3557,7 +3553,6 @@ fn failed_to_start(message: String) -> ExecutorOutput {
         value: None,
         metrics: Default::default(),
         artifacts: Vec::new(),
-        event_stream_ref: None,
         warnings: Vec::new(),
     }
 }
@@ -3717,7 +3712,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_stdio_metadata_preserves_interactive_and_real_terminal_request() {
+    fn stage_stdio_preserves_interactive_and_real_terminal_request() {
         use super::*;
         for interactive in [false, true] {
             for tty in [None, Some([31u16, 97])] {
@@ -3726,7 +3721,7 @@ mod tests {
                 }))
                 .unwrap();
                 let mut guest = pvisor_guest::api::GuestConfig::default();
-                options.configure(&mut guest, Path::new("/"));
+                configure_stage_stdio(options, &mut guest, Path::new("/"));
                 assert_eq!(guest.workload_signals, cfg!(target_os = "linux"));
                 assert!(!guest.control && !guest.serial_control);
                 let process = guest.process.unwrap();

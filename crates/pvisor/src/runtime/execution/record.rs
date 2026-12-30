@@ -17,8 +17,6 @@ pub enum ExecutionRecordState {
     Cancelled,
     /// Failed completion, trusted only after receipt validation.
     Failed,
-    /// Explicit termination in a legacy record.
-    Terminated,
     /// Confirmed native termination with continuation evidence.
     Hibernated,
     /// The owner stopped without a committed completion; retained effects are not approved.
@@ -30,7 +28,7 @@ impl ExecutionRecordState {
     pub fn is_stopped(self) -> bool {
         matches!(
             self,
-            Self::Completed | Self::Cancelled | Self::Failed | Self::Terminated | Self::Hibernated
+            Self::Completed | Self::Cancelled | Self::Failed | Self::Hibernated
         )
     }
     /// Stable stored spelling, independent of the live status display phase.
@@ -40,7 +38,6 @@ impl ExecutionRecordState {
             Self::Completed => "completed",
             Self::Cancelled => "cancelled",
             Self::Failed => "failed",
-            Self::Terminated => "terminated",
             Self::Hibernated => "hibernated",
             Self::Unknown => "unknown",
         }

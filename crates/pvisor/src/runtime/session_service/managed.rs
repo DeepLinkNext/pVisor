@@ -5,8 +5,6 @@ use crate::runtime::ExecutionRecord;
 use crate::{ExecutionHandle, PVisor, SessionConfig};
 use anyhow::Context;
 use pvisor_core::{ExecutionResult, ExecutorKind, SessionSpec};
-#[cfg(test)]
-use pvisor_journal::api::JournalStore;
 use std::future::Future;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -147,7 +145,7 @@ impl Session<TaskLaunch<'_, SessionConfig>> {
     /// Validated VM process inputs captured during admission. No metadata parsing
     /// or driver IO occurs when reading this view.
     pub fn vm_inputs(&self) -> &crate::VmExecutionInputs {
-        &self.profile().resolved.preparation.vm_inputs
+        &self.profile().resolved.spec.vm_inputs
     }
 
     /// Captured continuation configuration. VM and network/Gateway driver inputs
@@ -889,21 +887,18 @@ mod tests {
     struct AcceptedTerminalGate {
         entered: watch::Sender<bool>,
         release: watch::Sender<bool>,
-        sink: crate::MemoryEventSink,
+        sink: crate::runtime::execution::TestPhases,
     }
 
     #[async_trait]
-    impl crate::EventSink for AcceptedTerminalGate {
-        async fn append(
-            &self,
-            event: &pvisor_core::Event,
-        ) -> anyhow::Result<pvisor_core::event::Receipt> {
-            let receipt = crate::EventSink::append(&self.sink, event).await?;
-            if event.name() == "execution.completed" {
+    impl crate::runtime::execution::TestGate for AcceptedTerminalGate {
+        async fn reach(&self, phase: &str) -> anyhow::Result<()> {
+            self.sink.reach(phase).await?;
+            if phase == "execution.completed" {
                 self.entered.send_replace(true);
                 signal(self.release.subscribe()).await;
             }
-            Ok(receipt)
+            Ok(())
         }
     }
 
@@ -944,7 +939,7 @@ mod tests {
                     Default::default(),
                 ))
                 .instance_control(false)
-                .event_sink(sink.clone())
+                .test_gate(sink.clone())
                 .executor(Arc::new(CompletedVm))
                 .build();
             let mut run = SessionService::start_managed(
@@ -1011,36 +1006,18 @@ mod tests {
                 std::fs::read(stage.join(crate::EXECUTION_BUNDLE_FILENAME)).unwrap(),
                 bundle
             );
-            let terminals: Vec<_> = sink
-                .sink
-                .events()
-                .into_iter()
-                .filter(|event| {
-                    matches!(
-                        event.name(),
-                        "execution.completed" | "execution.cancelled" | "execution.failed"
-                    )
-                })
-                .map(|event| event.name().to_owned())
-                .collect();
-            assert_eq!(terminals, ["execution.completed"]);
+            assert_eq!(sink.sink.phases(), ["execution.completed"]);
         }
     }
 
     #[async_trait]
-    impl crate::EventSink for TerminalGate {
-        async fn append(
-            &self,
-            event: &pvisor_core::Event,
-        ) -> anyhow::Result<pvisor_core::event::Receipt> {
-            if event.name() == "execution.cancelled" {
+    impl crate::runtime::execution::TestGate for TerminalGate {
+        async fn reach(&self, phase: &str) -> anyhow::Result<()> {
+            if phase == "execution.cancelled" {
                 self.entered.send_replace(true);
                 signal(self.release.subscribe()).await;
             }
-            Ok(JournalStore::append(
-                &crate::trace::Journal::memory(),
-                event.clone(),
-            )?)
+            Ok(())
         }
     }
 
@@ -1061,13 +1038,14 @@ mod tests {
                 spec(),
             )
             .unwrap();
-            let record = serde_json::from_value(serde_json::json!({
-                "schema_version":1, "run_id":"managed-session", "execution_id":"previous-execution",
-                "session_id":"managed-session", "agent":"test", "pid":0, "command":["true"],
-                "state":"running", "storage":stage, "started_at_unix_ms":1, "network":{},
-                "gateway_listen":null, "overlay":null
-            }))
-            .unwrap();
+            let mut record = crate::execution_fixture::record(
+                &stage,
+                "managed-session",
+                "previous-execution",
+                None,
+            );
+            record.state = ExecutionRecordState::Running;
+            record.finished_at_unix_ms = None;
             previous
                 .apply(
                     crate::runtime::execution::SessionTransition::ExecutionStarted {
@@ -1091,7 +1069,7 @@ mod tests {
                     Default::default(),
                 ))
                 .instance_control(false)
-                .event_sink(sink.clone())
+                .test_gate(sink.clone())
                 .executor(Arc::new(GatedProcess(gates, ExecutorKind::VirtualMachine)))
                 .build();
             let mut starting = Box::pin(SessionService::start_managed(

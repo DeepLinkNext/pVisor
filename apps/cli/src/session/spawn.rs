@@ -267,8 +267,6 @@ pub(super) async fn execute_config(
         pvisor_gateway::runtime::debug::enable_debug(&storage)?;
     }
 
-    let event_sink = Arc::new(super::trajectory::open(&config, &storage)?);
-
     #[cfg(target_os = "linux")]
     let rootless_available = match rootless_probe {
         Some(probe) => probe.await.context("rootless capability probe failed")?,
@@ -292,7 +290,6 @@ pub(super) async fn execute_config(
         },
     )?;
     spec.metadata.insert("pvisor.frontend".into(), "cli".into());
-    let builder = builder.event_sink(event_sink);
     #[cfg(target_os = "linux")]
     let mut landlock_only_boundary = false;
     let builder = match executor {

@@ -10,7 +10,6 @@ from pathlib import Path
 
 def prepare(root):
     project, stage = root / "project", root / "stage"
-    upper = stage / "upper"
     project.mkdir()
     (project / "obsolete.txt").write_text("obsolete\n")
     repo = Path(__file__).resolve().parents[3]
@@ -22,7 +21,7 @@ def prepare(root):
             "--locked",
             "--offline",
             "-p",
-            "pvisor-overlay-core",
+            "pvisor",
             "--example",
             "approval_stage",
             "--",
@@ -34,50 +33,6 @@ def prepare(root):
     for lock in ("lease.lock", "session.lock"):
         (stage / lock).touch(mode=0o600)
 
-    # Only the run and bundle are synthetic.
-    template = repo / "crates/pvisor/tests/fixtures/bundles"
-    bundle = json.loads((template / "v1-minimal.json").read_text())
-    run = bundle["run"]
-    record = {
-        "run_id": run["run_id"],
-        "session_id": run["session_id"],
-        "execution_id": run["execution_id"],
-        "agent": run["agent"],
-        "command": run["command"],
-        "state": run["state"],
-        "started_at_unix_ms": run["started_at_unix_ms"],
-        "finished_at_unix_ms": run["finished_at_unix_ms"],
-        "schema_version": 1,
-        "pid": 0,
-        "storage": stage,
-        "workspace": project,
-        "gateway_listen": None,
-        "network": {},
-        "overlay": {
-            "id": run["run_id"],
-            "generation": 1,
-            "target": project,
-            "upper": {"upper_dir": upper, "work_dir": stage / "work"},
-            "merged_dir": stage / "merged",
-            "stage_dir": stage,
-            "auto_apply": False,
-            "state": "staged",
-        },
-    }
-    bundle["schema_version"] = 4
-    bundle["safety"]["filesystem_changes_staged"] = True
-    bundle["executor_observations"] = {"origin": "runtime", "enforcement": {}}
-    bundle["filesystem"] = {
-        "state": "staged",
-        "target": project,
-        "upper": upper,
-        "changed_files": 0,
-        "whiteouts": 0,
-        "changes": [],
-        "sample_paths": [],
-    }
-    for name, data in [("run.json", record), ("run-bundle.json", bundle)]:
-        (stage / name).write_text(json.dumps(data, default=str))
     return project, stage
 
 

@@ -1,4 +1,4 @@
-//! Execution completion commits the Bundle before terminal event publication.
+//! Execution completion commits the Bundle before terminal status publication.
 //! The receipt binds the result to immutable Bundle bytes; Run/Session state is a projection.
 
 use super::ExecutionRecord;
@@ -10,19 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::Mutex;
 
 pub(crate) const VERSION: u16 = 2;
 const FILENAME: &str = "completion.json";
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
-// Reuse only pure semantic validation of exact bytes, never file or record checks.
-static VALIDATED_COMPLETION: Mutex<Option<ValidatedCompletion>> = Mutex::new(None);
-
-#[derive(Clone)]
-struct ValidatedCompletion {
-    key: (blake3::Hash, blake3::Hash),
-    project_apply_scope: Option<super::session_service::ProjectApplyScope>,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +21,12 @@ pub(crate) struct Completion {
     version: u16,
     pub(crate) result: ExecutionResult,
     bundle_blake3: String,
+}
+
+/// Evidence for one record read. Never carry it across a lease acquisition.
+pub(super) struct Observation {
+    pub committed: Option<(Completion, super::bundle::ExecutionBundle)>,
+    projection_changed: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -73,7 +70,7 @@ pub(crate) fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
 
 impl Completion {
     pub(crate) fn commit(record: &ExecutionRecord, result: &ExecutionResult) -> anyhow::Result<()> {
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
         Self::commit_using(record, result, Persistence::sync_directory)
     }
 
@@ -100,7 +97,8 @@ impl Completion {
         };
         receipt.validate(record)?;
         let bundle: super::bundle::ExecutionBundle = serde_json::from_slice(&bundle_bytes)?;
-        receipt.validate_bundle(&bundle)?;
+        bundle.validate()?;
+        receipt.check_result(&bundle)?;
         write_file(
             &stage.join(FILENAME),
             &receipt,
@@ -110,6 +108,16 @@ impl Completion {
     }
 
     pub(crate) fn load(record: &ExecutionRecord) -> anyhow::Result<Option<Self>> {
+        Ok(Self::load_with_bundle(record, None)?.map(|(receipt, _)| receipt))
+    }
+
+    /// When returning a Bundle to a caller, verify those exact bytes rather
+    /// than reopening a potentially replaced file.
+    pub(super) fn load_with_bundle(
+        record: &ExecutionRecord,
+        bytes_to_verify: Option<&[u8]>,
+    ) -> anyhow::Result<Option<(Self, super::bundle::ExecutionBundle)>> {
+        record.validate_schema()?;
         let mut profile = crate::startup_profile::Span::start("completion.load");
         let bytes = match read_file(&record.stage_dir().join(FILENAME)) {
             Ok(bytes) => bytes,
@@ -125,50 +133,33 @@ impl Completion {
         };
         let receipt: Self = serde_json::from_slice(&bytes)?;
         receipt.validate(record)?;
-        let bundle = read_file(&super::bundle::ExecutionBundle::path(&record.stage_dir()))?;
+        let stored;
+        let bundle = match bytes_to_verify {
+            Some(bytes) => bytes,
+            None => {
+                stored = read_file(&super::bundle::ExecutionBundle::path(&record.stage_dir()))?;
+                &stored
+            }
+        };
         let mut validation = crate::startup_profile::Span::start("completion.validate_bundle");
-        let bundle_hash = blake3::hash(&bundle);
+        let decoded: super::bundle::ExecutionBundle = serde_json::from_slice(bundle)?;
+        decoded.validate()?;
+        let bundle_hash = blake3::hash(bundle);
         ensure!(
             bundle_hash.to_hex().as_str() == receipt.bundle_blake3,
             "completion Bundle digest mismatch"
         );
-        let key = (blake3::hash(&bytes), bundle_hash);
-        let validated = VALIDATED_COMPLETION
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let scope = match validated {
-            Some(validated) if validated.key == key => validated.project_apply_scope,
-            _ => {
-                let bundle: super::bundle::ExecutionBundle = serde_json::from_slice(&bundle)?;
-                receipt.validate_bundle(&bundle)?;
-                let scope = bundle.project_apply_scope;
-                *VALIDATED_COMPLETION
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ValidatedCompletion {
-                    key,
-                    project_apply_scope: scope.clone(),
-                });
-                scope
-            }
-        };
-        // Only the exact Bundle bytes' scope is memoized. Compare the current
-        // record on every load, including removal or insertion of authority.
+        receipt.check_result(&decoded)?;
         ensure!(
-            record.project_apply_scope == scope,
+            record.project_apply_scope == decoded.project_apply_scope,
             "project apply scope contradicts completion Bundle"
         );
         validation.success(None);
         profile.success(None);
-        Ok(Some(receipt))
+        Ok(Some((receipt, decoded)))
     }
 
-    fn validate_bundle(&self, bundle: &super::bundle::ExecutionBundle) -> anyhow::Result<()> {
-        bundle.validate()?;
-        ensure!(
-            bundle.schema_version == super::bundle::EXECUTION_BUNDLE_SCHEMA_VERSION,
-            "completion requires a protocol-aware Run Bundle"
-        );
+    fn check_result(&self, bundle: &super::bundle::ExecutionBundle) -> anyhow::Result<()> {
         ensure!(
             bundle.execution.session_id == self.result.session_id.as_str()
                 && bundle.execution.execution_id == self.result.execution_id.as_str()
@@ -187,7 +178,7 @@ impl Completion {
             "completion receipt cannot contain a return-time persistence error"
         );
         ensure!(
-            self.version == VERSION && record.completion_protocol == Some(VERSION),
+            self.version == VERSION && record.completion_protocol == VERSION,
             "unsupported completion protocol"
         );
         ensure!(
@@ -202,42 +193,41 @@ impl Completion {
         Ok(())
     }
 
-    /// Load and validate receipt bytes, then apply the single execution projection.
-    pub(crate) fn observe_record(record: &mut ExecutionRecord) -> anyhow::Result<Option<Self>> {
-        if record.completion_protocol.is_none() {
-            return Ok(None);
-        }
-        let receipt = Self::load(record)?;
-        super::execution::project_record(record, receipt.as_ref().map(|value| &value.result))?;
-        Ok(receipt)
+    pub(super) fn observe_record(record: &mut ExecutionRecord) -> anyhow::Result<Observation> {
+        let committed = Self::load_with_bundle(record, None)?;
+        let previous = (record.state, record.finished_at_unix_ms);
+        let had_endpoint = record.live_control.is_some();
+        super::execution::project_record(
+            record,
+            committed.as_ref().map(|(receipt, _)| &receipt.result),
+        )?;
+        Ok(Observation {
+            committed,
+            projection_changed: had_endpoint
+                || previous != (record.state, record.finished_at_unix_ms),
+        })
     }
 }
 
 /// Called only under both the Session metadata lock (if present) and Execution lease.
 #[cfg(test)]
 pub(crate) fn reconcile(record: &mut ExecutionRecord) -> anyhow::Result<()> {
-    if record.completion_protocol.is_none() {
-        return Ok(());
-    }
     let mut session = crate::Session::read(record)?;
-    reconcile_session(record, session.as_mut())
+    let observation = Completion::observe_record(record)?;
+    reconcile_session(record, session.as_mut(), observation)
 }
 
 /// Reuse a Session freshly read under its metadata lease. The caller also owns
 /// the Execution lease; neither selection-time snapshots nor cached file
 /// authority may be passed here.
-pub(crate) fn reconcile_session(
-    record: &mut ExecutionRecord,
+pub(super) fn reconcile_session(
+    record: &ExecutionRecord,
     session: Option<&mut crate::Session>,
+    observation: Observation,
 ) -> anyhow::Result<()> {
-    if record.completion_protocol.is_none() {
-        return Ok(());
-    }
-    let previous = serde_json::to_value(&*record)?;
-    let completion =
-        Completion::observe_record(record).context("read committed Execution completion")?;
+    let completion = observation.committed.map(|(receipt, _)| receipt);
     if completion.is_some() {
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
         Persistence::sync_directory(&record.stage_dir())
             .context("confirm completion directory durability before reconciliation")?;
     }
@@ -250,7 +240,9 @@ pub(crate) fn reconcile_session(
             session.write()?;
         }
     }
-    if serde_json::to_value(&*record)? != previous {
+    // An absent receipt makes the query Unknown, not a replacement terminal
+    // record. The completion owner may still publish its original result.
+    if completion.is_some() && observation.projection_changed {
         record.write()?;
     }
     Ok(())
@@ -404,20 +396,14 @@ mod tests {
     }
 
     fn fixture(root: &Path) -> (ExecutionRecord, ExecutionResult) {
-        let record: ExecutionRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":3,"completion_protocol":VERSION,"run_id":"run-completion",
-            "execution_id":"execution-completion","session_id":"run-completion","agent":"test",
-            "pid":0,"command":["true"],"state":"running","started_at_unix_ms":1,
-            "finished_at_unix_ms":null,"storage":root,"gateway_listen":null,
-            "network":{},"overlay":null
-        }))
-        .unwrap();
+        let mut record =
+            crate::execution_fixture::record(root, "run-completion", "execution-completion", None);
+        record.started_at_unix_ms = 1;
+        record.finished_at_unix_ms = Some(2);
+        let result = crate::execution_fixture::result(&record);
+        record.state = ExecutionRecordState::Running;
+        record.finished_at_unix_ms = None;
         record.write().unwrap();
-        let result: ExecutionResult = serde_json::from_value(serde_json::json!({
-            "run_id":record.session_id,"execution_id":record.execution_id,"state":"completed",
-            "started_at_unix_ms":1,"finished_at_unix_ms":2,"exit_code":0
-        }))
-        .unwrap();
         ExecutionBundle::capture(&record, &result, false)
             .unwrap()
             .write(root)
@@ -635,10 +621,14 @@ mod tests {
             .join(super::super::registry::EXECUTION_RECORD_FILENAME);
         std::fs::remove_file(&record_path).unwrap();
         assert!(ExecutionBundle::read(root.path()).is_err());
-        let mut legacy = record.clone();
-        legacy.schema_version = 1;
-        legacy.completion_protocol = None;
-        legacy.write().unwrap();
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        legacy["schema_version"] = 1.into();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("completion_protocol");
+        std::fs::write(&record_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(ExecutionRecord::read(root.path()).is_err());
         assert!(ExecutionBundle::read(root.path()).is_err());
         record.write().unwrap();
         let path = ExecutionBundle::path(root.path());

@@ -202,8 +202,8 @@ print('daemon-pool-guest-ok', index, flush=True)
                 process.stdout = StdioMode::Capture; process.stderr = StdioMode::Capture;
                 spec.runtime.timeout_ms = Some(110_000);
                 spec.metadata.insert("pvisor.workspace".into(), json!(workspace));
-                spec.metadata.insert("pvisor.vm.overlay_target".into(), json!("/workspace"));
-                spec.metadata.insert("pvisor.vm.guest_cwd".into(), json!("/workspace"));
+                spec.vm_inputs.overlay_target = Some("/workspace".into());
+                spec.vm_inputs.guest_cwd = Some("/workspace".into());
                 workers.push((runtime.start_session(spec).await?, workspace, stage.join("upper")));
             }
             while workers.iter().any(|(_, _, upper)| !upper.join("ready").exists()) {

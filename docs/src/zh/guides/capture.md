@@ -15,20 +15,18 @@ pvisor spawn \
 ```
 
 pVisor 启动内嵌 Gateway、向子进程注入代理或 base URL、等待执行、排空捕获并停止
-Gateway。使用 `--record-destination ./capture` 将 Trace Event journal 写入指定目录。
+Gateway。轨迹位于 Run 目录下的 `.capture/`。
 
 ### 事件时间戳与顺序
 
-默认输出为 `events.trace.jsonl`：先写 `pvisor.trace/5` 文件头，再写包含 Event 与
-`{journal, offset}` 的记录。观测时间为 `event.observed_at_unix_ms`，跨生产者因果使用
-`event.caused_by`，不能从时间戳推导。
+`events.trace.jsonl` 以 `pvisor.trace/6` 文件头开始。`position.offset` 表示文件内顺序，
+`event.observed_at_unix_ms` 表示观测时间，`event.caused_by` 将响应关联到已知请求。
 
 Gateway 内容位于 `event.data.payload.content`，story/session 路由位于
 `event.data.payload.story`，call 关联位于 `event.data.payload.correlation`。
-Run 与内嵌 Gateway 共用 Journal。进入队列不等于持久化；同步文件后才返回 LocalSync。
-只支持正式 Event Journal，旧 JSONL 不再兼容读取。
+普通运行不生成轨迹。请为 v6 使用新目录，写入方会拒绝旧文件。
 
 客户端只有使用注入的代理或 base URL 才能被观察；直接 socket 是否受限取决于 executor，
 实际隔离边界以 Run Bundle 为准。
 
-Gateway Journal 用于核对模型流量与事件关系。[从历史边界继续执行](replay.md)使用的是 Agent 自身保存的原生轨迹；需要回放时，也要保留所选适配器要求的原生会话文件。
+Gateway 捕获用于核对模型流量。[从历史边界继续执行](replay.md)使用的是 Agent 自身保存的原生轨迹；需要回放时，也要保留所选适配器要求的原生会话文件。

@@ -5,7 +5,7 @@ pub use pvisor_core::unix_now_ms;
 use std::fs;
 use std::path::Path;
 
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 
 /// Publish owner-only JSON using the same durable replacement as Run records.
 pub fn write_private_json(path: &Path, value: &impl serde::Serialize) -> anyhow::Result<()> {

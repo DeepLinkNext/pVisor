@@ -51,8 +51,8 @@ impl Stage {
             &[pvisor_overlay_core::LayerMutability::Mutable],
         )?;
         let record = ExecutionRecord {
-            schema_version: 3,
-            completion_protocol: Some(runtime::completion::VERSION),
+            schema_version: runtime::registry::EXECUTION_RECORD_SCHEMA_VERSION,
+            completion_protocol: runtime::completion::VERSION,
             session_id: id,
             owner_session_id: owner.session.into(),
             execution_id: Some(owner.execution.into()),
@@ -134,14 +134,30 @@ fn publish_review_evidence(
         .execution_id
         .as_ref()
         .context("missing stage execution")?;
-    let result: pvisor_core::ExecutionResult = serde_json::from_value(serde_json::json!({
-        "run_id":record.session_id, "execution_id":execution, "state":if code == 0 {"completed"} else {"failed"},
-        "started_at_unix_ms":record.started_at_unix_ms, "finished_at_unix_ms":finished_ms, "exit_code":code,
-        "warnings":["Container owner observed VMM exit and sealed this bind stage; no executor isolation attestation is claimed."]
-    }))?;
+    let result = pvisor_core::ExecutionResult {
+        session_id: record.session_id.clone().into(),
+        execution_id: execution.clone().into(),
+        state: if code == 0 {
+            pvisor_core::ExecutionState::Completed
+        } else {
+            pvisor_core::ExecutionState::Failed
+        },
+        started_at_unix_ms: record.started_at_unix_ms,
+        finished_at_unix_ms: finished_ms,
+        exit_code: Some(code),
+        failure: None,
+        completion_error: None,
+        value: None,
+        output: Default::default(),
+        metrics: Default::default(),
+        artifacts: Vec::new(),
+        executor_observations: Default::default(),
+        warnings: vec!["Container owner observed VMM exit and sealed this bind stage; no executor isolation attestation is claimed.".into()],
+    };
     crate::ExecutionBundle::capture(record, &result, false)?.write(&record.stage_dir())?;
     runtime::completion::Completion::commit(record, &result)?;
     runtime::completion::Completion::observe_record(record)?
+        .committed
         .context("completion receipt missing")?;
     record.write()
 }

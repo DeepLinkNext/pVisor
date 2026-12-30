@@ -1,30 +1,57 @@
-//! Post-commit capture observers. Journal is the only fact store.
+//! Capture destinations and post-write observers.
 use super::record::{CaptureRecord, now_rfc3339};
 use crate::Call;
 use crate::config::CaptureLevel;
 use anyhow::Result;
-use pvisor_core::event::Event;
-use pvisor_journal::api::Journal;
+use pvisor_core::trace::TraceEntry;
+use pvisor_core::trace::TraceFile;
 use serde_json::Value;
 use std::sync::Arc;
 
+/// Standalone capture owns its file; an embedded runtime selects live or shared output.
+pub enum CaptureOutput {
+    Local,
+    Live,
+    Shared(TraceFile),
+}
+
 pub trait CaptureEventObserver: Send + Sync {
-    fn observe(&self, event: &Event) -> Result<()>;
-    /// Share the owner's journal, e.g. Gateway and Run within one recording.
-    fn journal(&self) -> Option<Journal> {
-        None
+    fn observe(&self, event: &TraceEntry) -> Result<()>;
+    fn output(&self) -> CaptureOutput {
+        CaptureOutput::Local
     }
 }
 
-pub struct JournalObserver {
-    pub journal: Journal,
+/// Embedded lifecycle and dialogue records share one file when capture is enabled.
+pub struct RunCapture {
+    file: Option<TraceFile>,
+    observer: Option<Arc<dyn CaptureEventObserver>>,
 }
-impl CaptureEventObserver for JournalObserver {
-    fn observe(&self, _event: &Event) -> Result<()> {
-        Ok(())
+
+impl RunCapture {
+    pub fn new(
+        storage: &std::path::Path,
+        enabled: bool,
+        observer: Option<Arc<dyn CaptureEventObserver>>,
+    ) -> Result<Self> {
+        let file = enabled
+            .then(|| TraceFile::open(&storage.join(".capture/events.trace.jsonl")))
+            .transpose()?;
+        Ok(Self { file, observer })
     }
-    fn journal(&self) -> Option<Journal> {
-        Some(self.journal.clone())
+}
+
+impl CaptureEventObserver for RunCapture {
+    fn output(&self) -> CaptureOutput {
+        self.file
+            .clone()
+            .map_or(CaptureOutput::Live, CaptureOutput::Shared)
+    }
+    fn observe(&self, event: &TraceEntry) -> Result<()> {
+        if let Some(observer) = &self.observer {
+            observer.observe(event)?;
+        }
+        Ok(())
     }
 }
 
@@ -40,12 +67,12 @@ impl Default for NoopCaptureObserver {
     }
 }
 impl CaptureEventObserver for NoopCaptureObserver {
-    fn observe(&self, _event: &Event) -> Result<()> {
+    fn observe(&self, _event: &TraceEntry) -> Result<()> {
         Ok(())
     }
 }
 
-type EventCallback = dyn Fn(&Event) -> Result<()> + Send + Sync;
+type EventCallback = dyn Fn(&TraceEntry) -> Result<()> + Send + Sync;
 
 pub struct CallbackObserver {
     callback: Arc<EventCallback>,
@@ -53,7 +80,7 @@ pub struct CallbackObserver {
 impl CallbackObserver {
     pub fn new<F>(callback: F) -> Self
     where
-        F: Fn(&Event) -> Result<()> + Send + Sync + 'static,
+        F: Fn(&TraceEntry) -> Result<()> + Send + Sync + 'static,
     {
         Self {
             callback: Arc::new(callback),
@@ -61,7 +88,7 @@ impl CallbackObserver {
     }
 }
 impl CaptureEventObserver for CallbackObserver {
-    fn observe(&self, event: &Event) -> Result<()> {
+    fn observe(&self, event: &TraceEntry) -> Result<()> {
         (self.callback)(event)
     }
 }
@@ -683,12 +710,7 @@ pub(crate) fn retain_capture_content(payload: &mut Value, level: crate::config::
             links.retain(Value::is_object);
             for link in links {
                 if let Some(link) = link.as_object_mut() {
-                    link.retain(|key, _| {
-                        matches!(
-                            key.as_str(),
-                            "subagent_type" | "subagent_id" | "subagent_trajectory"
-                        )
-                    });
+                    link.retain(|key, _| matches!(key.as_str(), "subagent_type" | "subagent_id"));
                 }
             }
         }

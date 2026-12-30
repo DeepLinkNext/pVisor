@@ -22,7 +22,7 @@ replay CLI, and `PVISOR_BENCH_OUTPUT` to a **fresh**, nonexisting evidence direc
 For direct use of the standalone crate after building the product binary:
 
 ```sh
-cargo build --locked -p pvisor-cli --bin pvisor-replay
+cargo build --locked -p pvisor-replay --bin pvisor-replay
 PVISOR_BENCH_FAMILY=replay \
 PVISOR_BENCH_ENTRY=replay/replay.md \
 PVISOR_BENCH_BINARY="$PWD/target/debug/pvisor-replay" \

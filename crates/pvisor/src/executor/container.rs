@@ -554,7 +554,6 @@ impl Executor for ContainerExecutor {
             value: None,
             metrics: Default::default(),
             artifacts: Vec::new(),
-            event_stream_ref: None,
             warnings,
         }
     }
@@ -594,7 +593,6 @@ fn failed_to_start(message: String) -> ExecutorOutput {
         value: None,
         metrics: Default::default(),
         artifacts: Vec::new(),
-        event_stream_ref: None,
         warnings: Vec::new(),
     }
 }

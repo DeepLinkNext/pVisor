@@ -432,8 +432,9 @@ fn validate_record(record: &ExecutionRecord, bound: &Binding) -> anyhow::Result<
         "staged bind apply authority changed"
     );
     ensure!(
-        record.completion_protocol == Some(crate::runtime::completion::VERSION),
-        "container stage requires completion receipt"
+        record.owner_session_id == bound.instance_id
+            && record.execution_id.as_deref() == Some(bound.generation.as_str()),
+        "container stage owner or execution mismatch"
     );
     if runtime::completion::Completion::load(record)?.is_some() {
         let bundle = runtime::bundle::ExecutionBundle::read(&record.stage_dir())?;

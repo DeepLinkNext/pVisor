@@ -997,13 +997,11 @@ pvisor spawn \
   --gateway-level dialogue \
   --gateway-route \
     'name="openai", provider="openai", upstream="https://api.openai.com/v1", api_key_env="OPENAI_API_KEY"' \
-  --record-destination ./capture \
   -- my-agent
 ```
 
-`--record-destination` 将 `pvisor_core::event::Event` 写入本地 Journal
-`events.trace.jsonl`。Journal position 定义追加顺序，
-`caused_by` 定义因果关系；`observed_at_unix_ms` 是观测元数据，不是顺序事实源。
+Gateway 捕获写入 Run 目录下的 `.capture/events.trace.jsonl`。执行结果见 Run Bundle。
+设置 `RUST_LOG=pvisor::execution=info` 可在标准错误流查看启动和结束诊断。
 
 等价 TOML 是：
 
@@ -1045,8 +1043,6 @@ provider = "openai"
 upstream = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 
-[record]
-destination = "./capture"
 ```
 
 用 `pvisor spawn --config run.toml` 运行。显式 CLI 标量替换 TOML 标量。网络和 Gateway
@@ -1374,8 +1370,8 @@ project/                         # reusable workspace / default base
     ├── checkpoints/
     ├── lease.lock
     ├── control.sock             # while a live OverlayFS Run is available
-    ├── .capture/                # when OverlayNet/Gateway is enabled
-    └── events.trace.jsonl       # when --record-destination is set
+    └── .capture/                # Gateway capture
+        └── events.trace.jsonl
 ```
 
 `status`、`inspect --files` 使用的共享生命周期选择器接受 Run id、Run 目录、项目工作区、

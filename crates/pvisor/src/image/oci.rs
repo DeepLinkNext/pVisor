@@ -18,7 +18,7 @@ pub(crate) type PrefixView = ();
 use anyhow::{Context, bail};
 use flate2::read::GzDecoder;
 use fs2::FileExt;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{ACCEPT, AUTHORIZATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use serde::{Deserialize, Serialize};

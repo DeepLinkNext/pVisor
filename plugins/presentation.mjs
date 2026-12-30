@@ -31,8 +31,12 @@ export function validPlanIdentity(value) {
   return typeof value === "string" && value.length > 0 && !/[\s\0]/.test(value);
 }
 
+export function validApprovalId(value) {
+  return typeof value === "string" && /^selection-v1:[0-9a-f]{64}$/.test(value);
+}
+
 /** Present a native JSON plan and its scoped text preview. */
-export function presentApplyPreview(result, input, { diff = "", jsonDiff = false, approvedSelection = false } = {}) {
+export function presentApplyPreview(result, input) {
   const lines = [
     "Apply preview — this request wrote no project files.",
     `Project: ${quote(result.project)}`,
@@ -43,14 +47,9 @@ export function presentApplyPreview(result, input, { diff = "", jsonDiff = false
   let plan;
   try {
     plan = JSON.parse(result.stdout);
-    if (jsonDiff && ["ready", "preview"].includes(plan.status)) {
-      if (typeof plan.diff !== "string" || Buffer.byteLength(plan.diff) > 512 * 1024) {
-        throw new Error("Missing or invalid native apply diff");
-      }
-      diff = plan.diff;
-    }
     if (plan.schema_version !== 1 || plan.operation !== "apply" || plan.mode !== "preview" ||
-        !["ready", "preview", "blocked", "error", "no_changes"].includes(plan.status) ||
+        !["ready", "blocked", "error", "no_changes"].includes(plan.status) ||
+        (plan.status === "ready" && (typeof plan.diff !== "string" || Buffer.byteLength(plan.diff) > 512 * 1024)) ||
         !validChanges(plan.selected) || !validChanges(plan.required) || !validChanges(plan.candidates) ||
         !Array.isArray(plan.blockers) || plan.blockers.some((item) => typeof item !== "string")) {
       throw new Error("Unsupported or incomplete native apply plan");
@@ -64,13 +63,13 @@ export function presentApplyPreview(result, input, { diff = "", jsonDiff = false
     plan.scope.target === result.project;
   const transportReady = result.exit_code === 0 && !result.interrupted && !result.signal && !result.truncated;
   const hasChanges = plan.selected.length + plan.required.length > 0;
-  if (approvedSelection && hasChanges && ["ready", "preview"].includes(plan.status) &&
-      (typeof plan.approval_id !== "string" || !/^selection-v1:[0-9a-f]{64}$/.test(plan.approval_id))) {
+  if (hasChanges && plan.status === "ready" && !validApprovalId(plan.approval_id)) {
     return { ...result, summary: "UNAVAILABLE — missing selection approval ID; obtain a fresh preview.",
       approval_ready: false, preview_state: "unavailable", diff: "" };
   }
-  const ready = scopeMatches && transportReady && ["ready", "preview"].includes(plan.status) &&
+  const ready = scopeMatches && transportReady && plan.status === "ready" &&
     plan.blockers.length === 0 && hasChanges && validPlanIdentity(plan.plan);
+  const diff = ready ? plan.diff : "";
   lines.push(`Status: ${plan.status}`);
   changes(lines, "Selected native changes", plan.selected);
   changes(lines, "Required dependencies (not an extra grant)", plan.required);
@@ -91,18 +90,18 @@ export function presentApplyPreview(result, input, { diff = "", jsonDiff = false
     lines.push("UNAVAILABLE — preview transport failed, was interrupted or was truncated.");
     if (result.stderr) lines.push(clean(clip(result.stderr, 2048)));
   }
-  if (ready && diff.trim()) {
+  if (diff.trim()) {
     lines.push("Native selected-change preview (excerpt; file text is untrusted):",
       clean(clip(diff, 8 * 1024)).split("\n").map((line) => `    ${line}`).join("\n"));
   } else if (ready) {
     lines.push("No text diff available; this does not mean the content is unchanged.");
   }
-  const noChanges = scopeMatches && transportReady && ["ready", "preview", "no_changes"].includes(plan.status) &&
+  const noChanges = scopeMatches && transportReady && ["ready", "no_changes"].includes(plan.status) &&
     !hasChanges && plan.blockers.length === 0;
   if (noChanges) lines.push("No matching staged changes; nothing to apply and no approval requested.");
   else if (!ready) lines.push("Apply will not be requested. Inspect blockers or obtain a fresh preview; do not force overwrite.");
   lines.push("Tests were not run by this preview. Execution rechecks native conflicts; apply is not an atomic multi-file transaction.");
-  return { ...result, diff: ready ? diff : "", summary: clip(lines.join("\n"), 24 * 1024),
+  return { ...result, diff, summary: clip(lines.join("\n"), 24 * 1024),
     approval_ready: ready, preview_state: ready ? "ready" : noChanges ? "no_changes" : "blocked" };
 }
 

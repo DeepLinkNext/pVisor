@@ -27,7 +27,6 @@ GROUPS = [
     (CONFIG, "FilesystemAccessRule", "overlayfs.access[]."),
     (CONFIG, "OverlayNetSettings", "overlaynet."),
     (CONFIG, "GatewaySettings", "gateway."),
-    (CONFIG, "RecordSettings", "record."),
     (CORE + "execution.rs", "ResourceLimits", "run.resource_limits."),
     (CORE + "execution.rs", "FilesystemCapability", "run.filesystem[]."),
     (CORE + "execution.rs", "NetworkAccessRule", "network_rule."),

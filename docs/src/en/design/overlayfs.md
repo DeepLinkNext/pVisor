@@ -24,7 +24,7 @@ For example, a compose lower contains `config` B while the host target contains 
 | `pvisor-core::overlay` | `OverlayRecord`, `ApplyRecord`, fingerprints and path encoding | Shared serialization contracts |
 | Runtime/filesystem adapters | Execution lease, mount, handles, requests and observations | Stop writers, manage mounts and call the shared core |
 
-OverlayCore does not own FUSE mounts, Run scheduling or the public Event Journal. It uses `pvisor_journal::api::Persistence::atomic_write` (the `DurableFiles` trait) for metadata, but `apply-ledger.json` is distinct from the [Event Journal](journal.md): the former replaces complete JSON documents; the latter appends event lines.
+OverlayCore uses `pvisor_core::persistence::Persistence::atomic_write` for metadata. It replaces `apply-ledger.json` as a complete document, independently of [capture and replay files](journal.md).
 
 ### Shared filesystem service with two entry points {#filesystem-service}
 
@@ -133,7 +133,7 @@ Figure annotations are in Chinese.
 ├── preimages/
 │   ├── complete-v1                      First-touch journal completeness marker
 │   └── entries/<sha256(raw-path)>.json   One PathPreimage per relative path, 0600
-└── apply-ledger.json                    Complete schema-2 batch ledger, 0600
+└── apply-ledger.json                    Complete schema-2 or schema-3 batch ledger, 0600
 <target-parent>/
 └── .pvisor-apply-backup-<target-hash>-<apply-id-hash>/
     ├── <path-hash>                      Original deleted/replaced directory node, renamed in
@@ -247,7 +247,7 @@ The `apply-ledger.json` structure is:
 }
 ```
 
-This illustrates fields; optional mode/size vary by node. Readers accept schema 1/2; legacy records missing state default to Committed. Adding a record or changing state serializes the whole ledger and replaces it through a same-directory temporary file, fsync, rename and parent-directory fsync. It does not append JSON to EOF.
+This illustrates fields; optional mode/size vary by node. Ordinary batches use schema 2. Project-scoped batches use schema 3 and require a recorded project boundary. Readers reject unsupported ledger or record versions and any record missing `state`; absence never establishes a commit. Adding a record or changing state serializes the whole ledger and replaces it through a same-directory temporary file, fsync, rename and parent-directory fsync. It does not append JSON to EOF.
 
 `apply_overlay_selected()` locks target, recovers pending batches, plans selection, gathers all preimages and checks conflicts before persisting Prepared. The lock name hashes the canonical target path. Lock files must be private, current-user-owned single-link regular files. External editors do not participate in this lock.
 

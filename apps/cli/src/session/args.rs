@@ -175,8 +175,6 @@ pub(crate) struct TaskArgs {
     pub(super) overlaynet: OverlayNetOverrides,
     #[command(flatten, next_help_heading = "Gateway options")]
     pub(super) gateway: GatewayOverrides,
-    #[command(flatten, next_help_heading = "Recording options")]
-    pub(super) record: RecordOverrides,
 
     /// Agent command; replaces `run.command` from the TOML spec.
     #[arg(trailing_var_arg = true)]
@@ -810,14 +808,6 @@ pub(super) struct GatewayOverrides {
     pub(super) gateway_route: Vec<GatewayRouteArg>,
 }
 
-#[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RecordOverrides {
-    /// Local directory or file for Trace Event journal.
-    #[arg(long, value_name = "PATH")]
-    pub(super) record_destination: Option<PathBuf>,
-}
-
 #[derive(Debug, Clone, Copy, ValueEnum, serde::Serialize, serde::Deserialize)]
 pub(super) enum GatewayLevel {
     Summary,
@@ -933,7 +923,6 @@ mod tests {
                 "--gateway-route",
                 "name=\"default\",upstream=\"https://example.com\"",
             ],
-            &["--record-destination", "/tmp/events.jsonl"],
         ];
         for &options in cases {
             let args = ["pvisor", "spawn"]

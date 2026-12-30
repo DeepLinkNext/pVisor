@@ -8,7 +8,7 @@ use axum::{
 use http_body_util::BodyExt;
 use proptest::prelude::*;
 use pvisor_core::{
-    ControlController, ControlReason, ControlRequest, ControlTransition, PolicyControlController,
+    ControlController, ControlDecision, ControlReason, ControlRequest, PolicyControlController,
     network::{
         NetworkAccessRule, NetworkConfig, NetworkMode, NetworkPolicy, ResolvedAddressPolicy,
     },
@@ -447,7 +447,7 @@ struct Controller {
 }
 
 impl ControlController for Controller {
-    fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+    fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
         let ControlRequest::Network { request, .. } = request else {
             panic!("expected network admission")
         };
@@ -472,9 +472,9 @@ impl ControlController for Controller {
             }
         );
         if self.deny {
-            ControlTransition::denied(ControlReason::NetworkDenied)
+            ControlDecision::denied(ControlReason::NetworkDenied)
         } else {
-            ControlTransition::allowed(ControlReason::AmbientNetwork)
+            ControlDecision::allowed(ControlReason::AmbientNetwork)
         }
     }
 }

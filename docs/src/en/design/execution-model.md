@@ -1,6 +1,6 @@
-# Session, Operation, Execution and Event
+# Session, Operation and Execution
 
-A Session owns a task and its durable state. Each attempt has a distinct Execution ID. Events describe what happened. The execution record and staged changes remain available after completion.
+A Session owns a task and its durable state. Each attempt has a distinct Execution ID. The execution record and staged changes remain available after completion.
 
 See [Sessions and storage](../concepts/sessions.md) for creating and finding Sessions. The CLI retains `run-*` IDs, `run.json` and the Run Bundle filename.
 
@@ -12,7 +12,7 @@ The [single-node daemon](daemon/index.md) manages OpenSandbox-profile `sb-*` san
 
 An Operation describes a request against the Session. `session.execute` includes the program, arguments, working directory, effective policy and placement. Other operations control a live VM. Core defines the records and the runtime admits and executes requests.
 
-Events are externally observable facts; Trace records them. They describe requests, actual rewrites, placement and results. They are not the operation itself and do not guarantee replay of external effects from logs alone. See [Operation and Event](operations-events.md) for fields and causality.
+The Run Bundle records the effective plan and observed result. See [Operations and outcomes](operations-events.md).
 
 ## Task identity and storage
 
@@ -34,11 +34,11 @@ Session lifecycle and live VM controls share one `Execution` owner, selected thr
 
 One state transition function processes admission, dispatch, success, failure and completion facts. Status and pending controls are projections of those facts. Native effects execute outside the state lock, ordered by transition locks, model-wait arbitration and guest idle epochs. At most 32 controls remain pending. Cancellation can proceed during a native wait. Late notifications and replies cannot undo pause, cancellation or terminal publication.
 
-Retained Executions append facts to `execution-EXECUTION_ID.jsonl` through `pvisor-journal`; unstored Executions use a memory journal. Accepted appends and their state updates continue when a caller stops waiting. Confirmed runner rejections retain their healthy live state and allow subsequent controls; unknown native outcomes block further controls. History-write failures mark a gap while preserving confirmed outcomes and cleanup. Replay tests reconstruct projections without invoking a backend; unfinished controls are never automatically retried after owner loss. Completion and checkpoint receipts retain their authority.
+Pending VM controls live only in the execution owner. Accepted controls continue if the caller stops waiting. A confirmed runner rejection preserves healthy state. Unknown results block further controls without blocking cleanup. Losing the owner never triggers automatic retry or transfers pending commands to a new owner.
 
-`status --json` exposes the applied journal position and bounded progress alongside counts and small observation samples. It excludes full request history and launch plans; see [machine-readable output](../reference/json-output.md#envelopes) for schema 3.
+`status --json` exposes a local revision and bounded progress alongside counts and small observation samples. It excludes full request history and launch plans; see [machine-readable output](../reference/json-output.md#envelopes) for schema 3.
 
-`Execution::snapshot()` synchronously reads the latest coherent status/progress projection; `subscribe()` publishes the same `ExecutionSnapshot`. Journal writes publish that projection under the transition lock, so a local query never waits on its own runtime or opens a socket. The wait coordinator uses Execution's shared cancellation token and does not reinterpret every rejected control as an uncertain effect. Known manual rejections preserve healthy execution; unreleased automatic pauses and unknown outcomes still cancel.
+`Execution::snapshot()` reads status and progress together. `subscribe()` publishes the same `ExecutionSnapshot` under the transition lock. Local queries need no socket. The wait coordinator uses Execution's cancellation token. Unreleased automatic pauses and unknown outcomes trigger cancellation.
 
 `Session` owns the durable phase across Executions, with a private state field and typed capture, restore, completion and termination transitions. Storage modules acquire leases and persist the resulting record. Record reads and locked recovery share one completion projection. A stale receipt cannot overwrite a restored successor or restore withdrawn continuation rights. Status queries project the effective `state` once; CLI text and JSON render it without inferring running from liveness. `paused` describes a live VM; `hibernated` describes confirmed native termination.
 
@@ -59,7 +59,7 @@ Once the receipt commits, terminal-event write failure is an audit gap reported 
 
 After owner exit, when the Execution is no longer held, reads and recovery check its receipt. A valid receipt reconciles the execution record and a Session still targeting that Execution. Old results cannot overwrite a Session that has advanced to another Execution or withdrawn continuation rights. A missing receipt retains the stage and yields Unknown. `review` supplies no unconfirmed execution result; `apply`, `drop` and capture requiring a stopped Execution refuse execution. Corrupt data, digest mismatch or foreign identity returns an error rather than rewriting records to manufacture success.
 
-The receipt binds the Execution result and Bundle without spanning Journal, apply ledgers, snapshot publication and external services in one transaction. In-memory execution has no such disk receipt. [Records and version matrix](records-and-versions.md#execution-records) owns legacy reading rules; [Failure semantics](failure-semantics.md#reconciliation) owns lost-response recovery.
+The receipt binds the Execution result and Bundle without spanning Journal, apply ledgers, snapshot publication and external services in one transaction. In-memory execution has no such disk receipt. Readers require the versions in the [records and version matrix](records-and-versions.md#execution-records) and do not migrate earlier formats. See [Failure semantics](failure-semantics.md#reconciliation) for lost-response recovery.
 
 Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `runtime/execution/mod.rs`, `runtime/completion.rs`, `runtime/registry.rs` and `runtime/session_service/views.rs`. Tests in `completion.rs` cover repeated commit, identity/digest checks, missing receipts and state projection. Platform and process-fault coverage require separate acceptance.
 

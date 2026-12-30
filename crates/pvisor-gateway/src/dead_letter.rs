@@ -129,14 +129,8 @@ pub struct TrajectoryDeadLetterEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_session: Option<String>,
     #[serde(default)]
-    pub records: Vec<pvisor_core::event::Event>,
+    pub records: Vec<pvisor_core::trace::TraceEntry>,
     pub error: String,
-}
-
-impl TrajectoryDeadLetterEntry {
-    pub fn decoded_records(&self) -> Result<Vec<pvisor_core::event::Event>> {
-        Ok(self.records.clone())
-    }
 }
 
 pub fn append_trajectory_dead_letter(
@@ -144,7 +138,7 @@ pub fn append_trajectory_dead_letter(
     agent_id: &str,
     session_id: &str,
     root_session: Option<&str>,
-    records: &[pvisor_core::event::Event],
+    records: &[pvisor_core::trace::TraceEntry],
     error: &str,
 ) -> Result<()> {
     let entry = TrajectoryDeadLetterEntry {
@@ -825,7 +819,7 @@ mod tests {
                 .get("schema_version")
                 .is_none()
         );
-        assert_eq!(entries[0].decoded_records().unwrap().len(), 1);
+        assert_eq!(entries[0].records.len(), 1);
     }
 
     #[test]

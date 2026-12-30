@@ -323,13 +323,7 @@ mod tests {
     use std::path::Path;
 
     fn record(root: &Path) -> ExecutionRecord {
-        serde_json::from_value(serde_json::json!({
-            "schema_version":1,"run_id":"parent","execution_id":"execution-parent",
-            "session_id":"parent","agent":"probe","pid":0,"command":["probe"],
-            "state":"completed","started_at_unix_ms":1,"finished_at_unix_ms":2,
-            "storage":root,"network":{},"gateway_listen":null,"overlay":null
-        }))
-        .unwrap()
+        crate::execution_fixture::record(root, "parent", "execution-parent", None)
     }
 
     fn spec() -> SessionSpec {

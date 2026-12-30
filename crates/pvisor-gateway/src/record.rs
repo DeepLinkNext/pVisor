@@ -1,5 +1,6 @@
 //! Mutable dialogue projection inputs and versioned capture observations.
 
+use pvisor_core::trace::{Observation, TraceEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -213,11 +214,7 @@ pub struct CaptureCorrelation {
 }
 
 impl CaptureRecord {
-    pub fn into_event(
-        mut self,
-        story: crate::engine::StoryContext,
-    ) -> anyhow::Result<pvisor_core::event::Event> {
-        use pvisor_core::event::{Fact, Granularity, Level, VERSION};
+    pub fn into_event(mut self, story: crate::engine::StoryContext) -> anyhow::Result<TraceEntry> {
         let observed_at_unix_ms = ensure_timestamp(&mut self);
         let id = self
             .event_id
@@ -227,7 +224,6 @@ impl CaptureRecord {
             .as_ref()
             .map(|id| id.as_str().to_string())
             .unwrap_or_else(|| story.story_id.as_str().to_string());
-        let scope = vec!["capture".into(), story.story_id.as_str().to_string()];
         let (domain, name) = self
             .kind
             .split_once('.')
@@ -245,19 +241,12 @@ impl CaptureRecord {
             },
             content: self.payload,
         };
-        let event = pvisor_core::event::Event {
-            version: VERSION,
+        let event = TraceEntry {
             id,
             trace_id,
-            producer: "pvisor-gateway".into(),
             observed_at_unix_ms,
-            scope,
-            context: None,
-            operation: None,
             caused_by: vec![],
-            level: Level::Info,
-            granularity: Granularity::Operation,
-            data: Fact::Observation {
+            data: Observation {
                 domain: domain.into(),
                 name: format!("{domain}.{name}"),
                 version: 1,
@@ -268,16 +257,8 @@ impl CaptureRecord {
         Ok(event)
     }
     /// Reconstruct mutable dialogue input from a committed domain observation.
-    pub fn from_event(event: &pvisor_core::event::Event, _offset: u64) -> anyhow::Result<Self> {
-        let pvisor_core::event::Fact::Observation {
-            version: 1,
-            payload,
-            ..
-        } = &event.data
-        else {
-            anyhow::bail!("not a capture observation");
-        };
-        let data = CaptureObservation::deserialize(payload)?;
+    pub fn from_event(event: &TraceEntry, _offset: u64) -> anyhow::Result<Self> {
+        let data = capture_observation(event)?;
         Ok(Self {
             event_id: Some(event.id.clone()),
             observed_at_unix_ms: Some(event.observed_at_unix_ms),
@@ -298,23 +279,17 @@ impl CaptureRecord {
     }
 }
 
-pub fn is_capture_event(event: &pvisor_core::event::Event) -> bool {
-    event.producer == "pvisor-gateway" && event.scope.first().is_some_and(|s| s == "capture")
+pub fn is_capture_event(event: &TraceEntry) -> bool {
+    event.data.domain != "replay"
 }
 
-pub fn capture_observation(
-    event: &pvisor_core::event::Event,
-) -> anyhow::Result<CaptureObservation> {
+pub fn capture_observation(event: &TraceEntry) -> anyhow::Result<CaptureObservation> {
     anyhow::ensure!(is_capture_event(event), "not a capture fact");
-    let pvisor_core::event::Fact::Observation {
-        version: 1,
-        payload,
-        ..
-    } = &event.data
-    else {
-        anyhow::bail!("unsupported capture observation version");
-    };
-    Ok(CaptureObservation::deserialize(payload)?)
+    anyhow::ensure!(
+        event.data.version == 1,
+        "unsupported capture observation version"
+    );
+    Ok(CaptureObservation::deserialize(&event.data.payload)?)
 }
 
 #[cfg(test)]

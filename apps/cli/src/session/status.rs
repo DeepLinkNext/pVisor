@@ -248,7 +248,7 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
             "controls: {} queued, {} in flight",
             progress.queued, progress.in_flight
         );
-        if progress.history_gap || progress.outcome_unknown {
+        if progress.outcome_unknown {
             println!("execution evidence: reconciliation required");
         }
     }

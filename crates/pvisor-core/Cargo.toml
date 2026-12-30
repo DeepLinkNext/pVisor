@@ -10,9 +10,15 @@ description = "Operation definitions, policies, outcomes, events and external in
 globset.workspace = true
 anyhow.workspace = true
 ipnet.workspace = true
+log.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 proptest.workspace = true
+tempfile.workspace = true
