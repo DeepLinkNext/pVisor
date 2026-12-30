@@ -346,6 +346,13 @@ and project scope, including absent scopes. Status reconciles the leased receipt
 review uses the Bundle decoded from the same verified bytes. No evidence is
 cached across requests or lease acquisitions.
 
+When a driver reports final interception counters, the Bundle lists `run.json`
+under both `run-record` and `network-capture`. The latter identifies the
+`network_interception_metrics` snapshot, including an observed zero. It is
+absent when the driver supplied no counters. The plain proxy does not start
+Gateway or write a model transcript. The separate `capture` directory role
+refers to Gateway output.
+
 Local sandbox evidence comes from individual control installation receipts on a
 parent-retained inode. The launcher unlinks its pathname and closes the descriptor
 before workload execution. A ready marker or admission mechanism list cannot

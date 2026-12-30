@@ -158,7 +158,10 @@ pub struct ResourceSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BundleArtifact {
+    /// Artifact role. `network-capture` locates the final interception counters
+    /// in the execution record, not a transcript of model traffic.
     pub kind: String,
+    /// Local file or directory. One file can serve more than one role.
     pub path: PathBuf,
 }
 
@@ -295,10 +298,19 @@ impl ExecutionBundle {
                 );
             }
         }
+        let record_path = record
+            .stage_dir()
+            .join(super::registry::EXECUTION_RECORD_FILENAME);
         let mut artifacts = vec![BundleArtifact {
             kind: "run-record".into(),
-            path: record.stage_dir().join("run.json"),
+            path: record_path.clone(),
         }];
+        if record.network_interception_metrics.is_some() {
+            artifacts.push(BundleArtifact {
+                kind: "network-capture".into(),
+                path: record_path,
+            });
+        }
         for (kind, relative) in [("capture", ".capture"), ("live-markdown", "live.md")] {
             let path = record.storage.join(relative);
             if path.exists() {

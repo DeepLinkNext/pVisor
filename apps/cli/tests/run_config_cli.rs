@@ -402,6 +402,21 @@ fn network_run_uses_the_current_workspace_and_external_run_home() {
     let bundle = ExecutionBundle::read(&run_dir).expect("read generated Run Bundle");
     assert_eq!(bundle.execution.exit_code, Some(0));
     assert!(bundle.network.interception.is_some());
+    let capture = bundle
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.kind == "network-capture")
+        .expect("proxy must publish its final counters even without traffic");
+    assert_eq!(
+        capture.path,
+        run_dir.canonicalize().unwrap().join("run.json")
+    );
+    let counters = &record["network_interception_metrics"];
+    assert_eq!(counters["requests_seen"], 0);
+    assert_eq!(
+        *counters,
+        serde_json::to_value(bundle.network.intercepted.unwrap()).unwrap()
+    );
     assert!(!run_dir.join(".capture/events.trace.jsonl").exists());
     assert!(!run_dir.read_dir().unwrap().any(|entry| {
         entry
