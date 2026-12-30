@@ -387,7 +387,9 @@ for migration. Equal virtual runtimes are ordered by enqueue ticket.
 A fair task that voluntarily yields with a queued peer gives up any lead
 over the first peer. A local wake can request a reschedule for a sibling
 thread of equal non-idle weight if it is not ahead in virtual runtime and
-no other non-idle contender is queued. Selection still uses the runqueue;
+no other non-idle contender is queued. Equal-weight wakeup preemption applies
+only to user threads; background kernel workers remain behind an equal-weight
+running task. Selection still uses the runqueue;
 this does not transfer the caller's remaining time slice.
 Remote affinity callers join the target thread's current handoff and are
 woken after the destination is committed or the task has gone to sleep.
