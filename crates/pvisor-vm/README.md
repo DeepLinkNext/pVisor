@@ -509,11 +509,17 @@ Windows 后端参考 microsandbox 使用的 Super Rad libkrun 分支，保留在
 后续时钟修复与本地适配见 [Windows backport 记录](provenance/WINDOWS.md)。
 Unix 后端继续使用原有实现；入口始终是 `pvisor_vm::api`。
 
-纯字节序转换由两套私有组装层共用 `src/utils/byte_order.rs`，Windows
-通过 `#[path]` 复用，调用路径仍为内部 `crate::utils::byte_order`。
-其有符号转换保留 x86_64/test 条件，大端写入只供单测使用；Windows
-支持范围仍为 x86_64。virtio 的 bindings、FUSE、descriptor 和 queue
-使用平台实现，包含宿主 ABI、协议扩展、内存租约和快照语义差异。
+Windows 通过 `#[path]` 与 Unix 共用字节序转换（`src/utils/byte_order.rs`）、
+virtio-console 端口与队列编号映射（`src/devices/virtio/console/port_queue_mapping.rs`）
+和 x86_64 内核命令行写入（`src/kernel/loader/mod.rs`）。字节序的有符号转换保留
+x86_64/test 条件，大端写入只供单测使用。
+
+virtio-fs 共用 Linux 客体协议布局（`fuse.rs`）、文件系统操作接口
+（`filesystem.rs`）和请求扩展、目录项及回复编解码（`wire.rs`）。
+定义协议位不代表支持该能力。各平台的 `server.rs` 独立处理 INIT 协商和操作分派；
+Windows 不协商 Unix 的缓存扩展和映射对齐，也不发送扩展 OPEN 标记。
+宿主属性转换、文件 I/O、描述符和队列生命周期由各后端负责。Windows 使用自己的
+`InodeTable`，不使用 Unix 的 `MultikeyBTreeMap` 或快照实现。
 
 支持 `x86_64-pc-windows-msvc`、默认 `init-blob` 或 `--no-default-features`。
 需要启用固件中的硬件虚拟化以及 Windows **Windows Hypervisor Platform**
@@ -1994,7 +2000,7 @@ Linux 固件在 `pVis` MMIO 设备上协商 bit 23；未协商 bit 25 时仅在�
 使用标准中断协议；Linux 此时也不使用专用 metadata kick。`WRITE` /
 `FSYNC` 始终等待实际完成。恢复快照时按保存的 offer 重建设备，旧快照不必改环境。
 见[固件验证步骤](../../fw/README.md#linux-virtio-fs-notifications)和
-[Rust native 工程对照](../../benchmark/evidence/native-guest-file-io.md)。
+[Rust native 工程对照](../../benchmark/evidence/README.md#file-io)。
 
 **按队列进行 split-ring handoff。** `PVISOR_VM_FS_QUEUE_HANDOFF` 未设置或为 `1` 时，
 符合条件的连接使用强制有界轮询；`auto` 显式选择自适应策略，`0` 关闭。
@@ -2014,7 +2020,7 @@ guest 才短暂轮询；宿主 worker 仅在该完成实际抑制 IRQ 时轮询�
 未等到完成，接下来八个相邻请求退回普通路径；空闲间隔重置历史。
 写确认、缓存期限和 `fsync` 不变；时间窗口不是对宿主调度延迟的保证。
 强制轮询在稀疏请求或宿主争用时可能增加等待；可显式切换 `auto` 或 `0`。
-见[边界与复现](../../benchmark/evidence/native-queue-handoff.md)。
+见[边界与复现](../../benchmark/evidence/README.md#queue-handoff)。
 
 OverlayFs 的普通 READ/不变更权限的 WRITE/FLUSH/FSYNC 直接在 handle map 和
 I/O admission 短锁内取得原生 Arc lease，不取得 namespace operation guard。

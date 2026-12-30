@@ -291,13 +291,13 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **`git add -A` 并行预扫描诊断：** 用相同 Git 仓库分别对照并行预加载和串行检查、1 和 4 vCPU，以及 RNGK 单核 tickless 与周期 tick。校验最终 Git 树，不将关闭预加载当作跳过文件检查。预扫描和线程阶段使用独立的 Trace2 样本归因。
 - **`git add -A` 路径诊断：** 复用编译与 Git 本地对照的输入和计时边界。在 RNGK WAL 与 Firecracker 各自比较普通 `.git`、仅索引放 tmpfs、仅新对象放 tmpfs、两者均放 tmpfs。只测 `git add -A`，并核对最终索引树。Git Trace2 和系统调用跟踪使用独立 VM，不纳入延迟对照。
 - **RNGK WAL 编译与 Git 本地对照：** 同机同预算，以相同用户态工具链和 zlib 1.3.1 工作树对比 RNGK Image Pack rootfs stage 的 WAL 开关，以 Firecracker + ext4 作整条路径参照。分别计时从零构建 `libz.a`、单文件增量构建、`git status`、`git grep` 和 `git add`；每种工作流使用新 VM，不把启动或退出发布计入命令时钟。核对归档内容、Git 输出和索引。报告随机平衡区组的中位数和配对区间，保留 `.data/` 下的制品、日志和样本，不将对照差异归因于单一文件系统。
-- **Rust native 不可变 lower 读路径：** [工程对照与逐组数据](evidence/native-guest-immutable-lower.md)在显式不可变程序根和独立 staged 工作区上运行三遍 `rg`，对照同内核缓存开关；Firecracker 私有 ext4 仅作参考。另以[普通根和混合工作区](evidence/native-guest-immutable-lower.md#automatic-reuse-in-a-mixed-workspace)对照自动逐文件复用、关闭缓存和独占 passthrough。
+- **Rust native 不可变 lower 读路径：** [工程对照与逐组数据](https://github.com/DeepLinkNext/pVisor/blob/57d08f0960630651cd1d05588d8fa2a8c1d29a5a/benchmark/evidence/native-guest-immutable-lower.md)在显式不可变程序根和独立 staged 工作区上运行三遍 `rg`，对照同内核缓存开关；Firecracker 私有 ext4 仅作参考。另以普通根和混合工作区对照自动逐文件复用、关闭缓存和独占 passthrough。
 - **RNGK zlib 扫描与增量编译 CI：** 同一冻结 zlib 1.3.1 工作树、同一 Rust native kernel，配对比较 Linux ext4、普通 rootfs stage 和 WAL rootfs stage。扫描复用仓库首扫实验；编译先在每个新环境中生成 `libz.a`，再改动 `adler32.c`，计时重编该对象并更新 archive。guest 通过只读工具 volumes 使用 runner 的同一编译工具链，生成物留在 rootfs stage；VM 启动和初始完整编译不计入增量编译时钟。每臂 24 个平衡轮转配对，校验只编译目标源文件及对象/archive 非空；CI artifact 保存逐轮时钟、Criterion 记录、工具链版本和完整日志。结果仅作 B-FS-ENG 工程回归，不进入用户性能页。
 - **共享路径复测：** 同一 Rust native 制品和不可变程序根，4 vCPU / 256 MiB、CPU 2–5，比较普通直通、独占直通（1 秒 TTL）和 immutable lower + 私有 stage 上三遍真实 `rg`。每臂独立副本、宿主页缓存不清空；1 预热组、18 次平衡随机区组。核对每轮完整输出及宿主输入文件内容不变；独立 profile VM 分别执行 0–3 轮，用相邻前缀的最终请求数之差估计分轮增量，不混入耗时。[复现](vm/shared-paths.md)。
-- **双固件工程子集：** Linux 与 Rust native 的任务日志、按需读页批处理、原始批次及配对区间见[工程记录](evidence/rust-kernel-filesystem.md)。共享 rootfs VM API 结果不填充九运行时用户表。
-- **Rust native 写路径：** [配对实验](evidence/rust-kernel-write-path.md)对照按需页缓存、写入权限检查和完成通知策略；1 KiB 写、同步写、完整发布与无能力调用者单独比较，不合成用户性能分数。
-- **固定输入的供给成本：** 在 Rust native KVM 中，[对照逐文件只读共享与打包后一次导入 guest tmpfs](filesystem/read-input.md)。分别测少量单次读取与重复整树扫描；报告宿主打包、guest 导入和完整使用成本，逐字节验证。限定固定普通文件，不比较 live 工作区或整棵 rootfs。[工程对照结果](evidence/native-fs-boundaries.md)。
-- **Rust native 与默认 Linux 内核：** 相同 VMM 下的[三轮任务对照](evidence/rust-kernel-write-path.md#rebase-verification-on-main-908aa71c)
+- **双固件工程子集：** Linux 与 Rust native 的任务日志、按需读页批处理、原始批次及配对区间见[工程记录](evidence/README.md#filesystem-workloads)。共享 rootfs VM API 结果不填充九运行时用户表。
+- **Rust native 写路径：** [配对实验](evidence/README.md#filesystem-workloads)对照按需页缓存、写入权限检查和完成通知策略；1 KiB 写、同步写、完整发布与无能力调用者单独比较，不合成用户性能分数。
+- **固定输入的供给成本：** 在 Rust native KVM 中，[对照逐文件只读共享与打包后一次导入 guest tmpfs](filesystem/read-input.md)。分别测少量单次读取与重复整树扫描；报告宿主打包、guest 导入和完整使用成本，逐字节验证。限定固定普通文件，不比较 live 工作区或整棵 rootfs。[工程对照结果](evidence/README.md#filesystem-workloads)。
+- **Rust native 与默认 Linux 内核：** 相同 VMM 下的[三轮任务对照](https://github.com/DeepLinkNext/pVisor/blob/57d08f0960630651cd1d05588d8fa2a8c1d29a5a/benchmark/evidence/rust-kernel-write-path.md#rebase-verification-on-main-908aa71c)
   中，Rust native 的仓库巡检和解包发布用时较短，Linux 的增量编译用时较短。
   另一次 7 组路径查询配对中，已有和不存在文件的逐项查询耗时中位降幅分别为
   15.5% 和 24.8%，整目录枚举接近。该小样本只作诊断，不能外推为整项任务收益。
@@ -1241,16 +1241,16 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **实验设计：** 同一台 Linux x86_64/KVM 主机，256 MiB，使用相同静态探针；保留原 17 项（1 vCPU，跨 vCPU 唤醒项为 2 vCPU），另以 4 vCPU 跑同一组负载。每项只和同后端、同 vCPU 数的基线比较；各版本用自身默认定时器策略。每次新 VM 在 guest 内计时。分别采样整数循环、系统调用、单/跨 vCPU 双进程管道往返、内存复制和匿名映射首次触页。文件负载区分顺序写、预热后顺序/乱序读和乱序覆写；磁盘写含 fsync；`/work` 上另外创建、`stat` 和删除 32×32 个文件，覆盖 virtio-fs 根的多文件元数据路径。tmpfs 单独测数据读写、单文件元数据和多文件目录遍历。检查数据、挂载类型和成功完成标记；4 vCPU 组另核验 guest 在线 CPU 数，跨 vCPU 唤醒项还要确认两端位于不同 vCPU。缺项或失败不计作通过。pVisor 使用 virtio-fs，Firecracker 使用 ext4/virtio-blk，不宣称裸盘等价。跨 vCPU 唤醒和多文件元数据项直接来自 kata 3.31.0 对照中发现的跨核 IPI 与目录元数据路径，用来防止后续回归。
 - **Stage 口径：** 四个磁盘负载和文件树负载都在 `/work` 测。候选 Rust native RNGK 使用不可变 rootfs lower 和独占 rootfs upper/work，经 `stage_rootfs` 进入 WAL；Linux 固件仍使用普通 rootfs overlay，基线保留原独立 `/work` overlay。其余负载及 Firecracker ext4 路径不变。保持原操作、计时边界和校验，重建两版，不与直通历史样本混用；报告应标出 stage 路径不同。
 - **入口：** `mise run benchmark -- vm/guest`；[复现与门禁](vm/guest.md)。这是顺序测量的工程门禁，不发布跨后端加速结论。
-- **机制诊断：** [Rust guest 共享文件 I/O](evidence/native-guest-file-io.md) 分开验证热读的属性校验、同步写的确认、tmpfs 目录遍历和新文件分阶段发布。
-- **#212 后续：** [可变文件的请求与确认](evidence/native-file-handoff.md) 对照标量和散读、精确写入、宿主 RAM 屏障与显式新树发布；不更改原门禁或为 `:rw` 延迟确认。
-- **物理核心准入：** [队列交接](evidence/native-queue-handoff.md)用同核 SMT 线程与不同核心分别核验协商。在仅允许同一物理核心的条件下，比较两版均请求交接时的热读与写加同步；不改变三后端门禁。
+- **机制诊断：** [Rust guest 共享文件 I/O](evidence/README.md#file-io) 分开验证热读的属性校验、同步写的确认、tmpfs 目录遍历和新文件分阶段发布。
+- **#212 后续：** [可变文件的请求与确认](evidence/README.md#file-io) 对照标量和散读、精确写入、宿主 RAM 屏障与显式新树发布；不更改原门禁或为 `:rw` 延迟确认。
+- **物理核心准入：** [队列交接](evidence/README.md#queue-handoff)用同核 SMT 线程与不同核心分别核验协商。在仅允许同一物理核心的条件下，比较两版均请求交接时的热读与写加同步；不改变三后端门禁。
 - **自动交接诊断：** 使用同一候选制品，比较 `0` / `1` / `auto` 在连续读写、间歇读上的时间与 CPU 成本；另用 profile 确认协商，回退不得计作成功启用。独立于原 45 项矩阵。
 - **两版读路径归因：** 单 vCPU Rust native 热读或乱序读超过顺序阈值时，在同一 runner 上做 16 个区组，每组以固定种子打乱 `auto`、`1`、`0` 的顺序，各模式内两版本的先后平衡。用单独的 VM 采集两版实际协商与交接/内联计数；证据不参与门禁判定。
-- **[Rust native idle arm 诊断](evidence/native-idle-arm.md)：** 同一宿主和内嵌 guest 制品、同一静态 stdin fixture，Linux x86_64/KVM、1 vCPU/256 MiB。三组为周期 tick（关闭 handoff）、ABI v2 的 50 ms 重试和注册 LAPIC 唤醒。先验证唤醒和退出；各组用 fresh VM，固定 CPU affinity，随机交替，按 ready 后 1 秒的整个 runner CPU 时间、arm 到 pause ACK 的延迟分别报告。保留冻结制品摘要和全部样本；不据此推断真实 Agent 完成时间、P99、RAM 或并发容量。
-- **[Rust native wall-clock deadline 诊断](evidence/native-wall-deadline.md)：** 同一制品在 Linux x86_64/KVM、1 vCPU 上随机交替启用／关闭 APIC deadline，两臂均不启用 idle handoff。检查 `timerfd` 和 futex 正确性，分别记录空闲硬件中断、忙时定时器 softirq 和 200 µs `timerfd` 唤醒超时量。不替代默认路径的 45 项门禁；以同一候选另跑一次开启 deadline 的矩阵，单独判定。
+- **[Rust native idle arm 诊断](evidence/README.md#startup-and-scheduling)：** 同一宿主和内嵌 guest 制品、同一静态 stdin fixture，Linux x86_64/KVM、1 vCPU/256 MiB。三组为周期 tick（关闭 handoff）、ABI v2 的 50 ms 重试和注册 LAPIC 唤醒。先验证唤醒和退出；各组用 fresh VM，固定 CPU affinity，随机交替，按 ready 后 1 秒的整个 runner CPU 时间、arm 到 pause ACK 的延迟分别报告。保留冻结制品摘要和全部样本；不据此推断真实 Agent 完成时间、P99、RAM 或并发容量。
+- **[Rust native wall-clock deadline 诊断](evidence/README.md#startup-and-scheduling)：** 同一制品在 Linux x86_64/KVM、1 vCPU 上随机交替启用／关闭 APIC deadline，两臂均不启用 idle handoff。检查 `timerfd` 和 futex 正确性，分别记录空闲硬件中断、忙时定时器 softirq 和 200 µs `timerfd` 唤醒超时量。不替代默认路径的 45 项门禁；以同一候选另跑一次开启 deadline 的矩阵，单独判定。
 - **[Firecracker 多 VM 定时唤醒诊断](vm/timer-wake.md)（独立子实验）：** 固定 Firecracker 和 Linux guest，串行启动单 vCPU VM，按 1、2、4、8、16 台递增。扩展批次独立测 32、64、128 台，每档检查宿主余量并落盘后再决定是否继续。比较默认空闲、`nohz=off` 空闲和默认内核下同相／错相的 10 ms 应用等待。记录就绪后共同窗口的宿主进程 CPU、vCPU 调度与排队、guest 本地定时中断和应用唤醒分布，扩展批次同时统计晚到至少 1 ms 和 10 ms 的次数；保留原始读数及宿主压力，超出资源预算立即停止，失败不补零。只用于系统设计中的机制分析，不作密度上限、pVisor 对比或产品门禁。
 - **[pVisor 内核多 VM 定时唤醒诊断](vm/timer-wake.md#pvisor-kernel-comparison)：** 在同一 `vm_api_case` 下切换默认 Linux FW 与 Rust native，独立批次按 1 至 128 台倍增，保持单 vCPU、等内存、相同 virtio-fs、无 idle handoff、相同静态探针和宿主预算。对照默认空闲和 10 ms 同相／错相等待，单 VM 另测忙循环。记录 runner CPU 时间、vCPU 调度和排队、guest 总中断、等待晚到和驻留内存；不把内核间全部差值归因于 tickless。每档校验退出并保存后再继续；压力触线即停，未完成条件不得补值或跨批拼接。只用于设计分析，不测最大可用容量。
-- **[Rust native 短阻塞诊断](evidence/native-short-io.md)：** 固定 Linux x86_64/KVM 单 vCPU，均启用 wall-clock deadline，交替比较 idle 重编程优化前后与按需 worker／抢占 deadline。检查 `timerfd`、管道往返和间隔 1 ms 的热读；分别记录 guest 延迟与整个 runner CPU 时间，不以中断数代替 APIC 写次数，不改默认门禁。
+- **[Rust native 短阻塞诊断](evidence/README.md#startup-and-scheduling)：** 固定 Linux x86_64/KVM 单 vCPU，均启用 wall-clock deadline，交替比较 idle 重编程优化前后与按需 worker／抢占 deadline。检查 `timerfd`、管道往返和间隔 1 ms 的热读；分别记录 guest 延迟与整个 runner CPU 时间，不以中断数代替 APIC 写次数，不改默认门禁。
 - **[Rust native CPU-time deadline 诊断](evidence/native-cpu-runtime.md)：** 同一单 vCPU 制品交替开关 CPU 执行区间记账，检验忙时中断数、CPU-time timer 在宿主争用下的到期行为，以及 `getpid` 和管道往返成本。优化采样时在同一随机区组中交替两版制品和两种记账模式，保留关闭记账的对照。另跑原有默认路径门禁，不以实验路径的正确性或中断数代替性能结论。
 - **单 vCPU tickless 临时工程豁免。** 默认路径门禁的 16 对复核中，`getpid` 慢 26.52%，本核管道往返慢 16.29%。允许在这两项仍为 FAIL 时继续修复计账、空闲交接并定位固定开销。两项与同制品 periodic 配对的中位回退均降至 15% 以内，且原门禁复核通过后撤销豁免。数据及对照见[工程记录](evidence/native-cpu-runtime.md)。
 - **热读回退排查：** [#219 原 CI](https://github.com/DeepLinkNext/pVisor/actions/runs/46090489008)
@@ -1258,8 +1258,8 @@ Design: 负载、对照、控制变量与有效样本判据。
   元数据往返，不是磁盘吞吐。先在同一宿主固定 CPU 和制品，用相同制品做 A/A 排查漂移，
   再分别固定 virtio-fs 队列交接为 `auto`、`off` 做版本配对，核对实际协商与完成路径。
   异机复测不能覆盖原判定或改变 15% 门槛。原始批次：`benchmark/vm/.data/regression-retest.1XOvf0/`。
-- **tmpfs 对照：** [匿名页、文件空洞和并发读](evidence/native-guest-tmpfs.md) 用上一轮制品与 PR #209 为独立基线，区分共享文件同步成本和 guest 内存文件的访问成本。
-- **Linux 固件：** [virtio-fs 往返与目录发布](evidence/linux-fw-file-io.md) 记录同固件 tmpfs 配对、传输层消融、完整门禁和新目录的分阶段发布边界。
+- **tmpfs 对照：** [匿名页、文件空洞和并发读](evidence/README.md#file-io) 用上一轮制品与 PR #209 为独立基线，区分共享文件同步成本和 guest 内存文件的访问成本。
+- **Linux 固件：** [virtio-fs 往返与目录发布](evidence/README.md#file-io) 记录同固件 tmpfs 配对、传输层消融、完整门禁和新目录的分阶段发布边界。
 - **受限提交：** [定长批量提交](vm/packed-tree.md) 对照逐文件导出与 guest 退出后宿主一次导入；相同的新目录内容，区分生产结束、可见与同步确认，不改变普通共享写语义。
 - **写入粒度：** [同一新目录的三档生产写入](vm/tree-granularity.md)，比较直接生成和 guest 本地生成后批量导出的完整发布耗时；不改变 gate cell 或用户默认挂载。
 - **共享路径复测：** [复现](vm/shared-paths.md)。在 4 vCPU / 256 MiB 的 Rust native 直通根拆分原文件树探针的创建、stat、删除与清理后目录同步；1 次预热、18 次正式计时。三组独立 profile 分别跑 0–4 个阶段的前缀，以相邻前缀最终请求数之差估计阶段增量。另用现有八文件发布探针比较 shared/local/pack，1 vCPU / 256 MiB，1 预热组、18 次平衡随机区组，包含真实宿主同步和内容校验，不把八文件成绩外推到 1,024 文件。

@@ -1003,6 +1003,18 @@ mod tests {
             .unwrap()
             .unwrap();
         let record = session.record();
+        let RunInvocation::Process(process) = &resolved.spec.invocation;
+        assert_eq!(
+            process.env["PVISOR_NETWORK_POLICY"],
+            runtime.plan_for(&resolved.spec).env["PVISOR_NETWORK_POLICY"]
+        );
+        assert!(
+            record
+                .environment
+                .runtime_injected_keys
+                .iter()
+                .any(|k| k == "PVISOR_NETWORK_POLICY")
+        );
         assert_eq!(record.overlay.as_ref().unwrap().target, target);
         assert_eq!(
             record.overlay.as_ref().unwrap().baseline_lower.as_ref(),
@@ -1237,6 +1249,66 @@ mod tests {
         assert_eq!(result.state, RunState::Cancelled);
     }
 
+    #[rstest::rstest]
+    #[case::storage(false, None)]
+    #[case::standalone_proxy(true, None)]
+    #[case::explicit_value(true, Some("caller"))]
+    fn prepared_network_defaults_and_injected_keys(
+        #[case] proxy: bool,
+        #[case] explicit: Option<&str>,
+    ) {
+        let storage = tempfile::tempdir().unwrap();
+        let mut builder = PVisor::builder().storage(storage.path());
+        if proxy {
+            builder = builder.network(NetworkDriverConfig::new(
+                crate::OverlayNetMode::Proxy,
+                pvisor_core::NetworkConfig {
+                    mode: pvisor_core::network::NetworkMode::NoNetwork,
+                    ..Default::default()
+                },
+            ));
+        }
+        let runtime = builder.build();
+        let mut spec = RunSpec::process("prepared-markers", "agent", "/bin/true");
+        let key = "PVISOR_NETWORK_POLICY";
+        if let Some(value) = explicit {
+            let RunInvocation::Process(process) = &mut spec.invocation;
+            process.env.insert(key.into(), value.into());
+        }
+        let preview = runtime.plan_for(&spec);
+        let mut resolved = runtime.resolve_run(spec).unwrap();
+        let session = runtime
+            .runtime
+            .prepare(
+                &mut resolved.spec,
+                &resolved.preparation,
+                &[],
+                false,
+                &ExecutionId::new("markers"),
+            )
+            .unwrap()
+            .unwrap();
+        let RunInvocation::Process(process) = &resolved.spec.invocation;
+        assert_eq!(preview.env[key], if proxy { "deny" } else { "ambient" });
+        assert_eq!(process.env[key], explicit.unwrap_or(&preview.env[key]));
+        assert_eq!(process.env.contains_key("HTTP_PROXY"), proxy);
+        let env = session.record().environment;
+        let injected = |name: &str| env.runtime_injected_keys.iter().any(|k| k == name);
+        assert!(injected("PVISOR_STORAGE"));
+        assert_eq!(injected(key), explicit.is_none());
+        assert_eq!(injected("HTTP_PROXY"), proxy);
+        assert_eq!(
+            env.projected_keys.iter().any(|k| k == key),
+            explicit.is_some()
+        );
+        assert!(
+            session
+                .teardown(None, false, false)
+                .error_message()
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn plain_proxy_execution_commits_results_and_releases_resources() {
         let storage = tempfile::tempdir().unwrap();
@@ -1254,8 +1326,14 @@ mod tests {
             .build();
         let mut spec = RunSpec::process("proxy-execution", "agent", "/bin/sh");
         let RunInvocation::Process(process) = &mut spec.invocation;
-        process.args = vec!["-c".into(), "test -n \"$HTTP_PROXY\"".into()];
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        process.inherit_env = false;
+        process.args = vec![
+            "-c".into(),
+            r#"test -n "$HTTP_PROXY" && test "$PVISOR_NETWORK_POLICY" = deny &&
+               test "$PVISOR_OVERLAYNET_DRIVER" = explicit-proxy &&
+               test "$PVISOR_OVERLAYNET_STRENGTH" = cooperative"#
+                .into(),
+        ];
         process
             .env
             .insert("PRIVATE_KEY".into(), "operation-secret-value".into());
@@ -2188,7 +2266,12 @@ mod tests {
         let runtime = PVisor::builder().storage(&storage).build();
         let mut spec = RunSpec::process("run-storage-only", "test-agent", "/bin/sh");
         let RunInvocation::Process(process) = &mut spec.invocation;
-        process.args = vec!["-c".into(), "exit 0".into()];
+        process.inherit_env = false;
+        process.args = vec![
+            "-c".into(),
+            r#"test "$PVISOR_NETWORK_POLICY" = ambient && test -z "$PVISOR_OVERLAYNET_DRIVER""#
+                .into(),
+        ];
 
         let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
         assert_eq!(result.state, RunState::Completed);

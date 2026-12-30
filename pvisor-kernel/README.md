@@ -613,7 +613,7 @@ the synchronized completion read. On an `auto` miss, eligible metadata can
 still complete inline if no worker has claimed it. `0` disables handoff; `1`
 forces the bounded polling policy, not hardware eligibility. Neither mode
 buffers writes across syscalls. See the
-[transport contract and measurements](../benchmark/evidence/native-queue-handoff.md).
+[transport contract and measurements](../benchmark/evidence/README.md#queue-handoff).
 
 When descriptors run out, submitters queue in FIFO order. A completion
 wakes only the head if its full descriptor chain fits. Submission or a
@@ -670,7 +670,7 @@ uses the filesystem's normal revalidation rules. Dropped inodes release
 their full lookup counts outside VFS locks: a mount queues the first
 release immediately and groups pending releases into batches of up to 128.
 The [directory-cache
-comparison](../benchmark/evidence/native-guest-wide-directory.md) separates
+comparison](../benchmark/evidence/README.md#filesystem-workloads) separates
 first traversal from repeated scans of a working set larger than the cache.
 
 `getcwd()` follows a renamed working directory. Removing it or replacing
@@ -1046,7 +1046,7 @@ For the buffered-read regression, prepare a 4 MiB `/read-fixture` with
 byte `i` equal to `(i / 4096 + i % 251) % 256` (integer division) and
 append `--check-read-fixture` after `7`. The workload warms one page,
 verifies an unaligned multi-batch read spanning it, and checks the short
-read at EOF. See the [filesystem A/B](../benchmark/evidence/rust-kernel-filesystem.md).
+read at EOF. See the [filesystem A/B](../benchmark/evidence/README.md#filesystem-workloads).
 
 On a mutable virtio-fs root, a buffered `readv` or `preadv` validates the open
 file once for the whole syscall, not once per nonempty destination. It applies
@@ -1144,7 +1144,7 @@ not scan this clean cache, but still sends and waits for the server `FSYNC`.
 Handing out the cache VMO (including for `mmap`) switches the inode to its
 mapped write-through and flush path under the same lock. This transition is
 permanent: a dirty page can remain after a mapping ends.
-See the [write-path experiment](../benchmark/evidence/rust-kernel-write-path.md).
+See the [write-path experiment](../benchmark/evidence/README.md#filesystem-workloads).
 
 When the server returns `FOPEN_KEEP_CACHE`, closing a cached file still
 flushes dirty pages but retains clean pages. Opens without the flag still
@@ -1450,7 +1450,7 @@ Create `/subject` with 1,027 × 4,096 bytes, byte `i` equal to
 probe build and fresh-root VM recipe above, passing the handle count as
 its only argument. Each run verifies the bytes, continued reads with
 mixed-access and closed handles, and EOF before printing `READ_HANDLES_OK`.
-See the [paired results and limits](../benchmark/evidence/native-fs-boundaries.md).
+See the [paired results and limits](../benchmark/evidence/README.md#filesystem-workloads).
 
 To verify captured streams on Linux x86_64/KVM, run the same static workload
 with the embedded-kernel probe:
@@ -1500,7 +1500,7 @@ On x86-64, exec also randomizes the position of the initial stack tables
 below the argument strings, independently of the page-aligned mapping.
 `syscall/execve/stack-randomization` checks repeated execs with identical
 arguments and environment in guests with address randomization enabled.
-See the [syscall and pipe comparison](../benchmark/evidence/native-guest-signal-return.md).
+See the [syscall and pipe comparison](../benchmark/evidence/README.md#startup-and-scheduling).
 
 ### KVM metadata acceptance
 

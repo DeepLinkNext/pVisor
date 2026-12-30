@@ -8,7 +8,6 @@ use crate::utils::worker_message::WorkerMessage;
 use crossbeam_channel::Sender;
 
 use std::convert::TryInto;
-use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::mem::size_of;
@@ -22,17 +21,17 @@ use super::super::linux_errno::linux_error;
 use super::bindings;
 use super::descriptor_utils::{Reader, Writer};
 use super::filesystem::{
-    Context, DirEntry, Entry, Extensions, FileSystem, GetxattrReply, ListxattrReply, SecContext,
-    ZeroCopyReader, ZeroCopyWriter,
+    Context, FileSystem, GetxattrReply, ListxattrReply, ZeroCopyReader, ZeroCopyWriter,
 };
 use super::fs_utils::einval;
 use super::fuse::*;
+use super::wire::{
+    add_dirent, bytes_to_cstr, get_extensions, reply_error, reply_ok, BUFFER_HEADER_SIZE,
+    MAX_BUFFER_SIZE,
+};
 use super::{FsError as Error, Result};
 use crate::devices::virtio::VirtioShmRegion;
 
-const _: () = assert!(size_of::<OpenOut>() == 16);
-const MAX_BUFFER_SIZE: u32 = 1 << 20;
-const BUFFER_HEADER_SIZE: u32 = 0x1000;
 /// FUSE counts `InitOut.max_pages` in guest pages. The firmware guest uses
 /// 4 KiB pages and accepts at most 256 pages in one request. Deriving the
 /// count from the host page size advertises 64 pages on a 16 KiB host, which
@@ -42,7 +41,6 @@ const FUSE_MAX_MAX_PAGES: u32 = 256;
 const NEGOTIATED_MAX_PAGES: u16 = (MAX_BUFFER_SIZE / GUEST_PAGE_SIZE) as u16;
 const _: () = assert!(NEGOTIATED_MAX_PAGES as u32 == FUSE_MAX_MAX_PAGES);
 const _: () = assert!(NEGOTIATED_MAX_PAGES as u32 * GUEST_PAGE_SIZE == MAX_BUFFER_SIZE);
-const DIRENT_PADDING: [u8; 8] = [0; 8];
 pub(super) const PROFILE_PHASE_IOCTL: u32 = 0x4008_76f1;
 
 struct ZCReader<'a>(Reader<'a>);
@@ -2433,241 +2431,15 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 }
 
-fn reply_ok<T: ByteValued>(
-    out: Option<T>,
-    data: Option<&[u8]>,
-    unique: u64,
-    mut w: Writer,
-) -> Result<usize> {
-    let mut len = size_of::<OutHeader>();
-
-    if out.is_some() {
-        len += size_of::<T>();
-    }
-
-    if let Some(data) = data {
-        len += data.len();
-    }
-
-    let header = OutHeader {
-        len: len as u32,
-        error: 0,
-        unique,
-    };
-
-    w.write_all(header.as_slice())
-        .map_err(Error::EncodeMessage)?;
-
-    if let Some(out) = out {
-        w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
-    }
-
-    if let Some(data) = data {
-        w.write_all(data).map_err(Error::EncodeMessage)?;
-    }
-
-    debug_assert_eq!(len, w.bytes_written());
-    Ok(w.bytes_written())
-}
-
-pub(super) fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {
-    debug!("reply error unique={unique} errno={:?}", e.raw_os_error());
-    let header = OutHeader {
-        len: size_of::<OutHeader>() as u32,
-        error: -e.raw_os_error().unwrap_or(libc::EIO),
-        unique,
-    };
-
-    w.write_all(header.as_slice())
-        .map_err(Error::EncodeMessage)?;
-
-    debug_assert_eq!(header.len as usize, w.bytes_written());
-    Ok(w.bytes_written())
-}
-
-fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
-    // Convert to a `CStr` first so that we can drop the '\0' byte at the end
-    // and make sure there are no interior '\0' bytes.
-    CStr::from_bytes_with_nul(buf).map_err(Error::InvalidCString)
-}
-
-fn add_dirent(
-    cursor: &mut Writer,
-    max: u32,
-    d: DirEntry,
-    entry: Option<Entry>,
-) -> io::Result<usize> {
-    if d.name.len() > u32::MAX as usize {
-        return Err(linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)));
-    }
-
-    let dirent_len = size_of::<Dirent>()
-        .checked_add(d.name.len())
-        .ok_or_else(|| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
-
-    // Directory entries must be padded to 8-byte alignment.  If adding 7 causes
-    // an overflow then this dirent cannot be properly padded.
-    let padded_dirent_len = dirent_len
-        .checked_add(7)
-        .map(|l| l & !7)
-        .ok_or_else(|| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
-
-    let total_len = if entry.is_some() {
-        padded_dirent_len
-            .checked_add(size_of::<EntryOut>())
-            .ok_or_else(|| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?
-    } else {
-        padded_dirent_len
-    };
-
-    if (max as usize).saturating_sub(cursor.bytes_written()) < total_len {
-        Ok(0)
-    } else {
-        if let Some(entry) = entry {
-            cursor.write_all(EntryOut::from(entry).as_slice())?;
-        }
-
-        let dirent = Dirent {
-            ino: d.ino,
-            off: d.offset,
-            namelen: d.name.len() as u32,
-            type_: d.type_,
-        };
-
-        cursor.write_all(dirent.as_slice())?;
-        cursor.write_all(d.name)?;
-
-        // We know that `dirent_len` <= `padded_dirent_len` due to the check above
-        // so there's no need for checked arithmetic.
-        let padding = padded_dirent_len - dirent_len;
-        if padding > 0 {
-            cursor.write_all(&DIRENT_PADDING[..padding])?;
-        }
-
-        Ok(total_len)
-    }
-}
-
-fn take_object<T: ByteValued>(data: &[u8]) -> Result<(T, &[u8])> {
-    if data.len() < size_of::<T>() {
-        return Err(Error::DecodeMessage(einval()));
-    }
-
-    let (object_bytes, remaining_bytes) = data.split_at(size_of::<T>());
-    // SAFETY: `T` implements `ByteValued` that guarantees that it is safe to instantiate
-    // `T` with random data.
-    let object: T = unsafe { std::ptr::read_unaligned(object_bytes.as_ptr() as *const T) };
-    Ok((object, remaining_bytes))
-}
-
-fn parse_security_context(nr_secctx: u32, data: &[u8]) -> Result<Option<SecContext>> {
-    // Although the FUSE security context extension allows sending several security contexts,
-    // currently the guest kernel only sends one.
-    if nr_secctx > 1 {
-        return Err(Error::DecodeMessage(einval()));
-    } else if nr_secctx == 0 {
-        // No security context sent. May be no LSM supports it.
-        return Ok(None);
-    }
-
-    let (secctx, data) = take_object::<Secctx>(data)?;
-
-    if secctx.size == 0 {
-        return Err(Error::DecodeMessage(einval()));
-    }
-
-    let mut components = data.split_inclusive(|c| *c == b'\0');
-    let secctx_name = components.next().ok_or(Error::MissingParameter)?;
-    let (_, data) = data.split_at(secctx_name.len());
-
-    if data.len() < secctx.size as usize {
-        return Err(Error::DecodeMessage(einval()));
-    }
-
-    // Fuse client aligns the whole security context block to 64 byte
-    // boundary. So it is possible that after actual security context
-    // of secctx.size, there are some null padding bytes left. If
-    // we ever parse more data after secctx, we will have to take those
-    // null bytes into account. Total size (including null bytes) is
-    // available in SecctxHeader->size.
-    let (remaining, _) = data.split_at(secctx.size as usize);
-
-    let fuse_secctx = SecContext {
-        name: CString::from_vec_with_nul(secctx_name.to_vec()).map_err(Error::InvalidCString2)?,
-        secctx: remaining.to_vec(),
-    };
-
-    Ok(Some(fuse_secctx))
-}
-
-fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Result<Extensions> {
-    let mut extensions = Extensions::default();
-
-    if !(options.contains(FsOptions::SECURITY_CTX)
-        || options.contains(FsOptions::CREATE_SUPP_GROUP))
-    {
-        return Ok(extensions);
-    }
-
-    // It's not guaranty to receive an extension even if it's supported by the guest kernel
-    if request_bytes.len() < skip {
-        return Err(Error::DecodeMessage(einval()));
-    }
-
-    // We need to track if a SecCtx was received, because it's valid
-    // for the guest to send an empty SecCtx (i.e, nr_secctx == 0)
-    let mut secctx_received = false;
-
-    let mut buf = &request_bytes[skip..];
-    while !buf.is_empty() {
-        let (extension_header, remaining_bytes) = take_object::<ExtHeader>(buf)?;
-
-        let extension_size = (extension_header.size as usize)
-            .checked_sub(size_of::<ExtHeader>())
-            .ok_or(Error::InvalidHeaderLength)?;
-
-        let (current_extension_bytes, next_extension_bytes) =
-            remaining_bytes.split_at(extension_size);
-
-        let ext_type = ExtType::try_from(extension_header.ext_type)
-            .map_err(|_| Error::DecodeMessage(einval()))?;
-
-        match ext_type {
-            ExtType::SecCtx(nr_secctx) => {
-                if !options.contains(FsOptions::SECURITY_CTX) || secctx_received {
-                    return Err(Error::DecodeMessage(einval()));
-                }
-
-                secctx_received = true;
-                extensions.secctx = parse_security_context(nr_secctx, current_extension_bytes)?;
-            }
-            ExtType::SupGroups => {
-                // We're not exposing this feature to the guest, so we shouldn't get
-                // any messages including this extension.
-                unimplemented!("Support for supplemental groups is not implemented");
-            }
-        }
-
-        // Let's process the next extension
-        buf = next_extension_bytes;
-    }
-
-    // The SupGroup extension can be missing, since it is only sent if needed.
-    // A SecCtx is always sent in create/synlink/mknod/mkdir if supported.
-    if options.contains(FsOptions::SECURITY_CTX) && !secctx_received {
-        return Err(Error::MissingExtension);
-    }
-
-    Ok(extensions)
-}
-
 #[cfg(test)]
 mod guest_cache_tests {
+    use super::super::filesystem::{DirEntry, Entry, Extensions};
     use super::super::null_fs::NullFs;
     use super::*;
     use crate::devices::virtio::descriptor_utils::{
-        DescriptorType, OwnedDescriptorChain, create_descriptor_chain,
+        create_descriptor_chain, DescriptorType, OwnedDescriptorChain,
     };
+    use std::ffi::CStr;
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
     struct LocalFlushFs(FsOptions);

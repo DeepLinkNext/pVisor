@@ -1,3 +1,4 @@
+use pvisor_core::{NetworkCapability, NetworkDefaultAction, RunSpec};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -61,6 +62,62 @@ impl ImplantPlan {
         env.insert("PVISOR_RUNTIME".into(), "1".into());
         env.insert("PVISOR_ROLE".into(), "supervisor".into());
         env
+    }
+
+    pub(super) fn for_run(spec: &RunSpec, network: &NetworkCapability) -> Self {
+        let mut plan = Self {
+            env: Self::marker_env(),
+            ..Default::default()
+        };
+        plan.env
+            .insert("PVISOR_RUN_ID".into(), spec.run_id.to_string());
+        plan.env
+            .insert("PVISOR_AGENT".into(), spec.agent.name.clone());
+        plan.add_network_env(network);
+        plan
+    }
+
+    pub(super) fn mark_explicit_proxy(&mut self) {
+        self.env
+            .insert("PVISOR_OVERLAYNET_DRIVER".into(), "explicit-proxy".into());
+        self.env
+            .insert("PVISOR_OVERLAYNET_STRENGTH".into(), "cooperative".into());
+    }
+
+    fn add_network_env(&mut self, network: &NetworkCapability) {
+        let policy = match network {
+            NetworkCapability::Scoped { .. } => "scoped",
+            NetworkCapability::Ambient => "ambient",
+            NetworkCapability::Deny => "deny",
+            NetworkCapability::AllowList { hosts, rules } => {
+                self.env
+                    .insert("PVISOR_NETWORK_ALLOWLIST".into(), hosts.join(","));
+                self.insert_json("PVISOR_NETWORK_RULES", rules);
+                "allowlist"
+            }
+            NetworkCapability::Policy {
+                default_action,
+                allow,
+                deny,
+                limits,
+            } => {
+                self.insert_json("PVISOR_NETWORK_RULES", allow);
+                self.insert_json("PVISOR_NETWORK_DENY", deny);
+                self.insert_json("PVISOR_NETWORK_LIMITS", limits);
+                match default_action {
+                    NetworkDefaultAction::Allow => "default-allow",
+                    NetworkDefaultAction::Deny => "default-deny",
+                }
+            }
+        };
+        self.env
+            .insert("PVISOR_NETWORK_POLICY".into(), policy.into());
+    }
+
+    fn insert_json(&mut self, key: &str, value: &impl serde::Serialize) {
+        if let Ok(serialized) = serde_json::to_string(value) {
+            self.env.insert(key.into(), serialized);
+        }
     }
 
     pub fn as_metadata_json(&self) -> serde_json::Value {

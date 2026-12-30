@@ -1,31 +1,17 @@
 mod device;
 pub mod dyn_filesystem;
 #[allow(dead_code)]
+#[path = "../../../../devices/virtio/fs/filesystem.rs"]
 pub mod filesystem;
+#[path = "../../../../devices/virtio/fs/fuse.rs"]
 pub mod fuse;
-#[allow(dead_code)]
-mod multikey;
-#[cfg_attr(target_os = "windows", allow(dead_code))]
 mod server;
+#[path = "../../../../devices/virtio/fs/wire.rs"]
+mod wire;
 mod worker;
 
-#[cfg(target_os = "linux")]
-pub mod linux;
-#[cfg(target_os = "linux")]
-pub use linux::fs_utils;
-#[cfg(target_os = "linux")]
-pub use linux::passthrough;
-#[cfg(target_os = "macos")]
-pub mod macos;
-#[cfg(target_os = "macos")]
-pub use macos::fs_utils;
-#[cfg(target_os = "macos")]
-pub use macos::passthrough;
-#[cfg(target_os = "windows")]
 pub mod windows;
-#[cfg(target_os = "windows")]
 pub use windows::fs_utils;
-#[cfg(target_os = "windows")]
 pub use windows::passthrough;
 
 use super::bindings;
@@ -35,8 +21,9 @@ pub use self::defs::uapi::VIRTIO_ID_FS as TYPE_FS;
 pub use self::device::Fs;
 pub use self::dyn_filesystem::{DynFileSystem, DynFileSystemAdapter};
 pub use self::filesystem::ExportTable;
+pub use self::wire::FsError;
+use self::wire::Result;
 
-#[cfg_attr(target_os = "windows", allow(dead_code))]
 mod defs {
     use super::super::QueueConfig;
 
@@ -54,36 +41,15 @@ mod defs {
     }
 }
 
-use std::ffi::{FromBytesWithNulError, FromVecWithNulError};
 use std::io;
 
-use descriptor_utils::Error as DescriptorError;
+type FsPid = u32;
+const UNKNOWN_IOCTL: i32 = bindings::LINUX_ENOSYS;
 
-#[derive(Debug)]
-pub enum FsError {
-    /// Failed to decode protocol messages.
-    DecodeMessage(io::Error),
-    /// Failed to encode protocol messages.
-    EncodeMessage(io::Error),
-    /// Failed to create event fd.
-    EventFd(std::io::Error),
-    /// The guest failed to send a require extensions.
-    MissingExtension,
-    /// One or more parameters are missing.
-    MissingParameter,
-    /// A C string parameter is invalid.
-    InvalidCString(FromBytesWithNulError),
-    InvalidCString2(FromVecWithNulError),
-    /// The `len` field of the header is too small.
-    InvalidHeaderLength,
-    /// The `size` field of the `SetxattrIn` message does not match the length
-    /// of the decoded value.
-    InvalidXattrSize((u32, usize)),
-    QueueReader(DescriptorError),
-    QueueWriter(DescriptorError),
+fn setattr_mode(arg: &fuse::SetattrIn) -> io::Result<u32> {
+    // Synthetic stat retains all 32 bits; passthrough checks the MODE selector.
+    Ok(arg.mode)
 }
-
-type Result<T> = std::result::Result<T, FsError>;
 
 #[path = "../../../../devices/virtio/fs/guest_exit.rs"]
 mod guest_exit;

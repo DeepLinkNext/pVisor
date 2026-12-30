@@ -108,8 +108,20 @@ impl Storage {
         key: &str,
         range: Option<Range<u64>>,
         limit: usize,
-        mut valid: impl FnMut(&[u8]) -> anyhow::Result<()>,
+        valid: impl FnMut(&[u8]) -> anyhow::Result<()>,
     ) -> anyhow::Result<Vec<u8>> {
+        self.read_checked(key, range, limit, valid)?
+            .context("missing verified repository object")
+    }
+
+    // Single repositories may be uninitialized. Pinned publications must exist.
+    pub(super) fn read_checked(
+        &self,
+        key: &str,
+        range: Option<Range<u64>>,
+        limit: usize,
+        mut valid: impl FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
         validate_key(key)?;
         if let Some(range) = &range {
             ensure!(
@@ -118,13 +130,13 @@ impl Storage {
             );
         }
         if let Self::Mirrors(mirrors) = self {
-            return Ok(mirrors.read(key, range, limit, valid)?.bytes);
+            return Ok(Some(mirrors.read(key, range, limit, valid)?.bytes));
         }
-        let object = self
-            .read(key, range, limit)?
-            .context("missing verified repository object")?;
+        let Some(object) = self.read(key, range, limit)? else {
+            return Ok(None);
+        };
         valid(&object.bytes)?;
-        Ok(object.bytes)
+        Ok(Some(object.bytes))
     }
 
     pub(super) fn read_timed(
@@ -267,18 +279,19 @@ impl Storage {
     }
 
     pub(super) fn get_versioned(&self, key: &str) -> anyhow::Result<Option<StoredObject>> {
-        self.read_versioned(key, None, MAX_OBJECT)
+        self.read_versioned(key, None, MAX_OBJECT, Ok)
     }
 
     /// Read an object with a conditional-write token. Content reads never need
     /// one, so only this path hashes local bytes; remote backends keep the
     /// token returned by the service.
-    pub(super) fn read_versioned(
+    pub(super) fn read_versioned<T>(
         &self,
         key: &str,
         range: Option<Range<u64>>,
         limit: usize,
-    ) -> anyhow::Result<Option<StoredObject>> {
+        decode: impl FnMut(StoredObject) -> anyhow::Result<T>,
+    ) -> anyhow::Result<Option<T>> {
         validate_key(key)?;
         if let Some(range) = &range {
             ensure!(
@@ -286,19 +299,17 @@ impl Storage {
                 "invalid versioned range"
             );
         }
-        match self {
-            Self::Filesystem(_) | Self::Pool(_) => {
-                let Some(mut object) = self.read(key, range, limit)? else {
-                    return Ok(None);
-                };
-                if object.version.e_tag.is_none() {
-                    object.version.e_tag = Some(super::hash(&object.bytes));
-                }
-                Ok(Some(object))
-            }
-            Self::Mirrors(mirrors) => mirrors.read_versioned(key, range, limit),
-            _ => self.read(key, range, limit),
+        if let Self::Mirrors(mirrors) = self {
+            return mirrors.read_versioned(key, range, limit, decode);
         }
+        let mut object = self.read(key, range, limit)?;
+        if self.is_local()
+            && let Some(object) = &mut object
+            && object.version.e_tag.is_none()
+        {
+            object.version.e_tag = Some(super::hash(&object.bytes));
+        }
+        object.map(decode).transpose()
     }
 
     pub(super) fn range(&self, key: &str, range: Range<u64>) -> anyhow::Result<Vec<u8>> {

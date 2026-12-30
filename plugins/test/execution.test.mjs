@@ -103,7 +103,12 @@ test("invalid rootfs configuration cannot be excused by fallback permission or s
   const context = { ...f, binary: "/pvisor", execute: transport(capability()) };
   const alias = path.join(f.root, "project-link");
   await symlink(f.project, alias);
-  for (const rootfs of ["/", f.root, f.project, f.state, alias]) {
+  const nested = path.join(f.project, "..cache");
+  await mkdir(nested, { mode: 0o700 });
+  for (const rootfs of ["/", f.root, f.project, f.state, alias, nested]) {
     await assert.rejects(selectExecution(executionPolicy("auto", "true", rootfs), context), /rootfs/);
   }
+  const sibling = `${f.project}-rootfs`;
+  await mkdir(sibling, { mode: 0o700 });
+  assert.equal((await selectExecution(executionPolicy("vm", "false", sibling), context)).rootfs, sibling);
 });

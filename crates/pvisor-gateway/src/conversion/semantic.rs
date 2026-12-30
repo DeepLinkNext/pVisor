@@ -631,13 +631,17 @@ fn render_responses_response(response: &LlmResponse, fallback_model: &str) -> Va
         "status":status.as_str(),
         "model":fallback_model,
         "output":output,
-        "usage":{
-            "input_tokens":usage.input_tokens,
-            "output_tokens":usage.output_tokens,
-            "total_tokens":usage.total_tokens,
-            "input_tokens_details":{"cached_tokens":usage.cache_read_tokens},
-            "output_tokens_details":{"reasoning_tokens":usage.reasoning_tokens},
-        }
+        "usage":render_responses_usage(&usage),
+    })
+}
+
+pub(super) fn render_responses_usage(usage: &LlmUsage) -> Value {
+    json!({
+        "input_tokens":usage.input_tokens,
+        "output_tokens":usage.output_tokens,
+        "total_tokens":usage.total_tokens,
+        "input_tokens_details":{"cached_tokens":usage.cache_read_tokens},
+        "output_tokens_details":{"reasoning_tokens":usage.reasoning_tokens},
     })
 }
 

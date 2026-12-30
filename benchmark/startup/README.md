@@ -123,9 +123,10 @@ mise run test -- pvisor-benchmarks -- \
 
 Fixtures do not establish real KVM, FUSE, Docker, stock-kernel or lab capability.
 The [TurboOCI protocol](TURBO_OCI.md) does not qualify unprepared entries.
-The [retained Ready/Exit and image readers](../history/README.md#startup)
-validate historical evidence, not current Criterion samples. The live firmware
-diagnostics and OverlayBD lab tools stay in this directory.
+The [Ready/Exit readers](../history/README.md#startup) and
+[archived image readers](../history/README.md#按旧版本核验) validate historical
+evidence, not current Criterion samples. The live firmware diagnostics and
+OverlayBD lab tools stay in this directory.
 
 The [historical KVM experiments](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/benchmark/startup/STARTUP_EXPERIMENTS.md)
 based on `705ba52d` found no end-to-end startup gain from removing an

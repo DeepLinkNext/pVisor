@@ -123,36 +123,53 @@ fn retired_optional_devices_are_not_build_profiles() {
     assert!(root.join("src/windows/vmm/windows/vstate.rs").is_file());
 }
 
-#[test]
-fn byte_order_uses_one_private_source_for_both_backends() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let assembly = std::fs::read_to_string(root.join("src/windows/utils/mod.rs")).unwrap();
-    assert!(has_shared_byte_order_declaration(&assembly));
-    assert!(root.join("src/utils/byte_order.rs").is_file());
-    assert!(!root.join("src/windows/utils/byte_order.rs").exists());
+#[rstest::rstest]
+#[case::byte_order("utils", "byte_order.rs", "pub mod byte_order;")]
+#[case::console(
+    "devices/virtio/console",
+    "port_queue_mapping.rs",
+    "mod port_queue_mapping;"
+)]
+#[case::loader("kernel", "loader/mod.rs", "pub mod loader;")]
+#[case::fuse("devices/virtio/fs", "fuse.rs", "pub mod fuse;")]
+#[case::filesystem("devices/virtio/fs", "filesystem.rs", "pub mod filesystem;")]
+#[case::wire("devices/virtio/fs", "wire.rs", "mod wire;")]
+fn both_backends_use_one_private_source(
+    #[case] directory: &str,
+    #[case] file: &str,
+    #[case] declaration: &str,
+) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let windows = src.join("windows").join(directory);
+    let assembly = std::fs::read_to_string(windows.join("mod.rs")).unwrap();
+    let prefix = "../".repeat(directory.split('/').count() + 1);
+    let path = format!("{prefix}{directory}/{file}");
+    assert!(
+        has_shared_declaration(&assembly, &path, declaration),
+        "{path}"
+    );
+    assert!(src.join(directory).join(file).is_file());
+    assert!(!windows.join(file).exists());
 }
 
-fn has_shared_byte_order_declaration(assembly: &str) -> bool {
-    let mut lines = assembly.lines();
-    let mut previous = lines.next();
-    for line in lines {
-        if previous == Some("#[path = \"../../utils/byte_order.rs\"]")
-            && line == "pub mod byte_order;"
-        {
-            return true;
-        }
-        previous = Some(line);
-    }
-    false
+fn has_shared_declaration(assembly: &str, path: &str, declaration: &str) -> bool {
+    let attribute = format!("#[path = \"{path}\"]");
+    assembly
+        .lines()
+        .zip(assembly.lines().skip(1))
+        .any(|(previous, line)| previous == attribute && line == declaration)
 }
 
 #[test]
 fn byte_order_guard_preserves_paired_declaration_with_windows_line_endings() {
+    let check = |assembly: &str| {
+        has_shared_declaration(assembly, "../../utils/byte_order.rs", "pub mod byte_order;")
+    };
     for newline in ["\n", "\r\n"] {
-        assert!(has_shared_byte_order_declaration(&format!(
+        assert!(check(&format!(
             "#[path = \"../../utils/byte_order.rs\"]{newline}pub mod byte_order;{newline}"
         )));
-        assert!(!has_shared_byte_order_declaration(&format!(
+        assert!(!check(&format!(
             "#[path = \"../../utils/byte_order.rs\"]{newline}pub mod other;{newline}pub mod byte_order;"
         )));
     }

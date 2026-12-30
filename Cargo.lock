@@ -1016,20 +1016,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dashmap"
-version = "6.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5041cc499144891f3790297212f32a74fb938e5136a14943f338ef9e0ae276cf"
-dependencies = [
- "cfg-if 1.0.4",
- "crossbeam-utils",
- "hashbrown 0.14.5",
- "lock_api",
- "once_cell",
- "parking_lot_core",
-]
-
-[[package]]
 name = "defmt"
 version = "0.3.100"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3147,7 +3133,6 @@ dependencies = [
  "toml",
  "tracing",
  "uuid",
- "vm-memory",
  "xxhash-rust",
  "zstd",
 ]
@@ -3244,9 +3229,7 @@ dependencies = [
  "blake3",
  "bytes",
  "chrono",
- "dashmap",
  "dirs",
- "flate2",
  "futures-util",
  "hostname",
  "proptest",
@@ -3320,7 +3303,6 @@ dependencies = [
 name = "pvisor-overlay-core"
 version = "0.4.0"
 dependencies = [
- "anyhow",
  "fs2",
  "globset",
  "libc",
@@ -3461,7 +3443,6 @@ dependencies = [
  "libloading",
  "linux-loader",
  "log",
- "lru",
  "nix 0.30.1",
  "proptest",
  "pvisor",

@@ -71,6 +71,20 @@ pub(crate) struct SessionDrivers {
 }
 
 impl SessionDrivers {
+    fn record_implant(&mut self, plan: &ImplantPlan) {
+        let environment = &mut self.run_record.environment;
+        // An explicit process value wins; a later proxy augments the storage plan.
+        let keys = &mut environment.runtime_injected_keys;
+        keys.extend(
+            plan.env
+                .keys()
+                .filter(|key| !environment.projected_keys.contains(key))
+                .cloned(),
+        );
+        keys.sort_unstable();
+        keys.dedup();
+    }
+
     pub(crate) fn control_metrics(&self) -> (Option<FsMetrics>, Option<InterceptionMetrics>) {
         (self.fs_metrics.clone(), self.network_metrics.clone())
     }
@@ -144,21 +158,14 @@ impl SessionDrivers {
             plan.env
                 .insert(key.into(), "localhost,127.0.0.1,::1".into());
         }
-        plan.env
-            .insert("PVISOR_OVERLAYNET_DRIVER".into(), "explicit-proxy".into());
-        plan.env
-            .insert("PVISOR_OVERLAYNET_STRENGTH".into(), "cooperative".into());
-        plan.notes.push(
-            "network interception: explicit proxy (cooperative; direct sockets remain ambient)"
-                .into(),
-        );
+        mark_proxy_network(&mut plan);
         let RunInvocation::Process(process) = &mut spec.invocation;
         apply_implant(process, &plan);
         self.run_record.overlaynet_listen = Some(proxy.listen.clone());
         self.run_record.network_interception =
             Some(pvisor_overlaynet::api::InterceptionProfile::explicit_proxy());
         self.run_record.network_policy = Some(serde_json::to_value(&network.network)?);
-        self.run_record.environment.runtime_injected_keys = plan.env.keys().cloned().collect();
+        self.record_implant(&plan);
         self.network_metrics = Some(metrics.clone());
         self.proxy = Some(proxy);
         self.run_record.write()?;
@@ -574,6 +581,13 @@ impl VmNetworkAttachment {
     }
 }
 
+fn mark_proxy_network(plan: &mut ImplantPlan) {
+    plan.mark_explicit_proxy();
+    plan.notes.push(
+        "network interception: explicit proxy (cooperative; direct sockets remain ambient)".into(),
+    );
+}
+
 fn mark_vm_network(plan: &mut ImplantPlan) {
     plan.env
         .insert("PVISOR_OVERLAYNET_DRIVER".into(), "vm-smoltcp".into());
@@ -857,8 +871,7 @@ pub(crate) fn prepare_execution(
                 let RunInvocation::Process(process) = &mut spec.invocation;
                 process.args.splice(..0, prefix(&process.program, &listen));
             }
-            session.run_record.environment.runtime_injected_keys =
-                implant.env.keys().cloned().collect();
+            session.record_implant(&implant);
             crate::util::startup_mark_run("storage.record_write_begin", spec.run_id.as_str());
             session.run_record.write()?;
             crate::util::startup_mark_run("storage.record_write_ready", spec.run_id.as_str());
@@ -951,7 +964,6 @@ pub(crate) fn prepare_overlay_execution(
     let safe = spec.runtime.profile == pvisor_core::RunProfile::Safe;
     session.finish_preparation(opts.execution_id, safe, |session| {
         let mut plan = ImplantPlan {
-            env: ImplantPlan::marker_env(),
             cwd: overlay_cwd(spec, preparation, &overlay_hint, Some(&overlay_record)),
             overlay: overlay_hint,
             notes: vec![format!(
@@ -959,11 +971,8 @@ pub(crate) fn prepare_overlay_execution(
                 overlay_record.target.display(),
                 overlay_record.stage_dir.display()
             )],
+            ..ImplantPlan::for_run(spec, &spec.capabilities.network)
         };
-        plan.env
-            .insert("PVISOR_RUN_ID".into(), spec.run_id.as_str().to_string());
-        plan.env
-            .insert("PVISOR_AGENT".into(), spec.agent.name.clone());
         plan.env
             .insert("PVISOR_STORAGE".into(), storage.display().to_string());
         plan.env.insert(
@@ -985,7 +994,7 @@ pub(crate) fn prepare_overlay_execution(
         );
         let RunInvocation::Process(ref mut process) = spec.invocation;
         apply_implant(process, &plan);
-        session.run_record.environment.runtime_injected_keys = plan.env.keys().cloned().collect();
+        session.record_implant(&plan);
         crate::util::startup_mark_run("storage.record_write_begin", spec.run_id.as_str());
         session.run_record.write()?;
         crate::util::startup_mark_run("storage.record_write_ready", spec.run_id.as_str());
@@ -1027,7 +1036,7 @@ pub(crate) fn prepare_storage_execution(
     let session = SessionDrivers {
         workspace_overlay: None,
         proxy: None,
-        root_session: root_session.clone(),
+        root_session,
         #[cfg(feature = "gateway")]
         agent_id: spec.agent.name.clone(),
         overlay_record: None,
@@ -1049,15 +1058,9 @@ pub(crate) fn prepare_storage_execution(
     let safe = spec.runtime.profile == pvisor_core::RunProfile::Safe;
     session.finish_preparation(execution_id, safe, |session| {
         let mut plan = ImplantPlan {
-            env: ImplantPlan::marker_env(),
-            cwd: None,
-            overlay: OverlayHint::default(),
             notes: vec![format!("durable Run storage: {}", storage.display())],
+            ..ImplantPlan::for_run(spec, &spec.capabilities.network)
         };
-        plan.env
-            .insert("PVISOR_RUN_ID".into(), root_session.clone());
-        plan.env
-            .insert("PVISOR_AGENT".into(), spec.agent.name.clone());
         plan.env
             .insert("PVISOR_STORAGE".into(), storage.display().to_string());
         if session.vm_network.is_some() {
@@ -1065,7 +1068,7 @@ pub(crate) fn prepare_storage_execution(
         }
         let RunInvocation::Process(ref mut process) = spec.invocation;
         apply_implant(process, &plan);
-        session.run_record.environment.runtime_injected_keys = plan.env.keys().cloned().collect();
+        session.record_implant(&plan);
         crate::util::startup_mark_run("storage.record_write_begin", spec.run_id.as_str());
         session.run_record.write()?;
         crate::util::startup_mark_run("storage.record_write_ready", spec.run_id.as_str());
@@ -1545,16 +1548,11 @@ fn enrich_with_session(
         local_gateway_token,
     } = opts;
     let mut plan = ImplantPlan {
-        env: ImplantPlan::marker_env(),
         cwd: overlay_cwd(spec, preparation, overlay, overlay_record),
         overlay: overlay.clone(),
-        notes: Vec::new(),
+        ..ImplantPlan::for_run(spec, &spec.capabilities.network)
     };
 
-    plan.env
-        .insert("PVISOR_RUN_ID".into(), spec.run_id.as_str().to_string());
-    plan.env
-        .insert("PVISOR_AGENT".into(), spec.agent.name.clone());
     plan.env.insert(
         "PVISOR_CAPTURE_CONFIG".into(),
         config_path.display().to_string(),
@@ -1599,96 +1597,33 @@ fn enrich_with_session(
     if vm_network {
         mark_vm_network(&mut plan);
     } else {
-        plan.env
-            .insert("PVISOR_OVERLAYNET_DRIVER".into(), "explicit-proxy".into());
-        plan.env
-            .insert("PVISOR_OVERLAYNET_STRENGTH".into(), "cooperative".into());
-        plan.notes.push(
-            "network interception: explicit proxy (cooperative; direct sockets remain ambient)"
-                .into(),
-        );
+        mark_proxy_network(&mut plan);
     }
 
-    match &spec.capabilities.network {
-        NetworkCapability::Scoped { .. } => {
-            plan.env
-                .insert("PVISOR_NETWORK_POLICY".into(), "scoped".into());
-            plan.notes
-                .push("network: session > workspace > user policy".into());
+    let traffic = if vm_network {
+        "VM"
+    } else {
+        "intercepted proxy"
+    };
+    plan.notes.push(match &spec.capabilities.network {
+        NetworkCapability::Scoped { .. } => "network: session > workspace > user policy".into(),
+        NetworkCapability::Ambient => "network: ambient (from capture config)".into(),
+        NetworkCapability::Deny if vm_network => {
+            "network: deny on the non-bypassable VM data plane".into()
         }
-
-        NetworkCapability::Ambient => {
-            plan.env
-                .insert("PVISOR_NETWORK_POLICY".into(), "ambient".into());
-            plan.notes
-                .push("network: ambient (from capture config)".into());
-        }
-        NetworkCapability::Deny => {
-            plan.env
-                .insert("PVISOR_NETWORK_POLICY".into(), "deny".into());
-            plan.notes.push(if vm_network {
-                "network: deny on the non-bypassable VM data plane".into()
-            } else {
-                "network: deny for traffic intercepted by the proxy".into()
-            });
-        }
-        NetworkCapability::AllowList { hosts, rules } => {
-            plan.env
-                .insert("PVISOR_NETWORK_POLICY".into(), "allowlist".into());
-            plan.env
-                .insert("PVISOR_NETWORK_ALLOWLIST".into(), hosts.join(","));
-            if let Ok(serialized) = serde_json::to_string(rules) {
-                plan.env.insert("PVISOR_NETWORK_RULES".into(), serialized);
-            }
-            plan.notes.push(format!(
-                "network: allowlist ({} legacy hosts, {} structured rules, applied to {} traffic)",
-                hosts.len(),
-                rules.len(),
-                if vm_network {
-                    "VM"
-                } else {
-                    "intercepted proxy"
-                },
-            ));
-        }
-        NetworkCapability::Policy {
-            default_action,
-            allow,
-            deny,
-            limits,
-        } => {
-            plan.env.insert(
-                "PVISOR_NETWORK_POLICY".into(),
-                match default_action {
-                    pvisor_core::NetworkDefaultAction::Allow => "default-allow",
-                    pvisor_core::NetworkDefaultAction::Deny => "default-deny",
-                }
-                .into(),
-            );
-            for (key, value) in [
-                ("PVISOR_NETWORK_RULES", allow),
-                ("PVISOR_NETWORK_DENY", deny),
-            ] {
-                if let Ok(serialized) = serde_json::to_string(value) {
-                    plan.env.insert(key.into(), serialized);
-                }
-            }
-            if let Ok(serialized) = serde_json::to_string(limits) {
-                plan.env.insert("PVISOR_NETWORK_LIMITS".into(), serialized);
-            }
-            plan.notes.push(format!(
-                "network: policy ({} allow, {} deny, {} bandwidth limits, applied to {} traffic)",
-                allow.len(),
-                deny.len(),
-                limits.len(),
-                if vm_network {
-                    "VM"
-                } else {
-                    "intercepted proxy"
-                },
-            ));
-        }
-    }
+        NetworkCapability::Deny => "network: deny for traffic intercepted by the proxy".into(),
+        NetworkCapability::AllowList { hosts, rules } => format!(
+            "network: allowlist ({} legacy hosts, {} structured rules, applied to {traffic} traffic)",
+            hosts.len(),
+            rules.len()
+        ),
+        NetworkCapability::Policy { allow, deny, limits, .. } => format!(
+            "network: policy ({} allow, {} deny, {} bandwidth limits, applied to {traffic} traffic)",
+            allow.len(),
+            deny.len(),
+            limits.len()
+        ),
+    });
 
     if let Some(rec) = overlay_record {
         plan.env.insert(
@@ -2240,6 +2175,69 @@ mod tests {
             },
         );
         assert!(config.access_policy.deny().is_empty());
+    }
+
+    #[cfg(feature = "gateway")]
+    #[rstest::rstest]
+    #[case::proxy(false, "explicit-proxy", "intercepted proxy")]
+    #[case::vm(true, "vm-smoltcp", "VM")]
+    fn gateway_network_markers_match_preview(
+        #[case] vm_network: bool,
+        #[case] driver: &str,
+        #[case] traffic: &str,
+    ) {
+        use pvisor_core::{NetworkAccessRule, NetworkBandwidthLimit, NetworkDefaultAction};
+
+        let runtime = crate::PVisor::new();
+        let mut spec = RunSpec::process("network-markers", "agent", "true");
+        spec.capabilities.network = super::NetworkCapability::Policy {
+            default_action: NetworkDefaultAction::Allow,
+            allow: vec![],
+            deny: vec![NetworkAccessRule {
+                host: "blocked.example".into(),
+                ports: vec![443],
+                transports: vec![],
+                allow_private_ips: false,
+            }],
+            limits: vec![NetworkBandwidthLimit {
+                host: None,
+                port: None,
+                bytes_per_second: 4096,
+            }],
+        };
+        let preview = runtime.plan_for(&spec);
+        let mut resolved = runtime.resolve_run(spec).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let plan = super::enrich_with_session(
+            &mut resolved.spec,
+            super::SessionImplantOpts {
+                preparation: &resolved.preparation,
+                listen: "127.0.0.1:19081",
+                root_session: "network-markers",
+                overlay: &super::OverlayHint::default(),
+                overlay_record: None,
+                run_storage: root.path(),
+                capture_storage: root.path(),
+                config_path: &root.path().join("proxy.toml"),
+                gateway_enabled: false,
+                vm_network,
+                local_gateway_token: None,
+            },
+        )
+        .unwrap();
+        let RunInvocation::Process(process) = &resolved.spec.invocation;
+        for key in [
+            "PVISOR_NETWORK_POLICY",
+            "PVISOR_NETWORK_RULES",
+            "PVISOR_NETWORK_DENY",
+            "PVISOR_NETWORK_LIMITS",
+        ] {
+            assert_eq!(process.env[key], preview.env[key], "{key}");
+        }
+        assert_eq!(plan.env["PVISOR_OVERLAYNET_DRIVER"], driver);
+        assert!(plan.notes.contains(&format!(
+            "network: policy (0 allow, 1 deny, 1 bandwidth limits, applied to {traffic} traffic)"
+        )));
     }
 
     #[test]

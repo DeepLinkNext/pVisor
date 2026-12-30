@@ -2,20 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::utils::worker_message::WorkerMessage;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use crossbeam_channel::Sender;
 
 use std::convert::TryInto;
-use std::ffi::{CStr, CString};
 use std::fs::File;
-use std::io::{self, Read, Write};
-#[cfg(target_os = "windows")]
-use std::io::{Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use vm_memory::ByteValued;
 
@@ -23,27 +18,37 @@ use super::super::linux_errno::linux_error;
 use super::bindings;
 use super::descriptor_utils::{Reader, Writer};
 use super::filesystem::{
-    Context, DirEntry, Entry, Extensions, FileSystem, GetxattrReply, ListxattrReply, SecContext,
-    ZeroCopyReader, ZeroCopyWriter,
+    Context, FileSystem, GetxattrReply, ListxattrReply, ZeroCopyReader, ZeroCopyWriter,
 };
-use super::fs_utils::einval;
 use super::fuse::*;
+use super::wire::{
+    add_dirent, bytes_to_cstr, get_extensions, reply_error, reply_ok, BUFFER_HEADER_SIZE,
+    MAX_BUFFER_SIZE,
+};
 use super::{FsError as Error, Result};
 use crate::devices::virtio::VirtioShmRegion;
 
-const MAX_BUFFER_SIZE: u32 = 1 << 20;
-const BUFFER_HEADER_SIZE: u32 = 0x1000;
-const DIRENT_PADDING: [u8; 8] = [0; 8];
+// Recognizing a wire bit does not mean a Windows filesystem may negotiate it.
+fn supported_options(flags: u64) -> FsOptions {
+    let mask = u64::from(u32::MAX)
+        | FsOptions::SECURITY_CTX.bits()
+        | FsOptions::HAS_INODE_DAX.bits()
+        | FsOptions::CREATE_SUPP_GROUP.bits()
+        | FsOptions::ALLOW_IDMAP.bits();
+    FsOptions::from_bits_truncate(flags & mask) - FsOptions::MAP_ALIGNMENT
+}
+
+fn supported_open_flags(options: OpenOptions) -> u32 {
+    let standard = OpenOptions::DIRECT_IO
+        | OpenOptions::KEEP_CACHE
+        | OpenOptions::NONSEEKABLE
+        | OpenOptions::CACHE_DIR;
+    (options & standard).bits()
+}
 
 struct ZCReader<'a>(Reader<'a>);
 
 impl ZeroCopyReader for ZCReader<'_> {
-    #[cfg(not(target_os = "windows"))]
-    fn read_to(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
-        self.0.read_to_at(f, count, off)
-    }
-
-    #[cfg(target_os = "windows")]
     fn read_to(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
         let mut dst = f.try_clone()?;
         dst.seek(SeekFrom::Start(off))?;
@@ -60,12 +65,6 @@ impl io::Read for ZCReader<'_> {
 struct ZCWriter<'a>(Writer<'a>);
 
 impl ZeroCopyWriter for ZCWriter<'_> {
-    #[cfg(not(target_os = "windows"))]
-    fn write_from(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
-        self.0.write_from_at(f, count, off)
-    }
-
-    #[cfg(target_os = "windows")]
     fn write_from(&mut self, f: &File, count: usize, off: u64) -> io::Result<usize> {
         let mut src = f.try_clone()?;
         src.seek(SeekFrom::Start(off))?;
@@ -107,9 +106,7 @@ impl<F: FileSystem + Sync> Server<F> {
         w: Writer,
         shm_region: &Option<VirtioShmRegion>,
         exit_code: &Arc<AtomicI32>,
-        #[cfg(any(target_os = "macos", target_os = "windows"))] map_sender: &Option<
-            Sender<WorkerMessage>,
-        >,
+        map_sender: &Option<Sender<WorkerMessage>>,
     ) -> Result<usize> {
         let in_header: InHeader = r.read_obj().map_err(Error::DecodeMessage)?;
 
@@ -169,35 +166,11 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::CopyFileRange as u32 => self.copyfilerange(in_header, r, w),
             x if (x == Opcode::SetupMapping as u32) && shm_region.is_some() => {
                 let shm = shm_region.as_ref().unwrap();
-                #[cfg(target_os = "linux")]
-                let shm_base_addr = shm.host_addr;
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                let shm_base_addr = shm.guest_addr;
-                self.setupmapping(
-                    in_header,
-                    r,
-                    w,
-                    shm_base_addr,
-                    shm.size as u64,
-                    #[cfg(any(target_os = "macos", target_os = "windows"))]
-                    map_sender,
-                )
+                self.setupmapping(in_header, r, w, shm.guest_addr, shm.size as u64, map_sender)
             }
             x if (x == Opcode::RemoveMapping as u32) && shm_region.is_some() => {
                 let shm = shm_region.as_ref().unwrap();
-                #[cfg(target_os = "linux")]
-                let shm_base_addr = shm.host_addr;
-                #[cfg(any(target_os = "macos", target_os = "windows"))]
-                let shm_base_addr = shm.guest_addr;
-                self.removemapping(
-                    in_header,
-                    r,
-                    w,
-                    shm_base_addr,
-                    shm.size as u64,
-                    #[cfg(any(target_os = "macos", target_os = "windows"))]
-                    map_sender,
-                )
+                self.removemapping(in_header, r, w, shm.guest_addr, shm.size as u64, map_sender)
             }
             _ => reply_error(
                 linux_error(io::Error::from_raw_os_error(libc::ENOSYS)),
@@ -278,7 +251,7 @@ impl<F: FileSystem + Sync> Server<F> {
 
         let valid = SetattrValid::from_bits_truncate(setattr_in.valid);
 
-        let st: bindings::stat64 = setattr_in.into();
+        let st = bindings::stat64::try_from(setattr_in).map_err(Error::DecodeMessage)?;
 
         match self.fs.setattr(
             Context::from(in_header),
@@ -503,9 +476,6 @@ impl<F: FileSystem + Sync> Server<F> {
     fn rename2(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let Rename2In { newdir, flags, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        #[cfg(target_os = "linux")]
-        let flags = flags & (libc::RENAME_EXCHANGE | libc::RENAME_NOREPLACE);
-
         self.do_rename(in_header, size_of::<Rename2In>(), newdir, flags, r, w)
     }
 
@@ -551,7 +521,7 @@ impl<F: FileSystem + Sync> Server<F> {
             Ok((handle, opts)) => {
                 let out = OpenOut {
                     fh: handle.map(Into::into).unwrap_or(0),
-                    open_flags: opts.bits(),
+                    open_flags: supported_open_flags(opts),
                     ..Default::default()
                 };
 
@@ -587,7 +557,10 @@ impl<F: FileSystem + Sync> Server<F> {
         };
 
         // Split the writer into 2 pieces: one for the `OutHeader` and the rest for the data.
-        let data_writer = ZCWriter(w.split_at(size_of::<OutHeader>()).unwrap());
+        let data_writer = ZCWriter(
+            w.split_at(size_of::<OutHeader>())
+                .map_err(Error::QueueWriter)?,
+        );
 
         match self.fs.read(
             Context::from(in_header),
@@ -909,7 +882,7 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         // These fuse features are supported by this server by default.
-        let mut supported = FsOptions::ASYNC_READ
+        let supported = FsOptions::ASYNC_READ
             | FsOptions::PARALLEL_DIROPS
             | FsOptions::BIG_WRITES
             | FsOptions::AUTO_INVAL_DATA
@@ -920,14 +893,11 @@ impl<F: FileSystem + Sync> Server<F> {
             | FsOptions::SUBMOUNTS
             | FsOptions::HANDLE_KILLPRIV_V2
             | FsOptions::INIT_EXT
-            | FsOptions::ALLOW_IDMAP;
-
-        if cfg!(any(target_os = "macos", target_os = "windows")) {
-            supported |= FsOptions::SECURITY_CTX;
-        }
+            | FsOptions::ALLOW_IDMAP
+            | FsOptions::SECURITY_CTX;
 
         let flags_64 = ((flags2 as u64) << 32) | (flags as u64);
-        let capable = FsOptions::from_bits_truncate(flags_64);
+        let capable = supported_options(flags_64);
 
         let page_size: u32 = crate::utils::page_size().try_into().unwrap();
         let max_pages = ((MAX_BUFFER_SIZE - 1) / page_size) + 1;
@@ -968,7 +938,7 @@ impl<F: FileSystem + Sync> Server<F> {
             Ok((handle, opts)) => {
                 let out = OpenOut {
                     fh: handle.map(Into::into).unwrap_or(0),
-                    open_flags: opts.bits(),
+                    open_flags: supported_open_flags(opts),
                     ..Default::default()
                 };
 
@@ -1007,7 +977,9 @@ impl<F: FileSystem + Sync> Server<F> {
         }
 
         // Skip over enough bytes for the header.
-        let mut cursor = w.split_at(size_of::<OutHeader>()).unwrap();
+        let mut cursor = w
+            .split_at(size_of::<OutHeader>())
+            .map_err(Error::QueueWriter)?;
 
         let res = if plus {
             self.fs.readdirplus(
@@ -1168,7 +1140,7 @@ impl<F: FileSystem + Sync> Server<F> {
                 };
                 let open_out = OpenOut {
                     fh: handle.map(Into::into).unwrap_or(0),
-                    open_flags: opts.bits(),
+                    open_flags: supported_open_flags(opts),
                     ..Default::default()
                 };
 
@@ -1443,9 +1415,7 @@ impl<F: FileSystem + Sync> Server<F> {
         w: Writer,
         host_shm_base: u64,
         shm_size: u64,
-        #[cfg(any(target_os = "macos", target_os = "windows"))] map_sender: &Option<
-            Sender<WorkerMessage>,
-        >,
+        map_sender: &Option<Sender<WorkerMessage>>,
     ) -> Result<usize> {
         let SetupmappingIn {
             fh,
@@ -1465,7 +1435,6 @@ impl<F: FileSystem + Sync> Server<F> {
             moffset,
             host_shm_base,
             shm_size,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             map_sender,
         ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
@@ -1480,9 +1449,7 @@ impl<F: FileSystem + Sync> Server<F> {
         w: Writer,
         host_shm_base: u64,
         shm_size: u64,
-        #[cfg(any(target_os = "macos", target_os = "windows"))] map_sender: &Option<
-            Sender<WorkerMessage>,
-        >,
+        map_sender: &Option<Sender<WorkerMessage>>,
     ) -> Result<usize> {
         let RemovemappingIn { count } = r.read_obj().map_err(Error::DecodeMessage)?;
 
@@ -1515,7 +1482,6 @@ impl<F: FileSystem + Sync> Server<F> {
             requests,
             host_shm_base,
             shm_size,
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
             map_sender,
         ) {
             Ok(()) => reply_ok(None::<u8>, None, in_header.unique, w),
@@ -1524,244 +1490,26 @@ impl<F: FileSystem + Sync> Server<F> {
     }
 }
 
-fn reply_ok<T: ByteValued>(
-    out: Option<T>,
-    data: Option<&[u8]>,
-    unique: u64,
-    mut w: Writer,
-) -> Result<usize> {
-    let mut len = size_of::<OutHeader>();
-
-    if out.is_some() {
-        len += size_of::<T>();
-    }
-
-    if let Some(data) = data {
-        len += data.len();
-    }
-
-    let header = OutHeader {
-        len: len as u32,
-        error: 0,
-        unique,
-    };
-
-    w.write_all(header.as_slice())
-        .map_err(Error::EncodeMessage)?;
-
-    if let Some(out) = out {
-        w.write_all(out.as_slice()).map_err(Error::EncodeMessage)?;
-    }
-
-    if let Some(data) = data {
-        w.write_all(data).map_err(Error::EncodeMessage)?;
-    }
-
-    debug_assert_eq!(len, w.bytes_written());
-    Ok(w.bytes_written())
-}
-
-fn reply_error(e: io::Error, unique: u64, mut w: Writer) -> Result<usize> {
-    let header = OutHeader {
-        len: size_of::<OutHeader>() as u32,
-        error: -e.raw_os_error().unwrap_or(libc::EIO),
-        unique,
-    };
-
-    w.write_all(header.as_slice())
-        .map_err(Error::EncodeMessage)?;
-
-    debug_assert_eq!(header.len as usize, w.bytes_written());
-    Ok(w.bytes_written())
-}
-
-fn bytes_to_cstr(buf: &[u8]) -> Result<&CStr> {
-    // Convert to a `CStr` first so that we can drop the '\0' byte at the end
-    // and make sure there are no interior '\0' bytes.
-    CStr::from_bytes_with_nul(buf).map_err(Error::InvalidCString)
-}
-
-fn add_dirent(
-    cursor: &mut Writer,
-    max: u32,
-    d: DirEntry,
-    entry: Option<Entry>,
-) -> io::Result<usize> {
-    if d.name.len() > u32::MAX as usize {
-        return Err(linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)));
-    }
-
-    let dirent_len = size_of::<Dirent>()
-        .checked_add(d.name.len())
-        .ok_or_else(|| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
-
-    // Directory entries must be padded to 8-byte alignment.  If adding 7 causes
-    // an overflow then this dirent cannot be properly padded.
-    let padded_dirent_len = dirent_len
-        .checked_add(7)
-        .map(|l| l & !7)
-        .ok_or_else(|| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?;
-
-    let total_len = if entry.is_some() {
-        padded_dirent_len
-            .checked_add(size_of::<EntryOut>())
-            .ok_or_else(|| linux_error(io::Error::from_raw_os_error(libc::EOVERFLOW)))?
-    } else {
-        padded_dirent_len
-    };
-
-    if (max as usize).saturating_sub(cursor.bytes_written()) < total_len {
-        Ok(0)
-    } else {
-        if let Some(entry) = entry {
-            cursor.write_all(EntryOut::from(entry).as_slice())?;
-        }
-
-        let dirent = Dirent {
-            ino: d.ino,
-            off: d.offset,
-            namelen: d.name.len() as u32,
-            type_: d.type_,
-        };
-
-        cursor.write_all(dirent.as_slice())?;
-        cursor.write_all(d.name)?;
-
-        // We know that `dirent_len` <= `padded_dirent_len` due to the check above
-        // so there's no need for checked arithmetic.
-        let padding = padded_dirent_len - dirent_len;
-        if padding > 0 {
-            cursor.write_all(&DIRENT_PADDING[..padding])?;
-        }
-
-        Ok(total_len)
-    }
-}
-
-fn take_object<T: ByteValued>(data: &[u8]) -> Result<(T, &[u8])> {
-    if data.len() < size_of::<T>() {
-        return Err(Error::DecodeMessage(einval()));
-    }
-
-    let (object_bytes, remaining_bytes) = data.split_at(size_of::<T>());
-    // SAFETY: `T` implements `ByteValued` that guarantees that it is safe to instantiate
-    // `T` with random data.
-    let object: T = unsafe { std::ptr::read_unaligned(object_bytes.as_ptr() as *const T) };
-    Ok((object, remaining_bytes))
-}
-
-fn parse_security_context(nr_secctx: u32, data: &[u8]) -> Result<Option<SecContext>> {
-    // Although the FUSE security context extension allows sending several security contexts,
-    // currently the guest kernel only sends one.
-    if nr_secctx > 1 {
-        return Err(Error::DecodeMessage(einval()));
-    } else if nr_secctx == 0 {
-        // No security context sent. May be no LSM supports it.
-        return Ok(None);
-    }
-
-    let (secctx, data) = take_object::<Secctx>(data)?;
-
-    if secctx.size == 0 {
-        return Err(Error::DecodeMessage(einval()));
-    }
-
-    let mut components = data.split_inclusive(|c| *c == b'\0');
-    let secctx_name = components.next().ok_or(Error::MissingParameter)?;
-    let (_, data) = data.split_at(secctx_name.len());
-
-    if data.len() < secctx.size as usize {
-        return Err(Error::DecodeMessage(einval()));
-    }
-
-    // Fuse client aligns the whole security context block to 64 byte
-    // boundary. So it is possible that after actual security context
-    // of secctx.size, there are some null padding bytes left. If
-    // we ever parse more data after secctx, we will have to take those
-    // null bytes into account. Total size (including null bytes) is
-    // available in SecctxHeader->size.
-    let (remaining, _) = data.split_at(secctx.size as usize);
-
-    let fuse_secctx = SecContext {
-        name: CString::from_vec_with_nul(secctx_name.to_vec()).map_err(Error::InvalidCString2)?,
-        secctx: remaining.to_vec(),
-    };
-
-    Ok(Some(fuse_secctx))
-}
-
-fn get_extensions(options: FsOptions, skip: usize, request_bytes: &[u8]) -> Result<Extensions> {
-    let mut extensions = Extensions::default();
-
-    if !(options.contains(FsOptions::SECURITY_CTX)
-        || options.contains(FsOptions::CREATE_SUPP_GROUP))
-    {
-        return Ok(extensions);
-    }
-
-    // It's not guaranty to receive an extension even if it's supported by the guest kernel
-    if request_bytes.len() < skip {
-        return Err(Error::DecodeMessage(einval()));
-    }
-
-    // We need to track if a SecCtx was received, because it's valid
-    // for the guest to send an empty SecCtx (i.e, nr_secctx == 0)
-    let mut secctx_received = false;
-
-    let mut buf = &request_bytes[skip..];
-    while !buf.is_empty() {
-        let (extension_header, remaining_bytes) = take_object::<ExtHeader>(buf)?;
-
-        let extension_size = (extension_header.size as usize)
-            .checked_sub(size_of::<ExtHeader>())
-            .ok_or(Error::InvalidHeaderLength)?;
-
-        let (current_extension_bytes, next_extension_bytes) =
-            remaining_bytes.split_at(extension_size);
-
-        let ext_type = ExtType::try_from(extension_header.ext_type)
-            .map_err(|_| Error::DecodeMessage(einval()))?;
-
-        match ext_type {
-            ExtType::SecCtx(nr_secctx) => {
-                if !options.contains(FsOptions::SECURITY_CTX) || secctx_received {
-                    return Err(Error::DecodeMessage(einval()));
-                }
-
-                secctx_received = true;
-                extensions.secctx = parse_security_context(nr_secctx, current_extension_bytes)?;
-            }
-            ExtType::SupGroups => {
-                // We're not exposing this feature to the guest, so we shouldn't get
-                // any messages including this extension.
-                unimplemented!("Support for supplemental groups is not implemented");
-            }
-        }
-
-        // Let's process the next extension
-        buf = next_extension_bytes;
-    }
-
-    // The SupGroup extension can be missing, since it is only sent if needed.
-    // A SecCtx is always sent in create/synlink/mknod/mkdir if supported.
-    if options.contains(FsOptions::SECURITY_CTX) && !secctx_received {
-        return Err(Error::MissingExtension);
-    }
-
-    Ok(extensions)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use pvisor_guest::api::{
-        EXIT_CLAIM_IOCTL, EXIT_REPORT_IOCTL, EXIT_TOKEN_BYTES, GuestExitReport,
+        GuestExitReport, EXIT_CLAIM_IOCTL, EXIT_REPORT_IOCTL, EXIT_TOKEN_BYTES,
     };
 
     struct NullFs;
     impl FileSystem for NullFs {
         type Inode = u64;
         type Handle = u64;
+    }
+
+    #[test]
+    fn init_excludes_unix_extensions_and_map_alignment() {
+        let options = supported_options(u64::MAX);
+        assert!(options.contains(FsOptions::ALLOW_IDMAP | FsOptions::SECURITY_CTX));
+        assert!(!options.contains(FsOptions::MAP_ALIGNMENT));
+        assert_eq!(options.bits() >> 41, 0);
+        assert_eq!(supported_open_flags(OpenOptions::all()), 0xf);
     }
 
     #[test]

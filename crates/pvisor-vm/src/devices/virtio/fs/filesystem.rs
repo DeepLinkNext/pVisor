@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use crate::utils::worker_message::WorkerMessage;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use crossbeam_channel::Sender;
 
 use std::collections::BTreeMap;
@@ -308,18 +308,22 @@ impl<W: ZeroCopyWriter> ZeroCopyWriter for &mut W {
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
     /// The user ID of the calling process.
-    pub uid: libc::uid_t,
+    pub uid: u32,
 
     /// The group ID of the calling process.
-    pub gid: libc::gid_t,
+    pub gid: u32,
 
     /// The thread group ID of the calling process.
-    pub pid: libc::pid_t,
+    pub pid: super::FsPid,
 }
 
 #[cfg(test)]
 pub(super) fn root_context() -> Context {
-    Context { uid: 0, gid: 0, pid: 1 }
+    Context {
+        uid: 0,
+        gid: 0,
+        pid: 1,
+    }
 }
 
 impl From<fuse::InHeader> for Context {
@@ -327,7 +331,7 @@ impl From<fuse::InHeader> for Context {
         Context {
             uid: source.uid,
             gid: source.gid,
-            pid: source.pid as i32,
+            pid: source.pid as _,
         }
     }
 }
@@ -406,6 +410,7 @@ impl OpenReply {
 pub trait FileSystem {
     /// Cumulative diagnostic counters owned by this adapter and its Core.
     /// This does not flush, materialize, or mutate filesystem state.
+    #[cfg(unix)]
     fn diagnostic_profiles(&self) -> Vec<pvisor_overlay_core::profile::ProfileReport> {
         Vec::new()
     }
@@ -417,12 +422,14 @@ pub trait FileSystem {
         false
     }
 
+    #[cfg(unix)]
     fn capture_state(&self) -> io::Result<super::snapshot::FsSnapshot> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "filesystem snapshot unsupported",
         ))
     }
+    #[cfg(unix)]
     fn restore_state(&self, _state: &super::snapshot::FsSnapshot) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -1331,7 +1338,7 @@ pub trait FileSystem {
         moffset: u64,
         host_shm_base: u64,
         shm_size: u64,
-        #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
+        #[cfg(any(target_os = "macos", windows))] map_sender: &Option<Sender<WorkerMessage>>,
     ) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
@@ -1342,7 +1349,7 @@ pub trait FileSystem {
         requests: Vec<RemovemappingOne>,
         host_shm_base: u64,
         shm_size: u64,
-        #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
+        #[cfg(any(target_os = "macos", windows))] map_sender: &Option<Sender<WorkerMessage>>,
     ) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::ENOSYS))
     }
@@ -1363,8 +1370,7 @@ pub trait FileSystem {
         out_size: u32,
         exit_code: &Arc<AtomicI32>,
     ) -> io::Result<Vec<u8>> {
-        // Unknown ioctl commands must use ENOTTY, including overlay backends.
-        Err(io::Error::from_raw_os_error(libc::ENOTTY))
+        Err(io::Error::from_raw_os_error(super::UNKNOWN_IOCTL))
     }
 
     /// Querying file locks is not implemented; returns Linux ENOSYS.

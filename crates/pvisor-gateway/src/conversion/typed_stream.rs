@@ -136,6 +136,14 @@ impl StreamDecoder {
     }
 
     fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<LlmStreamEvent>> {
+        // A failed batch emits no events. Keep its partial counters out of capture too.
+        let previous = self.metrics.usage.clone();
+        self.decode_chunk(chunk).inspect_err(|_| {
+            self.metrics.usage = previous;
+        })
+    }
+
+    fn decode_chunk(&mut self, chunk: &[u8]) -> Result<Vec<LlmStreamEvent>> {
         self.upstream_raw.extend_from_slice(chunk);
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
@@ -634,16 +642,15 @@ impl StreamDecoder {
         } else {
             value
         };
-        let usage = extract_usage_from_response(value).inspect_err(|_| {
-            self.decode_failed = true;
-        })?;
+        let (semantic, usage) = extract_usage_from_response(value)
+            .and_then(|raw| Ok((raw.semantic_usage()?, raw)))
+            .inspect_err(|_| self.decode_failed = true)?;
         if let Some(fields) = next_usage {
             self.message_usage = fields;
         }
         if usage != TokenUsage::default() {
-            events.push(LlmStreamEvent::Usage {
-                usage: to_llm_usage(&usage),
-            });
+            self.metrics.usage = usage;
+            events.push(LlmStreamEvent::Usage { usage: semantic });
         }
         Ok(())
     }
@@ -662,9 +669,6 @@ impl StreamDecoder {
             self.metrics.ttft_ms = Some(self.started.elapsed().as_millis() as u64);
         }
         for event in events {
-            if let LlmStreamEvent::Usage { usage } = event {
-                self.metrics.usage = from_llm_usage(usage);
-            }
             self.accumulator.apply(event);
         }
     }
@@ -1228,9 +1232,9 @@ impl StreamRenderer {
             .map(|(_, item)| item)
             .collect::<Vec<_>>();
         let status = self.responses_status.as_str();
-        let usage = self.usage.clone();
+        let usage = super::semantic::render_responses_usage(&self.usage);
         let event_type = format!("response.{status}");
-        self.emit_response_event(&event_type, json!({"type":event_type,"response":{"id":self.id,"object":"response","status":status,"model":self.model,"output":completed_output,"usage":{"input_tokens":usage.input_tokens,"output_tokens":usage.output_tokens,"total_tokens":usage.total_tokens}}}), output)
+        self.emit_response_event(&event_type, json!({"type":event_type,"response":{"id":self.id,"object":"response","status":status,"model":self.model,"output":completed_output,"usage":usage}}), output)
     }
 
     fn render_gemini(&mut self, event: &LlmStreamEvent, output: &mut String) -> Result<()> {
@@ -1318,28 +1322,6 @@ fn format_sse(event: Option<&str>, value: &Value) -> Result<String> {
         Some(event) => format!("event: {event}\ndata: {data}\n\n"),
         None => format!("data: {data}\n\n"),
     })
-}
-
-fn to_llm_usage(usage: &TokenUsage) -> LlmUsage {
-    LlmUsage {
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-        total_tokens: usage.total_tokens,
-        cache_read_tokens: usage.cache_read_tokens,
-        cache_write_tokens: usage.cache_write_tokens,
-        reasoning_tokens: usage.reasoning_tokens,
-    }
-}
-
-fn from_llm_usage(usage: &LlmUsage) -> TokenUsage {
-    TokenUsage {
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-        total_tokens: usage.total_tokens,
-        cache_read_tokens: usage.cache_read_tokens,
-        cache_write_tokens: usage.cache_write_tokens,
-        reasoning_tokens: usage.reasoning_tokens,
-    }
 }
 
 #[cfg(test)]
