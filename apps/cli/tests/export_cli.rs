@@ -163,8 +163,8 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
         ),
         (
             "spawn",
-            // Includes explicit executor selection, listener defaults and the stage completion limit.
-            "9885120b630fd91d4878105ed0bba0db3fad434d3ae3b9e2d7f3d455c2f7faa7",
+            // Per-file stage recording remains; the execution journal destination is gone.
+            "afd4d592594b7986b18f0c963a1adc930906ae8e15d08ed73e27b40a54f3282e",
         ),
     ] {
         let text = help(root.path(), &[command, "--help"]);
