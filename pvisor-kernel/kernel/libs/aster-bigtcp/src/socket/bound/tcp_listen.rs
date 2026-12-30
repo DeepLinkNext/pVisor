@@ -81,7 +81,7 @@ impl<E: Ext> TcpListener<E> {
 
         let listener_key = ListenerKey::new(local_endpoint.addr, local_endpoint.port);
 
-        if sockets.lookup_listener(&listener_key).is_some() {
+        if sockets.listeners_conflict(&listener_key, bound.reuse_port()) {
             return Err((bound, ListenError::AddressInUse));
         }
 
@@ -196,6 +196,10 @@ impl<E: Ext> TcpListenerBg<E> {
     pub(crate) const fn listener_key(&self) -> &ListenerKey {
         &self.inner.listener_key
     }
+
+    pub(crate) fn reuse_port(&self) -> bool {
+        self.bound.reuse_port()
+    }
 }
 
 impl<E: Ext> TcpListenerBg<E> {
@@ -250,6 +254,7 @@ impl<E: Ext> TcpListenerBg<E> {
                 .bind_tcp(BindPortConfig::new_backlog(
                     backlog.socket.local_endpoint().unwrap(),
                     self.bound.can_reuse(),
+                    self.bound.reuse_port(),
                 ))
                 .unwrap(),
             |weak| {

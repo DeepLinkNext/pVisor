@@ -69,6 +69,18 @@ GitHub 中不存放 PyPI API token。pending publisher 可以在首次成功上�
    git push origin vX.Y.Z
    ```
 
+### 预发布标签 {#prerelease-tags}
+
+预发布标签使用带 `a`、`b` 或 `rc` 后缀的规范 PEP 440 版本，例如
+`v0.5.0a3`。将 `pyproject.toml` 和 `pvisor/__init__.py` 设为该规范版本，并将
+工作区 `Cargo.toml` 设为等价的 SemVer 形式（`0.5.0-alpha.3`）；校验器会把它们
+映射为同一个规范版本。推送预发布标签会执行相同的 CI、wheel 与平台验收门禁，
+创建 GitHub 预发布并上传 wheel 到 PyPI，但会跳过 Homebrew 配方生成和 tap
+更新。渠道恢复仅适用于稳定标签；预发布构建失败时请修复后发布新的预发布标签。
+
+预发布 wheel 可用 `python -m pip install --pre pvisor-sandbox==0.5.0a3` 安装，
+原生安装脚本使用 `sh scripts/install.sh --version 0.5.0a3`。
+
 ## 恢复失败的发布 {#channel-recovery}
 
 在 `main` 修复发布脚本后，从 `main` 新建一次 **Publish Release** 运行。

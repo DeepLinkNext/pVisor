@@ -660,13 +660,18 @@ fn overlay_server(
     shared_memory: bool,
     virtual_entries: Vec<VirtualDirEntry>,
 ) -> io::Result<Box<OverlayServer>> {
-    let cache = config.cache_plan(profile, shared_memory);
+    let image_root = matches!(role, OverlayRole::Root) && !shared_memory;
+    let cache = config.cache_plan_for(
+        profile,
+        shared_memory,
+        matches!(role, OverlayRole::Root),
+    );
     let mut inner = OverlayFs::build_for_device(
         config,
         inode_alloc.clone(),
         restoring,
         profile,
-        matches!(role, OverlayRole::Root) && !shared_memory,
+        image_root,
     )?;
     inner.configure_host_writeback_options(
         profile.host_writeback,

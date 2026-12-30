@@ -40,13 +40,13 @@ pub(super) fn sys_fadvise64(
 
     match behavior {
         FadviseBehavior::Normal => {
-            warn!("POSIX_FADV_NORMAL is ignored");
+            debug!("POSIX_FADV_NORMAL is ignored");
         }
         FadviseBehavior::Random => {
-            warn!("POSIX_FADV_RANDOM is ignored");
+            debug!("POSIX_FADV_RANDOM is ignored");
         }
         FadviseBehavior::Sequential => {
-            warn!("POSIX_FADV_SEQUENTIAL is ignored");
+            debug!("POSIX_FADV_SEQUENTIAL is ignored");
         }
         FadviseBehavior::Willneed => {
             prefetch(file.path().inode().as_ref(), offset, len);
@@ -60,7 +60,7 @@ pub(super) fn sys_fadvise64(
             file.path().inode().advise_dontneed(offset..end);
         }
         FadviseBehavior::Noreuse => {
-            warn!("POSIX_FADV_NOREUSE is ignored");
+            debug!("POSIX_FADV_NOREUSE is ignored");
         }
     }
 

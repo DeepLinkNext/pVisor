@@ -35,6 +35,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       recovery: ${{ steps.mode.outputs.recovery }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,8 +87,11 @@ jobs:
         shell: bash
         run: |
           if [[ "$RECOVERY" == true ]]; then
-            echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
-            echo "tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+            {
+              echo "version=${RELEASE_TAG#v}"
+              echo "tag=$RELEASE_TAG"
+              echo "prerelease=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if [[ "$EVENT" == "push" ]]; then
@@ -95,8 +99,13 @@ jobs:
           else
             version="$(mise run check-release-version)"
           fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          prerelease=false
+          if [[ "$version" =~ (a|b|rc)[1-9][0-9]*$ ]]; then prerelease=true; fi
+          {
+            echo "version=$version"
+            echo "tag=$GITHUB_REF_NAME"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
 
   verify:
     name: Build and verify release
@@ -106,7 +115,8 @@ jobs:
     with:
       version: ${{ needs.validate.outputs.version }}
       artifact_prefix: release
-      stable: true
+      stable: ${{ needs.validate.outputs.prerelease != 'true' }}
+      prerelease: ${{ needs.validate.outputs.prerelease == 'true' }}
 
   restore:
     name: Restore immutable release artifacts
@@ -225,14 +235,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
         run: |
-          mise run publish-release -- github dist --version "$RELEASE_VERSION" \
-            --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG"
+          args=(github dist --version "$RELEASE_VERSION" --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG")
+          if [[ "$PRERELEASE" == true ]]; then args+=(--prerelease); fi
+          mise run publish-release -- "${args[@]}"
 
   homebrew-test:
     name: Test Homebrew installation
     if: >-
       !cancelled() && needs.github-release.result == 'success' &&
+      needs.validate.outputs.prerelease != 'true' &&
       (github.event_name == 'push' || inputs.channel == 'homebrew')
     needs: [validate, github-release]
     runs-on: macos-latest
@@ -290,6 +303,7 @@ jobs:
     name: Update project Homebrew tap
     if: >-
       !cancelled() && needs.homebrew-test.result == 'success' && vars.HOMEBREW_TAP_REPOSITORY != '' &&
+      needs.validate.outputs.prerelease != 'true' &&
       (github.event_name == 'push' || inputs.channel == 'homebrew')
     needs: [validate, homebrew-test]
     runs-on: ubuntu-latest

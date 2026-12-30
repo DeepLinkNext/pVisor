@@ -396,7 +396,7 @@ impl Socket for VsockStreamSocket {
         // This transport already returns EPIPE without raising SIGPIPE.
         // Rust sends MSG_NOSIGNAL on each UnixStream write.
         if !(flags - SendFlags::MSG_NOSIGNAL).is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
+            debug!("unsupported flags: {:?}", flags);
         }
 
         let MessageHeader {
@@ -431,7 +431,7 @@ impl Socket for VsockStreamSocket {
             warn!("sending control message is not supported");
         }
 
-        self.block_on(IoEvents::OUT, self.timeouts.send_timeout(), || {
+        self.send(flags, self.timeouts.send_timeout(), || {
             self.try_send(reader, flags)
         })
 
@@ -445,7 +445,7 @@ impl Socket for VsockStreamSocket {
     ) -> Result<(RecvOutput, MessageHeader)> {
         // TODO: Deal with flags
         if !flags.is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
+            debug!("unsupported flags: {:?}", flags);
         }
 
         let received_bytes = self.receive(flags, self.timeouts.recv_timeout(), || {

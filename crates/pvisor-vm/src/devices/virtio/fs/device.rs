@@ -221,7 +221,7 @@ impl Fs {
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
         if let Some(OverlaySource::Config(cfg)) = &device_config.overlay {
             let dax = device_config.shm_size.is_some();
-            let cache = cfg.cache_plan(&profile, dax);
+            let cache = cfg.cache_plan_for(&profile, dax, device_config.fs_id == "/dev/root");
             if profile.guest_cache && !profile.host_writeback && !dax {
                 let read_index = match cache.directory {
                     DirectorySource::Live => false,

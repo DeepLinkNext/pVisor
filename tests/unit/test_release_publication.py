@@ -75,6 +75,29 @@ class ReleasePublicationTests(unittest.TestCase):
                 "python -m pip install pvisor-sandbox==0.3.0", args[args.index("--notes") + 1]
             )
 
+    def test_prerelease_marks_release_and_uses_pre_flag(self):
+        with workspace() as (root, _):
+            wheel = root / "pvisor_sandbox-0.5.0a1-py3-none-platform.whl"
+            source = root / "pvisor-firmware-source-linux-x86_64.tar.gz"
+            native = root / "pvisor-0.5.0a1-linux-x86_64.tar.gz"
+            for path in (wheel, source, native):
+                path.write_bytes(b"accepted")
+            (root / "SHA256SUMS").write_text("checksums")
+            with (
+                mock.patch.object(publication, "fetch_json", return_value=None),
+                mock.patch.object(publication.subprocess, "run") as run,
+            ):
+                publication.github_publish(
+                    root, "0.5.0a1", "owner/repo", "v0.5.0a1", prerelease=True
+                )
+            args = run.call_args.args[0]
+            self.assertEqual(args[:4], ["gh", "release", "create", "v0.5.0a1"])
+            self.assertIn("--prerelease", args)
+            self.assertNotIn("--latest", args)
+            notes = args[args.index("--notes") + 1]
+            self.assertIn("python -m pip install --pre pvisor-sandbox==0.5.0a1", notes)
+            self.assertNotIn("Homebrew formula", notes)
+
     def test_pypi_retry_prunes_only_verified_identical_files(self):
         with workspace() as (root, _):
             existing = root / "existing.whl"

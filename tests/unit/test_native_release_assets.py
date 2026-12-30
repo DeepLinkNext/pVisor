@@ -404,6 +404,22 @@ class NativeReleaseTests(unittest.TestCase):
                 assets.build_assets(root, "0.3.0", "owner/repo", stable=True)
             self.assertFalse((root / "SHA256SUMS").exists())
 
+    def test_prerelease_set_has_matching_versions_and_sources_without_a_formula(self):
+        version = "0.5.0a1"
+        with workspace() as (root, _):
+            for platform in ("linux-x86_64", "macos-arm64"):
+                wheel(root, platform, version=version)
+                (root / f"pvisor-firmware-source-{platform}.tar.gz").write_bytes(b"source")
+            assets.build_assets(root, version, "owner/repo", stable=False)
+            self.assertFalse((root / "pvisor.rb").exists())
+            manifest = (root / "SHA256SUMS").read_text().splitlines()
+            self.assertEqual(len(manifest), 6)
+            for platform in ("linux-x86_64", "macos-arm64"):
+                native = root / f"pvisor-{version}-{platform}.tar.gz"
+                self.assertTrue(native.is_file())
+                self.assertTrue((root / f"pvisor-firmware-source-{platform}.tar.gz").is_file())
+                self.assertIn(f"{assets.digest(native)}  {native.name}", manifest)
+
     def test_nightly_set_has_matching_versions_and_sources_without_a_formula(self):
         version = "0.3.0+g42.abcdef0"
         with workspace() as (root, _):
@@ -428,6 +444,7 @@ class NativeReleaseTests(unittest.TestCase):
     def test_formula_rejects_nightly_and_injected_inputs(self):
         for version, repository in (
             ("0.3.0+g42.abcd", "owner/repo"),
+            ("0.3.0a1", "owner/repo"),
             ('0.3.0"', "owner/repo"),
             ("0.3.0", 'owner/repo"'),
         ):

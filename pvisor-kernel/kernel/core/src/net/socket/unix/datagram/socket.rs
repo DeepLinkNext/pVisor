@@ -101,7 +101,7 @@ impl UnixDatagramSocket {
         reader: &mut dyn MultiRead,
         mut aux_data: AuxiliaryData,
         remote: Option<UnixSocketAddr>,
-        _flags: SendFlags,
+        flags: SendFlags,
         timeout: Option<Duration>,
     ) -> Result<usize> {
         if self.is_write_shutdown.load(Ordering::Relaxed) {
@@ -118,7 +118,7 @@ impl UnixDatagramSocket {
             })?
         };
 
-        let res = if self.is_nonblocking() {
+        let res = if self.is_nonblocking() || flags.contains(SendFlags::MSG_DONTWAIT) {
             queue.try_send(reader, &mut aux_data, &self.local_receiver)
         } else {
             queue.block_send(timeout, || {
@@ -288,7 +288,7 @@ impl Socket for UnixDatagramSocket {
     ) -> Result<usize> {
         // TODO: Deal with flags
         if !flags.is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
+            debug!("unsupported flags: {:?}", flags);
         }
 
         let MessageHeader {
@@ -319,7 +319,7 @@ impl Socket for UnixDatagramSocket {
     ) -> Result<(RecvOutput, MessageHeader)> {
         // TODO: Deal with flags
         if !flags.is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
+            debug!("unsupported flags: {:?}", flags);
         }
 
         let (output, control_messages, peer_addr) =

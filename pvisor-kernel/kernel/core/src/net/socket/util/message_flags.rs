@@ -23,7 +23,8 @@ bitflags! {
         const MSG_ZEROCOPY  = 0x4000000;
         const MSG_FASTOPEN  = 0x20000000;
 
-        const SUPPORTED     = 0x0;
+        // SIGPIPE is not delivered, so MSG_NOSIGNAL is accepted as a no-op; MSG_DONTWAIT is handled by send paths.
+        const SUPPORTED     = Self::MSG_NOSIGNAL.bits | Self::MSG_DONTWAIT.bits;
     }
 }
 

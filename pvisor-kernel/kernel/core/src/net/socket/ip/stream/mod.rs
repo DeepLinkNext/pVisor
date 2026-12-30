@@ -350,7 +350,7 @@ impl StreamSocket {
                     .filter(|route| !route.server && route.remote == *remote_endpoint)
             {
                 if init_stream.bound_port().is_none()
-                    && let Err(err) = init_stream.bind(&route.local, self.family, false)
+                    && let Err(err) = init_stream.bind(&route.local, self.family, false, false)
                 {
                     return (State::Init(init_stream), (Some(Err(err)), None));
                 }
@@ -387,6 +387,7 @@ impl StreamSocket {
                 self.family,
                 &raw_option,
                 options.socket.reuse_addr(),
+                options.socket.reuse_port(),
                 StreamObserver::new(self.pollee.clone()),
             ) {
                 Ok(connecting_stream) => {
@@ -648,8 +649,10 @@ impl Socket for StreamSocket {
             return_errno_with_message!(Errno::EINVAL, "the socket is already bound to an address");
         };
 
-        let can_reuse = self.options.read().socket.reuse_addr();
-        init_stream.bind(&endpoint, self.family, can_reuse)
+        let options = self.options.read();
+        let can_reuse = options.socket.reuse_addr();
+        let reuse_port = options.socket.reuse_port();
+        init_stream.bind(&endpoint, self.family, can_reuse, reuse_port)
     }
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
@@ -699,6 +702,7 @@ impl Socket for StreamSocket {
                 backlog,
                 self.family,
                 options.socket.reuse_addr(),
+                options.socket.reuse_port(),
                 &raw_option,
                 StreamObserver::new(self.pollee.clone()),
                 &self.pollee,
@@ -794,7 +798,7 @@ impl Socket for StreamSocket {
     ) -> Result<usize> {
         // TODO: Deal with flags
         if !flags.is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
+            debug!("unsupported flags: {:?}", flags);
         }
 
         let MessageHeader {
@@ -810,7 +814,7 @@ impl Socket for StreamSocket {
             warn!("sending control message is not supported");
         }
 
-        self.block_on(IoEvents::OUT, self.timeouts.send_timeout(), || {
+        self.send(flags, self.timeouts.send_timeout(), || {
             retry_stream_copy(
                 reader,
                 VmPerms::READ,
@@ -829,7 +833,7 @@ impl Socket for StreamSocket {
     ) -> Result<(RecvOutput, MessageHeader)> {
         // TODO: Deal with flags
         if !flags.is_all_supported() {
-            warn!("unsupported flags: {:?}", flags);
+            debug!("unsupported flags: {:?}", flags);
         }
 
         let (received_bytes, _) = self.receive(flags, self.timeouts.recv_timeout(), || {

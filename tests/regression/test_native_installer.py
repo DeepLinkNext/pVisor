@@ -148,6 +148,19 @@ printf '%s\\n' {version}
         )
         self.assertFalse((self.home / ".profile").exists())
 
+    def test_prerelease_installs_from_explicit_version(self):
+        self.release("0.5.0a1")
+        result = self.install("--version", "0.5.0a1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_installed(self.install_dir, "0.5.0a1")
+        self.assertEqual(
+            self.requests.read_text().splitlines(),
+            [
+                "download/v0.5.0a1/SHA256SUMS",
+                f"download/v0.5.0a1/pvisor-0.5.0a1-{PLATFORM}.tar.gz",
+            ],
+        )
+
     def test_nightly_uses_its_own_release_and_installation(self):
         self.release("0.4.0", latest=True)
         self.release("0.4.1+g42.a1b2c3d", nightly=True)

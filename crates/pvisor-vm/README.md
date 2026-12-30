@@ -275,18 +275,20 @@ If an exchange fails, a new spare can be built from the private checkpoint
 and the remaining suffix. This adds up to one full private tree during normal
 operation. This is session-local recovery. A crashed VM cannot resume from it.
 
-Within a private batch, replay coalesces up to 64 KiB of contiguous writes
-per object. The host flushes the pending bytes before appending a record
-that would exceed this limit or start at a different offset. A link or
-rename preserves the pending bytes. Removing the last name discards them;
-resize and explicit timestamps flush that object first. Eviction and batch
-completion flush surviving data before exchange. This does not remove bytes
-from the guest's journal or change previously published checkpoints. A regular
-write or resize without a materialized path rejects the batch and retains the
-previous publication. If the upper is already absent when a new prefix is
-submitted, publication returns `ENOENT` before consuming the spare replica.
-Retry after restoring the upper can still apply just the missing suffix.
-The atomic exchange remains authoritative if the upper disappears during replay.
+Within a private batch, replay keeps writes as pending sparse extents per
+object and coalesces contiguous bytes into runs of at most 64 KiB. Noncontiguous
+writes remain pending until an object reaches 131072 pending extents or 4 MiB of
+pending bytes, or until resize, explicit timestamps, eviction, or batch
+completion. A link or rename preserves the pending extents. Removing the last
+name discards them; resize and explicit timestamps flush that object first.
+Eviction and batch completion flush surviving data before exchange. This does
+not remove bytes from the guest's journal or change previously published
+checkpoints. A regular write or resize without a materialized path rejects the
+batch and retains the previous publication. If the upper is already absent when
+a new prefix is submitted, publication returns `ENOENT` before consuming the
+spare replica. Retry after restoring the upper can still apply just the missing
+suffix. The atomic exchange remains authoritative if the upper disappears
+during replay.
 
 ### Guest checkpoint handoff (experimental)
 
