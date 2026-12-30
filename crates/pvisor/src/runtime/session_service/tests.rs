@@ -44,6 +44,33 @@ fn selection(record: &RunRecord) -> SessionSelection {
         storage: record.storage.clone(),
     }
 }
+
+#[rstest::rstest]
+fn seed_project_pins_only_a_matching_stopped_vm() -> anyhow::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let child = tempfile::tempdir()?;
+    let root = parent.path().canonicalize()?;
+    let mut source = fixture(&root);
+    stage_files(&root, &[("edit", b"branch")]);
+    let target = root.join("target");
+    assert!(SessionService::seed_project(&root, &target, child.path()).is_err());
+    assert!(!root.join(crate::CHECKPOINTS_DIR).exists());
+    source.executor = Some(pvisor_core::ExecutorIdentity {
+        name: "fixture".into(),
+        kind: pvisor_core::ExecutorKind::VirtualMachine,
+        isolation: pvisor_core::IsolationKind::VirtualMachine,
+    });
+    source.write()?;
+    let lineage = SessionService::seed_project(&root, &target, child.path())?;
+    let cp = crate::checkpoint::resolve_checkpoint(&source, &lineage.checkpoint_id)?;
+    assert_eq!(lineage.parent_run_id, source.run_id);
+    assert_eq!(crate::checkpoint::checkpoint_branch_refs(&cp)?, 1);
+    assert_eq!(std::fs::read(child.path().join("upper/edit"))?, b"branch");
+    assert!(SessionService::seed_project(&root, &target, child.path()).is_err());
+    assert_eq!(crate::checkpoint::checkpoint_branch_refs(&cp)?, 1);
+    Ok(())
+}
+
 fn apply_request(record: &RunRecord) -> ApplyCommandRequest {
     ApplyCommandRequest {
         session: selection(record),

@@ -1,9 +1,8 @@
 //! Resolve the policy workspace, overlay layers, storage and external result paths.
 use super::canonical_candidate;
 use anyhow::Context;
-use pvisor::{
-    OverlayFsCommit, OverlayFsSettings, OverlayHint, RunConfig, RunExecutorKind, default_run_home,
-};
+use pvisor::session_service::paths::default_storage;
+use pvisor::{OverlayFsCommit, OverlayFsSettings, OverlayHint, RunConfig, RunExecutorKind};
 use pvisor_journal::api::{DurableFiles, Persistence};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -166,24 +165,6 @@ pub(super) fn resolve_run_storage(storage: &Path) -> anyhow::Result<PathBuf> {
         .with_context(|| format!("resolve pVisor task storage {}", storage.display()))
 }
 
-pub(super) fn default_storage(lower_dirs: &[PathBuf], run_id: &str) -> anyhow::Result<PathBuf> {
-    let run_home = default_run_home();
-    let run_home = if run_home.is_absolute() {
-        run_home
-    } else {
-        std::env::current_dir()?.join(run_home)
-    };
-    let preferred = run_home.join(run_id);
-    if lower_dirs
-        .iter()
-        .any(|layer| paths_overlap(layer, &preferred))
-    {
-        Ok(std::env::temp_dir().join("pvisor-runs").join(run_id))
-    } else {
-        Ok(preferred)
-    }
-}
-
 fn resolve_directory(path: &Path, description: &str) -> anyhow::Result<PathBuf> {
     let path = path
         .canonicalize()
@@ -253,10 +234,6 @@ pub(super) fn resolve_storage_layout(
         ..OverlayHint::default()
     };
     Ok((storage, Some(overlay)))
-}
-
-pub(super) fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
 }
 
 #[cfg(test)]

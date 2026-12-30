@@ -1625,6 +1625,9 @@ semantics. These interface changes do not establish a performance result.
   status, inspection, review, apply and export.
   - `spawn.rs` starts a fresh configured Session or a workspace fork. Only the
     fork carries a parent isolation requirement and checkpoint lineage.
+    `SessionService` owns checkpoint selection, retention and copying for both
+    `fork --state workspace` and `run --workspace-from`; the CLI supplies
+    command overrides, policy preflight and name reservations.
   - `spec.rs` executes prepared JSON without applying presets or current policy defaults.
   - `layout.rs` resolves workspace, lower layers, storage and result destinations.
   - `execution.rs` connects runtime drivers, Owner notifications and cancellation.

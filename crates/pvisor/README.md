@@ -568,6 +568,12 @@ real-guest, macOS platform, energy/density, or upstream validation evidence.
 
 ## Session owners and AgentCtl
 
+`SessionService::branch_workspace` checks the selected Session under lease,
+retains the source checkpoint and restores the file branch before returning.
+`seed_project` uses the same pin/copy transaction but requires a stopped,
+unapplied VM proposal for the same project. It never inherits a VM process,
+home directory or parent credentials.
+
 `pvisor spawn` starts a terminal frontend and one owner over an inherited private
 socketpair. The owner stays in the original session, in its own process group;
 Linux makes it the subreaper and retains pidfd-based descendant cleanup. For an

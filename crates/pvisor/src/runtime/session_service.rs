@@ -8,11 +8,13 @@ use pvisor_core::host_protocol::{AgentCtlHostError, AgentCtlHostErrorCode, Agent
 use std::path::{Path, PathBuf};
 
 mod apply_command;
+mod branch;
 pub use apply_command::{
     ApplyCommandExecution, ApplyCommandPicker, ApplyCommandRemaining, ApplyCommandRequest,
     ApplyCommandResponse, ApplyCommandScope, ApplyCommandSource, PROJECT_APPLY_SCOPE_KEY,
     ProjectApplyScope,
 };
+pub use branch::WorkspaceBranch;
 mod capture;
 mod configured;
 pub use configured::{ConfiguredLaunch, StageLaunch};

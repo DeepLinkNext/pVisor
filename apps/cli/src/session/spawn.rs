@@ -249,7 +249,7 @@ pub(super) async fn execute_config(
                         ),
                 "workspace continuation requires a safe project VM"
             );
-            Some(super::fork::seed_project(parent, &workspace, &storage)?)
+            Some(SessionService::seed_project(parent, &workspace, &storage)?)
         }
         None => lineage,
     };
