@@ -734,9 +734,7 @@ impl Stage {
             no_healthcheck: false,
             branchable: false,
         };
-        let instance = Instance {
-            schema: 1,
-            id,
+        let profile = ContainerProfile {
             name: format!("build_{}", uuid()),
             image: base.image.clone(),
             config,
@@ -744,16 +742,13 @@ impl Stage {
             env: BTreeMap::new(),
             cwd: base.image.cwd.clone(),
             user: base.image.user.clone(),
-            state: "created".into(),
-            generation: uuid(),
-            owner_epoch: String::new(),
             started_ms: 0,
             exit_code: None,
             created_ms: crate::unix_now_ms(),
             compose: None,
             restart_count: 0,
         };
-        store.save(&instance)?;
+        let instance = ContainerSession::created(&store, id, profile)?.publish()?;
         let stage = Self {
             store,
             instance,
@@ -812,12 +807,13 @@ impl Stage {
     ) -> anyhow::Result<()> {
         self.checkpoint = None;
         ensure!(!argv.is_empty(), "RUN has no command");
-        self.instance.argv = argv;
-        self.instance.env = env.clone();
-        self.instance.cwd = self.image.cwd.clone();
-        self.instance.user = self.image.user.clone();
-        self.instance.generation = uuid();
-        self.store.save(&self.instance)?;
+        let mut session = self.store.selected_session(&self.instance)?;
+        let profile = session.container_profile_mut()?;
+        profile.argv = argv;
+        profile.env.clone_from(env);
+        profile.cwd.clone_from(&self.image.cwd);
+        profile.user.clone_from(&self.image.user);
+        self.instance = session.transition(Transition::Start)?.publish()?;
         let mut command = Command::new(std::env::current_exe()?);
         command
             .arg("--pvisor-internal-docker-build-vm")
@@ -853,11 +849,13 @@ impl Stage {
                 .join()
                 .map_err(|_| anyhow::anyhow!("RUN output relay panicked"))??;
         }
-        ensure!(
-            status.success(),
-            "RUN exited with status {}",
-            status.code().unwrap_or(128 + status.signal().unwrap_or(9))
-        );
+        let code = status.code().unwrap_or(128 + status.signal().unwrap_or(9));
+        self.instance = self
+            .store
+            .selected_session(&self.instance)?
+            .transition(Transition::Exit(code))?
+            .publish()?;
+        ensure!(status.success(), "RUN exited with status {}", code);
         Ok(())
     }
     fn copy(

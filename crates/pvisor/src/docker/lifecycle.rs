@@ -158,8 +158,7 @@ pub(super) fn supervise(
             {
                 return Ok(());
             }
-            instance.state = "restarting".into();
-            store.save(instance)?;
+            store.transition(instance, Transition::Backoff)?;
         }
         // Keep the same owner lease throughout backoff and all successors.
         let delay = Duration::from_millis((100u64 << attempts.min(10)).min(60_000));
@@ -167,27 +166,18 @@ pub(super) fn supervise(
         while Instant::now() < deadline {
             if stopped(store, instance)? {
                 let _guard = store.lock()?;
-                instance.state = "exited".into();
-                store.save(instance)?;
-                return Ok(());
+                return store.transition(instance, Transition::CancelRetry);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         let _guard = store.lock()?;
         if stopped(store, instance)? {
-            instance.state = "exited".into();
-            store.save(instance)?;
-            return Ok(());
+            return store.transition(instance, Transition::CancelRetry);
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        super::early_image::promote_next_generation(store, instance)?;
-        instance.generation = uuid();
-        instance.started_ms = crate::unix_now_ms();
-        instance.exit_code = None;
-        instance.state = "starting".into();
-        instance.restart_count = instance.restart_count.saturating_add(1);
+        *instance = store
+            .selected_session(instance)?
+            .admit_generation(store, Admission::AutomaticRetry)?;
         attempts = attempts.saturating_add(1);
-        store.save(instance)?;
     }
 }
 
@@ -439,18 +429,16 @@ mod tests {
     fn exact_receipts_survive_successors_and_old_stop_fences_do_not_target_them() {
         let (_directory, store, _image) = super::super::tests::fixture();
         let mut instance = store.create(super::super::tests::request()).unwrap();
-        instance.generation = uuid();
-        instance.state = "running".into();
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
+        store.transition(&mut instance, Transition::Ready).unwrap();
         let first = instance.clone();
         let output = store.output(&instance).unwrap();
         let directory = store.directory(&instance.id);
         fs::write(directory.join("stdout.log"), b"first stdout").unwrap();
         fs::write(directory.join("stderr.log"), b"first stderr").unwrap();
         finish_instance(&store, &mut instance, 7, None).unwrap();
-        instance.generation = uuid();
-        instance.state = "running".into();
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
+        store.transition(&mut instance, Transition::Ready).unwrap();
         let lease = acquire_lease(&store.directory(&instance.id).join("owner.lock")).unwrap();
         assert!(!store.generation_active(&first).unwrap());
         assert!(store.generation_active(&instance).unwrap());

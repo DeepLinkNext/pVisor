@@ -164,18 +164,6 @@ pub(super) fn published_cache(store: &Store, image: &Image) -> anyhow::Result<Op
     }
 }
 
-pub(super) fn promote_next_generation(
-    store: &Store,
-    instance: &mut Instance,
-) -> anyhow::Result<()> {
-    if instance.started_ms != 0
-        && let Some(cache) = published_cache(store, &instance.image)?
-    {
-        instance.image.cache = cache;
-    }
-    Ok(())
-}
-
 #[derive(Serialize, Deserialize)]
 struct Binding {
     digest: String,

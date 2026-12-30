@@ -257,6 +257,14 @@ impl<Profile> Session<Profile> {
     pub fn profile(&self) -> &Profile {
         &self.profile
     }
+    /// Edit launch resources without granting access to lifecycle identity or phase.
+    pub(crate) fn container_profile_mut(&mut self) -> anyhow::Result<&mut Profile> {
+        ensure!(
+            self.kind == SessionKind::Container,
+            "not a container Session"
+        );
+        Ok(&mut self.profile)
+    }
     /// Fixed behavior contract, independent of labels and frontend spelling.
     pub fn kind(&self) -> SessionKind {
         self.kind

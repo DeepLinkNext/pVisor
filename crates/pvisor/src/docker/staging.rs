@@ -381,16 +381,9 @@ fn stopped(store: &Store, instance: &Instance) -> anyhow::Result<()> {
         !store.active(instance)? && instance.state == "exited",
         "container owner is active or generation has no confirmed exit"
     );
-    let result: Completion = serde_json::from_reader(File::open(
-        store
-            .root
-            .join("results")
-            .join(format!("{}.json", instance.id)),
-    )?)?;
-    ensure!(
-        result.generation == instance.generation,
-        "container generation completion missing or stale"
-    );
+    store
+        .completion(instance)?
+        .context("container generation completion missing or stale")?;
     Ok(())
 }
 fn validate_record(record: &RunRecord, bound: &Binding) -> anyhow::Result<()> {
@@ -838,9 +831,7 @@ mod tests {
             );
         };
         check(state, "unknown", "unknown");
-        instance.generation = uuid();
-        instance.state = "starting".into();
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
         let mut stages = prepare(&store, &instance).unwrap();
         let stage = stages[0].record.stage_dir();
         complete(&mut stages, 0).unwrap();
@@ -875,9 +866,7 @@ mod tests {
             volume: None,
         });
         let mut instance = store.create(config).unwrap();
-        instance.generation = uuid();
-        instance.state = "starting".into();
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
         let mut stages = prepare(&store, &instance).unwrap();
         let stage = stages[0].record.stage_dir();
         {
@@ -904,6 +893,14 @@ mod tests {
         complete(&mut stages, 7).unwrap();
         drop(stages);
         finish_instance(&store, &mut instance, 7, None).unwrap();
+        let legacy = store
+            .root
+            .join("results")
+            .join(format!("{}.json", instance.id));
+        crate::util::write_private_json(&legacy, &json!({"generation": "prior", "code": 0}))
+            .unwrap();
+        assert_eq!(store.staged_mount_stage(&instance.id, None).unwrap(), stage);
+        assert_eq!(store.wait(&instance.id).unwrap(), 7);
         let check = |state: &str| {
             let row = store.inspect_container(&instance.id).unwrap();
             assert_eq!(row["State"]["Status"], "exited");

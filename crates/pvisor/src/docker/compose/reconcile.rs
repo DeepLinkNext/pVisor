@@ -259,7 +259,7 @@ impl Project {
             .all()?
             .into_iter()
             .find(|instance| instance.id == previous_id);
-        let mut candidate = store.resolve(candidate)?;
+        let candidate = store.resolve(candidate)?;
         if let Some(previous) = &previous {
             ensure!(
                 previous
@@ -312,17 +312,26 @@ impl Project {
             Some(service),
             &[previous_id, &candidate.id],
         )?;
-        candidate.config = config;
+        let mut session = store.selected_session(&candidate)?;
+        ensure!(
+            session.state() == crate::SessionState::Created,
+            "replacement lifecycle changed"
+        );
+        session.container_profile_mut()?.config = config;
         // Persist the validated pending state first. A crash leaves either the
         // old member intact or a disposable unstarted candidate, never an
         // unvalidated workload. Retry/down cleans it without deleting named data.
-        store.save(&candidate)?;
+        session.write()?;
         if let Some(previous) = previous {
             store.remove_instance_files(&previous, false)?;
         }
-        candidate.name = name.clone();
-        candidate.compose.as_mut().unwrap().replaces = None;
-        store.save(&candidate)?;
-        Ok(candidate)
+        let profile = session.container_profile_mut()?;
+        profile.name = name.clone();
+        profile
+            .compose
+            .as_mut()
+            .context("missing replacement membership")?
+            .replaces = None;
+        session.publish()
     }
 }

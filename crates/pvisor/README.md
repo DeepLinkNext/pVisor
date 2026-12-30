@@ -227,6 +227,11 @@ binding are still checked on every read; larger records are parsed without cachi
 Container start/restart selects a new Execution while keeping Session identity;
 automatic retries retain one owner epoch. Compose membership is resource
 ownership metadata, not another lifecycle or the owner of health configuration.
+Unix image containers admit starts, readiness, completion and retry backoff
+through `Session<ContainerProfile>`. The Docker `Instance` is a compatibility
+view, not a writable state record. Before publishing an owner update, the
+store checks the selected Execution and owner epoch against the durable Session.
+An inactive owner's inferred exit is a display value, not a completion receipt.
 Task checkpoint transitions remain private to their profile. Review/apply do not
 become mandatory for ordinary container writable layers.
 
@@ -1346,6 +1351,12 @@ The launcher does not own restart decisions or completion. Image containers
 still use generation receipts, not native Session Run Bundles. After owner
 death `inspect` can report exit 137 without a receipt; `wait` then reports
 the missing receipt rather than certifying a workload exit.
+New exits publish only `results/ID-GENERATION.json`, before the terminal
+Session projection. Waiters, output followers and staged bind checks use
+the same generation lookup. A legacy `results/ID.json` is read only if the
+exact file is absent and its generation must match. Older binaries that
+require the legacy mirror for staged binds cannot manage newly completed
+binds; keep using the current runtime for those stores.
 
 `docker::Store::discover()` presents image VMs and explicitly registered
 `run @host` / `run @root` Sessions through `containers` and `find_container`.
