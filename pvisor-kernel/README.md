@@ -694,10 +694,11 @@ ordinary inode TTLs. `PVISOR_VM_GUEST_CACHE=0` disables the protocol.
 Rust native virtio-fs selects the existing READINDEX (24) and immutable lazy
 OPEN (27) wire bits in its device allowlist, not as generic legacy features.
 
-An eligible rootfs WAL stage targets `min(guest usable RAM / 32, 16 MiB)` of
-clean pages and can borrow up to a total of `min(RAM / 8, 16 MiB)`. Admissions
-and buffered reads trim borrowed pages when free memory falls below
-`max(RAM / 8, 16 MiB)`. Reclaim is bounded and skips busy pages; this is not
+An eligible rootfs WAL stage targets `guest usable RAM / 32` of clean pages
+and can borrow up to a total of `guest usable RAM / 8`. Admissions and
+buffered reads trim borrowed pages when free memory falls below
+`guest usable RAM / 8`. These budgets scale with the guest memory size rather
+than a fixed byte ceiling. Reclaim is bounded and skips busy pages; this is not
 an allocator guarantee or a periodic scan. The transfer window is separate.
 
 With free memory above the reserve, ordinary trimming gives frames with
@@ -771,7 +772,8 @@ object's fixed EOF bounds the last request. A short success is an I/O
 error, not a zero-filled hole. Ordinary files retain variable-length reads.
 
 After the last open or mapping closes, each mount may retain up to 1024
-objects, with a resident-page budget of `min(guest usable RAM / 32, 16 MiB)`.
+objects, with a resident-page budget of `guest usable RAM / 8`, scaling with
+the guest memory size rather than a fixed byte ceiling.
 Empty caches and objects larger than the budget in resident bytes are not
 retained. Reopening an evicted object refetches bytes through the new handle.
 This is a bound on **idle data pages per mount**, not on active mappings or

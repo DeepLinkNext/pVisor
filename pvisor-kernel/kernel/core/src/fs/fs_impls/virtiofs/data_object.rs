@@ -25,7 +25,10 @@ impl LowerObjects {
             active: BTreeMap::new(),
             idle: LruCache::unbounded(),
             charged: 0,
-            budget: (ram / 32).min(16 << 20),
+            // Keep recently closed immutable objects (notably Chromium and
+            // Node binaries) reusable across process launches, scaled to an
+            // eighth of guest usable RAM.
+            budget: ram / 8,
         }
     }
 
