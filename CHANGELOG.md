@@ -1,10 +1,10 @@
 # Changelog
 
-## 0.5.0a1
+## 0.5.0a2
 
 Pre-release preview of the container-first CLI, Image Pack V1, the embedded
 experimental Rust native guest kernel and expanded agent workflows. Install with
-`python -m pip install --pre pvisor-sandbox==0.5.0a1`.
+`python -m pip install --pre pvisor-sandbox==0.5.0a2`.
 
 - Make containers the primary CLI workflow with `pvisor run IMAGE`, an expanded
   Docker-compatible command subset, `run @host` and `run @root` targets, and bare
@@ -26,7 +26,7 @@ experimental Rust native guest kernel and expanded agent workflows. Install with
   engine; add containerd CRI stats, VM cgroup and pod network namespace support,
   and three-backend Agent replay comparisons.
 
-See the [0.5.0a1 release notes](docs/src/en/community/changelog.md#v050a1).
+See the [0.5.0a2 release notes](docs/src/en/community/changelog.md#v050a2).
 
 ## 0.4.0
 

@@ -57,17 +57,17 @@ Before pushing the first release tag, verify that the `pvisor-sandbox` Trusted P
 ### Pre-release tags {#prerelease-tags}
 
 Pre-release tags use a canonical PEP 440 version with an `a`, `b` or `rc` suffix,
-such as `v0.5.0a1`. Set `pyproject.toml` and `pvisor/__init__.py` to that
+such as `v0.5.0a2`. Set `pyproject.toml` and `pvisor/__init__.py` to that
 canonical version and the workspace `Cargo.toml` version to the equivalent
-SemVer form (`0.5.0-alpha.1`); the validator maps them to one canonical version.
+SemVer form (`0.5.0-alpha.2`); the validator maps them to one canonical version.
 Pre-release tag pushes run the same CI, wheel and platform acceptance gates,
 create a GitHub pre-release and upload the wheels to PyPI. They skip Homebrew
 formula generation and tap updates. Channel recovery applies to stable tags
 only; fix the build and publish a new pre-release tag instead.
 
 Install a pre-release wheel with
-`python -m pip install --pre pvisor-sandbox==0.5.0a1`, or the native installer
-with `sh scripts/install.sh --version 0.5.0a1`.
+`python -m pip install --pre pvisor-sandbox==0.5.0a2`, or the native installer
+with `sh scripts/install.sh --version 0.5.0a2`.
 
 ## Recover a failed publication {#channel-recovery}
 

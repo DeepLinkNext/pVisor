@@ -2192,7 +2192,7 @@ dependencies = [
 
 [[package]]
 name = "pvisor"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "pvisor-core"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 dependencies = [
  "anyhow",
  "globset",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "pvisor-guest"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 dependencies = [
  "flate2",
  "libc",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "pvisor-journal"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 dependencies = [
  "anyhow",
  "fs2",
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "pvisor-overlay-core"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 dependencies = [
  "fs2",
  "globset",
@@ -2318,7 +2318,7 @@ dependencies = [
 
 [[package]]
 name = "pvisor-overlayfs"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 dependencies = [
  "anyhow",
  "fuser",
@@ -2330,7 +2330,7 @@ dependencies = [
 
 [[package]]
 name = "pvisor-overlaynet"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2357,7 +2357,7 @@ dependencies = [
 
 [[package]]
 name = "pvisor-vm"
-version = "0.5.0-alpha.1"
+version = "0.5.0-alpha.2"
 dependencies = [
  "anyhow",
  "bincode",
