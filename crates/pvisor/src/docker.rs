@@ -216,7 +216,8 @@ pub struct CachedImage {
 /// Owns a usable root directory and its lazy backend through file/VM access.
 /// Dropping it removes the published image's temporary projection.
 pub struct ImageRoot {
-    _import_lease: Option<File>,
+    // Pin the cold import together with its original OCI pool location.
+    _import_lease: Option<(File, PathBuf)>,
     root: PathBuf,
     _owner: Option<crate::image::cache::DirectImage>,
     #[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), allow(dead_code))]
@@ -1578,6 +1579,15 @@ impl Store {
         instance: Instance,
         budget: StartupDeadline,
     ) -> anyhow::Result<Instance> {
+        self.wait_for_start_observing(instance, budget, Path::is_file)
+    }
+
+    fn wait_for_start_observing(
+        &self,
+        instance: Instance,
+        budget: StartupDeadline,
+        observe: impl Fn(&Path) -> bool,
+    ) -> anyhow::Result<Instance> {
         let started = Instant::now();
         let fork =
             instance.config.branchable && self.directory(&instance.id).join("fork.json").is_file();
@@ -1589,11 +1599,12 @@ impl Store {
             .directory(&instance.id)
             .join(format!("ready-{}", instance.generation));
         loop {
-            // Completion is committed before exited state or automatic removal.
-            // Capture state first so a fast completion between the observations
-            // cannot be mistaken for a launch failure or a missing container.
+            // The owner publishes running before ready. Read the marker first
+            // so a newly visible marker cannot validate an older starting record.
+            let ready_observed = observe(&ready);
+            // A fast exit commits its completion before removal. Read the
+            // session before the receipt and keep the receipt authoritative.
             let current = self.load_instance::<CachedImage>(&instance.id);
-            let ready_observed = ready.is_file();
             let active = match &current {
                 Ok(Some(observed)) if observed.generation == instance.generation => {
                     self.generation_active(&instance)
@@ -3175,6 +3186,17 @@ fn run_vm<Backing>(
     use crate::executor::vm::launcher::{Boot, Filesystem, LaunchPlan};
     use pvisor_vm::api::{OverlayConfig, PermissionSemantics, VmConfig};
     require_native_platform(&instance.image.platform)?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let index = if instance.config.branchable
+        && kernel == GuestKernel::RustNative
+        && let Some((_, pool)) = &image_root._import_lease
+    {
+        live_fork::validate(&instance.config)?;
+        crate::image::oci::guest_index::attach(pool, image_root.rootfs(), &instance.image.digest)
+            .context("bind extracted OCI guest index")?
+    } else {
+        None
+    };
     let _lease = acquire_lease(&store.directory(&instance.id).join("vm.lock"))?;
     let endpoint = socket(&instance)?;
     #[cfg(any(
@@ -3251,6 +3273,10 @@ fn run_vm<Backing>(
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
+        // Only grant reads beneath the backing roots verified by the index.
+        if let Some((_, paths)) = &index {
+            access.read_only.extend_from_slice(paths);
+        }
         access.pager = pager.is_some();
     }
     let mut lowers = vec![image_root.rootfs().to_owned()];
@@ -3288,6 +3314,14 @@ fn run_vm<Backing>(
         // snapshot bindings); it does not use ordinary VM cache admission.
         lower_mutability[0] = pvisor_overlay_core::LayerMutability::Immutable;
         if let Some(saved) = live_fork::load(&directory)? {
+            if let Some(redo) = live_fork::redo_access(
+                &directory,
+                &store.root,
+                image_root.rootfs(),
+                std::env::var_os("PVISOR_EXPERIMENTAL_FORK_REDO_DIR").map(PathBuf::from),
+            )? {
+                access.read_write.push(redo);
+            }
             let restore = saved.restore(&directory, &endpoint, kernel)?;
             let delta = if managed_branch {
                 Some(
@@ -4916,6 +4950,30 @@ mod tests {
             readiness_interval(fork, Duration::from_millis(elapsed)),
             Duration::from_millis(expected)
         );
+    }
+
+    #[rstest::rstest]
+    fn docker_start_observes_running_when_owner_publishes_during_ready_check() {
+        let (_temporary, store, _) = fixture();
+        let mut instance = store.create(request()).unwrap();
+        instance.generation = uuid();
+        instance.owner_epoch = instance.generation.clone();
+        instance.state = "starting".into();
+        instance.started_ms = crate::unix_now_ms();
+        store.save(&instance).unwrap();
+        let dir = store.directory(&instance.id);
+        let _lease = acquire_lease(&dir.join("owner.lock")).unwrap();
+        let seen = store
+            .wait_for_start_observing(instance.clone(), StartupDeadline::default(), |ready| {
+                let mut running = instance.clone();
+                running.state = "running".into();
+                store.save(&running).unwrap();
+                fs::write(ready, b"ready").unwrap();
+                ready.is_file()
+            })
+            .unwrap();
+        assert_eq!(seen.state, "running");
+        assert_eq!(seen.generation, instance.generation);
     }
 
     #[test]

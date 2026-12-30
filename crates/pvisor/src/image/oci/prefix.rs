@@ -138,6 +138,11 @@ fn current_epoch(store: &LocalStore, boot: uuid::Uuid) -> Result<PathBuf> {
     Ok(epoch)
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(super) fn reopen(store: &LocalStore, key: &str) -> Result<Prefix> {
+    open_entry(&store.root.join(CACHE).join(boot()?.to_string()), key)
+}
+
 fn open_entry(epoch: &Path, key: &str) -> Result<Prefix> {
     ensure!(
         key.len() == 64

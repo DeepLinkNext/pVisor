@@ -90,6 +90,18 @@ impl VirtioFsInode {
         offset: usize,
         writers: &mut [VmWriter],
     ) -> Result<usize> {
+        // Keep mmap and its later reads on the same VMO. Before the first
+        // mapping a scan can read immutable objects without populating one.
+        if self.image_vmo.get().is_none()
+            && self
+                .fs_ref()
+                .image()
+                .is_some_and(|image| image.unpacked_oci())
+        {
+            return read_segments(writers, |done, writer| {
+                self.read_oci(offset.checked_add(done).ok_or(Errno::EOVERFLOW)?, writer)
+            });
+        }
         let mut inner = self.inner.read();
         if inner.page_cache().is_none() {
             drop(inner);
@@ -98,6 +110,79 @@ impl VirtioFsInode {
         }
         let page_cache = inner.page_cache().unwrap();
         read_cached(page_cache, self.size(), offset, writers)
+    }
+
+    fn read_oci(&self, offset: usize, writer: &mut VmWriter) -> Result<usize> {
+        let len = writer.avail().min(self.size().saturating_sub(offset));
+        if len == 0 {
+            return Ok(0);
+        }
+        let fs = self.fs_ref();
+        let session = fs.session();
+        let limit = session.max_read() as usize;
+        if limit == 0 {
+            return_errno!(Errno::EIO);
+        }
+        let end = offset + len;
+        let scope = || {
+            session
+                .read_index_scope()
+                .map(|(_, (uid, gid, _))| (uid, gid))
+        };
+        let key = (end <= 4 * PAGE_SIZE).then(scope).flatten();
+        if let Some(key) = key
+            && let Some(bytes) = fs.prefixes.find(self, key, end)
+            && scope() == Some(key)
+        {
+            return match VmReader::from(&bytes[offset..end]).read_fallible(writer) {
+                Ok(n) | Err((_, n)) if n != 0 => Ok(n),
+                Err((err, _)) => Err(err.into()),
+                Ok(_) => Ok(0),
+            };
+        }
+        let fh = FuseFileHandle::new(super::super::image_index::OBJECT_READ_HANDLE);
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(limit);
+            let result = (|| -> Result<usize> {
+                let buf = session.alloc_read_buf(n)?;
+                let req = ReadReq::new(fh, (offset + done) as u64, n as u32, 0);
+                if session.read(self.nodeid(), req, buf.clone())? != n {
+                    return_errno!(Errno::EIO);
+                }
+                if offset == 0
+                    && n == len
+                    && let Some(key) = key
+                    && scope() == Some(key)
+                    && osdk_frame_allocator::load_total_free_size() > crate::vm::mem_total() / 16
+                    && let Some(inode) = self.weak_self.upgrade()
+                {
+                    let mut bytes = Vec::new();
+                    if bytes.try_reserve_exact(n).is_ok() {
+                        bytes.resize(n, 0);
+                        buf.reader()?
+                            .limit(n)
+                            .read(&mut VmWriter::from(bytes.as_mut_slice()));
+                        fs.prefixes.insert(&inode, key, bytes);
+                    }
+                }
+                let before = writer.avail();
+                let mut reader = buf.reader()?;
+                if let Err((err, _)) = reader.limit(n).read_fallible(writer)
+                    && before == writer.avail()
+                {
+                    return Err(err.into());
+                }
+                Ok(before - writer.avail())
+            })();
+            match result {
+                Ok(copied) if copied == n => done += n,
+                Ok(copied) => return Ok(done + copied),
+                Err(_) if done != 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(done)
     }
 
     /// Reads file data directly from the server.

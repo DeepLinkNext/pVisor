@@ -1,4 +1,4 @@
-//! Commit guest WAL batches to independently replaceable root uppers.
+//! Commit guest WAL batches to replaceable uppers or opt-in fork archives.
 #[allow(dead_code)]
 #[path = "../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_namespace.rs"]
 mod model;
@@ -8,6 +8,8 @@ mod barrier;
 #[path = "root_stage/batch.rs"]
 mod batch;
 use barrier::Barrier;
+#[path = "root_stage/segments.rs"]
+mod segments;
 #[path = "root_stage/tree_sync.rs"]
 mod tree_sync;
 use batch::{Replica, Versions};
@@ -139,10 +141,11 @@ struct ReplicaTemplate {
 pub(crate) struct RootStage {
     handoff: Option<batch::handoff::Index>,
     tree_sync: bool,
+    segmented: std::sync::OnceLock<segments::Branch>,
     image_digest: Option<[u8; 32]>,
     template: Arc<ReplicaTemplate>,
     target: PathBuf,
-    // WAL_APPEND must be able to check its budget while SYNCFS holds cursor.
+    // WAL_APPEND checks credit while SYNCFS publishes a tree or a redo record.
     synced: std::sync::atomic::AtomicU64,
     cursor: std::sync::Mutex<Publication>,
 }
@@ -180,6 +183,7 @@ impl RootStage {
                 generation,
             }),
             target,
+            segmented: Default::default(),
             synced: Default::default(),
             cursor: Default::default(),
         }
@@ -230,6 +234,9 @@ impl RootStage {
     }
 
     pub(crate) fn cleanup(&self) {
+        if let Some(branch) = self.segmented.get() {
+            branch.close();
+        }
         let mut publication = self.cursor.lock().unwrap();
         if publication.wait_for_spare(REFRESH_TIMEOUT).is_err() {
             // The refresh worker still owns a reference to the private scratch.
@@ -241,6 +248,9 @@ impl RootStage {
     }
 
     pub(crate) fn commit_batch(&self, window: &Arc<File>, staged_end: u64) -> io::Result<()> {
+        if let Some(branch) = self.segmented.get() {
+            return branch.commit(self, window, staged_end);
+        }
         self.commit_batch_with_barrier(window, staged_end, Barrier::finish)
     }
 
@@ -274,6 +284,9 @@ impl RootStage {
     }
 
     pub(crate) fn reclaim(&self, window: &File, hints: &[u8]) -> io::Result<u64> {
+        if let Some(branch) = self.segmented.get() {
+            return branch.release(hints);
+        }
         let mut last = self.cursor.lock().unwrap();
         let through = self.synced() as usize;
         if through != last.end {

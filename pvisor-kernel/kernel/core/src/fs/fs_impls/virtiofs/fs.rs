@@ -93,6 +93,7 @@ pub(crate) fn reclaim_for_fault() {
             let Some(fs) = mount.downcast_ref::<VirtioFs>() else {
                 continue;
             };
+            fs.prefixes.reclaim();
             if let Some(image) = fs.image() {
                 let _ = image.remember_pages(core::iter::empty());
             } else {
@@ -121,6 +122,7 @@ pub(super) struct VirtioFs {
     sb: SuperBlock,
     root: Arc<VirtioFsInode>,
     image: Option<ImageIndex>,
+    pub(super) prefixes: ReadPrefixes<4096, { 8 * 1024 * 1024 }>,
     stable_lower: bool,
     tag: String,
     session: Arc<FuseSession>,
@@ -160,6 +162,107 @@ impl PendingForgets {
         tail.push(entry);
         (tail.len() == FuseSession::FORGET_BATCH_SIZE)
             .then(|| ForgetWork::Full(core::mem::take(tail)))
+    }
+}
+
+// A slot holds only a successful first range. Never pin a host handle or a live inode.
+struct ReadPrefix {
+    owner: Weak<VirtioFsInode>,
+    scope: (u32, u32),
+    bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct PrefixSlots {
+    entries: BTreeMap<usize, ReadPrefix>,
+    bytes: usize,
+    cursor: usize,
+}
+
+impl PrefixSlots {
+    fn evict(&mut self) -> bool {
+        let Some(&key) = self
+            .entries
+            .range(self.cursor..)
+            .next()
+            .map(|(k, _)| k)
+            .or_else(|| self.entries.keys().next())
+        else {
+            return false;
+        };
+        self.cursor = key + 1;
+        self.bytes -= self.entries.remove(&key).unwrap().bytes.capacity();
+        true
+    }
+}
+
+pub(super) struct ReadPrefixes<const SLOTS: usize, const BUDGET: usize>(Mutex<PrefixSlots>);
+
+impl<const SLOTS: usize, const BUDGET: usize> ReadPrefixes<SLOTS, BUDGET> {
+    fn slot(inode: &VirtioFsInode) -> usize {
+        inode.nodeid().as_u64() as usize % SLOTS
+    }
+
+    pub(super) fn find(
+        &self,
+        inode: &VirtioFsInode,
+        scope: (u32, u32),
+        end: usize,
+    ) -> Option<Arc<Vec<u8>>> {
+        let slots = self.0.try_lock()?;
+        let entry = slots.entries.get(&Self::slot(inode))?;
+        (entry.scope == scope
+            && core::ptr::eq(entry.owner.as_ptr(), inode)
+            && entry.bytes.len() >= end)
+            .then(|| entry.bytes.clone())
+    }
+
+    pub(super) fn insert(&self, inode: &Arc<VirtioFsInode>, scope: (u32, u32), bytes: Vec<u8>) {
+        if bytes.is_empty() || bytes.capacity() > 4 * PAGE_SIZE || bytes.capacity() > BUDGET {
+            return;
+        }
+        let key = Self::slot(inode);
+        let Some(mut slots) = self.0.try_lock() else {
+            return;
+        };
+        if slots.entries.get(&key).is_some_and(|e| {
+            core::ptr::eq(e.owner.as_ptr(), inode.as_ref())
+                && e.scope == scope
+                && e.bytes.len() >= bytes.len()
+        }) {
+            return;
+        }
+        if let Some(old) = slots.entries.remove(&key) {
+            slots.bytes -= old.bytes.capacity();
+        }
+        // Bound the cost of admitting a large prefix into a cache of small files.
+        for _ in 0..32 {
+            if slots.bytes + bytes.capacity() <= BUDGET || !slots.evict() {
+                break;
+            }
+        }
+        if slots.bytes + bytes.capacity() > BUDGET {
+            return;
+        }
+        slots.bytes += bytes.capacity();
+        slots.entries.insert(
+            key,
+            ReadPrefix {
+                owner: Arc::downgrade(inode),
+                scope,
+                bytes: Arc::new(bytes),
+            },
+        );
+    }
+
+    fn reclaim(&self) {
+        if let Some(mut slots) = self.0.try_lock() {
+            for _ in 0..32 {
+                if !slots.evict() {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -218,6 +321,7 @@ impl VirtioFs {
                 sb,
                 root,
                 image,
+                prefixes: ReadPrefixes(Mutex::new(PrefixSlots::default())),
                 stable_lower,
                 tag,
                 dir_index: DirIndex::new(session.clone()),

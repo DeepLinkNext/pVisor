@@ -1245,3 +1245,13 @@ After partial commit, `review-hint.json` caches accepted path hashes for the
 sealed generation. Only the read-only diagnostic for an unreadable ledger
 consults it. Missing, malformed or stale hints leave the physical inventory
 visible. Approval, recovery, writeback and discard never consult this cache.
+
+### Native image leases
+
+An importer can call `backend::attach_native_image` for its complete,
+verified immutable root and retain the returned lease through VM shutdown.
+The registry is local to the runner. A duplicate live registration fails.
+`backend::native_image` matches only the canonical root and clones the
+immutable descriptors. Ordinary lookup, materialization and copy-up stay
+on the native filesystem. The lease cannot authorize a path or replace
+the caller’s ownership checks.
