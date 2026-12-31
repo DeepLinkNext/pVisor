@@ -170,7 +170,7 @@ The path must be absolute, have an existing parent, and identify a fresh directo
 
 Capacity is charged inside guest RAM; it does not allocate a second VM memory budget. A full filesystem reports normal write errors such as ENOSPC. tmpfs is ephemeral across cold launches. Its pages and kernel state are part of a whole-VM RAM snapshot; callers must preserve the existing RAM snapshot contract when restoring it. It is outside the host workspace review/apply stage.
 
-The pVisor VM executor selects a unique directory and sets default TMPDIR to it. Capacity is one quarter of effective guest RAM, capped at 64 MiB. An explicit invocation TMPDIR or a `pvisor.vm.env_unset` TMPDIR tombstone disables this default, as does overlap with the workspace. The original image `/tmp` remains available. Other GuestConfig consumers that omit the optional field retain their existing behavior; JSON serialization omits it when absent.
+The pVisor VM executor selects a unique directory and sets default TMPDIR to it. Capacity is one quarter of effective guest RAM, capped at 64 MiB. An explicit invocation TMPDIR or a `SessionSpec.vm_inputs.env_unset` TMPDIR tombstone disables this default, as does overlap with the workspace. The original image `/tmp` remains available. Other GuestConfig consumers that omit the optional field retain their existing behavior; JSON serialization omits it when absent.
 
 The CLI snapshot launcher and container shim omit this option. Launch-message unit tests do not establish RAM snapshot/fork behavior with the executor-selected tmpfs.
 
@@ -227,16 +227,15 @@ idle host input nor a full child input buffer retains a completed workload. Pump
 errors fail completion instead of silently publishing success. Control-enabled
 launches keep their existing attachment ownership.
 
-The VM executor privately deserializes `pvisor.vm.stage_stdio` as
-`{"interactive":bool,"tty":[rows,cols]|null}` and translates it to these options;
-zero dimensions fail launch validation. No metadata means ordinary Session behavior.
+The VM executor translates `SessionSpec.vm_inputs.stage_stdio` to these options.
+Zero dimensions fail launch validation. Omission keeps ordinary Session behavior.
 The host must hand foreground ownership through both CLI → owner and owner → VM
 runner when stage output inherits a controlling terminal, even with closed stdin:
 the VMM configures that terminal via `tcsetattr`, which can otherwise stop its
 background process group with SIGTTOU. This handoff does not reopen guest stdin.
 It builds env in order: inherit, scrub host cache credentials, remove inherited
 loader paths, apply defaults, overlay explicit env, then remove the names in
-`pvisor.vm.env_unset`. Removed PATH/HOME/TMPDIR are not recreated by stage launch.
+`SessionSpec.vm_inputs.env_unset`. Removed PATH/HOME/TMPDIR are not recreated by stage launch.
 `GuestConfig.mounts` declares additional shares, optionally populating an empty
 share from its image destination. Shares carry VMM tags, never host source paths.
 `source_file: true` instead binds the share's fixed ordinary `file` entry onto

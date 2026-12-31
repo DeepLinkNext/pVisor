@@ -1,10 +1,10 @@
-//! Project the admitted RunSpec and runtime boundary into an immutable Operation.
+//! Project the admitted SessionSpec and runtime boundary into an immutable Operation.
 //! Execution and policy enforcement remain in the Run runtime and its drivers.
 
 use super::OverlayHint;
 use pvisor_core::{
-    CapabilityDimension, CapabilityEnforcementPlan, ExecutorKind, ExecutorPlan, FilesystemAccess,
-    NetworkCapability, RunResult, RunSpec, RunState,
+    CapabilityDimension, CapabilityEnforcementPlan, ExecutionResult, ExecutionState, ExecutorKind,
+    ExecutorPlan, FilesystemAccess, NetworkCapability, SessionSpec,
     operation::{
         Binding, Context, Failure, FilesystemObservation, OPERATION_VERSION, Operation,
         OperationDecision, OperationKind, OperationObservation, Outcome, Placement, RuleCounters,
@@ -14,7 +14,7 @@ use pvisor_core::{
 use std::collections::BTreeMap;
 
 pub(crate) fn compile(
-    spec: &RunSpec,
+    spec: &SessionSpec,
     executor: &ExecutorPlan,
     evidence: &CapabilityEnforcementPlan,
     overlay: &OverlayHint,
@@ -35,7 +35,7 @@ pub(crate) fn compile(
         "executor".into(),
         Binding {
             backend: executor.name.clone(),
-            resource: spec.run_id.as_str().to_owned(),
+            resource: spec.session_id.as_str().to_owned(),
             generation: 0,
             contract: 1,
         },
@@ -43,7 +43,7 @@ pub(crate) fn compile(
     let context = Context {
         revision: 0,
         principal: spec.agent.name.clone(),
-        scope: vec!["run".into(), spec.run_id.as_str().to_owned()],
+        scope: vec!["session".into(), spec.session_id.as_str().to_owned()],
         policy: format!("{:?}", spec.runtime.policy_mode).to_lowercase(),
         bindings,
     };
@@ -62,9 +62,9 @@ pub(crate) fn compile(
         });
     };
     push(
-        "run.execute".into(),
+        "session.execute".into(),
         CapabilityDimension::Subprocess,
-        spec.run_id.as_str().into(),
+        spec.session_id.as_str().into(),
         "execute",
     );
     if let Some(stage) = &overlay.stage_dir {
@@ -134,11 +134,20 @@ pub(crate) fn compile(
             }
         }
         NetworkCapability::Policy {
+            default_action,
             allow,
             deny,
             limits,
-            ..
         } => {
+            push(
+                "net.default".into(),
+                CapabilityDimension::Network,
+                "egress".into(),
+                match default_action {
+                    pvisor_core::NetworkDefaultAction::Allow => "allow",
+                    pvisor_core::NetworkDefaultAction::Deny => "deny",
+                },
+            );
             for (index, rule) in allow.iter().enumerate() {
                 push(
                     format!("net.allow.rule.{index}"),
@@ -192,7 +201,7 @@ pub(crate) fn compile(
         }
         _ => {}
     }
-    let pvisor_core::RunInvocation::Process(process) = &spec.invocation;
+    let pvisor_core::Invocation::Process(process) = &spec.invocation;
     push(
         "env.projection".into(),
         CapabilityDimension::Secrets,
@@ -214,12 +223,12 @@ pub(crate) fn compile(
     let plan = Operation {
         version: OPERATION_VERSION,
         context,
-        kind: OperationKind::RunExecute {
+        kind: OperationKind::Execute {
             program: process.program.clone(),
             args: process.args.clone(),
             cwd: process.cwd.clone(),
         },
-        run_id: spec.run_id.as_str().to_owned(),
+        session_id: spec.session_id.as_str().to_owned(),
         placements,
         rules,
     };
@@ -229,19 +238,19 @@ pub(crate) fn compile(
 
 pub(crate) fn observe(
     plan: &Operation,
-    result: &RunResult,
+    result: &ExecutionResult,
     network: Option<&pvisor_overlaynet::api::InterceptionSnapshot>,
     filesystem: Option<&FilesystemObservation>,
 ) -> anyhow::Result<OperationObservation> {
-    let outcome = if result.state == RunState::Completed {
-        Outcome::success(Value::Run {
-            state: RunState::Completed,
+    let outcome = if result.state == ExecutionState::Completed {
+        Outcome::success(Value::Execution {
+            state: ExecutionState::Completed,
             exit_code: result.exit_code,
         })
     } else {
         Outcome::Error {
             failure: Failure::Failed {
-                domain: "run".into(),
+                domain: "session".into(),
                 code: format!("{:?}", result.state).to_lowercase(),
                 effects: serde_json::json!({"exit_code": result.exit_code, "failure": result.failure}),
             },
@@ -253,12 +262,12 @@ pub(crate) fn observe(
         .map(|rule| (rule.id.clone(), RuleCounters::default()))
         .collect::<BTreeMap<_, _>>();
     rules.insert(
-        "run.execute".into(),
+        "session.execute".into(),
         RuleCounters {
             allowed: Some(1),
-            succeeded: Some(u64::from(result.state == RunState::Completed)),
+            succeeded: Some(u64::from(result.state == ExecutionState::Completed)),
             denied: Some(0),
-            failed: Some(u64::from(result.state != RunState::Completed)),
+            failed: Some(u64::from(result.state != ExecutionState::Completed)),
             ..RuleCounters::default()
         },
     );
@@ -319,9 +328,9 @@ mod tests {
 
     #[test]
     fn production_observation_rejects_invalid_filesystem_counts() {
-        let spec = RunSpec::process("observation-check", "agent", "/bin/true");
+        let spec = SessionSpec::process("observation-check", "agent", "/bin/true");
         let plan = PVisor::new().resolve_operation(spec).unwrap();
-        let result: RunResult = serde_json::from_value(serde_json::json!({
+        let result: ExecutionResult = serde_json::from_value(serde_json::json!({
             "run_id": "observation-check", "execution_id": "execution",
             "state": "completed", "started_at_unix_ms": 0,
             "finished_at_unix_ms": 1, "exit_code": 0

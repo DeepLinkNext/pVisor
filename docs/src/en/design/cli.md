@@ -1,6 +1,6 @@
 # pVisor command model
 
-On Unix, `pvisor run IMAGE` creates a container-profile Session with its own VM and `pvisor spawn` creates a task-profile Session. `status`, `kill --session`, `inspect --files`, `fork`, `apply` and `drop` operate on Sessions directly; `replay` creates a Session from a trajectory. Docker resource lookup never falls back to a task. See [Execution model](execution-model.md) for Session, Run and Execution. Internal records still use Run and configuration still uses `RunConfig`. Configuration files must be passed explicitly; they are not implicit project policies.
+On Unix, `pvisor run IMAGE` creates a container-profile Session with its own VM and `pvisor spawn` creates a task-profile Session. `status`, `kill --session`, `inspect --files`, `fork`, `apply` and `drop` operate on Sessions directly; `replay` creates a Session from a trajectory. Docker resource lookup never falls back to a task. See [Execution model](execution-model.md) for Session and Execution identity. `SessionConfig.task` maps to the `[run]` TOML table. Configuration files must be passed explicitly; they are not implicit project policies.
 
 ## Start with spawn
 
@@ -24,9 +24,9 @@ Common controls grouped by purpose:
 | Network | `--overlaynet-deny-all`, `--overlaynet-allow`, `--overlaynet-limit` | Request deny, allowlist or rate limits |
 | Gateway | `--gateway-mode`, `--gateway-route`, `--gateway-level` | Configure routes and optionally capture model traffic |
 | Limits | `--timeout`, `--memory`, `--max-processes`, `--max-open-files` | Limit an Execution where supported by its provider |
-| Configuration | `--config`, `--spec`, `--name`, `--pass-env` | Supply RunConfig/prepared RunSpec, identity and explicit environment variables |
+| Configuration | `--config`, `--spec`, `--name`, `--pass-env` | Supply SessionConfig/prepared SessionSpec, identity and explicit environment variables |
 
-Provider selection preserves the Run contract while changing each capability's enforcement mechanism. Final evidence records dimensions separately.
+Provider selection preserves the Session contract while changing each capability's enforcement mechanism. Final evidence records dimensions separately.
 
 ## Inspect and decide
 
@@ -54,18 +54,18 @@ pvisor checkpoint list last --json
 pvisor fork last --state workspace --stage ./stage/branch -- codex
 ```
 
-Embedded callers can use the cooperative AgentCtl protocol to quiesce participating sessions before checkpointing.
+Workspace checkpoints require the staged task to stop first.
 
 ## Configuration precedence
 
-`--config` loads a TOML `RunConfig` instead of personal Agent defaults. The command
+`--config` loads a TOML `SessionConfig` instead of personal Agent defaults. The command
 after `--` replaces `run.command`. The CLI resolves the program, executor and
-Gateway routes before applying the safe preset directly to `RunConfig`. Explicit
+Gateway routes before applying the safe preset directly to `SessionConfig`. Explicit
 CLI settings override preset and file defaults. File rules append unless cleared.
 Only `--executor` or its VM shorthand `--vm` overrides `run.executor` (default
 `host`). Image, rootfs and resource options configure the selected executor.
 
-`--spec` takes a prepared JSON `RunSpec` and bypasses configuration merging.
+`--spec` takes a prepared JSON `SessionSpec` and bypasses configuration merging.
 It requires `--result-file` and permits only `--stage` and `--executor host` in addition.
 
 The public workflow is simple: start a Session, inspect evidence, then decide what to do with staged effects. See [Executors](../guides/executors/index.md) for provider behavior and [CLI reference](../reference/cli.md) for all options.
@@ -86,7 +86,7 @@ Root help separates Docker-compatible commands from Agent Commands. The latter i
 
 `status --review` is a shortcut; `review` is the detailed review entry. Session operations are top-level commands, without a `session` command layer.
 
-Native execution capture, restoration and storage management use Session commands, with support determined by the VM profile. Unknown command names fail during parsing. `pvisor ctrl`, `pvisor ctrl --help` and `pvisor help ctrl` are rejected. To run a workload named `ctrl`, use `pvisor spawn -- ctrl`.
+Native execution capture, restoration and storage management use Session commands, with support determined by the VM profile. The parser rejects unknown command names before Session creation or workload execution.
 
 ```bash
 pvisor daemon --help
@@ -108,7 +108,7 @@ Live VM flags remain command-local; pause/offload conflict and `--vm-ram-file`
 requires offload. Live resume continues the same Execution, while stopped resume
 restores a sealed checkpoint. See the [CLI reference](../reference/cli.md#vm-instance-control).
 
-Embedded callers use `RunHandle::execution()` for status and cancellation, and `RunHandle` for checkpoints and Event subscriptions. Session owns Execution lifecycle; Guest AgentCtl retains workload cooperation duties, isolated from Host authority. See [Host and Guest AgentCtl](architecture.md#host-agentctl) for protocol compatibility, cancellation and upgrade limits. See [Core architecture](architecture.md) for execution/terminal handling and [Operation and Event](operations-events.md) for records/failures.
+Embedded callers use `ExecutionHandle::execution()` for status, subscriptions and cancellation, and `ExecutionHandle::wait()` for completion. See [Session control](architecture.md#session-control) and [Operations and outcomes](operations-events.md).
 
 See [Session checkpoint support](session-checkpoint-cli.md#10-当前实现与验收边界) for workspace and native VM capture and restoration. [Environment snapshots](environment-snapshot.md) explains the storage SDK.
 
@@ -125,7 +125,7 @@ and launches the owner in `host/owner.rs`. `host/process.rs` manages process
 trees and terminal handoff; `host/executable.rs` verifies executable identity
 with `host/macho.rs` checking loaded and on-disk Mach-O UUIDs on macOS.
 `runtime/host_transport.rs` shares private paths, bounded newline JSON and peer
-checks. Instance control uses `pvisor-instance-control-3`, independently of caller
+checks. Instance control uses `pvisor-instance-control-4`, independently of caller
 binary digest. Only `spawn`, `fork` and `resume` bootstrap the same-binary owner;
 other commands execute directly or send
 instance-protocol commands to it.

@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use anyhow::Context;
 
 use super::actors::StoryActor;
-use super::story::{Story, StoryId};
 use super::wire::{LocalStoryCommand, StoryReply};
 use tokio::sync::{mpsc, oneshot};
 
@@ -18,7 +17,7 @@ use crate::dead_letter;
 
 const APPLY_QUEUE_CAPACITY: usize = 256;
 const REJECTED_EVENT_QUEUE_CAPACITY: usize = 256;
-const MAX_RETAINED_STORIES: usize = 256;
+pub(super) const MAX_RETAINED_STORIES: usize = 256;
 const MAX_EXTERNAL_TASKS: usize = 1024;
 const MAX_EXTERNAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INTERNAL_TASKS: usize = 256;
@@ -83,7 +82,7 @@ impl Drop for TaskPermit {
 
 // Account serialized payload bytes without allocating a temporary JSON tree or
 // buffer. A conservative multiplier covers JSON/typed node overhead; this is
-// an admission budget, not a process RSS limit (projections also retain state).
+// an admission budget, not a process RSS limit.
 fn payload_bytes(value: &impl serde::Serialize) -> usize {
     struct Counter(usize);
     impl std::io::Write for Counter {
@@ -134,7 +133,6 @@ fn capture_bytes(ctx: &CallContext, event: &Event) -> usize {
                     &e.headers,
                 )))
         }
-        Event::ResponseDraft(e) => e.assistant_content.capacity(),
         Event::Cancelled(e) => e.reason.as_ref().map_or(0, String::capacity),
     };
     context.saturating_add(content).saturating_add(4096)
@@ -281,13 +279,10 @@ enum ApplyTask {
     },
     Command {
         owner: Arc<SchedulingOwner>,
-        command: Box<LocalStoryCommand>,
+        command: LocalStoryCommand,
         ack: oneshot::Sender<anyhow::Result<StoryReply>>,
     },
-    Stop {
-        owner: Arc<SchedulingOwner>,
-        ack: oneshot::Sender<anyhow::Result<StoryReply>>,
-    },
+    Stop,
 }
 
 impl ApplyTask {
@@ -295,17 +290,16 @@ impl ApplyTask {
         match self {
             Self::Capture { ctx, event, .. } => capture_bytes(ctx, event),
             Self::Command { command, .. } => {
-                let bytes = match command.as_ref() {
-                    LocalStoryCommand::PersistRecord { scope, record }
-                    | LocalStoryCommand::Restore { scope, record } => {
+                let bytes = match command {
+                    LocalStoryCommand::PersistRecord { scope, record } => {
                         payload_bytes(&(&scope.context, record))
                     }
                     LocalStoryCommand::Snapshot { scope } => payload_bytes(&scope.context),
-                    LocalStoryCommand::Flush | LocalStoryCommand::LocalSnapshot => 0,
+                    LocalStoryCommand::Flush => 0,
                 };
                 bytes.saturating_add(4096)
             }
-            Self::Stop { .. } => 4096,
+            Self::Stop => 4096,
         }
     }
 }
@@ -451,7 +445,7 @@ impl ApplyDispatcher {
             story_id,
             ApplyTask::Command {
                 owner: Arc::clone(&self.owner),
-                command: Box::new(command),
+                command,
                 ack,
             },
             internal,
@@ -523,7 +517,7 @@ impl ApplyDispatcher {
                 tx.send(
                     ApplyTask::Command {
                         owner: Arc::clone(&self.owner),
-                        command: Box::new(LocalStoryCommand::Flush),
+                        command: LocalStoryCommand::Flush,
                         ack,
                     }
                     .into(),
@@ -561,8 +555,8 @@ impl ApplyDispatcher {
     }
 
     /// Close external admission first, but leave internal backfill admission
-    /// open until accepted captures finish. Stop replies contain final snapshots.
-    pub(crate) async fn shutdown(&self) -> (anyhow::Result<()>, HashMap<String, Story>) {
+    /// open until accepted captures finish.
+    pub(crate) async fn shutdown(&self) -> anyhow::Result<()> {
         // Recover ownership only for draining; poisoning continues to reject admission.
         match self.owner.state.lock() {
             Ok(mut state) => state.accepting = false,
@@ -583,36 +577,9 @@ impl ApplyDispatcher {
                 std::mem::take(&mut state.workers),
             )
         };
-        let mut snapshots = HashMap::new();
         for (_, tx) in queues {
-            let (ack, done) = oneshot::channel();
-            let stopped = async {
-                tx.send(
-                    ApplyTask::Stop {
-                        owner: Arc::clone(&self.owner),
-                        ack,
-                    }
-                    .into(),
-                )
-                .await
-                .map_err(|_| anyhow::anyhow!("story queue closed while stopping"))?;
-                done.await
-                    .map_err(|_| anyhow::anyhow!("story stop reply dropped"))?
-            }
-            .await;
-            match stopped {
-                Ok(StoryReply::LocalSnapshot {
-                    storage_session_id,
-                    story,
-                }) => {
-                    snapshots.insert(storage_session_id, story);
-                }
-                Ok(_) => {
-                    result = Err(anyhow::anyhow!("unexpected story stop reply"));
-                }
-                Err(error) => {
-                    result = Err(error);
-                }
+            if tx.send(ApplyTask::Stop.into()).await.is_err() {
+                result = Err(anyhow::anyhow!("story queue closed while stopping"));
             }
         }
         for worker in workers {
@@ -633,7 +600,7 @@ impl ApplyDispatcher {
                 result = Err(error);
             }
         }
-        (result, snapshots)
+        result
     }
 
     fn queue(
@@ -644,12 +611,36 @@ impl ApplyDispatcher {
         if let Some(tx) = state.queues.get(story_id) {
             return Ok(tx.clone());
         }
+        self.start_worker(state, story_id, Default::default())
+    }
+
+    pub(super) fn restore_workers(
+        &self,
+        stories: HashMap<String, std::collections::HashSet<String>>,
+    ) -> anyhow::Result<()> {
+        let mut state = self
+            .owner
+            .state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("capture scheduler mutex poisoned"))?;
+        for (id, seen) in stories {
+            self.start_worker(&mut state, &id, seen)?;
+        }
+        Ok(())
+    }
+
+    fn start_worker(
+        &self,
+        state: &mut SchedulingState,
+        story_id: &str,
+        seen: std::collections::HashSet<String>,
+    ) -> anyhow::Result<mpsc::Sender<AdmittedTask>> {
         if state.queues.len() >= MAX_RETAINED_STORIES {
             anyhow::bail!("capture retained story budget exhausted");
         }
         let (tx, mut rx) = mpsc::channel::<AdmittedTask>(APPLY_QUEUE_CAPACITY);
         let inner = Arc::clone(&self.inner);
-        let mut story = StoryActor::new(StoryId::new(story_id), inner.story_deps.clone());
+        let mut story = StoryActor::new(inner.story_deps.clone(), seen);
         let worker = tokio::spawn(async move {
             while let Some(AdmittedTask { task, _permit }) = rx.recv().await {
                 match task {
@@ -679,16 +670,14 @@ impl ApplyDispatcher {
                         command,
                         ack,
                     } => {
-                        let result = story.handle(*command).await;
-                        if let Err(error) = &result {
+                        let writes = matches!(command, LocalStoryCommand::PersistRecord { .. });
+                        let result = story.handle(command).await;
+                        if writes && let Err(error) = &result {
                             owner.record_failure(error);
                         }
                         let _ = ack.send(result);
                     }
-                    ApplyTask::Stop { owner: _owner, ack } => {
-                        let _ = ack.send(story.handle(LocalStoryCommand::LocalSnapshot).await);
-                        break;
-                    }
+                    ApplyTask::Stop => break,
                 }
             }
         });
@@ -741,7 +730,7 @@ mod tests {
     struct SlowSink;
 
     impl CaptureEventObserver for SlowSink {
-        fn observe(&self, _event: &pvisor_core::event::Event) -> anyhow::Result<()> {
+        fn observe(&self, _event: &pvisor_core::trace::TraceEntry) -> anyhow::Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(400));
             Ok(())
         }
@@ -760,7 +749,7 @@ mod tests {
     }
 
     impl CaptureEventObserver for OrderRecordingSink {
-        fn observe(&self, event: &pvisor_core::event::Event) -> anyhow::Result<()> {
+        fn observe(&self, event: &pvisor_core::trace::TraceEntry) -> anyhow::Result<()> {
             let record = CaptureRecord::from_event(event, 0)?;
             self.order.lock().unwrap().push(format!(
                 "{}:{}",
@@ -1265,9 +1254,11 @@ mod tests {
         let writer = RejectedEventWriter::new(Arc::new(dir.path().to_path_buf())).unwrap();
         writer.try_record(
             Arc::new(sample_ctx("oversized")),
-            Event::ResponseDraft(crate::engine::DraftEvent {
+            Event::Cancelled(crate::engine::CancelEvent {
                 status: 200,
-                assistant_content: "x".repeat(MAX_DIAGNOSTIC_BYTES + 1),
+                reason: Some("x".repeat(MAX_DIAGNOSTIC_BYTES + 1)),
+                bytes_received: 0,
+                streaming: true,
             }),
         );
         assert_eq!(writer.budget.usage.lock().unwrap().tasks, 0);

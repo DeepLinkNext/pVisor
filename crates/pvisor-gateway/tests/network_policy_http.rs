@@ -10,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use pvisor_core::{
-    ControlController, ControlReason, ControlRequest, ControlTransition, PolicyControlController,
+    ControlController, ControlDecision, ControlReason, ControlRequest, PolicyControlController,
 };
 use pvisor_gateway::config::ProxyConfig;
 use pvisor_gateway::runtime::in_process::{InProcessCapture, InProcessRuntime};
@@ -23,13 +23,11 @@ struct DenyModelController;
 struct InvalidModelController;
 
 impl ControlController for InvalidModelController {
-    fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+    fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
         match request {
-            ControlRequest::Model { .. } => ControlTransition {
-                from: pvisor_core::ControlState::Allowed,
-                to: pvisor_core::ControlState::Allowed,
-                reason: ControlReason::ModelNotAllowed,
-            },
+            ControlRequest::Model { .. } => {
+                ControlDecision::allowed(ControlReason::ModelNotAllowed)
+            }
             network => PolicyControlController.authorize(network),
         }
     }
@@ -101,18 +99,16 @@ upstream = "http://127.0.0.1:{port}/v1"
         .unwrap();
     assert_eq!(statuses, [StatusCode::BAD_GATEWAY; 2]);
     for error in errors {
-        assert!(error.contains("authorize model control transition"));
-        assert!(error.contains("invalid authorization transition"));
+        assert!(error.contains("authorize model call"));
+        assert!(error.contains("invalid authorization decision"));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 impl ControlController for DenyModelController {
-    fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+    fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
         match request {
-            ControlRequest::Model { .. } => {
-                ControlTransition::denied(ControlReason::ModelNotAllowed)
-            }
+            ControlRequest::Model { .. } => ControlDecision::denied(ControlReason::ModelNotAllowed),
             network => PolicyControlController.authorize(network),
         }
     }
@@ -363,9 +359,78 @@ fn spawn_proxy_with_controller(
 }
 
 #[tokio::test]
+async fn same_destination_rechecks_controller_on_every_connect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Restriction(AtomicBool);
+    impl ControlController for Restriction {
+        fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
+            if self.0.load(Ordering::SeqCst) {
+                return ControlDecision::denied(ControlReason::ExplicitlyDenied);
+            }
+            PolicyControlController.authorize(request)
+        }
+    }
+
+    let controller = Arc::new(Restriction(AtomicBool::new(true)));
+    let (proxy, _storage) = spawn_proxy_with_controller(
+        r#"
+listen = "{{LISTEN}}"
+admin_listen = "{{ADMIN}}"
+models = []
+[network]
+mode = "allowlist"
+allowed_hosts = ["127.0.0.1"]
+"#,
+        controller.clone(),
+    );
+    let (port, stop) = spawn_mock_http().await;
+    let target = format!("127.0.0.1:{port}");
+    for blocked in [true, false, true] {
+        controller.0.store(blocked, Ordering::SeqCst);
+        let (status, _) =
+            tokio::time::timeout(Duration::from_secs(5), raw_connect(&proxy.listen, &target))
+                .await
+                .unwrap();
+        assert_eq!(
+            status,
+            if blocked {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            }
+        );
+    }
+    proxy.shutdown().unwrap();
+    let _ = stop.send(());
+}
+
+#[test]
+fn invalid_programmatic_network_policy_fails_before_readiness() {
+    let mut config = ProxyConfig::from_toml_str(
+        "listen = '127.0.0.1:0'\nadmin_listen = '127.0.0.1:0'\nmodels = []",
+    )
+    .unwrap();
+    config.network.allowed_hosts.push("example.org".into());
+    let dir = tempfile::tempdir().unwrap();
+    let error = InProcessCapture::start(
+        config,
+        dir.path().to_owned(),
+        Arc::new(NoopCaptureObserver::new()),
+    )
+    .err()
+    .expect("public mode with allow entries must fail startup");
+    assert!(
+        error.to_string().contains("network allow entries"),
+        "{error:#}"
+    );
+    assert!(!dir.path().join(".capture").exists());
+}
+
+#[tokio::test]
 async fn session_snapshot_cannot_replace_the_running_network_or_model_policy() {
-    use pvisor_gateway::runtime::run_config::snapshot_proxy_config;
-    use pvisor_gateway::runtime::run_env::write_run_session;
+    use pvisor_gateway::runtime::session_config::snapshot_proxy_config;
+    use pvisor_gateway::runtime::session_env::write_root_session;
 
     let original = r#"
 listen = "{{LISTEN}}"
@@ -378,7 +443,7 @@ name = "original-model"
 upstream = "http://127.0.0.1:9/v1"
 "#;
     let (proxy, storage, stop) = spawn_proxy(original).await;
-    write_run_session(storage.path(), "tamper-test").unwrap();
+    write_root_session(storage.path(), "tamper-test").unwrap();
     let (upstream, upstream_stop) = spawn_mock_http().await;
     let target = format!("127.0.0.1:{upstream}");
     assert_eq!(raw_connect(&proxy, &target).await.0, StatusCode::FORBIDDEN);

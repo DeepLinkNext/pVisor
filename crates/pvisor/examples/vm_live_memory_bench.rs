@@ -3,7 +3,7 @@
 use anyhow::{Context, ensure};
 use clap::{Parser, ValueEnum};
 use pvisor::{OverlayHint, PVisor, VmExecutor, VmSettings};
-use pvisor_core::{RunInvocation, RunSpec, RunState, StdioMode};
+use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
 use serde_json::{Value, json};
 use std::{os::unix::fs::MetadataExt, path::PathBuf, sync::Arc, time::Instant};
 use tokio::time::{Duration, sleep};
@@ -119,7 +119,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn changed(
-    handle: &pvisor::RunHandle,
+    handle: &pvisor::ExecutionHandle,
     path: &std::path::Path,
     previous: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
@@ -143,7 +143,7 @@ async fn changed(
 }
 
 async fn read_check(
-    handle: &pvisor::RunHandle,
+    handle: &pvisor::ExecutionHandle,
     upper: &std::path::Path,
     id: &str,
 ) -> anyhow::Result<f64> {
@@ -198,9 +198,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
             ..Default::default()
         })
         .build();
-    let mut spec = RunSpec::process("lifecycle-benchmark", "integrity", "/usr/bin/python3");
+    let mut spec = SessionSpec::process("lifecycle-benchmark", "integrity", "/usr/bin/python3");
     spec.runtime.timeout_ms = Some(900_000);
-    let RunInvocation::Process(p) = &mut spec.invocation;
+    let Invocation::Process(p) = &mut spec.invocation;
     p.args = vec![
         "-c".into(),
         GUEST.into(),
@@ -211,12 +211,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
     p.stdout = StdioMode::Capture;
     p.stderr = StdioMode::Capture;
     spec.metadata.insert("pvisor.workspace".into(), json!(ws));
-    spec.metadata
-        .insert("pvisor.vm.overlay_target".into(), json!("/workspace"));
-    spec.metadata
-        .insert("pvisor.vm.guest_cwd".into(), json!("/workspace"));
+    spec.vm_inputs.overlay_target = Some("/workspace".into());
+    spec.vm_inputs.guest_cwd = Some("/workspace".into());
     let before = accounting()?;
-    let handle = runtime.run(spec).await?;
+    let handle = runtime.start_session(spec).await?;
     let check = async {
         let heartbeat = upper.join("heartbeat");
         changed(&handle, &heartbeat, &[]).await?;
@@ -250,7 +248,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             let start = Instant::now();
             handle.execution().pause().await?;
             let pause_ms = ms(start);
-            ensure!(handle.execution().status().state == RunState::Suspended, "pause state");
+            ensure!(handle.execution().status().state == ExecutionState::Suspended, "pause state");
             handle.execution().pause().await?;
             sleep(Duration::from_millis(100)).await;
             let parked = std::fs::read(&heartbeat)?;
@@ -265,7 +263,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             let memory = handle.execution().offload(None).await?;
             let offload_ms = ms(start);
             ensure!(memory.backed_bytes >= u64::from(args.memory) * 1024 * 1024, "missing RAM range");
-            ensure!(handle.execution().status().state == RunState::Suspended, "offload state");
+            ensure!(handle.execution().status().state == ExecutionState::Suspended, "offload state");
             sleep(Duration::from_millis(100)).await;
             let parked = std::fs::read(&heartbeat)?;
             sleep(Duration::from_millis(100)).await;
@@ -312,12 +310,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let rows = check?;
     if args.cancel_while.is_some() {
         ensure!(
-            result.state == RunState::Cancelled,
+            result.state == ExecutionState::Cancelled,
             "VM cancellation failed: {result:?}"
         );
     } else {
         ensure!(
-            result.state == RunState::Completed && result.exit_code == Some(0),
+            result.state == ExecutionState::Completed && result.exit_code == Some(0),
             "guest failed: {result:?}"
         );
         ensure!(

@@ -5,7 +5,7 @@ use std::path::Path;
 
 fn exec_staged(
     args: &Exec,
-    select: impl FnOnce() -> anyhow::Result<pvisor::RunRecord>,
+    select: impl FnOnce() -> anyhow::Result<pvisor::ExecutionRecord>,
 ) -> anyhow::Result<i32> {
     ensure!(
         args.env.is_empty()
@@ -312,9 +312,9 @@ pub(super) fn rm(store: Store, args: Remove) -> anyhow::Result<i32> {
         let code =
             Frontend::new()?.call(SessionCommand::Drop(crate::session::status::SelectArgs {
                 no_hints: false,
-                release: Some((record.run_id.clone(), container.name().to_owned())),
+                release: Some((record.session_id.clone(), container.name().to_owned())),
                 selector: record.stage_dir(),
-                output_dir: pvisor::default_run_home(),
+                output_dir: pvisor::default_session_home(),
                 interactive: true,
                 reviewed: None,
                 mount: None,

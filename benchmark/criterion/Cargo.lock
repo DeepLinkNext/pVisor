@@ -2208,12 +2208,12 @@ dependencies = [
  "globset",
  "httpdate",
  "libc",
+ "log",
  "lru",
  "object_store",
  "opendal",
  "pvisor-core",
  "pvisor-guest",
- "pvisor-journal",
  "pvisor-overlay-core",
  "pvisor-overlayfs",
  "pvisor-overlaynet",
@@ -2265,9 +2265,12 @@ dependencies = [
  "anyhow",
  "globset",
  "ipnet",
+ "libc",
+ "log",
  "serde",
  "serde_json",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
@@ -2283,22 +2286,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pvisor-journal"
-version = "0.5.0-alpha.3"
-dependencies = [
- "anyhow",
- "fs2",
- "libc",
- "pvisor-core",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "pvisor-overlay-core"
 version = "0.5.0-alpha.3"
 dependencies = [
@@ -2308,7 +2295,6 @@ dependencies = [
  "linux-raw-sys",
  "log",
  "pvisor-core",
- "pvisor-journal",
  "serde",
  "serde_json",
  "sha2 0.11.1",

@@ -30,18 +30,26 @@ class ApplicationBoundaryTests(unittest.TestCase):
         workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
         self.assertEqual(workspace["default-members"], ["apps/cli"])
         self.assertNotIn("apps/daemon", workspace["members"])
-        for name in ("cli", "shim"):
+        for name in ("cli", "replay", "shim"):
             self.assertIn(f"apps/{name}", workspace["members"])
             manifest = tomllib.loads((ROOT / f"apps/{name}/Cargo.toml").read_text())
             self.assertEqual(manifest["package"]["name"], f"pvisor-{name}")
         runtime = tomllib.loads((ROOT / "crates/pvisor/Cargo.toml").read_text())
-        replay = tomllib.loads((ROOT / "crates/pvisor-replay/Cargo.toml").read_text())
+        replay = tomllib.loads((ROOT / "apps/replay/Cargo.toml").read_text())
         app = tomllib.loads((ROOT / "apps/cli/Cargo.toml").read_text())
         self.assertNotIn("clap", runtime["dependencies"])
         self.assertNotIn("pvisor-cli", runtime["dependencies"])
         self.assertFalse((ROOT / "crates/pvisor/src/bin").exists())
-        self.assertFalse({"pvisor", "pvisor-cli", "clap"} & replay["dependencies"].keys())
-        self.assertEqual({binary["name"] for binary in app["bin"]}, {"pvisor", "pvisor-replay"})
+        self.assertFalse({"pvisor", "clap"} & replay["dependencies"].keys())
+        for name in ("pvisor", "clap"):
+            self.assertTrue(replay["target"]["cfg(unix)"]["dependencies"][name]["optional"])
+            self.assertIn(f"dep:{name}", replay["features"]["cli"])
+        for manifest, other in [(app, "pvisor-replay"), (replay, "pvisor-cli")]:
+            self.assertNotIn(other, manifest["dependencies"])
+            for target in manifest["target"].values():
+                self.assertNotIn(other, target.get("dependencies", {}))
+        self.assertEqual({binary["name"] for binary in app["bin"]}, {"pvisor"})
+        self.assertEqual({binary["name"] for binary in replay["bin"]}, {"pvisor-replay"})
         overlay = tomllib.loads((ROOT / "crates/pvisor-overlayfs/Cargo.toml").read_text())
         self.assertNotIn("clap", overlay["dependencies"])
         self.assertFalse(overlay.get("bin"))
@@ -96,7 +104,7 @@ class ApplicationBoundaryTests(unittest.TestCase):
             ),
             (
                 "app",
-                ("pvisor-gateway", "pvisor-tui", "ratatui", "crossterm", "vt100"),
+                ("pvisor-gateway", "pvisor-replay", "pvisor-tui", "ratatui", "crossterm", "vt100"),
                 "default app closure",
             ),
         ]:
@@ -107,14 +115,13 @@ class ApplicationBoundaryTests(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, error):
                         budget.check_boundaries(runtime, app)
 
-    def test_application_can_link_replay_engine(self):
+    def test_application_can_link_runtime_without_replay(self):
         budget = _make_budget()
         budget.check_boundaries(
             {"pvisor v0.3.0", "pvisor-core v0.3.0"},
             {
                 "pvisor-cli v0.3.0",
                 "pvisor v0.3.0",
-                "pvisor-replay v0.3.0",
                 "unicode-width v0.2.0",
             },
         )

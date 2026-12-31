@@ -1,4 +1,4 @@
-//! Application frontends for pVisor. Embed `pvisor` for runtime and Session APIs.
+//! Command-line frontend for pVisor. Embed `pvisor` for runtime and Session APIs.
 #![deny(missing_docs)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
@@ -21,11 +21,17 @@ mod daemon;
 #[cfg(unix)]
 mod docker;
 mod doctor;
+#[cfg(all(test, unix))]
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
 mod help;
 #[cfg(unix)]
 mod host;
-#[cfg(unix)]
-mod replay;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "../../shared/installation.rs"]
+mod installation;
+#[path = "../../shared/options.rs"]
+mod options;
 #[cfg(unix)]
 mod sandbox_validation;
 #[cfg(unix)]

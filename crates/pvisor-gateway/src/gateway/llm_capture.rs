@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
-use pvisor_core::{ModelCallRequest, RunId};
+use pvisor_core::{ModelCallRequest, SessionId};
 use serde_json::Value;
 
 use super::action::{GatewayAction, authorize_action, authorize_upstream_path};
@@ -312,7 +312,7 @@ pub(super) async fn llm_capture(
 
     let model_policy = model_access_policy(&cfg);
     let model_request = ModelCallRequest {
-        run_id: capture_route.root_session.clone().map(RunId::new),
+        session_id: capture_route.root_session.clone().map(SessionId::new),
         execution_id: state
             .execution_id
             .clone()
@@ -324,24 +324,17 @@ pub(super) async fn llm_capture(
         protocol: protocol.as_str().to_string(),
         upstream_host: upstream_url.host_str().unwrap_or_default().to_string(),
     };
-    let mut control = pvisor_core::ControlMachine::new();
-    let control_transition = control
-        .authorize(
-            state.control_controller.as_ref(),
-            pvisor_core::ControlRequest::Model {
-                policy: &model_policy,
-                request: &model_request,
-            },
-        )
-        .context("authorize model control transition")?;
-    if !control_transition.is_allowed() {
-        let reason = control_transition.reason;
-        let _applied_control = control
-            .applied()
-            .context("apply denied model control transition")?;
+    let decision = pvisor_core::ControlRequest::Model {
+        policy: &model_policy,
+        request: &model_request,
+    }
+    .decide(state.control_controller.as_ref())
+    .context("authorize model call")?;
+    if !decision.is_allowed() {
+        let reason = decision.reason;
         tracing::warn!(
             target: "pvisor_gateway",
-            run_id = capture_route.root_session.as_deref().unwrap_or("-"),
+            root_session_id = capture_route.root_session.as_deref().unwrap_or("-"),
             call_id = %call.call_id,
             client_model = %client_model,
             upstream_model = %upstream_model,
@@ -360,9 +353,6 @@ pub(super) async fn llm_capture(
         )
             .into_response());
     }
-    let _applied_control = control
-        .applied()
-        .context("apply allowed model control transition")?;
 
     if debug_on {
         let body_preview = if cfg.capture_level.includes_full_body() {

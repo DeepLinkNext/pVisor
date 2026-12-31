@@ -3,9 +3,9 @@
 
 建议场景：适合上线前验证多项能力组合的端到端任务。
 
-准备：Linux user/mount namespace 或 macOS Seatbelt 可用。
+准备：Linux user/mount namespace 和 FUSE 可用。
 
-**语义**：原 workspace 不变；stage 记录 `result.txt`，结果保存 stdout 和资源请求，事件写入指定 JSONL 文件，网络标记为禁止连接。
+**语义**：原 workspace 不变；stage 记录 `result.txt`，结果保存 stdout 和资源请求，Gateway 将起止事件写入指定 stage 下的 `.capture/events.trace.jsonl`，网络标记为禁止连接。
 
 **理由**：组合使用 host stage、禁止网络、输出采集、JSON 事件和资源限制。命令在隔离视图中写入一个结果文件。
 
@@ -17,11 +17,11 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-046 --timeout 180 <<'CASE'
 > require_stage
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --name host-full \
+> pvisor run --session --name host-full \
 >   --stage "$CASE_ROOT/host-full" \
 >   --overlaynet-deny-all \
 >   --stdio capture \
->   --record-destination "$CASE_ROOT/host-full/trajectory/events.jsonl" \
+>   --gateway-mode capture --gateway-level summary \
 >   --memory 512MiB \
 >   --max-processes 64 \
 >   --overlayfs-max-size 2GiB \
@@ -39,7 +39,10 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-046 --timeout 180 <<'CASE'
 > bundle_expect resources.requested.processes 64
 > bundle_expect resources.requested.cpu_time_ms 30000
 > test ! -e result.txt
-> test -s "$PVISOR_CASE_ROOT/host-full/trajectory/events.jsonl"
+> trace="$PVISOR_CASE_ROOT/host-full/.capture/events.trace.jsonl"
+> test -s "$trace"
+> grep -Fq '"name":"session.started"' "$trace"
+> grep -Fq '"name":"session.ended"' "$trace"
 > CASE
 PASS S-DOC-046
 ```

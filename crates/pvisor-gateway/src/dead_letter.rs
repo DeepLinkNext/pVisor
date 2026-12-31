@@ -10,9 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::CaptureLevel;
-use crate::engine::{
-    Call, CallContext, CancelEvent, CompleteEvent, DraftEvent, Event, RequestEvent,
-};
+use crate::engine::{Call, CallContext, CancelEvent, CompleteEvent, Event, RequestEvent};
 use crate::protocol::ProtocolKind;
 use crate::provider::ProviderKind;
 use crate::runtime::open_private_append_file;
@@ -76,10 +74,6 @@ pub enum SerializableEvent {
         #[serde(default)]
         headers: Vec<(String, String)>,
     },
-    ResponseDraft {
-        status: u16,
-        assistant_content: String,
-    },
     Cancelled {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -129,14 +123,8 @@ pub struct TrajectoryDeadLetterEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_session: Option<String>,
     #[serde(default)]
-    pub records: Vec<pvisor_core::event::Event>,
+    pub records: Vec<pvisor_core::trace::TraceEntry>,
     pub error: String,
-}
-
-impl TrajectoryDeadLetterEntry {
-    pub fn decoded_records(&self) -> Result<Vec<pvisor_core::event::Event>> {
-        Ok(self.records.clone())
-    }
 }
 
 pub fn append_trajectory_dead_letter(
@@ -144,7 +132,7 @@ pub fn append_trajectory_dead_letter(
     agent_id: &str,
     session_id: &str,
     root_session: Option<&str>,
-    records: &[pvisor_core::event::Event],
+    records: &[pvisor_core::trace::TraceEntry],
     error: &str,
 ) -> Result<()> {
     let entry = TrajectoryDeadLetterEntry {
@@ -194,7 +182,11 @@ pub fn append_dead_letter(
     error: &str,
     prepared_record_json: Option<String>,
 ) -> Result<()> {
-    append_dead_letter_with_story(storage, ctx, event, error, prepared_record_json, None)
+    let record = prepared_record_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    append_dead_letter_with_story(storage, ctx, event, error, record, None)
 }
 
 /// Preserve a failed prepared command without reconstructing a committed event
@@ -212,17 +204,17 @@ pub(crate) fn append_prepared_dead_letter(
         ctx,
         event,
         error,
-        Some(serde_json::to_string(record)?),
+        Some(record.clone()),
         Some(story.clone()),
     )
 }
 
-fn append_dead_letter_with_story(
+pub(crate) fn append_dead_letter_with_story(
     storage: &Path,
     ctx: &CallContext,
     event: &Event,
     error: &str,
-    prepared_record_json: Option<String>,
+    prepared_record: Option<crate::record::CaptureRecord>,
     prepared_story: Option<crate::engine::StoryContext>,
 ) -> Result<()> {
     let mut retained_event = SerializableEvent::from_event(event);
@@ -261,18 +253,10 @@ fn append_dead_letter_with_story(
                 *resp_payload = RespPayload::Text(serde_json::json!({"usage":usage}).to_string());
             }
         }
-        SerializableEvent::ResponseDraft {
-            assistant_content, ..
-        } => {
-            if !ctx.level.includes_assistant_text() {
-                assistant_content.clear();
-            }
-        }
         SerializableEvent::Cancelled { .. } => {}
     }
-    let prepared_record_json = prepared_record_json
-        .map(|raw| -> Result<String> {
-            let mut record: crate::record::CaptureRecord = serde_json::from_str(&raw)?;
+    let prepared_record_json = prepared_record
+        .map(|mut record| -> Result<String> {
             crate::sink::retain_capture_content(&mut record.payload, ctx.level);
             record.payload = redact_sensitive_body(&record.payload);
             Ok(serde_json::to_string(&record)?)
@@ -383,10 +367,6 @@ impl SerializableEvent {
                 assistant_content: e.assistant_content.clone(),
                 headers: redact_sensitive_headers(&e.headers),
             },
-            Event::ResponseDraft(e) => Self::ResponseDraft {
-                status: e.status,
-                assistant_content: e.assistant_content.clone(),
-            },
             Event::Cancelled(e) => Self::Cancelled {
                 reason: e.reason.clone(),
                 status: e.status,
@@ -434,13 +414,6 @@ impl SerializableEvent {
                 assistant_content: assistant_content.clone(),
                 semantic: None,
                 headers: headers.clone(),
-            }),
-            Self::ResponseDraft {
-                status,
-                assistant_content,
-            } => Event::ResponseDraft(DraftEvent {
-                status: *status,
-                assistant_content: assistant_content.clone(),
             }),
             Self::Cancelled {
                 reason,
@@ -825,7 +798,7 @@ mod tests {
                 .get("schema_version")
                 .is_none()
         );
-        assert_eq!(entries[0].decoded_records().unwrap().len(), 1);
+        assert_eq!(entries[0].records.len(), 1);
     }
 
     #[test]

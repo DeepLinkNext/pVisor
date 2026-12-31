@@ -24,7 +24,7 @@ Agent 修改工作区时，开发者通常希望先看结果，再决定合入�
 | `pvisor-core::overlay` | `OverlayRecord`、`ApplyRecord`、指纹与路径编码 | 跨 runtime / driver 共享的序列化合同 |
 | runtime / 文件服务适配器 | Execution lease、mount、文件 handle、请求与观察 | 停止写入、挂载生命周期、调用共享 core |
 
-OverlayCore 不拥有 FUSE mount、Run 调度或公开 Event Journal。它借用 `pvisor_journal::api::Persistence::atomic_write`（`DurableFiles` trait） 持久化元数据，但 `apply-ledger.json` 不是 [Event Journal](journal.md)：前者整体替换 JSON，后者逐行追加事件。
+OverlayCore 使用 `pvisor_core::persistence::Persistence::atomic_write` 持久化元数据。`apply-ledger.json` 整体替换，独立于[捕获与回放文件](journal.md)。
 
 ### 统一文件服务与双入口 {#filesystem-service}
 
@@ -116,7 +116,7 @@ freeze/reset 停止接收、排空在途请求、发布完成并 join worker；�
 ├── preimages/
 │   ├── complete-v1                      首次触达日志完整性的标记
 │   └── entries/<sha256(raw-path)>.json   每相对路径一份 PathPreimage，0600
-└── apply-ledger.json                    schema 2 的完整批次账本，0600
+└── apply-ledger.json                    schema 2 或 3 的完整批次账本，0600
 <target-parent>/
 └── .pvisor-apply-backup-<target-hash>-<apply-id-hash>/
     ├── <path-hash>                      删除 / 替换目录的原节点，rename 进入
@@ -230,7 +230,7 @@ xattrs 区分 Unsupported 与排序后的 `(name-bytes, value-sha256)`；内部 
 }
 ```
 
-这是字段示例；具体 mode / size 等可选字段随节点变化。读端接受 schema 1 / 2；旧 records 缺少 state 时按 Committed 处理。每次增记或状态变化都序列化整份 ledger，通过同目录临时文件写入、fsync、rename、父目录 fsync 替换，不是在 JSON 末尾追加。
+这是字段示例；具体 mode / size 等可选字段随节点变化。普通批次使用 schema 2，项目范围批次使用 schema 3 并要求记录项目边界。账本或记录版本不受支持、记录缺少 `state` 时均拒绝读取，不会推断为已提交。每次增记或状态变化都序列化整份 ledger，通过同目录临时文件写入、fsync、rename、父目录 fsync 替换，不是在 JSON 末尾追加。
 
 `apply_overlay_selected()` 取得目标锁，先恢复 pending 批次，再规划选择、收集全部 preimages 并检查冲突，最后保存 Prepared。该锁以 canonical target 路径的 SHA-256 命名，锁文件必须为本用户私有、单链接的普通文件；外部编辑器不受此锁约束。
 

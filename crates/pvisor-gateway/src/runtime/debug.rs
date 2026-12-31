@@ -107,35 +107,10 @@ pub fn log_daemon_start(storage: &Path, listen: &str, version: &str) {
     );
 }
 
-pub fn log_connect(storage: &Path, target: &str, session_id: &str) {
-    emit(
-        storage,
-        &format!("CONNECT target={target} session={session_id}"),
-    );
-}
-
 pub fn log_network_denied(storage: &Path, host: &str, mode: &str, reason: &str, session_id: &str) {
     emit(
         storage,
         &format!("network.denied host={host} mode={mode} reason={reason} session={session_id}"),
-    );
-}
-
-pub fn log_forward(
-    storage: &Path,
-    method: &str,
-    url: &str,
-    session_id: &str,
-    status: u16,
-    body: &str,
-) {
-    let url = crate::sink::redact_sensitive_url(url);
-    emit(
-        storage,
-        &format!(
-            "forward {method} {url} session={session_id} status={status} body={}",
-            truncate_body(body)
-        ),
     );
 }
 

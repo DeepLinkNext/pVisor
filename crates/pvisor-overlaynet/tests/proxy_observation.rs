@@ -8,7 +8,7 @@ use axum::{
 use http_body_util::BodyExt;
 use proptest::prelude::*;
 use pvisor_core::{
-    ControlController, ControlReason, ControlRequest, ControlTransition, PolicyControlController,
+    ControlController, ControlDecision, ControlReason, ControlRequest, PolicyControlController,
     network::{
         NetworkAccessRule, NetworkConfig, NetworkMode, NetworkPolicy, ResolvedAddressPolicy,
     },
@@ -55,7 +55,7 @@ impl OverlaySink for Sink {
         );
         Ok(OverlayRequestContext {
             policy: self.policy.clone(),
-            run_id: Some("observer-run".into()),
+            root_session_id: Some("observer-run".into()),
             execution_id: Some("observer-execution".into()),
             session_id: "observation".into(),
             sink: (),
@@ -69,7 +69,7 @@ impl OverlaySink for Sink {
     ) -> anyhow::Result<Response> {
         self.calls.lock().unwrap().push("handle");
         assert_eq!(peer, "127.0.0.1:30000".parse::<SocketAddr>().unwrap());
-        assert_eq!(context.run_id.as_deref(), Some("observer-run"));
+        assert_eq!(context.root_session_id.as_deref(), Some("observer-run"));
         assert_eq!(context.execution_id.as_deref(), Some("observer-execution"));
         assert!(!matches!(
             self.behavior,
@@ -447,12 +447,12 @@ struct Controller {
 }
 
 impl ControlController for Controller {
-    fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+    fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
         let ControlRequest::Network { request, .. } = request else {
             panic!("expected network admission")
         };
         assert_eq!(
-            request.run_id.as_ref().map(|id| id.0.as_str()),
+            request.session_id.as_ref().map(|id| id.0.as_str()),
             Some("observer-run")
         );
         assert_eq!(
@@ -472,9 +472,9 @@ impl ControlController for Controller {
             }
         );
         if self.deny {
-            ControlTransition::denied(ControlReason::NetworkDenied)
+            ControlDecision::denied(ControlReason::NetworkDenied)
         } else {
-            ControlTransition::allowed(ControlReason::AmbientNetwork)
+            ControlDecision::allowed(ControlReason::AmbientNetwork)
         }
     }
 }

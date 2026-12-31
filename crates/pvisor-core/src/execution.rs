@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 pub const RUNTIME_SCHEMA_VERSION: u32 = 1;
 
@@ -72,7 +73,7 @@ macro_rules! string_id {
     };
 }
 
-string_id!(RunId);
+string_id!(SessionId);
 string_id!(ExecutionId);
 
 /// A versioned logical Agent reference. It describes identity, not placement.
@@ -97,16 +98,18 @@ impl AgentRef {
 
 /// One semantic Agent execution submitted to pVisor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunSpec {
+pub struct SessionSpec {
     #[serde(default = "runtime_schema_version")]
     pub schema_version: u32,
-    pub run_id: RunId,
+    #[serde(rename = "run_id")]
+    pub session_id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_run_id: Option<RunId>,
+    #[serde(rename = "parent_run_id")]
+    pub parent_session_id: Option<SessionId>,
     pub agent: AgentRef,
-    pub invocation: RunInvocation,
+    pub invocation: Invocation,
     #[serde(default)]
     pub input: Value,
     #[serde(default)]
@@ -115,29 +118,109 @@ pub struct RunSpec {
     pub capabilities: CapabilitySet,
     #[serde(default)]
     pub policies: crate::SessionPolicies,
+    /// Typed guest process overrides, independent of extension metadata.
+    #[serde(default, skip_serializing_if = "VmExecutionInputs::is_empty")]
+    pub vm_inputs: VmExecutionInputs,
     #[serde(default)]
     pub metadata: BTreeMap<String, Value>,
 }
 
-impl RunSpec {
+impl SessionSpec {
     pub fn process(
-        run_id: impl Into<RunId>,
+        session_id: impl Into<SessionId>,
         agent: impl Into<String>,
         program: impl Into<String>,
     ) -> Self {
         Self {
             schema_version: RUNTIME_SCHEMA_VERSION,
-            run_id: run_id.into(),
+            session_id: session_id.into(),
             task_id: None,
-            parent_run_id: None,
+            parent_session_id: None,
             agent: AgentRef::new(agent),
-            invocation: RunInvocation::Process(ProcessInvocation::new(program)),
+            invocation: Invocation::Process(ProcessInvocation::new(program)),
             input: Value::Null,
             runtime: RuntimeConfig::default(),
             capabilities: CapabilitySet::default(),
             policies: crate::SessionPolicies::default(),
+            vm_inputs: VmExecutionInputs::default(),
             metadata: BTreeMap::new(),
         }
+    }
+}
+
+/// VM launch overrides validated before preparing drivers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct VmExecutionInputs {
+    /// Absolute host workspace target. None keeps the default mount.
+    pub overlay_target: Option<PathBuf>,
+    /// Absolute guest Linux path. None uses the default working directory.
+    pub guest_cwd: Option<PathBuf>,
+    /// Names to remove after applying the explicit process environment.
+    pub env_unset: Vec<String>,
+    /// None uses ordinary session IO.
+    pub stage_stdio: Option<VmStageStdio>,
+}
+
+/// Attached guest process IO. Terminal size is `[rows, columns]`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmStageStdio {
+    /// Retain pipe input instead of supplying EOF.
+    pub interactive: bool,
+    /// Nonzero terminal dimensions, or None for pipes.
+    pub tty: Option<[u16; 2]>,
+}
+
+impl VmExecutionInputs {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Reject invalid paths, environment names or terminal dimensions without performing IO.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(path) = &self.overlay_target {
+            anyhow::ensure!(path.is_absolute(), "VM overlay_target must be absolute");
+        }
+        if let Some(path) = &self.guest_cwd {
+            anyhow::ensure!(
+                path.as_os_str().as_encoded_bytes().starts_with(b"/"),
+                "VM guest_cwd must be an absolute Linux path"
+            );
+        }
+        for path in self.overlay_target.iter().chain(&self.guest_cwd) {
+            anyhow::ensure!(
+                path.to_str().is_some_and(|s| !s.contains('\0')),
+                "VM launch path must be UTF-8 without NUL"
+            );
+            anyhow::ensure!(
+                !path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir),
+                "VM launch path contains parent traversal"
+            );
+        }
+        anyhow::ensure!(
+            self.env_unset
+                .iter()
+                .all(|name| !name.is_empty() && !name.contains(['=', '\0'])),
+            "invalid VM env_unset name"
+        );
+        anyhow::ensure!(
+            self.stage_stdio
+                .as_ref()
+                .and_then(|s| s.tty)
+                .is_none_or(|size| !size.contains(&0)),
+            "VM terminal dimensions must be nonzero"
+        );
+        Ok(())
+    }
+
+    /// Replace all VM overrides only after validation succeeds.
+    pub fn apply_to(&self, spec: &mut SessionSpec) -> anyhow::Result<()> {
+        self.validate()?;
+        spec.vm_inputs.clone_from(self);
+        Ok(())
     }
 }
 
@@ -147,7 +230,7 @@ fn runtime_schema_version() -> u32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum RunInvocation {
+pub enum Invocation {
     Process(ProcessInvocation),
 }
 
@@ -206,7 +289,7 @@ pub struct RuntimeConfig {
     /// boundary before execution. Selective host proxy policies remain cooperative;
     /// use `policy_mode = Enforce` to require non-bypassable controls.
     #[serde(default)]
-    pub profile: RunProfile,
+    pub profile: ExecutionProfile,
     /// Explicit native Linux VM scheduling class. Unset inherits existing behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_qos: Option<CpuQosClass>,
@@ -231,7 +314,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            profile: RunProfile::Default,
+            profile: ExecutionProfile::Default,
             cpu_qos: None,
             timeout_ms: None,
             termination_grace_ms: default_termination_grace_ms(),
@@ -245,7 +328,7 @@ impl Default for RuntimeConfig {
 /// Execution requirements independent of CLI spelling or user metadata.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum RunProfile {
+pub enum ExecutionProfile {
     /// Apply the explicitly requested capabilities without a sandbox preset.
     #[default]
     Default,
@@ -419,7 +502,8 @@ pub struct NetworkBandwidthLimit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkAccessRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<RunId>,
+    #[serde(rename = "run_id")]
+    pub session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<ExecutionId>,
     pub host: String,
@@ -445,7 +529,8 @@ pub enum NetworkTransport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelCallRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<RunId>,
+    #[serde(rename = "run_id")]
+    pub session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<ExecutionId>,
     pub call_id: String,
@@ -511,7 +596,7 @@ impl AccessReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RunState {
+pub enum ExecutionState {
     Created,
     Starting,
     Running,
@@ -526,7 +611,7 @@ pub enum RunState {
     Cancelled,
 }
 
-impl RunState {
+impl ExecutionState {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
@@ -764,6 +849,16 @@ impl CapabilityEnforcementPlan {
     }
 }
 
+/// Component responsible for the observed outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Backend,
+    Policy,
+    Replay,
+    Runtime,
+}
+
 /// Executor-owned observations carried to the sole authoritative Run Bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -780,7 +875,7 @@ pub struct ExecutorObservations {
         deserialize_with = "deserialize_termination_signal"
     )]
     pub termination_signal: Option<i32>,
-    pub origin: crate::event::Origin,
+    pub origin: Origin,
     pub enforcement: CapabilityEnforcementEvidence,
 }
 impl Default for ExecutorObservations {
@@ -789,7 +884,7 @@ impl Default for ExecutorObservations {
             cpu_usage: None,
             cpu_qos: None,
             termination_signal: None,
-            origin: crate::event::Origin::Runtime,
+            origin: Origin::Runtime,
             enforcement: Default::default(),
         }
     }
@@ -888,9 +983,10 @@ pub struct ExecutionInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunStatus {
-    pub run_id: RunId,
-    pub state: RunState,
+pub struct ExecutionStatus {
+    #[serde(rename = "run_id")]
+    pub session_id: SessionId,
+    pub state: ExecutionState,
     pub execution: ExecutionInfo,
     pub updated_at_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -899,7 +995,7 @@ pub struct RunStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RunFailureKind {
+pub enum ExecutionFailureKind {
     InvalidSpec,
     Unsupported,
     Spawn,
@@ -910,8 +1006,8 @@ pub enum RunFailureKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunFailure {
-    pub kind: RunFailureKind,
+pub struct ExecutionFailure {
+    pub kind: ExecutionFailureKind,
     pub message: String,
     #[serde(default)]
     pub retryable: bool,
@@ -944,7 +1040,7 @@ pub struct ArtifactRef {
 #[serde(rename_all = "snake_case")]
 pub enum CompletionPhase {
     /// Updating the non-authoritative Run projection, before receipt publication.
-    RunProjection,
+    ExecutionProjection,
     /// Validating or publishing the receipt that binds the result to its Bundle.
     Receipt,
     /// The completion owner task ended without returning its publication outcome.
@@ -975,16 +1071,17 @@ pub struct CompletionError {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RunResult {
-    pub run_id: RunId,
+pub struct ExecutionResult {
+    #[serde(rename = "run_id")]
+    pub session_id: SessionId,
     pub execution_id: ExecutionId,
-    pub state: RunState,
+    pub state: ExecutionState,
     pub started_at_unix_ms: u64,
     pub finished_at_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<RunFailure>,
+    pub failure: Option<ExecutionFailure>,
     /// Return-time completion diagnostic, separate from the observed workload
     /// state/exit/failure. Not written back into a possibly published receipt.
     /// When present, do not retry the workload even if `failure.retryable` is true;
@@ -1001,8 +1098,6 @@ pub struct RunResult {
     pub metrics: BTreeMap<String, f64>,
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_stream_ref: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]
@@ -1015,17 +1110,17 @@ mod tests {
 
     #[test]
     fn execution_profile_defaults_and_safe_roundtrip_are_typed() {
-        let mut spec = RunSpec::process("profile", "agent", "true");
-        assert_eq!(spec.runtime.profile, RunProfile::Default);
-        spec.runtime.profile = RunProfile::Safe;
+        let mut spec = SessionSpec::process("profile", "agent", "true");
+        assert_eq!(spec.runtime.profile, ExecutionProfile::Default);
+        spec.runtime.profile = ExecutionProfile::Safe;
         let wire = serde_json::to_value(&spec).unwrap();
         assert_eq!(wire["runtime"]["profile"], "safe");
         assert_eq!(
-            serde_json::from_value::<RunSpec>(wire)
+            serde_json::from_value::<SessionSpec>(wire)
                 .unwrap()
                 .runtime
                 .profile,
-            RunProfile::Safe
+            ExecutionProfile::Safe
         );
     }
 
@@ -1074,8 +1169,8 @@ mod tests {
 
     #[test]
     fn process_run_spec_json_roundtrips() {
-        let mut spec = RunSpec::process("run-1", "codex", "codex");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run-1", "codex", "codex");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["exec".into(), "review".into()];
         process.stdout = StdioMode::Capture;
         spec.capabilities.network = NetworkCapability::AllowList {
@@ -1084,8 +1179,8 @@ mod tests {
         };
 
         let json = serde_json::to_string(&spec).unwrap();
-        let decoded: RunSpec = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded.run_id.as_str(), "run-1");
+        let decoded: SessionSpec = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.session_id.as_str(), "run-1");
         assert_eq!(decoded.schema_version, RUNTIME_SCHEMA_VERSION);
         assert!(matches!(
             decoded.capabilities.network,
@@ -1115,7 +1210,7 @@ mod tests {
             "metrics": {}, "artifacts": [], "warnings": [],
             "executor_observations": {"origin": "backend", "enforcement": {}}
         });
-        let decoded: RunResult = serde_json::from_value(result.clone()).unwrap();
+        let decoded: ExecutionResult = serde_json::from_value(result.clone()).unwrap();
         assert_eq!(serde_json::to_value(decoded).unwrap(), result);
     }
 

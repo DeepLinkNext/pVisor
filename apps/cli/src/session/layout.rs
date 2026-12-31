@@ -1,19 +1,18 @@
 //! Resolve the policy workspace, overlay layers, storage and external result paths.
 use super::canonical_candidate;
 use anyhow::Context;
-use pvisor::{
-    OverlayFsCommit, OverlayFsSettings, OverlayHint, RunConfig, RunExecutorKind, default_run_home,
-};
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor::session_service::paths::default_storage;
+use pvisor::{OverlayFsCommit, OverlayFsSettings, OverlayHint, SessionConfig, TaskExecutorKind};
+use pvisor_core::persistence::Persistence;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub(super) fn resolve_layout(
-    config: &mut RunConfig,
+    config: &mut SessionConfig,
     workspace: &Path,
     whole_root: bool,
 ) -> anyhow::Result<()> {
-    if config.run.executor == RunExecutorKind::Vm {
+    if config.task.executor == TaskExecutorKind::Vm {
         #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
         anyhow::bail!(
             "VM execution is unsupported on Intel macOS; use Linux x86_64 or Apple Silicon macOS"
@@ -26,7 +25,7 @@ pub(super) fn resolve_layout(
                 .as_deref()
                 .context("VM execution requires vm.rootfs or --rootfs <PATH>")?;
             config.vm.rootfs = Some(resolve_directory(rootfs, "libkrun rootfs")?);
-            config.run.workspace = Some(workspace.to_owned());
+            config.task.workspace = Some(workspace.to_owned());
             let has_guest_overlay = config
                 .overlayfs
                 .as_ref()
@@ -53,7 +52,7 @@ pub(super) fn resolve_layout(
             .as_ref()
             .is_some_and(|fs| fs.base.is_some())
         {
-            config.run.workspace = Some(workspace.to_owned());
+            config.task.workspace = Some(workspace.to_owned());
         }
         // On host/container runs the path is a real host mount point visible
         // to the Agent. VM runs keep `target` as the guest-visible path.
@@ -140,7 +139,7 @@ pub(super) fn resolve_workspace(workspace: &Path) -> anyhow::Result<PathBuf> {
 }
 
 pub(super) fn resolve_execution_workspace(
-    config: &RunConfig,
+    config: &SessionConfig,
     stage_launch: bool,
 ) -> anyhow::Result<PathBuf> {
     if stage_launch {
@@ -149,39 +148,21 @@ pub(super) fn resolve_execution_workspace(
     let workspace = config
         .overlayfs
         .as_ref()
-        .filter(|overlay| config.run.executor != RunExecutorKind::Vm || overlay.target.is_some())
+        .filter(|overlay| config.task.executor != TaskExecutorKind::Vm || overlay.target.is_some())
         .and_then(|overlay| overlay.base.as_deref())
-        .or(config.run.workspace.as_deref());
+        .or(config.task.workspace.as_deref());
     match workspace {
         Some(path) => resolve_workspace(path),
         None => resolve_workspace(&std::env::current_dir()?),
     }
 }
 
-pub(super) fn resolve_run_storage(storage: &Path) -> anyhow::Result<PathBuf> {
+pub(super) fn resolve_session_storage(storage: &Path) -> anyhow::Result<PathBuf> {
     std::fs::create_dir_all(storage)
         .with_context(|| format!("create pVisor task storage {}", storage.display()))?;
     storage
         .canonicalize()
         .with_context(|| format!("resolve pVisor task storage {}", storage.display()))
-}
-
-pub(super) fn default_storage(lower_dirs: &[PathBuf], run_id: &str) -> anyhow::Result<PathBuf> {
-    let run_home = default_run_home();
-    let run_home = if run_home.is_absolute() {
-        run_home
-    } else {
-        std::env::current_dir()?.join(run_home)
-    };
-    let preferred = run_home.join(run_id);
-    if lower_dirs
-        .iter()
-        .any(|layer| paths_overlap(layer, &preferred))
-    {
-        Ok(std::env::temp_dir().join("pvisor-runs").join(run_id))
-    } else {
-        Ok(preferred)
-    }
 }
 
 fn resolve_directory(path: &Path, description: &str) -> anyhow::Result<PathBuf> {
@@ -197,13 +178,13 @@ fn resolve_directory(path: &Path, description: &str) -> anyhow::Result<PathBuf> 
 }
 
 pub(super) fn resolve_storage_layout(
-    config: &RunConfig,
+    config: &SessionConfig,
     workspace: &Path,
-    run_id: &str,
+    session_id: &str,
     whole_root: bool,
 ) -> anyhow::Result<(PathBuf, Option<OverlayHint>)> {
     let Some(fs) = &config.overlayfs else {
-        let storage = resolve_run_storage(&default_storage(&[], run_id)?)?;
+        let storage = resolve_session_storage(&default_storage(&[], session_id)?)?;
         return Ok((storage, None));
     };
     // A whole-root stage overlays the guest root, not the host policy workspace.
@@ -222,8 +203,8 @@ pub(super) fn resolve_storage_layout(
     }
     lowers.push(base);
     let storage = match &fs.stage {
-        Some(stage) => resolve_run_storage(stage)?,
-        None => resolve_run_storage(&default_storage(&lowers, run_id)?)?,
+        Some(stage) => resolve_session_storage(stage)?,
+        None => resolve_session_storage(&default_storage(&lowers, session_id)?)?,
     };
     for (index, layer) in lowers.iter().enumerate() {
         let role = if index + 1 == lowers.len() {
@@ -247,7 +228,7 @@ pub(super) fn resolve_storage_layout(
         merged_dir: fs.merged_dir.clone(),
         auto_apply: fs.commit == OverlayFsCommit::Apply,
         auto_discard: fs.commit == OverlayFsCommit::Drop,
-        protect_target: config.run.executor == RunExecutorKind::Vm
+        protect_target: config.task.executor == TaskExecutorKind::Vm
             && config.vm.rootfs_immutable
             && fs.target.is_none(),
         ..OverlayHint::default()
@@ -255,23 +236,19 @@ pub(super) fn resolve_storage_layout(
     Ok((storage, Some(overlay)))
 }
 
-pub(super) fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session::{
         config::{
-            apply_run_options, normalize_filesystem_config, validate_prepared_workspace_request,
+            apply_task_options, normalize_filesystem_config, validate_prepared_workspace_request,
         },
         test_support::preset_args,
     };
     use pvisor::FilesystemAccessLevel;
     use pvisor_core::{FilesystemAccess, FilesystemCapability};
     fn launch_overlay(
-        config: &RunConfig,
+        config: &SessionConfig,
         workspace: &Path,
         storage: &Path,
     ) -> anyhow::Result<Option<OverlayHint>> {
@@ -279,7 +256,7 @@ mod tests {
         if let Some(fs) = &mut config.overlayfs {
             fs.stage.get_or_insert_with(|| storage.to_owned());
         }
-        config.run.workspace = Some(workspace.to_owned());
+        config.task.workspace = Some(workspace.to_owned());
         let workspace = resolve_execution_workspace(&config, false)?;
         resolve_layout(&mut config, &workspace, false)?;
         Ok(resolve_storage_layout(&config, &workspace, "test", false)?.1)
@@ -289,7 +266,7 @@ mod tests {
     fn stage_recording_requires_ephemeral_and_survives_config_and_hint() {
         use pvisor_core::overlay::{StageDurability, StageRecording};
         for durability in ["checkpoint", "strict"] {
-            let mut config = RunConfig::default();
+            let mut config = SessionConfig::default();
             let args = preset_args(&[
                 "--stage-durability",
                 durability,
@@ -299,14 +276,14 @@ mod tests {
                 "true",
             ]);
             assert!(
-                apply_run_options(&mut config, args)
+                apply_task_options(&mut config, args)
                     .unwrap_err()
                     .to_string()
                     .contains("requires ephemeral")
             );
         }
-        let mut config = RunConfig::default();
-        apply_run_options(
+        let mut config = SessionConfig::default();
+        apply_task_options(
             &mut config,
             preset_args(&[
                 "--stage-durability",
@@ -333,10 +310,10 @@ mod tests {
         assert!("disabled".parse::<StageRecording>().is_err());
     }
 
-    fn prepared_workspace_config(root: &Path, workspace: &Path) -> RunConfig {
-        let mut config = RunConfig::default();
-        config.run.executor = RunExecutorKind::Vm;
-        config.run.workspace = Some(workspace.to_owned());
+    fn prepared_workspace_config(root: &Path, workspace: &Path) -> SessionConfig {
+        let mut config = SessionConfig::default();
+        config.task.executor = TaskExecutorKind::Vm;
+        config.task.workspace = Some(workspace.to_owned());
         config.vm.prepared_rootfs = Some(pvisor::PreparedBase {
             store: root.join("root-store"),
             base: pvisor::BaseReference { id: "a".repeat(64) },
@@ -358,8 +335,8 @@ mod tests {
         let rootfs = root.path().join("rootfs");
         std::fs::create_dir(&live).unwrap();
         std::fs::create_dir(&rootfs).unwrap();
-        let mut config = RunConfig::default();
-        config.run.workspace = Some(live.clone());
+        let mut config = SessionConfig::default();
+        config.task.workspace = Some(live.clone());
         let args = preset_args(&[
             "--vm",
             "--rootfs-base-store",
@@ -373,8 +350,8 @@ mod tests {
             "--",
             "true",
         ]);
-        apply_run_options(&mut config, args).unwrap();
-        assert_eq!(config.run.workspace.as_ref(), Some(&live));
+        apply_task_options(&mut config, args).unwrap();
+        assert_eq!(config.task.workspace.as_ref(), Some(&live));
         let selected = config
             .overlayfs
             .as_ref()
@@ -394,7 +371,7 @@ mod tests {
         let workspace = resolve_execution_workspace(&config, false).unwrap();
         resolve_layout(&mut config, &workspace, false).unwrap();
         assert_eq!(
-            (config.vm.rootfs.unwrap(), config.run.workspace.unwrap()),
+            (config.vm.rootfs.unwrap(), config.task.workspace.unwrap()),
             (rootfs.canonicalize().unwrap(), live.canonicalize().unwrap())
         );
     }
@@ -403,9 +380,9 @@ mod tests {
     fn workspace_selector_rejects_unsupported_and_conflicting_requests() {
         let root = tempfile::tempdir().unwrap();
         let config = prepared_workspace_config(root.path(), root.path());
-        for executor in [RunExecutorKind::Host, RunExecutorKind::Container] {
+        for executor in [TaskExecutorKind::Host, TaskExecutorKind::Container] {
             let mut invalid = config.clone();
-            invalid.run.executor = executor;
+            invalid.task.executor = executor;
             assert!(
                 validate_prepared_workspace_request(&invalid)
                     .unwrap_err()
@@ -461,7 +438,7 @@ mod tests {
                 .contains("custom guest workspace target")
         );
         let mut invalid = config.clone();
-        invalid.run.filesystem.push(FilesystemCapability {
+        invalid.task.filesystem.push(FilesystemCapability {
             path: root.path().display().to_string(),
             access: FilesystemAccess::Read,
         });
@@ -471,7 +448,7 @@ mod tests {
                 .to_string()
                 .contains("additional filesystem shares")
         );
-        let error = apply_run_options(
+        let error = apply_task_options(
             &mut config.clone(),
             preset_args(&[
                 "--vm",
@@ -493,8 +470,8 @@ mod tests {
         let workspace = temporary.path().join("workspace");
         let storage = temporary.path().join("session");
         std::fs::create_dir(&workspace).unwrap();
-        let mut config = RunConfig::default();
-        apply_run_options(&mut config, preset_args(&["--safe", "--", "bash"])).unwrap();
+        let mut config = SessionConfig::default();
+        apply_task_options(&mut config, preset_args(&["--safe", "--", "bash"])).unwrap();
         normalize_filesystem_config(&mut config).unwrap();
         let overlay = launch_overlay(&config, &workspace, &storage)
             .unwrap()
@@ -517,7 +494,7 @@ mod tests {
         let name = format!("{module}::result_destination_checks_implicit_selected_storage");
         if let Some(root) = std::env::var_os(ROOT) {
             let root = PathBuf::from(root);
-            let config = RunConfig::default();
+            let config = SessionConfig::default();
             assert!(config.overlayfs.is_none());
             let (storage, overlay) =
                 resolve_storage_layout(&config, &root.join("w"), "run-implicit", false).unwrap();
@@ -588,7 +565,7 @@ mod tests {
             .keep()
             .canonicalize()
             .unwrap();
-        let storage = resolve_run_storage(&root.join("stage")).unwrap();
+        let storage = resolve_session_storage(&root.join("stage")).unwrap();
         std::fs::create_dir(root.join("external")).unwrap();
         std::os::unix::fs::symlink(&storage, root.join("inside-alias")).unwrap();
         std::os::unix::fs::symlink(root.join("external"), root.join("outside-alias")).unwrap();
@@ -637,15 +614,15 @@ level = "deny"
 path = "configured-warning"
 level = "warn"
 "#;
-        let mut config: RunConfig = toml::from_str(source).unwrap();
-        apply_run_options(&mut config, preset_args(&["--safe", "--", "codex"])).unwrap();
+        let mut config: SessionConfig = toml::from_str(source).unwrap();
+        apply_task_options(&mut config, preset_args(&["--safe", "--", "codex"])).unwrap();
         normalize_filesystem_config(&mut config).unwrap();
         let policy = &config.overlayfs.as_ref().unwrap().access_policy;
         assert!(policy.deny().contains(&"**/.ssh".into()));
         assert!(policy.deny().contains(&"configured-secret".into()));
 
-        let mut config: RunConfig = toml::from_str(source).unwrap();
-        apply_run_options(
+        let mut config: SessionConfig = toml::from_str(source).unwrap();
+        apply_task_options(
             &mut config,
             preset_args(&[
                 "--safe",
@@ -672,8 +649,8 @@ level = "warn"
         .unwrap();
         assert_eq!(&overlay.access_policy, policy);
 
-        let mut config: RunConfig = toml::from_str(source).unwrap();
-        apply_run_options(
+        let mut config: SessionConfig = toml::from_str(source).unwrap();
+        apply_task_options(
             &mut config,
             preset_args(&["--access", "../outside:deny", "--", "codex"]),
         )
@@ -688,14 +665,14 @@ level = "warn"
         let project = temporary.path().join("project");
         std::fs::create_dir(&rootfs).unwrap();
         std::fs::create_dir(&project).unwrap();
-        let mut config = RunConfig::default();
+        let mut config = SessionConfig::default();
         config.vm.rootfs = Some(rootfs.clone());
         config.overlayfs = Some(OverlayFsSettings {
             base: Some(project.clone()),
             target: Some("/work/project".into()),
             ..OverlayFsSettings::default()
         });
-        config.run.executor = RunExecutorKind::Vm;
+        config.task.executor = TaskExecutorKind::Vm;
         let resolved_workspace = resolve_execution_workspace(&config, false).unwrap();
         resolve_layout(&mut config, &resolved_workspace, false).unwrap();
         let resolved_rootfs = config.vm.rootfs.unwrap();
@@ -712,7 +689,7 @@ level = "warn"
         std::fs::create_dir(&project).unwrap();
         std::fs::create_dir(&other).unwrap();
         std::os::unix::fs::symlink(&project, &alias).unwrap();
-        let mut config = RunConfig {
+        let mut config = SessionConfig {
             overlayfs: Some(OverlayFsSettings {
                 base: Some(alias.clone()),
                 stage: Some(temp.path().join("stage")),
@@ -736,8 +713,8 @@ level = "warn"
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
-        let mut config = RunConfig::default();
-        config.run.executor = RunExecutorKind::Vm;
+        let mut config = SessionConfig::default();
+        config.task.executor = TaskExecutorKind::Vm;
         config.vm.rootfs = Some(root.clone());
         config.vm.rootfs_immutable = true;
         config.overlayfs = Some(OverlayFsSettings {
@@ -771,7 +748,7 @@ level = "warn"
                 vec![&top, &bottom, &workspace],
             ),
         ] {
-            let config = RunConfig {
+            let config = SessionConfig {
                 overlayfs: Some(OverlayFsSettings {
                     compose,
                     ..Default::default()
@@ -804,25 +781,25 @@ level = "warn"
                 compose.join("stage"),
             ),
         ] {
-            let config = RunConfig {
+            let config = SessionConfig {
                 overlayfs: Some(OverlayFsSettings {
                     base: Some(base),
                     compose: layers,
                     stage: Some(stage),
                     ..OverlayFsSettings::default()
                 }),
-                ..RunConfig::default()
+                ..SessionConfig::default()
             };
             assert!(launch_overlay(&config, &workspace, &storage).is_ok());
         }
 
-        let config = RunConfig {
+        let config = SessionConfig {
             overlayfs: Some(OverlayFsSettings {
                 base: Some(workspace.clone()),
                 stage: Some(temporary.path().to_path_buf()),
                 ..OverlayFsSettings::default()
             }),
-            ..RunConfig::default()
+            ..SessionConfig::default()
         };
         assert!(launch_overlay(&config, &workspace, &storage).is_err());
     }

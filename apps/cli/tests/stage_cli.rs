@@ -173,34 +173,8 @@ fn success(output: &Output) {
 }
 
 #[test]
-fn retired_stage_refuses_launch_and_help_without_creating_storage() {
+fn run_help_describes_root_without_requiring_an_image() {
     let fixture = Fixture::new();
-    let output = fixture.run(fixture.command().arg("--help"));
-    success(&output);
-    assert!(output.stderr.is_empty());
-    let help = String::from_utf8(output.stdout).unwrap();
-    assert!(!help.contains("\n  stage "));
-    for args in [
-        vec!["stage"],
-        vec!["stage", "--help"],
-        vec!["help", "stage"],
-        vec!["stage", "--stage", "../stage", "--", "touch", "unexpected"],
-    ] {
-        let output = fixture.run(fixture.command().args(args));
-        assert_eq!(output.status.code(), Some(1), "{output:?}");
-        assert!(output.stdout.is_empty());
-        let message = String::from_utf8(output.stderr).unwrap();
-        for text in [
-            "retired",
-            "pvisor run",
-            "@root",
-            "-v PATH:/:stage",
-            "--network bridge",
-        ] {
-            assert!(message.contains(text), "missing {text}: {message}");
-        }
-        fixture.assert_inert();
-    }
     let output = fixture.run(fixture.command().args(["run", "--help"]));
     success(&output);
     let help = String::from_utf8(output.stdout).unwrap();
@@ -617,7 +591,7 @@ fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_proj
         Duration::from_secs(45),
     );
     assert_eq!(run.status.code(), Some(7), "{run:?}");
-    let result: pvisor_core::RunResult =
+    let result: pvisor_core::ExecutionResult =
         serde_json::from_slice(&fs::read(fixture.path("run-result.json")).unwrap()).unwrap();
     assert_eq!(result.exit_code, Some(7));
     let stderr = String::from_utf8_lossy(&run.stderr);
@@ -634,7 +608,7 @@ fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_proj
             .as_str()
             .unwrap()
             .to_owned();
-    assert_eq!(result.run_id.as_str(), id);
+    assert_eq!(result.session_id.as_str(), id);
     assert!(stderr.contains(&format!("pvisor review {id} --diff")));
     assert!(stderr.contains(&format!("pvisor apply {id}")));
     assert!(stderr.contains(&format!("pvisor drop {id}")));

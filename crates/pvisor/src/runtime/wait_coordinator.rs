@@ -8,7 +8,7 @@
 use super::execution::ControlOrigin;
 use crate::CooperativeModelWait;
 use async_trait::async_trait;
-use pvisor_core::RunState;
+use pvisor_core::ExecutionState;
 use pvisor_core::operation::{OperationKind, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as SyncMutex};
@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub(super) trait WaitControl: Send + Sync {
-    fn state(&self) -> RunState;
+    fn state(&self) -> ExecutionState;
     fn cancellation(&self) -> CancellationToken;
     /// Report an idle/cleanup failure to the execution owner; it decides failure policy.
     async fn wait_failed(&self, error: &anyhow::Error);
@@ -437,7 +437,9 @@ impl WaitCoordinator {
                 anyhow::ensure!(
                     matches!(
                         self.control.state(),
-                        RunState::Running | RunState::Created | RunState::Starting
+                        ExecutionState::Running
+                            | ExecutionState::Created
+                            | ExecutionState::Starting
                     ),
                     "VM is not running for model delivery"
                 );
@@ -461,14 +463,17 @@ impl WaitCoordinator {
     fn live(&self) -> bool {
         matches!(
             self.control.state(),
-            RunState::Running | RunState::Suspended
+            ExecutionState::Running | ExecutionState::Suspended
         )
     }
 
     fn available(&self) -> bool {
         matches!(
             self.control.state(),
-            RunState::Created | RunState::Starting | RunState::Running | RunState::Suspended
+            ExecutionState::Created
+                | ExecutionState::Starting
+                | ExecutionState::Running
+                | ExecutionState::Suspended
         )
     }
 
@@ -615,7 +620,7 @@ impl WaitCoordinator {
             }
             // Native transitions are never dropped on wake; cleanup follows ACK.
             let paused = self.control.idle_pause(epoch).await?;
-            if !paused || self.control.state() != RunState::Suspended {
+            if !paused || self.control.state() != ExecutionState::Suspended {
                 return Ok(());
             }
             ownership.automatic = Some(entry.id);
@@ -692,13 +697,13 @@ impl WaitCoordinator {
                 // epochs, and delivery/manual control retains normal ownership.
                 return Ok(());
             }
-            OperationKind::RunOffload { file: None }
+            OperationKind::Offload { file: None }
         } else {
-            if self.control.state() != RunState::Running {
+            if self.control.state() != ExecutionState::Running {
                 return Ok(());
             }
             ownership.automatic = Some(entry.id);
-            OperationKind::RunPause
+            OperationKind::Pause
         };
         // Do not drop this future on wake: completion includes backing publication.
         self.control
@@ -778,14 +783,16 @@ impl WaitCoordinator {
             if !ownership.manual_pause {
                 if ownership.automatic == Some(entry.id) {
                     self.control
-                        .execute(OperationKind::RunResume, ControlOrigin::ModelWait)
+                        .execute(OperationKind::Resume, ControlOrigin::ModelWait)
                         .await?;
                     ownership.automatic = None;
                 }
                 anyhow::ensure!(
                     matches!(
                         self.control.state(),
-                        RunState::Running | RunState::Created | RunState::Starting
+                        ExecutionState::Running
+                            | ExecutionState::Created
+                            | ExecutionState::Starting
                     ),
                     "VM is not running for model delivery"
                 );
@@ -809,11 +816,11 @@ impl WaitCoordinator {
         anyhow::ensure!(
             matches!(
                 operation,
-                OperationKind::RunPause
-                    | OperationKind::RunResume
-                    | OperationKind::RunOffload { .. }
-                    | OperationKind::RunCheckpoint { .. }
-                    | OperationKind::RunSuspend { .. }
+                OperationKind::Pause
+                    | OperationKind::Resume
+                    | OperationKind::Offload { .. }
+                    | OperationKind::Checkpoint { .. }
+                    | OperationKind::Suspend { .. }
             ),
             "unsupported live VM control primitive"
         );
@@ -827,7 +834,7 @@ impl WaitCoordinator {
         let mut ownership = self.state.lock().await;
         let snapshot = matches!(
             operation,
-            OperationKind::RunCheckpoint { .. } | OperationKind::RunSuspend { .. }
+            OperationKind::Checkpoint { .. } | OperationKind::Suspend { .. }
         );
         {
             let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
@@ -845,15 +852,15 @@ impl WaitCoordinator {
         }
         let paused = matches!(
             operation,
-            OperationKind::RunPause | OperationKind::RunOffload { .. }
+            OperationKind::Pause | OperationKind::Offload { .. }
         );
-        let resumed = matches!(operation, OperationKind::RunResume);
+        let resumed = matches!(operation, OperationKind::Resume);
         if paused {
             ownership.manual_pause = true;
         }
         let result = self.control.execute(operation, ControlOrigin::Manual).await;
         // Confirmed running state cannot retain a failed manual-pause claim.
-        let running = self.control.state() == RunState::Running;
+        let running = self.control.state() == ExecutionState::Running;
         if result.is_ok() || running {
             if resumed || running {
                 ownership.manual_pause = false;

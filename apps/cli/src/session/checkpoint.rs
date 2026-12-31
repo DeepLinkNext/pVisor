@@ -1,7 +1,7 @@
 //! Session-scoped workspace and execution checkpoint management.
 use anyhow::Context;
 use clap::{Args, Subcommand, ValueEnum};
-use pvisor::RunRecord;
+use pvisor::ExecutionRecord;
 use pvisor::Session;
 use pvisor::checkpoint::{checkpoint_branch_refs, list_checkpoints, resolve_checkpoint};
 use pvisor::session_execution::{self};
@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 
 /// Resolve once before pinning the durable root or addressing the live owner.
 /// An image's staged bind is a file review target, not its execution state.
-pub(crate) fn resolve_source(selector: &Path, storage: &Path) -> anyhow::Result<RunRecord> {
+pub(crate) fn resolve_source(selector: &Path, storage: &Path) -> anyhow::Result<ExecutionRecord> {
     use pvisor::docker::{Container, Store};
 
-    if let Some(path) = super::stage_source::session_source(selector, storage)? {
-        return pvisor::resolve_run(Some(&path), storage);
+    if let Some(source) = super::stage_source::session_source(selector, storage)? {
+        return Ok(source.record);
     }
     let name = selector
         .to_str()
@@ -63,7 +63,7 @@ pub(crate) struct Selection {
     pub output_dir: PathBuf,
 }
 impl Selection {
-    fn resolve(&self, context: &ServiceContext<'_>) -> anyhow::Result<RunRecord> {
+    fn resolve(&self, context: &ServiceContext<'_>) -> anyhow::Result<ExecutionRecord> {
         super::selected(context, Some(&self.session), &self.output_dir)
     }
 }
@@ -153,7 +153,7 @@ impl ResumeArgs {
 
 async fn capture(
     context: &ServiceContext<'_>,
-    record: &RunRecord,
+    record: &ExecutionRecord,
     suspend: bool,
     ram_storage: SnapshotRamStorage,
     request_id: String,
@@ -179,7 +179,7 @@ async fn capture(
     };
     Ok(serde_json::from_value(
         endpoint.exchange_checked(
-            &record.run_id,
+            &record.session_id,
             record
                 .execution_id
                 .as_deref()
@@ -214,7 +214,7 @@ pub(crate) async fn suspend(context: &ServiceContext<'_>, args: SuspendArgs) -> 
     let checkpoint = response.checkpoint;
     emit(
         args.json,
-        serde_json::json!({"schema_version":1,"operation":"suspend","session_id":record.run_id,"state":"suspended","request_id":request_id,"checkpoint_id":checkpoint.snapshot_id,"kind":"execution","checkpoint":checkpoint}),
+        serde_json::json!({"schema_version":1,"operation":"suspend","session_id":record.session_id,"state":"suspended","request_id":request_id,"checkpoint_id":checkpoint.snapshot_id,"kind":"execution","checkpoint":checkpoint}),
     )
 }
 
@@ -323,7 +323,7 @@ impl CheckpointArgs {
             | CheckpointCommand::VerifyBase { selection, .. } => selection,
         }
     }
-    pub(crate) fn preflight(&self, record: &RunRecord) -> anyhow::Result<()> {
+    pub(crate) fn preflight(&self, record: &ExecutionRecord) -> anyhow::Result<()> {
         // Execution deletion has its own Session/Execution and retained-reference
         // fences below. This classification is not mutation authorization:
         // workspace fallback must still acquire stopped-Execution ownership.
@@ -378,10 +378,10 @@ impl CheckpointArgs {
 
 /// Check the Session configuration before admitting native execution checkpoints.
 /// Platform support alone does not guarantee that this Session can be restored.
-pub(crate) fn execution_blocker(record: &RunRecord) -> Option<String> {
+pub(crate) fn execution_blocker(record: &ExecutionRecord) -> Option<String> {
     pvisor::session_service::execution_blocker(record)
 }
-pub(crate) fn check_execution(record: &RunRecord) -> anyhow::Result<()> {
+pub(crate) fn check_execution(record: &ExecutionRecord) -> anyhow::Result<()> {
     pvisor::session_service::require_execution(record)
 }
 
@@ -416,7 +416,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
                 let checkpoint = response.checkpoint;
                 return emit(
                     json,
-                    serde_json::json!({"schema_version":1,"operation":"checkpoint.create","session_id":selected.run_id,"request_id":request_id,"checkpoint_id":checkpoint.snapshot_id,"kind":"execution","checkpoint":checkpoint}),
+                    serde_json::json!({"schema_version":1,"operation":"checkpoint.create","session_id":selected.session_id,"request_id":request_id,"checkpoint_id":checkpoint.snapshot_id,"kind":"execution","checkpoint":checkpoint}),
                 );
             }
             let (checkpoint, reused) =
@@ -428,7 +428,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
             emit(
                 json,
                 serde_json::json!({
-                    "schema_version": 1, "operation": "checkpoint.create", "session_id": selected.run_id,
+                    "schema_version": 1, "operation": "checkpoint.create", "session_id": selected.session_id,
                     "request_id": request_id, "checkpoint_id": checkpoint.checkpoint_id,
                     "kind": "workspace", "reused": reused, "checkpoint": checkpoint,
                 }),
@@ -456,7 +456,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
             emit(
                 json,
                 serde_json::json!({"schema_version":1,"operation":"checkpoint.list",
-                    "session_id":record.run_id,"kind_filter":kind,"execution_blocker":execution_blocker(&record),"checkpoints":checkpoints}),
+                    "session_id":record.session_id,"kind_filter":kind,"execution_blocker":execution_blocker(&record),"checkpoints":checkpoints}),
             )
         }
         CheckpointCommand::Show {
@@ -470,7 +470,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
             {
                 return emit(
                     json,
-                    serde_json::json!({"schema_version":1,"operation":"checkpoint.show","session_id":record.run_id,"kind":"execution","checkpoint":capture.checkpoint,"branch_references":capture.branches,"suspended_head":session.head()==Some(&id)}),
+                    serde_json::json!({"schema_version":1,"operation":"checkpoint.show","session_id":record.session_id,"kind":"execution","checkpoint":capture.checkpoint,"branch_references":capture.branches,"suspended_head":session.head()==Some(&id)}),
                 );
             }
             // Keep the source manifest alive while computing reference information.
@@ -480,7 +480,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
             emit(
                 json,
                 serde_json::json!({"schema_version":1,"operation":"checkpoint.show",
-                "session_id":record.run_id,"kind":"workspace","branch_references":refs,
+                "session_id":record.session_id,"kind":"workspace","branch_references":refs,
                 "checkpoint":checkpoint}),
             )
         }
@@ -495,7 +495,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
             )? {
                 return emit(
                     json,
-                    serde_json::json!({"schema_version":1,"operation":"checkpoint.delete","session_id":record.run_id,"kind":"execution","checkpoint_id":id,"deleted":true}),
+                    serde_json::json!({"schema_version":1,"operation":"checkpoint.delete","session_id":record.session_id,"kind":"execution","checkpoint_id":id,"deleted":true}),
                 );
             }
             // Native lookup releases its lease on a miss; reacquire and revalidate
@@ -507,7 +507,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
             emit(
                 json,
                 serde_json::json!({"schema_version":1,"operation":"checkpoint.delete",
-                "session_id":record.run_id,"checkpoint_id":id,"deleted":true}),
+                "session_id":record.session_id,"checkpoint_id":id,"deleted":true}),
             )
         }
         CheckpointCommand::Gc {
@@ -521,7 +521,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
             let session = template.map(|session| session.current()).transpose()?;
             if let Some(session) = &session {
                 session.validate_record_target(&record)?;
-                let current = RunRecord::read(session.active_stage())?;
+                let current = ExecutionRecord::read(session.active_stage())?;
                 check_selected_record(&record, &current)?;
                 context.check(&current)?;
             }
@@ -556,7 +556,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
             emit(
                 json,
                 serde_json::json!({"schema_version":1,"operation":"checkpoint.gc",
-                "session_id":record.run_id,"scope":scope,"kind_filter":kind,
+                "session_id":record.session_id,"scope":scope,"kind_filter":kind,
                 "root":record.stage_dir().join(pvisor::CHECKPOINTS_DIR),"removed_transactions":removed,
                 "execution_removed_transactions":execution_removed,"published_checkpoints_deleted":0}),
             )
@@ -571,14 +571,14 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
             let _lease = template.lock()?;
             let session = template.current()?;
             session.validate_record_target(&record)?;
-            context.check(&RunRecord::read(session.active_stage())?)?;
+            context.check(&ExecutionRecord::read(session.active_stage())?)?;
             let checkpoint = session.checkpoint(&id)?;
             let compatibility = pvisor::VmExecutor::checkpoint_compatibility(&session.config().vm)?;
             let object =
                 checkpoint_store(&session, &checkpoint.store)?.open(&id, &compatibility)?;
             emit(
                 json,
-                serde_json::json!({"operation":"checkpoint.verify","session_id":session.run_id(),"checkpoint_id":id,"verified":true,"manifest":object.manifest()}),
+                serde_json::json!({"operation":"checkpoint.verify","session_id":session.session_id(),"checkpoint_id":id,"verified":true,"manifest":object.manifest()}),
             )
         }
         CheckpointCommand::ImportBase {
@@ -595,7 +595,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
                 checkpoint_store(&session, &session.primary_store()?)?.import_base(&rootfs)?;
             emit(
                 json,
-                serde_json::json!({"operation":"checkpoint.import_base","session_id":session.run_id(),"base":base.reference(),"rootfs":base.root()}),
+                serde_json::json!({"operation":"checkpoint.import_base","session_id":session.session_id(),"base":base.reference(),"rootfs":base.root()}),
             )
         }
         CheckpointCommand::VerifyBase {
@@ -609,7 +609,7 @@ pub(crate) async fn run(context: &ServiceContext<'_>, args: CheckpointArgs) -> a
                 .open_base(&pvisor::environment_snapshot::BaseReference { id })?;
             emit(
                 json,
-                serde_json::json!({"operation":"checkpoint.verify_base","session_id":session.run_id(),"base":base.reference(),"verified":true}),
+                serde_json::json!({"operation":"checkpoint.verify_base","session_id":session.session_id(),"base":base.reference(),"verified":true}),
             )
         }
     }

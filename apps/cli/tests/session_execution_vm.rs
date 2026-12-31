@@ -93,7 +93,7 @@ fn wait_for<T>(mut action: impl FnMut() -> Option<T>) -> T {
 }
 fn native_stderr(stage: &Path) -> String {
     let result = (|| -> Option<String> {
-        let record = pvisor::RunRecord::read(stage).ok()?;
+        let record = pvisor::ExecutionRecord::read(stage).ok()?;
         let value: serde_json::Value =
             serde_json::from_slice(&fs::read(record.stage_dir().join("run-bundle.json")).ok()?)
                 .ok()?;
@@ -106,7 +106,7 @@ fn native_stderr(stage: &Path) -> String {
 }
 
 fn counter(stage: &Path) -> Option<u64> {
-    let record = pvisor::RunRecord::read(stage).ok()?;
+    let record = pvisor::ExecutionRecord::read(stage).ok()?;
     let upper = &record.overlay.as_ref()?.upper.upper_dir;
     fs::read_to_string(upper.join("counter"))
         .ok()?
@@ -332,7 +332,7 @@ int main(void) {
         counter(&stage)
     });
     assert!(first >= 1000);
-    let original = pvisor::RunRecord::read(&stage).unwrap();
+    let original = pvisor::ExecutionRecord::read(&stage).unwrap();
     let cp = json(invoke(
         &stage,
         &[
@@ -420,8 +420,8 @@ int main(void) {
         }
         counter(&child_stage)
     });
-    let child_record = pvisor::RunRecord::read(&child_stage).unwrap();
-    assert_ne!(child_record.run_id, original.run_id);
+    let child_record = pvisor::ExecutionRecord::read(&child_stage).unwrap();
+    assert_ne!(child_record.session_id, original.session_id);
     assert_eq!(child_record.lineage.as_ref().unwrap().checkpoint_id, id);
     assert_ne!(
         child_record.overlay.as_ref().unwrap().upper.upper_dir,
@@ -509,13 +509,13 @@ int main(void) {
         }
         counter(&stage).filter(|current| *current > frozen)
     });
-    let active = pvisor::RunRecord::read(&stage).unwrap();
+    let active = pvisor::ExecutionRecord::read(&stage).unwrap();
     assert!(
         source.child.try_wait().unwrap().is_none(),
         "{}",
         fs::read_to_string(&resume_log).unwrap()
     );
-    assert_eq!(active.run_id, original.run_id);
+    assert_eq!(active.session_id, original.session_id);
     assert_ne!(active.execution_id, original.execution_id);
     assert_ne!(active.stage_dir(), original.stage_dir());
     assert!(original.stage_dir().join("run-bundle.json").exists());

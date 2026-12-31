@@ -6,7 +6,7 @@ use crate::{
     metadata_index::{MetadataIndex, Reference},
     stage,
 };
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},

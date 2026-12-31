@@ -430,7 +430,7 @@ impl PvisorTask {
         {
             let mut tasks = self.inner.tasks.lock().expect("tasks mutex");
             let live = tasks.get_mut(&req.id).ok_or_else(|| not_found(&req.id))?;
-            if !live.vm_starts.owns(&start) || live.entry.status != TaskStatus::Running {
+            if !live.vm_starts.owns(&start) || live.entry.session.state != TaskStatus::Running {
                 return Err(rpc_error(
                     Code::FAILED_PRECONDITION,
                     "VM task changed during exec",
@@ -569,9 +569,10 @@ fn vm_exec_connect_and_start(
     {
         let tasks = inner.tasks.lock().expect("tasks mutex");
         anyhow::ensure!(
-            tasks.get(&plan.container_id).is_some_and(
-                |live| live.vm_starts.owns(start) && live.entry.status == TaskStatus::Running
-            ),
+            tasks
+                .get(&plan.container_id)
+                .is_some_and(|live| live.vm_starts.owns(start)
+                    && live.entry.session.state == TaskStatus::Running),
             "VM task changed before exec"
         );
     }
@@ -1312,7 +1313,7 @@ impl Task for PvisorTask {
                 }
                 (pid, req.exec_id.clone())
             } else {
-                if live.entry.status != TaskStatus::Created {
+                if live.entry.session.state != TaskStatus::Created {
                     return Err(rpc_error(Code::FAILED_PRECONDITION, "task already started"));
                 }
                 let internal = live
@@ -1380,10 +1381,10 @@ impl Task for PvisorTask {
                 }
                 let entry = &live.entry;
                 let mut response = StateResponse::new();
-                response.set_id(entry.id.clone());
+                response.set_id(entry.session.id.clone());
                 response.set_bundle(entry.bundle.to_string_lossy().to_string());
                 response.set_pid(entry.pid.unwrap_or(0));
-                response.set_status(status_to_api(entry.status));
+                response.set_status(status_to_api(entry.session.state));
                 response.set_stdin(entry.stdin.clone().unwrap_or_default());
                 response.set_stdout(entry.stdout.clone().unwrap_or_default());
                 response.set_stderr(entry.stderr.clone().unwrap_or_default());
@@ -1473,7 +1474,7 @@ impl Task for PvisorTask {
         let target = {
             let tasks = self.inner.tasks.lock().expect("tasks mutex");
             let live = tasks.get(&req.id).ok_or_else(|| not_found(&req.id))?;
-            if live.entry.status != TaskStatus::Running {
+            if live.entry.session.state != TaskStatus::Running {
                 return Err(rpc_error(
                     Code::FAILED_PRECONDITION,
                     format!("task {} is not running", req.id),
@@ -1609,7 +1610,7 @@ impl Task for PvisorTask {
             let tasks = self.inner.tasks.lock().expect("tasks mutex");
             let live = tasks.get(&req.id).ok_or_else(|| not_found(&req.id))?;
             if req.exec_id.is_empty() {
-                if live.entry.status == TaskStatus::Stopped {
+                if live.entry.session.state == TaskStatus::Stopped {
                     return Ok(Empty::new());
                 }
                 let internal = live.internal.as_ref().ok_or_else(|| {

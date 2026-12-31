@@ -206,7 +206,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(commands.count("mise run smoke"), 1)
         self.assertIn("mise run test-spec-fixtures", commands)
         self.assertIn("mise run test-doc", commands)
-        self.assertIn("mise run test -- pvisor-journal", commands)
+        self.assertIn("mise run test -- pvisor-core", commands)
         self.assertIn("mise run test-rust -- pvisor pvisor-vm", commands)
         self.assertTrue(
             any(cmd.startswith("mise run test-rust -- pvisor-cli -- -E") for cmd in commands)

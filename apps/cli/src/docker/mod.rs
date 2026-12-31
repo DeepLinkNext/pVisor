@@ -58,7 +58,7 @@ pub(super) enum DockerCommand {
         disable_help_flag = true,
         override_usage = "pvisor run [OPTIONS] TARGET [COMMAND [ARG...]]"
     )]
-    Run(Box<Run>),
+    Run(Box<ContainerArgs>),
     /// Manage containers.
     Container {
         #[command(subcommand)]
@@ -130,7 +130,7 @@ pub(super) enum ContainerCommand {
         disable_help_flag = true,
         override_usage = "pvisor container run [OPTIONS] TARGET [COMMAND [ARG...]]"
     )]
-    Run(Box<Run>),
+    Run(Box<ContainerArgs>),
     Exec(Exec),
     #[command(visible_alias = "list", visible_alias = "ps")]
     Ls(List),
@@ -226,7 +226,12 @@ impl DockerCommand {
 
 /// Run an image in a VM. Linux also supports @host and @root.
 #[derive(Debug, Args)]
-#[command(after_help = "Linux targets (use ps, inspect and wait by name or ID)
+#[command(
+    after_help = "Task options (top-level run only, put the selector first)
+  run --config FILE, run --spec FILE --result-file FILE, or run --session [TASK OPTIONS]
+  Use run --session --help for options. As with spawn, plain Host tasks write directly.
+
+Linux targets (use ps, inspect and wait by name or ID)
   @host runs a required command with staged writes on the host kernel.
   Use --name, -i, -t (existing terminal) and --network none (the only mode).
   No Agent network grants or Gateway capture.
@@ -238,8 +243,9 @@ impl DockerCommand {
   and cannot undo external effects. Use -v PATH:/:stage for custom storage.
   Review by name or ID. A non-root export with --path includes artifacts
   and a deletion manifest. System apply requires a root-owned stage and
-  effective root and is not an atomic upgrade.")]
-pub(super) struct Run {
+  effective root and is not an atomic upgrade."
+)]
+pub(super) struct ContainerArgs {
     #[command(flatten)]
     foreground: crate::session::args::ForegroundOptions,
     /// Run COMMAND in an offline image VM with the current project staged in DIR. Capture output for review.
@@ -337,7 +343,7 @@ pub(super) struct Run {
     invocation: Vec<String>,
 }
 
-impl Run {
+impl ContainerArgs {
     fn vm_resources(&self) -> VmShape {
         let defaults = VmShape::default();
         VmShape {
@@ -377,7 +383,7 @@ impl Run {
         Ok(())
     }
 
-    fn into_host_run(mut self) -> anyhow::Result<crate::session::args::RunArgs> {
+    fn into_host_run(mut self) -> anyhow::Result<crate::session::args::TaskArgs> {
         if !cfg!(target_os = "linux") {
             let hint = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
                 crate::doctor::MAC_WORKSPACE
@@ -411,7 +417,7 @@ impl Run {
             !self.tty || crate::terminal::unix::available(),
             "@host -t requires an interactive terminal"
         );
-        let run = crate::session::args::RunArgs::safe_host(
+        let run = crate::session::args::TaskArgs::safe_host(
             self.invocation.split_off(1),
             self.name,
             self.interactive || self.tty,
@@ -419,7 +425,7 @@ impl Run {
         Ok(self.foreground.apply(run))
     }
 
-    fn into_root_run(mut self) -> anyhow::Result<crate::session::args::RunArgs> {
+    fn into_root_run(mut self) -> anyhow::Result<crate::session::args::TaskArgs> {
         ensure!(
             cfg!(all(target_os = "linux", target_arch = "x86_64")),
             "@root requires Linux x86_64/KVM (no fallback); use pvisor run IMAGE COMMAND on other platforms"
@@ -462,7 +468,7 @@ impl Run {
         } else {
             self.invocation.split_off(1)
         };
-        let run = crate::session::args::RunArgs::host_root(
+        let run = crate::session::args::TaskArgs::host_root(
             pvisor::session_service::StageLaunch {
                 cwd,
                 interactive: self.interactive || shell,
@@ -987,7 +993,7 @@ mod tests {
             };
             let run = args.into_root_run().unwrap();
             let value = serde_json::to_value(run).unwrap();
-            let restored: crate::session::args::RunArgs =
+            let restored: crate::session::args::TaskArgs =
                 serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(restored).unwrap(), value);
             assert_eq!(value["stage_launch"]["interactive"], true);

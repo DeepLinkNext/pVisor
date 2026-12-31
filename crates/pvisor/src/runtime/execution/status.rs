@@ -1,8 +1,8 @@
 //! Query projections for live and offline status. Frontends only render these values.
-use super::{ExecutionSnapshot, RunRecordState};
-use crate::session_service::{StatusExecution, StatusResponse};
+use super::{ExecutionRecordState, ExecutionSnapshot};
+use crate::session_service::{StatusExecution, StatusResponse, StatusTask};
 use anyhow::ensure;
-use pvisor_core::RunState;
+use pvisor_core::ExecutionState;
 use serde::{Deserialize, Serialize};
 
 /// Effective execution phase for status queries. Liveness is reported separately;
@@ -30,8 +30,6 @@ pub enum StatusState {
     Failed,
     /// A validated completion reports cancellation.
     Cancelled,
-    /// A legacy durable record confirms explicit termination.
-    Terminated,
     /// No authoritative live or completed outcome is available.
     Unknown,
 }
@@ -49,48 +47,55 @@ impl StatusState {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
-            Self::Terminated => "terminated",
             Self::Unknown => "unknown",
         }
     }
-    pub(crate) fn recorded(state: RunRecordState) -> Self {
+    pub(crate) fn recorded(state: ExecutionRecordState) -> Self {
         match state {
-            RunRecordState::Running | RunRecordState::Unknown => Self::Unknown,
-            RunRecordState::Completed => Self::Completed,
-            RunRecordState::Failed => Self::Failed,
-            RunRecordState::Cancelled => Self::Cancelled,
-            RunRecordState::Terminated => Self::Terminated,
-            RunRecordState::Hibernated => Self::Hibernated,
+            ExecutionRecordState::Running | ExecutionRecordState::Unknown => Self::Unknown,
+            ExecutionRecordState::Completed => Self::Completed,
+            ExecutionRecordState::Failed => Self::Failed,
+            ExecutionRecordState::Cancelled => Self::Cancelled,
+            ExecutionRecordState::Hibernated => Self::Hibernated,
         }
     }
-    pub(crate) fn live(state: RunState) -> Self {
+    fn live(state: ExecutionState) -> Self {
         match state {
-            RunState::Created => Self::Created,
-            RunState::Starting => Self::Starting,
-            RunState::Running => Self::Running,
-            RunState::Checkpointing => Self::Checkpointing,
-            RunState::Suspended => Self::Paused,
-            RunState::Hibernated => Self::Hibernated,
-            RunState::Cancelling => Self::Cancelling,
-            RunState::Completed => Self::Completed,
-            RunState::Failed => Self::Failed,
-            RunState::Cancelled => Self::Cancelled,
+            ExecutionState::Created => Self::Created,
+            ExecutionState::Starting => Self::Starting,
+            ExecutionState::Running => Self::Running,
+            ExecutionState::Checkpointing => Self::Checkpointing,
+            ExecutionState::Suspended => Self::Paused,
+            ExecutionState::Hibernated => Self::Hibernated,
+            ExecutionState::Cancelling => Self::Cancelling,
+            ExecutionState::Completed => Self::Completed,
+            ExecutionState::Failed => Self::Failed,
+            ExecutionState::Cancelled => Self::Cancelled,
         }
     }
 }
-impl StatusResponse {
-    pub(crate) fn project_live(&mut self, snapshot: ExecutionSnapshot) -> anyhow::Result<()> {
+impl StatusTask {
+    pub(crate) fn observed_state(
+        &self,
+        status: &pvisor_core::ExecutionStatus,
+    ) -> anyhow::Result<StatusState> {
         ensure!(
-            snapshot.status.run_id.as_str() == self.record.run_id
-                && Some(snapshot.status.execution.execution_id.as_str())
-                    == self.record.execution_id.as_deref(),
+            status.session_id.as_str() == self.session_id
+                && Some(status.execution.execution_id.as_str()) == self.execution_id.as_deref(),
             "foreign or unavailable live status observation"
         );
-        self.state = if snapshot.status.state.is_terminal() {
-            StatusState::recorded(self.record.state)
+        // A terminal notification alone is not a completion receipt.
+        Ok(if status.state.is_terminal() {
+            StatusState::recorded(self.state)
         } else {
-            StatusState::live(snapshot.status.state)
-        };
+            StatusState::live(status.state)
+        })
+    }
+}
+
+impl StatusResponse {
+    pub(crate) fn project_live(&mut self, snapshot: ExecutionSnapshot) -> anyhow::Result<()> {
+        self.state = self.record.observed_state(&snapshot.status)?;
         self.live_execution = Some(StatusExecution::from(&snapshot.status));
         self.execution_progress = Some(snapshot.progress);
         Ok(())
@@ -101,17 +106,16 @@ impl StatusResponse {
 mod tests {
     use super::*;
     use crate::runtime::execution::{ControlOrigin, tests::execution};
-    use crate::session_service::StatusRun;
     use pvisor_core::operation::{OperationKind, Value, VmState};
     fn response() -> StatusResponse {
         StatusResponse {
             schema_version: 3,
             state: StatusState::Unknown,
-            record: StatusRun {
-                run_id: "execution-test".into(),
+            record: StatusTask {
+                session_id: "execution-test".into(),
                 execution_id: Some("execution-test".into()),
-                session_id: "session".into(),
-                state: RunRecordState::Running,
+                owner_session_id: "session".into(),
+                state: ExecutionRecordState::Running,
                 pid: 1,
                 agent: "test".into(),
                 command: vec!["true".into()],
@@ -138,14 +142,14 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn live_query_projects_pause_cancellation_and_cursor_from_one_snapshot() {
+    async fn live_query_projects_pause_cancellation_and_progress_from_one_snapshot() {
         let owner = execution();
         let mut response = response();
         response.project_live(owner.snapshot()).unwrap();
         assert_eq!(response.state, StatusState::Created); // Liveness alone is not Running.
         owner.ready().await;
         let id = owner
-            .enqueue(OperationKind::RunPause, ControlOrigin::Manual)
+            .enqueue(OperationKind::Pause, ControlOrigin::Manual)
             .await
             .unwrap();
         owner.mark_dispatched(&id).await.unwrap();
@@ -160,17 +164,17 @@ mod tests {
             .await
             .unwrap();
         let snapshot = owner.snapshot();
-        let position = snapshot.progress.applied.clone();
+        let progress = serde_json::to_value(&snapshot.progress).unwrap();
         response.project_live(snapshot).unwrap();
         assert_eq!(response.state, StatusState::Paused);
         assert_eq!(response.state.as_str(), "paused");
         assert_eq!(
             response.live_execution.as_ref().unwrap().state,
-            RunState::Suspended
+            ExecutionState::Suspended
         );
         assert_eq!(
-            response.execution_progress.as_ref().unwrap().applied,
-            position
+            serde_json::to_value(response.execution_progress.as_ref().unwrap()).unwrap(),
+            progress
         );
         assert_eq!(serde_json::to_value(&response).unwrap()["state"], "paused");
         owner.cancelling().await;
@@ -186,11 +190,11 @@ mod tests {
         foreign.status.execution.execution_id = "foreign".into();
         assert!(response.project_live(foreign).is_err());
         assert_eq!(before, serde_json::to_value(&response).unwrap());
-        owner.finish(RunState::Completed, None, 3).await;
-        response.record.state = RunRecordState::Unknown;
+        owner.finish(ExecutionState::Completed, None, 3).await;
+        response.record.state = ExecutionRecordState::Unknown;
         response.project_live(owner.snapshot()).unwrap();
         assert_eq!(response.state, StatusState::Unknown);
-        response.record.state = RunRecordState::Completed;
+        response.record.state = ExecutionRecordState::Completed;
         response.project_live(owner.snapshot()).unwrap();
         assert_eq!(response.state, StatusState::Completed);
     }

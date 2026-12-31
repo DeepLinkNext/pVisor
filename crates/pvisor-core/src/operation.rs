@@ -6,13 +6,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const OPERATION_VERSION: u16 = 1;
+pub const OPERATION_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Value {
-    Run {
-        state: crate::execution::RunState,
+    Execution {
+        state: crate::execution::ExecutionState,
         exit_code: Option<i32>,
     },
     Vm {
@@ -49,7 +49,8 @@ pub struct SnapshotCompatibility {
 pub struct ExecutionCheckpoint {
     pub snapshot_id: String,
     pub store: std::path::PathBuf,
-    pub source_run_id: String,
+    #[serde(rename = "source_run_id")]
+    pub source_session_id: String,
     pub source_execution_id: String,
     pub created_at_unix_ms: u64,
     pub ram_storage: SnapshotRamStorage,
@@ -68,8 +69,8 @@ impl ExecutionCheckpoint {
         ensure!(
             self.store.is_absolute()
                 && self.store.as_os_str().len() <= 4096
-                && !self.source_run_id.trim().is_empty()
-                && self.source_run_id.len() <= 256
+                && !self.source_session_id.trim().is_empty()
+                && self.source_session_id.len() <= 256
                 && !self.source_execution_id.trim().is_empty()
                 && self.source_execution_id.len() <= 256
                 && self.created_at_unix_ms > 0,
@@ -80,7 +81,7 @@ impl ExecutionCheckpoint {
 }
 
 /// Durable native termination evidence for a suspend operation. Stored in the
-/// terminal RunResult's value so completion/outbox recovery cannot lose the
+/// terminal ExecutionResult's value so completion/outbox recovery cannot lose the
 /// checkpoint when the separate control acknowledgement races VM exit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,9 +90,9 @@ pub struct ExecutionSuspension {
     pub checkpoint: ExecutionCheckpoint,
 }
 impl ExecutionSuspension {
-    pub fn from_result(result: &crate::RunResult) -> Result<Self> {
+    pub fn from_result(result: &crate::ExecutionResult) -> Result<Self> {
         ensure!(
-            result.state == crate::RunState::Hibernated
+            result.state == crate::ExecutionState::Hibernated
                 && result.exit_code.is_none()
                 && result.failure.is_none(),
             "hibernation requires native termination without a guest exit or failure"
@@ -106,9 +107,9 @@ impl ExecutionSuspension {
         ensure!(
             !receipt.request_id.trim().is_empty()
                 && receipt.request_id.len() <= 256
-                && receipt.checkpoint.source_run_id == result.run_id.as_str()
+                && receipt.checkpoint.source_session_id == result.session_id.as_str()
                 && receipt.checkpoint.source_execution_id == result.execution_id.as_str(),
-            "suspension receipt belongs to another Run/Execution or request"
+            "suspension receipt belongs to another Session/Execution or request"
         );
         Ok(receipt)
     }
@@ -171,7 +172,7 @@ impl Outcome {
             checkpoint.validate()?;
         }
         if let Self::Success {
-            value: Value::Run { state, .. },
+            value: Value::Execution { state, .. },
         } = self
         {
             ensure!(state.is_terminal(), "run result requires a terminal state");
@@ -264,26 +265,26 @@ pub struct OperationDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields, from = "OperationKindWire")]
 pub enum OperationKind {
-    #[serde(rename = "run.pause")]
-    RunPause,
-    #[serde(rename = "run.resume")]
-    RunResume,
-    #[serde(rename = "run.offload")]
-    RunOffload { file: Option<std::path::PathBuf> },
-    #[serde(rename = "run.checkpoint")]
-    RunCheckpoint {
+    #[serde(rename = "session.pause")]
+    Pause,
+    #[serde(rename = "session.resume")]
+    Resume,
+    #[serde(rename = "session.offload")]
+    Offload { file: Option<std::path::PathBuf> },
+    #[serde(rename = "session.checkpoint")]
+    Checkpoint {
         request_id: String,
         ram_storage: SnapshotRamStorage,
     },
-    #[serde(rename = "run.suspend")]
+    #[serde(rename = "session.suspend")]
     /// Seal and initiate frozen termination. Reaping is separately evidenced by
-    /// the terminal RunResult's Hibernated state and ExecutionSuspension value.
-    RunSuspend {
+    /// the terminal ExecutionResult's Hibernated state and ExecutionSuspension value.
+    Suspend {
         request_id: String,
         ram_storage: SnapshotRamStorage,
     },
-    #[serde(rename = "run.execute")]
-    RunExecute {
+    #[serde(rename = "session.execute")]
+    Execute {
         program: String,
         args: Vec<String>,
         cwd: Option<String>,
@@ -294,23 +295,23 @@ pub enum OperationKind {
 #[derive(Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 enum OperationKindWire {
-    #[serde(rename = "run.pause")]
+    #[serde(rename = "session.pause")]
     Pause {},
-    #[serde(rename = "run.resume")]
+    #[serde(rename = "session.resume")]
     Resume {},
-    #[serde(rename = "run.offload")]
+    #[serde(rename = "session.offload")]
     Offload { file: Option<std::path::PathBuf> },
-    #[serde(rename = "run.checkpoint")]
+    #[serde(rename = "session.checkpoint")]
     Checkpoint {
         request_id: String,
         ram_storage: SnapshotRamStorage,
     },
-    #[serde(rename = "run.suspend")]
+    #[serde(rename = "session.suspend")]
     Suspend {
         request_id: String,
         ram_storage: SnapshotRamStorage,
     },
-    #[serde(rename = "run.execute")]
+    #[serde(rename = "session.execute")]
     Execute {
         program: String,
         args: Vec<String>,
@@ -320,25 +321,25 @@ enum OperationKindWire {
 impl From<OperationKindWire> for OperationKind {
     fn from(wire: OperationKindWire) -> Self {
         match wire {
-            OperationKindWire::Pause {} => Self::RunPause,
-            OperationKindWire::Resume {} => Self::RunResume,
-            OperationKindWire::Offload { file } => Self::RunOffload { file },
+            OperationKindWire::Pause {} => Self::Pause,
+            OperationKindWire::Resume {} => Self::Resume,
+            OperationKindWire::Offload { file } => Self::Offload { file },
             OperationKindWire::Checkpoint {
                 request_id,
                 ram_storage,
-            } => Self::RunCheckpoint {
+            } => Self::Checkpoint {
                 request_id,
                 ram_storage,
             },
             OperationKindWire::Suspend {
                 request_id,
                 ram_storage,
-            } => Self::RunSuspend {
+            } => Self::Suspend {
                 request_id,
                 ram_storage,
             },
             OperationKindWire::Execute { program, args, cwd } => {
-                Self::RunExecute { program, args, cwd }
+                Self::Execute { program, args, cwd }
             }
         }
     }
@@ -347,26 +348,26 @@ impl From<OperationKindWire> for OperationKind {
 impl OperationKind {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::RunExecute { .. } => "run.execute",
-            Self::RunPause => "run.pause",
-            Self::RunResume => "run.resume",
-            Self::RunOffload { .. } => "run.offload",
-            Self::RunCheckpoint { .. } => "run.checkpoint",
-            Self::RunSuspend { .. } => "run.suspend",
+            Self::Execute { .. } => "session.execute",
+            Self::Pause => "session.pause",
+            Self::Resume => "session.resume",
+            Self::Offload { .. } => "session.offload",
+            Self::Checkpoint { .. } => "session.checkpoint",
+            Self::Suspend { .. } => "session.suspend",
         }
     }
     pub fn validate(&self) -> Result<()> {
         match self {
-            Self::RunCheckpoint { request_id, .. } | Self::RunSuspend { request_id, .. } => {
+            Self::Checkpoint { request_id, .. } | Self::Suspend { request_id, .. } => {
                 ensure!(
                     !request_id.trim().is_empty() && request_id.len() <= 256,
                     "checkpoint request id must contain 1..256 bytes"
                 );
             }
-            Self::RunExecute { program, .. } => {
+            Self::Execute { program, .. } => {
                 ensure!(!program.trim().is_empty(), "empty operation program")
             }
-            Self::RunOffload { file: Some(file) } => {
+            Self::Offload { file: Some(file) } => {
                 ensure!(
                     !file.as_os_str().is_empty()
                         && file.as_os_str().len() <= 4096
@@ -385,7 +386,8 @@ impl OperationKind {
 pub struct Operation {
     pub version: u16,
     pub context: Context,
-    pub run_id: String,
+    #[serde(rename = "run_id")]
+    pub session_id: String,
     pub kind: OperationKind,
     /// Selected placements, ordered inner-to-outer; these do not execute or grant authority.
     pub placements: Vec<Placement>,
@@ -398,7 +400,7 @@ impl Operation {
             self.version == OPERATION_VERSION,
             "unsupported Operation version"
         );
-        ensure!(!self.run_id.is_empty(), "empty Run identity");
+        ensure!(!self.session_id.is_empty(), "empty Session identity");
         self.kind.validate()?;
         self.context.validate()?;
         ensure!(self.placements.len() <= 32, "too many placements");
@@ -478,27 +480,27 @@ impl OperationObservation {
             ensure!(
                 matches!(
                     (&plan.kind, value),
-                    (OperationKind::RunExecute { .. }, Value::Run { .. })
+                    (OperationKind::Execute { .. }, Value::Execution { .. })
                         | (
-                            OperationKind::RunCheckpoint { .. } | OperationKind::RunSuspend { .. },
+                            OperationKind::Checkpoint { .. } | OperationKind::Suspend { .. },
                             Value::ExecutionCheckpoint { .. }
                         )
                         | (
-                            OperationKind::RunPause,
+                            OperationKind::Pause,
                             Value::Vm {
                                 state: VmState::Paused,
                                 ..
                             }
                         )
                         | (
-                            OperationKind::RunResume,
+                            OperationKind::Resume,
                             Value::Vm {
                                 state: VmState::Running,
                                 ..
                             }
                         )
                         | (
-                            OperationKind::RunOffload { .. },
+                            OperationKind::Offload { .. },
                             Value::Vm {
                                 state: VmState::Offloaded,
                                 ..
@@ -509,11 +511,11 @@ impl OperationObservation {
             );
             if let Value::ExecutionCheckpoint { checkpoint } = value {
                 ensure!(
-                    checkpoint.source_run_id == plan.run_id,
+                    checkpoint.source_session_id == plan.session_id,
                     "checkpoint belongs to another Run"
                 );
-                if let OperationKind::RunCheckpoint { ram_storage, .. }
-                | OperationKind::RunSuspend { ram_storage, .. } = &plan.kind
+                if let OperationKind::Checkpoint { ram_storage, .. }
+                | OperationKind::Suspend { ram_storage, .. } = &plan.kind
                 {
                     ensure!(
                         checkpoint.ram_storage == *ram_storage,

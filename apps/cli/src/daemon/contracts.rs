@@ -60,18 +60,8 @@ pub(crate) struct RuntimeSpec {
     pub protocol: Protocol,
 }
 
-/// Confirmed live runtime observation; errors are distinct from absence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum RuntimeState {
-    /// Live VM with confirmed readiness and resource enforcement.
-    Running,
-    /// Acknowledged pause of the same live VM; resources and TTL remain charged.
-    Paused,
-    /// Workload terminated; explicit confirmed deletion still releases its reservation.
-    Stopped,
-    /// Confirmed absence of the owned native instance, never unavailable control.
-    Missing,
-}
+// The registry stores sandbox intent separately from this live observation.
+pub(crate) use pvisor_core::host_protocol::HostSupervisorState as RuntimeState;
 
 /// Downcastable create failure. Unknown cleanup must retain admission/intent.
 #[derive(Debug)]

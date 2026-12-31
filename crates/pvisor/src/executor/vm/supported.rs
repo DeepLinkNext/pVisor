@@ -10,17 +10,17 @@ use crate::env::{
         READONLY_FLUSH_ENV, RUNNER_SPEC_ENV,
     },
 };
-use crate::executor::{ExecutionContext, ExecutorOutput, RunExecutor, SessionEnd as End};
+use crate::executor::{ExecutionContext, Executor, ExecutorOutput, SessionEnd as End};
 use crate::executor::{drain_output, join_capture, stdio};
 use anyhow::Context as _;
 use async_trait::async_trait;
+use pvisor_core::persistence::Persistence;
 use pvisor_core::{
-    CapabilityDimension, CapabilityEnforcementEvidence, CapabilityEnforcementPlan, ExecutorKind,
-    ExecutorObservations, ExecutorPlan, IsolationKind, ProcessOutput, ResourceLimits, RunFailure,
-    RunFailureKind, RunInvocation, RunState,
+    CapabilityDimension, CapabilityEnforcementEvidence, CapabilityEnforcementPlan,
+    ExecutionFailure, ExecutionFailureKind, ExecutionState, ExecutorKind, ExecutorObservations,
+    ExecutorPlan, Invocation, IsolationKind, ProcessOutput, ResourceLimits,
 };
 use pvisor_guest::api::GuestValidation;
-use pvisor_journal::api::{DurableFiles, Persistence};
 use pvisor_vm::api::RuntimeSupport;
 use pvisor_vm::api::{RamDedupControl, SnapshotControl, VmControl};
 use serde::{Deserialize, Serialize};
@@ -250,7 +250,8 @@ pub(super) struct RunnerSpec {
     #[serde(default)]
     cpu_group: Option<super::cpu_qos::GroupBinding>,
     #[serde(default)]
-    pub(super) run_id: String,
+    #[serde(rename = "run_id")]
+    pub(super) session_id: String,
     pub(super) setup_attestation: PathBuf,
     pub(super) root: OverlayDeviceSpec,
     pub(super) workspace: Option<OverlayDeviceSpec>,
@@ -484,7 +485,7 @@ fn collect_host_authority_paths(
             }
         }
     }
-    if let Some(endpoint) = env.get(crate::AGENTCTL_ENDPOINT_ENV) {
+    if let Some(endpoint) = env.get("PVISOR_AGENTCTL_ENDPOINT") {
         // Cooperative ExecutionContext sockets live directly in /tmp, not in a
         // dedicated authority directory. Hide only the endpoint, never its
         // arbitrary parent. Keep its guest path even if a restored socket is
@@ -1124,7 +1125,7 @@ fn configure_prepared_rootfs_flush_environment(
 const SUSPEND_EXIT_CODE: i32 = 123;
 
 #[async_trait]
-impl RunExecutor for VmExecutor {
+impl Executor for VmExecutor {
     fn continuation_settings(&self) -> Option<VmSettings> {
         Some(self.settings.clone())
     }
@@ -1161,7 +1162,7 @@ impl RunExecutor for VmExecutor {
     }
 
     async fn execute(&self, context: &ExecutionContext) -> ExecutorOutput {
-        crate::util::startup_mark_run("vm.prepare_begin", context.spec().run_id.as_str());
+        crate::util::startup_mark_session("vm.prepare_begin", context.spec().session_id.as_str());
         let root_gate = match self
             .root_gate
             .as_ref()
@@ -1218,7 +1219,7 @@ impl RunExecutor for VmExecutor {
             ));
         }
 
-        let RunInvocation::Process(invocation) = &mut spec.invocation;
+        let Invocation::Process(invocation) = &mut spec.invocation;
         let overlay_target = vm_inputs.overlay_target.clone();
         let root = self
             .settings
@@ -1310,7 +1311,7 @@ impl RunExecutor for VmExecutor {
                 return failed_to_start(format!("prepare host authority exclusions: {error:#}"));
             }
         };
-        strip_agentctl(&mut env);
+        remove_retired_secrets(&mut env);
 
         let temporary = match tempfile::Builder::new().prefix("pvisor-krun-").tempdir() {
             Ok(value) => value,
@@ -1461,7 +1462,7 @@ impl RunExecutor for VmExecutor {
             });
         }
         if let Some(options) = stage_stdio {
-            options.configure(&mut guest, &root);
+            configure_stage_stdio(options, &mut guest, &root);
         } else if env_unset.iter().any(|name| name == "HOME") {
             // An explicit process contract preserves an absent HOME even when
             // callers request environment removal without stage attachment.
@@ -1482,7 +1483,7 @@ impl RunExecutor for VmExecutor {
             .map(|requested| requested.min(self.settings.memory_mib))
             .unwrap_or(self.settings.memory_mib);
         let scratch = pvisor_guest::api::TemporaryFilesystem {
-            path: PathBuf::from(format!("/.pvisor-tmp-{}", spec.run_id)),
+            path: PathBuf::from(format!("/.pvisor-tmp-{}", spec.session_id)),
             size_bytes: (u64::from(memory_mib) * 1024 * 1024 / 4).min(64 * 1024 * 1024),
         };
         #[cfg(any(
@@ -1529,7 +1530,7 @@ impl RunExecutor for VmExecutor {
                 return failed_to_start(error.to_string());
             }
         };
-        crate::util::startup_mark_run("vm.ram_backing_begin", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.ram_backing_begin", spec.session_id.as_str());
         let ram_backing = match self.ram_backing() {
             Ok(backing) => backing,
             Err(error) => return failed_to_start(format!("create VM RAM backing: {error:#}")),
@@ -1550,8 +1551,8 @@ impl RunExecutor for VmExecutor {
                 return failed_to_start(format!("hide VM RAM backing: {error}"));
             }
         }
-        crate::util::startup_mark_run("vm.ram_backing_ready", spec.run_id.as_str());
-        crate::util::startup_mark_run("vm.checkpoint_binding_begin", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.ram_backing_ready", spec.session_id.as_str());
+        crate::util::startup_mark_session("vm.checkpoint_binding_begin", spec.session_id.as_str());
         let checkpoint = if cfg!(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
@@ -1567,14 +1568,14 @@ impl RunExecutor for VmExecutor {
                         return failed_to_start(format!("bind VM checkpoint store: {error:#}"));
                     }
                 };
-                let run_id = spec.run_id.to_string();
+                let session_id = spec.session_id.to_string();
                 let execution_id = context.execution_id().to_string();
                 let firmware = self.firmware_path.clone();
                 let filesystem_pool = self.settings.snapshot_filesystem_pool.clone();
                 tokio::task::spawn_blocking(move || {
                     super::checkpoint::binding(
                         store,
-                        run_id,
+                        session_id,
                         execution_id,
                         firmware.as_deref(),
                         filesystem_pool.as_deref(),
@@ -1614,7 +1615,7 @@ impl RunExecutor for VmExecutor {
                     .into(),
             );
         }
-        crate::util::startup_mark_run("vm.checkpoint_binding_ready", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.checkpoint_binding_ready", spec.session_id.as_str());
         if let Some(binding) = &checkpoint
             && let Err(error) = hide_backing(&mut root_overlay, workspace.as_mut(), &binding.store)
         {
@@ -1661,7 +1662,7 @@ impl RunExecutor for VmExecutor {
             cpu_qos: spec.runtime.cpu_qos,
             #[cfg(target_os = "linux")]
             cpu_group: cpu_group.as_ref().map(|group| group.binding()),
-            run_id: spec.run_id.to_string(),
+            session_id: spec.session_id.to_string(),
             setup_attestation: attestation.path().to_path_buf(),
             root: root_overlay,
             workspace,
@@ -1738,7 +1739,7 @@ impl RunExecutor for VmExecutor {
                 }
             };
         }
-        crate::util::startup_mark_run("vm.spec_write_begin", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.spec_write_begin", spec.session_id.as_str());
         // This private launch message is consumed only by the child spawned below.
         // It is not recovery metadata: complete the write, without disk sync.
         let runner_file = (|| -> anyhow::Result<_> {
@@ -1753,7 +1754,7 @@ impl RunExecutor for VmExecutor {
             Err(error) => return failed_to_start(error.to_string()),
         };
         let runner_path = runner_file.path();
-        crate::util::startup_mark_run("vm.spec_write_ready", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.spec_write_ready", spec.session_id.as_str());
         let mut ipc_span = crate::startup_profile::Span::start("vm.runner_ipc");
         let mut ipc_phase = crate::startup_profile::Span::start("vm.ipc.network_take");
         let mut vm_network = match context.take_vm_network() {
@@ -1974,7 +1975,7 @@ impl RunExecutor for VmExecutor {
         scrub_runner_loader_environment(&mut command);
         command_span.success(None);
         drop(command_span);
-        crate::util::startup_mark_run("vm.spawn_begin", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.spawn_begin", spec.session_id.as_str());
         let [out_log, err_log] = match crate::executor::logs::prepare(context) {
             Ok(logs) => logs,
             Err(error) => return failed_to_start(format!("prepare container logs: {error}")),
@@ -1987,13 +1988,37 @@ impl RunExecutor for VmExecutor {
             Ok(guard) => guard,
             Err(error) => return failed_to_start(format!("save VM stdio flags: {error}")),
         };
+        // A staged VM can configure an inherited output terminal even when
+        // guest stdin is closed. Use an fd the runner actually inherits.
+        let terminal = [
+            (invocation.stdin, libc::STDIN_FILENO),
+            (invocation.stdout, libc::STDOUT_FILENO),
+            (invocation.stderr, libc::STDERR_FILENO),
+        ]
+        .into_iter()
+        .find_map(|(mode, fd)| {
+            (mode == pvisor_core::StdioMode::Inherit
+                && (fd == libc::STDIN_FILENO || context.vm_inputs().stage_stdio.is_some())
+                && unsafe { libc::isatty(fd) } == 1)
+                .then_some(fd)
+        });
+        let _foreground =
+            match crate::executor::process::ForegroundProcessGroup::prepare(&mut command, terminal)
+            {
+                Ok(foreground) => foreground,
+                Err(error) => {
+                    return failed_to_start(format!(
+                        "failed to give terminal to VM runner: {error}"
+                    ));
+                }
+            };
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
                 return failed_to_start(error.to_string());
             }
         };
-        crate::util::startup_mark_run("vm.spawn_returned", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.spawn_returned", spec.session_id.as_str());
         drop(diagnostic_runner);
         drop(control_runner);
         let signal_host = signal_pair.map(|(host, _)| host);
@@ -2023,38 +2048,6 @@ impl RunExecutor for VmExecutor {
         }
 
         let process_group = child.id();
-        // VMM setup configures a terminal inherited on stdout/stderr even with
-        // closed stdin. Give its process group the terminal independently of
-        // guest input ownership; otherwise tcsetattr can stop it with SIGTTOU.
-        // This copy is only a handoff request: command stdin stays unchanged.
-        let mut terminal_invocation = invocation.clone();
-        if context.vm_inputs().stage_stdio.is_some()
-            && [
-                (invocation.stdout, libc::STDOUT_FILENO),
-                (invocation.stderr, libc::STDERR_FILENO),
-            ]
-            .into_iter()
-            .any(|(mode, fd)| {
-                mode == pvisor_core::StdioMode::Inherit && unsafe { libc::isatty(fd) } == 1
-            })
-        {
-            terminal_invocation.stdin = pvisor_core::StdioMode::Inherit;
-        }
-        let _foreground = match crate::executor::process::ForegroundProcessGroup::give_to(
-            &child,
-            &terminal_invocation,
-        ) {
-            Ok(foreground) => foreground,
-            Err(error) => {
-                crate::execution_context::lifecycle::terminate_process_tree(
-                    &mut child,
-                    process_group,
-                    spec.runtime.termination_grace_ms,
-                )
-                .await;
-                return failed_to_start(format!("failed to give terminal to VM runner: {error}"));
-            }
-        };
         let stdout_task = child.stdout.take().map(|stdout| {
             let limit = spec.runtime.max_output_bytes;
             tokio::spawn(drain_output(stdout, limit, None, out_log))
@@ -2086,16 +2079,12 @@ impl RunExecutor for VmExecutor {
             context
                 .vm_control
                 .idle
-                .attach(
-                    host,
-                    context.execution().cancellation(),
-                    context.events.clone(),
-                )
+                .attach(host, context.execution().cancellation())
                 .await;
         }
         context.execution().ready().await;
 
-        crate::util::startup_mark_run("vm.wait_begin", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.wait_begin", spec.session_id.as_str());
         #[cfg(target_os = "linux")]
         let mut final_cpu = None;
         #[cfg(not(target_os = "linux"))]
@@ -2161,7 +2150,7 @@ impl RunExecutor for VmExecutor {
         let end = context
             .wait_child(&mut child, spec.runtime.timeout_ms)
             .await;
-        crate::util::startup_mark_run("vm.wait_done", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.wait_done", spec.session_id.as_str());
         if matches!(end, End::Cancelled | End::Deadline) {
             #[cfg(target_os = "linux")]
             if let Some(observer) = &cpu_exit {
@@ -2181,7 +2170,7 @@ impl RunExecutor for VmExecutor {
         let suspension = context.vm_control.detach().await;
         let transport_stdout = join_capture(stdout_task).await;
         let transport_stderr = join_capture(stderr_task).await;
-        crate::util::startup_mark_run("vm.transport_drained", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.transport_drained", spec.session_id.as_str());
         let mut output = ProcessOutput::default();
         if let Some(captured) = transport_stdout {
             output.stdout = Some(captured.text);
@@ -2195,12 +2184,12 @@ impl RunExecutor for VmExecutor {
         // entering it. Without a normal runner exit we leave enforcement unknown.
         let runner_exited = matches!(&end, End::Exited(Ok(status)) if status.code().is_some_and(|code| code != 125));
         let (mut state, mut exit_code, mut failure) = match end {
-            End::Cancelled => (RunState::Cancelled, None, None),
+            End::Cancelled => (ExecutionState::Cancelled, None, None),
             End::Deadline => (
-                RunState::Failed,
+                ExecutionState::Failed,
                 None,
-                Some(RunFailure {
-                    kind: RunFailureKind::DeadlineExceeded,
+                Some(ExecutionFailure {
+                    kind: ExecutionFailureKind::DeadlineExceeded,
                     message: "libkrun guest exceeded the transport watchdog".into(),
                     retryable: false,
                 }),
@@ -2208,14 +2197,14 @@ impl RunExecutor for VmExecutor {
             End::Exited(Ok(status))
                 if status.code() == Some(SUSPEND_EXIT_CODE) && suspension.is_some() =>
             {
-                (RunState::Hibernated, None, None)
+                (ExecutionState::Hibernated, None, None)
             }
             End::Exited(Ok(status)) => guest_exit_outcome(status),
             End::Exited(Err(error)) => (
-                RunState::Failed,
+                ExecutionState::Failed,
                 None,
-                Some(RunFailure {
-                    kind: RunFailureKind::Infrastructure,
+                Some(ExecutionFailure {
+                    kind: ExecutionFailureKind::Infrastructure,
                     message: error.to_string(),
                     retryable: true,
                 }),
@@ -2246,19 +2235,22 @@ impl RunExecutor for VmExecutor {
         if runner_exited
             && runner.cpu_qos.is_some()
             && !receipt_valid
-            && matches!(state, RunState::Completed | RunState::Hibernated)
+            && matches!(
+                state,
+                ExecutionState::Completed | ExecutionState::Hibernated
+            )
         {
-            state = RunState::Failed;
+            state = ExecutionState::Failed;
             exit_code = None;
-            failure = Some(RunFailure {
-                kind: RunFailureKind::Infrastructure,
+            failure = Some(ExecutionFailure {
+                kind: ExecutionFailureKind::Infrastructure,
                 message: "native runner supplied no valid CPU QoS evidence".into(),
                 retryable: false,
             });
         }
         if runner_exited && receipt_valid {
             executor_observations.cpu_qos = qos;
-            executor_observations.origin = pvisor_core::event::Origin::Backend;
+            executor_observations.origin = pvisor_core::Origin::Backend;
             executor_observations.enforcement = CapabilityEnforcementEvidence::default()
                 .enforced(
                     CapabilityDimension::FilesystemRead,
@@ -2292,7 +2284,7 @@ impl RunExecutor for VmExecutor {
             tracing::warn!(%error, "failed to stop VM smoltcp backend");
             warnings.push(format!("failed to stop VM smoltcp backend: {error:#}"));
         }
-        crate::util::startup_mark_run("vm.output_ready", spec.run_id.as_str());
+        crate::util::startup_mark_session("vm.output_ready", spec.session_id.as_str());
         ExecutorOutput {
             executor_observations,
 
@@ -2301,7 +2293,7 @@ impl RunExecutor for VmExecutor {
             exit_code,
             failure,
             output,
-            value: if state == RunState::Hibernated {
+            value: if state == ExecutionState::Hibernated {
                 suspension.map(|receipt| {
                     serde_json::to_value(receipt).expect("validated suspension receipt")
                 })
@@ -2313,7 +2305,6 @@ impl RunExecutor for VmExecutor {
                 f64::from(runner.memory_mib) * 1024.0 * 1024.0,
             )]),
             artifacts: Vec::new(),
-            event_stream_ref: None,
             warnings,
         }
     }
@@ -2341,9 +2332,13 @@ fn apply_restore(
         "restore must use a new Execution identity"
     );
     anyhow::ensure!(
-        context.spec().run_id.as_str() == restore.checkpoint.source_run_id
-            || context.spec().parent_run_id.as_ref().map(|id| id.as_str())
-                == Some(restore.checkpoint.source_run_id.as_str()),
+        context.spec().session_id.as_str() == restore.checkpoint.source_session_id
+            || context
+                .spec()
+                .parent_session_id
+                .as_ref()
+                .map(|id| id.as_str())
+                == Some(restore.checkpoint.source_session_id.as_str()),
         "restore parent Run must match the captured source"
     );
     let mut expected_guest = runner.guest.clone();
@@ -2445,7 +2440,7 @@ fn capture_checkpoint(
     use pvisor_core::operation::{OperationKind, VmState};
     use std::io::Read;
     let operation = request.operation;
-    let suspend = matches!(operation, OperationKind::RunSuspend { .. });
+    let suspend = matches!(operation, OperationKind::Suspend { .. });
     if !suspend && handle.is_paused().ok() == Some(true) {
         return super::control::ControlReply {
             idle_epoch: None,
@@ -2466,8 +2461,8 @@ fn capture_checkpoint(
                     .into(),
             );
         }
-        let (OperationKind::RunCheckpoint { ram_storage, .. }
-        | OperationKind::RunSuspend { ram_storage, .. }) = operation
+        let (OperationKind::Checkpoint { ram_storage, .. }
+        | OperationKind::Suspend { ram_storage, .. }) = operation
         else {
             return Err("invalid snapshot operation".into());
         };
@@ -2481,7 +2476,10 @@ fn capture_checkpoint(
         let capture = |vm: &mut pvisor_vm::api::FrozenMachine<'_>| {
             // Entering this closure proves the device workers and CPUs are
             // frozen. Keep this boundary separate from native capture I/O.
-            crate::util::startup_mark_run("checkpoint.native_capture_begin", &binding.run_id);
+            crate::util::startup_mark_session(
+                "checkpoint.native_capture_begin",
+                &binding.session_id,
+            );
             let ready = super::checkpoint::native::capture(
                 spec,
                 vm,
@@ -2491,7 +2489,10 @@ fn capture_checkpoint(
                 &request.filesystem_reuse,
             )
             .map_err(|e| format!("{e:#}"))?;
-            crate::util::startup_mark_run("checkpoint.native_capture_ready", &binding.run_id);
+            crate::util::startup_mark_session(
+                "checkpoint.native_capture_ready",
+                &binding.session_id,
+            );
             write_control_reply(
                 control,
                 &super::control::ControlReply {
@@ -2522,14 +2523,14 @@ fn capture_checkpoint(
                 .unwrap_or_else(|_| std::process::exit(1));
             let commit: super::checkpoint::CommitReply =
                 serde_json::from_slice(&bytes).unwrap_or_else(|_| std::process::exit(1));
-            crate::util::startup_mark_run("checkpoint.commit_received", &binding.run_id);
+            crate::util::startup_mark_session("checkpoint.commit_received", &binding.session_id);
             match (commit.checkpoint, commit.error) {
                 (Some(checkpoint), None) => {
                     checkpoint
                         .validate()
                         .unwrap_or_else(|_| std::process::exit(1));
                     if checkpoint.store != binding.store
-                        || checkpoint.source_run_id != binding.run_id
+                        || checkpoint.source_session_id != binding.session_id
                         || checkpoint.source_execution_id != binding.execution_id
                         || checkpoint.ram_storage != ram_storage
                     {
@@ -2550,9 +2551,9 @@ fn capture_checkpoint(
                             },
                         )
                         .unwrap_or_else(|_| std::process::exit(1));
-                        crate::util::startup_mark_run(
+                        crate::util::startup_mark_session(
                             "checkpoint.suspend_ack_sent",
-                            &binding.run_id,
+                            &binding.session_id,
                         );
                         // Exit inside the frozen closure: no device/vCPU thaw
                         // and no guest instruction after the sealed point.
@@ -2564,7 +2565,7 @@ fn capture_checkpoint(
                 _ => std::process::exit(1),
             }
         };
-        crate::util::startup_mark_run("checkpoint.freeze_begin", &binding.run_id);
+        crate::util::startup_mark_session("checkpoint.freeze_begin", &binding.session_id);
         if suspend {
             handle.with_snapshot_frozen(std::time::Duration::from_secs(30), capture)
         } else {
@@ -2603,15 +2604,15 @@ fn capture_checkpoint(
 
 fn guest_exit_outcome(
     status: std::process::ExitStatus,
-) -> (RunState, Option<i32>, Option<RunFailure>) {
+) -> (ExecutionState, Option<i32>, Option<ExecutionFailure>) {
     if status.code().is_some() {
         return crate::executor::exit_outcome(status);
     }
     (
-        RunState::Failed,
+        ExecutionState::Failed,
         None,
-        Some(RunFailure {
-            kind: RunFailureKind::Infrastructure,
+        Some(ExecutionFailure {
+            kind: ExecutionFailureKind::Infrastructure,
             message: format!("libkrun runner exited with {status}"),
             retryable: false,
         }),
@@ -2642,7 +2643,7 @@ pub fn run_internal_if_requested() -> anyhow::Result<bool> {
     if let Some(path) = env::os(RUNNER_SPEC_ENV) {
         crate::util::startup_mark("runner.spec_read_begin");
         let spec: RunnerSpec = serde_json::from_slice(&std::fs::read(&path)?)?;
-        crate::util::startup_mark_run("runner.spec_read_ready", &spec.run_id);
+        crate::util::startup_mark_session("runner.spec_read_ready", &spec.session_id);
         run_runner(spec)?;
         return Ok(true);
     }
@@ -2826,7 +2827,7 @@ fn run_linked_krun(
         // SAFETY: isatty only queries this runner's standard descriptor.
         unsafe { libc::isatty(fd as libc::c_int) != 1 }
     }));
-    crate::util::startup_mark_run("runner.context_begin", &spec.run_id);
+    crate::util::startup_mark_session("runner.context_begin", &spec.session_id);
     let cold_pager = spec.ram_pager.requested();
     let boot = if spec.restore.is_some() {
         #[cfg(any(
@@ -2865,7 +2866,7 @@ fn run_linked_krun(
     } else {
         None
     };
-    crate::util::startup_mark_run("runner.context_ready", &spec.run_id);
+    crate::util::startup_mark_session("runner.context_ready", &spec.session_id);
     let late_lower = std::sync::Arc::new(std::sync::OnceLock::new());
     let root_mode = if spec.warm_root {
         // SAFETY: gated launches reserve this slot for the single root assignment.
@@ -2922,7 +2923,7 @@ fn run_linked_krun(
         spec.control_ready.clone(),
     )?;
 
-    crate::util::startup_mark_run("runner.devices_configured", &spec.run_id);
+    crate::util::startup_mark_session("runner.devices_configured", &spec.session_id);
     // Private parent/runner IPC: write visibility is sufficient. The parent
     // accepts the receipt only after a normal exit; it is not recovery metadata.
     #[cfg(target_os = "linux")]
@@ -2935,7 +2936,7 @@ fn run_linked_krun(
     )?;
     #[cfg(not(target_os = "linux"))]
     attestation.write_all(b"pvisor-vmm-installed-v1\n")?;
-    crate::util::startup_mark_run("runner.attestation_ready", &spec.run_id);
+    crate::util::startup_mark_session("runner.attestation_ready", &spec.session_id);
     let control = env::required_unicode(CONTROL_FD_ENV)
         .with_context(|| format!("missing {CONTROL_FD_ENV}"))?
         .parse::<RawFd>()?;
@@ -2947,9 +2948,9 @@ fn run_linked_krun(
         all(target_os = "macos", target_arch = "aarch64")
     ))]
     let pager = super::pager::prepare(&spec.ram_pager, spec.memory_mib)?;
-    crate::util::startup_mark_run("runner.krun_enter", &spec.run_id);
+    crate::util::startup_mark_session("runner.krun_enter", &spec.session_id);
     let started = vm.run( move |handle| {
-        crate::util::startup_mark_run("runner.vmm_built", &spec.run_id);
+        crate::util::startup_mark_session("runner.vmm_built", &spec.session_id);
         enable_vcpu_observation(&handle, spec.observe_vcpu_waits)?;
         if let Some(fd) = idle {
             super::idle::serve(fd.into(), handle.clone()).map_err(std::io::Error::other)?;
@@ -3056,13 +3057,13 @@ fn run_linked_krun(
                     }
                     let mut rejection_state = None;
                     let result = match serde_json::from_slice::<OperationKind>(&request) {
-                        Ok(OperationKind::RunPause) => {
+                        Ok(OperationKind::Pause) => {
                             handle.pause().map(|()| (VmState::Paused, None))
                         }
-                        Ok(OperationKind::RunResume) => {
+                        Ok(OperationKind::Resume) => {
                             handle.resume().map(|()| (VmState::Running, None))
                         }
-                        Ok(OperationKind::RunOffload { .. }) => {
+                        Ok(OperationKind::Offload { .. }) => {
                             if cold_pager || spec.private_ram {
                                 rejection_state = handle.is_paused().ok().map(|paused|
                                     if paused { VmState::Paused } else { VmState::Running });
@@ -3371,7 +3372,7 @@ fn assign_warm_root(
     launch.guest.argv = request.argv;
     launch.guest.env.clear();
     prepare_guest_environment(&mut launch.guest.env, &root, &request.env, &[], true);
-    strip_agentctl(&mut launch.guest.env);
+    remove_retired_secrets(&mut launch.guest.env);
     if request.env.contains_key("TMPDIR") {
         launch.guest.temporary_filesystem = None;
     } else if let Some(scratch) = &launch.guest.temporary_filesystem {
@@ -3397,22 +3398,23 @@ fn receive_warm_assignment(
 
 use crate::VmStageStdio as StageStdio;
 
-impl StageStdio {
-    fn configure(self, guest: &mut pvisor_guest::api::GuestConfig, root: &Path) {
-        guest.workload_signals =
-            cfg!(target_os = "linux") && root == Path::new("/") && !guest.control;
-        guest.process = Some(pvisor_guest::api::ProcessConfig {
-            attached: true,
-            new_session: true,
-            stdin: if self.interactive {
-                pvisor_guest::api::StdinMode::Pipe
-            } else {
-                pvisor_guest::api::StdinMode::Closed
-            },
-            tty: self.tty,
-            ..Default::default()
-        });
-    }
+fn configure_stage_stdio(
+    options: StageStdio,
+    guest: &mut pvisor_guest::api::GuestConfig,
+    root: &Path,
+) {
+    guest.workload_signals = cfg!(target_os = "linux") && root == Path::new("/") && !guest.control;
+    guest.process = Some(pvisor_guest::api::ProcessConfig {
+        attached: true,
+        new_session: true,
+        stdin: if options.interactive {
+            pvisor_guest::api::StdinMode::Pipe
+        } else {
+            pvisor_guest::api::StdinMode::Closed
+        },
+        tty: options.tty,
+        ..Default::default()
+    });
 }
 
 fn prepare_guest_environment(
@@ -3463,15 +3465,8 @@ fn validate_control_ready(ports: &BTreeMap<u32, PathBuf>, path: &Path) -> anyhow
     Ok(())
 }
 
-fn strip_agentctl(env: &mut BTreeMap<String, String>) {
-    for key in [
-        crate::AGENTCTL_ENDPOINT_ENV,
-        crate::AGENTCTL_TOKEN_ENV,
-        crate::AGENTCTL_TRANSPORT_ENV,
-        crate::AGENTCTL_VERSION_ENV,
-    ] {
-        env.remove(key);
-    }
+fn remove_retired_secrets(env: &mut BTreeMap<String, String>) {
+    env.retain(|key, _| !key.starts_with("PVISOR_AGENTCTL_"));
 }
 
 fn scratch_environment_allowed(explicit: &BTreeMap<String, String>, unset: &[String]) -> bool {
@@ -3538,11 +3533,11 @@ fn failed_to_start(message: String) -> ExecutorOutput {
     ExecutorOutput {
         executor_observations: Default::default(),
 
-        state: RunState::Failed,
+        state: ExecutionState::Failed,
 
         exit_code: None,
-        failure: Some(RunFailure {
-            kind: RunFailureKind::Spawn,
+        failure: Some(ExecutionFailure {
+            kind: ExecutionFailureKind::Spawn,
             message,
             retryable: false,
         }),
@@ -3550,7 +3545,6 @@ fn failed_to_start(message: String) -> ExecutorOutput {
         value: None,
         metrics: Default::default(),
         artifacts: Vec::new(),
-        event_stream_ref: None,
         warnings: Vec::new(),
     }
 }
@@ -3710,7 +3704,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_stdio_metadata_preserves_interactive_and_real_terminal_request() {
+    fn stage_stdio_preserves_interactive_and_real_terminal_request() {
         use super::*;
         for interactive in [false, true] {
             for tty in [None, Some([31u16, 97])] {
@@ -3719,7 +3713,7 @@ mod tests {
                 }))
                 .unwrap();
                 let mut guest = pvisor_guest::api::GuestConfig::default();
-                options.configure(&mut guest, Path::new("/"));
+                configure_stage_stdio(options, &mut guest, Path::new("/"));
                 assert_eq!(guest.workload_signals, cfg!(target_os = "linux"));
                 assert!(!guest.control && !guest.serial_control);
                 let process = guest.process.unwrap();
@@ -4057,7 +4051,7 @@ mod tests {
                 firmware: "firmware".into(),
                 profile: "pvisor-session-owned-overlay-v1".into(),
             },
-            run_id: "run".into(),
+            session_id: "run".into(),
             execution_id: "execution".into(),
         });
         assert!(prepared_rootfs_flush_command_setting(&executor, &runner, None).is_none());
@@ -4360,7 +4354,7 @@ mod tests {
                 firmware: "firmware".into(),
                 profile: "pvisor-session-owned-overlay-v1".into(),
             },
-            run_id: "run".into(),
+            session_id: "run".into(),
             execution_id: "execution".into(),
         });
         let encoded = serde_json::to_value(&spec).unwrap();
@@ -4401,7 +4395,7 @@ mod tests {
                 old_stage.display().to_string(),
             ),
             (
-                crate::AGENTCTL_ENDPOINT_ENV.into(),
+                "PVISOR_AGENTCTL_ENDPOINT".into(),
                 socket.display().to_string(),
             ),
         ]);
@@ -4442,7 +4436,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let sibling = tempfile::NamedTempFile::new_in("/tmp").unwrap();
         let env = BTreeMap::from([(
-            crate::AGENTCTL_ENDPOINT_ENV.into(),
+            "PVISOR_AGENTCTL_ENDPOINT".into(),
             socket.display().to_string(),
         )]);
         let make = |lower: PathBuf| OverlayDeviceSpec {
@@ -4667,12 +4661,12 @@ mod tests {
     fn vm_nonzero_exit_is_failed() {
         use std::os::unix::process::ExitStatusExt;
         let (state, code, failure) = guest_exit_outcome(std::process::ExitStatus::from_raw(1 << 8));
-        assert_eq!(state, RunState::Failed);
+        assert_eq!(state, ExecutionState::Failed);
         assert_eq!(code, Some(1));
-        assert_eq!(failure.unwrap().kind, RunFailureKind::ProcessExit);
+        assert_eq!(failure.unwrap().kind, ExecutionFailureKind::ProcessExit);
         assert_eq!(
             guest_exit_outcome(std::process::ExitStatus::from_raw(0)).0,
-            RunState::Completed
+            ExecutionState::Completed
         );
     }
 

@@ -1,5 +1,7 @@
 # pvisor-overlaynet
 
+`root_session_id` identifies the owning Session. `execution_id` selects the individual attempt for network observations.
+
 Implementation guards scan every Rust source recursively and exempt only the
 crate-root `api.rs` and `lib.rs`. Negative fixtures verify that nested files
 with those names and newly added adapters cannot add public inherent methods.

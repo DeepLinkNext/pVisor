@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use http_body_util::BodyExt;
 use pvisor_core::ControlController;
-use pvisor_core::{NetworkAccessRequest, NetworkTransport, RunId};
+use pvisor_core::{NetworkAccessRequest, NetworkTransport, SessionId};
 
 use crate::api::BandwidthRegistry;
 use crate::api::InterceptionMetrics;
@@ -396,7 +396,7 @@ where
         state.control_controller.as_ref(),
         &context.policy,
         NetworkAccessRequest {
-            run_id: context.run_id.clone().map(RunId),
+            session_id: context.root_session_id.clone().map(SessionId),
             execution_id: context.execution_id.clone().map(pvisor_core::ExecutionId),
             host: host.to_string(),
             port,
@@ -1149,7 +1149,7 @@ mod tests {
                     deny_rules: Vec::new(),
                     limits: Vec::new(),
                 })?,
-                run_id: Some("run-1".into()),
+                root_session_id: Some("run-1".into()),
                 execution_id: Some("execution-1".into()),
                 session_id: "session-1".into(),
                 sink: (),
@@ -1385,7 +1385,7 @@ mod tests {
                         deny_rules: if self.deny { vec![rule] } else { Vec::new() },
                         ..NetworkConfig::default()
                     })?,
-                    run_id: None,
+                    root_session_id: None,
                     execution_id: None,
                     session_id: "ipv6-literal-regression".into(),
                     sink: (),
@@ -1425,7 +1425,7 @@ mod tests {
             fn authorize(
                 &self,
                 request: pvisor_core::ControlRequest<'_>,
-            ) -> pvisor_core::ControlTransition {
+            ) -> pvisor_core::ControlDecision {
                 if let pvisor_core::ControlRequest::Network { request, .. } = &request {
                     // Fail before resolution if URI brackets leaked into the
                     // logical host. This also prevents accidental DNS in the repro.
@@ -1529,7 +1529,7 @@ mod tests {
                         }],
                         ..NetworkConfig::default()
                     })?,
-                    run_id: None,
+                    root_session_id: None,
                     execution_id: None,
                     session_id: "absolute-url-regression".into(),
                     sink: (),

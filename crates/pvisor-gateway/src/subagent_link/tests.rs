@@ -119,7 +119,11 @@ fn match_spawns_by_doc_target_when_subagents_registered_first() {
     let links = registry.match_spawns_to_agents(run_key, &hints);
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].subagent_id, "a583b6c00c3d06436");
-    assert_eq!(links[0].subagent_trajectory, "agent-a583b6c00c3d06436.md");
+    assert!(
+        match_::spawn_link_to_json(&links[0])
+            .get("subagent_trajectory")
+            .is_none()
+    );
 
     let main_route = CaptureRoute {
         root_session: Some(run_key.into()),
@@ -256,7 +260,7 @@ fn backfill_spawn_link_when_subagent_registers_after_assistant() {
 }
 
 #[test]
-fn enrich_links_main_request_to_subagent_trajectory() {
+fn enrich_links_main_request_by_subagent_id() {
     let mut registry = SubagentRegistry::default();
     let run_key = "run-1";
     let sub_route = CaptureRoute {
@@ -311,10 +315,7 @@ fn enrich_links_main_request_to_subagent_trajectory() {
     )
     .unwrap();
     assert_eq!(rec.payload["refs_subagent_ids"], json!(["abc1234"]));
-    assert_eq!(
-        rec.payload["subagent_trajectories"],
-        json!(["agent-abc1234.md"])
-    );
+    assert!(rec.payload.get("subagent_trajectories").is_none());
 }
 
 #[test]
@@ -354,5 +355,5 @@ fn enrich_subagent_record_has_self_trajectory() {
     .unwrap();
     assert_eq!(rec.subagent_id.as_deref(), Some("xyz"));
     assert_eq!(rec.parent_agent_id.as_deref(), Some("main01"));
-    assert_eq!(rec.payload["subagent_trajectory"], json!("agent-xyz.md"));
+    assert!(rec.payload.get("subagent_trajectory").is_none());
 }

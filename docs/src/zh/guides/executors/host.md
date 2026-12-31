@@ -21,7 +21,7 @@ pvisor run --network none @host /bin/sh
 | 平台 | 文件系统控制 | 网络边界 | 暂存挂载 |
 | --- | --- | --- | --- |
 | Linux | rootless launcher：user/mount/PID namespace、投影根目录、`chroot` 与内核协商的 Landlock | `--overlaynet-deny-all` 创建私有 network namespace | FUSE |
-| macOS | Seatbelt 写入限制 | `--overlaynet-deny-all` 用 Seatbelt 阻断非 loopback IP 和宿主 ambient Unix socket，保留 loopback 代理、AgentCtl 和 Run 私有 IPC | 不支持 |
+| macOS | Seatbelt 写入限制 | `--overlaynet-deny-all` 用 Seatbelt 阻断非 loopback IP 和宿主 ambient Unix socket，保留 loopback 代理和 Session 私有 IPC | 不支持 |
 
 暂存任务的执行环境：
 

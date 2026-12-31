@@ -11,6 +11,7 @@ import { Backend, execute, selection } from "../backend.mjs";
 import registerPi from "../pi.mjs";
 import { registerDsh } from "../dsh.mjs";
 import { callTool, tools } from "../tools.mjs";
+import { contract } from "./session-contract.mjs";
 
 async function fixture(t) {
   t.mock.method(os, "platform", () => "linux");
@@ -23,8 +24,8 @@ async function fixture(t) {
   await writeFile(binary, `#!${process.execPath}
 import { appendFileSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
-if (args.includes("--help")) {
-  console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json --reviewed ");
+if (args[0] === "--session-contract") {
+  console.log(JSON.stringify(${JSON.stringify(contract)}));
   process.exit(0);
 }
 if (args[0] === "status" && args.includes("--review")) {
@@ -34,7 +35,7 @@ if (args[0] === "status" && args.includes("--review")) {
       exit_code:code,finished_at_unix_ms:1,output:{stdout:"task stdout",stderr:"task stderr"}}}));
   process.exit(0);
 }
-if (args[0] === "spawn") {
+if (args[0] === "run" && args[1] === "--session") {
   const stage=args[args.indexOf("--stage")+1];
   mkdirSync(stage,{recursive:true});
   writeFileSync(stage+"/fixture-result.json",JSON.stringify({code:args.includes("fail")?7:0}));
@@ -72,7 +73,7 @@ test("run always selects safe Host staging, exact argv, deny-all and deadline", 
   assert.equal(call.cache, path.join(call.home, ".cache"));
   await assert.rejects(readFile(call.home), { code: "ENOENT" });
   assert.deepEqual(call.args, [
-    "spawn", "--no-agent-defaults", "--safe", "--executor", "host",
+    "run", "--session", "--no-agent-defaults", "--safe", "--executor", "host",
     "--overlaynet-deny-all", "--stdio", "capture", "--stage", result.stage,
     "--timeout", "17s", "--", ...argv,
   ]);
@@ -93,8 +94,8 @@ test("failure retains exact task identity and never retries or accepts", async (
   const calls = await f.calls();
   assert.deepEqual(calls[1].args, ["status", result.stage, "--json"]);
   assert.deepEqual(calls[2].args, ["review", result.stage, "--json"]);
-  assert.deepEqual(calls[3].args, ["status", result.stage, "--json"]);
-  assert.deepEqual(calls[4].args, ["apply", result.stage, "--json", "--dry-run", "--path=file with spaces", "--path=src"]);
+  assert.deepEqual(calls[3].args, ["apply", result.stage, "--json", "--dry-run", "--json-diff", "--path=file with spaces", "--path=src"]);
+  assert.equal(calls.length, 4);
 });
 
 test("reject config overrides, invalid argv, deadlines and selectors before execution", async (t) => {
@@ -179,6 +180,7 @@ function hostBackend(log) {
       log.push({ action, input });
       return action === "preview" ? { ...success, summary: "preview", approval_ready: true,
         stdout: JSON.stringify({ schema_version: 1, mode: "preview", plan: "native-plan", source: { stage: input.selector },
+          approval_id: "selection-v1:" + "a".repeat(64),
           scope: { target: "/project" }, selected: input.paths.map((path) => ({ path, kind: "modified" })),
           required: [], remaining: { in_scope: 0 } }) } : success;
     },

@@ -5,7 +5,7 @@ use axum::http::HeaderValue;
 use axum::http::header::HeaderName;
 use bytes::Bytes;
 use pvisor_gateway::session::storage::{
-    CaptureRoute, resolve_capture_route, trajectory_markdown_path, trajectory_run_dir,
+    CaptureRoute, resolve_capture_route, trajectory_session_dir,
 };
 
 pub const RUN_ROOT: &str = "run-20260524-test";
@@ -54,9 +54,5 @@ pub fn resolve_claude_route(
 }
 
 pub fn main_trajectory_dir(storage: &Path, route: &CaptureRoute) -> PathBuf {
-    trajectory_run_dir(storage, PROXY_AGENT, route)
-}
-
-pub fn subagent_markdown_path(storage: &Path, route: &CaptureRoute) -> PathBuf {
-    trajectory_markdown_path(storage, PROXY_AGENT, route)
+    trajectory_session_dir(storage, PROXY_AGENT, route)
 }

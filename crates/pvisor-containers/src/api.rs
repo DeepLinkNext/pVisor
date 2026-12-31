@@ -93,7 +93,7 @@ pub struct Container {
 /// Native workload request. Unsupported capabilities are
 /// excluded rather than silently ignored. Validation precedes image downloads.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Run {
+pub struct ContainerSpec {
     /// Built-in network, Bridge by default for new requests.
     #[serde(default)]
     pub network: Network,
@@ -164,7 +164,7 @@ pub trait Containers: Sized {
     /// Resolve image configuration and create one independent filesystem/owner.
     /// Reused names fail before creating a second instance. Background launch
     /// waits for readiness; foreground callers must then call wait.
-    fn run(&self, request: Run) -> anyhow::Result<Container>;
+    fn start_session(&self, request: ContainerSpec) -> anyhow::Result<Container>;
     /// Start a stopped, successfully prepared instance in the background,
     /// retaining its private ext4 writes and pinned launch configuration. A live
     /// Running instance is unchanged. Unknown/failed preparation and auto-remove
@@ -178,7 +178,7 @@ pub trait Containers: Sized {
     /// Attach to the original workload's output streams and return its
     /// exit code. Foreground auto-remove waits for this delivery, with a bounded
     /// abandoned-client grace. PTY output is combined on stdout. An input source
-    /// requires Run.interactive; None leaves existing guest stdin ownership alone.
+    /// requires ContainerSpec.interactive; None leaves existing guest stdin ownership alone.
     /// Completion cancels and joins the source worker, including on failure.
     /// Host console modes and initial PTY dimensions belong to the caller.
     fn wait(

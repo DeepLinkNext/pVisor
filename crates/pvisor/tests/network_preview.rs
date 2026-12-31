@@ -1,7 +1,7 @@
 use pvisor::{NetworkDriverConfig, OverlayNetMode, PVisor};
 use pvisor_core::{
     EnforcementPlanLevel, NetworkAccessRule, NetworkBandwidthLimit, NetworkCapability,
-    NetworkConfig, NetworkDefaultAction, NetworkMode, NetworkPolicyLayer, RunSpec,
+    NetworkConfig, NetworkDefaultAction, NetworkMode, NetworkPolicyLayer, SessionSpec,
 };
 use rstest::rstest;
 
@@ -11,15 +11,15 @@ fn proxy(config: NetworkConfig) -> PVisor {
         .build()
 }
 
-fn request(capability: NetworkCapability) -> RunSpec {
-    let mut spec = RunSpec::process("network-preview", "agent", "true");
+fn request(capability: NetworkCapability) -> SessionSpec {
+    let mut spec = SessionSpec::process("network-preview", "agent", "true");
     spec.capabilities.network = capability;
     spec
 }
 
 fn check_preview(
     runtime: &PVisor,
-    spec: RunSpec,
+    spec: SessionSpec,
     marker: &str,
     action: &str,
 ) -> pvisor::ImplantPlan {
@@ -161,6 +161,48 @@ fn structured_markers_preserve_rules_and_limits() {
         );
         assert!(!plan.env.contains_key("PVISOR_NETWORK_ALLOWLIST"));
     }
+}
+
+#[rstest]
+#[case::default_allow(NetworkDefaultAction::Allow, "allow")]
+#[case::default_deny(NetworkDefaultAction::Deny, "deny")]
+fn policy_is_not_reinterpreted_as_transport_defaults(
+    #[case] default_action: NetworkDefaultAction,
+    #[case] action: &str,
+    #[values(false, true)] limited: bool,
+) {
+    let runtime = PVisor::new();
+    let rule = NetworkAccessRule {
+        host: "api.example.com".into(),
+        ports: vec![443],
+        transports: vec![],
+        allow_private_ips: false,
+    };
+    let spec = request(NetworkCapability::Policy {
+        default_action,
+        allow: vec![rule.clone()],
+        deny: vec![],
+        limits: limited
+            .then_some(NetworkBandwidthLimit {
+                host: None,
+                port: None,
+                bytes_per_second: 100,
+            })
+            .into_iter()
+            .collect(),
+    });
+    let plan = runtime.plan_for(&spec);
+    assert_eq!(
+        plan.env["PVISOR_NETWORK_POLICY"],
+        format!("default-{action}")
+    );
+    let operation = runtime.resolve_operation(spec).unwrap();
+    let decision = |id| operation.rules.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(decision("net.default").action, action);
+    assert_eq!(
+        decision("net.allow.rule.0").target,
+        serde_json::to_string(&rule).unwrap()
+    );
 }
 
 #[cfg(feature = "gateway")]

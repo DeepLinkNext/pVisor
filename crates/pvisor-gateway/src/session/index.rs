@@ -1,6 +1,5 @@
 //! Session index on disk for `capture list` without replaying the full event log.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,49 +112,60 @@ pub struct SessionIndexHandle {
 }
 
 impl SessionIndexHandle {
-    pub fn rebuild_from_events(&self, records: &[pvisor_core::event::Record]) -> Result<()> {
+    pub(crate) fn clear_for_rebuild(&self) -> Result<()> {
         self.inner
             .write()
             .map_err(|_| anyhow::anyhow!("session index lock poisoned"))?
             .sessions
             .clear();
         self.mark_dirty();
+        Ok(())
+    }
+
+    pub fn rebuild_from_events(&self, records: &[pvisor_core::trace::Record]) -> Result<()> {
+        self.clear_for_rebuild()?;
         for record in records {
             self.observe_event(&record.event)?;
         }
         Ok(())
     }
-    pub fn observe_event(&self, event: &pvisor_core::event::Event) -> Result<()> {
+    pub fn observe_event(&self, event: &pvisor_core::trace::TraceEntry) -> Result<()> {
         if !crate::record::is_capture_event(event) {
             return Ok(());
         }
         let data = crate::record::capture_observation(event)?;
-        let text = |key: &str| data.content.get(key).and_then(|v| v.as_str()).unwrap_or("");
+        self.observe_content(event, &data.story, &data.content)
+    }
+
+    pub(crate) fn observe_content(
+        &self,
+        event: &pvisor_core::trace::TraceEntry,
+        story: &crate::engine::StoryContext,
+        content: &serde_json::Value,
+    ) -> Result<()> {
+        let text = |key: &str| content.get(key).and_then(|v| v.as_str()).unwrap_or("");
         let provider = ProviderKind::parse(text("provider"));
         if event.name() == "llm.request" {
             self.record_request(
-                &data.story.agent_id,
-                &data.story.route.session_id,
+                &story.agent_id,
+                &story.route.session_id,
                 provider,
                 text("protocol"),
                 text("model"),
             )?;
         } else if matches!(event.name(), "llm.response" | "llm.response.stream") {
-            let usage = data
-                .content
+            let usage = content
                 .get("usage")
-                .cloned()
-                .map(serde_json::from_value)
+                .map(TokenUsage::deserialize)
                 .transpose()?
                 .unwrap_or_default();
-            let cost = data
-                .content
+            let cost = content
                 .get("estimated_cost_usd")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
             self.record_response(
-                &data.story.agent_id,
-                &data.story.route.session_id,
+                &story.agent_id,
+                &story.route.session_id,
                 provider,
                 text("model"),
                 &usage,
@@ -163,7 +173,7 @@ impl SessionIndexHandle {
             )?;
         }
         if event.name() == "llm.call.cancelled" {
-            self.set_active(&data.story.agent_id, &data.story.route.session_id, false)?;
+            self.set_active(&story.agent_id, &story.route.session_id, false)?;
         }
         if let Some(time) =
             chrono::DateTime::from_timestamp_millis(event.observed_at_unix_ms as i64)
@@ -172,9 +182,11 @@ impl SessionIndexHandle {
                 .inner
                 .write()
                 .map_err(|_| anyhow::anyhow!("session index lock poisoned"))?;
-            if let Some(session) = guard.sessions.iter_mut().find(|s| {
-                s.agent_id == data.story.agent_id && s.session_id == data.story.route.session_id
-            }) {
+            if let Some(session) = guard
+                .sessions
+                .iter_mut()
+                .find(|s| s.agent_id == story.agent_id && s.session_id == story.route.session_id)
+            {
                 if session.request_count == 1 && event.name() == "llm.request" {
                     session.first_seen = time;
                 }
@@ -331,53 +343,6 @@ impl SessionIndexHandle {
             .map_err(|_| anyhow::anyhow!("session index lock poisoned"))?
             .clone())
     }
-}
-
-/// Scan session layout dirs and merge with index file.
-pub fn discover_sessions(storage: &Path) -> Result<Vec<SessionSummary>> {
-    let mut by_key: HashMap<(String, String), SessionSummary> = HashMap::new();
-    if let Ok(index) = SessionIndexStore::load(storage) {
-        for s in index.sessions {
-            by_key.insert((s.agent_id.clone(), s.session_id.clone()), s);
-        }
-    }
-    if storage.is_dir() {
-        for agent_entry in fs::read_dir(storage)? {
-            let agent_entry = agent_entry?;
-            if !agent_entry.file_type()?.is_dir() {
-                continue;
-            }
-            let name = agent_entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
-                continue;
-            }
-            for sess_entry in fs::read_dir(agent_entry.path())? {
-                let sess_entry = sess_entry?;
-                if !sess_entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let sid = sess_entry.file_name().to_string_lossy().to_string();
-                by_key
-                    .entry((name.clone(), sid.clone()))
-                    .or_insert_with(|| SessionSummary {
-                        agent_id: name.clone(),
-                        session_id: sid,
-                        provider: "unknown".into(),
-                        protocol: "unknown".into(),
-                        model: "unknown".into(),
-                        first_seen: Utc::now(),
-                        last_seen: Utc::now(),
-                        request_count: 0,
-                        usage: TokenUsage::default(),
-                        estimated_cost_usd: 0.0,
-                        active: false,
-                    });
-            }
-        }
-    }
-    let mut out: Vec<_> = by_key.into_values().collect();
-    out.sort_by_key(|b| std::cmp::Reverse(b.last_seen));
-    Ok(out)
 }
 
 #[cfg(test)]

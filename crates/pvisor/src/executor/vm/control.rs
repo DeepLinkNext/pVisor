@@ -529,11 +529,11 @@ impl VmControl {
         anyhow::ensure!(
             matches!(
                 operation,
-                OperationKind::RunPause
-                    | OperationKind::RunResume
-                    | OperationKind::RunOffload { .. }
-                    | OperationKind::RunCheckpoint { .. }
-                    | OperationKind::RunSuspend { .. }
+                OperationKind::Pause
+                    | OperationKind::Resume
+                    | OperationKind::Offload { .. }
+                    | OperationKind::Checkpoint { .. }
+                    | OperationKind::Suspend { .. }
             ),
             "unsupported live VM control primitive"
         );
@@ -541,9 +541,9 @@ impl VmControl {
             idle_epoch.is_none()
                 || matches!(
                     operation,
-                    OperationKind::RunPause
-                        | OperationKind::RunResume
-                        | OperationKind::RunOffload { file: None }
+                    OperationKind::Pause
+                        | OperationKind::Resume
+                        | OperationKind::Offload { file: None }
                 ),
             "idle permit only supports pause or current-backing offload"
         );
@@ -577,7 +577,7 @@ impl VmControl {
         let connection = guard.as_mut().ok_or_else(|| {
             anyhow::anyhow!("VM control unavailable: not a VM, not started, or stopped")
         })?;
-        if let OperationKind::RunOffload { file } = &operation {
+        if let OperationKind::Offload { file } = &operation {
             let backing = connection.backing.as_mut().context(
                 "CAPABILITY_UNSUPPORTED: whole-VM offload requires writable shared RAM backing",
             )?;
@@ -593,11 +593,11 @@ impl VmControl {
                 backing.select_path(path)?;
             }
         }
-        if let OperationKind::RunCheckpoint {
+        if let OperationKind::Checkpoint {
             request_id,
             ram_storage,
         }
-        | OperationKind::RunSuspend {
+        | OperationKind::Suspend {
             request_id,
             ram_storage,
         } = &operation
@@ -614,7 +614,7 @@ impl VmControl {
             .await??
             {
                 anyhow::ensure!(
-                    !matches!(operation, OperationKind::RunSuspend { .. }),
+                    !matches!(operation, OperationKind::Suspend { .. }),
                     "suspend cannot reuse a previously sealed capture; await terminal completion"
                 );
                 return Ok(ControlReply {
@@ -629,7 +629,7 @@ impl VmControl {
         }
         let capture_directory = if matches!(
             operation,
-            OperationKind::RunCheckpoint { .. } | OperationKind::RunSuspend { .. }
+            OperationKind::Checkpoint { .. } | OperationKind::Suspend { .. }
         ) {
             let binding = connection
                 .checkpoint
@@ -646,10 +646,10 @@ impl VmControl {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let incremental_base = if matches!(
             operation,
-            OperationKind::RunCheckpoint {
+            OperationKind::Checkpoint {
                 ram_storage: pvisor_core::operation::SnapshotRamStorage::Compressed,
                 ..
-            } | OperationKind::RunSuspend {
+            } | OperationKind::Suspend {
                 ram_storage: pvisor_core::operation::SnapshotRamStorage::Compressed,
                 ..
             }
@@ -704,13 +704,13 @@ impl VmControl {
         } else {
             if let Some(epoch) = idle_epoch {
                 match operation {
-                    OperationKind::RunResume => serde_json::to_vec(&super::idle::IdleResume {
+                    OperationKind::Resume => serde_json::to_vec(&super::idle::IdleResume {
                         idle_resume_epoch: epoch,
                     })?,
-                    OperationKind::RunPause => serde_json::to_vec(&super::idle::IdlePause {
+                    OperationKind::Pause => serde_json::to_vec(&super::idle::IdlePause {
                         idle_pause_epoch: epoch,
                     })?,
-                    OperationKind::RunOffload { file: None } => {
+                    OperationKind::Offload { file: None } => {
                         serde_json::to_vec(&super::idle::IdleOffload {
                             idle_offload_epoch: epoch,
                         })?
@@ -726,9 +726,9 @@ impl VmControl {
         anyhow::ensure!(request.len() <= MAX_FRAME, "VM control request too large");
         let budget = if matches!(
             operation,
-            OperationKind::RunOffload { .. }
-                | OperationKind::RunCheckpoint { .. }
-                | OperationKind::RunSuspend { .. }
+            OperationKind::Offload { .. }
+                | OperationKind::Checkpoint { .. }
+                | OperationKind::Suspend { .. }
         ) {
             300
         } else {
@@ -738,14 +738,14 @@ impl VmControl {
             .checkpoint
             .as_ref()
             .filter(|_| capture_directory.is_some())
-            .map(|binding| binding.run_id.clone());
+            .map(|binding| binding.session_id.clone());
         let result = tokio::time::timeout(Duration::from_secs(budget), async {
             // Any attempted write may have delivered a prefix or the full request.
             sent.store(true, Ordering::Release);
             connection.stream.write_u32(request.len() as u32).await?;
             connection.stream.write_all(&request).await?;
-            if let Some(run_id) = &checkpoint_run_id {
-                crate::util::startup_mark_run("checkpoint.request_sent", run_id);
+            if let Some(session_id) = &checkpoint_run_id {
+                crate::util::startup_mark_session("checkpoint.request_sent", session_id);
             }
             let mut reply = read_reply(&mut connection.stream).await?;
             let mut committed = None;
@@ -757,8 +757,8 @@ impl VmControl {
                         && reply.checkpoint.is_none(),
                     "invalid frozen capture acknowledgement"
                 );
-                let (OperationKind::RunCheckpoint { ram_storage, .. }
-                | OperationKind::RunSuspend { ram_storage, .. }) = operation
+                let (OperationKind::Checkpoint { ram_storage, .. }
+                | OperationKind::Suspend { ram_storage, .. }) = operation
                 else {
                     anyhow::bail!("unexpected native capture")
                 };
@@ -773,20 +773,20 @@ impl VmControl {
                     .to_owned();
                 anyhow::ensure!(
                     ready.directory == directory
-                        && ready.run_id == binding.run_id
+                        && ready.session_id == binding.session_id
                         && ready.execution_id == binding.execution_id
                         && ready.created_at_unix_ms > 0,
                     "native capture readiness binding mismatch"
                 );
-                let (OperationKind::RunCheckpoint { ref request_id, .. }
-                | OperationKind::RunSuspend { ref request_id, .. }) = operation
+                let (OperationKind::Checkpoint { ref request_id, .. }
+                | OperationKind::Suspend { ref request_id, .. }) = operation
                 else {
                     unreachable!()
                 };
                 let request_id = request_id.clone();
-                let run_id = binding.run_id.clone();
+                let session_id = binding.session_id.clone();
                 // Include blocking-pool queue time as well as publication work.
-                crate::util::startup_mark_run("checkpoint.host_publication_begin", &run_id);
+                crate::util::startup_mark_session("checkpoint.host_publication_begin", &session_id);
                 let published = tokio::task::spawn_blocking(
                     move || -> anyhow::Result<anyhow::Result<SealedCapture>> {
                         let _private_pin = private_pin;
@@ -822,7 +822,7 @@ impl VmControl {
                     },
                 )
                 .await??;
-                crate::util::startup_mark_run("checkpoint.host_publication_done", &run_id);
+                crate::util::startup_mark_session("checkpoint.host_publication_done", &session_id);
                 if let Ok(sealed) = &published {
                     connection.filesystem_lowers = sealed.lowers.clone();
                     connection.private_files = sealed.private_files.clone();
@@ -842,12 +842,12 @@ impl VmControl {
                     bytes.len() <= MAX_FRAME,
                     "checkpoint commit response too large"
                 );
-                crate::util::startup_mark_run("checkpoint.commit_begin", &run_id);
+                crate::util::startup_mark_session("checkpoint.commit_begin", &session_id);
                 connection.stream.write_u32(bytes.len() as u32).await?;
                 connection.stream.write_all(&bytes).await?;
-                crate::util::startup_mark_run("checkpoint.commit_sent", &run_id);
+                crate::util::startup_mark_session("checkpoint.commit_sent", &session_id);
                 reply = read_reply(&mut connection.stream).await?;
-                crate::util::startup_mark_run("checkpoint.ack_received", &run_id);
+                crate::util::startup_mark_session("checkpoint.ack_received", &session_id);
                 committed = commit.checkpoint;
                 anyhow::ensure!(
                     reply.capture.is_none(),
@@ -874,7 +874,7 @@ impl VmControl {
                 "VMM rejected control: {}",
                 reply.error.as_deref().unwrap_or_default()
             );
-            if matches!(operation, OperationKind::RunResume) && idle_epoch.is_some() {
+            if matches!(operation, OperationKind::Resume) && idle_epoch.is_some() {
                 anyhow::ensure!(
                     reply.idle_epoch == idle_epoch.and_then(|e| e.checked_add(1)),
                     "missing or mismatched resume-rearm epoch acknowledgement"
@@ -886,16 +886,16 @@ impl VmControl {
                 );
             }
             let expected = match operation {
-                OperationKind::RunPause => VmState::Paused,
-                OperationKind::RunResume => VmState::Running,
-                OperationKind::RunOffload { .. } => VmState::Offloaded,
-                OperationKind::RunCheckpoint { .. } => VmState::Running,
-                OperationKind::RunSuspend { .. } => VmState::Paused,
+                OperationKind::Pause => VmState::Paused,
+                OperationKind::Resume => VmState::Running,
+                OperationKind::Offload { .. } => VmState::Offloaded,
+                OperationKind::Checkpoint { .. } => VmState::Running,
+                OperationKind::Suspend { .. } => VmState::Paused,
                 _ => anyhow::bail!("not a VM control primitive"),
             };
             let idle_denied = match operation {
-                OperationKind::RunPause => reply.state == Some(VmState::Running),
-                OperationKind::RunOffload { file: None } => reply.state == Some(VmState::Paused),
+                OperationKind::Pause => reply.state == Some(VmState::Running),
+                OperationKind::Offload { file: None } => reply.state == Some(VmState::Paused),
                 _ => false,
             };
             if idle_epoch.is_some()
@@ -923,8 +923,8 @@ impl VmControl {
             } else {
                 None
             };
-            let value = if let OperationKind::RunCheckpoint { ram_storage, .. }
-            | OperationKind::RunSuspend { ram_storage, .. } = &operation
+            let value = if let OperationKind::Checkpoint { ram_storage, .. }
+            | OperationKind::Suspend { ram_storage, .. } = &operation
             {
                 anyhow::ensure!(
                     reply.memory.is_none()
@@ -936,7 +936,7 @@ impl VmControl {
                 let binding = connection.checkpoint.as_ref().unwrap();
                 anyhow::ensure!(
                     checkpoint.store == binding.store
-                        && checkpoint.source_run_id == binding.run_id
+                        && checkpoint.source_session_id == binding.session_id
                         && checkpoint.source_execution_id == binding.execution_id
                         && checkpoint.ram_storage == *ram_storage,
                     "checkpoint authority mismatch"
@@ -961,7 +961,7 @@ impl VmControl {
                 // any failure or timeout here must take the fail-stop path below.
                 backing.finish_offload().await?;
             }
-            if let OperationKind::RunSuspend { request_id, .. } = &operation {
+            if let OperationKind::Suspend { request_id, .. } = &operation {
                 connection.suspension = Some(pvisor_core::operation::ExecutionSuspension {
                     request_id: request_id.clone(),
                     checkpoint: reply.checkpoint.clone().unwrap(),
@@ -1111,7 +1111,7 @@ mod tests {
         for file in [None, Some(path.clone())] {
             let error = tokio::time::timeout(
                 Duration::from_secs(2),
-                control.command(OperationKind::RunOffload { file }),
+                control.command(OperationKind::Offload { file }),
             )
             .await
             .unwrap()
@@ -1132,13 +1132,11 @@ mod tests {
 
     #[tokio::test]
     async fn confirmed_control_survives_completion_sink_failure_and_dropped_waiter() {
-        use crate::runtime::event::{EventSink, RunEventPublisher};
-        use pvisor_core::event::{Event, Fact, Receipt};
+        use crate::runtime::execution::{TestGate, TestPhases};
         use pvisor_core::{
-            ExecutionId, ExecutionInfo, ExecutorKind, ExecutorPlan, IsolationKind, RunId, RunState,
-            RunStatus,
+            ExecutionId, ExecutionInfo, ExecutionState, ExecutionStatus, ExecutorKind,
+            ExecutorPlan, IsolationKind, SessionId,
         };
-        use pvisor_journal::api::{Journal, JournalStore};
         use std::sync::atomic::{AtomicBool, Ordering};
 
         struct CompletionGate {
@@ -1146,30 +1144,30 @@ mod tests {
             entered: tokio::sync::Notify,
             release: tokio::sync::Notify,
             first: AtomicBool,
-            journal: Journal,
+            phases: TestPhases,
         }
 
         #[async_trait::async_trait]
-        impl EventSink for CompletionGate {
-            async fn append(&self, event: &Event) -> anyhow::Result<Receipt> {
-                let gated = matches!(&event.data, Fact::Observation { name, .. } if name == "vm.control_completed")
-                    && self.first.swap(false, Ordering::SeqCst);
+        impl TestGate for CompletionGate {
+            async fn reach(&self, phase: &str) -> anyhow::Result<()> {
+                let gated =
+                    phase == "vm.control_completed" && self.first.swap(false, Ordering::SeqCst);
                 if gated {
                     self.entered.notify_one();
                     self.release.notified().await;
                     if self.fault == "reject" {
-                        return Err(pvisor_journal::api::AppendError::Rejected(
-                            "injected control-completion rejection".into(),
-                        )
-                        .into());
+                        anyhow::bail!(
+                            "VM control completed but observation failed before acknowledgement"
+                        );
                     }
                 }
-                let mut receipt = self.journal.append_async(event.clone()).await?;
+                self.phases.reach(phase).await?;
                 if gated && self.fault == "receipt" {
-                    // The event exists, but its returned acknowledgement is invalid.
-                    receipt.event = "wrong-event".into();
+                    anyhow::bail!(
+                        "VM control completed but observation failed after acknowledgement"
+                    );
                 }
-                Ok(receipt)
+                Ok(())
             }
         }
 
@@ -1190,11 +1188,11 @@ mod tests {
                     entered: tokio::sync::Notify::new(),
                     release: tokio::sync::Notify::new(),
                     first: AtomicBool::new(true),
-                    journal: Journal::memory(),
+                    phases: TestPhases::default(),
                 });
-                let status = RunStatus {
-                    run_id: RunId::from("completion-boundary"),
-                    state: RunState::Running,
+                let status = ExecutionStatus {
+                    session_id: SessionId::from("completion-boundary"),
+                    state: ExecutionState::Running,
                     execution: ExecutionInfo {
                         execution_id: ExecutionId::from("completion-boundary"),
                         number: 1,
@@ -1212,31 +1210,24 @@ mod tests {
                     updated_at_unix_ms: 1,
                     message: None,
                 };
-                let events = RunEventPublisher::new(
-                    status.run_id.clone(),
-                    status.execution.execution_id.clone(),
-                    "completion-boundary",
-                    gate.clone(),
-                    tokio::sync::broadcast::channel(16).0,
-                );
                 let execution = crate::runtime::execution::Execution::new(
                     status,
                     control.clone(),
                     crate::PVisor::new()
-                        .resolve_operation(pvisor_core::RunSpec::process(
+                        .resolve_operation(pvisor_core::SessionSpec::process(
                             "completion-boundary",
                             "test",
                             "/bin/true",
                         ))
                         .unwrap(),
-                    events,
+                    Some(gate.clone()),
                     cancellation.clone(),
                 )
                 .unwrap();
                 let peer = tokio::spawn(async move {
                     for (operation, state) in [
-                        (OperationKind::RunPause, VmState::Paused),
-                        (OperationKind::RunResume, VmState::Running),
+                        (OperationKind::Pause, VmState::Paused),
+                        (OperationKind::Resume, VmState::Running),
                     ] {
                         // An automatic replay of pause fails this exact sequence.
                         assert_eq!(read_request(&mut runner).await, operation);
@@ -1258,13 +1249,12 @@ mod tests {
                 let waiting = tokio::spawn(async move { caller.pause().await });
                 gate.entered.notified().await;
                 let confirmed = execution.snapshot();
-                assert_eq!(confirmed.status.state, RunState::Suspended, "{fault}");
+                assert_eq!(confirmed.status.state, ExecutionState::Suspended, "{fault}");
                 assert_eq!(confirmed.progress.queued, 0);
                 assert_eq!(confirmed.progress.in_flight, 0);
                 assert!(!confirmed.progress.outcome_unknown);
-                assert!(!confirmed.progress.history_gap);
                 assert!(confirmed.status.execution.finished_at_unix_ms.is_none());
-                assert_eq!(gate.journal.records().unwrap().len(), 1);
+                assert_eq!(gate.phases.phases().len(), 1);
                 if fault == "drop" {
                     waiting.abort();
                     assert!(waiting.await.unwrap_err().is_cancelled());
@@ -1278,12 +1268,14 @@ mod tests {
                         "{fault}: {error:#}"
                     );
                     let after = execution.snapshot();
-                    assert_eq!(after.progress.applied, confirmed.progress.applied);
-                    assert_eq!(after.status.state, RunState::Suspended);
-                    assert!(!after.progress.history_gap);
+                    assert_eq!(
+                        serde_json::to_value(&after.progress).unwrap(),
+                        serde_json::to_value(&confirmed.progress).unwrap()
+                    );
+                    assert_eq!(after.status.state, ExecutionState::Suspended);
                     assert!(!after.progress.outcome_unknown);
                     assert_eq!(
-                        gate.journal.records().unwrap().len(),
+                        gate.phases.phases().len(),
                         if fault == "reject" { 1 } else { 2 }
                     );
                 }
@@ -1293,21 +1285,13 @@ mod tests {
                 }
                 execution.resume().await.unwrap();
                 peer.await.unwrap();
-                assert_eq!(execution.status().state, RunState::Running);
+                assert_eq!(execution.status().state, ExecutionState::Running);
                 let resumed = execution.snapshot();
                 assert_eq!(resumed.progress.queued, 0);
                 assert_eq!(resumed.progress.in_flight, 0);
                 assert!(!resumed.progress.outcome_unknown);
-                assert!(!resumed.progress.history_gap);
                 assert!(!cancellation.is_cancelled());
-                let records = gate.journal.records().unwrap();
-                let names: Vec<&str> = records
-                    .iter()
-                    .map(|record| match &record.event.data {
-                        Fact::Observation { name, .. } => name.as_str(),
-                        _ => panic!("unexpected control fact"),
-                    })
-                    .collect();
+                let names = gate.phases.phases();
                 assert_eq!(
                     names,
                     if fault == "reject" {
@@ -1345,7 +1329,7 @@ mod tests {
             )
             .await;
         let operation: OperationKind = serde_json::from_value(serde_json::json!({
-            "op": "run.checkpoint", "request_id": "unsupported", "ram_storage": "raw"
+            "op": "session.checkpoint", "request_id": "unsupported", "ram_storage": "raw"
         }))
         .unwrap();
         let error = control.command(operation).await.unwrap_err();
@@ -1378,7 +1362,7 @@ mod tests {
                 firmware: "test-firmware".into(),
                 profile: "test-profile".into(),
             },
-            run_id: "run".into(),
+            session_id: "run".into(),
             execution_id: "execution".into(),
         }
     }
@@ -1407,10 +1391,7 @@ mod tests {
             .await;
         let peer = tokio::spawn(async move {
             let request = read_capture(&mut runner).await;
-            assert!(matches!(
-                request.operation,
-                OperationKind::RunSuspend { .. }
-            ));
+            assert!(matches!(request.operation, OperationKind::Suspend { .. }));
             send_reply(
                 &mut runner,
                 ControlReply {
@@ -1422,7 +1403,7 @@ mod tests {
                     checkpoint: Some(pvisor_core::operation::ExecutionCheckpoint {
                         snapshot_id: "e".repeat(64),
                         store: binding.store,
-                        source_run_id: binding.run_id,
+                        source_session_id: binding.session_id,
                         source_execution_id: binding.execution_id,
                         created_at_unix_ms: 1,
                         ram_storage: pvisor_core::operation::SnapshotRamStorage::Compressed,
@@ -1433,7 +1414,7 @@ mod tests {
         });
         assert!(
             control
-                .command(OperationKind::RunSuspend {
+                .command(OperationKind::Suspend {
                     request_id: "save-stop".into(),
                     ram_storage: pvisor_core::operation::SnapshotRamStorage::Compressed,
                 })
@@ -1474,7 +1455,7 @@ mod tests {
                     checkpoint: None,
                     capture: Some(super::super::checkpoint::CaptureReady {
                         directory: request.directory,
-                        run_id: "run".into(),
+                        session_id: "run".into(),
                         execution_id: "execution".into(),
                         created_at_unix_ms: 1,
                     }),
@@ -1499,7 +1480,7 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(read_request(&mut runner).await, OperationKind::RunPause);
+            assert_eq!(read_request(&mut runner).await, OperationKind::Pause);
             send_reply(
                 &mut runner,
                 ControlReply {
@@ -1514,7 +1495,7 @@ mod tests {
             .await;
         });
         let error = control
-            .command(OperationKind::RunCheckpoint {
+            .command(OperationKind::Checkpoint {
                 request_id: "save".into(),
                 ram_storage: pvisor_core::operation::SnapshotRamStorage::Compressed,
             })
@@ -1523,11 +1504,7 @@ mod tests {
         assert!(error.to_string().contains("publication"), "{error:#}");
         assert!(!cancellation.is_cancelled());
         assert_eq!(
-            control
-                .command(OperationKind::RunPause)
-                .await
-                .unwrap()
-                .state,
+            control.command(OperationKind::Pause).await.unwrap().state,
             Some(VmState::Paused)
         );
         peer.await.unwrap();
@@ -1561,7 +1538,7 @@ mod tests {
                     checkpoint: None,
                     capture: Some(super::super::checkpoint::CaptureReady {
                         directory: request.directory,
-                        run_id: "other".into(),
+                        session_id: "other".into(),
                         execution_id: "execution".into(),
                         created_at_unix_ms: 1,
                     }),
@@ -1572,7 +1549,7 @@ mod tests {
                     reply.checkpoint = Some(pvisor_core::operation::ExecutionCheckpoint {
                         snapshot_id: "a".repeat(64),
                         store,
-                        source_run_id: "run".into(),
+                        source_session_id: "run".into(),
                         source_execution_id: "execution".into(),
                         created_at_unix_ms: 1,
                         ram_storage: pvisor_core::operation::SnapshotRamStorage::Compressed,
@@ -1582,7 +1559,7 @@ mod tests {
             });
             assert!(
                 control
-                    .command(OperationKind::RunCheckpoint {
+                    .command(OperationKind::Checkpoint {
                         request_id: "save".into(),
                         ram_storage: pvisor_core::operation::SnapshotRamStorage::Compressed
                     })
@@ -1693,7 +1670,7 @@ mod tests {
     async fn unavailable_or_detached_control_rejects_without_cancelling() {
         let cancellation = CancellationToken::new();
         let control = VmControl::new(cancellation.clone());
-        assert!(control.command(OperationKind::RunPause).await.is_err());
+        assert!(control.command(OperationKind::Pause).await.is_err());
         let directory = tempfile::tempdir().unwrap();
         let (host, _runner) = UnixStream::pair().unwrap();
         control
@@ -1703,16 +1680,13 @@ mod tests {
             )
             .await;
         control.detach().await;
-        assert!(control.command(OperationKind::RunResume).await.is_err());
+        assert!(control.command(OperationKind::Resume).await.is_err());
         assert!(!cancellation.is_cancelled());
     }
 
     #[tokio::test(start_paused = true)]
     async fn missing_acknowledgement_times_out_without_real_sleep() {
-        for operation in [
-            OperationKind::RunPause,
-            OperationKind::RunOffload { file: None },
-        ] {
+        for operation in [OperationKind::Pause, OperationKind::Offload { file: None }] {
             let directory = tempfile::tempdir().unwrap();
             let cancellation = CancellationToken::new();
             let control = VmControl::new(cancellation.clone());
@@ -1724,7 +1698,7 @@ mod tests {
                 )
                 .await;
             let started = tokio::time::Instant::now();
-            let seconds = if matches!(operation, OperationKind::RunPause) {
+            let seconds = if matches!(operation, OperationKind::Pause) {
                 10
             } else {
                 300
@@ -1804,7 +1778,7 @@ mod tests {
                 .await;
             });
             let result = control
-                .command_with_idle(OperationKind::RunResume, Some(7))
+                .command_with_idle(OperationKind::Resume, Some(7))
                 .await;
             peer.await.unwrap();
             assert_eq!(result.is_ok(), ack == Some(8));
@@ -1847,7 +1821,7 @@ mod tests {
                 send_reply(&mut runner, reply).await;
             });
             let reply = control
-                .command_with_idle(OperationKind::RunOffload { file: None }, Some(7))
+                .command_with_idle(OperationKind::Offload { file: None }, Some(7))
                 .await
                 .unwrap();
             peer.await.unwrap();
@@ -1877,7 +1851,7 @@ mod tests {
             let peer = tokio::spawn(async move {
                 assert_eq!(
                     read_request(&mut runner).await,
-                    OperationKind::RunOffload { file: None }
+                    OperationKind::Offload { file: None }
                 );
                 let mut reply = offload_ack();
                 match fault {
@@ -1886,7 +1860,7 @@ mod tests {
                     "checkpoint" => {
                         reply.checkpoint = Some(pvisor_core::operation::ExecutionCheckpoint {
                             store: "/snapshots".into(),
-                            source_run_id: "run".into(),
+                            source_session_id: "run".into(),
                             source_execution_id: "execution".into(),
                             snapshot_id: "invalid".into(),
                             created_at_unix_ms: 1,
@@ -1899,7 +1873,7 @@ mod tests {
             });
             assert!(
                 control
-                    .command(OperationKind::RunOffload { file: None })
+                    .command(OperationKind::Offload { file: None })
                     .await
                     .is_err(),
                 "{fault}"
@@ -1925,21 +1899,21 @@ mod tests {
         let peer = tokio::spawn(async move {
             assert_eq!(
                 read_request(&mut runner).await,
-                OperationKind::RunOffload { file: None }
+                OperationKind::Offload { file: None }
             );
             send_reply(&mut runner, offload_ack()).await;
             let mut byte = [0];
             assert_eq!(runner.read(&mut byte).await.unwrap(), 0);
         });
         let error = control
-            .command(OperationKind::RunOffload { file: None })
+            .command(OperationKind::Offload { file: None })
             .await
             .unwrap_err();
         assert!(error.to_string().contains("compressed RAM commit failed"));
         assert!(cancellation.is_cancelled());
         assert!(control.connection.lock().await.is_none());
         assert!(store.lock().unwrap().head_id().is_none());
-        assert!(control.command(OperationKind::RunResume).await.is_err());
+        assert!(control.command(OperationKind::Resume).await.is_err());
         tokio::time::timeout(Duration::from_secs(5), peer)
             .await
             .unwrap()
@@ -1968,20 +1942,16 @@ mod tests {
         locked_rx.await.unwrap();
         let mut offload = tokio::spawn({
             let control = control.clone();
-            async move {
-                control
-                    .command(OperationKind::RunOffload { file: None })
-                    .await
-            }
+            async move { control.command(OperationKind::Offload { file: None }).await }
         });
         assert_eq!(
             read_request(&mut runner).await,
-            OperationKind::RunOffload { file: None }
+            OperationKind::Offload { file: None }
         );
         send_reply(&mut runner, offload_ack()).await;
         let resume = tokio::spawn({
             let control = control.clone();
-            async move { control.command(OperationKind::RunResume).await }
+            async move { control.command(OperationKind::Resume).await }
         });
         assert!(
             tokio::time::timeout(Duration::from_millis(30), &mut offload)
@@ -1998,7 +1968,7 @@ mod tests {
         assert!(offload.await.unwrap_err().is_cancelled());
         release_tx.send(()).unwrap();
         blocker.await.unwrap();
-        assert_eq!(read_request(&mut runner).await, OperationKind::RunResume);
+        assert_eq!(read_request(&mut runner).await, OperationKind::Resume);
         let reopened = crate::ram_backing::CompressedRam::open(
             File::open(directory.path().join("manifest")).unwrap(),
         )
@@ -2052,7 +2022,7 @@ mod tests {
         let peer = tokio::spawn(async move {
             assert_eq!(
                 read_request(&mut runner).await,
-                OperationKind::RunOffload { file: None }
+                OperationKind::Offload { file: None }
             );
             send_reply(
                 &mut runner,
@@ -2066,7 +2036,7 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(read_request(&mut runner).await, OperationKind::RunPause);
+            assert_eq!(read_request(&mut runner).await, OperationKind::Pause);
             send_reply(
                 &mut runner,
                 ControlReply {
@@ -2081,7 +2051,7 @@ mod tests {
             .await;
         });
         let error = control
-            .command(OperationKind::RunOffload { file: None })
+            .command(OperationKind::Offload { file: None })
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2093,11 +2063,7 @@ mod tests {
         ));
         assert!(!cancellation.is_cancelled());
         assert_eq!(
-            control
-                .command(OperationKind::RunPause)
-                .await
-                .unwrap()
-                .state,
+            control.command(OperationKind::Pause).await.unwrap().state,
             Some(VmState::Paused)
         );
         peer.await.unwrap();
@@ -2119,7 +2085,7 @@ mod tests {
         std::fs::write(&occupied, b"keep").unwrap();
         assert!(
             control
-                .command(OperationKind::RunOffload {
+                .command(OperationKind::Offload {
                     file: Some(occupied.clone())
                 })
                 .await
@@ -2130,7 +2096,7 @@ mod tests {
         let peer = tokio::spawn(async move {
             assert_eq!(
                 read_request(&mut runner).await,
-                OperationKind::RunOffload { file: Some(target) }
+                OperationKind::Offload { file: Some(target) }
             );
             send_reply(
                 &mut runner,
@@ -2151,7 +2117,7 @@ mod tests {
             .await;
         });
         let reply = control
-            .command(OperationKind::RunOffload {
+            .command(OperationKind::Offload {
                 file: Some(directory.path().join("offload")),
             })
             .await
@@ -2187,7 +2153,7 @@ mod tests {
         let peer = tokio::spawn(async move {
             assert_eq!(
                 read_request(&mut runner).await,
-                OperationKind::RunOffload {
+                OperationKind::Offload {
                     file: Some(published.clone())
                 }
             );
@@ -2207,7 +2173,7 @@ mod tests {
         });
         assert!(
             control
-                .command(OperationKind::RunOffload {
+                .command(OperationKind::Offload {
                     file: Some(target.clone())
                 })
                 .await
@@ -2235,7 +2201,7 @@ mod tests {
                 )
                 .await;
             let peer = tokio::spawn(async move {
-                assert_eq!(read_request(&mut runner).await, OperationKind::RunPause);
+                assert_eq!(read_request(&mut runner).await, OperationKind::Pause);
                 match fault {
                     "oversize" => runner.write_u32((MAX_FRAME + 1) as u32).await.unwrap(),
                     "json" => {
@@ -2269,7 +2235,7 @@ mod tests {
                 }
             });
             assert!(
-                control.command(OperationKind::RunPause).await.is_err(),
+                control.command(OperationKind::Pause).await.is_err(),
                 "{fault}"
             );
             peer.await.unwrap();
@@ -2310,14 +2276,14 @@ mod tests {
             .await;
         let request = tokio::spawn({
             let control = control.clone();
-            async move { control.command(OperationKind::RunPause).await }
+            async move { control.command(OperationKind::Pause).await }
         });
         let size = runner.read_u32().await.unwrap() as usize;
         let mut data = vec![0; size];
         runner.read_exact(&mut data).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<OperationKind>(&data).unwrap(),
-            OperationKind::RunPause
+            OperationKind::Pause
         );
         assert!(!request.is_finished());
         request.abort();
@@ -2335,14 +2301,14 @@ mod tests {
         runner.write_all(&ack).await.unwrap();
         let request = tokio::spawn({
             let control = control.clone();
-            async move { control.command(OperationKind::RunResume).await }
+            async move { control.command(OperationKind::Resume).await }
         });
         let size = runner.read_u32().await.unwrap() as usize;
         let mut data = vec![0; size];
         runner.read_exact(&mut data).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<OperationKind>(&data).unwrap(),
-            OperationKind::RunResume
+            OperationKind::Resume
         );
         let ack = serde_json::to_vec(&ControlReply {
             idle_epoch: None,
@@ -2357,18 +2323,20 @@ mod tests {
         runner.write_all(&ack).await.unwrap();
         assert!(request.await.unwrap().is_err());
         assert!(cancellation.is_cancelled());
-        assert!(control.command(OperationKind::RunResume).await.is_err());
+        assert!(control.command(OperationKind::Resume).await.is_err());
     }
 
     #[tokio::test]
     async fn queued_control_cannot_dispatch_after_cancellation_or_terminal_completion() {
-        use pvisor_core::{ExecutionInfo, ExecutorKind, IsolationKind, RunState, RunStatus};
+        use pvisor_core::{
+            ExecutionInfo, ExecutionState, ExecutionStatus, ExecutorKind, IsolationKind,
+        };
 
         tokio::time::timeout(Duration::from_secs(5), async {
             for (cancel, terminal) in [
                 (true, None),
-                (true, Some(RunState::Cancelled)),
-                (false, Some(RunState::Completed)),
+                (true, Some(ExecutionState::Cancelled)),
+                (false, Some(ExecutionState::Completed)),
             ] {
                 let directory = tempfile::tempdir().unwrap();
                 let cancellation = CancellationToken::new();
@@ -2380,24 +2348,17 @@ mod tests {
                         RamBacking::create(Some(&directory.path().join("ram"))).unwrap(),
                     )
                     .await;
-                let spec = pvisor_core::RunSpec::process("queued-control", "test", "unused");
+                let spec = pvisor_core::SessionSpec::process("queued-control", "test", "unused");
                 let mut descriptor =
-                    crate::RunExecutor::descriptor(&crate::ProcessExecutor::default());
+                    crate::Executor::descriptor(&crate::ProcessExecutor::default());
                 descriptor.kind = ExecutorKind::VirtualMachine;
                 descriptor.isolation = IsolationKind::VirtualMachine;
-                let sink = Arc::new(crate::MemoryEventSink::default());
+                let sink = Arc::new(crate::runtime::execution::TestPhases::default());
                 let execution_id = pvisor_core::ExecutionId::from("queued-execution");
-                let events = crate::runtime::event::RunEventPublisher::new(
-                    spec.run_id.clone(),
-                    execution_id.clone(),
-                    "test",
-                    sink.clone(),
-                    tokio::sync::broadcast::channel(16).0,
-                );
                 let execution = crate::Execution::new(
-                    RunStatus {
-                        run_id: spec.run_id.clone(),
-                        state: RunState::Created,
+                    ExecutionStatus {
+                        session_id: spec.session_id.clone(),
+                        state: ExecutionState::Created,
                         execution: ExecutionInfo {
                             execution_id,
                             number: 1,
@@ -2410,7 +2371,7 @@ mod tests {
                     },
                     control.clone(),
                     crate::PVisor::new().resolve_operation(spec).unwrap(),
-                    events,
+                    Some(sink.clone()),
                     cancellation,
                 )
                 .unwrap();
@@ -2419,7 +2380,7 @@ mod tests {
                     let execution = execution.clone();
                     async move { execution.pause().await }
                 });
-                assert_eq!(read_request(&mut runner).await, OperationKind::RunPause);
+                assert_eq!(read_request(&mut runner).await, OperationKind::Pause);
                 let resume = tokio::spawn({
                     let execution = execution.clone();
                     async move { execution.resume().await }
@@ -2431,7 +2392,7 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                let admitted = execution.snapshot().progress.applied;
+                let admitted = execution.snapshot().progress;
                 if cancel {
                     execution.cancel();
                     execution.cancelling().await;
@@ -2458,28 +2419,27 @@ mod tests {
                 let snapshot = execution.snapshot();
                 assert_eq!(
                     snapshot.status.state,
-                    terminal.unwrap_or(RunState::Cancelling)
+                    terminal.unwrap_or(ExecutionState::Cancelling)
                 );
                 assert_eq!(execution.cancellation().is_cancelled(), cancel);
                 assert_eq!(snapshot.progress.queued, 0);
                 assert_eq!(snapshot.progress.in_flight, 0);
-                assert!(!snapshot.progress.history_gap);
                 assert!(!snapshot.progress.outcome_unknown);
-                assert_ne!(snapshot.progress.applied, admitted);
+                assert_eq!((admitted.queued, admitted.in_flight), (1, 1));
                 // Both owned control tasks have drained, so a nonblocking read
                 // checks absence of a second command without a timing window.
                 let error = runner.try_read(&mut [0; 1]).unwrap_err();
                 assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
                 let requests = sink
-                    .events()
+                    .phases()
                     .into_iter()
-                    .filter(|event| event.name() == "vm.control_requested")
+                    .filter(|name| name == "vm.control_requested")
                     .count();
                 assert_eq!(requests, 1);
-                execution.finish(RunState::Cancelled, None, 100).await;
+                execution.finish(ExecutionState::Cancelled, None, 100).await;
                 assert_eq!(
                     execution.status().state,
-                    terminal.unwrap_or(RunState::Cancelled)
+                    terminal.unwrap_or(ExecutionState::Cancelled)
                 );
                 assert_eq!(
                     execution.status().execution.finished_at_unix_ms,

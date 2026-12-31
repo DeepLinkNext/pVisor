@@ -7,7 +7,7 @@ use crate::load_preimages;
 use crate::{apply::ChangeSet, preimage_journal_is_complete};
 use pvisor_core::overlay::PathPreimage;
 pub use pvisor_core::overlay::{StageDurability, StageRecording};
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},

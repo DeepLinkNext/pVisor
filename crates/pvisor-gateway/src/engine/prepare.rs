@@ -2,7 +2,7 @@
 //!
 //! Runs in the story scheduling owner, before its typed persistence command.
 
-use super::actors::RunActor;
+use super::actors::SessionActor;
 use anyhow::Result;
 use serde_json::Value;
 use std::sync::Mutex;
@@ -27,36 +27,29 @@ pub(crate) struct CapturePreparer {
     pub storage: std::sync::Arc<std::path::PathBuf>,
 }
 
-/// Outcome of prepare — at most one story command to dispatch.
+/// Every accepted event produces one record, possibly with parent links.
 pub(crate) struct PreparedCapture {
-    pub ctx: CallContext,
     pub backfills: Vec<SpawnLinkBackfill>,
-    story_cmd: Option<StoryCommand>,
+    pub story_cmd: StoryCommand,
 }
 
 impl CapturePreparer {
-    pub async fn prepare(
+    pub fn prepare(
         &self,
-        run: &Mutex<RunActor>,
+        run: &Mutex<SessionActor>,
         ctx: &CallContext,
         event: Event,
     ) -> Result<PreparedCapture> {
         match event {
-            Event::Request(e) => self.prepare_request(run, ctx, e).await,
-            // Drafts are not part of the canonical event stream.
-            Event::ResponseDraft(_) => Ok(PreparedCapture {
-                ctx: ctx.clone(),
-                backfills: vec![],
-                story_cmd: None,
-            }),
-            Event::ResponseComplete(e) => self.prepare_completed(run, ctx, e).await,
-            Event::Cancelled(e) => self.prepare_cancelled(ctx, e).await,
+            Event::Request(e) => self.prepare_request(run, ctx, e),
+            Event::ResponseComplete(e) => self.prepare_completed(run, ctx, e),
+            Event::Cancelled(e) => self.prepare_cancelled(ctx, e),
         }
     }
 
-    async fn prepare_request(
+    fn prepare_request(
         &self,
-        run: &Mutex<RunActor>,
+        run: &Mutex<SessionActor>,
         ctx: &CallContext,
         event: RequestEvent,
     ) -> Result<PreparedCapture> {
@@ -118,18 +111,15 @@ impl CapturePreparer {
         }
         let backfills = run_enrich(run, &mut rec, ctx, event.body_json.as_ref(), None)?;
         retain_capture_content(&mut rec.payload, ctx.level);
-        let scope = StoryScope::from_context(ctx);
-        let story_cmd = Some(StoryCommand::persist_record(scope, rec));
         Ok(PreparedCapture {
-            ctx: ctx.clone(),
             backfills,
-            story_cmd,
+            story_cmd: StoryCommand::persist_record(StoryScope::from_context(ctx), rec),
         })
     }
 
-    async fn prepare_completed(
+    fn prepare_completed(
         &self,
-        run: &Mutex<RunActor>,
+        run: &Mutex<SessionActor>,
         ctx: &CallContext,
         event: CompleteEvent,
     ) -> Result<PreparedCapture> {
@@ -257,20 +247,13 @@ impl CapturePreparer {
         );
         let backfills = run_enrich(run, &mut rec, ctx, None, assistant_content.as_deref())?;
         retain_capture_content(&mut rec.payload, ctx.level);
-        let scope = StoryScope::from_context(ctx);
-        let story_cmd = Some(StoryCommand::persist_record(scope, rec));
         Ok(PreparedCapture {
-            ctx: ctx.clone(),
             backfills,
-            story_cmd,
+            story_cmd: StoryCommand::persist_record(StoryScope::from_context(ctx), rec),
         })
     }
 
-    async fn prepare_cancelled(
-        &self,
-        ctx: &CallContext,
-        event: CancelEvent,
-    ) -> Result<PreparedCapture> {
+    fn prepare_cancelled(&self, ctx: &CallContext, event: CancelEvent) -> Result<PreparedCapture> {
         let rec = crate::record::CaptureRecord {
             event_id: None,
             observed_at_unix_ms: None,
@@ -293,21 +276,10 @@ impl CapturePreparer {
                 "reason": event.reason,
             }),
         };
-        let story_cmd = Some(StoryCommand::persist_record(
-            StoryScope::from_context(ctx),
-            rec,
-        ));
         Ok(PreparedCapture {
-            ctx: ctx.clone(),
             backfills: vec![],
-            story_cmd,
+            story_cmd: StoryCommand::persist_record(StoryScope::from_context(ctx), rec),
         })
-    }
-}
-
-impl PreparedCapture {
-    pub fn take_story_command(&mut self) -> Option<StoryCommand> {
-        self.story_cmd.take()
     }
 }
 

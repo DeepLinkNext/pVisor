@@ -25,12 +25,7 @@ pub fn spawn_link_backfill_record(
         "spawn_links": links.iter().map(spawn_link_to_json).collect::<Vec<_>>(),
     });
     let ids: Vec<_> = links.iter().map(|l| l.subagent_id.clone()).collect();
-    let paths: Vec<_> = links
-        .iter()
-        .map(|l| l.subagent_trajectory.clone())
-        .collect();
     payload["refs_subagent_ids"] = json!(ids);
-    payload["subagent_trajectories"] = json!(paths);
 
     CaptureRecord {
         event_id: None,
@@ -51,7 +46,7 @@ pub fn spawn_link_backfill_record(
     }
 }
 pub fn main_route_for_backfill(route: &CaptureRoute, registry: &SubagentRegistry) -> CaptureRoute {
-    let run_key = run_registry_key(route);
+    let run_key = session_registry_key(route);
     let storage_session_id = registry
         .runs
         .get(&run_key)
@@ -66,7 +61,7 @@ pub fn main_route_for_backfill(route: &CaptureRoute, registry: &SubagentRegistry
     }
 }
 
-pub fn run_registry_key(route: &CaptureRoute) -> String {
+pub fn session_registry_key(route: &CaptureRoute) -> String {
     route
         .root_session
         .clone()
@@ -100,7 +95,7 @@ pub fn enrich_record(
         .transpose()?
         .unwrap_or_default();
     let mut outcome = EnrichOutcome::default();
-    let run_key = run_registry_key(route);
+    let run_key = session_registry_key(route);
     registry.register_route(
         &run_key,
         route,
@@ -110,8 +105,6 @@ pub fn enrich_record(
 
     if let Some(id) = route.subagent_id.clone() {
         rec.subagent_id = Some(id.clone());
-        let trajectory = super::types::subagent_trajectory_path(&route.storage_session_id);
-        rec.payload["subagent_trajectory"] = json!(trajectory);
         if let Some(parent) = extract_claude_parent_agent_id(headers) {
             rec.parent_agent_id = Some(parent.clone());
             rec.payload["parent_agent_id"] = json!(parent);
@@ -126,11 +119,7 @@ pub fn enrich_record(
     }
 
     if !refs.is_empty() {
-        let trajectories = registry.trajectory_paths(&run_key, &refs);
         rec.payload["refs_subagent_ids"] = json!(refs);
-        if !trajectories.is_empty() {
-            rec.payload["subagent_trajectories"] = json!(trajectories);
-        }
     }
 
     if !hints.is_empty() {
@@ -141,11 +130,7 @@ pub fn enrich_record(
         apply_spawn_links(rec, &links);
     }
     if !spawned.is_empty() {
-        let trajectories = registry.trajectory_paths(&run_key, &spawned);
         merge_string_array_payload(rec, "refs_subagent_ids", &spawned);
-        if !trajectories.is_empty() {
-            merge_string_array_payload(rec, "subagent_trajectories", &trajectories);
-        }
     }
     Ok(outcome)
 }

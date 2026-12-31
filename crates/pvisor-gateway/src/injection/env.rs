@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-pub use crate::runtime::run_env::ENV_SESSION_ID;
+pub use crate::runtime::session_env::ENV_SESSION_ID;
 
 /// Env vars that route HTTP clients through the capture proxy (must not be set on the daemon).
 pub const CAPTURE_PROXY_ENV_KEYS: &[&str] = &[

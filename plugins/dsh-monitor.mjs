@@ -61,7 +61,7 @@ export function monitorHandler(ctx, makeBackend = createBackend) {
           throw new Error("Native task status is unavailable.");
         }
         const status = JSON.parse(observed.stdout);
-        if (!((status.schema_version === 3) || (status.schema_version === 1 && status.detail === "lifecycle")) ||
+        if (status.schema_version !== 1 || status.detail !== "lifecycle" ||
             status.run?.stage !== selector ||
             status.run?.overlay?.target !== project || typeof status.live !== "boolean" ||
             typeof status.state !== "string" || typeof status.run.overlay.state !== "string") {

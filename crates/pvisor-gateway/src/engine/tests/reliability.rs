@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use pvisor_journal::api::{Journal, JournalStore};
+use pvisor_core::trace::TraceFile;
 
 use crate::dead_letter::read_trajectory_dead_letter_entries;
 use crate::engine::{CaptureEngine, Event, RequestEvent};
@@ -12,7 +12,7 @@ use super::fixtures::test_context;
 struct FailingSink;
 
 impl CaptureEventObserver for FailingSink {
-    fn observe(&self, _event: &pvisor_core::event::Event) -> anyhow::Result<()> {
+    fn observe(&self, _event: &pvisor_core::trace::TraceEntry) -> anyhow::Result<()> {
         anyhow::bail!("observer unavailable")
     }
 }
@@ -74,7 +74,7 @@ async fn observer_failure_does_not_erase_committed_facts() {
         }),
     );
     engine.shutdown().await.unwrap();
-    let records = Journal::read(&dir.path().join(".capture/events.trace.jsonl")).unwrap();
+    let records = TraceFile::read(&dir.path().join(".capture/events.trace.jsonl")).unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].event.name(), "llm.request");
 }

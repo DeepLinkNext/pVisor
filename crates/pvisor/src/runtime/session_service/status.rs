@@ -31,7 +31,8 @@ pub struct LifecycleStatus {
     #[serde(default)]
     pub signal_supported: bool,
     /// Bounded recorded command and workspace identity.
-    pub run: StatusRun,
+    #[serde(rename = "run")]
+    pub task: StatusTask,
 }
 
 /// Select one Session using the same admission fences as mutation requests.
@@ -66,17 +67,19 @@ pub struct StatusOverlay {
     pub upper: PathBuf,
 }
 
-/// A display projection, not a serialized RunRecord or an executable RunSpec.
+/// A display projection, not a serialized ExecutionRecord or an executable SessionSpec.
 #[derive(Serialize, Deserialize)]
-pub struct StatusRun {
+pub struct StatusTask {
     /// Selected logical Session identity.
-    pub run_id: String,
-    /// Selected Execution identity, absent on legacy records.
+    #[serde(rename = "run_id")]
+    pub session_id: String,
+    /// Selected Execution identity.
     pub execution_id: Option<String>,
     /// Recorded session identity.
-    pub session_id: String,
+    #[serde(rename = "session_id")]
+    pub owner_session_id: String,
     /// Current state of the containing summary; only authoritative operations may mutate runtime state.
-    pub state: crate::RunRecordState,
+    pub state: crate::ExecutionRecordState,
     /// Recorded owner PID; callers must not use it as signal authority.
     pub pid: u32,
     /// Display agent name, at most 256 UTF-8 bytes.
@@ -104,15 +107,15 @@ pub struct StatusRun {
 /// Owner-sampled Execution state without its unbounded admission plan.
 #[derive(Serialize, Deserialize)]
 pub struct StatusExecution {
-    /// Selected Execution identity, absent on legacy records.
+    /// Selected Execution identity.
     pub execution_id: String,
     /// Current state of the containing summary; only authoritative operations may mutate runtime state.
-    pub state: pvisor_core::RunState,
+    pub state: pvisor_core::ExecutionState,
     /// Owner observation wall-clock time in milliseconds.
     pub updated_at_unix_ms: u64,
 }
-impl From<&pvisor_core::RunStatus> for StatusExecution {
-    fn from(status: &pvisor_core::RunStatus) -> Self {
+impl From<&pvisor_core::ExecutionStatus> for StatusExecution {
+    fn from(status: &pvisor_core::ExecutionStatus) -> Self {
         Self {
             execution_id: status.execution.execution_id.to_string(),
             state: status.state,
@@ -245,8 +248,8 @@ pub struct StatusResponse {
     pub state: crate::StatusState,
     /// Summary contract version; currently 3.
     pub schema_version: u16,
-    /// Display-only projection, never a full RunRecord or writeback authority.
-    pub record: StatusRun,
+    /// Display-only projection, never a full ExecutionRecord or writeback authority.
+    pub record: StatusTask,
     /// A valid recorded owner currently owns this Execution.
     pub live: bool,
     /// State sampled by that owner; absent for offline queries.
@@ -351,6 +354,39 @@ pub(crate) fn network_activity(
     }
 }
 
+// Both views use the same leased record and completion decision. A busy
+// execution is not evidence of death, and a stale selection cannot settle it.
+fn reconcile_offline(
+    context: &ServiceContext<'_>,
+    record: &mut super::ExecutionRecord,
+) -> anyhow::Result<Option<crate::Session>> {
+    let mut selected = super::lock_session_metadata(record, super::StageAccess::Mutate)?;
+    match record.lock_with_evidence(false) {
+        Ok((current, _lease, observation)) => {
+            super::check_selected_record(record, &current)?;
+            context.check(&current)?;
+            super::super::completion::reconcile_session(
+                &current,
+                selected.as_mut().map(|(session, _)| session),
+                observation,
+            )?;
+            *record = current;
+        }
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
+        {
+            let current = super::ExecutionRecord::read(&record.stage_dir())?;
+            super::check_selected_record(record, &current)?;
+            context.check(&current)?;
+            *record = current;
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(selected.map(|(session, _)| session))
+}
+
 impl SessionService {
     /// Observe lifecycle without enumerating stage, apply or checkpoint files.
     /// Live reads route to the identity-checked owner. Offline reads reconcile
@@ -359,14 +395,14 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: StatusRequest,
     ) -> anyhow::Result<LifecycleStatus> {
-        let mut record = Self::resolve(context, &request.session)?;
+        let mut record = Self::resolve_query(context, &request.session)?;
         let owner = super::super::instance_control::local_owner(&record);
         if let Some(endpoint) = record.live_control.as_ref().filter(|e| e.is_available())
             && owner.is_none()
             && endpoint.pid != std::process::id()
         {
             let value = endpoint.exchange_checked(
-                &record.run_id,
+                &record.session_id,
                 record
                     .execution_id
                     .as_deref()
@@ -376,37 +412,15 @@ impl SessionService {
             )?;
             return Ok(serde_json::from_value(value)?);
         }
-        if owner.is_none() && record.completion_protocol.is_some() {
-            let _session = super::lock_selected_session(context, &record)?;
-            match record.lock_current() {
-                Ok((mut current, _lease)) => {
-                    context.check(&current)?;
-                    super::super::completion::reconcile(&mut current)?;
-                    record = current;
-                }
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock) => {}
-                Err(error) => return Err(error),
-            }
+        if owner.is_none() {
+            reconcile_offline(context, &mut record)?;
         }
         context.check(&record)?;
+        let task = status_record(record);
         let state = if let Some(owner) = &owner {
-            let snapshot = owner.execution.snapshot();
-            ensure!(
-                snapshot.status.run_id.as_str() == record.run_id
-                    && Some(snapshot.status.execution.execution_id.as_str())
-                        == record.execution_id.as_deref(),
-                "foreign lifecycle observation"
-            );
-            if snapshot.status.state.is_terminal() {
-                crate::StatusState::recorded(record.state)
-            } else {
-                crate::StatusState::live(snapshot.status.state)
-            }
+            task.observed_state(&owner.execution.status())?
         } else {
-            crate::StatusState::recorded(record.state)
+            crate::StatusState::recorded(task.state)
         };
         let exec_supported = owner.as_ref().is_some_and(|owner| owner.exec_supported());
         let response = LifecycleStatus {
@@ -420,7 +434,7 @@ impl SessionService {
                 || owner
                     .as_ref()
                     .is_some_and(|o| o.execution.guest_signal_supported()),
-            run: status_record(record),
+            task,
         };
         ensure!(
             serde_json::to_vec(&response)?.len() <= MAX_STATUS_BYTES,
@@ -436,7 +450,7 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: StatusRequest,
     ) -> anyhow::Result<StatusResponse> {
-        let mut record = Self::resolve(context, &request.session)?;
+        let mut record = Self::resolve_query(context, &request.session)?;
         let owner = super::super::instance_control::local_owner(&record);
         let endpoint = record
             .live_control
@@ -447,7 +461,7 @@ impl SessionService {
             && endpoint.pid != std::process::id()
         {
             match endpoint.exchange_checked(
-                &record.run_id,
+                &record.session_id,
                 record
                     .execution_id
                     .as_deref()
@@ -467,30 +481,8 @@ impl SessionService {
             }
         }
         let live = owner.is_some();
-        let session = if !live && record.completion_protocol.is_some() {
-            let mut selected = super::lock_selected_session(context, &record)?;
-            match record.lock_current() {
-                Ok((mut current, _lease)) => {
-                    context.check(&current)?;
-                    super::super::completion::reconcile_session(
-                        &mut current,
-                        selected.as_mut().map(|(session, _)| session),
-                    )?;
-                    record = current;
-                    // Keep one coherent observation for the response. The
-                    // snapshot is not reused for any later mutation/request.
-                    drop(_lease);
-                    selected.map(|(session, _)| session)
-                }
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
-                {
-                    crate::Session::read(&record)?
-                }
-                Err(error) => return Err(error),
-            }
+        let session = if !live {
+            reconcile_offline(context, &mut record)?
         } else {
             crate::Session::read(&record)?
         };
@@ -504,21 +496,17 @@ impl SessionService {
             .overlay
             .as_ref()
             .map(|overlay| {
-                let (changed_files, whiteouts, samples) = if let Some(owner) = &owner {
+                let status = if let Some(owner) = &owner {
                     #[cfg(test)]
                     super::super::instance_control::before_status_filesystem_sample();
                     // Discovery may end during this request. The selected
                     // owner remains valid for this read and still checks
                     // the current Session/Execution binding itself.
-                    let status: pvisor_core::overlay::OverlayStatus = serde_json::from_value(
-                        owner
-                            .workspace(crate::host_transport::InstanceCommand::OverlayStatus {})?,
-                    )?;
-                    (status.changed_files, status.whiteouts, status.sample_paths)
+                    owner.overlay_status()?
                 } else {
-                    let status = overlay_status(overlay)?;
-                    (status.changed_files, status.whiteouts, status.sample_paths)
+                    overlay_status(overlay)?
                 };
+                let samples = status.sample_paths;
                 let mut samples_truncated = samples.len() > MAX_SAMPLES;
                 let sample_paths = samples
                     .iter()
@@ -530,20 +518,17 @@ impl SessionService {
                     })
                     .collect();
                 Ok::<_, anyhow::Error>(FilesystemSummary {
-                    changed_files,
-                    whiteouts,
+                    changed_files: status.changed_files,
+                    whiteouts: status.whiteouts,
                     sample_paths,
                     samples_truncated,
                 })
             })
             .transpose()?;
-        let observations: Option<Activity> = owner.as_ref().and_then(|owner| {
-            owner
-                .workspace(crate::host_transport::InstanceCommand::StatusObservations {})
-                .ok()
-                .and_then(|value| serde_json::from_value(value).ok())
-        });
-        let observations = observations.unwrap_or_default();
+        let observations = owner
+            .as_ref()
+            .map(|owner| owner.status_observations())
+            .unwrap_or_default();
         let filesystem_observation = observations.filesystem.or_else(|| {
             record
                 .filesystem_observation
@@ -603,7 +588,7 @@ impl SessionService {
     }
 }
 
-fn status_record(record: super::RunRecord) -> StatusRun {
+fn status_record(record: super::ExecutionRecord) -> StatusTask {
     let mut command_truncated = record.command.len() > 32;
     let command = record
         .command
@@ -615,11 +600,11 @@ fn status_record(record: super::RunRecord) -> StatusRun {
             arg
         })
         .collect();
-    StatusRun {
+    StatusTask {
         stage: record.stage_dir(),
-        run_id: record.run_id,
-        execution_id: record.execution_id,
         session_id: record.session_id,
+        execution_id: record.execution_id,
+        owner_session_id: record.owner_session_id,
         state: record.state,
         pid: record.pid,
         agent: excerpt(&record.agent, 256).0,

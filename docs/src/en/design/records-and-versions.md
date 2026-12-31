@@ -6,12 +6,12 @@ pVisor execution identity, fact logs, file publication and machine snapshots eac
 
 | Record or protocol | Question answered | What it does not establish |
 | --- | --- | --- |
-| RunSpec / Operation | What is requested, with which effective policy and placement? | Installed controls or a started workload |
+| SessionSpec / Operation | What is requested, with which effective policy and placement? | Installed controls or a started workload |
 | `run.json` / execution Session | Which Execution, lifecycle, head and request ownership are current? | Successful external effects or atomic commit across all records |
 | Bundle / Event Journal | What was observed, and which facts committed? | Complete machine restoration or exactly-once external requests |
 | Stage / preimage / apply ledger | What are candidate files based on, and which target updates occurred? | Atomic multi-file visibility to external readers |
 | Checkpoint / snapshot manifest | Which file or machine state can be restored under a profile? | Restoration across arbitrary hosts, binaries or architectures |
-| Host / Guest AgentCtl | Which endpoint receives which control or cooperation requests? | Equal permissions or payloads merely because version numbers match |
+| Session control | Who may control an Execution? | Authority derived from an ID alone |
 
 Event IDs and Journal positions, Host `request_id`, Session lifecycle request IDs and checkpoint IDs occupy separate namespaces. Record correlation checks Session, Execution, generation and target ownership together rather than comparing one string. The [Execution model](execution-model.md) owns identities; [Operation and Event](operations-events.md) owns event relationships.
 
@@ -21,18 +21,17 @@ The matrix follows current source declarations and reader branches. Format chang
 
 | Object | Current writer version | Reader checks | Source owner, under `crates/` |
 | --- | --- | --- | --- |
-| RunSpec | `schema_version = 1` | Runtime rejects mismatched versions; input validation does not establish execution success | `pvisor-core/src/execution.rs`, `pvisor/src/runtime/run.rs` |
-| Operation | `version = 1` | Exact `OPERATION_VERSION` check plus identity, kind and rewrite validation | `pvisor-core/src/operation.rs` |
-| Event | `version = 5` | Exact `VERSION` check; Observation `domain/name/version` separately identifies its payload | `pvisor-core/src/event.rs` |
-| Journal Header / Record | `pvisor.trace/5` | Validates the Header and each Event | `pvisor-journal/src/journal.rs` |
-| Run Bundle | `schema_version = 6` | Requires matching Run/Execution completion receipt and Bundle digest | `pvisor/src/runtime/bundle.rs` |
-| RunRecord (`run.json`) | `schema_version = 3` | Completion protocol 2 binds the terminal result and Bundle; a dead owner without a receipt yields Unknown; live control is cleared at termination | `pvisor/src/runtime/registry.rs` |
-| Execution completion receipt (`completion.json`) | `version = 2` | Binds `RunResult` and Bundle BLAKE3; missing or inconsistent data cannot establish success | `pvisor/src/runtime/completion.rs` |
+| SessionSpec | `schema_version = 1` | Runtime rejects mismatched versions; input validation does not establish execution success | `pvisor-core/src/execution.rs`, `pvisor/src/runtime/run.rs` |
+| Operation | `version = 2` | Exact `OPERATION_VERSION` check plus identity, kind and rewrite validation | `pvisor-core/src/operation.rs` |
+| Gateway / Replay trace | `pvisor.trace/6` | Header, positions and bounded observations | `pvisor-core/src/trace.rs` |
+| Run Bundle | `schema_version = 6` | Requires matching Session/Execution completion receipt and Bundle digest | `pvisor/src/runtime/bundle.rs` |
+| ExecutionRecord (`run.json`) | `schema_version = 3` | Completion protocol 2 binds the terminal result and Bundle; a dead owner without a receipt yields Unknown; live control is cleared at termination | `pvisor/src/runtime/registry.rs` |
+| Execution completion receipt (`completion.json`) | `version = 2` | Binds `ExecutionResult` and Bundle BLAKE3; missing or inconsistent data cannot establish success | `pvisor/src/runtime/completion.rs` |
 | Task / Unix container Session (`session.json`) | `version = 4` | Validates version, profile and ownership bindings | `pvisor/src/runtime/execution/session.rs`, `pvisor/src/docker/session.rs` |
 
-Event version 5 and Journal format 5 currently share the Event version constant. Other versions have no such relationship. An Observation payload change also cannot be judged compatible solely from outer Event version 5. Successful JSON parsing establishes syntax; each record still needs its own validation.
+Trace headers and domain observations have separate versions. A valid header alone does not establish that the payload is usable.
 
-Public persisted fields are in [Run Bundle](../reference/run-bundle.md); event bytes, receipts and recovery are in [Journal](journal.md#format).
+Public persisted fields are in [Run Bundle](../reference/run-bundle.md); see [capture and replay files](journal.md#format) for trace framing.
 
 ## File state and restore payloads {#state-records}
 
@@ -55,14 +54,13 @@ Environment manifest versions describe different RAM/filesystem combinations. A 
 | Image index/content pool | `format_version=2`, `pvisor-radix-v2`, `pvisor-v2:` | Conditional HEAD update commits publication | `pvisor/src/image/cache/portable.rs`, `portable/`, `pool.rs` |
 | Protocol | Version and additional bindings | Authority and scope |
 | --- | --- | --- |
-| Host AgentCtl envelope | `AGENTCTL_HOST_VERSION = 2` | Endpoint owners validate Session/Execution/generation targets; Guest tokens grant no Host authority |
-| Guest AgentCtl | `AGENTCTL_VERSION = 1` | Workload `Hello`/`Sync`, state and cooperation; a separate protocol from Host |
-| Session owner instance control | `pvisor-instance-control-3`, version-2 Host envelope, exact Session/Execution and recorded socket device/inode | Same-UID callers address the recorded owner socket |
+| Session control | `SESSION_CONTROL_VERSION = 3` | Endpoints validate Session, Execution and generation bindings |
+| Session owner instance control | `pvisor-instance-control-4`, version-3 Host envelope, exact Session/Execution and recorded socket device/inode | Same-UID callers address the recorded owner socket |
 | CLI owner bootstrap | Inherited private socketpair, internal DTO and same-binary BLAKE3 check | Only the frontend launches its own owner; subsequent commands do not use this DTO |
 | Durable Session operation lock | `session.lock` diagnostic protocol `pvisor-session-lock-1`, PID and operation | Exclusive flock, 0600 and one hard link |
-| Daemon native supervisor | Version-2 Host envelope, owner/token and exact target | Credentials and admission remain independent of the Session owner protocol |
+| Daemon native supervisor | Version-3 Host envelope, owner/token and exact target | Credentials and admission remain independent of the Session owner protocol |
 
-[Host AgentCtl](architecture.md#host-wire) defines framing and socket
+[Session control](architecture.md#host-wire) defines framing and socket
 authority. [Rust API boundaries](architecture.md#api-boundaries) list public
 crate entry points.
 

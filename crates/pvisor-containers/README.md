@@ -1,5 +1,7 @@
 # Native container profile
 
+Use `Containers::start_session(ContainerSpec)` to create and start a container. The native adapter validates Session transitions under its store lock and retains ownership of the VM and generation.
+
 Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
@@ -9,7 +11,8 @@ policy records remain owned by `pvisor_core::network`.
 
 Owns the native Windows Docker-style container profile. Public callers use
 `api` only. The existing Unix Docker profile keeps its richer cache, network and
-staging implementation; this crate does not port Sessions or expose that state.
+staging implementation. WHP shares Core's Session transition rules, but
+retains its own catalog format, generation checks, Jobs and named pipes.
 
 Image launch data and guest commands use `pvisor-guest`'s shared contracts and
 supervisor. OCI files are extracted by PID 1 onto a private ext4 disk, never into

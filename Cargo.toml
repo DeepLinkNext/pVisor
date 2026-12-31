@@ -9,16 +9,15 @@ description = "Run a coding agent in a staged workspace, review its file changes
 resolver = "3"
 members = [
     "apps/cli",
+    "apps/replay",
     "apps/shim",
     "crates/pvisor-vm",
     "crates/pvisor-core",
-    "crates/pvisor-journal",
     "crates/pvisor-gateway",
     "crates/pvisor",
     "crates/pvisor-guest",
     "crates/pvisor-linux-compat",
     "crates/pvisor-containers",
-    "crates/pvisor-replay",
     "crates/pvisor-overlayfs",
     "crates/pvisor-overlay-core",
     "crates/pvisor-overlaynet",
@@ -60,7 +59,6 @@ libloading = "0.8"
 pvisor-vm = { path = "crates/pvisor-vm" }
 log = "0.4"
 pvisor-guest = { path = "crates/pvisor-guest" }
-pvisor-journal = { path = "crates/pvisor-journal" }
 pvisor-core = { path = "crates/pvisor-core" }
 pvisor-containers = { path = "crates/pvisor-containers" }
 pvisor-cli = { path = "apps/cli" }
@@ -68,7 +66,6 @@ pvisor-gateway = { path = "crates/pvisor-gateway", default-features = false }
 pvisor-overlayfs = { path = "crates/pvisor-overlayfs", default-features = false }
 pvisor-overlay-core = { path = "crates/pvisor-overlay-core" }
 pvisor-overlaynet = { path = "crates/pvisor-overlaynet" }
-pvisor-replay = { path = "crates/pvisor-replay" }
 proptest = "1"
 rstest = { version = "0.26", default-features = false }
 regex = "1"

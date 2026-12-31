@@ -23,6 +23,8 @@ Use `pvisor container --help` to list commands and aliases. Both
 `pvisor help container run` and `pvisor container run --help` show examples
 and options sorted by long name within each section. The same lookup works
 for nested commands such as `pvisor help image pull`.
+An unknown subcommand exits with code `2` without launching a host program of that name.
+To run a program explicitly, use `pvisor spawn -- COMMAND`.
 An unknown CLI option returns [exit code 125](exit-codes.md).
 
 ```bash
@@ -44,7 +46,7 @@ Existing experiments, plugins and replay can keep using `spawn`. No removal date
 | `--cpu N` | Image, `@root` | Alias for `--cpus N`. Use one spelling and a whole vCPU count. |
 | `--memory SIZE` | Image, `@root` | Accepts `KiB`, `MiB`, `GiB` as well as Docker sizes. Prefer `MiB` or `GiB` when migrating: `run` treats `MB` and `GB` as binary units, `spawn` as decimal. |
 | `--timeout DURATION` | `@host`, `@root` | Workload deadline, distinct from `--stop-timeout`. Use `ms`, `s`, `m` or `h`; bare numbers mean milliseconds. |
-| `--result-file FILE` | `@host`, `@root` | Writes the final `RunResult` JSON to a new private host file (`0600`) outside task storage, even for a nonzero workload exit. This file is not staged. |
+| `--result-file FILE` | `@host`, `@root` | Writes the final `ExecutionResult` JSON to a new private host file (`0600`) outside task storage, even for a nonzero workload exit. This file is not staged. |
 | `--no-agent-defaults` | `@host`, `@root` | Skip personal Agent configuration and presets. Already enabled on `@root`. Use `--network none` to explicitly disable egress. |
 
 For `run`, `spawn` and `--spec`, choose a fresh `--result-file` path each time.
@@ -413,7 +415,7 @@ catalog tags and container-pinned revisions; the default grace is 24 hours and
 `pvisor image stats --endpoint tcp://127.0.0.1:PORT` reads process-local cache
 server counters; without `--endpoint` it reports local store usage.
 
-## Task owners and durable operations {#host-agentctl}
+## Task owners and durable operations {#session-control}
 
 `pvisor spawn` starts a frontend and a private task owner. Live status, kill, VM
 controls and execution capture connect to the owner recorded in the task;
@@ -422,8 +424,8 @@ and inspect run directly in the caller under `session.lock`. Apply/drop refuse a
 owner still holding stage. Interactive execution keeps the original terminal,
 allows Ctrl-C to reach the workload, and restores foreground ownership at exit.
 
-The instance protocol is `pvisor-instance-control-3`; same-UID private sockets use bounded newline
-JSON and never accept terminal descriptors or Guest AgentCtl tokens. Lost replies,
+The instance protocol is `pvisor-instance-control-4`; same-UID private sockets use bounded newline
+JSON and never accept terminal descriptors. Lost replies,
 timeouts and cancellation can follow effects and are never automatically retried.
 
 For a newly started, filesystem-isolated Linux host task, use
@@ -434,7 +436,7 @@ Landlock-only Host path reject attachment. Use
 `writeback_checked: false` means `completed` describes execution only. Use
 full status or `review --history --json` to check pending writes.
 
-See [Host and Guest AgentCtl](../design/architecture.md#host-agentctl) for
+See [Session control](../design/architecture.md#session-control) for
 control ownership and the [record matrix](../design/records-and-versions.md)
 for persistent state.
 
@@ -459,10 +461,6 @@ pvisor daemon stop
 `start` runs in the background. Combine `--cache-server`, `--memory-pool`, `--sandbox-server --cgroup-root DIR` and `--pressure-server --pressure-config FILE` at startup. Without flags it enables only the control endpoint. Repeating `start` reuses a compatible instance; stop and restart to change its services.
 
 Use the same absolute `--state DIR` with all three commands for a custom instance. `status` reports enabled endpoints. Release pressure reservations before `stop`; the detached memory pool and live sandbox VMs survive. See the [daemon guide](../guides/daemon/index.md) for deployment prerequisites. Authorize a local image with `--sandbox-image agent:v1` or `--sandbox-image agent=team/agent:v1`.
-
-Unknown subcommands never launch host programs. The retired commands `ctrl` and
-`service` print migration guidance. To run a program named `ctrl` explicitly,
-use `pvisor spawn -- ctrl`.
 
 ## Find the command you need
 
@@ -567,10 +565,9 @@ private network namespace; public/allowlist proxy modes remain cooperative. On
 macOS, the host executor installs a generated Seatbelt policy only when
 filesystem sandbox or network isolation is requested; filesystem policy and
 network policy are independent. For a deny-all Run it blocks IP and ambient host
-Unix sockets while retaining the exact AgentCtl and Run-local IPC. Reads and
+Unix sockets while retaining Session-local IPC. Reads and
 selective network policy remain ambient/cooperative and are labeled separately
-in the Bundle. Native OCI and pVisor VM executors retain the same outer Run,
-OverlayFS and AgentCtl state observation.
+in the Bundle. Native OCI and VM executors also report Session and OverlayFS state.
 
 After completion:
 
@@ -581,12 +578,7 @@ pvisor apply last --all # or: pvisor drop last
 ```
 
 `fork` snapshots the stopped task's staged filesystem before launching the child.
-Pass `--checkpoint ID` to reuse an existing logical checkpoint. Embedded hosts
-can call `RunHandle::checkpoint`: pVisor publishes an AgentCtl quiesce
-directive, requires every task frozen into the checkpoint to report the
-matching quiesced state, snapshots the raw upper, then publishes `continue`.
-Logical checkpoints preserve filesystem and cooperative client safe-point
-boundaries, not process memory.
+Pass `--checkpoint ID` to reuse a logical checkpoint. It preserves the staged files and their conflict baseline. Process memory is excluded.
 
 To stop a running task, use `pvisor kill --session SESSION_ID`. It requests graceful termination
 from the task supervisor; check `pvisor status SESSION_ID` for the final state. A
@@ -704,7 +696,7 @@ preview requires `session.lock` and the applicable lease files.
 
 Linux root-filesystem stages record `ProjectApplyScope` version 1 at launch:
 a canonical project `root` other than `/`, plus `device` and `inode` identity.
-The RunRecord and Run Bundle carry this scope, bound by the completion receipt.
+The ExecutionRecord and Run Bundle carry this scope, bound by the completion receipt.
 Apply revalidates that binding and directory identity; replacing the project
 directory, changing the contract, or omitting the binding blocks writeback.
 Project apply requires the recorded scope. Ordinary workspace stages use only
@@ -1173,16 +1165,16 @@ execution.
 
 ## One configuration model
 
-`pvisor spawn` has one canonical `RunConfig`. The CLI covers its common fields,
+`pvisor spawn` has one canonical `SessionConfig`. The CLI covers its common fields,
 but fresh CLI launches set `run.inherit_env` to false regardless of the
 program name or TOML value. Use `--pass-env NAME` for specific variables.
-`--config` reads an explicit TOML `RunConfig`. pVisor does not discover a
+`--config` reads an explicit TOML `SessionConfig`. pVisor does not discover a
 hidden project configuration file.
 
-`--spec` executes a prepared JSON `RunSpec` on the host. It requires
+`--spec` executes a prepared JSON `SessionSpec` on the host. It requires
 `--result-file` and accepts only `--stage` and `--executor host` alongside it.
 Like ordinary `spawn`, it requires a new path outside task storage. The JSON
-wraps the `RunResult` in `result` alongside `agentctl`.
+wraps the `ExecutionResult` in the `result` field.
 Set timeouts, resource limits and policy in the JSON itself. Other options
 and replacement commands are rejected before execution.
 
@@ -1199,14 +1191,12 @@ pvisor spawn \
   --gateway-level dialogue \
   --gateway-route \
     'name="openai", provider="openai", upstream="https://api.openai.com/v1", api_key_env="OPENAI_API_KEY"' \
-  --record-destination ./capture \
   -- my-agent
 ```
 
-`--record-destination` writes a local `pvisor_core::event::Event` Journal to
-`events.trace.jsonl`. Journal positions define
-append order and `caused_by` defines causal links; `observed_at_unix_ms` is
-observation metadata, not an ordering source of truth.
+Gateway capture writes `.capture/events.trace.jsonl` under the Run directory.
+Use the Run Bundle for execution results and `RUST_LOG=pvisor::execution=info`
+for startup and completion diagnostics on stderr.
 
 The equivalent TOML is:
 
@@ -1248,8 +1238,6 @@ provider = "openai"
 upstream = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 
-[record]
-destination = "./capture"
 ```
 
 Run it with `pvisor spawn --config run.toml`. Explicit CLI scalars replace TOML
@@ -1313,7 +1301,7 @@ Zstd Seekable base/delta sidecar files
 at startup, requiring Linux FUSE. On macOS, restoring local VM snapshots
 materializes the verified RAM image in private temporary storage before mapping;
 allow disk space for its full logical size. The external FUSE pager is unavailable.
-Use the live VM options below or Rust `RunHandle::pause/resume/offload` to control
+Use the live VM options below or Rust `ExecutionHandle::pause/resume/offload` to control
 the live VM. A new offload destination must be on the backing's existing filesystem.
 Reclaim reports sampled residency, not guaranteed zero RAM. The file is not a
 complete VM snapshot. Existing [storage/control tests and compressed artifacts](../design/offload/index.md#experiments)
@@ -1628,8 +1616,8 @@ project/                         # reusable workspace / default base
     ├── checkpoints/
     ├── lease.lock
     ├── control.sock             # while a live OverlayFS Run is available
-    ├── .capture/                # when OverlayNet/Gateway is enabled
-    └── events.trace.jsonl       # when --record-destination is set
+    └── .capture/                # Gateway capture
+        └── events.trace.jsonl
 ```
 
 Shared lifecycle selectors used by `status` and `inspect --files` accept a Run id,

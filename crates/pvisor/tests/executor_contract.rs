@@ -1,17 +1,17 @@
 //! Independent executor consuming only public runtime and filesystem contracts.
 use async_trait::async_trait;
 use pvisor::{
-    ExecutionContext, ExecutorOutput, PVisor, ProcessExecutor, RunExecutor, VmExecutionInputs,
+    ExecutionContext, Executor, ExecutorOutput, PVisor, ProcessExecutor, VmExecutionInputs,
     VmStageStdio,
 };
-use pvisor_core::{ExecutorKind, ExecutorPlan, IsolationKind, RunSpec, RunState};
+use pvisor_core::{ExecutionState, ExecutorKind, ExecutorPlan, IsolationKind, SessionSpec};
 use std::{path::Path, sync::Arc};
 
 struct ExternalExecutor {
     attachments: bool,
 }
 #[async_trait]
-impl RunExecutor for ExternalExecutor {
+impl Executor for ExternalExecutor {
     fn descriptor(&self) -> ExecutorPlan {
         let mut plan = ProcessExecutor::default().descriptor();
         plan.name = "external-contract-backend".into();
@@ -108,8 +108,8 @@ impl RunExecutor for ExternalExecutor {
             assert!(context.workspace_overlay().is_none());
             assert!(context.take_vm_network().unwrap().is_none());
         }
-        let result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
-            "run_id":context.spec().run_id,"execution_id":context.execution_id(),"state":"completed",
+        let result: pvisor_core::ExecutionResult = serde_json::from_value(serde_json::json!({
+            "run_id":context.spec().session_id,"execution_id":context.execution_id(),"state":"completed",
             "started_at_unix_ms":1,"finished_at_unix_ms":2,"exit_code":0
         })).unwrap();
         result.into()
@@ -144,7 +144,7 @@ async fn external_executor_installs_workspace_service_and_owns_network_teardown(
         ))
         .executor(Arc::new(ExternalExecutor { attachments: true }))
         .build();
-    let mut spec = RunSpec::process("external-handoff", "test", "external-workload");
+    let mut spec = SessionSpec::process("external-handoff", "test", "external-workload");
     VmExecutionInputs {
         env_unset: vec!["HOME".into()],
         guest_cwd: Some("/workspace".into()),
@@ -156,8 +156,19 @@ async fn external_executor_installs_workspace_service_and_owns_network_teardown(
     }
     .apply_to(&mut spec)
     .unwrap();
-    let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-    assert_eq!(result.state, RunState::Completed, "{:?}", result.failure);
+    let result = runtime
+        .start_session(spec)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        result.state,
+        ExecutionState::Completed,
+        "{:?}",
+        result.failure
+    );
     assert!(!project.join("result.txt").exists());
     assert_eq!(
         std::fs::read(stage.join("upper/result.txt")).unwrap(),
@@ -178,18 +189,26 @@ async fn attachments_are_absent_without_executor_opt_in() {
         .executor(Arc::new(ExternalExecutor { attachments: false }))
         .build();
     let result = runtime
-        .run(RunSpec::process("no-handoff", "test", "external-workload"))
+        .start_session(SessionSpec::process(
+            "no-handoff",
+            "test",
+            "external-workload",
+        ))
         .await
         .unwrap()
         .wait()
         .await
         .unwrap();
-    assert_eq!(result.state, RunState::Completed);
+    assert_eq!(result.state, ExecutionState::Completed);
 }
 
 #[test]
 fn malformed_legacy_vm_inputs_are_rejected_before_startup() {
     for (key, value) in [
+        (
+            "pvisor.vm.overlay_target",
+            serde_json::json!("/valid-but-retired"),
+        ),
         ("pvisor.vm.guest_cwd", serde_json::json!(42)),
         ("pvisor.vm.env_unset", serde_json::json!(["INVALID=NAME"])),
         (
@@ -204,7 +223,7 @@ fn malformed_legacy_vm_inputs_are_rejected_before_startup() {
         let root = tempfile::tempdir().unwrap();
         let stage = root.path().join("uncreated");
         let runtime = PVisor::builder().storage(&stage).build();
-        let mut spec = RunSpec::process("invalid-input", "test", "/bin/true");
+        let mut spec = SessionSpec::process("invalid-input", "test", "/bin/true");
         spec.metadata.insert(key.into(), value);
         assert!(
             pvisor::session_service::SessionService::prepare_managed(
@@ -220,8 +239,26 @@ fn malformed_legacy_vm_inputs_are_rejected_before_startup() {
 }
 
 #[test]
+fn typed_vm_inputs_are_checked_even_without_apply_to() {
+    for inputs in [
+        serde_json::json!({"guest_cwd":"/work/../outside"}),
+        serde_json::json!({"overlay_target":"relative"}),
+        serde_json::json!({"env_unset":["BAD=NAME"]}),
+        serde_json::json!({"stage_stdio":{"interactive":true,"tty":[24,0]}}),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("uncreated");
+        let runtime = PVisor::builder().storage(&stage).build();
+        let mut spec = SessionSpec::process("invalid-input", "test", "/bin/true");
+        spec.vm_inputs = serde_json::from_value(inputs).unwrap();
+        assert!(runtime.resolve_operation(spec).is_err());
+        assert!(!stage.exists());
+    }
+}
+
+#[test]
 fn typed_input_updates_are_transactional_and_clear_old_overrides() {
-    let mut spec = RunSpec::process("typed-input", "test", "true");
+    let mut spec = SessionSpec::process("typed-input", "test", "true");
     let valid = VmExecutionInputs {
         guest_cwd: Some("/work".into()),
         env_unset: vec!["HOME".into()],
@@ -229,6 +266,13 @@ fn typed_input_updates_are_transactional_and_clear_old_overrides() {
     };
     valid.apply_to(&mut spec).unwrap();
     let before = serde_json::to_value(&spec).unwrap();
+    assert_eq!(before["vm_inputs"]["guest_cwd"], "/work");
+    assert_eq!(
+        serde_json::from_value::<SessionSpec>(before.clone())
+            .unwrap()
+            .vm_inputs,
+        valid
+    );
     let invalid = VmExecutionInputs {
         guest_cwd: Some("relative".into()),
         ..Default::default()
@@ -236,6 +280,13 @@ fn typed_input_updates_are_transactional_and_clear_old_overrides() {
     assert!(invalid.apply_to(&mut spec).is_err());
     assert_eq!(before, serde_json::to_value(&spec).unwrap());
     VmExecutionInputs::default().apply_to(&mut spec).unwrap();
+    assert_eq!(spec.vm_inputs, VmExecutionInputs::default());
+    assert!(
+        serde_json::to_value(&spec)
+            .unwrap()
+            .get("vm_inputs")
+            .is_none()
+    );
     assert!(!spec.metadata.contains_key("pvisor.vm.guest_cwd"));
     assert!(!spec.metadata.contains_key("pvisor.vm.env_unset"));
 }

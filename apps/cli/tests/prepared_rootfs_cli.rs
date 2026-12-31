@@ -341,7 +341,7 @@ fn workspace_owner_rejects_wrong_purpose_and_json_spec_in_private_namespace() {
         stderr.contains("authenticate prepared workspace catalog") && stderr.contains("purpose"),
         "{stderr}"
     );
-    let spec = pvisor_core::RunSpec::process("workspace-spec-rejection", "test", "/bin/true");
+    let spec = pvisor_core::SessionSpec::process("workspace-spec-rejection", "test", "/bin/true");
     fs::write(live.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
     let output = run(
         &live,
@@ -510,7 +510,7 @@ fn prepared_selector_rejects_host_container_and_json_spec_in_private_namespace()
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(expected), "{args:?}: {stderr}");
     }
-    let spec = pvisor_core::RunSpec::process("prepared-spec-rejection", "test", "/bin/true");
+    let spec = pvisor_core::SessionSpec::process("prepared-spec-rejection", "test", "/bin/true");
     fs::write(
         temp.path().join("spec.json"),
         serde_json::to_vec(&spec).unwrap(),

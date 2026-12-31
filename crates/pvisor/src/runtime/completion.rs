@@ -1,35 +1,32 @@
-//! Execution completion commits the Bundle before terminal event publication.
+//! Execution completion commits the Bundle before terminal status publication.
 //! The receipt binds the result to immutable Bundle bytes; Run/Session state is a projection.
 
-use super::RunRecord;
+use super::ExecutionRecord;
 #[cfg(test)]
-use super::RunRecordState;
+use super::ExecutionRecordState;
 use anyhow::{Context, ensure};
-use pvisor_core::{RunResult, RunState};
+use pvisor_core::{ExecutionResult, ExecutionState};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::Mutex;
 
 pub(crate) const VERSION: u16 = 2;
 const FILENAME: &str = "completion.json";
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
-// Reuse only pure semantic validation of exact bytes, never file or record checks.
-static VALIDATED_COMPLETION: Mutex<Option<ValidatedCompletion>> = Mutex::new(None);
-
-#[derive(Clone)]
-struct ValidatedCompletion {
-    key: (blake3::Hash, blake3::Hash),
-    project_apply_scope: Option<super::session_service::ProjectApplyScope>,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Completion {
     version: u16,
-    pub(crate) result: RunResult,
+    pub(crate) result: ExecutionResult,
     bundle_blake3: String,
+}
+
+/// Evidence for one record read. Never carry it across a lease acquisition.
+pub(super) struct Observation {
+    pub committed: Option<(Completion, super::bundle::ExecutionBundle)>,
+    projection_changed: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -44,14 +41,14 @@ fn check_size(bytes: u64) -> anyhow::Result<()> {
 pub(super) fn write_file(
     path: &Path,
     value: &impl Serialize,
-    run_id: &str,
+    session_id: &str,
     object: &str,
 ) -> anyhow::Result<()> {
-    let bytes = crate::util::persistence_step(run_id, object, "serialize", || {
+    let bytes = crate::util::persistence_step(session_id, object, "serialize", || {
         serde_json::to_vec_pretty(value)
     })?;
     check_size(bytes.len() as u64).context(crate::util::PublicationError { published: false })?;
-    crate::util::write_run_bytes(path, &bytes, run_id, object)
+    crate::util::write_session_bytes(path, &bytes, session_id, object)
 }
 
 pub(crate) fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
@@ -72,14 +69,14 @@ pub(crate) fn read_file(path: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 impl Completion {
-    pub(crate) fn commit(record: &RunRecord, result: &RunResult) -> anyhow::Result<()> {
-        use pvisor_journal::api::{DurableFiles, Persistence};
+    pub(crate) fn commit(record: &ExecutionRecord, result: &ExecutionResult) -> anyhow::Result<()> {
+        use pvisor_core::persistence::Persistence;
         Self::commit_using(record, result, Persistence::sync_directory)
     }
 
     fn commit_using(
-        record: &RunRecord,
-        result: &RunResult,
+        record: &ExecutionRecord,
+        result: &ExecutionResult,
         sync: impl FnOnce(&Path) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         if let Some(committed) = Self::load(record)? {
@@ -92,24 +89,35 @@ impl Completion {
             return sync(&record.stage_dir());
         }
         let stage = record.stage_dir();
-        let bundle_bytes = read_file(&super::bundle::RunBundle::path(&stage))?;
+        let bundle_bytes = read_file(&super::bundle::ExecutionBundle::path(&stage))?;
         let receipt = Self {
             version: VERSION,
             result: result.clone(),
             bundle_blake3: blake3::hash(&bundle_bytes).to_hex().to_string(),
         };
         receipt.validate(record)?;
-        let bundle: super::bundle::RunBundle = serde_json::from_slice(&bundle_bytes)?;
-        receipt.validate_bundle(&bundle)?;
+        let bundle: super::bundle::ExecutionBundle = serde_json::from_slice(&bundle_bytes)?;
+        bundle.validate()?;
+        receipt.check_result(&bundle)?;
         write_file(
             &stage.join(FILENAME),
             &receipt,
-            &record.run_id,
+            &record.session_id,
             "completion_receipt",
         )
     }
 
-    pub(crate) fn load(record: &RunRecord) -> anyhow::Result<Option<Self>> {
+    pub(crate) fn load(record: &ExecutionRecord) -> anyhow::Result<Option<Self>> {
+        Ok(Self::load_with_bundle(record, None)?.map(|(receipt, _)| receipt))
+    }
+
+    /// When returning a Bundle to a caller, verify those exact bytes rather
+    /// than reopening a potentially replaced file.
+    pub(super) fn load_with_bundle(
+        record: &ExecutionRecord,
+        bytes_to_verify: Option<&[u8]>,
+    ) -> anyhow::Result<Option<(Self, super::bundle::ExecutionBundle)>> {
+        record.validate_schema()?;
         let mut profile = crate::startup_profile::Span::start("completion.load");
         let bytes = match read_file(&record.stage_dir().join(FILENAME)) {
             Ok(bytes) => bytes,
@@ -125,118 +133,101 @@ impl Completion {
         };
         let receipt: Self = serde_json::from_slice(&bytes)?;
         receipt.validate(record)?;
-        let bundle = read_file(&super::bundle::RunBundle::path(&record.stage_dir()))?;
+        let stored;
+        let bundle = match bytes_to_verify {
+            Some(bytes) => bytes,
+            None => {
+                stored = read_file(&super::bundle::ExecutionBundle::path(&record.stage_dir()))?;
+                &stored
+            }
+        };
         let mut validation = crate::startup_profile::Span::start("completion.validate_bundle");
-        let bundle_hash = blake3::hash(&bundle);
+        let decoded: super::bundle::ExecutionBundle = serde_json::from_slice(bundle)?;
+        decoded.validate()?;
+        let bundle_hash = blake3::hash(bundle);
         ensure!(
             bundle_hash.to_hex().as_str() == receipt.bundle_blake3,
             "completion Bundle digest mismatch"
         );
-        let key = (blake3::hash(&bytes), bundle_hash);
-        let validated = VALIDATED_COMPLETION
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let scope = match validated {
-            Some(validated) if validated.key == key => validated.project_apply_scope,
-            _ => {
-                let bundle: super::bundle::RunBundle = serde_json::from_slice(&bundle)?;
-                receipt.validate_bundle(&bundle)?;
-                let scope = bundle.project_apply_scope;
-                *VALIDATED_COMPLETION
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ValidatedCompletion {
-                    key,
-                    project_apply_scope: scope.clone(),
-                });
-                scope
-            }
-        };
-        // Only the exact Bundle bytes' scope is memoized. Compare the current
-        // record on every load, including removal or insertion of authority.
+        receipt.check_result(&decoded)?;
         ensure!(
-            record.project_apply_scope == scope,
+            record.project_apply_scope == decoded.project_apply_scope,
             "project apply scope contradicts completion Bundle"
         );
         validation.success(None);
         profile.success(None);
-        Ok(Some(receipt))
+        Ok(Some((receipt, decoded)))
     }
 
-    fn validate_bundle(&self, bundle: &super::bundle::RunBundle) -> anyhow::Result<()> {
-        bundle.validate()?;
+    fn check_result(&self, bundle: &super::bundle::ExecutionBundle) -> anyhow::Result<()> {
         ensure!(
-            bundle.schema_version == super::bundle::RUN_BUNDLE_SCHEMA_VERSION,
-            "completion requires a protocol-aware Run Bundle"
-        );
-        ensure!(
-            bundle.run.run_id == self.result.run_id.as_str()
-                && bundle.run.execution_id == self.result.execution_id.as_str()
-                && bundle.run.state == self.result.state
-                && bundle.run.exit_code == self.result.exit_code
-                && bundle.run.started_at_unix_ms == self.result.started_at_unix_ms
-                && bundle.run.finished_at_unix_ms == self.result.finished_at_unix_ms,
+            bundle.execution.session_id == self.result.session_id.as_str()
+                && bundle.execution.execution_id == self.result.execution_id.as_str()
+                && bundle.execution.state == self.result.state
+                && bundle.execution.exit_code == self.result.exit_code
+                && bundle.execution.started_at_unix_ms == self.result.started_at_unix_ms
+                && bundle.execution.finished_at_unix_ms == self.result.finished_at_unix_ms,
             "completion result contradicts Bundle"
         );
         Ok(())
     }
 
-    fn validate(&self, record: &RunRecord) -> anyhow::Result<()> {
+    fn validate(&self, record: &ExecutionRecord) -> anyhow::Result<()> {
         ensure!(
             self.result.completion_error.is_none(),
             "completion receipt cannot contain a return-time persistence error"
         );
         ensure!(
-            self.version == VERSION && record.completion_protocol == Some(VERSION),
+            self.version == VERSION && record.completion_protocol == VERSION,
             "unsupported completion protocol"
         );
         ensure!(
-            self.result.run_id.as_str() == record.run_id
+            self.result.session_id.as_str() == record.session_id
                 && Some(self.result.execution_id.as_str()) == record.execution_id.as_deref(),
             "completion Execution identity mismatch"
         );
         super::execution::record_state(self.result.state)?;
-        if self.result.state == RunState::Hibernated {
+        if self.result.state == ExecutionState::Hibernated {
             pvisor_core::operation::ExecutionSuspension::from_result(&self.result)?;
         }
         Ok(())
     }
 
-    /// Load and validate receipt bytes, then apply the single execution projection.
-    pub(crate) fn observe_record(record: &mut RunRecord) -> anyhow::Result<Option<Self>> {
-        if record.completion_protocol.is_none() {
-            return Ok(None);
-        }
-        let receipt = Self::load(record)?;
-        super::execution::project_record(record, receipt.as_ref().map(|value| &value.result))?;
-        Ok(receipt)
+    pub(super) fn observe_record(record: &mut ExecutionRecord) -> anyhow::Result<Observation> {
+        let committed = Self::load_with_bundle(record, None)?;
+        let previous = (record.state, record.finished_at_unix_ms);
+        let had_endpoint = record.live_control.is_some();
+        super::execution::project_record(
+            record,
+            committed.as_ref().map(|(receipt, _)| &receipt.result),
+        )?;
+        Ok(Observation {
+            committed,
+            projection_changed: had_endpoint
+                || previous != (record.state, record.finished_at_unix_ms),
+        })
     }
 }
 
 /// Called only under both the Session metadata lock (if present) and Execution lease.
-pub(crate) fn reconcile(record: &mut RunRecord) -> anyhow::Result<()> {
-    if record.completion_protocol.is_none() {
-        return Ok(());
-    }
+#[cfg(test)]
+pub(crate) fn reconcile(record: &mut ExecutionRecord) -> anyhow::Result<()> {
     let mut session = crate::Session::read(record)?;
-    reconcile_session(record, session.as_mut())
+    let observation = Completion::observe_record(record)?;
+    reconcile_session(record, session.as_mut(), observation)
 }
 
 /// Reuse a Session freshly read under its metadata lease. The caller also owns
 /// the Execution lease; neither selection-time snapshots nor cached file
 /// authority may be passed here.
-pub(crate) fn reconcile_session(
-    record: &mut RunRecord,
+pub(super) fn reconcile_session(
+    record: &ExecutionRecord,
     session: Option<&mut crate::Session>,
+    observation: Observation,
 ) -> anyhow::Result<()> {
-    if record.completion_protocol.is_none() {
-        return Ok(());
-    }
-    let previous = serde_json::to_value(&*record)?;
-    let completion =
-        Completion::observe_record(record).context("read committed Execution completion")?;
+    let completion = observation.committed.map(|(receipt, _)| receipt);
     if completion.is_some() {
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
         Persistence::sync_directory(&record.stage_dir())
             .context("confirm completion directory durability before reconciliation")?;
     }
@@ -249,7 +240,9 @@ pub(crate) fn reconcile_session(
             session.write()?;
         }
     }
-    if serde_json::to_value(&*record)? != previous {
+    // An absent receipt makes the query Unknown, not a replacement terminal
+    // record. The completion owner may still publish its original result.
+    if completion.is_some() && observation.projection_changed {
         record.write()?;
     }
     Ok(())
@@ -258,7 +251,7 @@ pub(crate) fn reconcile_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RunBundle;
+    use crate::ExecutionBundle;
     use rstest::rstest;
 
     #[test]
@@ -402,27 +395,16 @@ mod tests {
         );
     }
 
-    fn fixture(root: &Path) -> (RunRecord, RunResult) {
-        let record: RunRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":3,"completion_protocol":VERSION,"run_id":"run-completion",
-            "execution_id":"execution-completion","session_id":"run-completion","agent":"test",
-            "pid":0,"command":["true"],"state":"running","started_at_unix_ms":1,
-            "finished_at_unix_ms":null,"storage":root,"gateway_listen":null,
-            "network":{},"overlay":null
-        }))
-        .unwrap();
+    fn fixture(root: &Path) -> (ExecutionRecord, ExecutionResult) {
+        let mut record =
+            crate::execution_fixture::record(root, "run-completion", "execution-completion", None);
+        record.started_at_unix_ms = 1;
+        record.finished_at_unix_ms = Some(2);
+        let result = crate::execution_fixture::result(&record);
+        record.state = ExecutionRecordState::Running;
+        record.finished_at_unix_ms = None;
         record.write().unwrap();
-        let result: RunResult = serde_json::from_value(serde_json::json!({
-            "run_id":record.run_id,"execution_id":record.execution_id,"state":"completed",
-            "started_at_unix_ms":1,"finished_at_unix_ms":2,"exit_code":0
-        }))
-        .unwrap();
-        let agentctl = serde_json::from_value(serde_json::json!({
-            "run_id":record.run_id,"execution_id":record.execution_id,
-            "directive":crate::AgentDirective::Continue,"clients":[]
-        }))
-        .unwrap();
-        RunBundle::capture(&record, &result, agentctl, false)
+        ExecutionBundle::capture(&record, &result, false)
             .unwrap()
             .write(root)
             .unwrap();
@@ -431,7 +413,7 @@ mod tests {
 
     #[test]
     fn large_captures_remain_readable_inline_or_as_stage_artifacts() {
-        use pvisor_core::{RunInvocation, RunSpec, StdioMode};
+        use pvisor_core::{Invocation, SessionSpec, StdioMode};
         let runtime = tokio::runtime::Runtime::new().unwrap();
         for byte in [b'a', 0] {
             let root = tempfile::tempdir().unwrap();
@@ -440,23 +422,30 @@ mod tests {
             let bytes = vec![byte; 12 * 1024 * 1024];
             std::fs::write(&input, &bytes).unwrap();
             let visor = crate::PVisor::builder().storage(&stage).build();
-            let mut spec = RunSpec::process("capture", "fixture", "/bin/cat");
+            let mut spec = SessionSpec::process("capture", "fixture", "/bin/cat");
             spec.runtime.timeout_ms = Some(15_000);
             spec.runtime.max_output_bytes = 13 * 1024 * 1024;
-            let RunInvocation::Process(process) = &mut spec.invocation;
+            let Invocation::Process(process) = &mut spec.invocation;
             process.stdout = StdioMode::Capture;
             process.args = vec![input.to_str().unwrap().into()];
-            let result =
-                runtime.block_on(async { visor.run(spec).await.unwrap().wait().await.unwrap() });
+            let result = runtime.block_on(async {
+                visor
+                    .start_session(spec)
+                    .await
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap()
+            });
             assert!(
                 result.completion_error.is_none(),
                 "{:?}",
                 result.completion_error
             );
-            assert_eq!(result.state, RunState::Completed);
-            let bundle = RunBundle::read(&stage).unwrap();
-            assert_eq!(bundle.run.exit_code, Some(0));
-            let record = RunRecord::read(&stage).unwrap();
+            assert_eq!(result.state, ExecutionState::Completed);
+            let bundle = ExecutionBundle::read(&stage).unwrap();
+            assert_eq!(bundle.execution.exit_code, Some(0));
+            let record = ExecutionRecord::read(&stage).unwrap();
             let reopened = Completion::load(&record).unwrap().unwrap().result;
             assert_eq!(reopened.state, result.state);
             if byte == 0 {
@@ -468,7 +457,7 @@ mod tests {
                     .unwrap();
                 assert!(
                     bundle
-                        .run
+                        .execution
                         .result_artifacts
                         .iter()
                         .any(|a| a.uri == artifact.uri)
@@ -493,8 +482,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (record, result) = fixture(root.path());
         Completion::commit(&record, &result).unwrap();
-        let mut bundle = RunBundle::read(root.path()).unwrap();
-        bundle.run.output.stdout = Some("\0".repeat(12 * 1024 * 1024));
+        let mut bundle = ExecutionBundle::read(root.path()).unwrap();
+        bundle.execution.output.stdout = Some("\0".repeat(12 * 1024 * 1024));
         let error = bundle.write(root.path()).unwrap_err();
         assert!(error.is::<SizeLimit>(), "{error:#}");
         assert!(
@@ -504,9 +493,9 @@ mod tests {
                 .published
         );
         assert!(
-            RunBundle::read(root.path())
+            ExecutionBundle::read(root.path())
                 .unwrap()
-                .run
+                .execution
                 .output
                 .stdout
                 .is_none()
@@ -521,7 +510,7 @@ mod tests {
             if committed {
                 Completion::commit(&record, &result).unwrap();
             }
-            let read = RunRecord::read(root.path()).unwrap();
+            let read = ExecutionRecord::read(root.path()).unwrap();
             let mut reconciled = record;
             reconcile(&mut reconciled).unwrap();
             assert_eq!(
@@ -561,32 +550,35 @@ mod tests {
         Completion::commit(&record, &result).unwrap();
         let bytes = std::fs::read(root.path().join(FILENAME)).unwrap();
         Completion::commit(&record, &result).unwrap();
-        result.state = RunState::Failed;
+        result.state = ExecutionState::Failed;
         assert!(Completion::commit(&record, &result).is_err());
         assert_eq!(std::fs::read(root.path().join(FILENAME)).unwrap(), bytes);
         assert_eq!(
-            RunBundle::read(root.path()).unwrap().run.state,
-            RunState::Completed
+            ExecutionBundle::read(root.path()).unwrap().execution.state,
+            ExecutionState::Completed
         );
     }
 
     #[test]
     fn absent_commit_never_turns_a_bundle_or_terminal_record_into_success() {
-        for state in [RunRecordState::Running, RunRecordState::Completed] {
+        for state in [
+            ExecutionRecordState::Running,
+            ExecutionRecordState::Completed,
+        ] {
             let root = tempfile::tempdir().unwrap();
             let (mut record, _) = fixture(root.path());
             record.state = state;
             record.write().unwrap();
             assert_eq!(
-                RunRecord::read(root.path()).unwrap().state,
-                RunRecordState::Unknown
+                ExecutionRecord::read(root.path()).unwrap().state,
+                ExecutionRecordState::Unknown
             );
-            assert!(RunBundle::read(root.path()).is_err());
+            assert!(ExecutionBundle::read(root.path()).is_err());
             let (locked, _lease) = record.lock_current().unwrap();
-            assert_eq!(locked.state, RunRecordState::Unknown);
+            assert_eq!(locked.state, ExecutionRecordState::Unknown);
             assert!(locked.require_stopped().is_err());
             reconcile(&mut record).unwrap();
-            assert_eq!(record.state, RunRecordState::Unknown);
+            assert_eq!(record.state, ExecutionRecordState::Unknown);
             assert!(record.require_stopped().is_err());
         }
     }
@@ -596,14 +588,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (record, result) = fixture(root.path());
         Completion::commit(&record, &result).unwrap();
-        let recovered = RunRecord::read(root.path()).unwrap();
-        assert_eq!(recovered.state, RunRecordState::Completed);
+        let recovered = ExecutionRecord::read(root.path()).unwrap();
+        assert_eq!(recovered.state, ExecutionRecordState::Completed);
         assert_eq!(recovered.finished_at_unix_ms, Some(2));
-        RunBundle::read(root.path()).unwrap();
+        ExecutionBundle::read(root.path()).unwrap();
         let mut foreign = record.clone();
         foreign.execution_id = Some("foreign-execution".into());
         assert!(Completion::load(&foreign).is_err());
-        let path = RunBundle::path(root.path());
+        let path = ExecutionBundle::path(root.path());
         let original = std::fs::read(&path).unwrap();
         let mut changed = original.clone();
         changed.push(b'\n');
@@ -623,22 +615,28 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (record, result) = fixture(root.path());
         Completion::commit(&record, &result).unwrap();
-        RunBundle::read(root.path()).unwrap();
-        let record_path = root.path().join(super::super::registry::RUN_META_FILENAME);
+        ExecutionBundle::read(root.path()).unwrap();
+        let record_path = root
+            .path()
+            .join(super::super::registry::EXECUTION_RECORD_FILENAME);
         std::fs::remove_file(&record_path).unwrap();
-        assert!(RunBundle::read(root.path()).is_err());
-        let mut legacy = record.clone();
-        legacy.schema_version = 1;
-        legacy.completion_protocol = None;
-        legacy.write().unwrap();
-        assert!(RunBundle::read(root.path()).is_err());
+        assert!(ExecutionBundle::read(root.path()).is_err());
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        legacy["schema_version"] = 1.into();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("completion_protocol");
+        std::fs::write(&record_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(ExecutionRecord::read(root.path()).is_err());
+        assert!(ExecutionBundle::read(root.path()).is_err());
         record.write().unwrap();
-        let path = RunBundle::path(root.path());
+        let path = ExecutionBundle::path(root.path());
         let mut bundle: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         bundle["schema_version"] = serde_json::json!(4);
         std::fs::write(&path, serde_json::to_vec(&bundle).unwrap()).unwrap();
-        assert!(RunBundle::read(root.path()).is_err());
+        assert!(ExecutionBundle::read(root.path()).is_err());
     }
 
     #[test]
@@ -647,7 +645,7 @@ mod tests {
         let (record, result) = fixture(root.path());
         Completion::commit(&record, &result).unwrap();
         let receipt_path = root.path().join(FILENAME);
-        let bundle_path = RunBundle::path(root.path());
+        let bundle_path = ExecutionBundle::path(root.path());
         let receipt_bytes = std::fs::read(&receipt_path).unwrap();
         let bundle_bytes = std::fs::read(&bundle_path).unwrap();
         for _ in 0..2 {
@@ -698,8 +696,8 @@ mod tests {
         for bound_scope in [None, Some(scope.clone())] {
             record.project_apply_scope = bound_scope.clone();
             record.write().unwrap();
-            let path = RunBundle::path(root.path());
-            let mut bundle: RunBundle =
+            let path = ExecutionBundle::path(root.path());
+            let mut bundle: ExecutionBundle =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             bundle.project_apply_scope = bound_scope.clone();
             let bytes = serde_json::to_vec(&bundle).unwrap();
@@ -720,7 +718,7 @@ mod tests {
                     let loaded = Completion::load(&record);
                     if current_scope == bound_scope {
                         loaded.unwrap().unwrap();
-                        RunRecord::read(root.path()).unwrap();
+                        ExecutionRecord::read(root.path()).unwrap();
                     } else {
                         assert!(
                             loaded
@@ -728,7 +726,7 @@ mod tests {
                                 .to_string()
                                 .contains("project apply scope")
                         );
-                        assert!(RunRecord::read(root.path()).is_err());
+                        assert!(ExecutionRecord::read(root.path()).is_err());
                     }
                 }
             }
@@ -745,7 +743,10 @@ mod tests {
         assert!(Completion::load(&record).is_err());
         record.execution_id = Some(result.execution_id.to_string());
 
-        for path in [RunBundle::path(root.path()), root.path().join(FILENAME)] {
+        for path in [
+            ExecutionBundle::path(root.path()),
+            root.path().join(FILENAME),
+        ] {
             let moved = path.with_extension("original");
             std::fs::rename(&path, &moved).unwrap();
             std::os::unix::fs::symlink(&moved, &path).unwrap();
@@ -762,10 +763,10 @@ mod tests {
     fn live_execution_without_completion_is_not_reconciled_as_dead() {
         let root = tempfile::tempdir().unwrap();
         let (_, _) = fixture(root.path());
-        let _lease = super::super::registry::RunLease::acquire(root.path()).unwrap();
+        let _lease = super::super::registry::StageLease::acquire(root.path()).unwrap();
         assert_eq!(
-            RunRecord::read(root.path()).unwrap().state,
-            RunRecordState::Running
+            ExecutionRecord::read(root.path()).unwrap().state,
+            ExecutionRecordState::Running
         );
     }
 
@@ -773,18 +774,18 @@ mod tests {
     fn terminal_projection_with_a_live_writer_still_requires_a_receipt() {
         let root = tempfile::tempdir().unwrap();
         let (mut record, result) = fixture(root.path());
-        let _lease = super::super::registry::RunLease::acquire(root.path()).unwrap();
-        record.state = RunRecordState::Completed;
+        let _lease = super::super::registry::StageLease::acquire(root.path()).unwrap();
+        record.state = ExecutionRecordState::Completed;
         record.finished_at_unix_ms = Some(result.finished_at_unix_ms);
         record.write().unwrap();
         assert_eq!(
-            RunRecord::read(root.path()).unwrap().state,
-            RunRecordState::Unknown
+            ExecutionRecord::read(root.path()).unwrap().state,
+            ExecutionRecordState::Unknown
         );
         Completion::commit(&record, &result).unwrap();
         assert_eq!(
-            RunRecord::read(root.path()).unwrap().state,
-            RunRecordState::Completed
+            ExecutionRecord::read(root.path()).unwrap().state,
+            ExecutionRecordState::Completed
         );
     }
 
@@ -799,19 +800,19 @@ mod tests {
         for committed in [false, true] {
             let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
             let (record, result) = fixture(root.path());
-            let mut config = crate::RunConfig::default();
-            config.run.executor = crate::RunExecutorKind::Vm;
+            let mut config = crate::SessionConfig::default();
+            config.task.executor = crate::TaskExecutorKind::Vm;
             let session: Session = serde_json::from_value(serde_json::json!({
-                "version":SESSION_SCHEMA_VERSION,"run_id":record.run_id,"root":root.path(),
+                "version":SESSION_SCHEMA_VERSION,"run_id":record.session_id,"root":root.path(),
                 "active_execution":record.execution_id,"owner_epoch":record.execution_id,"kind":"task","state":"running",
                 "profile":{"active_stage":root.path(),"previous_stage":root.path(),
-                "config":config,"spec":pvisor_core::RunSpec::process("run-completion", "test", "true"),
+                "config":config,"spec":pvisor_core::SessionSpec::process("run-completion", "test", "true"),
                 "head":null,"checkpoints":{},"requests":{},"resumes":{},"forks":{},"stores":[]}
             })).unwrap();
             session.write().unwrap();
             let session_path = root.path().join("session.json");
             let receipt_path = root.path().join(FILENAME);
-            let bundle_path = RunBundle::path(root.path());
+            let bundle_path = ExecutionBundle::path(root.path());
             let bundle_bytes = fs::read(&bundle_path).unwrap();
             if committed {
                 Completion::commit(&record, &result).unwrap();
@@ -841,7 +842,7 @@ mod tests {
                 assert!(Session::read(&record).is_err());
                 // Root selectors consult Session metadata first and fail closed
                 // while it is unreadable, rather than bypassing the obstruction.
-                assert!(RunRecord::read(root.path()).is_err());
+                assert!(ExecutionRecord::read(root.path()).is_err());
                 assert_eq!(fs::read(&receipt_path).unwrap(), receipt_bytes);
                 assert_eq!(fs::read(&bundle_path).unwrap(), bundle_bytes);
                 assert!(!fs::read_dir(root.path()).unwrap().any(|entry| {
@@ -855,10 +856,10 @@ mod tests {
                 fs::remove_dir(&session_path).unwrap();
                 fs::rename(saved, &session_path).unwrap();
                 assert_eq!(
-                    RunRecord::read(root.path()).unwrap().state,
-                    RunRecordState::Completed
+                    ExecutionRecord::read(root.path()).unwrap().state,
+                    ExecutionRecordState::Completed
                 );
-                RunBundle::read(root.path()).unwrap();
+                ExecutionBundle::read(root.path()).unwrap();
                 assert_eq!(
                     Session::read(&record).unwrap().unwrap().state(),
                     SessionState::Running
@@ -866,22 +867,24 @@ mod tests {
             }
             let receipt_bytes = committed.then(|| fs::read(&receipt_path).unwrap());
             for _ in 0..2 {
-                let status = SessionService::status(
-                    &ServiceContext::default(),
-                    StatusRequest {
-                        session: SessionSelection {
-                            selector: Some(root.path().into()),
-                            storage: root.path().into(),
-                        },
+                let request = || StatusRequest {
+                    session: SessionSelection {
+                        selector: Some(root.path().into()),
+                        storage: root.path().into(),
                     },
-                )
-                .unwrap();
+                };
+                let context = ServiceContext::default();
+                let status = SessionService::status(&context, request()).unwrap();
+                let lifecycle = SessionService::lifecycle_status(&context, request()).unwrap();
+                assert_eq!(lifecycle.state, status.state);
+                assert_eq!(lifecycle.task.execution_id, status.record.execution_id);
+                assert!(!lifecycle.writeback_checked);
                 assert_eq!(
                     status.record.state,
                     if committed {
-                        RunRecordState::Completed
+                        ExecutionRecordState::Completed
                     } else {
-                        RunRecordState::Unknown
+                        ExecutionRecordState::Unknown
                     }
                 );
                 assert_eq!(
@@ -909,11 +912,11 @@ mod tests {
                     let before = fs::read(&session_path).unwrap();
                     let _session = successor.lock().unwrap();
                     let _execution =
-                        super::super::registry::RunLease::acquire(root.path()).unwrap();
+                        super::super::registry::StageLease::acquire(root.path()).unwrap();
                     for _ in 0..2 {
                         let mut original = record.clone();
                         reconcile(&mut original).unwrap();
-                        assert_eq!(original.state, RunRecordState::Completed);
+                        assert_eq!(original.state, ExecutionRecordState::Completed);
                         assert_eq!(fs::read(&session_path).unwrap(), before);
                         assert_eq!(fs::read(&receipt_path).unwrap(), receipt_bytes);
                         assert_eq!(fs::read(&bundle_path).unwrap(), bundle_bytes);

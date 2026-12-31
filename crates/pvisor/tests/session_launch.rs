@@ -2,13 +2,13 @@
 use async_trait::async_trait;
 use pvisor::session_service::{ConfiguredLaunch, SessionService, StageLaunch};
 use pvisor::{
-    ExecutionContext, ExecutorOutput, FilesystemMode, OverlayFsSettings, OverlayHint, PVisor,
-    PVisorConfig, ProcessExecutor, RunConfig, RunExecutor, RunExecutorKind, RunLineage, RunPolicy,
-    RunStdio, VmSettings,
+    ExecutionContext, Executor, ExecutorOutput, FilesystemMode, OverlayFsSettings, OverlayHint,
+    PVisor, PVisorConfig, ProcessExecutor, SessionConfig, SessionLineage, TaskExecutorKind,
+    TaskPolicy, TaskStdio, VmSettings,
 };
 use pvisor_core::{
-    ExecutorKind, ExecutorPlan, FilesystemAccess, FilesystemCapability, IsolationKind, PolicyMode,
-    RunInvocation, RunProfile, RunSpec, RunState, StdioMode,
+    ExecutionProfile, ExecutionState, ExecutorKind, ExecutorPlan, FilesystemAccess,
+    FilesystemCapability, Invocation, IsolationKind, PolicyMode, SessionSpec, StdioMode,
 };
 use std::path::Path;
 use std::sync::{
@@ -18,7 +18,7 @@ use std::sync::{
 
 fn launch<'a>(workspace: &'a Path, storage: &'a Path) -> ConfiguredLaunch<'a> {
     ConfiguredLaunch {
-        run_id: "configured",
+        session_id: "configured",
         workspace,
         storage,
         stage: None,
@@ -37,7 +37,7 @@ fn retired_sandbox_restrictions_are_rejected_before_startup(
     let root = tempfile::tempdir().unwrap();
     let stage = root.path().join("stage");
     let visor = PVisor::builder().storage(&stage).build();
-    let mut spec = RunSpec::process("retired", "test", "/bin/true");
+    let mut spec = SessionSpec::process("retired", "test", "/bin/true");
     spec.metadata.insert(key.into(), value);
     let error = visor.resolve_operation(spec).unwrap_err();
     assert!(error.to_string().contains(key), "{error}");
@@ -72,16 +72,16 @@ async fn configured_application_home_requires_explicit_projection() {
     let root = tempfile::tempdir().unwrap();
     let storage = root.path().join("stage");
     for program in ["/bin/true", "codex"] {
-        let mut config = RunConfig::default();
-        config.run.command = vec![program.into()];
-        config.run.inherit_env = false;
+        let mut config = SessionConfig::default();
+        config.task.command = vec![program.into()];
+        config.task.inherit_env = false;
         for pass in [false, true] {
             if pass {
-                config.run.pass_env.push("CODEX_HOME".into());
+                config.task.pass_env.push("CODEX_HOME".into());
             }
             let spec =
                 SessionService::configured_spec(&config, launch(root.path(), &storage)).unwrap();
-            let RunInvocation::Process(process) = &spec.invocation;
+            let Invocation::Process(process) = &spec.invocation;
             assert_eq!(process.env["HOME"], std::env::var("HOME").unwrap());
             assert_eq!(
                 process.env["XDG_STATE_HOME"],
@@ -96,7 +96,7 @@ async fn configured_application_home_requires_explicit_projection() {
             assert!(spec.capabilities.filesystem.is_empty());
             let runtime = PVisor::new();
             let plan = SessionService::prepare_managed(&runtime, spec, config.clone()).unwrap();
-            assert_eq!(plan.config().run.pass_env, config.run.pass_env);
+            assert_eq!(plan.config().task.pass_env, config.task.pass_env);
         }
     }
 }
@@ -104,10 +104,10 @@ async fn configured_application_home_requires_explicit_projection() {
 #[test]
 fn continuation_projects_only_explicit_host_names_still_in_the_invocation() {
     let visor = PVisor::new();
-    let mut config = RunConfig::default();
-    config.run.pass_env = vec!["REMOVED".into(), "EXPLICIT".into()];
-    let mut spec = RunSpec::process("projection", "test", "true");
-    let RunInvocation::Process(process) = &mut spec.invocation;
+    let mut config = SessionConfig::default();
+    config.task.pass_env = vec!["REMOVED".into(), "EXPLICIT".into()];
+    let mut spec = SessionSpec::process("projection", "test", "true");
+    let Invocation::Process(process) = &mut spec.invocation;
     process.inherit_env = false;
     process.env.insert("EXPLICIT".into(), "provided".into());
     process.env.insert("LITERAL".into(), "sdk-only".into());
@@ -116,9 +116,9 @@ fn continuation_projects_only_explicit_host_names_still_in_the_invocation() {
         serde_json::json!({"inherits_host": true, "projected_keys": ["REMOVED"]}),
     );
     let plan = SessionService::prepare_managed(&visor, spec, config).unwrap();
-    assert!(!plan.config().run.inherit_env);
-    assert_eq!(plan.config().run.pass_env, ["EXPLICIT"]);
-    let RunInvocation::Process(admitted) = &plan.spec().invocation;
+    assert!(!plan.config().task.inherit_env);
+    assert_eq!(plan.config().task.pass_env, ["EXPLICIT"]);
+    let Invocation::Process(admitted) = &plan.spec().invocation;
     assert_eq!(admitted.env["LITERAL"], "sdk-only");
 }
 
@@ -129,14 +129,15 @@ fn rootless_admission_does_not_infer_grants_or_arguments_from_the_program() {
         ProcessExecutor::rootless_with_launcher(std::env::current_exe().unwrap()).unwrap();
     let visor = PVisor::builder().executor(Arc::new(executor)).build();
     for program in ["agent", "codex", "/opt/client/zcode"] {
-        let mut spec = RunSpec::process("client", "test", program);
-        spec.runtime.profile = RunProfile::Safe;
+        let mut spec = SessionSpec::process("client", "test", program);
+        spec.runtime.profile = ExecutionProfile::Safe;
         spec.capabilities.network = pvisor_core::NetworkCapability::Deny;
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.inherit_env = false;
         process.args = vec!["--literal".into()];
-        let prepared = SessionService::prepare_managed(&visor, spec, RunConfig::default()).unwrap();
-        let RunInvocation::Process(process) = &prepared.spec().invocation;
+        let prepared =
+            SessionService::prepare_managed(&visor, spec, SessionConfig::default()).unwrap();
+        let Invocation::Process(process) = &prepared.spec().invocation;
         assert!(!process.inherit_env);
         assert_eq!(process.args, ["--literal"]);
         assert!(prepared.spec().capabilities.filesystem.is_empty());
@@ -148,17 +149,17 @@ fn configured_host_request_preserves_policy_stdio_limits_and_lineage_without_sta
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().canonicalize().unwrap();
     let storage = workspace.join("stage");
-    let mut config = RunConfig::default();
-    config.run.agent = "test".into();
-    config.run.command = vec!["/bin/echo".into(), "literal ; argument".into()];
-    config.run.profile = RunProfile::Safe;
-    config.run.policy = RunPolicy::Enforce;
-    config.run.stdio = RunStdio::Capture;
-    config.run.timeout_ms = Some(1234);
-    config.run.resource_limits.memory_bytes = Some(1 << 20);
+    let mut config = SessionConfig::default();
+    config.task.agent = "test".into();
+    config.task.command = vec!["/bin/echo".into(), "literal ; argument".into()];
+    config.task.profile = ExecutionProfile::Safe;
+    config.task.policy = TaskPolicy::Enforce;
+    config.task.stdio = TaskStdio::Capture;
+    config.task.timeout_ms = Some(1234);
+    config.task.resource_limits.memory_bytes = Some(1 << 20);
     config.filesystem = FilesystemMode::Sandbox;
-    let lineage = RunLineage {
-        parent_run_id: "parent".into(),
+    let lineage = SessionLineage {
+        parent_session_id: "parent".into(),
         checkpoint_id: "branch".into(),
     };
     let spec = SessionService::configured_spec(
@@ -169,7 +170,7 @@ fn configured_host_request_preserves_policy_stdio_limits_and_lineage_without_sta
         },
     )
     .unwrap();
-    let RunInvocation::Process(process) = &spec.invocation;
+    let Invocation::Process(process) = &spec.invocation;
     assert_eq!(process.program, "/bin/echo");
     assert_eq!(process.args, ["literal ; argument"]);
     assert_eq!(process.cwd.as_deref(), workspace.to_str());
@@ -178,7 +179,7 @@ fn configured_host_request_preserves_policy_stdio_limits_and_lineage_without_sta
         (process.stdout, process.stderr),
         (StdioMode::Capture, StdioMode::Capture)
     );
-    assert_eq!(spec.runtime.profile, RunProfile::Safe);
+    assert_eq!(spec.runtime.profile, ExecutionProfile::Safe);
     assert_eq!(spec.runtime.policy_mode, PolicyMode::Enforce);
     assert_eq!(spec.runtime.timeout_ms, Some(1234));
     assert_eq!(spec.runtime.resource_limits.memory_bytes, Some(1 << 20));
@@ -190,7 +191,7 @@ fn configured_host_request_preserves_policy_stdio_limits_and_lineage_without_sta
         serde_json::to_value(lineage).unwrap()
     );
     assert!(!spec.metadata.contains_key("pvisor.frontend"));
-    assert!(!spec.metadata.contains_key("pvisor.vm.guest_cwd"));
+    assert!(spec.vm_inputs.guest_cwd.is_none());
     assert!(!storage.exists());
 }
 
@@ -199,9 +200,9 @@ fn configured_stage_keeps_project_scope_separate_from_guest_cwd() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().canonicalize().unwrap();
     let storage = workspace.join("stage");
-    let mut config = RunConfig::default();
-    config.run.executor = RunExecutorKind::Vm;
-    config.run.command = vec!["/bin/sh".into()];
+    let mut config = SessionConfig::default();
+    config.task.executor = TaskExecutorKind::Vm;
+    config.task.command = vec!["/bin/sh".into()];
     config.vm.rootfs = Some("/".into());
     config.overlayfs = Some(OverlayFsSettings {
         base: Some("/".into()),
@@ -224,7 +225,7 @@ fn configured_stage_keeps_project_scope_separate_from_guest_cwd() {
         },
     )
     .unwrap();
-    let RunInvocation::Process(process) = &spec.invocation;
+    let Invocation::Process(process) = &spec.invocation;
     assert_eq!(process.stdin, StdioMode::Null);
     assert_eq!(process.cwd.as_deref(), Some("/work"));
     assert_eq!(process.env["PVISOR_STAGE"], "1");
@@ -234,7 +235,7 @@ fn configured_stage_keeps_project_scope_separate_from_guest_cwd() {
         serde_json::json!(workspace)
     );
     assert!(!spec.metadata.contains_key("pvisor.stage"));
-    let drivers = PVisorConfig::from_run_config(
+    let drivers = PVisorConfig::from_session_config(
         &config,
         &storage,
         OverlayHint {
@@ -248,15 +249,18 @@ fn configured_stage_keeps_project_scope_separate_from_guest_cwd() {
         spec.metadata[pvisor::session_service::PROJECT_APPLY_SCOPE_KEY]["root"],
         serde_json::json!(workspace)
     );
-    assert_eq!(spec.metadata["pvisor.vm.guest_cwd"], "/work");
     assert_eq!(
-        spec.metadata["pvisor.vm.stage_stdio"],
-        serde_json::json!({"interactive":false,"tty":[25,90]})
+        spec.vm_inputs.guest_cwd.as_deref(),
+        Some(Path::new("/work"))
     );
     assert_eq!(
-        spec.metadata["pvisor.vm.env_unset"],
-        serde_json::json!(["REMOVED"])
+        spec.vm_inputs.stage_stdio,
+        Some(pvisor::VmStageStdio {
+            interactive: false,
+            tty: Some([25, 90])
+        })
     );
+    assert_eq!(spec.vm_inputs.env_unset, ["REMOVED"]);
     assert!(
         !spec
             .metadata
@@ -281,9 +285,9 @@ fn configured_image_uses_vm_environment_and_selects_an_external_snapshot_store()
         entrypoint: vec![],
         cmd: vec![],
     };
-    let mut config = RunConfig::default();
-    config.run.executor = RunExecutorKind::Vm;
-    config.run.command = vec!["/bin/true".into()];
+    let mut config = SessionConfig::default();
+    config.task.executor = TaskExecutorKind::Vm;
+    config.task.command = vec!["/bin/true".into()];
     config.vm.rootfs = Some(rootfs);
     config.overlayfs = Some(OverlayFsSettings {
         target: Some("/project".into()),
@@ -297,13 +301,19 @@ fn configured_image_uses_vm_environment_and_selects_an_external_snapshot_store()
         },
     )
     .unwrap();
-    let RunInvocation::Process(process) = &spec.invocation;
+    let Invocation::Process(process) = &spec.invocation;
     assert!(!process.inherit_env);
     assert_eq!(process.env["HOME"], "/image/home");
     assert_eq!(process.cwd, None);
     assert!(!spec.metadata.contains_key("pvisor.environment"));
-    assert_eq!(spec.metadata["pvisor.vm.overlay_target"], "/project");
-    assert_eq!(spec.metadata["pvisor.vm.guest_cwd"], "/project");
+    assert_eq!(
+        spec.vm_inputs.overlay_target.as_deref(),
+        Some(Path::new("/project"))
+    );
+    assert_eq!(
+        spec.vm_inputs.guest_cwd.as_deref(),
+        Some(Path::new("/project"))
+    );
     assert_eq!(spec.metadata["pvisor.vm.image_digest"], "image-digest");
     let store = Path::new(
         spec.metadata[pvisor::session_execution::STORE_KEY]
@@ -320,25 +330,26 @@ fn invalid_configured_inputs_fail_before_storage_creation() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().canonicalize().unwrap();
     let storage = workspace.join("stage");
-    let mut config = RunConfig::default();
-    let project =
-        |config: &RunConfig| SessionService::configured_spec(config, launch(&workspace, &storage));
+    let mut config = SessionConfig::default();
+    let project = |config: &SessionConfig| {
+        SessionService::configured_spec(config, launch(&workspace, &storage))
+    };
     assert!(
         project(&config)
             .unwrap_err()
             .to_string()
             .contains("missing Agent command")
     );
-    config.run.command.push("/bin/true".into());
-    config.run.pass_env.push("INVALID=NAME".into());
+    config.task.command.push("/bin/true".into());
+    config.task.pass_env.push("INVALID=NAME".into());
     assert!(
         project(&config)
             .unwrap_err()
             .to_string()
             .contains("--pass-env")
     );
-    config.run.pass_env.clear();
-    config.run.filesystem.push(FilesystemCapability {
+    config.task.pass_env.clear();
+    config.task.filesystem.push(FilesystemCapability {
         path: workspace.display().to_string(),
         access: FilesystemAccess::ReadWrite,
     });
@@ -384,9 +395,9 @@ async fn prepared_filesystem_leases_follow_the_runtime_owner() {
     };
     let (rootfs, root_pin) = prepare("rootfs");
     let (workspace, workspace_pin) = prepare("workspace");
-    let mut config = RunConfig::default();
-    config.run.executor = RunExecutorKind::Vm;
-    config.run.workspace = Some(project.clone());
+    let mut config = SessionConfig::default();
+    config.task.executor = TaskExecutorKind::Vm;
+    config.task.workspace = Some(project.clone());
     config.vm.prepared_rootfs = Some(rootfs);
     config.overlayfs = Some(OverlayFsSettings {
         prepared_workspace: Some(workspace),
@@ -427,7 +438,7 @@ async fn prepared_filesystem_leases_follow_the_runtime_owner() {
 
 #[test]
 fn configured_drivers_preserve_overlay_and_network_selection() {
-    let mut config = RunConfig::default();
+    let mut config = SessionConfig::default();
     config.overlaynet.mode = pvisor::OverlayNetMode::Proxy;
     config.overlaynet.policy = pvisor::OverlayNetPolicy::Deny;
     config.overlaynet.listen = "127.0.0.1:0".into();
@@ -436,7 +447,7 @@ fn configured_drivers_preserve_overlay_and_network_selection() {
         ..Default::default()
     };
     let drivers =
-        PVisorConfig::from_run_config(&config, Path::new("/stage"), overlay.clone()).unwrap();
+        PVisorConfig::from_session_config(&config, Path::new("/stage"), overlay.clone()).unwrap();
     assert_eq!(drivers.overlay, overlay);
     assert_eq!(drivers.network.mode, pvisor::OverlayNetMode::Proxy);
     assert_eq!(drivers.network.listen, "127.0.0.1:0");
@@ -446,7 +457,7 @@ fn configured_drivers_preserve_overlay_and_network_selection() {
     );
     config.gateway.mode = pvisor::GatewayMode::Capture;
     let capture =
-        PVisorConfig::from_run_config(&config, Path::new("/stage"), OverlayHint::default());
+        PVisorConfig::from_session_config(&config, Path::new("/stage"), OverlayHint::default());
     #[cfg(feature = "gateway")]
     {
         let capture = capture.unwrap();
@@ -463,7 +474,7 @@ struct SelectedExecutor {
     vm: Option<VmSettings>,
 }
 #[async_trait]
-impl RunExecutor for SelectedExecutor {
+impl Executor for SelectedExecutor {
     fn descriptor(&self) -> ExecutorPlan {
         let mut plan = ProcessExecutor::default().descriptor();
         if self.vm.is_some() {
@@ -472,7 +483,7 @@ impl RunExecutor for SelectedExecutor {
         }
         plan
     }
-    fn capability_plan(&self, _: &RunSpec, _: bool) -> pvisor_core::CapabilityEnforcementPlan {
+    fn capability_plan(&self, _: &SessionSpec, _: bool) -> pvisor_core::CapabilityEnforcementPlan {
         self.selections.fetch_add(1, Ordering::SeqCst);
         self.descriptor().capability_plan
     }
@@ -508,32 +519,32 @@ async fn admitted_executor_is_selected_once_and_plan_has_no_startup_effects() {
     let stage = root.path().join("stage");
     let selections = Arc::new(AtomicUsize::new(0));
     let visor = runtime(&stage, &selections, None);
-    let mut spec = RunSpec::process("admitted-session", "test", "/bin/sh");
-    let RunInvocation::Process(process) = &mut spec.invocation;
+    let mut spec = SessionSpec::process("admitted-session", "test", "/bin/sh");
+    let Invocation::Process(process) = &mut spec.invocation;
     process.args = vec!["-c".into(), "exit 7".into()];
     spec.runtime.timeout_ms = Some(10_000);
-    let plan = SessionService::prepare_managed(&visor, spec, RunConfig::default()).unwrap();
-    assert_eq!(plan.config().run.executor, RunExecutorKind::Host);
+    let plan = SessionService::prepare_managed(&visor, spec, SessionConfig::default()).unwrap();
+    assert_eq!(plan.config().task.executor, TaskExecutorKind::Host);
     assert!(!stage.exists());
     assert_eq!(plan.spec().runtime.timeout_ms, Some(10_000));
-    assert_eq!(plan.config().run.timeout_ms, Some(10_000));
+    assert_eq!(plan.config().task.timeout_ms, Some(10_000));
     assert_eq!(selections.load(Ordering::SeqCst), 1);
     let result = plan.start().await.unwrap().wait().await.unwrap();
-    assert_eq!(result.state, RunState::Failed);
+    assert_eq!(result.state, ExecutionState::Failed);
     assert_eq!(result.exit_code, Some(7));
     assert_eq!(selections.load(Ordering::SeqCst), 1);
 }
 
 #[rstest::rstest]
-#[case::vm_to_host(RunExecutorKind::Vm)]
-#[case::container_to_host(RunExecutorKind::Container)]
-fn host_refuses_foreign_continuation_before_startup(#[case] requested: RunExecutorKind) {
+#[case::vm_to_host(TaskExecutorKind::Vm)]
+#[case::container_to_host(TaskExecutorKind::Container)]
+fn host_refuses_foreign_continuation_before_startup(#[case] requested: TaskExecutorKind) {
     let root = tempfile::tempdir().unwrap();
     let stage = root.path().join("stage");
     let visor = PVisor::builder().storage(&stage).build();
-    let mut config = RunConfig::default();
-    config.run.executor = requested;
-    let spec = RunSpec::process("host-session", "test", "/bin/true");
+    let mut config = SessionConfig::default();
+    config.task.executor = requested;
+    let spec = SessionSpec::process("host-session", "test", "/bin/true");
     let error = SessionService::prepare_managed(&visor, spec, config)
         .err()
         .expect("the bound Host cannot satisfy another executor kind");
@@ -549,8 +560,8 @@ fn vm_mismatched_continuation_is_rejected_before_storage_or_execution() {
     let visor = runtime(&stage, &selections, Some(VmSettings::default()));
     let error = SessionService::prepare_managed(
         &visor,
-        RunSpec::process("vm-session", "test", "/bin/true"),
-        RunConfig::default(),
+        SessionSpec::process("vm-session", "test", "/bin/true"),
+        SessionConfig::default(),
     )
     .err()
     .expect("Host continuation cannot describe a VM Session");
@@ -570,12 +581,12 @@ fn continuation_captures_selected_executor_and_runtime_settings() {
         ..Default::default()
     };
     let visor = runtime(&stage, &selections, Some(actual.clone()));
-    let mut unrelated = RunConfig::default();
-    unrelated.run.executor = RunExecutorKind::Vm;
+    let mut unrelated = SessionConfig::default();
+    unrelated.task.executor = TaskExecutorKind::Vm;
     unrelated.vm.cpus = 1;
     unrelated.vm.library_dir = Some(root.path().join("invalid-caller-library"));
     unrelated.gateway.mode = pvisor::GatewayMode::Capture;
-    let mut spec = RunSpec::process("vm-session", "test", "/bin/true");
+    let mut spec = SessionSpec::process("vm-session", "test", "/bin/true");
     let inputs = pvisor::VmExecutionInputs {
         guest_cwd: Some("/work".into()),
         env_unset: vec!["HOME".into()],
@@ -590,4 +601,34 @@ fn continuation_captures_selected_executor_and_runtime_settings() {
     assert!(!stage.exists());
     drop(plan);
     assert!(!stage.exists());
+}
+
+#[tokio::test]
+async fn caller_and_runtime_owned_sessions_bind_the_same_identity_before_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = root.path().join("stage");
+    let visor = PVisor::builder().storage(&stage).build();
+    let mut spec = SessionSpec::process("one-session", "test", "/bin/sh");
+    let Invocation::Process(process) = &mut spec.invocation;
+    process.args = vec!["-c".into(), "exit 0".into()];
+    let caller = visor.session(spec.clone()).unwrap();
+    let managed = SessionService::prepare_managed(&visor, spec, SessionConfig::default()).unwrap();
+    assert_eq!(caller.session_id(), managed.session_id());
+    assert_eq!(caller.kind(), pvisor::SessionKind::Task);
+    assert_eq!(caller.state(), pvisor::SessionState::Created);
+    assert_eq!(caller.state(), managed.state());
+    assert_eq!(caller.root(), managed.root());
+    assert_eq!(caller.spec().session_id, managed.spec().session_id);
+    assert!(!stage.exists());
+    drop(caller);
+    let running = managed.start().await.unwrap();
+    let selected = running.handle().execution_id().clone();
+    let completed = running.wait().await.unwrap();
+    assert_eq!(completed.session_id.as_str(), "one-session");
+    assert_eq!(completed.execution_id, selected);
+    assert_eq!(completed.state, ExecutionState::Completed);
+    let saved = pvisor::Session::read_stage(&stage).unwrap().unwrap();
+    assert_eq!(saved.session_id(), completed.session_id.as_str());
+    assert_eq!(saved.active_execution(), selected.as_str());
+    assert_eq!(saved.state(), pvisor::SessionState::Terminal);
 }

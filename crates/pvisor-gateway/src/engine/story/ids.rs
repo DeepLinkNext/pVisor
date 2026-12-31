@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 /// One capture workspace (run directory / `root_session`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct RunId(pub String);
+pub struct RootSessionId(pub String);
 
-impl RunId {
+impl RootSessionId {
     pub fn as_str(&self) -> &str {
         &self.0
     }

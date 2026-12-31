@@ -790,7 +790,7 @@ full SDK conformance or hostile multi-user isolation.
 ## Runtime boundary: native VM and authorized images
 
 Invoke `pvisor daemon`. The VM-only `NativeRuntime` in `runtime.rs` embeds `pvisor::PVisor` and `VmExecutor`
-in a detached `native-supervisor` subprocess that holds the RunHandle and survives
+in a detached `native-supervisor` subprocess that holds the ExecutionHandle and survives
 daemon restart. Execution starts through pVisor's `SessionService`; live
 status/pause/resume/termination dispatch through the shared in-process
 `Execution`. The supervisor disables pVisor's default HostVm endpoint with
@@ -888,7 +888,7 @@ multi-user assurance is claimed.
 
 - One daemon exclusively locks a private state directory. Owner identity and
   sandbox records are atomically persisted before native creation/control.
-- Runtime operations use core `AgentCtlHostRequest`/`AgentCtlHostResponse` version-2
+- Runtime operations use core `SessionControlRequest`/`SessionControlResponse` version-3
   envelopes over newline-delimited JSON (maximum 1 MiB payload, no length prefix).
   Framing and same-effective-UID peer authentication reuse pVisor's public
   `host_transport` implementation, including bounded encoding and sync/async frame
@@ -898,8 +898,7 @@ multi-user assurance is claimed.
   Private IPC authenticates same-UID peer credentials, namespace owner, sandbox Session
   ID, explicit Execution ID, generation and secret token. Missing generation or
   Execution cannot resolve to the current instance. The token remains private and
-  separate from host API, lifecycle and guest credentials; cooperative guest
-  AgentCtl never grants supervisor authority. Durable identity binds the boot
+  separate from host API and lifecycle credentials. Durable identity binds the boot
   ID and cgroup device/inode. Sandbox IDs are never reused or relaunched; lost
   IPC is uncertainty, not Missing or proof of cleanup.
 - Runtime pause/resume return the confirmed live `RuntimeState` from the
@@ -1499,7 +1498,7 @@ do not test survival of a running VM or durability after host power loss.
 | `native.rs`, `native/` | Host OpenSandbox/E2B adapters, bounded process journals and guest RPC; never host execution |
 
 The native API-restart SDK regression accepts an unused state directory and a
-real delegated cgroup. It verifies unchanged Run/Execution identity, absence of
+real delegated cgroup. It verifies unchanged Session/Execution identity, absence of
 injected Go services, binary files and a live stdin process across API restart:
 
 ```sh

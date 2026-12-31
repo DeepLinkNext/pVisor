@@ -14,14 +14,14 @@ Apple Silicon Mac with working HVF.
 
 ## Installed components {#binaries}
 
-Complete Linux/macOS wheels and native archives contain three host programs from
+Complete Linux/macOS wheels and native archives contain two host programs from
 the same version, installed together. Ordinary noninteractive tasks need no
 resident Daemon. Other components are invoked by the features that use them.
 
 | Program and owner | Used for | Windows status |
 | --- | --- | --- |
 | `pvisor` / `pvisor-cli` | Docker-compatible and Agent commands; self-launches ordinary task owners | `pvisor.exe`: native container command subset; no tasks |
-| `pvisor-replay` / `pvisor-cli` | `pvisor replay`; managed replay calls adjacent `pvisor` using task/trajectory contracts | Not ported |
+| `pvisor-replay` / `pvisor-replay` | `pvisor replay`; managed replay calls adjacent `pvisor` using task/trajectory contracts | Not ported |
 | `pvisor daemon` / built-in subcommand | `pvisor daemon`, cache/sandbox services; `--vm-memory-pool auto` discovers or starts the shared pool through it | Not ported |
 
 Copying only the main program leaves companion-dependent commands unavailable.
@@ -37,8 +37,8 @@ for Linux containerd integration. Guest workloads must be Linux programs.
 
 See the [product binary inventory](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/product-binaries.txt)
 and [build targets](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/stage_wheel_binaries.py).
-Adjacent-program permission checks and dispatch live in
-[companion discovery and trust checks](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/companions.rs);
+See [installation trust checks](https://github.com/DeepLinkNext/pVisor/blob/main/apps/shared/installation.rs)
+and [companion dispatch](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/companions.rs);
 pool calls live in [automatic pool discovery](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/host/daemon.rs).
 
 ## Mechanisms and prerequisites today

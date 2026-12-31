@@ -10,6 +10,7 @@ import test from "node:test";
 import { execute } from "../backend.mjs";
 import { documentationCases } from "./documentation.mjs";
 import { mcpClient } from "./mcp-client.mjs";
+import { contract } from "./session-contract.mjs";
 
 test("DOC-PLUGINS-07: packed plugin uses a separately installed runtime and uninstall preserves it", { timeout: 60_000 }, async (t) => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "plugin-install-")));
@@ -32,7 +33,7 @@ test("DOC-PLUGINS-07: packed plugin uses a separately installed runtime and unin
   // exercised separately by documentation.native.mjs against the built product.
   const body = `#!${process.execPath}
 const args=process.argv.slice(2);
-if(args.includes("--help"))console.log("--safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json ");
+if(args[0]==="--session-contract")console.log(JSON.stringify(${JSON.stringify(contract)}));
 else if(args.includes("--version"))console.log("pvisor external-runtime-fixture");
 else if(args[0]==="doctor")console.log(JSON.stringify({schema_version:1,operation:"doctor",
   vm:{schema_version:1,operation:"vm-check",backend:"fixture",can_create_vm:true,

@@ -1,5 +1,5 @@
 //! Native process CPU observations. These never reduce admission reservations.
-use crate::{ExecutionId, RunId};
+use crate::{ExecutionId, SessionId};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -110,19 +110,20 @@ impl TerminalCpuUsage {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RunCpuSample {
-    pub run_id: RunId,
+pub struct ExecutionCpuSample {
+    #[serde(rename = "run_id")]
+    pub session_id: SessionId,
     pub execution_id: ExecutionId,
     pub sampled_at_unix_ms: u64,
     pub usage: Option<ProcessCpuUsage>,
     pub error: Option<String>,
 }
-impl RunCpuSample {
+impl ExecutionCpuSample {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(
-            !self.run_id.is_empty()
+            !self.session_id.is_empty()
                 && !self.execution_id.is_empty()
-                && self.run_id.as_str().len() <= 256
+                && self.session_id.as_str().len() <= 256
                 && self.execution_id.as_str().len() <= 256
                 && self.sampled_at_unix_ms > 0,
             "invalid CPU sample identity"
@@ -203,8 +204,8 @@ mod tests {
     }
     #[test]
     fn cpu_samples_keep_errors_explicit_and_reject_unknown_fields() {
-        let mut sample = RunCpuSample {
-            run_id: "run".into(),
+        let mut sample = ExecutionCpuSample {
+            session_id: "run".into(),
             execution_id: "execution".into(),
             sampled_at_unix_ms: 1,
             usage: Some(usage()),
@@ -219,7 +220,7 @@ mod tests {
         assert!(sample.validate().is_err());
         let mut json = serde_json::to_value(&sample).unwrap();
         json["extra"] = true.into();
-        assert!(serde_json::from_value::<RunCpuSample>(json).is_err());
+        assert!(serde_json::from_value::<ExecutionCpuSample>(json).is_err());
     }
 
     #[test]

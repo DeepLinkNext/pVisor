@@ -1,7 +1,7 @@
 use super::{
     ServiceContext, SessionSelection, SessionService, execution_blocker, validate_request_id,
 };
-use crate::runtime::RunRecord;
+use crate::runtime::ExecutionRecord;
 use pvisor_core::operation::{ExecutionCheckpoint, SnapshotRamStorage};
 use std::time::Duration;
 
@@ -38,7 +38,7 @@ impl SessionService {
     }
     pub async fn capture_selected_execution(
         context: &ServiceContext<'_>,
-        record: &RunRecord,
+        record: &ExecutionRecord,
         suspend: bool,
         ram_storage: SnapshotRamStorage,
         request_id: Option<String>,
@@ -60,18 +60,18 @@ impl SessionService {
         )
         .await?;
         Ok(CaptureResponse {
-            session_id: record.run_id.clone(),
+            session_id: record.session_id.clone(),
             request_id,
             suspended: suspend,
             checkpoint,
         })
     }
 }
-pub fn require_execution(record: &RunRecord) -> anyhow::Result<()> {
+pub fn require_execution(record: &ExecutionRecord) -> anyhow::Result<()> {
     if let Some(blocker) = execution_blocker(record) {
         anyhow::bail!(
             "CAPABILITY_UNSUPPORTED: Session {}: {}",
-            record.run_id,
+            record.session_id,
             blocker
         );
     }
@@ -87,7 +87,7 @@ impl SessionService {
     /// admitted request IDs remain retained and cannot become fresh requests.
     pub fn delete_selected_execution_checkpoint(
         context: &ServiceContext<'_>,
-        selected: &RunRecord,
+        selected: &ExecutionRecord,
         id: &str,
     ) -> anyhow::Result<bool> {
         let Some(template) = crate::Session::read(selected)? else {
@@ -96,7 +96,7 @@ impl SessionService {
         let _lease = template.lock()?;
         let mut session = template.current()?;
         session.validate_record_target(selected)?;
-        let current = RunRecord::read(session.active_stage())?;
+        let current = ExecutionRecord::read(session.active_stage())?;
         super::check_selected_record(selected, &current)?;
         context.check(&current)?;
         let Some(capture) = session.checkpoints().get(id) else {

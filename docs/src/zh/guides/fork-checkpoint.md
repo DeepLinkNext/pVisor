@@ -44,4 +44,4 @@ pvisor review experiment --diff
 
 ## 嵌入式 API
 
-嵌入 pVisor 的宿主可以调用 `RunHandle::checkpoint`：pVisor 通过 AgentCtl 发布 quiesce 指令，要求每个被纳入检查点的任务报告匹配的 quiesced 状态，快照 upper 后再发布 `continue`。这让协作的客户端可以在安全点上冻结文件状态，但不会让任意子进程变成可恢复的进程。恢复使用 `restore_logical_checkpoint(checkpoint, destination_upper, destination_preimages)`，同时恢复文件和冲突基线。机制见[执行模型](../design/execution-model.md)。
+创建工作区检查点前先停止暂存任务。嵌入调用方使用 `restore_logical_checkpoint(checkpoint, destination_upper, destination_preimages)` 一并恢复文件和冲突基线。详见[执行模型](../design/execution-model.md)。

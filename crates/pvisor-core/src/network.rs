@@ -1,8 +1,7 @@
 //! Compiled egress decisions shared by execution sessions and transports.
 
 use crate::{
-    ControlController, ControlMachine, ControlReason, ControlRequest, NetworkGuard,
-    PolicyControlController,
+    ControlController, ControlReason, ControlRequest, NetworkGuard, PolicyControlController,
 };
 use crate::{NetworkAccessRequest, NetworkCapability, NetworkDefaultAction};
 pub use crate::{NetworkAccessRule, NetworkBandwidthLimit};
@@ -12,6 +11,7 @@ pub use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 /// Address constraints imposed by the transport after DNS resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,15 +61,20 @@ pub trait PolicyConfig {
     fn network(&self) -> &NetworkConfig;
 }
 
+/// Clones share immutable compiled rules, never request or authorization state.
 #[derive(Debug, Clone)]
 pub struct NetworkPolicy {
-    mode: NetworkMode,
+    compiled: Arc<CompiledPolicy>,
+}
+
+#[derive(Debug)]
+struct CompiledPolicy {
     guard: NetworkGuard,
     limits: Vec<CompiledBandwidthLimit>,
     source: NetworkConfig,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CompiledBandwidthLimit {
     matcher: Option<AllowedEntry>,
     config: NetworkBandwidthLimit,
@@ -128,10 +133,11 @@ impl NetworkPolicy {
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Self {
-            mode: network.mode,
-            guard,
-            limits,
-            source: network.clone(),
+            compiled: Arc::new(CompiledPolicy {
+                guard,
+                limits,
+                source: network.clone(),
+            }),
         })
     }
 
@@ -140,7 +146,7 @@ impl NetworkPolicy {
     }
 
     pub fn mode_str(&self) -> &'static str {
-        match self.mode {
+        match self.compiled.source.mode {
             NetworkMode::Public => "public",
             NetworkMode::NoNetwork => "no-network",
             NetworkMode::Allowlist => "allowlist",
@@ -174,7 +180,7 @@ impl NetworkPolicy {
                 _ => false,
             }
         }
-        self.limits.is_empty() && unrestricted(self.guard.capability())
+        self.compiled.limits.is_empty() && unrestricted(self.compiled.guard.capability())
     }
 
     pub fn preflight(&self, request: &NetworkAccessRequest) -> Result<(), DenyReason> {
@@ -239,8 +245,9 @@ impl NetworkPolicy {
             self.preflight(request) != Err(DenyReason::ExplicitDeny),
             "explicit deny cannot be overridden by approval"
         );
-        if let Some(NetworkCapability::Scoped { layers, fallback }) = &self.source.capability {
-            let mut source = self.source.clone();
+        let original = &self.compiled.source;
+        if let Some(NetworkCapability::Scoped { layers, fallback }) = &original.capability {
+            let mut source = original.clone();
             let grant = NetworkAccessRule {
                 host: request.host.clone(),
                 ports: vec![
@@ -289,19 +296,19 @@ impl NetworkPolicy {
         }
         anyhow::ensure!(
             matches!(
-                self.source.capability,
+                original.capability,
                 Some(NetworkCapability::AllowList { .. })
                     | Some(NetworkCapability::Policy {
                         default_action: NetworkDefaultAction::Deny,
                         ..
                     })
-            ) || (self.source.capability.is_none() && self.mode == NetworkMode::Allowlist),
+            ) || (original.capability.is_none() && original.mode == NetworkMode::Allowlist),
             "only an allowlist can be extended by audit"
         );
         let port = request
             .port
             .ok_or_else(|| anyhow::anyhow!("network port is required"))?;
-        let mut source = self.source.clone();
+        let mut source = original.clone();
         source.allowed_hosts.clear();
         source.rules = vec![NetworkAccessRule {
             host: request.host.clone(),
@@ -309,7 +316,7 @@ impl NetworkPolicy {
             transports: vec![request.transport],
             allow_private_ips: false,
         }];
-        source.capability = match &self.source.capability {
+        source.capability = match &original.capability {
             Some(NetworkCapability::AllowList { .. }) => Some(NetworkCapability::AllowList {
                 hosts: Vec::new(),
                 rules: source.rules.clone(),
@@ -334,6 +341,7 @@ impl NetworkPolicy {
         resolved_addresses: &[SocketAddr],
     ) -> Vec<NetworkBandwidthLimit> {
         let matching: Vec<_> = self
+            .compiled
             .limits
             .iter()
             .filter(|limit| {
@@ -457,22 +465,16 @@ pub fn authorize_egress(
     policy: &NetworkPolicy,
     request: &NetworkAccessRequest,
 ) -> Result<(), DenyReason> {
-    let mut control = ControlMachine::new();
-    let transition = control
-        .authorize(
-            controller,
-            ControlRequest::Network {
-                policy: &policy.guard,
-                request,
-            },
-        )
-        .map_err(|_| DenyReason::InvalidController)?;
-    let allowed = transition.is_allowed();
-    let reason = transition.reason;
-    if allowed {
+    let decision = ControlRequest::Network {
+        policy: &policy.compiled.guard,
+        request,
+    }
+    .decide(controller)
+    .map_err(|_| DenyReason::InvalidController)?;
+    if decision.is_allowed() {
         return Ok(());
     }
-    Err(match reason {
+    Err(match decision.reason {
         ControlReason::NetworkDenied => DenyReason::NoNetwork,
         ControlReason::NetworkAllowListEmpty => DenyReason::AllowlistEmpty,
         ControlReason::PortNotAllowed => DenyReason::PortNotAllowed,
@@ -485,6 +487,28 @@ pub fn authorize_egress(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn request_clones_share_rules_but_a_grant_is_independent() {
+        let policy = NetworkPolicy::compile(&NetworkConfig {
+            mode: NetworkMode::Allowlist,
+            ..Default::default()
+        })
+        .unwrap();
+        let other = policy.clone();
+        assert!(Arc::ptr_eq(&policy.compiled, &other.compiled));
+        let request = NetworkAccessRequest {
+            session_id: None,
+            execution_id: None,
+            host: "service.example".into(),
+            port: Some(443),
+            transport: crate::NetworkTransport::TcpTunnel,
+            resolved_ip: None,
+        };
+        let grant = other.one_time_grant(&request).unwrap();
+        assert!(grant.preflight(&request).is_ok());
+        assert!(policy.preflight(&request).is_err());
+        assert!(other.preflight(&request).is_err());
+    }
 
     #[test]
     fn vm_resolution_rejects_forbidden_addresses_even_under_public_policy() {
@@ -501,7 +525,7 @@ mod tests {
                 "192.0.2.1",
             ] {
                 let request = NetworkAccessRequest {
-                    run_id: None,
+                    session_id: None,
                     execution_id: None,
                     host: host.into(),
                     port: Some(80),
@@ -535,7 +559,7 @@ mod tests {
             ("198.18.0.1", "198.18.0.1", false),
         ] {
             let request = NetworkAccessRequest {
-                run_id: None,
+                session_id: None,
                 execution_id: None,
                 host: host.into(),
                 port: Some(80),
@@ -555,7 +579,7 @@ mod tests {
             );
         }
         let request = NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: "::1".into(),
             port: Some(80),
@@ -592,7 +616,7 @@ mod tests {
         })
         .unwrap();
         let mut request = NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: "new.example".into(),
             port: Some(443),
@@ -667,7 +691,7 @@ mod tests {
                 ..NetworkConfig::default()
             }).unwrap();
             let request = NetworkAccessRequest {
-                run_id: None,
+                session_id: None,
                 execution_id: None,
                 host,
                 port,
@@ -700,7 +724,7 @@ mod tests {
                 ..NetworkConfig::default()
             }).unwrap();
             let request = |port| NetworkAccessRequest {
-                run_id: None,
+                session_id: None,
                 execution_id: None,
                 host: "api.example.com".into(),
                 port: Some(port),
@@ -784,7 +808,7 @@ mod tests {
         })
         .unwrap();
         let request = |host: &str| NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: host.into(),
             port: Some(443),
@@ -873,7 +897,7 @@ mod tests {
         })
         .unwrap();
         let mut request = NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: "service.example.com".into(),
             port: Some(443),

@@ -16,12 +16,14 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use lock::TargetApplyLock;
 use pending::PendingApply;
 use publication::{Batch, Publication};
+use pvisor_core::overlay::{
+    APPLY_LEDGER_SCHEMA_VERSION, PROJECT_APPLY_SCHEMA_VERSION, PathFingerprint, PathPreimage,
+};
 pub use pvisor_core::overlay::{
     ApplyOutcome, ApplyRecord, ApplyRecordState, ApplySelection, ChangeEntry, ChangeEntryType,
     ChangeKind, OverlayRecord, OverlayState, OverlayStatus, OverlayUpper,
 };
-use pvisor_core::overlay::{PathFingerprint, PathPreimage};
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::os::unix::{
@@ -38,8 +40,6 @@ use std::{
 
 const META_FILENAME: &str = "overlay.json";
 const APPLY_LEDGER_FILENAME: &str = "apply-ledger.json";
-const APPLY_LEDGER_SCHEMA_VERSION: u32 = 2;
-const PROJECT_APPLY_SCHEMA_VERSION: u32 = 3;
 #[cfg(test)]
 #[path = "../../../tests/crash_process.rs"]
 pub(crate) mod crash_process;
@@ -1385,7 +1385,6 @@ fn recover_pending_applies_for_target(
     }
     for apply in &records {
         if apply.state == ApplyRecordState::Committed
-            && apply.schema_version >= 2
             && apply.overlay_id == record.id
             && apply.overlay_generation == record.generation
             && apply.target == record.target
@@ -3365,7 +3364,10 @@ fn load_apply_ledger(stage_dir: &Path) -> Result<ApplyLedger, OverlayError> {
     };
     let ledger = serde_json::from_slice::<ApplyLedger>(&raw)
         .map_err(|error| OverlayError::Meta(format!("{}: {error}", path.display())))?;
-    if !matches!(ledger.schema_version, 1..=3) {
+    if !matches!(
+        ledger.schema_version,
+        APPLY_LEDGER_SCHEMA_VERSION | PROJECT_APPLY_SCHEMA_VERSION
+    ) {
         return Err(OverlayError::Meta(format!(
             "{}: unsupported apply ledger schema {}",
             path.display(),
@@ -3381,12 +3383,6 @@ fn load_apply_ledger(stage_dir: &Path) -> Result<ApplyLedger, OverlayError> {
             return Err(OverlayError::Meta(
                 "invalid apply id or non-final pending batch".into(),
             ));
-        }
-        if !matches!(record.schema_version, 1..=3) {
-            return Err(OverlayError::Meta(format!(
-                "unsupported apply record schema {}",
-                record.schema_version
-            )));
         }
         if (record.schema_version == PROJECT_APPLY_SCHEMA_VERSION)
             != ledger.project_boundaries.contains_key(&record.apply_id)
@@ -3421,7 +3417,9 @@ fn load_apply_ledger(stage_dir: &Path) -> Result<ApplyLedger, OverlayError> {
     {
         return Err(OverlayError::Meta("orphan apply recovery evidence".into()));
     }
-    if !ledger.project_boundaries.is_empty() && ledger.schema_version != 3 {
+    if !ledger.project_boundaries.is_empty()
+        && ledger.schema_version != PROJECT_APPLY_SCHEMA_VERSION
+    {
         return Err(OverlayError::Meta(
             "project boundaries require ledger schema 3".into(),
         ));
@@ -3574,9 +3572,9 @@ fn append_apply_record_scoped(
             .insert(apply_record.apply_id.clone(), boundary.clone());
     }
     ledger.schema_version = if ledger.project_boundaries.is_empty() {
-        2
+        APPLY_LEDGER_SCHEMA_VERSION
     } else {
-        3
+        PROJECT_APPLY_SCHEMA_VERSION
     };
     let mut apply_record = apply_record;
     ledger.reference_baseline(overlay, &mut apply_record)?;

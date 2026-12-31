@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use pvisor::RunBundle;
+use pvisor::ExecutionBundle;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -122,11 +122,11 @@ fn safe_result_export_collision_retains_committed_stage_and_allows_successor() {
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("RunResult"),
+            String::from_utf8_lossy(&output.stderr).contains("ExecutionResult"),
             "{output:?}"
         );
-        let bundle = RunBundle::read(&stage).unwrap();
-        assert_eq!(bundle.run.exit_code, Some(exit));
+        let bundle = ExecutionBundle::read(&stage).unwrap();
+        assert_eq!(bundle.execution.exit_code, Some(exit));
         assert!(bundle.safety.safe_profile_requested);
         assert!(bundle.safety.filesystem_non_bypassable);
         assert!(bundle.safety.filesystem_changes_staged);
@@ -140,11 +140,14 @@ fn safe_result_export_collision_retains_committed_stage_and_allows_successor() {
         assert_eq!(read(&workspace.join("original")), b"lower");
         let receipt = read(&stage.join("completion.json"));
         let receipt_json: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
-        let committed: pvisor_core::RunResult =
+        let committed: pvisor_core::ExecutionResult =
             serde_json::from_value(receipt_json["result"].clone()).unwrap();
-        assert_eq!(committed.run_id.as_str(), bundle.run.run_id);
-        assert_eq!(committed.execution_id.as_str(), bundle.run.execution_id);
-        assert_eq!(committed.state, bundle.run.state);
+        assert_eq!(committed.session_id.as_str(), bundle.execution.session_id);
+        assert_eq!(
+            committed.execution_id.as_str(),
+            bundle.execution.execution_id
+        );
+        assert_eq!(committed.state, bundle.execution.state);
         assert_eq!(committed.exit_code, Some(exit));
         let bundle_bytes = read(&stage.join("run-bundle.json"));
         let status = json(
@@ -232,11 +235,15 @@ fn safe_result_export_collision_retains_committed_stage_and_allows_successor() {
                 .output()
                 .unwrap(),
         );
-        let result: pvisor_core::RunResult = serde_json::from_slice(&read(&destination)).unwrap();
+        let result: pvisor_core::ExecutionResult =
+            serde_json::from_slice(&read(&destination)).unwrap();
         assert_eq!(result.exit_code, Some(0));
-        let next_bundle = RunBundle::read(&successor).unwrap();
-        assert_ne!(next_bundle.run.run_id, bundle.run.run_id);
-        assert_eq!(result.run_id.as_str(), next_bundle.run.run_id);
+        let next_bundle = ExecutionBundle::read(&successor).unwrap();
+        assert_ne!(
+            next_bundle.execution.session_id,
+            bundle.execution.session_id
+        );
+        assert_eq!(result.session_id.as_str(), next_bundle.execution.session_id);
         assert_eq!(
             read(
                 &next_bundle

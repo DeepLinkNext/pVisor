@@ -3,7 +3,7 @@
 use anyhow::Result;
 use std::sync::Mutex;
 
-use super::super::actors::RunActor;
+use super::super::actors::SessionActor;
 use serde_json::Value;
 
 use crate::record::CaptureRecord;
@@ -13,7 +13,7 @@ use crate::subagent_link::SpawnLinkBackfill;
 use super::super::CallContext;
 
 pub(crate) fn run_enrich(
-    run: &Mutex<RunActor>,
+    run: &Mutex<SessionActor>,
     rec: &mut CaptureRecord,
     ctx: &CallContext,
     body_json: Option<&Value>,
@@ -24,7 +24,10 @@ pub(crate) fn run_enrich(
         .enrich(rec, ctx, body_json, assistant_text)
 }
 
-pub(crate) fn run_main_route(run: &Mutex<RunActor>, route: &CaptureRoute) -> Result<CaptureRoute> {
+pub(crate) fn run_main_route(
+    run: &Mutex<SessionActor>,
+    route: &CaptureRoute,
+) -> Result<CaptureRoute> {
     Ok(run
         .lock()
         .map_err(|_| anyhow::anyhow!("capture run registry mutex poisoned"))?
@@ -37,7 +40,7 @@ mod tests {
 
     #[rstest::rstest]
     fn poisoned_run_registry_cannot_supply_a_route() {
-        let run = Mutex::new(RunActor::new());
+        let run = Mutex::new(SessionActor::new());
         assert!(
             std::panic::catch_unwind(|| {
                 let _guard = run.lock().unwrap();
@@ -67,7 +70,7 @@ mod tests {
             storage_session_id: "s".into(),
             subagent_id: Some("child".into()),
         };
-        let run = Mutex::new(RunActor::new());
+        let run = Mutex::new(SessionActor::new());
         let main = run_main_route(&run, &route).unwrap();
         assert_eq!(main.root_session, route.root_session);
         assert_eq!(main.session_id, route.session_id);

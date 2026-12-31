@@ -3,10 +3,10 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { resolveRuntime, resolveRuntimeInfo, supportsLifecycleStatus } from "./runtime.mjs";
+import { resolveRuntime } from "./runtime.mjs";
 import { rustEnvironment, rustTaskEnvironment } from "./environment.mjs";
 import { overlaps, within } from "./paths.mjs";
-import { presentApplyPreview, validPlanIdentity } from "./presentation.mjs";
+import { presentApplyPreview, validApprovalId, validPlanIdentity } from "./presentation.mjs";
 import { structuredReview } from "./review.mjs";
 import { executionPolicy, selectExecution, supportsHostStaging } from "./execution.mjs";
 
@@ -71,7 +71,7 @@ export function selection(paths) {
   return [...new Set(paths)];
 }
 
-/** Retain the original selection even on older inventory-only runtimes. */
+/** Keep both the native selection token and the original paths across confirmation. */
 export async function applyWithApproval(client, input, confirm, signal) {
   fields(input, ["selector", "paths"]);
   const request = { selector: input.selector, paths: selection(input.paths) };
@@ -79,12 +79,12 @@ export async function applyWithApproval(client, input, confirm, signal) {
   if (preview.preview_state === "no_changes" && !failed(preview)) return preview;
   if (failed(preview) || !preview.approval_ready) throw new Error(preview.summary);
   const { plan, approval_id, source } = JSON.parse(preview.stdout);
-  if (!validPlanIdentity(plan) || source?.stage !== request.selector) {
+  if (!validPlanIdentity(plan) || !validApprovalId(approval_id) || source?.stage !== request.selector) {
     throw new Error("Missing or mismatched native apply plan identity");
   }
   if (await confirm(preview) !== true) return;
   signal?.throwIfAborted();
-  return client.operate("apply", request, signal, approval_id ?? plan);
+  return client.operate("apply", request, signal, approval_id);
 }
 
 /** Shared validation also lets fanout reject every malformed task before starting any. */
@@ -193,7 +193,7 @@ async function isAlreadyApplied(binary, task, signal) {
   if (observed.exit_code !== 0 || observed.interrupted || observed.truncated) return false;
   const status = JSON.parse(observed.stdout);
   if (status.schema_version !== 3 || status.live !== false ||
-      !["completed", "failed", "cancelled", "terminated"].includes(status.state) ||
+      !["completed", "failed", "cancelled"].includes(status.state) ||
       status.run?.stage !== task.stage || status.run?.overlay?.target !== task.project ||
       status.run?.overlay?.state !== "applied" || status.filesystem?.changed_files !== 0) return false;
   const proof = await execute(binary, ["apply", task.stage, "--dry-run", "--json", "--all"], {
@@ -210,6 +210,11 @@ async function isAlreadyApplied(binary, task, signal) {
     plan.remaining?.in_scope === 0 && plan.remaining?.outside_scope === 0 && plan.execution === null;
 }
 
+async function readLifecycle(binary, task, signal, deadlineMs) {
+  return { ...task, ...await execute(binary, ["status", task.stage, "--json", "--lifecycle"],
+    { cwd: task.project, signal, deadlineMs }) };
+}
+
 /** One project-bound adapter; native pVisor remains the owner of Session state. */
 export class Backend {
   constructor(project = process.env.PVISOR_PLUGIN_PROJECT || process.cwd(), options = {}) {
@@ -224,8 +229,8 @@ export class Backend {
       path.join(homedir(), ".local", "state", "pvisor", "agent-plugins", "v1");
   }
 
-  #runtime() {
-    return resolveRuntime(this.binary, { imageWorkspace: this.vmRootfs?.startsWith("image=") });
+  #runtime(options) {
+    return resolveRuntime(this.binary, { imageWorkspace: this.vmRootfs?.startsWith("image="), ...options });
   }
 
   async project() {
@@ -350,7 +355,7 @@ export class Backend {
     }
     const status = JSON.parse(observed.stdout);
     if (status.schema_version !== 3 || status.live !== false ||
-        !["completed", "failed", "cancelled", "terminated"].includes(status.state) ||
+        !["completed", "failed", "cancelled"].includes(status.state) ||
         status.run?.stage !== parent.stage || status.run?.overlay?.target !== parent.project ||
         status.run?.overlay?.state !== "staged") {
       throw new Error("Fork requires a stopped retained workspace; live, unknown, suspended, applied and dropped sources are refused");
@@ -418,7 +423,7 @@ export class Backend {
     await writeFile(path.join(directory, "task.json"), JSON.stringify(record), { flag: "wx", mode: 0o600 });
     const stage = path.join(directory, "stage");
     try {
-      const binary = await this.#runtime();
+      const binary = await this.#runtime({ workspaceFrom: !!previous });
       const execution = parent ? { requested: "inherited", selected: "host", ready: true, fallback: false } :
         await selectExecution(executionPolicy(this.execution, this.allowHostFallback, this.vmRootfs), {
           binary, project, state: root, execute, signal, hostToolchain: !!profile,
@@ -436,7 +441,7 @@ export class Backend {
           ...(previous ? ["--workspace-from", previous.stage] : []), "--network", "none", "--timeout", `${seconds}s`,
           execution.rootfs.slice("image=".length), ...argv];
       } else {
-        args = ["spawn", "--no-agent-defaults", "--safe", "--executor", execution.selected,
+        args = ["run", "--session", "--no-agent-defaults", "--safe", "--executor", execution.selected,
           "--overlaynet-deny-all", "--stdio", "capture", "--stage", stage, "--timeout", `${seconds}s`];
         if (execution.selected === "vm") args.push("--rootfs", execution.rootfs);
         if (profile) {
@@ -550,6 +555,8 @@ export class Backend {
       truncated: !!(run.output.stdout_truncated || run.output.stderr_truncated ||
         Buffer.byteLength(run.output.stdout || "") > OUTPUT_LIMIT || Buffer.byteLength(run.output.stderr || "") > OUTPUT_LIMIT),
       task_exit_code: run.exit_code ?? null,
+      session_id: run.run_id,
+      execution_id: run.execution_id,
       task_state: run.state,
       output_status: "complete",
       lineage: bundle.lineage ?? null,
@@ -599,7 +606,9 @@ export class Backend {
   /** Prepare literal argv for an operator-owned DSH terminal; never launch here. */
   async terminal(input, signal) {
     fields(input, ["selector"]);
-    const observed = await this.lifecycle(input, signal);
+    const task = await this.task(input.selector);
+    const binary = await this.#runtime({ terminal: true });
+    const observed = await readLifecycle(binary, task, signal);
     if (observed.exit_code !== 0 || observed.interrupted || observed.truncated) {
       throw new Error("Session exec availability is unknown; no terminal was opened");
     }
@@ -609,25 +618,16 @@ export class Backend {
         status.state !== "running" || status.live !== true || status.exec_supported !== true) {
       throw new Error("CAPABILITY_UNSUPPORTED: terminal requires a running Linux Host namespace Session and a native CLI build with Session exec; no implicit resume");
     }
-    const binary = await this.#runtime();
-    const help = await execute(binary, ["exec", "--help"], { cwd: observed.project, signal });
-    if (help.exit_code !== 0 || help.interrupted || help.truncated || !/--session(?:\s|$)/.test(help.stdout)) {
-      throw new Error("Native Session exec capability is unavailable; no terminal was opened");
-    }
     return { selector: observed.selector, project: observed.project, terminal_status: "ready",
       execution_id: status.run.execution_id, session_id: status.run.run_id,
       argv: [binary, "exec", "--session", "-it", observed.stage, "/bin/sh"] };
   }
 
-  /** Lightweight status when supported; older runtimes retain their existing contract. */
+  /** Lightweight status never enumerates file or writeback history. */
   async lifecycle(input, signal) {
     fields(input, ["selector"]);
     const task = await this.task(input.selector);
-    const binary = await this.#runtime();
-    const lifecycle = await supportsLifecycleStatus(binary);
-    return { ...task, ...await execute(binary,
-      ["status", task.stage, "--json", ...(lifecycle ? ["--lifecycle"] : [])],
-      { cwd: task.project, signal }) };
+    return readLifecycle(await this.#runtime(), task, signal);
   }
 
   /** Paginate only this project's adapter tasks; native status owns lifecycle truth. */
@@ -683,9 +683,7 @@ export class Backend {
     const page = records.slice(offset, offset + limit);
     const items = new Array(page.length);
     // Share runtime validation per page; per-row deadlines prevent one stale owner from blocking discovery.
-    const runtime = page.length ? this.#runtime().then(async (binary) => ({
-      binary, lifecycle: await supportsLifecycleStatus(binary),
-    })) : null;
+    const runtime = page.length ? this.#runtime() : null;
     let nextIndex = 0;
     const readNext = async () => {
       while (nextIndex < page.length) {
@@ -693,14 +691,12 @@ export class Backend {
         const index = nextIndex++;
         const record = page[index];
         try {
-          const { binary, lifecycle } = await runtime;
+          const binary = await runtime;
           const task = await this.task(record.selector);
-          const result = await execute(binary, ["status", task.stage, "--json", ...(lifecycle ? ["--lifecycle"] : [])], {
-            cwd: task.project, signal, deadlineMs: 2000,
-          });
+          const result = await readLifecycle(binary, task, signal, 2000);
           if (result.exit_code !== 0 || result.interrupted || result.truncated) throw new Error("Native status unavailable");
           const status = JSON.parse(result.stdout);
-          if (!((status.schema_version === 3) || (status.schema_version === 1 && status.detail === "lifecycle")) ||
+          if (status.schema_version !== 1 || status.detail !== "lifecycle" ||
               typeof status.state !== "string" ||
               typeof status.live !== "boolean" || status.run?.stage !== task.stage ||
               status.run?.overlay?.target !== task.project) {
@@ -756,14 +752,14 @@ export class Backend {
       interrupted: !!signal?.aborted, results };
   }
 
-  async operate(action, input, signal, reviewedPlan) {
+  async operate(action, input, signal, approvalId) {
     const selecting = action === "apply" || action === "preview";
     if (!["status", "review", "apply", "preview", "drop"].includes(action)) {
       throw new Error(`Unsupported action: ${action}`);
     }
     fields(input, selecting ? ["selector", "paths"] : action === "review" ? ["selector", "include_diff"] : ["selector"]);
-    if (action === "apply" && !validPlanIdentity(reviewedPlan)) {
-      throw new Error("Apply requires a reviewed native plan");
+    if (action === "apply" && !validApprovalId(approvalId)) {
+      throw new Error("Apply requires a native selection approval ID");
     }
     if (action === "review" && input.include_diff !== undefined && typeof input.include_diff !== "boolean") {
       throw new Error("include_diff must be a boolean");
@@ -787,29 +783,19 @@ export class Backend {
         diff_status: detail.exit_code !== 0 || detail.interrupted ? "unavailable" :
           detail.truncated ? "truncated" : "separate_observation" };
     }
-    const { binary, jsonDiff, approvedSelection } = await resolveRuntimeInfo(this.binary, { reviewedApply: selecting, imageWorkspace: this.vmRootfs?.startsWith("image=") });
+    const binary = await this.#runtime({ selecting });
     let args;
     if (selecting) {
       args = ["apply", task.stage, "--json"];
       if (action === "preview") {
-        args.push("--dry-run");
-        if (jsonDiff) args.push("--json-diff");
+        args.push("--dry-run", "--json-diff");
       } else {
-        const bound = reviewedPlan.startsWith("selection-v1:");
-        if (bound !== approvedSelection) throw new Error("Approval capability changed; obtain a fresh preview");
-        args.push(bound ? "--approved" : "--reviewed", reviewedPlan);
+        args.push("--approved", approvalId);
       }
       args.push(...pathArgs);
     } else {
       args = [action, task.stage];
       if (action === "status") args.push("--json");
-    }
-    if (action === "preview") {
-      // Host status initializes control state before read-only preview; never create native lock files here.
-      const observed = await execute(binary, ["status", task.stage, "--json"], { cwd: task.project, signal });
-      if (observed.exit_code !== 0 || observed.interrupted) {
-        return presentApplyPreview({ ...task, ...observed }, input);
-      }
     }
     const result = { ...task, ...await execute(binary, args, {
       cwd: task.project, signal, outputLimit: action === "preview" ? REVIEW_LIMIT : OUTPUT_LIMIT,
@@ -826,28 +812,6 @@ export class Backend {
       }
       signal?.throwIfAborted();
     }
-    if (action !== "preview") return result;
-    const initial = presentApplyPreview(result, input, { jsonDiff, approvedSelection });
-    if (jsonDiff || !initial.approval_ready) return initial;
-    // JSON and diff require separate reads; bind the display to a revalidated native plan.
-    const plan = JSON.parse(initial.stdout).plan;
-    const detailArgs = ["apply", task.stage, "--dry-run", "--diff", "--reviewed", plan, ...pathArgs];
-    const detail = await execute(binary, detailArgs, { cwd: task.project, signal, outputLimit: REVIEW_LIMIT });
-    if (detail.interrupted || detail.signal || signal?.aborted) {
-      return { ...initial, approval_ready: false, preview_state: "unavailable", interrupted: true,
-        summary: `${initial.summary}\nPreview collection was interrupted. No approval requested; obtain a fresh preview.` };
-    }
-    if (detail.exit_code !== 0 || detail.truncated) {
-      return { ...initial, approval_ready: false, preview_state: "unavailable",
-        summary: `${initial.summary}\nThe reviewed text preview failed. No approval requested; obtain a fresh preview.` };
-    }
-    const fresh = { ...task, ...await execute(binary, args, { cwd: task.project, signal, outputLimit: REVIEW_LIMIT }) };
-    const shown = presentApplyPreview(fresh, input, { diff: detail.stdout, approvedSelection });
-    if (!shown.approval_ready) return shown;
-    if (plan !== JSON.parse(shown.stdout).plan) {
-      return { ...shown, approval_ready: false, preview_state: "unavailable", diff: "",
-        summary: `${presentApplyPreview(fresh, input).summary}\nThe native plan changed. No approval requested; obtain a fresh preview.` };
-    }
-    return shown;
+    return action === "preview" ? presentApplyPreview(result, input) : result;
   }
 }

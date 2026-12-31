@@ -1,13 +1,14 @@
 //! Secret-free, runtime-resolved workspace launch policy, not an enforcement claim.
-//! RunConfig supplied to a managed start does not configure the embedded PVisor.
+//! SessionConfig supplied to a managed start does not configure the embedded PVisor.
 use crate::config::{
-    FilesystemMode, GatewayMode, OverlayNetMode, OverlayNetPolicy, RunConfig, RunPolicy, RunStdio,
+    FilesystemMode, GatewayMode, OverlayNetMode, OverlayNetPolicy, SessionConfig, TaskPolicy,
+    TaskStdio,
 };
-use crate::runtime::{RunRecord, run::ResolvedRun};
+use crate::runtime::{ExecutionRecord, admission::AdmittedExecution};
 use anyhow::Context;
 use pvisor_core::{
-    ExecutorKind, NetworkCapability, NetworkDefaultAction, PolicyMode, RunInvocation,
-    RuntimeConfig, SessionPolicies, StdioMode,
+    ExecutorKind, Invocation, NetworkCapability, NetworkDefaultAction, PolicyMode, RuntimeConfig,
+    SessionPolicies, StdioMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,7 +26,7 @@ pub enum PolicySource {
 impl PolicySource {
     pub fn load_defaults(
         self,
-        config: &mut RunConfig,
+        config: &mut SessionConfig,
         workspace: &std::path::Path,
         user_root: Option<&std::path::Path>,
     ) -> anyhow::Result<()> {
@@ -53,7 +54,8 @@ impl PolicySource {
 #[serde(deny_unknown_fields)]
 pub(super) struct LaunchPolicy {
     version: u32,
-    run_id: String,
+    #[serde(rename = "run_id")]
+    session_id: String,
     execution_id: Option<String>,
     unsupported: Option<String>,
     runtime: RuntimeConfig,
@@ -63,21 +65,24 @@ pub(super) struct LaunchPolicy {
     policies: SessionPolicies,
     inherit_env: bool,
     pass_env: Vec<String>,
-    stdio: RunStdio,
+    stdio: TaskStdio,
     required_sandbox: bool,
 }
 
-pub(super) fn prepare(resolved: &ResolvedRun, pass_env: &[String]) -> anyhow::Result<LaunchPolicy> {
+pub(super) fn prepare(
+    resolved: &AdmittedExecution,
+    pass_env: &[String],
+) -> anyhow::Result<LaunchPolicy> {
     let spec = &resolved.spec;
-    let RunInvocation::Process(process) = &spec.invocation;
+    let Invocation::Process(process) = &spec.invocation;
     let filesystem = spec
         .metadata
         .get("pvisor.filesystem.mode")
         .and_then(|v| v.as_str());
     let defaults = RuntimeConfig::default();
-    let unsupported = if resolved.descriptor.kind != ExecutorKind::Process
+    let unsupported = if resolved.preparation.executor.kind != ExecutorKind::Process
         || !matches!(
-            resolved.descriptor.name.as_str(),
+            resolved.preparation.executor.name.as_str(),
             "local-process-v1" | "local-rootless-v1" | "local-seatbelt-v1"
         ) {
         Some("workspace launch policy cannot reconstruct this executor (VM/container/custom executor)".into())
@@ -103,7 +108,7 @@ pub(super) fn prepare(resolved: &ResolvedRun, pass_env: &[String]) -> anyhow::Re
         || !spec.capabilities.secrets.is_empty()
         || spec.capabilities.allow_subprocess
     {
-        Some("workspace launch policy contains controls not expressible by RunConfig".into())
+        Some("workspace launch policy contains controls not expressible by SessionConfig".into())
     } else if process.stdout != process.stderr
         || process.stdin != StdioMode::Inherit
         || !matches!(process.stdout, StdioMode::Inherit | StdioMode::Capture)
@@ -116,7 +121,7 @@ pub(super) fn prepare(resolved: &ResolvedRun, pass_env: &[String]) -> anyhow::Re
     };
     let policy = LaunchPolicy {
         version: 1,
-        run_id: spec.run_id.as_str().to_owned(),
+        session_id: spec.session_id.as_str().to_owned(),
         execution_id: None,
         unsupported,
         runtime: spec.runtime.clone(),
@@ -132,9 +137,9 @@ pub(super) fn prepare(resolved: &ResolvedRun, pass_env: &[String]) -> anyhow::Re
         // Names only: never retain environment values, command, arbitrary metadata or config routes.
         pass_env: pass_env.to_vec(),
         stdio: if process.stdout == StdioMode::Capture {
-            RunStdio::Capture
+            TaskStdio::Capture
         } else {
-            RunStdio::Inherit
+            TaskStdio::Inherit
         },
         required_sandbox: spec
             .metadata
@@ -146,10 +151,10 @@ pub(super) fn prepare(resolved: &ResolvedRun, pass_env: &[String]) -> anyhow::Re
 }
 
 impl LaunchPolicy {
-    pub(super) fn persist(mut self, record: &RunRecord) -> anyhow::Result<()> {
+    pub(super) fn persist(mut self, record: &ExecutionRecord) -> anyhow::Result<()> {
         self.execution_id = record.execution_id.clone();
         anyhow::ensure!(
-            self.run_id == record.run_id,
+            self.session_id == record.session_id,
             "launch policy Run identity mismatch"
         );
         if self.unsupported.is_none() && record.gateway_listen.is_some() {
@@ -167,11 +172,11 @@ impl LaunchPolicy {
 }
 
 #[cfg(test)]
-fn persist(record: &RunRecord, resolved: &ResolvedRun) -> anyhow::Result<()> {
+fn persist(record: &ExecutionRecord, resolved: &AdmittedExecution) -> anyhow::Result<()> {
     prepare(resolved, &[])?.persist(record)
 }
 
-pub fn workspace_config(record: &RunRecord) -> anyhow::Result<(RunConfig, bool)> {
+pub fn workspace_config(record: &ExecutionRecord) -> anyhow::Result<(SessionConfig, bool)> {
     super::super::owned_workspace::reject_stage_reconstruction(&record.stage_dir())?;
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -179,7 +184,7 @@ pub fn workspace_config(record: &RunRecord) -> anyhow::Result<(RunConfig, bool)>
     let file = std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(record.stage_dir().join(FILENAME)).context(
-        "workspace fork requires persisted runtime-resolved launch policy; legacy RunRecord/Bundle or Session config/spec alone is insufficient; start a new parent Session")?;
+        "workspace fork requires persisted runtime-resolved launch policy; legacy ExecutionRecord/Bundle or Session config/spec alone is insufficient; start a new parent Session")?;
     let metadata = file.metadata()?;
     anyhow::ensure!(
         metadata.is_file()
@@ -208,14 +213,14 @@ pub fn workspace_config(record: &RunRecord) -> anyhow::Result<(RunConfig, bool)>
 }
 
 impl LaunchPolicy {
-    fn config(self, record: &RunRecord) -> anyhow::Result<(RunConfig, bool)> {
+    fn config(self, record: &ExecutionRecord) -> anyhow::Result<(SessionConfig, bool)> {
         anyhow::ensure!(
             self.version == 1,
             "unsupported workspace launch policy version {}",
             self.version
         );
         anyhow::ensure!(
-            self.run_id == record.run_id && self.execution_id == record.execution_id,
+            self.session_id == record.session_id && self.execution_id == record.execution_id,
             "workspace launch policy belongs to a different Session/Execution"
         );
         if let Some(reason) = self.unsupported {
@@ -232,22 +237,22 @@ impl LaunchPolicy {
                 && self.runtime.max_output_bytes == defaults.max_output_bytes,
             "workspace fork cannot preserve saved runtime controls with this launcher's defaults"
         );
-        let mut config = RunConfig {
+        let mut config = SessionConfig {
             filesystem: self.filesystem,
             ..Default::default()
         };
-        config.run.timeout_ms = self.runtime.timeout_ms;
-        config.run.profile = self.runtime.profile;
-        config.run.resource_limits = self.runtime.resource_limits;
-        config.run.policy = if self.runtime.policy_mode == PolicyMode::Enforce {
-            RunPolicy::Enforce
+        config.task.timeout_ms = self.runtime.timeout_ms;
+        config.task.profile = self.runtime.profile;
+        config.task.resource_limits = self.runtime.resource_limits;
+        config.task.policy = if self.runtime.policy_mode == PolicyMode::Enforce {
+            TaskPolicy::Enforce
         } else {
-            RunPolicy::Observe
+            TaskPolicy::Observe
         };
-        config.run.inherit_env = self.inherit_env;
-        config.run.pass_env = self.pass_env;
-        config.run.stdio = self.stdio;
-        config.run.filesystem = self.grants;
+        config.task.inherit_env = self.inherit_env;
+        config.task.pass_env = self.pass_env;
+        config.task.stdio = self.stdio;
+        config.task.filesystem = self.grants;
         config.gateway.mode = GatewayMode::Off;
         config.overlaynet.mode = if record.overlaynet_listen.is_some() {
             OverlayNetMode::Proxy
@@ -285,6 +290,10 @@ impl LaunchPolicy {
                 deny,
                 limits,
             } => {
+                anyhow::ensure!(
+                    default_action != NetworkDefaultAction::Allow || allow.is_empty(),
+                    "workspace fork cannot preserve explicit grants with a default-allow driver"
+                );
                 config.overlaynet.policy = if default_action == NetworkDefaultAction::Allow {
                     OverlayNetPolicy::Public
                 } else {
@@ -310,35 +319,33 @@ impl LaunchPolicy {
 mod tests {
     use super::*;
     use crate::{NetworkDriverConfig, PVisor};
-    use pvisor_core::{NetworkAccessRule, NetworkBandwidthLimit, NetworkMode, RunSpec};
+    use pvisor_core::{NetworkAccessRule, NetworkBandwidthLimit, NetworkMode, SessionSpec};
     use std::path::Path;
 
-    fn record(root: &Path) -> RunRecord {
-        serde_json::from_value(serde_json::json!({
-            "schema_version":1,"run_id":"parent","execution_id":"execution-parent",
-            "session_id":"parent","agent":"probe","pid":0,"command":["probe"],
-            "state":"completed","started_at_unix_ms":1,"finished_at_unix_ms":2,
-            "storage":root,"network":{},"gateway_listen":null,"overlay":null
-        }))
-        .unwrap()
+    fn record(root: &Path) -> ExecutionRecord {
+        crate::execution_fixture::record(root, "parent", "execution-parent", None)
     }
 
-    fn spec() -> RunSpec {
-        let mut spec = RunSpec::process("parent", "probe", "/bin/true");
+    fn spec() -> SessionSpec {
+        let mut spec = SessionSpec::process("parent", "probe", "/bin/true");
         spec.metadata
             .insert("pvisor.filesystem.mode".into(), "host".into());
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.stdin = StdioMode::Inherit;
         process.stdout = StdioMode::Capture;
         process.stderr = StdioMode::Capture;
         spec
     }
 
-    fn save(root: &Path, spec: RunSpec, network: pvisor_core::NetworkConfig) -> RunRecord {
+    fn save(
+        root: &Path,
+        spec: SessionSpec,
+        network: pvisor_core::NetworkConfig,
+    ) -> ExecutionRecord {
         let visor = PVisor::builder()
             .network(NetworkDriverConfig::new(OverlayNetMode::Proxy, network))
             .build();
-        let resolved = visor.resolve_run(spec).unwrap();
+        let resolved = visor.resolve_session(spec).unwrap();
         let mut record = record(root);
         record.overlaynet_listen = Some("127.0.0.1:1234".into());
         record.network_policy = Some(serde_json::to_value(&resolved.preparation.network).unwrap());
@@ -362,7 +369,7 @@ mod tests {
                 path: "/opt/tools".into(),
                 access: pvisor_core::FilesystemAccess::Read,
             });
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.inherit_env = false;
         process
             .env
@@ -397,7 +404,7 @@ mod tests {
                 network.clone(),
             ))
             .build();
-        let resolved = visor.resolve_run(spec.clone()).unwrap();
+        let resolved = visor.resolve_session(spec.clone()).unwrap();
         let mut record = record(root.path());
         record.overlaynet_listen = Some("127.0.0.1:1234".into());
         prepare(&resolved, &["TOKEN".into()])
@@ -406,16 +413,16 @@ mod tests {
             .unwrap();
         let (child, safe) = workspace_config(&record).unwrap();
         assert!(!safe);
-        assert_eq!(child.run.timeout_ms, spec.runtime.timeout_ms);
-        assert_eq!(child.run.resource_limits, spec.runtime.resource_limits);
-        assert_eq!(child.run.filesystem, spec.capabilities.filesystem);
+        assert_eq!(child.task.timeout_ms, spec.runtime.timeout_ms);
+        assert_eq!(child.task.resource_limits, spec.runtime.resource_limits);
+        assert_eq!(child.task.filesystem, spec.capabilities.filesystem);
         assert_eq!(child.overlaynet.policy, OverlayNetPolicy::Allowlist);
         assert_eq!(child.overlaynet.rules, network.rules);
         assert_eq!(child.overlaynet.deny, network.deny_rules);
         assert_eq!(child.overlaynet.limits, vec![limit]);
-        assert!(!child.run.inherit_env);
-        assert_eq!(child.run.pass_env, vec!["TOKEN"]);
-        assert_eq!(child.run.stdio, RunStdio::Capture);
+        assert!(!child.task.inherit_env);
+        assert_eq!(child.task.pass_env, vec!["TOKEN"]);
+        assert_eq!(child.task.stdio, TaskStdio::Capture);
         let text = std::fs::read_to_string(root.path().join(FILENAME)).unwrap();
         for secret in [
             "secret-env-value",
@@ -462,7 +469,7 @@ mod tests {
         assert_eq!(before, child.policies);
         assert_eq!(child.policies, SessionPolicies::default());
         assert_eq!(child.overlaynet.policy, OverlayNetPolicy::Deny);
-        let mut fresh = RunConfig::default();
+        let mut fresh = SessionConfig::default();
         PolicySource::CurrentDefaults
             .load_defaults(&mut fresh, &workspace, Some(&user))
             .unwrap();
@@ -524,7 +531,7 @@ mod tests {
                 ..Default::default()
             })
             .build();
-        let resolved = visor.resolve_run(spec()).unwrap();
+        let resolved = visor.resolve_session(spec()).unwrap();
         let record = record(root.path());
         persist(&record, &resolved).unwrap();
         assert!(
@@ -550,6 +557,32 @@ mod tests {
         let mut record = save(root.path(), spec(), Default::default());
         record.gateway_listen = Some("127.0.0.1:1234".into());
         assert!(workspace_config(&record).is_err());
+    }
+
+    #[test]
+    fn workspace_launch_policy_rejects_grants_that_would_become_ambient() {
+        let root = tempfile::tempdir().unwrap();
+        let mut parent = spec();
+        parent.capabilities.network = NetworkCapability::Policy {
+            default_action: NetworkDefaultAction::Allow,
+            allow: vec![NetworkAccessRule {
+                host: "api.example".into(),
+                ports: vec![443],
+                transports: vec![],
+                allow_private_ips: false,
+            }],
+            deny: vec![],
+            limits: vec![],
+        };
+        let resolved = PVisor::new().resolve_session(parent).unwrap();
+        let record = record(root.path());
+        persist(&record, &resolved).unwrap();
+        let error = workspace_config(&record).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot preserve explicit grants")
+        );
     }
 
     #[test]
@@ -582,7 +615,7 @@ mod tests {
                 ..Default::default()
             })
             .build();
-        let resolved = visor.resolve_run(parent.clone()).unwrap();
+        let resolved = visor.resolve_session(parent.clone()).unwrap();
         let mut network = resolved.preparation.network.clone();
         // This limit is attached by the runtime, not present in the resolved capability.
         let limit = NetworkBandwidthLimit {
@@ -623,7 +656,7 @@ mod tests {
             ("other.example", 443, false),
         ] {
             let request = pvisor_core::NetworkAccessRequest {
-                run_id: None,
+                session_id: None,
                 execution_id: None,
                 host: host.into(),
                 port: Some(port),
@@ -648,14 +681,14 @@ mod tests {
                 Default::default(),
             ))
             .build();
-        let mut resolved = visor.resolve_run(spec()).unwrap();
+        let mut resolved = visor.resolve_session(spec()).unwrap();
         let mut record = record(root.path());
         persist(&record, &resolved).unwrap();
         let (child, _) = workspace_config(&record).unwrap();
         assert_eq!(child.overlaynet.mode, OverlayNetMode::Off);
         assert_eq!(child.policies, SessionPolicies::default());
         record.overlaynet_listen = Some("127.0.0.1:1234".into());
-        resolved.descriptor.kind = ExecutorKind::VirtualMachine;
+        resolved.preparation.executor.kind = ExecutorKind::VirtualMachine;
         persist(&record, &resolved).unwrap();
         assert!(
             workspace_config(&record)
@@ -675,7 +708,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         // Admission/launcher planning only: no namespaces or workload are started.
         let executor = Arc::new(ProcessExecutor::rootless_with_launcher("/bin/true").unwrap());
-        let resolve = |config: &RunConfig, safe: bool| {
+        let resolve = |config: &SessionConfig, safe: bool| {
             let network = pvisor_core::NetworkConfig {
                 mode: match config.overlaynet.policy {
                     OverlayNetPolicy::Public => NetworkMode::Public,
@@ -712,17 +745,17 @@ mod tests {
                 );
             }
             spec.policies = config.policies.clone();
-            spec.runtime.timeout_ms = config.run.timeout_ms;
-            spec.runtime.resource_limits = config.run.resource_limits.clone();
-            spec.runtime.policy_mode = if config.run.policy == RunPolicy::Enforce {
+            spec.runtime.timeout_ms = config.task.timeout_ms;
+            spec.runtime.resource_limits = config.task.resource_limits.clone();
+            spec.runtime.policy_mode = if config.task.policy == TaskPolicy::Enforce {
                 PolicyMode::Enforce
             } else {
                 PolicyMode::Audit
             };
-            spec.capabilities.filesystem = config.run.filesystem.clone();
-            let RunInvocation::Process(process) = &mut spec.invocation;
-            process.inherit_env = config.run.inherit_env;
-            visor.resolve_run(spec).unwrap()
+            spec.capabilities.filesystem = config.task.filesystem.clone();
+            let Invocation::Process(process) = &mut spec.invocation;
+            process.inherit_env = config.task.inherit_env;
+            visor.resolve_session(spec).unwrap()
         };
         for filesystem in [FilesystemMode::Host, FilesystemMode::Sandbox] {
             for (policy, scoped, safe) in [
@@ -735,7 +768,7 @@ mod tests {
                 (OverlayNetPolicy::Public, false, false),
                 (OverlayNetPolicy::Allowlist, true, false),
             ] {
-                let mut config = RunConfig {
+                let mut config = SessionConfig {
                     filesystem,
                     ..Default::default()
                 };
@@ -757,26 +790,28 @@ mod tests {
                             .unwrap(),
                     );
                 }
-                config.run.timeout_ms = Some(1234);
-                config.run.resource_limits.open_files = Some(32);
-                config.run.filesystem = vec![pvisor_core::FilesystemCapability {
+                config.task.timeout_ms = Some(1234);
+                config.task.resource_limits.open_files = Some(32);
+                config.task.filesystem = vec![pvisor_core::FilesystemCapability {
                     path: "/opt/tools".into(),
                     access: pvisor_core::FilesystemAccess::Read,
                 }];
                 let parent = resolve(&config, safe);
                 let mut record = record(root.path());
-                record.executor = Some((&parent.descriptor).into());
+                record.executor = Some((&parent.preparation.executor).into());
                 record.overlaynet_listen = Some("127.0.0.1:1234".into());
                 record.network_policy =
                     Some(serde_json::to_value(&parent.preparation.network).unwrap());
                 persist(&record, &parent).unwrap();
                 let (mut child_config, child_safe) = workspace_config(&record).unwrap();
-                let source = PolicySource::Inherited(parent.descriptor.isolation);
+                let source = PolicySource::Inherited(parent.preparation.executor.isolation);
                 source
                     .load_defaults(&mut child_config, root.path(), None)
                     .unwrap();
                 let child = resolve(&child_config, child_safe);
-                source.validate_executor(&child.descriptor).unwrap();
+                source
+                    .validate_executor(&child.preparation.executor)
+                    .unwrap();
                 let parent_isolation =
                     crate::executor::process::network_isolation(&parent.spec).unwrap();
                 let child_isolation =
@@ -789,8 +824,8 @@ mod tests {
                 if policy == OverlayNetPolicy::Deny {
                     assert_eq!(child.spec.capabilities.network, NetworkCapability::Deny);
                     assert_eq!(child_isolation, NetworkIsolation::LoopbackOnly);
-                    let enforcement =
-                        &child.descriptor.capability_plan.dimensions[&CapabilityDimension::Network];
+                    let enforcement = &child.preparation.executor.capability_plan.dimensions
+                        [&CapabilityDimension::Network];
                     assert_eq!(enforcement.level, EnforcementPlanLevel::Planned);
                     assert!(
                         enforcement
@@ -801,8 +836,8 @@ mod tests {
                 }
                 // Check the complete final plan, including filesystem and resource strength.
                 assert_eq!(
-                    serde_json::to_value(&parent.descriptor.capability_plan).unwrap(),
-                    serde_json::to_value(&child.descriptor.capability_plan).unwrap()
+                    serde_json::to_value(&parent.preparation.executor.capability_plan).unwrap(),
+                    serde_json::to_value(&child.preparation.executor.capability_plan).unwrap()
                 );
                 assert_eq!(
                     parent.spec.runtime.resource_limits,
@@ -859,12 +894,12 @@ mod tests {
         policy.runtime.policy_mode = PolicyMode::Enforce;
         crate::util::write_private_json(&path, &policy).unwrap();
         let (child, _) = workspace_config(&record).unwrap();
-        assert_eq!(child.run.policy, RunPolicy::Enforce);
+        assert_eq!(child.task.policy, TaskPolicy::Enforce);
     }
 
     #[test]
     fn workspace_launch_policy_refuses_executor_boundary_downgrade() {
-        use crate::executor::{RunExecutor, process::ProcessExecutor};
+        use crate::executor::{Executor, process::ProcessExecutor};
         use pvisor_core::IsolationKind;
         let mut executor = ProcessExecutor::default().descriptor();
         PolicySource::CurrentDefaults
@@ -900,17 +935,17 @@ mod tests {
             .build();
         let mut requested = spec();
         requested.runtime.timeout_ms = Some(1234);
-        let mut unrelated = RunConfig::default();
-        unrelated.run.timeout_ms = Some(9999);
+        let mut unrelated = SessionConfig::default();
+        unrelated.task.timeout_ms = Some(9999);
         unrelated.gateway.routes = vec![];
         let run = super::super::SessionService::start_managed(&visor, requested, unrelated)
             .await
             .unwrap();
         run.wait().await.unwrap();
-        let record = RunRecord::read(root.path()).unwrap();
+        let record = ExecutionRecord::read(root.path()).unwrap();
         let (child, _) = workspace_config(&record).unwrap();
-        assert_eq!(child.run.executor, crate::RunExecutorKind::Host);
-        assert_eq!(child.run.timeout_ms, Some(1234));
+        assert_eq!(child.task.executor, crate::TaskExecutorKind::Host);
+        assert_eq!(child.task.timeout_ms, Some(1234));
         assert_eq!(child.overlaynet.policy, OverlayNetPolicy::Deny);
     }
 }

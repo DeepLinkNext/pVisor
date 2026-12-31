@@ -1,10 +1,18 @@
 //! pVisor — embeddable execution runtime and durable Session service.
 //!
-//! Hosts call [`PVisor::run`] directly; pVisor assembles execution, control,
-//! network, filesystem, and the optional internal Gateway driver. Durable
-//! Trace Event output uses the shared Journal when recording is enabled.
+//! Hosts call [`PVisor::start_session`] directly; pVisor assembles execution, control,
+//! network, filesystem, and the optional internal Gateway driver.
 
 #![cfg_attr(all(target_os = "macos", target_arch = "x86_64"), allow(dead_code))]
+
+#[cfg(test)]
+extern crate self as pvisor;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../tests/apply_fixture.rs"]
+mod apply_fixture;
+#[cfg(test)]
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[doc(hidden)]
@@ -12,15 +20,15 @@ pub mod environment_snapshot;
 mod runtime;
 pub use runtime::execution::{
     Execution, ExecutionProgress, ExecutionSnapshot, Session, SessionKind, SessionState,
-    StatusState, TaskProfile,
+    StatusState, TaskLaunch, TaskProfile,
 };
 pub mod execution_context;
 mod startup_profile;
-pub mod trace;
 pub use execution_context::ExecutionContext;
 pub use runtime::VmNetworkAttachment;
 mod execution_inputs;
-pub use execution_inputs::{GuestOverlay, VmExecutionInputs, VmStageStdio};
+pub use execution_inputs::GuestOverlay;
+pub use pvisor_core::{VmExecutionInputs, VmStageStdio};
 
 mod config;
 #[doc(hidden)]
@@ -44,8 +52,8 @@ pub use config::{
     BaseReference, ContainerMount, ContainerNetwork, ContainerPlatform, ContainerSettings,
     FilesystemMode, GatewayMode, GatewaySettings, NetworkDriverConfig, OverlayFsCommit,
     OverlayFsSettings, OverlayNetMode, OverlayNetPolicy, OverlayNetSettings, PVisorConfig,
-    PeerNetworkSettings, PreparedBase, PreparedRootfs, RecordSettings, RunConfig, RunExecutorKind,
-    RunPolicy, RunSettings, RunStdio, VmSettings,
+    PeerNetworkSettings, PreparedBase, PreparedRootfs, SessionConfig, TaskExecutorKind, TaskPolicy,
+    TaskSettings, TaskStdio, VmSettings,
 };
 #[cfg(feature = "gateway")]
 pub use config::{CooperativeModelWait, GatewayDriverConfig, ModelWaitRounds};
@@ -64,74 +72,68 @@ pub use executor::vm::run_internal_if_requested as run_krun_internal_if_requeste
 #[cfg(target_os = "linux")]
 pub use executor::vm::sample_supervisor_memory;
 pub use executor::vm::{VmExecutor, WarmRootAssignment};
-pub use executor::{ExecutorOutput, RunExecutor};
+pub use executor::{Executor, ExecutorOutput};
 pub use pvisor_core::host_protocol::{
-    AGENTCTL_HOST_MAX_FRAME_BYTES, AGENTCTL_HOST_VERSION, AgentCtlHostError, AgentCtlHostErrorCode,
-    AgentCtlHostRequest, AgentCtlHostResponse, AgentCtlTarget, HostVmCommand, HostVmResult,
+    HostVmCommand, HostVmResult, SESSION_CONTROL_MAX_FRAME_BYTES, SESSION_CONTROL_VERSION,
+    SessionControlError, SessionControlErrorCode, SessionControlRequest, SessionControlResponse,
+    SessionTarget,
 };
 pub use pvisor_core::overlay::StageDurability;
 pub use pvisor_core::{
-    AGENTCTL_ENDPOINT_ENV, AGENTCTL_MAX_FRAME_BYTES, AGENTCTL_TOKEN_ENV, AGENTCTL_TRANSPORT_ENV,
-    AGENTCTL_VERSION, AGENTCTL_VERSION_ENV, AgentDirective, AgentErrorCode, AgentRequest,
-    AgentResponse, AgentState, ControlController, ControlEffect, ControlMachine, ControlReason,
-    ControlRequest, ControlState, ControlTransition, NetworkGuard, NetworkHostRule, NetworkRule,
-    PolicyControlController, host_matches, is_public_egress_ip, normalize_host, parse_network_rule,
+    ControlController, ControlDecision, ControlEffect, ControlReason, ControlRequest, NetworkGuard,
+    NetworkHostRule, NetworkRule, PolicyControlController, host_matches, is_public_egress_ip,
+    normalize_host, parse_network_rule,
 };
 pub use pvisor_core::{
-    Event, Fact, Operation, OperationDecision, OperationKind, OperationObservation, Outcome,
-    Placement,
+    Operation, OperationDecision, OperationKind, OperationObservation, Outcome, Placement,
 };
 #[cfg(feature = "gateway")]
 pub use pvisor_gateway::model_wait::ModelStreamBuffer;
 #[cfg(feature = "gateway")]
 pub use pvisor_gateway::sink::CaptureEventObserver as TrajectoryEventSink;
-pub use runtime::agentctl::{
-    AGENTCTL_MAX_SESSIONS, AgentClientSnapshot, AgentCtlControl, AgentCtlServer, AgentCtlSnapshot,
-};
-pub use runtime::agentctl_client::{AgentCtlClient, AgentCtlClientConfig, AgentCtlResponseError};
+pub use runtime::admission::{ExecutionHandle, PVisor, PVisorBuilder, PVisorError};
 pub use runtime::bundle::{
-    BundleArtifact, BundleRun, FilesystemSummary, NetworkSummary, RUN_BUNDLE_FILENAME,
-    RUN_BUNDLE_SCHEMA_VERSION, ResourceSummary, RunBundle, SafetySummary,
+    BundleArtifact, BundleExecution, EXECUTION_BUNDLE_FILENAME, EXECUTION_BUNDLE_SCHEMA_VERSION,
+    ExecutionBundle, FilesystemSummary, NetworkSummary, ResourceSummary, SafetySummary,
 };
 pub use runtime::checkpoint::{
     CHECKPOINTS_DIR, CheckpointConsistency, LogicalCheckpoint, WorkspaceCheckpointKind,
     create_logical_checkpoint, latest_logical_checkpoint, restore_logical_checkpoint,
 };
-pub use runtime::event::{
-    EventAppendErrorKind, EventSink, MemoryEventSink, NoopEventSink, RunEventPublisher,
-};
 #[cfg(unix)]
 pub use runtime::host_transport;
 #[cfg(unix)]
 pub use runtime::instance_control::exchange as host_vm_exchange;
-pub use runtime::run::{PVisor, PVisorBuilder, PVisorError, RunEventStream, RunHandle};
 pub use runtime::session_service;
 pub use runtime::{
     ChangeEntry, ChangeEntryType, ChangeKind, ExecutionOverlayHint, ImplantPlan, OverlayHint,
-    RunLineage, RuntimeCapabilities,
+    RuntimeCapabilities, SessionLineage,
 };
 pub use util::unix_now_ms;
 
 #[doc(hidden)]
-pub use runtime::{RunRecord, RunRecordState, SessionDirectoryLock, control_observations};
+pub use runtime::{
+    ExecutionRecord, ExecutionRecordState, SessionDirectoryLock, control_observations,
+};
 
 // Explicit frontend/embedding APIs; runtime implementation stays private.
 pub use config::{FilesystemAccessLevel, FilesystemAccessRule, FilesystemMount};
-/// Result envelope for caller-supplied prepared JSON RunSpecs.
+/// Result envelope for caller-supplied prepared JSON SessionSpecs.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct DelegatedRunOutput {
-    pub result: pvisor_core::RunResult,
-    pub agentctl: AgentCtlSnapshot,
+#[serde(deny_unknown_fields)]
+pub struct DelegatedSessionOutput {
+    /// Completed task, including the Session ID and the selected Execution ID.
+    pub result: pvisor_core::ExecutionResult,
 }
 pub use executor::process::landlock_only_runtime_available;
 #[cfg(target_os = "linux")]
 pub use executor::process::{check_host_scratch, rootless_runtime_available};
 pub use runtime::{
-    ApplySelection, ReadOnlyOverlayMount, RunLookupError, control_mount_inspect, control_ping,
-    control_unmount_inspect, default_run_home, is_live, lookup_run_id,
-    mount_overlay_record_read_only, resolve_run,
+    ApplySelection, ReadOnlyOverlayMount, SessionLookupError, control_mount_inspect, control_ping,
+    control_unmount_inspect, default_session_home, is_live, lookup_session_id,
+    mount_overlay_record_read_only, resolve_session,
 };
 #[cfg(target_os = "linux")]
-pub use runtime::{LEASE_FILENAME, RunLease};
+pub use runtime::{LEASE_FILENAME, StageLease};
 pub use runtime::{checkpoint, session_execution};
-pub use util::{startup_mark, startup_mark_run, write_private_json};
+pub use util::{startup_mark, startup_mark_session, write_private_json};

@@ -37,17 +37,18 @@ fn run(root: &Path, args: &[&str]) -> Output {
     child.wait_with_output().unwrap()
 }
 
-fn status(root: &Path, selector: &str, expected: &str) {
+fn status(root: &Path, selector: &str, expected: &str) -> Value {
     let output = run(root, &["status", selector, "--json"]);
     assert!(output.status.success(), "{selector}: {output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["run"]["run_id"], expected);
+    value
 }
 
 fn task(root: &Path, dir: &str, id: &str) {
     let stage = root.join(dir);
     fs::create_dir_all(stage.join("upper")).unwrap();
-    let record: pvisor::RunRecord = serde_json::from_value(json!({
+    let record: pvisor::ExecutionRecord = serde_json::from_value(json!({
         "schema_version":3, "completion_protocol":2, "run_id":id, "session_id":id,
         "execution_id":"execution-test", "agent":"label", "command":["true"],
         "executor":{"name":"test","kind":"process","isolation":"rootless_process"},
@@ -136,6 +137,58 @@ fn every_stage_command_rejects_a_name_collision_before_opening_either_stage() {
     let output = run(&root, &["review", "edit", "--mount", "/workspace"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--mount selects an image"));
+}
+
+#[test]
+fn selected_stage_keeps_its_identity_when_it_indexes_a_newer_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    task(&root, "runs/first", FIRST);
+    task(&root, "runs/second", SECOND);
+    let first = root.join("runs/first");
+    let second = root.join("runs/second");
+    let mut newer = pvisor::ExecutionRecord::read(&second).unwrap();
+    newer.started_at_unix_ms += 1;
+    newer.write().unwrap();
+    newer.register_discovery(&first).unwrap();
+
+    status(&root, FIRST, FIRST);
+    status(&root, "./runs/first", FIRST);
+    status(&root, SECOND, SECOND);
+    let saved = run(&root, &["checkpoint", "list", FIRST, "--json"]);
+    assert!(saved.status.success(), "{saved:?}");
+    let list: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    assert_eq!(list["session_id"], FIRST);
+    let preview = run(&root, &["apply", FIRST, "--dry-run", "--all", "--json"]);
+    let value: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(value["source"]["stage"], json!(first), "{preview:?}");
+}
+
+#[test]
+fn duplicate_discovered_ids_require_an_explicit_stage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    task(&root, "runs/one", FIRST);
+    task(&root, "runs/two", FIRST);
+    for args in [
+        &["status", FIRST][..],
+        &["kill", "--session", FIRST],
+        &["review", FIRST],
+    ] {
+        let output = run(&root, args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("ambiguous existing Session selector"),
+            "{args:?} {output:?}"
+        );
+    }
+    for selector in ["./runs/one", "./runs/two"] {
+        let value = status(&root, selector, FIRST);
+        assert_eq!(
+            value["run"]["stage"],
+            json!(root.join(selector).canonicalize().unwrap())
+        );
+    }
 }
 
 #[test]

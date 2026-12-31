@@ -3,7 +3,7 @@
 use anyhow::{Context, ensure};
 use clap::{Parser, ValueEnum};
 use pvisor::{OverlayHint, PVisor, VmExecutor, VmSettings};
-use pvisor_core::{RunInvocation, RunSpec, StdioMode};
+use pvisor_core::{Invocation, SessionSpec, StdioMode};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -300,21 +300,19 @@ async fn run() -> anyhow::Result<()> {
             ..Default::default()
         })
         .build();
-    let mut spec = RunSpec::process("memory-savings", "integrity", "/usr/bin/python3");
+    let mut spec = SessionSpec::process("memory-savings", "integrity", "/usr/bin/python3");
     spec.runtime.timeout_ms = Some(220_000);
-    let RunInvocation::Process(p) = &mut spec.invocation;
+    let Invocation::Process(p) = &mut spec.invocation;
     p.args = vec!["-B".into(), "-c".into(), GUEST.into(), a.pattern.clone()];
     p.cwd = Some("/workspace".into());
     p.stdout = StdioMode::Capture;
     p.stderr = StdioMode::Capture;
     spec.metadata
         .insert("pvisor.workspace".into(), json!(workspace));
-    spec.metadata
-        .insert("pvisor.vm.overlay_target".into(), json!("/workspace"));
-    spec.metadata
-        .insert("pvisor.vm.guest_cwd".into(), json!("/workspace"));
+    spec.vm_inputs.overlay_target = Some("/workspace".into());
+    spec.vm_inputs.guest_cwd = Some("/workspace".into());
     phase(&root, &mut report, "before", start)?;
-    let handle = runtime.run(spec).await?;
+    let handle = runtime.start_session(spec).await?;
     let upper = stage.join("upper");
     let result = timeout(Duration::from_secs(200), async {
         let ready = command(&upper, "ready", "read", &digest, BYTES).await?;

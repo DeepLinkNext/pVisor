@@ -5,15 +5,15 @@ use crate::session::{args, checkpoint, fork, review, stage_source, status};
 use anyhow::Context;
 use pvisor::session_service::check_target;
 use pvisor_core::host_protocol::{
-    AgentCtlHostError, AgentCtlHostErrorCode, AgentCtlHostRequest, AgentCtlHostResponse,
-    AgentCtlTarget,
+    SessionControlError, SessionControlErrorCode, SessionControlRequest, SessionControlResponse,
+    SessionTarget,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub(super) type PoolReply = Result<PathBuf, String>;
-pub(super) type Request = AgentCtlHostRequest<ContextData>;
-pub(super) type Response = AgentCtlHostResponse<Completion>;
+pub(super) type Request = SessionControlRequest<ContextData>;
+pub(super) type Response = SessionControlResponse<Completion>;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,7 +57,7 @@ pub(super) enum OwnerEvent {
     deny_unknown_fields
 )]
 pub(crate) enum SessionCommand {
-    Run(Box<args::RunArgs>),
+    Run(Box<args::TaskArgs>),
     Status(status::StatusArgs),
     Kill(status::KillArgs),
     Suspend(checkpoint::SuspendArgs),
@@ -76,13 +76,13 @@ impl SessionCommand {
             Self::Inspect(_) => Ok(true),
             Self::Fork(args) if !args.restores_execution() => Ok(true),
             Self::Fork(_) | Self::Resume(_) => {
-                let Some(record) = self.selected_record(&std::env::current_dir()?)? else {
+                let Some(record) = self.selected_record()? else {
                     return Ok(false);
                 };
                 let Some(session) = pvisor::Session::read(&record)? else {
                     return Ok(false);
                 };
-                let pvisor_core::RunInvocation::Process(process) = &session.spec().invocation;
+                let pvisor_core::Invocation::Process(process) = &session.spec().invocation;
                 Ok(process.stdin == pvisor_core::StdioMode::Inherit)
             }
             _ => Ok(false),
@@ -105,7 +105,7 @@ impl SessionCommand {
             Self::Drop(_) => "drop",
         }
     }
-    pub(super) fn preflight(&self, record: &pvisor::RunRecord) -> anyhow::Result<()> {
+    pub(super) fn preflight(&self, record: &pvisor::ExecutionRecord) -> anyhow::Result<()> {
         match self {
             Self::Resume(_) | Self::Suspend(_) => checkpoint::check_execution(record)?,
             Self::Fork(args) if args.restores_execution() => checkpoint::check_execution(record)?,
@@ -122,10 +122,13 @@ impl SessionCommand {
     /// execution-operation lease; the source Execution may keep running.
     pub(super) fn lock_source(
         &self,
-        record: &pvisor::RunRecord,
+        record: &pvisor::ExecutionRecord,
     ) -> anyhow::Result<Option<pvisor::SessionDirectoryLock>> {
         if matches!(self, Self::Fork(args) if args.restores_execution()) {
             return Ok(None);
+        }
+        if matches!(self, Self::Status(_) | Self::Review(_)) {
+            return pvisor::SessionDirectoryLock::acquire_read(record).map(Some);
         }
         pvisor::SessionDirectoryLock::acquire(record, self.operation()).map(Some)
     }
@@ -146,14 +149,9 @@ impl SessionCommand {
             Self::Checkpoint(a) => Some((Some(&a.selection().session), &a.selection().output_dir)),
         }
     }
-    pub(super) fn selected_record(&self, cwd: &Path) -> anyhow::Result<Option<pvisor::RunRecord>> {
-        let Some((selector, output)) = self.selection() else {
+    fn selected_record(&self) -> anyhow::Result<Option<pvisor::ExecutionRecord>> {
+        let Some((selector, _)) = self.selection() else {
             return Ok(None);
-        };
-        let output = if output.is_absolute() {
-            output.to_owned()
-        } else {
-            cwd.join(output)
         };
         let selector =
             selector.context("service Session selector must be resolved before submission")?;
@@ -161,20 +159,20 @@ impl SessionCommand {
             selector.is_absolute(),
             "service Session selector must be an absolute durable path"
         );
-        Ok(Some(pvisor::resolve_run(Some(selector), &output)?))
+        pvisor::ExecutionRecord::read(selector).map(Some)
     }
     /// Resolve aliases in the originating cwd once. All subsequent reads and
     /// mutations address this durable Session root, never a retargetable `last`.
-    pub(super) fn pin_target(&mut self) -> anyhow::Result<Option<AgentCtlTarget>> {
+    pub(super) fn pin_target(&mut self) -> anyhow::Result<Option<pvisor::ExecutionRecord>> {
         let Some((selector, output)) = self.selection() else {
             return Ok(None);
         };
         use stage_source::MountHint;
         let mut container = None;
-        let mut stage = |mount: Option<&Path>, hint| {
+        let mut stage = |mount: Option<&Path>, hint| -> anyhow::Result<_> {
             let source = stage_source::resolve(selector, output, mount, hint)?;
             container = source.container;
-            pvisor::resolve_run(source.path.as_deref(), output)
+            Ok(source.record)
         };
         let record = match &*self {
             Self::Review(a) => stage(a.mount.as_deref(), MountHint::Review(a))?,
@@ -184,7 +182,7 @@ impl SessionCommand {
             Self::Checkpoint(_) | Self::Fork(_) | Self::Suspend(_) | Self::Resume(_) => {
                 checkpoint::resolve_source(selector.context("missing state source")?, output)?
             }
-            _ => pvisor::resolve_run(selector, output)?,
+            _ => pvisor::resolve_session(selector, output)?,
         };
         let root = pvisor::Session::read(&record)?
             .map(|session| session.root().to_path_buf())
@@ -211,27 +209,25 @@ impl SessionCommand {
             Self::Checkpoint(a) => a.selection_mut().session = root,
             Self::Run(_) => unreachable!(),
         }
-        Ok(Some(AgentCtlTarget {
-            session_id: record.run_id,
-            execution_id: record.execution_id,
-            generation: record.overlay.map(|overlay| overlay.generation.to_string()),
-        }))
+        Ok(Some(record))
     }
     pub(super) fn validate_target(
         &self,
-        target: Option<&AgentCtlTarget>,
-        cwd: &Path,
-    ) -> anyhow::Result<()> {
-        match (self.selected_record(cwd)?, target) {
-            (Some(record), Some(target)) => check_target(target, &record),
-            (Some(_), None) => Err(AgentCtlHostError::new(
-                AgentCtlHostErrorCode::InvalidRequest,
+        target: Option<&SessionTarget>,
+    ) -> anyhow::Result<Option<pvisor::ExecutionRecord>> {
+        match (self.selected_record()?, target) {
+            (Some(record), Some(target)) => {
+                check_target(target, &record)?;
+                Ok(Some(record))
+            }
+            (Some(_), None) => Err(SessionControlError::new(
+                SessionControlErrorCode::InvalidRequest,
                 "resolved Session command requires a target fence",
             )
             .into()),
-            (None, None) => Ok(()),
-            (None, Some(_)) => Err(AgentCtlHostError::new(
-                AgentCtlHostErrorCode::Conflict,
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(SessionControlError::new(
+                SessionControlErrorCode::Conflict,
                 "new Session command cannot address an existing target",
             )
             .into()),
@@ -249,14 +245,8 @@ mod tests {
     #[test]
     fn execution_fork_delegates_source_locking_but_workspace_fork_remains_exclusive() {
         let root = tempfile::tempdir().unwrap();
-        let record: pvisor::RunRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":1, "run_id":"source", "session_id":"source",
-            "agent":"probe", "pid":0, "command":["probe"], "state":"completed",
-            "started_at_unix_ms":1, "finished_at_unix_ms":2,
-            "storage":root.path(), "network":{}, "gateway_listen":null, "overlay":null
-        }))
-        .unwrap();
-        record.write().unwrap();
+        let record = crate::execution_fixture::record(root.path(), "source", "execution", None);
+        crate::execution_fixture::publish(&record, None);
         let owner = pvisor::SessionDirectoryLock::acquire(&record, "test-owner").unwrap();
         for (state, checkpoint) in [
             ("workspace", None),
@@ -360,8 +350,8 @@ mod tests {
             pvisor_core::StdioMode::Capture,
         ] {
             let mut spec =
-                pvisor_core::RunSpec::process("terminal-classification", "true", "/bin/true");
-            let pvisor_core::RunInvocation::Process(process) = &mut spec.invocation;
+                pvisor_core::SessionSpec::process("terminal-classification", "true", "/bin/true");
+            let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
             process.stdin = stdin;
             std::fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
             let parsed = crate::cli::Cli::try_parse_from([

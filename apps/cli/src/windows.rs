@@ -31,7 +31,7 @@ enum Command {
     Rmi(RemoveImages),
     /// Run a container in its own WHP VM; bridge networking is the default.
     #[command(disable_help_flag = true)]
-    Run(Run),
+    Run(ContainerArgs),
     /// List running containers; -a also includes stopped/unknown instances.
     Ps(List),
     /// Execute another command in a running container; -it attaches a guest PTY.
@@ -59,7 +59,7 @@ enum Command {
 #[derive(Subcommand)]
 enum ContainerCommand {
     #[command(disable_help_flag = true)]
-    Run(Run),
+    Run(ContainerArgs),
     Exec(Exec),
     #[command(visible_alias = "list", visible_alias = "ps")]
     Ls(List),
@@ -170,7 +170,7 @@ struct Exec {
 }
 
 #[derive(clap::Args)]
-struct Run {
+struct ContainerArgs {
     #[arg(short = 'i', long)]
     interactive: bool,
     #[arg(short = 't', long)]
@@ -231,7 +231,7 @@ pub(crate) fn main() -> anyhow::Result<()> {
     let command = crate::help::prepare(command);
     let matches = command
         .try_get_matches_from(args)
-        .unwrap_or_else(|error| crate::help::exit(error));
+        .unwrap_or_else(|error| crate::options::exit(error));
     let command = Cli::from_arg_matches(&matches)?.command.ungroup();
     let failure = if matches!(&command, Command::Run(_)) {
         125
@@ -287,7 +287,7 @@ fn dispatch(command: Command) -> anyhow::Result<i32> {
             );
             let (env, unset_env) = environment(&args.env, &args.env_files)?;
             let image = args.invocation.remove(0);
-            let container = store.run(pvisor_containers::api::Run {
+            let container = store.start_session(pvisor_containers::api::ContainerSpec {
                 network: if args.network == "bridge" {
                     pvisor_containers::api::Network::Bridge
                 } else {

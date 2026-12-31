@@ -9,6 +9,7 @@ import { fanout } from "../fanout.mjs";
 import { registerDsh } from "../dsh.mjs";
 import registerPi from "../pi.mjs";
 import { callTool, failed } from "../tools.mjs";
+import { contract } from "./session-contract.mjs";
 
 async function fixture(t) {
   t.mock.method(os, "platform", () => "linux");
@@ -25,9 +26,14 @@ async function fixture(t) {
 import {readFileSync,writeFileSync,mkdirSync,appendFileSync,existsSync} from "node:fs";
 const args=process.argv.slice(2);
 const config=JSON.parse(readFileSync(${JSON.stringify(config)},"utf8"));
-if(args.includes("--help")){console.log("--workspace-stage --network --safe --no-agent-defaults --stage --timeout --overlaynet-deny-all --path --dry-run --json "+
- (config.legacy?"":"--reviewed ")+(config.lifecycle?"--lifecycle --session ":"")+
- (config.json_diff?"--json-diff ":"")+(config.approved?"--approved ":""));process.exit(0);}
+if(args[0]==="--session-contract"){
+ if(config.no_contract)process.exit(125);
+ const contract=${JSON.stringify(contract)};
+ for(const key of ["task","run","apply","status","exec"])
+  contract[key]=contract[key].filter(flag=>flag!==config.omit);
+ console.log(JSON.stringify(contract));
+ process.exit(0);
+}
 const log=${JSON.stringify(path.join(root, "calls.jsonl"))};
 const { HOME, CARGO_HOME, PVISOR_IMAGE_STORE, PVISOR_CACHE_SERVER } = process.env;
 appendFileSync(log,JSON.stringify({args,env:{HOME,CARGO_HOME,PVISOR_IMAGE_STORE,PVISOR_CACHE_SERVER}})+"\\n");
@@ -39,10 +45,10 @@ if(args[0]==="doctor"){
  process.exit(0);
 }
 let stage=args[1];
-if(args[0]==="run"||args[0]==="spawn"||args[0]==="fork"){
+if(args[0]==="run"||args[0]==="fork"){
  if(config.vm_launch_failure&&args.includes("vm")){console.error("VM boot failed");process.exit(1);}
  if(args[0]==="fork"&&config.fork_refuse){console.error("workspace fork refused");process.exit(1);}
- stage=args[args.indexOf(args[0]==="run"?"--workspace-stage":"--stage")+1];mkdirSync(stage,{recursive:true});
+ stage=args[args.indexOf(args[0]==="run"&&args[1]!=="--session"?"--workspace-stage":"--stage")+1];mkdirSync(stage,{recursive:true});
  writeFileSync(stage+"/result",args.includes("false")?"7":"0");
  console.log("native launch diagnostic");
  process.exit(args.includes("false")?7:0);
@@ -52,9 +58,6 @@ const candidate=config.candidate??"new";
 const plan="plan-"+candidate;
 const approval="selection-v1:"+(candidate==="new"?"a":"b").repeat(64);
 if(args.includes("--approved")&&args[args.indexOf("--approved")+1]!==approval){
- console.error("apply plan changed; review again");process.exit(3);
-}
-if(args[0]==="apply"&&args.includes("--reviewed")&&args[args.indexOf("--reviewed")+1]!==plan){
  console.error("apply plan changed; review again");process.exit(3);
 }
 if(args[0]==="status"&&!args.includes("--review")&&config.slow_status===stage){
@@ -72,12 +75,13 @@ if(args[0]==="status"&&args.includes("--review")){
  exit_code:config.omit_exit_code?undefined:code,finished_at_unix_ms:1,output:out}}));
 }else if(args[0]==="status"){
  if(config.invalid_status){console.log("invalid status");process.exit(0);}
- console.log(JSON.stringify({schema_version:config.lifecycle?1:3,
- detail:config.lifecycle?"lifecycle":undefined,exec_supported:config.exec_supported??false,
+ const lifecycle=args.includes("--lifecycle")&&!config.full_status;
+ console.log(JSON.stringify({schema_version:lifecycle?1:3,
+ detail:lifecycle?"lifecycle":undefined,exec_supported:config.exec_supported??false,
  state:config.state||"completed",live:config.live??false,
  run:{stage,run_id:"session",execution_id:"execution",overlay:{target:process.cwd(),generation:1,
  state:config.applied?"applied":existsSync(stage+"/dropped")?"dropped":"staged"}},
- filesystem:{changed_files:config.changed_files??1}}));
+ filesystem:lifecycle?undefined:{changed_files:config.changed_files??1}}));
 }else if(args[0]==="drop"){
  if(config.refuse===stage||config.drop_refuse){console.error("native drop refused");process.exit(1);}
  writeFileSync(stage+"/dropped","yes");console.log("dropped");
@@ -98,23 +102,18 @@ if(args[0]==="status"&&args.includes("--review")){
     remaining:{in_scope:0,outside_scope:0},execution:null}));
    process.exit(config.proof_pending?3:0);
   }
-  const countFile=stage+"/preview-count";
-  const count=existsSync(countFile)?Number(readFileSync(countFile,"utf8"))+1:1;
-  writeFileSync(countFile,String(count));
   if(config.invalid_json){console.log("{");process.exit(0);}
   if(config.preview_failure)process.exitCode=1;
   console.log(JSON.stringify({schema_version:1,operation:"apply",mode:"preview",status:"ready",
    source:{stage},scope:{kind:"project",target:process.cwd()},
    selected:[{path:args.find(arg=>arg.startsWith("--path=")).slice(7),kind:"modified",size_bytes:14}],required:[],
    candidates:[],blockers:[],remaining:{in_scope:0,outside_scope:0},
-   approval_id:config.approved?approval:undefined,
+   approval_id:approval,
    diff:args.includes("--json-diff")&&!config.omit_diff?"+inline "+candidate:undefined,...config.preview,
-   plan:config.missing_plan?undefined:config.plan_change&&count%2===0?"plan-changed":plan}));
- }else{
-  if(config.detail_failure){console.error("diff failed");process.exit(1);}
-  console.log("--- chosen.txt\\n+++ chosen.txt\\n@@ -1 +1 @@\\n-old\\n+"+candidate);
- }
+   plan:config.missing_plan?undefined:plan}));
+ }else process.exit(125);
 }else if(args[0]==="apply"){
+ if(!args.includes("--approved"))process.exit(125);
  writeFileSync("published",candidate);
  console.log("{}");
 }else console.log("{}");
@@ -127,11 +126,28 @@ if(args[0]==="status"&&args.includes("--review")){
   };
 }
 
+test("native Session discovery selects the task grammar and keeps the validated execution identity", async (t) => {
+  const f = await fixture(t);
+  const result = await f.backend.run({ argv: ["true", "--config", "guest.toml"] });
+  assert.equal(result.session_id, "session");
+  assert.equal(result.execution_id, "execution");
+  await f.backend.lifecycle({ selector: result.selector });
+  const calls = (await f.calls()).map(({ args }) => args);
+  assert.deepEqual(calls[0].slice(0, 6), ["run", "--session", "--no-agent-defaults", "--safe", "--executor", "host"]);
+  assert.ok(calls[0].includes("--overlaynet-deny-all"));
+  assert.deepEqual(calls[0].slice(-4), ["--", "true", "--config", "guest.toml"]);
+  assert.deepEqual(calls.at(-1), ["status", result.stage, "--json", "--lifecycle"]);
+  assert.ok(!calls.some(([command]) => command === "spawn"));
+});
+
 test("terminal preparation requires live native exec capability and never launches a shell itself", async (t) => {
   const f = await fixture(t);
   const run = await f.backend.run({ argv: ["true"] });
   await assert.rejects(f.backend.terminal({ selector: run.selector }), /CAPABILITY_UNSUPPORTED/);
-  await f.configure({ lifecycle: true, state: "running", live: true, exec_supported: true });
+  const running = { state: "running", live: true, exec_supported: true };
+  await f.configure({ ...running, omit: "--session" });
+  await assert.rejects(f.backend.terminal({ selector: run.selector }), /exec lacks --session/);
+  await f.configure(running);
   const prepared = await f.backend.terminal({ selector: run.selector });
   assert.equal(prepared.terminal_status, "ready");
   assert.deepEqual(prepared.argv.slice(1), ["exec", "--session", "-it", run.selector, "/bin/sh"]);
@@ -139,10 +155,10 @@ test("terminal preparation requires live native exec capability and never launch
   assert.ok((await f.calls()).some(({ args }) => args.includes("--lifecycle")));
   assert.ok(!(await f.calls()).some(({ args }) => args[0] === "exec"));
   for (const state of ["suspended", "completed", "unknown"]) {
-    await f.configure({ lifecycle: true, state, live: true, exec_supported: true });
+    await f.configure({ ...running, state });
     await assert.rejects(f.backend.terminal({ selector: run.selector }), /CAPABILITY_UNSUPPORTED/);
   }
-  await f.configure({ lifecycle: true, state: "running", live: true, exec_supported: false });
+  await f.configure({ ...running, exec_supported: false });
   await assert.rejects(f.backend.terminal({ selector: run.selector }), /CAPABILITY_UNSUPPORTED/);
 });
 
@@ -156,9 +172,10 @@ test("VM-first run selects once, preserves safe staging and never retries boot f
   const result = await f.backend.run({ argv: ["sh", "-c", "printf candidate"], timeout_seconds: 9 });
   assert.equal(result.execution.selected, "vm");
   assert.equal(result.exit_code, 1);
-  const launches = (await f.calls()).filter(({ args }) => args[0] === "spawn");
+  const launches = (await f.calls()).filter(({ args }) => args[0] === "run");
   assert.equal(launches.length, 1);
   const args = launches[0].args;
+  assert.equal(args[1], "--session");
   assert.equal(args[args.indexOf("--executor") + 1], "vm");
   assert.equal(args[args.indexOf("--rootfs") + 1], rootfs);
   for (const flag of ["--safe", "--no-agent-defaults", "--overlaynet-deny-all", "--stage"]) assert.ok(args.includes(flag));
@@ -206,6 +223,9 @@ test("VM continuation pins a project-owned parent and never falls back to Host",
   const argv = ["python3", "-B", "-m", "unittest"];
   const first = await f.backend.run({ argv });
   await assert.rejects(f.backend.continueVM({ argv }, "/tmp/foreign/stage"), /owned by this plugin/);
+  await f.configure({ vm_available: true, omit: "--workspace-from" });
+  await assert.rejects(f.backend.continueVM({ argv }, first.selector), /lacks --workspace-from/);
+  await f.configure({ vm_available: true });
   const second = await f.backend.continueVM({ argv }, first.selector);
   assert.notEqual(first.selector, second.selector);
   const calls = (await f.calls()).filter(({ args }) => args[0] === "run");
@@ -224,7 +244,7 @@ test("Doctor exposes blocked VM readiness and an operator-authorized fallback wi
   assert.equal(blocked.exit_code, 1);
   assert.equal(blocked.execution.selected, null);
   assert.equal(blocked.probe, undefined);
-  assert.ok(!(await f.calls()).some(({ args }) => args[0] === "spawn"));
+  assert.ok(!(await f.calls()).some(({ args }) => ["spawn", "run"].includes(args[0])));
   await assert.rejects(f.backend.run({ argv: ["true"] }), /Host fallback is disabled/);
   f.backend.allowHostFallback = "true";
   const run = await f.backend.run({ argv: ["true"] });
@@ -258,7 +278,7 @@ test("fanout display names survive task discovery without becoming executable ar
   const page = await f.backend.tasks({ order: "newest" });
   assert.equal(page.tasks.find((task) => task.selector === selector).name, "honest-fix");
   assert.equal((await f.backend.operate("status", { selector })).name, "honest-fix");
-  const launch = (await f.calls()).find((call) => call.args[0] === "spawn");
+  const launch = (await f.calls()).find((call) => call.args[0] === "run");
   assert.ok(!launch.args.includes("honest-fix"));
   await assert.rejects(f.backend.run({ argv: ["true"] }, undefined, { name: "bad\nname" }), /display name/);
 });
@@ -278,7 +298,7 @@ test("Doctor's explicit probe retains its task and propagates unavailable output
   await assert.rejects(f.backend.doctor({ probe: "yes" }), /boolean/);
   const passive = await f.backend.doctor();
   assert.equal(passive.probe, undefined);
-  assert.ok(!(await f.calls()).some((call) => call.args[0] === "spawn"));
+  assert.ok(!(await f.calls()).some((call) => ["spawn", "run"].includes(call.args[0])));
   const probed = await f.backend.doctor({ probe: true });
   assert.equal(probed.exit_code, 0);
   assert.ok(probed.probe.selector);
@@ -315,7 +335,7 @@ test("fork validates ownership/state and launches one workspace branch without f
   assert.equal(child.parent_selector, parent.selector);
   assert.notEqual(child.selector, parent.selector);
   const calls = await f.calls();
-  const sourceCall = calls.find((call) => call.args[0] === "spawn");
+  const sourceCall = calls.find((call) => call.args[0] === "run");
   const forkCall = calls.find((call) => call.args[0] === "fork");
   assert.deepEqual(forkCall.args, ["fork", parent.selector, "--state", "workspace", "--stage", child.selector,
     "--", "echo", "--executor", "vm"]);
@@ -325,7 +345,7 @@ test("fork validates ownership/state and launches one workspace branch without f
   assert.equal(refused.exit_code, 1);
   assert.equal(refused.output_status, "unavailable");
   assert.match(refused.cli.stderr, /workspace fork refused/);
-  assert.equal((await f.calls()).filter((call) => call.args[0] === "spawn").length, 1);
+  assert.equal((await f.calls()).filter((call) => call.args[0] === "run").length, 1);
 });
 
 test("export confines destinations to private operator root and retains uncertain publication", async (t) => {
@@ -403,24 +423,23 @@ test("invalid/unfinished/oversized review never fabricates successful task outpu
   assert.match(result.output_error, /8 MiB/);
 });
 
-test("apply preview binds scoped diff to a stable native plan and refuses races or diff failure", async (t) => {
+test("apply preview collects the scoped diff and selection in one call without a fallback read", async (t) => {
   const f = await fixture(t);
   const run = await f.backend.run({ argv: ["true"] });
   const input = { selector: run.selector, paths: ["chosen.txt"] };
   const valid = await f.backend.operate("preview", input);
   assert.equal(valid.approval_ready, true);
   assert.match(valid.summary, /MODIFY "chosen.txt"/);
-  assert.match(valid.summary, /\+new/);
-  await f.configure({ plan_change: true });
-  const changed = await f.backend.operate("preview", input);
-  assert.equal(changed.approval_ready, false);
-  assert.equal(changed.preview_state, "unavailable");
-  assert.equal(changed.diff, "");
-  assert.match(changed.summary, /plan changed/);
-  await f.configure({ detail_failure: true });
+  assert.match(valid.summary, /\+inline new/);
+  assert.equal(valid.diff, JSON.parse(valid.stdout).diff);
+  await f.configure({ omit_diff: true });
   const broken = await f.backend.operate("preview", input);
   assert.equal(broken.approval_ready, false);
-  assert.match(broken.summary, /text preview failed/);
+  assert.equal(broken.preview_state, "unavailable");
+  assert.equal(broken.diff, "");
+  const calls = (await f.calls()).filter(({ args }) => args[0] === "apply");
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(({ args }) => args.includes("--json-diff")));
 });
 
 test("preview, diff and apply pass leading hyphens as literal path values", async (t) => {
@@ -430,10 +449,12 @@ test("preview, diff and apply pass leading hyphens as literal path values", asyn
   const preview = await f.backend.operate("preview", input);
   assert.equal(preview.approval_ready, true);
   assert.match(preview.summary, /MODIFY "-draft.txt"/);
-  await assert.rejects(f.backend.operate("apply", input), /reviewed native plan/);
-  await f.backend.operate("apply", input, undefined, JSON.parse(preview.stdout).plan);
+  const { plan, approval_id } = JSON.parse(preview.stdout);
+  await assert.rejects(f.backend.operate("apply", input), /selection approval ID/);
+  await assert.rejects(f.backend.operate("apply", input, undefined, plan), /selection approval ID/);
+  await f.backend.operate("apply", input, undefined, approval_id);
   const calls = (await f.calls()).filter(({ args }) => args[0] === "apply");
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 2);
   for (const { args } of calls) {
     assert.deepEqual(args.slice(-2), ["--path=-draft.txt", "--path=a b"]);
   }
@@ -467,17 +488,16 @@ for (const kind of ["pi", "dsh"]) {
     const f = await fixture(t);
     const { selector } = await f.backend.run({ argv: ["true"] });
     const request = { selector, paths: ["chosen.txt"], summary: "Accept chosen edit." };
-    const current = { approved: true, json_diff: true };
     for (const approval_id of [null, "plan-new"]) {
-      await f.configure({ ...current, preview: { approval_id } });
+      await f.configure({ preview: { approval_id } });
       await assert.rejects(hostApply(kind, f, request, () => assert.fail("unexpected prompt")), /UNAVAILABLE/);
     }
-    await f.configure(current);
-    await assert.rejects(hostApply(kind, f, request, () => f.configure({ json_diff: true })), /capability changed/);
-    await f.configure(current);
-    await assert.rejects(hostApply(kind, f, request, () => f.configure({ ...current, candidate: "changed" })), /plan changed/);
+    await f.configure({});
+    await assert.rejects(hostApply(kind, f, request, () => f.configure({ omit: "--approved" })), /lacks --approved/);
+    await f.configure({});
+    await assert.rejects(hostApply(kind, f, request, () => f.configure({ candidate: "changed" })), /plan changed/);
     await assert.rejects(readFile(path.join(f.project, "published")), { code: "ENOENT" });
-    await f.configure(current);
+    await f.configure({});
     await hostApply(kind, f, request, () => {});
     const writes = (await f.calls()).filter(({args}) => args[0] === "apply" && !args.includes("--dry-run"));
     assert.equal(writes.length, 2);
@@ -486,10 +506,9 @@ for (const kind of ["pi", "dsh"]) {
     }
   });
 
-  for (const jsonDiff of [false, true]) for (const changed of [false, true]) {
-    test(`${kind} binds selection and plan through ${jsonDiff ? "combined" : "legacy"} approval: ${changed ? "changed" : "unchanged"} candidate`, async (t) => {
+  for (const changed of [false, true]) {
+    test(`${kind} binds selection and plan through approval: ${changed ? "changed" : "unchanged"} candidate`, async (t) => {
       const f = await fixture(t);
-      await f.configure({ json_diff: jsonDiff });
       const { selector } = await f.backend.run({ argv: ["true"] });
       const input = { selector, paths: ["chosen.txt", "-a b"], summary: "Accept selected edits." };
       let prompts = 0;
@@ -511,12 +530,10 @@ for (const kind of ["pi", "dsh"]) {
       assert.equal(prompts, 1);
       const calls = (await f.calls()).map(({ args }) => args).filter(([command]) => command === "apply");
       const paths = ["--path=chosen.txt", "--path=-a b"];
-      const preview = ["apply", selector, "--json", "--dry-run", ...paths];
-      const previews = jsonDiff ? [["apply", selector, "--json", "--dry-run", "--json-diff", ...paths]] : [
-        preview, ["apply", selector, "--dry-run", "--diff", "--reviewed", "plan-new", ...paths],
-        preview,
-      ];
-      assert.deepEqual(calls, [...previews, ["apply", selector, "--json", "--reviewed", "plan-new", ...paths]]);
+      assert.deepEqual(calls, [
+        ["apply", selector, "--json", "--dry-run", "--json-diff", ...paths],
+        ["apply", selector, "--json", "--approved", `selection-v1:${"a".repeat(64)}`, ...paths],
+      ]);
     });
   }
 
@@ -524,7 +541,6 @@ for (const kind of ["pi", "dsh"]) {
     const f = await fixture(t);
     const { selector } = await f.backend.run({ argv: ["true"] });
     const request = { selector, paths: ["chosen.txt"] };
-    await f.configure({ json_diff: true });
     const shown = await f.backend.operate("preview", request);
     assert.equal(shown.diff, "+inline new");
     assert.match(shown.summary, /\+inline new/);
@@ -536,7 +552,7 @@ for (const kind of ["pi", "dsh"]) {
     ];
     let prompts = 0;
     for (const fault of faults) {
-      await f.configure({ json_diff: true, ...fault });
+      await f.configure(fault);
       await assert.rejects(hostApply(kind, f, { ...request, summary: "Accept chosen edit." }, () => prompts++),
         /UNAVAILABLE/);
     }
@@ -552,13 +568,15 @@ for (const kind of ["pi", "dsh"]) {
     const input = { selector, paths: ["chosen.txt"], summary: "Accept chosen edit." };
     let prompts = 0;
     const approve = () => prompts++;
-    for (const key of ["plan", "reviewed"]) {
+    for (const key of ["plan", "reviewed", "approved", "approval_id"]) {
       await assert.rejects(hostApply(kind, f, { ...input, [key]: "plan-new" }, approve), /only: selector, paths/);
     }
     await f.configure({ missing_plan: true });
     await assert.rejects(hostApply(kind, f, input, approve), /plan identity is missing/);
-    await f.configure({ legacy: true, json_diff: true });
-    await assert.rejects(hostApply(kind, f, input, approve), /lacks --reviewed/);
+    for (const omit of ["--approved", "--json-diff"]) {
+      await f.configure({ omit });
+      await assert.rejects(hostApply(kind, f, input, approve), new RegExp(`lacks ${omit}`));
+    }
     assert.equal((await f.backend.operate("status", { selector })).exit_code, 0);
     assert.equal(prompts, 0);
     assert.equal((await f.calls()).filter(({ args }) => args[0] === "apply" && !args.includes("--dry-run")).length, 0);
@@ -569,10 +587,24 @@ test("a runtime downgraded during approval cannot receive a publishing command",
   const f = await fixture(t);
   const { selector } = await f.backend.run({ argv: ["true"] });
   const input = { selector, paths: ["chosen.txt"], summary: "Accept chosen edit." };
-  await assert.rejects(hostApply("dsh", f, input, () => f.configure({ legacy: true })), /lacks --reviewed/);
+  await assert.rejects(hostApply("dsh", f, input, () => f.configure({ no_contract: true })), /Incompatible pVisor/);
   const calls = (await f.calls()).filter(({ args }) => args[0] === "apply");
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 1);
   assert.ok(calls.every(({ args }) => args.includes("--dry-run")));
+});
+
+test("task polling refuses full-status replies and does not retry without --lifecycle", async (t) => {
+  const f = await fixture(t);
+  const { selector } = await f.backend.run({ argv: ["true"] });
+  const beforePolling = (await f.calls()).length;
+  await f.configure({ full_status: true });
+  const { tasks } = await f.backend.tasks();
+  assert.equal(tasks[0].state, "unknown");
+  assert.match(tasks[0].error, /Unsupported/);
+  await f.configure({ omit: "--lifecycle" });
+  await assert.rejects(f.backend.lifecycle({ selector }), /lacks --lifecycle/);
+  const calls = (await f.calls()).slice(beforePolling);
+  assert.deepEqual(calls.map(({ args }) => args), [["status", selector, "--json", "--lifecycle"]]);
 });
 
 test("output cannot select foreign tasks, record files, or relative paths", async (t) => {

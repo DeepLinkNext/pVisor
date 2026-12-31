@@ -1,6 +1,6 @@
 //! Read-only planning and explicitly scoped apply orchestration. No terminal policy.
-use super::{ServiceContext, SessionSelection, SessionService, check_selected_record};
-use crate::runtime::{ApplySelection, ChangeEntry, OverlayState, RunRecord};
+use super::{ServiceContext, SessionSelection, SessionService, StageAccess, check_selected_record};
+use crate::runtime::{ApplySelection, ChangeEntry, ExecutionRecord, OverlayState};
 use anyhow::{Context, ensure};
 use pvisor_overlay_core::apply as core;
 use pvisor_overlay_core::apply::CompiledApplySelection;
@@ -14,7 +14,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-/// Explicit RunSpec metadata opt-in. Ordinary spawn does not set this key.
+/// Explicit SessionSpec metadata opt-in. Ordinary spawn does not set this key.
 pub const PROJECT_APPLY_SCOPE_KEY: &str = "pvisor.project_apply_scope";
 
 /// Versioned project directory identity captured before launching an Execution.
@@ -242,7 +242,7 @@ impl SessionService {
     pub fn observe_apply_preview(
         context: &ServiceContext<'_>,
         request: ApplyCommandRequest,
-        observe: impl FnOnce(&RunRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
+        observe: impl FnOnce(&ExecutionRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
     ) -> anyhow::Result<ApplyCommandResponse> {
         ensure!(request.dry_run, "preview observation requires a dry run");
         Self::apply_with_observer(context, request, observe)
@@ -251,7 +251,7 @@ impl SessionService {
     fn apply_with_observer(
         context: &ServiceContext<'_>,
         request: ApplyCommandRequest,
-        observe: impl FnOnce(&RunRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
+        observe: impl FnOnce(&ExecutionRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
     ) -> anyhow::Result<ApplyCommandResponse> {
         let selected = Self::resolve(&ServiceContext::default(), &request.session)?;
         let mut response = ApplyCommandResponse {
@@ -265,7 +265,7 @@ impl SessionService {
             .into(),
             status: "blocked".into(),
             source: ApplyCommandSource {
-                session_id: selected.run_id.clone(),
+                session_id: selected.session_id.clone(),
                 stage: selected.stage_dir(),
                 execution_id: selected.execution_id.clone(),
                 generation: selected.overlay.as_ref().map(|o| o.generation),
@@ -300,31 +300,26 @@ impl SessionService {
 }
 fn command(
     context: &ServiceContext<'_>,
-    selected: &RunRecord,
+    selected: &ExecutionRecord,
     request: &ApplyCommandRequest,
     response: &mut ApplyCommandResponse,
-    observe: impl FnOnce(&RunRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
+    observe: impl FnOnce(&ExecutionRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     validate_apply_source(selected, &request.session)?;
     context.check(selected)?;
-    let _directory = if request.dry_run {
-        crate::runtime::SessionDirectoryLock::observe_existing(selected)?
+    let access = if request.dry_run {
+        StageAccess::Observe
     } else {
-        crate::runtime::SessionDirectoryLock::acquire(selected, "apply-command")?
+        StageAccess::Mutate
     };
-    let _session = super::lock_selected_session_mode(context, selected, request.dry_run)?;
-    let (mut record, _lease) = if request.dry_run {
-        selected.observe_current()?
-    } else {
-        selected.lock_current()?
+    let _directory = match access {
+        StageAccess::Observe => crate::runtime::SessionDirectoryLock::observe_existing(selected)?,
+        StageAccess::Mutate => {
+            crate::runtime::SessionDirectoryLock::acquire(selected, "apply-command")?
+        }
     };
-    check_selected_record(selected, &record)?;
-    ensure!(
-        record.stage_dir() == selected.stage_dir(),
-        "selected stage changed"
-    );
-    context.check(&record)?;
-    record.require_stopped()?;
+    let _session = super::lock_selected_session_mode(context, selected, access)?;
+    let (mut record, _lease) = context.lock_stopped(selected, access)?;
     validate_selection(request)?;
     let mut overlay = record
         .overlay
@@ -334,10 +329,6 @@ fn command(
     check_comparison_roots(&record, &overlay)?;
     let target_scope = record.project_apply_scope.as_ref().filter(|_| !rootstage);
     let boundary = if rootstage && !request.rootfs {
-        ensure!(
-            record.completion_protocol.is_some(),
-            "rootstage project apply requires a completion-bound launch contract"
-        );
         let scope = record.project_apply_scope.as_ref().context("rootstage has no launch-time project apply contract; use explicit authorized --rootfs or recreate stage")?;
         ensure!(
             record.workspace.as_deref() == Some(scope.root.as_path()),
@@ -515,7 +506,7 @@ fn command(
     if let Some(scope) = &record.project_apply_scope {
         scope.validate()?;
     }
-    let current = RunRecord::read(&record.stage_dir())?;
+    let current = ExecutionRecord::read(&record.stage_dir())?;
     check_selected_record(&record, &current)?;
     ensure!(
         current.project_apply_scope == record.project_apply_scope
@@ -627,10 +618,13 @@ fn apply_execution_evidence(
     }
 }
 
-fn validate_apply_source(record: &RunRecord, selection: &SessionSelection) -> anyhow::Result<()> {
+fn validate_apply_source(
+    record: &ExecutionRecord,
+    selection: &SessionSelection,
+) -> anyhow::Result<()> {
     let selector = selection.selector.as_deref();
     let implicit = selector.is_none() || selector == Some(Path::new("last"));
-    if selector == Some(Path::new(&record.run_id)) && !selector.unwrap().exists() {
+    if selector == Some(Path::new(&record.session_id)) && !selector.unwrap().exists() {
         return Ok(());
     }
     let candidate = if implicit {
@@ -780,7 +774,7 @@ fn map_selection(
 }
 
 pub(super) fn check_comparison_roots(
-    record: &RunRecord,
+    record: &ExecutionRecord,
     overlay: &pvisor_core::overlay::OverlayRecord,
 ) -> anyhow::Result<()> {
     if let Some(scope) = &record.project_apply_scope {
@@ -798,7 +792,7 @@ pub(super) fn check_comparison_roots(
 }
 
 pub(super) fn inventory_lowers<'a>(
-    record: &'a RunRecord,
+    record: &'a ExecutionRecord,
     overlay: &'a pvisor_core::overlay::OverlayRecord,
 ) -> &'a [PathBuf] {
     if record.overlay_lowers.is_empty() {
@@ -809,7 +803,7 @@ pub(super) fn inventory_lowers<'a>(
 }
 
 pub(super) fn review_plan(
-    record: &RunRecord,
+    record: &ExecutionRecord,
     overlay: &pvisor_core::overlay::OverlayRecord,
     changes: &[ChangeEntry],
 ) -> anyhow::Result<String> {
@@ -822,7 +816,7 @@ pub(super) fn review_plan(
 }
 
 pub(super) fn review_plan_with_ledger(
-    record: &RunRecord,
+    record: &ExecutionRecord,
     overlay: &pvisor_core::overlay::OverlayRecord,
     changes: &[ChangeEntry],
     ledger: &[core::ApplyRecord],
@@ -840,7 +834,7 @@ pub(super) fn review_plan_with_ledger(
 }
 
 fn plan_token(
-    record: &RunRecord,
+    record: &ExecutionRecord,
     overlay: &pvisor_core::overlay::OverlayRecord,
     changes: &[ChangeEntry],
     boundary: Option<&core::ProjectApplyBoundary>,
@@ -856,8 +850,8 @@ fn plan_token(
     let target = boundary.map_or(&overlay.target, |b| &b.target);
     let mut hash = blake3::Hasher::new();
     hash.update(&serde_json::to_vec(&(
+        &record.owner_session_id,
         &record.session_id,
-        &record.run_id,
         &record.execution_id,
         record.stage_dir(),
         overlay,
@@ -946,26 +940,37 @@ mod selection_contract_tests {
         for (name, state, ledger_confirmed, applied_confirmed) in [
             (
                 "committed cleanup",
-                Some(core::ApplyRecordState::Committed),
+                core::ApplyRecordState::Committed,
                 true,
                 true,
             ),
-            ("unreadable ledger", None, false, false),
+            (
+                "unreadable ledger",
+                core::ApplyRecordState::Committed,
+                false,
+                false,
+            ),
             (
                 "uncommitted ledger",
-                Some(core::ApplyRecordState::Prepared),
+                core::ApplyRecordState::Prepared,
                 true,
                 false,
             ),
         ] {
-            let mut intent: core::ApplyRecord = serde_json::from_value(serde_json::json!({
-                "schema_version":2,"apply_id":"cleanup-attempt","created_at_unix_ms":1,
-                "overlay_id":"overlay","target":"/target","selection":{},
-                "changes":[],"remaining_changes":0
-            }))
-            .unwrap();
-            intent.state = state.unwrap_or(core::ApplyRecordState::Committed);
-            let records = [intent];
+            let records = [core::ApplyRecord {
+                schema_version: pvisor_core::overlay::APPLY_LEDGER_SCHEMA_VERSION,
+                apply_id: "cleanup-attempt".into(),
+                created_at_unix_ms: 1,
+                overlay_id: "overlay".into(),
+                overlay_generation: 0,
+                target: "/target".into(),
+                selection: Default::default(),
+                changes: vec![],
+                planned_paths: vec![],
+                preimages: vec![],
+                state,
+                remaining_changes: 0,
+            }];
             let failure = core::OverlayError::ApplyFailure(core::ApplyFailure {
                 apply_id: "cleanup-attempt".into(),
                 last_confirmed: Some(core::ApplyRecordState::Committed),
@@ -976,7 +981,7 @@ mod selection_contract_tests {
             // Recovery can fail on an old committed attempt before allocating a new one.
             let execution = apply_execution_evidence(
                 &records,
-                state.map(|_| records.as_slice()),
+                ledger_confirmed.then_some(records.as_slice()),
                 Some(&failure),
             );
             assert_eq!(execution.apply_id.as_deref(), Some("cleanup-attempt"));
@@ -1108,14 +1113,13 @@ mod selection_contract_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use pvisor_core::overlay::{ApplyRecord, ApplyRecordState};
     use std::fs;
 
-    fn fixture(root: &Path) -> RunRecord {
+    fn fixture(root: &Path) -> ExecutionRecord {
         fixture_layout(root, false)
     }
 
-    fn fixture_layout(root: &Path, nested_stage: bool) -> RunRecord {
+    fn fixture_layout(root: &Path, nested_stage: bool) -> ExecutionRecord {
         let root = root.canonicalize().unwrap();
         let project = root.join("project");
         let stage = if nested_stage {
@@ -1136,20 +1140,21 @@ mod tests {
             fs::write(project.join(name), b"old").unwrap();
         }
         fs::write(root.join("environment"), b"old env").unwrap();
-        let mut record: RunRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":3,"completion_protocol":2,"run_id":"apply-command",
-            "execution_id":"execution-1","session_id":"apply-command","agent":"test",
-            "pid":0,"command":["true"],"state":"running","started_at_unix_ms":1,
-            "finished_at_unix_ms":null,"storage":stage,"workspace":project,"gateway_listen":null,"network":{},
-            "overlay":{"id":"apply-command","generation":7,"target":"/",
-                "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-                "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"staged"},
-            "overlay_lowers":["/"]
-        })).unwrap();
+        let mut record = crate::execution_fixture::record(
+            &stage,
+            "apply-command",
+            "execution-1",
+            Some(Path::new("/")),
+        );
+        record.workspace = Some(project.clone());
+        record.overlay_lowers = vec!["/".into()];
+        let result = crate::execution_fixture::result(&record);
+        record.state = crate::ExecutionRecordState::Running;
+        record.finished_at_unix_ms = None;
         record.project_apply_scope = Some(ProjectApplyScope::capture(&project).unwrap());
         // Match launch ordering: prepare_overlay holds the new Execution lease;
         // finish_preparation initializes observation locks before record publication.
-        let launch_lease = crate::runtime::registry::RunLease::acquire_new(&stage).unwrap();
+        let launch_lease = crate::runtime::registry::StageLease::acquire_new(&stage).unwrap();
         record.initialize_apply_observation_locks().unwrap();
         let overlay = record.overlay.as_ref().unwrap();
         let journal = stage.join("preimages");
@@ -1197,25 +1202,15 @@ mod tests {
         drop(core);
         pvisor_overlay_core::stage::seal(overlay.upper.path(), &journal).unwrap();
         record.write().unwrap();
-        let result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
-            "run_id":record.run_id,"execution_id":record.execution_id,"state":"completed",
-            "started_at_unix_ms":1,"finished_at_unix_ms":2,"exit_code":0
-        }))
-        .unwrap();
-        let agentctl = serde_json::from_value(serde_json::json!({
-            "run_id":record.run_id,"execution_id":record.execution_id,
-            "directive":crate::AgentDirective::Continue,"clients":[]
-        }))
-        .unwrap();
-        crate::RunBundle::capture(&record, &result, agentctl, false)
+        crate::ExecutionBundle::capture(&record, &result, false)
             .unwrap()
             .write(&stage)
             .unwrap();
         crate::runtime::completion::Completion::commit(&record, &result).unwrap();
         drop(launch_lease);
-        RunRecord::read(&stage).unwrap()
+        ExecutionRecord::read(&stage).unwrap()
     }
-    fn request(record: &RunRecord, dry_run: bool) -> ApplyCommandRequest {
+    fn request(record: &ExecutionRecord, dry_run: bool) -> ApplyCommandRequest {
         ApplyCommandRequest {
             session: SessionSelection {
                 selector: Some(record.stage_dir()),
@@ -1231,7 +1226,7 @@ mod tests {
     fn run(request: ApplyCommandRequest) -> ApplyCommandResponse {
         SessionService::apply_command(&ServiceContext::default(), request).unwrap()
     }
-    fn seal_proposal(record: &RunRecord) {
+    fn seal_proposal(record: &ExecutionRecord) {
         let overlay = record.overlay.as_ref().unwrap();
         pvisor_overlay_core::stage::seal(
             overlay.upper.path(),
@@ -1240,7 +1235,7 @@ mod tests {
         .unwrap();
     }
 
-    fn project(record: &RunRecord) -> &Path {
+    fn project(record: &ExecutionRecord) -> &Path {
         &record.project_apply_scope.as_ref().unwrap().root
     }
 
@@ -1290,14 +1285,14 @@ mod tests {
         result
     }
 
-    fn seed_execution_session(record: &RunRecord) {
+    fn seed_execution_session(record: &ExecutionRecord) {
         let session: crate::Session = serde_json::from_value(serde_json::json!({
             "version":crate::runtime::session_execution::SESSION_SCHEMA_VERSION,
-            "run_id":record.run_id,"root":record.stage_dir(),"active_execution":record.execution_id,
+            "run_id":record.session_id,"root":record.stage_dir(),"active_execution":record.execution_id,
             "owner_epoch":record.execution_id,"kind":"task","state":"terminal",
             "profile":{"active_stage":record.stage_dir(),"previous_stage":record.stage_dir(),
-            "config":crate::config::RunConfig::default(),
-            "spec":pvisor_core::RunSpec::process(record.run_id.clone(), "test", "true"),
+            "config":crate::config::SessionConfig::default(),
+            "spec":pvisor_core::SessionSpec::process(record.session_id.clone(), "test", "true"),
             "head":null,"checkpoints":{},"requests":{},"resumes":{},"forks":{},"stores":[]}
         }))
         .unwrap();
@@ -1336,8 +1331,8 @@ mod tests {
                     }
                 )
                 .unwrap()
-                .run_id,
-                record.run_id
+                .session_id,
+                record.session_id
             );
             for dry_run in [true, false] {
                 let mut req = request(&record, dry_run);
@@ -1378,7 +1373,7 @@ mod tests {
         fs::copy(&index, indexes.join(index.file_name().unwrap())).unwrap();
         let before = tree_snapshot(root.path());
         for selector in [
-            PathBuf::from(&record.run_id),
+            PathBuf::from(&record.session_id),
             record.stage_dir(),
             project(&record).to_path_buf(),
         ] {
@@ -1408,14 +1403,15 @@ mod tests {
 
     #[test]
     fn native_stage_preparation_initializes_locks_before_first_preview() {
-        use crate::runtime::drivers::{OverlayExecutionPrepareOpts, prepare_overlay_execution};
+        use crate::runtime::drivers::{LocalNetwork, prepare_local_execution};
         for rootstage in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let project = root.path().join("project");
             fs::create_dir(&project).unwrap();
             let project = project.canonicalize().unwrap();
             let stage = project.join("experiment");
-            let mut spec = pvisor_core::RunSpec::process("native-stage-preview", "test", "true");
+            let mut spec =
+                pvisor_core::SessionSpec::process("native-stage-preview", "test", "true");
             spec.metadata.insert(
                 "pvisor.workspace".into(),
                 serde_json::to_value(&project).unwrap(),
@@ -1427,30 +1423,28 @@ mod tests {
                 );
             }
             let mut preparation = crate::PVisor::new()
-                .resolve_run(spec.clone())
+                .resolve_session(spec.clone())
                 .unwrap()
                 .preparation;
             // Exercise the actual native mountless preparation and completion path,
             // without entering a VM or granting writes to the real host root.
             preparation.guest_workspace_overlay = true;
             let execution = pvisor_core::ExecutionId::new("native-preview-execution");
-            let session = prepare_overlay_execution(
+            let session = prepare_local_execution(
                 &mut spec,
                 &preparation,
-                OverlayExecutionPrepareOpts {
-                    storage: &stage,
-                    overlay: crate::runtime::OverlayHint {
-                        lower_dirs: vec![if rootstage {
-                            "/".into()
-                        } else {
-                            project.clone()
-                        }],
-                        stage_dir: Some(stage.clone()),
-                        ..Default::default()
-                    },
-                    vm_network: None,
-                    execution_id: &execution,
-                },
+                &stage,
+                &execution,
+                Some(&crate::runtime::OverlayHint {
+                    lower_dirs: vec![if rootstage {
+                        "/".into()
+                    } else {
+                        project.clone()
+                    }],
+                    stage_dir: Some(stage.clone()),
+                    ..Default::default()
+                }),
+                LocalNetwork::None,
             )
             .unwrap();
             for path in [
@@ -1472,27 +1466,17 @@ mod tests {
                 "{:?}",
                 teardown.error_message()
             );
-            let mut result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
-                "run_id":spec.run_id,"execution_id":execution,"state":"completed",
-                "started_at_unix_ms":teardown.run_record().started_at_unix_ms,
-                "finished_at_unix_ms":pvisor_core::unix_now_ms(),"exit_code":0
-            }))
-            .unwrap();
-            teardown
-                .persist(
-                    &mut result,
-                    crate::AgentCtlSnapshot {
-                        run_id: spec.run_id.to_string(),
-                        execution_id: execution.to_string(),
-                        directive: crate::AgentDirective::Continue,
-                        clients: vec![],
-                    },
-                    false,
-                )
+            let mut result: pvisor_core::ExecutionResult =
+                serde_json::from_value(serde_json::json!({
+                    "run_id":spec.session_id,"execution_id":execution,"state":"completed",
+                    "started_at_unix_ms":teardown.execution_record().started_at_unix_ms,
+                    "finished_at_unix_ms":pvisor_core::unix_now_ms(),"exit_code":0
+                }))
                 .unwrap();
+            teardown.persist(&mut result, false).unwrap();
             teardown.complete(&result).unwrap();
             drop(teardown);
-            let record = RunRecord::read(&stage).unwrap();
+            let record = ExecutionRecord::read(&stage).unwrap();
             assert_eq!(
                 record.project_apply_scope,
                 Some(ProjectApplyScope::capture(&project).unwrap())
@@ -1520,28 +1504,7 @@ mod tests {
                     "conflict" => fs::write(project(&record).join("a"), b"concurrent").unwrap(),
                     "pending" => {
                         let overlay = record.overlay.as_ref().unwrap();
-                        let intent = ApplyRecord {
-                            schema_version: 1,
-                            apply_id: "nested-pending".into(),
-                            created_at_unix_ms: 1,
-                            overlay_id: overlay.id.clone(),
-                            overlay_generation: overlay.generation,
-                            target: "/".into(),
-                            selection: Default::default(),
-                            changes: vec![],
-                            planned_paths: vec![],
-                            preimages: vec![],
-                            state: ApplyRecordState::Prepared,
-                            remaining_changes: 0,
-                        };
-                        fs::write(
-                            record.stage_dir().join("apply-ledger.json"),
-                            serde_json::to_vec(
-                                &serde_json::json!({"schema_version":1,"records":[intent]}),
-                            )
-                            .unwrap(),
-                        )
-                        .unwrap();
+                        crate::apply_fixture::write_pending(overlay, "nested-pending");
                     }
                     "invalid-root" => {
                         let moved = root.path().join("rebound-project");
@@ -1648,13 +1611,14 @@ mod tests {
         }
         {
             let _execution =
-                crate::runtime::registry::RunLease::observe_existing(&record.stage_dir()).unwrap();
-            assert!(crate::runtime::registry::RunLease::acquire(&record.stage_dir()).is_err());
+                crate::runtime::registry::StageLease::observe_existing(&record.stage_dir())
+                    .unwrap();
+            assert!(crate::runtime::registry::StageLease::acquire(&record.stage_dir()).is_err());
             assert_eq!(run(request(&record, true)).status, "blocked");
         }
         {
             let session = crate::Session::read(&record).unwrap().unwrap();
-            let _execution = crate::runtime::registry::RunLease::observe_existing(
+            let _execution = crate::runtime::registry::StageLease::observe_existing(
                 &session.root().join("execution-operation"),
             )
             .unwrap();
@@ -1727,7 +1691,7 @@ mod tests {
             c.relative_path()
                 .starts_with(project(&record).strip_prefix("/").unwrap())
         }));
-        let current = RunRecord::read(&record.stage_dir()).unwrap();
+        let current = ExecutionRecord::read(&record.stage_dir()).unwrap();
         let mut next = request(&current, false);
         next.selection.paths = vec!["b".into()];
         next.all = false;
@@ -1743,21 +1707,26 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut record = fixture(root.path());
         let original = record.clone();
-        // A missing legacy contract must not be inferred from cwd/workspace.
-        record.completion_protocol = None;
-        record.schema_version = 1;
+        // A missing contract must not be inferred from cwd/workspace.
         record.project_apply_scope = None;
-        record.write().unwrap();
+        let receipt = record.stage_dir().join("completion.json");
+        let bundle = crate::ExecutionBundle::path(&record.stage_dir());
+        let original_receipt = fs::read(&receipt).unwrap();
+        let original_bundle = fs::read(&bundle).unwrap();
+        fs::remove_file(&receipt).unwrap();
+        crate::execution_fixture::publish(&record, None);
         let blocked = run(request(&record, false));
         assert_eq!(blocked.status, "blocked");
         assert!(blocked.execution.is_none());
+        fs::write(receipt, original_receipt).unwrap();
+        fs::write(bundle, original_bundle).unwrap();
         original.write().unwrap();
         // Changed Run authority is refused even when completion validation is memoized.
-        let _ = RunRecord::read(&original.stage_dir()).unwrap();
+        let _ = ExecutionRecord::read(&original.stage_dir()).unwrap();
         record = original.clone();
         record.project_apply_scope = None;
         record.write().unwrap();
-        assert!(RunRecord::read(&record.stage_dir()).is_err());
+        assert!(ExecutionRecord::read(&record.stage_dir()).is_err());
         original.write().unwrap();
         fs::rename(project(&original), root.path().join("old-project")).unwrap();
         fs::create_dir(project(&original)).unwrap();
@@ -1879,27 +1848,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let record = fixture(root.path());
         let overlay = record.overlay.as_ref().unwrap();
-        let intent = ApplyRecord {
-            schema_version: 1,
-            apply_id: "pending".into(),
-            created_at_unix_ms: 1,
-            overlay_id: overlay.id.clone(),
-            overlay_generation: overlay.generation,
-            target: "/".into(),
-            selection: Default::default(),
-            changes: vec![],
-            planned_paths: vec![],
-            preimages: vec![],
-            state: ApplyRecordState::Prepared,
-            remaining_changes: 0,
-        };
+        crate::apply_fixture::write_pending(overlay, "pending");
         let path = record.stage_dir().join("apply-ledger.json");
-        fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({"schema_version":1,"records":[intent]}))
-                .unwrap(),
-        )
-        .unwrap();
         let bytes = fs::read(&path).unwrap();
         for dry in [true, false] {
             let blocked = run(request(&record, dry));
@@ -1944,7 +1894,7 @@ mod tests {
         }
     }
 
-    fn ordinary_workspace(root: &Path, name: &str) -> RunRecord {
+    fn ordinary_workspace(root: &Path, name: &str) -> ExecutionRecord {
         let target = root.join("target");
         let stage = root.join("stage");
         for path in [
@@ -1957,16 +1907,14 @@ mod tests {
             fs::create_dir_all(path).unwrap();
         }
         fs::write(target.join("a"), b"old").unwrap();
-        let record: RunRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":1,"run_id":"legacy-command","execution_id":"execution-legacy",
-            "session_id":"legacy-command","agent":"test","pid":0,"command":["true"],
-            "state":"completed","started_at_unix_ms":1,"finished_at_unix_ms":2,
-            "storage":stage,"gateway_listen":null,"network":{},
-            "overlay":{"id":"legacy-command","generation":0,"target":target,
-                "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-                "stage_dir":stage,"merged_dir":stage.join("merged"),"state":"staged","auto_apply":false}
-        })).unwrap();
-        record.write().unwrap();
+        let mut record = crate::execution_fixture::record(
+            &stage,
+            "ordinary",
+            "execution-ordinary",
+            Some(&target),
+        );
+        record.workspace = None;
+        record.overlay.as_mut().unwrap().generation = 0;
         let journal = stage.join("preimages");
         pvisor_overlay_core::stage::begin(&journal, pvisor_core::overlay::StageDurability::Strict)
             .unwrap();
@@ -1988,10 +1936,9 @@ mod tests {
         }
         drop(core);
         seal_proposal(&record);
-        // Legacy fixture predates launch-time observer initialization. Seed locks
-        // through its real mutating APIs before taking the read-only snapshot.
-        drop(crate::runtime::SessionDirectoryLock::acquire(&record, "legacy-fixture").unwrap());
-        drop(crate::runtime::registry::RunLease::acquire(&stage).unwrap());
+        let _lease = crate::runtime::StageLease::acquire(&stage).unwrap();
+        record.initialize_apply_observation_locks().unwrap();
+        crate::execution_fixture::publish(&record, None);
         record
     }
 
@@ -2105,7 +2052,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let record = fixture(root.path());
         let calls = AtomicUsize::new(0);
-        let check = |_: &RunRecord| {
+        let check = |_: &ExecutionRecord| {
             if calls.fetch_add(1, Ordering::SeqCst) == 2 {
                 fs::write(project(&record).join("a"), b"late conflict")?;
             }

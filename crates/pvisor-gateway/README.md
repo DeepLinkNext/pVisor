@@ -8,8 +8,7 @@ trajectory capture.**
 
 Owns the application-level path from Agent/LLM HTTP exchanges to trajectory
 events: protocol recognition and adaptation, upstream selection, run/session/
-story/call correlation, canonical event emission, and live human-readable
-projections.
+story/call correlation, canonical event emission, and on-demand dialogue reads.
 
 Does not own the proxy data plane. [`pvisor-overlaynet`](../pvisor-overlaynet/README.md)
 owns proxy transport, access enforcement, and generic sink dispatch.
@@ -18,7 +17,15 @@ Capture remains the user-facing capability. It runs through `pvisor spawn`.
 Gateway is an internal pVisor driver and a reusable crate, not a peer product
 or standalone service.
 
-Capture observers run after Journal commit. An observer failure is logged and
+Gateway owns `.capture/events.trace.jsonl` (`pvisor.trace/6`). Startup restores
+the session index, committed IDs and request links, not dialogue text.
+`CaptureEngine::story_snapshot` reads the selected story on demand from a
+consistent trace prefix, in its FIFO. This scans the trace under its writer
+lock. Live-only capture has no transcript and returns an error for this query.
+Streaming capture records completion or cancellation, never a draft.
+Shutdown drains accepted records and flushes the index. Subagent links use `subagent_id` and
+`refs_subagent_ids`, not paths to Markdown files.
+Capture observers run after the file write. An observer failure is logged and
 attempts a trajectory dead letter containing the already-retained, redacted
 event; it does not undo or retry that append or fail an otherwise successful
 HTTP call. Diagnostic-write failures are also warning-only. These post-commit
@@ -27,7 +34,9 @@ failures alone do not turn flush/shutdown into capture-admission gap errors.
 Gateway does not bundle a mock upstream service; HTTP tests own their controlled
 upstream fixtures.
 
-Online network/model policy is fixed in memory at startup. Session `proxy.toml`
+Gateway compiles the configured egress rules before signaling readiness. Requests
+share those immutable rules, not authorization outcomes. Each destination still
+passes policy, controller and resolved-address checks. Session `proxy.toml`
 files are diagnostic snapshots, omit inline API keys, and cannot change policy or
 credential routes. Embedded Executions bind the capture root to a host-owned Run
 identity; client headers identify sub-sessions within that root.
@@ -37,7 +46,7 @@ credential and requires it before model dispatch. Missing/foreign tokens receive
 401. Gateway consumes that credential before forwarding and resolves the supplier
 key from its frozen routes. This scopes access to the token holder; it does not
 isolate an unsandboxed process from other processes running as the same host UID.
-Embedded users can supply `InProcessRuntime.client_token` and `run_id` explicitly.
+Embedded users can supply `InProcessRuntime.client_token` and `root_session_id` explicitly.
 HTTP upstreams use a ten-minute read-inactivity timeout rather than a ten-minute
 total-stream deadline, so active long streams can continue.
 Shutdown allows one second for existing cancellation responses, then closes
@@ -103,7 +112,7 @@ forward the exact upstream bytes; translated routes return the decoding error.
 Capture preparation propagates usage errors. Redacted dead-letter writing also
 returns an error instead of retaining false zero usage or disallowed response
 text. These failures do not authorize another model invocation. Token overflow
-does not roll back already-committed Journal events; session index updates are
+does not roll back existing capture records; session index updates are
 post-commit and can report failure independently of the retained response.
 `tests/usage_contracts.rs` covers arithmetic boundaries, atomic merges and index
 updates, provider conversion, transparent streams and generated counter sequences.
@@ -209,8 +218,8 @@ accounted input. Internal backfills use a separate reserved budget of 256 sessio
 and 32 MiB; rejected-event diagnostics have 256 sessions and 8 MiB. Byte accounting
 includes context, raw bodies, semantic inputs and prepared commands, using a
 conservative serialized-size multiplier plus per-session overhead. These are
-admission limits, not an RSS limit: committed story projections and the run
-registry can still grow over the lifetime of a runtime.
+admission limits, not an RSS limit: committed identities and the run registry
+can still grow over the lifetime of a runtime.
 
 Global session/byte/story exhaustion fails immediately rather than waiting for
 permits retained by a child awaiting a main-story backfill. Internal work still
@@ -245,7 +254,7 @@ identities or fallback routes.
 
 Diagnostic-thread creation errors propagate through the existing
 `CaptureRuntime::new` result before projection rebuild. Startup failure may leave
-newly created Journal storage on disk; it does not publish a runtime without a
+newly created trace storage on disk; it does not publish a runtime without a
 writer. The writer exclusively owns its join handle, without a separate mutex.
 Drain markers still report preceding append failures without stopping the writer;
 the final owner sends Finish and joins, including during unwinding. Worker panic
@@ -261,7 +270,7 @@ Index reads, updates and persistence reject a poisoned lock; a clean dirty flag
 does not suppress that failure. Request-count overflow returns an error before
 changing session metadata. Admin endpoints return HTTP 500 for an unavailable
 index instead of publishing an empty or potentially inconsistent snapshot.
-Already-committed Journal events are not rolled back by projection errors.
+Existing capture records are not rolled back by projection errors.
 
 Subagent extraction, route registration and enrichment return `Result` for
 matcher initialization failure. Successful extraction retains its existing

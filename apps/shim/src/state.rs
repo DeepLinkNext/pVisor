@@ -65,12 +65,7 @@ mod starts {
 #[cfg(any(feature = "vm", test))]
 pub(crate) use starts::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TaskStatus {
-    Created,
-    Running,
-    Stopped,
-}
+pub(crate) use pvisor_core::SessionProcess as TaskStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExitInfo {
@@ -121,20 +116,18 @@ impl ExecEntry {
 
     /// Transition Created -> Running.
     pub(crate) fn mark_started(&mut self, pid: u32) -> bool {
-        if self.status != TaskStatus::Created {
+        if !self.status.start() {
             return false;
         }
-        self.status = TaskStatus::Running;
         self.pid = Some(pid);
         true
     }
 
     /// Record the process exit; repeated notifications are no-ops.
     pub(crate) fn mark_exited(&mut self, status: u32, exited_at: SystemTime) -> bool {
-        if self.status == TaskStatus::Stopped {
+        if !self.status.stop() {
             return false;
         }
-        self.status = TaskStatus::Stopped;
         self.exit = Some(ExitInfo { status, exited_at });
         true
     }
@@ -143,14 +136,13 @@ impl ExecEntry {
 /// One tracked task (container init process plus its exec processes).
 #[derive(Clone, Debug)]
 pub(crate) struct TaskEntry {
-    pub(crate) id: String,
+    pub(crate) session: pvisor_core::SessionLifecycle<TaskStatus>,
     pub(crate) bundle: PathBuf,
     pub(crate) stdin: Option<String>,
     pub(crate) stdout: Option<String>,
     pub(crate) stderr: Option<String>,
     pub(crate) terminal: bool,
     pub(crate) pid: Option<u32>,
-    pub(crate) status: TaskStatus,
     pub(crate) exit: Option<ExitInfo>,
     pub(crate) execs: HashMap<String, ExecEntry>,
     /// VM tasks: bridged injection ports whose `/run/pvisor-bridge-*`
@@ -169,14 +161,13 @@ impl TaskEntry {
         pid: Option<u32>,
     ) -> Self {
         TaskEntry {
-            id: id.to_string(),
+            session: pvisor_core::SessionLifecycle::new(id.to_owned(), TaskStatus::Created),
             bundle,
             stdin,
             stdout,
             stderr,
             terminal,
             pid,
-            status: TaskStatus::Created,
             exit: None,
             execs: HashMap::new(),
             bridge_ports: Vec::new(),
@@ -185,10 +176,9 @@ impl TaskEntry {
 
     /// Transition Created -> Running. Returns whether the transition applied.
     pub(crate) fn mark_started(&mut self, pid: u32) -> bool {
-        if self.status != TaskStatus::Created {
+        if !self.session.state.start() {
             return false;
         }
-        self.status = TaskStatus::Running;
         self.pid = Some(pid);
         true
     }
@@ -196,17 +186,16 @@ impl TaskEntry {
     /// Record the init process exit. Transitions from Created (killed
     /// before start) and Running are both legal; repeats are no-ops.
     pub(crate) fn mark_exited(&mut self, status: u32, exited_at: SystemTime) -> bool {
-        if self.status == TaskStatus::Stopped {
+        if !self.session.state.stop() {
             return false;
         }
-        self.status = TaskStatus::Stopped;
         self.exit = Some(ExitInfo { status, exited_at });
         true
     }
 
     /// True once the task may be deleted per the task v2 protocol.
     pub(crate) fn can_delete(&self) -> bool {
-        self.status == TaskStatus::Stopped
+        self.session.state == TaskStatus::Stopped
     }
 
     /// Register an exec process; false when the exec id already exists.
@@ -268,10 +257,10 @@ mod tests {
     #[test]
     fn created_entry_waits_for_start() {
         let mut task = entry();
-        assert_eq!(task.status, TaskStatus::Created);
+        assert_eq!(task.session.state, TaskStatus::Created);
         assert!(!task.can_delete());
         assert!(task.mark_started(42));
-        assert_eq!(task.status, TaskStatus::Running);
+        assert_eq!(task.session.state, TaskStatus::Running);
         assert_eq!(task.pid, Some(42));
     }
 

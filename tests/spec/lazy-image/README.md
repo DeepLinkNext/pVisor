@@ -2,11 +2,12 @@
 
 This feature specifies publication of local Image Pack V1 images through
 `pvisor image publish IMAGE --to URI` (also `push --to` or `image push --to`), lazy import
-through explicit image pull options, and retirement of `pvisor daemon image`.
+through explicit image pull options, and rejection of `daemon image` and
+`daemon image-manage` as unknown subcommands.
 Read [spec.md](spec.md) for the command contracts and supported replacements.
 
-These specifications are unreviewed drafts. The cases require PASS, including
-both retired daemon spellings. Passing execution is separate from human approval.
+These specifications are unreviewed drafts. All cases require PASS.
+Passing execution is separate from human approval.
 The feature follows [issue #161](https://github.com/DeepLinkNext/pVisor/issues/161).
 Do not edit historical approval records or weaken existing tests to pass them.
 

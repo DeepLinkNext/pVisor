@@ -5,11 +5,11 @@
 //! their tests build on Intel macOS while producing a clear VM error.
 
 use crate::config::VmSettings;
-use crate::executor::{ExecutionContext, ExecutorOutput, RunExecutor};
+use crate::executor::{ExecutionContext, Executor, ExecutorOutput};
 use async_trait::async_trait;
 use pvisor_core::{
-    CapabilityEnforcementPlan, ExecutorKind, ExecutorPlan, IsolationKind, ProcessOutput,
-    RunFailure, RunFailureKind, RunState,
+    CapabilityEnforcementPlan, ExecutionFailure, ExecutionFailureKind, ExecutionState,
+    ExecutorKind, ExecutorPlan, IsolationKind, ProcessOutput,
 };
 
 const UNSUPPORTED_MESSAGE: &str =
@@ -112,7 +112,7 @@ impl VmExecutor {
 }
 
 #[async_trait]
-impl RunExecutor for VmExecutor {
+impl Executor for VmExecutor {
     fn descriptor(&self) -> ExecutorPlan {
         ExecutorPlan {
             name: "libkrun-root-overlay-v1".into(),
@@ -128,11 +128,11 @@ impl RunExecutor for VmExecutor {
         ExecutorOutput {
             executor_observations: Default::default(),
 
-            state: RunState::Failed,
+            state: ExecutionState::Failed,
 
             exit_code: None,
-            failure: Some(RunFailure {
-                kind: RunFailureKind::Spawn,
+            failure: Some(ExecutionFailure {
+                kind: ExecutionFailureKind::Spawn,
                 message: UNSUPPORTED_MESSAGE.into(),
                 retryable: false,
             }),
@@ -140,7 +140,6 @@ impl RunExecutor for VmExecutor {
             value: None,
             metrics: Default::default(),
             artifacts: Vec::new(),
-            event_stream_ref: None,
             warnings: Vec::new(),
         }
     }

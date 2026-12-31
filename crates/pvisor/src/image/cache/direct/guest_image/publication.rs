@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use anyhow::Context;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use serde::{Deserialize, Serialize};
 
 const KEY: &str = "guest-index-v1.zst";

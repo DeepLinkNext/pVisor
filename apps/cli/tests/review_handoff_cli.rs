@@ -1,14 +1,17 @@
 //! Review presentation contracts, using persisted fixtures without a workload or model account.
 #![cfg(unix)]
 
-use pvisor::{RunBundle, RunRecord};
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
+
+use pvisor::{ChangeEntry, ChangeEntryType, ChangeKind, ExecutionBundle, ExecutionRecord};
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
 
 struct Fixture {
     root: tempfile::TempDir,
-    record: RunRecord,
-    bundle: Value,
+    record: ExecutionRecord,
+    bundle: ExecutionBundle,
 }
 
 impl Fixture {
@@ -16,28 +19,15 @@ impl Fixture {
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let stage = root.path().join("stage");
         fs::create_dir_all(stage.join("upper")).unwrap();
-        let record: RunRecord = serde_json::from_value(json!({
-            "schema_version": 1, "run_id": "review-fixture", "session_id": "review-session",
-            "execution_id": "review-execution", "agent": "fixture-agent", "pid": 0,
-            "command": ["/bin/true"], "state": "completed", "started_at_unix_ms": 10,
-            "finished_at_unix_ms": 20, "storage": stage, "workspace": workspace,
-            "network": {}, "gateway_listen": null, "overlay": null
-        }))
-        .unwrap();
-        let mut bundle: Value = serde_json::from_str(include_str!(
-            "../../../crates/pvisor/tests/fixtures/bundles/v1-minimal.json"
-        ))
-        .unwrap();
-        bundle["schema_version"] = json!(4);
-        bundle["safety"]["filesystem_changes_staged"] = json!(true);
-        bundle["run"]["run_id"] = json!(record.run_id);
-        bundle["agentctl"]["run_id"] = json!(record.run_id);
-        bundle["executor_observations"] =
-            serde_json::to_value(pvisor_core::ExecutorObservations::default()).unwrap();
-        bundle["filesystem"] = json!({
-            "state": "staged", "target": target, "upper": stage.join("upper"),
-            "changed_files": 0, "whiteouts": 0, "changes": [], "sample_paths": []
-        });
+        let mut record =
+            execution_fixture::record(&stage, "review-fixture", "review-execution", Some(target));
+        record.owner_session_id = "review-session".into();
+        record.agent = "fixture-agent".into();
+        record.workspace = workspace.map(Path::to_owned);
+        let bundle =
+            ExecutionBundle::capture(&record, &execution_fixture::result(&record), false).unwrap();
+        // Historical review has an inventory but no mutable overlay.
+        record.overlay = None;
         Self {
             root,
             record,
@@ -46,11 +36,13 @@ impl Fixture {
     }
 
     fn save(&self) {
-        self.record.write().unwrap();
-        let mut value = self.bundle.clone();
-        value["safety"]["filesystem_changes_staged"] = json!(!value["filesystem"].is_null());
-        let bundle: RunBundle = serde_json::from_value(value).unwrap();
-        bundle.write(&self.record.stage_dir()).unwrap();
+        if self.record.state == pvisor::ExecutionRecordState::Unknown {
+            self.record.write().unwrap();
+            return;
+        }
+        let mut bundle = self.bundle.clone();
+        bundle.safety.filesystem_changes_staged = bundle.filesystem.is_some();
+        execution_fixture::publish(&self.record, Some(bundle));
     }
 
     fn review(&self, args: &[&str]) -> String {
@@ -85,7 +77,7 @@ impl Fixture {
         let workspace = fixture.root.path().join("workspace");
         fs::create_dir(&workspace).unwrap();
         fixture.record.workspace = Some(workspace.clone());
-        fixture.bundle["filesystem"]["target"] = json!(workspace);
+        fixture.filesystem().target = workspace.clone();
         fixture.enable_overlay();
         (fixture, workspace)
     }
@@ -97,18 +89,25 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    fn filesystem(&mut self) -> &mut pvisor::FilesystemSummary {
+        self.bundle.filesystem.as_mut().unwrap()
+    }
+
     fn changes(&mut self, paths: &[&str]) {
-        self.bundle["filesystem"]["changes"] = Value::Array(
-            paths
-                .iter()
-                .map(|path| {
-                    json!({
-                        "path": path, "kind": "added", "new_type": "file", "mode": 420
-                    })
-                })
-                .collect(),
-        );
-        self.bundle["filesystem"]["changed_files"] = json!(paths.len());
+        let fs = self.filesystem();
+        fs.changes = paths
+            .iter()
+            .map(|path| ChangeEntry {
+                path: (*path).into(),
+                path_bytes: None,
+                kind: ChangeKind::Added,
+                old_type: None,
+                new_type: Some(ChangeEntryType::File),
+                mode: Some(0o644),
+                size_bytes: None,
+            })
+            .collect();
+        fs.changed_files = paths.len();
     }
 
     fn seal_changes(&self) {
@@ -136,12 +135,13 @@ impl Fixture {
 
     fn enable_overlay(&mut self) {
         let stage = self.record.stage_dir();
-        self.record.overlay = Some(serde_json::from_value(json!({
-            "id": self.record.run_id, "generation": 1, "target": self.bundle["filesystem"]["target"],
-            "upper": {"upper_dir": stage.join("upper"), "work_dir": stage.join("work")},
-            "merged_dir": stage.join("merged"), "stage_dir": stage,
-            "auto_apply": false, "state": "staged"
-        })).unwrap());
+        let target = &self.bundle.filesystem.as_ref().unwrap().target;
+        self.record.overlay = Some(execution_fixture::overlay(
+            &stage,
+            &self.record.session_id,
+            target,
+            1,
+        ));
     }
 }
 
@@ -182,12 +182,18 @@ fn root_stage_partitions_by_components_and_preserves_every_bundle_field() {
         "var/lib/packages",
     ]);
     let reviewed = fixture.json();
-    let original: RunBundle = serde_json::from_value(fixture.bundle.clone()).unwrap();
-    for (key, value) in serde_json::to_value(original).unwrap().as_object().unwrap() {
+    for (key, value) in serde_json::to_value(&fixture.bundle)
+        .unwrap()
+        .as_object()
+        .unwrap()
+    {
         assert_eq!(&reviewed[key], value, "changed Bundle field {key}");
     }
     assert_eq!(reviewed["handoff"]["schema_version"], 1);
-    assert_eq!(reviewed["schema_version"], 4);
+    assert_eq!(
+        reviewed["schema_version"],
+        pvisor::EXECUTION_BUNDLE_SCHEMA_VERSION
+    );
     assert_eq!(reviewed["handoff"]["project_root"], "/home/agent/project");
     assert_eq!(reviewed["handoff"]["project_prefix"], "home/agent/project");
     assert_eq!(reviewed["handoff"]["counts"]["project"], 3);
@@ -246,9 +252,9 @@ fn missing_root_relative_or_mismatched_workspace_is_unavailable_not_empty() {
 #[test]
 fn incomplete_manifest_and_absent_filesystem_are_not_known_empty() {
     let mut fixture = Fixture::new(Some(Path::new("/project")), Path::new("/"));
-    fixture.bundle["filesystem"]["changed_files"] = json!(2);
+    fixture.filesystem().changed_files = 2;
     assert_eq!(fixture.json()["handoff"]["classification_available"], false);
-    fixture.bundle["filesystem"] = Value::Null;
+    fixture.bundle.filesystem = None;
     assert_eq!(fixture.json()["handoff"]["counts"]["project"], Value::Null);
 }
 
@@ -276,16 +282,20 @@ fn unsupported_entries_and_partial_outcomes_are_explicit() {
         "project/opaque",
         "project/report",
     ]);
-    fixture.bundle["filesystem"]["changes"][0]["new_type"] = json!("symlink");
-    fixture.bundle["filesystem"]["changes"][1]["new_type"] = json!("other");
-    fixture.bundle["filesystem"]["changes"][2]["kind"] = json!("type_changed");
-    fixture.bundle["filesystem"]["changes"][3]["kind"] = json!("opaque");
+    let changes = &mut fixture.filesystem().changes;
+    changes[0].new_type = Some(ChangeEntryType::Symlink);
+    changes[1].new_type = Some(ChangeEntryType::Other);
+    changes[2].kind = ChangeKind::TypeChanged;
+    changes[3].kind = ChangeKind::Opaque;
     assert_eq!(
         fixture.json()["handoff"]["counts"]["unsupported_project"],
         4
     );
-    for state in ["failed", "cancelled"] {
-        fixture.bundle["run"]["state"] = json!(state);
+    for state in [
+        pvisor_core::ExecutionState::Failed,
+        pvisor_core::ExecutionState::Cancelled,
+    ] {
+        fixture.bundle.execution.state = state;
         assert_eq!(fixture.json()["handoff"]["partial_results"], true);
         assert!(fixture.review(&[]).contains("partial results may remain"));
     }
@@ -294,18 +304,25 @@ fn unsupported_entries_and_partial_outcomes_are_explicit() {
 #[test]
 fn vm_review_distinguishes_offline_device_evidence_from_a_request() {
     let mut fixture = Fixture::new(None, Path::new("/"));
-    fixture.bundle["run"]["executor"] = json!({
-        "name": "vm", "kind": "virtual_machine", "isolation": "virtual_machine"
+    fixture.bundle.execution.executor = Some(pvisor_core::ExecutorIdentity {
+        name: "vm".into(),
+        kind: pvisor_core::ExecutorKind::VirtualMachine,
+        isolation: pvisor_core::IsolationKind::VirtualMachine,
     });
-    fixture.bundle["safety"]["host_process"] = json!(false);
-    fixture.bundle["orchestration"] = json!({"pvisor.orchestration.requested_overlaynet": "off"});
+    fixture.bundle.safety.host_process = false;
+    fixture.bundle.orchestration.insert(
+        "pvisor.orchestration.requested_overlaynet".into(),
+        "off".into(),
+    );
     let details = fixture.review(&["--details"]);
     assert!(details.contains("network: unknown"), "{details}");
     assert!(!details.contains("host network"));
-    fixture.bundle["executor_observations"]["origin"] = json!("backend");
-    fixture.bundle["executor_observations"]["enforcement"]["dimensions"] = json!({
-        "network": {"level": "unenforced", "mechanisms": ["vm-no-guest-nic"]}
-    });
+    fixture.bundle.executor_observations.origin = pvisor_core::Origin::Backend;
+    fixture.bundle.executor_observations.enforcement.record(
+        pvisor_core::CapabilityDimension::Network,
+        pvisor_core::EnforcementLevel::Unenforced,
+        "vm-no-guest-nic",
+    );
     for args in [&[][..], &["--details"][..]] {
         let text = fixture.review(args);
         assert!(text.contains("offline VM (no guest NIC)"), "{text}");
@@ -373,8 +390,10 @@ fn root_stage_recorded_apply_scope_does_not_override_platform_support() {
     fixture.record.workspace = Some(workspace.clone());
     fixture.record.project_apply_scope =
         Some(pvisor::session_service::ProjectApplyScope::capture(&workspace).unwrap());
-    fixture.bundle["project_apply_scope"] =
-        serde_json::to_value(&fixture.record.project_apply_scope).unwrap();
+    fixture
+        .bundle
+        .project_apply_scope
+        .clone_from(&fixture.record.project_apply_scope);
     let relative = workspace.strip_prefix("/").unwrap().join("result");
     fixture.changes(&[relative.to_str().unwrap()]);
     let history = fixture.review(&[]);
@@ -415,7 +434,7 @@ fn apply_json_diff_is_opt_in_scoped_bounded_and_revalidated() {
     let workspace = fixture.root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     fixture.record.workspace = Some(workspace.clone());
-    fixture.bundle["filesystem"]["target"] = json!(workspace);
+    fixture.filesystem().target = workspace.clone();
     let stage = fixture.record.stage_dir();
     let upper = stage.join("upper");
     fs::write(upper.join("chosen"), "chosen line\n".repeat(30_000)).unwrap();
@@ -664,16 +683,16 @@ fn compact_review_counts_all_risks_and_prioritizes_them_before_truncation() {
         "manual/zz opaque",
         "outside/removed",
     ]);
-    let changes = &mut fixture.bundle["filesystem"]["changes"];
+    let changes = &mut fixture.filesystem().changes;
     for index in [9, 12] {
-        changes[index]["kind"] = json!("deleted");
-        changes[index]["old_type"] = json!("file");
-        changes[index]["new_type"] = Value::Null;
+        changes[index].kind = ChangeKind::Deleted;
+        changes[index].old_type = Some(ChangeEntryType::File);
+        changes[index].new_type = None;
     }
-    changes[10]["kind"] = json!("type_changed");
-    changes[10]["old_type"] = json!("directory");
-    changes[11]["kind"] = json!("opaque");
-    changes[11]["new_type"] = json!("directory");
+    changes[10].kind = ChangeKind::TypeChanged;
+    changes[10].old_type = Some(ChangeEntryType::Directory);
+    changes[11].kind = ChangeKind::Opaque;
+    changes[11].new_type = Some(ChangeEntryType::Directory);
     let text = fixture.review(&[]);
     assert!(
         text.contains("deletions: 2, type changes: 1, opaque directories: 1"),
@@ -706,7 +725,7 @@ fn ordinary_workspace_keeps_all_changes_and_project_diff() {
     let workspace = fixture.root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     fixture.record.workspace = Some(workspace.clone());
-    fixture.bundle["filesystem"]["target"] = json!(workspace);
+    fixture.filesystem().target = workspace.clone();
     let upper = fixture.record.stage_dir().join("upper");
     fs::write(upper.join("result"), "ORDINARY_PROJECT\n").unwrap();
     fixture.enable_overlay();
@@ -1124,7 +1143,7 @@ fn review_diff_never_reads_through_a_replaced_lower_symlink() {
             std::os::unix::fs::symlink(outside.join("result"), workspace.join("result")).unwrap();
         }
         fixture.record.workspace = Some(workspace.clone());
-        fixture.bundle["filesystem"]["target"] = json!(workspace);
+        fixture.filesystem().target = workspace.clone();
         let upper = fixture.record.stage_dir().join("upper");
         fs::create_dir_all(upper.join(relative).parent().unwrap()).unwrap();
         fs::write(upper.join(relative), "STAGED_RESULT_MARKER\n").unwrap();
@@ -1146,7 +1165,7 @@ fn review_diff_checks_the_entire_bounded_file_for_binary_contents() {
     let workspace = fixture.root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     fixture.record.workspace = Some(workspace.clone());
-    fixture.bundle["filesystem"]["target"] = json!(workspace);
+    fixture.filesystem().target = workspace.clone();
     let mut bytes = vec![b'x'; 8192];
     bytes.extend_from_slice(b"\0BINARY_PAYLOAD_MARKER\n");
     fs::write(fixture.record.stage_dir().join("upper/result"), bytes).unwrap();
@@ -1163,7 +1182,7 @@ fn review_diff_reports_final_file_truncation_without_false_exact_fit_warning() {
     let workspace = fixture.root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     fixture.record.workspace = Some(workspace.clone());
-    fixture.bundle["filesystem"]["target"] = json!(workspace);
+    fixture.filesystem().target = workspace.clone();
     let upper = fixture.record.stage_dir().join("upper");
     fs::write(upper.join("result"), format!("{}\n", "x".repeat(512))).unwrap();
     fixture.enable_overlay();
@@ -1191,7 +1210,7 @@ fn review_diff_clips_to_a_genuine_utf8_prefix_within_budget() {
     let workspace = fixture.root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     fixture.record.workspace = Some(workspace.clone());
-    fixture.bundle["filesystem"]["target"] = json!(workspace);
+    fixture.filesystem().target = workspace.clone();
     fixture.enable_overlay();
 
     for character in ["é", "€", "😀"] {
@@ -1256,7 +1275,7 @@ fn opaque_ancestor_and_invalid_paths_are_not_exportable_project_results() {
         "../home/project/escape",
         "/home/project/absolute",
     ]);
-    fixture.bundle["filesystem"]["changes"][0]["kind"] = json!("opaque");
+    fixture.filesystem().changes[0].kind = ChangeKind::Opaque;
     let reviewed = fixture.json();
     assert_eq!(reviewed["handoff"]["counts"]["project"], 1);
     assert_eq!(reviewed["handoff"]["counts"]["unsupported_project"], 1);
@@ -1267,7 +1286,7 @@ fn opaque_ancestor_and_invalid_paths_are_not_exportable_project_results() {
 #[test]
 fn unknown_completion_retains_original_response_without_handoff_promise() {
     let mut fixture = Fixture::new(Some(Path::new("/project")), Path::new("/"));
-    fixture.record.state = pvisor::RunRecordState::Unknown;
+    fixture.record.state = pvisor::ExecutionRecordState::Unknown;
     let reviewed = fixture.json();
     assert_eq!(reviewed["state"], "unknown");
     assert_eq!(reviewed["code"], "COMPLETION_UNCOMMITTED");

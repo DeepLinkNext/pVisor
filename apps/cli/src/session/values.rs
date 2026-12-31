@@ -1,7 +1,7 @@
 //! Clap adapters for runtime configuration enums; the runtime has no parser dependency.
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 
-pub(super) fn run_executor_kind() -> impl TypedValueParser<Value = pvisor::RunExecutorKind> {
+pub(super) fn run_executor_kind() -> impl TypedValueParser<Value = pvisor::TaskExecutorKind> {
     PossibleValuesParser::new(["host", "container", "vm"])
         .try_map(|value| serde_json::from_value(serde_json::Value::String(value)))
 }
@@ -11,7 +11,7 @@ pub(super) fn filesystem_mode() -> impl TypedValueParser<Value = pvisor::Filesys
         .try_map(|value| serde_json::from_value(serde_json::Value::String(value)))
 }
 
-pub(super) fn run_stdio() -> impl TypedValueParser<Value = pvisor::RunStdio> {
+pub(super) fn run_stdio() -> impl TypedValueParser<Value = pvisor::TaskStdio> {
     PossibleValuesParser::new(["inherit", "capture"])
         .try_map(|value| serde_json::from_value(serde_json::Value::String(value)))
 }

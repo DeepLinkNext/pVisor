@@ -2,7 +2,7 @@
 use super::*;
 use crate::environment_snapshot::{TreeInventory, copy_live_tree};
 use crate::image::cache::RetainedImage;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use pvisor_vm::api::{
     MachineRestore, MachineSnapshot, RamRestoreExtent, SnapshotCapture, SnapshotControl,
     SnapshotState, VmmHandle,
@@ -260,34 +260,47 @@ pub(super) fn reseed_linux(store: &Store, instance: &Instance) -> anyhow::Result
     Ok(())
 }
 
-pub(super) struct RunningRecord(std::thread::JoinHandle<anyhow::Result<tempfile::NamedTempFile>>);
+pub(super) struct RunningRecord(
+    std::thread::JoinHandle<anyhow::Result<(tempfile::NamedTempFile, Instance)>>,
+);
 
 impl RunningRecord {
     pub(super) fn prepare(store: &Store, instance: &Instance) -> anyhow::Result<Self> {
-        let dir = store.directory(&instance.id);
-        let mut copy = instance.clone();
-        copy.state = "running".into();
-        let session = store.session_record(&copy)?;
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        let session = store
+            .selected_session(instance)?
+            .transition(Transition::Ready)?;
+        let mut temp = tempfile::NamedTempFile::new_in(session.root())?;
         let worker = std::thread::Builder::new()
             .name("fork-running-record".into())
             .spawn(move || {
                 temp.write_all(&session.record_bytes()?)?;
                 temp.as_file().sync_all()?;
-                Ok(temp)
+                Ok((temp, session.into_instance()?))
             })?;
         Ok(Self(worker))
     }
-    pub(super) fn publish(self, store: &Store, dir: &Path) -> anyhow::Result<()> {
-        let temp = self
+    pub(super) fn publish(self, store: &Store, selected: &Instance) -> anyhow::Result<Instance> {
+        let (temp, running) = self
             .0
             .join()
             .map_err(|_| anyhow::anyhow!("Session record preparation panicked"))??;
         let guard = store.lock()?;
-        temp.persist(dir.join(crate::runtime::session_execution::STATE))?;
+        let current = store.selected_session(selected)?;
+        ensure!(
+            current.state() == crate::SessionState::Starting
+                && current.session_id() == running.id
+                && current.active_execution() == running.generation
+                && current.owner_epoch() == running.owner_epoch,
+            "stale fork readiness"
+        );
+        temp.persist(
+            current
+                .root()
+                .join(crate::runtime::session_execution::STATE),
+        )?;
         drop(guard);
-        File::open(dir)?.sync_all()?;
-        Ok(())
+        File::open(current.root())?.sync_all()?;
+        Ok(running)
     }
 }
 
@@ -647,10 +660,9 @@ struct StartingRecord {
 }
 
 impl StartingRecord {
-    fn prepare(store: &Store, instance: &Instance) -> anyhow::Result<Self> {
-        let dir = store.directory(&instance.id);
+    fn prepare(session: &ContainerSession) -> anyhow::Result<Self> {
+        let dir = session.root().to_owned();
         let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-        let session = store.session_record(instance)?;
         file.write_all(&session.record_bytes()?)?;
         file.as_file().sync_all()?;
         Ok(Self { dir, file })
@@ -919,20 +931,16 @@ impl Store {
         }
         let mut children = Vec::new();
         let mut staged = Vec::new();
+        let parent = self.selected_session(&source)?;
         for name in names {
             deadline.check()?;
-            let mut child = source.clone();
-            child.id = format!("{}{}", uuid(), uuid());
-            child.name = name.clone();
-            child.config.name = Some(name.clone());
-            child.generation = uuid();
-            child.owner_epoch = child.generation.clone();
-            child.state = "starting".into();
-            child.exit_code = None;
-            child.created_ms = crate::unix_now_ms();
-            child.started_ms = crate::unix_now_ms();
-            child.restart_count = 0;
-            let dir = self.directory(&child.id);
+            let mut profile = parent.profile().clone();
+            profile.name = name.clone();
+            profile.config.name = Some(name.clone());
+            profile.created_ms = crate::unix_now_ms();
+            let child = ContainerSession::created(self, format!("{}{}", uuid(), uuid()), profile)?
+                .transition(Transition::Start)?;
+            let dir = child.root().to_owned();
             let guard = NewDirectory::create(dir.clone())?;
             for (part, inventory) in [("upper", &saved.upper), ("work", &saved.work)] {
                 ensure!(
@@ -985,14 +993,14 @@ impl Store {
         crate::util::startup_mark("oci-fork.client.children.prepared");
         let leases = children
             .iter()
-            .map(|child| acquire_lease(&self.directory(&child.id).join("owner.lock")))
+            .map(|child| acquire_lease(&child.root().join("owner.lock")))
             .collect::<anyhow::Result<Vec<_>>>()?;
         // Keep the new records invisible while their data is flushed. Only
         // final publication needs the catalog's name and generation fence.
         let records = std::thread::scope(|scope| {
             let workers: Vec<_> = children
                 .iter()
-                .map(|child| scope.spawn(|| StartingRecord::prepare(self, child)))
+                .map(|child| scope.spawn(|| StartingRecord::prepare(child)))
                 .collect();
             workers
                 .into_iter()
@@ -1003,6 +1011,10 @@ impl Store {
                 })
                 .collect::<anyhow::Result<Vec<_>>>()
         })?;
+        let children = children
+            .into_iter()
+            .map(ContainerSession::into_instance)
+            .collect::<anyhow::Result<Vec<_>>>()?;
         deadline.check()?;
         {
             let _guard = self.lock_for_start(deadline)?;
@@ -1132,31 +1144,49 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn starting_record_is_private_until_publication() -> anyhow::Result<()> {
+    fn prepared_ready_record_cannot_overwrite_a_successor() -> anyhow::Result<()> {
         let (_tmp, store, _) = super::super::tests::fixture();
         let mut instance = store.create(super::super::tests::request())?;
-        instance.id = format!("{}{}", uuid(), uuid());
-        instance.name = "fork-record".into();
-        instance.generation = uuid();
-        instance.owner_epoch = instance.generation.clone();
-        instance.state = "starting".into();
-        let dir = NewDirectory::create(store.directory(&instance.id))?;
+        store.transition(&mut instance, Transition::Start)?;
+        let first = instance.clone();
+        let prepared = RunningRecord::prepare(&store, &first)?;
+        finish_instance(&store, &mut instance, 125, None)?;
+        store.transition(&mut instance, Transition::Start)?;
+        assert!(prepared.publish(&store, &first).is_err());
+        assert_eq!(
+            store.selected_session(&instance)?.state(),
+            crate::SessionState::Starting
+        );
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    fn starting_record_is_private_until_publication() -> anyhow::Result<()> {
+        let (_tmp, store, _) = super::super::tests::fixture();
+        let source = store.create(super::super::tests::request())?;
+        let (_, _, _, mut profile) = store.selected_session(&source)?.into_container_parts();
+        profile.name = "fork-record".into();
+        let session = ContainerSession::created(&store, format!("{}{}", uuid(), uuid()), profile)?
+            .transition(Transition::Start)?;
+        let dir = NewDirectory::create(session.root().to_owned())?;
         let state = dir.path().join(crate::runtime::session_execution::STATE);
-        let abandoned = StartingRecord::prepare(&store, &instance)?;
+        let abandoned = StartingRecord::prepare(&session)?;
         let path = abandoned.file.path().to_owned();
         assert!(!state.exists());
-        assert!(!store.all()?.iter().any(|v| v.id == instance.id));
+        assert!(!store.all()?.iter().any(|v| v.id == session.session_id()));
         drop(abandoned);
         assert!(!path.exists());
-        let first = StartingRecord::prepare(&store, &instance)?;
-        let stale = StartingRecord::prepare(&store, &instance)?;
+        let first = StartingRecord::prepare(&session)?;
+        let stale = StartingRecord::prepare(&session)?;
         let _guard = store.lock()?;
         first.publish()?;
         let inode = state.metadata()?.ino();
         assert!(stale.publish().is_err());
         assert_eq!(state.metadata()?.ino(), inode);
-        let saved = store.load_instance::<CachedImage>(&instance.id)?.unwrap();
-        assert_eq!(saved.generation, instance.generation);
+        let saved = store
+            .load_instance::<CachedImage>(session.session_id())?
+            .unwrap();
+        assert_eq!(saved.generation, session.active_execution());
         assert_eq!(saved.state, "starting");
         Ok(())
     }

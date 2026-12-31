@@ -1,8 +1,6 @@
-use super::{
-    ApplySummary, ServiceContext, SessionSelection, SessionService, check_selected_record,
-};
-use crate::RunBundle;
-use crate::runtime::RunRecord;
+use super::{ApplySummary, ServiceContext, SessionSelection, SessionService, StageAccess};
+use crate::ExecutionBundle;
+use crate::runtime::ExecutionRecord;
 use anyhow::Context;
 use pvisor_core::overlay::{ApplyRecordState, ChangeEntry, ChangeKind, OverlayState};
 
@@ -78,15 +76,15 @@ pub struct ReviewUnavailable {
 }
 
 pub struct ReviewResponse {
-    pub record: RunRecord,
-    pub bundle: RunBundle,
+    pub record: ExecutionRecord,
+    pub bundle: ExecutionBundle,
     pub context: ReviewContext,
     // Keep the chosen file view stable through frontend diff rendering.
-    _lease: crate::runtime::registry::RunLease,
+    _lease: crate::runtime::registry::StageLease,
 }
 impl ReviewResponse {
     /// Borrow review data while this response retains the selected file-view lease.
-    pub fn view(&self) -> (&RunRecord, &RunBundle, &ReviewContext) {
+    pub fn view(&self) -> (&ExecutionRecord, &ExecutionBundle, &ReviewContext) {
         (&self.record, &self.bundle, &self.context)
     }
 }
@@ -99,10 +97,7 @@ impl SessionService {
         session: &SessionSelection,
     ) -> anyhow::Result<ApplyHistory> {
         let selected = Self::resolve(context, session)?;
-        let (record, _lease) = selected.observe_current()?;
-        check_selected_record(&selected, &record)?;
-        context.check(&record)?;
-        record.require_stopped()?;
+        let (record, _lease) = context.lock_stopped(&selected, StageAccess::Observe)?;
         let overlay = record.overlay.as_ref().context("no retained stage")?;
         let ledger = crate::runtime::load_apply_records(&overlay.stage_dir)
             .context("writeback history unavailable; preserve the stage, ledger and target; do not retry or discard")?;
@@ -114,7 +109,7 @@ impl SessionService {
         );
         Ok(ApplyHistory {
             schema_version: 1,
-            session_id: record.run_id,
+            session_id: record.session_id,
             execution_id: record.execution_id,
             target: overlay.target.clone(),
             stage_state: overlay.state,
@@ -135,20 +130,19 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: ReviewRequest,
     ) -> anyhow::Result<ReviewResponse> {
-        let selected = Self::resolve(context, &request.session)?;
-        let (mut record, _lease) = selected.lock_current()?;
-        check_selected_record(&selected, &record)?;
+        let selected = Self::resolve_query(context, &request.session)?;
+        let (mut record, _lease, observation) = selected.lock_with_evidence(false)?;
+        super::check_selected_record(&selected, &record)?;
         context.check(&record)?;
-        if record.state == crate::RunRecordState::Unknown {
+        let Some((_, mut bundle)) = observation.committed else {
             return Err(ReviewUnavailable {
-                session_id: record.run_id.clone(),
+                session_id: record.session_id.clone(),
                 execution_id: record.execution_id.clone(),
                 stage: record.stage_dir(),
                 reason: "Execution completion is not committed; execution outcome is unknown",
             }
             .into());
-        }
-        let bundle_stage = record.stage_dir();
+        };
         let checkpoint_id = if let Some(id) = &request.checkpoint {
             let checkpoint = crate::runtime::checkpoint::resolve_checkpoint(&record, id)?;
             record = crate::runtime::checkpoint::workspace_view(&record, &checkpoint)?;
@@ -157,12 +151,6 @@ impl SessionService {
             record.require_stopped()?;
             None
         };
-        let mut bundle = RunBundle::read(&bundle_stage).with_context(|| {
-            format!(
-                "Session {} has no readable Run Bundle; re-run it with this pVisor version",
-                record.run_id
-            )
-        })?;
         // Refresh files after apply/drop while retaining the Bundle's execution evidence.
         let mut review_id = None;
         let mut unavailable_reason = Some("no_retained_stage");
@@ -239,7 +227,7 @@ impl SessionService {
             review_id,
             unavailable_reason,
             apply_summary,
-            session_id: record.run_id.clone(),
+            session_id: record.session_id.clone(),
             execution_id: record.execution_id.clone(),
             checkpoint_id,
             workspace_generation: record.overlay.as_ref().map(|overlay| overlay.generation),

@@ -1,4 +1,4 @@
-use pvisor_containers::api::{Containers, Network, Run, Store};
+use pvisor_containers::api::{ContainerSpec, Containers, Network, Store};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -135,7 +135,7 @@ fn defaults_and_empty_catalog_require_no_vm() {
             .to_string()
             .contains("invalid signal")
     );
-    let request = Run::default();
+    let request = ContainerSpec::default();
     assert_eq!(request.network, Network::Bridge);
     assert!(!request.interactive && request.tty.is_none());
     let mut legacy = serde_json::to_value(&request).unwrap();
@@ -143,12 +143,12 @@ fn defaults_and_empty_catalog_require_no_vm() {
     for key in ["network", "interactive", "tty"] {
         fields.remove(key);
     }
-    let legacy: Run = serde_json::from_value(legacy).unwrap();
+    let legacy: ContainerSpec = serde_json::from_value(legacy).unwrap();
     assert_eq!(legacy.network, Network::None);
     assert!(!legacy.interactive && legacy.tty.is_none());
     assert_eq!((request.cpus, request.memory_mib), (2, 512));
     assert!(!request.detach && !request.auto_remove && request.env.is_empty());
-    assert!(store.run(request).is_err());
+    assert!(store.start_session(request).is_err());
     assert!(store.list(true).unwrap().is_empty());
 }
 

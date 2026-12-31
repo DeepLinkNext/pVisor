@@ -1,5 +1,8 @@
 //! Real controlling-terminal regressions, not isatty-only socket/pipe tests.
 #![cfg(unix)]
+#[cfg(target_os = "linux")]
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
 use std::process::Command;
 
 const PTY: &str = r#"
@@ -13,7 +16,13 @@ if pid == 0:
     # Replace the shell instead of racing Ctrl-C against a new child fork.
     script = "printf 'INPUT_READY\\n'; read value; printf 'GOT:%s\\n' \"$value\"; exec /bin/sleep 60"
     if mode == 'inspect':
-        args = [binary, 'inspect', '--files', os.path.join(root, 'stage'), '--', '/bin/sh', '-c', script]
+        inspect = [binary, 'inspect', '--files', os.path.join(root, 'stage'), '--']
+        failed = subprocess.run(inspect + [os.path.join(root, 'missing')], env=env,
+                                timeout=10, stderr=subprocess.PIPE)
+        assert failed.returncode != 0 and b'execute inspect command' in failed.stderr, failed
+        assert os.tcgetpgrp(0) == original, 'failed exec did not return the terminal'
+        signal.signal(signal.SIGTTIN, signal.SIG_IGN)
+        args = inspect + ['/bin/sh', '-c', script]
     else:
         args = [binary, 'spawn', '--no-agent-defaults', '--overlaynet', 'off', '--', '/bin/sh', '-c', script]
     child = subprocess.Popen(args, env=env)
@@ -174,15 +183,15 @@ fn inspect_reads_controlling_terminal_ctrl_c_and_restores_foreground() {
     let target = root.path().join("target");
     std::fs::create_dir_all(stage.join("upper")).unwrap();
     std::fs::create_dir(&target).unwrap();
-    let record: pvisor::RunRecord = serde_json::from_value(serde_json::json!({
-        "schema_version":1,"run_id":"session-pty-inspect","session_id":"session-pty","agent":"sh",
-        "pid":0,"command":["/bin/sh"],"state":"completed","started_at_unix_ms":1,
-        "finished_at_unix_ms":2,"storage":stage,"network":{},"gateway_listen":null,
-        "overlay":{"id":"session-pty-inspect","generation":7,"target":target,
-            "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-            "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"staged"}
-    }))
-    .unwrap();
-    record.write().unwrap();
+    let mut record = execution_fixture::record(
+        &stage,
+        "session-pty-inspect",
+        "execution-pty",
+        Some(&target),
+    );
+    record.workspace = None;
+    record.agent = "sh".into();
+    record.command = vec!["/bin/sh".into()];
+    execution_fixture::publish(&record, None);
     run_pty(root.path(), "inspect");
 }

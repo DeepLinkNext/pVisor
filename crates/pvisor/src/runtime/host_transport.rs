@@ -1,11 +1,11 @@
-//! Host-only AgentCtl transport. No cooperative guest token grants host authority.
+//! Host-only Session control transport.
 //!
 //! Frames are compact newline-delimited JSON, bounded by
-//! [`AGENTCTL_HOST_MAX_FRAME_BYTES`] excluding the delimiter. Codec functions do
+//! [`SESSION_CONTROL_MAX_FRAME_BYTES`] excluding the delimiter. Codec functions do
 //! not validate envelopes or authorize commands: endpoint owners retain version,
 //! target, secret, admission and timeout checks.
 use pvisor_core::host_protocol::{
-    AGENTCTL_HOST_MAX_FRAME_BYTES, AgentCtlHostError, AgentCtlHostErrorCode, AgentCtlTarget,
+    SESSION_CONTROL_MAX_FRAME_BYTES, SessionControlError, SessionControlErrorCode, SessionTarget,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
@@ -113,7 +113,7 @@ pub(crate) fn allocate_host_directory(prefix: &str) -> anyhow::Result<tempfile::
 }
 
 /// Wire contract for one running Session owner; independent of its binary digest.
-pub const INSTANCE_CONTROL_PROTOCOL: &str = "pvisor-instance-control-3";
+pub const INSTANCE_CONTROL_PROTOCOL: &str = "pvisor-instance-control-4";
 
 /// Host-only discovery persisted before execution, cleared on terminal publication.
 /// The path is canonical, excluded from guest inputs, and bound to device/inode.
@@ -342,12 +342,12 @@ impl LiveControlRecord {
             check()?;
         }
         use pvisor_core::host_protocol::{
-            AGENTCTL_HOST_VERSION, AgentCtlHostRequest, AgentCtlHostResponse, AgentCtlTarget,
+            SESSION_CONTROL_VERSION, SessionControlRequest, SessionControlResponse, SessionTarget,
         };
-        let request = AgentCtlHostRequest {
-            version: AGENTCTL_HOST_VERSION,
+        let request = SessionControlRequest {
+            version: SESSION_CONTROL_VERSION,
             request_id: uuid::Uuid::new_v4().to_string(),
-            target: Some(AgentCtlTarget {
+            target: Some(SessionTarget {
                 session_id: session.to_owned(),
                 execution_id: Some(execution.to_owned()),
                 generation: None,
@@ -365,7 +365,7 @@ impl LiveControlRecord {
                     "control request write failed; effects may be uncertain; not retried: {error}"
                 )
             })?;
-            let response: AgentCtlHostResponse<serde_json::Value> = read_host_frame_sync(&mut stream)
+            let response: SessionControlResponse<serde_json::Value> = read_host_frame_sync(&mut stream)
             .map_err(|error| {
             anyhow::anyhow!(
                 "control response lost or timed out; effects may be uncertain; not retried: {error}"
@@ -487,7 +487,7 @@ fn frame_chunk_length(buffered: usize, chunk: &[u8]) -> anyhow::Result<(usize, b
     let newline = chunk.iter().position(|byte| *byte == b'\n');
     let length = newline.unwrap_or(chunk.len());
     anyhow::ensure!(
-        length <= AGENTCTL_HOST_MAX_FRAME_BYTES - buffered,
+        length <= SESSION_CONTROL_MAX_FRAME_BYTES - buffered,
         "host frame too large"
     );
     Ok((length, newline.is_some()))
@@ -602,7 +602,7 @@ pub fn encode_host_frame<T: Serialize>(value: &T) -> anyhow::Result<Vec<u8>> {
     struct Bounded(Vec<u8>);
     impl std::io::Write for Bounded {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > AGENTCTL_HOST_MAX_FRAME_BYTES - self.0.len() {
+            if bytes.len() > SESSION_CONTROL_MAX_FRAME_BYTES - self.0.len() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "host frame too large",
@@ -630,7 +630,7 @@ pub async fn write_host_frame<T: Serialize>(
 }
 
 /// Fail closed when kernel peer credentials cannot establish same-effective-UID ownership.
-pub fn authorize_host_peer(stream: &UnixStream) -> Result<(), AgentCtlHostError> {
+pub fn authorize_host_peer(stream: &UnixStream) -> Result<(), SessionControlError> {
     #[cfg(target_os = "macos")]
     let authorized = {
         use std::os::fd::AsRawFd;
@@ -649,8 +649,8 @@ pub fn authorize_host_peer(stream: &UnixStream) -> Result<(), AgentCtlHostError>
     if authorized {
         Ok(())
     } else {
-        Err(AgentCtlHostError::new(
-            AgentCtlHostErrorCode::Unauthorized,
+        Err(SessionControlError::new(
+            SessionControlErrorCode::Unauthorized,
             "host peer must belong to the effective user",
         ))
     }
@@ -659,10 +659,10 @@ pub fn authorize_host_peer(stream: &UnixStream) -> Result<(), AgentCtlHostError>
 /// A live endpoint must never route to a different Execution, including after restore.
 /// There is no independent generation in these endpoint records; reject supplied generations.
 pub fn validate_host_target(
-    target: Option<&AgentCtlTarget>,
+    target: Option<&SessionTarget>,
     session: &str,
     execution: &str,
-) -> Result<(), AgentCtlHostError> {
+) -> Result<(), SessionControlError> {
     match target {
         Some(target)
             if target.session_id == session
@@ -671,8 +671,8 @@ pub fn validate_host_target(
         {
             Ok(())
         }
-        _ => Err(AgentCtlHostError::new(
-            AgentCtlHostErrorCode::Conflict,
+        _ => Err(SessionControlError::new(
+            SessionControlErrorCode::Conflict,
             "host control identity mismatch (stale Session/Execution or generation)",
         )),
     }
@@ -740,10 +740,20 @@ mod tests {
             binary_digest: "owner".into(),
             pid: std::process::id(),
         };
+        let previous = LiveControlRecord {
+            protocol: "pvisor-instance-control-3".into(),
+            ..endpoint.clone()
+        };
+        let error = previous.connect().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("incompatible Session control protocol")
+        );
         let (ready, accepted) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let _: pvisor_core::host_protocol::AgentCtlHostRequest<InstanceCommand> =
+            let _: pvisor_core::host_protocol::SessionControlRequest<InstanceCommand> =
                 read_host_frame(&mut stream).await.unwrap();
             ready.send(()).unwrap();
             let mut remaining = Vec::new();
@@ -852,9 +862,9 @@ mod tests {
     fn sync_limits_reject_before_extending_or_writing_and_accept_exact_bound() {
         use std::io::{Read, Write};
         // Both readers use this check before extending their bounded payload.
-        assert!(frame_chunk_length(AGENTCTL_HOST_MAX_FRAME_BYTES, b"x").is_err());
+        assert!(frame_chunk_length(SESSION_CONTROL_MAX_FRAME_BYTES, b"x").is_err());
         assert_eq!(
-            frame_chunk_length(AGENTCTL_HOST_MAX_FRAME_BYTES, b"\nmarker").unwrap(),
+            frame_chunk_length(SESSION_CONTROL_MAX_FRAME_BYTES, b"\nmarker").unwrap(),
             (0, true)
         );
         let (mut writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -862,7 +872,8 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_millis(50)))
             .unwrap();
         assert!(
-            write_host_frame_sync(&mut writer, &"x".repeat(AGENTCTL_HOST_MAX_FRAME_BYTES)).is_err()
+            write_host_frame_sync(&mut writer, &"x".repeat(SESSION_CONTROL_MAX_FRAME_BYTES))
+                .is_err()
         );
         let mut byte = [0];
         assert!(matches!(
@@ -873,13 +884,13 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
             .unwrap();
         let sender = std::thread::spawn(move || {
-            let exact = "x".repeat(AGENTCTL_HOST_MAX_FRAME_BYTES - 2);
+            let exact = "x".repeat(SESSION_CONTROL_MAX_FRAME_BYTES - 2);
             write_host_frame_sync(&mut writer, &exact).unwrap();
-            let _ = writer.write_all(&vec![b'x'; AGENTCTL_HOST_MAX_FRAME_BYTES + 1]);
+            let _ = writer.write_all(&vec![b'x'; SESSION_CONTROL_MAX_FRAME_BYTES + 1]);
         });
         assert_eq!(
             read_host_frame_sync::<String>(&mut reader).unwrap().len(),
-            AGENTCTL_HOST_MAX_FRAME_BYTES - 2
+            SESSION_CONTROL_MAX_FRAME_BYTES - 2
         );
         assert!(
             read_host_frame_sync::<serde_json::Value>(&mut reader)
@@ -940,26 +951,29 @@ mod tests {
         let (mut writer, mut reader) = UnixStream::pair().unwrap();
         authorize_host_peer(&reader).unwrap();
         assert!(
-            write_host_frame(&mut writer, &"x".repeat(AGENTCTL_HOST_MAX_FRAME_BYTES))
+            write_host_frame(&mut writer, &"x".repeat(SESSION_CONTROL_MAX_FRAME_BYTES))
                 .await
                 .is_err()
         );
         let sender = tokio::spawn(async move {
             // JSON quotes count towards the payload limit; the delimiter does not.
-            let exact = "x".repeat(AGENTCTL_HOST_MAX_FRAME_BYTES - 2);
+            let exact = "x".repeat(SESSION_CONTROL_MAX_FRAME_BYTES - 2);
             write_host_frame(&mut writer, &exact).await.unwrap();
             assert!(
-                write_host_frame(&mut writer, &"x".repeat(AGENTCTL_HOST_MAX_FRAME_BYTES - 1))
-                    .await
-                    .is_err()
+                write_host_frame(
+                    &mut writer,
+                    &"x".repeat(SESSION_CONTROL_MAX_FRAME_BYTES - 1)
+                )
+                .await
+                .is_err()
             );
             let _ = writer
-                .write_all(&vec![b'x'; AGENTCTL_HOST_MAX_FRAME_BYTES + 1])
+                .write_all(&vec![b'x'; SESSION_CONTROL_MAX_FRAME_BYTES + 1])
                 .await;
         });
         assert_eq!(
             read_host_frame::<String>(&mut reader).await.unwrap().len(),
-            AGENTCTL_HOST_MAX_FRAME_BYTES - 2
+            SESSION_CONTROL_MAX_FRAME_BYTES - 2
         );
         assert!(
             read_host_frame::<serde_json::Value>(&mut reader)
@@ -974,7 +988,7 @@ mod tests {
 
     #[test]
     fn live_target_requires_matching_session_explicit_execution_and_no_generation() {
-        let mut target = AgentCtlTarget {
+        let mut target = SessionTarget {
             session_id: "session".into(),
             execution_id: Some("execution".into()),
             generation: None,

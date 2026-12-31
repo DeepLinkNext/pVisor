@@ -4,6 +4,8 @@ Use JSON to connect tasks to scripts: check the outcome, inspect the actual boun
 
 `status --json` is useful for task status; `status --review --json` returns the full review Run Bundle. Use the Bundle to review completed execution and check the [evidence fields](run-bundle.md).
 
+The downloadable JSON samples are historical Linux captures. They predate Session control v3 and Operation v2. Use them to test the filters below. New output omits the guest cooperation snapshot and uses `session.execute` for launch.
+
 ## Choose the right output
 
 | Command | Object | Use |
@@ -109,7 +111,7 @@ The schema number belongs to the output format, not the CLI as a whole. `status 
 | `run` | Display identity, recorded lifecycle, stage and workspace paths; the effective phase is top-level `state`; command limited to 32 arguments of 512 UTF-8 bytes, with `command_truncated` |
 | `live` | Boolean liveness observation |
 | `live_execution` | Current owner-supplied Execution identity, state and update time; null for disk-only reads |
-| `execution_progress` | Applied journal position, queued/in-flight counts, `history_gap` and `outcome_unknown`, sampled atomically with `live_execution`; null without an owner observation |
+| `execution_progress` | `queued`, `in_flight` and `outcome_unknown`, sampled atomically with `live_execution`; null without an owner observation |
 | `checkpoint_capability` | `workspace`, `workspace_capture_requires`, `execution`, `execution_blocker` |
 | `workspace_checkpoint_count` | Number of workspace checkpoints |
 | `execution` | Durable Session state, suspended head, active Execution and checkpoint/capture/resume/fork request counts; null without native handoff |

@@ -6,7 +6,7 @@ Use the [CLI reference](cli.md) for command-line options and the [policy referen
 
 ## Configuration entry points available today
 
-`--config` reads TOML `RunConfig`; `--spec` reads resolved JSON `RunSpec`. They are different formats. Run files are explicit inputs; a project `run.toml` is not auto-loaded. Workspace `policy.toml` is automatic; see [policy fields](policy.md).
+`--config` reads TOML `SessionConfig`; `--spec` reads resolved JSON `SessionSpec`. They are different formats. Run files are explicit inputs; a project `run.toml` is not auto-loaded. Workspace `policy.toml` is automatic; see [policy fields](policy.md).
 
 This host task writes a staged result outside the project and captures stdio:
 
@@ -53,7 +53,7 @@ observe_vcpu_waits = true
 
 ## Daemon configuration {#daemon}
 
-`pvisor daemon start --sandbox-server` accepts command-line settings, not this native `RunConfig` TOML or resolved `RunSpec`. Set `OPEN_SANDBOX_API_KEY` to a protected secret of at least 32 bytes. See [daemon startup](../guides/daemon/index.md#install).
+`pvisor daemon start --sandbox-server` accepts command-line settings, not this native `SessionConfig` TOML or resolved `SessionSpec`. Set `OPEN_SANDBOX_API_KEY` to a protected secret of at least 32 bytes. See [daemon startup](../guides/daemon/index.md#install).
 
 | Option | Default / meaning |
 | --- | --- |
@@ -94,7 +94,6 @@ Keep all runtime paths absolute and unchanged on daemon restart. Per-sandbox `co
 | `overlayfs.mount` / `access` | Arrays of tables | `--mount` / `--access`; [file policy](../guides/policies/files.md) defines grammar |
 | `overlaynet` | Mode, policy and rules | `mode` defaults to `auto`, `listen` to `127.0.0.1:0`, `policy` to `public` |
 | `gateway` | Optional capture/routes | Default mode `off`; capture requires Gateway feature |
-| `record.destination` | Optional path | `--record-destination`; file or directory |
 | `policies.session/workspace/user` | Policy layers | Strictest intersection |
 | `container` | OCI settings | Default runtime `runc`, network `host`; image or rootfs |
 | `vm` | VM settings | `memory_mib = 2048`, `cpus = 2`; macOS requires Linux rootfs/image |
@@ -303,7 +302,7 @@ preparation costs separately from execution time.
 
 `[gateway]` defaults to `mode = "off"`; capture uses `capture`. Other defaults are `admin_listen = "127.0.0.1:0"`, `level = "dialogue"`, `session_header = "x-pvisor-session-id"`, `debug = false`, `routes = []`. Remove the retired `profile` and `zcode_builtin_config` options. Configure the client's endpoint and [explicit Gateway routes](../guides/capture.md).
 
-`[record].destination` is an optional path. Gateway model-traffic records and Trace Event journals have different responsibilities; retain the artifacts you need as described in [Sessions and storage](../concepts/sessions.md).
+Capture writes to `.capture/events.trace.jsonl` in the Run directory. Remove the retired `record` table from older configurations. See [Sessions and storage](../concepts/sessions.md).
 
 ## Complete configuration field reference {#all-fields}
 
@@ -316,21 +315,20 @@ Field names and types are checked against the Rust serde structures during the d
 <!-- config-fields:start -->
 | TOML path / entry field | Rust type | Default | Purpose |
 | --- | --- | --- | --- |
-| `run` | `RunSettings` | `{}` | Command and process settings |
+| `run` | `TaskSettings` | `{}` | Command and process settings |
 | `container` | `ContainerSettings` | `{}` | OCI executor settings; used when selected |
 | `vm` | `VmSettings` | `{}` | VM executor settings |
 | `filesystem` | `FilesystemMode` | `"host"` | `host` or `sandbox`; access control independent of staging |
 | `overlayfs` | `Option<OverlayFsSettings>` | `unset` | Omitted: direct writes; even an empty table requests staging |
 | `overlaynet` | `OverlayNetSettings` | `{}` | Network driver and base policy |
 | `gateway` | `GatewaySettings` | `{}` | Model capture and routing |
-| `record` | `RecordSettings` | `{}` | Trace Event journal destination |
 | `policies` | `pvisor_core::SessionPolicies` | `{}` | Additional session, workspace and user restrictions |
 | `run.agent` | `String` | `"agent"` | `--name`; CLI derives command name when left at default |
-| `run.executor` | `RunExecutorKind` | `"host"` | `--executor`: host, container, vm |
-| `run.profile` | `pvisor_core::RunProfile` | `"default"` | `default` or `safe`; safe requests sandbox admission and the CLI safe preset, without implying non-bypassable selective proxy networking |
+| `run.executor` | `TaskExecutorKind` | `"host"` | `--executor`: host, container, vm |
+| `run.profile` | `pvisor_core::ExecutionProfile` | `"default"` | `default` or `safe`; safe requests sandbox admission and the CLI safe preset, without implying non-bypassable selective proxy networking |
 | `run.timeout_ms` | `Option<u64>` | `unset` | Wall time in ms; `--timeout 30s` |
-| `run.stdio` | `RunStdio` | `"inherit"` | inherit or capture; `--stdio` |
-| `run.policy` | `RunPolicy` | `"observe"` | observe or enforce; `--strict` selects enforce |
+| `run.stdio` | `TaskStdio` | `"inherit"` | inherit or capture; `--stdio` |
+| `run.policy` | `TaskPolicy` | `"observe"` | observe or enforce; `--strict` selects enforce |
 | `run.inherit_env` | `bool` | `true` | Raw TOML/SDK default; fresh CLI launches set false for all commands |
 | `run.pass_env` | `Vec<String>` | `[]` | Environment names; `--pass-env KEY` replaces the list |
 | `run.filesystem` | `Vec<FilesystemCapability>` | `[]` | Host capabilities outside the workspace; entry fields below |
@@ -397,7 +395,6 @@ Field names and types are checked against the Rust serde structures during the d
 | `gateway.session_header` | `String` | `"x-pvisor-session-id"` | Session correlation header; `--gateway-session-header` |
 | `gateway.debug` | `bool` | `false` | Gateway debugging; `--gateway-debug` |
 | `gateway.routes` | `Vec<ModelRoute>` | `[]` | Model route entries; `--gateway-route` replaces list |
-| `record.destination` | `Option<PathBuf>` | `unset` | Trace Event file/directory; `--record-destination` |
 | `run.resource_limits.memory_bytes` | `Option<u64>` | `unset` | Bytes; `--memory` |
 | `run.resource_limits.processes` | `Option<u64>` | `unset` | Process/thread count; `--max-processes` |
 | `run.resource_limits.cpu_time_ms` | `Option<u64>` | `unset` | CPU milliseconds; `--max-cpu-time`; distinct from wall timeout |

@@ -98,7 +98,7 @@ fn user_and_workspace_ask_defaults_are_rejected_before_vm_preparation() {
 #[test]
 fn prepared_json_ask_policy_is_rejected_before_stage_creation() {
     let temp = tempfile::tempdir().unwrap();
-    let mut spec = pvisor_core::RunSpec::process("legacy-ask", "agent", "/bin/sh");
+    let mut spec = pvisor_core::SessionSpec::process("legacy-ask", "agent", "/bin/sh");
     spec.policies.session.filesystem = Some(
         pvisor_core::FileAccessPolicy::new_with_ask(vec![], vec![".env".into()], vec![]).unwrap(),
     );

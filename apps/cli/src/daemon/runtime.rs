@@ -14,7 +14,7 @@
 //! unsupported option; native OverlayNet supplies the VM's outbound network.
 //!
 //! A required delegated cgroup v2 caps the entire supervisor/VM process tree.
-//! Pause/resume uses RunHandle's acknowledged vCPU controls, not cgroup freeze,
+//! Pause/resume uses ExecutionHandle's acknowledged vCPU controls, not cgroup freeze,
 //! checkpoint/restore, or rebuilding a VM. Loss of IPC never means Missing.
 //! Crash cleanup uses an inode-bound cgroup.kill, never a persisted PID. Durable
 //! deletion intent and the supervisor's exclusive lock fence late child launch.
@@ -51,10 +51,10 @@ use pvisor::host_transport::{
     authorize_host_peer, read_host_frame as receive_frame, write_host_frame as send_frame,
 };
 use pvisor_core::host_protocol::{
-    AGENTCTL_HOST_MAX_FRAME_BYTES, AGENTCTL_HOST_VERSION, AgentCtlHostError, AgentCtlHostErrorCode,
-    AgentCtlHostRequest, AgentCtlHostResponse, AgentCtlTarget, HostExecutionCommand,
-    HostSupervisorAuth, HostSupervisorCommand as Operation, HostSupervisorRequest,
-    HostSupervisorResult, HostSupervisorState,
+    HostExecutionCommand, HostSupervisorAuth, HostSupervisorCommand as Operation,
+    HostSupervisorRequest, HostSupervisorResult, SESSION_CONTROL_MAX_FRAME_BYTES,
+    SESSION_CONTROL_VERSION, SessionControlError, SessionControlErrorCode, SessionControlRequest,
+    SessionControlResponse, SessionTarget, supervisor_state as native_status,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -74,7 +74,7 @@ use super::previous::{LegacyImage, validate_image_profile};
 pub(crate) use crate::sandbox_validation::ENVD_TOKEN_ENV;
 use crate::sandbox_validation::{cpu_quota, validate_argv_env, validate_id, validate_resources};
 use pvisor::docker::Image;
-const IPC_LIMIT: usize = AGENTCTL_HOST_MAX_FRAME_BYTES;
+const IPC_LIMIT: usize = SESSION_CONTROL_MAX_FRAME_BYTES;
 const HEALTH_LIMIT: usize = 16 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
@@ -189,46 +189,21 @@ impl Tombstone {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RunRecord {
+struct ExecutionRecord {
     generation: String,
-    run_id: String,
+    #[serde(rename = "run_id")]
+    session_id: String,
     execution_id: String,
 }
 
-type Request = AgentCtlHostRequest<HostSupervisorRequest>;
-type Response = AgentCtlHostResponse<HostSupervisorResult>;
-
-// Local adapter preserves RuntimeState's existing persisted representation.
-struct Reply {
-    state: Option<RuntimeState>,
-    endpoint: Option<String>,
-}
-impl From<RuntimeState> for HostSupervisorState {
-    fn from(state: RuntimeState) -> Self {
-        match state {
-            RuntimeState::Running => Self::Running,
-            RuntimeState::Paused => Self::Paused,
-            RuntimeState::Stopped => Self::Stopped,
-            RuntimeState::Missing => Self::Missing,
-        }
-    }
-}
-impl From<HostSupervisorState> for RuntimeState {
-    fn from(state: HostSupervisorState) -> Self {
-        match state {
-            HostSupervisorState::Running => Self::Running,
-            HostSupervisorState::Paused => Self::Paused,
-            HostSupervisorState::Stopped => Self::Stopped,
-            HostSupervisorState::Missing => Self::Missing,
-        }
-    }
-}
+type Request = SessionControlRequest<HostSupervisorRequest>;
+type Response = SessionControlResponse<HostSupervisorResult>;
 
 fn supervisor_request(identity: &Identity, execution_id: &str, operation: Operation) -> Request {
     Request {
-        version: AGENTCTL_HOST_VERSION,
+        version: SESSION_CONTROL_VERSION,
         request_id: uuid::Uuid::new_v4().to_string(),
-        target: Some(AgentCtlTarget {
+        target: Some(SessionTarget {
             session_id: identity.spec.id.clone(),
             execution_id: Some(execution_id.into()),
             generation: Some(identity.generation.clone()),
@@ -243,17 +218,18 @@ fn supervisor_request(identity: &Identity, execution_id: &str, operation: Operat
     }
 }
 
-fn validate_reply(identity: &Identity, request: &Request, response: Response) -> Result<Reply> {
+fn validate_reply(
+    identity: &Identity,
+    request: &Request,
+    response: Response,
+) -> Result<HostSupervisorResult> {
     response.validate(&request.request_id)?;
     let result = response.result?;
     ensure!(
         result.owner == identity.owner && Some(&result.target) == request.target.as_ref(),
         "supervisor identity mismatch"
     );
-    Ok(Reply {
-        state: Some(result.state.into()),
-        endpoint: result.endpoint,
-    })
+    Ok(result)
 }
 
 /// Opaque owner of native sandbox identity, controls and resource enforcement.
@@ -468,20 +444,28 @@ impl NativeRuntime {
         self.reclaim(&directory, tombstone)
     }
 
-    async fn request(&self, identity: &Identity, operation: Operation) -> Result<Reply> {
+    async fn request(
+        &self,
+        identity: &Identity,
+        operation: Operation,
+    ) -> Result<HostSupervisorResult> {
         timeout(CONTROL_TIMEOUT, self.exchange(identity, operation))
             .await
             .context("supervisor control timed out; retain sandbox and reconcile")?
     }
 
-    async fn exchange(&self, identity: &Identity, operation: Operation) -> Result<Reply> {
+    async fn exchange(
+        &self,
+        identity: &Identity,
+        operation: Operation,
+    ) -> Result<HostSupervisorResult> {
         let directory = self.directory(&identity.spec.id)?;
         let mut stream = UnixStream::connect(directory.join("control.sock"))
             .await
             .context("supervisor control unavailable; retain sandbox and reconcile")?;
         authorize_host_peer(&stream)?;
         // run.json binds the same Execution across restart.
-        let record: RunRecord = read_json(&directory.join("run.json"))?;
+        let record: ExecutionRecord = read_json(&directory.join("run.json"))?;
         ensure!(
             record.generation == identity.generation,
             "native run generation mismatch"
@@ -597,7 +581,7 @@ impl NativeRuntime {
             bail!("native deletion pending; retain reservation and retry delete");
         }
         let reply = self.request(&identity, Operation::Inspect).await?;
-        reply.state.context("supervisor omitted native state")
+        Ok(reply.state)
     }
 }
 
@@ -692,7 +676,7 @@ impl Runtime for NativeRuntime {
                 memory_pool: self.memory_pool.clone(),
                 deferred_root: false,
             };
-            make_run_spec(&identity)?;
+            make_session_spec(&identity)?;
             publish_new(&directory.join("preparing.json"), &identity)?;
             identity.pin_image()?;
             fs::create_dir(&group_path)?;
@@ -773,11 +757,7 @@ impl Runtime for NativeRuntime {
         let _lease = self.operations.lock(id).await?;
         let identity = self.identity(id)?.context("sandbox is Missing")?;
         ensure_not_deleting(&self.directory(id)?)?;
-        let state = self
-            .request(&identity, Operation::Pause)
-            .await?
-            .state
-            .context("supervisor omitted pause state")?;
+        let state = self.request(&identity, Operation::Pause).await?.state;
         ensure!(
             state == RuntimeState::Paused,
             "native pause was not confirmed"
@@ -788,11 +768,7 @@ impl Runtime for NativeRuntime {
         let _lease = self.operations.lock(id).await?;
         let identity = self.identity(id)?.context("sandbox is Missing")?;
         ensure_not_deleting(&self.directory(id)?)?;
-        let state = self
-            .request(&identity, Operation::Resume)
-            .await?
-            .state
-            .context("supervisor omitted resume state")?;
+        let state = self.request(&identity, Operation::Resume).await?.state;
         ensure!(
             state == RuntimeState::Running,
             "native resume/readiness was not confirmed"
@@ -821,7 +797,7 @@ impl Runtime for NativeRuntime {
             .request(&identity, Operation::Endpoint { port })
             .await?;
         ensure!(
-            reply.state == Some(RuntimeState::Running),
+            reply.state == RuntimeState::Running,
             "sandbox is not running"
         );
         let endpoint = reply.endpoint.context("supervisor omitted endpoint")?;
@@ -1063,7 +1039,7 @@ impl NativeRuntime {
                 executor = executor.with_control_ready(ready.path.clone())?;
             }
             startup.insert("executor_ready_us", startup_clock.elapsed().as_micros());
-            let handle = start_guest(run_dir, executor, make_run_spec(&identity)?).await?;
+            let handle = start_guest(run_dir, executor, make_session_spec(&identity)?).await?;
             startup.insert("execution_started_us", startup_clock.elapsed().as_micros());
             (handle, pooled_root)
         };
@@ -1115,7 +1091,7 @@ impl NativeRuntime {
                     let Ok(Ok(request)) = request else { continue; };
                     let admission = admit_supervisor_request(&identity, &handle.execution_id().to_string(), &request);
                     if let Err(error) = admission {
-                        let reply = Response { version: AGENTCTL_HOST_VERSION,
+                        let reply = Response { version: SESSION_CONTROL_VERSION,
                             request_id: request.request_id, result: Err(error) };
                         let _ = timeout(Duration::from_secs(5), send_frame(&mut stream, &reply)).await;
                         continue;
@@ -1145,11 +1121,11 @@ impl NativeRuntime {
                     };
                     let target = request.target.context("validated control target missing")?;
                     let mut reply = Response {
-                        version: AGENTCTL_HOST_VERSION, request_id: request.request_id,
+                        version: SESSION_CONTROL_VERSION, request_id: request.request_id,
                         result: result.map(|(state, endpoint)| HostSupervisorResult {
                             owner: identity.owner.clone(), target,
-                            state: state.into(), endpoint,
-                        }).map_err(|_| AgentCtlHostError::new(AgentCtlHostErrorCode::Unavailable,
+                            state, endpoint,
+                        }).map_err(|_| SessionControlError::new(SessionControlErrorCode::Unavailable,
                             "native control or service readiness failed; reconcile")),
                     };
                     // Never return image env, argv, guest output or native paths.
@@ -1158,7 +1134,7 @@ impl NativeRuntime {
                         // On uncertainty the parent uses the inode-bound cgroup kill.
                         let waited = timeout(DELETE_TIMEOUT, handle.wait()).await;
                         if !matches!(waited, Ok(Ok(_))) {
-                            reply.result = Err(AgentCtlHostError::new(AgentCtlHostErrorCode::Unavailable,
+                            reply.result = Err(SessionControlError::new(SessionControlErrorCode::Unavailable,
                                 "native termination uncertain; reconcile"));
                         }
                         publications.abort_all();
@@ -1229,12 +1205,12 @@ async fn verify_live_controls(service: &pvisor::Execution) -> Result<()> {
     .context("native live VM control verification timed out")?
 }
 
-fn publish_run(directory: &Path, generation: &str, handle: &pvisor::RunHandle) -> Result<()> {
+fn publish_run(directory: &Path, generation: &str, handle: &pvisor::ExecutionHandle) -> Result<()> {
     publish_new(
         &directory.join("run.json"),
-        &RunRecord {
+        &ExecutionRecord {
             generation: generation.to_owned(),
-            run_id: handle.run_id().to_string(),
+            session_id: handle.session_id().to_string(),
             execution_id: handle.execution_id().to_string(),
         },
     )
@@ -1270,7 +1246,7 @@ async fn confirm_startup(
     // The caller's overall readiness deadline covers the single exchange.
     let reply = runtime.exchange(identity, Operation::Inspect).await?;
     ensure!(
-        reply.state == Some(RuntimeState::Running),
+        reply.state == RuntimeState::Running,
         "native run not running after startup notification"
     );
     Ok(())
@@ -1328,15 +1304,16 @@ fn vm_settings(
 async fn start_guest(
     run_dir: PathBuf,
     executor: pvisor::VmExecutor,
-    mut run: pvisor_core::RunSpec,
-) -> Result<pvisor::RunHandle> {
+    mut run: pvisor_core::SessionSpec,
+) -> Result<pvisor::ExecutionHandle> {
     let visor = supervisor_builder()
         .storage(run_dir)
         .network(pvisor::NetworkDriverConfig::default())
         .executor(Arc::new(executor))
         .build();
     run.runtime.max_output_bytes = 64 * 1024;
-    pvisor::session_service::SessionService::start(&visor, run)
+    visor
+        .start_session(run)
         .await
         .context("native VM run admission failed")
 }
@@ -1361,16 +1338,16 @@ async fn execute_control(
             service.dispatch(HostExecutionCommand::Terminate),
         )
         .await??;
-        // Cancellation is not reaping proof; the caller still awaits RunHandle::wait.
+        // Cancellation is not reaping proof; the caller still awaits ExecutionHandle::wait.
         return Ok((RuntimeState::Stopped, None));
     }
     ensure_not_deleting(directory)?;
     let command = match operation {
         Operation::Pause => HostExecutionCommand::Operation {
-            kind: pvisor_core::OperationKind::RunPause,
+            kind: pvisor_core::OperationKind::Pause,
         },
         Operation::Resume => HostExecutionCommand::Operation {
-            kind: pvisor_core::OperationKind::RunResume,
+            kind: pvisor_core::OperationKind::Resume,
         },
         _ => HostExecutionCommand::Status,
     };
@@ -1428,21 +1405,7 @@ fn native_state(service: &pvisor::Execution) -> Result<RuntimeState> {
     native_status(service.status())
 }
 
-fn native_status(status: pvisor_core::RunStatus) -> Result<RuntimeState> {
-    use pvisor_core::{ExecutorKind, RunState};
-    ensure!(
-        status.execution.executor.kind == ExecutorKind::VirtualMachine,
-        "run is not a VM"
-    );
-    match status.state {
-        RunState::Running => Ok(RuntimeState::Running),
-        RunState::Suspended => Ok(RuntimeState::Paused),
-        state if state.is_terminal() => Ok(RuntimeState::Stopped),
-        _ => bail!("native run is transitioning"),
-    }
-}
-
-fn make_run_spec(identity: &Identity) -> Result<pvisor_core::RunSpec> {
+fn make_session_spec(identity: &Identity) -> Result<pvisor_core::SessionSpec> {
     let image = &identity.image;
     let mut argv = if identity.spec.entrypoint.is_empty() {
         match image {
@@ -1465,7 +1428,7 @@ fn make_run_spec(identity: &Identity) -> Result<pvisor_core::RunSpec> {
         env.insert("E2B_SANDBOX_ID".into(), identity.spec.id.clone());
     }
     ensure!(!argv.is_empty(), "guest workload is missing");
-    let mut run = pvisor_core::RunSpec::process(
+    let mut run = pvisor_core::SessionSpec::process(
         format!("run-{}", identity.generation),
         if !identity.spec.protocol.is_open() {
             "e2b"
@@ -1474,7 +1437,7 @@ fn make_run_spec(identity: &Identity) -> Result<pvisor_core::RunSpec> {
         },
         argv.remove(0),
     );
-    let pvisor_core::RunInvocation::Process(process) = &mut run.invocation;
+    let pvisor_core::Invocation::Process(process) = &mut run.invocation;
     process.args = argv;
     process.env = env;
     process.inherit_env = false;
@@ -2111,7 +2074,7 @@ fn admit_supervisor_request(
     identity: &Identity,
     execution_id: &str,
     request: &Request,
-) -> Result<(), AgentCtlHostError> {
+) -> Result<(), SessionControlError> {
     request.validate()?;
     if identity.owner == request.command.auth.owner
         && constant_time_equal(&identity.token, &request.command.auth.token)
@@ -2123,8 +2086,8 @@ fn admit_supervisor_request(
     {
         Ok(())
     } else {
-        Err(AgentCtlHostError::new(
-            AgentCtlHostErrorCode::Unauthorized,
+        Err(SessionControlError::new(
+            SessionControlErrorCode::Unauthorized,
             "supervisor authority mismatch",
         ))
     }
@@ -2390,7 +2353,7 @@ mod tests {
     // admission/status and fail-closed dispatch, not VM enforcement or readiness.
     struct VmLabelledProcess;
     #[async_trait::async_trait]
-    impl pvisor::RunExecutor for VmLabelledProcess {
+    impl pvisor::Executor for VmLabelledProcess {
         fn descriptor(&self) -> pvisor_core::ExecutorPlan {
             let mut plan = pvisor::ProcessExecutor::default().descriptor();
             plan.kind = pvisor_core::ExecutorKind::VirtualMachine;
@@ -2407,11 +2370,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("unexpected.sock");
         let visor = supervisor_builder().control_socket(&socket).build();
-        let result = pvisor::session_service::SessionService::start(
-            &visor,
-            pvisor_core::RunSpec::process("socket-conflict", "test", "/bin/true"),
-        )
-        .await;
+        let result = visor
+            .start_session(pvisor_core::SessionSpec::process(
+                "socket-conflict",
+                "test",
+                "/bin/true",
+            ))
+            .await;
         assert!(matches!(result, Err(pvisor::PVisorError::InvalidSpec(_))));
         assert!(!socket.exists());
     }
@@ -2427,12 +2392,10 @@ mod tests {
             ))
             .executor(Arc::new(VmLabelledProcess))
             .build();
-        let mut run = pvisor_core::RunSpec::process("shared-execution", "test", "/bin/sleep");
-        let pvisor_core::RunInvocation::Process(process) = &mut run.invocation;
+        let mut run = pvisor_core::SessionSpec::process("shared-execution", "test", "/bin/sleep");
+        let pvisor_core::Invocation::Process(process) = &mut run.invocation;
         process.args = vec!["60".into()];
-        let handle = pvisor::session_service::SessionService::start(&visor, run)
-            .await
-            .unwrap();
+        let handle = visor.start_session(run).await.unwrap();
         let service = handle.execution().clone();
         let ready = timeout(CONTROL_TIMEOUT, service.wait_ready()).await;
         if !matches!(ready, Ok(Ok(()))) {
@@ -2467,8 +2430,8 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(
-            error.downcast_ref::<AgentCtlHostError>().unwrap().code,
-            AgentCtlHostErrorCode::Unavailable
+            error.downcast_ref::<SessionControlError>().unwrap().code,
+            SessionControlErrorCode::Unavailable
         );
         // The same adapter must still fence admission after durable delete intent.
         mark(temp.path(), "deleting").unwrap();
@@ -2613,24 +2576,26 @@ mod tests {
         assert_eq!(value["spec"]["protocol"], "e2b");
         let persisted: Identity = serde_json::from_value(value).unwrap();
         assert_eq!(persisted.image.image().cache.handle, open.cache.handle);
-        let pvisor_core::RunInvocation::Process(process) =
-            make_run_spec(&persisted).unwrap().invocation;
+        let pvisor_core::Invocation::Process(process) =
+            make_session_spec(&persisted).unwrap().invocation;
         assert_eq!(process.program, "/bin/sleep");
         assert_eq!(process.args, ["infinity"]);
     }
 
     #[tokio::test]
     async fn startup_signal_triggers_inspect_but_does_not_prove_readiness() {
-        for state in [HostSupervisorState::Running, HostSupervisorState::Stopped] {
-            // macOS TMPDIR plus state/<sandbox UUID>/control.sock can exceed SUN_LEN.
-            let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for state in [RuntimeState::Running, RuntimeState::Stopped] {
+            // Relative socket paths stay below SUN_LEN even in long build directories.
+            let temp = tempfile::tempdir_in(".").unwrap();
             let (identity, directory) = identity_fixture(temp.path());
-            let runtime = runtime_fixture(&identity, &directory);
+            let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let directory = directory.strip_prefix(cwd).unwrap();
+            let runtime = runtime_fixture(&identity, directory);
             publish_new(
                 &directory.join("run.json"),
-                &RunRecord {
+                &ExecutionRecord {
                     generation: identity.generation.clone(),
-                    run_id: "run".into(),
+                    session_id: "run".into(),
                     execution_id: "execution".into(),
                 },
             )
@@ -2641,7 +2606,7 @@ mod tests {
             assert!(futures_util::poll!(confirmation.as_mut()).is_pending());
             assert!(futures_util::poll!(std::pin::pin!(control.accept())).is_pending());
 
-            notify_startup(&directory).await;
+            notify_startup(directory).await;
             let (confirmed, ()) = timeout(Duration::from_secs(5), async {
                 tokio::join!(confirmation, async {
                     let (mut stream, _) = control.accept().await.unwrap();
@@ -2649,7 +2614,7 @@ mod tests {
                     assert!(matches!(request.command.operation, Operation::Inspect));
                     admit_supervisor_request(&identity, "execution", &request).unwrap();
                     let response = Response {
-                        version: AGENTCTL_HOST_VERSION,
+                        version: SESSION_CONTROL_VERSION,
                         request_id: request.request_id,
                         result: Ok(HostSupervisorResult {
                             owner: identity.owner.clone(),
@@ -2663,7 +2628,7 @@ mod tests {
             })
             .await
             .unwrap();
-            assert_eq!(confirmed.is_ok(), state == HostSupervisorState::Running);
+            assert_eq!(confirmed.is_ok(), state == RuntimeState::Running);
         }
     }
 
@@ -2806,8 +2771,8 @@ mod tests {
         assert!(
             validate_image_shape(identity.image.legacy_mut(), &temp.path().join("state")).is_ok()
         );
-        let run = make_run_spec(&identity).unwrap();
-        let pvisor_core::RunInvocation::Process(process) = run.invocation;
+        let run = make_session_spec(&identity).unwrap();
+        let pvisor_core::Invocation::Process(process) = run.invocation;
         assert_eq!(process.program, "/bin/sleep");
         assert_eq!(process.args, ["60"]);
         assert!(!process.env.contains_key("PVISOR_EXECD_ACCESS_TOKEN"));
@@ -2832,8 +2797,8 @@ mod tests {
             .legacy_mut()
             .env
             .insert("EXECD_ACCESS_TOKEN".into(), "template-secret".into());
-        let run = make_run_spec(&identity).unwrap();
-        let pvisor_core::RunInvocation::Process(process) = run.invocation;
+        let run = make_session_spec(&identity).unwrap();
+        let pvisor_core::Invocation::Process(process) = run.invocation;
         assert!(!process.env.contains_key("PVISOR_EXECD_ACCESS_TOKEN"));
         assert!(!process.env.contains_key("EXECD_ACCESS_TOKEN"));
         assert_eq!(process.env["PATH"], "/guest/bin");
@@ -3308,9 +3273,9 @@ mod tests {
                 _ => bad.target.as_mut().unwrap().execution_id = None,
             }
             let expected = if field == 5 {
-                AgentCtlHostErrorCode::VersionMismatch
+                SessionControlErrorCode::VersionMismatch
             } else {
-                AgentCtlHostErrorCode::Unauthorized
+                SessionControlErrorCode::Unauthorized
             };
             assert_eq!(
                 admit_supervisor_request(&identity, "execution", &bad)
@@ -3321,12 +3286,12 @@ mod tests {
             );
         }
         let response = Response {
-            version: AGENTCTL_HOST_VERSION,
+            version: SESSION_CONTROL_VERSION,
             request_id: request.request_id.clone(),
             result: Ok(HostSupervisorResult {
                 owner: identity.owner.clone(),
                 target: request.target.clone().unwrap(),
-                state: HostSupervisorState::Running,
+                state: RuntimeState::Running,
                 endpoint: None,
             }),
         };
@@ -3358,16 +3323,16 @@ mod tests {
             .env
             .insert("PATH".into(), "/custom/guest/bin".into());
         identity.spec.memory_bytes += MIB - 1;
-        let run = make_run_spec(&identity).unwrap();
-        let pvisor_core::RunInvocation::Process(process) = run.invocation;
+        let run = make_session_spec(&identity).unwrap();
+        let pvisor_core::Invocation::Process(process) = run.invocation;
         assert_eq!(process.program, "/bin/work");
         assert_eq!(process.args, ["a b;$HOME"]);
         assert!(!process.inherit_env);
         assert_eq!(process.env["PATH"], "/custom/guest/bin");
         assert_eq!(run.runtime.resource_limits.memory_bytes, Some(64 * MIB));
         identity.spec.entrypoint.clear();
-        let pvisor_core::RunInvocation::Process(process) =
-            make_run_spec(&identity).unwrap().invocation;
+        let pvisor_core::Invocation::Process(process) =
+            make_session_spec(&identity).unwrap().invocation;
         assert_eq!(process.program, "/guest/default");
         assert!(process.args.is_empty());
     }
@@ -3516,9 +3481,9 @@ mod tests {
         let (identity, directory) = identity_fixture(temp.path());
         publish_new(
             &directory.join("run.json"),
-            &RunRecord {
+            &ExecutionRecord {
                 generation: identity.generation.clone(),
-                run_id: "run-old".into(),
+                session_id: "run-old".into(),
                 execution_id: "execution-old".into(),
             },
         )
@@ -3848,12 +3813,12 @@ mod tests {
         let received: Request = receive_frame(&mut server).await.unwrap();
         assert!(admit_supervisor_request(&identity, "execution", &received).is_ok());
         let reply = Response {
-            version: AGENTCTL_HOST_VERSION,
+            version: SESSION_CONTROL_VERSION,
             request_id: received.request_id.clone(),
             result: Ok(HostSupervisorResult {
                 owner: identity.owner.clone(),
                 target: received.target.clone().unwrap(),
-                state: HostSupervisorState::Running,
+                state: RuntimeState::Running,
                 endpoint: None,
             }),
         };
@@ -3861,7 +3826,7 @@ mod tests {
         let response = client.await.unwrap();
         assert_eq!(
             validate_reply(&identity, &request, response).unwrap().state,
-            Some(RuntimeState::Running)
+            RuntimeState::Running
         );
     }
 
@@ -3870,7 +3835,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (identity, _) = identity_fixture(temp.path());
         let mut request = supervisor_request(&identity, "execution", Operation::Inspect);
-        request.version = AGENTCTL_HOST_VERSION + 1;
+        request.version = SESSION_CONTROL_VERSION + 1;
         let (mut sender, mut receiver) = UnixStream::pair().unwrap();
         sender
             .write_all(&encode_host_frame(&request).unwrap())
@@ -3882,7 +3847,7 @@ mod tests {
             admit_supervisor_request(&identity, "execution", &received)
                 .unwrap_err()
                 .code,
-            AgentCtlHostErrorCode::VersionMismatch
+            SessionControlErrorCode::VersionMismatch
         );
     }
 

@@ -8,12 +8,12 @@ use crate::provider::ProviderKind;
 use crate::session::storage::CaptureRoute;
 
 use super::call::Call;
-use super::ids::{RunId, StoryId};
+use super::ids::{RootSessionId, StoryId};
 
 /// Routing + identity for one story (one agent narrative line).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoryContext {
-    pub run_id: Option<RunId>,
+    pub root_session_id: Option<RootSessionId>,
     pub story_id: StoryId,
     pub route: CaptureRoute,
     pub agent_id: String,
@@ -22,9 +22,9 @@ pub struct StoryContext {
 impl StoryContext {
     pub fn from_route(route: CaptureRoute, agent_id: impl Into<String>) -> Self {
         let story_id = StoryId::from_seq_key(route.seq_key());
-        let run_id = route.root_session.clone().map(RunId);
+        let root_session_id = route.root_session.clone().map(RootSessionId);
         Self {
-            run_id,
+            root_session_id,
             story_id,
             route,
             agent_id: agent_id.into(),
@@ -114,8 +114,8 @@ impl CallContext {
         self.story.story_id()
     }
 
-    pub fn run_id(&self) -> Option<&RunId> {
-        self.story.run_id.as_ref()
+    pub fn root_session_id(&self) -> Option<&RootSessionId> {
+        self.story.root_session_id.as_ref()
     }
 
     pub fn route(&self) -> &CaptureRoute {

@@ -129,7 +129,7 @@ type SupplierReceiver =
     Arc<tokio::sync::Mutex<Option<mpsc::Receiver<Result<Bytes, std::io::Error>>>>>;
 
 struct Fixture {
-    captured: Arc<std::sync::Mutex<Vec<pvisor_core::event::Event>>>,
+    captured: Arc<std::sync::Mutex<Vec<pvisor_core::trace::TraceEntry>>>,
     capture_changed: Arc<Notify>,
     proxy: Option<InProcessCapture>,
     upstream: tokio::task::JoinHandle<()>,
@@ -146,13 +146,13 @@ struct CaptureGate {
     failed: Notify,
     fail_after_release: bool,
     held: std::sync::atomic::AtomicBool,
-    committed: std::sync::Mutex<Option<pvisor_core::event::Event>>,
+    committed: std::sync::Mutex<Option<pvisor_core::trace::TraceEntry>>,
     released: std::sync::Mutex<bool>,
     wake: std::sync::Condvar,
 }
 
 impl CaptureGate {
-    fn observe(&self, event: &pvisor_core::event::Event) -> anyhow::Result<()> {
+    fn observe(&self, event: &pvisor_core::trace::TraceEntry) -> anyhow::Result<()> {
         if event.name() == "llm.request" && !self.held.swap(true, Ordering::SeqCst) {
             *self.committed.lock().unwrap() = Some(event.clone());
             self.entered.notify_one();
@@ -370,11 +370,11 @@ impl Fixture {
 
 #[tokio::test]
 async fn post_commit_observer_failure_preserves_http_capture_and_later_calls() {
+    use pvisor_core::trace::TraceFile;
     use pvisor_gateway::dead_letter::{
         read_dead_letter_entries, read_trajectory_dead_letter_entries, trajectory_dead_letter_path,
     };
     use pvisor_gateway::record::CaptureRecord;
-    use pvisor_journal::api::{Journal, JournalStore};
 
     for diagnostic_writable in [true, false] {
         let gate = Arc::new(CaptureGate {
@@ -453,7 +453,7 @@ async fn post_commit_observer_failure_preserves_http_capture_and_later_calls() {
         assert_eq!(fixture.admission.resumes.load(Ordering::SeqCst), 2);
         assert_eq!(fixture.admission.cancellations.load(Ordering::SeqCst), 0);
         let records =
-            Journal::read(&fixture._storage.path().join(".capture/events.trace.jsonl")).unwrap();
+            TraceFile::read(&fixture._storage.path().join(".capture/events.trace.jsonl")).unwrap();
         assert_eq!(
             records
                 .iter()
@@ -519,7 +519,7 @@ async fn post_commit_observer_failure_preserves_http_capture_and_later_calls() {
 
 #[tokio::test]
 async fn http_disconnect_preserves_accepted_capture_behind_observer_gate() {
-    use pvisor_journal::api::{Journal, JournalStore};
+    use pvisor_core::trace::TraceFile;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let gate = Arc::new(CaptureGate::default());
@@ -640,7 +640,7 @@ async fn http_disconnect_preserves_accepted_capture_behind_observer_gate() {
     assert_eq!(fixture.admission.entries.load(Ordering::SeqCst), 2);
     assert_eq!(fixture.admission.resumes.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.admission.cancellations.load(Ordering::SeqCst), 1);
-    let records = Journal::read(&journal_path).unwrap();
+    let records = TraceFile::read(&journal_path).unwrap();
     assert_eq!(
         records
             .iter()
@@ -1674,13 +1674,11 @@ async fn unauthorized_calls_never_reserve_or_reach_supplier() {
         fn authorize(
             &self,
             request: pvisor_core::ControlRequest<'_>,
-        ) -> pvisor_core::ControlTransition {
+        ) -> pvisor_core::ControlDecision {
             match request {
-                pvisor_core::ControlRequest::Model { .. } => {
-                    pvisor_core::ControlTransition::denied(
-                        pvisor_core::ControlReason::ModelNotAllowed,
-                    )
-                }
+                pvisor_core::ControlRequest::Model { .. } => pvisor_core::ControlDecision::denied(
+                    pvisor_core::ControlReason::ModelNotAllowed,
+                ),
                 request => pvisor_core::PolicyControlController.authorize(request),
             }
         }

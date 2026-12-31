@@ -24,7 +24,7 @@
 
 ## Run
 
-事件写入、草稿不入日志、Story 投影恢复和 Journal 行为由
+轨迹写入、流式终态、按需对话重建和请求关联恢复由
 `src/engine/tests/` 覆盖；公开的投影过滤规则由
 `src/projection/policy.rs` 的测试覆盖。
 

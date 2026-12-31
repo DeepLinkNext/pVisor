@@ -13,7 +13,7 @@ use pvisor::host_transport::{
     read_host_frame_sync as read_frame, write_host_frame_sync as write_frame,
 };
 use pvisor::session_service::ServiceContext;
-use pvisor_core::host_protocol::{AGENTCTL_HOST_VERSION, AgentCtlTarget};
+use pvisor_core::host_protocol::{SESSION_CONTROL_VERSION, SessionTarget};
 use std::{
     io::{IsTerminal, Write},
     os::{
@@ -98,7 +98,7 @@ impl Drop for FrontOwner {
 fn launch(
     signal: &AtomicI32,
     command: SessionCommand,
-    target: Option<AgentCtlTarget>,
+    target: Option<SessionTarget>,
 ) -> anyhow::Result<i32> {
     // A noninteractive @host command needs neither a controlling terminal
     // nor its foreground group. Keep redirected files and pipelines intact.
@@ -131,7 +131,7 @@ fn launch(
     drop(owner_channel);
     let request_id = uuid::Uuid::new_v4().to_string();
     let request = Request {
-        version: AGENTCTL_HOST_VERSION,
+        version: SESSION_CONTROL_VERSION,
         request_id: request_id.clone(),
         target,
         command: ContextData {
@@ -352,7 +352,8 @@ impl Frontend {
         if let SessionCommand::Run(args) = &command {
             args.check_result_file()?;
         }
-        let target = command.pin_target()?;
+        let record = command.pin_target()?;
+        let target = record.as_ref().map(SessionTarget::from);
         if let Some(code) = self.interruption() {
             return Ok(code);
         }
@@ -362,7 +363,6 @@ impl Frontend {
             check_cancelled: Some(&check),
             ..Default::default()
         };
-        let record = command.selected_record(&std::env::current_dir()?)?;
         if let Some(record) = &record {
             context.check(record)?;
         }
@@ -415,7 +415,7 @@ impl Frontend {
                 let record = record.as_ref().context("missing discard target")?;
                 if let Some((expected, name)) = &args.release {
                     ensure!(
-                        record.run_id == *expected,
+                        record.session_id == *expected,
                         "container changed before review"
                     );
                     println!(

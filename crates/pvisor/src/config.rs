@@ -1,6 +1,6 @@
-//! Canonical pVisor Run configuration.
+//! Canonical pVisor Session configuration.
 //!
-//! TOML and the `pvisor spawn` command line both resolve into [`RunConfig`].
+//! TOML and the `pvisor spawn` command line both resolve into [`SessionConfig`].
 //! Runtime drivers only consume the resolved value and do not read config
 //! files themselves.
 
@@ -18,8 +18,9 @@ use crate::runtime::OverlayHint;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct RunConfig {
-    pub run: RunSettings,
+pub struct SessionConfig {
+    #[serde(rename = "run")]
+    pub task: TaskSettings,
     pub container: ContainerSettings,
     pub vm: VmSettings,
     /// Process filesystem access policy. This is independent from OverlayFS
@@ -28,15 +29,12 @@ pub struct RunConfig {
     /// Transactional OverlayFS configuration. Absence means no staged OverlayFS view.
     pub overlayfs: Option<OverlayFsSettings>,
     pub overlaynet: OverlayNetSettings,
-    #[serde(deserialize_with = "deserialize_gateway")]
     pub gateway: GatewaySettings,
-    /// Durable Trace Event journal recording.
-    pub record: RecordSettings,
     /// Session, workspace and user policy layers; resolved once per Execution.
     pub policies: pvisor_core::SessionPolicies,
 }
 
-impl RunConfig {
+impl SessionConfig {
     pub fn load_policy_defaults(
         &mut self,
         workspace: &Path,
@@ -138,18 +136,18 @@ impl RunConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct RunSettings {
+pub struct TaskSettings {
     /// Requested shared execution profile. CLI `--safe` selects `Safe`.
     /// Effective controls still depend on the selected executor and capability plan.
-    pub profile: pvisor_core::RunProfile,
+    pub profile: pvisor_core::ExecutionProfile,
     /// Internally resolved project association; not a user-facing configuration parameter.
     #[serde(skip)]
     pub workspace: Option<PathBuf>,
     pub agent: String,
-    pub executor: RunExecutorKind,
+    pub executor: TaskExecutorKind,
     pub timeout_ms: Option<u64>,
-    pub stdio: RunStdio,
-    pub policy: RunPolicy,
+    pub stdio: TaskStdio,
+    pub policy: TaskPolicy,
     /// Inherit the complete supervisor environment. Fresh CLI launches override
     /// this to false and project only baseline plus explicitly passed keys.
     pub inherit_env: bool,
@@ -161,16 +159,16 @@ pub struct RunSettings {
     pub command: Vec<String>,
 }
 
-impl Default for RunSettings {
+impl Default for TaskSettings {
     fn default() -> Self {
         Self {
-            profile: pvisor_core::RunProfile::Default,
+            profile: pvisor_core::ExecutionProfile::Default,
             workspace: None,
             agent: "agent".into(),
-            executor: RunExecutorKind::Host,
+            executor: TaskExecutorKind::Host,
             timeout_ms: None,
-            stdio: RunStdio::Inherit,
-            policy: RunPolicy::Observe,
+            stdio: TaskStdio::Inherit,
+            policy: TaskPolicy::Observe,
             inherit_env: true,
             pass_env: Vec::new(),
             filesystem: Vec::new(),
@@ -182,7 +180,7 @@ impl Default for RunSettings {
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub enum RunExecutorKind {
+pub enum TaskExecutorKind {
     #[default]
     Host,
     Container,
@@ -204,14 +202,14 @@ pub struct ContainerSettings {
     pub platform: Option<ContainerPlatform>,
     /// Container network namespace mode.
     pub network: ContainerNetwork,
-    /// Container-native working directory used when the Run has no mounted cwd.
+    /// Container-native working directory used when the task has no mounted cwd.
     pub workdir: Option<PathBuf>,
     /// Optional container user (`uid`, `uid:gid`, or a named user).
     pub user: Option<String>,
     /// Mount the image root filesystem read-only.
     pub read_only_rootfs: bool,
     /// Additional explicit bind mounts. The runtime also mounts the resolved
-    /// host Run cwd (including the staged view) and capture configuration when present.
+    /// host task cwd (including the staged view) and capture configuration when present.
     pub mounts: Vec<ContainerMount>,
 }
 
@@ -429,7 +427,7 @@ pub struct ContainerMount {
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub enum RunStdio {
+pub enum TaskStdio {
     #[default]
     Inherit,
     Capture,
@@ -437,7 +435,7 @@ pub enum RunStdio {
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
-pub enum RunPolicy {
+pub enum TaskPolicy {
     #[default]
     Observe,
     Enforce,
@@ -489,7 +487,7 @@ pub struct OverlayFsSettings {
     /// Read-only host layers, listed bottom-to-top as supplied on the CLI.
     #[serde(skip)]
     pub compose: Vec<PathBuf>,
-    /// Durable writable stage root. Defaults to the generated per-Run storage directory.
+    /// Durable writable stage root. Defaults to the generated per-Session storage directory.
     pub stage: Option<PathBuf>,
     /// Completion limit on the total logical size of staged regular-file paths.
     /// This is not a runtime disk quota. Session metadata and logs are excluded.
@@ -689,22 +687,6 @@ pub struct GatewaySettings {
     pub routes: Vec<ModelRoute>,
 }
 
-// Old Session configs serialized unused client options as null. Never accept
-// active settings that would silently lose their routing contract.
-fn deserialize_gateway<'de, D: serde::Deserializer<'de>>(
-    input: D,
-) -> Result<GatewaySettings, D::Error> {
-    let mut value = serde_json::Value::deserialize(input)?;
-    if let Some(fields) = value.as_object_mut() {
-        for key in ["profile", "zcode_builtin_config"] {
-            if fields.get(key).is_some_and(serde_json::Value::is_null) {
-                fields.remove(key);
-            }
-        }
-    }
-    serde_json::from_value(value).map_err(serde::de::Error::custom)
-}
-
 impl Default for GatewaySettings {
     fn default() -> Self {
         Self {
@@ -724,13 +706,6 @@ pub enum GatewayMode {
     #[default]
     Off,
     Capture,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RecordSettings {
-    /// Local directory or file for Trace Event journal.
-    pub destination: Option<PathBuf>,
 }
 
 /// Resolved configuration for the internal OverlayNet + optional Gateway sink.
@@ -985,8 +960,8 @@ impl PVisorConfig {
     /// `storage`. Invalid proxy settings or unavailable capture support return an
     /// error before any driver starts. This does not open storage, bind sockets,
     /// select an executor or start a Session.
-    pub fn from_run_config(
-        config: &RunConfig,
+    pub fn from_session_config(
+        config: &SessionConfig,
         storage: &Path,
         mut overlay: OverlayHint,
     ) -> anyhow::Result<Self> {
@@ -1019,7 +994,7 @@ impl PVisorConfig {
             let proxy = ProxyConfig {
                 listen: settings.listen.clone(),
                 admin_listen: config.gateway.admin_listen.clone(),
-                agent_id: config.run.agent.clone(),
+                agent_id: config.task.agent.clone(),
                 session_header: config.gateway.session_header.clone(),
                 capture_level: config.gateway.level,
                 debug: config.gateway.debug,
@@ -1049,22 +1024,6 @@ impl PVisorConfig {
             gateway,
         })
     }
-
-    #[cfg(feature = "gateway")]
-    pub fn with_gateway(mut self, gateway: GatewayDriverConfig) -> Self {
-        self.gateway = Some(gateway);
-        self
-    }
-
-    pub fn with_overlay(mut self, overlay: OverlayHint) -> Self {
-        self.overlay = overlay;
-        self
-    }
-
-    pub fn with_network(mut self, network: NetworkDriverConfig) -> Self {
-        self.network = network;
-        self
-    }
 }
 
 #[cfg(test)]
@@ -1072,19 +1031,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn removed_gateway_options_accept_only_unused_legacy_fields() {
-        let legacy =
-            serde_json::json!({"gateway": {"profile": null, "zcode_builtin_config": null}});
-        let config: RunConfig = serde_json::from_value(legacy).unwrap();
-        let wire = serde_json::to_value(config).unwrap();
-        assert!(wire["gateway"].get("profile").is_none());
-        assert!(wire["gateway"].get("zcode_builtin_config").is_none());
+    fn removed_gateway_options_are_rejected_even_when_null() {
+        for key in ["profile", "zcode_builtin_config"] {
+            let config = serde_json::json!({"gateway": {key: null}});
+            assert!(serde_json::from_value::<SessionConfig>(config).is_err());
+        }
         for setting in [
             "profile = 'zcode-bigmodel'",
             "zcode_builtin_config = '/tmp/catalog'",
         ] {
             let source = format!("[gateway]\nmode = 'capture'\n{setting}");
-            assert!(toml::from_str::<RunConfig>(&source).is_err());
+            assert!(toml::from_str::<SessionConfig>(&source).is_err());
         }
     }
 
@@ -1109,7 +1066,7 @@ mod tests {
                 .get("prepared_workspace")
                 .is_none()
         );
-        let config: RunConfig = toml::from_str(&format!(
+        let config: SessionConfig = toml::from_str(&format!(
             "[vm.prepared_rootfs]\nstore='/private/rootfs-store'\nbase={{id='{}'}}\n[overlayfs.prepared_workspace]\nstore='/private/workspace-store'\nbase={{id='{}'}}\n", "b".repeat(64), "a".repeat(64)
         )).unwrap();
         assert_eq!(
@@ -1121,7 +1078,7 @@ mod tests {
                 .as_ref(),
             Some(&selector)
         );
-        let decoded: RunConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        let decoded: SessionConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(
             serde_json::to_value(decoded).unwrap(),
             serde_json::to_value(config).unwrap()
@@ -1135,8 +1092,8 @@ mod tests {
     }
 
     #[test]
-    fn run_config_toml_roundtrip() {
-        let config: RunConfig = toml::from_str(
+    fn session_config_toml_roundtrip() {
+        let config: SessionConfig = toml::from_str(
             r#"
 filesystem = "sandbox"
 
@@ -1173,9 +1130,6 @@ bytes_per_second = 1250000
 [gateway]
 mode = "capture"
 
-[record]
-destination = "/tmp/events"
-
 [[gateway.routes]]
 name = "openai"
 upstream = "https://api.openai.com/v1"
@@ -1187,7 +1141,7 @@ upstream = "https://api.openai.com/v1"
             config.overlayfs.as_ref().unwrap().mount[0].source,
             PathBuf::from("/tmp/lower")
         );
-        assert_eq!(config.run.executor, RunExecutorKind::Container);
+        assert_eq!(config.task.executor, TaskExecutorKind::Container);
         assert_eq!(config.container.runtime, Path::new("podman"));
         assert_eq!(config.container.image, "example/agent:latest");
         assert_eq!(config.container.network, ContainerNetwork::None);
@@ -1197,16 +1151,12 @@ upstream = "https://api.openai.com/v1"
         assert_eq!(config.overlaynet.deny.len(), 1);
         assert_eq!(config.overlaynet.limits[0].bytes_per_second, 1_250_000);
         assert_eq!(config.gateway.routes.len(), 1);
-        assert_eq!(
-            config.record.destination.as_deref(),
-            Some(Path::new("/tmp/events"))
-        );
-        assert_eq!(config.run.command, ["codex"]);
+        assert_eq!(config.task.command, ["codex"]);
     }
 
     #[test]
     fn vm_config_toml_roundtrip() {
-        let config: RunConfig = toml::from_str(
+        let config: SessionConfig = toml::from_str(
             r#"
 [run]
 executor = "vm"
@@ -1222,7 +1172,7 @@ cpus = 4
 "#,
         )
         .unwrap();
-        assert_eq!(config.run.executor, RunExecutorKind::Vm);
+        assert_eq!(config.task.executor, TaskExecutorKind::Vm);
         assert_eq!(config.vm.rootfs.as_deref(), Some(Path::new("/opt/rootfs")));
         assert_eq!(
             config.vm.ram_backing.as_deref(),
@@ -1236,20 +1186,20 @@ cpus = 4
         assert!(config.vm.ram_compression);
         assert_eq!(config.vm.cpus, 4);
         let encoded = toml::to_string_pretty(&config).unwrap();
-        let decoded: RunConfig = toml::from_str(&encoded).unwrap();
+        let decoded: SessionConfig = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.vm, config.vm);
     }
 
     #[test]
     fn vm_memory_settings_parse_defaults_explicit_bools_and_paths() {
-        let omitted: RunConfig = toml::from_str("[vm]\n").unwrap();
+        let omitted: SessionConfig = toml::from_str("[vm]\n").unwrap();
         assert!(!omitted.vm.ram_compression);
         assert!(!omitted.vm.cold_ram_compression);
         assert!(!omitted.vm.ram_dedup);
         assert!(omitted.vm.node_socket.is_none());
         assert!(omitted.vm.snapshot_filesystem_pool.is_none());
         for enabled in [false, true] {
-            let config: RunConfig = toml::from_str(&format!(
+            let config: SessionConfig = toml::from_str(&format!(
                 "[vm]\nram_compression = {enabled}\ncold_ram_compression = {enabled}\nram_dedup = {enabled}\nnode_socket = 'relative/node.sock'\nsnapshot_filesystem_pool = '/tmp/snapshot pool'\n"
             ))
             .unwrap();
@@ -1265,35 +1215,36 @@ cpus = 4
                 config.vm.snapshot_filesystem_pool.as_deref(),
                 Some(Path::new("/tmp/snapshot pool"))
             );
-            let decoded: RunConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+            let decoded: SessionConfig =
+                toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
             assert_eq!(decoded.vm, config.vm);
         }
     }
 
     #[test]
     fn control_socket_defaults_to_auto_and_roundtrips() {
-        let default: RunConfig = toml::from_str("").unwrap();
+        let default: SessionConfig = toml::from_str("").unwrap();
         assert_eq!(default.vm.control_socket, None);
-        let config: RunConfig =
+        let config: SessionConfig =
             toml::from_str("[vm]\ncontrol_socket = '/private/control.sock'\n").unwrap();
         assert_eq!(
             config.vm.control_socket,
             Some(PathBuf::from("/private/control.sock"))
         );
-        let decoded: RunConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        let decoded: SessionConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(decoded.vm, config.vm);
     }
 
     #[test]
     fn cold_ram_compression_defaults_off_and_roundtrips() {
         assert!(!VmSettings::default().cold_ram_compression);
-        let legacy: RunConfig = toml::from_str("[vm]\ncpus = 1\n").unwrap();
+        let legacy: SessionConfig = toml::from_str("[vm]\ncpus = 1\n").unwrap();
         assert!(!legacy.vm.cold_ram_compression);
-        let config: RunConfig = toml::from_str("[vm]\ncold_ram_compression = true\n").unwrap();
+        let config: SessionConfig = toml::from_str("[vm]\ncold_ram_compression = true\n").unwrap();
         assert!(config.vm.cold_ram_compression);
         assert!(!config.vm.ram_compression);
         assert!(config.vm.memory_pool.is_none());
-        let decoded: RunConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        let decoded: SessionConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(decoded.vm, config.vm);
     }
 
@@ -1367,11 +1318,11 @@ cpus = 4
     #[test]
     fn ram_dedup_defaults_off_and_roundtrips() {
         assert!(!VmSettings::default().ram_dedup);
-        let legacy: RunConfig = toml::from_str("[vm]\ncpus = 1\n").unwrap();
+        let legacy: SessionConfig = toml::from_str("[vm]\ncpus = 1\n").unwrap();
         assert!(!legacy.vm.ram_dedup);
-        let config: RunConfig = toml::from_str("[vm]\nram_dedup = true\n").unwrap();
+        let config: SessionConfig = toml::from_str("[vm]\nram_dedup = true\n").unwrap();
         assert!(config.vm.ram_dedup);
-        let decoded: RunConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        let decoded: SessionConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(decoded.vm, config.vm);
     }
 
@@ -1402,18 +1353,18 @@ cpus = 4
 
     #[test]
     fn overlaynet_defaults_to_auto_for_executor_specific_selection() {
-        let config = RunConfig::default();
+        let config = SessionConfig::default();
         assert_eq!(config.overlaynet.mode, OverlayNetMode::Auto);
         assert_eq!(PVisorConfig::default().network.mode, OverlayNetMode::Auto);
     }
 
     #[test]
     fn configuration_requires_canonical_vm_names() {
-        assert!(toml::from_str::<RunConfig>("[run]\nexecutor = \"kvm\"\n").is_err());
-        assert!(toml::from_str::<RunConfig>("[kvm]\nrootfs = \"/opt/rootfs\"\n").is_err());
-        let config: RunConfig =
+        assert!(toml::from_str::<SessionConfig>("[run]\nexecutor = \"kvm\"\n").is_err());
+        assert!(toml::from_str::<SessionConfig>("[kvm]\nrootfs = \"/opt/rootfs\"\n").is_err());
+        let config: SessionConfig =
             toml::from_str("[run]\nexecutor = \"vm\"\n[vm]\nrootfs = \"/opt/rootfs\"\n").unwrap();
-        assert_eq!(config.run.executor, RunExecutorKind::Vm);
+        assert_eq!(config.task.executor, TaskExecutorKind::Vm);
         assert_eq!(config.vm.rootfs.as_deref(), Some(Path::new("/opt/rootfs")));
     }
 }
@@ -1438,7 +1389,7 @@ mod session_policy_tests {
             "[filesystem]\nallow = ['secrets/workspace']\n",
         )
         .unwrap();
-        let mut config = RunConfig::default();
+        let mut config = SessionConfig::default();
         config.policies.session.filesystem = Some(
             pvisor_core::FileAccessPolicy::new_with_allow(
                 vec![],
@@ -1470,7 +1421,7 @@ mod session_policy_tests {
         )
         .unwrap();
         assert!(
-            RunConfig::default()
+            SessionConfig::default()
                 .load_policy_defaults(&workspace, Some(&user))
                 .is_err()
         );
@@ -1485,7 +1436,7 @@ mod session_policy_tests {
         let path = directory.join("policy.toml");
         let source = root.path().join("external.toml");
         std::fs::write(&source, "[network]\nallow = [{ host = 'api.example' }]\n").unwrap();
-        let load = || RunConfig::default().load_policy_defaults(&workspace, None);
+        let load = || SessionConfig::default().load_policy_defaults(&workspace, None);
         symlink(&source, &path).unwrap();
         assert!(load().is_err());
         std::fs::remove_file(&path).unwrap();
@@ -1516,7 +1467,7 @@ mod peer_config_tests {
 
     #[test]
     fn explicit_peer_settings_roundtrip_and_validate() {
-        let config: RunConfig = toml::from_str(
+        let config: SessionConfig = toml::from_str(
             r#"
 [run]
 executor = "vm"
@@ -1528,7 +1479,7 @@ address = "192.0.2.11"
         .unwrap();
         let peer = config.overlaynet.peers.as_ref().unwrap();
         peer.validate().unwrap();
-        let restored: RunConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        let restored: SessionConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
         assert_eq!(restored.overlaynet.peers.unwrap().address, peer.address);
         for network in [
             "",
@@ -1561,6 +1512,6 @@ address = "192.0.2.11"
                 .is_err()
             );
         }
-        assert!(RunConfig::default().overlaynet.peers.is_none());
+        assert!(SessionConfig::default().overlaynet.peers.is_none());
     }
 }

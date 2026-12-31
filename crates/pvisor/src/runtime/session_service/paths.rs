@@ -5,6 +5,30 @@ pub(super) fn paths_overlap(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
+/// Prefer Run home unless it would overlap one of the selected lower layers.
+/// Resolves no leases or files. The ID must be a single ordinary path component.
+pub fn default_storage(lower_dirs: &[PathBuf], session_id: &str) -> anyhow::Result<PathBuf> {
+    anyhow::ensure!(
+        Path::new(session_id).file_name() == Some(session_id.as_ref()),
+        "invalid child Run ID"
+    );
+    let home = crate::default_session_home();
+    let preferred = if home.is_absolute() {
+        home
+    } else {
+        std::env::current_dir()?.join(home)
+    }
+    .join(session_id);
+    if lower_dirs
+        .iter()
+        .any(|layer| paths_overlap(layer, &preferred))
+    {
+        Ok(std::env::temp_dir().join("pvisor-runs").join(session_id))
+    } else {
+        Ok(preferred)
+    }
+}
+
 /// Resolve existing symlink ancestors before validating a new branch path,
 /// without creating directories inside the source Session on rejected requests.
 pub fn fork_stage_candidate(path: &Path) -> anyhow::Result<PathBuf> {

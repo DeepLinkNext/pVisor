@@ -1,5 +1,5 @@
 use pvisor_core::{
-    ControlController, ControlReason, ControlRequest, ControlTransition, NetworkAccessRequest,
+    ControlController, ControlDecision, ControlReason, ControlRequest, NetworkAccessRequest,
     NetworkAccessRule, NetworkCapability, NetworkConfig, NetworkDefaultAction, NetworkPolicy,
     NetworkTransport,
     network::{DenyReason, ResolvedAddressPolicy},
@@ -7,12 +7,12 @@ use pvisor_core::{
 use std::{net::IpAddr, sync::Mutex};
 
 struct RecordingController {
-    decision: ControlTransition,
+    decision: ControlDecision,
     addresses: Mutex<Vec<Option<IpAddr>>>,
 }
 
 impl ControlController for RecordingController {
-    fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+    fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
         let ControlRequest::Network { request, .. } = request else {
             panic!("expected network authorization");
         };
@@ -20,7 +20,7 @@ impl ControlController for RecordingController {
         assert_eq!(request.port, Some(443));
         assert_eq!(request.transport, NetworkTransport::TcpTunnel);
         self.addresses.lock().unwrap().push(request.resolved_ip);
-        self.decision.clone()
+        self.decision
     }
 }
 
@@ -53,25 +53,37 @@ fn resolved_controller_failures_do_not_leak_into_later_requests() {
     let blocked_alias: IpAddr = "198.18.0.2".parse().unwrap();
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     let legal = NetworkAccessRequest {
-        run_id: None,
+        session_id: None,
         execution_id: None,
         host: "service.example".into(),
         port: Some(443),
         transport: NetworkTransport::TcpTunnel,
         resolved_ip: Some(public),
     };
-    let allow = ControlTransition::allowed(ControlReason::NetworkAllowList);
-    let deny = ControlTransition::denied(ControlReason::NetworkDenied);
+    let allow = ControlDecision::allowed(ControlReason::NetworkAllowList);
+    let deny = ControlDecision::denied(ControlReason::NetworkDenied);
     let decisions = [
-        (allow.clone(), Ok(())),
-        (deny.clone(), Err(DenyReason::NoNetwork)),
-        (allow.applied().unwrap(), Err(DenyReason::InvalidController)),
-        (allow.failed().unwrap(), Err(DenyReason::InvalidController)),
-        (deny.applied().unwrap(), Err(DenyReason::InvalidController)),
-        (deny.failed().unwrap(), Err(DenyReason::InvalidController)),
+        (allow, Ok(())),
+        (deny, Err(DenyReason::NoNetwork)),
+        (
+            ControlDecision::allowed(deny.reason),
+            Err(DenyReason::InvalidController),
+        ),
+        (
+            ControlDecision::denied(allow.reason),
+            Err(DenyReason::InvalidController),
+        ),
+        (
+            ControlDecision::allowed(ControlReason::ModelAllowed),
+            Err(DenyReason::InvalidController),
+        ),
+        (
+            ControlDecision::denied(ControlReason::ModelNotAllowed),
+            Err(DenyReason::InvalidController),
+        ),
     ];
     let mut controller = RecordingController {
-        decision: allow.clone(),
+        decision: allow,
         addresses: Mutex::new(vec![]),
     };
     for resolution in [
@@ -80,7 +92,7 @@ fn resolved_controller_failures_do_not_leak_into_later_requests() {
     ] {
         for address in [public, alias, blocked_alias, loopback] {
             for (decision, controller_result) in &decisions {
-                controller.decision = decision.clone();
+                controller.decision = *decision;
                 let mut input = legal.clone();
                 input.resolved_ip = Some(address);
                 // A small independent oracle: explicit deny wins; only the
@@ -112,7 +124,7 @@ fn resolved_controller_failures_do_not_leak_into_later_requests() {
                 // Reuse the exact policy/controller and logical destination.
                 // An error must not poison the next request, and a previous
                 // allow must not bypass the next concrete-address check.
-                controller.decision = allow.clone();
+                controller.decision = allow;
                 assert_eq!(policy.authorize(&controller, &legal), Ok(()), "{context}");
                 assert_eq!(
                     std::mem::take(controller.addresses.get_mut().unwrap()),

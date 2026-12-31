@@ -167,8 +167,9 @@ Session. Portable terminal-service fixtures do not replace real DSH UI acceptanc
 `backend.mjs` translates to native commands and owns adapter identity and process
 supervision. `tools.mjs` is the shared model-facing schema. Host adapters own
 only host registration and approvals. `runtime.mjs` selects an operator-specified
-absolute CLI path or `pvisor` from the host PATH and probes required CLI
-capabilities before use. It ignores empty and relative PATH entries and never
+absolute CLI path or `pvisor` from the host PATH and validates schema 1
+`--session-contract` before use. Do not probe help text or retry with `spawn`.
+It ignores empty and relative PATH entries and never
 downloads or installs software. Homebrew/venv symlinks are supported. Invalid
 overrides and incompatible selected runtimes never fall back. The npm package
 must not provide a `pvisor` launcher or native runtime dependencies.
@@ -219,13 +220,10 @@ Do not clean or retry uncertain artifacts, consume source candidates or silently
 broaden policy for unsupported backends. Native manifests are returned as-is.
 
 `presentation.mjs` formats native apply plans; it never invents changes or test
-results. If `apply --help` advertises `--json-diff`, require the bounded `diff`
-string in the ready JSON preview. Never retry a failed combined preview.
-Only when that flag is absent, bracket the scoped text dry run with JSON
-previews and compare their plan identities before confirmation. Pass the JSON
-`plan` as `--reviewed` on any separate text dry run. On confirmed apply use
-`--approved` with the preview `approval_id` when supported; never downgrade.
-Legacy `--reviewed` binds the inventory, not the selection; retain the exact selector and paths
+results. Require `--json-diff` and `--approved` for selection previews and
+publication. Require a bounded `diff` string in the ready JSON preview.
+Never retry a failed preview. Submit the preview's selection-bound `approval_id`
+via `--approved` once; never substitute the inventory `plan`. Retain the exact selector and paths
 outside Agent control. This is not a reservation or atomic apply guarantee. Keep native
 JSON available to callers, bound display excerpts, fail closed on malformed or
 changed plans, and keep Agent explanation separate from verified facts. DSH

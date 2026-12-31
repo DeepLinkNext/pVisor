@@ -2,6 +2,10 @@
 #![cfg(unix)]
 
 #[cfg(target_os = "linux")]
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
+
+#[cfg(target_os = "linux")]
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -139,18 +143,28 @@ fn spawn_help_describes_static_policies_and_plain_stdio() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn session_help_does_not_advertise_a_retired_entry_point() {
+    let root = tempfile::tempdir().unwrap();
+    let text = help(root.path(), &["run", "--session", "--help"]);
+    assert!(text.contains("pvisor run --session"));
+    assert!(text.contains("--spec") && text.contains("--stage"));
+    assert!(!text.contains("Planned for retirement"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn run_and_spawn_help_match_their_pinned_baselines() {
     let root = tempfile::tempdir().unwrap();
     use sha2::{Digest, Sha256};
     for (command, digest) in [
         (
             "run",
-            "7bc2eca4d5ca6d95f76a52a1fce8d14a3d4fc281026474ebdd16eb129c87cccd",
+            "e79f5ad39bfa723a1f866c02d718e8e804d5df969fa0314765ae24a1584f013b",
         ),
         (
             "spawn",
-            // Includes explicit executor selection, listener defaults and the stage completion limit.
-            "024542e12aa75b8bc3b2073e6cf0ba10ce819a502c3edabd8c2a1819c1af3b4d",
+            // Per-file stage recording remains; the execution journal destination is gone.
+            "afd4d592594b7986b18f0c963a1adc930906ae8e15d08ed73e27b40a54f3282e",
         ),
     ] {
         let text = help(root.path(), &[command, "--help"]);
@@ -168,19 +182,24 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use pvisor::{RunBundle, RunRecord};
+    use pvisor::{ExecutionBundle, ExecutionRecord};
 
     // Minimal persisted fixture following runtime_export.rs; no owner or workload.
-    fn fixture(root: &Path, rootfs: bool) -> (RunRecord, std::path::PathBuf) {
-        fixture_with_outcome(root, rootfs, "completed", Some(0))
+    fn fixture(root: &Path, rootfs: bool) -> (ExecutionRecord, std::path::PathBuf) {
+        fixture_with_outcome(
+            root,
+            rootfs,
+            pvisor_core::ExecutionState::Completed,
+            Some(0),
+        )
     }
 
     fn fixture_with_outcome(
         root: &Path,
         rootfs: bool,
-        state: &str,
+        state: pvisor_core::ExecutionState,
         exit_code: Option<i32>,
-    ) -> (RunRecord, std::path::PathBuf) {
+    ) -> (ExecutionRecord, std::path::PathBuf) {
         let project = root.join("project");
         let stage = root.join("stage");
         fs::create_dir(&project).unwrap();
@@ -197,25 +216,20 @@ mod linux {
         fs::write(upper.join("unselected"), "dependency").unwrap();
         fs::write(project.join("old"), "keep").unwrap();
         fs::write(upper.join(".wh.old"), "").unwrap();
-        let record: RunRecord = serde_json::from_value(json!({
-            "schema_version":1,"run_id":"handoff-session","session_id":"handoff-session","execution_id":"handoff-execution",
-            "agent":"test","pid":0,"command":["/bin/true"],"state":state,
-            "started_at_unix_ms":10,"finished_at_unix_ms":20,"storage":stage,"workspace":project,"network":{},
-            "overlay":{"id":"handoff-session","generation":7,"target":if rootfs { Path::new("/") } else { &project },
-                "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-                "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"staged"}
-        })).unwrap();
-        record.write().unwrap();
-        let result = serde_json::from_value(json!({
-            "run_id":"handoff-session","execution_id":"handoff-execution","state":state,
-            "started_at_unix_ms":10,"finished_at_unix_ms":20,"exit_code":exit_code
-        }))
-        .unwrap();
-        let agentctl = serde_json::from_value(json!({"run_id":"handoff-session","execution_id":"handoff-execution","directive":{"kind":"continue"},"clients":[]})).unwrap();
-        RunBundle::capture(&record, &result, agentctl, false)
-            .unwrap()
-            .write(&stage)
-            .unwrap();
+        let mut record = execution_fixture::record(
+            &stage,
+            "handoff-session",
+            "handoff-execution",
+            Some(&project),
+        );
+        if rootfs {
+            record.overlay.as_mut().unwrap().target = "/".into();
+        }
+        let mut result = execution_fixture::result(&record);
+        result.state = state;
+        result.exit_code = exit_code;
+        let bundle = ExecutionBundle::capture(&record, &result, false).unwrap();
+        execution_fixture::publish(&record, Some(bundle));
         (record, upper)
     }
 
@@ -323,45 +337,18 @@ mod linux {
 
     #[test]
     fn task_outcomes_are_explicit_in_human_output_and_json_matches_manifest() {
+        use pvisor_core::ExecutionState::{Cancelled, Completed, Failed};
         for (state, exit_code, partial, human_state) in [
-            ("failed", Some(1), true, "Failed"),
-            ("cancelled", None, true, "Cancelled"),
-            ("completed", Some(7), true, "Completed"),
-            ("completed", Some(0), false, "Completed"),
+            (Failed, Some(1), true, "Failed"),
+            (Cancelled, None, true, "Cancelled"),
+            (Completed, Some(7), true, "Completed"),
+            (Completed, Some(0), false, "Completed"),
         ] {
             let root = tempfile::tempdir().unwrap();
-            let (mut record, _) = fixture_with_outcome(root.path(), false, state, exit_code);
+            let (record, _) = fixture_with_outcome(root.path(), false, state, exit_code);
             let stage = record.stage_dir();
-            record.schema_version = 3;
-            record.completion_protocol = Some(2);
-            record.write().unwrap();
-            let result = json!({
-                "run_id": "handoff-session", "execution_id": "handoff-execution", "state": state,
-                "started_at_unix_ms": 10, "finished_at_unix_ms": 20, "exit_code": exit_code
-            });
-            let run_result = serde_json::from_value(result.clone()).unwrap();
-            let agentctl = serde_json::from_value(json!({
-                "run_id": "handoff-session", "execution_id": "handoff-execution",
-                "directive": {"kind": "continue"}, "clients": []
-            }))
-            .unwrap();
-            RunBundle::capture(&record, &run_result, agentctl, false)
-                .unwrap()
-                .write(&stage)
-                .unwrap();
-            let bundle_bytes = fs::read(RunBundle::path(&stage)).unwrap();
-            fs::write(
-                stage.join("completion.json"),
-                serde_json::to_vec(&json!({
-                    "version": 2,
-                    "result": result,
-                    "bundle_blake3": blake3::hash(&bundle_bytes).to_hex().to_string()
-                }))
-                .unwrap(),
-            )
-            .unwrap();
 
-            RunRecord::read(&stage).unwrap();
+            ExecutionRecord::read(&stage).unwrap();
             for json_output in [false, true] {
                 let destination = if json_output { "json" } else { "human" };
                 let mut args = vec![
@@ -375,7 +362,10 @@ mod linux {
                     args.push("--json");
                 }
                 let output = cli(root.path(), &args);
-                assert!(output.status.success(), "{state}/{exit_code:?}: {output:?}");
+                assert!(
+                    output.status.success(),
+                    "{state:?}/{exit_code:?}: {output:?}"
+                );
                 assert!(output.stderr.is_empty(), "{output:?}");
                 let manifest: Value = serde_json::from_slice(
                     &fs::read(root.path().join(destination).join("manifest.json")).unwrap(),
@@ -383,7 +373,7 @@ mod linux {
                 .unwrap();
                 assert_eq!(manifest["schema_version"], 1);
                 assert_eq!(manifest["execution_id"], "handoff-execution");
-                assert_eq!(manifest["state"], state);
+                assert_eq!(manifest["state"], json!(state));
                 assert_eq!(manifest["exit_code"], json!(exit_code));
                 assert_eq!(manifest["partial_results"], partial);
                 if json_output {
@@ -448,7 +438,7 @@ mod linux {
             let stage = record.stage_dir();
             let mut selection = "src";
             match case {
-                "missing" => fs::remove_file(RunBundle::path(&stage)).unwrap(),
+                "missing" => fs::remove_file(ExecutionBundle::path(&stage)).unwrap(),
                 "symlink" => {
                     fs::remove_file(upper.join("src/result")).unwrap();
                     std::os::unix::fs::symlink("/etc/passwd", upper.join("src/result")).unwrap();
@@ -459,7 +449,8 @@ mod linux {
                     record.write().unwrap();
                 }
                 "unknown" => {
-                    record.state = pvisor::RunRecordState::Unknown;
+                    fs::remove_file(stage.join("completion.json")).unwrap();
+                    record.state = pvisor::ExecutionRecordState::Unknown;
                     record.write().unwrap();
                 }
                 "absolute" => selection = "/src",

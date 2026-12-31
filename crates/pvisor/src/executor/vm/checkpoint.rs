@@ -5,8 +5,8 @@ use crate::environment_snapshot::{Compatibility, SnapshotStore, file_hash};
 use crate::startup_profile;
 use anyhow::{Context, ensure};
 use pvisor_core::operation::{ExecutionCheckpoint, OperationKind, SnapshotRamStorage};
+use pvisor_core::persistence::Persistence;
 use pvisor_guest::api::GuestValidation;
-use pvisor_journal::api::{DurableFiles, Persistence};
 use pvisor_vm::api::{RamDeltaState, RestoreState, RuntimeSupport, SnapshotCapture, SnapshotState};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,7 +25,8 @@ pub(super) struct LaunchBinding {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub private_roots: Vec<LowerBinding>,
     pub compatibility: Compatibility,
-    pub run_id: String,
+    #[serde(rename = "run_id")]
+    pub session_id: String,
     pub execution_id: String,
 }
 
@@ -89,7 +90,8 @@ pub(super) struct CaptureRequest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct CaptureReady {
     pub directory: PathBuf,
-    pub run_id: String,
+    #[serde(rename = "run_id")]
+    pub session_id: String,
     pub execution_id: String,
     pub created_at_unix_ms: u64,
 }
@@ -147,7 +149,7 @@ impl std::fmt::Debug for PreparedRestore {
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 pub(super) fn binding(
     store: PathBuf,
-    run_id: String,
+    session_id: String,
     execution_id: String,
     firmware: Option<&Path>,
     filesystem_pool: Option<&Path>,
@@ -180,7 +182,7 @@ pub(super) fn binding(
         readonly_lowers: vec![],
         private_roots: vec![],
         compatibility: compatibility(firmware)?,
-        run_id,
+        session_id,
         execution_id,
     })
 }
@@ -310,7 +312,7 @@ pub(super) fn publish(
     let prepared = (|| -> anyhow::Result<_> {
         ensure!(
             ready.directory == directory
-                && ready.run_id == binding.run_id
+                && ready.session_id == binding.session_id
                 && ready.execution_id == binding.execution_id
                 && ready.created_at_unix_ms > 0,
             "native checkpoint capture binding mismatch"
@@ -343,7 +345,7 @@ pub(super) fn publish(
             ensure!(
                 (saved.version == 1 && saved.private_sources.is_empty()
                     || saved.version == 2 && binding.filesystem_pool.is_some())
-                    && saved.run_id == binding.run_id
+                    && saved.session_id == binding.session_id
                     && saved.execution_id == binding.execution_id
                     && saved.created_at_unix_ms == ready.created_at_unix_ms
                     && saved.ram_storage == storage
@@ -516,9 +518,9 @@ pub(super) fn publish(
         .context("checkpoint seal outcome is uncertain; terminating frozen execution")?;
     #[cfg(target_os = "linux")]
     if let Some(stats) = publication.filesystem_capture_stats {
-        crate::util::startup_detail_run(
+        crate::util::startup_detail_session(
             "checkpoint.filesystem",
-            &binding.run_id,
+            &binding.session_id,
             format_args!(
                 "payload_bytes={} encoded_frames={} reused_frames={} zero_frames={}",
                 stats.payload_bytes, stats.encoded_frames, stats.reused_frames, stats.zero_frames,
@@ -559,7 +561,7 @@ pub(super) fn publish(
     let checkpoint = ExecutionCheckpoint {
         snapshot_id: publication.id,
         store: binding.store.clone(),
-        source_run_id: binding.run_id.clone(),
+        source_session_id: binding.session_id.clone(),
         source_execution_id: binding.execution_id.clone(),
         created_at_unix_ms: ready.created_at_unix_ms,
         ram_storage: storage,
@@ -575,7 +577,7 @@ pub(super) fn publish(
 fn receipt_path(binding: &LaunchBinding, request: &str) -> anyhow::Result<PathBuf> {
     use sha2::{Digest, Sha256};
     let key = crate::util::encode_hex(&Sha256::digest(serde_json::to_vec(&(
-        &binding.run_id,
+        &binding.session_id,
         &binding.execution_id,
         request,
     ))?));
@@ -610,7 +612,7 @@ pub(super) fn lookup_request(
     checkpoint.validate()?;
     ensure!(
         checkpoint.store == binding.store
-            && checkpoint.source_run_id == binding.run_id
+            && checkpoint.source_session_id == binding.session_id
             && checkpoint.source_execution_id == binding.execution_id
             && checkpoint.ram_storage == storage,
         "checkpoint request id conflicts with its original capture binding"
@@ -704,12 +706,12 @@ mod tests {
                 firmware: "firmware".into(),
                 profile: "pvisor-session-owned-overlay-v1".into(),
             },
-            run_id: "run".into(),
+            session_id: "run".into(),
             execution_id: "execution".into(),
         };
         let ready = CaptureReady {
             directory: directory.clone(),
-            run_id: binding.run_id.clone(),
+            session_id: binding.session_id.clone(),
             execution_id: "another-execution".into(),
             created_at_unix_ms: 1,
         };
@@ -733,7 +735,7 @@ mod tests {
     #[test]
     fn maximum_lower_reuse_set_fits_control_frame_without_wire_source_paths() {
         let request = CaptureRequest {
-            operation: OperationKind::RunCheckpoint {
+            operation: OperationKind::Checkpoint {
                 request_id: "checkpoint".into(),
                 ram_storage: SnapshotRamStorage::Compressed,
             },
@@ -781,7 +783,7 @@ mod tests {
                 firmware: "firmware".into(),
                 profile: "pool-boundary-test".into(),
             },
-            run_id: "run".into(),
+            session_id: "run".into(),
             execution_id: "execution".into(),
         };
         let device = OverlayDeviceSpec {
@@ -850,7 +852,7 @@ mod tests {
                 firmware: "firmware".into(),
                 profile: "receipt-test".into(),
             },
-            run_id: "run".into(),
+            session_id: "run".into(),
             execution_id: "execution".into(),
         };
         let store = SnapshotStore::new(&binding.store).unwrap();
@@ -862,7 +864,7 @@ mod tests {
         let checkpoint = ExecutionCheckpoint {
             snapshot_id,
             store: binding.store.clone(),
-            source_run_id: binding.run_id.clone(),
+            source_session_id: binding.session_id.clone(),
             source_execution_id: binding.execution_id.clone(),
             created_at_unix_ms: 1,
             ram_storage: SnapshotRamStorage::Raw,
@@ -910,7 +912,8 @@ pub(super) mod native {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub cpu_qos: Option<pvisor_core::CpuQosClass>,
         pub version: u32,
-        pub run_id: String,
+        #[serde(rename = "run_id")]
+        pub session_id: String,
         pub execution_id: String,
         pub created_at_unix_ms: u64,
         pub ram_storage: SnapshotRamStorage,
@@ -1531,7 +1534,7 @@ pub(super) mod native {
                 || saved.version == 2
                     && published.manifest().version == 5
                     && !saved.private_sources.is_empty())
-                && saved.run_id == checkpoint.source_run_id
+                && saved.session_id == checkpoint.source_session_id
                 && saved.execution_id == checkpoint.source_execution_id
                 && saved.created_at_unix_ms == checkpoint.created_at_unix_ms
                 && saved.ram_storage == checkpoint.ram_storage
@@ -2039,7 +2042,7 @@ pub(super) mod native {
                 firmware: "firmware".into(),
                 profile: "direct-source".into(),
             },
-            run_id: "run".into(),
+            session_id: "run".into(),
             execution_id: "execution".into(),
         };
         let capture = make("capture/rootfs");
@@ -2338,7 +2341,7 @@ pub(super) mod native {
             } else {
                 1
             },
-            run_id: binding.run_id.clone(),
+            session_id: binding.session_id.clone(),
             execution_id: binding.execution_id.clone(),
             created_at_unix_ms,
             ram_storage: storage,
@@ -2353,7 +2356,7 @@ pub(super) mod native {
         crate::util::write_private_json(&directory.join("machine.json"), &saved)?;
         Ok(CaptureReady {
             directory: directory.to_owned(),
-            run_id: binding.run_id.clone(),
+            session_id: binding.session_id.clone(),
             execution_id: binding.execution_id.clone(),
             created_at_unix_ms,
         })

@@ -37,7 +37,7 @@ impl OverlaySink for LocalSink {
     fn request_context(&self, _: &Request) -> anyhow::Result<OverlayRequestContext<()>> {
         Ok(OverlayRequestContext {
             policy: self.0.clone(),
-            run_id: Some("local-stream-recovery".into()),
+            root_session_id: Some("local-stream-recovery".into()),
             execution_id: Some("local-execution".into()),
             session_id: "local-session".into(),
             sink: (),

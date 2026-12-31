@@ -44,4 +44,4 @@ For [supported VM profiles](../reference/cli.md#full-vm-execution-checkpoints), 
 
 ## Embedded API
 
-A host that embeds pVisor can call `RunHandle::checkpoint`: pVisor publishes a quiesce directive through AgentCtl, requires every task included in the checkpoint to report a matching quiesced state, snapshots the upper, then publishes `continue`. This lets cooperating clients freeze file state at a safe point, but it does not turn arbitrary subprocesses into resumable processes. Restore with `restore_logical_checkpoint(checkpoint, destination_upper, destination_preimages)`, which restores files and conflict preimages together. See the [execution model](../design/execution-model.md) for the mechanism.
+Stop the staged task before taking a workspace checkpoint. Embedded callers use `restore_logical_checkpoint(checkpoint, destination_upper, destination_preimages)` to restore files and conflict preimages together. See the [execution model](../design/execution-model.md).

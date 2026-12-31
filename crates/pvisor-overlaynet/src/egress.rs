@@ -13,7 +13,9 @@ use pvisor_core::network::{DenyReason, NetworkPolicy};
 use crate::resolver::{
     ResolvedAddressPolicy, TargetAuthorizationError, authorize_target_with_policy,
 };
-use pvisor_core::{ControlController, ExecutionId, NetworkAccessRequest, NetworkTransport, RunId};
+use pvisor_core::{
+    ControlController, ExecutionId, NetworkAccessRequest, NetworkTransport, SessionId,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -91,7 +93,7 @@ impl EgressRuntime {
     ) -> Result<(Vec<SocketAddr>, BandwidthSession), EgressError> {
         let policy = self.current_policy()?;
         let request = NetworkAccessRequest {
-            run_id: context.run_id.clone().map(RunId),
+            session_id: context.root_session_id.clone().map(SessionId),
             execution_id: context.execution_id.clone().map(ExecutionId),
             host: host.to_owned(),
             port: Some(port),
@@ -287,7 +289,7 @@ mod tests {
     use crate::api::EgressControl;
     use pvisor_core::network::{DenyReason, NetworkConfig, NetworkMode, NetworkPolicy};
     use pvisor_core::{
-        ControlController, ControlRequest, ControlTransition, PolicyControlController,
+        ControlController, ControlDecision, ControlRequest, PolicyControlController,
     };
     use std::sync::{
         Arc,
@@ -298,7 +300,7 @@ mod tests {
     struct CountingController(AtomicUsize);
 
     impl ControlController for CountingController {
-        fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+        fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
             self.0.fetch_add(1, Ordering::Relaxed);
             PolicyControlController.authorize(request)
         }

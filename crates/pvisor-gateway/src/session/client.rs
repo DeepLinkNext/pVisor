@@ -1,8 +1,8 @@
-//! Session client detection: peer port → process command line, persisted for trajectory headers.
+//! Best-effort peer identification outside the forwarding path.
 
 use std::collections::HashSet;
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::injection::host_identity::machine_fingerprint_for_client;
 use crate::injection::peer::resolve_peer_client;
-use crate::runtime::run_env::{read_run_child_info, read_run_session};
+use crate::runtime::session_env::read_root_session;
 
-use super::storage::{CaptureRoute, trajectory_run_dir};
+use super::storage::{CaptureRoute, trajectory_session_dir};
 
-/// Sidecar metadata for `capture serve` (no `run_session`). `capture run` uses `run_child.yaml` + markdown frontmatter instead.
+/// Only sessions outside the active capture root use a sidecar.
 pub const SESSION_CLIENT_META_FILENAME: &str = "session-meta.yaml";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -36,12 +36,6 @@ fn finalize_client_meta(mut meta: SessionClientMeta, peer: SocketAddr) -> Sessio
     meta
 }
 
-fn peer_for_finalize(meta: &SessionClientMeta) -> SocketAddr {
-    meta.peer
-        .parse()
-        .unwrap_or_else(|_| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SessionMetaFile {
     client: SessionClientMeta,
@@ -49,8 +43,8 @@ struct SessionMetaFile {
 
 pub fn session_client_meta_path(storage: &Path, agent_id: &str, session_id: &str) -> PathBuf {
     storage
-        .join(super::markdown_path::session_filename_stem(agent_id))
-        .join(super::markdown_path::session_filename_stem(session_id))
+        .join(super::path::session_filename_stem(agent_id))
+        .join(super::path::session_filename_stem(session_id))
         .join(SESSION_CLIENT_META_FILENAME)
 }
 
@@ -79,59 +73,11 @@ pub fn write_session_client_meta(path: &Path, meta: &SessionClientMeta) -> Resul
     fs::write(path, yaml).with_context(|| format!("write {}", path.display()))
 }
 
-/// Client metadata for markdown frontmatter on a capture run directory.
-pub fn resolve_client_meta_for_run_dir(
-    storage: &Path,
-    run_dir: &Path,
-) -> Option<SessionClientMeta> {
-    if let Ok(Some(m)) = load_session_client_meta(&session_client_meta_path_in_dir(run_dir)) {
-        let peer = peer_for_finalize(&m);
-        return Some(finalize_client_meta(m, peer));
-    }
-    let run_id = run_dir.file_name()?.to_str()?;
-    let route = CaptureRoute {
-        root_session: Some(run_id.to_string()),
-        session_id: run_id.to_string(),
-        storage_session_id: run_id.to_string(),
-        subagent_id: None,
-    };
-    client_meta_from_run_child(storage, &route).map(|m| {
-        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-        finalize_client_meta(m, peer)
-    })
-}
-
-/// Client metadata for markdown frontmatter: sidecar file, else `capture run` child snapshot.
-pub fn resolve_client_meta_for_session_dir(
-    storage: &Path,
-    session_dir: &Path,
-) -> Option<SessionClientMeta> {
-    resolve_client_meta_for_run_dir(storage, session_dir)
-}
-
-fn is_capture_run_active(storage: &Path, route: &CaptureRoute) -> bool {
-    read_run_session(storage)
+fn is_capture_active(storage: &Path, route: &CaptureRoute) -> bool {
+    read_root_session(storage)
         .as_deref()
         .zip(route.root_session.as_deref())
         .is_some_and(|(a, b)| a == b)
-}
-
-fn client_meta_from_run_child(storage: &Path, route: &CaptureRoute) -> Option<SessionClientMeta> {
-    if !is_capture_run_active(storage, route) {
-        return None;
-    }
-    let run_child = read_run_child_info(storage)?;
-    Some(SessionClientMeta {
-        peer: String::new(),
-        peer_port: 0,
-        pid: run_child.pid,
-        command: run_child.command,
-        machine_fp: None,
-    })
-}
-
-fn should_persist_session_meta_file(storage: &Path, route: &CaptureRoute) -> bool {
-    !is_capture_run_active(storage, route)
 }
 
 /// Records client metadata once per session (best-effort; ignores lookup failures).
@@ -202,81 +148,42 @@ impl SessionClientRegistry {
         route: &CaptureRoute,
         peer: SocketAddr,
     ) -> Option<SessionClientMeta> {
-        let session_dir = trajectory_run_dir(storage, agent_id, route);
+        let session_dir = trajectory_session_dir(storage, agent_id, route);
         let path = session_client_meta_path_in_dir(&session_dir);
-        if should_persist_session_meta_file(storage, route) {
-            if let Ok(Some(existing)) = load_session_client_meta(&path) {
-                return Some(finalize_client_meta(existing, peer));
-            }
-        } else if let Some(m) = client_meta_from_run_child(storage, route) {
-            return Some(finalize_client_meta(
-                SessionClientMeta {
-                    peer: peer.to_string(),
-                    peer_port: peer.port(),
-                    ..m
-                },
-                peer,
-            ));
+        let persist = !is_capture_active(storage, route);
+        if persist && let Ok(Some(existing)) = load_session_client_meta(&path) {
+            return Some(finalize_client_meta(existing, peer));
         }
 
         let key = format!("{}|{agent_id}|{}", storage.display(), route.seq_key());
         {
             let guard = self.recorded.lock().ok()?;
             if guard.contains(&key) {
-                if should_persist_session_meta_file(storage, route) {
-                    return load_session_client_meta(&path)
-                        .ok()
-                        .flatten()
-                        .map(|m| finalize_client_meta(m, peer));
-                }
-                return client_meta_from_run_child(storage, route).map(|m| {
-                    finalize_client_meta(
-                        SessionClientMeta {
-                            peer: peer.to_string(),
-                            peer_port: peer.port(),
-                            ..m
-                        },
-                        peer,
-                    )
-                });
+                return None;
             }
         }
 
-        let mut meta = if is_capture_run_active(storage, route) {
-            read_run_child_info(storage).map(|run_child| SessionClientMeta {
-                peer: peer.to_string(),
-                peer_port: peer.port(),
-                pid: run_child.pid,
-                command: run_child.command,
-                machine_fp: None,
-            })
-        } else {
-            None
+        let meta = match resolve_peer_client(peer) {
+            Ok(Some(m)) => Some(m),
+            Ok(None) => {
+                tracing::debug!(
+                    target: "pvisor_gateway",
+                    %peer,
+                    session_id = %route.session_id,
+                    "session client: no process found for peer port"
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "pvisor_gateway",
+                    %peer,
+                    session_id = %route.session_id,
+                    "session client lookup failed: {e:#}"
+                );
+                None
+            }
         };
-
-        if meta.is_none() {
-            meta = match resolve_peer_client(peer) {
-                Ok(Some(m)) => Some(m),
-                Ok(None) => {
-                    tracing::debug!(
-                        target: "pvisor_gateway",
-                        %peer,
-                        session_id = %route.session_id,
-                        "session client: no process found for peer port"
-                    );
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        target: "pvisor_gateway",
-                        %peer,
-                        session_id = %route.session_id,
-                        "session client lookup failed: {e:#}"
-                    );
-                    None
-                }
-            };
-        }
 
         let Some(meta) = meta else {
             self.recorded.lock().ok()?.insert(key);
@@ -285,9 +192,7 @@ impl SessionClientRegistry {
 
         let meta = finalize_client_meta(meta, peer);
 
-        if should_persist_session_meta_file(storage, route)
-            && write_session_client_meta(&path, &meta).is_err()
-        {
+        if persist && write_session_client_meta(&path, &meta).is_err() {
             return None;
         }
 
@@ -307,6 +212,7 @@ impl SessionClientRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[rstest::rstest]
     fn poisoned_lookup_cache_does_not_schedule_or_return_cached_metadata() {
@@ -373,56 +279,30 @@ mod tests {
     }
 
     #[test]
-    fn ensure_prefers_run_child_over_lsof() {
+    fn active_capture_does_not_trust_legacy_child_or_write_sidecar() {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path();
         std::fs::create_dir_all(storage.join(".capture")).unwrap();
         std::fs::write(storage.join(".capture/run_session"), "sess-a").unwrap();
-        crate::runtime::run_env::write_run_child_info(
-            storage,
-            4242,
-            &["claude".into(), "--model".into()],
+        std::fs::write(
+            storage.join(".capture/run_child.yaml"),
+            "pid: 4242\ncommand: stale\n",
         )
         .unwrap();
 
         let registry = SessionClientRegistry::default();
-        let peer: std::net::SocketAddr = "127.0.0.1:55522".parse().unwrap();
+        let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let route = CaptureRoute {
             root_session: Some("sess-a".into()),
             session_id: "sess-a".into(),
             storage_session_id: "sess-a".into(),
             subagent_id: None,
         };
-        let meta = registry
-            .ensure(storage, "agent", &route, peer)
-            .expect("run_child metadata");
-        assert_eq!(meta.command, "claude --model");
-        assert_eq!(meta.pid, 4242);
-        assert_eq!(meta.peer_port, 55522);
-        assert!(meta.machine_fp.as_ref().is_some_and(|fp| fp.len() == 32));
+        assert!(registry.ensure(storage, "agent", &route, peer).is_none());
         assert!(
             !session_client_meta_path_in_dir(&storage.join("agent/sess-a")).exists(),
             "capture run should not write session-meta.yaml"
         );
-    }
-
-    #[test]
-    fn resolve_client_meta_from_run_child() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = dir.path();
-        std::fs::create_dir_all(storage.join(".capture")).unwrap();
-        std::fs::write(storage.join(".capture/run_session"), "sess-b").unwrap();
-        crate::runtime::run_env::write_run_child_info(
-            storage,
-            99,
-            &["python3".into(), "agent.py".into()],
-        )
-        .unwrap();
-        let session_dir = storage.join("agent").join("sess-b");
-        std::fs::create_dir_all(&session_dir).unwrap();
-        let meta = resolve_client_meta_for_session_dir(storage, &session_dir).unwrap();
-        assert_eq!(meta.command, "python3 agent.py");
-        assert_eq!(meta.pid, 99);
     }
 }
 

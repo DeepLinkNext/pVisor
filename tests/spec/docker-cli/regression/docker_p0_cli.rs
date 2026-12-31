@@ -374,7 +374,7 @@ fn container_is_a_durable_session_not_a_parallel_instance_record() {
     let (directory, store, request) = fixture();
     let instance = store.create(request).unwrap();
     let session = store.session(&instance.id).unwrap();
-    assert_eq!(session.run_id(), instance.id);
+    assert_eq!(session.session_id(), instance.id);
     assert_eq!(session.kind(), pvisor::SessionKind::Container);
     assert_eq!(session.state(), pvisor::SessionState::Created);
     assert!(session.active_execution().is_empty());
@@ -383,7 +383,7 @@ fn container_is_a_durable_session_not_a_parallel_instance_record() {
     let decoded: pvisor::Session<pvisor::docker::ContainerProfile> =
         serde_json::from_reader(fs::File::open(session.root().join("session.json")).unwrap())
             .unwrap();
-    assert_eq!(decoded.run_id(), session.run_id());
+    assert_eq!(decoded.session_id(), session.session_id());
     let home = directory.path().join("store");
     assert_eq!(
         success(

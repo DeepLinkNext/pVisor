@@ -1,15 +1,15 @@
-use super::{RestoredExecution, SessionRun};
-use crate::{OverlayHint, PVisor, RunConfig, VmExecutor};
+use super::{RestoredExecution, RunningSession};
+use crate::{OverlayHint, PVisor, SessionConfig, VmExecutor};
 use anyhow::Context;
-use pvisor_core::{RunInvocation, RunSpec};
+use pvisor_core::{Invocation, SessionSpec};
 use std::{collections::BTreeMap, path::Path};
 
 impl RestoredExecution {
     /// Project captured execution inputs before handing executor configuration to
-    /// the frontend. The frontend builds the visor, not the restored RunSpec.
-    pub async fn start_with<F>(self, build: F) -> anyhow::Result<SessionRun>
+    /// the frontend. The frontend builds the visor, not the restored SessionSpec.
+    pub async fn start_with<F>(self, build: F) -> anyhow::Result<RunningSession>
     where
-        F: FnOnce(&RunConfig, &Path, VmExecutor, OverlayHint) -> anyhow::Result<PVisor>,
+        F: FnOnce(&SessionConfig, &Path, VmExecutor, OverlayHint) -> anyhow::Result<PVisor>,
     {
         let Self {
             config,
@@ -29,13 +29,13 @@ impl RestoredExecution {
 }
 
 fn project_spec(
-    spec: &mut RunSpec,
+    spec: &mut SessionSpec,
     environment: BTreeMap<String, String>,
     checkpoint: serde_json::Value,
 ) {
     spec.metadata
         .remove(crate::runtime::session_execution::STORE_KEY);
-    let RunInvocation::Process(process) = &mut spec.invocation;
+    let Invocation::Process(process) = &mut spec.invocation;
     process.inherit_env = false;
     process.env = environment;
     spec.metadata
@@ -48,14 +48,14 @@ mod tests {
 
     #[test]
     fn captured_environment_and_restore_metadata_replace_frontend_inputs() {
-        let mut spec = RunSpec::process("restored-session", "sh", "/bin/sh");
+        let mut spec = SessionSpec::process("restored-session", "sh", "/bin/sh");
         spec.metadata.insert(
             crate::runtime::session_execution::STORE_KEY.into(),
             serde_json::json!("/old/store"),
         );
         spec.metadata
             .insert("lineage-kept".into(), serde_json::json!(true));
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.inherit_env = true;
         process.env.insert("HOST_ONLY".into(), "discard".into());
         let checkpoint = serde_json::json!({"snapshot_id":"captured"});
@@ -64,7 +64,7 @@ mod tests {
             [("CAPTURED".into(), "saved".into())].into(),
             checkpoint.clone(),
         );
-        let RunInvocation::Process(process) = &spec.invocation;
+        let Invocation::Process(process) = &spec.invocation;
         assert!(!process.inherit_env);
         assert_eq!(process.env, [("CAPTURED".into(), "saved".into())].into());
         assert!(

@@ -1,5 +1,5 @@
 use pvisor_core::memory::{
-    MemoryObservation, NativeVmMemory, NodeMemorySample, ResidentMemory, RunMemorySample,
+    ExecutionMemorySample, MemoryObservation, NativeVmMemory, NodeMemorySample, ResidentMemory,
 };
 use serde_json::json;
 
@@ -112,8 +112,8 @@ fn native_memory_partitions_and_failures_roundtrip_at_integer_boundaries() {
             ..Default::default()
         };
         partition.validate().unwrap();
-        let mut sample = RunMemorySample {
-            run_id: "run".into(),
+        let mut sample = ExecutionMemorySample {
+            session_id: "run".into(),
             execution_id: "execution".into(),
             sampled_at_unix_ms: 1,
             usage: Some(NativeVmMemory {
@@ -127,7 +127,7 @@ fn native_memory_partitions_and_failures_roundtrip_at_integer_boundaries() {
         };
         sample.validate().unwrap();
         let wire = serde_json::to_vec(&sample).unwrap();
-        let restored: RunMemorySample = serde_json::from_slice(&wire).unwrap();
+        let restored: ExecutionMemorySample = serde_json::from_slice(&wire).unwrap();
         restored.validate().unwrap();
         assert_eq!(sample, restored);
         let mut ambiguous = restored;
@@ -135,7 +135,7 @@ fn native_memory_partitions_and_failures_roundtrip_at_integer_boundaries() {
         assert!(ambiguous.validate().is_err());
         ambiguous.usage = None;
         ambiguous.error = None;
-        let absent: RunMemorySample =
+        let absent: ExecutionMemorySample =
             serde_json::from_slice(&serde_json::to_vec(&ambiguous).unwrap()).unwrap();
         assert!(absent.validate().is_err());
         let usage = sample.usage.as_mut().unwrap();
@@ -144,13 +144,13 @@ fn native_memory_partitions_and_failures_roundtrip_at_integer_boundaries() {
         sample.usage = None;
         sample.error = Some("CAPABILITY_UNSUPPORTED: attribution unavailable".into());
         sample.validate().unwrap();
-        let restored: RunMemorySample =
+        let restored: ExecutionMemorySample =
             serde_json::from_slice(&serde_json::to_vec(&sample).unwrap()).unwrap();
         assert_eq!(restored, sample);
         restored.validate().unwrap();
         let mut wire = serde_json::to_value(restored).unwrap();
         wire["usage"] = json!({});
-        assert!(serde_json::from_value::<RunMemorySample>(wire).is_err());
+        assert!(serde_json::from_value::<ExecutionMemorySample>(wire).is_err());
     }
     let maximum = ResidentMemory {
         mapped_bytes: u64::MAX,

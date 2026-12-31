@@ -1,5 +1,7 @@
 # pvisor-shim
 
+Each containerd task binds its ID to `SessionLifecycle<SessionProcess>`. The shim retains native processes, VM resources and child exec entries until teardown.
+
 VM shape arithmetic covers the full parsed CPU quota/period and RAM annotation
 ranges without signed casts or overflowing additions. Planning tests retain
 explicit maximum-value regressions and compare generated resource combinations
@@ -29,6 +31,9 @@ limits subset (pids/memory/cpu), and the CRI stats RPCs
 API is described below. Pause/resume and checkpointing are not implemented —
 the generated ttrpc trait defaults report them as unsupported, which
 containerd tolerates.
+Init and exec both use Core's `SessionProcess` start/exit ordering. An exec
+is a child process, not another restartable Session; containerd retains its
+existing task identifiers, acknowledgement and notification contracts.
 
 `Task.Stats` reads the task's cgroup v2 directory and returns the
 `io.containerd.cgroups.v2.Metrics` payload containerd CRI expects.

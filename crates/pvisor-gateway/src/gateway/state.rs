@@ -28,6 +28,7 @@ pub(crate) struct GatewayState {
     pub stop: tokio::sync::watch::Receiver<()>,
     pub(crate) gateway_enabled: bool,
     pub(crate) config: Arc<ProxyConfig>,
+    pub(crate) network_policy: pvisor_core::NetworkPolicy,
     pub(crate) storage: Arc<std::path::PathBuf>,
     pub(crate) client: reqwest::Client,
     pub(crate) capture_engine: CaptureEngine,
@@ -84,22 +85,13 @@ pub async fn serve_with_shutdown_and_ready(
 /// starting any service, report the resolved addresses for port `0`, and
 /// coordinate one shutdown signal across multiple servers.
 pub async fn serve_with_listeners_and_shutdown(
-    mut config: ProxyConfig,
+    config: ProxyConfig,
     storage: impl AsRef<Path>,
     sink: Arc<dyn CaptureEventObserver>,
     listener: tokio::net::TcpListener,
     admin_listener: tokio::net::TcpListener,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    config.listen = listener
-        .local_addr()
-        .context("read Gateway listen address")?
-        .to_string();
-    config.admin_listen = admin_listener
-        .local_addr()
-        .context("read Gateway admin listen address")?
-        .to_string();
-    config.validate()?;
     serve_with_bound_listeners(
         config,
         storage,
@@ -205,6 +197,7 @@ async fn serve_with_bound_listeners(
         admin: admin_listener,
     } = listeners;
     let GatewaySignals { ready, shutdown } = signals;
+    let network_policy = config.validate_and_compile()?;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
     tokio::spawn(async move {
         shutdown.await;
@@ -259,11 +252,12 @@ async fn serve_with_bound_listeners(
     }
     let state = GatewayState {
         root_session: runtime
-            .run_id
-            .or_else(|| crate::runtime::run_env::read_run_session(storage.as_path())),
+            .root_session_id
+            .or_else(|| crate::runtime::session_env::read_root_session(storage.as_path())),
         client_token: runtime.client_token,
         stop: stop_rx.clone(),
-        config: Arc::new(config.clone()),
+        config: Arc::new(config),
+        network_policy,
         storage,
         client: client_builder.build()?,
         capture_engine,
@@ -281,8 +275,8 @@ async fn serve_with_bound_listeners(
 
     let admin_state = AdminState {
         index,
-        listen: config.listen.clone(),
-        admin_listen: config.admin_listen.clone(),
+        listen: state.config.listen.clone(),
+        admin_listen: state.config.admin_listen.clone(),
         started_at,
         active_requests,
         interception_metrics,

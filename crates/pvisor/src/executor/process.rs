@@ -9,13 +9,14 @@ use crate::executor::sandbox::{SANDBOX_ARG0_ENV, SANDBOX_PLAN_ENV, SANDBOX_SETUP
 #[cfg(target_os = "linux")]
 use crate::executor::sandbox::{SandboxPlan, landlock_runtime_available};
 use crate::executor::{
-    ExecutionContext, ExecutorOutput, RunExecutor, SessionEnd as End, drain_output, stdio,
+    ExecutionContext, Executor, ExecutorOutput, SessionEnd as End, drain_output, stdio,
 };
 use async_trait::async_trait;
 use pvisor_core::{
-    CapabilityDimension, CapabilityEnforcementEvidence, CapabilityEnforcementPlan, ExecutorKind,
-    ExecutorObservations, ExecutorPlan, IsolationKind, ProcessInvocation, ProcessOutput,
-    ResourceLimits, RunFailure, RunFailureKind, RunInvocation, RunSpec, RunState, StdioMode,
+    CapabilityDimension, CapabilityEnforcementEvidence, CapabilityEnforcementPlan,
+    ExecutionFailure, ExecutionFailureKind, ExecutionState, ExecutorKind, ExecutorObservations,
+    ExecutorPlan, Invocation, IsolationKind, ProcessInvocation, ProcessOutput, ResourceLimits,
+    SessionSpec, StdioMode,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use pvisor_core::{FilesystemAccess, NetworkCapability};
@@ -24,10 +25,14 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Command as StdCommand, Stdio};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn check_read_only_grants(spec: &RunSpec, cwd: &Path, writable: &[PathBuf]) -> std::io::Result<()> {
+fn check_read_only_grants(
+    spec: &SessionSpec,
+    cwd: &Path,
+    writable: &[PathBuf],
+) -> std::io::Result<()> {
     for grant in spec
         .capabilities
         .filesystem
@@ -137,27 +142,21 @@ pub(super) struct ForegroundProcessGroup {
 
 #[cfg(unix)]
 impl ForegroundProcessGroup {
-    pub(super) fn give_to(
-        child: &Child,
-        invocation: &ProcessInvocation,
+    pub(super) fn prepare(
+        command: &mut Command,
+        terminal_fd: Option<libc::c_int>,
     ) -> std::io::Result<Option<Self>> {
-        if invocation.stdin != StdioMode::Inherit
-            || unsafe { libc::isatty(libc::STDIN_FILENO) } != 1
-        {
-            return Ok(None);
-        }
-        let Some(pid) = child.id() else {
+        let Some(terminal_fd) = terminal_fd.filter(|fd| unsafe { libc::isatty(*fd) } == 1) else {
             return Ok(None);
         };
-        let terminal_fd = libc::STDIN_FILENO;
         let Some(original_pgrp) = controlling_foreground_pgrp(terminal_fd)? else {
             return Ok(None);
         };
-        set_terminal_pgrp(terminal_fd, pid as libc::pid_t)?;
-        // The child may have attempted a terminal read between spawn and
-        // tcsetpgrp and received SIGTTIN. Resume its whole process group.
+        // The command inherits this fd and has process_group(0). Hand off
+        // after setpgid, before the first read can fail with EIO. Only
+        // async-signal-safe operations are allowed in the child.
         unsafe {
-            libc::kill(-(pid as libc::pid_t), libc::SIGCONT);
+            command.pre_exec(move || set_terminal_pgrp(terminal_fd, libc::getpgrp()));
         }
         Ok(Some(Self {
             terminal_fd,
@@ -210,9 +209,10 @@ fn set_terminal_pgrp(fd: libc::c_int, pgrp: libc::pid_t) -> std::io::Result<()> 
         }
         let result = libc::tcsetpgrp(fd, pgrp);
         let error = (result != 0).then(std::io::Error::last_os_error);
-        libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+        let restored = libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
         match error {
             Some(error) => Err(error),
+            None if restored != 0 => Err(std::io::Error::from_raw_os_error(restored)),
             None => Ok(()),
         }
     }
@@ -414,7 +414,7 @@ impl Drop for SandboxResources {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn network_isolation(spec: &RunSpec) -> std::io::Result<NetworkIsolation> {
+pub(crate) fn network_isolation(spec: &SessionSpec) -> std::io::Result<NetworkIsolation> {
     if crate::executor::sandbox::sandbox_required(spec) {
         #[cfg(target_os = "macos")]
         {
@@ -449,7 +449,7 @@ pub(crate) fn network_isolation(spec: &RunSpec) -> std::io::Result<NetworkIsolat
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn filesystem_isolation(spec: &RunSpec) -> bool {
+fn filesystem_isolation(spec: &SessionSpec) -> bool {
     // Filesystem isolation defaults to restricted unless the marker is "host".
     // CLI runs set it explicitly, independently of network policy.
     !matches!(
@@ -606,7 +606,7 @@ impl ProcessExecutor {
 
     fn spawn_command(
         &self,
-        spec: &RunSpec,
+        spec: &SessionSpec,
         invocation: &ProcessInvocation,
     ) -> std::io::Result<PreparedCommand> {
         // Resolve a bare command against the host PATH before changing cwd to
@@ -862,7 +862,7 @@ fn apply_resource_limits(limits: &ResourceLimits) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn platform_launcher_command(
     launcher: &Path,
-    spec: &RunSpec,
+    spec: &SessionSpec,
     invocation: &ProcessInvocation,
     program: &Path,
     landlock_only: bool,
@@ -915,7 +915,7 @@ fn platform_launcher_command(
 #[cfg(target_os = "macos")]
 fn platform_launcher_command(
     launcher: &Path,
-    spec: &RunSpec,
+    spec: &SessionSpec,
     invocation: &ProcessInvocation,
     program: &Path,
     // Landlock is Linux-only; macOS keeps its Seatbelt plan.
@@ -1020,13 +1020,7 @@ fn platform_launcher_command(
     let network = network_isolation(spec)?;
     let (allowed_unix_sockets, local_socket_roots) = if network.is_loopback_only() {
         (
-            invocation
-                .env
-                .get(crate::AGENTCTL_ENDPOINT_ENV)
-                .map(PathBuf::from)
-                .filter(|path| path.exists())
-                .into_iter()
-                .collect::<Vec<_>>(),
+            Vec::new(),
             vec![
                 cwd,
                 resources
@@ -1096,7 +1090,7 @@ fn platform_launcher_command(
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn platform_launcher_command(
     _launcher: &std::path::Path,
-    _spec: &RunSpec,
+    _spec: &SessionSpec,
     _invocation: &ProcessInvocation,
     _program: &std::path::Path,
 ) -> std::io::Result<(Command, Option<String>, SandboxResources)> {
@@ -1120,7 +1114,7 @@ struct FilesystemPlan {
 
 #[cfg(target_os = "linux")]
 fn rootless_plan(
-    spec: &RunSpec,
+    spec: &SessionSpec,
     invocation: &ProcessInvocation,
     program: &Path,
     root: PathBuf,
@@ -1282,14 +1276,9 @@ fn rootless_plan(
         }
     }
 
-    // The Run-scoped AgentCtl and an explicitly supplied SSH agent are
-    // capabilities represented by their exact socket inode, not by /tmp.
-    // Merely inheriting the host environment must not project signing
-    // authority into a safe Run.
-    for key in [crate::AGENTCTL_ENDPOINT_ENV, "SSH_AUTH_SOCK"] {
-        if let Some(path) = invocation.env.get(key) {
-            push_existing(&mut read_write, Path::new(path));
-        }
+    // Inheriting SSH_AUTH_SOCK alone must not grant access to the host agent.
+    if let Some(path) = invocation.env.get("SSH_AUTH_SOCK") {
+        push_existing(&mut read_write, Path::new(path));
     }
 
     if filesystem.isolated {
@@ -1447,7 +1436,7 @@ fn push_existing(paths: &mut Vec<PathBuf>, path: &Path) {
 
 fn process_exit_outcome(
     status: std::process::ExitStatus,
-) -> (RunState, Option<i32>, Option<RunFailure>) {
+) -> (ExecutionState, Option<i32>, Option<ExecutionFailure>) {
     let (state, exit_code, failure) = crate::executor::exit_outcome(status);
     // A signal is a process failure, not a requested Run cancellation, but still
     // needs a numeric status for the frontend's exit-code contract.
@@ -1460,7 +1449,7 @@ fn process_exit_outcome(
 }
 
 #[async_trait]
-impl RunExecutor for ProcessExecutor {
+impl Executor for ProcessExecutor {
     fn descriptor(&self) -> ExecutorPlan {
         let (name, isolation) = if self.is_landlock_only() {
             ("local-landlock-v1", IsolationKind::SandboxedProcess)
@@ -1505,7 +1494,7 @@ impl RunExecutor for ProcessExecutor {
 
     fn capability_plan(
         &self,
-        spec: &RunSpec,
+        spec: &SessionSpec,
         proxy_network_configured: bool,
     ) -> CapabilityEnforcementPlan {
         let mut plan = self.descriptor().capability_plan;
@@ -1546,7 +1535,7 @@ impl RunExecutor for ProcessExecutor {
     async fn execute(&self, context: &ExecutionContext) -> ExecutorOutput {
         let mut startup = crate::startup_profile::Span::start("process.prepare");
         let spec = context.spec().clone();
-        let RunInvocation::Process(invocation) = &spec.invocation;
+        let Invocation::Process(invocation) = &spec.invocation;
         context
             .execution()
             .starting(Some("spawning local process".into()))
@@ -1563,11 +1552,11 @@ impl RunExecutor for ProcessExecutor {
                 return ExecutorOutput {
                     executor_observations: Default::default(),
 
-                    state: RunState::Failed,
+                    state: ExecutionState::Failed,
 
                     exit_code: None,
-                    failure: Some(RunFailure {
-                        kind: RunFailureKind::Spawn,
+                    failure: Some(ExecutionFailure {
+                        kind: ExecutionFailureKind::Spawn,
                         message: error.to_string(),
                         retryable: false,
                     }),
@@ -1575,7 +1564,6 @@ impl RunExecutor for ProcessExecutor {
                     value: None,
                     metrics: Default::default(),
                     artifacts: Vec::new(),
-                    event_stream_ref: None,
                     warnings: Vec::new(),
                 };
             }
@@ -1606,7 +1594,34 @@ impl RunExecutor for ProcessExecutor {
         };
         startup.success(None);
         drop(startup);
-        crate::util::startup_mark_run("process.spawn_begin", context.spec().run_id.as_str());
+        #[cfg(unix)]
+        let _foreground = match ForegroundProcessGroup::prepare(
+            &mut command,
+            (invocation.stdin == StdioMode::Inherit).then_some(libc::STDIN_FILENO),
+        ) {
+            Ok(foreground) => foreground,
+            Err(error) => {
+                return ExecutorOutput {
+                    executor_observations: Default::default(),
+                    state: ExecutionState::Failed,
+                    exit_code: None,
+                    failure: Some(ExecutionFailure {
+                        kind: ExecutionFailureKind::Infrastructure,
+                        message: format!("failed to give terminal to child process: {error}"),
+                        retryable: false,
+                    }),
+                    output: ProcessOutput::default(),
+                    value: None,
+                    metrics: Default::default(),
+                    artifacts: Vec::new(),
+                    warnings: Vec::new(),
+                };
+            }
+        };
+        crate::util::startup_mark_session(
+            "process.spawn_begin",
+            context.spec().session_id.as_str(),
+        );
         let (mut child, [out_log, err_log]) = match super::logs::prepare(context)
             .and_then(|logs| command.spawn().map(|child| (child, logs)))
         {
@@ -1615,11 +1630,11 @@ impl RunExecutor for ProcessExecutor {
                 return ExecutorOutput {
                     executor_observations: Default::default(),
 
-                    state: RunState::Failed,
+                    state: ExecutionState::Failed,
 
                     exit_code: None,
-                    failure: Some(RunFailure {
-                        kind: RunFailureKind::Spawn,
+                    failure: Some(ExecutionFailure {
+                        kind: ExecutionFailureKind::Spawn,
                         message: error.to_string(),
                         retryable: false,
                     }),
@@ -1627,7 +1642,6 @@ impl RunExecutor for ProcessExecutor {
                     value: None,
                     metrics: Default::default(),
                     artifacts: Vec::new(),
-                    event_stream_ref: None,
                     warnings: Vec::new(),
                 };
             }
@@ -1638,37 +1652,6 @@ impl RunExecutor for ProcessExecutor {
             crate::runtime::instance_control::install_exec(context.execution(), broker)
         });
         let process_group = child.id();
-        #[cfg(unix)]
-        let _foreground = match ForegroundProcessGroup::give_to(&child, invocation) {
-            Ok(foreground) => foreground,
-            Err(error) => {
-                terminate_process_tree(
-                    &mut child,
-                    process_group,
-                    spec.runtime.termination_grace_ms,
-                )
-                .await;
-                return ExecutorOutput {
-                    executor_observations: Default::default(),
-
-                    state: RunState::Failed,
-
-                    exit_code: None,
-                    failure: Some(RunFailure {
-                        kind: RunFailureKind::Infrastructure,
-                        message: format!("failed to give terminal to child process: {error}"),
-                        retryable: false,
-                    }),
-                    output: ProcessOutput::default(),
-                    value: None,
-                    metrics: Default::default(),
-                    artifacts: Vec::new(),
-                    event_stream_ref: None,
-                    warnings: Vec::new(),
-                };
-            }
-        };
-
         let drain_stop = tokio_util::sync::CancellationToken::new();
         let stdout_task = child.stdout.take().map(|stdout| {
             let limit = spec.runtime.max_output_bytes;
@@ -1681,7 +1664,10 @@ impl RunExecutor for ProcessExecutor {
             tokio::spawn(drain_output(stderr, limit, Some(stop), err_log))
         });
 
-        crate::util::startup_mark_run("process.spawn_ready", context.spec().run_id.as_str());
+        crate::util::startup_mark_session(
+            "process.spawn_ready",
+            context.spec().session_id.as_str(),
+        );
         context.execution().ready().await;
 
         let end = context
@@ -1732,7 +1718,7 @@ impl RunExecutor for ProcessExecutor {
         let sandbox_setup_failed = self.is_sandboxed() && !sandbox_attested;
         let mut executor_observations = ExecutorObservations::default();
         if !sandbox_setup_failed {
-            executor_observations.origin = pvisor_core::event::Origin::Backend;
+            executor_observations.origin = pvisor_core::Origin::Backend;
             executor_observations.enforcement = installed_controls.unwrap_or_default();
             // Report installed rlimits even when macOS cannot enforce requested memory.
             // The aggregate Resources evidence below still requires every requested limit.
@@ -1763,10 +1749,10 @@ impl RunExecutor for ProcessExecutor {
 
         let (state, exit_code, failure) = if sandbox_setup_failed {
             (
-                RunState::Failed,
+                ExecutionState::Failed,
                 None,
-                Some(RunFailure {
-                    kind: RunFailureKind::Infrastructure,
+                Some(ExecutionFailure {
+                    kind: ExecutionFailureKind::Infrastructure,
                     message: "local sandbox setup failed before Agent execution".into(),
                     retryable: false,
                 }),
@@ -1782,20 +1768,20 @@ impl RunExecutor for ProcessExecutor {
                     process_exit_outcome(status)
                 }
                 End::Exited(Err(error)) => (
-                    RunState::Failed,
+                    ExecutionState::Failed,
                     None,
-                    Some(RunFailure {
-                        kind: RunFailureKind::Infrastructure,
+                    Some(ExecutionFailure {
+                        kind: ExecutionFailureKind::Infrastructure,
                         message: error.to_string(),
                         retryable: true,
                     }),
                 ),
-                End::Cancelled => (RunState::Cancelled, None, None),
+                End::Cancelled => (ExecutionState::Cancelled, None, None),
                 End::Deadline => (
-                    RunState::Failed,
+                    ExecutionState::Failed,
                     None,
-                    Some(RunFailure {
-                        kind: RunFailureKind::DeadlineExceeded,
+                    Some(ExecutionFailure {
+                        kind: ExecutionFailureKind::DeadlineExceeded,
                         message: format!(
                             "execution exceeded {} ms deadline",
                             spec.runtime.timeout_ms.unwrap_or_default()
@@ -1817,7 +1803,6 @@ impl RunExecutor for ProcessExecutor {
             value: None,
             metrics,
             artifacts: Vec::new(),
-            event_stream_ref: None,
             warnings: {
                 if sandbox_setup_failed {
                     warnings.push(SANDBOX_SETUP_FAILED_WARNING.into());
@@ -1914,6 +1899,8 @@ mod tests {
                 assert_eq!(foreground_error.unwrap().raw_os_error(), Some(libc::ENOTTY));
             } else if case == "foreground" {
                 assert_eq!(original_foreground, own_pgrp);
+                // A background read must fail rather than stop and be retried after SIGCONT.
+                unsafe { libc::signal(libc::SIGTTIN, libc::SIG_IGN) };
             } else {
                 assert_ne!(original_foreground, own_pgrp);
             }
@@ -1923,8 +1910,8 @@ mod tests {
                 .build()
                 .unwrap()
                 .block_on(async {
-                    let mut spec = RunSpec::process("pty-session-boundary", "test", "/bin/sh");
-                    let RunInvocation::Process(process) = &mut spec.invocation;
+                    let mut spec = SessionSpec::process("pty-session-boundary", "test", "/bin/sh");
+                    let Invocation::Process(process) = &mut spec.invocation;
                     process.args = vec![
                         "-c".into(),
                         if case == "background" {
@@ -1938,7 +1925,7 @@ mod tests {
                     process.stderr = StdioMode::Capture;
                     spec.runtime.timeout_ms = Some(1000);
                     spec.runtime.termination_grace_ms = 25;
-                    let handle = crate::PVisor::new().run(spec).await.unwrap();
+                    let handle = crate::PVisor::new().start_session(spec).await.unwrap();
                     tokio::time::timeout(std::time::Duration::from_secs(2), handle.wait()).await
                 });
             let final_foreground = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
@@ -1953,14 +1940,19 @@ mod tests {
             );
             let result = result.expect("PTY Run did not finish").unwrap();
             if case == "background" {
-                assert_eq!(result.state, RunState::Failed);
+                assert_eq!(result.state, ExecutionState::Failed);
                 assert_eq!(result.exit_code, None);
                 assert_eq!(result.executor_observations.termination_signal, None);
                 let failure = result.failure.unwrap();
-                assert_eq!(failure.kind, RunFailureKind::Infrastructure);
+                assert_eq!(failure.kind, ExecutionFailureKind::Infrastructure);
                 assert!(failure.message.contains("background process group"));
             } else {
-                assert_eq!(result.state, RunState::Completed, "{:?}", result.failure);
+                assert_eq!(
+                    result.state,
+                    ExecutionState::Completed,
+                    "{:?}",
+                    result.failure
+                );
                 assert_eq!(result.exit_code, Some(0));
                 assert_eq!(result.output.stdout.as_deref(), Some("ready"));
             }
@@ -2072,13 +2064,13 @@ mod tests {
             ("kill -TERM $$", 128 + libc::SIGTERM, Some(libc::SIGTERM)),
             ("kill -KILL $$", 128 + libc::SIGKILL, Some(libc::SIGKILL)),
         ] {
-            let mut spec = RunSpec::process("process-exit-status", "test", "/bin/sh");
-            let RunInvocation::Process(process) = &mut spec.invocation;
+            let mut spec = SessionSpec::process("process-exit-status", "test", "/bin/sh");
+            let Invocation::Process(process) = &mut spec.invocation;
             process.args = vec!["-c".into(), script.into()];
             process.stdout = StdioMode::Capture;
             process.stderr = StdioMode::Capture;
             spec.runtime.termination_grace_ms = 25;
-            let handle = crate::PVisor::new().run(spec).await.unwrap();
+            let handle = crate::PVisor::new().start_session(spec).await.unwrap();
             let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle.wait())
                 .await
                 .expect("process exit status was not published")
@@ -2089,11 +2081,14 @@ mod tests {
                 "{script}"
             );
             if expected_code == 0 {
-                assert_eq!(result.state, RunState::Completed);
+                assert_eq!(result.state, ExecutionState::Completed);
                 assert!(result.failure.is_none());
             } else {
-                assert_eq!(result.state, RunState::Failed, "{script}");
-                assert_eq!(result.failure.unwrap().kind, RunFailureKind::ProcessExit);
+                assert_eq!(result.state, ExecutionState::Failed, "{script}");
+                assert_eq!(
+                    result.failure.unwrap().kind,
+                    ExecutionFailureKind::ProcessExit
+                );
             }
         }
     }
@@ -2101,16 +2096,16 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn requested_cancellation_is_not_a_signal_exit_failure() {
-        let mut spec = RunSpec::process("process-cancel-status", "test", "/bin/sh");
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("process-cancel-status", "test", "/bin/sh");
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = vec!["-c".into(), "while :; do sleep 1; done".into()];
         process.stdout = StdioMode::Capture;
         process.stderr = StdioMode::Capture;
         spec.runtime.termination_grace_ms = 25;
-        let handle = crate::PVisor::new().run(spec).await.unwrap();
+        let handle = crate::PVisor::new().start_session(spec).await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             let mut status = handle.execution().subscribe();
-            while status.borrow_and_update().status.state != RunState::Running {
+            while status.borrow_and_update().status.state != ExecutionState::Running {
                 status.changed().await.expect("Run ended before startup");
             }
         })
@@ -2121,7 +2116,7 @@ mod tests {
             .await
             .expect("cancelled process did not finish")
             .unwrap();
-        assert_eq!(result.state, RunState::Cancelled);
+        assert_eq!(result.state, ExecutionState::Cancelled);
         assert_eq!(result.exit_code, None);
         assert_eq!(result.executor_observations.termination_signal, None);
         assert!(result.failure.is_none());
@@ -2131,20 +2126,20 @@ mod tests {
     #[tokio::test]
     async fn run_finishes_with_background_pipes_after_exit_or_deadline() {
         for (script, expected_state) in [
-            ("printf ready; sleep 5 & exit 0", RunState::Completed),
+            ("printf ready; sleep 5 & exit 0", ExecutionState::Completed),
             (
                 "(trap '' TERM; printf ready; sleep 5) & wait",
-                RunState::Failed,
+                ExecutionState::Failed,
             ),
         ] {
-            let mut spec = RunSpec::process("process-cleanup", "test", "/bin/sh");
-            let RunInvocation::Process(process) = &mut spec.invocation;
+            let mut spec = SessionSpec::process("process-cleanup", "test", "/bin/sh");
+            let Invocation::Process(process) = &mut spec.invocation;
             process.args = vec!["-c".into(), script.into()];
             process.stdout = StdioMode::Capture;
             process.stderr = StdioMode::Capture;
             spec.runtime.timeout_ms = Some(150);
             spec.runtime.termination_grace_ms = 25;
-            let handle = crate::PVisor::new().run(spec).await.unwrap();
+            let handle = crate::PVisor::new().start_session(spec).await.unwrap();
             let result = tokio::time::timeout(std::time::Duration::from_secs(2), handle.wait())
                 .await
                 .expect("Run waited for a background pipe after leader exit")
@@ -2152,10 +2147,10 @@ mod tests {
             assert_eq!(result.state, expected_state);
             assert_eq!(result.executor_observations.termination_signal, None);
             assert_eq!(result.output.stdout.as_deref(), Some("ready"));
-            if expected_state == RunState::Failed {
+            if expected_state == ExecutionState::Failed {
                 assert_eq!(
                     result.failure.unwrap().kind,
-                    RunFailureKind::DeadlineExceeded
+                    ExecutionFailureKind::DeadlineExceeded
                 );
             }
         }
@@ -2251,9 +2246,9 @@ mod tests {
     #[test]
     fn seatbelt_plan_and_scratch_override_an_untrusted_environment() {
         let temporary = tempfile::tempdir().unwrap();
-        let mut spec = RunSpec::process("run", "agent", "/usr/bin/true");
+        let mut spec = SessionSpec::process("run", "agent", "/usr/bin/true");
         {
-            let RunInvocation::Process(invocation) = &mut spec.invocation;
+            let Invocation::Process(invocation) = &mut spec.invocation;
             invocation.cwd = Some(temporary.path().display().to_string());
             invocation.inherit_env = false;
             invocation
@@ -2264,7 +2259,7 @@ mod tests {
 
         let executor =
             ProcessExecutor::seatbelt_with_launcher(std::env::current_exe().unwrap()).unwrap();
-        let RunInvocation::Process(invocation) = &spec.invocation;
+        let Invocation::Process(invocation) = &spec.invocation;
         let prepared = executor.spawn_command(&spec, invocation).unwrap();
         let environment = prepared
             .command
@@ -2298,9 +2293,9 @@ mod tests {
         let home = home.canonicalize().unwrap();
         let state = state.canonicalize().unwrap();
         let application = application.canonicalize().unwrap();
-        let mut spec = RunSpec::process("run", "agent", "/usr/bin/true");
+        let mut spec = SessionSpec::process("run", "agent", "/usr/bin/true");
         spec.capabilities.network = NetworkCapability::Deny;
-        let RunInvocation::Process(invocation) = &mut spec.invocation;
+        let Invocation::Process(invocation) = &mut spec.invocation;
         invocation.cwd = Some(workspace.display().to_string());
         invocation.inherit_env = false;
         invocation
@@ -2325,7 +2320,7 @@ mod tests {
                     "overlay_merged": staged.then_some(workspace.display().to_string()),
                 }),
             );
-            let RunInvocation::Process(invocation) = &spec.invocation;
+            let Invocation::Process(invocation) = &spec.invocation;
             let prepared = executor.spawn_command(&spec, invocation).unwrap();
             let writable = prepared
                 .command
@@ -2356,7 +2351,7 @@ mod tests {
         std::fs::create_dir(&separate).unwrap();
         let alias = temp.path().join("alias");
         std::os::unix::fs::symlink(&shared, &alias).unwrap();
-        let mut spec = RunSpec::process("run", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("run", "agent", "/bin/true");
         spec.capabilities
             .filesystem
             .push(pvisor_core::FilesystemCapability {
@@ -2386,8 +2381,8 @@ mod tests {
             std::fs::write(path, b"fixture").unwrap();
         }
         std::os::unix::fs::symlink(&unrelated, bundle.join("link")).unwrap();
-        let mut spec = RunSpec::process("bundle", "test", program.to_str().unwrap());
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("bundle", "test", program.to_str().unwrap());
+        let Invocation::Process(process) = &mut spec.invocation;
         process.inherit_env = false;
         process.cwd = Some(workspace.display().to_string());
         spec.metadata.insert(
@@ -2402,7 +2397,7 @@ mod tests {
                     access: FilesystemAccess::Read,
                 });
         }
-        let RunInvocation::Process(process) = &spec.invocation;
+        let Invocation::Process(process) = &spec.invocation;
         let plan = rootless_plan(
             &spec,
             process,
@@ -2437,8 +2432,8 @@ mod tests {
         for path in [&config, &external, &application, &workspace, &merged] {
             std::fs::create_dir_all(path).unwrap();
         }
-        let mut spec = RunSpec::process("run", "bash", "/bin/bash");
-        let RunInvocation::Process(invocation) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run", "bash", "/bin/bash");
+        let Invocation::Process(invocation) = &mut spec.invocation;
         invocation.inherit_env = false;
         invocation.cwd = Some(merged.display().to_string());
         invocation
@@ -2453,7 +2448,7 @@ mod tests {
         invocation
             .env
             .insert("TOOL_HOME".into(), application.display().to_string());
-        let RunInvocation::Process(invocation) = &spec.invocation;
+        let Invocation::Process(invocation) = &spec.invocation;
 
         let normal = rootless_plan(
             &spec,
@@ -2486,7 +2481,7 @@ mod tests {
             "pvisor.runtime.implant".into(),
             serde_json::json!({"overlay_merged": merged.display().to_string()}),
         );
-        let RunInvocation::Process(invocation) = &spec.invocation;
+        let Invocation::Process(invocation) = &spec.invocation;
         let safe = rootless_plan(
             &spec,
             invocation,
@@ -2519,7 +2514,7 @@ mod tests {
         }
         let file = temporary.path().join("file");
         std::fs::write(&file, "not a directory").unwrap();
-        let mut spec = RunSpec::process("run", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("run", "agent", "/bin/true");
         spec.metadata.insert(
             crate::executor::sandbox::REQUIRED_SANDBOX_KEY.into(),
             true.into(),
@@ -2528,7 +2523,7 @@ mod tests {
             "pvisor.runtime.implant".into(),
             serde_json::json!({"overlay_merged": merged}),
         );
-        let RunInvocation::Process(invocation) = &mut spec.invocation;
+        let Invocation::Process(invocation) = &mut spec.invocation;
         invocation.cwd = Some(workspace.display().to_string());
         invocation.inherit_env = false;
         for target in [None, Some(temporary.path().join("missing")), Some(file)] {
@@ -2537,7 +2532,7 @@ mod tests {
                 spec.metadata
                     .insert("pvisor.workspace".into(), serde_json::json!(target));
             }
-            let RunInvocation::Process(invocation) = &spec.invocation;
+            let Invocation::Process(invocation) = &spec.invocation;
             let error = match rootless_plan(
                 &spec,
                 invocation,
@@ -2564,14 +2559,14 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let workspace = temporary.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
-        let mut spec = RunSpec::process("run", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("run", "agent", "/bin/true");
         spec.metadata.insert(
             crate::executor::sandbox::REQUIRED_SANDBOX_KEY.into(),
             true.into(),
         );
         spec.metadata
             .insert("pvisor.workspace".into(), serde_json::json!(workspace));
-        let RunInvocation::Process(invocation) = &mut spec.invocation;
+        let Invocation::Process(invocation) = &mut spec.invocation;
         invocation.cwd = Some(workspace.display().to_string());
         invocation.inherit_env = false;
         let file = temporary.path().join("file");
@@ -2590,7 +2585,7 @@ mod tests {
                 "pvisor.runtime.implant".into(),
                 serde_json::json!({"overlay_merged": source}),
             );
-            let RunInvocation::Process(invocation) = &spec.invocation;
+            let Invocation::Process(invocation) = &spec.invocation;
             let plan = rootless_plan(
                 &spec,
                 invocation,
@@ -2625,7 +2620,7 @@ mod tests {
             sandbox_launcher: Some(PathBuf::from("/bin/true")),
             landlock_only: true,
         };
-        let mut spec = RunSpec::process("deny", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("deny", "agent", "/bin/true");
         spec.capabilities.network = NetworkCapability::Deny;
         for required in [false, true] {
             spec.metadata.insert(
@@ -2639,7 +2634,7 @@ mod tests {
                         .is_planned(CapabilityDimension::Network)
                 );
             }
-            let RunInvocation::Process(invocation) = &spec.invocation;
+            let Invocation::Process(invocation) = &spec.invocation;
             let error = rootless_plan(
                 &spec,
                 invocation,
@@ -2673,7 +2668,7 @@ mod tests {
             sandbox_launcher: Some(PathBuf::from("/bin/true")),
             landlock_only: false,
         };
-        let mut spec = RunSpec::process("deny", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("deny", "agent", "/bin/true");
         spec.capabilities.network = NetworkCapability::Deny;
         assert!(
             executor
@@ -2709,14 +2704,14 @@ mod tests {
         for path in [&home, &workspace] {
             std::fs::create_dir_all(path).unwrap();
         }
-        let mut spec = RunSpec::process("run", "bash", "/bin/bash");
-        let RunInvocation::Process(invocation) = &mut spec.invocation;
+        let mut spec = SessionSpec::process("run", "bash", "/bin/bash");
+        let Invocation::Process(invocation) = &mut spec.invocation;
         invocation.inherit_env = false;
         invocation.cwd = Some(workspace.display().to_string());
         invocation
             .env
             .insert("HOME".into(), home.display().to_string());
-        let RunInvocation::Process(invocation) = &spec.invocation;
+        let Invocation::Process(invocation) = &spec.invocation;
 
         let plan = rootless_plan(
             &spec,
@@ -2751,9 +2746,9 @@ mod tests {
     #[test]
     fn rootless_plan_is_reserved_even_when_the_run_clears_or_poisons_its_environment() {
         let temporary = tempfile::tempdir().unwrap();
-        let mut spec = RunSpec::process("run", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("run", "agent", "/bin/true");
         {
-            let RunInvocation::Process(invocation) = &mut spec.invocation;
+            let Invocation::Process(invocation) = &mut spec.invocation;
             invocation.cwd = Some(temporary.path().display().to_string());
             invocation.inherit_env = false;
             invocation
@@ -2763,7 +2758,7 @@ mod tests {
 
         let executor =
             ProcessExecutor::rootless_with_launcher(std::env::current_exe().unwrap()).unwrap();
-        let RunInvocation::Process(invocation) = &spec.invocation;
+        let Invocation::Process(invocation) = &spec.invocation;
         let command = executor.spawn_command(&spec, invocation).unwrap();
         let plan_path = command
             .command
@@ -2783,19 +2778,19 @@ mod tests {
     #[test]
     fn rootless_plan_can_keep_host_filesystem_access_for_network_only_runs() {
         let temporary = tempfile::tempdir().unwrap();
-        let mut spec = RunSpec::process("run", "agent", "/bin/true");
+        let mut spec = SessionSpec::process("run", "agent", "/bin/true");
         spec.metadata.insert(
             "pvisor.filesystem.mode".into(),
             serde_json::Value::String("host".into()),
         );
         {
-            let RunInvocation::Process(invocation) = &mut spec.invocation;
+            let Invocation::Process(invocation) = &mut spec.invocation;
             invocation.cwd = Some(temporary.path().display().to_string());
         }
 
         let executor =
             ProcessExecutor::rootless_with_launcher(std::env::current_exe().unwrap()).unwrap();
-        let RunInvocation::Process(invocation) = &spec.invocation;
+        let Invocation::Process(invocation) = &spec.invocation;
         let command = executor.spawn_command(&spec, invocation).unwrap();
         let plan_path = command
             .command
@@ -2816,9 +2811,9 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let alias = temporary.path().join("sh");
         std::os::unix::fs::symlink("/bin/sh", &alias).unwrap();
-        let mut spec = RunSpec::process("run", "agent", alias.to_str().unwrap());
+        let mut spec = SessionSpec::process("run", "agent", alias.to_str().unwrap());
         {
-            let RunInvocation::Process(invocation) = &mut spec.invocation;
+            let Invocation::Process(invocation) = &mut spec.invocation;
             invocation.args = vec!["-c".into(), "exit 0".into()];
             invocation.cwd = Some(temporary.path().display().to_string());
             invocation.inherit_env = false;
@@ -2833,7 +2828,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         let executor =
             ProcessExecutor::seatbelt_with_launcher(std::env::current_exe().unwrap()).unwrap();
-        let RunInvocation::Process(invocation) = &spec.invocation;
+        let Invocation::Process(invocation) = &spec.invocation;
         let prepared = executor.spawn_command(&spec, invocation).unwrap();
         let command = prepared.command.as_std();
         let arg0 = command

@@ -34,7 +34,7 @@ fn check_name(name: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(super) fn start(args: Run) -> anyhow::Result<i32> {
+pub(super) fn start(args: ContainerArgs) -> anyhow::Result<i32> {
     if let Some(stage) = args.workspace_stage.as_ref() {
         args.validate_session_options()?;
         ensure!(
@@ -60,7 +60,8 @@ pub(super) fn start(args: Run) -> anyhow::Result<i32> {
                 && command.first().is_some_and(|cmd| !cmd.is_empty()),
             "use run --workspace-stage DIR IMAGE COMMAND [ARG...]"
         );
-        let mut run = crate::session::args::RunArgs::image_workspace(image, command, stage.clone());
+        let mut run =
+            crate::session::args::TaskArgs::image_workspace(image, command, stage.clone());
         run.workspace_from = args.workspace_from;
         return Frontend::new()?.call(SessionCommand::Run(Box::new(args.foreground.apply(run))));
     }
@@ -83,7 +84,7 @@ pub(super) fn start(args: Run) -> anyhow::Result<i32> {
     }
 }
 
-fn start_image(args: Run) -> anyhow::Result<i32> {
+fn start_image(args: ContainerArgs) -> anyhow::Result<i32> {
     args.foreground.reject_for_image()?;
     let labels = query::labels(&args.labels)?;
     let stop_signal = args
@@ -164,7 +165,7 @@ fn start_image(args: Run) -> anyhow::Result<i32> {
     let instance = {
         let mut display = progress::PullDisplay::new(&config.image);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let create = Store::create_for_run;
+        let create = Store::create_for_session;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let create = Store::create_with_progress;
         create(&store, config, &mut |event| display.update(event))?

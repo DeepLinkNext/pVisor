@@ -1,166 +1,40 @@
-//! Resource authorization policies and control transitions.
+//! Resource authorization policies and single-request decisions.
 
 use crate::execution::*;
 pub use crate::execution::{AccessEffect as ControlEffect, AccessReason as ControlReason};
 use ipnet::IpNet;
-use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::str::FromStr;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlState {
-    Requested,
-    Allowed,
-    Denied,
-    Applied { effect: ControlEffect },
-    Failed { effect: ControlEffect },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ControlTransition {
-    pub from: ControlState,
-    pub to: ControlState,
+/// A controller's decision for one request, not evidence of an external effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlDecision {
+    /// Requested access effect. The caller still owns enforcement.
+    pub effect: ControlEffect,
+    /// Reason matching the request's resource and effect.
     pub reason: ControlReason,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ControlMachine {
-    state: ControlState,
-    history: Vec<ControlTransition>,
-}
-
-impl Default for ControlMachine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ControlMachine {
-    pub fn new() -> Self {
-        Self {
-            state: ControlState::Requested,
-            history: Vec::new(),
-        }
-    }
-
-    pub fn state(&self) -> ControlState {
-        self.state
-    }
-
-    pub fn history(&self) -> &[ControlTransition] {
-        &self.history
-    }
-
-    pub fn authorize(
-        &mut self,
-        controller: &dyn ControlController,
-        request: ControlRequest<'_>,
-    ) -> anyhow::Result<ControlTransition> {
-        if self.state != ControlState::Requested {
-            anyhow::bail!(
-                "control request was already authorized from {:?}",
-                self.state
-            );
-        }
-        let transition = controller.authorize(request);
-        if transition.from != ControlState::Requested
-            || !matches!(transition.to, ControlState::Allowed | ControlState::Denied)
-        {
-            anyhow::bail!(
-                "controller returned invalid authorization transition {:?} -> {:?}",
-                transition.from,
-                transition.to
-            );
-        }
-        self.commit(transition)
-    }
-
-    pub fn applied(&mut self) -> anyhow::Result<ControlTransition> {
-        let transition = self
-            .history
-            .last()
-            .ok_or_else(|| anyhow::anyhow!("control request has not been authorized"))?
-            .applied()?;
-        self.commit(transition)
-    }
-
-    pub fn failed(&mut self) -> anyhow::Result<ControlTransition> {
-        let transition = self
-            .history
-            .last()
-            .ok_or_else(|| anyhow::anyhow!("control request has not been authorized"))?
-            .failed()?;
-        self.commit(transition)
-    }
-
-    fn commit(&mut self, transition: ControlTransition) -> anyhow::Result<ControlTransition> {
-        if transition.from != self.state {
-            anyhow::bail!(
-                "control state mismatch: current {:?}, transition starts at {:?}",
-                self.state,
-                transition.from
-            );
-        }
-        self.state = transition.to;
-        self.history.push(transition.clone());
-        Ok(transition)
-    }
-}
-
-impl ControlTransition {
+impl ControlDecision {
+    /// Allow access; [`ControlRequest::decide`] checks the reason before dispatch.
     pub fn allowed(reason: ControlReason) -> Self {
         Self {
-            from: ControlState::Requested,
-            to: ControlState::Allowed,
+            effect: ControlEffect::Allow,
             reason,
         }
     }
 
+    /// Deny access without dispatching an operation.
     pub fn denied(reason: ControlReason) -> Self {
         Self {
-            from: ControlState::Requested,
-            to: ControlState::Denied,
+            effect: ControlEffect::Deny,
             reason,
         }
     }
 
+    /// Inspect the effect of a validated decision.
     pub fn is_allowed(&self) -> bool {
-        matches!(
-            self.to,
-            ControlState::Allowed
-                | ControlState::Applied {
-                    effect: ControlEffect::Allow
-                }
-        )
-    }
-
-    pub fn applied(&self) -> anyhow::Result<Self> {
-        self.follow(true)
-    }
-
-    pub fn failed(&self) -> anyhow::Result<Self> {
-        self.follow(false)
-    }
-
-    fn follow(&self, applied: bool) -> anyhow::Result<Self> {
-        let effect = match self.to {
-            ControlState::Allowed => ControlEffect::Allow,
-            ControlState::Denied => ControlEffect::Deny,
-            state => anyhow::bail!(
-                "control transition {state:?} cannot be applied; authorization must happen first"
-            ),
-        };
-        let to = if applied {
-            ControlState::Applied { effect }
-        } else {
-            ControlState::Failed { effect }
-        };
-        Ok(Self {
-            from: self.to,
-            to,
-            reason: self.reason,
-        })
+        self.effect == ControlEffect::Allow
     }
 }
 
@@ -176,14 +50,38 @@ pub enum ControlRequest<'a> {
 }
 
 pub trait ControlController: Send + Sync {
-    fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition;
+    /// Return one decision without performing the requested action.
+    fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision;
+}
+
+impl ControlRequest<'_> {
+    /// Reject contradictory or cross-resource answers from injected controllers.
+    pub fn decide(self, controller: &dyn ControlController) -> anyhow::Result<ControlDecision> {
+        use ControlReason::*;
+        let model = matches!(self, Self::Model { .. });
+        let decision = controller.authorize(self);
+        let valid = match decision.reason {
+            ModelAllowed => model && decision.is_allowed(),
+            ModelNotAllowed | ProviderNotAllowed => model && !decision.is_allowed(),
+            AmbientNetwork | TrustedLocal | NetworkAllowList => !model && decision.is_allowed(),
+            ExplicitlyDenied => !decision.is_allowed(),
+            NetworkDenied
+            | NetworkAllowListEmpty
+            | HostNotAllowed
+            | PortNotAllowed
+            | TransportNotAllowed
+            | ResolvedAddressNotAllowed => !model && !decision.is_allowed(),
+        };
+        anyhow::ensure!(valid, "controller returned invalid authorization decision");
+        Ok(decision)
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct PolicyControlController;
 
 impl ControlController for PolicyControlController {
-    fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+    fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
         match request {
             ControlRequest::Network { policy, request } => authorize_network(policy, request),
             ControlRequest::Model { policy, request } => authorize_model(policy, request),
@@ -191,7 +89,7 @@ impl ControlController for PolicyControlController {
     }
 }
 
-fn authorize_network(policy: &NetworkGuard, request: &NetworkAccessRequest) -> ControlTransition {
+fn authorize_network(policy: &NetworkGuard, request: &NetworkAccessRequest) -> ControlDecision {
     let host = NetworkHost::new(&request.host);
     authorize_network_with_host(policy, request, &host)
 }
@@ -200,9 +98,9 @@ fn authorize_network_with_host(
     policy: &NetworkGuard,
     request: &NetworkAccessRequest,
     host: &NetworkHost,
-) -> ControlTransition {
+) -> ControlDecision {
     if policy.denied(request, host) {
-        return ControlTransition::denied(ControlReason::ExplicitlyDenied);
+        return ControlDecision::denied(ControlReason::ExplicitlyDenied);
     }
     if let Some(fallback) = &policy.fallback {
         for (_, guard) in &policy.scopes {
@@ -213,24 +111,24 @@ fn authorize_network_with_host(
         }
         let decision = authorize_network_with_host(fallback, request, host);
         return if decision.is_allowed() && !policy.scopes.is_empty() {
-            ControlTransition::allowed(ControlReason::NetworkAllowList)
+            ControlDecision::allowed(ControlReason::NetworkAllowList)
         } else {
             decision
         };
     }
     if policy.is_trusted(host) {
-        return ControlTransition::allowed(ControlReason::TrustedLocal);
+        return ControlDecision::allowed(ControlReason::TrustedLocal);
     }
     match policy.capability() {
         NetworkCapability::Scoped { .. } => unreachable!("selected guard is a leaf"),
-        NetworkCapability::Ambient => ControlTransition::allowed(ControlReason::AmbientNetwork),
-        NetworkCapability::Deny => ControlTransition::denied(ControlReason::NetworkDenied),
+        NetworkCapability::Ambient => ControlDecision::allowed(ControlReason::AmbientNetwork),
+        NetworkCapability::Deny => ControlDecision::denied(ControlReason::NetworkDenied),
         // A resolution-only match does not constrain an otherwise ambient host.
         NetworkCapability::Policy {
             default_action: NetworkDefaultAction::Allow,
             ..
         } if !host.matches_any(&policy.rules) => {
-            ControlTransition::allowed(ControlReason::AmbientNetwork)
+            ControlDecision::allowed(ControlReason::AmbientNetwork)
         }
         NetworkCapability::AllowList { .. } | NetworkCapability::Policy { .. } => {
             policy.authorize_rules(request, host)
@@ -238,13 +136,13 @@ fn authorize_network_with_host(
     }
 }
 
-fn authorize_model(policy: &ModelAccessPolicy, request: &ModelCallRequest) -> ControlTransition {
+fn authorize_model(policy: &ModelAccessPolicy, request: &ModelCallRequest) -> ControlDecision {
     let model_allowed = policy.allowed_models.iter().any(|pattern| {
         model_matches(pattern, &request.client_model)
             || model_matches(pattern, &request.upstream_model)
     });
     if !model_allowed {
-        return ControlTransition::denied(ControlReason::ModelNotAllowed);
+        return ControlDecision::denied(ControlReason::ModelNotAllowed);
     }
     if !policy.allowed_providers.is_empty()
         && !policy
@@ -252,9 +150,9 @@ fn authorize_model(policy: &ModelAccessPolicy, request: &ModelCallRequest) -> Co
             .iter()
             .any(|provider| provider.eq_ignore_ascii_case(&request.provider))
     {
-        return ControlTransition::denied(ControlReason::ProviderNotAllowed);
+        return ControlDecision::denied(ControlReason::ProviderNotAllowed);
     }
-    ControlTransition::allowed(ControlReason::ModelAllowed)
+    ControlDecision::allowed(ControlReason::ModelAllowed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,16 +304,16 @@ impl NetworkGuard {
         &self,
         request: &NetworkAccessRequest,
         host: &NetworkHost,
-    ) -> ControlTransition {
+    ) -> ControlDecision {
         let reason = match evaluate_rules(&self.rules, request, host, true) {
-            Ok(()) => return ControlTransition::allowed(ControlReason::NetworkAllowList),
+            Ok(()) => return ControlDecision::allowed(ControlReason::NetworkAllowList),
             Err(NetworkMatchFailure::Empty) => ControlReason::NetworkAllowListEmpty,
             Err(NetworkMatchFailure::Host) => ControlReason::HostNotAllowed,
             Err(NetworkMatchFailure::Port) => ControlReason::PortNotAllowed,
             Err(NetworkMatchFailure::Transport) => ControlReason::TransportNotAllowed,
             Err(NetworkMatchFailure::ResolvedAddress) => ControlReason::ResolvedAddressNotAllowed,
         };
-        ControlTransition::denied(reason)
+        ControlDecision::denied(reason)
     }
 
     fn denied(&self, request: &NetworkAccessRequest, host: &NetworkHost) -> bool {
@@ -713,7 +611,7 @@ mod tests {
 
     fn network_request(host: &str) -> NetworkAccessRequest {
         NetworkAccessRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             host: host.into(),
             port: Some(443),
@@ -833,16 +731,16 @@ mod tests {
 
         struct Controller {
             calls: AtomicUsize,
-            transition: ControlTransition,
+            decision: ControlDecision,
         }
         impl ControlController for Controller {
-            fn authorize(&self, request: ControlRequest<'_>) -> ControlTransition {
+            fn authorize(&self, request: ControlRequest<'_>) -> ControlDecision {
                 let ControlRequest::Network { request, .. } = request else {
                     panic!("expected network request");
                 };
                 assert_eq!(request.host, " API.EXAMPLE.COM. ");
                 self.calls.fetch_add(1, Ordering::Relaxed);
-                self.transition.clone()
+                self.decision
             }
         }
         let request = network_request(" API.EXAMPLE.COM. ");
@@ -856,16 +754,14 @@ mod tests {
         .unwrap();
         let mut controller = Controller {
             calls: AtomicUsize::new(0),
-            transition: ControlTransition::denied(ControlReason::NetworkDenied),
+            decision: ControlDecision::denied(ControlReason::NetworkDenied),
         };
         assert_eq!(
             policy.authorize(&controller, &request),
             Err(DenyReason::NoNetwork)
         );
         assert_eq!(controller.calls.load(Ordering::Relaxed), 1);
-        controller.transition = ControlTransition::allowed(ControlReason::AmbientNetwork)
-            .applied()
-            .unwrap();
+        controller.decision = ControlDecision::allowed(ControlReason::NetworkDenied);
         assert_eq!(
             policy.authorize(&controller, &request),
             Err(DenyReason::InvalidController)
@@ -875,7 +771,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        controller.transition = ControlTransition::allowed(ControlReason::AmbientNetwork);
+        controller.decision = ControlDecision::allowed(ControlReason::AmbientNetwork);
         assert_eq!(
             denied.authorize(&controller, &request),
             Err(DenyReason::NoNetwork)
@@ -884,80 +780,16 @@ mod tests {
     }
 
     #[test]
-    fn authorization_is_a_control_transition() {
+    fn authorization_returns_one_decision() {
         let controller = PolicyControlController;
         let guard = NetworkGuard::compile(NetworkCapability::Deny, Vec::new()).unwrap();
-        let transition = controller.authorize(ControlRequest::Network {
+        let decision = controller.authorize(ControlRequest::Network {
             policy: &guard,
             request: &network_request("example.com"),
         });
-        assert_eq!(transition.from, ControlState::Requested);
-        assert_eq!(transition.to, ControlState::Denied);
-        assert!(!transition.is_allowed());
         assert_eq!(
-            transition.applied().unwrap().to,
-            ControlState::Applied {
-                effect: ControlEffect::Deny
-            }
-        );
-    }
-
-    #[test]
-    fn allowed_operation_can_transition_to_applied_or_failed() {
-        let transition = ControlTransition::allowed(ControlReason::TrustedLocal);
-        assert_eq!(
-            transition.applied().unwrap().to,
-            ControlState::Applied {
-                effect: ControlEffect::Allow
-            }
-        );
-        assert_eq!(
-            transition.failed().unwrap().to,
-            ControlState::Failed {
-                effect: ControlEffect::Allow
-            }
-        );
-    }
-
-    #[test]
-    fn machine_owns_state_and_transition_history() {
-        let controller = PolicyControlController;
-        let guard = NetworkGuard::compile(NetworkCapability::Ambient, Vec::new()).unwrap();
-        let request = network_request("example.com");
-        let mut machine = ControlMachine::new();
-        let decision = machine
-            .authorize(
-                &controller,
-                ControlRequest::Network {
-                    policy: &guard,
-                    request: &request,
-                },
-            )
-            .unwrap();
-        assert!(decision.is_allowed());
-        assert_eq!(machine.state(), ControlState::Allowed);
-        machine.applied().unwrap();
-        assert_eq!(
-            machine.state(),
-            ControlState::Applied {
-                effect: ControlEffect::Allow
-            }
-        );
-        assert_eq!(machine.history().len(), 2);
-        let encoded = serde_json::to_string(&machine).unwrap();
-        let restored: ControlMachine = serde_json::from_str(&encoded).unwrap();
-        assert_eq!(restored.state(), machine.state());
-        assert_eq!(restored.history(), machine.history());
-        assert!(
-            machine
-                .authorize(
-                    &controller,
-                    ControlRequest::Network {
-                        policy: &guard,
-                        request: &request,
-                    },
-                )
-                .is_err()
+            decision,
+            ControlDecision::denied(ControlReason::NetworkDenied)
         );
     }
 
@@ -986,7 +818,7 @@ mod tests {
             allowed_providers: vec!["anthropic".into()],
         };
         let request = ModelCallRequest {
-            run_id: None,
+            session_id: None,
             execution_id: None,
             call_id: "call-1".into(),
             client_model: "claude-sonnet".into(),
@@ -1047,7 +879,7 @@ mod tests {
             controller.authorize(ControlRequest::Network {
                 policy: &guard,
                 request: &NetworkAccessRequest {
-                    run_id: None,
+                    session_id: None,
                     execution_id: None,
                     host: "api.example.com".into(),
                     port: Some(port),
@@ -1123,7 +955,7 @@ mod tests {
             let transition = controller.authorize(ControlRequest::Network {
                 policy: &guard,
                 request: &NetworkAccessRequest {
-                    run_id: None,
+                    session_id: None,
                     execution_id: None,
                     host,
                     port: Some(8080),

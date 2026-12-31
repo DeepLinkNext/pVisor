@@ -1,4 +1,4 @@
-//! Capture events on a call: request → draft* → complete | cancel.
+//! Capture events on a call: request → complete | cancel.
 
 use bytes::Bytes;
 use serde_json::Value;
@@ -9,7 +9,6 @@ use crate::usage::StreamMetrics;
 #[derive(Debug, Clone)]
 pub enum Event {
     Request(RequestEvent),
-    ResponseDraft(DraftEvent),
     ResponseComplete(CompleteEvent),
     Cancelled(CancelEvent),
 }
@@ -20,12 +19,6 @@ pub struct CancelEvent {
     pub status: u16,
     pub bytes_received: usize,
     pub streaming: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct DraftEvent {
-    pub status: u16,
-    pub assistant_content: String,
 }
 
 #[derive(Debug, Clone)]

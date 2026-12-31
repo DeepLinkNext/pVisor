@@ -1,8 +1,5 @@
-//! Help presentation shared by the pvisor frontends.
-use clap::{
-    Command,
-    error::{ContextKind, ContextValue, ErrorKind},
-};
+//! Help presentation for the pvisor command tree.
+use clap::Command;
 use std::ffi::OsString;
 
 /// Only inspect CLI options before the literal argument separator.
@@ -13,21 +10,6 @@ pub(crate) fn options(args: &[OsString]) -> &[OsString] {
         .position(|arg| arg == "--")
         .unwrap_or(args.len());
     &args[..end]
-}
-
-pub(crate) fn unknown_option(error: &clap::Error) -> bool {
-    matches!(error.kind(), ErrorKind::UnknownArgument | ErrorKind::InvalidSubcommand)
-        && [ContextKind::InvalidArg, ContextKind::InvalidSubcommand].iter().any(|key| {
-            matches!(error.get(*key), Some(ContextValue::String(arg)) if arg.starts_with('-') && arg != "-")
-        })
-}
-
-pub(crate) fn exit(error: clap::Error) -> ! {
-    if unknown_option(&error) {
-        let _ = error.print();
-        std::process::exit(125);
-    }
-    error.exit()
 }
 
 // Only command names can introduce help. A guest may receive literal "help --help".
@@ -115,11 +97,6 @@ fn decorate(command: Command) -> Command {
             .about("Show help for a command")
             .override_help(text);
     }
-    let mut names: Vec<_> = command
-        .get_arguments()
-        .filter_map(|arg| arg.get_long().map(str::to_owned))
-        .collect();
-    names.sort_unstable();
     let path = name.strip_prefix("pvisor ").unwrap_or(&name);
     let grouped_inspect = matches!(path, "image inspect" | "container inspect");
     let aliases = command.get_visible_aliases().collect::<Vec<_>>();
@@ -172,15 +149,10 @@ fn decorate(command: Command) -> Command {
             ) {
                 return arg.hide(true);
             }
-            match arg
-                .get_long()
-                .and_then(|long| names.binary_search_by(|s| s.as_str().cmp(long)).ok())
-            {
-                Some(order) => arg.display_order(order),
-                None => arg,
-            }
+            arg
         })
         .mut_subcommands(decorate);
+    let command = crate::options::sorted(command);
     let group = command.has_subcommands() && command.get_name() != "pvisor";
     if group
         && command
@@ -304,7 +276,6 @@ fn examples(path: &str) -> &'static [&'static str] {
             "edit --reviewed REMAINING_REVIEW_ID --json",
         ],
         "fork" => &["last --name experiment -- sh"],
-        "pvisor-replay" => &["--config replay.toml", "--request request.json"],
         "resume" | "suspend" => &["last"],
         "review" => &[
             "edit --diff",
@@ -314,12 +285,12 @@ fn examples(path: &str) -> &'static [&'static str] {
             "../stage-review --json",
         ],
         #[cfg(target_os = "macos")]
-        "spawn" => &[
+        "spawn" | "run --session" => &[
             "-- echo hello",
             "--vm --rootfs image=alpine:3.20 --stage ../stage-review -- /bin/sh",
         ],
         #[cfg(not(target_os = "macos"))]
-        "spawn" => &["-- echo hello", "--safe --stage ../stage-review -- claude"],
+        "spawn" | "run --session" => &["-- echo hello", "--safe --stage ../stage-review -- claude"],
         "status" => &["last", "last --lifecycle --json"],
         _ => &[],
     }

@@ -2,9 +2,9 @@
 
 执行节点用 `pvisor run` 启动 OCI 镜像时，客户机内核执行工具，宿主提供镜像数据、内存和虚拟设备。不同容器可以复用只读内容，不必共用内核。使用暂存挂载后，还能单独决定哪些文件改动写回项目。
 
-运行时内部用 Session 管理执行状态，Operation 描述处理请求，Event 描述处理过程中发生的事实。原生宿主任务不需要客户机内核，也能使用同一套文件审查机制。
+运行时用 Session 管理执行状态，Operation 描述请求，Run Bundle 记录结果。原生宿主任务不需要客户机内核，也能使用同一套文件审查机制。
 
-这条主线分成两个职责：**core 提供定义，pvisor 提供实现。** 外部调用方提交执行请求，通过运行句柄控制一次执行，通过 Event 观察它的过程和结果。
+Core 定义合同。运行时负责准入，并提供查询状态、控制执行和等待完成的句柄。
 
 总体框图与一次任务的端到端走读见[设计与底层原理](index.md)。下列合同覆盖 crate 所有权、API 边界与宿主权限路径。
 
@@ -12,23 +12,22 @@
 
 | 所有者 | 职责 |
 | --- | --- |
-| `pvisor-core` | Operation、策略决定、Placement、Outcome、Event，以及跨组件交互契约；共享纯校验与策略求值 |
+| `pvisor-core` | Operation、策略决定、Placement、Outcome、校验、文件发布与轨迹格式 |
 | `pvisor` | 请求解析、能力准入、实际策略改写、放置选择、调度、执行和 Execution 生命周期 |
-| `pvisor-journal` | Event 提交、回执、去重、因果引用校验和恢复 |
 | `pvisor-overlay-core` | 文件授权接入、写时复制、preimage、review/apply/recovery/drop |
 | `pvisor-overlayfs` | 宿主 FUSE 挂载与文件操作接入 |
 | `pvisor-overlaynet` | 网络解析、代理转发和 VM 网络接入；落实 core 定义的策略 |
 | `pvisor-guest` | VM 内 PID 1 与命令启动契约 |
 | `pvisor-gateway` | 可选的模型协议路由、转换和调用观察 |
 | `pvisor daemon` | 单节点 sandbox API、持久归属、原生 VM supervisor 与 guest 协议适配 |
-| `pvisor-cli` | CLI、cache/replay 前端与 Host Session 应用适配；消费 runtime |
+| `pvisor-cli` | 主 CLI、缓存前端、Host Session 适配与伴随程序分派 |
 | `pvisor-shim` | containerd Runtime v2 shim（`io.containerd.pvisor.v2`）；OCI container 与可选 VM 两种执行层的生命周期、exec 与 FIFO/PTY IO |
 | `pvisor-vm` | VM、设备、冻结、snapshot 与 RAM 映射；统一 api、私有平台实现 |
-| `pvisor-replay` | Agent 轨迹回放机制；消费 Core/Journal 合同，前端位于 CLI |
+| `pvisor-replay` | 独立 CLI 与回放引擎；检查工具回执，通过同目录 `pvisor` 启动托管 Session |
 
-[Daemon](daemon/index.md) 的 VM-only `NativeRuntime` 在独立 supervisor 中使用持久 `SessionService` 启动执行，并复用进程内 `Execution` 控制同一 live Execution。它保留 RunHandle，可跨 API 重启继续持有 VM；daemon 自行负责 SDK 鉴权、准入和确认清理。原生 Session 的 stage/apply、checkpoint/fork 和 Gateway 接口仍有独立归属，不因复用 runtime 自动暴露给 SDK。
+[Daemon](daemon/index.md) 的 VM-only `NativeRuntime` 在独立 supervisor 中通过 `PVisor::start_session` 启动执行，并复用进程内 `Execution` 控制同一 live Execution。它保留 ExecutionHandle，可跨 API 重启继续持有 VM；daemon 自行负责 SDK 鉴权、准入和确认清理。原生 Session 的 stage/apply、checkpoint/fork 和 Gateway 接口仍有独立归属，不因复用 runtime 自动暴露给 SDK。
 
-core 不拥有执行循环，也不启动进程或打开控制 socket。pvisor 实现 AgentCtl 客户端／服务端；嵌入调用方提供 Core 审批通道。驱动实现各自的文件、网络与隔离边界。默认核心不依赖 Gateway 或 replay，捕获通过 `gateway` feature 启用。
+Core 定义 Session 生命周期和控制消息。运行时负责准入和宿主控制端点，嵌入调用方提供审批通道。驱动执行文件、网络和隔离策略。捕获功能由 `gateway` feature 启用。
 
 ## 技术分层与资源归属 {#technical-layers}
 
@@ -65,8 +64,7 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 | crate | 当前公开边界 | 实现与资源归属 |
 | --- | --- | --- |
 | `pvisor-vm` | `pvisor_vm::api`；`VmBuilder`、`VmmHandle` 通过 trait 使用 | backend、VMM、设备、RAM 和平台分派私有 |
-| `pvisor-overlayfs` | `pvisor_overlayfs::api`；配置、mount、session 与 metrics 契约 | `fs`、`mount`、`observation` 私有；不拥有 apply 或 Run 生命周期 |
-| `pvisor-journal` | `pvisor_journal::api`；`JournalStore`、`TraceProducer`、`DurableFiles` | `journal`、`trace`、`persistence` 私有；Event/Receipt 由 Core 定义 |
+| `pvisor-overlayfs` | `pvisor_overlayfs::api`；配置、mount、session 与 metrics 契约 | `fs`、`mount`、`observation` 私有；不拥有 apply 或 Session 生命周期 |
 | `pvisor-guest` | `pvisor_guest::api`；纯校验、帧读写、信号解析和退出编码 | 命令构造与 Linux supervisor 私有；消息解码不授予权限 |
 | `pvisor-core` | 领域模块与根级 re-export | 共享身份、协议、纯校验与策略定义；不拥有执行资源 |
 | `pvisor-overlay-core` | 公开模块与根级接口 | 文件语义与双入口文件服务 |
@@ -82,13 +80,9 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 
 磁盘记录和控制 envelope 检查各自的所有权绑定。见[记录矩阵](records-and-versions.md)。
 
-## Host 与 Guest AgentCtl {#host-agentctl}
+## Session 控制 {#session-control}
 
-Host AgentCtl 是内置 Session CLI 操作的权限路径。Guest AgentCtl 是每个 Execution
-面向工作负载 `Hello`/`Sync`、客户端状态、directive 与 checkpoint 静默点的
-协作路径。两者使用独立 schema、凭据与端点：guest 协作 token 不能授权
-宿主 Session、VM、暂存文件或 daemon supervisor 控制。Bundle 的 `agentctl`
-快照仍描述 Guest 协作，不是 Host 授权回执。
+CLI 把在线请求交给 Session 的持有进程。该进程验证调用方身份，核对目标 Session 和 Execution，再将请求交给当前 Execution。工作负载不会收到控制凭据。工作区快照要求暂存任务已停止，在线 VM 捕获使用执行检查点。
 
 ### Session owner 与请求所有权 {#host-session-service}
 
@@ -124,7 +118,7 @@ stage 声明的 lower 可变性；声明缺失或 lower 已重绑定时使用 Mu
 
 每个 Execution 只有一个宿主实例监听。本地调用按精确 Session／Execution 与 stage
 身份选择 owner，无需连接该监听。Execution 任务持有注册；即使调用方仍保留
-owner 引用，退出清理也会移除发现记录。Guest AgentCtl 保留独立的信任边界。
+owner 引用，退出清理也会移除发现记录。
 
 | 路径 | 实现与所有权 |
 | --- | --- |
@@ -134,11 +128,11 @@ owner 引用，退出清理也会移除发现记录。Guest AgentCtl 保留独�
 
 ### 线上契约 {#host-wire}
 
-实例契约名为 `pvisor-instance-control-3`。Core 的 version-2 Host envelope
+实例契约名为 `pvisor-instance-control-4`。Core 的 version-3 Host envelope
 携带关联信息、精确 Session/Execution 目标及类型化结果/错误。
 `runtime/host_transport.rs` 保留换行 JSON framing，单帧上限 1 MiB。
 同一 owner 最多接纳八个连接，修改复用已有操作锁。公共 socket 不接收终端
-描述符或 Guest token。内部 CLI DTO 只用于 self-exec owner 的启动。
+描述符。内部 CLI DTO 只用于 self-exec owner 的启动。
 
 CLI 通过记录的 socket 身份定位运行中的 owner。daemon supervisor 的独立权限见
 [记录矩阵](records-and-versions.md#control-protocols)。
@@ -159,7 +153,7 @@ owner 子进程；owner 负责取消、断线和后代清理。Linux 使用 subr
 
 ## 一条生产执行路径
 
-实际顺序是先解析 RunSpec，确定有效策略与执行器能力，再准备文件、网络和运行附件。必要启动事实提交成功后才调用 `RunExecutor::execute`。准备本身可能创建目录或 socket，所以提交失败仍需要清理已准备资源。
+实际顺序是先解析 SessionSpec，确定有效策略与执行器能力，再准备文件、网络和运行附件。必要启动事实提交成功后才调用 `Executor::execute`。准备本身可能创建目录或 socket，所以提交失败仍需要清理已准备资源。
 
 执行器返回 `ExecutorOutput`，Session 继续做清理、控制观察核对和结果保存。
 
@@ -167,7 +161,7 @@ owner 子进程；owner 负责取消、断线和后代清理。Linux 使用 subr
 
 源码入口：`pvisor/src/runtime/run.rs::resolve_run`、`pvisor/src/execution_context.rs`、`pvisor/src/runtime/session_service/managed.rs`。
 
-`RunSpec` 是调用方的执行配置输入；`Operation` 是结构化的操作描述。目前唯一生产操作是 `run.execute`，包含程序、参数和工作目录。执行器实际消费有效 RunSpec 及准备好的驱动附件。`PVisor::resolve_operation` 使用同一准入路径，供启动前审查，不能代替实际执行及安装证据。
+`SessionSpec` 提供任务输入。调用方可以在启动前通过 `PVisor::resolve_operation` 审查准入结果。`session.execute` 操作记录程序、参数、工作目录和执行位置。驱动观测结果反映控制措施是否生效。
 
 准入保留请求与有效操作的快照。实际策略变化记录为 Rewritten，选定的 VM／Overlay 放置记录为 Placed。拦截发生在实际驱动边界：文件操作进入 OverlayFS／OverlayCore，网络流量进入 OverlayNet。它们共享策略定义，但当前并没有将每个文件或网络操作都提升为独立的公共 Operation。
 
@@ -175,15 +169,15 @@ owner 子进程；owner 负责取消、断线和后代清理。Linux 使用 subr
 
 ## 一个生命周期所有者
 
-当前每次 `PVisor::run` 创建一个 Execution，由 pvisor 中的 `Session` 统一持有和管理；Session、Run 与 Execution 的身份区分见[执行模型](../design/execution-model.md)。
+`PVisor::session` 与 `SessionService::prepare_managed` 构造已通过准入检查的 Session。调用 `start` 后，Session 分配 Execution ID，在准备驱动前绑定控制端点。详见[执行模型](execution-model.md)。
 
-ExecutionContext 负责驱动准备、Guest AgentCtl server、取消与超时、执行后清理、观察检查、Bundle 保存及终态公布。执行器返回 `ExecutorOutput`，不自行分配 Session／Execution 身份或公布终态。`RunHandle` 保留完成等待、checkpoint 和事件订阅；`RunHandle::execution()` 提供统一的 Execution owner，用于状态、取消与控制；取消请求不等于执行已经停止。
+`ExecutionContext` 负责驱动准备、取消、超时、清理、观测校验和终态发布。执行器返回 `ExecutorOutput`。调用方通过 `ExecutionHandle` 等待完成、订阅事件，通过 `ExecutionHandle::execution()` 查询状态或请求控制。取消请求发出后，仍需等待终止确认。
 
-Process／VM 清理其受管理的进程组；容器使用 runtime 的终止接口。进程组之外的后代和各平台隔离缺口见[隔离设计](isolation.md)。Guest AgentCtl 负责工作负载协作和 checkpoint 静默点，本身不是强制控制；Host AgentCtl 则是上方描述的独立宿主权限路径。
+进程和 VM 执行器清理受管理的进程组，容器使用运行时的终止接口。进程组之外的后代和平台差异见[隔离设计](isolation.md)。
 
-## Event 是观察接口
+## 观察执行
 
-外部观察的是 Event，不需要依赖 Session 的内部字段。事件链、身份、因果引用与记录边界见 [Operation 与 Event](operations-events.md)。
+使用 `Execution::subscribe()` 订阅实时状态，使用 `ExecutionHandle::wait()` 等待完成。参见[操作与结果](operations-events.md)。
 
 ## 策略、控制与证据
 
@@ -198,9 +192,9 @@ core 共享文件／网络策略求值。user、workspace、session 和执行器
 | `run.json` | 这项 Session 的身份、状态、执行器及本地资源是什么？ |
 | `completion.json` | 当前 Execution 的哪个结果与哪一份 Bundle 字节已经绑定提交？ |
 | Run Bundle | 结果、控制观察、产物及文件／网络摘要是什么？ |
-| Event Journal／Trace | 已发布了哪些事实，它们如何关联？ |
+| Gateway 轨迹 | 哪些模型请求和响应经过了 Gateway？ |
 | Overlay diff／preimage | 哪些文件仍待审查，应用时应检查什么原始状态？ |
 
-持久 Execution 的完成回执绑定结果与 Bundle，Run 和 execution Session 保存状态投影，Event 提供事实观察。提交顺序与缺失回执时的核对见[Execution 完成协议](execution-model.md#execution-completion)。Event 可以重建已观察到的操作过程；恢复外部状态还需要对应的输入与执行机制。Agent 原生轨迹 replay 的恢复范围由 [Replay 设计](replay.md)维护。
+持久 Execution 的完成回执绑定结果与 Bundle。提交顺序与缺失回执时的核对见[Execution 完成协议](execution-model.md#execution-completion)。Agent 原生轨迹的恢复范围见 [Replay 设计](replay.md)。
 
 暂存文件先审查再应用。OverlayCore 负责目标校验、持久化应用意图、更新及恢复；一个批次不是原子文件系统事务。`apply`、`drop` 与文件检查点的恢复范围及不能撤销的外部副作用见[能力与证据](../concepts/capabilities-and-evidence.md)，操作流程见[审查与应用](../guides/review-apply.md)。

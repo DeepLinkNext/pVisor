@@ -3,11 +3,11 @@
 
 use crate::config::{ContainerMount, ContainerPlatform, ContainerSettings};
 use crate::executor::{Captured, read_limited, stdio};
-use crate::executor::{ExecutionContext, ExecutorOutput, RunExecutor, SessionEnd as End};
+use crate::executor::{ExecutionContext, Executor, ExecutorOutput, SessionEnd as End};
 use async_trait::async_trait;
 use pvisor_core::{
-    ExecutorKind, ExecutorPlan, IsolationKind, ProcessOutput, ResourceLimits, RunFailure,
-    RunFailureKind, RunInvocation, RunSpec, RunState, StdioMode,
+    ExecutionFailure, ExecutionFailureKind, ExecutionState, ExecutorKind, ExecutorPlan, Invocation,
+    IsolationKind, ProcessOutput, ResourceLimits, SessionSpec, StdioMode,
 };
 use std::collections::BTreeMap;
 use std::fs;
@@ -82,13 +82,13 @@ impl ContainerExecutor {
 
     fn build_command(
         &self,
-        spec: &RunSpec,
+        spec: &SessionSpec,
         execution_id: &str,
         control_dir: &Path,
         rootfs_source: &Path,
     ) -> anyhow::Result<Launch> {
-        let RunInvocation::Process(invocation) = &spec.invocation;
-        let run_id = spec.run_id.as_str();
+        let Invocation::Process(invocation) = &spec.invocation;
+        let session_id = spec.session_id.as_str();
         let limits = &spec.runtime.resource_limits;
         let mut mounts = BTreeMap::<PathBuf, BindMount>::new();
         for mount in &self.settings.mounts {
@@ -261,13 +261,13 @@ impl ContainerExecutor {
                 "uidMappings": uid_mappings,
                 "gidMappings": gid_mappings,
             },
-            "annotations": {"io.pvisor.run_id":run_id,"io.pvisor.execution_id":execution_id},
+            "annotations": {"io.pvisor.run_id":session_id,"io.pvisor.execution_id":execution_id},
         });
         crate::util::write_private_json(&config, &cfg)?;
         let state_root = control_dir.join("state");
         fs::create_dir_all(&state_root)?;
         let pid_file = control_dir.join("init.pid");
-        let name = container_name(run_id, execution_id);
+        let name = container_name(session_id, execution_id);
         let mut command = self.runtime_command(&state_root)?;
         command
             .arg("run")
@@ -406,7 +406,7 @@ async fn join_capture_bounded(
 }
 
 #[async_trait]
-impl RunExecutor for ContainerExecutor {
+impl Executor for ContainerExecutor {
     fn descriptor(&self) -> ExecutorPlan {
         ExecutorPlan {
             name: "oci-pvisor".into(),
@@ -511,12 +511,12 @@ impl RunExecutor for ContainerExecutor {
             output.stderr_truncated = captured.truncated;
         }
         let (state, exit_code, failure) = match end {
-            End::Cancelled => (RunState::Cancelled, None, None),
+            End::Cancelled => (ExecutionState::Cancelled, None, None),
             End::Deadline => (
-                RunState::Failed,
+                ExecutionState::Failed,
                 None,
-                Some(RunFailure {
-                    kind: RunFailureKind::DeadlineExceeded,
+                Some(ExecutionFailure {
+                    kind: ExecutionFailureKind::DeadlineExceeded,
                     message: "OCI workload exceeded its execution deadline".into(),
                     retryable: false,
                 }),
@@ -524,20 +524,20 @@ impl RunExecutor for ContainerExecutor {
             // The runtime writes this outside all container mounts. Exit codes
             // such as 125 are also valid workload exit codes.
             End::Exited(Ok(status)) if !pid_file.is_file() => (
-                RunState::Failed,
+                ExecutionState::Failed,
                 status.code().filter(|&code| code != 0),
-                Some(RunFailure {
-                    kind: RunFailureKind::Infrastructure,
+                Some(ExecutionFailure {
+                    kind: ExecutionFailureKind::Infrastructure,
                     message: "OCI runtime exited without reporting a container init PID".into(),
                     retryable: false,
                 }),
             ),
             End::Exited(Ok(status)) => crate::executor::exit_outcome(status),
             End::Exited(Err(error)) => (
-                RunState::Failed,
+                ExecutionState::Failed,
                 None,
-                Some(RunFailure {
-                    kind: RunFailureKind::Infrastructure,
+                Some(ExecutionFailure {
+                    kind: ExecutionFailureKind::Infrastructure,
                     message: error.to_string(),
                     retryable: true,
                 }),
@@ -554,7 +554,6 @@ impl RunExecutor for ContainerExecutor {
             value: None,
             metrics: Default::default(),
             artifacts: Vec::new(),
-            event_stream_ref: None,
             warnings,
         }
     }
@@ -582,11 +581,11 @@ fn failed_to_start(message: String) -> ExecutorOutput {
     ExecutorOutput {
         executor_observations: Default::default(),
 
-        state: RunState::Failed,
+        state: ExecutionState::Failed,
 
         exit_code: None,
-        failure: Some(RunFailure {
-            kind: RunFailureKind::Spawn,
+        failure: Some(ExecutionFailure {
+            kind: ExecutionFailureKind::Spawn,
             message,
             retryable: false,
         }),
@@ -594,7 +593,6 @@ fn failed_to_start(message: String) -> ExecutorOutput {
         value: None,
         metrics: Default::default(),
         artifacts: Vec::new(),
-        event_stream_ref: None,
         warnings: Vec::new(),
     }
 }
@@ -753,7 +751,7 @@ fn parse_user(value: Option<&str>) -> anyhow::Result<(u32, u32)> {
     Ok((uid, gid))
 }
 
-fn container_name(run_id: &str, execution_id: &str) -> String {
+fn container_name(session_id: &str, execution_id: &str) -> String {
     fn clean(value: &str) -> String {
         value
             .chars()
@@ -766,7 +764,7 @@ fn container_name(run_id: &str, execution_id: &str) -> String {
             })
             .collect()
     }
-    let run = clean(run_id).chars().take(32).collect::<String>();
+    let run = clean(session_id).chars().take(32).collect::<String>();
     let execution = clean(execution_id);
     let suffix = execution
         .chars()
@@ -789,7 +787,7 @@ mod tests {
         fs::create_dir(&image).unwrap();
         let control = temp.path().join("private");
         fs::create_dir(&control).unwrap();
-        let spec = RunSpec::process("private-control", "test", "true");
+        let spec = SessionSpec::process("private-control", "test", "true");
         let executor = ContainerExecutor::new(ContainerSettings {
             rootfs: Some(image.clone()),
             mounts: vec![ContainerMount {
@@ -846,7 +844,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let spec = RunSpec::process("r", "a", "true");
+        let spec = SessionSpec::process("r", "a", "true");
         executor
             .build_command(&spec, "a", &control, &image)
             .unwrap();
@@ -886,14 +884,14 @@ mod tests {
             ..ContainerSettings::default()
         })
         .unwrap();
-        let mut spec = pvisor_core::RunSpec::process("run-one", "agent", "secret-agent");
+        let mut spec = pvisor_core::SessionSpec::process("run-one", "agent", "secret-agent");
         spec.runtime.resource_limits = ResourceLimits {
             memory_bytes: Some(1_048_576),
             processes: Some(8),
             open_files: Some(32),
             ..ResourceLimits::default()
         };
-        let RunInvocation::Process(invocation) = &mut spec.invocation;
+        let Invocation::Process(invocation) = &mut spec.invocation;
         invocation.cwd = Some(cwd.display().to_string());
         invocation.inherit_env = false;
         invocation.args = vec!["literal ;$ argument".into()];

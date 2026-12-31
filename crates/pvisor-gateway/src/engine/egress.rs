@@ -1,37 +1,50 @@
 //! Read-path: rebuild [`Story`] from persisted records and extract dialogue projections.
 
-use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 
-use anyhow::{Context, Result};
-use pvisor_journal::api::{Journal, JournalStore};
-use serde::{Deserialize, Serialize};
+use anyhow::Result;
+use pvisor_core::trace::TraceFile;
 
-use super::story::{RunId, Story, StoryId, TurnKind, TurnMachine};
+use super::story::{RootSessionId, Story, StoryId, TurnKind, TurnMachine};
 use crate::record::CaptureRecord;
 use crate::session::storage::CaptureRoute;
 
-/// On-disk cache of live story snapshots (keyed by markdown session stem).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct StorySnapshotsFile {
-    pub updated_at: String,
-    pub stories: HashMap<String, Story>,
-    /// Denormalized for storage/frontmatter without importing [`Story`].
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub turn_counts: HashMap<String, u64>,
+pub(super) fn recorded_story(file: &TraceFile, context: super::StoryContext) -> Result<Story> {
+    let mut seen = HashSet::new();
+    let mut turns = TurnMachine::with_context(
+        context.story_id.clone(),
+        context.agent_id,
+        context.root_session_id.clone(),
+    );
+    file.visit(|record| {
+        let event = record.event;
+        if !crate::record::is_capture_event(&event) {
+            return Ok(());
+        }
+        let data = crate::record::capture_observation(&event)?;
+        if data.story.story_id == context.story_id
+            && data.story.root_session_id == context.root_session_id
+            && seen.insert(event.id.clone())
+        {
+            turns.apply_record(&CaptureRecord::from_observation(&event, data));
+        }
+        Ok(())
+    })?;
+    Ok(turns.snapshot())
 }
 
 /// Rebuild in-memory story state by replaying persisted records (offline egress).
 fn rebuild_story_from_records(
     story_id: StoryId,
     agent_id: impl Into<String>,
-    run_id: Option<RunId>,
+    root_session_id: Option<RootSessionId>,
     records: &[CaptureRecord],
 ) -> Story {
-    TurnMachine::replay_records(story_id, agent_id, run_id, records).snapshot()
+    TurnMachine::replay_records(story_id, agent_id, root_session_id, records).snapshot()
 }
 
-/// Rebuild story for one session markdown stem from recorded events.
+/// Rebuild one session's story from its recorded events.
 pub fn rebuild_session_story(
     session_id: &str,
     root_session: &str,
@@ -43,8 +56,8 @@ pub fn rebuild_session_story(
         .find_map(|r| r.agent_id.clone())
         .unwrap_or_else(|| "unknown".into());
     let story_id = StoryId::from_seq_key(route.seq_key());
-    let run_id = route.root_session.clone().map(RunId);
-    rebuild_story_from_records(story_id, agent_id, run_id, records)
+    let root_session_id = route.root_session.clone().map(RootSessionId);
+    rebuild_story_from_records(story_id, agent_id, root_session_id, records)
 }
 
 /// Visible call ids from the story read model.
@@ -68,9 +81,9 @@ pub fn story_call_ids(story: &Story) -> BTreeSet<String> {
     ids
 }
 
-/// Read closed fact journals into dialogue projections.
+/// Read a closed trace into dialogue projections.
 pub fn read_capture_records(path: &Path) -> Result<Vec<CaptureRecord>> {
-    Journal::read(path)?
+    TraceFile::read(path)?
         .into_iter()
         .filter(|record| crate::record::is_capture_event(&record.event))
         .map(|record| CaptureRecord::from_event(&record.event, record.position.offset))
@@ -84,42 +97,6 @@ pub fn story_user_turn_count(story: &Story) -> u64 {
         .iter()
         .filter(|t| t.kind == TurnKind::Dialogue && t.user.is_some())
         .count() as u64
-}
-
-fn story_snapshots_path(storage: &Path) -> PathBuf {
-    storage.join(".capture").join("story_snapshots.json")
-}
-
-pub fn persist_story_snapshots(storage: &Path, stories: &HashMap<String, Story>) -> Result<()> {
-    if stories.is_empty() {
-        return Ok(());
-    }
-    let dir = storage.join(".capture");
-    std::fs::create_dir_all(&dir).context("create .capture")?;
-    let path = story_snapshots_path(storage);
-    let turn_counts = stories
-        .iter()
-        .map(|(stem, story)| (stem.clone(), story_user_turn_count(story)))
-        .collect();
-    let file = StorySnapshotsFile {
-        updated_at: chrono::Utc::now().to_rfc3339(),
-        stories: stories.clone(),
-        turn_counts,
-    };
-    let json = serde_json::to_string_pretty(&file).context("serialize story snapshots")?;
-    std::fs::write(&path, json).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
-}
-
-pub fn load_story_snapshots(storage: &Path) -> Result<HashMap<String, Story>> {
-    let path = story_snapshots_path(storage);
-    if !path.is_file() {
-        return Ok(HashMap::new());
-    }
-    let raw = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let file: StorySnapshotsFile =
-        serde_json::from_str(&raw).context("parse story_snapshots.json")?;
-    Ok(file.stories)
 }
 
 #[cfg(test)]
@@ -234,7 +211,10 @@ mod tests {
         );
         let story = rebuild_session_story("agent-sub", "run-root", &[req]);
         assert_eq!(story.story_id.as_str(), "run-root|agent-sub");
-        assert_eq!(story.run_id.as_ref().map(|r| r.as_str()), Some("run-root"));
+        assert_eq!(
+            story.root_session_id.as_ref().map(|r| r.as_str()),
+            Some("run-root")
+        );
     }
 
     #[test]
@@ -260,45 +240,6 @@ mod tests {
         assert_eq!(story.turns.len(), 1);
         assert_eq!(story.turns[0].kind, TurnKind::Autonomous);
         assert_eq!(story_user_turn_count(&story), 0);
-    }
-
-    #[test]
-    fn persist_and_load_story_snapshots_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let call = sample_call("c1");
-        let req = llm_request_summary_record(
-            Some("sess".into()),
-            Some("agent".into()),
-            crate::sink::LlmRequestSummary {
-                model: "m",
-                path: "/v1/chat/completions",
-                body_bytes: 10,
-                protocol: "chat",
-                provider: "openai",
-                user_content: Some("hi".into()),
-                forward_to: None,
-                body_json: None,
-            },
-            &call,
-            CaptureLevel::Dialogue,
-        );
-        let story = rebuild_session_story("sess", "sess", &[req]);
-        let mut stories = HashMap::new();
-        stories.insert("sess".to_string(), story.clone());
-
-        persist_story_snapshots(dir.path(), &stories).unwrap();
-        assert!(story_snapshots_path(dir.path()).is_file());
-
-        let loaded = load_story_snapshots(dir.path()).unwrap();
-        assert_eq!(loaded.get("sess").unwrap().turns.len(), story.turns.len());
-        assert_eq!(loaded.get("sess").unwrap().agent_id, story.agent_id);
-    }
-
-    #[test]
-    fn persist_empty_snapshots_is_noop() {
-        let dir = tempfile::tempdir().unwrap();
-        persist_story_snapshots(dir.path(), &HashMap::new()).unwrap();
-        assert!(!story_snapshots_path(dir.path()).exists());
     }
 }
 

@@ -1,5 +1,5 @@
 //! Execute the TOML examples and check documented raw defaults against serde.
-use pvisor::{OverlayFsSettings, RunConfig};
+use pvisor::{OverlayFsSettings, SessionConfig};
 
 fn toml_examples(page: &str) -> impl Iterator<Item = &str> {
     page.split("```toml\n")
@@ -12,8 +12,11 @@ fn documented_configuration_examples_deserialize() {
     let page = include_str!("../../../docs/src/en/reference/config.md");
     let mut count = 0;
     for example in toml_examples(page) {
-        let config: RunConfig = toml::from_str(example).expect("documented RunConfig TOML");
-        assert!(!config.run.command.is_empty(), "example supplies a command");
+        let config: SessionConfig = toml::from_str(example).expect("documented SessionConfig TOML");
+        assert!(
+            !config.task.command.is_empty(),
+            "example supplies a command"
+        );
         count += 1;
     }
     assert!(count >= 1);
@@ -25,7 +28,7 @@ fn documented_policy_examples_deserialize() {
     let mut count = 0;
     for example in toml_examples(page) {
         if example.contains("[policies.") {
-            let _: RunConfig = toml::from_str(example).expect("scoped RunConfig policy");
+            let _: SessionConfig = toml::from_str(example).expect("scoped SessionConfig policy");
         } else {
             let _: pvisor_core::PolicyLayer = toml::from_str(example).expect("policy file");
         }
@@ -42,10 +45,13 @@ fn documented_invalid_fields_and_file_paths_are_rejected() {
         "[features]\nvm-vcpu-observe = false",
         "[vm]\nobserve_vcpu_waits = 'true'",
     ] {
-        assert!(toml::from_str::<RunConfig>(retired).is_err(), "{retired}");
+        assert!(
+            toml::from_str::<SessionConfig>(retired).is_err(),
+            "{retired}"
+        );
     }
-    assert!(toml::from_str::<RunConfig>("[filesystem]\nmode = 'sandbox'").is_err());
-    assert!(toml::from_str::<RunConfig>("[vm]\nunknown = 1").is_err());
+    assert!(toml::from_str::<SessionConfig>("[filesystem]\nmode = 'sandbox'").is_err());
+    assert!(toml::from_str::<SessionConfig>("[vm]\nunknown = 1").is_err());
     for path in ["/secrets/**", "../secrets/**", "a//b", "a/./b"] {
         let source = format!("[filesystem]\ndeny = ['{path}']");
         assert!(
@@ -57,14 +63,14 @@ fn documented_invalid_fields_and_file_paths_are_rejected() {
 
 #[test]
 fn vm_observation_is_opt_in_and_round_trips_without_a_registry() {
-    assert!(!RunConfig::default().vm.observe_vcpu_waits);
-    let config: RunConfig = toml::from_str("[vm]\nobserve_vcpu_waits = true").unwrap();
+    assert!(!SessionConfig::default().vm.observe_vcpu_waits);
+    let config: SessionConfig = toml::from_str("[vm]\nobserve_vcpu_waits = true").unwrap();
     let wire = serde_json::to_value(config).unwrap();
     assert_eq!(wire["vm"]["observe_vcpu_waits"], true);
     assert!(wire.get("features").is_none());
     assert!(wire["container"].get("pvisor_binary").is_none());
     assert!(
-        serde_json::from_value::<RunConfig>(wire)
+        serde_json::from_value::<SessionConfig>(wire)
             .unwrap()
             .vm
             .observe_vcpu_waits
@@ -81,7 +87,7 @@ fn documented_raw_defaults_match_serialization() {
         .split("<!-- config-fields:end -->")
         .next()
         .unwrap();
-    let raw = serde_json::to_value(RunConfig::default()).unwrap();
+    let raw = serde_json::to_value(SessionConfig::default()).unwrap();
     let overlay = serde_json::to_value(OverlayFsSettings::default()).unwrap();
     let mut checked = 0;
     for row in table.lines().filter(|line| line.starts_with("| `")) {

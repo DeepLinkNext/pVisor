@@ -48,6 +48,7 @@ mod logs;
 mod metadata;
 mod session;
 pub use session::ContainerProfile;
+use session::{Admission, ContainerSession, Transition};
 /// Opt-in host-only native controls for cooperative memory scheduling.
 pub mod managed;
 mod retirement;
@@ -621,6 +622,10 @@ fn uuid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+fn startup_expired(started_ms: u64) -> bool {
+    crate::unix_now_ms().saturating_sub(started_ms) > 30_000
+}
+
 enum StopIntent<'a> {
     Stop(Option<&'a str>),
     Remove,
@@ -646,7 +651,7 @@ impl Store {
         private_directory(&root)?;
         let mut store =
             Self::open_with_images(root, crate::image::store::LocalStore::discover(None)?)?;
-        store.run_home = Some(crate::default_run_home());
+        store.run_home = Some(crate::default_session_home());
         Ok(store)
     }
     /// Open isolated storage for this UID, including images beneath `root/images`.
@@ -769,9 +774,6 @@ impl Store {
         self.retired_root().join(id)
     }
 
-    fn save<Backing: Serialize + Clone>(&self, instance: &Instance<Backing>) -> anyhow::Result<()> {
-        self.save_session(instance)
-    }
     fn all(&self) -> anyhow::Result<Vec<Instance>> {
         Self::scan_instances(&self.root, |id| self.observe_instance_by_id(id))
     }
@@ -807,21 +809,17 @@ impl Store {
 
     fn observe_instance_by_id(&self, id: &str) -> anyhow::Result<Option<Instance>> {
         ensure!(valid_container_id(id), "invalid container ID");
-        let Some(mut instance) = self.load_instance::<CachedImage>(id)? else {
+        let Some(session) = self.read_session::<CachedImage>(id)? else {
             return Ok(None);
         };
-        ensure!(instance.schema == 1, "unknown container record");
-        if (matches!(instance.state.as_str(), "running" | "restarting")
-            || instance.state == "starting"
-                && crate::unix_now_ms().saturating_sub(instance.started_ms) > 30_000)
-            && !self.active(&instance)?
-        {
-            instance.state = "exited".into();
+        let needs_owner = session.requires_live_owner();
+        let instance = session.into_instance()?;
+        if needs_owner && !self.active(&instance)? {
             // The owner can commit its receipt and release its lease after we read the record.
-            instance.exit_code = Some(
-                self.completion(&instance)?
-                    .map_or(137, |completion| completion.code),
-            );
+            let code = self
+                .completion(&instance)?
+                .map_or(137, |receipt| receipt.code);
+            return Ok(Some(instance.observed_exit(code)));
         }
         Ok(Some(instance))
     }
@@ -1390,9 +1388,7 @@ impl Store {
         let mut labels = self.image_labels(&image)?;
         labels.extend(config.labels);
         config.labels = labels;
-        let instance = Instance {
-            schema: 1,
-            id,
+        let profile = ContainerProfile {
             name,
             image,
             config,
@@ -1400,17 +1396,13 @@ impl Store {
             env,
             cwd,
             user,
-            state: "created".into(),
-            generation: String::new(),
-            owner_epoch: String::new(),
             started_ms: 0,
             exit_code: None,
             created_ms: crate::unix_now_ms(),
             compose: membership,
             restart_count: 0,
         };
-        self.save(&instance)?;
-        Ok(instance)
+        ContainerSession::created(self, id, profile)?.publish()
     }
     /// Open/create an owned managed volume beneath the private store.
     /// Guest-controlled modes are retained; volumes survive container removal.
@@ -1472,19 +1464,31 @@ impl Store {
                     .is_none_or(|member| member.replaces.is_none()),
                 "pending Compose replacements cannot be started directly; retry compose up or use compose down"
             );
-            lifecycle::validate(&instance.config)?;
-            staging::validate_mounts(&mut instance.config)?;
+            let mut session = self.selected_session(&instance)?;
+            lifecycle::validate(&session.profile().config)?;
+            staging::validate_mounts(&mut session.container_profile_mut()?.config)?;
+            instance
+                .config
+                .mounts
+                .clone_from(&session.profile().config.mounts);
             require_native_platform(&instance.image.platform)?;
             self.validate_network_attachment(&instance)?;
             let active = self.active(&instance)?;
+            let starting = session.state() == crate::SessionState::Starting
+                && (active || !session.requires_live_owner());
             ensure!(
-                !attach || (!active && instance.state != "starting"),
+                !attach || (!active && !starting),
                 "attached start requires an inactive container"
             );
-            if active && matches!(instance.state.as_str(), "running" | "restarting") {
+            if active
+                && matches!(
+                    session.state(),
+                    crate::SessionState::Running | crate::SessionState::Restarting
+                )
+            {
                 return Ok((instance, None));
             }
-            if instance.state != "starting" {
+            if !starting {
                 ensure!(!active, "container is already running or starting");
                 ensure!(
                     !self.directory(&instance.id).join("fork.json").is_file(),
@@ -1500,16 +1504,8 @@ impl Store {
                 if attach {
                     output = Some(self.output(&instance)?);
                 }
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                early_image::promote_next_generation(self, &mut instance)?;
-                deadline.check()?;
-                instance.generation = uuid();
-                instance.owner_epoch = instance.generation.clone();
-                instance.started_ms = crate::unix_now_ms();
-                instance.state = "starting".into();
-                instance.exit_code = None;
-                instance.restart_count = 0;
-                self.save(&instance)?;
+                instance =
+                    session.admit_generation(self, Admission::NewOwner(&owner_lease, deadline))?;
                 let spawn = self.spawn_owner(&instance, owner_lease, None, None);
                 if let Err(error) = spawn {
                     let error = match staging::failed_admission(self, &instance) {
@@ -1594,7 +1590,7 @@ impl Store {
         let default_end = started + Duration::from_secs(30);
         let deadline = budget.readiness_end(default_end);
         let mut warned = false;
-        crate::util::startup_mark_run("oci.start.wait.begin", &instance.generation);
+        crate::util::startup_mark_session("oci.start.wait.begin", &instance.generation);
         let ready = self
             .directory(&instance.id)
             .join(format!("ready-{}", instance.generation));
@@ -1614,35 +1610,33 @@ impl Store {
             let completion = self.completion(&instance)?;
             budget.check()?;
             if !warned && deadline > default_end && Instant::now() >= default_end {
-                crate::util::startup_mark_run("oci.start.wait.30s", &instance.generation);
+                crate::util::startup_mark_session("oci.start.wait.30s", &instance.generation);
                 warned = true;
             }
             if let Some(result) = completion {
                 if !ready_observed && let Some(error) = result.error {
                     bail!("container failed to start: {error}");
                 }
-                let mut completed = current
+                let completed = current
                     .ok()
                     .flatten()
                     .filter(|observed| observed.generation == instance.generation)
                     .unwrap_or(instance);
-                completed.state = "exited".into();
-                completed.exit_code = Some(result.code);
-                return Ok(completed);
+                return Ok(completed.observed_exit(result.code));
             }
             let current = current?.context("container disappeared during startup")?;
             ensure!(
                 current.generation == instance.generation,
                 "container startup was superseded without a completion receipt"
             );
-            let startup_expired = current.state == "starting"
-                && crate::unix_now_ms().saturating_sub(current.started_ms) > 30_000;
+            let startup_expired =
+                current.state == "starting" && startup_expired(current.started_ms);
             ensure!(
                 active? || (!ready_observed && current.state != "running" && !startup_expired),
                 "container owner exited without a completion receipt"
             );
             if ready_observed {
-                crate::util::startup_mark_run("oci.start.ready.observed", &instance.generation);
+                crate::util::startup_mark_session("oci.start.ready.observed", &instance.generation);
                 return Ok(current);
             }
             if current.state == "exited" {
@@ -1923,11 +1917,15 @@ impl Store {
     /// Rechecks identity and stopped state under the catalog and Session locks.
     /// A renamed, replaced or missing binding is never resolved as a new target.
     /// Failure does not undo the earlier discard.
-    pub fn release_discarded(&self, selected: &crate::RunRecord, name: &str) -> anyhow::Result<()> {
+    pub fn release_discarded(
+        &self,
+        selected: &crate::ExecutionRecord,
+        name: &str,
+    ) -> anyhow::Result<()> {
         let _guard = self.lock()?;
-        let container = self.resolve_container(&selected.run_id)?;
+        let container = self.resolve_container(&selected.session_id)?;
         ensure!(
-            container.id() == selected.run_id && container.name() == name,
+            container.id() == selected.session_id && container.name() == name,
             "foreground binding changed after discard"
         );
         let Container::Staged(binding) = container else {
@@ -2144,7 +2142,7 @@ impl Store {
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn prepare_retired_images(&self, instance: &Instance, directory: &Path) -> anyhow::Result<()> {
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
 
         let plan = RetiredImages {
             collect_cold_imports: instance.image.cache.handle.starts_with(early_image::PREFIX),
@@ -2163,7 +2161,7 @@ impl Store {
         directory: &Path,
         deferred: Option<&mut Vec<early_image::RetiredImport>>,
     ) -> anyhow::Result<bool> {
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
 
         let file = match OpenOptions::new()
             .read(true)
@@ -2229,7 +2227,7 @@ impl Store {
         _catalog: Option<File>,
     ) -> anyhow::Result<()> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
 
         let retry = || format!("container cleanup incomplete; retry pvisor rm --retired {id}");
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2701,9 +2699,19 @@ fn run_owner_generation(
             port.host = listener.local_addr()?.port();
             listeners.push((listener, port.guest));
         }
-        if !instance.config.ports.is_empty() || !instance.config.branchable {
+        if !instance.config.ports.is_empty() {
             let _guard = store.lock()?;
-            store.save(instance)?;
+            let mut session = store.selected_session(instance)?;
+            ensure!(
+                session.state() == crate::SessionState::Starting,
+                "stale port publication"
+            );
+            session
+                .container_profile_mut()?
+                .config
+                .ports
+                .clone_from(&instance.config.ports);
+            session.write()?;
         }
         let stdout = OpenOptions::new()
             .append(true)
@@ -2773,16 +2781,15 @@ fn run_owner_generation(
                 && endpoint.exists()
                 && let Ok(Reply::Ready) = store.request(instance, &Request::Ping {})
             {
-                crate::util::startup_mark_run("oci.start.ping.ready", &instance.generation);
+                crate::util::startup_mark_session("oci.start.ping.ready", &instance.generation);
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if prepared_running.is_some() {
                     live_fork::reseed_linux(store, instance)?;
                 }
-                instance.state = "running".into();
                 running_since = Some(Instant::now());
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 let published = if let Some(prepared) = prepared_running.take() {
-                    prepared.publish(store, &directory)?;
+                    *instance = prepared.publish(store, instance)?;
                     true
                 } else {
                     false
@@ -2793,7 +2800,7 @@ fn run_owner_generation(
                     None
                 } else {
                     let guard = store.lock()?;
-                    store.save(instance)?;
+                    store.transition(instance, Transition::Ready)?;
                     Some(guard)
                 };
                 fs::write(
@@ -2801,7 +2808,10 @@ fn run_owner_generation(
                     b"ready",
                 )?;
                 drop(guard);
-                crate::util::startup_mark_run("oci.start.ready.published", &instance.generation);
+                crate::util::startup_mark_session(
+                    "oci.start.ready.published",
+                    &instance.generation,
+                );
                 if let Some(check) = instance.config.healthcheck.clone() {
                     health = Some(health::Monitor::start(
                         store.clone(),
@@ -2920,6 +2930,9 @@ fn finish_instance(
     code: i32,
     error: Option<String>,
 ) -> anyhow::Result<()> {
+    let finished = store
+        .selected_session(instance)?
+        .transition(Transition::Exit(code))?;
     let directory = store.directory(&instance.id);
     let log_len = |name| match fs::metadata(directory.join(name)) {
         Ok(metadata) => Some(metadata.len()),
@@ -2935,27 +2948,17 @@ fn finish_instance(
         error,
         log_end,
     };
-    // Keep per-generation receipts so waiters cannot lose an exit when a
-    // restart quickly overwrites the current-generation projection.
-    if !instance.generation.is_empty() {
-        crate::util::write_private_json(
-            &store
-                .root
-                .join("results")
-                .join(format!("{}-{}.json", instance.id, instance.generation)),
-            &completion,
-        )?;
-    }
+    // The Session selects the generation. Readers of older generations keep
+    // their exact receipt even when a successor is already running.
     crate::util::write_private_json(
         &store
             .root
             .join("results")
-            .join(format!("{}.json", instance.id)),
+            .join(format!("{}-{}.json", instance.id, instance.generation)),
         &completion,
     )?;
-    instance.state = "exited".into();
-    instance.exit_code = Some(code);
-    store.save(instance)
+    *instance = finished.publish()?;
+    Ok(())
 }
 
 fn validate_owner_lease(file: &File, path: &Path) -> anyhow::Result<()> {
@@ -3130,7 +3133,7 @@ fn spawn_vm<Backing>(
         let mut config = VmNetworkConfig::new(
             egress,
             EgressContext {
-                run_id: Some(instance.id.clone()),
+                root_session_id: Some(instance.id.clone()),
                 execution_id: Some(instance.generation.clone()),
             },
         );
@@ -4035,9 +4038,7 @@ mod tests {
             volume: None,
         });
         let mut instance = store.create(config).unwrap();
-        instance.generation = uuid();
-        instance.state = "starting".into();
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
         (tmp, store, instance, source)
     }
 
@@ -4248,7 +4249,7 @@ mod tests {
         staging::complete(&mut stages, 0).unwrap();
         drop(stages);
         finish_instance(&store, &mut instance, 0, None).unwrap();
-        let record = crate::RunRecord::read(&stage).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
         let mut overlay = record.overlay.clone().unwrap();
         // Obstruct terminal cleanup after the target is published.
         fs::write(&overlay.merged_dir, b"obstruction").unwrap();
@@ -4362,7 +4363,7 @@ mod tests {
             assert_eq!(snapshot(), before);
         }
 
-        let record = crate::RunRecord::read(&stage).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
         let directory = SessionDirectoryLock::observe_existing(&record).unwrap();
         assert!(store.staged_mount_stage(&instance.id, None).is_err());
         drop(directory);
@@ -4407,7 +4408,7 @@ mod tests {
             .stage
             .clone()
             .unwrap();
-        let record = crate::RunRecord::read(&stage).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
         assert_eq!(record.workspace.as_deref(), Some(source.path()));
         assert!(record.lock_current().is_err());
         assert!(Store::check_bound_staged_record(&record).is_err());
@@ -4418,7 +4419,7 @@ mod tests {
             &store
                 .root
                 .join("results")
-                .join(format!("{}.json", instance.id)),
+                .join(format!("{}-{}.json", instance.id, instance.generation)),
             &Completion {
                 generation: instance.generation.clone(),
                 code: 0,
@@ -4433,14 +4434,14 @@ mod tests {
             store.staged_mount_stage(&instance.name, None).unwrap(),
             stage
         );
-        let record = crate::RunRecord::read(&stage).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
         let (record, lease) = record.lock_current().unwrap();
         record.require_stopped().unwrap();
         Store::check_bound_staged_record(&record).unwrap();
         assert!(staging::lock_previous(&store, &instance).is_err());
         assert!(store.remove(&instance.id, false).is_err());
         drop(lease);
-        let bundle = crate::RunBundle::read(&stage).unwrap();
+        let bundle = crate::ExecutionBundle::read(&stage).unwrap();
         assert!(!bundle.safety.filesystem_non_bypassable);
         assert!(staging::lock_previous(&store, &instance).is_ok());
         let session = SessionSelection {
@@ -4484,7 +4485,7 @@ mod tests {
             .stage
             .clone()
             .unwrap();
-        let record = crate::RunRecord::read(&stage).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
         let overlay = record.overlay.as_ref().unwrap();
         {
             let core = pvisor_overlay_core::OverlayCore::open_existing_for_layout(
@@ -4514,7 +4515,7 @@ mod tests {
             &store
                 .root
                 .join("results")
-                .join(format!("{}.json", instance.id)),
+                .join(format!("{}-{}.json", instance.id, instance.generation)),
             &Completion {
                 generation: instance.generation.clone(),
                 code: 0,
@@ -5025,9 +5026,7 @@ mod tests {
     fn docker_start_requires_the_original_receipt_for_a_superseded_generation() {
         let (_temporary, store, _) = fixture();
         let mut instance = store.create(request()).unwrap();
-        instance.generation = uuid();
-        instance.state = "starting".into();
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
         let admitted = instance.clone();
         fs::write(
             store
@@ -5043,7 +5042,7 @@ mod tests {
             .join(format!("{}-{}.json", admitted.id, admitted.generation));
         let hidden = receipt.with_extension("hidden");
         fs::rename(&receipt, &hidden).unwrap();
-        instance.generation = uuid();
+        store.transition(&mut instance, Transition::Start).unwrap();
         finish_instance(&store, &mut instance, 0, None).unwrap();
 
         let assert_superseded = || {
@@ -5107,9 +5106,8 @@ mod tests {
     fn docker_disconnect_waits_for_owner_commit_after_vm_exit() {
         let (_temporary, store, _) = fixture();
         let mut instance = store.create(request()).unwrap();
-        instance.generation = uuid();
-        instance.state = "running".into();
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
+        store.transition(&mut instance, Transition::Ready).unwrap();
         let directory = store.directory(&instance.id);
         let _owner = acquire_lease(&directory.join("owner.lock")).unwrap();
         let vm = acquire_lease(&directory.join("vm.lock")).unwrap();
@@ -5138,12 +5136,10 @@ mod tests {
     fn docker_disconnect_cannot_use_another_generations_receipt() {
         let (_temporary, store, _) = fixture();
         let mut instance = store.create(request()).unwrap();
-        instance.generation = uuid();
+        store.transition(&mut instance, Transition::Start).unwrap();
         finish_instance(&store, &mut instance, 0, None).unwrap();
-        instance.generation = uuid();
-        instance.state = "running".into();
-        instance.exit_code = None;
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
+        store.transition(&mut instance, Transition::Ready).unwrap();
         let directory = store.directory(&instance.id);
         let owner = acquire_lease(&directory.join("owner.lock")).unwrap();
         let vm = acquire_lease(&directory.join("vm.lock")).unwrap();
@@ -5171,9 +5167,7 @@ mod tests {
         config.name = Some("second".into());
         let mut second = store.create(config).unwrap();
         for instance in [&mut first, &mut second] {
-            instance.generation = uuid();
-            instance.state = "starting".into();
-            store.save(instance).unwrap();
+            store.transition(instance, Transition::Start).unwrap();
         }
         let mut config = request();
         config.name = Some("decoy".into());
@@ -5182,7 +5176,8 @@ mod tests {
         decoy.name = second.id.clone();
         decoy.config.name = Some(decoy.name.clone());
         decoy.created_ms = second.created_ms + 1;
-        decoy.generation = uuid();
+        store.save(&decoy).unwrap();
+        store.transition(&mut decoy, Transition::Start).unwrap();
         finish_instance(&store, &mut decoy, 31, None).unwrap();
         let selectors = [
             first.name.clone(),
@@ -5226,7 +5221,7 @@ mod tests {
             &store
                 .root
                 .join("results")
-                .join(format!("{}.json", instance.id)),
+                .join(format!("{}-{}.json", instance.id, instance.generation)),
             &Completion {
                 generation: instance.generation.clone(),
                 code: 125,
@@ -5254,7 +5249,7 @@ mod tests {
             &store
                 .root
                 .join("results")
-                .join(format!("{}.json", instance.id)),
+                .join(format!("{}-{}.json", instance.id, instance.generation)),
             &Completion {
                 generation: instance.generation.clone(),
                 code: 17,
@@ -5451,7 +5446,7 @@ mod tests {
         let receipt = store
             .root
             .join("results")
-            .join(format!("{}.json", instance.id));
+            .join(format!("{}-{}.json", instance.id, instance.generation));
         fs::write(
             store.directory(&instance.id).join("stdout.log"),
             b"last output",
@@ -5497,9 +5492,7 @@ mod tests {
         config.auto_remove = true;
         let mut instance = store.create(config).unwrap();
         let output = store.output(&instance).unwrap();
-        instance.generation = uuid();
-        instance.state = "starting".into();
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
         fs::write(store.directory(&instance.id).join("stdout.log"), b"out\0").unwrap();
         fs::write(store.directory(&instance.id).join("stderr.log"), b"err\0").unwrap();
         finish_instance(&store, &mut instance, 7, None).unwrap();
@@ -5824,8 +5817,9 @@ mod tests {
         assert_eq!(store.resolve("reused").unwrap().id, replacement.id);
 
         let before_restart = replacement.clone();
-        replacement.generation = uuid();
-        replacement.owner_epoch = replacement.generation.clone();
+        store
+            .transition(&mut replacement, Transition::Start)
+            .unwrap();
         finish_instance(&store, &mut replacement, 0, None).unwrap();
         let error = store.remove_after_stop(&before_restart, false).unwrap_err();
         assert!(error.to_string().contains("execution changed"));

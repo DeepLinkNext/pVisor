@@ -1,5 +1,5 @@
 //! Observed native process mappings, not an admission budget or reclaim proof.
-use crate::{ExecutionId, RunId};
+use crate::{ExecutionId, SessionId};
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
 
@@ -276,19 +276,20 @@ impl NativeVmMemory {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RunMemorySample {
-    pub run_id: RunId,
+pub struct ExecutionMemorySample {
+    #[serde(rename = "run_id")]
+    pub session_id: SessionId,
     pub execution_id: ExecutionId,
     pub sampled_at_unix_ms: u64,
     pub usage: Option<NativeVmMemory>,
     pub error: Option<String>,
 }
-impl RunMemorySample {
+impl ExecutionMemorySample {
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(
-            !self.run_id.is_empty()
+            !self.session_id.is_empty()
                 && !self.execution_id.is_empty()
-                && self.run_id.as_str().len() <= 256
+                && self.session_id.as_str().len() <= 256
                 && self.execution_id.as_str().len() <= 256
                 && self.sampled_at_unix_ms > 0,
             "invalid memory sample identity"
@@ -441,8 +442,8 @@ mod tests {
             private_dirty_bytes: 4096,
             ..Default::default()
         };
-        let valid = RunMemorySample {
-            run_id: "run".into(),
+        let valid = ExecutionMemorySample {
+            session_id: "run".into(),
             execution_id: "execution".into(),
             sampled_at_unix_ms: 1,
             usage: Some(NativeVmMemory {
@@ -481,7 +482,7 @@ mod tests {
         assert!(failed.validate().is_err());
         let mut json = serde_json::to_value(&valid).unwrap();
         json["usage"]["guest_ram"]["unchecked"] = true.into();
-        assert!(serde_json::from_value::<RunMemorySample>(json).is_err());
+        assert!(serde_json::from_value::<ExecutionMemorySample>(json).is_err());
         let huge = ResidentMemory {
             mapped_bytes: u64::MAX,
             ..Default::default()

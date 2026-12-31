@@ -3,8 +3,8 @@
 use super::DEFAULT_STORAGE;
 use anyhow::Context;
 use clap::Args;
-use pvisor::RunRecord;
-use pvisor::{ChangeEntryType, ChangeKind, RunBundle};
+use pvisor::ExecutionRecord;
+use pvisor::{ChangeEntryType, ChangeKind, ExecutionBundle};
 use pvisor_core::overlay::{ChangeEntry, OverlayState};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
@@ -176,7 +176,9 @@ pub(crate) fn review(
     if !args.no_hints {
         println!(
             "pVisor review — {}",
-            named.map_or(bundle.run.run_id.as_str(), |hint| hint.argument.as_str())
+            named.map_or(bundle.execution.session_id.as_str(), |hint| hint
+                .argument
+                .as_str())
         );
     }
     if context.file_view == "target_unavailable" {
@@ -204,9 +206,9 @@ pub(crate) fn review(
     }
     println!(
         "outcome: {:?} (exit {})",
-        bundle.run.state,
+        bundle.execution.state,
         bundle
-            .run
+            .execution
             .exit_code
             .map_or_else(|| "unknown".to_owned(), |code| code.to_string())
     );
@@ -232,7 +234,7 @@ pub(crate) fn review(
     } else {
         println!("file view: historical execution evidence only");
     }
-    if let Some(failure) = &bundle.run.failure {
+    if let Some(failure) = &bundle.execution.failure {
         println!("Failure: {:?}: {}", failure.kind, failure.message);
     }
     if !args.details {
@@ -306,13 +308,13 @@ pub(crate) fn review(
     Ok(())
 }
 
-fn vm_without_nic(bundle: &RunBundle) -> bool {
+fn vm_without_nic(bundle: &ExecutionBundle) -> bool {
     bundle
-        .run
+        .execution
         .executor
         .as_ref()
         .is_some_and(|executor| executor.isolation == pvisor_core::IsolationKind::VirtualMachine)
-        && bundle.executor_observations.origin == pvisor_core::event::Origin::Backend
+        && bundle.executor_observations.origin == pvisor_core::Origin::Backend
         && !bundle.safety.network_non_bypassable
         && bundle.network.interception.is_none()
         && bundle
@@ -323,17 +325,17 @@ fn vm_without_nic(bundle: &RunBundle) -> bool {
 }
 
 fn print_details(
-    record: &RunRecord,
-    bundle: &RunBundle,
+    record: &ExecutionRecord,
+    bundle: &ExecutionBundle,
     handoff: &Handoff<'_>,
 ) -> anyhow::Result<()> {
-    println!("agent: {}", bundle.run.agent);
-    println!("duration: {} ms", bundle.run.duration_ms);
-    if bundle.run.parent_run_id.is_some() || bundle.run.task_id.is_some() {
+    println!("agent: {}", bundle.execution.agent);
+    println!("duration: {} ms", bundle.execution.duration_ms);
+    if bundle.execution.parent_session_id.is_some() || bundle.execution.task_id.is_some() {
         println!(
             "orchestration: parent={} task={}",
-            bundle.run.parent_run_id.as_deref().unwrap_or("-"),
-            bundle.run.task_id.as_deref().unwrap_or("-")
+            bundle.execution.parent_session_id.as_deref().unwrap_or("-"),
+            bundle.execution.task_id.as_deref().unwrap_or("-")
         );
     }
     for (key, value) in &bundle.orchestration {
@@ -346,7 +348,7 @@ fn print_details(
     if let Some(lineage) = &bundle.lineage {
         println!(
             "lineage: {} @ {}",
-            lineage.parent_run_id, lineage.checkpoint_id
+            lineage.parent_session_id, lineage.checkpoint_id
         );
     }
 
@@ -385,7 +387,7 @@ fn print_details(
                 }
                 _ => "network driver configured, enforcement not verified",
             }
-        } else if bundle.run.executor.as_ref().is_some_and(|executor| {
+        } else if bundle.execution.executor.as_ref().is_some_and(|executor| {
             executor.isolation == pvisor_core::IsolationKind::HostProcess
         }) {
             "host network"
@@ -396,7 +398,7 @@ fn print_details(
     println!(
         "  process: {}",
         match bundle
-            .run
+            .execution
             .executor
             .as_ref()
             .map(|executor| executor.isolation)
@@ -457,7 +459,7 @@ fn print_details(
     }
 
     if let Some(observed) = bundle
-        .run_observation
+        .execution_observation
         .as_ref()
         .and_then(|observation| observation.filesystem.as_ref())
     {
@@ -511,7 +513,6 @@ fn print_details(
     }
 
     println!("\nObserved Agent state");
-    println!("  AgentCtl clients: {}", bundle.agentctl.clients.len());
     println!("\nEnvironment and resources");
     println!(
         "  host environment inherited: {}",
@@ -549,7 +550,7 @@ fn print_details(
     }
     println!(
         "\nBundle: {}",
-        RunBundle::path(&record.stage_dir()).display()
+        ExecutionBundle::path(&record.stage_dir()).display()
     );
     Ok(())
 }
@@ -559,8 +560,8 @@ pub(super) fn stage_is_empty(filesystem: &pvisor::FilesystemSummary) -> bool {
 }
 
 fn print_next(
-    record: &RunRecord,
-    bundle: &RunBundle,
+    record: &ExecutionRecord,
+    bundle: &ExecutionBundle,
     handoff: &Handoff<'_>,
     checkpoint: bool,
     reviewed: Option<&str>,
@@ -734,7 +735,7 @@ fn lexical_absolute(path: &Path) -> bool {
 }
 
 impl<'a> Handoff<'a> {
-    fn new(record: &RunRecord, bundle: &'a RunBundle) -> Self {
+    fn new(record: &ExecutionRecord, bundle: &'a ExecutionBundle) -> Self {
         let mut result = Self {
             schema_version: 1,
             project_root: record.workspace.clone(),
@@ -752,9 +753,9 @@ impl<'a> Handoff<'a> {
             },
             non_root_export_available: false,
             partial_results: matches!(
-                bundle.run.state,
-                pvisor_core::RunState::Failed | pvisor_core::RunState::Cancelled
-            ) || bundle.run.exit_code.is_some_and(|code| code != 0),
+                bundle.execution.state,
+                pvisor_core::ExecutionState::Failed | pvisor_core::ExecutionState::Cancelled
+            ) || bundle.execution.exit_code.is_some_and(|code| code != 0),
             limitations: vec![
                 "Advisory lexical classification only, not a safety certification or export authorization. Project caches, generated files and build outputs remain project changes.",
                 "Change paths remain relative to filesystem.target; remove project_prefix for project-relative export selections. No paths are canonicalized by this summary.",
@@ -974,7 +975,7 @@ pub(crate) fn discard_preview(
     );
     println!(
         "Discard preview — {} ({:?})",
-        record.run_id, bundle.run.state
+        record.session_id, bundle.execution.state
     );
     if handoff.partial_results {
         println!("Warning: this task may have left partial results.");
@@ -1026,8 +1027,8 @@ fn print_environment_changes(handoff: &Handoff<'_>) {
 }
 
 fn print_diffs(
-    record: &RunRecord,
-    bundle: &RunBundle,
+    record: &ExecutionRecord,
+    bundle: &ExecutionBundle,
     changes: &[&ChangeEntry],
     max_total_bytes: usize,
     max_file_bytes: u64,

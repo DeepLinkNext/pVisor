@@ -41,7 +41,7 @@ impl Store {
     /// import stays pinned by the instance. A separate process publishes the
     /// durable image unless the caller sets `PVISOR_OCI_EPHEMERAL=1` for a
     /// one-shot run. One-shot instances require the import on the current boot.
-    pub fn create_for_run(
+    pub fn create_for_session(
         &self,
         config: Create,
         progress: &mut dyn FnMut(PullProgress),
@@ -164,18 +164,6 @@ pub(super) fn published_cache(store: &Store, image: &Image) -> anyhow::Result<Op
     }
 }
 
-pub(super) fn promote_next_generation(
-    store: &Store,
-    instance: &mut Instance,
-) -> anyhow::Result<()> {
-    if instance.started_ms != 0
-        && let Some(cache) = published_cache(store, &instance.image)?
-    {
-        instance.image.cache = cache;
-    }
-    Ok(())
-}
-
 #[derive(Serialize, Deserialize)]
 struct Binding {
     digest: String,
@@ -270,7 +258,7 @@ pub(super) fn collect_imports(
     store: &Store,
     mut deferred: Option<&mut Vec<RetiredImport>>,
 ) -> anyhow::Result<()> {
-    use pvisor_journal::api::{DurableFiles, Persistence};
+    use pvisor_core::persistence::Persistence;
     let root = imports(store);
     if !root.try_exists()? {
         return Ok(());
@@ -497,7 +485,7 @@ mod tests {
 
     #[test]
     fn retired_cold_import_collection_resumes_after_reopen() {
-        use pvisor_journal::api::{DurableFiles, Persistence};
+        use pvisor_core::persistence::Persistence;
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("docker");

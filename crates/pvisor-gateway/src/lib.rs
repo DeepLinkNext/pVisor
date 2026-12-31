@@ -1,4 +1,4 @@
-//! Agent protocol gateway: forwarding, trajectory capture, and live projection.
+//! Agent protocol gateway: forwarding, trajectory capture, and on-demand dialogue reads.
 //!
 //! ## How to import
 //!

@@ -1,9 +1,9 @@
 //! Filesystem ownership for a fresh configured execution.
 use super::paths::{canonical_candidate, paths_overlap, reject_guest_exposure};
 use crate::{
-    FilesystemAccessLevel, PVisorBuilder, RunConfig, RunExecutorKind, VmExecutor,
+    FilesystemAccessLevel, PVisorBuilder, SessionConfig, TaskExecutorKind, VmExecutor,
     cache::{DirectImage, PreparedImage},
-    default_run_home,
+    default_session_home,
     environment_snapshot::SnapshotBase,
 };
 use anyhow::Context;
@@ -26,7 +26,7 @@ impl LaunchFilesystem {
     /// Authenticate prepared selectors and resolve a missing VM root from OCI.
     /// Call after normalizing mounts and control paths. May populate the cache;
     /// on failure leases are released and the partially resolved config must be discarded.
-    pub async fn prepare(config: &mut RunConfig) -> anyhow::Result<Self> {
+    pub async fn prepare(config: &mut SessionConfig) -> anyhow::Result<Self> {
         validate_prepared_workspace_request(config)?;
         let rootfs = open_prepared_rootfs(config)?;
         let workspace = open_prepared_workspace(config)?;
@@ -36,7 +36,7 @@ impl LaunchFilesystem {
             image: None,
             attachment: None,
         };
-        if config.run.executor == RunExecutorKind::Vm && config.vm.rootfs.is_none() {
+        if config.task.executor == TaskExecutorKind::Vm && config.vm.rootfs.is_none() {
             let image = config
                 .vm
                 .image
@@ -55,9 +55,9 @@ impl LaunchFilesystem {
             ));
             config.vm.rootfs = Some(prepared.rootfs.clone());
             config.vm.rootfs_immutable = true;
-            if config.run.command.is_empty() {
-                config.run.command = prepared.entrypoint.clone();
-                config.run.command.extend(prepared.cmd.clone());
+            if config.task.command.is_empty() {
+                config.task.command = prepared.entrypoint.clone();
+                config.task.command.extend(prepared.cmd.clone());
             }
 
             resources.image = Some(prepared);
@@ -96,7 +96,7 @@ impl LaunchFilesystem {
 }
 
 /// Check selector compatibility before opening catalogs or creating storage.
-pub fn validate_prepared_workspace_request(config: &RunConfig) -> anyhow::Result<()> {
+pub fn validate_prepared_workspace_request(config: &SessionConfig) -> anyhow::Result<()> {
     let Some(overlay) = config
         .overlayfs
         .as_ref()
@@ -105,7 +105,7 @@ pub fn validate_prepared_workspace_request(config: &RunConfig) -> anyhow::Result
         return Ok(());
     };
     anyhow::ensure!(
-        config.run.executor == RunExecutorKind::Vm,
+        config.task.executor == TaskExecutorKind::Vm,
         "prepared workspace requires the native VM executor"
     );
     anyhow::ensure!(
@@ -125,12 +125,12 @@ pub fn validate_prepared_workspace_request(config: &RunConfig) -> anyhow::Result
         "prepared workspace supports a single lower and cannot compose staged layers"
     );
     anyhow::ensure!(
-        config.run.filesystem.is_empty() && overlay.mount.is_empty(),
+        config.task.filesystem.is_empty() && overlay.mount.is_empty(),
         "prepared workspace does not support additional filesystem shares"
     );
     if let Some(target) = &overlay.target {
         let live = config
-            .run
+            .task
             .workspace
             .clone()
             .unwrap_or(std::env::current_dir()?);
@@ -142,12 +142,12 @@ pub fn validate_prepared_workspace_request(config: &RunConfig) -> anyhow::Result
     Ok(())
 }
 
-fn open_prepared_rootfs(config: &mut RunConfig) -> anyhow::Result<Option<SnapshotBase>> {
+fn open_prepared_rootfs(config: &mut SessionConfig) -> anyhow::Result<Option<SnapshotBase>> {
     let Some(mut selected) = config.vm.prepared_rootfs.clone() else {
         return Ok(None);
     };
     anyhow::ensure!(
-        config.run.executor == RunExecutorKind::Vm,
+        config.task.executor == TaskExecutorKind::Vm,
         "prepared rootfs requires the VM executor"
     );
     anyhow::ensure!(
@@ -190,14 +190,14 @@ fn open_prepared_rootfs(config: &mut RunConfig) -> anyhow::Result<Option<Snapsho
     Ok(Some(base))
 }
 
-fn prepared_guest_sources(config: &RunConfig) -> anyhow::Result<Vec<PathBuf>> {
+fn prepared_guest_sources(config: &SessionConfig) -> anyhow::Result<Vec<PathBuf>> {
     let mut independent = vec![
         config
-            .run
+            .task
             .workspace
             .clone()
             .unwrap_or(std::env::current_dir()?),
-        default_run_home(),
+        default_session_home(),
     ];
     if let Some(overlay) = &config.overlayfs {
         independent.extend(overlay.base.iter().cloned());
@@ -208,7 +208,7 @@ fn prepared_guest_sources(config: &RunConfig) -> anyhow::Result<Vec<PathBuf>> {
     }
     independent.extend(
         config
-            .run
+            .task
             .filesystem
             .iter()
             .map(|access| PathBuf::from(&access.path)),
@@ -216,11 +216,10 @@ fn prepared_guest_sources(config: &RunConfig) -> anyhow::Result<Vec<PathBuf>> {
     independent.extend(config.vm.ram_backing.iter().cloned());
     independent.extend(config.vm.control_socket.iter().cloned());
     independent.extend(config.vm.snapshot_filesystem_pool.iter().cloned());
-    independent.extend(config.record.destination.iter().cloned());
     Ok(independent)
 }
 
-fn open_prepared_workspace(config: &mut RunConfig) -> anyhow::Result<Option<SnapshotBase>> {
+fn open_prepared_workspace(config: &mut SessionConfig) -> anyhow::Result<Option<SnapshotBase>> {
     let Some(mut selected) = config
         .overlayfs
         .as_ref()
@@ -265,7 +264,7 @@ fn open_prepared_workspace(config: &mut RunConfig) -> anyhow::Result<Option<Snap
         .and_then(|overlay| overlay.base.as_ref())
     {
         let target = config
-            .run
+            .task
             .workspace
             .clone()
             .unwrap_or(std::env::current_dir()?);
@@ -288,10 +287,10 @@ fn open_prepared_workspace(config: &mut RunConfig) -> anyhow::Result<Option<Snap
 mod tests {
     use super::*;
     use crate::OverlayFsSettings;
-    fn prepared_workspace_config(root: &Path, workspace: &Path) -> RunConfig {
-        let mut config = RunConfig::default();
-        config.run.executor = RunExecutorKind::Vm;
-        config.run.workspace = Some(workspace.to_owned());
+    fn prepared_workspace_config(root: &Path, workspace: &Path) -> SessionConfig {
+        let mut config = SessionConfig::default();
+        config.task.executor = TaskExecutorKind::Vm;
+        config.task.workspace = Some(workspace.to_owned());
         config.vm.prepared_rootfs = Some(crate::PreparedBase {
             store: root.join("root-store"),
             base: crate::BaseReference { id: "a".repeat(64) },
@@ -329,7 +328,7 @@ mod tests {
         overlay.prepared_workspace.as_mut().unwrap().base = workspace_base.reference().clone();
         let held = open_prepared_workspace(&mut config).unwrap().unwrap();
         assert_eq!(held.root(), workspace_base.root());
-        assert_eq!(config.run.workspace.as_ref(), Some(&live));
+        assert_eq!(config.task.workspace.as_ref(), Some(&live));
         assert_eq!(
             config.overlayfs.as_ref().unwrap().base.as_ref(),
             Some(&live)

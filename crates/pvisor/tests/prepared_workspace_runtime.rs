@@ -4,9 +4,11 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
 use pvisor::environment_snapshot::{BaseReference, SnapshotBase, SnapshotStore};
 use pvisor::{OverlayHint, PVisor, VmExecutor, VmSettings};
-use pvisor_core::{RunSpec, RunState};
+use pvisor_core::{ExecutionState, SessionSpec};
 use pvisor_vm::api::RuntimeSupport;
 use std::{
     fs,
@@ -83,7 +85,7 @@ impl Fixture {
             .unwrap()
     }
 
-    fn stopped_stage(&self) -> (pvisor_overlay_core::OverlayCore, pvisor::RunRecord) {
+    fn stopped_stage(&self) -> (pvisor_overlay_core::OverlayCore, pvisor::ExecutionRecord) {
         use pvisor_overlay_core::{OverlayCore, OverlayLayout};
         pvisor_overlay_core::stage::begin(&self.stage.join("preimages"), Default::default())
             .unwrap();
@@ -100,15 +102,17 @@ impl Fixture {
             Some(self.stage.join("preimages")),
         )
         .unwrap();
-        let record: pvisor::RunRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":1,"run_id":"owned-apply","session_id":"owned-apply",
-            "execution_id":"execution-owned","agent":"sh","pid":0,"command":["/bin/true"],
-            "state":"completed","started_at_unix_ms":1,"finished_at_unix_ms":2,
-            "storage":self.stage,"network":{},"overlay_lowers":[self.base.root()],
-            "overlay":{"id":"owned-apply","generation":0,"target":self.target,"baseline_lower":self.base.root(),
-                "upper":{"upper_dir":self.stage.join("upper"),"work_dir":self.stage.join("work")},
-                "merged_dir":self.stage.join("merged"),"stage_dir":self.stage,"auto_apply":false,"state":"staged"}
-        })).unwrap();
+        let mut record = execution_fixture::record(
+            &self.stage,
+            "owned-apply",
+            "execution-owned",
+            Some(&self.target),
+        );
+        record.workspace = None;
+        record.overlay_lowers = vec![self.base.root().to_owned()];
+        let overlay = record.overlay.as_mut().unwrap();
+        overlay.generation = 0;
+        overlay.baseline_lower = Some(self.base.root().to_owned());
         pvisor::write_private_json(&self.stage.join("workspace-baseline.json"), &serde_json::json!({
             "version":1,"target":self.target,
             "workspace":{"store":self.root.join("workspace-store"),"base":self.base.reference()},
@@ -143,7 +147,7 @@ fn owned_workspace_builder_authenticates_and_rejects_executor_replacement() {
         builder
             .clone()
             .build()
-            .resolve_operation(RunSpec::process("owned-valid", "sh", "/bin/true"))
+            .resolve_operation(SessionSpec::process("owned-valid", "sh", "/bin/true"))
             .is_ok()
     );
     assert!(
@@ -153,7 +157,7 @@ fn owned_workspace_builder_authenticates_and_rejects_executor_replacement() {
     let error = builder
         .executor(Arc::new(pvisor::ProcessExecutor::default()))
         .build()
-        .resolve_operation(RunSpec::process("owned-replaced", "sh", "/bin/true"))
+        .resolve_operation(SessionSpec::process("owned-replaced", "sh", "/bin/true"))
         .unwrap_err();
     assert!(error.to_string().contains("prepare failed"));
     assert!(!f.stage.exists());
@@ -167,7 +171,7 @@ fn owned_workspace_builder_authenticates_and_rejects_executor_replacement() {
     .unwrap();
     assert!(
         clone
-            .resolve_operation(RunSpec::process("lost-pin", "sh", "/bin/true"))
+            .resolve_operation(SessionSpec::process("lost-pin", "sh", "/bin/true"))
             .is_err()
     );
     assert!(!f.stage.exists());
@@ -234,7 +238,7 @@ fn owned_workspace_rejects_compose_restored_stage_and_store_aliases_before_write
             f.builder()
                 .overlay(hint)
                 .build()
-                .resolve_operation(RunSpec::process(
+                .resolve_operation(SessionSpec::process(
                     format!("invalid-{index}"),
                     "sh",
                     "/bin/true"
@@ -248,7 +252,7 @@ fn owned_workspace_rejects_compose_restored_stage_and_store_aliases_before_write
         f.builder()
             .storage(alias.join("forbidden"))
             .build()
-            .resolve_operation(RunSpec::process("alias", "sh", "/bin/true"))
+            .resolve_operation(SessionSpec::process("alias", "sh", "/bin/true"))
             .is_err()
     );
     assert!(!f.base.root().join("forbidden-stage").exists());
@@ -302,28 +306,34 @@ async fn executor_output_observer_runs_before_driver_terminal_publication() {
     let runtime = PVisor::builder()
         .storage(&stage)
         .on_executor_output(move |output| {
-            assert_eq!(output.state, RunState::Completed);
+            assert_eq!(output.state, ExecutionState::Completed);
             assert_eq!(
-                pvisor::RunRecord::read(&stored).unwrap().state,
-                pvisor::RunRecordState::Running
+                pvisor::ExecutionRecord::read(&stored).unwrap().state,
+                pvisor::ExecutionRecordState::Running
             );
             seen.lock()
                 .unwrap()
                 .push("executor-returned-before-teardown");
         })
         .build();
-    let mut spec = RunSpec::process("observer-order", "sh", "/bin/sh");
-    let pvisor_core::RunInvocation::Process(process) = &mut spec.invocation;
+    let mut spec = SessionSpec::process("observer-order", "sh", "/bin/sh");
+    let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
     process.args = vec!["-c".into(), "exit 0".into()];
-    let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
-    assert_eq!(result.state, RunState::Completed);
+    let result = runtime
+        .start_session(spec)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(result.state, ExecutionState::Completed);
     assert_eq!(
         *order.lock().unwrap(),
         ["executor-returned-before-teardown"]
     );
     assert_eq!(
-        pvisor::RunRecord::read(&stage).unwrap().state,
-        pvisor::RunRecordState::Completed
+        pvisor::ExecutionRecord::read(&stage).unwrap().state,
+        pvisor::ExecutionRecordState::Completed
     );
 }
 
@@ -340,7 +350,7 @@ fn owned_workspace_public_apply_keeps_snapshot_baseline_and_host_conflicts() {
         drop(core);
         pvisor_overlay_core::stage::seal(&f.stage.join("upper"), &f.stage.join("preimages"))
             .unwrap();
-        record.write().unwrap();
+        execution_fixture::publish(&record, None);
         let result = f.apply().unwrap();
         if host_edit {
             assert_eq!(result.status, "blocked");
@@ -378,7 +388,7 @@ fn owned_workspace_apply_reauthenticates_receipt_and_rejects_recorded_target_tam
     .unwrap();
     drop(core);
     pvisor_overlay_core::stage::seal(&f.stage.join("upper"), &f.stage.join("preimages")).unwrap();
-    record.write().unwrap();
+    execution_fixture::publish(&record, None);
     for path in [
         f.base.root().join("forbidden"),
         f.root.join("rootfs-store/forbidden"),
@@ -427,7 +437,7 @@ fn owned_workspace_checkpoint_review_survives_but_reconstruction_is_rejected() {
     .unwrap();
     drop(core);
     pvisor_overlay_core::stage::seal(&f.stage.join("upper"), &f.stage.join("preimages")).unwrap();
-    record.write().unwrap();
+    execution_fixture::publish(&record, None);
     let response = pvisor::session_service::SessionService::create_workspace_checkpoint(
         &pvisor::session_service::ServiceContext::default(),
         pvisor::session_service::WorkspaceCreateRequest {
@@ -488,19 +498,19 @@ fn owned_workspace_checkpoint_review_survives_but_reconstruction_is_rejected() {
     pvisor_overlay_core::stage::seal(&normal_stage.join("upper"), &normal_stage.join("preimages"))
         .unwrap();
     let mut normal = record.clone();
-    normal.run_id = "ordinary-checkpoint".into();
-    normal.session_id = normal.run_id.clone();
+    normal.session_id = "ordinary-checkpoint".into();
+    normal.owner_session_id = normal.session_id.clone();
     normal.storage = normal_stage.clone();
     normal.overlay_lowers = vec![normal_target.clone()];
     let overlay = normal.overlay.as_mut().unwrap();
-    overlay.id = normal.run_id.clone();
+    overlay.id = normal.session_id.clone();
     overlay.target = normal_target.clone();
     overlay.baseline_lower = None;
     overlay.stage_dir = normal_stage.clone();
     overlay.upper.upper_dir = normal_stage.join("upper");
     overlay.upper.work_dir = normal_stage.join("work");
     overlay.merged_dir = normal_stage.join("merged");
-    normal.write().unwrap();
+    execution_fixture::publish(&normal, None);
     let cp = pvisor::create_logical_checkpoint(&normal, None).unwrap();
     fs::remove_dir_all(normal_target).unwrap();
     let restored = f.root.join("ordinary-restored");
@@ -520,7 +530,7 @@ async fn owned_workspace_native_restore_services_refuse_before_launch_or_stage_m
     let (core, record) = f.stopped_stage();
     drop(core);
     pvisor_overlay_core::stage::seal(&f.stage.join("upper"), &f.stage.join("preimages")).unwrap();
-    record.write().unwrap();
+    execution_fixture::publish(&record, None);
     let context = ServiceContext::default();
     let session = || SessionSelection {
         selector: Some(f.stage.clone()),
@@ -575,7 +585,7 @@ async fn owned_workspace_native_restore_services_refuse_before_launch_or_stage_m
 #[tokio::test]
 async fn owned_workspace_managed_selector_cannot_replace_runtime_ownership() {
     let f = Fixture::new();
-    let mut config = pvisor::RunConfig::default();
+    let mut config = pvisor::SessionConfig::default();
     config.vm.prepared_rootfs = Some(pvisor::PreparedRootfs {
         store: f.root.join("rootfs-store"),
         base: f.rootfs.clone(),
@@ -590,7 +600,7 @@ async fn owned_workspace_managed_selector_cannot_replace_runtime_ownership() {
     let plain = PVisor::builder().storage(&f.stage).build();
     let denied = pvisor::session_service::SessionService::start_managed(
         &plain,
-        RunSpec::process("unowned-managed", "sh", "/bin/true"),
+        SessionSpec::process("unowned-managed", "sh", "/bin/true"),
         config.clone(),
     )
     .await;
@@ -611,7 +621,7 @@ async fn owned_workspace_managed_selector_cannot_replace_runtime_ownership() {
     let owned = f.builder().build();
     let denied = pvisor::session_service::SessionService::start_managed(
         &owned,
-        RunSpec::process("wrong-selector", "sh", "/bin/true"),
+        SessionSpec::process("wrong-selector", "sh", "/bin/true"),
         config,
     )
     .await;
@@ -624,7 +634,7 @@ async fn owned_workspace_managed_selector_cannot_replace_runtime_ownership() {
         )
         .contains("actual owned baseline")
     );
-    let mut restored = RunSpec::process("restore-metadata", "sh", "/bin/true");
+    let mut restored = SessionSpec::process("restore-metadata", "sh", "/bin/true");
     restored.metadata.insert(
         "pvisor.orchestration.execution_restore".into(),
         serde_json::json!({"snapshot_id":"not-fresh"}),

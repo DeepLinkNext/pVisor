@@ -84,7 +84,11 @@ impl ProxyConfig {
 
     /// Validate model entries, `forward` references, network policy, and duplicate names.
     pub fn validate(&self) -> anyhow::Result<()> {
-        pvisor_core::network::validate_network_config(&self.network)?;
+        self.validate_and_compile().map(|_| ())
+    }
+
+    pub(crate) fn validate_and_compile(&self) -> anyhow::Result<pvisor_core::NetworkPolicy> {
+        let policy = pvisor_core::NetworkPolicy::from_config(self)?;
         if self.overlay.auto_apply && self.overlay.auto_discard {
             anyhow::bail!("overlay auto_apply and auto_discard are mutually exclusive");
         }
@@ -133,7 +137,7 @@ impl ProxyConfig {
                 anyhow::bail!("forward target `{fwd}` missing upstream");
             }
         }
-        Ok(())
+        Ok(policy)
     }
 }
 

@@ -30,10 +30,10 @@ EXPECTED_BINARIES = CLI_BINARIES
 if not CLI_BINARIES or len(set(CLI_BINARIES)) != len(PRODUCT):
     raise ValueError("expected unique CLI binaries")
 BUILD_COMPONENTS = {
-    "cli": ("pvisor-cli", CLI_BINARIES),
-    "shim": ("pvisor-shim", ("containerd-shim-pvisor-v2",)),
-    "shim-vm": ("pvisor-shim", ("containerd-shim-pvisor-v2",)),
-    "guest": ("pvisor-guest", ("pvisor-guest",)),
+    "cli": (("pvisor-cli", "pvisor-replay"), CLI_BINARIES),
+    "shim": (("pvisor-shim",), ("containerd-shim-pvisor-v2",)),
+    "shim-vm": (("pvisor-shim",), ("containerd-shim-pvisor-v2",)),
+    "guest": (("pvisor-guest",), ("pvisor-guest",)),
 }
 SUPPORTED_TARGETS = {
     "x86_64-unknown-linux-musl",
@@ -157,16 +157,16 @@ def _cargo_command(
         raise ValueError(f"unknown build component: {component}")
     if component in ("shim", "shim-vm") and target != "x86_64-unknown-linux-musl":
         raise RuntimeError("shim builds require Linux x86_64 (static musl)")
-    package, binaries = BUILD_COMPONENTS[component]
+    packages, binaries = BUILD_COMPONENTS[component]
     command = [
         "cargo",
         "zigbuild" if target == "x86_64-unknown-linux-musl" else "build",
         "--profile",
         options.profile,
         "--message-format=json-render-diagnostics",
-        "-p",
-        package,
     ]
+    for package in packages:
+        command.extend(("-p", package))
     for name in binaries:
         command.extend(("--bin", name))
     if component == "cli":

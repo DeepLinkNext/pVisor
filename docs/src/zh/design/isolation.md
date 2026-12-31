@@ -30,7 +30,7 @@ Linux 沙箱投影可执行文件和标准系统运行库路径。选择可执�
 
 宿主进程 executor 创建进程组，在完成或取消后向整组发送终止信号，并在宽限期后升级终止。后代持有输出管道时，读取等待也有时限。主动脱离进程组的进程需要更强的平台约束；进程组清理本身不是完整的后代隔离边界。
 
-默认 workspace `fork` 要求 Run 已停止；原生 execution fork 可以捕获并继续运行中的 VM，或使用历史执行检查点。快照范围见[执行模型](../design/execution-model.md)。嵌入式 AgentCtl 参与者可以配合静默协议，但这不会使任意子进程变成可检查点恢复的进程。
+默认 workspace `fork` 要求 Run 已停止；原生 execution fork 可以捕获并继续运行中的 VM，或使用历史执行检查点。快照范围见[执行模型](../design/execution-model.md)。
 
 ## 网络边界
 

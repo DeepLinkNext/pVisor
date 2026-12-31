@@ -2,9 +2,9 @@ use super::{
     ServiceContext, SessionSelection, SessionService, check_selected_record, validate_request_id,
 };
 use crate::SessionState;
-use crate::runtime::RunRecord;
+use crate::runtime::ExecutionRecord;
 use crate::runtime::execution::SessionTransition;
-use crate::{OverlayHint, RunConfig, VmExecutor};
+use crate::{OverlayHint, SessionConfig, VmExecutor};
 use anyhow::Context;
 use std::future::Future;
 use std::path::PathBuf;
@@ -23,8 +23,8 @@ pub enum ResumeResponse {
 /// projection and durable Session startup/completion. The resume service retains the
 /// previous Execution lease through launch completion and owns pre-start rollback.
 pub struct RestoredExecution {
-    pub config: RunConfig,
-    pub spec: pvisor_core::RunSpec,
+    pub config: SessionConfig,
+    pub spec: pvisor_core::SessionSpec,
     pub stage: PathBuf,
     pub executor: VmExecutor,
     pub overlay: OverlayHint,
@@ -49,7 +49,7 @@ impl SessionService {
         let lease = template.lock()?;
         let mut session = template.current()?;
         session.validate_record_target(&source)?;
-        let current_record = RunRecord::read(session.active_stage())?;
+        let current_record = ExecutionRecord::read(session.active_stage())?;
         check_selected_record(&source, &current_record)?;
         context.check(&current_record)?;
         let request_id = request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -130,7 +130,7 @@ impl SessionService {
         let exit_code = result?;
         // A launcher returning success without starting/draining the managed run
         // is not a completed restore. Do not turn an empty callback into Finished.
-        confirm_restored_completion(session.active_stage(), session.run_id())?;
+        confirm_restored_completion(session.active_stage(), session.session_id())?;
         Ok(ResumeResponse::Finished { exit_code })
     }
 }
@@ -143,11 +143,11 @@ pub(super) fn confirm_restored_completion(
         .context("EXECUTION_UNKNOWN: restored launcher returned without a durable Session")?;
     let _lease = session.lock()?;
     let current = session.current()?;
-    let record = RunRecord::read(stage)
+    let record = ExecutionRecord::read(stage)
         .context("EXECUTION_UNKNOWN: restored launcher returned without a successor record")?;
     anyhow::ensure!(
-        current.run_id() == session_id
-            && record.run_id == session_id
+        current.session_id() == session_id
+            && record.session_id == session_id
             && current.active_stage() == stage
             && !current.active_execution().is_empty()
             && record.execution_id.as_deref() == Some(current.active_execution())
@@ -162,7 +162,7 @@ pub(super) fn confirm_restored_completion(
     Ok(())
 }
 
-pub(crate) fn preserve_apply_target(source: &RunRecord, overlay: &mut OverlayHint) {
+pub(crate) fn preserve_apply_target(source: &ExecutionRecord, overlay: &mut OverlayHint) {
     if let (Some(original), Some(saved)) = (&source.overlay, &mut overlay.execution_snapshot) {
         saved.target = original.target.clone();
         if saved.baseline_lower.is_none() {

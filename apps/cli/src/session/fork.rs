@@ -1,18 +1,14 @@
 //! Workspace branches and native execution restoration for CLI Sessions.
 use super::{
     execution,
-    layout::{default_storage, paths_overlap, resolve_workspace},
     spawn::{Launch, execute_config},
 };
 use pvisor::docker::{Container, ContainerAdmission, Store};
-use pvisor::session_service::paths::fork_stage_candidate;
-use pvisor::session_service::{ServiceContext, check_selected_record, lock_selected_session};
-use pvisor::{OverlayFsCommit, OverlayFsSettings};
-use pvisor::{RunBundle, restore_logical_checkpoint};
-use pvisor::{RunLineage, RunRecord};
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor::session_service::{
+    ServiceContext, SessionService, check_selected_record, lock_selected_session,
+};
+use pvisor::{ExecutionBundle, ExecutionRecord};
 
-use anyhow::Context;
 use clap::Args;
 use std::{
     path::{Path, PathBuf},
@@ -64,48 +60,6 @@ impl ForkArgs {
     }
 }
 
-pub(super) fn seed_project(
-    parent: &Path,
-    project: &Path,
-    stage: &Path,
-) -> anyhow::Result<RunLineage> {
-    let parent = parent.canonicalize()?;
-    anyhow::ensure!(
-        !paths_overlap(stage, &parent)
-            && !paths_overlap(stage, project)
-            && std::fs::read_dir(stage)?.next().is_none(),
-        "continuation requires an empty stage outside the source and project"
-    );
-    let source = pvisor::resolve_run(Some(&parent), &parent)?;
-    let (source, _lease) = source.lock_current()?;
-    let overlay = source
-        .overlay
-        .as_ref()
-        .context("source has no staged workspace")?;
-    anyhow::ensure!(
-        source.stage_dir() == parent
-            && overlay.stage_dir == parent
-            && overlay.target == project
-            && overlay.upper.path() == parent.join("upper")
-            && source
-                .executor
-                .as_ref()
-                .is_some_and(|e| e.isolation == pvisor_core::IsolationKind::VirtualMachine)
-            && source.overlay_lowers.iter().all(|lower| lower == project)
-            && !overlay.protect_target
-            && overlay.baseline_lower.is_none()
-            && pvisor_overlay_core::apply::load_apply_records(&parent)?.is_empty(),
-        "expected an unapplied VM proposal for this project"
-    );
-    let checkpoint = pvisor::checkpoint::create_stopped_checkpoint_locked(&source, None)?;
-    pvisor::checkpoint::pin_checkpoint(&checkpoint, stage)?;
-    restore_logical_checkpoint(&checkpoint, &stage.join("upper"), &stage.join("preimages"))?;
-    Ok(RunLineage {
-        parent_run_id: source.run_id,
-        checkpoint_id: checkpoint.checkpoint_id,
-    })
-}
-
 pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow::Result<i32> {
     anyhow::ensure!(
         args.state == crate::session::checkpoint::Kind::Execution
@@ -128,153 +82,44 @@ pub(crate) async fn fork(context: &ServiceContext<'_>, args: ForkArgs) -> anyhow
     if args.state == crate::session::checkpoint::Kind::Execution {
         return fork_execution(context, args, source).await;
     }
-    let source_session = lock_selected_session(context, &source)?;
-    anyhow::ensure!(
-        source_session.as_ref().is_none_or(|(session, _)| session
-            .config()
-            .overlayfs
-            .as_ref()
-            .is_none_or(|overlay| overlay.prepared_workspace.is_none())),
-        "CAPABILITY_UNSUPPORTED: prepared workspace checkpoint fork is not supported; start a fresh Session with the selector"
-    );
-    // Hold ownership from selection through copy and durable source retention.
-    // The runner starts only after releasing the source's lease.
-    let (source, source_lease) = source.lock_current()?;
-    context.check(&source)?;
-    // Fail before checkpoint/stage mutations when the recorded policy cannot be reconstructed.
-    let (mut config, required_sandbox) =
-        pvisor::session_service::policy::workspace_config(&source)?;
-    if required_sandbox {
-        config.run.profile = pvisor_core::RunProfile::Safe;
-    }
-    super::config::reject_ask_config(&config)?;
-    let selected_checkpoint = match args.checkpoint.as_deref() {
-        Some(id) => {
-            let checkpoint = pvisor::checkpoint::resolve_checkpoint(&source, id)?;
-            super::config::reject_ask_file_policy(&checkpoint.access_policy)?;
-            Some(checkpoint)
-        }
-        None => {
-            if let Some(overlay) = &source.overlay {
-                super::config::reject_ask_file_policy(&overlay.access_policy)?;
-            }
-            None
-        }
-    };
-    let parent_isolation = source
-        .executor
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("workspace fork lacks parent executor boundary evidence"))?
-        .isolation;
-    let run_id = format!("run-{}", uuid::Uuid::new_v4());
-    let (admission, label) = reserve_workspace_child(&source, &run_id, args.name)?;
-    let checkpoint = match selected_checkpoint {
-        Some(checkpoint) => checkpoint,
-        None => pvisor::checkpoint::create_stopped_checkpoint_locked(&source, None)?,
-    };
-    anyhow::ensure!(
-        checkpoint.run_id == source.run_id,
-        "checkpoint {} belongs to Session {}, not {}",
-        checkpoint.checkpoint_id,
-        checkpoint.run_id,
-        source.run_id
-    );
-    let fork_workspace = source
-        .workspace
-        .clone()
-        .unwrap_or_else(|| checkpoint.target.clone());
-    let fork_workspace = resolve_workspace(&fork_workspace)?;
-    config.run.workspace = Some(fork_workspace.clone());
-    let (agent, command) = fork_command(&source.agent, &source.command, args.command);
-    config.run.agent = label.unwrap_or(agent);
-    config.run.command = command;
-    config.overlayfs = Some(OverlayFsSettings {
-        durability: pvisor_overlay_core::stage::policy(&checkpoint.preimages_snapshot)?,
-        recording: pvisor_overlay_core::stage::recording(&checkpoint.preimages_snapshot)?,
-        prepared_workspace: None,
-        access_policy: checkpoint.access_policy.clone(),
-        base: Some(checkpoint.target.clone()),
-        target: None,
-        merged_dir: None,
-        compose: checkpoint
-            .lower_dirs
-            .iter()
-            .filter(|lower| *lower != &checkpoint.target)
-            .cloned()
-            .collect(),
-        stage: args.stage,
-        stage_size_bytes: None,
-        mount: Vec::new(),
-        access: Vec::new(),
-        commit: OverlayFsCommit::Manual,
-    });
-    // Validate the checkpoint's current sources before creating or pinning a child.
-    let lowers = checkpoint
-        .lower_dirs
-        .iter()
-        .map(|path| resolve_workspace(path))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let stage = match config
-        .overlayfs
-        .as_ref()
-        .and_then(|overlay| overlay.stage.as_ref())
-    {
-        Some(path) => fork_stage_candidate(path)?,
-        None => default_storage(&lowers, &run_id)?,
-    };
-    anyhow::ensure!(
-        !stage.exists() || std::fs::read_dir(&stage)?.next().is_none(),
-        "child stage must be empty or absent: {}",
-        stage.display()
-    );
-    anyhow::ensure!(
-        !paths_overlap(&stage, &source.stage_dir())
-            && checkpoint
-                .lower_dirs
-                .iter()
-                .chain(&lowers)
-                .all(|lower| !lower.starts_with(&stage)),
-        "child stage must not overlap the source Session or contain its filesystem layers"
-    );
-    Persistence::create_dir_all_durable(&stage)?;
-    let upper = stage.join("upper");
-    // Exclusive pin creation arbitrates competing forks targeting one empty
-    // directory. A loser must never remove the winner's files during cleanup.
-    pvisor::checkpoint::pin_checkpoint(&checkpoint, &stage)?;
-    if let Err(error) = restore_logical_checkpoint(&checkpoint, &upper, &stage.join("preimages")) {
-        let _ = std::fs::remove_dir_all(&stage);
-        return Err(error);
-    }
-    config
-        .overlayfs
-        .as_mut()
-        .context("workspace fork requires OverlayFS settings")?
-        .stage = Some(stage);
-    drop(source_lease);
-    drop(source_session);
+    let session_id = format!("run-{}", uuid::Uuid::new_v4());
+    let (branch, (admission, label, agent, command)) = SessionService::branch_workspace(
+        context,
+        &source,
+        args.checkpoint.as_deref(),
+        args.stage.as_deref(),
+        &session_id,
+        |current, config, access| {
+            super::config::reject_ask_config(config)?;
+            super::config::reject_ask_file_policy(access)?;
+            let (admission, label) = reserve_workspace_child(current, &session_id, args.name)?;
+            let (agent, command) = fork_command(&current.agent, &current.command, args.command);
+            Ok((admission, label, agent, command))
+        },
+    )?;
+    let mut config = branch.config;
+    config.task.agent = label.unwrap_or(agent);
+    config.task.command = command;
     execute_config(
         config,
-        run_id,
+        session_id,
         Launch::WorkspaceFork {
             admission,
-            lineage: RunLineage {
-                parent_run_id: source.run_id,
-                checkpoint_id: checkpoint.checkpoint_id,
-            },
-            parent_isolation,
+            lineage: branch.lineage,
+            parent_isolation: branch.parent_isolation,
         },
     )
     .await
 }
 
 fn reserve_workspace_child(
-    source: &RunRecord,
+    source: &ExecutionRecord,
     child_id: &str,
     name: Option<String>,
 ) -> anyhow::Result<(Option<ContainerAdmission>, Option<String>)> {
     // The owner holds the source directory lock. Never resolve a reusable parent name again.
-    let parent =
-        Store::find_existing_container(&source.run_id)?.filter(|entry| entry.id() == source.run_id);
+    let parent = Store::find_existing_container(&source.session_id)?
+        .filter(|entry| entry.id() == source.session_id);
     let Some(parent @ Container::Staged(staged)) = parent.as_ref() else {
         return Ok((None, name));
     };
@@ -309,7 +154,7 @@ fn fork_command(
 
 pub(crate) async fn resume_execution(
     context: &ServiceContext<'_>,
-    source: RunRecord,
+    source: ExecutionRecord,
     request_id: Option<String>,
     eager_ram: bool,
 ) -> anyhow::Result<i32> {
@@ -342,7 +187,7 @@ pub(crate) async fn resume_execution(
 async fn fork_execution(
     context: &ServiceContext<'_>,
     args: ForkArgs,
-    source: RunRecord,
+    source: ExecutionRecord,
 ) -> anyhow::Result<i32> {
     use pvisor::session_service::{
         ExecutionForkRequest, ExecutionForkResponse, SessionSelection, SessionService,
@@ -380,13 +225,13 @@ async fn fork_execution(
 
 fn reject_ask_restore_source(
     context: &ServiceContext<'_>,
-    source: &RunRecord,
+    source: &ExecutionRecord,
 ) -> anyhow::Result<()> {
     let session = lock_selected_session(context, source)?;
     // Policy inspection does not mutate the Execution. The execution-operation
     // lease above fences its identity/config while a live source keeps its RAM
     // and workspace lease. Restore/fork admission takes its own runtime locks.
-    let current = RunRecord::read(&source.stage_dir())?;
+    let current = ExecutionRecord::read(&source.stage_dir())?;
     check_selected_record(source, &current)?;
     context.check(&current)?;
     if let Some(overlay) = &current.overlay {
@@ -407,15 +252,14 @@ async fn execute_restored(
     let stage = execution.stage.clone();
     let managed = execution
         .start_with(|config, stage, executor, overlay| {
-            let builder = execution::builder(config, stage, overlay, false)?
-                .executor(Arc::new(executor))
-                .event_sink(Arc::new(super::trajectory::open(config, stage)?));
+            let builder =
+                execution::builder(config, stage, overlay, false)?.executor(Arc::new(executor));
             Ok(builder.build())
         })
         .await?;
     execution::announce(managed.handle());
     let result = execution::wait(managed).await?;
-    run_log!("Run Bundle: {}", RunBundle::path(&stage).display());
+    run_log!("Run Bundle: {}", ExecutionBundle::path(&stage).display());
     if let Some(failure) = &result.failure {
         run_log!(
             "pVisor task failed: {:?}: {}",
@@ -432,7 +276,7 @@ mod tests {
     use pvisor::session_execution::{
         ForkOptions, ForkRequest, ResumeRequest, SESSION_SCHEMA_VERSION,
     };
-    use pvisor::{RunConfig, RunExecutorKind, Session, SessionState};
+    use pvisor::{OverlayFsSettings, Session, SessionConfig, SessionState, TaskExecutorKind};
 
     #[test]
     fn workspace_child_registration_follows_the_bound_parent_not_its_label() {
@@ -454,27 +298,27 @@ mod tests {
             let id = format!("run-{}", uuid::Uuid::new_v4());
             let stage = temp.path().canonicalize().unwrap().join(&id);
             std::fs::create_dir_all(stage.join("upper")).unwrap();
-            let record: RunRecord = serde_json::from_value(serde_json::json!({
-                "schema_version":3, "completion_protocol":2, "run_id":id, "session_id":id,
-                "execution_id":"execution-test","agent":"label","command":["true"],
-                "executor":{"name":"test","kind":"process","isolation":"rootless_process"},
-                "pid":0,"state":"running","started_at_unix_ms":1,"storage":stage,
-                "network":{},"gateway_listen":null,
-                "overlay":{"id":id,"generation":0,"target":temp.path(),
-                    "upper":{"upper_dir":stage.join("upper"),"work_dir":stage.join("work")},
-                    "merged_dir":stage.join("merged"),"stage_dir":stage,"auto_apply":false,"state":"staged"}
-            })).unwrap();
+            let mut record =
+                crate::execution_fixture::record(&stage, &id, "execution-test", Some(temp.path()));
+            record.agent = "label".into();
+            record.executor = Some(pvisor_core::ExecutorIdentity {
+                name: "test".into(),
+                kind: pvisor_core::ExecutorKind::Process,
+                isolation: pvisor_core::IsolationKind::RootlessProcess,
+            });
+            record.state = pvisor::ExecutionRecordState::Running;
+            record.finished_at_unix_ms = None;
             record.write().unwrap();
             record
         };
         let parent = make_record();
         let child = make_record();
         let reserve =
-            |name: &str| reserve_workspace_child(&parent, &child.run_id, Some(name.into()));
+            |name: &str| reserve_workspace_child(&parent, &child.session_id, Some(name.into()));
         let (native, label) = reserve("legacy label").unwrap();
         assert!(native.is_none());
         assert_eq!(label.as_deref(), Some("legacy label"));
-        ContainerAdmission::reserve(&parent.run_id, Some("coding"))
+        ContainerAdmission::reserve(&parent.session_id, Some("coding"))
             .unwrap()
             .publish(&parent)
             .unwrap();
@@ -483,20 +327,20 @@ mod tests {
         assert!(label.is_none());
         admission.unwrap().publish(&child).unwrap();
         let lookup = |name| Store::find_existing_container(name).unwrap().unwrap();
-        assert_eq!(lookup("coding").id(), parent.run_id);
-        assert_eq!(lookup("branch").id(), child.run_id);
-        assert_eq!(lookup(&child.run_id).name(), "branch");
+        assert_eq!(lookup("coding").id(), parent.session_id);
+        assert_eq!(lookup("branch").id(), child.session_id);
+        assert_eq!(lookup(&child.session_id).name(), "branch");
 
         let unnamed = make_record();
-        let (admission, _) = reserve_workspace_child(&parent, &unnamed.run_id, None).unwrap();
+        let (admission, _) = reserve_workspace_child(&parent, &unnamed.session_id, None).unwrap();
         admission.unwrap().publish(&unnamed).unwrap();
         let next = make_record();
         let (admission, label) =
-            reserve_workspace_child(&unnamed, &next.run_id, Some("branch".into())).unwrap();
+            reserve_workspace_child(&unnamed, &next.session_id, Some("branch".into())).unwrap();
         assert_eq!(label.as_deref(), Some("branch"));
         admission.unwrap().publish(&next).unwrap();
-        assert_eq!(lookup(&next.run_id).name(), next.run_id);
-        assert_eq!(lookup("branch").id(), child.run_id);
+        assert_eq!(lookup(&next.session_id).name(), next.session_id);
+        assert_eq!(lookup("branch").id(), child.session_id);
     }
 
     #[test]
@@ -522,21 +366,21 @@ mod tests {
         *session = serde_json::from_value(value).unwrap();
     }
 
-    fn fixture(root: &Path) -> (RunRecord, Session) {
-        let record: RunRecord = serde_json::from_value(serde_json::json!({
-            "schema_version":1,"run_id":"session-fence","execution_id":"execution-old","session_id":"session-fence",
-            "agent":"probe","pid":0,"command":["probe"],"state":"hibernated",
-            "started_at_unix_ms":1,"finished_at_unix_ms":2,"storage":root,"network":{},"gateway_listen":null,"overlay":null
-        })).unwrap();
+    fn fixture(root: &Path) -> (ExecutionRecord, Session) {
+        let mut record =
+            crate::execution_fixture::record(root, "session-fence", "execution-old", None);
+        record.state = pvisor::ExecutionRecordState::Hibernated;
+        record.agent = "probe".into();
+        record.command = vec!["probe".into()];
         record.write().unwrap();
-        let mut config = RunConfig::default();
-        config.run.executor = RunExecutorKind::Vm;
+        let mut config = SessionConfig::default();
+        config.task.executor = TaskExecutorKind::Vm;
         config.overlaynet.mode = pvisor::OverlayNetMode::Off;
         let session: Session = serde_json::from_value(serde_json::json!({
-            "version":SESSION_SCHEMA_VERSION,"run_id":record.run_id,"root":root,
+            "version":SESSION_SCHEMA_VERSION,"run_id":record.session_id,"root":root,
             "active_execution":"execution-current","owner_epoch":"execution-current","kind":"task","state":"suspended",
             "profile":{"active_stage":root,"previous_stage":root,
-            "config":config,"spec":pvisor_core::RunSpec::process("session-fence", "probe", "probe"),
+            "config":config,"spec":pvisor_core::SessionSpec::process("session-fence", "probe", "probe"),
             "head":null,"checkpoints":{},"requests":{},"resumes":{},"forks":{},"stores":[root.join("execution-snapshots")]}
         })).unwrap();
         (record, session)
@@ -544,10 +388,10 @@ mod tests {
     fn assert_conflict(error: anyhow::Error) {
         assert_eq!(
             error
-                .downcast_ref::<pvisor_core::host_protocol::AgentCtlHostError>()
+                .downcast_ref::<pvisor_core::host_protocol::SessionControlError>()
                 .unwrap()
                 .code,
-            pvisor_core::host_protocol::AgentCtlHostErrorCode::Conflict
+            pvisor_core::host_protocol::SessionControlErrorCode::Conflict
         );
     }
 
@@ -577,7 +421,8 @@ mod tests {
         )
         .unwrap();
         let child = root.path().join("uncreated-child");
-        let before_record = serde_json::to_value(&source).unwrap();
+        let before_record = std::fs::read(root.path().join("run.json")).unwrap();
+        let before_projection = ExecutionRecord::read(root.path()).unwrap();
         let before_session = serde_json::to_value(&session).unwrap();
         let error = fork(
             &ServiceContext::default(),
@@ -609,8 +454,12 @@ mod tests {
             b"unchanged checkpoint backing"
         );
         assert_eq!(
-            serde_json::to_value(RunRecord::read(root.path()).unwrap()).unwrap(),
+            std::fs::read(root.path().join("run.json")).unwrap(),
             before_record
+        );
+        assert_eq!(
+            serde_json::to_value(ExecutionRecord::read(root.path()).unwrap()).unwrap(),
+            serde_json::to_value(before_projection).unwrap()
         );
         assert_eq!(
             serde_json::to_value(session.current().unwrap()).unwrap(),

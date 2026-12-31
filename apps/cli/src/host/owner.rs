@@ -10,10 +10,8 @@ use pvisor::host_transport::{
     read_host_frame_sync as read_frame, write_host_frame_sync as write_frame,
 };
 use pvisor_core::host_protocol::{
-    AGENTCTL_HOST_VERSION, AgentCtlHostError, AgentCtlHostErrorCode, AgentCtlHostResponse,
+    SESSION_CONTROL_VERSION, SessionControlError, SessionControlErrorCode, SessionControlResponse,
 };
-#[cfg(all(test, target_os = "linux"))]
-use pvisor_journal::api::JournalStore;
 use std::{
     os::{
         fd::FromRawFd,
@@ -110,7 +108,7 @@ impl Owner {
             .take();
     }
 
-    pub(crate) fn observe_run(&self, handle: &pvisor::RunHandle) {
+    pub(crate) fn observe_execution(&self, handle: &pvisor::ExecutionHandle) {
         let _ = self.run.set(handle.execution().clone());
         self.release_source_lock();
     }
@@ -190,7 +188,7 @@ fn run_owner(mut channel: UnixStream, request: Request) -> anyhow::Result<()> {
         }
     }
     pvisor::diagnostics::init_inherited();
-    crate::terminal::unix::init_output();
+    crate::options::init_output();
     // Do this after self-exec and before Tokio shares the descriptor table.
     // It is optional: a low RLIMIT_NOFILE must not prevent ordinary host Sessions.
     let _ = pvisor::VmExecutor::prepare_process();
@@ -268,10 +266,7 @@ fn run_owner(mut channel: UnixStream, request: Request) -> anyhow::Result<()> {
 
     let result = (|| {
         owner.check_cancelled()?;
-        context
-            .command
-            .validate_target(request.target.as_ref(), &context.cwd)?;
-        if let Some(record) = context.command.selected_record(&context.cwd)? {
+        if let Some(record) = context.command.validate_target(request.target.as_ref())? {
             context.command.preflight(&record)?;
             *owner
                 .source_lock
@@ -282,7 +277,7 @@ fn run_owner(mut channel: UnixStream, request: Request) -> anyhow::Result<()> {
         if std::env::var("PVISOR_STARTUP_TIMING").as_deref() == Ok("1") {
             pvisor::diagnostics::diagnostic(format_args!(
                 "pvisor-owner-request level=info version={} request_id={} frontend_pid={} owner_pid={}",
-                AGENTCTL_HOST_VERSION,
+                SESSION_CONTROL_VERSION,
                 serde_json::to_string(&request.request_id)?,
                 context.client_pid,
                 std::process::id()
@@ -302,8 +297,8 @@ fn run_owner(mut channel: UnixStream, request: Request) -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("owner cleanup panicked"))?;
     let result = result.and_then(|code| cleanup.map(|()| code));
     let signal = owner.signal.load(Ordering::SeqCst);
-    let response = AgentCtlHostResponse {
-        version: AGENTCTL_HOST_VERSION,
+    let response = SessionControlResponse {
+        version: SESSION_CONTROL_VERSION,
         request_id: request.request_id,
         result: result
             .map(|exit_code| Completion {
@@ -311,7 +306,7 @@ fn run_owner(mut channel: UnixStream, request: Request) -> anyhow::Result<()> {
                 cancelled: signal != 0,
             })
             .map_err(|error| {
-                AgentCtlHostError::new(AgentCtlHostErrorCode::Internal, format!("{error:#}"))
+                SessionControlError::new(SessionControlErrorCode::Internal, format!("{error:#}"))
             }),
     };
     owner.send(&OwnerEvent::Complete { response })
@@ -357,8 +352,8 @@ fn watch_owner(owner: &Owner, parent: i32, finished: Arc<AtomicBool>) -> anyhow:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvisor_core::host_protocol::AGENTCTL_HOST_MAX_FRAME_BYTES;
-    use pvisor_core::host_protocol::AgentCtlHostRequest;
+    use pvisor_core::host_protocol::SESSION_CONTROL_MAX_FRAME_BYTES;
+    use pvisor_core::host_protocol::SessionControlRequest;
     use std::{io::Read, os::unix::process::CommandExt, process::Command};
 
     #[test]
@@ -413,7 +408,7 @@ mod tests {
             );
             return;
         }
-        use pvisor::RunExecutor;
+        use pvisor::Executor;
         struct SlowRelease;
         impl Drop for SlowRelease {
             fn drop(&mut self) {
@@ -421,7 +416,7 @@ mod tests {
             }
         }
         #[async_trait::async_trait]
-        impl RunExecutor for SlowRelease {
+        impl Executor for SlowRelease {
             fn descriptor(&self) -> pvisor_core::ExecutorPlan {
                 pvisor::ProcessExecutor::default().descriptor()
             }
@@ -436,19 +431,19 @@ mod tests {
                 .instance_control(false)
                 .executor(Arc::new(SlowRelease))
                 .build();
-            let mut spec = pvisor_core::RunSpec::process("slow-release", "sh", "/bin/sh");
-            let pvisor_core::RunInvocation::Process(process) = &mut spec.invocation;
+            let mut spec = pvisor_core::SessionSpec::process("slow-release", "sh", "/bin/sh");
+            let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
             process.args = vec!["-c".into(), "exit 0".into()];
             let managed = pvisor::session_service::SessionService::start_managed(
                 &visor,
                 spec,
-                pvisor::RunConfig::default(),
+                pvisor::SessionConfig::default(),
             )
             .await
             .unwrap();
             let (events, _receiver) = UnixStream::pair().unwrap();
             let owner = Owner::install(events).unwrap();
-            owner.observe_run(managed.handle());
+            owner.observe_execution(managed.handle());
             drop(visor);
             owner.signal.store(libc::SIGTERM, Ordering::SeqCst);
             let finished = Arc::new(AtomicBool::new(false));
@@ -513,49 +508,60 @@ mod tests {
             assert!(status.success());
             return;
         }
-        struct HangingTerminalSink(pvisor::trace::Journal);
-        #[async_trait::async_trait]
-        impl pvisor::EventSink for HangingTerminalSink {
-            async fn append(
-                &self,
-                event: &pvisor_core::event::Event,
-            ) -> anyhow::Result<pvisor_core::event::Receipt> {
-                if event.name() == "run.failed" {
-                    std::future::pending::<()>().await;
-                }
-                Ok(self.0.append_async(event.clone()).await?)
-            }
-        }
         let (events, mut receiver) = UnixStream::pair().unwrap();
         receiver
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let owner = Owner::install(events).unwrap();
         owner.ready.store(true, Ordering::SeqCst);
-        let rt = tokio::runtime::Runtime::new().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
+            let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let blocked = release.clone();
             let runtime = pvisor::PVisor::builder()
-                .event_sink(Arc::new(HangingTerminalSink(
-                    pvisor::trace::Journal::memory(),
-                )))
-                .on_executor_output(crate::session::execution::notify_executor_output)
+                .on_executor_output(move |output| {
+                    crate::session::execution::notify_executor_output(output);
+                    // Keep the runtime's timer driver available while the hook is blocked.
+                    tokio::task::block_in_place(|| {
+                        let (lock, ready) = &*blocked;
+                        let (_guard, timeout) = ready
+                            .wait_timeout_while(
+                                lock.lock().unwrap(),
+                                Duration::from_secs(3),
+                                |done| !*done,
+                            )
+                            .unwrap();
+                        assert!(!timeout.timed_out(), "finalization hook was not released");
+                    });
+                })
                 .build();
-            let mut spec = pvisor_core::RunSpec::process("terminal-hook", "sh", "/bin/sh");
-            let pvisor_core::RunInvocation::Process(process) = &mut spec.invocation;
+            let mut spec = pvisor_core::SessionSpec::process("terminal-hook", "sh", "/bin/sh");
+            let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
             process.args = vec!["-c".into(), "kill -INT $$".into()];
-            let handle = runtime.run(spec).await.unwrap();
+            let handle = runtime.start_session(spec).await.unwrap();
             assert!(matches!(
                 read_frame::<OwnerEvent>(&mut receiver).unwrap(),
                 OwnerEvent::Cancelled {
                     signal: libc::SIGINT
                 }
             ));
+            let mut completion = std::pin::pin!(handle.wait());
             assert!(
-                tokio::time::timeout(Duration::from_millis(100), handle.wait())
+                tokio::time::timeout(Duration::from_millis(100), &mut completion)
                     .await
                     .is_err(),
                 "test finalization must remain blocked after the signal event"
             );
+            *release.0.lock().unwrap() = true;
+            release.1.notify_all();
+            tokio::time::timeout(Duration::from_secs(3), completion)
+                .await
+                .expect("finalization did not resume")
+                .unwrap();
         });
     }
 
@@ -588,10 +594,10 @@ mod tests {
                 let runtime = pvisor::PVisor::builder()
                     .on_executor_output(crate::session::execution::notify_executor_output)
                     .build();
-                let mut spec = pvisor_core::RunSpec::process(format!("exit-{code}"), "sh", "/bin/sh");
-                let pvisor_core::RunInvocation::Process(process) = &mut spec.invocation;
+                let mut spec = pvisor_core::SessionSpec::process(format!("exit-{code}"), "sh", "/bin/sh");
+                let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
                 process.args = vec!["-c".into(), format!("exit {code}")];
-                let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
+                let result = runtime.start_session(spec).await.unwrap().wait().await.unwrap();
                 assert_eq!(result.exit_code, Some(code));
                 assert_eq!(result.executor_observations.termination_signal, None);
                 assert!(!cancellation.is_cancelled());
@@ -604,10 +610,10 @@ mod tests {
                 let runtime = pvisor::PVisor::builder()
                     .on_executor_output(crate::session::execution::notify_executor_output)
                     .build();
-                let mut spec = pvisor_core::RunSpec::process(format!("signal-{signal}"), "sh", "/bin/sh");
-                let pvisor_core::RunInvocation::Process(process) = &mut spec.invocation;
+                let mut spec = pvisor_core::SessionSpec::process(format!("signal-{signal}"), "sh", "/bin/sh");
+                let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
                 process.args = vec!["-c".into(), format!("kill -{signal} $$")];
-                let result = runtime.run(spec).await.unwrap().wait().await.unwrap();
+                let result = runtime.start_session(spec).await.unwrap().wait().await.unwrap();
                 assert_eq!(result.executor_observations.termination_signal, Some(signal));
                 assert!(matches!(read_frame::<OwnerEvent>(&mut receiver).unwrap(), OwnerEvent::Cancelled { signal: actual } if actual == signal));
                 assert!(cancellation.is_cancelled());
@@ -617,8 +623,8 @@ mod tests {
 
     #[test]
     fn core_identity_boundaries_and_correlation() {
-        let mut request = AgentCtlHostRequest {
-            version: AGENTCTL_HOST_VERSION,
+        let mut request = SessionControlRequest {
+            version: SESSION_CONTROL_VERSION,
             request_id: "x".repeat(256),
             target: None,
             command: (),
@@ -628,11 +634,11 @@ mod tests {
         assert!(request.validate().is_err());
         request.request_id = "bad\nidentity".into();
         assert!(request.validate().is_err());
-        let response: AgentCtlHostResponse<()> = AgentCtlHostResponse {
-            version: AGENTCTL_HOST_VERSION,
+        let response: SessionControlResponse<()> = SessionControlResponse {
+            version: SESSION_CONTROL_VERSION,
             request_id: "x".repeat(256),
-            result: Err(AgentCtlHostError::new(
-                AgentCtlHostErrorCode::Conflict,
+            result: Err(SessionControlError::new(
+                SessionControlErrorCode::Conflict,
                 "stale",
             )),
         };
@@ -643,6 +649,6 @@ mod tests {
         let (mut a, mut b) = UnixStream::pair().unwrap();
         write_frame(&mut a, &42).unwrap();
         assert_eq!(read_frame::<u32>(&mut b).unwrap(), 42);
-        assert!(write_frame(&mut a, &"x".repeat(AGENTCTL_HOST_MAX_FRAME_BYTES)).is_err());
+        assert!(write_frame(&mut a, &"x".repeat(SESSION_CONTROL_MAX_FRAME_BYTES)).is_err());
     }
 }

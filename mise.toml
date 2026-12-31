@@ -472,7 +472,7 @@ from pathlib import Path
 from dialogue_fixture import REPLIES, TURNS
 
 events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
-assert events[0]["format"] == "pvisor.trace/5"
+assert events[0]["format"] == "pvisor.trace/6"
 llm = [
     {
         "kind": record["event"]["data"]["name"],
@@ -644,7 +644,7 @@ mise run lint-workflows --
 
 [tasks.lint-api-docs]
 description = "严格验证以 api 模块为公开入口的 crate 文档"
-run = "RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps -p pvisor-vm -p pvisor-overlayfs -p pvisor-journal -p pvisor-containers -p pvisor-replay -p pvisor-overlaynet -p pvisor-guest -p pvisor-shim -p pvisor-cli"
+run = "RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps -p pvisor-vm -p pvisor-overlayfs -p pvisor-core -p pvisor-containers -p pvisor-replay -p pvisor-overlaynet -p pvisor-guest -p pvisor-shim -p pvisor-cli"
 
 [tasks.lint-py]
 description = "Python 静态检查"
@@ -750,7 +750,7 @@ description = "公开接口 doctest；可传 Cargo 包名选择范围"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# -eq 0 ]]; then set -- pvisor-vm pvisor-overlay-core pvisor-overlayfs pvisor-journal pvisor-containers pvisor-replay pvisor-overlaynet pvisor-guest pvisor-shim pvisor-cli; fi
+if [[ $# -eq 0 ]]; then set -- pvisor-vm pvisor-overlay-core pvisor-overlayfs pvisor-core pvisor-containers pvisor-replay pvisor-overlaynet pvisor-guest pvisor-shim pvisor-cli; fi
 args=()
 for package in "$@"; do args+=(-p "$package"); done
 cargo test --locked --doc "${args[@]}"

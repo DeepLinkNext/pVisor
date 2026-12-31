@@ -387,7 +387,7 @@ fn publish_assignment(
         memory_pool: plan.memory_pool.clone(),
         deferred_root: true,
     };
-    make_run_spec(&identity)?;
+    make_session_spec(&identity)?;
     publish_new(&directory.join("identity.json"), &identity)?;
     identity.pin_image()?;
     Ok(identity)
@@ -409,7 +409,7 @@ pub(super) async fn supervise_slot(
     startup: &mut BTreeMap<&str, u128>,
 ) -> Result<(
     Identity,
-    (pvisor::RunHandle, pvisor::docker::ImageRoot),
+    (pvisor::ExecutionHandle, pvisor::docker::ImageRoot),
     GuestReady,
 )> {
     let plan: Plan = read_json(&directory.join(PLAN))?;
@@ -442,12 +442,12 @@ pub(super) async fn supervise_slot(
         )]))?
         .with_control_ready(ready.path.clone())?
         .with_warm_root(runner)?;
-    let mut preboot = pvisor_core::RunSpec::process(
+    let mut preboot = pvisor_core::SessionSpec::process(
         format!("run-{}", plan.binding.generation),
         "warm-pool",
         "/.unassigned",
     );
-    let pvisor_core::RunInvocation::Process(process) = &mut preboot.invocation;
+    let pvisor_core::Invocation::Process(process) = &mut preboot.invocation;
     process.inherit_env = false;
     process.cwd = Some("/".into());
     process.stdin = pvisor_core::StdioMode::Null;
@@ -479,8 +479,8 @@ pub(super) async fn supervise_slot(
         );
         let image = images.open_image_for_warm_runner(identity.image.image())?;
         startup.insert("image_opened_us", clock.elapsed().as_micros());
-        let run = make_run_spec(&identity)?;
-        let pvisor_core::RunInvocation::Process(process) = run.invocation;
+        let run = make_session_spec(&identity)?;
+        let pvisor_core::Invocation::Process(process) = run.invocation;
         send_frame(
             &mut host,
             &pvisor::WarmRootAssignment {

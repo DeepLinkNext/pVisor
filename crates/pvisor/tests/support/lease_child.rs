@@ -9,11 +9,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DIAGNOSTIC_BYTES: usize = 4096;
+pub(super) const DIAGNOSTIC_BYTES: usize = 4096;
 
 // Match an exact newline-terminated marker without retaining a growing line.
 // A mismatched/overlong line stays rejected until its newline arrives.
-fn exact_marker(bytes: &[u8], marker: &[u8], matched: &mut usize, rejected: &mut bool) -> bool {
+pub(super) fn exact_marker(
+    bytes: &[u8],
+    marker: &[u8],
+    matched: &mut usize,
+    rejected: &mut bool,
+) -> bool {
     for &byte in bytes {
         if byte == b'\n' {
             let ready = !*rejected && *matched == marker.len();
@@ -31,7 +36,7 @@ fn exact_marker(bytes: &[u8], marker: &[u8], matched: &mut usize, rejected: &mut
     false
 }
 
-fn retain_tail(tail: &mut VecDeque<u8>, bytes: &[u8]) {
+pub(super) fn retain_tail(tail: &mut VecDeque<u8>, bytes: &[u8]) {
     for &byte in bytes {
         if tail.len() == DIAGNOSTIC_BYTES {
             tail.pop_front();
@@ -139,64 +144,5 @@ impl Drop for LeaseChild {
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn marker_matching_discards_noise_and_overlong_lines_across_chunks() {
-        let marker = b"WORKSPACE_LEASE_READY";
-        let mut matched = 0;
-        let mut rejected = false;
-        // Finite 8 KiB input, including an unterminated overlong line.
-        for _ in 0..8 {
-            assert!(!exact_marker(
-                &[b'x'; 1024],
-                marker,
-                &mut matched,
-                &mut rejected
-            ));
-            assert!(matched <= marker.len());
-        }
-        assert!(!exact_marker(marker, marker, &mut matched, &mut rejected));
-        assert!(!exact_marker(b"\n", marker, &mut matched, &mut rejected));
-        assert!(!exact_marker(
-            b"test name ... WORKSPACE_LEASE_READY\n",
-            marker,
-            &mut matched,
-            &mut rejected
-        ));
-        assert!(!exact_marker(
-            b"WORKSPACE_",
-            marker,
-            &mut matched,
-            &mut rejected
-        ));
-        assert!(exact_marker(
-            b"LEASE_READY\n",
-            marker,
-            &mut matched,
-            &mut rejected
-        ));
-    }
-
-    #[test]
-    fn diagnostic_tail_stays_capped_without_lines() {
-        let mut tail = VecDeque::with_capacity(DIAGNOSTIC_BYTES);
-        for _ in 0..8 {
-            retain_tail(&mut tail, &[b'x'; 1024]);
-            assert!(tail.len() <= DIAGNOSTIC_BYTES);
-        }
-        retain_tail(&mut tail, b"last bytes");
-        assert_eq!(tail.len(), DIAGNOSTIC_BYTES);
-        assert!(
-            tail.iter()
-                .copied()
-                .collect::<Vec<_>>()
-                .ends_with(b"last bytes")
-        );
     }
 }

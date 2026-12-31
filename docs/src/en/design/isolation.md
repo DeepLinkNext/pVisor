@@ -30,7 +30,7 @@ The Linux sandbox projects the executable and standard system runtime paths. Sel
 
 The host process executor creates a process group, signals the group on completion/cancellation and escalates termination after a grace period. Reads also have a deadline when descendants retain output pipes. Processes that deliberately leave the group need stronger platform controls; group cleanup alone is not a complete descendant isolation boundary.
 
-Default workspace fork requires a stopped Run; native execution fork can capture and continue a running VM or use historical execution checkpoints. See [Execution model](execution-model.md) for snapshot scope. Embedded AgentCtl participants can cooperate with quiescence, but that does not make arbitrary subprocesses resumable from a checkpoint.
+Default workspace fork requires a stopped Run; native execution fork can capture and continue a running VM or use historical execution checkpoints. See [Execution model](execution-model.md) for snapshot scope.
 
 ## Network boundaries
 

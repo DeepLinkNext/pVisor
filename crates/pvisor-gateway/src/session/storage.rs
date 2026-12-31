@@ -1,4 +1,4 @@
-//! Session routing and run-directory storage (`{run}/{session_id}.md`).
+//! Session routing and capture storage identities.
 
 use std::path::{Path, PathBuf};
 
@@ -6,9 +6,9 @@ use axum::http::HeaderMap;
 use bytes::Bytes;
 
 use super::chain::{ephemeral_session_id, extract_claude_agent_id, extract_session_from_headers};
-use super::markdown_path::{is_subagent_session_storage_key, session_markdown_write_path_for_key};
+use super::path::{is_subagent_session_storage_key, session_filename_stem};
 use crate::dialogue_extract::{is_main_agent_continuation, is_subagent_shape_payload};
-use crate::runtime::run_env::read_run_session;
+use crate::runtime::session_env::read_root_session;
 
 /// Where to append captures for one proxied LLM request.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -18,7 +18,7 @@ pub struct CaptureRoute {
     /// Logical session from request headers (stored on
     /// [`CaptureRecord`](crate::record::CaptureRecord)).
     pub session_id: String,
-    /// Markdown filename stem and event-log key (`{storage_session_id}.md`).
+    /// Story key within the root session.
     pub storage_session_id: String,
     /// Claude Code subagent instance id (`x-claude-code-agent-id`), when present.
     pub subagent_id: Option<String>,
@@ -30,11 +30,6 @@ impl CaptureRoute {
             Some(root) => format!("{root}|{}", self.storage_session_id),
             None => self.storage_session_id.clone(),
         }
-    }
-
-    /// Run id for nested append (always set when [`Self::root_session`] is present).
-    pub fn append_root_session(&self) -> Option<String> {
-        self.root_session.clone()
     }
 
     /// Route for offline replay / reconcile (main session omits `root_session` wrapper).
@@ -56,36 +51,26 @@ impl CaptureRoute {
             subagent_id,
         }
     }
-
-    /// Route for live run markdown frontmatter refresh (`root_session` always set).
-    pub fn for_run_markdown_stem(root_session: &str, stem: &str) -> Self {
-        let subagent_id = is_subagent_session_storage_key(stem)
-            .then(|| stem.strip_prefix("agent-").unwrap_or(stem).to_string());
-        Self {
-            root_session: Some(root_session.to_string()),
-            session_id: stem.to_string(),
-            storage_session_id: stem.to_string(),
-            subagent_id,
-        }
-    }
 }
 
 fn subagent_storage_leaf(claude_agent_id: &str) -> String {
     format!("agent-{claude_agent_id}")
 }
 
-fn main_storage_session_id(header_session: &Option<String>, run_id: &str) -> String {
-    header_session.clone().unwrap_or_else(|| run_id.to_string())
+fn main_storage_session_id(header_session: &Option<String>, root_session_id: &str) -> String {
+    header_session
+        .clone()
+        .unwrap_or_else(|| root_session_id.to_string())
 }
 
-/// Resolve routing: header session wins for filename; subagents use `agent-{id}.md` siblings.
+/// Use the header session for the main story and `agent-{id}` for each subagent.
 pub fn resolve_capture_route(
     headers: &HeaderMap,
     body: &Bytes,
     session_header: &str,
     storage: &Path,
 ) -> CaptureRoute {
-    let root_session = read_run_session(storage);
+    let root_session = read_root_session(storage);
     resolve_capture_route_with_root(headers, body, session_header, root_session)
 }
 
@@ -151,29 +136,13 @@ fn is_subagent_request_body(body: &Bytes) -> bool {
 }
 
 /// Run directory under `{storage}/{agent_id}/…` (all sessions in one capture run share this dir).
-pub fn trajectory_run_dir(storage: &Path, agent_id: &str, route: &CaptureRoute) -> PathBuf {
-    use super::markdown_path::session_filename_stem;
-
+pub fn trajectory_session_dir(storage: &Path, agent_id: &str, route: &CaptureRoute) -> PathBuf {
     let base = storage.join(session_filename_stem(agent_id));
     let session = route
         .root_session
         .as_deref()
         .unwrap_or(&route.storage_session_id);
     base.join(session_filename_stem(session))
-}
-
-/// Full path to the session markdown file (`{run_dir}/{storage_session_id}.md`).
-pub fn trajectory_markdown_path(storage: &Path, agent_id: &str, route: &CaptureRoute) -> PathBuf {
-    let run_dir = trajectory_run_dir(storage, agent_id, route);
-    session_markdown_write_path_for_key(&run_dir, &route.storage_session_id)
-}
-
-/// Config / metadata key (run root when present).
-pub fn route_config_key(route: &CaptureRoute) -> &str {
-    route
-        .root_session
-        .as_deref()
-        .unwrap_or(route.storage_session_id.as_str())
 }
 
 #[cfg(test)]
@@ -189,7 +158,7 @@ mod tests {
                 storage_session_id: key.into(),
                 subagent_id: None,
             };
-            let run = trajectory_run_dir(storage, "../agent", &route);
+            let run = trajectory_session_dir(storage, "../agent", &route);
             let relative = run.strip_prefix(storage).unwrap();
             assert_eq!(relative.components().count(), 2);
             assert!(
@@ -222,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn main_agent_writes_header_session_md_in_run_dir() {
+    fn main_agent_uses_header_session_under_run_root() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".capture")).unwrap();
         std::fs::write(dir.path().join(".capture/run_session"), "my-run").unwrap();
@@ -236,14 +205,13 @@ mod tests {
         assert_eq!(route.storage_session_id, header_session);
         assert_eq!(route.session_id, header_session);
         assert!(route.subagent_id.is_none());
-        let run = trajectory_run_dir(dir.path(), "agent", &route);
+        let run = trajectory_session_dir(dir.path(), "agent", &route);
         assert_eq!(run, dir.path().join("agent/my-run"));
-        let md = trajectory_markdown_path(dir.path(), "agent", &route);
-        assert_eq!(md, run.join(format!("{header_session}.md")));
+        assert_eq!(route.seq_key(), format!("my-run|{header_session}"));
     }
 
     #[test]
-    fn flash_probe_without_agent_id_writes_header_session_md() {
+    fn flash_probe_without_agent_id_uses_header_session() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".capture")).unwrap();
         std::fs::write(dir.path().join(".capture/run_session"), "my-run").unwrap();
@@ -254,12 +222,11 @@ mod tests {
         let h = headers(&[("x-claude-code-session-id", header_session)]);
         let route = resolve_capture_route(&h, &body, "x-pvisor-session-id", dir.path());
         assert_eq!(route.storage_session_id, header_session);
-        let md = trajectory_markdown_path(dir.path(), "agent", &route);
-        assert!(md.ends_with(format!("{header_session}.md")));
+        assert_eq!(route.seq_key(), format!("my-run|{header_session}"));
     }
 
     #[test]
-    fn haiku_session_wrapper_without_agent_id_writes_header_session_md() {
+    fn haiku_session_wrapper_without_agent_id_uses_header_session() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".capture")).unwrap();
         std::fs::write(dir.path().join(".capture/run_session"), "my-run").unwrap();
@@ -270,12 +237,11 @@ mod tests {
         let h = headers(&[("x-claude-code-session-id", header_session)]);
         let route = resolve_capture_route(&h, &body, "x-pvisor-session-id", dir.path());
         assert_eq!(route.storage_session_id, header_session);
-        let md = trajectory_markdown_path(dir.path(), "agent", &route);
-        assert!(md.ends_with(format!("{header_session}.md")));
+        assert_eq!(route.seq_key(), format!("my-run|{header_session}"));
     }
 
     #[test]
-    fn parallel_subagents_use_sibling_agent_md_files() {
+    fn parallel_subagents_use_distinct_story_keys() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".capture")).unwrap();
         std::fs::write(dir.path().join(".capture/run_session"), "my-run").unwrap();
@@ -291,10 +257,9 @@ mod tests {
             let route = resolve_capture_route(&h, &body, "x-pvisor-session-id", dir.path());
             assert_eq!(route.subagent_id.as_deref(), Some(agent));
             assert_eq!(route.storage_session_id, format!("agent-{agent}"));
-            let run = trajectory_run_dir(dir.path(), "agent", &route);
+            let run = trajectory_session_dir(dir.path(), "agent", &route);
             assert_eq!(run, dir.path().join("agent/my-run"));
-            let md = trajectory_markdown_path(dir.path(), "agent", &route);
-            assert_eq!(md, run.join(format!("agent-{agent}.md")));
+            assert_eq!(route.seq_key(), format!("my-run|agent-{agent}"));
         }
     }
 
@@ -305,12 +270,11 @@ mod tests {
         let route = resolve_capture_route(&h, &body, "x-pvisor-session-id", Path::new("/tmp"));
         assert!(route.root_session.is_none());
         assert_eq!(route.storage_session_id, "sess-flat");
-        let md = trajectory_markdown_path(Path::new("/tmp"), "agent", &route);
-        assert!(md.ends_with("sess-flat/sess-flat.md"));
+        assert_eq!(route.seq_key(), "sess-flat");
     }
 
     #[test]
-    fn no_header_falls_back_to_run_id_md() {
+    fn no_header_falls_back_to_run_id() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".capture")).unwrap();
         std::fs::write(dir.path().join(".capture/run_session"), "run-only").unwrap();
@@ -319,12 +283,11 @@ mod tests {
             resolve_capture_route(&HeaderMap::new(), &body, "x-pvisor-session-id", dir.path());
         assert_eq!(route.session_id, "run-only");
         assert_eq!(route.storage_session_id, "run-only");
-        let md = trajectory_markdown_path(dir.path(), "agent", &route);
-        assert!(md.ends_with("run-only/run-only.md"));
+        assert_eq!(route.seq_key(), "run-only|run-only");
     }
 
     #[test]
-    fn task_notification_with_agent_id_writes_main_session_md() {
+    fn task_notification_with_agent_id_uses_main_session() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".capture")).unwrap();
         std::fs::write(dir.path().join(".capture/run_session"), "my-run").unwrap();
@@ -339,7 +302,6 @@ mod tests {
         let route = resolve_capture_route(&h, &body, "x-pvisor-session-id", dir.path());
         assert_eq!(route.storage_session_id, header_session);
         assert!(route.subagent_id.is_none());
-        let md = trajectory_markdown_path(dir.path(), "agent", &route);
-        assert!(md.ends_with(format!("{header_session}.md")));
+        assert_eq!(route.seq_key(), format!("my-run|{header_session}"));
     }
 }

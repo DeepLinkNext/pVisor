@@ -65,7 +65,7 @@ impl OverlaySink for EchoSink {
     fn request_context(&self, _: &Request) -> anyhow::Result<OverlayRequestContext<()>> {
         Ok(OverlayRequestContext {
             policy: self.0.read().unwrap().clone(),
-            run_id: Some("bandwidth-run".into()),
+            root_session_id: Some("bandwidth-run".into()),
             execution_id: Some("bandwidth-execution".into()),
             session_id: "bandwidth-session".into(),
             sink: (),

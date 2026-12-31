@@ -1,17 +1,19 @@
-//! Project a resolved launch into the existing RunSpec wire format.
+//! Project a resolved launch into the existing SessionSpec wire format.
 use super::{
     PROJECT_APPLY_SCOPE_KEY, ProjectApplyScope, SessionService,
     paths::{fork_stage_candidate, paths_overlap},
 };
-use crate::runtime::{RunLineage, default_run_home, run::validate_spec, session_execution};
+use crate::runtime::{
+    SessionLineage, admission::validate_spec, default_session_home, session_execution,
+};
 use crate::{
-    FilesystemMode, RunConfig, RunExecutorKind, RunPolicy, RunStdio, VmExecutionInputs,
+    FilesystemMode, SessionConfig, TaskExecutorKind, TaskPolicy, TaskStdio, VmExecutionInputs,
     VmStageStdio, cache::PreparedImage, sandbox,
 };
 use anyhow::{Context, ensure};
 use pvisor_core::{
-    FilesystemAccess, FilesystemCapability, PolicyMode, ProcessInvocation, RunInvocation,
-    RunProfile, RunSpec, StdioMode,
+    ExecutionProfile, FilesystemAccess, FilesystemCapability, Invocation, PolicyMode,
+    ProcessInvocation, SessionSpec, StdioMode,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,7 +40,7 @@ pub struct StageLaunch {
 /// Resolved bindings for a new Session, not a resume or execution-state restore.
 pub struct ConfiguredLaunch<'a> {
     /// Unique, nonempty, path-safe Run identifier.
-    pub run_id: &'a str,
+    pub session_id: &'a str,
     /// Canonical host workspace used for policy resolution and project scope.
     pub workspace: &'a Path,
     /// Canonical Session storage, also supplied to the runtime builder.
@@ -48,7 +50,7 @@ pub struct ConfiguredLaunch<'a> {
     /// Prepared VM image defaults. Keep the separate attachment alive through teardown.
     pub image: Option<&'a PreparedImage>,
     /// Source Session and checkpoint when branching a workspace.
-    pub lineage: Option<&'a RunLineage>,
+    pub lineage: Option<&'a SessionLineage>,
 }
 
 impl SessionService {
@@ -59,10 +61,10 @@ impl SessionService {
     /// create storage, start drivers or reserve resources. Errors leave inputs
     /// untouched. Executor and capability admission still occur in `prepare_managed`.
     pub fn configured_spec(
-        config: &RunConfig,
+        config: &SessionConfig,
         launch: ConfiguredLaunch<'_>,
-    ) -> anyhow::Result<RunSpec> {
-        let run = &config.run;
+    ) -> anyhow::Result<SessionSpec> {
+        let run = &config.task;
         let (program, args) = run
             .command
             .split_first()
@@ -72,7 +74,7 @@ impl SessionService {
             "workspace and Session storage must be absolute"
         );
         ensure!(
-            run.executor == RunExecutorKind::Vm
+            run.executor == TaskExecutorKind::Vm
                 || (launch.stage.is_none() && launch.image.is_none()),
             "guest stage and image inputs require the VM executor"
         );
@@ -81,20 +83,20 @@ impl SessionService {
                 .overlayfs
                 .as_ref()
                 .is_none_or(|fs| fs.mount.is_empty() && fs.access.is_empty()),
-            "resolve filesystem mounts and access rules before building the RunSpec"
+            "resolve filesystem mounts and access rules before building the SessionSpec"
         );
-        let mut spec = RunSpec::process(launch.run_id, &run.agent, program);
+        let mut spec = SessionSpec::process(launch.session_id, &run.agent, program);
         spec.policies = config.policies.clone();
         spec.runtime.timeout_ms = run.timeout_ms;
         spec.runtime.profile = run.profile;
         spec.runtime.resource_limits = run.resource_limits.clone();
-        if run.policy == RunPolicy::Enforce {
+        if run.policy == TaskPolicy::Enforce {
             spec.runtime.policy_mode = PolicyMode::Enforce;
         }
         validate_spec(&spec)?;
         spec.capabilities.filesystem =
             resolve_filesystem_grants(config, launch.workspace, launch.storage)?;
-        let RunInvocation::Process(process) = &mut spec.invocation;
+        let Invocation::Process(process) = &mut spec.invocation;
         process.args = args.to_vec();
         process.stdin = if launch.stage.is_none_or(|stage| stage.interactive) {
             StdioMode::Inherit
@@ -102,8 +104,8 @@ impl SessionService {
             StdioMode::Null
         };
         process.stdout = match run.stdio {
-            RunStdio::Inherit => StdioMode::Inherit,
-            RunStdio::Capture => StdioMode::Capture,
+            TaskStdio::Inherit => StdioMode::Inherit,
+            TaskStdio::Capture => StdioMode::Capture,
         };
         process.stderr = process.stdout;
         process.cwd = match launch.stage {
@@ -120,7 +122,7 @@ impl SessionService {
             "pvisor.filesystem.mode".into(),
             serde_json::to_value(config.filesystem)?,
         );
-        if run.profile == RunProfile::Safe {
+        if run.profile == ExecutionProfile::Safe {
             ensure!(
                 config.filesystem == FilesystemMode::Sandbox,
                 "safe profile requires filesystem confinement"
@@ -134,7 +136,7 @@ impl SessionService {
             spec.metadata
                 .insert("pvisor.lineage".into(), serde_json::to_value(lineage)?);
         }
-        if run.executor == RunExecutorKind::Vm {
+        if run.executor == TaskExecutorKind::Vm {
             project_vm(&mut spec, config, &launch)?;
         }
         Ok(spec)
@@ -143,17 +145,17 @@ impl SessionService {
 
 fn project_environment(
     process: &mut ProcessInvocation,
-    config: &RunConfig,
+    config: &SessionConfig,
     launch: &ConfiguredLaunch<'_>,
 ) -> anyhow::Result<()> {
-    process.inherit_env = config.run.inherit_env && launch.image.is_none();
+    process.inherit_env = config.task.inherit_env && launch.image.is_none();
     if let Some(image) = launch.image {
         process.env.clone_from(&image.env);
     }
     if !process.inherit_env {
         project_safe_baseline_environment(&mut process.env);
     }
-    for key in &config.run.pass_env {
+    for key in &config.task.pass_env {
         ensure!(
             valid_environment_name(key),
             "--pass-env requires a valid environment variable name, got {key:?}"
@@ -170,8 +172,8 @@ fn project_environment(
 }
 
 fn project_vm(
-    spec: &mut RunSpec,
-    config: &RunConfig,
+    spec: &mut SessionSpec,
+    config: &SessionConfig,
     launch: &ConfiguredLaunch<'_>,
 ) -> anyhow::Result<()> {
     spec.metadata.insert(
@@ -185,7 +187,7 @@ fn project_vm(
         .is_some_and(|root| root != Path::new("/"))
     {
         let store =
-            execution_store_location(config, launch.workspace, launch.storage, launch.run_id)?;
+            execution_store_location(config, launch.workspace, launch.storage, launch.session_id)?;
         spec.metadata.insert(
             session_execution::STORE_KEY.into(),
             serde_json::to_value(store)?,
@@ -250,16 +252,16 @@ fn valid_environment_name(name: &str) -> bool {
 }
 
 fn resolve_filesystem_grants(
-    config: &RunConfig,
+    config: &SessionConfig,
     workspace: &Path,
     storage: &Path,
 ) -> anyhow::Result<Vec<FilesystemCapability>> {
     ensure!(
-        config.run.filesystem.is_empty() || config.run.executor == RunExecutorKind::Host,
+        config.task.filesystem.is_empty() || config.task.executor == TaskExecutorKind::Host,
         "filesystem grants currently require the host executor"
     );
     let grants: Vec<_> = config
-        .run
+        .task
         .filesystem
         .iter()
         .map(|grant| {
@@ -315,10 +317,10 @@ fn resolve_filesystem_grants(
 
 // Keep immutable captures outside every guest backing root, including workspace-nested stages.
 fn execution_store_location(
-    config: &RunConfig,
+    config: &SessionConfig,
     workspace: &Path,
     stage: &Path,
-    run_id: &str,
+    session_id: &str,
 ) -> anyhow::Result<PathBuf> {
     let mut roots = vec![workspace.to_owned()];
     if let Some(root) = &config.vm.rootfs {
@@ -331,10 +333,12 @@ fn execution_store_location(
     }
     let mut candidates = vec![
         stage.join("execution-snapshots"),
-        default_run_home().join("execution-snapshots").join(run_id),
+        default_session_home()
+            .join("execution-snapshots")
+            .join(session_id),
         std::env::temp_dir()
             .join("pvisor-execution-snapshots")
-            .join(run_id),
+            .join(session_id),
     ];
     if roots.iter().any(|root| stage.starts_with(root)) {
         // A nested stage cannot host its own backing copies. Prefer the nearest
@@ -345,7 +349,10 @@ fn execution_store_location(
         while let Some(parent) = ancestor {
             if roots.iter().all(|root| !parent.starts_with(root)) {
                 if parent.parent().is_some() {
-                    candidates.insert(0, parent.join("pvisor-execution-snapshots").join(run_id));
+                    candidates.insert(
+                        0,
+                        parent.join("pvisor-execution-snapshots").join(session_id),
+                    );
                 }
                 break;
             }
@@ -359,7 +366,10 @@ fn execution_store_location(
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        candidates.insert(0, parent.join("pvisor-execution-snapshots").join(run_id));
+        candidates.insert(
+            0,
+            parent.join("pvisor-execution-snapshots").join(session_id),
+        );
     }
     for candidate in candidates {
         let candidate = fork_stage_candidate(&candidate)?;

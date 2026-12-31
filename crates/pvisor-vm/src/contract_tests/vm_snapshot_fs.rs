@@ -566,7 +566,7 @@ fn overlay_rebinds_owned_layers_handles_cookies_and_future_hard_link_copy_up() {
     )
     .unwrap();
     assert!(rebound_policy.same_rules(&pvisor_overlay_core::FileAccessPolicy::default()));
-    assert_eq!(rebound_policy.context().unwrap().run_id, "restored-run");
+    assert_eq!(rebound_policy.context().unwrap().session_id, "restored-run");
     assert_eq!(
         rebound_policy.context().unwrap().execution_id,
         "restored-execution"

@@ -9,17 +9,13 @@ use super::match_::{
     find_agent_for_spawn, first_user_message_from_json, merge_spawn_hints, spawn_hint_matches_link,
 };
 use super::types::{
-    AgentEntry, PendingMainSpawn, RunSubagents, SpawnHint, SpawnLink, SpawnLinkBackfill,
-    SubagentRegistry, subagent_trajectory_path,
+    AgentEntry, PendingMainSpawn, SessionSubagents, SpawnHint, SpawnLink, SpawnLinkBackfill,
+    SubagentRegistry,
 };
 use crate::session::storage::CaptureRoute;
 
 impl SubagentRegistry {
-    pub fn tracked_run_count(&self) -> usize {
-        self.runs.len()
-    }
-
-    fn run_mut(&mut self, run_key: &str) -> &mut RunSubagents {
+    fn run_mut(&mut self, run_key: &str) -> &mut SessionSubagents {
         self.runs.entry(run_key.to_string()).or_default()
     }
 
@@ -59,25 +55,11 @@ impl SubagentRegistry {
             })
             .or_insert_with(|| AgentEntry {
                 agent_id: id.to_string(),
-                storage_leaf: route.storage_session_id.clone(),
                 first_call_id: Some(call_id.to_string()),
                 first_prompt: prompt,
                 doc_target,
             });
         Ok(())
-    }
-
-    pub fn trajectory_paths(&self, run_key: &str, ids: &[String]) -> Vec<String> {
-        let Some(run) = self.runs.get(run_key) else {
-            return Vec::new();
-        };
-        ids.iter()
-            .filter_map(|id| {
-                run.agents
-                    .get(id)
-                    .map(|e| subagent_trajectory_path(&e.storage_leaf))
-            })
-            .collect()
     }
 
     /// Match ```tool:Agent``` spawn hints to subagents already registered in this run.
@@ -97,7 +79,6 @@ impl SubagentRegistry {
                 description: hint.description.clone(),
                 doc_target: hint.doc_target.clone(),
                 subagent_id: agent.agent_id.clone(),
-                subagent_trajectory: subagent_trajectory_path(&agent.storage_leaf),
             });
         }
         links
@@ -180,7 +161,6 @@ impl SubagentRegistry {
                         description: hint.description.clone(),
                         doc_target: hint.doc_target.clone(),
                         subagent_id: agent.agent_id.clone(),
-                        subagent_trajectory: subagent_trajectory_path(&agent.storage_leaf),
                     };
                     used.insert(agent.agent_id.clone());
                     pending.links.push(link.clone());

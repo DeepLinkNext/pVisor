@@ -65,11 +65,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-rust-core
-      - name: Test Journal without workspace feature unification
-        run: mise run test -- pvisor-journal
+      - name: Test Core persistence and trace framing without feature unification
+        run: mise run test -- pvisor-core
       - run: mise run test-doc
       - run: >-
-          mise run test-rust -- pvisor-journal pvisor-guest pvisor-containers pvisor-core
+          mise run test-rust -- pvisor-guest pvisor-containers pvisor-core
           pvisor-overlay-core pvisor-overlayfs pvisor-overlaynet pvisor-replay
 
   rust-gateway:

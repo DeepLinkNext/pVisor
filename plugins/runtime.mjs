@@ -14,52 +14,40 @@ async function executable(binary) {
   return binary;
 }
 
-/** Probe required CLI capabilities; package and runtime versions are independent. */
-export async function checkRuntimeContract(binary, { reviewedApply = false } = {}) {
-  return (await probeRuntime(binary, reviewedApply)).binary;
-}
-
-async function probeRuntime(binary, reviewedApply, imageWorkspace) {
-  const run = promisify(execFile);
-  let jsonDiff = false;
-  let approvedSelection = false;
+async function probeRuntime(binary, { imageWorkspace, workspaceFrom, selecting, terminal }) {
   try {
-    for (const [command, flags] of [
-      imageWorkspace ? ["run", ["--workspace-stage", "--network", "--timeout"]] : ["spawn", ["--safe", "--no-agent-defaults", "--stage", "--timeout", "--overlaynet-deny-all"]],
-      ["apply", ["--path", "--dry-run", "--json", ...(reviewedApply ? ["--reviewed"] : [])]],
-    ]) {
-      const { stdout } = await run(binary, [command, "--help"], { timeout: 10_000, maxBuffer: 256 * 1024 });
-      const advertised = new Set(stdout.split(/\s+/));
-      if (command === "apply") {
-        jsonDiff = advertised.has("--json-diff");
-        approvedSelection = advertised.has("--approved");
-      }
-      for (const flag of flags) {
-        if (!advertised.has(flag)) {
-          throw new Error(`${command} lacks ${flag}`);
+    const { stdout } = await promisify(execFile)(binary, ["--session-contract"], {
+      timeout: 10_000, maxBuffer: 256 * 1024,
+    });
+    const contract = JSON.parse(stdout);
+    const flags = (value) => Array.isArray(value) && value.every((flag) => typeof flag === "string");
+    if (contract?.operation !== "session_contract" || contract.schema_version !== 1 ||
+        !["task", "run", "apply", "status"].every((key) => flags(contract[key])) ||
+        (contract.exec !== undefined && !flags(contract.exec))) {
+      throw new Error("Invalid native Session contract");
+    }
+    const requireFlags = (command, ...required) => {
+      for (const flag of required) {
+        if (!contract[command]?.includes(flag)) {
+          throw new Error(`CAPABILITY_UNSUPPORTED: ${command} lacks ${flag}`);
         }
       }
-    }
+    };
+    if (imageWorkspace) requireFlags("run", "--workspace-stage", "--network", "--timeout");
+    else requireFlags("task", "--safe", "--no-agent-defaults", "--stage", "--timeout", "--overlaynet-deny-all", "--executor", "--stdio");
+    requireFlags("status", "--json", "--lifecycle");
+    requireFlags("apply", "--path", "--dry-run", "--json");
+    if (selecting) requireFlags("apply", "--json-diff", "--approved");
+    if (workspaceFrom) requireFlags("run", "--workspace-from");
+    if (terminal) requireFlags("exec", "--session");
+    return binary;
   } catch (error) {
     throw new Error(`Incompatible pVisor at ${binary}: ${error.message}. ${installation} No downgraded execution is allowed.`);
   }
-  return { binary, jsonDiff, approvedSelection };
-}
-
-/** Optional read-only capability; a failed probe is not permission to guess. */
-export async function supportsLifecycleStatus(binary) {
-  const { stdout } = await promisify(execFile)(binary, ["status", "--help"], {
-    timeout: 10_000, maxBuffer: 256 * 1024,
-  });
-  return /--lifecycle(?:\s|$)/.test(stdout);
 }
 
 /** Use an operator override or the host PATH; never install or download a runtime. */
-export async function resolveRuntime(override, options) {
-  return (await resolveRuntimeInfo(override, options)).binary;
-}
-
-export async function resolveRuntimeInfo(override, { searchPath = process.env.PATH || "", reviewedApply = false, imageWorkspace = false } = {}) {
+export async function resolveRuntime(override, { searchPath = process.env.PATH || "", ...options } = {}) {
   let binary;
   if (override !== undefined) {
     if (typeof override !== "string" || !path.isAbsolute(override) || override.includes("\0")) {
@@ -84,5 +72,5 @@ export async function resolveRuntimeInfo(override, { searchPath = process.env.PA
     if (!binary) throw new Error(`pVisor was not found on the Agent host PATH. ${installation}`);
   }
   // Revalidate separately upgraded runtimes; never fall back from incompatibility.
-  return probeRuntime(binary, reviewedApply, imageWorkspace);
+  return probeRuntime(binary, options);
 }

@@ -3,6 +3,5 @@
 pub mod chain;
 pub mod client;
 pub mod index;
-pub(crate) mod markdown_path;
-pub mod snapshots;
+pub(crate) mod path;
 pub mod storage;

@@ -12,7 +12,7 @@ use crate::env::{
 };
 use anyhow::{Context, ensure};
 use fs2::FileExt;
-use pvisor_journal::api::{DurableFiles, Persistence};
+use pvisor_core::persistence::Persistence;
 use pvisor_overlay_core::{
     backend::{BackendAttachment, FileAttr, FileType, ReadOnlyBackend},
     sys,

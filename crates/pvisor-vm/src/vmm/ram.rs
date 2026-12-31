@@ -575,6 +575,22 @@ mod tests {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn punch_file_range(file: &File, offset: u64, length: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let hole = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: offset as i64,
+        fp_length: length as i64,
+    };
+    // SAFETY: the file and range descriptor live through this synchronous call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Experimental HVF block. The retained mapping keeps its host address alive.
 /// Mapping mutations require the owning VM's quiescent epoch or a serialized
 /// fault for an already inaccessible block. Never use after the VM has stopped.
@@ -744,20 +760,8 @@ impl RamBlock {
     /// The original mapping must have been replaced, and this file range must never be mapped again
     /// or used by a snapshot/offload reader. Restores must use private anonymous RAM.
     pub unsafe fn reclaim_file(&self) -> Result<(), String> {
-        use std::os::fd::AsRawFd;
-        let hole = libc::fpunchhole_t {
-            fp_flags: 0,
-            reserved: 0,
-            fp_offset: self.offset as i64,
-            fp_length: self.bytes as i64,
-        };
-        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) } != 0 {
-            return Err(format!(
-                "cold RAM punch: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(())
+        punch_file_range(&self.file, self.offset, self.bytes as u64)
+            .map_err(|error| format!("cold RAM punch: {error}"))
     }
     /// # Safety
     /// Block must be inaccessible to CPUs and devices, with same-block restores

@@ -51,9 +51,9 @@ Agent 看到的文件树可能和项目目录不同。写到这棵文件树之�
 
 ## capture 输出缺失
 
-有执行记录，不代表录下了模型请求。先确认任务已经结束、Run Bundle 可以读取，再检查是否开启了流量捕获，以及 `--record-destination` 指向哪个目录。
+有执行记录，不代表录下了模型请求。先核对 Run Bundle，再确认已启用 Gateway 捕获，查看 Run 目录下的 `.capture/events.trace.jsonl`。
 
-目标目录为空时，按[模型流量捕获步骤](capture.md)检查代理或 base URL 配置，再启动新任务。Run Bundle 用于核对执行结果；启用 capture 后，模型请求和响应记录在 Gateway Journal 中，查找时使用捕获目录。
+缺少模型调用时，按[模型流量捕获步骤](capture.md)检查代理或 base URL 配置，再启动新任务。
 
 ## 提交 issue 前
 

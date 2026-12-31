@@ -1,33 +1,33 @@
 //! Capture coordinator: one bounded scheduling owner per story.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 
-use super::actors::{RunActor, StoryActor, StoryActorDeps};
+use super::actors::{SessionActor, StoryActor, StoryActorDeps};
 use super::apply_queue::ApplyDispatcher;
-use super::egress::persist_story_snapshots;
 use super::prepare::CapturePreparer;
 use super::story::{Story, StoryContext};
 use super::wire::{LocalStoryCommand, StoryReply, StoryScope, run_main_route};
 use super::{CallContext, Event};
 use crate::dead_letter;
 use crate::session::index::SessionIndexHandle;
-use crate::sink::CaptureEventObserver;
+use crate::sink::{CaptureEventObserver, CaptureOutput};
 use crate::subagent_link::spawn_link_backfill_record;
-use pvisor_journal::api::{Journal, JournalStore};
+use pvisor_core::trace::TraceFile;
 
 pub(crate) struct CaptureRuntimeInner {
     preparer: CapturePreparer,
-    // Enrichment is synchronous. Never hold this lock over a Journal wait or
+    // Enrichment is synchronous. Never hold this lock over a trace write or
     // a cross-story dispatch; the registry cannot become a scheduling cycle.
-    run: Mutex<RunActor>,
+    run: Mutex<SessionActor>,
     shutdown: tokio::sync::Mutex<()>,
     pub(crate) story_deps: StoryActorDeps,
 }
 
-/// Each story owner performs preparation, Journal commit and projection I/O in
+/// Each story owner performs preparation, recording and index updates in
 /// FIFO order. Direct apply, async capture and read/barrier commands share it.
 #[derive(Clone)]
 pub struct CaptureRuntime {
@@ -36,32 +36,35 @@ pub struct CaptureRuntime {
 }
 
 impl CaptureRuntime {
-    /// Start capture using the sink's Journal, or open one in storage.
+    /// Start live capture, share a recording or open the standalone trace.
     /// Writer startup failure returns an error before rebuilding projections.
-    /// Initialization failure can leave newly created Journal storage on disk.
+    /// Initialization failure can leave newly created files on disk.
     pub async fn new(
         sink: Arc<dyn CaptureEventObserver>,
         index: SessionIndexHandle,
         storage: Arc<PathBuf>,
     ) -> Result<Self> {
-        let journal = match sink.journal() {
-            Some(journal) => journal,
-            None => Journal::open(&storage.join(".capture").join("events.trace.jsonl"))?,
+        let recording = match sink.output() {
+            CaptureOutput::Shared(file) => Some(file),
+            CaptureOutput::Live => None,
+            CaptureOutput::Local => Some(TraceFile::open(
+                &storage.join(".capture/events.trace.jsonl"),
+            )?),
         };
         let inner = Arc::new(CaptureRuntimeInner {
             preparer: CapturePreparer {
                 storage: Arc::clone(&storage),
             },
-            run: Mutex::new(RunActor::new()),
+            run: Mutex::new(SessionActor::new()),
             shutdown: tokio::sync::Mutex::new(()),
-            story_deps: StoryActorDeps::new(sink, storage, journal, index),
+            story_deps: StoryActorDeps::new(sink, storage, recording, index),
         });
         let apply_dispatcher = ApplyDispatcher::new(Arc::clone(&inner))?;
         let runtime = Self {
             inner,
             apply_dispatcher,
         };
-        runtime.rebuild_projections().await?;
+        runtime.restore_capture_state().await?;
         Ok(runtime)
     }
 
@@ -70,33 +73,41 @@ impl CaptureRuntime {
         &self.apply_dispatcher
     }
 
-    /// Replay immutable committed facts; never re-run HTTP or prepare commands.
-    async fn rebuild_projections(&self) -> Result<()> {
-        let journal = self.inner.story_deps.journal.clone();
-        let records = tokio::task::spawn_blocking(move || journal.records()).await??;
-        self.inner.story_deps.index.rebuild_from_events(&records)?;
-        for record in records {
-            if !crate::record::is_capture_event(&record.event) {
-                continue;
-            }
-            let payload = crate::record::capture_observation(&record.event)?;
-            let scope = StoryScope {
-                context: payload.story,
-            };
-            let rec =
-                crate::record::CaptureRecord::from_event(&record.event, record.position.offset)?;
-            let story_id = scope.context.story_id.as_str().to_string();
-            story_reply_ack(
-                self.apply_dispatcher
-                    .command(&story_id, LocalStoryCommand::Restore { scope, record: rec })
-                    .await?,
-            )?;
-        }
-        Ok(())
+    /// Restore only index and correlation state, not conversation bodies.
+    async fn restore_capture_state(&self) -> Result<()> {
+        let Some(file) = self.inner.story_deps.recording.clone() else {
+            return Ok(());
+        };
+        let deps = self.inner.story_deps.clone();
+        let stories = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut stories = HashMap::<String, HashSet<String>>::new();
+            deps.index.clear_for_rebuild()?;
+            file.visit(|record| {
+                let event = record.event;
+                if !crate::record::is_capture_event(&event) {
+                    return Ok(());
+                }
+                let data = crate::record::capture_observation(&event)?;
+                let key = data.story.story_id.as_str();
+                if stories.len() >= super::apply_queue::MAX_RETAINED_STORIES
+                    && !stories.contains_key(key)
+                {
+                    anyhow::bail!("capture retained story budget exhausted");
+                }
+                deps.index
+                    .observe_content(&event, &data.story, &data.content)?;
+                deps.remember_request(&event, data.correlation.call_id.as_deref())?;
+                stories.entry(key.to_owned()).or_default().insert(event.id);
+                Ok(())
+            })?;
+            Ok(stories)
+        })
+        .await??;
+        self.apply_dispatcher.restore_workers(stories)
     }
 
     /// Non-blocking, bounded admission. Queue acceptance is not durable
-    /// acceptance: only Journal receipts prove persistence. Rejection records
+    /// acceptance. Rejection records
     /// a capture gap, with best-effort bounded dead-letter reporting.
     pub fn spawn_apply(&self, ctx: impl Into<Arc<CallContext>>, event: Event) {
         self.apply_dispatcher.enqueue(ctx.into(), event);
@@ -130,14 +141,10 @@ impl CaptureRuntime {
         // wait. Dropping a JoinHandle detaches rather than aborts this drain.
         tokio::spawn(async move {
             let _shutdown = self.inner.shutdown.lock().await;
-            let (drained, snapshots) = self.apply_dispatcher.shutdown().await;
-            // A capture gap must not abandon another story's accepted tail or
-            // prevent final projection/index persistence.
-            let persisted =
-                persist_story_snapshots(self.inner.story_deps.storage.as_path(), &snapshots);
+            let drained = self.apply_dispatcher.shutdown().await;
+            // Publish the index even when another story reported a gap.
             let indexed = self.inner.story_deps.index.flush_if_dirty();
             drained?;
-            persisted?;
             indexed?;
             Ok(())
         })
@@ -155,7 +162,13 @@ impl CaptureRuntime {
         Ok(())
     }
 
+    /// Reconstruct this story from the recorded trace behind its FIFO barrier.
+    /// Live-only capture does not retain dialogue and cannot supply a snapshot.
     pub async fn story_snapshot(&self, context: &StoryContext) -> Result<Story> {
+        anyhow::ensure!(
+            self.inner.story_deps.recording.is_some(),
+            "story snapshot requires recorded capture"
+        );
         let reply = self
             .apply_dispatcher
             .command(
@@ -168,7 +181,7 @@ impl CaptureRuntime {
             )
             .await?;
         match reply {
-            StoryReply::Snapshot { story } | StoryReply::LocalSnapshot { story, .. } => Ok(story),
+            StoryReply::Snapshot { story } => Ok(story),
             StoryReply::Ack => Err(anyhow::anyhow!("unexpected ack for snapshot")),
         }
     }
@@ -182,7 +195,7 @@ impl CaptureRuntimeInner {
         ctx: &CallContext,
         event: Event,
     ) -> Result<()> {
-        let mut prepared = match self.preparer.prepare(&self.run, ctx, event.clone()).await {
+        let prepared = match self.preparer.prepare(&self.run, ctx, event.clone()) {
             Ok(p) => p,
             Err(e) => {
                 record_dead_letter(self.story_deps.storage.as_path(), ctx, &event, &e, None);
@@ -192,7 +205,7 @@ impl CaptureRuntimeInner {
 
         let mut backfill_error = None;
         if !prepared.backfills.is_empty() {
-            let main = run_main_route(&self.run, prepared.ctx.route())?;
+            let main = run_main_route(&self.run, ctx.route())?;
             let scope = StoryScope {
                 context: StoryContext::from_route(main, ctx.agent_id()),
             };
@@ -231,25 +244,14 @@ impl CaptureRuntimeInner {
             }
         }
 
-        if let Some(cmd) = prepared.take_story_command() {
-            let result = story.handle(cmd.clone()).await.and_then(story_reply_ack);
-            if let Err(e) = result {
-                // Serialize only on the diagnostic boundary, not for dispatch.
-                let record_json = match cmd {
-                    LocalStoryCommand::PersistRecord { record, .. } => {
-                        serde_json::to_string(&record).ok()
-                    }
-                    _ => None,
-                };
-                record_dead_letter(
-                    self.story_deps.storage.as_path(),
-                    ctx,
-                    &event,
-                    &e,
-                    record_json,
-                );
-                return Err(e);
-            }
+        let cmd = prepared.story_cmd;
+        if let Err(e) = story.handle(cmd.clone()).await.and_then(story_reply_ack) {
+            let record = match cmd {
+                LocalStoryCommand::PersistRecord { record, .. } => Some(*record),
+                _ => None,
+            };
+            record_dead_letter(self.story_deps.storage.as_path(), ctx, &event, &e, record);
+            return Err(e);
         }
         match backfill_error {
             Some(error) => Err(error.context("capture backfill has no receipt")),
@@ -263,9 +265,7 @@ pub type CaptureEngine = CaptureRuntime;
 pub(crate) fn story_reply_ack(reply: StoryReply) -> Result<()> {
     match reply {
         StoryReply::Ack => Ok(()),
-        StoryReply::Snapshot { .. } | StoryReply::LocalSnapshot { .. } => {
-            Err(anyhow::anyhow!("unexpected snapshot reply"))
-        }
+        StoryReply::Snapshot { .. } => Err(anyhow::anyhow!("unexpected snapshot reply")),
     }
 }
 
@@ -274,14 +274,15 @@ fn record_dead_letter(
     ctx: &CallContext,
     event: &Event,
     error: &anyhow::Error,
-    prepared_record_json: Option<String>,
+    prepared_record: Option<crate::record::CaptureRecord>,
 ) {
-    if let Err(dl) = dead_letter::append_dead_letter(
+    if let Err(dl) = dead_letter::append_dead_letter_with_story(
         storage,
         ctx,
         event,
         &format!("{error:#}"),
-        prepared_record_json,
+        prepared_record,
+        None,
     ) {
         tracing::error!("dead letter write failed: {dl:#}");
     }
@@ -295,18 +296,8 @@ mod reply_tests {
     #[test]
     fn typed_ack_requires_an_ack_reply() {
         assert!(story_reply_ack(StoryReply::Ack).is_ok());
-        let story = TurnMachine::new(StoryId::new("s")).snapshot();
-        for reply in [
-            StoryReply::Snapshot {
-                story: story.clone(),
-            },
-            StoryReply::LocalSnapshot {
-                storage_session_id: "s".into(),
-                story,
-            },
-        ] {
-            let error = story_reply_ack(reply).unwrap_err();
-            assert_eq!(error.to_string(), "unexpected snapshot reply");
-        }
+        let story = TurnMachine::with_context(StoryId::new("s"), "test", None).snapshot();
+        let error = story_reply_ack(StoryReply::Snapshot { story }).unwrap_err();
+        assert_eq!(error.to_string(), "unexpected snapshot reply");
     }
 }

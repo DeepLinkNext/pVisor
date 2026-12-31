@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "../../../tests/execution_fixture.rs"]
+mod execution_fixture;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -91,20 +93,90 @@ impl Fixture {
 }
 
 fn finish(mut command: Command) -> Output {
-    let mut child = command.spawn().unwrap();
+    use std::io::{Read, Seek};
+    fn read(mut file: std::fs::File) -> Vec<u8> {
+        file.rewind().unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    // Full review JSON and profiling spans can fill a pipe before try_wait succeeds.
+    let stdout = tempfile::tempfile().unwrap();
+    let stderr = tempfile::tempfile().unwrap();
+    let mut child = command
+        .stdout(stdout.try_clone().unwrap())
+        .stderr(stderr.try_clone().unwrap())
+        .spawn()
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if Instant::now() >= deadline {
             child.kill().unwrap();
-            let output = child.wait_with_output().unwrap();
+            child.wait().unwrap();
             panic!(
                 "CLI did not finish: {}",
-                String::from_utf8_lossy(&output.stderr)
+                String::from_utf8_lossy(&read(stderr))
             );
         }
         std::thread::sleep(Duration::from_millis(10));
+    };
+    Output {
+        status,
+        stdout: read(stdout),
+        stderr: read(stderr),
     }
-    child.wait_with_output().unwrap()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn stopped_queries_validate_at_selection_and_under_the_execution_lease() {
+    let f = Fixture::new();
+    let stage = f.runs.join("query-stage");
+    let launch = f.run(&[
+        "spawn",
+        "--filesystem",
+        "host",
+        "--overlaynet",
+        "off",
+        "--no-agent-defaults",
+        "--stage",
+        stage.to_str().unwrap(),
+        "--stdio",
+        "capture",
+        "--",
+        "/bin/true",
+    ]);
+    assert!(launch.status.success(), "{launch:?}");
+    let record = pvisor::ExecutionRecord::read(&stage).unwrap();
+    for (command, selector, extra) in [
+        ("status", stage.as_path(), &["--lifecycle"][..]),
+        ("status", stage.as_path(), &[]),
+        ("review", stage.as_path(), &[]),
+        ("status", Path::new(&record.session_id), &["--lifecycle"]),
+    ] {
+        let mut query = f.command(&f.workspace);
+        query
+            .arg(command)
+            .arg(selector)
+            .arg("--json")
+            .args(extra)
+            .env("PVISOR_STARTUP_PROFILE", "1")
+            .env_remove("PVISOR_DIAGNOSTICS_FD");
+        let output = finish(query);
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let validations = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("pvisor-startup-profile "))
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|span| span["stage"] == "completion.validate_bundle")
+            .count();
+        assert_eq!(validations, 2, "{command} {extra:?}: {stderr}");
+    }
 }
 
 #[test]
@@ -134,15 +206,8 @@ fn check_batch_kill(selectors: &[&str], error: Option<&str>, expected: &[&str]) 
     for id in ["one", "two", "busy"] {
         let stage = fixture.root.path().join(id);
         std::fs::create_dir(&stage).unwrap();
-        let record: pvisor::RunRecord = serde_json::from_value(serde_json::json!({
-            "schema_version": 1, "run_id": id, "session_id": id,
-            "execution_id": format!("{id}-exec"), "agent": "fixture",
-            "pid": 0, "command": ["/bin/true"], "state": "completed",
-            "started_at_unix_ms": 1, "finished_at_unix_ms": 2,
-            "storage": stage, "network": {}, "gateway_listen": null, "overlay": null
-        }))
-        .unwrap();
-        record.write().unwrap();
+        let record = execution_fixture::record(&stage, id, &format!("{id}-exec"), None);
+        execution_fixture::publish(&record, None);
         if id == "busy" {
             busy = Some(pvisor::SessionDirectoryLock::acquire(&record, "test").unwrap());
         }

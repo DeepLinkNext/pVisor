@@ -1,5 +1,7 @@
 # pVisor application frontends
 
+The CLI keeps `run`, `spawn` and the `[run]` configuration table. Rust callers use `SessionConfig.task`. Launch and restore use Session admission. Live commands use Session control v3.
+
 Start with [`pvisor run IMAGE`](../../docs/src/en/start/container-quickstart.md)
 for an OCI container in its own VM. The [Docker-style CLI](#docker-command-profile-experimental)
 manages that VM by container name. Linux `:stage` binds add reviewable edits;
@@ -7,6 +9,15 @@ manages that VM by container name. Linux `:stage` binds add reviewable edits;
 evaluation workers, see the [integration matrix](../../docs/src/en/guides/infrastructure/integration.md).
 
 ## Frontend implementation
+
+On Unix, top-level `run --config FILE`, `run --spec FILE --result-file FILE`
+and `run --session [TASK OPTIONS]` select the existing Session task grammar.
+Put the selector first. `spawn` remains compatible. Plain Host tasks write
+directly unless staging is requested. After an image or target these flags
+are workload arguments, not a switch to Host execution.
+`pvisor --session-contract` prints the schema-1 Unix task, run, apply, status
+and exec option sets for adapters without probing host resources. This is CLI
+syntax support only; use `doctor --json` for actual host prerequisites.
 
 On Unix, `pvisor agent` requires an explicit provider. `pvisor agent codex`
 starts the native CLI in a Linux image. Bare `pvisor codex` opens the same session UI. The first launch builds a versioned
@@ -38,6 +49,9 @@ crate-root `api.rs` and `lib.rs`. Negative fixtures verify that nested files
 with those names and newly added adapters cannot add public inherent methods.
 
 Private Docker and sandbox dispatchers borrow the same unmodified OS argument vector before CLI parsing.
+The daemon consumes the checked Core supervisor response directly. Its registry
+owns sandbox intent, TTL and reservations, not another VM lifecycle; only
+reconciliation can establish that an instance is missing.
 Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
@@ -45,13 +59,9 @@ the guest supervisor.
 Network data-plane callers use `pvisor_overlaynet::api` and its declared traits;
 policy records remain owned by `pvisor_core::network`.
 
-`pvisor-cli` owns two executables: `pvisor` and
-`pvisor-replay`, with their argument parsing, terminal adapters, rendering and
-companion lookup.
-
-The replay frontend imports only `pvisor_replay::api` and its declared traits;
-one `ReplayRequest` trait owns JSON loading and execution. Error classification
-uses `ReplayErrorKind`; message and locations are read from the error record.
+`pvisor-cli` builds only `pvisor`. On Unix it discovers the separately built
+[`pvisor-replay`](../replay/README.md) beside the installed executable and
+forwards arguments without linking the replay engine or parsing its options.
 
 ## Check local prerequisites
 
@@ -127,10 +137,9 @@ the updated native binary, not just an updated JavaScript plugin.
 Embed [`pvisor`](../../crates/pvisor/README.md) for `PVisor`, Session/Execution execution and
 `session_service::SessionService`. This application library exposes only `api`:
 the stateless `Application` and its `CommandLine` process-entry trait. Call
-`Application::run` or `Application::replay` once before creating threads or an
-async runtime. These entries consume process arguments/environment, own terminal
-and signal setup, and may replace or exit the process. They are not reentrant
-embedding APIs. Windows replay returns an explicit unsupported error. Public
+`Application::run` once before creating threads or an async runtime. This entry
+consumes process arguments/environment, owns terminal and signal setup, and may
+replace or exit the process. It is not a reentrant embedding API. Public
 declarations are platform- and feature-independent; parsers, parameter records,
 companion discovery and terminal adapters remain private. Frontends call explicit
 runtime APIs and retain request-local cancellation, admission fences and terminal
@@ -139,7 +148,7 @@ The CLI observes terminal outcomes with `PVisorBuilder::on_executor_output`
 before teardown, without wrapping the selected executor. Session
 state is read through immutable accessors, and native checkpoint deletion delegates
 to the runtime service with the same request-local admission hooks. VM launch options are assembled through
-`VmExecutionInputs`; RunSpec's existing wire encoding remains compatible, while
+`SessionSpec.vm_inputs` (`VmExecutionInputs`), and
 runtime admission validates the typed inputs before starting any drivers. Each running Session owns its recorded private control socket; stopped Session operations
 run directly in the caller. Stopped `status` and `review` retain exclusive Session
 locking and owner validation without rewriting the diagnostic lock owner or syncing
@@ -195,8 +204,8 @@ under HOME or an XDG state root on Linux `--safe`. `--pass-env` alone does not
 mount an external directory. If a tool needs libraries outside the projected
 roots, grant the required path explicitly with `--safe --mount PATH:read`.
 
-Recording callers import `Journal` and `JournalStore` from `pvisor_journal::api`;
-durable stage preparation uses its `Persistence` and `DurableFiles` contracts.
+The Unix CLI uses `env_logger` when `RUST_LOG` is set. Use
+`RUST_LOG=pvisor::execution=info` for brief startup and terminal diagnostics.
 
 ## Agent presets, Gateway and replay
 
@@ -217,8 +226,8 @@ or a running daemon. These features serve different purposes:
 - **Gateway** optionally captures model traffic in builds with `gateway`.
   `--gateway-mode capture` with configured routes suppresses direct Agent
   grants. A route selects an upstream, not a general workload allowlist.
-  Run and Gateway events share a journal; `--record-destination` selects a
-  local trace destination.
+  Capture writes `.capture/events.trace.jsonl` in the Run directory. Ordinary
+  tasks and network-only proxies do not create an execution trace.
 - **Evidence** describes what happened. `status` and `review` summarize execution
   and staged changes. The Run Bundle and completion receipt support completion
   checks; a trace is not a substitute for them or approval to apply files.
@@ -303,7 +312,7 @@ release fails after discard, check `ps -a --no-trunc` before retrying plain `rm`
 Image containers, multiple names, force and volume removal are not supported by `-i`.
 
 `spawn` is planned for retirement, with no removal date set. Keep it available
-for experiments, replay and plugin capability probes. The notice appears in
+for experiments and replay. The notice appears in
 help only, not in workload output. Prefer `run` for new workloads; see the
 [migration table](../../docs/src/en/reference/cli.md#spawn-migration).
 
@@ -321,13 +330,13 @@ This host output is not staged; `drop` cannot remove it. Existing files,
 directories and symlinks are refused before launch. A destination created
 during execution is never replaced; inspect the task before retrying.
 
-`spawn --result-file FILE` publishes the finalized Core `RunResult`
+`spawn --result-file FILE` publishes the finalized Core `ExecutionResult`
 as plain JSON, including failed workloads and nonzero exit codes. Relative paths
 use the launch directory; missing parent directories are created, and the result
 file is owner-only (`0600`). Publication follows Execution completion and preserves
 the workload's exit code on success. A write failure returns a CLI error while
 retaining the completed Run Bundle and completion receipt; it does not rerun the
-workload or undo its side effects. Failures before a RunResult exists do not
+workload or undo its side effects. Failures before a ExecutionResult exists do not
 produce a result file.
 
 The result destination must resolve outside this Session's storage directory,
@@ -342,9 +351,9 @@ concurrent path rebinding.
 
 Prepared JSON `--spec` requires `--result-file` and accepts only `--stage` and
 `--executor host` alongside it. Set timeouts, resource limits, environment and
-policy in the RunSpec. Other overrides are rejected before opening the spec or
+policy in the SessionSpec. Other overrides are rejected before opening the spec or
 launching an owner. The result uses the same outside-Session-storage rule and
-retains the `DelegatedRunOutput` envelope containing `result` and `agentctl`.
+uses the `DelegatedSessionOutput` envelope with one `result` field.
 Without `--stage`, the CLI creates a private temporary directory (0700) and
 checks its Run ID marker before removal. An explicit stage is never temporary.
 
@@ -402,8 +411,8 @@ Status JSON uses `schema_version: 3`: `run` is a display summary, with an explic
 `workspace_checkpoint_count` and `apply_batch_count`; `execution` contains counts
 rather than capture/resume/fork receipt maps. Observations contain aggregate
 counters, their live/durable source and at most five bounded denied samples.
-Full Run records and per-path tables are not returned. Live owners also provide
-`execution_progress` (applied position, queued/in-flight counts and uncertainty).
+Full execution records and per-path tables are not returned. Live owners also provide
+`execution_progress` (queued/in-flight counts and uncertainty).
 `apply_batch_count` includes pending attempts; `apply_summary` distinguishes
 committed and pending records. `review SOURCE --history [--json]` lists
 batch IDs, phases and paths without recovering or retrying writes. A missing
@@ -463,7 +472,7 @@ Once the executor returns a terminal outcome, the owner allows the existing boun
 45-second finalization grace for filesystem capture and completion receipts, even
 before public terminal status is published. Missing receipts remain unknown.
 Other commands never start a worker. Live commands execute
-inside the starting owner binary through `pvisor-instance-control-3`; compatible
+inside the starting owner binary through `pvisor-instance-control-4`; compatible
 caller binaries need not have matching digests. Stopped operations take the Session
 root's `session.lock`. Apply/drop refuse an owner still holding stage. See the runtime
 README for socket validation, lost-response ambiguity and platform limitations.
@@ -578,7 +587,7 @@ credentials and implicit loader paths retain the VM's existing environment scrub
 explicit `-e` values have Docker precedence. Unset entries remain absent, including
 HOME, PATH and TMPDIR.
 
-`pvisor stage` is retired. Old invocations fail with migration guidance.
+To migrate from `pvisor stage`, use `pvisor run @root`.
 Move launch options before `@root`, replace `--stage PATH` with `-v PATH:/:stage`,
 and put the command directly after `@root` without a separating `--`.
 Use `--network bridge` explicitly to retain the old network default. `--name`
@@ -643,7 +652,7 @@ completion evidence.
 
 New rootstage Sessions capture `ProjectApplyScope` version 1: a canonical project
 root other than `/`, with its device/inode identity. The scope is bound into the
-RunRecord and Run Bundle by the completion receipt and revalidated before
+ExecutionRecord and Run Bundle by the completion receipt and revalidated before
 writeback. A changed directory identity or missing/mismatched binding blocks
 apply. Older rootstages without that launch contract cannot gain project
 authority from the current directory; recreate the stage for project apply.
@@ -763,7 +772,8 @@ stage selection. `rm` releases the name after confirmed exit and resolution of
 pending changes, preserving the stage and evidence by Session ID. `rm -f`
 cannot bypass review. Neither foreground profile supports `start` or `restart`.
 
-Unknown command names fail closed. A bare `--` requires a command. Native tasks use
+An unknown top-level command exits with code 2 without launching a host program.
+A bare `--` requires a command. Native tasks use
 explicit `spawn` or the legacy `pvisor SESSION_OPTIONS -- COMMAND` form
 with at least one task option; options-only file-backed `--config` /
 `--spec` invocations remain supported. Leading options are parsed using spawn's
@@ -1000,6 +1010,8 @@ Session resources. Unsupported commands fail closed. An alias does not redirect
 SDK sockets or executable lookup in subprocesses, and no Docker Engine API is supplied.
 
 Persistent container and task records use Session schema 4 `session.json`.
+Task storage requires schema 3 `run.json` with completion protocol 2 and
+schema 6 `run-bundle.json`. The CLI does not migrate older storage.
 
 ```bash
 pvisor run -d --name worker --label purpose=test --restart on-failure:3 \
@@ -1443,6 +1455,8 @@ A bare selector matching both fails, as does an exact native task ID matching
 a different container by name, full ID or prefix. Use the task's stage path
 or an unambiguous container selector. `last` is reserved for workspace lookup;
 if a legacy container has that name, pass the stage path or container ID.
+An explicit stage keeps its own Session even if it indexes newer Sessions.
+For duplicate IDs, select the intended stage by its path.
 Corrupt records/indexes, duplicate Session IDs and discovery errors refuse fallback;
 explicit `--mount` bypasses path and Session lookup and selects an image
 container's staged bind by its exact guest target.
@@ -1600,7 +1614,7 @@ JSON `--spec`, host/container execution, staged compose layers, additional share
 custom guest workspace positions, workspace checkpoint fork, and native execution
 restore. The default live
 workspace path is preserved inside the guest. Stores must be disjoint from that
-live target, stage, root share, mutable VM backing, recording output and any
+live target, stage, root share, mutable VM backing and any
 guest-visible sources, including canonical symlink aliases. Existing stage or
 Run metadata is not permission to reopen or overwrite a previous Session.
 
@@ -1625,6 +1639,9 @@ semantics. These interface changes do not establish a performance result.
   status, inspection, review, apply and export.
   - `spawn.rs` starts a fresh configured Session or a workspace fork. Only the
     fork carries a parent isolation requirement and checkpoint lineage.
+    `SessionService` owns checkpoint selection, retention and copying for both
+    `fork --state workspace` and `run --workspace-from`; the CLI supplies
+    command overrides, policy preflight and name reservations.
   - `spec.rs` executes prepared JSON without applying presets or current policy defaults.
   - `layout.rs` resolves workspace, lower layers, storage and result destinations.
   - `execution.rs` connects runtime drivers, Owner notifications and cancellation.
@@ -1643,20 +1660,17 @@ semantics. These interface changes do not establish a performance result.
   cache workers, pressure scheduling and detached memory pools.
 - `src/api.rs`: uniform process-entry contracts; implementations live in
   `src/application.rs`.
-- `src/replay.rs`: replay argument parsing and managed-run frontend;
-  the independent replay engine remains in `pvisor-replay`.
-- `src/bin/`: executable entry points.
+- `src/bin/pvisor.rs`: executable entry point.
 - `tests/`: executable/frontend integration tests, including tests that combine
   runtime APIs with command execution. Runtime-only tests remain in `pvisor`.
 
 Normal startup, prepared JSON specs and restored Sessions share
-`PVisorConfig::from_run_config` for network, Gateway and overlay settings.
+`PVisorConfig::from_session_config` for network, Gateway and overlay settings.
 Only fresh configured launches call `SessionService::configured_spec`.
 The CLI resolves the policy workspace once, reuses its canonical path for the
 workspace overlay, and selects storage from the same ordered lowers. Whole-root
 stages keep the host project separate from the guest root. `LaunchFilesystem`
 transfers image and prepared-base leases into the runtime before startup.
-Fresh and restored executions share `session/trajectory.rs` for Journal selection.
 Prepared specs remain host-only; restored execution retains its existing
 network restrictions. Sharing field assembly
 does not grant additional restore or checkpoint capabilities.
@@ -1664,7 +1678,7 @@ does not grant additional restore or checkpoint capabilities.
 For configurable runs, `session/config.rs` resolves the command, executor and
 Gateway routes before selecting grants from the internal `session/agent.rs`
 adapter. `session/safe/` applies the supplied rules and isolation defaults
-directly to `RunConfig` without matching client names.
+directly to `SessionConfig` without matching client names.
 Explicit environment, filesystem and network options take precedence over the
 preset. File rules append unless `--clear-access` clears earlier rules.
 Validation reads `run.profile` directly. Workspace forks preserve the parent's

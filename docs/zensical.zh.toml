@@ -162,8 +162,8 @@ nav = [
       { "回放设计" = "design/replay.md" },
     ] },
     { "记录、版本与失败语义" = [
-      { "Operation 与 Event" = "design/operations-events.md" },
-      { "Journal 设计" = "design/journal.md" },
+      { "操作与结果" = "design/operations-events.md" },
+      { "捕获与回放文件" = "design/journal.md" },
       { "记录与版本矩阵" = "design/records-and-versions.md" },
       { "失败语义与重试" = "design/failure-semantics.md" },
     ] },

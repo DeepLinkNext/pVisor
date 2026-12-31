@@ -3,19 +3,27 @@ use super::*;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-fn fixture(root: &Path) -> RunRecord {
+fn fixture(root: &Path) -> ExecutionRecord {
+    let record = uncommitted(root);
+    crate::execution_fixture::publish(&record, None);
+    record
+}
+
+fn uncommitted(root: &Path) -> ExecutionRecord {
     for dir in ["target", "upper", "work", "merged"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
-    let record: RunRecord = serde_json::from_value(serde_json::json!({
-        "schema_version":1,"run_id":"session-service","session_id":"session-service","execution_id":"execution-service",
-        "agent":"sh","pid":0,"command":["/bin/sh"],"state":"completed",
-        "started_at_unix_ms":1,"finished_at_unix_ms":2,"storage":root,"network":{},"gateway_listen":null,
-        "overlay":{"id":"session-service","generation":7,"target":root.join("target"),
-            "upper":{"upper_dir":root.join("upper"),"work_dir":root.join("work")},
-            "merged_dir":root.join("merged"),"stage_dir":root,"auto_apply":false,"state":"staged"}
-    })).unwrap();
-    record.write().unwrap();
+    let mut record = crate::execution_fixture::record(
+        root,
+        "session-service",
+        "execution-service",
+        Some(&root.join("target")),
+    );
+    record.workspace = None;
+    record.agent = "sh".into();
+    record.command = vec!["/bin/sh".into()];
+    record.started_at_unix_ms = 1;
+    record.finished_at_unix_ms = Some(2);
     record
 }
 
@@ -38,13 +46,40 @@ pub(super) fn stage_files(root: &std::path::Path, changes: &[(&str, &[u8])]) {
     pvisor_overlay_core::stage::seal(&upper, &journal).unwrap();
 }
 
-fn selection(record: &RunRecord) -> SessionSelection {
+fn selection(record: &ExecutionRecord) -> SessionSelection {
     SessionSelection {
         selector: Some(record.stage_dir()),
         storage: record.storage.clone(),
     }
 }
-fn apply_request(record: &RunRecord) -> ApplyCommandRequest {
+
+#[rstest::rstest]
+fn seed_project_pins_only_a_matching_stopped_vm() -> anyhow::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let child = tempfile::tempdir()?;
+    let root = parent.path().canonicalize()?;
+    let mut source = fixture(&root);
+    stage_files(&root, &[("edit", b"branch")]);
+    let target = root.join("target");
+    assert!(SessionService::seed_project(&root, &target, child.path()).is_err());
+    assert!(!root.join(crate::CHECKPOINTS_DIR).exists());
+    source.executor = Some(pvisor_core::ExecutorIdentity {
+        name: "fixture".into(),
+        kind: pvisor_core::ExecutorKind::VirtualMachine,
+        isolation: pvisor_core::IsolationKind::VirtualMachine,
+    });
+    source.write()?;
+    let lineage = SessionService::seed_project(&root, &target, child.path())?;
+    let cp = crate::checkpoint::resolve_checkpoint(&source, &lineage.checkpoint_id)?;
+    assert_eq!(lineage.parent_session_id, source.session_id);
+    assert_eq!(crate::checkpoint::checkpoint_branch_refs(&cp)?, 1);
+    assert_eq!(std::fs::read(child.path().join("upper/edit"))?, b"branch");
+    assert!(SessionService::seed_project(&root, &target, child.path()).is_err());
+    assert_eq!(crate::checkpoint::checkpoint_branch_refs(&cp)?, 1);
+    Ok(())
+}
+
+fn apply_request(record: &ExecutionRecord) -> ApplyCommandRequest {
     ApplyCommandRequest {
         session: selection(record),
         rootfs: false,
@@ -56,8 +91,8 @@ fn apply_request(record: &RunRecord) -> ApplyCommandRequest {
 }
 fn conflict(error: anyhow::Error) {
     assert_eq!(
-        error.downcast_ref::<AgentCtlHostError>().unwrap().code,
-        AgentCtlHostErrorCode::Conflict
+        error.downcast_ref::<SessionControlError>().unwrap().code,
+        SessionControlErrorCode::Conflict
     );
 }
 
@@ -73,10 +108,10 @@ fn durable_request_ids_share_core_bounds_and_reject_controls() {
         assert_eq!(
             validate_request_id(&id)
                 .unwrap_err()
-                .downcast_ref::<AgentCtlHostError>()
+                .downcast_ref::<SessionControlError>()
                 .unwrap()
                 .code,
-            AgentCtlHostErrorCode::InvalidRequest
+            SessionControlErrorCode::InvalidRequest
         );
     }
 }
@@ -85,8 +120,8 @@ fn durable_request_ids_share_core_bounds_and_reject_controls() {
 fn durable_target_rejects_stale_session_execution_and_generation() {
     let root = tempfile::tempdir().unwrap();
     let record = fixture(root.path());
-    let target = AgentCtlTarget {
-        session_id: record.run_id.clone(),
+    let target = SessionTarget {
+        session_id: record.session_id.clone(),
         execution_id: record.execution_id.clone(),
         generation: Some("7".into()),
     };
@@ -100,6 +135,44 @@ fn durable_target_rejects_stale_session_execution_and_generation() {
         }
         conflict(check_target(&stale, &record).unwrap_err());
     }
+}
+
+#[rstest::rstest]
+#[case::preview(StageAccess::Observe)]
+#[case::mutation(StageAccess::Mutate)]
+fn stopped_stage_checks_identity_under_lease_and_releases_on_failure(
+    #[case] access: StageAccess,
+) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let selected = fixture(root.path());
+    let context = ServiceContext::default();
+    if matches!(access, StageAccess::Observe) {
+        assert!(context.lock_stopped(&selected, access).is_err());
+        assert!(
+            !root
+                .path()
+                .join(crate::runtime::registry::LEASE_FILENAME)
+                .exists()
+        );
+        drop(crate::runtime::StageLease::acquire(root.path())?);
+    }
+    let (_, lease) = context.lock_stopped(&selected, access)?;
+    assert!(crate::runtime::is_live(root.path())?);
+    drop(lease);
+
+    let mut current = selected.clone();
+    current.execution_id = Some("successor".into());
+    std::fs::remove_file(root.path().join("completion.json"))?;
+    current.write()?;
+    conflict(context.lock_stopped(&selected, access).err().unwrap());
+    assert!(!crate::runtime::is_live(root.path())?);
+
+    current.state = crate::ExecutionRecordState::Unknown;
+    current.write()?;
+    let error = context.lock_stopped(&current, access).err().unwrap();
+    assert!(error.to_string().contains("EXECUTION_UNKNOWN"));
+    assert!(!crate::runtime::is_live(root.path())?);
+    Ok(())
 }
 
 #[test]
@@ -167,7 +240,7 @@ fn embedded_status_and_drop_publish_generation_without_cli() {
     )
     .unwrap();
     assert!(matches!(response.outcome, MutationOutcome::Dropped));
-    let current = RunRecord::read(root.path()).unwrap();
+    let current = ExecutionRecord::read(root.path()).unwrap();
     assert_eq!(current.overlay.as_ref().unwrap().generation, 8);
     assert_eq!(
         current.overlay.as_ref().unwrap().state,
@@ -182,7 +255,7 @@ fn embedded_status_and_drop_publish_generation_without_cli() {
     .unwrap();
     assert!(matches!(repeated.outcome, MutationOutcome::AlreadyDropped));
     assert_eq!(
-        RunRecord::read(root.path())
+        ExecutionRecord::read(root.path())
             .unwrap()
             .overlay
             .unwrap()
@@ -227,10 +300,10 @@ fn status_is_bounded_independently_of_history_paths_and_launch_configuration() {
         serde_json::json!({"suspend":true,"ram_storage":"raw","checkpoint":null,"error":"failed"})
     )).collect();
     let session: crate::Session = serde_json::from_value(serde_json::json!({
-        "version":crate::session_execution::SESSION_SCHEMA_VERSION,"run_id":record.run_id,"root":root.path(),
+        "version":crate::session_execution::SESSION_SCHEMA_VERSION,"run_id":record.session_id,"root":root.path(),
         "active_execution":record.execution_id,"owner_epoch":record.execution_id,"kind":"task","state":"terminal",
         "profile":{"active_stage":root.path(),"previous_stage":root.path(),
-        "config":crate::RunConfig::default(),"spec":pvisor_core::RunSpec::process("session-service", "test", "true"),
+        "config":crate::SessionConfig::default(),"spec":pvisor_core::SessionSpec::process("session-service", "test", "true"),
         "head":null,"checkpoints":{},"requests":requests,"resumes":{},"forks":{},"stores":[]}
     })).unwrap();
     session.write().unwrap();
@@ -322,7 +395,7 @@ fn embedded_selective_apply_retains_remaining_effects_and_advances_generation() 
         "first"
     );
     assert!(!root.path().join("target/two").exists());
-    let current = RunRecord::read(root.path()).unwrap();
+    let current = ExecutionRecord::read(root.path()).unwrap();
     assert_eq!(current.overlay.as_ref().unwrap().generation, 8);
     let repeated = SessionService::apply_command(
         &context,
@@ -339,7 +412,7 @@ fn embedded_selective_apply_retains_remaining_effects_and_advances_generation() 
     assert_eq!(repeated.status, "no_changes");
     assert!(repeated.execution.is_none());
     assert_eq!(
-        RunRecord::read(root.path())
+        ExecutionRecord::read(root.path())
             .unwrap()
             .overlay
             .unwrap()
@@ -354,7 +427,7 @@ fn embedded_selective_apply_retains_remaining_effects_and_advances_generation() 
         std::fs::read_to_string(root.path().join("target/two")).unwrap(),
         "second"
     );
-    let current = RunRecord::read(root.path()).unwrap();
+    let current = ExecutionRecord::read(root.path()).unwrap();
     assert_eq!(current.overlay.as_ref().unwrap().generation, 9);
     assert_eq!(
         current.overlay.as_ref().unwrap().state,
@@ -365,9 +438,7 @@ fn embedded_selective_apply_retains_remaining_effects_and_advances_generation() 
 #[test]
 fn uncommitted_review_returns_typed_unknown_and_status_cannot_invent_completion() {
     let root = tempfile::tempdir().unwrap();
-    let mut record = fixture(root.path());
-    record.schema_version = 3;
-    record.completion_protocol = Some(super::super::completion::VERSION);
+    let record = uncommitted(root.path());
     record.write().unwrap();
     std::fs::write(root.path().join("upper/change"), b"retained").unwrap();
     // Exercise mutation directly while raw disk state still says Completed,
@@ -408,7 +479,7 @@ fn uncommitted_review_returns_typed_unknown_and_status_cannot_invent_completion(
     .err()
     .unwrap();
     let unknown = error.downcast_ref::<ReviewUnavailable>().unwrap();
-    assert_eq!(unknown.session_id, record.run_id);
+    assert_eq!(unknown.session_id, record.session_id);
     assert_eq!(unknown.stage, record.stage_dir());
     let status = SessionService::status(
         &ServiceContext::default(),
@@ -417,9 +488,12 @@ fn uncommitted_review_returns_typed_unknown_and_status_cannot_invent_completion(
         },
     )
     .unwrap();
-    assert_eq!(status.record.state, super::super::RunRecordState::Unknown);
+    assert_eq!(
+        status.record.state,
+        super::super::ExecutionRecordState::Unknown
+    );
     assert!(
-        RunRecord::read(root.path())
+        ExecutionRecord::read(root.path())
             .unwrap()
             .require_stopped()
             .is_err()
@@ -434,9 +508,7 @@ fn sealed_storage_without_completion_receipt_refuses_recovery_and_reuse() {
     use std::{fs, os::unix::fs::MetadataExt};
 
     let root = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-    let mut record = fixture(root.path());
-    record.schema_version = 3;
-    record.completion_protocol = Some(super::super::completion::VERSION);
+    let record = uncommitted(root.path());
     record.write().unwrap();
     let overlay = record.overlay.as_ref().unwrap();
     let journal = root.path().join("preimages");
@@ -470,21 +542,16 @@ fn sealed_storage_without_completion_receipt_refuses_recovery_and_reuse() {
     };
     let candidate = overlay.upper.upper_dir.join("change");
     let original_identity = identity(&candidate);
-    let result: pvisor_core::RunResult = serde_json::from_value(serde_json::json!({
-        "run_id":record.run_id,"execution_id":record.execution_id,"state":"completed",
+    let result: pvisor_core::ExecutionResult = serde_json::from_value(serde_json::json!({
+        "run_id":record.session_id,"execution_id":record.execution_id,"state":"completed",
         "started_at_unix_ms":1,"finished_at_unix_ms":2,"exit_code":0
     }))
     .unwrap();
-    let agentctl = serde_json::from_value(serde_json::json!({
-        "run_id":record.run_id,"execution_id":record.execution_id,
-        "directive":crate::AgentDirective::Continue,"clients":[]
-    }))
-    .unwrap();
-    crate::RunBundle::capture(&record, &result, agentctl, false)
+    crate::ExecutionBundle::capture(&record, &result, false)
         .unwrap()
         .write(root.path())
         .unwrap();
-    let bundle = fs::read(crate::RunBundle::path(root.path())).unwrap();
+    let bundle = fs::read(crate::ExecutionBundle::path(root.path())).unwrap();
     let receipt = root.path().join("completion.json");
     fs::create_dir(&receipt).unwrap();
     fs::write(receipt.join("owned-sentinel"), b"obstruction").unwrap();
@@ -496,7 +563,7 @@ fn sealed_storage_without_completion_receipt_refuses_recovery_and_reuse() {
         fs::read(receipt.join("owned-sentinel")).unwrap(),
         b"obstruction"
     );
-    assert!(RunRecord::read(root.path()).is_err());
+    assert!(ExecutionRecord::read(root.path()).is_err());
 
     // Removing only our obstruction is not authority to synthesize a receipt.
     fs::remove_file(receipt.join("owned-sentinel")).unwrap();
@@ -526,8 +593,11 @@ fn sealed_storage_without_completion_receipt_refuses_recovery_and_reuse() {
             },
         )
         .unwrap();
-        assert_eq!(status.record.state, super::super::RunRecordState::Unknown);
-        let current = RunRecord::read(root.path()).unwrap();
+        assert_eq!(
+            status.record.state,
+            super::super::ExecutionRecordState::Unknown
+        );
+        let current = ExecutionRecord::read(root.path()).unwrap();
         assert!(current.require_stopped().is_err());
         let response = SessionService::apply_command(&context, apply_request(&current)).unwrap();
         assert_eq!(response.status, "blocked");
@@ -556,7 +626,7 @@ fn sealed_storage_without_completion_receipt_refuses_recovery_and_reuse() {
             .to_string()
             .contains("EXECUTION_UNKNOWN")
         );
-        assert!(super::super::registry::RunLease::acquire_new(root.path()).is_err());
+        assert!(super::super::registry::StageLease::acquire_new(root.path()).is_err());
         assert!(!root.path().join("checkpoints").exists());
         assert!(!receipt.exists());
         assert_eq!(fs::read(&candidate).unwrap(), b"retained");
@@ -569,7 +639,7 @@ fn sealed_storage_without_completion_receipt_refuses_recovery_and_reuse() {
         assert_eq!(fs::read(journal.join("sealed-v1")).unwrap(), seal);
         assert_eq!(load_preimages(&journal).unwrap(), observations);
         assert_eq!(
-            fs::read(crate::RunBundle::path(root.path())).unwrap(),
+            fs::read(crate::ExecutionBundle::path(root.path())).unwrap(),
             bundle
         );
     }
@@ -577,11 +647,14 @@ fn sealed_storage_without_completion_receipt_refuses_recovery_and_reuse() {
     // This is not automatic receipt recovery or an Execution rerun.
     let (_current, _lease) = record.lock_current().unwrap();
     super::super::completion::Completion::commit(&record, &result).unwrap();
-    let current = RunRecord::read(root.path()).unwrap();
-    assert_eq!(current.state, super::super::RunRecordState::Completed);
+    let current = ExecutionRecord::read(root.path()).unwrap();
+    assert_eq!(current.state, super::super::ExecutionRecordState::Completed);
     current.require_stopped().unwrap();
     assert_eq!(
-        crate::RunBundle::read(root.path()).unwrap().run.state,
+        crate::ExecutionBundle::read(root.path())
+            .unwrap()
+            .execution
+            .state,
         result.state
     );
     assert_eq!(fs::read(&candidate).unwrap(), b"retained");
@@ -594,26 +667,9 @@ fn embedded_review_refreshes_files_without_rewriting_historical_evidence() {
     let root = tempfile::tempdir().unwrap();
     let record = fixture(root.path());
     std::fs::write(root.path().join("upper/new-file"), "new contents").unwrap();
-    let mut historical: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/bundles/v1-minimal.json"
-    )))
-    .unwrap();
-    // This fixture is a legacy Run (schema 1), so its historical Bundle is v4.
-    // Protocol-aware v5 Bundles require a matching completion receipt.
-    historical["schema_version"] = serde_json::json!(4);
-    historical["run"]["run_id"] = serde_json::json!(record.run_id);
-    historical["agentctl"]["run_id"] = serde_json::json!(record.run_id);
-    historical["safety"]["filesystem_changes_staged"] = serde_json::json!(true);
-    historical["executor_observations"] =
-        serde_json::to_value(pvisor_core::ExecutorObservations::default()).unwrap();
-    historical["filesystem"] = serde_json::json!({
-        "state":"staged", "target":root.path().join("target"), "upper":root.path().join("upper"),
-        "changed_files":0, "whiteouts":0, "changes":[], "sample_paths":[]
-    });
-    let bundle: crate::RunBundle = serde_json::from_value(historical).unwrap();
-    bundle.write(root.path()).unwrap();
-    let before = std::fs::read(crate::RunBundle::path(root.path())).unwrap();
+    let bundle = crate::ExecutionBundle::read(root.path()).unwrap();
+    assert_eq!(bundle.filesystem.unwrap().changed_files, 0);
+    let before = std::fs::read(crate::ExecutionBundle::path(root.path())).unwrap();
     let response = SessionService::review(
         &ServiceContext::default(),
         ReviewRequest {
@@ -629,7 +685,7 @@ fn embedded_review_refreshes_files_without_rewriting_historical_evidence() {
     assert_eq!(response.context.workspace_generation, Some(7));
     assert_eq!(response.context.execution_evidence, "historical_bundle");
     assert_eq!(
-        std::fs::read(crate::RunBundle::path(root.path())).unwrap(),
+        std::fs::read(crate::ExecutionBundle::path(root.path())).unwrap(),
         before
     );
 }
@@ -727,7 +783,7 @@ fn workspace_transactions_recheck_selection_under_stage_lease() {
         1
     );
     assert_eq!(
-        RunRecord::read(root.path())
+        ExecutionRecord::read(root.path())
             .unwrap()
             .overlay
             .unwrap()
@@ -737,11 +793,75 @@ fn workspace_transactions_recheck_selection_under_stage_lease() {
 }
 
 #[test]
+fn queries_recheck_changed_evidence_after_selection() {
+    for query in ["status", "lifecycle", "review"] {
+        for change in ["bundle", "scope", "generation"] {
+            let root = tempfile::tempdir().unwrap();
+            let record = fixture(root.path());
+            let first = AtomicBool::new(true);
+            let on_check = |selected: &ExecutionRecord| {
+                if first.swap(false, Ordering::SeqCst) {
+                    assert_eq!(selected.state, crate::ExecutionRecordState::Completed);
+                    let mut changed = selected.clone();
+                    match change {
+                        "bundle" => {
+                            let path = crate::ExecutionBundle::path(root.path());
+                            let mut bytes = std::fs::read(&path)?;
+                            bytes.push(b' ');
+                            std::fs::write(path, bytes)?;
+                        }
+                        "scope" => {
+                            changed.project_apply_scope =
+                                Some(ProjectApplyScope::capture(root.path())?);
+                            changed.write()?;
+                        }
+                        _ => {
+                            changed.overlay.as_mut().unwrap().generation += 1;
+                            changed.write()?;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            let context = ServiceContext {
+                check_record: Some(&on_check),
+                ..Default::default()
+            };
+            let session = selection(&record);
+            let error = match query {
+                "status" => SessionService::status(&context, StatusRequest { session }).err(),
+                "lifecycle" => {
+                    SessionService::lifecycle_status(&context, StatusRequest { session }).err()
+                }
+                _ => SessionService::review(
+                    &context,
+                    ReviewRequest {
+                        session,
+                        checkpoint: None,
+                    },
+                )
+                .err(),
+            }
+            .expect("selection must not authorize changed evidence");
+            match change {
+                "bundle" => assert!(error.to_string().contains("digest mismatch"), "{error:#}"),
+                "scope" => assert!(
+                    error.to_string().contains("project apply scope"),
+                    "{error:#}"
+                ),
+                _ => conflict(error),
+            }
+            assert!(!crate::runtime::is_live(root.path()).unwrap());
+        }
+    }
+}
+
+#[test]
 fn apply_rechecks_a_generation_change_after_resolution() {
     let root = tempfile::tempdir().unwrap();
     let record = fixture(root.path());
     let first = AtomicBool::new(true);
-    let on_check = |selected: &RunRecord| {
+    let on_check = |selected: &ExecutionRecord| {
         if first.swap(false, Ordering::SeqCst) {
             let mut changed = selected.clone();
             changed.overlay.as_mut().unwrap().generation += 1;
@@ -763,7 +883,7 @@ fn apply_rechecks_a_generation_change_after_resolution() {
     );
     assert!(response.execution.is_none());
     assert_eq!(
-        RunRecord::read(root.path())
+        ExecutionRecord::read(root.path())
             .unwrap()
             .overlay
             .unwrap()
@@ -776,8 +896,8 @@ fn apply_rechecks_a_generation_change_after_resolution() {
 fn fencing_and_cancellation_precede_effects() {
     let root = tempfile::tempdir().unwrap();
     let record = fixture(root.path());
-    let target = AgentCtlTarget {
-        session_id: record.run_id.clone(),
+    let target = SessionTarget {
+        session_id: record.session_id.clone(),
         execution_id: record.execution_id.clone(),
         generation: Some("6".into()),
     };
@@ -811,7 +931,7 @@ fn fencing_and_cancellation_precede_effects() {
         .contains("cancelled")
     );
     assert_eq!(
-        RunRecord::read(root.path())
+        ExecutionRecord::read(root.path())
             .unwrap()
             .overlay
             .unwrap()
@@ -831,14 +951,14 @@ async fn capture_rechecks_request_context_after_waiting_for_session_lease() {
         for change in ["cancel", "generation", "authority"] {
             let root = tempfile::tempdir().unwrap();
             let record = fixture(root.path());
-            let mut config = crate::RunConfig::default();
-            config.run.executor = crate::RunExecutorKind::Vm;
+            let mut config = crate::SessionConfig::default();
+            config.task.executor = crate::TaskExecutorKind::Vm;
             config.overlaynet.mode = crate::OverlayNetMode::Off;
             let session: Session = serde_json::from_value(serde_json::json!({
-                "version":SESSION_SCHEMA_VERSION,"run_id":record.run_id,"root":root.path(),
+                "version":SESSION_SCHEMA_VERSION,"run_id":record.session_id,"root":root.path(),
                 "active_execution":record.execution_id,"owner_epoch":record.execution_id,"kind":"task","state":state,
                 "profile":{"active_stage":root.path(),"previous_stage":root.path(),
-                "config":config,"spec":pvisor_core::RunSpec::process("session-service", "sh", "/bin/sh"),
+                "config":config,"spec":pvisor_core::SessionSpec::process("session-service", "sh", "/bin/sh"),
                 "head":null,"checkpoints":{},"requests":{},"resumes":{},"forks":{},"stores":[]}
             })).unwrap();
             session.write().unwrap();
@@ -850,7 +970,7 @@ async fn capture_rechecks_request_context_after_waiting_for_session_lease() {
                 anyhow::ensure!(!cancelled.load(Ordering::SeqCst), "request cancelled");
                 Ok(())
             };
-            let check_record = |_: &RunRecord| {
+            let check_record = |_: &ExecutionRecord| {
                 anyhow::ensure!(authorized.load(Ordering::SeqCst), "authority revoked");
                 Ok(())
             };
@@ -904,28 +1024,30 @@ async fn resume_replay_is_fenced_before_embedded_launcher() {
     use crate::{Session, SessionState};
     let root = tempfile::tempdir().unwrap();
     let record = fixture(root.path());
-    let mut config = crate::RunConfig::default();
-    config.run.executor = crate::RunExecutorKind::Vm;
+    let mut config = crate::SessionConfig::default();
+    config.task.executor = crate::TaskExecutorKind::Vm;
     config.overlaynet.mode = crate::OverlayNetMode::Off;
     let session: Session = serde_json::from_value(serde_json::json!({
-        "version":SESSION_SCHEMA_VERSION,"run_id":record.run_id,"root":root.path(),
+        "version":SESSION_SCHEMA_VERSION,"run_id":record.session_id,"root":root.path(),
         "active_execution":"new-execution","owner_epoch":"new-execution","kind":"task","state":"suspended",
         "profile":{"active_stage":root.path(),"previous_stage":root.path(),
-        "config":config,"spec":pvisor_core::RunSpec::process("session-service", "sh", "/bin/sh"),
+        "config":config,"spec":pvisor_core::SessionSpec::process("session-service", "sh", "/bin/sh"),
         "head":null,"checkpoints":{},"requests":{},
         "resumes":{"replay":{"stage":root.path(),"eager_ram":false}},"forks":{},"stores":[]}
     }))
     .unwrap();
     session.write().unwrap();
     // Callback success alone cannot make a Restoring or unbound Session Finished.
-    assert!(super::lifecycle::confirm_restored_completion(root.path(), &record.run_id).is_err());
+    assert!(
+        super::lifecycle::confirm_restored_completion(root.path(), &record.session_id).is_err()
+    );
     let mut finished = session.clone();
     let mut stored = serde_json::to_value(&finished).unwrap();
     stored["state"] = serde_json::to_value(SessionState::Terminal).unwrap();
     stored["active_execution"] = serde_json::json!(record.execution_id.clone().unwrap());
     finished = serde_json::from_value(stored).unwrap();
     finished.write().unwrap();
-    super::lifecycle::confirm_restored_completion(root.path(), &record.run_id).unwrap();
+    super::lifecycle::confirm_restored_completion(root.path(), &record.session_id).unwrap();
     assert!(super::lifecycle::confirm_restored_completion(root.path(), "another-session").is_err());
     session.write().unwrap();
     let launched = AtomicBool::new(false);

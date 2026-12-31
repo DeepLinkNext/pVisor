@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 #[derive(Clone)]
 struct Sink {
     policy: NetworkPolicy,
-    run_id: String,
+    session_id: String,
     execution_id: String,
 }
 #[async_trait::async_trait]
@@ -28,9 +28,9 @@ impl OverlaySink for Sink {
     fn request_context(&self, _request: &Request) -> anyhow::Result<OverlayRequestContext<()>> {
         Ok(OverlayRequestContext {
             policy: self.policy.clone(),
-            run_id: Some(self.run_id.clone()),
+            root_session_id: Some(self.session_id.clone()),
             execution_id: Some(self.execution_id.clone()),
-            session_id: self.run_id.clone(),
+            session_id: self.session_id.clone(),
             sink: (),
         })
     }
@@ -73,7 +73,7 @@ impl Proxy {
         policy: NetworkPolicy,
         controller: Arc<dyn ControlController>,
         metrics: InterceptionMetrics,
-        run_id: String,
+        session_id: String,
         execution_id: String,
     ) -> anyhow::Result<Self> {
         let listener = std::net::TcpListener::bind(listen)?;
@@ -84,7 +84,7 @@ impl Proxy {
             controller,
             Sink {
                 policy,
-                run_id,
+                session_id,
                 execution_id,
             },
             Arc::new(AtomicUsize::new(0)),

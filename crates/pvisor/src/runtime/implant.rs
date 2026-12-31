@@ -1,4 +1,4 @@
-use pvisor_core::{NetworkCapability, NetworkDefaultAction, RunSpec};
+use pvisor_core::{NetworkCapability, NetworkDefaultAction, SessionSpec};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -64,13 +64,13 @@ impl ImplantPlan {
         env
     }
 
-    pub(super) fn for_run(spec: &RunSpec, network: &NetworkCapability) -> Self {
+    pub(super) fn for_session(spec: &SessionSpec, network: &NetworkCapability) -> Self {
         let mut plan = Self {
             env: Self::marker_env(),
             ..Default::default()
         };
         plan.env
-            .insert("PVISOR_RUN_ID".into(), spec.run_id.to_string());
+            .insert("PVISOR_RUN_ID".into(), spec.session_id.to_string());
         plan.env
             .insert("PVISOR_AGENT".into(), spec.agent.name.clone());
         plan.add_network_env(network);

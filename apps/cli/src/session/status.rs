@@ -148,7 +148,7 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
         return Ok(());
     }
     let record = &response.record;
-    println!("id: {}", record.run_id);
+    println!("id: {}", record.session_id);
     println!("state: {}", response.state.as_str());
     if let Some(execution) = &response.live_execution {
         println!("execution: {:?}", execution.state);
@@ -248,7 +248,7 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
             "controls: {} queued, {} in flight",
             progress.queued, progress.in_flight
         );
-        if progress.history_gap || progress.outcome_unknown {
+        if progress.outcome_unknown {
             println!("execution evidence: reconciliation required");
         }
     }
@@ -302,10 +302,10 @@ pub(crate) fn kill(context: &ServiceContext<'_>, args: KillArgs) -> anyhow::Resu
             if args.json {
                 println!(
                     "{}",
-                    serde_json::json!({"schema_version":1,"operation":"kill","session_id":record.run_id,"state":"terminated","suspended_head_released":true})
+                    serde_json::json!({"schema_version":1,"operation":"kill","session_id":record.session_id,"state":"terminated","suspended_head_released":true})
                 );
             } else {
-                println!("terminated suspended Session {}", record.run_id);
+                println!("terminated suspended Session {}", record.session_id);
             }
             return Ok(());
         }
@@ -318,10 +318,10 @@ pub(crate) fn kill(context: &ServiceContext<'_>, args: KillArgs) -> anyhow::Resu
                 println!(
                     "{}",
                     serde_json::json!({"schema_version":1,"operation":"kill",
-                "session_id":current.run_id,"state":current.state,"already_stopped":true})
+                "session_id":current.session_id,"state":current.state,"already_stopped":true})
                 );
             } else {
-                println!("Session {} is already stopped", current.run_id);
+                println!("Session {} is already stopped", current.session_id);
             }
             return Ok(());
         }
@@ -329,7 +329,7 @@ pub(crate) fn kill(context: &ServiceContext<'_>, args: KillArgs) -> anyhow::Resu
     }
     let endpoint = endpoint.context("Session has no valid recorded owner")?;
     endpoint.exchange_checked(
-        &record.run_id,
+        &record.session_id,
         record
             .execution_id
             .as_deref()
@@ -341,12 +341,12 @@ pub(crate) fn kill(context: &ServiceContext<'_>, args: KillArgs) -> anyhow::Resu
         println!(
             "{}",
             serde_json::json!({"schema_version":1,"operation":"kill",
-            "session_id":record.run_id,"state":"stopping","termination_requested":true,"cooperative":true})
+            "session_id":record.session_id,"state":"stopping","termination_requested":true,"cooperative":true})
         );
     } else {
         println!(
             "requested termination of Session {} (PID {})",
-            record.run_id, record.pid
+            record.session_id, record.pid
         );
     }
     Ok(())
@@ -368,7 +368,7 @@ pub(crate) fn inspect(context: &ServiceContext<'_>, args: InspectArgs) -> anyhow
             .clone()
             .context("live Session has no Execution identity")?;
         let response = endpoint.exchange_checked(
-            &selected.run_id,
+            &selected.session_id,
             &execution,
             pvisor::host_transport::InstanceCommand::Inspect {
                 checkpoint: args.checkpoint.clone(),
@@ -377,7 +377,7 @@ pub(crate) fn inspect(context: &ServiceContext<'_>, args: InspectArgs) -> anyhow
         )?;
         let cleanup = InspectCleanup(Some(InspectCleanupKind::Remote {
             endpoint,
-            session: selected.run_id.clone(),
+            session: selected.session_id.clone(),
             execution,
             id: response["id"]
                 .as_str()
@@ -443,23 +443,22 @@ pub(crate) fn inspect(context: &ServiceContext<'_>, args: InspectArgs) -> anyhow
         args.command
     };
     let (program, command_args) = command.split_first().context("missing inspect command")?;
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::ExitStatusExt;
     if let Some(check) = context.check_cancelled {
         check()?;
     }
     crate::host::process::become_subreaper()?;
-    let mut child = Command::new(program)
-        .args(command_args)
-        .current_dir(mount.mountpoint())
-        .env("PVISOR_INSPECT", "1")
-        .env("PVISOR_RUN_ID", &record.run_id)
-        .env("PVISOR_OVERLAY_STAGE", &overlay.stage_dir)
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("execute inspect command `{program}`"))?;
+    let (mut child, foreground) = crate::host::process::TerminalOwner::spawn_foreground(
+        Command::new(program)
+            .args(command_args)
+            .current_dir(mount.mountpoint())
+            .env("PVISOR_INSPECT", "1")
+            .env("PVISOR_RUN_ID", &record.session_id)
+            .env("PVISOR_OVERLAY_STAGE", &overlay.stage_dir),
+    )
+    .with_context(|| format!("execute inspect command `{program}`"))?;
     let mut tree =
         crate::host::process::OwnedTree::new(child.id() as i32, std::process::id() as i32, true)?;
-    let foreground = crate::host::process::TerminalOwner::give_to(child.id() as i32)?;
     let mut deadline = None;
     let status = loop {
         tree.refresh()?;

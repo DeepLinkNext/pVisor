@@ -1,6 +1,6 @@
 //! Restart decisions, signals and exact-generation lifecycle observations.
 use super::*;
-use crate::RunRecord;
+use crate::ExecutionRecord;
 use crate::runtime::completion::Completion as Receipt;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -158,8 +158,7 @@ pub(super) fn supervise(
             {
                 return Ok(());
             }
-            instance.state = "restarting".into();
-            store.save(instance)?;
+            store.transition(instance, Transition::Backoff)?;
         }
         // Keep the same owner lease throughout backoff and all successors.
         let delay = Duration::from_millis((100u64 << attempts.min(10)).min(60_000));
@@ -167,27 +166,18 @@ pub(super) fn supervise(
         while Instant::now() < deadline {
             if stopped(store, instance)? {
                 let _guard = store.lock()?;
-                instance.state = "exited".into();
-                store.save(instance)?;
-                return Ok(());
+                return store.transition(instance, Transition::CancelRetry);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         let _guard = store.lock()?;
         if stopped(store, instance)? {
-            instance.state = "exited".into();
-            store.save(instance)?;
-            return Ok(());
+            return store.transition(instance, Transition::CancelRetry);
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        super::early_image::promote_next_generation(store, instance)?;
-        instance.generation = uuid();
-        instance.started_ms = crate::unix_now_ms();
-        instance.exit_code = None;
-        instance.state = "starting".into();
-        instance.restart_count = instance.restart_count.saturating_add(1);
+        *instance = store
+            .selected_session(instance)?
+            .admit_generation(store, Admission::AutomaticRetry)?;
         attempts = attempts.saturating_add(1);
-        store.save(instance)?;
     }
 }
 
@@ -201,16 +191,11 @@ impl Store {
         id: &str,
         generation: &str,
     ) -> anyhow::Result<Option<Completion>> {
-        let results = self.root.join("results");
-        let exact = results.join(format!("{id}-{generation}.json"));
-        let current = results.join(format!("{id}.json"));
-        let file = match File::open(exact).or_else(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                File::open(current)
-            } else {
-                Err(error)
-            }
-        }) {
+        let path = self
+            .root
+            .join("results")
+            .join(format!("{id}-{generation}.json"));
+        let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -283,7 +268,7 @@ impl Store {
 // Bind every Execution before waiting for the first member of a batch.
 enum WaitTarget {
     Image(Box<Instance>),
-    Staged(Box<RunRecord>),
+    Staged(Box<ExecutionRecord>),
 }
 
 impl WaitTarget {
@@ -327,13 +312,13 @@ impl WaitTarget {
     }
 }
 
-fn send_signal(record: &RunRecord, number: i32) -> anyhow::Result<()> {
+fn send_signal(record: &ExecutionRecord, number: i32) -> anyhow::Result<()> {
     let endpoint = record
         .live_control
         .as_ref()
         .context("container has no live signal channel")?;
     let ack = endpoint.exchange(
-        &record.run_id,
+        &record.session_id,
         record
             .execution_id
             .as_deref()
@@ -353,7 +338,7 @@ impl StagedContainer {
         &self,
         grace: Duration,
         requested: Option<&str>,
-    ) -> anyhow::Result<RunRecord> {
+    ) -> anyhow::Result<ExecutionRecord> {
         let signal = GuestSignal::parse_signal(requested.unwrap_or("TERM"))?;
         let record = self.record()?;
         if record.state.is_stopped() {
@@ -439,18 +424,16 @@ mod tests {
     fn exact_receipts_survive_successors_and_old_stop_fences_do_not_target_them() {
         let (_directory, store, _image) = super::super::tests::fixture();
         let mut instance = store.create(super::super::tests::request()).unwrap();
-        instance.generation = uuid();
-        instance.state = "running".into();
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
+        store.transition(&mut instance, Transition::Ready).unwrap();
         let first = instance.clone();
         let output = store.output(&instance).unwrap();
         let directory = store.directory(&instance.id);
         fs::write(directory.join("stdout.log"), b"first stdout").unwrap();
         fs::write(directory.join("stderr.log"), b"first stderr").unwrap();
         finish_instance(&store, &mut instance, 7, None).unwrap();
-        instance.generation = uuid();
-        instance.state = "running".into();
-        store.save(&instance).unwrap();
+        store.transition(&mut instance, Transition::Start).unwrap();
+        store.transition(&mut instance, Transition::Ready).unwrap();
         let lease = acquire_lease(&store.directory(&instance.id).join("owner.lock")).unwrap();
         assert!(!store.generation_active(&first).unwrap());
         assert!(store.generation_active(&instance).unwrap());

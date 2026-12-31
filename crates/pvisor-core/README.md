@@ -1,26 +1,41 @@
 # pvisor-core
 
-Core definitions for pVisor operations and external interactions. pVisor owns scheduling and execution; observers receive Events describing what happened.
+Core definitions for pVisor operations and external interactions. pVisor owns scheduling and execution.
 
 | Module | Responsibility |
 | --- | --- |
 | `operation` | Operation input, policy decisions, ordered Placement, Outcome and observations |
-| `event` | Requested, Rewritten, Placed, Dispatched, Completed and domain observations |
+| `trace` | Unix JSONL framing for Gateway capture and Replay observations |
+| `persistence` | Unix atomic file replacement and directory sync |
 | `execution` | Execution input, identities, capability plans and results |
 | `policy`, `network` | Shared authorization definitions and pure evaluation |
-| `protocol`, `session` | Cooperative guest AgentCtl wire messages and session identities |
+| `session` | Session identity, task admission, container transitions, process ordering and scoped policy |
 | `host_protocol` | Versioned Host envelopes, target/correlation validation, `HostVmCommand`/`HostVmResult` and typed private supervisor contracts |
 | `overlay` | Review/apply records, preimages and local inspection messages |
 | `audit` | Approval request/decision contracts and injected approval channel |
 | `cpu`, `memory` | Native CPU QoS, usage and memory observation contracts; not scheduler reservations |
-| `node` | Immutable local image revision identity (`EnvironmentLayer`) |
 
-The only production operation is `run.execute`. There is no text language or generic rewrite interpreter. Rewritten records actual before/after snapshots; Placement is separate. Events preserve observed causality, not deterministic replay of arbitrary external effects.
+Operation version 2 defines `session.execute`, `session.pause`, `session.resume`, `session.offload`, `session.checkpoint` and `session.suspend`. Placement records execution decisions.
 
-Executors, AgentCtl clients/servers and lifecycle ownership reside in `pvisor`;
-mount/network implementations reside in their drivers. Embedding callers supply
+`ControlController::authorize` returns one `ControlDecision` per request.
+`ControlRequest::decide` rejects contradictory effects and reasons for another
+resource. A decision does not imply dispatch or completion.
+
+`TraceFile` validates `pvisor.trace/6` headers and line positions. It can
+truncate a bounded incomplete tail, never a corrupt complete line. It does
+not deduplicate submissions or keep a graph. `TraceFile::visit` reads a
+consistent prefix one record at a time under the writer lock; the visitor
+must not reenter the same trace. Do not reuse v5 state.
+
+The runtime owns executors and lifecycle resources. Filesystem and
+network drivers own mounts and network resources. Embedding callers supply
 Core's injected approval channels. Core does not start processes or open
 control sockets. Policy evaluation does not itself prove enforcement.
+`SessionState::container_transition` checks phase order for Unix and WHP.
+The owner must separately fence the generation, verify leases and publish
+the outcome. `SessionProcess` covers one init or attached process, not a cold
+restart. `host_protocol::supervisor_state` projects a confirmed VM observation;
+transport failure never proves resource absence.
 
 Executor records distinguish `process` (Host), `virtual_machine` (including
 OCI images run in a VM) and `container` (forwarded to an external OCI runtime).
@@ -42,9 +57,9 @@ Without a channel, approval requests deny and ordinary Ask file-access checks
 fail closed; Warn checks still emit a warning and permit access. This extension
 does not mean interactive approval is supported by the shipped CLI or runtime.
 
-Host and Guest AgentCtl use isolated schemas, credentials and endpoints, not shared guest privileges. The optional authenticated cooperative guest endpoint retains `AgentRequest`: Hello opens a Session, Sync exchanges state and directives. It cannot acquire host lifecycle authority and is not enforcement evidence. See [the cooperative wire contract](src/protocol.rs). The concrete `AgentCtlClient` is exported by `pvisor`, not core.
+`SessionLifecycle` binds a Session ID to its phase. Task admission checks the requested identity before opening endpoints. Container transitions validate the current phase. Shim tasks use single-process ordering. Native adapters retain leases, generation checks and resource ownership.
 
-The separate host-authority endpoint uses [`host_protocol`](src/host_protocol.rs): version 2 generic request/response envelopes with request correlation, optional Session/Execution/generation targets and a common 1 MiB JSON payload limit. Pure validation bounds correlation/target identities to 1–256 bytes and rejects control characters; it neither authenticates nor resolves a target. Private supervisor commands require explicit Session, Execution and generation binding at the endpoint, with namespace owner and secret credentials separate from public host authentication tokens. Core also defines `HostVmCommand` (`Pause`, `Resume`, `Offload`, `Status`) and `HostVmResult` (`status`, `value`) for live VM controls. There is no `Load` wire operation: `--vm-load` selects `Resume`. Core defines structured commands/states/results only; transport, peer authentication and runtime controls remain outside core. `pvisor::host_vm_exchange` exchanges typed Host request/response envelopes for embedded callers.
+The [Session control protocol](src/host_protocol.rs) uses version 3 request/response envelopes with request correlation, optional Session/Execution/generation targets and a common 1 MiB JSON payload limit. Pure validation bounds correlation/target identities to 1–256 bytes and rejects control characters; it neither authenticates nor resolves a target. Private supervisor commands require explicit Session, Execution and generation binding at the endpoint, with namespace owner and secret credentials separate from public host authentication tokens. Core also defines `HostVmCommand` (`Pause`, `Resume`, `Offload`, `Status`) and `HostVmResult` (`status`, `value`) for live VM controls. There is no `Load` wire operation: `--vm-load` selects `Resume`. Core defines structured commands/states/results only; transport, peer authentication and runtime controls remain outside core. `pvisor::host_vm_exchange` exchanges typed Host request/response envelopes for embedded callers.
 
 Supervisor command variants reject unknown fields, including parameterless
 inspect/pause/resume/terminate operations. This strict wire-shape check does not
@@ -57,14 +72,13 @@ native kernel sizing checks. The VMM checks platform support before boot.
 
 ## Local resource contracts
 
-`execution::RunProfile` is a typed execution request shared by frontends and
+`execution::ExecutionProfile` is a typed execution request shared by frontends and
 embedded callers. `RuntimeConfig.profile` defaults to `Default`; `Safe` requires
 runtime sandbox admission before execution. Network non-bypassability is checked
 separately through `PolicyMode::Enforce` and executor installation observations.
 
 Core defines native CPU QoS and telemetry through `cpu`, `memory` and execution
-contracts, not distributed scheduling or admission. `node::EnvironmentLayer`
-identifies local image revisions with `handle` / `manifest_digest`; node image/RAM
+contracts, not distributed scheduling or admission. Local image/RAM
 ownership and snapshot implementation belong to `pvisor`. The separate
 `pvisor daemon` owns node-local sandbox admission and lifecycle.
 
@@ -85,6 +99,9 @@ mise run test -- pvisor-core -- --test network_contracts -E 'test(addresses::)'
 ```
 
 [Operation and Event design](../../docs/src/zh/design/operations-events.md) · [System architecture](../../docs/src/zh/design/architecture.md)
+
+Cloning `NetworkPolicy` shares the immutable compiled rules. A one-time grant
+compiles an independent policy without changing other requests.
 
 `NetworkPolicy::allows_unrestricted_packets` is a conservative admission predicate
 for packet transports that cannot enforce proxy flow/port rules or bandwidth
@@ -116,6 +133,10 @@ requests or DNS addresses.
 
 ## Stage durability
 
+`overlay::ApplyRecord` requires an explicit transaction `state` and a supported
+schema: 2 for ordinary writeback or 3 for project-scoped writeback. A missing
+phase is invalid, not evidence that the batch committed.
+
 `overlay::StageDurability` defaults to `Checkpoint`; `Strict` additionally persists
 first-mutation observations. Explicit `Ephemeral` omits the automatic completion
 data drain and offers no durable stage, apply, checkpoint or execution reuse.
@@ -135,8 +156,8 @@ and Overlay; it does not depend on a host filesystem implementation.
 ## Suspension receipt validation
 
 `operation::ExecutionSuspension::from_result` accepts native hibernation evidence
-only when a Hibernated `RunResult` has no guest exit/failure and its checkpoint
-binds the same Run and Execution. The request and checkpoint identities retain
+only when a Hibernated `ExecutionResult` has no guest exit/failure and its checkpoint
+binds the same Session and Execution. The request and checkpoint identities retain
 their byte-length and shape constraints. Validation does not authenticate the
 producer, resolve the snapshot store or implement completion/outbox persistence.
 
@@ -150,9 +171,9 @@ contracts, not VM suspension or runtime crash recovery.
 
 ## Completion persistence diagnostics
 
-`RunResult.completion_error` is an optional return-time diagnostic distinct from
+`ExecutionResult.completion_error` is an optional return-time diagnostic distinct from
 workload `state`, `exit_code`, timestamps and `failure`. `CompletionPhase` locates
-the Run projection, receipt or owner task; `CompletionPublication` distinguishes
+the execution projection, receipt or owner task; `CompletionPublication` distinguishes
 Rejected from Unknown for that step, not for the workload's external effects.
 When present, reconcile retained execution state; do not rerun the workload even
 if its own failure was marked retryable. Missing fields in older records default

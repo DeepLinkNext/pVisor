@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIG = "crates/pvisor/src/config.rs"
 CORE = "crates/pvisor-core/src/"
 GROUPS = [
-    (CONFIG, "RunConfig", ""),
-    (CONFIG, "RunSettings", "run."),
+    (CONFIG, "SessionConfig", ""),
+    (CONFIG, "TaskSettings", "run."),
     (CONFIG, "ContainerSettings", "container."),
     (CONFIG, "ContainerMount", "container.mounts[]."),
     (CONFIG, "VmSettings", "vm."),
@@ -27,7 +27,6 @@ GROUPS = [
     (CONFIG, "FilesystemAccessRule", "overlayfs.access[]."),
     (CONFIG, "OverlayNetSettings", "overlaynet."),
     (CONFIG, "GatewaySettings", "gateway."),
-    (CONFIG, "RecordSettings", "record."),
     (CORE + "execution.rs", "ResourceLimits", "run.resource_limits."),
     (CORE + "execution.rs", "FilesystemCapability", "run.filesystem[]."),
     (CORE + "execution.rs", "NetworkAccessRule", "network_rule."),
@@ -40,8 +39,8 @@ GROUPS = [
 BUNDLE_GROUPS = [
     ("crates/pvisor/src/runtime/bundle.rs", name, prefix)
     for name, prefix in [
-        ("RunBundle", ""),
-        ("BundleRun", "run."),
+        ("ExecutionBundle", ""),
+        ("BundleExecution", "run."),
         ("SafetySummary", "safety."),
         ("FilesystemSummary", "filesystem."),
         ("NetworkSummary", "network."),
@@ -50,7 +49,7 @@ BUNDLE_GROUPS = [
     ]
 ] + [
     ("crates/pvisor/src/runtime/registry.rs", "EnvironmentProjection", "environment."),
-    ("crates/pvisor/src/runtime/registry.rs", "RunLineage", "lineage."),
+    ("crates/pvisor/src/runtime/registry.rs", "SessionLineage", "lineage."),
     (CORE + "overlay.rs", "ChangeEntry", "filesystem.changes[]."),
 ]
 

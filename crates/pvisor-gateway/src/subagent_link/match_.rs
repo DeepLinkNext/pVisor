@@ -72,7 +72,6 @@ pub(crate) fn spawn_link_to_json(l: &SpawnLink) -> Value {
     let mut obj = json!({
         "subagent_type": l.subagent_type,
         "subagent_id": l.subagent_id,
-        "subagent_trajectory": l.subagent_trajectory,
     });
     if let Some(d) = &l.description {
         obj["description"] = json!(d);
@@ -111,12 +110,7 @@ pub(crate) fn apply_spawn_links(rec: &mut CaptureRecord, links: &[SpawnLink]) {
     }
     rec.payload["spawn_links"] = json!(links.iter().map(spawn_link_to_json).collect::<Vec<_>>());
     let ids: Vec<_> = links.iter().map(|l| l.subagent_id.clone()).collect();
-    let paths: Vec<_> = links
-        .iter()
-        .map(|l| l.subagent_trajectory.clone())
-        .collect();
     merge_string_array_payload(rec, "refs_subagent_ids", &ids);
-    merge_string_array_payload(rec, "subagent_trajectories", &paths);
 }
 
 pub(crate) fn merge_string_array_payload(rec: &mut CaptureRecord, key: &str, values: &[String]) {

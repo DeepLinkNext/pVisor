@@ -1,67 +1,41 @@
-//! In-memory turn index updated as capture records flow through a story actor.
+//! On-demand dialogue projection of committed capture records.
 
 use std::collections::HashMap;
 
+#[cfg(test)]
 use serde_json::json;
 
 use super::ids::{CallId, StoryId, TurnId};
 use super::model::{CallPhase, Story, TextBlock, Turn, TurnCall, TurnKind};
 use crate::record::{CaptureRecord, CaptureRecordExt};
 
-/// Outcome of observing one persisted capture record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TurnObserveOutcome {
-    pub turn_id: Option<TurnId>,
-    pub turn_index: Option<u32>,
-}
-
-/// Tracks turns for one story (single-writer, inside [`super::super::actors::StoryActor`]).
-#[derive(Debug, Clone)]
+/// Temporary turn index for one read.
+#[derive(Debug)]
 pub struct TurnMachine {
     story_id: StoryId,
     agent_id: String,
-    run_id: Option<super::ids::RunId>,
+    root_session_id: Option<super::ids::RootSessionId>,
     turns: Vec<Turn>,
-    active_turn: Option<TurnId>,
-    call_turns: HashMap<CallId, TurnId>,
-    next_index: u32,
+    call_turns: HashMap<CallId, usize>,
 }
 
 impl TurnMachine {
-    pub fn new(story_id: StoryId) -> Self {
-        Self {
-            story_id,
-            agent_id: String::new(),
-            run_id: None,
-            turns: Vec::new(),
-            active_turn: None,
-            call_turns: HashMap::new(),
-            next_index: 0,
-        }
+    #[cfg(test)]
+    fn new(story_id: StoryId) -> Self {
+        Self::with_context(story_id, "", None)
     }
 
     pub fn with_context(
         story_id: StoryId,
         agent_id: impl Into<String>,
-        run_id: Option<super::ids::RunId>,
+        root_session_id: Option<super::ids::RootSessionId>,
     ) -> Self {
         Self {
             story_id,
             agent_id: agent_id.into(),
-            run_id,
+            root_session_id,
             turns: Vec::new(),
-            active_turn: None,
             call_turns: HashMap::new(),
-            next_index: 0,
-        }
-    }
-
-    pub fn set_story_meta(&mut self, agent_id: &str, run_id: Option<super::ids::RunId>) {
-        if self.agent_id.is_empty() {
-            self.agent_id = agent_id.to_string();
-        }
-        if self.run_id.is_none() {
-            self.run_id = run_id;
         }
     }
 
@@ -71,13 +45,12 @@ impl TurnMachine {
     }
 
     /// Build a read-model snapshot of the in-memory story state.
-    pub fn snapshot(&self) -> Story {
+    pub fn snapshot(self) -> Story {
         Story {
-            story_id: self.story_id.clone(),
-            run_id: self.run_id.clone(),
-            agent_id: self.agent_id.clone(),
-            parent: None,
-            turns: self.turns.clone(),
+            story_id: self.story_id,
+            root_session_id: self.root_session_id,
+            agent_id: self.agent_id,
+            turns: self.turns,
         }
     }
 
@@ -85,185 +58,74 @@ impl TurnMachine {
     pub fn replay_records(
         story_id: StoryId,
         agent_id: impl Into<String>,
-        run_id: Option<super::ids::RunId>,
+        root_session_id: Option<super::ids::RootSessionId>,
         records: &[CaptureRecord],
     ) -> Self {
-        let mut tm = Self::with_context(story_id, agent_id, run_id);
+        let mut tm = Self::with_context(story_id, agent_id, root_session_id);
         for rec in records {
-            let mut r = rec.clone();
-            tm.observe_record(&mut r);
+            tm.apply_record(rec);
         }
         tm
     }
 
-    /// Stamp `turn_id` / `turn_index` on the record and update in-memory story state.
-    pub fn observe_record(&mut self, rec: &mut CaptureRecord) -> TurnObserveOutcome {
-        let outcome = self.apply_record(rec);
-        if let Some(ref turn_id) = outcome.turn_id {
-            rec.payload["turn_id"] = json!(turn_id.as_str());
-        }
-        if let Some(idx) = outcome.turn_index {
-            rec.payload["turn_index"] = json!(idx);
-        }
-        outcome
-    }
-
-    fn apply_record(&mut self, rec: &CaptureRecord) -> TurnObserveOutcome {
-        let call_id = rec
-            .call_id
-            .as_deref()
-            .map(CallId::new)
-            .unwrap_or_else(|| CallId::new("unknown"));
-
-        match rec.kind.as_str() {
-            "llm.request" => self.on_request(&call_id, rec),
-            "llm.response" | "llm.response.stream" => self.on_response(&call_id, rec),
-            "llm.call.cancelled" => self.on_cancel(&call_id),
-            _ => TurnObserveOutcome {
-                turn_id: self.active_turn.clone(),
-                turn_index: self.active_turn.as_ref().and_then(|t| self.turn_index(t)),
-            },
-        }
-    }
-
-    fn on_request(&mut self, call_id: &CallId, rec: &CaptureRecord) -> TurnObserveOutcome {
-        if rec.is_internal_llm_request() {
-            let turn_id = self.ensure_call_on_active_turn(call_id, CallPhase::Request);
-            return TurnObserveOutcome {
-                turn_index: turn_id.as_ref().and_then(|t| self.turn_index(t)),
-                turn_id,
-            };
-        }
-
-        if let Some(text) = rec.visible_user_text() {
-            let turn_id = TurnId::new(&self.story_id, self.next_index);
-            self.next_index += 1;
-            let turn = Turn {
-                turn_id: turn_id.clone(),
-                index: self.next_index - 1,
-                kind: TurnKind::Dialogue,
-                user: Some(TextBlock {
-                    text,
-                    call_id: Some(call_id.clone()),
-                }),
-                assistant: None,
-                calls: vec![self.call_snapshot(call_id)],
-            };
-            self.turns.push(turn);
-            self.call_turns.insert(call_id.clone(), turn_id.clone());
-            self.active_turn = Some(turn_id.clone());
-            return TurnObserveOutcome {
-                turn_id: Some(turn_id),
-                turn_index: Some(self.next_index - 1),
-            };
-        }
-
-        if self.active_turn.is_some() {
-            let turn_id = self.ensure_call_on_active_turn(call_id, CallPhase::Request);
-            return TurnObserveOutcome {
-                turn_index: turn_id.as_ref().and_then(|t| self.turn_index(t)),
-                turn_id,
-            };
-        }
-
-        let turn_id = TurnId::new(&self.story_id, self.next_index);
-        self.next_index += 1;
-        let turn = Turn {
-            turn_id: turn_id.clone(),
-            index: self.next_index - 1,
-            kind: TurnKind::Autonomous,
-            user: None,
-            assistant: None,
-            calls: vec![self.call_snapshot(call_id)],
+    pub(crate) fn apply_record(&mut self, rec: &CaptureRecord) {
+        let phase = match rec.kind.as_str() {
+            "llm.request" => CallPhase::Request,
+            "llm.response" | "llm.response.stream" => CallPhase::Complete,
+            "llm.call.cancelled" => CallPhase::Cancel,
+            _ => return,
         };
-        self.turns.push(turn);
-        self.call_turns.insert(call_id.clone(), turn_id.clone());
-        self.active_turn = Some(turn_id.clone());
-        TurnObserveOutcome {
-            turn_id: Some(turn_id),
-            turn_index: Some(self.next_index - 1),
+        let call_id = CallId::new(rec.call_id.as_deref().unwrap_or("unknown"));
+        if phase == CallPhase::Request && !rec.is_internal_llm_request() {
+            let user = rec.visible_user_text().map(|text| TextBlock {
+                text,
+                call_id: Some(call_id.clone()),
+            });
+            if user.is_some() || self.turns.is_empty() {
+                let index = self.turns.len() as u32;
+                self.turns.push(Turn {
+                    turn_id: TurnId::new(&self.story_id, index),
+                    index,
+                    kind: if user.is_some() {
+                        TurnKind::Dialogue
+                    } else {
+                        TurnKind::Autonomous
+                    },
+                    user,
+                    assistant: None,
+                    calls: Vec::new(),
+                });
+            }
         }
-    }
-
-    fn on_response(&mut self, call_id: &CallId, rec: &CaptureRecord) -> TurnObserveOutcome {
-        let turn_id = self.ensure_call_for_call(call_id, CallPhase::Complete);
-        if let Some(text) = rec.visible_assistant_text()
-            && let Some(turn) = turn_id.as_ref().and_then(|id| self.turn_mut(id))
+        let Some(active) = self.turns.len().checked_sub(1) else {
+            return;
+        };
+        // A late completion belongs to its original request, not the newest user turn.
+        let index = if phase == CallPhase::Request {
+            active
+        } else {
+            self.call_turns.get(&call_id).copied().unwrap_or(active)
+        };
+        let turn = &mut self.turns[index];
+        if let Some(call) = turn.calls.iter_mut().find(|call| call.call_id == call_id) {
+            if !call.events.contains(&phase) {
+                call.events.push(phase);
+            }
+        } else {
+            turn.calls.push(TurnCall {
+                call_id: call_id.clone(),
+                events: vec![phase],
+            });
+        }
+        if phase == CallPhase::Complete
+            && let Some(text) = rec.visible_assistant_text()
         {
             turn.assistant = Some(TextBlock {
                 text,
                 call_id: Some(call_id.clone()),
             });
         }
-        TurnObserveOutcome {
-            turn_index: turn_id.as_ref().and_then(|t| self.turn_index(t)),
-            turn_id,
-        }
-    }
-
-    fn on_cancel(&mut self, call_id: &CallId) -> TurnObserveOutcome {
-        let turn_id = self.ensure_call_for_call(call_id, CallPhase::Cancel);
-        TurnObserveOutcome {
-            turn_index: turn_id.as_ref().and_then(|t| self.turn_index(t)),
-            turn_id,
-        }
-    }
-
-    fn ensure_call_on_active_turn(&mut self, call_id: &CallId, kind: CallPhase) -> Option<TurnId> {
-        let turn_id = self.active_turn.clone()?;
-        self.ensure_call_in_turn(&turn_id, call_id, kind);
-        Some(turn_id)
-    }
-
-    fn ensure_call_for_call(&mut self, call_id: &CallId, kind: CallPhase) -> Option<TurnId> {
-        let turn_id = self
-            .call_turns
-            .get(call_id)
-            .cloned()
-            .or_else(|| self.active_turn.clone())?;
-        self.ensure_call_in_turn(&turn_id, call_id, kind);
-        Some(turn_id)
-    }
-
-    fn ensure_call_in_turn(&mut self, turn_id: &TurnId, call_id: &CallId, kind: CallPhase) {
-        if let Some(turn) = self.turn_mut(turn_id) {
-            if let Some(entry) = turn.calls.iter_mut().find(|c| c.call_id == *call_id) {
-                if !entry.events.contains(&kind) {
-                    entry.events.push(kind);
-                }
-                self.call_turns.insert(call_id.clone(), turn_id.clone());
-                return;
-            }
-            turn.calls.push(TurnCall {
-                call_id: call_id.clone(),
-                trace_id: String::new(),
-                protocol: None,
-                model: None,
-                events: vec![kind],
-            });
-            self.call_turns.insert(call_id.clone(), turn_id.clone());
-        }
-    }
-
-    fn call_snapshot(&self, call_id: &CallId) -> TurnCall {
-        TurnCall {
-            call_id: call_id.clone(),
-            trace_id: String::new(),
-            protocol: None,
-            model: None,
-            events: vec![CallPhase::Request],
-        }
-    }
-
-    fn turn_index(&self, turn_id: &TurnId) -> Option<u32> {
-        self.turns
-            .iter()
-            .find(|t| t.turn_id == *turn_id)
-            .map(|t| t.index)
-    }
-
-    fn turn_mut(&mut self, turn_id: &TurnId) -> Option<&mut Turn> {
-        self.turns.iter_mut().find(|t| t.turn_id == *turn_id)
+        self.call_turns.insert(call_id, index);
     }
 }
 
@@ -289,7 +151,7 @@ mod tests {
         let story_id = StoryId::new("run|main");
         let mut tm = TurnMachine::new(story_id);
         let call = sample_call("c1");
-        let mut rec = llm_request_summary_record(
+        let rec = llm_request_summary_record(
             Some("s".into()),
             Some("a".into()),
             crate::sink::LlmRequestSummary {
@@ -305,15 +167,12 @@ mod tests {
             &call,
             CaptureLevel::Dialogue,
         );
-        let out = tm.observe_record(&mut rec);
-        assert!(out.turn_id.is_some());
+        tm.apply_record(&rec);
+        assert_eq!(tm.turns()[0].turn_id.as_str(), "run|main#turn-0");
         assert_eq!(tm.turns().len(), 1);
         assert_eq!(tm.turns()[0].kind, TurnKind::Dialogue);
         assert_eq!(tm.turns()[0].user.as_ref().unwrap().text, "hello");
-        assert_eq!(
-            rec.payload.get("turn_id").and_then(|v| v.as_str()),
-            out.turn_id.as_ref().map(|t| t.as_str())
-        );
+        assert!(rec.payload.get("turn_id").is_none());
     }
 
     #[test]
@@ -321,7 +180,7 @@ mod tests {
         let story_id = StoryId::new("run|main");
         let mut tm = TurnMachine::new(story_id);
         let call = sample_call("c1");
-        let mut req = llm_request_summary_record(
+        let req = llm_request_summary_record(
             Some("s".into()),
             Some("a".into()),
             crate::sink::LlmRequestSummary {
@@ -337,9 +196,9 @@ mod tests {
             &call,
             CaptureLevel::Dialogue,
         );
-        tm.observe_record(&mut req);
+        tm.apply_record(&req);
 
-        let mut resp = llm_response_record_with_content(
+        let resp = llm_response_record_with_content(
             Some("s".into()),
             Some("a".into()),
             crate::sink::LlmResponseContent {
@@ -351,7 +210,7 @@ mod tests {
             &call,
             CaptureLevel::Dialogue,
         );
-        tm.observe_record(&mut resp);
+        tm.apply_record(&resp);
         assert_eq!(tm.turns()[0].assistant.as_ref().unwrap().text, "ok");
     }
 
@@ -360,7 +219,7 @@ mod tests {
         let story_id = StoryId::new("run|main");
         let mut tm = TurnMachine::new(story_id);
         let user_call = sample_call("c-user");
-        let mut user_req = llm_request_summary_record(
+        let user_req = llm_request_summary_record(
             Some("s".into()),
             Some("a".into()),
             crate::sink::LlmRequestSummary {
@@ -376,11 +235,11 @@ mod tests {
             &user_call,
             CaptureLevel::Dialogue,
         );
-        tm.observe_record(&mut user_req);
+        tm.apply_record(&user_req);
         assert_eq!(tm.turns()[0].kind, TurnKind::Dialogue);
 
         let internal_call = sample_call("c-internal");
-        let mut internal_req = llm_request_summary_record(
+        let internal_req = llm_request_summary_record(
             Some("s".into()),
             Some("a".into()),
             crate::sink::LlmRequestSummary {
@@ -396,7 +255,7 @@ mod tests {
             &internal_call,
             CaptureLevel::Dialogue,
         );
-        tm.observe_record(&mut internal_req);
+        tm.apply_record(&internal_req);
 
         assert_eq!(tm.turns().len(), 1);
         assert_eq!(tm.turns()[0].kind, TurnKind::Dialogue);
@@ -408,7 +267,7 @@ mod tests {
         let story_id = StoryId::new("run|main");
         let mut tm = TurnMachine::with_context(story_id.clone(), "agent-1", None);
         let call = sample_call("c1");
-        let mut rec = llm_request_summary_record(
+        let rec = llm_request_summary_record(
             Some("s".into()),
             Some("a".into()),
             crate::sink::LlmRequestSummary {
@@ -424,7 +283,7 @@ mod tests {
             &call,
             CaptureLevel::Dialogue,
         );
-        tm.observe_record(&mut rec);
+        tm.apply_record(&rec);
         let snap = tm.snapshot();
         assert_eq!(snap.story_id, story_id);
         assert_eq!(snap.agent_id, "agent-1");
@@ -439,7 +298,7 @@ mod tests {
 
         for (id, text) in [("c1", "one"), ("c2", "two")] {
             let call = sample_call(id);
-            let mut req = llm_request_summary_record(
+            let req = llm_request_summary_record(
                 Some("s".into()),
                 Some("a".into()),
                 crate::sink::LlmRequestSummary {
@@ -455,10 +314,10 @@ mod tests {
                 &call,
                 CaptureLevel::Dialogue,
             );
-            live.observe_record(&mut req);
+            live.apply_record(&req);
             records.push(req);
 
-            let mut resp = llm_response_record_with_content(
+            let resp = llm_response_record_with_content(
                 Some("s".into()),
                 Some("a".into()),
                 crate::sink::LlmResponseContent {
@@ -470,7 +329,7 @@ mod tests {
                 &call,
                 CaptureLevel::Dialogue,
             );
-            live.observe_record(&mut resp);
+            live.apply_record(&resp);
             records.push(resp);
         }
 
@@ -484,7 +343,7 @@ mod tests {
         let story_id = StoryId::new("run|main");
         let mut tm = TurnMachine::new(story_id);
         let call = sample_call("c1");
-        let mut req = llm_request_summary_record(
+        let req = llm_request_summary_record(
             Some("s".into()),
             Some("a".into()),
             crate::sink::LlmRequestSummary {
@@ -500,7 +359,7 @@ mod tests {
             &call,
             CaptureLevel::Dialogue,
         );
-        tm.observe_record(&mut req);
+        tm.apply_record(&req);
 
         let mut cancel = llm_response_record_with_content(
             Some("s".into()),
@@ -515,7 +374,7 @@ mod tests {
             CaptureLevel::Dialogue,
         );
         cancel.kind = "llm.call.cancelled".into();
-        tm.observe_record(&mut cancel);
+        tm.apply_record(&cancel);
 
         let phases = &tm.turns()[0].calls[0].events;
         assert!(phases.contains(&CallPhase::Request));
@@ -529,7 +388,7 @@ mod tests {
         let call_a = sample_call("call-a");
         let call_b = sample_call("call-b");
 
-        let mut req_a = llm_request_summary_record(
+        let req_a = llm_request_summary_record(
             Some("s".into()),
             Some("a".into()),
             crate::sink::LlmRequestSummary {
@@ -545,9 +404,9 @@ mod tests {
             &call_a,
             CaptureLevel::Dialogue,
         );
-        tm.observe_record(&mut req_a);
+        tm.apply_record(&req_a);
 
-        let mut req_b = llm_request_summary_record(
+        let req_b = llm_request_summary_record(
             Some("s".into()),
             Some("a".into()),
             crate::sink::LlmRequestSummary {
@@ -563,9 +422,9 @@ mod tests {
             &call_b,
             CaptureLevel::Dialogue,
         );
-        tm.observe_record(&mut req_b);
+        tm.apply_record(&req_b);
 
-        let mut resp_a = llm_response_record_with_content(
+        let resp_a = llm_response_record_with_content(
             Some("s".into()),
             Some("a".into()),
             crate::sink::LlmResponseContent {
@@ -577,9 +436,9 @@ mod tests {
             &call_a,
             CaptureLevel::Dialogue,
         );
-        let out = tm.observe_record(&mut resp_a);
+        tm.apply_record(&resp_a);
 
-        assert_eq!(out.turn_index, Some(0));
+        assert_eq!(tm.turns()[0].index, 0);
         assert_eq!(
             tm.turns()[0].assistant.as_ref().map(|b| b.text.as_str()),
             Some("reply to first")
