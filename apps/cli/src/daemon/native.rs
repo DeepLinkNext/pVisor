@@ -1,4 +1,4 @@
-//! Host protocol adapters over the host-only pvisor-guest control engine.
+//! Host protocol adapters over the host-only pvisor-init control engine.
 //! No workload or file operation executes on the host. A detached supervisor
 //! owns processes and bounded replay buffers for the life of exactly one VM.
 use anyhow::{Context, Result, bail, ensure};
@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
-use pvisor_guest::api::{
+use pvisor_init::api::{
     ExecLaunch, FileRequest, MAX_FRAME, Reply, Request as GuestRequest, StdinFrame,
 };
 use serde_json::{Value, json};

@@ -20,7 +20,7 @@ use pvisor_core::{
     ExecutionFailure, ExecutionFailureKind, ExecutionState, ExecutorKind, ExecutorObservations,
     ExecutorPlan, Invocation, IsolationKind, ProcessOutput, ResourceLimits,
 };
-use pvisor_guest::api::GuestValidation;
+use pvisor_init::api::GuestValidation;
 use pvisor_vm::api::RuntimeSupport;
 use pvisor_vm::api::{RamDedupControl, SnapshotControl, VmControl};
 use serde::{Deserialize, Serialize};
@@ -256,7 +256,7 @@ pub(super) struct RunnerSpec {
     pub(super) root: OverlayDeviceSpec,
     pub(super) workspace: Option<OverlayDeviceSpec>,
     pub(super) workspace_target: Option<PathBuf>,
-    pub(super) guest: pvisor_guest::api::GuestConfig,
+    pub(super) guest: pvisor_init::api::GuestConfig,
     #[serde(default)]
     warm_root: bool,
     #[serde(default)]
@@ -1453,10 +1453,10 @@ impl Executor for VmExecutor {
         // shared guest process/file engine. Ordinary Sessions retain omission.
         guest.control = self
             .vsock_ports
-            .contains_key(&pvisor_guest::api::CONTROL_PORT);
+            .contains_key(&pvisor_init::api::CONTROL_PORT);
         guest.control_ready = self.control_ready.is_some();
         if guest.control {
-            guest.process = Some(pvisor_guest::api::ProcessConfig {
+            guest.process = Some(pvisor_init::api::ProcessConfig {
                 new_session: true,
                 ..Default::default()
             });
@@ -1482,7 +1482,7 @@ impl Executor for VmExecutor {
         let memory_mib = requested_memory_mib
             .map(|requested| requested.min(self.settings.memory_mib))
             .unwrap_or(self.settings.memory_mib);
-        let scratch = pvisor_guest::api::TemporaryFilesystem {
+        let scratch = pvisor_init::api::TemporaryFilesystem {
             path: PathBuf::from(format!("/.pvisor-tmp-{}", spec.session_id)),
             size_bytes: (u64::from(memory_mib) * 1024 * 1024 / 4).min(64 * 1024 * 1024),
         };
@@ -3154,7 +3154,7 @@ mod ram_policy_tests {
         serde_json::from_value(serde_json::json!({
             "setup_attestation": "/tmp/attestation",
             "root": { "lowers": ["/tmp/root"], "upper": "/tmp/upper" },
-            "guest": pvisor_guest::api::GuestConfig::default(),
+            "guest": pvisor_init::api::GuestConfig::default(),
             "cpus": 1, "memory_mib": 256, "ram_pager": pager
         }))
         .unwrap()
@@ -3294,7 +3294,7 @@ mod feature_tests {
         let mut runner: RunnerSpec = serde_json::from_value(serde_json::json!({
             "setup_attestation": "/tmp/attestation",
             "root": { "lowers": ["/tmp/root"], "upper": "/tmp/upper" },
-            "guest": pvisor_guest::api::GuestConfig::default(),
+            "guest": pvisor_init::api::GuestConfig::default(),
             "cpus": 1, "memory_mib": 256,
             "ram_pager": "disabled",
         }))
@@ -3400,17 +3400,17 @@ use crate::VmStageStdio as StageStdio;
 
 fn configure_stage_stdio(
     options: StageStdio,
-    guest: &mut pvisor_guest::api::GuestConfig,
+    guest: &mut pvisor_init::api::GuestConfig,
     root: &Path,
 ) {
     guest.workload_signals = cfg!(target_os = "linux") && root == Path::new("/") && !guest.control;
-    guest.process = Some(pvisor_guest::api::ProcessConfig {
+    guest.process = Some(pvisor_init::api::ProcessConfig {
         attached: true,
         new_session: true,
         stdin: if options.interactive {
-            pvisor_guest::api::StdinMode::Pipe
+            pvisor_init::api::StdinMode::Pipe
         } else {
-            pvisor_guest::api::StdinMode::Closed
+            pvisor_init::api::StdinMode::Closed
         },
         tty: options.tty,
         ..Default::default()
@@ -3453,7 +3453,7 @@ fn prepare_guest_environment(
 }
 
 fn validate_control_ready(ports: &BTreeMap<u32, PathBuf>, path: &Path) -> anyhow::Result<()> {
-    use pvisor_guest::api::{CONTROL_PORT, CONTROL_READY_PORT};
+    use pvisor_init::api::{CONTROL_PORT, CONTROL_READY_PORT};
     anyhow::ensure!(
         ports.contains_key(&CONTROL_PORT)
             && !ports.contains_key(&CONTROL_READY_PORT)
@@ -3481,7 +3481,7 @@ fn guest_config(
     workspace: Option<PathBuf>,
     limits: &ResourceLimits,
     network: bool,
-) -> pvisor_guest::api::GuestConfig {
+) -> pvisor_init::api::GuestConfig {
     let mut rlimits = BTreeMap::new();
     // The memory budget sizes guest RAM in the runner specification. It is an
     // aggregate physical-memory boundary, not a guest virtual-address limit:
@@ -3500,7 +3500,7 @@ fn guest_config(
             rlimits.insert(name.into(), (value, value));
         }
     }
-    pvisor_guest::api::GuestConfig {
+    pvisor_init::api::GuestConfig {
         argv: std::iter::once(program.to_owned())
             .chain(args.iter().cloned())
             .collect(),
@@ -3508,7 +3508,7 @@ fn guest_config(
         cwd,
         workspace,
         limits: rlimits,
-        network: network.then(|| pvisor_guest::api::NetworkConfig {
+        network: network.then(|| pvisor_init::api::NetworkConfig {
             address: pvisor_overlaynet::api::GUEST_IPV4.octets(),
             gateway: pvisor_overlaynet::api::ROUTER_IPV4.octets(),
         }),
@@ -3712,7 +3712,7 @@ mod tests {
                     "interactive": interactive, "tty": tty,
                 }))
                 .unwrap();
-                let mut guest = pvisor_guest::api::GuestConfig::default();
+                let mut guest = pvisor_init::api::GuestConfig::default();
                 configure_stage_stdio(options, &mut guest, Path::new("/"));
                 assert_eq!(guest.workload_signals, cfg!(target_os = "linux"));
                 assert!(!guest.control && !guest.serial_control);
@@ -3720,7 +3720,7 @@ mod tests {
                 assert!(process.attached && process.new_session);
                 assert_eq!(process.tty, tty);
                 assert_eq!(
-                    matches!(process.stdin, pvisor_guest::api::StdinMode::Pipe),
+                    matches!(process.stdin, pvisor_init::api::StdinMode::Pipe),
                     interactive
                 );
             }
@@ -3925,7 +3925,7 @@ mod tests {
         let mut runner: RunnerSpec = serde_json::from_value(serde_json::json!({
             "setup_attestation": directory.path().join("setup"),
             "root": {"lowers": [base.root()], "upper": directory.path().join("upper")},
-            "guest": pvisor_guest::api::GuestConfig::default(), "cpus": 1, "memory_mib": 128,
+            "guest": pvisor_init::api::GuestConfig::default(), "cpus": 1, "memory_mib": 128,
             "ram_pager": "disabled"
         }))
         .unwrap();
@@ -4129,7 +4129,7 @@ mod tests {
             "run_id": "run", "setup_attestation": "/private/setup.json",
             "root": {"lowers": [root.path()], "upper": root.path()},
             "workspace": null, "workspace_target": null,
-            "guest": pvisor_guest::api::GuestConfig::default(), "cpus": 1, "memory_mib": 128,
+            "guest": pvisor_init::api::GuestConfig::default(), "cpus": 1, "memory_mib": 128,
             "ram_pager": "disabled"
         }))
         .unwrap();
@@ -4327,7 +4327,7 @@ mod tests {
             "root": {"lowers": ["/private/lower"], "upper": "/private/upper"},
             "workspace": null,
             "workspace_target": null,
-            "guest": pvisor_guest::api::GuestConfig::default(),
+            "guest": pvisor_init::api::GuestConfig::default(),
             "cpus": 1,
             "memory_mib": 128,
             "ram_pager": "disabled",

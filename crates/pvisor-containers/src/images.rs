@@ -1,9 +1,9 @@
 //! Public OCI Distribution client. Image process configuration has one owner:
-//! pvisor-guest's launch contract; host extraction is intentionally absent.
+//! pvisor-init's launch contract; host extraction is intentionally absent.
 use crate::{api::Image, store::ImageRecord};
 use anyhow::{Context, ensure};
-use pvisor_guest::api::GuestValidation;
-use pvisor_guest::api::{GuestConfig, ImageLayer, ProcessConfig, RootDisk, StdinMode};
+use pvisor_init::api::GuestValidation;
+use pvisor_init::api::{GuestConfig, ImageLayer, ProcessConfig, RootDisk, StdinMode};
 use reqwest::blocking::{Client, Response};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -376,7 +376,7 @@ pub(crate) fn pull(root: &Path, reference: &str) -> anyhow::Result<ImageRecord> 
         },
         guest,
         entrypoint: entrypoint.len(),
-        stop_signal: pvisor_guest::api::GuestSignal::parse_signal(
+        stop_signal: pvisor_init::api::GuestSignal::parse_signal(
             process["StopSignal"].as_str().unwrap_or("SIGTERM"),
         )?,
     })

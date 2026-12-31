@@ -45,7 +45,7 @@ Local integration:
 
 Upstream copyright/SPDX headers are retained. The imported code is Apache-2.0
 with the notices in [WINDOWS-THIRD-PARTY](WINDOWS-THIRD-PARTY). The guest kernel
-and firmware licensing remains documented separately in `fw/README.md`.
+and firmware licensing remains documented separately in `guest/firmware/README.md`.
 
 Validation boundaries: cross-compilation is not execution; Win32 unit tests do
 not prove WHP availability; passing an x86_64 WHP smoke does not establish

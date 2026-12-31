@@ -18,7 +18,7 @@ For the overall diagram and an end-to-end task walkthrough see [Design and inter
 | `pvisor-overlay-core` | File authorization integration, copy-on-write, preimages, review/apply/recovery/drop |
 | `pvisor-overlayfs` | Host FUSE mounts and file operation integration |
 | `pvisor-overlaynet` | Network parsing, proxy forwarding and VM networking; enforcement of core policy definitions |
-| `pvisor-guest` | VM PID 1 and command launch contract |
+| `pvisor-init` | VM PID 1 and command launch contract |
 | `pvisor-gateway` | Optional model protocol routing, conversion and call observation |
 | `pvisor daemon` | Separate single-node sandbox admission, durable ownership, native VM supervisor lifecycle and endpoint proxy |
 | `pvisor-cli` | Main CLI, cache frontend, Host Session adapters and companion dispatch |
@@ -50,7 +50,7 @@ The image cache supplies pinned-revision metadata and verified content reads to 
 
 | State | Owner and collaboration boundary |
 | --- | --- |
-| Guest processes | `pvisor-guest` is Linux PID 1: it launches workloads, reaps descendants and synchronizes visible virtio-fs mounts before reporting exit |
+| Guest processes | `pvisor-init` is Linux PID 1: it launches workloads, reaps descendants and synchronizes visible virtio-fs mounts before reporting exit |
 | vCPU and execution control | `pvisor-vm` owns CPU threads, registers, interrupts and the event loop; KVM / HVF adapters remain inside the crate |
 | RAM and mappings | `pvisor-vm` manages GPA/HVA, backing and mapping lifetimes; host storage adapters manage referenced files or blocks |
 | Virtual devices | The queue owner publishes the used ring; workers and RAM leases keep request buffers valid during processing |
@@ -66,7 +66,7 @@ Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `pvisor-overla
 | --- | --- | --- |
 | `pvisor-vm` | `pvisor_vm::api`; trait-based use of `VmBuilder` and `VmmHandle` | Private backend, VMM, devices, RAM and platform dispatch |
 | `pvisor-overlayfs` | `pvisor_overlayfs::api`; configuration, mount, session and metrics contracts | Private `fs`, `mount` and `observation`; owns neither apply nor Session lifecycle |
-| `pvisor-guest` | `pvisor_guest::api`; pure validation, frame I/O, signal parsing and exit encoding | Private command construction and Linux supervisor; message decoding grants no authority |
+| `pvisor-init` | `pvisor_init::api`; pure validation, frame I/O, signal parsing and exit encoding | Private command construction and Linux supervisor; message decoding grants no authority |
 | `pvisor-core` | Domain modules and root re-exports | Shared identities, protocols, pure validation and policy definitions; no execution resources |
 | `pvisor-overlay-core` | Public modules and root interfaces | File semantics and dual-entry file service |
 | `pvisor-overlaynet` | `pvisor_overlaynet::api`; proxy, egress, VM transport and observation traits | Private connectors, peer membership, counters and worker lifecycle; Core owns policy records |

@@ -34,7 +34,7 @@ pvisor daemon start --sandbox-server \
 
 本地镜像直接使用普通镜像池。服务持有授权版本的租约，每个 VM 还会持久化独立引用，直到确认销毁才释放。惰性镜像保留远程来源。两种 SDK 共享同一版本，OpenSandbox 提供启动命令，E2B 使用 `/bin/sleep infinity`，资源由 `--e2b-cpu-millis` 和 `--e2b-memory-mib` 指定（默认 1000 和 512）。见[操作指南](../../guides/daemon/index.md#install)。
 
-`pvisor-guest` 的 PID 1、进程组和 reaper 管理工作负载；主机 `native/opensandbox.rs` 或 `native/e2b.rs` 适配 HTTP/SSE、JSON/Connect，经 host-CID-only vsock 1025 调用 guest 进程和文件引擎。创建就绪检查绑定 sandbox/generation，主 entrypoint 退出会结束沙箱；没有宿主执行降级。
+`pvisor-init` 的 PID 1、进程组和 reaper 管理工作负载；主机 `native/opensandbox.rs` 或 `native/e2b.rs` 适配 HTTP/SSE、JSON/Connect，经 host-CID-only vsock 1025 调用 guest 进程和文件引擎。创建就绪检查绑定 sandbox/generation，主 entrypoint 退出会结束沙箱；没有宿主执行降级。
 
 升级时重新拉取或构建原镜像，不再传入模板目录。可用授权别名沿用 SDK 名称。见[运行时合同](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-authorized-images)。
 

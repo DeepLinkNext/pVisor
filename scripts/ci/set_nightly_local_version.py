@@ -25,7 +25,7 @@ def main() -> None:
     local = sys.argv[1].strip()
     patch(ROOT / "pyproject.toml", local)
     patch(ROOT / "Cargo.toml", local)
-    patch(ROOT / "pvisor" / "__init__.py", local)
+    patch(ROOT / "python" / "pvisor" / "__init__.py", local)
     print(f"patched nightly local version +{local}")
 
 

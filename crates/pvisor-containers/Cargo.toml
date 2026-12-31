@@ -11,7 +11,7 @@ dirs.workspace = true
 flate2.workspace = true
 fs2.workspace = true
 pvisor-core.workspace = true
-pvisor-guest.workspace = true
+pvisor-init.workspace = true
 reqwest = { workspace = true, features = ["blocking", "json", "rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

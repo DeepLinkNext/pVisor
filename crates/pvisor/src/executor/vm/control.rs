@@ -419,7 +419,7 @@ impl VmControl {
     // The caller fences VM transitions. One request owns the channel until
     // its acknowledgement, even if the frontend disconnects.
     pub(crate) async fn signal_workload(&self, number: i32) -> anyhow::Result<()> {
-        use pvisor_guest::api::{GuestFrameWrite, Reply, Request};
+        use pvisor_init::api::{GuestFrameWrite, Reply, Request};
         anyhow::ensure!((1..=64).contains(&number), "invalid guest signal");
         let mut request = Vec::new();
         request.write_frame(&Request::Stop { signal: number })?;
@@ -1000,7 +1000,7 @@ mod tests {
 
     #[tokio::test]
     async fn workload_signals_are_separate_from_checkpoint_and_do_not_cross_attachments() {
-        use pvisor_guest::api::{GuestFrameWrite, Reply, Request};
+        use pvisor_init::api::{GuestFrameWrite, Reply, Request};
         let dir = tempfile::tempdir().unwrap();
         let cancellation = CancellationToken::new();
         let control = VmControl::new(cancellation.clone());

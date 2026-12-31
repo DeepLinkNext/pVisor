@@ -2,7 +2,7 @@
 
 Use `Containers::start_session(ContainerSpec)` to create and start a container. The native adapter validates Session transitions under its store lock and retains ownership of the VM and generation.
 
-Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
+Guest launch/control/exit contracts come from `pvisor_init::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
 
@@ -14,7 +14,7 @@ Owns the native Windows Docker-style container profile. Public callers use
 staging implementation. WHP shares Core's Session transition rules, but
 retains its own catalog format, generation checks, Jobs and named pipes.
 
-Image launch data and guest commands use `pvisor-guest`'s shared contracts and
+Image launch data and guest commands use `pvisor-init`'s shared contracts and
 supervisor. OCI files are extracted by PID 1 onto a private ext4 disk, never into
 an NTFS approximation of Linux permissions or symlinks. Each instance has its own
 WHP runner and same-user named-pipe owner. Separate command/signal console ports

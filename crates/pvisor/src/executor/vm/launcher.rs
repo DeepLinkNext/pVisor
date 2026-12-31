@@ -1,7 +1,7 @@
 //! Device assembly and confinement in the single-threaded VMM subprocess.
 use crate::env::{self, runner::NETWORK_FD_ENV};
 use anyhow::Context;
-use pvisor_guest::api::GuestConfig;
+use pvisor_init::api::GuestConfig;
 use pvisor_overlaynet::api::VmNetworkConfiguration;
 use pvisor_vm::api::{
     DeferredRoot, GuestKernel, MachineRestore, OverlayConfig, RuntimeSupport, VmBuilder, VmConfig,
@@ -69,7 +69,7 @@ fn configure_workspace(
         vm.guest_idle_handoff_with_policy(disable_compaction, minimum)?;
     }
     if let Some(path) = control_ready {
-        vm.vsock_port(pvisor_guest::api::CONTROL_READY_PORT, path, false)?;
+        vm.vsock_port(pvisor_init::api::CONTROL_READY_PORT, path, false)?;
     }
     Ok(())
 }
@@ -276,7 +276,7 @@ impl LaunchPlan {
             }
             vm.virtual_file(
                 "/dev/root",
-                pvisor_guest::api::CONFIG_PATH,
+                pvisor_init::api::CONFIG_PATH,
                 serde_json::to_vec(&self.guest)?,
                 0o400,
                 true,
@@ -404,7 +404,7 @@ mod tests {
         let root = configure_image(&mut vm, None).unwrap();
         assert!(matches!(root, Root::Stage));
         vm.vsock_port(
-            pvisor_guest::api::CONTROL_READY_PORT,
+            pvisor_init::api::CONTROL_READY_PORT,
             "/tmp/ready".into(),
             false,
         )
@@ -446,7 +446,7 @@ mod tests {
         .unwrap();
         vm.task_stdio(0, 1, 2).unwrap();
         assert_eq!(
-            vm.vsock_port(pvisor_guest::api::CONTROL_READY_PORT, path, true)
+            vm.vsock_port(pvisor_init::api::CONTROL_READY_PORT, path, true)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::AlreadyExists

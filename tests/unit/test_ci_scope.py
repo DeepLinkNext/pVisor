@@ -25,8 +25,9 @@ class ScopeTests(unittest.TestCase):
             "apps/cli/src/main.rs": set(ci_scope.JOBS),
             "crates/pvisor/src/image/cache/http.rs": set(ci_scope.JOBS),
             "Cargo.lock": set(ci_scope.JOBS),
-            "fw/Makefile": set(ci_scope.JOBS),
-            "pvisor-kernel/build.py": set(ci_scope.JOBS),
+            "guest/pvisor-init/tests/api_contract.rs": {"core", "windows"},
+            "guest/firmware/Makefile": set(ci_scope.JOBS),
+            "guest/kernel/build.py": set(ci_scope.JOBS),
             "new-package/build.rs": set(ci_scope.JOBS),
         }.items():
             with self.subTest(path=path):

@@ -561,11 +561,11 @@ fn data_workspace(
     for arg in &args[5 + usize::from(comparison.is_some())..] {
         argv.push(arg.to_str().ok_or("non-UTF-8 guest argument")?.to_owned());
     }
-    let config = pvisor_guest::api::GuestConfig {
+    let config = pvisor_init::api::GuestConfig {
         argv,
         cwd: "/".into(),
         stdio_ports: Some([true; 3]),
-        shares: vec![pvisor_guest::api::GuestShare {
+        shares: vec![pvisor_init::api::GuestShare {
             tag: "workspace".into(),
             path: "/workspace".into(),
             read_only: false,
@@ -574,7 +574,7 @@ fn data_workspace(
     };
     vm.virtual_file(
         "/dev/root",
-        pvisor_guest::api::CONFIG_PATH,
+        pvisor_init::api::CONFIG_PATH,
         serde_json::to_vec(&config)?,
         0o400,
         true,

@@ -26,7 +26,7 @@ Public entry points live in `pvisor_vm::api`: traits declare configuration, exec
 2. The builder establishes RAM regions, kernel and boot parameters, installs selected devices, and asks the platform backend to register memory and create vCPUs.
 3. `VmRuntime::run(self, on_ready)` consumes the configuration and delivers `VmmHandle` through its ready callback. The callback must return promptly so the event loop can progress. The function returns an execution result, not a handle.
 4. vCPUs enter hardware virtualization. CPU threads or the event loop handle exits requiring host work, device notifications, interrupts and control requests.
-5. The guest `pvisor-guest` supervisor manages guest startup and process context; the host Session retains ownership of Execution cleanup and result publication.
+5. The guest `pvisor-init` supervisor manages guest startup and process context; the host Session retains ownership of Execution cleanup and result publication.
 
 Ordinary guest instructions and most system calls execute inside the guest. A guest `read` reaches virtio-fs when an exported tree requires backend I/O; cached pages, tmpfs or procfs operations may complete locally. Network connections cross guest TCP/IP and virtio-net to host egress.
 

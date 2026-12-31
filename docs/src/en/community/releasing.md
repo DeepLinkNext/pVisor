@@ -36,7 +36,7 @@ Before pushing the first release tag, verify that the `pvisor-sandbox` Trusted P
 
 ## Prepare a release
 
-1. Set the same `X.Y.Z` version in `pyproject.toml`, the workspace package section of `Cargo.toml` and `pvisor/__init__.py`.
+1. Set the same `X.Y.Z` version in `pyproject.toml`, the workspace package section of `Cargo.toml` and `python/pvisor/__init__.py`.
 2. Refresh the Rust and Python lockfiles for the package version, then run the release version check:
 
    ```bash
@@ -57,7 +57,7 @@ Before pushing the first release tag, verify that the `pvisor-sandbox` Trusted P
 ### Pre-release tags {#prerelease-tags}
 
 Pre-release tags use a canonical PEP 440 version with an `a`, `b` or `rc` suffix,
-such as `v0.5.0a3`. Set `pyproject.toml` and `pvisor/__init__.py` to that
+such as `v0.5.0a3`. Set `pyproject.toml` and `python/pvisor/__init__.py` to that
 canonical version and the workspace `Cargo.toml` version to the equivalent
 SemVer form (`0.5.0-alpha.3`); the validator maps them to one canonical version.
 Pre-release tag pushes run the same CI, wheel and platform acceptance gates,
@@ -110,7 +110,7 @@ build/acceptance gates require a newly validated version rather than this shortc
 
 The PEP 517 backend is setuptools with repository-owned `scripts/packaging/build_backend.py`. It builds the native components and stages platform payloads before wheel assembly. `setup.py` installs binary scripts without Python console-entry-point wrappers and marks wheels platform-specific while retaining Python/ABI tags `py3-none`.
 
-Packaging builds the pinned firmware sources in `fw/`, verifies downloaded kernel
+Packaging builds the pinned firmware sources in `guest/firmware/`, verifies downloaded kernel
 inputs and caches builds by their inputs. `PVISOR_LIBKRUNFW_PATH` can select an
 existing payload. Missing firmware is a build error. Each platform exports its
 corresponding firmware sources for publication alongside the wheels.

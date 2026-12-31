@@ -66,7 +66,7 @@ must satisfy these rules:
 The following crates use this boundary.
 
 - Runtime components include `pvisor-vm`, `pvisor-overlayfs`, `pvisor-overlaynet`,
-  `pvisor-containers` and `pvisor-guest`.
+  `pvisor-containers` and `pvisor-init`.
 - Applications include `pvisor-cli`, `pvisor-replay` and `pvisor-shim`.
 
 Other crates retain their current interfaces until their own focused refactor.

@@ -2,24 +2,25 @@ include Cargo.toml Cargo.lock rust-toolchain.toml mise.toml mise.lock uv.lock .c
 recursive-include apps *
 include plugins/package.json plugins/*.mjs
 recursive-include crates *
+recursive-include guest/pvisor-init *
 recursive-include vendor *
 recursive-include scripts *.py *.sh
 include scripts/packaging/product-binaries.txt
-include fw/Makefile fw/README.md fw/IMPORT.md fw/LICENSE-* fw/config-libkrunfw* fw/build_on_krunvm*.sh fw/bin2cbundle.py
-recursive-include fw/patches *.patch
-recursive-include fw/patches-tee *.patch
-recursive-include fw/include *
-recursive-include fw/initrd *
-recursive-include fw/qboot *
-recursive-include fw/tests *.py
-recursive-include fw/utils *
-recursive-include pvisor-kernel *
+include guest/firmware/Makefile guest/firmware/README.md guest/firmware/IMPORT.md guest/firmware/LICENSE-* guest/firmware/config-libkrunfw* guest/firmware/build_on_krunvm*.sh guest/firmware/bin2cbundle.py
+recursive-include guest/firmware/patches *.patch
+recursive-include guest/firmware/patches-tee *.patch
+recursive-include guest/firmware/include *
+recursive-include guest/firmware/initrd *
+recursive-include guest/firmware/qboot *
+recursive-include guest/firmware/tests *.py
+recursive-include guest/firmware/utils *
+recursive-include guest/kernel *
 global-exclude *.pyc *.pyo
 prune target
-prune pvisor-kernel/target
+prune guest/kernel/target
 prune vendor/*/target
 exclude vendor/hyper/Cargo.lock
-prune fw/linux-*
-prune fw/tarballs
+prune guest/firmware/linux-*
+prune guest/firmware/tarballs
 include tests/tasks.toml
 recursive-include tests/tasks *.sh

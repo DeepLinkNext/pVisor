@@ -23,7 +23,7 @@ VM 的网络控制点位于 virtio-net 之后：guest 输出 Ethernet frame，Ov
 
 | 组件 | 状态与职责 | 生命周期 |
 | --- | --- | --- |
-| `pvisor-guest` / guest Linux | 接口地址、路由、应用 socket 与 guest TCP | 跟随 guest；静态网络配置不等待 DHCP |
+| `pvisor-init` / guest Linux | 接口地址、路由、应用 socket 与 guest TCP | 跟随 guest；静态网络配置不等待 DHCP |
 | `pvisor-vm` virtio-net | descriptor、帧收发与虚拟设备 | 跟随 VM；按设备合同访问 guest RAM |
 | OverlayNet `VmNetwork` | smoltcp、DNS 映射、flow 表、连接任务和有界缓冲 | 每个 Execution 独立准备与关闭 |
 | egress policy / connector | 逻辑目标授权、宿主解析、具体地址检查和连接 | 使用本次 Execution 的有效策略与预算 |

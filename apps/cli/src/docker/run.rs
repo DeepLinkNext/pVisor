@@ -90,7 +90,7 @@ fn start_image(args: ContainerArgs) -> anyhow::Result<i32> {
     let stop_signal = args
         .stop_signal
         .as_deref()
-        .map(pvisor_guest::api::GuestSignal::parse_signal)
+        .map(pvisor_init::api::GuestSignal::parse_signal)
         .transpose()?;
     ensure!(
         args.stop_timeout.is_none_or(|timeout| timeout <= 86_400),

@@ -83,7 +83,7 @@ fn run_vm(root: &std::path::Path) {
     if diagnostic.is_some() {
         argv.push("measure".into());
     }
-    let config = pvisor_guest::api::GuestConfig {
+    let config = pvisor_init::api::GuestConfig {
         argv,
         cwd: "/".into(),
         stdio_ports: Some([true, true, false]),
@@ -91,7 +91,7 @@ fn run_vm(root: &std::path::Path) {
     };
     vm.virtual_file(
         "/dev/root",
-        pvisor_guest::api::CONFIG_PATH,
+        pvisor_init::api::CONFIG_PATH,
         serde_json::to_vec(&config).unwrap(),
         0o400,
         true,

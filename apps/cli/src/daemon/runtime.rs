@@ -962,7 +962,7 @@ impl NativeRuntime {
         let native_control = ports_dir.join("guest.sock");
         let cold_ready = if parked.is_none() {
             let ready = GuestReady::bind(&ports_dir)?;
-            vsock_ports.insert(pvisor_guest::api::CONTROL_PORT, native_control.clone());
+            vsock_ports.insert(pvisor_init::api::CONTROL_PORT, native_control.clone());
             Some(ready)
         } else {
             None

@@ -11,6 +11,6 @@
 排查 `call_21_8` 时，在同一镜像的新隔离容器内单独运行
 `find / -name doomgeneric_img.c.backup` 并记录标准错误与退出码。原轨迹将
 标准错误重定向到 `/dev/null`。旧版 Linux FW 会列出 PID 1 和内核线程，
-遍历其 `fdinfo` 和 `map_files` 时因权限不足返回 1。现在[访客初始化](../../../../crates/pvisor-guest/README.md)
+遍历其 `fdinfo` 和 `map_files` 时因权限不足返回 1。现在[访客初始化](../../../../guest/pvisor-init/README.md)
 对不保留 `CAP_SYS_PTRACE` 的受限进程配置使用 `hidepid=4`。复验须使用新轮次，
 检查三端第 140 次调用均返回 0，不增加容器权限或忽略退出状态。

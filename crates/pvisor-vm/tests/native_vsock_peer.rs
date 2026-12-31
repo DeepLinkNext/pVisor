@@ -179,7 +179,7 @@ fn run_vm(root: &Path, role: &str, direct: bool, refused: bool, shared: bool) {
         let stream =
             UnixStream::connect(root.parent().unwrap().join(format!("{role}.net"))).unwrap();
         vm.network(stream, [2, 80, 86, 0, 0, address[3]]).unwrap();
-        network = Some(pvisor_guest::api::NetworkConfig {
+        network = Some(pvisor_init::api::NetworkConfig {
             address,
             gateway: [10, 231, 70, 1],
         });
@@ -198,7 +198,7 @@ fn run_vm(root: &Path, role: &str, direct: bool, refused: bool, shared: bool) {
     if shared {
         argv.push("large".into());
     }
-    let config = pvisor_guest::api::GuestConfig {
+    let config = pvisor_init::api::GuestConfig {
         argv,
         cwd: "/".into(),
         network,
@@ -207,7 +207,7 @@ fn run_vm(root: &Path, role: &str, direct: bool, refused: bool, shared: bool) {
     };
     vm.virtual_file(
         "/dev/root",
-        pvisor_guest::api::CONFIG_PATH,
+        pvisor_init::api::CONFIG_PATH,
         serde_json::to_vec(&config).unwrap(),
         0o400,
         true,

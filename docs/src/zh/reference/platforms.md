@@ -25,8 +25,8 @@ Linux/macOS 的完整 wheel 和 native archive 包含两个同版本、同目录
 `cargo build -p pvisor-cli` 的全部目标和完整 Windows 安装包尚未支持。
 wheel 目标为 Linux x86_64 musl 和 macOS arm64，安装步骤见[安装指南](../start/installation.md)。
 
-`pvisor-guest` 是 `pvisor-vm` 内嵌的 Linux PID 1 supervisor，在 Windows 上交叉编译后仍是
-Linux payload，不需要安装宿主 `pvisor-guest.exe`。`whp_smoke.exe` 和 `vm_api_case`
+`pvisor-init` 是 `pvisor-vm` 内嵌的 Linux PID 1 supervisor，在 Windows 上交叉编译后仍是
+Linux payload，不需要安装宿主 `pvisor-init.exe`。`whp_smoke.exe` 和 `vm_api_case`
 是 CI 探针，不作为产品命令安装。
 `containerd-shim-pvisor-v2` 用于 Linux containerd 集成，单独交付。guest 工作负载
 须为 Linux 程序。

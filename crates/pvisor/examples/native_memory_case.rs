@@ -1,4 +1,4 @@
-//! Linux/KVM driver for pvisor-kernel/tests/memory.py.
+//! Linux/KVM driver for guest/kernel/tests/memory.py.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux {
@@ -84,7 +84,7 @@ mod linux {
         }
         vm.filesystem("/dev/root", &root, 0)?;
         vm.task_stdio(0, 1, 2)?;
-        let launch = pvisor_guest::api::GuestConfig {
+        let launch = pvisor_init::api::GuestConfig {
             argv: vec!["/probe".into()],
             cwd: "/".into(),
             stdio_ports: Some([true; 3]),
@@ -92,7 +92,7 @@ mod linux {
         };
         vm.virtual_file(
             "/dev/root",
-            pvisor_guest::api::CONFIG_PATH,
+            pvisor_init::api::CONFIG_PATH,
             serde_json::to_vec(&launch)?,
             0o400,
             true,

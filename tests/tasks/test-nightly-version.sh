@@ -3,7 +3,7 @@ set -Eeuo pipefail
 if [[ $# -gt 0 ]]; then echo "too many arguments for test-nightly-version" >&2; exit 2; fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/scripts/ci" "$work/pvisor" "$work/src"
+mkdir -p "$work/scripts/ci" "$work/python/pvisor" "$work/src"
 cp "$MISE_PROJECT_ROOT/scripts/ci/set_nightly_local_version.py" "$work/scripts/ci/"
 # Run the production task in an isolated, dependency-free project. No firmware,
 # registry access or wheel compilation is needed to exercise both lockfiles.
@@ -35,7 +35,7 @@ for name in ("python", "uv", "rust"):
     '[workspace]\nmembers = ["."]\n[workspace.package]\nversion = "1.2.3"\n'
     '[package]\nname = "nightly-fixture"\nversion.workspace = true\n'
 )
-(work / "pvisor/__init__.py").write_text('__version__ = "1.2.3"\n')
+(work / "python/pvisor/__init__.py").write_text('__version__ = "1.2.3"\n')
 (work / "src/lib.rs").write_text("")
 PY
 mise trust "$work/mise.toml"
@@ -46,7 +46,7 @@ mise trust "$work/mise.toml"
   mise run set-nightly-version -- g42.abcdef0
   cargo metadata --offline --locked --format-version 1 >/dev/null
   # Check the wheel builder's locked dev-tool invocation.
-  uv run --offline --locked --only-group dev python - <<'PY'
+  PYTHONPATH="$work/python" uv run --offline --locked --only-group dev python - <<'PY'
 import tomllib
 from pathlib import Path
 from pvisor import __version__

@@ -6,7 +6,7 @@
 //! logic stays unit-testable on any host.
 
 #[cfg(any(feature = "vm", test))]
-use pvisor_guest::api::GuestValidation;
+use pvisor_init::api::GuestValidation;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -1101,7 +1101,7 @@ pub(crate) fn validate_vm_process(
 pub(crate) fn guest_config(
     process: &ProcessPlan,
     control: bool,
-) -> anyhow::Result<pvisor_guest::api::GuestConfig> {
+) -> anyhow::Result<pvisor_init::api::GuestConfig> {
     // Identity, capabilities and no_new_privileges were validated at plan
     // time (validate_vm_process): the VM boundary subsumes host-process
     // security, mirroring kata/firecracker treatment of OCI process fields.
@@ -1115,7 +1115,7 @@ pub(crate) fn guest_config(
             Ok((key.to_owned(), value.to_owned()))
         })
         .collect::<anyhow::Result<_>>()?;
-    let config = pvisor_guest::api::GuestConfig {
+    let config = pvisor_init::api::GuestConfig {
         argv: process.argv.clone(),
         env,
         cwd: process.cwd.clone(),
@@ -1129,7 +1129,7 @@ pub(crate) fn guest_config(
         // control contract requires the workload to run in its own session
         // so Stop signals its process group without reaching PID 1.
         control,
-        process: control.then(|| pvisor_guest::api::ProcessConfig {
+        process: control.then(|| pvisor_init::api::ProcessConfig {
             new_session: true,
             ..Default::default()
         }),

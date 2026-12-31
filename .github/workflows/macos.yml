@@ -44,7 +44,7 @@ jobs:
       - name: Core Rust tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: >-
-          mise run test-rust -- pvisor-guest pvisor-containers pvisor-shim
+          mise run test-rust -- pvisor-init pvisor-containers pvisor-shim
           pvisor-core pvisor-gateway pvisor-overlay-core pvisor-overlayfs pvisor-overlaynet pvisor-replay
       - name: Agent plugins / Node 22
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}

@@ -1,6 +1,6 @@
 //! Commit guest WAL batches to replaceable uppers or opt-in fork archives.
 #[allow(dead_code)]
-#[path = "../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_namespace.rs"]
+#[path = "../../../guest/kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_namespace.rs"]
 mod model;
 include!("root_stage/replay.rs");
 #[path = "root_stage/barrier.rs"]
@@ -28,7 +28,7 @@ pub(crate) const WAL_MAX_BYTES: u64 = model::ROOT_WAL_MAX_BYTES as u64;
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn wal_abi_version() -> u64 {
-    include_str!("../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version")
+    include_str!("../../../guest/kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version")
         .trim()
         .parse()
         .expect("invalid root WAL ABI version")

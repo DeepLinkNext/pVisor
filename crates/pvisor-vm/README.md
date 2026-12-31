@@ -1,6 +1,6 @@
 # pvisor-vm
 
-Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
+Guest launch/control/exit contracts come from `pvisor_init::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
 
@@ -16,7 +16,7 @@ pVisor 的 Rust VM 运行时。VMM、设备、架构支持和虚拟化后端在�
 ## 实验性 Rust native kernel
 
 Linux 固件保持默认。`PVISOR_GUEST_KERNEL=rust-native` 显式选择
-根目录 [`pvisor-kernel`](../../pvisor-kernel/README.md) 的内置裁剪源码构建。
+[`guest/kernel`](../../guest/kernel/README.md) 的内置裁剪源码构建。
 Linux x86_64/aarch64 和 macOS aarch64 的产品构建同时内嵌 Linux 与 Rust native 两个压缩内核，
 运行时只需设置该选择变量，不读取外置 bundle，也不查找可执行文件旁的内核。
 `mise run build` 自动准备并同时嵌入两个载荷，没有用户侧 bundle 路径配置，
@@ -25,17 +25,17 @@ Linux x86_64/aarch64 和 macOS aarch64 的产品构建同时内嵌 Linux 与 Rus
 
 全新 Rust native VM 可在宿主设置 `PVISOR_RNGK_SYSCALL_PROFILE=1`，
 由 guest root 读取 `/proc/rngk_syscalls`。这是全机累计分发次数，不是耗时或单进程统计。
-默认关闭；[计数口径和验证方法](../../pvisor-kernel/README.md#syscall-counts)。
+默认关闭；[计数口径和验证方法](../../guest/kernel/README.md#syscall-counts)。
 
 x86-64 单 vCPU Rust native guest 默认启用
-[实验性 vDSO 短路](../../pvisor-kernel/README.md#experimental-x86-64-vdso-redirection)，
+[实验性 vDSO 短路](../../guest/kernel/README.md#experimental-x86-64-vdso-redirection)，
 设置 `PVISOR_RNGK_VDSO_REDIRECT=0` 可关闭。多 vCPU 始终走普通入口，
 显式设置 `1` 也不会启用重定向。
 开启后内核为每个地址空间映射一个用户只读身份页，支持 `getpid`、`gettid`、
 `getuid`、`geteuid`、`getgid`、`getegid` 和 `time(NULL)` 的短路，不改变 glibc
 或应用二进制。原始 syscall 仍进入内核；这不是用户态零陷入接口。
 
-`PVISOR_RNGK_FS_TRACE=1` 单独启用[根文件系统追踪](../../pvisor-kernel/README.md#root-filesystem-trace)。
+`PVISOR_RNGK_FS_TRACE=1` 单独启用[根文件系统追踪](../../guest/kernel/README.md#root-filesystem-trace)。
 正常退出时宿主在 stderr 输出 `rngk-fs-trace` 记录，按 FUSE unique 与同一台 VM 的
 guest 记录关联。仅用于诊断，不用于计时。默认不分配追踪缓冲。
 
@@ -53,7 +53,7 @@ Linux Rust native 可写直通挂载另有两个独立的设备能力：
   普通共享目录不能获得这一独占授权；
   有外部写入者时必须使用普通 `filesystem`，不能为加速而设置非零 TTL。
 
-适用条件、失效范围和验证方法见 [RNGK 文件系统传输](../../pvisor-kernel/README.md#filesystem-transport)。
+适用条件、失效范围和验证方法见 [RNGK 文件系统传输](../../guest/kernel/README.md#filesystem-transport)。
 
 实验 profile 只支持全新 VM。Linux x86_64/KVM 支持 1–64 vCPU，内存下限为
 16 MiB 与每 vCPU 1.5 MiB（向上取整）中的较大值；实际工作负载可能需要更多。
@@ -72,12 +72,12 @@ Linux x86_64/KVM 的 Rust guest 默认启用空闲停 tick 和按需抢占，不
 缺少该能力时直接使用 TSC。aarch64 Rust guest 从架构计数器结算运行区间，周期中断继续处理
 墙钟、抢占和 CPU 定时器。`PVISOR_DIAG_NATIVE_TIMER` 默认为 `auto`，`periodic`
 切回周期采样，Linux x86_64 还支持 `deadline`（保留忙时计账 tick）。验收方法见
-[Rust native kernel](../../pvisor-kernel/README.md#multi-vcpu-idle-tickless)。
+[Rust native kernel](../../guest/kernel/README.md#multi-vcpu-idle-tickless)。
 
 Linux x86_64/KVM 的冷页 pager 可在全新 VM 的 ready 回调中注册。
 注册期间 CPU 继续停在启动屏障，由运行时在回调完成后首次恢复；
 其他暂停状态不能注册。Rust guest 的宿主内存能力按
-[KVM 内存验收](../../pvisor-kernel/README.md#kvm-memory-acceptance) 分项验证。
+[KVM 内存验收](../../guest/kernel/README.md#kvm-memory-acceptance) 分项验证。
 
 Linux x86_64/KVM 的全新 Rust native VM 默认尝试使用宿主透明大页。
 普通私有匿名 RAM 中的完整 2 MiB 区间使用 GPA 和宿主地址均
@@ -564,8 +564,8 @@ RUSTDOCFLAGS='-D warnings' mise exec -- cargo doc --locked -p pvisor-vm --no-dep
 ```
 
 内嵌 supervisor 通过 Rust 的 Linux musl target 和 `rust-lld` 交叉编译，不需要
-Windows 上的 C 交叉编译器。固件从本仓库 `fw/` 在 Linux 构建，见
-[固件 Windows 构建说明](../../fw/README.md#windows-cross-compilation-from-linux)。
+Windows 上的 C 交叉编译器。固件从本仓库 `guest/firmware/` 在 Linux 构建，见
+[固件 Windows 构建说明](../../guest/firmware/README.md#windows-cross-compilation-from-linux)。
 使用 `make OS=Windows KERNEL_BUILD_TARGET=vmlinux` 得到 `libkrunfw.dll`，
 通过 `set_firmware_path` 传入其绝对路径；也可通过 `embedded_kernel` 提供字节。
 固件发现不会搜索 PATH 或下载上游 DLL。
@@ -701,7 +701,7 @@ For hardware acceptance, compile a disposable x86_64 native bundle with
 `sys_reboot` (the supervisor reports workload status before this call). For
 a second bundle, inject a panic in `first_kthread` before PID 1 is spawned.
 Embed each bundle in `vm_api_case` as described in the
-[kernel build instructions](../../pvisor-kernel/README.md#x86_64-vcpuram-matrix).
+[kernel build instructions](../../guest/kernel/README.md#x86_64-vcpuram-matrix).
 Set `PVISOR_GUEST_KERNEL=rust-native RUST_LOG=error` and run a static workload
 that exits 0, one KVM VM at a time with 1–2 vCPUs and a bounded watchdog.
 Both injected runs must show the kernel panic and the host log
@@ -1117,7 +1117,7 @@ Linux 物理池按有序 RAM 区间计算页号。每 64 页共用一个引用�
 
 `GuestCommand` 配合禁用 implicit init 的自定义 init；普通 Rust supervisor 继续使用 `/.pvisor-guest.json`。参数和环境不会继承宿主值，拒绝不支持的引号、控制字符、保留环境键及超长命令。`NetworkOptions` 显式控制自定义 init 的 DHCP，请求不会开启 TSI。`network` 默认关闭 DHCP。
 
-Rust supervisor 的可选私有 tmpfs 契约见 [pvisor-guest](../pvisor-guest/README.md)。容量属于已有 guest RAM 预算，工作区 stage 与临时 RAM 数据面分别管理；执行器默认策略不改变本 crate 的跨平台 API 定义。
+Rust supervisor 的可选私有 tmpfs 契约见 [pvisor-init](../../guest/pvisor-init/README.md)。容量属于已有 guest RAM 预算，工作区 stage 与临时 RAM 数据面分别管理；执行器默认策略不改变本 crate 的跨平台 API 定义。
 
 静态 x86_64 musl 的内核提取、无损打包、加载全部在本 crate 内完成；既有 `PVISOR_KRUNFW_PATH` / `PVISOR_KRUNFW_KERNEL_BUNDLE` **构建输入**保持兼容。`VmPlatform::embedded_kernel` 提供不可变共享字节和启动地址用于身份绑定。已配置内核或带内核布局的快照不重新加载固件；默认启动顺序在所有平台一致：构建内置内核优先，其次 `VmConfiguration::set_firmware_path(&mut self, PathBuf) -> io::Result<()>` 显式选择的文件，最后可执行文件旁的打包固件，缺失返回明确 `NotFound`。
 
@@ -1498,7 +1498,7 @@ The Rust native guest requests the extended OPEN format only on devices
 advertising the dedicated pVisor virtio-fs feature (bit 19). This does not
 negotiate READINDEX, grant a directory TTL, or skip host OPEN. Turning off
 READINDEX does not disable file-data reuse. Its
-[per-mount retention policy](../../pvisor-kernel/README.md#immutable-lower-data-in-the-rust-guest)
+[per-mount retention policy](../../guest/kernel/README.md#immutable-lower-data-in-the-rust-guest)
 does not require a patched Linux firmware. Linux firmware experiments with
 directory mirrors, lazy OPEN or writeback are separate from this read path.
 
@@ -1789,7 +1789,7 @@ upper 的命名空间修改只通过该 VM 的文件系统连接进行。
 并保留普通 FUSE lookup/readdir 和原有元数据期限，避免永久隐藏宿主新增文件。
 惰性只读 open 独立于此资格，目录镜像被拒绝时仍可使用。
 
-[Rust native kernel](../../pvisor-kernel/README.md#experimental-selection) 只移植正项
+[Rust native kernel](../../guest/kernel/README.md#experimental-selection) 只移植正项
 `READINDEX`，仅为符合条件且允许 guest 缓存的挂载提供。
 额外协商 virtio-fs bit 24，避免把普通 FUSE 的 bit 41（io_uring）误认为
 pVisor 协议。无 DAX 共享区和宿主写回时，设备检查物理不可变声明或上述逻辑目录资格；
@@ -2014,7 +2014,7 @@ Linux 固件在 `pVis` MMIO 设备上协商 bit 23；未协商 bit 25 时仅在�
 两种 guest 都可协商 bit 22，一次读取并确认中断原因。旧设备未提供该位时
 使用标准中断协议；Linux 此时也不使用专用 metadata kick。`WRITE` /
 `FSYNC` 始终等待实际完成。恢复快照时按保存的 offer 重建设备，旧快照不必改环境。
-见[固件验证步骤](../../fw/README.md#linux-virtio-fs-notifications)和
+见[固件验证步骤](../../guest/firmware/README.md#linux-virtio-fs-notifications)和
 [Rust native 工程对照](../../benchmark/evidence/README.md#file-io)。
 
 **按队列进行 split-ring handoff。** `PVISOR_VM_FS_QUEUE_HANDOFF` 未设置或为 `1` 时，
@@ -2332,7 +2332,7 @@ patch simply supplies no idle offer. Optional `offload_guest_idle(epoch)` reuses
 native writeback/reclaim after conditional pause; unconditional `offload_ram()`
 is still rejected in this profile. The single-CPU path below requires ABI-v2
 firmware; the dual-CPU extension uses ABI v3 as described below.
-The [Rust native guest](../../pvisor-kernel/README.md#single-vcpu-idle-handoff)
+The [Rust native guest](../../guest/kernel/README.md#single-vcpu-idle-handoff)
 uses ABI v2 with a one-shot deadline. Linux-only PSI, watchdog and compaction
 policy does not apply to it; a request to disable compaction is rejected.
 
@@ -2448,7 +2448,7 @@ Disabling PSI removes pressure accounting/triggers and is not a default policy.
 The idle profile enables the maintained PSI quiescence and timestamped replay
 patches. Pressure accounting, registered triggers, real timers and external wakes
 remain active; unsupported or ambiguous cases keep normal aggregation. See
-[firmware contracts and regression tests](../../fw/README.md#psi-idle-restart-quiescence).
+[firmware contracts and regression tests](../../guest/firmware/README.md#psi-idle-restart-quiescence).
 
 ### Atomic resume and next idle acquisition
 
@@ -2480,7 +2480,7 @@ paths before interrupts/tasks run, including rejected offers; it is never renewe
 with a fresh timeout. All RX, TX completion, TCP, application and other device
 wakes retain their paths. Other devices/unknown states keep their watchdogs.
 This is conditional guest maintenance scheduling controlled by Host policy,
-not Host execution of the guest network stack. See [firmware contracts and tests](../../fw/README.md#conditional-watchdog-deferral-at-idle-handoff).
+not Host execution of the guest network stack. See [firmware contracts and tests](../../guest/firmware/README.md#conditional-watchdog-deferral-at-idle-handoff).
 
 ### Fixed dual-vCPU idle and offload profile
 
@@ -2617,7 +2617,7 @@ then use the absolute bundle path it prints:
 
 ```sh
 mkdir -p target
-cc -O2 -Wall -Wextra -Werror -static pvisor-kernel/tests/vsock_peer.c -o target/vsock-peer-guest
+cc -O2 -Wall -Wextra -Werror -static guest/kernel/tests/vsock_peer.c -o target/vsock-peer-guest
 PVISOR_CASE_VSOCK_PEER_GUEST="$PWD/target/vsock-peer-guest" \
 PVISOR_BUILD_NATIVE_KERNEL_BUNDLE=/absolute/path/to/bundle \
   mise run test -- pvisor-vm -- --test native_vsock_peer --run-ignored only --nocapture
@@ -2650,7 +2650,7 @@ Build the updated native kernel, then run the probes using the bundle path:
 
 ```sh
 mkdir -p target
-cc -O2 -Wall -Wextra -Werror -static pvisor-kernel/tests/inet_peer.c -o target/inet-peer-guest
+cc -O2 -Wall -Wextra -Werror -static guest/kernel/tests/inet_peer.c -o target/inet-peer-guest
 PVISOR_CASE_INET_PEER_GUEST="$PWD/target/inet-peer-guest" \
 PVISOR_BUILD_NATIVE_KERNEL_BUNDLE=/absolute/path/to/bundle \
   mise run test -- pvisor-vm -- --test native_vsock_peer --run-ignored only -E 'test(native_inet_peer)'

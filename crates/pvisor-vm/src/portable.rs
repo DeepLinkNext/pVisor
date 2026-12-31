@@ -399,7 +399,7 @@ impl VmConfiguration for VmBuilder {
         ))]
         {
             self.inner.deferred_root(Box::new(move || {
-                use pvisor_guest::api::GuestValidation;
+                use pvisor_init::api::GuestValidation;
                 let DeferredRoot { overlay, guest } = prepare()?;
                 if !matches!(overlay.semantics, PermissionSemantics::LinuxComplete)
                     || guest.root_disk.is_some()

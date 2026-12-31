@@ -437,7 +437,7 @@ pub(super) async fn supervise_slot(
     let mut host = UnixStream::from_std(host)?;
     let executor = pvisor::VmExecutor::new(settings)?
         .with_vsock_ports(BTreeMap::from([(
-            pvisor_guest::api::CONTROL_PORT,
+            pvisor_init::api::CONTROL_PORT,
             ports.join("guest.sock"),
         )]))?
         .with_control_ready(ready.path.clone())?

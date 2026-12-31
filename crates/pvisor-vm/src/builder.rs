@@ -414,7 +414,7 @@ impl<B: Backend> Builder<B> {
             || cfg.apply_target.is_some()
             || !cfg.access_policy.same_rules(&Default::default())
             || device.virtual_entries.iter().any(|entry| {
-                ![GUEST_INIT_PATH, pvisor_guest::api::CONFIG_PATH]
+                ![GUEST_INIT_PATH, pvisor_init::api::CONFIG_PATH]
                     .iter()
                     .any(|s| s.trim_start_matches('/').as_bytes() == entry.name.as_bytes())
             })
@@ -704,7 +704,7 @@ impl<B: Backend> Builder<B> {
             write!(
                 command.prolog.get_or_insert_with(String::new),
                 " {}=1",
-                pvisor_guest::api::DEFERRED_ROOT_ENV
+                pvisor_init::api::DEFERRED_ROOT_ENV
             )
             .expect("writing to String");
         }
@@ -1302,7 +1302,7 @@ impl<B: Backend> Builder<B> {
         &mut self,
         prepare: crate::vmm::vmm_config::fs::PrepareOverlay,
     ) -> io::Result<()> {
-        use pvisor_guest::api::{DEFERRED_ROOT_MOUNTPOINT, DEFERRED_ROOT_TAG};
+        use pvisor_init::api::{DEFERRED_ROOT_MOUNTPOINT, DEFERRED_ROOT_TAG};
         if !self.implicit_init
             || self.resources.rust_native_kernel
             || self.resources.snapshot_profile
@@ -1368,7 +1368,7 @@ impl<B: Backend> Builder<B> {
         mode: u32,
         one_shot: bool,
     ) -> io::Result<()> {
-        if self.deferred_root && matches!(tag, "/dev/root" | pvisor_guest::api::DEFERRED_ROOT_TAG) {
+        if self.deferred_root && matches!(tag, "/dev/root" | pvisor_init::api::DEFERRED_ROOT_TAG) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "deferred root owns its virtual entries",

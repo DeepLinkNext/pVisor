@@ -3112,7 +3112,7 @@ dependencies = [
  "proptest",
  "pvisor-core",
  "pvisor-gateway",
- "pvisor-guest",
+ "pvisor-init",
  "pvisor-overlay-core",
  "pvisor-overlayfs",
  "pvisor-overlaynet",
@@ -3159,7 +3159,7 @@ dependencies = [
  "pvisor-containers",
  "pvisor-core",
  "pvisor-gateway",
- "pvisor-guest",
+ "pvisor-init",
  "pvisor-overlay-core",
  "pvisor-overlaynet",
  "pvisor-vm",
@@ -3192,7 +3192,7 @@ dependencies = [
  "flate2",
  "fs2",
  "pvisor-core",
- "pvisor-guest",
+ "pvisor-init",
  "pvisor-overlaynet",
  "pvisor-vm",
  "reqwest",
@@ -3255,7 +3255,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pvisor-guest"
+name = "pvisor-init"
 version = "0.5.0-alpha.3"
 dependencies = [
  "flate2",
@@ -3391,7 +3391,7 @@ dependencies = [
  "oci-spec 0.10.0",
  "proptest",
  "pvisor-core",
- "pvisor-guest",
+ "pvisor-init",
  "pvisor-overlay-core",
  "pvisor-overlaynet",
  "pvisor-vm",
@@ -3433,7 +3433,7 @@ dependencies = [
  "proptest",
  "pvisor",
  "pvisor-core",
- "pvisor-guest",
+ "pvisor-init",
  "pvisor-overlay-core",
  "rand 0.9.4",
  "rstest",

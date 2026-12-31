@@ -18,7 +18,7 @@ case "$2" in
     done < "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt"
     if [[ "$2" == all ]]; then
       component_args=(--all)
-      if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then names+=(containerd-shim-pvisor-v2 pvisor-guest); fi
+      if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then names+=(containerd-shim-pvisor-v2 pvisor-init); fi
     fi
     ;;
   shim|shim-vm) component_args=("--$2"); names=(containerd-shim-pvisor-v2) ;;

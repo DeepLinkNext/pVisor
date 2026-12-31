@@ -8,7 +8,7 @@ explicit maximum-value regressions and compare generated resource combinations
 with an independent wider-integer oracle; these are not guest-boot acceptance.
 
 
-Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
+Guest launch/control/exit contracts come from `pvisor_init::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
 
@@ -341,7 +341,7 @@ semantics.
 
 ## Exec-in-VM through the guest control protocol (feature `vm`)
 
-Exec into a VM task rides the same `pvisor-guest` control protocol the CLI
+Exec into a VM task rides the same `pvisor-init` control protocol the CLI
 and `pvisor daemon` use — there is no shim-specific guest agent any more.
 The guest supervisor starts its host-only vsock listener (port 1025) from
 `/.pvisor-guest.json` whenever `control` is enabled (`io.pvisor.vm.exec=off`
@@ -355,7 +355,7 @@ without `/run`, e.g. rootless, it falls back to the temp directory):
 - one control connection per exec plus short-lived connections for
   signals and PTY resizes. Each short connection has a five-second deadline
   covering connect, write and the full reply. Teardown signals are best effort.
-  Frames are length-bounded JSON (`pvisor_guest::api`).
+  Frames are length-bounded JSON (`pvisor_init::api`).
 - the guest process starts at `Exec` time (containerd's `Start` reports
   the pid; there is no two-phase gate across the VM boundary)
 - each task reserves the exec ID before opening I/O. A pre-dispatch failure
@@ -424,7 +424,7 @@ Semantics by design:
   (`ro,nosuid,nodev` — deliberately not `noexec`) and forks one sibling per
   payload. The VM tier stages the binary into the rootfs (same
   materialization as any staged payload) and the guest supervisor starts it
-  from the launch config (`pvisor-guest` `GuestConfig.sidecars`). Payloads
+  from the launch config (`pvisor-init` `GuestConfig.sidecars`). Payloads
   marked `"share": true` (with the catalogue's `share_dir`) never copy in
   the VM tier: the directory is attached as one read-only DAX virtio-fs
   share (`ro,dax=inode` in the guest) and staged targets become symlinks

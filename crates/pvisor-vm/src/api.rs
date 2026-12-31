@@ -1218,7 +1218,7 @@ pub struct DeferredRoot {
     pub overlay: OverlayConfig,
     /// Validated and serialized as a one-shot guest launch file (at most 1 MiB).
     /// A block-device root is incompatible with this profile.
-    pub guest: pvisor_guest::api::GuestConfig,
+    pub guest: pvisor_init::api::GuestConfig,
 }
 
 /// Opaque backend state, preserving the existing serialized machine-state format.

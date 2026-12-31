@@ -10,5 +10,5 @@
 `cargo build --locked -p pvisor-cli -p pvisor-replay`. The two applications
 share private installation checks and option handling in `shared/`, not a
 Cargo dependency on each other. On Unix, [daemon services](cli/DAEMON.md)
-run in separate processes launched through `pvisor daemon`. Shared runtime libraries and
-the guest supervisor live under [`crates/`](../crates/).
+run in separate processes launched through `pvisor daemon`. Shared runtime libraries live under [`crates/`](../crates/).
+The guest supervisor lives under [`guest/pvisor-init/`](../guest/pvisor-init/).

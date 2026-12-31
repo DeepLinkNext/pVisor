@@ -77,7 +77,7 @@ pub fn embed_kernel() {
 
 fn embed_native_kernel(target: &str) {
     println!("cargo:rerun-if-env-changed=PVISOR_BUILD_NATIVE_KERNEL_BUNDLE");
-    println!("cargo:rerun-if-changed=../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version");
+    println!("cargo:rerun-if-changed=../../guest/kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version");
     println!("cargo:rustc-check-cfg=cfg(pvisor_embedded_native_kernel)");
     println!("cargo:rustc-check-cfg=cfg(pvisor_root_stage_wal_compatible)");
     println!("cargo:rustc-check-cfg=cfg(pvisor_mapped_image_lower)");

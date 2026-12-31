@@ -2127,7 +2127,7 @@ impl<F: FileSystem + Sync> Server<F> {
             out_size,
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        use pvisor_guest::api::{
+        use pvisor_init::api::{
             EXIT_CLAIM_IOCTL, EXIT_REPORT_BYTES, EXIT_REPORT_IOCTL, EXIT_TOKEN_BYTES,
         };
         if matches!(cmd, EXIT_CLAIM_IOCTL | EXIT_REPORT_IOCTL | 0x7602) {
@@ -3298,7 +3298,7 @@ mod guest_cache_tests {
 
     #[test]
     fn guest_exit_wire_binds_root_pid1_framing_and_snapshot() {
-        use pvisor_guest::api::{EXIT_CLAIM_IOCTL, EXIT_REPORT_IOCTL};
+        use pvisor_init::api::{EXIT_CLAIM_IOCTL, EXIT_REPORT_IOCTL};
         let mut root = Server::new(NullFs, false);
         root.configure_profile_scope("/dev/root");
         let status = Arc::new(AtomicI32::new(i32::MAX));
@@ -3361,7 +3361,7 @@ mod guest_cache_tests {
         let mut restored = Server::new(NullFs, false);
         restored.configure_profile_scope("/dev/root");
         restored.restore_state(&snapshot).unwrap();
-        let report = pvisor_guest::api::GuestExitReport::report(&token, 23).unwrap();
+        let report = pvisor_init::api::GuestExitReport::report(&token, 23).unwrap();
         let input = || IoctlIn {
             cmd: EXIT_REPORT_IOCTL,
             in_size: 20,
@@ -3389,7 +3389,7 @@ mod guest_cache_tests {
         root.configure_profile_scope("/dev/root");
         let status = Arc::new(AtomicI32::new(i32::MAX));
         let body = IoctlIn {
-            cmd: pvisor_guest::api::EXIT_CLAIM_IOCTL,
+            cmd: pvisor_init::api::EXIT_CLAIM_IOCTL,
             out_size: 16,
             flags: 16,
             ..Default::default()

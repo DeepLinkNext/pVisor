@@ -6,7 +6,7 @@ use crate::startup_profile;
 use anyhow::{Context, ensure};
 use pvisor_core::operation::{ExecutionCheckpoint, OperationKind, SnapshotRamStorage};
 use pvisor_core::persistence::Persistence;
-use pvisor_guest::api::GuestValidation;
+use pvisor_init::api::GuestValidation;
 use pvisor_vm::api::{RamDeltaState, RestoreState, RuntimeSupport, SnapshotCapture, SnapshotState};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -125,7 +125,7 @@ pub(super) struct PreparedRestore {
     pub root: super::supported::OverlayDeviceSpec,
     pub workspace: Option<super::supported::OverlayDeviceSpec>,
     pub workspace_target: Option<PathBuf>,
-    pub guest: pvisor_guest::api::GuestConfig,
+    pub guest: pvisor_init::api::GuestConfig,
     pub ram: std::sync::Arc<fs::File>,
     pub ram_path: PathBuf,
     pub _eager_ram: Option<tempfile::NamedTempFile>,
@@ -920,7 +920,7 @@ pub(super) mod native {
         pub root: OverlayDeviceSpec,
         pub workspace: Option<OverlayDeviceSpec>,
         pub workspace_target: Option<PathBuf>,
-        pub guest: pvisor_guest::api::GuestConfig,
+        pub guest: pvisor_init::api::GuestConfig,
         pub cpus: u8,
         pub memory_mib: u32,
         pub state: MachineSnapshot,

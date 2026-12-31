@@ -83,7 +83,7 @@ jobs:
       - name: Core and guest public contracts (no WHP required)
         if: ${{ !cancelled() }}
         timeout-minutes: 10
-        run: mise run test -- pvisor-core pvisor-guest -- --lib --tests --profile windows-ci 2>&1 | tee "$NATIVE_EVIDENCE/core-guest.log"
+        run: mise run test -- pvisor-core pvisor-init -- --lib --tests --profile windows-ci 2>&1 | tee "$NATIVE_EVIDENCE/core-guest.log"
       - name: Windows VM contracts with network and block devices
         if: ${{ !cancelled() }}
         timeout-minutes: 10
@@ -102,7 +102,7 @@ jobs:
         run: mise run test -- pvisor-vm -- --no-default-features --lib --tests --profile windows-ci 2>&1 | tee "$NATIVE_EVIDENCE/vm-minimal.log"
       - name: API documentation
         if: ${{ !cancelled() }}
-        run: RUSTDOCFLAGS='-D warnings' mise exec -- cargo doc --locked -p pvisor-vm -p pvisor-containers -p pvisor-overlaynet -p pvisor-guest --no-deps 2>&1 | tee "$NATIVE_EVIDENCE/rustdoc.log"
+        run: RUSTDOCFLAGS='-D warnings' mise exec -- cargo doc --locked -p pvisor-vm -p pvisor-containers -p pvisor-overlaynet -p pvisor-init --no-deps 2>&1 | tee "$NATIVE_EVIDENCE/rustdoc.log"
       - name: Upload native contract logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -128,7 +128,7 @@ jobs:
       - name: Build pinned, checksum-verified Windows firmware
         run: |
           mkdir -p target/whp-firmware
-          cp -a fw/. target/whp-firmware/
+          cp -a guest/firmware/. target/whp-firmware/
           make -C target/whp-firmware OS=Windows KERNEL_BUILD_TARGET=vmlinux -j2
       - name: Build static Linux functional probe
         run: |

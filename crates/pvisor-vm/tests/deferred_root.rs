@@ -8,7 +8,7 @@
 #[path = "lifecycle/firmware.rs"]
 mod firmware;
 
-use pvisor_guest::api::GuestConfig;
+use pvisor_init::api::GuestConfig;
 use pvisor_vm::api::{
     DeferredRoot, OverlayConfig, PermissionSemantics, RuntimeSupport, VmBuilder, VmConfiguration,
     VmPlatform, VmRuntime,

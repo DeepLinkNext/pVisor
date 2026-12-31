@@ -65,7 +65,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     if args.task_stdio {
         vm.task_stdio(0, 1, 2)?;
     }
-    let mut config = pvisor_guest::api::GuestConfig {
+    let mut config = pvisor_init::api::GuestConfig {
         argv: args.command,
         cwd: "/".into(),
         stdio_ports: Some([args.task_stdio; 3]),
@@ -117,7 +117,7 @@ fn run(args: Args) -> anyhow::Result<()> {
             "readonly and rootfs must be disjoint directories"
         );
         vm.read_only_filesystem("readonly", &readonly)?;
-        config.shares.push(pvisor_guest::api::GuestShare {
+        config.shares.push(pvisor_init::api::GuestShare {
             tag: "readonly".into(),
             path: "/readonly".into(),
             read_only: true,
@@ -125,7 +125,7 @@ fn run(args: Args) -> anyhow::Result<()> {
     }
     vm.virtual_file(
         "/dev/root",
-        pvisor_guest::api::CONFIG_PATH,
+        pvisor_init::api::CONFIG_PATH,
         serde_json::to_vec(&config)?,
         0o400,
         true,

@@ -415,12 +415,12 @@ Expand only with scoped net benefit, permitted non-target regression and accepta
 
 | Work package | Main integration | Deliverable |
 |---|---|---|
-| Guest-kernel cache | [fw](https://github.com/DeepLinkNext/pVisor/blob/main/fw/README.md), FUSE/VFS patches/configuration | Import, local open, page ownership, version checks, kernel budgets |
+| Guest-kernel cache | [fw](https://github.com/DeepLinkNext/pVisor/blob/main/guest/firmware/README.md), FUSE/VFS patches/configuration | Import, local open, page ownership, version checks, kernel budgets |
 | VMM filesystem | [virtio-fs](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor-vm/src/devices/virtio/fs), [VM API](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/README.md) | Trusted references, handleless service, binding, queues/updates and capture |
 | Stage/observation | [OverlayCore](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/README.md), [FilesystemService](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/src/service.rs) | Composition/copy-up, baseline, actual effects, partial failures and seal |
 | Host-cache lessons | [OverlayFs](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlayfs/README.md) | Owned-view contracts, invalidation/failure cases within adapter boundaries |
 | Image/import format | [Shared-image design](../../lazy-image-v2.md) | Revision, index, content checks, complete permissions, format/build evidence |
-| Guest userspace | [pvisor-guest](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-guest/README.md) | Necessary initialization/ACK, keeping ordinary stat/open in kernel |
+| Guest userspace | [pvisor-init](https://github.com/DeepLinkNext/pVisor/blob/main/guest/pvisor-init/README.md) | Necessary initialization/ACK, keeping ordinary stat/open in kernel |
 | Lifecycle/integration | [runtime](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/runtime), [environment snapshot](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/environment_snapshot) | Admission/freeze/restore/fork/configuration/Host authority |
 | Validation/performance | [specifications](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md), [benchmark](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md) | Candidate cases, fault/interleaving tests, real VM harness, raw evidence/statistics |
 
@@ -461,7 +461,7 @@ Choose commands for actual edits, covering target crates, affected consumer comp
 mise run test -- pvisor-vm
 mise run test -- pvisor-overlay-core
 mise run test -- pvisor-overlayfs
-mise run test -- pvisor-guest
+mise run test -- pvisor-init
 mise run test -- pvisor
 ```
 
@@ -539,7 +539,7 @@ Report stages as semantic correctness, fewer requests, improved target workloads
 2. State object retention, permissions, baseline observation and version conditions for every local operation; references cannot rely only on paths.
 3. Separate directory, attribute and data versions from backing identity. Lost updates and unknown commits enter explicit recovery/failure paths.
 4. Follow [Benchmark rules](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md), locate the registered experiment before measurement, and store raw data in its `.data/` directory.
-5. Keep implementation in existing crates and `fw/`; follow directory READMEs and API boundaries. Registration does not create an empty CLI switch.
+5. Keep implementation in existing crates and `guest/firmware/`; follow directory READMEs and API boundaries. Registration does not create an empty CLI switch.
 6. Follow the [specification rules](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md). Candidate acceptance, test PASS and human approval remain separate; AI does not edit real approval ledgers/snapshots.
 
 ## 3. Alternatives and comparison {#alternatives}
@@ -565,7 +565,7 @@ First use known inputs and priming to validate local operations and handleless d
 
 EROFS supplies guest-native read-only inode/directory/content layout and is an alternative immutable lower. See [EROFS documentation](https://docs.kernel.org/filesystems/erofs.html). Existing host mechanisms still own stage. Format, data-block service and mixed-view integration need adaptation; EROFS alone does not supply remote lazy access or stage coherence.
 
-Current x86 firmware enables OverlayFS/tmpfs/virtio-blk but not EROFS/ext4; VMM blk is also outside default features. See [Firmware configuration](https://github.com/DeepLinkNext/pVisor/blob/main/fw/config-libkrunfw_x86_64) and [VMM features](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/Cargo.toml). Device and snapshot lifecycle require separate review.
+Current x86 firmware enables OverlayFS/tmpfs/virtio-blk but not EROFS/ext4; VMM blk is also outside default features. See [Firmware configuration](https://github.com/DeepLinkNext/pVisor/blob/main/guest/firmware/config-libkrunfw_x86_64) and [VMM features](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/Cargo.toml). Device and snapshot lifecycle require separate review.
 
 ### 3.2 Eager versus paged import
 
@@ -585,9 +585,9 @@ Start with bounded root/necessary pages and retain eager import as a control. Ch
 | Host protocol/objects and guest-userspace control | Rust | Existing crates/ownership/API model; explicit protocol/object budgets remain necessary |
 | Custom Rust kernel filesystem | Separate research package | Safe filesystem abstractions, no_std tools and pinned-kernel adaptation add initial maintenance cost |
 
-Use Rust for new host object management, data service, stage updates and restoration; guest-userspace control remains in `pvisor-guest`. Prefer small C patches for necessary guest FUSE/VFS extensions, reusing kernel caches.
+Use Rust for new host object management, data service, stage updates and restoration; guest-userspace control remains in `pvisor-init`. Prefer small C patches for necessary guest FUSE/VFS extensions, reusing kernel caches.
 
-Firmware pins [Linux 6.12.109](https://github.com/DeepLinkNext/pVisor/blob/main/fw/Makefile). That series lacks complete filesystem abstractions in its Rust kernel crate; kernel Rust requires safe abstractions and no_std tooling. See the [Series source](https://github.com/torvalds/linux/blob/v6.12/rust/kernel/lib.rs) and [Kernel Rust guidance](https://www.kernel.org/doc/html/v6.12/rust/general-information.html). A custom Rust kernel module separately budgets interfaces, backports and cross-architecture validation.
+Firmware pins [Linux 6.12.109](https://github.com/DeepLinkNext/pVisor/blob/main/guest/firmware/Makefile). That series lacks complete filesystem abstractions in its Rust kernel crate; kernel Rust requires safe abstractions and no_std tooling. See the [Series source](https://github.com/torvalds/linux/blob/v6.12/rust/kernel/lib.rs) and [Kernel Rust guidance](https://www.kernel.org/doc/html/v6.12/rust/general-information.html). A custom Rust kernel module separately budgets interfaces, backports and cross-architecture validation.
 
 Cross-crate contracts belong to owner APIs. Use uniform declarations and explicit Unsupported errors without duplicating DTOs or exposing private VMM/Core state. Kernel patches follow Linux licensing and corresponding-source delivery.
 

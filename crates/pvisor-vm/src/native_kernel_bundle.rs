@@ -5,7 +5,7 @@ use std::{io, path::Path};
 
 const MAX_IMAGE_SIZE: u64 = 256 * 1024 * 1024;
 const ROOT_STAGE_WAL_ABI: &str =
-    include_str!("../../../pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version");
+    include_str!("../../../guest/kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version");
 
 pub(crate) fn supports_root_stage_wal(version: u32) -> bool {
     ROOT_STAGE_WAL_ABI.trim().parse() == Ok(version)
