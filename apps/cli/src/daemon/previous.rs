@@ -44,7 +44,7 @@ pub(crate) struct LegacyImage {
     /// Retired envd marker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_e2b: bool,
-    /// Use the shared pvisor-guest process/file engine and host protocol adapters.
+    /// Use the shared pvisor-init process/file engine and host protocol adapters.
     /// No execd/envd is launched. Requires a pooled image; old manifests omit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_guest: bool,

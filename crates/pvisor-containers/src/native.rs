@@ -4,8 +4,8 @@ use crate::{
     transport::Broker,
 };
 use anyhow::{Context, bail, ensure};
-use pvisor_guest::api::GuestValidation;
-use pvisor_guest::api::{self as control, GuestFrameRead, GuestFrameWrite, Reply, Request};
+use pvisor_init::api::GuestValidation;
+use pvisor_init::api::{self as control, GuestFrameRead, GuestFrameWrite, Reply, Request};
 use pvisor_overlaynet::api::{EgressControl, VmNetworkConfiguration, VmNetworkRuntime};
 use pvisor_vm::api::{VmBuilder, VmConfiguration, VmRuntime};
 use serde::{Deserialize, Serialize};
@@ -136,11 +136,11 @@ fn receive(
 fn validate_process_options(request: &ContainerSpec) -> anyhow::Result<()> {
     // Image defaults are not available at preflight. Use the guest root only
     // for omitted cwd; GuestConfig::default intentionally has no launch path.
-    let validation = pvisor_guest::api::GuestConfig {
+    let validation = pvisor_init::api::GuestConfig {
         argv: vec!["/bin/true".into()],
         cwd: request.cwd.clone().unwrap_or_else(|| "/".into()),
         env: request.env.clone(),
-        process: Some(pvisor_guest::api::ProcessConfig {
+        process: Some(pvisor_init::api::ProcessConfig {
             user: request.user.clone(),
             tty: request.tty,
             new_session: true,
@@ -212,9 +212,9 @@ pub(crate) fn start_session(store: &Store, request: ContainerSpec) -> anyhow::Re
         .context("image process configuration missing")?
         .tty = request.tty;
     guest.process.as_mut().unwrap().stdin = if request.interactive {
-        pvisor_guest::api::StdinMode::Pipe
+        pvisor_init::api::StdinMode::Pipe
     } else {
-        pvisor_guest::api::StdinMode::Closed
+        pvisor_init::api::StdinMode::Closed
     };
     if let Some(entrypoint) = &request.entrypoint {
         guest.argv.clear();
@@ -266,7 +266,7 @@ pub(crate) fn start_session(store: &Store, request: ContainerSpec) -> anyhow::Re
         if request.network == Network::Bridge {
             let address = store.allocate_address()?;
             info.ipv4 = Some(address);
-            guest.network = Some(pvisor_guest::api::NetworkConfig {
+            guest.network = Some(pvisor_init::api::NetworkConfig {
                 address: address.octets(),
                 gateway: [172, 17, 0, 1],
             });
@@ -1167,7 +1167,7 @@ fn runner(store: Store, id: &str, generation: &str) -> anyhow::Result<()> {
     )?;
     vm.virtual_file(
         "/dev/root",
-        pvisor_guest::api::CONFIG_PATH,
+        pvisor_init::api::CONFIG_PATH,
         serde_json::to_vec(&r.guest)?,
         0o400,
         true,

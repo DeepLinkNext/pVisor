@@ -31,6 +31,7 @@ dev = { requires-python = ">=3.12" }
 
 [tool.setuptools]
 packages = ["pvisor"]
+package-dir = { "" = "python" }
 
 [build-system]
 requires = ["setuptools>=77", "pyelftools==0.33"]

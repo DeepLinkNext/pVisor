@@ -19,7 +19,7 @@ python3 -m unittest tests.unit.test_agent_replay tests.unit.test_agent_replay_cl
 For real execution use a disposable x86-64 Linux machine with KVM access,
 Docker, working pVisor Linux firmware and the CLI with built-in daemon
 commands. Both guests must be available. See the
-[kernel build instructions](../../../pvisor-kernel/README.md#experimental-selection).
+[kernel build instructions](../../../guest/kernel/README.md#experimental-selection).
 With the repository build prerequisites installed, a first build can use
 
 ```sh

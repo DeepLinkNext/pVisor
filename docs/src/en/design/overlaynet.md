@@ -25,7 +25,7 @@ and external contract tests preserve these rules alongside proxy/DNS/peer tests.
 
 | Component | State and responsibility | Lifetime |
 | --- | --- | --- |
-| `pvisor-guest` / guest Linux | Interface addresses, routes, application sockets and guest TCP | Follows the guest; static setup does not wait for DHCP |
+| `pvisor-init` / guest Linux | Interface addresses, routes, application sockets and guest TCP | Follows the guest; static setup does not wait for DHCP |
 | `pvisor-vm` virtio-net | Descriptors, frame transport and virtual device | Follows the VM; accesses guest RAM under the device contract |
 | OverlayNet `VmNetwork` | smoltcp, DNS mappings, flows, connection tasks and bounded buffers | Prepared and closed independently for each Execution |
 | Egress policy / connector | Logical authorization, host resolution, concrete-address checks and connection | Uses the Execution's effective policy and budgets |

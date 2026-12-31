@@ -311,7 +311,7 @@ designs, implementation plans and validation records there. Each feature has
 one `index.md` combining its status, design, implementation plan and validation
 records; do not split a feature into separate articles. The experimental registry
 retains its own `index.md`. Do not create a separate repository-root `experimental/`
-documentation tree. Feature code stays in its owning crate or `fw/`, and raw
+documentation tree. Feature code stays in its owning crate or `guest/firmware/`, and raw
 performance evidence stays with its registered benchmark. Preserve experimental
 IDs, platform/profile status and the distinction between proposals, implemented
 prototypes and accepted capabilities when moving or updating these articles.

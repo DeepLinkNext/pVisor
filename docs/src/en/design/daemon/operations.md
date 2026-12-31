@@ -34,7 +34,7 @@ An occupied v1 registry or a v2 header without the native `owner.json` marker is
 
 Local revisions stay in the ordinary image pool. A live lease protects each authorized revision and a durable pin protects each VM until confirmed teardown. Lazy bindings retain their remote source. Both SDKs share the same revision. OpenSandbox supplies the workload command; E2B uses `/bin/sleep infinity` with `--e2b-cpu-millis` and `--e2b-memory-mib` (defaults: 1000 and 512). See the [user guide](../../guides/daemon/index.md#install).
 
-The `pvisor-guest` PID 1, process groups and reaper own workloads. Host `native/opensandbox.rs` or `native/e2b.rs` adapts HTTP/SSE or JSON/Connect and invokes the guest process/file engine over host-CID-only vsock 1025. Readiness binds sandbox/generation; the main entrypoint's exit ends the sandbox. There is no host-execution fallback.
+The `pvisor-init` PID 1, process groups and reaper own workloads. Host `native/opensandbox.rs` or `native/e2b.rs` adapts HTTP/SSE or JSON/Connect and invokes the guest process/file engine over host-CID-only vsock 1025. Readiness binds sandbox/generation; the main entrypoint's exit ends the sandbox. There is no host-execution fallback.
 
 Rebuild or pull the original image instead of passing a template directory. Use an authorized alias for an existing SDK name. See the [runtime contract](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/DAEMON.md#runtime-boundary-native-vm-and-authorized-images).
 

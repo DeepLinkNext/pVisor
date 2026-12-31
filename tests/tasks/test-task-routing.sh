@@ -43,8 +43,10 @@ cp "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt" "$work/scripts/pa
 cp "$MISE_PROJECT_ROOT"/scripts/tasks/*.sh "$work/scripts/tasks/"
 cp "$MISE_PROJECT_ROOT"/tests/tasks/*.sh "$work/tests/tasks/"
 cp -R "$MISE_PROJECT_ROOT/tests/spec" "$work/tests/spec"
-# Exercise the native tasks with stub tools, without installing a toolchain.
-sed '/^\[tools\]/,/^\[task_config\]/{ /^\[task_config\]/!d; }; /^UV_PYTHON =/d' "$MISE_PROJECT_ROOT/mise.toml" > "$work/mise.toml"
+# Put the fixture tools first even when mise resolves an inherited Python.
+sed '/^\[tools\]/,/^\[task_config\]/{ /^\[task_config\]/!d; }; /^UV_PYTHON =/d; /^\[env\]/a\
+_.path = ["./bin"]
+' "$MISE_PROJECT_ROOT/mise.toml" > "$work/mise.toml"
 cp "$MISE_PROJECT_ROOT/tests/tasks.toml" "$work/tests/tasks.toml"
 mise trust "$work/mise.toml"
 cat > "$work/bin/tool" <<'SH'
@@ -87,7 +89,7 @@ if [[ "$name" == python3 && "$1" == scripts/packaging/stage_wheel_binaries.py ]]
   names=(pvisor pvisor-replay)
   for arg in "$@"; do
     case "$arg" in
-      --all) names+=(pvisor-guest containerd-shim-pvisor-v2) ;;
+      --all) names+=(pvisor-init containerd-shim-pvisor-v2) ;;
       --shim|--shim-vm) names=(containerd-shim-pvisor-v2) ;;
     esac
   done

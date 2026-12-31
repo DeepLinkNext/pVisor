@@ -541,7 +541,7 @@ description = "支持 --check 等 formatter 参数"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-ruff format pvisor tests examples benchmark scripts setup.py "$@"
+ruff format python tests examples benchmark scripts setup.py "$@"
 '''
 
 [tasks.fmt-rust]
@@ -563,7 +563,7 @@ shift
 case "$action" in
   build) uv run --locked --only-group dev python scripts/packaging/firmware.py --target-dir "$CARGO_TARGET_DIR" "$@" ;;
   extract) python3 scripts/packaging/extract_kernel.py "$@" ;;
-  test) uv run --locked --only-group dev python -m unittest discover -s fw/tests -v "$@" ;;
+  test) uv run --locked --only-group dev python -m unittest discover -s guest/firmware/tests -v "$@" ;;
   *) echo "expected build, extract or test, got: $action" >&2; exit 2 ;;
 esac
 '''
@@ -579,9 +579,9 @@ shift
 case "$action" in
   build)
     for arg in "$@"; do if [[ "$arg" == "--offline" ]]; then export UV_OFFLINE=1; fi; done
-    uv run --locked --only-group dev python pvisor-kernel/build.py --build-dir "$CARGO_TARGET_DIR/pvisor-kernel" "$@"
+    uv run --locked --only-group dev python guest/kernel/build.py --build-dir "$CARGO_TARGET_DIR/pvisor-kernel" "$@"
     ;;
-  test) uv run --locked --only-group dev python -m unittest discover -s pvisor-kernel/tests -v "$@" ;;
+  test) uv run --locked --only-group dev python -m unittest discover -s guest/kernel/tests -v "$@" ;;
   *) echo "expected build or test, got: $action" >&2; exit 2 ;;
 esac
 '''
@@ -644,7 +644,7 @@ mise run lint-workflows --
 
 [tasks.lint-api-docs]
 description = "严格验证以 api 模块为公开入口的 crate 文档"
-run = "RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps -p pvisor-vm -p pvisor-overlayfs -p pvisor-core -p pvisor-containers -p pvisor-replay -p pvisor-overlaynet -p pvisor-guest -p pvisor-shim -p pvisor-cli"
+run = "RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps -p pvisor-vm -p pvisor-overlayfs -p pvisor-core -p pvisor-containers -p pvisor-replay -p pvisor-overlaynet -p pvisor-init -p pvisor-shim -p pvisor-cli"
 
 [tasks.lint-py]
 description = "Python 静态检查"
@@ -652,7 +652,7 @@ run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ $# -gt 0 ]]; then echo "too many arguments for lint-py" >&2; exit 2; fi
-ruff check pvisor tests examples benchmark scripts setup.py
+ruff check python tests examples benchmark scripts setup.py
 '''
 
 [tasks.lint-rust]
@@ -750,7 +750,7 @@ description = "公开接口 doctest；可传 Cargo 包名选择范围"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# -eq 0 ]]; then set -- pvisor-vm pvisor-overlay-core pvisor-overlayfs pvisor-core pvisor-containers pvisor-replay pvisor-overlaynet pvisor-guest pvisor-shim pvisor-cli; fi
+if [[ $# -eq 0 ]]; then set -- pvisor-vm pvisor-overlay-core pvisor-overlayfs pvisor-core pvisor-containers pvisor-replay pvisor-overlaynet pvisor-init pvisor-shim pvisor-cli; fi
 args=()
 for package in "$@"; do args+=(-p "$package"); done
 cargo test --locked --doc "${args[@]}"

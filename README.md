@@ -232,7 +232,7 @@ In a [separate memory experiment](docs/src/en/benchmarks/vm-memory/index.md), fo
 | Approve changes in CI | [CI guide](docs/src/en/guides/ci.md) · [Review and apply](docs/src/en/guides/review-apply.md) |
 | Run parallel evaluations or RL workloads | [VM tool execution](docs/src/en/start/infrastructure.md) · [Integration matrix](docs/src/en/guides/infrastructure/integration.md) |
 | Integrate a runtime | [Rust](crates/pvisor/README.md) · [containerd shim](apps/shim/README.md) · [Local daemon](apps/cli/DAEMON.md) |
-| Try the experimental Rust guest kernel | [Build, selection and limits](pvisor-kernel/README.md#experimental-selection) |
+| Try the experimental Rust guest kernel | [Build, selection and limits](guest/kernel/README.md#experimental-selection) |
 
 The Linux/KVM daemon supports partial OpenSandbox and E2B SDK profiles, not staged file acceptance.
 For new workloads prefer `pvisor run`. Plain host `spawn` writes directly by default and is [planned for retirement](https://deeplinknext.github.io/pVisor/reference/cli/#spawn-migration).

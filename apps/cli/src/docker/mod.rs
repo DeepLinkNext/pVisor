@@ -8,7 +8,7 @@ use anyhow::{Context, bail, ensure};
 use clap::{Args, Subcommand};
 use pvisor::docker::{self, Store};
 use pvisor_core::guest_kernel::VmShape;
-use pvisor_guest::api::{
+use pvisor_init::api::{
     GuestFrameRead, GuestFrameWrite, Reply as GuestReply, Request as GuestRequest,
     StdinFrame as GuestStdin,
 };

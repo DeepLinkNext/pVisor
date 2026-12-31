@@ -69,7 +69,7 @@ use crate::spec::load_bundle_spec;
 use crate::state::{ExecEntry, ExitInfo, ExitTarget, TaskEntry, TaskStatus};
 
 #[cfg(feature = "vm")]
-use pvisor_guest::api::{
+use pvisor_init::api::{
     ExecLaunch, GuestFrameRead, GuestFrameWrite, Reply as GuestReply, Request as GuestRequest,
     StdinFrame,
 };

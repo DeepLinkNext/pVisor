@@ -57,14 +57,16 @@ def _resolved_fixture(tmp_path):
 
 
 def _write_version_tree(root: Path, *, pyproject: str, cargo: str, package: str) -> None:
-    (root / "pvisor").mkdir()
+    (root / "python/pvisor").mkdir(parents=True)
     (root / "pyproject.toml").write_text(
         f'[project]\nname = "pvisor-sandbox"\nversion = "{pyproject}"\n', encoding="utf-8"
     )
     (root / "Cargo.toml").write_text(
         f'[workspace.package]\nversion = "{cargo}"\n', encoding="utf-8"
     )
-    (root / "pvisor" / "__init__.py").write_text(f'__version__ = "{package}"\n', encoding="utf-8")
+    (root / "python" / "pvisor" / "__init__.py").write_text(
+        f'__version__ = "{package}"\n', encoding="utf-8"
+    )
 
 
 def _write_wheel(path: Path, version: str, name: str = "pvisor-sandbox") -> None:

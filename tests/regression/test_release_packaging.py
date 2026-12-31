@@ -17,11 +17,22 @@ from tests.packaging_fixtures import release_version, wheel_stage
 
 
 class ReleasePackagingTests(unittest.TestCase):
-    def test_sdist_contains_embedded_codex_adapter(self):
+    def test_sdist_contains_embedded_codex_adapter_and_guest_build_inputs(self):
         adapter = (ROOT / "apps/cli/src/codex.rs").read_text(encoding="utf-8")
         unpack = adapter.split("unpack!(", 1)[1].split(");", 1)[0]
         inputs = {f"plugins/{name}" for name in re.findall(r'"([^"]+)"', unpack)}
         self.assertIn("plugins/paths.mjs", inputs)
+        inputs.update(
+            {
+                "guest/pvisor-init/Cargo.toml",
+                "guest/pvisor-init/src/main.rs",
+                "guest/pvisor-init/allocator-reclaim/Cargo.toml",
+                "guest/kernel/Cargo.toml",
+                "guest/kernel/vdso/vdso_x86_64.so",
+                "guest/firmware/Makefile",
+                "python/pvisor/__init__.py",
+            }
+        )
         with workspace() as (root, _):
             for name in (
                 "pyproject.toml",
@@ -30,7 +41,6 @@ class ReleasePackagingTests(unittest.TestCase):
                 "README.md",
                 "LICENSE",
                 "NOTICE",
-                "pvisor/__init__.py",
                 "apps/cli/src/codex.rs",
                 *inputs,
             ):
@@ -102,9 +112,9 @@ class ReleasePackagingTests(unittest.TestCase):
                 "NOTICE",
             ):
                 shutil.copyfile(ROOT / name, root / name)
-            (root / "pvisor").mkdir()
-            shutil.copyfile(ROOT / "pvisor/__init__.py", root / "pvisor/__init__.py")
-            vdso = root / "pvisor-kernel/vdso"
+            (root / "python/pvisor").mkdir(parents=True)
+            shutil.copyfile(ROOT / "python/pvisor/__init__.py", root / "python/pvisor/__init__.py")
+            vdso = root / "guest/kernel/vdso"
             vdso.mkdir(parents=True)
             for target in ("x86_64", "aarch64"):
                 (vdso / f"vdso_{target}.so").write_bytes(b"guest assembly build input")

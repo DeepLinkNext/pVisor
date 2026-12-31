@@ -14,7 +14,7 @@ fn embed_guest() {
     // Cargo may reuse this script across checkouts sharing CARGO_TARGET_DIR.
     // Relative watches resolve against the current package, not the previous
     // checkout whose absolute paths were recorded in cached script output.
-    for source in ["../../Cargo.toml", "../../Cargo.lock", "../pvisor-guest"] {
+    for source in ["../../Cargo.toml", "../../Cargo.lock", "../../guest/pvisor-init"] {
         println!("cargo:rerun-if-changed={source}");
     }
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
@@ -24,7 +24,7 @@ fn embed_guest() {
     );
     let target = format!("{arch}-unknown-linux-musl");
     // A separate target directory avoids the outer Cargo build's artifact lock.
-    let target_dir = root.join("target/pvisor-guest");
+    let target_dir = root.join("target/pvisor-init");
     let status = Command::new(env::var_os("CARGO").unwrap())
         .current_dir(&root)
         .args([
@@ -32,9 +32,9 @@ fn embed_guest() {
             "--locked",
             "--release",
             "-p",
-            "pvisor-guest",
+            "pvisor-init",
             "--bin",
-            "pvisor-guest",
+            "pvisor-init",
             "--target",
             &target,
         ])
@@ -52,8 +52,8 @@ fn embed_guest() {
         status.success(),
         "guest build failed; install its stdlib with: rustup target add {target}"
     );
-    let binary = target_dir.join(&target).join("release/pvisor-guest");
-    println!("cargo:rerun-if-changed=../../target/pvisor-guest/{target}/release/pvisor-guest");
+    let binary = target_dir.join(&target).join("release/pvisor-init");
+    println!("cargo:rerun-if-changed=../../target/pvisor-init/{target}/release/pvisor-init");
     println!("cargo:rustc-env=PVISOR_GUEST_BINARY={}", binary.display());
 }
 

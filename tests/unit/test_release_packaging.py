@@ -299,7 +299,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 release_version.validate_versions("v1.2.3a1", tmp_path)
 
     def test_release_version_rejects_noncanonical_python_versions(self):
-        for field in ("pyproject.toml", "pvisor/__init__.py"):
+        for field in ("pyproject.toml", "python/pvisor/__init__.py"):
             with self.subTest(field=field):
                 with workspace() as (tmp_path, resources):
                     _write_version_tree(
@@ -345,7 +345,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 {
                     "pyproject.toml": "1.2.3a1+g42.abcdef0",
                     "Cargo.toml": "1.2.3-alpha.1+g42.abcdef0",
-                    "pvisor/__init__.py": "1.2.3a1+g42.abcdef0",
+                    "python/pvisor/__init__.py": "1.2.3a1+g42.abcdef0",
                 },
             )
             self.assertEqual(
@@ -938,7 +938,7 @@ class ReleasePackagingTests(unittest.TestCase):
                     names = {
                         "cli": APPLICATION_BINARIES,
                         "shim-vm": ("containerd-shim-pvisor-v2",),
-                        "guest": ("pvisor-guest",),
+                        "guest": ("pvisor-init",),
                     }[component]
                     return {name: root / name for name in names}
 
@@ -949,9 +949,9 @@ class ReleasePackagingTests(unittest.TestCase):
                 artifacts = wheel_stage._build_all(options)
                 expected = set(wheel_stage.EXPECTED_BINARIES)
                 if "shim-vm" in components:
-                    expected.update(("containerd-shim-pvisor-v2", "pvisor-guest"))
+                    expected.update(("containerd-shim-pvisor-v2", "pvisor-init"))
                 elif "guest" in components:
-                    expected.add("pvisor-guest")
+                    expected.add("pvisor-init")
                 assert set(artifacts) == expected
                 resolve.assert_called_once_with(options)
                 assert [component for component, _ in calls] == components
@@ -962,8 +962,8 @@ class ReleasePackagingTests(unittest.TestCase):
         command = wheel_stage._cargo_command(
             wheel_stage.BuildOptions(target="x86_64-unknown-linux-musl"), component="guest"
         )
-        assert command[command.index("-p") + 1] == "pvisor-guest"
-        assert command[command.index("--bin") + 1] == "pvisor-guest"
+        assert command[command.index("-p") + 1] == "pvisor-init"
+        assert command[command.index("--bin") + 1] == "pvisor-init"
         assert "--features" not in command
 
     def test_host_shim_build_skips_firmware_and_requires_reported_binary(self):

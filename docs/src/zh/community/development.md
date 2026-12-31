@@ -22,7 +22,7 @@ CI 和 wheel 构建使用 mise 2026.10.18、已提交的工具版本和锁文件
 
 ## 仓库结构与代码归属
 
-Cargo workspace 按产品职责划分，默认成员是 `pvisor-cli`。Python `pvisor/` 是可安装的版本标记，不是启动器或运行时实现。
+Cargo workspace 按产品职责划分，默认成员是 `pvisor-cli`。Python `python/pvisor/` 是可安装的版本标记，不是启动器或运行时实现。
 wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python 启动器及其二进制覆盖方式已废弃。
 
 | 目录 | 职责 |
@@ -39,10 +39,10 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 | `crates/pvisor-overlaynet/` | 出站策略、HTTP 代理和 VM virtio-net 数据通路 |
 | `crates/pvisor-containers/` | Windows 原生容器运行时与跨平台目录 |
 | `crates/pvisor-linux-compat/` | 对照内核、Linux 固件与 Rust 客户机内核的 Linux 兼容性探针 |
-| `crates/pvisor-guest/` | Linux PID 1、启动契约与原生进程/文件控制引擎 |
+| `guest/pvisor-init/` | Linux PID 1、启动契约与原生进程/文件控制引擎 |
 | `apps/shim/` | containerd Runtime v2 shim，可选 VM 执行 |
-| `pvisor/`、`setup.py`、`scripts/packaging/` | Python 版本标记和原生脚本 wheel 打包 |
-| `apps/*/tests/`、`crates/*/tests/` | Rust 集成测试；单元测试跟随所属模块 |
+| `python/pvisor/`、`setup.py`、`scripts/packaging/` | Python 版本标记和原生脚本 wheel 打包 |
+| `apps/*/tests/`、`crates/*/tests/`、`guest/pvisor-init/tests/` | Rust 集成测试；单元测试跟随所属模块 |
 | `tests/unit/`、`tests/regression/`、`tests/hardware/` | Python 单元、真实进程回归和显式硬件测试；共享 driver 与资源留在 `tests/` |
 | `examples/`、`benchmark/` | 可运行的产品场景和性能测量 |
 | `scripts/ci/` | CI 检查及冒烟测试入口 |
@@ -52,21 +52,21 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 workspace 内的直接普通依赖关系（包含目标平台限定的边；以下名称省略 `pvisor-` 前缀）：
 
 ```text
-cli ──> pvisor, core, guest, containers, overlaynet, overlay-core, vm
+cli ──> pvisor, core, init, containers, overlaynet, overlay-core, vm
 cli --features gateway ──> gateway, pvisor/gateway
-pvisor ──> core, overlaynet, overlayfs, overlay-core, guest, vm
+pvisor ──> core, overlaynet, overlayfs, overlay-core, init, vm
 pvisor --features gateway ──> gateway
 replay ──> core
 replay --features cli ──> pvisor
-shim ──> core, guest, overlay-core
+shim ──> core, init, overlay-core
 shim --features vm ──> vm, overlaynet
-containers ──> core, guest, vm, overlaynet
-vm ──> core, overlay-core, guest
+containers ──> core, init, vm, overlaynet
+vm ──> core, overlay-core, init
 gateway ──> core, overlaynet
 overlaynet ──> core
 overlayfs ──> core, overlay-core
 overlay-core ──> core
-core, guest, linux-compat ──> 不依赖其他 workspace crate
+core, init, linux-compat ──> 不依赖其他 workspace crate
 ```
 
 daemon 属于 `apps/cli`。Replay 是独立应用，默认的 `cli` feature 启用托管启动。`pvisor` 没有 CLI 或 Clap 普通依赖；Clap 仅作为示例使用的开发依赖。
@@ -177,10 +177,10 @@ Linux 隔离任务要求用户命名空间与 FUSE，文件系统、网络和 Ga
 
 ## VM guest 启动
 
-`pvisor-guest` 同时提供共享的 `GuestConfig` 库和 `pvisor-guest` 可执行文件。
+`pvisor-init` 同时提供共享的 `GuestConfig` 库和 `pvisor-init` 可执行文件。
 构建 `pvisor-vm` 的 `init-blob` feature 时，`crates/pvisor-vm/build.rs` 使用 Rust 自带
 `rust-lld`，按 VM 架构把 guest 编译成 release Linux musl ELF。
-独立的 `target/pvisor-guest/` 目录避免与外层 Cargo 构建争抢产物锁。
+独立的 `target/pvisor-init/` 目录避免与外层 Cargo 构建争抢产物锁。
 `pvisor-vm` 将内嵌的 ELF 暴露为 `/init.pvisor`，由它担任 guest PID 1。
 调用方如果提供自定义 init，也必须放在同一路径。
 

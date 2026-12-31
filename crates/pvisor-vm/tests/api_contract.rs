@@ -42,7 +42,7 @@ fn deferred_root_reserves_tags_without_running_the_factory() {
             ErrorKind::InvalidInput
         );
         with_root
-            .filesystem(pvisor_guest::api::DEFERRED_ROOT_TAG, root.path(), 0)
+            .filesystem(pvisor_init::api::DEFERRED_ROOT_TAG, root.path(), 0)
             .unwrap();
         with_snapshot.snapshot_profile().unwrap();
         assert_eq!(
@@ -54,7 +54,7 @@ fn deferred_root_reserves_tags_without_running_the_factory() {
             vm.snapshot_profile().unwrap_err().kind(),
             ErrorKind::Unsupported
         );
-        for tag in ["/dev/root", pvisor_guest::api::DEFERRED_ROOT_TAG] {
+        for tag in ["/dev/root", pvisor_init::api::DEFERRED_ROOT_TAG] {
             assert_eq!(
                 vm.filesystem(tag, root.path(), 0).unwrap_err().kind(),
                 ErrorKind::InvalidInput

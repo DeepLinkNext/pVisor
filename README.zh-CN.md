@@ -219,7 +219,7 @@ python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
 | 在 CI 中审批修改 | [CI 指南](docs/src/zh/guides/ci.md) · [审查与写回](docs/src/zh/guides/review-apply.md) |
 | 并行评测或运行强化学习任务 | [VM 工具执行](docs/src/zh/start/infrastructure.md) · [接入矩阵](docs/src/zh/guides/infrastructure/integration.md) |
 | 集成运行时 | [Rust](crates/pvisor/README.md) · [containerd shim](apps/shim/README.md) · [本地 Daemon](apps/cli/DAEMON.md) |
-| 试用实验性 Rust 客户机内核 | [构建、选择与限制](pvisor-kernel/README.md#experimental-selection) |
+| 试用实验性 Rust 客户机内核 | [构建、选择与限制](guest/kernel/README.md#experimental-selection) |
 
 Linux/KVM 上的 Daemon 支持部分 OpenSandbox 和 E2B SDK 接口，不提供暂存文件的审批与写回。
 新任务优先用 `pvisor run`。普通宿主 `spawn` 默认直接写入工作区，[已计划退役](https://deeplinknext.github.io/pVisor/zh/reference/cli/#spawn-migration)。

@@ -1,6 +1,6 @@
 # pVisor daemon
 
-Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
+Guest launch/control/exit contracts come from `pvisor_init::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
 
@@ -598,7 +598,7 @@ supervisor. Both keep per-VM private writes and confirmed cleanup.
 No automatic fallback to upstream services or host execution occurs.
 
 The detached supervisor translates OpenSandbox HTTP/SSE or E2B JSON/Connect into
-bounded, host-CID-only guest control frames on vsock 1025. `pvisor-guest`'s existing
+bounded, host-CID-only guest control frames on vsock 1025. `pvisor-init`'s existing
 launcher, process-group registry and single PID-1 reaper own every process. The
 main entrypoint runs directly; its exit terminates the sandbox. Guest readiness
 checks the actual sandbox/generation binding before publication; credentials

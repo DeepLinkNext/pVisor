@@ -18,7 +18,7 @@ Core 定义合同。运行时负责准入，并提供查询状态、控制执行
 | `pvisor-overlay-core` | 文件授权接入、写时复制、preimage、review/apply/recovery/drop |
 | `pvisor-overlayfs` | 宿主 FUSE 挂载与文件操作接入 |
 | `pvisor-overlaynet` | 网络解析、代理转发和 VM 网络接入；落实 core 定义的策略 |
-| `pvisor-guest` | VM 内 PID 1 与命令启动契约 |
+| `pvisor-init` | VM 内 PID 1 与命令启动契约 |
 | `pvisor-gateway` | 可选的模型协议路由、转换和调用观察 |
 | `pvisor daemon` | 单节点 sandbox API、持久归属、原生 VM supervisor 与 guest 协议适配 |
 | `pvisor-cli` | 主 CLI、缓存前端、Host Session 适配与伴随程序分派 |
@@ -50,7 +50,7 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 
 | 状态 | 所有者与协作边界 |
 | --- | --- |
-| Guest 进程 | `pvisor-guest` 作为 Linux PID 1 启动工作负载、回收后代，并在报告退出前同步可见的 virtio-fs 挂载 |
+| Guest 进程 | `pvisor-init` 作为 Linux PID 1 启动工作负载、回收后代，并在报告退出前同步可见的 virtio-fs 挂载 |
 | vCPU 与执行控制 | `pvisor-vm` 持有 CPU 线程、寄存器、中断和事件循环；KVM / HVF 适配留在 crate 内 |
 | RAM 与映射 | `pvisor-vm` 管理 GPA 与 HVA、backing 和映射生命周期；宿主存储适配器管理被引用的文件或块 |
 | 虚拟设备 | 队列 owner 发布 used ring；worker 与 RAM lease 保持请求缓冲区在处理期间有效 |
@@ -66,7 +66,7 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 | --- | --- | --- |
 | `pvisor-vm` | `pvisor_vm::api`；`VmBuilder`、`VmmHandle` 通过 trait 使用 | backend、VMM、设备、RAM 和平台分派私有 |
 | `pvisor-overlayfs` | `pvisor_overlayfs::api`；配置、mount、session 与 metrics 契约 | `fs`、`mount`、`observation` 私有；不拥有 apply 或 Session 生命周期 |
-| `pvisor-guest` | `pvisor_guest::api`；纯校验、帧读写、信号解析和退出编码 | 命令构造与 Linux supervisor 私有；消息解码不授予权限 |
+| `pvisor-init` | `pvisor_init::api`；纯校验、帧读写、信号解析和退出编码 | 命令构造与 Linux supervisor 私有；消息解码不授予权限 |
 | `pvisor-core` | 领域模块与根级 re-export | 共享身份、协议、纯校验与策略定义；不拥有执行资源 |
 | `pvisor-overlay-core` | 公开模块与根级接口 | 文件语义与双入口文件服务 |
 | `pvisor-overlaynet` | `pvisor_overlaynet::api`；代理、出口、VM 传输和观测 trait | connector、peer 成员、计数器和 worker 生命周期私有；策略记录归 Core 所有 |

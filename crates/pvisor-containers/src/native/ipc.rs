@@ -402,7 +402,7 @@ mod tests {
         let cancel = server.clone();
         let (done, finished) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let error = pvisor_guest::api::GuestFrameRead::read_frame::<pvisor_guest::api::Reply>(
+            let error = pvisor_init::api::GuestFrameRead::read_frame::<pvisor_init::api::Reply>(
                 &mut server,
             )
             .unwrap_err();

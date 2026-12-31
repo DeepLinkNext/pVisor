@@ -186,9 +186,13 @@ jobs:
             python3 scripts/packaging/stage_wheel_binaries.py --profile release --target-dir "$build" --all
             # Reuse this revision's content-addressed firmware builds.
             fw="$(python3 scripts/packaging/firmware.py --target x86_64-unknown-linux-musl --target-dir "$build")"
-            native="$(uv run --locked --only-group dev python pvisor-kernel/build.py --architecture x86_64 --build-dir "$build/pvisor-kernel")"
+            kernel_source=guest/kernel
+            if [[ "$COHORT" == main && ! -f "$kernel_source/build.py" ]]; then
+              kernel_source=pvisor-kernel
+            fi
+            native="$(uv run --locked --only-group dev python "$kernel_source/build.py" --architecture x86_64 --build-dir "$build/pvisor-kernel")"
             if [[ "$COHORT" == candidate ]]; then
-              wal_abi="$(cat pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version)"
+              wal_abi="$(cat guest/kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version)"
               jq -e --argjson abi "$wal_abi" \
                 '.root_stage_wal == $abi or error("root_stage_wal: expected \($abi), found \(.root_stage_wal)")' \
                 "$native/kernel.json" >/dev/null

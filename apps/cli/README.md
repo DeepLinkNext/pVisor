@@ -52,7 +52,7 @@ Private Docker and sandbox dispatchers borrow the same unmodified OS argument ve
 The daemon consumes the checked Core supervisor response directly. Its registry
 owns sandbox intent, TTL and reservations, not another VM lifecycle; only
 reconciliation can establish that an instance is missing.
-Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
+Guest launch/control/exit contracts come from `pvisor_init::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
 
@@ -2006,7 +2006,7 @@ ownership, resource, output and lifecycle contracts.
 within the same VM configuration path; it does not select another CLI workflow.
 The current kernel lacks named task stdio and therefore rejects ordinary captured
 container/Session execution. It never substitutes Linux or bypasses those
-contracts; see [`pvisor-kernel`](../../pvisor-kernel/README.md).
+contracts; see [`pvisor-kernel`](../../guest/kernel/README.md).
 
 Direct rootfs execution is confined to the `pvisor-vm` example `vm_api_case` and
 the hardware test driver. Neither is installed as a product command. Windows
@@ -2018,7 +2018,7 @@ Full Unix installations include `pvisor-replay` for replay. Automatic pools
 and shared services use `pvisor daemon`.
 Companion dispatch checks trusted adjacent executables. These components,
 Session workflows and Windows packaging remain unported. `whp_smoke.exe`
-is a test probe; embedded `pvisor-guest` runs inside Linux guests.
+is a test probe; embedded `pvisor-init` runs inside Linux guests.
 
 ### Windows container commands
 

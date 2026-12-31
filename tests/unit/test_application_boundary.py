@@ -139,6 +139,9 @@ class ApplicationBoundaryTests(unittest.TestCase):
             (tmp_path / "crates" / "pvisor" / "src").mkdir(parents=True)
             (tmp_path / "crates" / "pvisor" / "src" / "lib.rs").write_text("pub struct Value;\n")
             (tmp_path / "crates" / "pvisor-core" / "src").mkdir(parents=True)
+            guest = tmp_path / "guest/pvisor-init/src"
+            guest.mkdir(parents=True)
+            (guest / "lib.rs").write_text("pub struct Guest;\n")
             app = tmp_path / "apps/cli/src"
             app.mkdir(parents=True)
             (app / "main.rs").write_text("pub fn application() {}\n" * 2000)
@@ -147,7 +150,7 @@ class ApplicationBoundaryTests(unittest.TestCase):
                     budget,
                     "dependency_closure",
                     lambda package: (
-                        {f"{package} v0.3.0", "pvisor-core v0.3.0"}
+                        {f"{package} v0.3.0", "pvisor-core v0.3.0", "pvisor-init v0.3.0"}
                         | {f"helper-{i} v0.3.0" for i in range(size)}
                     ),
                 )
@@ -182,8 +185,8 @@ class ApplicationBoundaryTests(unittest.TestCase):
                 with self.subTest(size=size):
                     self.assertEqual(metrics["runtime_package"], "pvisor")
                     self.assertEqual(metrics["application_package"], "pvisor-cli")
-                    self.assertEqual(metrics["dependencies"], size + 1)
-                    self.assertEqual(metrics["workspace_source_lines"], size + 1)
+                    self.assertEqual(metrics["dependencies"], size + 2)
+                    self.assertEqual(metrics["workspace_source_lines"], size + 2)
                     self.assertEqual(metrics["core_public_declarations"], size)
                     self.assertEqual(metrics["binary_bytes"], size)
 

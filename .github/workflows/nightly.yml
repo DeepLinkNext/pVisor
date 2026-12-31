@@ -86,7 +86,7 @@ jobs:
           cargo rustc --locked --release -p pvisor-linux-compat --target x86_64-unknown-linux-musl \
             --bin pvisor-linux-compat -- -C linker=rust-lld
           cp target/x86_64-unknown-linux-musl/release/pvisor-linux-compat "$RUNNER_TEMP/runtime/bin/"
-          cc -static -O2 -pthread -Wall -Wextra -Werror pvisor-kernel/tests/rcu_idle.c \
+          cc -static -O2 -pthread -Wall -Wextra -Werror guest/kernel/tests/rcu_idle.c \
             -o "$RUNNER_TEMP/runtime/bin/rcu_idle"
           cd "$RUNNER_TEMP/runtime"
           echo "$GITHUB_SHA" > revision

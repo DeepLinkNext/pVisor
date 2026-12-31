@@ -57,7 +57,7 @@ Set `PVISOR_BENCH_LAYERED_CONFIG` to an absolute JSON file:
 }
 ```
 
-The CLI directory must contain `build-receipt.json` and `bin/{pvisor,pvisor-guest}`.
+The CLI directory must contain `build-receipt.json` and `bin/{pvisor,pvisor-init}`.
 Preparation builds static Rust payloads and reference PID1, creates deterministic
 fixtures, freezes dependencies and prepares private disks/images. The Python,
 git and C tools inside the workload remain real application subjects, not timers.

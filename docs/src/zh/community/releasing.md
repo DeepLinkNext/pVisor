@@ -48,7 +48,7 @@ GitHub 中不存放 PyPI API token。pending publisher 可以在首次成功上�
 ## 准备一次发布
 
 1. 在 `pyproject.toml`、`Cargo.toml` 的 workspace package 段以及
-   `pvisor/__init__.py` 中更新同一 `X.Y.Z` 版本。
+   `python/pvisor/__init__.py` 中更新同一 `X.Y.Z` 版本。
 2. 按软件包版本刷新 Rust 和 Python lockfile，再检查发布版本：
 
    ```bash
@@ -72,7 +72,7 @@ GitHub 中不存放 PyPI API token。pending publisher 可以在首次成功上�
 ### 预发布标签 {#prerelease-tags}
 
 预发布标签使用带 `a`、`b` 或 `rc` 后缀的规范 PEP 440 版本，例如
-`v0.5.0a3`。将 `pyproject.toml` 和 `pvisor/__init__.py` 设为该规范版本，并将
+`v0.5.0a3`。将 `pyproject.toml` 和 `python/pvisor/__init__.py` 设为该规范版本，并将
 工作区 `Cargo.toml` 设为等价的 SemVer 形式（`0.5.0-alpha.3`）；校验器会把它们
 映射为同一个规范版本。推送预发布标签会执行相同的 CI、wheel 与平台验收门禁，
 创建 GitHub 预发布并上传 wheel 到 PyPI，但会跳过 Homebrew 配方生成和 tap
@@ -120,7 +120,7 @@ PEP 517 backend 是 setuptools，配合仓库自有的
 CLI 等原生组件并暂存平台载荷。`setup.py` 直接安装二进制脚本，不使用 Python console-entry-point 包装器，并把 wheel 标为
 平台相关，同时把 Python 与 ABI tag 保持为 `py3-none`。
 
-打包使用 `fw/` 中固定版本的固件源码，校验下载的内核输入，并按输入缓存构建。
+打包使用 `guest/firmware/` 中固定版本的固件源码，校验下载的内核输入，并按输入缓存构建。
 `PVISOR_LIBKRUNFW_PATH` 可选择已有 payload。缺少固件是构建错误。各平台导出
 对应固件源码，与 wheel 一起发布。
 

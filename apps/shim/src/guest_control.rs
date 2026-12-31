@@ -1,6 +1,6 @@
 //! One deadline covers connection, request and acknowledgement on a short-lived stream.
 use anyhow::Context;
-use pvisor_guest::api::{GuestFrameWrite, MAX_FRAME, Reply, Request};
+use pvisor_init::api::{GuestFrameWrite, MAX_FRAME, Reply, Request};
 use std::{path::Path, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

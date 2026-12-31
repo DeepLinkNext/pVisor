@@ -33,7 +33,7 @@ BUILD_COMPONENTS = {
     "cli": (("pvisor-cli", "pvisor-replay"), CLI_BINARIES),
     "shim": (("pvisor-shim",), ("containerd-shim-pvisor-v2",)),
     "shim-vm": (("pvisor-shim",), ("containerd-shim-pvisor-v2",)),
-    "guest": (("pvisor-guest",), ("pvisor-guest",)),
+    "guest": (("pvisor-init",), ("pvisor-init",)),
 }
 SUPPORTED_TARGETS = {
     "x86_64-unknown-linux-musl",

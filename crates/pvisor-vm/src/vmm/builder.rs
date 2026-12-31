@@ -2673,7 +2673,7 @@ fn workload_signal_port(socket: &crate::transport::Stream) -> Result<PortDescrip
     use self::StartMicrovmError::OpenConsoleFile;
     let fd = socket.as_raw_fd();
     Ok(PortDescription {
-        name: pvisor_guest::api::WORKLOAD_SIGNAL_PORT.into(),
+        name: pvisor_init::api::WORKLOAD_SIGNAL_PORT.into(),
         input: Some(port_io::input_to_raw_fd_dup(fd).map_err(|e| OpenConsoleFile(e.into()))?),
         output: Some(port_io::output_to_raw_fd_dup(fd).map_err(|e| OpenConsoleFile(e.into()))?),
         terminal: None,

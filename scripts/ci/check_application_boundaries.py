@@ -85,7 +85,8 @@ def main():
     names = {package.split()[0] for package in packages}
     workspace_lines = sum(
         source_lines(source)
-        for crate in Path("crates").iterdir()
+        for directory in (Path("crates"), Path("guest"))
+        for crate in directory.iterdir()
         if crate.name in names
         for source in (crate / "src").rglob("*.rs")
     )

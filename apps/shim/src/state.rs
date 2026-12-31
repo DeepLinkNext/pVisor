@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 #[cfg(any(feature = "vm", test))]
 mod starts {
-    use pvisor_guest::api::{ExecLaunch, GuestFrameWrite, Request};
+    use pvisor_init::api::{ExecLaunch, GuestFrameWrite, Request};
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
@@ -303,7 +303,7 @@ mod tests {
         task
     }
 
-    fn launch() -> pvisor_guest::api::ExecLaunch {
+    fn launch() -> pvisor_init::api::ExecLaunch {
         serde_json::from_value(serde_json::json!({"argv":["true"]})).unwrap()
     }
 
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn concurrent_vm_requests_dispatch_once() {
-        use pvisor_guest::api::{GuestFrameRead, Request};
+        use pvisor_init::api::{GuestFrameRead, Request};
 
         let starts = VmStarts::default();
         let gate = std::sync::Barrier::new(2);

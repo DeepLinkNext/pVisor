@@ -14,7 +14,7 @@ trap 'rm -rf "$work"' EXIT
 for builder in linux native krunvm; do
   fixture="$work/$builder"
   mkdir -p "$fixture/kernel"
-  cp "$MISE_PROJECT_ROOT/fw/Makefile" "$fixture/Makefile"
+  cp "$MISE_PROJECT_ROOT/guest/firmware/Makefile" "$fixture/Makefile"
   touch "$fixture/config-libkrunfw_x86_64" "$fixture/kernel/.config"
   cat > "$fixture/kernel/Makefile" <<'MAKE'
 vmlinux:

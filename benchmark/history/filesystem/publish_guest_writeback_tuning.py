@@ -310,7 +310,7 @@ def correctness(batch, formal_firmware):
         require(sha(batch / relative(name)) == expected, "correctness evidence changed: " + name)
     require(
         receipt["files"].get("test_virtio_sg_scratch_contract.py")
-        == sha(BASE.REPO / "fw/tests/test_virtio_sg_scratch_contract.py"),
+        == sha(BASE.REPO / "guest/firmware/tests/test_virtio_sg_scratch_contract.py"),
         "0049v2 correctness requires the retained atomic-SG allocation regression contract",
     )
     fw = load(batch / relative(receipt["firmware"]["source_receipt"]))

@@ -13,7 +13,7 @@ gateway = ["dep:pvisor-gateway"]
 
 [dependencies]
 axum = { workspace = true, features = ["http1", "http2", "tokio"] }
-pvisor-guest.workspace = true
+pvisor-init.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 blake3.workspace = true

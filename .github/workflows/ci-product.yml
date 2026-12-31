@@ -28,7 +28,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: target/pvisor-kernel/*/bundle
-          key: rngk-x86_64-${{ hashFiles('pvisor-kernel/**') }}
+          key: rngk-x86_64-${{ hashFiles('guest/kernel/**') }}
       - run: mise run ci-guest -- kernel
       - uses: actions/upload-artifact@v4
         with:
@@ -51,7 +51,7 @@ jobs:
           path: |
             target/fw/*/libkrunfw.so.*
             target/fw/*/libkrunfw.SOURCE
-          key: firmware-x86_64-${{ hashFiles('fw/**', 'scripts/packaging/firmware.py', 'mise.lock') }}
+          key: firmware-x86_64-${{ hashFiles('guest/firmware/**', 'scripts/packaging/firmware.py', 'mise.lock') }}
       - run: mise run ci-guest -- firmware
       - uses: actions/upload-artifact@v4
         with:
@@ -358,9 +358,9 @@ jobs:
           api_firmware="$GITHUB_WORKSPACE/target/debug/libkrunfw.so.5"
           mise exec -- cargo build --locked -p pvisor-vm --example vm_api_case
           python3 tests/vm_api_contract.py --binary target/debug/examples/vm_api_case --guest "$RUNNER_TEMP/vm-guest" --firmware "$api_firmware" --output "$RUNNER_TEMP/vm-api-${{ runner.os }}"
-          cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/stat_visibility.c -o "$RUNNER_TEMP/linux-stat"
+          cc -static -O2 -Wall -Wextra -Werror guest/kernel/tests/stat_visibility.c -o "$RUNNER_TEMP/linux-stat"
           mise exec -- cargo build --locked -p pvisor-vm --features test_utils --example vm_api_case
-          python3 pvisor-kernel/tests/stat_visibility.py --binary target/debug/examples/vm_api_case \
+          python3 guest/kernel/tests/stat_visibility.py --binary target/debug/examples/vm_api_case \
             --firmware "$api_firmware" --guest "$RUNNER_TEMP/linux-stat"
 
       - name: Rust guest named stdio and authenticated exit / KVM
@@ -370,8 +370,8 @@ jobs:
           native_bundle="$(realpath "$RUNNER_TEMP"/guest/pvisor-kernel/*/bundle)"
           echo "bundle=$native_bundle" >> "$GITHUB_OUTPUT"
           PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native_bundle" mise exec -- cargo build --locked -p pvisor-vm --example vm_api_case
-          mise exec -- rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld pvisor-kernel/tests/guest.rs -o "$RUNNER_TEMP/native-stdio-guest"
-          python3 pvisor-kernel/tests/task_stdio.py --binary target/debug/examples/vm_api_case --guest "$RUNNER_TEMP/native-stdio-guest"
+          mise exec -- rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld guest/kernel/tests/guest.rs -o "$RUNNER_TEMP/native-stdio-guest"
+          python3 guest/kernel/tests/task_stdio.py --binary target/debug/examples/vm_api_case --guest "$RUNNER_TEMP/native-stdio-guest"
 
       - name: Rust guest syscall and signal contracts at 64 MiB / KVM
         env:
@@ -412,7 +412,7 @@ jobs:
                   probe = pathlib.Path(root) / "probe"
                   subprocess.run(
                       ["cc", "-static", "-O2", "-pthread", "-Wall", "-Wextra", "-Werror",
-                       f"pvisor-kernel/tests/{source}.c", "-o", probe], check=True
+                       f"guest/kernel/tests/{source}.c", "-o", probe], check=True
                   )
                   result = subprocess.run(
                       ["target/debug/examples/vm_api_case", "--rootfs", root, "--cpus", cpus,
@@ -435,7 +435,7 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/gateway.XXXXXX")"
           mkdir "$root"/{etc,dev,ram,work}
           printf '127.0.0.1 localhost\n::1 localhost\n' > "$root/etc/hosts"
-          cc -static -O2 -pthread -mno-red-zone -Wall -Wextra -Werror pvisor-kernel/tests/vdso_redirect.c -o "$root/probe"
+          cc -static -O2 -pthread -mno-red-zone -Wall -Wextra -Werror guest/kernel/tests/vdso_redirect.c -o "$root/probe"
           for cpus in 1 4; do
             mode=gateway
             if [[ "$cpus" == 4 ]]; then mode=no-gateway; fi
@@ -463,9 +463,9 @@ jobs:
         shell: bash
         run: |
           vm=target/debug/examples/vm_api_case
-          cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/readv.c -o "$RUNNER_TEMP/readv"
+          cc -static -O2 -Wall -Wextra -Werror guest/kernel/tests/readv.c -o "$RUNNER_TEMP/readv"
           mise exec -- rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld \
-            pvisor-kernel/tests/write_ack.rs -o "$RUNNER_TEMP/write-ack"
+            guest/kernel/tests/write_ack.rs -o "$RUNNER_TEMP/write-ack"
           for handoff in 0 auto 1; do
             export PVISOR_VM_FS_QUEUE_HANDOFF=$handoff
             root="$(mktemp -d "$RUNNER_TEMP/shared-read.XXXXXX")"
@@ -484,9 +484,9 @@ jobs:
             elif [[ "$handoff" != 0 ]]; then
               echo "::notice::Queue handoff was requested but not exercised on this runner; verified fallback only."
             fi
-            python3 pvisor-kernel/tests/warm_write.py --binary "$vm" --guest "$RUNNER_TEMP/write-ack"
+            python3 guest/kernel/tests/warm_write.py --binary "$vm" --guest "$RUNNER_TEMP/write-ack"
           done
-          python3 pvisor-kernel/tests/warm_write.py --binary "$vm" --guest "$RUNNER_TEMP/write-ack" --mapped
+          python3 guest/kernel/tests/warm_write.py --binary "$vm" --guest "$RUNNER_TEMP/write-ack" --mapped
           root="$(mktemp -d "$RUNNER_TEMP/mapped-write.XXXXXX")"
           cp "$RUNNER_TEMP/native-stdio-guest" "$root/probe"
           status=0
@@ -497,7 +497,7 @@ jobs:
           python3 -c 'import pathlib, sys; assert pathlib.Path(sys.argv[1]).read_bytes() == bytes(8192) + b"x\0\0"' "$root/mapped"
           root="$(mktemp -d "$RUNNER_TEMP/read-handles.XXXXXX")"
           mise exec -- rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
-            pvisor-kernel/tests/read_handles.rs -o "$root/probe"
+            guest/kernel/tests/read_handles.rs -o "$root/probe"
           python3 -c 'import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(bytes((i // 4096 + i % 251) % 256 for i in range(1027 * 4096)))' "$root/subject"
           timeout 30 "$vm" --rootfs "$root" --cpus 1 --memory 256 -- /probe 256
 
@@ -507,17 +507,17 @@ jobs:
         shell: bash
         run: |
           mise exec -- cargo build --locked -p pvisor-vm --features test_utils --example vm_api_case --example guest_metadata_case
-          cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/stat_visibility.c -o "$RUNNER_TEMP/native-stat"
-          python3 pvisor-kernel/tests/cache_routing.py --binary target/debug/examples/vm_api_case --guest "$RUNNER_TEMP/native-stat"
+          cc -static -O2 -Wall -Wextra -Werror guest/kernel/tests/stat_visibility.c -o "$RUNNER_TEMP/native-stat"
+          python3 guest/kernel/tests/cache_routing.py --binary target/debug/examples/vm_api_case --guest "$RUNNER_TEMP/native-stat"
           mise exec -- rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \
             crates/pvisor-vm/src/probes/guest_metadata_guest.rs -o "$RUNNER_TEMP/native-metadata"
-          python3 pvisor-kernel/tests/fs_metadata.py \
+          python3 guest/kernel/tests/fs_metadata.py \
             --vm-api target/debug/examples/vm_api_case --stat-guest "$RUNNER_TEMP/native-stat" \
             --metadata-case target/debug/examples/guest_metadata_case --metadata-guest "$RUNNER_TEMP/native-metadata" \
             --output "$RUNNER_TEMP/native-fs-metadata" --seed 1 --seed 314159 --seed 57596
-          cc -static -O2 -Wall -Wextra -Werror pvisor-kernel/tests/immutable_lower.c -o "$RUNNER_TEMP/immutable-lower"
+          cc -static -O2 -Wall -Wextra -Werror guest/kernel/tests/immutable_lower.c -o "$RUNNER_TEMP/immutable-lower"
           cc -static -O2 -Wall -Wextra -Werror benchmark/vm/probe.c -o "$RUNNER_TEMP/stage-io"
-          python3 pvisor-kernel/tests/immutable_lower.py --binary target/debug/examples/guest_metadata_case \
+          python3 guest/kernel/tests/immutable_lower.py --binary target/debug/examples/guest_metadata_case \
             --guest "$RUNNER_TEMP/immutable-lower" --io-guest "$RUNNER_TEMP/stage-io" \
             --output "$RUNNER_TEMP/native-fs-metadata/lower-data"
       - uses: actions/upload-artifact@v4

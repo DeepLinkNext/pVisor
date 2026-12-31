@@ -2,8 +2,8 @@
 //! fails its own delivery instead of blocking unrelated execs or growing RAM.
 use anyhow::{Context, ensure};
 #[cfg(all(test, unix))]
-use pvisor_guest::api::SerialReply;
-use pvisor_guest::api::{
+use pvisor_init::api::SerialReply;
+use pvisor_init::api::{
     GuestFrameRead, GuestFrameWrite, Reply, Request, SERIAL_MAX_REQUESTS, SerialCancel,
     SerialGuestFrame, SerialInput, SerialRequest, StdinFrame,
 };
@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn bootstrap_receipt_survives_a_fast_exit_and_stdin_is_credit_bounded() {
-        use pvisor_guest::api::{ExecLaunch, SerialInputAck};
+        use pvisor_init::api::{ExecLaunch, SerialInputAck};
         let (host, mut guest) = UnixStream::pair().unwrap();
         guest
             .set_read_timeout(Some(Duration::from_secs(5)))

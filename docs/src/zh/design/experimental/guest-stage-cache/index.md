@@ -415,12 +415,12 @@ M1 可不修改 guest 内核；它验证预热后的机制，不能证明已实�
 
 | 工作包 | 主要接点 | 负责的交付 |
 |---|---|---|
-| guest 内核缓存 | [fw](https://github.com/DeepLinkNext/pVisor/blob/main/fw/README.md)、FUSE/VFS 补丁与内核配置 | 元数据导入、本地 open、页缓存归属、版本检查、内核预算 |
+| guest 内核缓存 | [fw](https://github.com/DeepLinkNext/pVisor/blob/main/guest/firmware/README.md)、FUSE/VFS 补丁与内核配置 | 元数据导入、本地 open、页缓存归属、版本检查、内核预算 |
 | VMM 文件服务 | [virtio-fs](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor-vm/src/devices/virtio/fs)、[VM API](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/README.md) | 可信对象引用、无 handle 数据服务、绑定、队列与更新协议、设备保存 |
 | stage 与观察语义 | [OverlayCore](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/README.md)、[FilesystemService](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlay-core/src/service.rs) | 合成/copy-up、baseline、实际修改效果、部分失败和 seal |
 | host 缓存经验 | [OverlayFs](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-overlayfs/README.md) | 对照已有 owned-view 合同、失效覆盖和失败测试，保留适配器边界 |
 | image 与导入格式 | [共享镜像设计](../../lazy-image-v2.md) | revision、索引、内容校验、权限数据完整性、格式与构建证据 |
-| guest 用户态控制 | [pvisor-guest](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-guest/README.md) | 必要的初始化/确认；不把常规 stat/open 转到 guest 用户态服务 |
+| guest 用户态控制 | [pvisor-init](https://github.com/DeepLinkNext/pVisor/blob/main/guest/pvisor-init/README.md) | 必要的初始化/确认；不把常规 stat/open 转到 guest 用户态服务 |
 | 生命周期与接入 | [runtime](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/runtime)、[environment snapshot](https://github.com/DeepLinkNext/pVisor/tree/main/crates/pvisor/src/environment_snapshot) | 准入、freeze、恢复、fork、实验配置与 Host 权限边界 |
 | 验证与性能 | [规格](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md)、[benchmark](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md) | 候选规格、故障与交错测试、真实 VM harness、原始证据和统计 |
 
@@ -461,7 +461,7 @@ M1 可不修改 guest 内核；它验证预热后的机制，不能证明已实�
 mise run test -- pvisor-vm
 mise run test -- pvisor-overlay-core
 mise run test -- pvisor-overlayfs
-mise run test -- pvisor-guest
+mise run test -- pvisor-init
 mise run test -- pvisor
 ```
 
@@ -539,7 +539,7 @@ mise run fw -- test
 2. 每项本地操作都写清对象存活、权限、基线观察和版本条件；对象引用不能只依赖路径。
 3. 将目录版本、属性版本、内容版本和后端身份分别建模；丢失更新或提交结果不明时进入明确的恢复或失败路径。
 4. 性能实验遵守 [benchmark 规则](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/README.md)，找到对应注册条目后再测量；原始数据保存到所属实验目录的 `.data/`。
-5. 实现归属现有 crate 与 `fw/`，遵守各目录 README 和 API 边界；设计登记不创建空 CLI 开关。
+5. 实现归属现有 crate 与 `guest/firmware/`，遵守各目录 README 和 API 边界；设计登记不创建空 CLI 开关。
 6. 新语义规格遵守[规格规则](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/README.md)。候选验收项、测试 PASS 和人工批准分别记录，AI 不操作真实审批账本或批准快照。
 
 ## 3. 方案讨论和对比 {#alternatives}
@@ -565,7 +565,7 @@ Linux FUSE 已有连接级 no-open 机制，后续 open 和 release 可以在内
 
 EROFS 提供 guest 原生的只读 inode、目录和内容布局，可作为不可变 lower 的另一条实现路线。[EROFS 文档](https://docs.kernel.org/filesystems/erofs.html) stage 仍由现有宿主机制管理。EROFS 格式、内容块供给及混合视图接入需要适配；采用它不自动完成远端 lazy 或 stage 协议。
 
-当前 x86 固件配置已有 OverlayFS/tmpfs/virtio-blk，但未启用 EROFS/ext4；VMM blk 也不在默认 feature 中。[固件配置](https://github.com/DeepLinkNext/pVisor/blob/main/fw/config-libkrunfw_x86_64)、[VMM features](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/Cargo.toml) 使用这条路线需分别评审设备与快照生命周期。
+当前 x86 固件配置已有 OverlayFS/tmpfs/virtio-blk，但未启用 EROFS/ext4；VMM blk 也不在默认 feature 中。[固件配置](https://github.com/DeepLinkNext/pVisor/blob/main/guest/firmware/config-libkrunfw_x86_64)、[VMM features](https://github.com/DeepLinkNext/pVisor/blob/main/crates/pvisor-vm/Cargo.toml) 使用这条路线需分别评审设备与快照生命周期。
 
 ### 3.2 全量导入与分页导入
 
@@ -585,9 +585,9 @@ EROFS 提供 guest 原生的只读 inode、目录和内容布局，可作为不�
 | 宿主协议、对象管理与 guest 用户态控制 | Rust | 沿用现有 crate、所有权与 API 模型；协议和对象预算仍需显式设计 |
 | 自研 Rust 内核文件系统 | 单独的研究工作包 | 需要文件系统安全抽象、no_std 工具链及固定内核适配；首版维护成本较高 |
 
-新增宿主对象管理、内容供给、stage 更新和恢复代码优先 Rust；guest 用户态控制继续使用 `pvisor-guest`。必要的 guest FUSE/VFS 扩展优先维护小范围 C 补丁，复用内核已有缓存。
+新增宿主对象管理、内容供给、stage 更新和恢复代码优先 Rust；guest 用户态控制继续使用 `pvisor-init`。必要的 guest FUSE/VFS 扩展优先维护小范围 C 补丁，复用内核已有缓存。
 
-当前固件固定 [Linux 6.12.109](https://github.com/DeepLinkNext/pVisor/blob/main/fw/Makefile)，该系列 Rust kernel crate 未提供完整文件系统接口；内核 Rust 需要安全抽象和 no_std 工具链。[该系列源码](https://github.com/torvalds/linux/blob/v6.12/rust/kernel/lib.rs)、[Rust 内核接口说明](https://www.kernel.org/doc/html/v6.12/rust/general-information.html) 若选自研 Rust 内核模块，接口建设、回移和跨架构验证单独列项。
+当前固件固定 [Linux 6.12.109](https://github.com/DeepLinkNext/pVisor/blob/main/guest/firmware/Makefile)，该系列 Rust kernel crate 未提供完整文件系统接口；内核 Rust 需要安全抽象和 no_std 工具链。[该系列源码](https://github.com/torvalds/linux/blob/v6.12/rust/kernel/lib.rs)、[Rust 内核接口说明](https://www.kernel.org/doc/html/v6.12/rust/general-information.html) 若选自研 Rust 内核模块，接口建设、回移和跨架构验证单独列项。
 
 跨 crate 契约集中于拥有者的 API，使用统一声明和明确的 Unsupported 错误，不复制等价 DTO，不暴露私有 VMM 或 Core 状态。固件补丁遵循 Linux 许可证及对应源码交付流程。
 

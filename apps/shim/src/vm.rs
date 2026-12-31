@@ -14,7 +14,7 @@ use crate::config::VmGuestKernel;
 use crate::plan::{ContainerPlan, guest_config, vm_exec_enabled, vm_ram_dedup_enabled};
 use crate::sockets::{bridge_socket_path, control_socket_path};
 use anyhow::{Context, Result};
-use pvisor_guest::api::{CONTROL_PORT, GuestValidation};
+use pvisor_init::api::{CONTROL_PORT, GuestValidation};
 use pvisor_overlaynet::api::VmNetworkConfiguration;
 use pvisor_vm::api::{RamDedupControl, VmConfiguration, VmRuntime};
 use std::os::unix::fs::PermissionsExt;
@@ -48,7 +48,7 @@ pub(crate) fn boot_vm(
         .injections
         .iter()
         .filter(|injection| injection.run)
-        .map(|injection| pvisor_guest::api::SidecarProcess {
+        .map(|injection| pvisor_init::api::SidecarProcess {
             argv: injection.argv.clone(),
             env: injection.env.clone(),
             log: std::path::PathBuf::from(format!("/.pvisor-inject-{}.log", injection.name)),
@@ -58,7 +58,7 @@ pub(crate) fn boot_vm(
         .injections
         .iter()
         .filter_map(|injection| {
-            injection.bridge.map(|port| pvisor_guest::api::PortBridge {
+            injection.bridge.map(|port| pvisor_init::api::PortBridge {
                 vsock_port: u32::from(port),
                 tcp_port: port,
             })
@@ -95,7 +95,7 @@ pub(crate) fn boot_vm(
         .iter()
         .enumerate()
         .map(
-            |(index, (_, destination, read_only))| pvisor_guest::api::GuestShare {
+            |(index, (_, destination, read_only))| pvisor_init::api::GuestShare {
                 tag: format!("pvisor-vol-{index}"),
                 path: destination.clone(),
                 read_only: *read_only,
@@ -117,7 +117,7 @@ pub(crate) fn boot_vm(
         // terminated here on the host and re-originated only when the
         // task's policy authorizes it. The supervisor configures the
         // static address without DHCP.
-        guest.network = Some(pvisor_guest::api::NetworkConfig {
+        guest.network = Some(pvisor_init::api::NetworkConfig {
             address: pvisor_overlaynet::api::GUEST_IPV4.octets(),
             gateway: pvisor_overlaynet::api::ROUTER_IPV4.octets(),
         });

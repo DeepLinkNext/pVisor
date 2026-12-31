@@ -279,7 +279,7 @@ over the same waits, not a median of window percentiles.
 
 The probe leaves timer slack at each kernel's default. Linux 6.12.109
 `hrtimer_nanosleep` passes `current->timer_slack_ns` to the timer.
-RNGK's [sleep path](../../pvisor-kernel/kernel/core/src/syscall/nanosleep.rs)
+RNGK's [sleep path](../../guest/kernel/kernel/core/src/syscall/nanosleep.rs)
 sets a managed timeout without explicitly applying that allowance. The
 observed latency difference can include timer coalescing policy. Neither
 the extra schedules nor the tail differences isolate the accounting tick.

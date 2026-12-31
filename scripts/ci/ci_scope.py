@@ -111,10 +111,10 @@ def select(path):
         return {"spec-fixtures", "feature-cases", "core"}
     if path.startswith("examples/"):
         return {"python", "pvisor-isolation-regression"}
-    if path.startswith("pvisor-kernel/"):
+    if path.startswith("guest/kernel/"):
         return RUNTIME
     parts = path.split("/")
-    if len(parts) >= 4 and parts[0] in {"apps", "crates"} and parts[2] == "tests":
+    if len(parts) >= 4 and parts[0] in {"apps", "crates", "guest"} and parts[2] == "tests":
         owner = parts[1]
         common = {"checks", "python", "windows"}
         if owner == "cli":
@@ -141,7 +141,7 @@ def select(path):
         if owner == "pvisor-gateway":
             return common | {"core", "rust-gateway"}
         if owner in {
-            "pvisor-guest",
+            "pvisor-init",
             "pvisor-containers",
             "pvisor-core",
             "pvisor-overlay-core",
@@ -150,7 +150,7 @@ def select(path):
             "replay",
         }:
             jobs = common | {"core", "rust-core"}
-            if owner == "pvisor-guest":
+            if owner == "pvisor-init":
                 jobs.add("root-stage")
             if owner in {"pvisor-overlayfs", "pvisor-overlay-core"}:
                 jobs.add("wal-cold-scan")
@@ -184,7 +184,7 @@ def execution_plan(paths=None, reuse=None):
     sources = {
         path
         for path in paths or ()
-        if path.startswith(("apps/", "crates/"))
+        if path.startswith(("apps/", "crates/", "guest/pvisor-init/"))
         and (path.split("/", 2)[-1].startswith("src/") or path.split("/", 2)[-1] == "README.md")
     }
     jobs = FULL.copy() if paths is None else set().union(*(select(p) for p in paths - sources))
@@ -214,7 +214,7 @@ def execution_plan(paths=None, reuse=None):
                 "pvisor-cli",
                 "pvisor-vm",
                 "pvisor",
-                "pvisor-guest",
+                "pvisor-init",
                 "pvisor-overlayfs",
                 "pvisor-overlay-core",
             }:

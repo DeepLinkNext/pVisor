@@ -64,7 +64,7 @@ jobs:
           control="$RUNNER_TEMP/control-bundle"
           mkdir "$control"
           ln -s "$native/kernel.bin" "$control/kernel.bin"
-          wal_abi="$(cat pvisor-kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version)"
+          wal_abi="$(cat guest/kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version)"
           jq -e --argjson abi "$wal_abi" \
             'if .root_stage_wal == $abi then .root_stage_wal = 0
              else error("root_stage_wal: expected \($abi), found \(.root_stage_wal)") end' \

@@ -1214,7 +1214,7 @@ impl<F: FileSystem + Sync> Server<F> {
             out_size,
         } = r.read_obj().map_err(Error::DecodeMessage)?;
 
-        use pvisor_guest::api::{
+        use pvisor_init::api::{
             EXIT_CLAIM_IOCTL, EXIT_REPORT_BYTES, EXIT_REPORT_IOCTL, EXIT_TOKEN_BYTES,
         };
         if matches!(cmd, EXIT_CLAIM_IOCTL | EXIT_REPORT_IOCTL | 0x7602) {
@@ -1493,7 +1493,7 @@ impl<F: FileSystem + Sync> Server<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvisor_guest::api::{
+    use pvisor_init::api::{
         GuestExitReport, EXIT_CLAIM_IOCTL, EXIT_REPORT_IOCTL, EXIT_TOKEN_BYTES,
     };
 

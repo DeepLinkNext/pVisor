@@ -400,7 +400,11 @@ def validate_inputs(batch, protocol):
         "actual CLI source/build receipt missing",
     )
     for name, record in source["artifacts"].items():
-        filename = "pvisor-guest" if name == "embedded-guest" else name
+        filename = name
+        if name == "embedded-guest":
+            filename = (
+                "pvisor-init" if "bench-artifacts/pvisor-init" in installed else "pvisor-guest"
+            )
         require(
             installed.get("bench-artifacts/" + filename, {}).get("sha256") == record["sha256"],
             "executed CLI artifact differs from its source build receipt: " + name,

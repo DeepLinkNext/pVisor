@@ -15,14 +15,14 @@ members = [
     "crates/pvisor-core",
     "crates/pvisor-gateway",
     "crates/pvisor",
-    "crates/pvisor-guest",
+    "guest/pvisor-init",
     "crates/pvisor-linux-compat",
     "crates/pvisor-containers",
     "crates/pvisor-overlayfs",
     "crates/pvisor-overlay-core",
     "crates/pvisor-overlaynet",
 ]
-exclude = ["vendor/fuser", "vendor/hyper", "pvisor-kernel"]
+exclude = ["vendor/fuser", "vendor/hyper", "guest/kernel"]
 
 default-members = [
     "apps/cli",
@@ -58,7 +58,7 @@ libc = "0.2"
 libloading = "0.8"
 pvisor-vm = { path = "crates/pvisor-vm" }
 log = "0.4"
-pvisor-guest = { path = "crates/pvisor-guest" }
+pvisor-init = { path = "guest/pvisor-init" }
 pvisor-core = { path = "crates/pvisor-core" }
 pvisor-containers = { path = "crates/pvisor-containers" }
 pvisor-cli = { path = "apps/cli" }

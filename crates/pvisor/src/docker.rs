@@ -6,7 +6,7 @@
 use anyhow::{Context, bail, ensure};
 use fs2::FileExt;
 use pvisor_core::guest_kernel::GuestKernel;
-use pvisor_guest::api::{
+use pvisor_init::api::{
     self as control, GuestFrameRead, GuestFrameWrite, GuestSignal, Reply, Request,
 };
 use pvisor_overlaynet::api::{EgressControl, VmNetwork, VmNetworkConfiguration, VmNetworkRuntime};
@@ -3370,24 +3370,24 @@ fn run_vm<Backing>(
         access_policy: Default::default(),
         semantics: PermissionSemantics::LinuxComplete,
     };
-    let mut guest = pvisor_guest::api::GuestConfig {
+    let mut guest = pvisor_init::api::GuestConfig {
         argv: instance.argv,
         env: instance.env,
         cwd: instance.cwd,
         stdio_ports: Some([false, true, true]),
-        process: Some(pvisor_guest::api::ProcessConfig {
+        process: Some(pvisor_init::api::ProcessConfig {
             user: Some(instance.user),
             // Docker's default bounding set is a host-side compatibility policy.
             capabilities: Some(vec![0, 1, 3, 4, 5, 6, 7, 8, 10, 13, 18, 27, 29, 31]),
             new_session: true,
             stdin: if instance.config.interactive {
-                pvisor_guest::api::StdinMode::Pipe
+                pvisor_init::api::StdinMode::Pipe
             } else if instance.config.tty.is_some() {
                 // Keep fd 0 on the selected PTY without exposing an input
                 // attachment. Closed intentionally supplies /dev/null instead.
-                pvisor_guest::api::StdinMode::Inherit
+                pvisor_init::api::StdinMode::Inherit
             } else {
-                pvisor_guest::api::StdinMode::Closed
+                pvisor_init::api::StdinMode::Closed
             },
             tty: instance.config.tty,
             create_workdir: true,
@@ -3426,7 +3426,7 @@ fn run_vm<Backing>(
             }
         };
         filesystems.push((tag.clone(), device));
-        guest.mounts.push(pvisor_guest::api::Mount {
+        guest.mounts.push(pvisor_init::api::Mount {
             tag,
             target: mount.target.clone(),
             read_only: mount.read_only,
@@ -3436,7 +3436,7 @@ fn run_vm<Backing>(
     }
     if instance.config.network {
         let peers = instance.config.peers.as_ref();
-        guest.network = Some(pvisor_guest::api::NetworkConfig {
+        guest.network = Some(pvisor_init::api::NetworkConfig {
             address: peers
                 .map_or(pvisor_overlaynet::api::GUEST_IPV4, |p| p.address)
                 .octets(),
@@ -3532,7 +3532,7 @@ fn run_vm<Backing>(
 }
 
 /// Shared guest protocol for CLI stream adapters.
-pub use pvisor_guest::api::{
+pub use pvisor_init::api::{
     Reply as GuestReply, Request as GuestRequest, StdinFrame as GuestStdin,
 };
 

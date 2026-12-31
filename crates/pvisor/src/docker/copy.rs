@@ -1,6 +1,6 @@
 //! Streaming copies through guest control or a fenced stopped OverlayCore.
 use super::*;
-use pvisor_guest::api::{FileRequest, StdinFrame};
+use pvisor_init::api::{FileRequest, StdinFrame};
 use pvisor_overlay_core::{OverlayCore, backend, service::FilesystemService, sys};
 use std::ffi::{CString, OsStr, OsString};
 use std::os::{

@@ -471,7 +471,7 @@ pub fn prepare(output: &Path) -> Result<()> {
         artifacts.join("build-receipt.json"),
         output.join("cli-build-receipt.json"),
     )?;
-    for name in ["pvisor", "pvisor-guest"] {
+    for name in ["pvisor", "pvisor-init"] {
         installed.push(install(
             &artifacts.join("bin").join(name),
             &toolroot.join("bench-artifacts").join(name),
@@ -503,7 +503,7 @@ pub fn prepare(output: &Path) -> Result<()> {
     let mut dependencies = vec![];
     for (index, executable) in [
         "bench-artifacts/pvisor",
-        "bench-artifacts/pvisor-guest",
+        "bench-artifacts/pvisor-init",
         "usr/bin/cc",
         "usr/bin/as",
         "usr/bin/ld",

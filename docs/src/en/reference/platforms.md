@@ -29,8 +29,8 @@ Windows CI selects `--bin pvisor`; all targets of `cargo build -p pvisor-cli` an
 a complete Windows package are unsupported. Wheel targets are Linux x86_64 musl
 and macOS arm64. See [installation](../start/installation.md).
 
-`pvisor-guest` is the Linux PID 1 supervisor embedded in `pvisor-vm`. Cross-compiling it on
-Windows still produces a Linux payload; no host `pvisor-guest.exe` is needed.
+`pvisor-init` is the Linux PID 1 supervisor embedded in `pvisor-vm`. Cross-compiling it on
+Windows still produces a Linux payload; no host `pvisor-init.exe` is needed.
 `whp_smoke.exe` and `vm_api_case` are CI probes, not installed product commands.
 `containerd-shim-pvisor-v2` is delivered separately
 for Linux containerd integration. Guest workloads must be Linux programs.

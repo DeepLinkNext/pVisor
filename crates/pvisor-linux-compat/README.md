@@ -75,4 +75,4 @@ Use `mise run linux-compat -- list` for the current inventory and the
 [profile](docs/profile.md) for which targets and fixtures it describes.
 The kit checks kernel behavior, not Bash readline or shell handoff. Those
 application checks and the platform, stress, peer, profiling and generated-input
-probes have [separate runners](../../pvisor-kernel/README.md#tests-and-hardware-acceptance).
+probes have [separate runners](../../guest/kernel/README.md#tests-and-hardware-acceptance).

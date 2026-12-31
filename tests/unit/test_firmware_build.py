@@ -205,7 +205,7 @@ class FirmwareBuildTests(unittest.TestCase):
                         bundle,
                     )
                     command = tool.call_args.args[0]
-                    self.assertIn(str(tmp_path / "pvisor-kernel/build.py"), command)
+                    self.assertIn(str(tmp_path / "guest/kernel/build.py"), command)
                     self.assertEqual(
                         command[command.index("--architecture") + 1], target.split("-")[0]
                     )

@@ -71,7 +71,9 @@ def read_versions(root: Path = ROOT) -> dict[str, str]:
         return {
             "pyproject.toml": str(pyproject["project"]["version"]),
             "Cargo.toml": str(cargo["workspace"]["package"]["version"]),
-            "pvisor/__init__.py": _python_version(root / "pvisor" / "__init__.py"),
+            "python/pvisor/__init__.py": _python_version(
+                root / "python" / "pvisor" / "__init__.py"
+            ),
         }
     except KeyError as error:
         raise ReleaseValidationError(f"missing version field: {error}") from error

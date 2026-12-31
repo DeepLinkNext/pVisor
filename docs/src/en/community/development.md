@@ -22,7 +22,7 @@ Platform package managers still provide native dependencies: Linux build librari
 
 ## Repository layout and ownership
 
-The Cargo workspace is organized by product responsibility. Its default member is `pvisor-cli`. Python `pvisor/` is an installable version marker, not a launcher or runtime implementation. Wheels install native executable scripts directly into the environment's bin directory; the old Python launcher and its binary override are obsolete.
+The Cargo workspace is organized by product responsibility. Its default member is `pvisor-cli`. Python `python/pvisor/` is an installable version marker, not a launcher or runtime implementation. Wheels install native executable scripts directly into the environment's bin directory; the old Python launcher and its binary override are obsolete.
 
 | Directory | Responsibility |
 | --- | --- |
@@ -38,10 +38,10 @@ The Cargo workspace is organized by product responsibility. Its default member i
 | `crates/pvisor-overlaynet/` | Egress policy, HTTP proxy and VM virtio-net path |
 | `crates/pvisor-containers/` | Native Windows container runtime and portable catalog |
 | `crates/pvisor-linux-compat/` | Linux compatibility probes for the reference kernel, Linux firmware and Rust guest kernel |
-| `crates/pvisor-guest/` | Linux PID 1, shared launch contracts and native process/file control engine |
+| `guest/pvisor-init/` | Linux PID 1, shared launch contracts and native process/file control engine |
 | `apps/shim/` | containerd Runtime v2 shim; optional VM execution |
-| `pvisor/`, `setup.py`, `scripts/packaging/` | Python version marker and native-script wheel packaging |
-| `apps/*/tests/`, `crates/*/tests/` | Rust integration tests; unit tests stay with their modules |
+| `python/pvisor/`, `setup.py`, `scripts/packaging/` | Python version marker and native-script wheel packaging |
+| `apps/*/tests/`, `crates/*/tests/`, `guest/pvisor-init/tests/` | Rust integration tests; unit tests stay with their modules |
 | `tests/unit/`, `tests/regression/`, `tests/hardware/` | Python unit, real-process regression and explicit hardware tests; shared drivers/resources stay in `tests/` |
 | `examples/`, `benchmark/` | Executable product scenarios and performance measurements |
 | `scripts/ci/` | CI checks and smoke-test entry points |
@@ -51,21 +51,21 @@ The Cargo workspace is organized by product responsibility. Its default member i
 Direct normal workspace dependencies (including target-specific edges; names below omit the `pvisor-` prefix):
 
 ```text
-cli ──> pvisor, core, guest, containers, overlaynet, overlay-core, vm
+cli ──> pvisor, core, init, containers, overlaynet, overlay-core, vm
 cli --features gateway ──> gateway, pvisor/gateway
-pvisor ──> core, overlaynet, overlayfs, overlay-core, guest, vm
+pvisor ──> core, overlaynet, overlayfs, overlay-core, init, vm
 pvisor --features gateway ──> gateway
 replay ──> core
 replay --features cli ──> pvisor
-shim ──> core, guest, overlay-core
+shim ──> core, init, overlay-core
 shim --features vm ──> vm, overlaynet
-containers ──> core, guest, vm, overlaynet
-vm ──> core, overlay-core, guest
+containers ──> core, init, vm, overlaynet
+vm ──> core, overlay-core, init
 gateway ──> core, overlaynet
 overlaynet ──> core
 overlayfs ──> core, overlay-core
 overlay-core ──> core
-core, guest, linux-compat ──> no other workspace crates
+core, init, linux-compat ──> no other workspace crates
 ```
 
 The daemon is part of `apps/cli`. Replay is a separate application whose default `cli` feature enables managed launch. `pvisor` has no CLI or Clap normal dependency; Clap is a development dependency for examples only. Build both Unix programs with `cargo build --locked -p pvisor-cli -p pvisor-replay`. Build the replay library without `pvisor` or Clap with `cargo build --locked -p pvisor-replay --lib --no-default-features`.
@@ -163,7 +163,7 @@ The shared setup action installs the same mise tools and Python development depe
 
 ## VM guest startup
 
-`pvisor-guest` provides the shared `GuestConfig` library and the `pvisor-guest` executable. With `pvisor-vm`'s `init-blob` feature, `crates/pvisor-vm/build.rs` uses Rust's `rust-lld` to build a release Linux musl ELF for the VM architecture. Separate `target/pvisor-guest/` avoids competing with the outer Cargo artifact lock. `pvisor-vm` exposes the embedded ELF as `/init.pvisor`, which runs as guest PID 1. Callers supplying their own init must place it at the same path.
+`pvisor-init` provides the shared `GuestConfig` library and the `pvisor-init` executable. With `pvisor-vm`'s `init-blob` feature, `crates/pvisor-vm/build.rs` uses Rust's `rust-lld` to build a release Linux musl ELF for the VM architecture. Separate `target/pvisor-init/` avoids competing with the outer Cargo artifact lock. `pvisor-vm` exposes the embedded ELF as `/init.pvisor`, which runs as guest PID 1. Callers supplying their own init must place it at the same path.
 
 CLI/shim inject `/.pvisor-guest.json` containing argv, environment, cwd, workspace mounts, limits, optional networking and shim agent arguments. The supervisor initializes guest filesystems/console I/O, mounts the workspace, configures networking, launches the workload directly and reaps children. On exit, it reports the workload exit code using libkrun's private rootfs ioctl `0x7602`, then syncs/reboots. Nonzero exit fails the Execution; normal VM shutdown without a reported code fails with 125.
 

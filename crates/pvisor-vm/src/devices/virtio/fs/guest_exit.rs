@@ -2,7 +2,7 @@
 use std::io;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-use pvisor_guest::api::{EXIT_CLAIM_IOCTL, EXIT_REPORT_IOCTL, EXIT_TOKEN_BYTES};
+use pvisor_init::api::{EXIT_CLAIM_IOCTL, EXIT_REPORT_IOCTL, EXIT_TOKEN_BYTES};
 use rand::TryRngCore;
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +45,7 @@ impl GuestExit {
                 *self = Self::Armed(token);
                 Ok(token.to_vec())
             }
-            EXIT_REPORT_IOCTL if body.len() == pvisor_guest::api::EXIT_REPORT_BYTES => {
+            EXIT_REPORT_IOCTL if body.len() == pvisor_init::api::EXIT_REPORT_BYTES => {
                 let Self::Armed(token) = self else {
                     return Err(io::Error::from_raw_os_error(libc::EPERM));
                 };
@@ -99,7 +99,7 @@ mod tests {
                 .request(1, 0, EXIT_CLAIM_IOCTL, &[], &status)
                 .is_err()
         );
-        let report = pvisor_guest::api::GuestExitReport::report(&token, 7).unwrap();
+        let report = pvisor_init::api::GuestExitReport::report(&token, 7).unwrap();
         assert!(
             channel
                 .request(2, 0, EXIT_REPORT_IOCTL, &report, &status)
@@ -148,7 +148,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&first).unwrap()).unwrap();
         let mut other = GuestExit::default();
         other.request(1, 0, EXIT_CLAIM_IOCTL, &[], &status).unwrap();
-        let report = pvisor_guest::api::GuestExitReport::report(&token, 0).unwrap();
+        let report = pvisor_init::api::GuestExitReport::report(&token, 0).unwrap();
         assert!(
             other
                 .request(1, 0, EXIT_REPORT_IOCTL, &report, &status)

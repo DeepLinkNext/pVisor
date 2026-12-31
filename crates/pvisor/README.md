@@ -24,7 +24,7 @@ Ordinary project locks and symbolic links remain in the snapshot. The marker
 identifies internal storage; it is not authority against another same-UID process.
 
 
-Guest launch/control/exit contracts come from `pvisor_guest::api`. Host code
+Guest launch/control/exit contracts come from `pvisor_init::api`. Host code
 uses `GuestValidation` for admission; executable command construction stays in
 the guest supervisor.
 
@@ -32,7 +32,7 @@ Linux aarch64 builds retain common filesystem-snapshot records and VM control
 framing. Native VM checkpoint/restore and its raw-RAM readiness channel remain
 limited to their existing backend profiles; compiling these common records
 does not enable ARM KVM capture/restore. Rust native kernel selection and
-workload limitations are documented in `../../pvisor-kernel/README.md`.
+workload limitations are documented in `../../guest/kernel/README.md`.
 
 Network data-plane callers use `pvisor_overlaynet::api` and its declared traits;
 policy records remain owned by `pvisor_core::network`.
@@ -162,7 +162,7 @@ The detached container owner and VM process load their Session directly by its f
 during startup. Both check the requested execution generation. The owner also checks
 the starting phase under the store lock before supervising the VM. A start selected
 by full ID uses the same direct read; name and prefix selects still scan the catalog.
-Container stop-signal names/numbers use `pvisor-guest::control::parse_signal`,
+Container stop-signal names/numbers use `pvisor-init::control::parse_signal`,
 shared with the Windows frontend; host signal numbering does not select the
 Linux guest signal.
 Compose service `stop_signal` overrides are validated before storage and retained
@@ -2594,7 +2594,7 @@ mise run test -- pvisor -- --test prepared_workspace -E 'test(=prepared_workspac
 
 On macOS, source builds that use HVF must be signed. `mise run build -- release` does this;
 the equivalent entitlements file is `macos-hypervisor.entitlements`. The embedded
-`pvisor-guest` supervisor is built as a static Linux musl ELF
+`pvisor-init` supervisor is built as a static Linux musl ELF
 with Rust's bundled linker. On Apple Silicon, install its stdlib once with
 `rustup target add aarch64-unknown-linux-musl`. It launches workloads directly,
 without a shell helper, and reports their exit codes through the VM runtime's root filesystem ioctl.
@@ -2650,7 +2650,7 @@ Keep the Gateway wait configuration described above. The default
 one-second offload minimum. The threshold must be >2 ms and <=24 hours.
 Short timer budgets keep pause-only mode without consuming offload cooldown.
 Admitted backing writeback is non-interruptible and can overrun a deadline.
-[Guest maintenance contracts and source tests](../../fw/README.md#experimental-pvisor-idle-handoff)
+[Guest maintenance contracts and source tests](../../guest/firmware/README.md#experimental-pvisor-idle-handoff)
 and [VMM handoff/atomic resume](../pvisor-vm/README.md#guest-idle-handoff-and-conditional-offload-experimental)
 describe the safety boundaries.
 

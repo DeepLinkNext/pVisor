@@ -286,5 +286,6 @@ fn callers_use_declared_api_items_even_in_platform_specific_sources() {
     }
     let workspace = manifest.parent().unwrap().parent().unwrap();
     scan(&workspace.join("crates"), &names);
+    scan(&workspace.join("guest/pvisor-init"), &names);
     scan(&workspace.join("apps"), &names);
 }

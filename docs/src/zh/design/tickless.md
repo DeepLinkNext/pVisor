@@ -199,4 +199,4 @@ Linux x86_64/KVM 上的 Rust guest 在支持 TSC-deadline 的本地 APIC 上合�
 - **集中唤醒：** 短时间窗内的 runnable vCPU 峰值、宿主调度等待和前台请求 P99 是否一起上升。
 - **有效工作：** 同样数量的工具调用消耗多少宿主 CPU，唤醒延迟和完成吞吐如何变化，超时、取消及 CPU 记账是否仍正确。
 
-现有[内核探针](https://github.com/DeepLinkNext/pVisor/tree/main/pvisor-kernel/tests)和[CPU 时间工程记录](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/evidence/native-cpu-runtime.md)覆盖单 VM 的记账、中断与切换成本。仍需测量前台工具受到的干扰，并进行同密度 Docker 对照。更广的资源模型见 [Agent 任务的生命周期成本](research/agent-lifecycle-cost.md)。
+现有[内核探针](https://github.com/DeepLinkNext/pVisor/tree/main/guest/kernel/tests)和[CPU 时间工程记录](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/evidence/native-cpu-runtime.md)覆盖单 VM 的记账、中断与切换成本。仍需测量前台工具受到的干扰，并进行同密度 Docker 对照。更广的资源模型见 [Agent 任务的生命周期成本](research/agent-lifecycle-cost.md)。

@@ -2445,7 +2445,7 @@ fn connect_bridge_guest(socket: &str) -> Result<std::os::unix::net::UnixStream> 
                     .with_context(|| format!("set bridge readiness timeout {socket}"))?;
                 let mut byte = [0u8; 1];
                 match unix.read(&mut byte) {
-                    Ok(1) if byte[0] == pvisor_guest::api::BRIDGE_READY_BYTE => {
+                    Ok(1) if byte[0] == pvisor_init::api::BRIDGE_READY_BYTE => {
                         unix.set_read_timeout(None)
                             .with_context(|| format!("clear bridge readiness timeout {socket}"))?;
                         return Ok(unix);
@@ -2676,7 +2676,7 @@ impl ListenerQuery {
     }
 
     fn query(&mut self) -> Result<Vec<u16>> {
-        use pvisor_guest::api::{GuestFrameRead, GuestFrameWrite, Reply, Request};
+        use pvisor_init::api::{GuestFrameRead, GuestFrameWrite, Reply, Request};
 
         if self.stream.is_none() {
             let stream = std::os::unix::net::UnixStream::connect(&self.control)?;
@@ -2759,7 +2759,7 @@ fn expose_proxy_main() -> Result<()> {
 /// reply) and `Reply::Output` downstream until `Reply::Exit`.
 #[cfg(feature = "vm")]
 fn forward_control(mut client: std::net::TcpStream, control: &str, port: u16) -> Result<()> {
-    use pvisor_guest::api::{GuestFrameRead, GuestFrameWrite, Reply, Request, StdinFrame};
+    use pvisor_init::api::{GuestFrameRead, GuestFrameWrite, Reply, Request, StdinFrame};
     use std::io::Read;
 
     let mut stream = std::os::unix::net::UnixStream::connect(control)?;
@@ -3159,7 +3159,7 @@ mod tests {
     #[cfg(feature = "vm")]
     #[test]
     fn expose_query_reuses_one_connection_for_listener_replies() {
-        use pvisor_guest::api::{GuestFrameRead, GuestFrameWrite, Reply, Request};
+        use pvisor_init::api::{GuestFrameRead, GuestFrameWrite, Reply, Request};
 
         let directory = tempfile::tempdir().unwrap();
         let control = directory.path().join("control.sock");
@@ -3192,7 +3192,7 @@ mod tests {
     #[cfg(feature = "vm")]
     #[test]
     fn expose_forward_relays_through_the_control_connect_request() {
-        use pvisor_guest::api::{GuestFrameRead, GuestFrameWrite, Reply, Request, StdinFrame};
+        use pvisor_init::api::{GuestFrameRead, GuestFrameWrite, Reply, Request, StdinFrame};
         use std::io::{Read, Write};
 
         let directory = tempfile::tempdir().unwrap();

@@ -136,7 +136,7 @@ pub(super) fn start(args: Start) -> anyhow::Result<i32> {
 }
 
 pub(super) fn kill(args: Kill) -> anyhow::Result<i32> {
-    let signal = pvisor_guest::api::GuestSignal::parse_signal(args.signal.as_str())?;
+    let signal = pvisor_init::api::GuestSignal::parse_signal(args.signal.as_str())?;
     if !args.session {
         let store = Store::discover()?;
         return batch(&args.selectors, |selector| {

@@ -81,7 +81,7 @@ impl DeferredServer {
             .ok_or_else(|| io::Error::other("deferred root already consumed"))?;
         let (config, bytes) = prepare()?;
         let launch = VirtualDirEntry {
-            name: std::ffi::CString::new(pvisor_guest::api::CONFIG_PATH.trim_start_matches('/'))
+            name: std::ffi::CString::new(pvisor_init::api::CONFIG_PATH.trim_start_matches('/'))
                 .expect("launch filename literal"),
             entry: VirtualEntry {
                 mode: 0o400,
@@ -98,7 +98,7 @@ impl DeferredServer {
             false,
             vec![launch],
         )?;
-        server.configure_profile_scope(pvisor_guest::api::DEFERRED_ROOT_TAG);
+        server.configure_profile_scope(pvisor_init::api::DEFERRED_ROOT_TAG);
         server.set_dispatch_profile(self.dispatch_profile.clone());
         Ok(server)
     }

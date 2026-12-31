@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
-FW = ROOT / "fw"
+FW = ROOT / "guest/firmware"
 MACOS_DEPLOYMENT_TARGET = "11.0"
 
 
@@ -60,7 +60,7 @@ def prepare_native_kernel(
             command.insert(2, "--offline")
     command.extend(
         [
-            str(ROOT / "pvisor-kernel/build.py"),
+            str(ROOT / "guest/kernel/build.py"),
             "--architecture",
             target.split("-")[0],
             "--build-dir",
@@ -190,7 +190,7 @@ def metadata() -> dict[str, str]:
     for key in ("KERNEL_VERSION", "KERNEL_SHA256", "FULL_VERSION", "ABI_VERSION"):
         match = re.search(rf"^{key}\s*=\s*([\w.-]+)\s*$", text, re.MULTILINE)
         if not match:
-            raise RuntimeError(f"fw/Makefile must declare a literal {key}")
+            raise RuntimeError(f"guest/firmware/Makefile must declare a literal {key}")
         result[key] = match[1]
     result["KERNEL_URL"] = (
         "https://cdn.kernel.org/pub/linux/kernel/v6.x/" + result["KERNEL_VERSION"] + ".tar.xz"
@@ -256,7 +256,7 @@ def build_tools(target: str) -> tuple[list[str], dict[str, str], dict[str, str]]
             if not path:
                 raise RuntimeError(
                     f"Missing firmware tool {tool}; install with "
-                    "brew install llvm lld make gnu-sed gnu-tar; see fw/README.md"
+                    "brew install llvm lld make gnu-sed gnu-tar; see guest/firmware/README.md"
                 )
             command.append(f"{key}={path}")
             tools[key] = path
@@ -270,10 +270,14 @@ def build_tools(target: str) -> tuple[list[str], dict[str, str], dict[str, str]]
                 [tool, "--version"], text=True, stderr=subprocess.STDOUT
             ).strip()
         except (OSError, subprocess.CalledProcessError) as error:
-            raise RuntimeError(f"Cannot identify firmware tool {tool}; see fw/README.md") from error
+            raise RuntimeError(
+                f"Cannot identify firmware tool {tool}; see guest/firmware/README.md"
+            ) from error
     if importlib.util.find_spec("elftools") is None:
         if not shutil.which("uv"):
-            raise RuntimeError("Firmware builds need pyelftools==0.33 or uv; see fw/README.md")
+            raise RuntimeError(
+                "Firmware builds need pyelftools==0.33 or uv; see guest/firmware/README.md"
+            )
         command = ["uv", "run", "--no-project", "--with", "pyelftools==0.33", *command]
         command.append("PYTHON=python")
     else:

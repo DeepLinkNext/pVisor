@@ -4,8 +4,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import guest
 import run
+
+import guest
 
 
 class SystemBenchTests(unittest.TestCase):
