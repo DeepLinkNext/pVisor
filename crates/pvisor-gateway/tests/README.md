@@ -94,19 +94,19 @@ Content-Length 的响应体。每次故障后同一 Gateway、同一 story 的�
 五秒上限。检查 502、精确的 connect/read 失败原因、逐请求唯一的因果终结
 记录、六次 lifecycle 交付及有界排空；不是供应商崩溃或十分钟超时的实测。
 
-HTTP/capture 交叉用例在首个请求的 Journal commit 之后阻塞 observer，
+HTTP/capture 交叉用例在首个请求写入 `.capture/events.trace.jsonl` 后阻塞 observer，
 再关闭正在等待 lifecycle entry 的真实客户端 socket。该 HTTP wait 只取消
 一次，已接受的 capture 不回滚；同 story 的后续健康 HTTP 请求仍可完成，
 但其 capture 不能越过先前 owner。关闭已确认接入的 admin 连接用于确认
 shutdown 已进入 transport teardown，此时 shutdown 仍须等待 capture gate。
-释放后检查 Journal 与 observer 的四条记录及因果 ID 完全一致：
+释放后通过 `TraceFile::read` 核对文件和 observer 中的四条记录及因果 ID。
 首个请求及取消、后续请求及完成。此用例最多四条 loopback 连接，gate、
 HTTP 操作和清理均使用五秒上限，且 unwind 会释放 observer。
 
 Observer 故障用例令首个 HTTP 请求的 post-commit observer 返回合成错误，
 随后同 story 的健康请求继续完成。分别覆盖可写 trajectory dead letter
-和临时目录内的目标路径冲突：两者都不得重试/抹除 Journal append、伪造
-取消或令 shutdown 失败。可写诊断只包含一次原始已提交 event，沿用
+和临时目录内的目标路径冲突：两种情况下均不得重复写入或删除已保存的轨迹，
+也不得伪造取消或令 shutdown 失败。可写诊断只包含一次原始已提交 event，沿用
 Dialogue retention 与凭据脱敏；不能写诊断时仅告警，不改写冲突目录。
 
 `disconnect_after_protocol_terminal_before_http_eof_allows_same_story_recovery`

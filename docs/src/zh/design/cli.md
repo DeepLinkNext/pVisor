@@ -1,10 +1,10 @@
 # pVisor 命令模型
 
-在 Unix 上，`pvisor run IMAGE` 创建使用独立 VM 的容器型 Session，`pvisor spawn` 创建任务型 Session。`status`、`kill --session`、`inspect --files`、`fork`、`apply`、`drop` 直接操作 Session，`replay` 从已有轨迹创建 Session。Docker 资源查找失败不回退到任务。Session 与 Execution 的关系见[执行模型](../design/execution-model.md)。
-`SessionConfig.task` 对应 TOML 的 `[run]` 表。配置文件必须显式传入，
-不会被当作隐式项目策略。
+在 Unix 上，`pvisor run IMAGE` 创建使用独立 VM 的容器型 Session。紧跟顶层 `run` 的[任务选项](../reference/cli.md#run-task)可以切换到与 `spawn` 共用的原生任务解析器。Docker 资源查找失败不回退到任务。身份与职责见[执行模型](execution-model.md)。
 
-## 使用 `spawn` 启动
+## 选择执行路径
+
+`SessionConfig.task` 对应 TOML 的 `[run]` 表。配置文件必须显式传入。
 
 在 Linux x86_64/KVM 上，无目标简写与 `run @root` 共用默认断网、暂存写入的 VM 路径。两者都使用实时宿主根目录，能读取其中可读的凭据，均不回退到宿主执行：
 
@@ -13,7 +13,7 @@ pvisor -- /bin/pwd
 pvisor run @root /bin/pwd
 ```
 
-原生任务请用 `pvisor spawn -- COMMAND`。兼容入口中，`--` 前带有原生任务参数时仍选择 `spawn`。
+原生任务可用 `pvisor run --session -- COMMAND`。兼容入口中，`--` 前带有原生任务参数时仍选择 `spawn`。
 
 `--stage PATH` 将 changeset 保留在指定目录。普通 host Session 省略时直接写入工作区；
 `--safe` 默认保留工作区暂存改动，生命周期见 [暂存与存储](../reference/cli.md#暂存与存储)。选中的 host、container 或 VM Provider 会在
@@ -35,21 +35,18 @@ Evidence 会分维度记录。
 
 ## 查看并决定
 
-完成后的 Session 仍然是一个记录，staged effect 必须显式接受或丢弃：
+在 Linux 上选择尚无 `result.txt` 的项目，并在项目外指定一个新暂存目录。以下命令不会把文件写回项目。
 
 ```bash
-pvisor review last
-# Compatibility entry: pvisor status --review last
-pvisor inspect --files last -- git status --short
-pvisor apply last --path src
-pvisor apply last --include 'tests/**' --exclude 'tests/generated/**'
-pvisor apply last --all
-# 或：pvisor drop last
+pvisor run --session --stage ../stage-demo -- /bin/sh -c 'printf "ready\n" > result.txt'
+pvisor review ../stage-demo --diff
+pvisor inspect --files ../stage-demo -- cat result.txt
+pvisor apply ../stage-demo --path result.txt --dry-run --diff
 ```
 
-`review` 和 `status --review` 解释历史 Run Bundle 的执行证据，并重新读取选定工作区的 staged change；`inspect --files` 在 Session 只读视图中执行命令；`apply`
-提交选定路径并保留其余内容；`drop` 丢弃剩余文件变更，保留 Session 和 checkpoint。两者要求显式 Session 和已确认的停止终态。重置会
-创建新的 stage generation，避免旧 metadata 覆盖新的决定。
+`review`（也可用 `status --review`）读取历史 Bundle 并重新检查当前暂存内容。`inspect --files` 在只读视图中执行命令。最后一条命令预览写回结果。
+
+确认接受该文件后，去掉最后一条命令中的 `--dry-run --diff` 再执行。其他暂存改动会保留。要丢弃待处理的改动，可运行 `pvisor drop ../stage-demo`。写回和丢弃都要求任务已确认停止。丢弃改动后仍保留任务记录和检查点。
 
 ## Checkpoint 与 Fork
 
@@ -58,7 +55,7 @@ pvisor apply last --all
 ```bash
 pvisor checkpoint create last --request-id before-refactor --json
 pvisor checkpoint list last --json
-pvisor fork last --state workspace --stage ./stage/branch -- codex
+pvisor fork last --state workspace --stage ../stage/branch -- codex
 ```
 
 创建工作区检查点前，须先停止暂存任务。
@@ -79,11 +76,11 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 
 ## 核心命令与服务边界
 
-根帮助分为 Docker 兼容命令和 Agent Commands 两组。后者包括 Session 操作、内置的 `pvisor daemon` 命令和已安装的 `replay` 伴随程序。管理器、内存池、缓存 worker 和 VM supervisor 使用同一个 `pvisor` 可执行文件，分别在独立进程中运行。普通 Session 不依赖常驻服务。完整命令见 [CLI 参考](../reference/cli.md)，参数用 `pvisor help COMMAND` 查看。
+内置命令 `pvisor daemon` 使用同一个可执行文件为管理器、内存池、缓存 worker 和 VM supervisor 启动独立进程。普通任务不依赖常驻服务。`pvisor replay` 将请求交给同目录下的 `pvisor-replay`。命令和参数见 [CLI 参考](../reference/cli.md)或 `pvisor help COMMAND`。
 
 | 职责 | 入口 |
 |---|---|
-| Session 生命周期与分支 | `spawn`、`status`、`kill --session`、`suspend`、`resume`、`fork` |
+| 任务生命周期与分支 | `run --session`、`spawn`、`status`、`kill --session`、`suspend`、`resume`、`fork` |
 | 查看、审查与接受文件变化 | `inspect --files`、`review`、`apply`、`drop` |
 | Session 不可变检查点 | `checkpoint` |
 | 轨迹回放 | `replay` |
@@ -116,7 +113,7 @@ Live VM flags 仍是子命令局部选项；pause/offload 互斥，`--vm-ram-fil
 检查点。见 [CLI 参考](../reference/cli.md#vm-instance-control)。
 
 嵌入调用方通过 `ExecutionHandle::execution()` 查询或订阅状态、请求取消，通过 `ExecutionHandle::wait()` 等待完成。参见 [Session 控制](architecture.md#session-control)与[操作和结果](operations-events.md)。
-具体执行与终态处理见[核心架构](architecture.md)，记录与失败语义见 [Operation 与 Event](operations-events.md)。
+具体执行与终态处理见[核心架构](architecture.md)，记录与失败语义见 [操作与结果](operations-events.md)。
 
 
 工作区和原生 VM 执行状态的保存与恢复见 [Session 检查点支持范围](session-checkpoint-cli.md#10-当前实现与验收边界)。[完整环境快照](environment-snapshot.md)说明存储 SDK 的职责。
@@ -133,13 +130,12 @@ Live VM flags 仍是子命令局部选项；pause/offload 互斥，`--vm-ram-fil
 `host/executable.rs` 校验可执行文件身份，在 macOS 上由 `host/macho.rs`
 核对已加载与磁盘上的 Mach-O UUID。`runtime/host_transport.rs` 共享私有路径、
 有界换行 JSON 与 peer 校验。实例控制使用 `pvisor-instance-control-4`，
-独立于调用方二进制摘要。只有 `spawn`、`fork`、`resume` 用于启动同一二进制的 owner；
-其他命令直接执行或向 owner
-发送实例协议命令。
+独立于调用方二进制摘要。`run` 的原生任务选择参数会进入 `spawn` 路径。
+`spawn`、`fork`、`resume` 用同一二进制启动 owner，其他 Session 命令直接执行或通过实例协议向 owner 发送命令。
 Core 拥有共享 Host envelope 和 supervisor 定义。
 参见 [owner 生命周期](architecture.md#host-session-service)及
 [owner 控制](architecture.md#owner-internal-control)。
 
 `session/args.rs` 和 `session/config.rs` 负责参数解析与配置合并。`session/spawn.rs` 启动配置好的 Session；`session/spec.rs` 执行已准备的 JSON 请求，不重新应用默认值。`session/layout.rs` 解析工作区与存储路径；`session/execution.rs` 组装驱动、报告执行器结果并等待完成。`session/fork.rs` 负责工作区分支与原生执行状态恢复；`runtime/session_execution.rs` 负责持久化 Session 状态、请求回执和原生终态确认，不会仅凭已保存的文件系统推断暂停成功。
 
-Lazy 镜像所有权分开管理宿主 FUSE 挂载与 VM 直接后端附件。VM 准备路径返回直接附件，宿主卸载逻辑不会作用于该附件。Gateway 保存规范事件，在 actor 分发前排除 draft。
+Lazy 镜像所有权分开管理宿主 FUSE 挂载与 VM 直接后端附件。VM 准备路径返回直接附件，宿主卸载逻辑不会作用于该附件。模型路由与捕获见 [Gateway](gateway.md)。

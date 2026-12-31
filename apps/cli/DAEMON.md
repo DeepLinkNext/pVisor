@@ -789,11 +789,11 @@ full SDK conformance or hostile multi-user isolation.
 
 ## Runtime boundary: native VM and authorized images
 
-Invoke `pvisor daemon`. The VM-only `NativeRuntime` in `runtime.rs` embeds `pvisor::PVisor` and `VmExecutor`
-in a detached `native-supervisor` subprocess that holds the ExecutionHandle and survives
-daemon restart. Execution starts through pVisor's `SessionService`; live
-status/pause/resume/termination dispatch through the shared in-process
-`Execution`. The supervisor disables pVisor's default HostVm endpoint with
+Invoke `pvisor daemon`. The VM-only `NativeRuntime` in `src/daemon/runtime.rs` launches a
+detached `native-supervisor` process. It calls `PVisor::start_session` with a
+`VmExecutor` and retains the `ExecutionHandle` across daemon restarts. Status,
+pause, resume and termination use the handle's in-process `Execution`.
+The supervisor disables pVisor's default HostVm endpoint with
 `instance_control(false)`, retaining only its authenticated `control.sock` rather
 than two management endpoints for one VM. It still owns readiness, boot/generation
 identity, cgroup reconciliation, deletion fencing and confirmed teardown. Shared

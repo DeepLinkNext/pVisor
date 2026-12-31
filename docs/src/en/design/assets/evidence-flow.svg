@@ -9,7 +9,7 @@
 <text x="141.0" y="167.5" font-size="17" font-weight="600" text-anchor="middle">① Requested</text>
 <text x="315" y="168" font-size="16">What was requested?</text>
 <rect x="706" y="134" width="218" height="55" rx="2" fill="#142840" stroke="#6485a8" stroke-width="1.4"/>
-<text x="815.0" y="167.5" font-size="17" font-weight="600" text-anchor="middle">Operation</text>
+<text x="815.0" y="167.5" font-size="17" font-weight="600" text-anchor="middle">SessionSpec</text>
 <polyline points="246,161 293,161" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <polyline points="654,161 706,161" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <rect x="20" y="214" width="920" height="73" fill="#12243b"/>
@@ -17,7 +17,7 @@
 <text x="141.0" y="256.5" font-size="17" font-weight="600" text-anchor="middle">② Resolved</text>
 <text x="315" y="257" font-size="16">Where and how is it allowed?</text>
 <rect x="706" y="223" width="218" height="55" rx="2" fill="#142840" stroke="#6485a8" stroke-width="1.4"/>
-<text x="815.0" y="256.5" font-size="17" font-weight="600" text-anchor="middle">Policy + Placement</text>
+<text x="815.0" y="256.5" font-size="17" font-weight="600" text-anchor="middle">Operation</text>
 <polyline points="246,250 293,250" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <polyline points="654,250 706,250" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <rect x="20" y="303" width="920" height="73" fill="#1a304c"/>
@@ -33,7 +33,7 @@
 <text x="141.0" y="434.5" font-size="17" font-weight="600" text-anchor="middle">④ Observed</text>
 <text x="315" y="435" font-size="16">What happened?</text>
 <rect x="706" y="401" width="218" height="55" rx="2" fill="#142840" stroke="#6485a8" stroke-width="1.4"/>
-<text x="815.0" y="434.5" font-size="17" font-weight="600" text-anchor="middle">Event / Bundle</text>
+<text x="815.0" y="434.5" font-size="17" font-weight="600" text-anchor="middle">Bundle + receipt</text>
 <polyline points="246,428 293,428" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <polyline points="654,428 706,428" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <rect x="20" y="481" width="920" height="73" fill="#1a304c"/>
@@ -44,5 +44,5 @@
 <text x="815.0" y="523.5" font-size="17" font-weight="600" text-anchor="middle">Effects / apply ledger</text>
 <polyline points="246,517 293,517" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <polyline points="654,517 706,517" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
-<text x="28" y="608" font-size="15">Later records refer to earlier identities; position orders commits; caused_by links dependencies.</text>
-<text x="28" y="637" font-size="15">Timestamps record observation time; they do not by themselves establish causality.</text></g></svg>
+<text x="28" y="608" font-size="15">Check Session and Execution IDs before matching the Bundle with its completion receipt.</text>
+<text x="28" y="637" font-size="15">A command can complete with changes still waiting for review.</text></g></svg>

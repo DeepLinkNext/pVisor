@@ -8,7 +8,7 @@ Start with `pvisor status --review STAGE` for a summary. Automation can use `--j
 
 | Field | Source and purpose |
 | --- | --- |
-| `schema_version` / `generated_at_unix_ms` | Format and generation time; current version 5 |
+| `schema_version` / `generated_at_unix_ms` | Format and generation time; current version 6 |
 | `project_apply_scope` | Optional launch-time project writeback authority; omitted without explicit opt-in |
 | `run` | Session/Execution identity, command, terminal state, times, exit/failure, output, metrics, result artifacts |
 | `executor_plan` | Optional admission plan; not installation evidence |
@@ -22,7 +22,7 @@ Start with `pvisor status --review STAGE` for a summary. Automation can use `--j
 | `operation` / `run_observation` | Optional effective operation and result/rule/boundary observations |
 | `artifacts` | Local references such as capture; contents are not embedded |
 
-Execution terminal states `completed`, `failed`, and `cancelled` in `run.state` differ from the apply lifecycle in `filesystem.state`. Successful execution does not mean applied files.
+Execution terminal states `completed`, `failed`, `cancelled` and `hibernated` in `run.state` differ from the apply lifecycle in `filesystem.state`. Successful execution does not mean applied files.
 
 ## Reading and sharing
 
@@ -31,7 +31,7 @@ pvisor status --review --json ../stage-001 > ../bundle-001.json
 jq '{schema_version, run: {id: .run.run_id, state: .run.state}, safety, resources}' ../bundle-001.json
 ```
 
-Bundles are written with mode `0600`. Schema-6 Bundles require the matching schema-3 Session/Execution and protocol-2 `completion.json` receipt, including the Bundle digest. The reader validates bindings and required observations. After owner exit, an Execution without a committed receipt remains Unknown and cannot apply workspace effects.
+Bundles are written with mode `0600`. Schema-6 Bundles require the matching schema-3 execution record (`run.json`) and protocol-2 `completion.json` receipt, including the Bundle digest. The reader validates bindings and required observations. After owner exit, an Execution without a committed receipt remains Unknown and cannot apply workspace effects.
 
 Arguments, paths, stdout/stderr, and capture may contain secrets. Omitting environment values does not redact the entire Bundle. Inspect it and referenced artifacts before sharing. Types: `crates/pvisor/src/runtime/bundle.rs`; retention: [Sessions](../concepts/sessions.md).
 
@@ -70,7 +70,7 @@ Arguments, paths, stdout/stderr, and capture may contain secrets. Omitting envir
 | `run.agent` | `String` | required | Agent label |
 | `run.command` | `Vec<String>` | required | Exact argument vector |
 | `run.executor` | `Option<ExecutorIdentity>` | omitted when empty | Selected executor identity; not installation evidence |
-| `run.state` | `ExecutionState` | required | Execution state; completed, failed, cancelled are terminal |
+| `run.state` | `ExecutionState` | required | Terminal state of this Execution, including `hibernated` after suspension |
 | `run.started_at_unix_ms` | `u64` | required | Execution start, Unix milliseconds |
 | `run.finished_at_unix_ms` | `u64` | required | Execution finish, Unix milliseconds |
 | `run.duration_ms` | `u64` | required | Execution duration, milliseconds |

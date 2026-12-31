@@ -2,8 +2,11 @@
 
 ## Default project scope
 
-The active product is pVisor: the executor, Gateway, Core, OverlayFS,
-OverlayNet, replay, and the `pvisor-core` records those components share.
+The `pvisor` runtime owns Session admission, Execution lifecycle and completion.
+`pvisor-core` defines shared records, lifecycle transitions and trace framing.
+Executors, OverlayFS and OverlayNet provide execution and access controls.
+Gateway capture and replay own separate traces. The CLI and daemon live in
+`apps/cli`. Replay and the containerd shim live in `apps/replay` and `apps/shim`.
 
 Prefer targeted build, lint, and test commands over workspace-wide commands
 when a workspace-wide command would pull unrelated crates into scope.
@@ -60,18 +63,28 @@ must satisfy these rules:
   selected crate and compile affected consumers; report environmental/platform
   coverage gaps separately from passing contract tests.
 
-Crates not yet migrated retain their current interfaces until their own focused
-refactor. `pvisor-vm`, `pvisor-overlayfs`, `pvisor-journal`,
-`pvisor-containers`, `pvisor-replay`, `pvisor-overlaynet`, `pvisor-guest`,
-`pvisor-daemon`, `pvisor-shim`, and `pvisor-cli` follow this boundary.
+The following crates use this boundary.
+
+- Runtime components include `pvisor-vm`, `pvisor-overlayfs`, `pvisor-overlaynet`,
+  `pvisor-containers` and `pvisor-guest`.
+- Applications include `pvisor-cli`, `pvisor-replay` and `pvisor-shim`.
+
+Other crates retain their current interfaces until their own focused refactor.
+
+## Documentation
+
+Follow `docs/README.md` for site changes. Update matching pages in
+`docs/src/zh/` and `docs/src/en/` together. After reviewing both versions, run
+`python3 scripts/docs/check_site.py --record-translations` and `mise run ci-docs`.
 
 ## Benchmarks
 
-Any work under `benchmark/`, `docs/src/*/benchmarks/` or
-`docs/src/assets/benchmarks/` must follow `benchmark/REGISTRY.md`: find the
-benchmark's registry entry before measuring or writing, keep each user page in
-the order Motivation, experiment design, data and analysis (three sections), and
-keep engineering A/B and diagnostic results out of user pages.
+Follow `benchmark/REGISTRY.md` for work under `benchmark/`,
+`docs/src/*/benchmarks/` and `docs/overrides/assets/benchmarks/`. Find the
+benchmark in `benchmark/registry.csv` before measuring or writing. Each user
+page has three sections. Start with motivation, follow with experiment design
+and finish with data and analysis. Keep engineering A/B and diagnostic results
+out of user pages.
 
 ## Rust test discipline
 
@@ -102,13 +115,15 @@ one crate at a time; preserve existing coverage and assertions during migration.
 
 ## Test command
 
-Use `mise run test` as the default validation command. It runs Rust tests through
-`cargo nextest` in debug mode (for faster iteration) and then runs the Python
-test suite. To limit Rust coverage to one package, pass its Cargo package name
-positionally, for example `mise run test -- pvisor-core`. Short aliases are
-`pvisor`, `core` (`control` and `agentctl` remain aliases), and `capture` (Gateway). Use a direct `cargo test`
-invocation only when doctests or an explicitly documented special runner is
-required.
+Use `mise run test` as the default validation command. With no arguments it
+runs the Rust workspace through `cargo nextest` in debug mode, then runs script
+tests, Python tests, benchmark tooling tests and the default API doctests.
+
+Pass one or more Cargo package names to run only their Rust nextest suites,
+for example `mise run test -- pvisor pvisor-cli`. The runner accepts `cli`
+for `pvisor-cli`, `core` (also `control` and `agentctl`) for `pvisor-core`,
+`capture` for `pvisor-gateway` and `shim` for `pvisor-shim`. Use direct
+`cargo test` only for doctests or an explicitly documented special runner.
 
 After changing public API documentation or examples, also run
 `mise run test-doc -- <package>` and rustdoc with warnings denied; a package-only

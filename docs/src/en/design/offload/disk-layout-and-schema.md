@@ -48,7 +48,7 @@ Without an explicit path, backing is `<cache>/pvisor/ram/.tmp<random>` and compr
 
 Permissions describe creation intent: explicit regular files 0600, new directories 0700, private tempfile ownership. Creating an already existing cache directory does not repair its parent permissions. Generation files are published from private temporary files.
 
-Runner configuration, attestation and Run Journal/Bundle are variable-sized configuration/evidence files, not RAM formats or manifest dependencies. Experimental pool sockets/inventory JSON have separate roles, described in the [integration boundary](index.md#experimental-integration-boundary).
+Runner configuration, attestation and the execution record and Bundle are variable-sized configuration/evidence files, not RAM formats or manifest dependencies. Experimental pool sockets/inventory JSON have separate roles, described in the [integration boundary](index.md#experimental-integration-boundary).
 
 ## 3. Detailed data and mechanisms {#detailed-design}
 

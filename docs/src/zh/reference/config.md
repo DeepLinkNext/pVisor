@@ -6,9 +6,9 @@
 
 ## 当前可用的配置入口
 
-`--config` 读取 TOML `SessionConfig`；`--spec` 读取已解析的 JSON `SessionSpec`，两者不是同一种文件。配置必须显式传入，不会自动读取项目里的 `run.toml`。工作区 `policy.toml` 则会自动加载，见[策略字段](policy.md)。
+在 Unix 上，用 `pvisor run --config FILE` 读取 TOML 格式的 `SessionConfig`，用 `pvisor run --spec FILE --result-file PATH` 读取准备好的 JSON 格式 `SessionSpec`。[任务选择参数](cli.md#run-task) 必须紧跟 `run`。项目的 `run.toml` 需要显式传入，工作区的 `policy.toml` 会自动加载，详见[策略字段](policy.md)。
 
-下面的配置在宿主执行一个不需要网络的任务，捕获标准输出，并把改动保留在项目外：
+下面的示例在 Linux 宿主执行任务，捕获标准输入输出，并把改动暂存在项目外。请将配置存为 `run.toml`，选择一个新的暂存目录。
 
 ```toml
 filesystem = "sandbox"
@@ -29,7 +29,7 @@ policy = "deny"
 ```
 
 ```bash
-pvisor spawn --config run.toml
+pvisor run --config run.toml
 pvisor status --review ../stage-config-001
 pvisor inspect --files ../stage-config-001 -- cat result.txt
 ```

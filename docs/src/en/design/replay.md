@@ -6,7 +6,11 @@ Use the [trajectory replay guide](../guides/replay.md) to prepare a sandbox and 
 
 ## Current processing pipeline
 
-`engine.rs::execute` validates requests/directories, calls `adapter::build_plan` to parse native trajectories/select complete tool batches, validates budgets/pinned agent versions, then allocates separate state/output directories. `after_step` must fall within existing complete batches; it cannot split calls from one turn.
+On Unix, `pvisor replay` dispatches to `pvisor-replay` in the same installation. The engine runs in the current environment unless runtime options request a managed task. For example, selecting an executor makes `apps/replay/src/managed.rs` build a `SessionConfig` and call the adjacent `pvisor spawn --config`. The outer task owns isolation and file staging.
+
+Replay locks its state directory and reads [tool and continuation records](journal.md#recovery). A tool start needs a matching finish followed by a terminal run record. An unfinished continuation blocks reuse even after a recorded run failure. Check possible external effects before starting over in a new sandbox.
+
+`apps/replay/src/engine.rs` validates requests/directories, calls `adapter::build_plan` to parse native trajectories/select complete tool batches, validates budgets/pinned agent versions, then allocates separate state/output directories. `after_step` must fall within existing complete batches; it cannot split calls from one turn.
 
 | Phase | Purpose and artifacts |
 | --- | --- |
@@ -57,7 +61,7 @@ When `boundary_user_prompt` is configured, the prompt is injected once after `Oâ
 
 Replaying tools repeats file/command and potentially remote effects. Filesystem checkpoints do not preserve external state. Unrefreshable observations fail closed by default; explicit permission records degradation. Fresh tool outputs can differ and the continuing model can choose different actions. Successful continuation is not deterministic reproduction of the original trajectory.
 
-Historical Claude `Read` accepts only regular files within the workspace. Existing symlinks resolving inside the workspace remain supported. The actual open walks directory FDs without following replacement symlinks, uses nonblocking opens, and checks the opened inode to reject FIFOs, directories and devices. A FIFO returns a tool error without a writer or an outer Run timeout.
+Historical Claude `Read` accepts only regular files within the workspace. Existing symlinks resolving inside the workspace remain supported. The actual open walks directory FDs without following replacement symlinks, uses nonblocking opens, and checks the opened inode to reject FIFOs, directories and devices. A FIFO returns a tool error without a writer or an outer task timeout.
 
 Each `Read` scans at most 16 MiB, probing one additional byte to detect truncation, and returns at most 2,000 file-content lines, with the entire tool content bounded to 4 MiB. `offset` starts at 1; explicit `limit` keeps its meaning within these budgets. Reaching a scan, line or output-byte budget retains the available content, appends one `Read truncated by pvisor replay` notice line, and sets the observation's `truncated=true`. Including this notice, the result has at most 2,001 lines. 
 

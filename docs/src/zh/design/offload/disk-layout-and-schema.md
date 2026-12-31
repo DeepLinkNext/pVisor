@@ -53,7 +53,7 @@ manifest 保存目录和当前 head；generation 保存已提交的 RAM 块；st
 
 权限描述为创建路径的意图：显式 regular file 为 0600，新目录为 0700；tempfile 用私有临时文件权限。已存在 cache 父目录的权限不会因 `create_dir` 自动修正。`.pvdelta` 由私有 tempfile 发布形成。
 
-磁盘还可能有 runner 临时目录的 `runner.json`、attestation，以及 Run Journal / Bundle。这些是配置/证据文件，大小随业务配置与事件数变化，不属于 RAM 数据格式，也不由 manifest 引用。实验 pool socket / inventory JSON 见[主文档边界说明](index.md#experimental-integration-boundary)。
+磁盘还可能有 runner 临时目录的 `runner.json`、attestation，以及 执行记录与 Bundle。这些是配置/证据文件，大小随业务配置与结果变化，不属于 RAM 数据格式，也不由 manifest 引用。实验 pool socket / inventory JSON 见[主文档边界说明](index.md#experimental-integration-boundary)。
 
 ## 3. 关键数据和核心机制详细设计 {#detailed-design}
 

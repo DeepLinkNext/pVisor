@@ -102,9 +102,9 @@ and then requires an unrelated valid TCP DNS SYN to receive SYN-ACK. This
 guards against rejected packets pinning the table and resetting healthy flows.
 
 Does not own LLM protocol adaptation, upstream selection, session correlation,
-capture events, or Journal writes.
+capture events, or trace file writes.
 [`pvisor-gateway`](../pvisor-gateway/README.md) implements `OverlaySink`
-for those. pVisor owns Run configuration, executor selection, and the recorded
+for those. pVisor owns Session configuration, executor selection, and the recorded
 interception profile.
 
 The explicit-proxy profile is `cooperative`: clients can bypass it with direct sockets.

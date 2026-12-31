@@ -36,6 +36,8 @@ The Cargo workspace is organized by product responsibility. Its default member i
 | `crates/pvisor-overlay-core/` | FUSE-independent OverlayFS operations and file access controls |
 | `crates/pvisor-overlayfs/` | FUSE adaptation and mounts |
 | `crates/pvisor-overlaynet/` | Egress policy, HTTP proxy and VM virtio-net path |
+| `crates/pvisor-containers/` | Native Windows container runtime and portable catalog |
+| `crates/pvisor-linux-compat/` | Linux compatibility probes for the reference kernel, Linux firmware and Rust guest kernel |
 | `crates/pvisor-guest/` | Linux PID 1, shared launch contracts and native process/file control engine |
 | `apps/shim/` | containerd Runtime v2 shim; optional VM execution |
 | `pvisor/`, `setup.py`, `scripts/packaging/` | Python version marker and native-script wheel packaging |
@@ -49,25 +51,24 @@ The Cargo workspace is organized by product responsibility. Its default member i
 Direct normal workspace dependencies (including target-specific edges; names below omit the `pvisor-` prefix):
 
 ```text
-cli ──> pvisor, core, journal, overlaynet, overlay-core, vm
-pvisor ──> core, journal, overlaynet, overlayfs, overlay-core, guest, vm
+cli ──> pvisor, core, guest, containers, overlaynet, overlay-core, vm
 cli --features gateway ──> gateway, pvisor/gateway
+pvisor ──> core, overlaynet, overlayfs, overlay-core, guest, vm
 pvisor --features gateway ──> gateway
-vm ──> overlay-core, guest
-daemon ──> pvisor, core, guest
-replay ──> core, journal
-replay --features cli (default on Unix) ──> pvisor
-shim ──> guest, overlay-core
-shim --features vm ──> vm, overlaynet, core
-gateway ──> core, journal, overlaynet
+replay ──> core
+replay --features cli ──> pvisor
+shim ──> core, guest, overlay-core
+shim --features vm ──> vm, overlaynet
+containers ──> core, guest, vm, overlaynet
+vm ──> core, overlay-core, guest
+gateway ──> core, overlaynet
 overlaynet ──> core
 overlayfs ──> core, overlay-core
-overlay-core ──> core, journal
-journal ──> core
-core, guest ──> no other workspace crates
+overlay-core ──> core
+core, guest, linux-compat ──> no other workspace crates
 ```
 
-`pvisor` has no CLI or Clap normal dependency; Clap is a development dependency for examples only. Build both Unix programs with `cargo build --locked -p pvisor-cli -p pvisor-replay`. Build the replay library without `pvisor` or Clap with `cargo build --locked -p pvisor-replay --lib --no-default-features`.
+The daemon is part of `apps/cli`. Replay is a separate application whose default `cli` feature enables managed launch. `pvisor` has no CLI or Clap normal dependency; Clap is a development dependency for examples only. Build both Unix programs with `cargo build --locked -p pvisor-cli -p pvisor-replay`. Build the replay library without `pvisor` or Clap with `cargo build --locked -p pvisor-replay --lib --no-default-features`.
 
 ### pVisor source modules
 
@@ -76,11 +77,11 @@ core, guest ──> no other workspace crates
 | `apps/cli/src/cli.rs`, `windows.rs` | Root command parsing, help and dispatch |
 | `apps/cli/src/session/`, `docker/` | Session and Docker command adapters |
 | `apps/cli/src/host/`, `terminal/` | Frontend/owner startup, signals, terminal handling and output |
-| `pvisor/src/runtime/session_service/` | Durable Session lifecycle, workspace, forks, capture, views and policy |
-| `pvisor/src/runtime/execution_service.rs` | In-process live Execution status/pause/resume/termination shared by Sessions and daemon |
-| `pvisor/src/session*`, `runtime/execution/mod.rs` | Per-Execution driver preparation, execution and finalization |
-| `pvisor/src/runtime/completion.rs` | Commit and validate completion binding Bundle bytes to terminal results |
-| `pvisor/src/docker.rs`, `image/` | Per-container VMs, image catalog and shared compressed image pool; ordinary OCI execution remains separate |
+| `crates/pvisor/src/runtime/session_service/` | Durable Session lifecycle, workspace, forks, capture, views and policy |
+| `crates/pvisor/src/runtime/execution/mod.rs` | In-process live Execution status/pause/resume/termination shared by Sessions and daemon |
+| `crates/pvisor/src/execution_context/lifecycle.rs` | Per-Execution driver preparation, execution and finalization |
+| `crates/pvisor/src/runtime/completion.rs` | Commit and validate completion binding Bundle bytes to terminal results |
+| `crates/pvisor/src/docker.rs`, `image/` | Per-container VMs, image catalog and shared compressed image pool; ordinary OCI execution remains separate |
 | `apps/cli/src/daemon/sandbox/`, `runtime.rs` | APIs, admission, records, supervisors and cgroup/VM ownership |
 | `apps/cli/src/daemon/native/` | OpenSandbox/E2B guest protocol adaptation |
 | `apps/replay/src/adapter/`, `bridge/` | Trajectory planning, agent selection and native continuation bridges |
@@ -91,7 +92,7 @@ See [Core architecture](../design/architecture.md#api-boundaries) for public int
 
 ### Core implementation boundaries
 
-Core defines operations and shared policies; pvisor implements admission, Placement and scheduling. Session owns Execution resources and terminal states; executors return observations; OverlayCore owns file application and recovery. The runtime owns Session control. Embedding callers supply Core approval channels. See [Core architecture](../design/architecture.md) for ownership and [Operations and outcomes](../design/operations-events.md) for fields.
+Core defines the shared lifecycle transitions, policy records, file publication and trace framing. Session owns admission, staged changes and checkpoint selection. Execution owns the running workload, live controls and completion evidence. See [Core architecture](../design/architecture.md) for ownership and [Operations and outcomes](../design/operations-events.md) for fields.
 
 ## Core metrics and dependency boundaries {#core-reduction-budget}
 
@@ -136,7 +137,7 @@ Default `test-py` discovery includes `tests/unit/` and `tests/regression/`; CI r
 
 VM filesystem checks run inside the Linux guest and require root, Python and tar. From the repository run `PVISOR_TEST_GUEST_FS_DIRS=/var/tmp:. mise run test-py -- tests.regression.test_vm_filesystem` to check guest root/workspace filesystems separately. Checks skip without directory configuration; explicitly enabled failures are errors.
 
-For a specific Rust integration test/filter, pass nextest arguments after `--`, for example `mise run test-rust -- pvisor-gateway -- --test llm_fixtures`. nextest excludes doctests; use `cargo test --doc -p <package>` when needed.
+For a specific Rust integration test/filter, pass nextest arguments after `--`, for example `mise run test-rust -- pvisor-gateway -- --test llm_fixtures`. Run `mise run test-doc -- <package>` separately for doctests.
 
 ## CI responsibilities
 

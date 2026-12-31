@@ -58,6 +58,6 @@ pvisor fork last --state workspace --stage ./stage/branch -- codex
 
 ## 回到整体架构与源码 {#integration}
 
-完整快照是 VM、内存和文件服务的交汇点：VM 提供静止边界，存储固定可恢复字节，Session 服务管理用户可选择的检查点与执行身份。Journal 中的一条成功事件不能代替机器 payload；存储对象的存在也不能单独证明 Session head 已推进，恢复必须沿各自合同核对。
+完整快照是 VM、内存和文件服务的交汇点：VM 提供静止边界，存储固定可恢复字节，Session 服务管理用户可选择的检查点与执行身份。恢复时需要核验机器状态载荷和 Session 当前恢复点。仅凭存储对象存在，无法确认 Session 已推进到该恢复点。
 
-源码入口：`crates/pvisor-vm/src/handle.rs` 与 `devices/snapshot.rs` 拥有机器捕获和设备合同；`crates/pvisor/src/environment_snapshot/store.rs`、`filesystems.rs` 负责存储与文件副本；`crates/pvisor/src/executor/vm/restore_ram.rs` 负责 runner 恢复的 RAM 接入。执行身份与重试见[Session 检查点设计](session-checkpoint-cli.md)，事实提交见[Journal](journal.md)。
+源码入口：`crates/pvisor-vm/src/handle.rs` 与 `devices/snapshot.rs` 拥有机器捕获和设备合同；`crates/pvisor/src/environment_snapshot/store.rs`、`filesystems.rs` 负责存储与文件副本；`crates/pvisor/src/executor/vm/restore_ram.rs` 负责 runner 恢复的 RAM 接入。执行身份与重试见[Session 检查点设计](session-checkpoint-cli.md)，结果核验见[Execution 完成协议](execution-model.md#execution-completion)。

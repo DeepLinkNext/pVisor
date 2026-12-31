@@ -68,13 +68,13 @@ On the publisher, configure AWS credentials and region and use an existing bucke
 
 ```sh
 pvisor pull alpine:3.20
-SOURCE=$(pvisor push alpine:3.20 --to s3://your-bucket/releases | jq -er .source)
+SOURCE=$(pvisor image publish alpine:3.20 --to s3://your-bucket/releases | jq -er .source)
 pvisor image pull alpine:published --from "$SOURCE"
 ```
 
 Use `--to file:///ABSOLUTE/PATH` to write an offline bundle. On a host that can access the directory, pass the returned `file:///` URL directly to `image pull --from`; no HTTP server is needed. The same bundle can be served by a static HTTP(S) mirror. Import reads the descriptor, OCI configuration and root metadata; file contents are read on demand. After importing a `file:///` publication, keep the directory available and immutable.
 
-For ordinary images, `image push` precomputes the RNGK index for supported Image Pack V1 directory trees. When importing from the pinned address in the receipt, `image pull` saves only the index descriptor. The first RNGK open downloads and verifies `guest-index-v1.zst`. Later launches reuse the local index. Linux firmware never downloads it. RNGK still builds the index locally for older publications. Upgrade older clients before importing a publication with the new index.
+For ordinary images, `image publish` precomputes the RNGK index for supported Image Pack V1 directory trees. When importing from the pinned address in the receipt, `image pull` saves only the index descriptor. The first RNGK open downloads and verifies `guest-index-v1.zst`. Later launches reuse the local index. Linux firmware never downloads it. RNGK still builds the index locally for older publications. Upgrade older clients before importing a publication with the new index.
 
 S3 uses SigV4 over HTTPS. Publishers need `s3:GetObject` and `s3:PutObject`; readers need `s3:GetObject`. Host environment credentials or workload roles supply authentication. For an S3-compatible service, set `AWS_ENDPOINT` and the region.
 
@@ -148,7 +148,7 @@ cache/
 └── progress.rs         # Image totals and loading/transfer progress
 ```
 
-`image/store.rs` owns local path selection, temporary imports and shared pull locks. `image/oci.rs` owns registry resolution, prepared records, blob validation and layer extraction. Local VM preparation, Docker commands and cache servers share `LocalStore` and the V2 pool. External callers keep the exported `cache` API; protocol/transport helpers stay internal.
+`image/store.rs` owns local path selection, temporary imports and shared pull locks. `image/oci.rs` owns registry resolution, prepared records, blob validation and layer extraction. Local VM preparation, Docker commands and cache servers share `LocalStore` and the Image Pack pool. External callers keep the exported `cache` API; protocol/transport helpers stay internal.
 
 ## Usage
 
@@ -171,9 +171,9 @@ Use `--cache-image-store DIR` or `PVISOR_IMAGE_STORE` to select the server’s l
 
 ## Automatic VM lazy loading
 
-When no filesystem/S3 backend is selected and `pvisor spawn --executor vm --rootfs image=IMAGE -- COMMAND` prepares an OCI image, it probes the default socket with a two-second `ping` handshake. A compatible server enables lazy loading automatically. Missing/refused sockets (including stale sockets) prepare and read through the same local V2 pool. Authentication, protocol and timeout errors are reported rather than bypassed silently.
+When no filesystem/S3 backend is selected and `pvisor spawn --executor vm --rootfs image=IMAGE -- COMMAND` prepares an OCI image, it probes the default socket with a two-second `ping` handshake. A compatible server enables lazy loading automatically. Missing/refused sockets (including stale sockets) prepare and read through the same local Image Pack pool. Authentication, protocol and timeout errors are reported rather than bypassed silently.
 
-An explicit `PVISOR_CACHE_SERVER` requires the service. `PVISOR_CACHE_SERVER=off` forces the local V2 pool. Explicit directory rootfs and native containers retain their behavior.
+An explicit `PVISOR_CACHE_SERVER` requires the service. `PVISOR_CACHE_SERVER=off` forces the local Image Pack pool. Explicit directory rootfs and native containers retain their behavior.
 
 VM clients attach an immutable read-only lower directly to the virtio-fs service, retaining their writable upper without an intermediate host FUSE mount. Host tools retain the FUSE adapter over the same backend. Metadata is fetched on demand and cached in memory for the backend lifetime. `metadata_generation` is the revision COMMIT digest. For socket/filesystem/S3 clients, verified attributes and directory pages can persist across runs; rebuilding OCI extraction does not change a published revision.
 
@@ -210,12 +210,12 @@ TCP requires a token of at least 16 bytes and literal loopback IP endpoints. The
 
 ## Wire format
 
-Only protocol 2 is accepted by the server and VM bridge. A client sends one harmless Ping before its actual request; rejection or EOF fails without downgrade. Sequential reuse allows up to four pooled client connections. Disabling reuse still sends V2. Storage V2 is independent of the wire protocol. Frames use a four-byte big-endian length followed by UTF-8 JSON capped at 1 MiB. Successful read and metadata replies carry exactly the declared raw body length. Transport bodies are uncompressed (metadata objects themselves may be compressed), with mandatory length and SHA-256 validation.
+Only protocol 2 is accepted by the server and VM bridge. A client sends one harmless Ping before its actual request; rejection or EOF fails without downgrade. Sequential reuse allows up to four pooled client connections. Disabling reuse still sends V2. Protocol 2 transports both Image Pack V1 and retained prerelease V2 revisions. Frames use a four-byte big-endian length followed by UTF-8 JSON capped at 1 MiB. Successful read and metadata replies carry exactly the declared raw body length. Transport bodies are uncompressed (metadata objects themselves may be compressed), with mandatory length and SHA-256 validation.
 
 Request envelope:
 
 ```json
-{"version":2,"token":null,"request":{"op":"read","digest":"pvisor-v2:IMAGE_KEY:linux-amd64:REVISION","path":[101,116,99,47,111,115,45,114,101,108,101,97,115,101],"offset":0,"length":1048576}}
+{"version":2,"token":null,"request":{"op":"read","digest":"pvisor-image-pack:v1:IMAGE_KEY:linux-amd64:REVISION","path":[101,116,99,47,111,115,45,114,101,108,101,97,115,101],"offset":0,"length":1048576}}
 ```
 
 Paths/names use JSON arrays of Unix filename bytes, preserving non-UTF-8 names. Paths are relative to image root; an empty path means root. Absolute paths, upward traversal and NUL are rejected. Symlinks are metadata; server path resolution never follows them. Guest traversal resolves symlinks inside the guest tree.
@@ -230,7 +230,7 @@ Paths/names use JSON arrays of Unix filename bytes, preserving non-UTF-8 names. 
 | `open` | `handle`, `architecture` | `prepared` |
 | `metadata` | `handle`, `object_name`, `offset`, `length` | `data` + bytes |
 
-`prepare` requests a Linux image for the client's architecture, independent of server architecture. The cache worker reads private registry credentials from Docker config (`DOCKER_CONFIG` or `$HOME/.docker/config.json`). The published V2 HEAD contains the platform digest and launch configuration; no persistent raw prepared-image record is required. Local pool tags remain available offline until explicit refresh or replacement. Writable filesystem/S3 backends reuse mutable HEAD for five minutes and immutable digest HEAD until refresh. Set `refresh: true` to force registry resolution. Failed imports preserve the previous HEAD and remove their temporary directories. Registry connections have a 10-second connect timeout; blocking requests and body reads have a 30-second timeout. A transient blob transfer retries once with a fresh temporary file; 429/503 responses allow one retry honoring Retry-After up to ten seconds; expired tags never silently fall back to stale data. Local reference/platform locks serialize local imports; remote HEAD publication uses conditional updates. `read`, `stat` and `list` require a published immutable handle and never pull implicitly.
+`prepare` requests a Linux image for the client's architecture, independent of server architecture. The cache worker reads private registry credentials from Docker config (`DOCKER_CONFIG` or `$HOME/.docker/config.json`). The published Image Pack HEAD contains the platform digest and launch configuration; no persistent raw prepared-image record is required. Local pool tags remain available offline until explicit refresh or replacement. Writable filesystem/S3 backends reuse mutable HEAD for five minutes and immutable digest HEAD until refresh. Set `refresh: true` to force registry resolution. Failed imports preserve the previous HEAD and remove their temporary directories. Registry connections have a 10-second connect timeout; blocking requests and body reads have a 30-second timeout. A transient blob transfer retries once with a fresh temporary file; 429/503 responses allow one retry honoring Retry-After up to ten seconds; expired tags never silently fall back to stale data. Local reference/platform locks serialize local imports; remote HEAD publication uses conditional updates. `read`, `stat` and `list` require a published immutable handle and never pull implicitly.
 
 Reference/architecture locks cover resolution/preparation; concurrent callers recheck/reuse the first successful result. Preparation may populate uncached images and retains existing digest extraction locks. `read`/`stat`/`list` require published immutable image handles and never pull images implicitly.
 

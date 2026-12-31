@@ -13,7 +13,8 @@ For the overall diagram and an end-to-end task walkthrough see [Design and inter
 | Owner | Responsibility |
 | --- | --- |
 | `pvisor-core` | Operation, policy decisions, Placement, Outcome, validation, file publication and trace framing |
-| `pvisor` | Request parsing, capability admission, actual policy rewrites, placement selection, scheduling, execution and Execution lifecycle |
+| `pvisor` | Session admission, executor selection, live controls, completion and Unix image containers |
+| `pvisor-containers` | Portable catalog and native Windows container execution through WHP |
 | `pvisor-overlay-core` | File authorization integration, copy-on-write, preimages, review/apply/recovery/drop |
 | `pvisor-overlayfs` | Host FUSE mounts and file operation integration |
 | `pvisor-overlaynet` | Network parsing, proxy forwarding and VM networking; enforcement of core policy definitions |
@@ -27,13 +28,13 @@ For the overall diagram and an end-to-end task walkthrough see [Design and inter
 
 The [daemon](daemon/index.md) VM-only `NativeRuntime` starts execution through `PVisor::start_session` in independent supervisors and reuses in-process `Execution` for controls on the same live Execution. It retains Execution handles and VMs across API restart; the daemon separately owns SDK authentication, admission and confirmed cleanup. Native Session stage/apply, checkpoint/fork and Gateway interfaces keep separate ownership and are not automatically exposed through runtime reuse.
 
-Core defines Session lifecycle rules and control messages. The runtime owns admission and host sockets. Embedding callers supply approval channels. Drivers enforce file, network and isolation policies. The `gateway` feature enables capture.
+Core defines Session lifecycle rules and control messages. The runtime owns admission and host sockets. Drivers enforce file, network and isolation policies. The `gateway` feature enables capture.
 
 ## Technical layers and resource ownership {#technical-layers}
 
-![Execution entries, Runtime, host services and the CPU, RAM, devices and platform implementations inside a VM](assets/pvisor-architecture.svg)
+![CLI, embedded callers and daemon supervisors use the runtime to reach executors, data services and retained records](assets/system-map.svg)
 
-Entries submit configuration, Runtime organizes Sessions and Executions, and host services provide files, networking, images and durable storage. Host, OCI and VM are distinct execution paths; the diagram expands VM state and its host relationships below. Crate dependencies express code reuse. Resource ownership determines who stops, synchronizes and releases state.
+The CLI and embedded callers submit tasks directly to the runtime. The daemon starts a separate supervisor for each VM so an API restart can leave the workload running. The runtime selects a Host, OCI or VM executor and prepares the file and network services for that Execution. The [VM diagram](index.md) shows how the guest uses host resources.
 
 ### Host data services {#host-services}
 
@@ -69,7 +70,7 @@ Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `pvisor-overla
 | `pvisor-core` | Domain modules and root re-exports | Shared identities, protocols, pure validation and policy definitions; no execution resources |
 | `pvisor-overlay-core` | Public modules and root interfaces | File semantics and dual-entry file service |
 | `pvisor-overlaynet` | `pvisor_overlaynet::api`; proxy, egress, VM transport and observation traits | Private connectors, peer membership, counters and worker lifecycle; Core owns policy records |
-| `pvisor-replay` | `pvisor_replay::api`; owned requests, one loading/execution trait and result/error records | Private adapters, validation, process supervision and journal ownership |
+| `pvisor-replay` | `pvisor_replay::api`; owned requests, one loading/execution trait and result/error records | Private adapters, validation, process supervision and replay trace |
 | `pvisor-containers` | `pvisor_containers::api`; catalog and lifecycle traits | Private store, image and native transport implementations |
 | `pvisor-shim` | `pvisor_shim::api`; `Shim` and `ShimRuntime` | Private containerd registration, task and VM adapters |
 | `pvisor-cli` | `pvisor_cli::api`; `Application` and `CommandLine` | Private parsers, dispatch, terminal and companion handling |
@@ -89,7 +90,7 @@ stopped stage. Native VM capture uses a separate execution checkpoint.
 
 ### Session owner and request ownership {#host-session-service}
 
-`pvisor spawn` keeps a terminal frontend and one self-executed owner. They inherit
+On Unix, `pvisor run --session` and `pvisor spawn` keep a terminal frontend and one self-executed owner. They inherit
 stdio and exchange cancellation/exit information over a private socketpair. The
 owner stays in the original session in a separate process group. Interactive
 execution uses the original controlling terminal, with foreground ownership
@@ -97,7 +98,7 @@ restored at exit; terminal Ctrl-C may reach the workload directly. Linux makes
 the owner the subreaper and retains pidfd-based descendant cleanup.
 
 Before executor entry, the owner binds a private socket and writes `live_control`
-to the host-only Session record. The canonical address is:
+to the host-side `ExecutionRecord` in `run.json`. The socket uses this path.
 
 ```text
 /tmp/pvisor-host-<UID>/sessions/<session-id>/<execution-id>/control.sock
@@ -123,7 +124,7 @@ Mutable for missing or rebound declarations; freshness is not guaranteed.
 
 ### Owner control {#owner-internal-control}
 
-Each Execution has one host instance listener. Local calls select its owner by exact
+An Execution with instance control enabled has one host listener. Local calls select its owner by exact
 Session/Execution and stage identity without connecting to that listener. The Execution
 task owns registration; its teardown removes discovery even if callers retain
 owner references.
@@ -165,31 +166,25 @@ Transport/process tests do not establish guest correctness or real-VM terminal c
 
 ## A production execution path
 
-The runtime resolves SessionSpec, effective policy and executor capabilities before preparing filesystem, network and execution attachments. It calls `Executor::execute` only after required launch facts commit successfully. Preparation may already have created directories or sockets, so a commit failure still requires resource cleanup.
+1. **Admit the request.** `PVisor::session(spec)` validates a `SessionSpec`, selects the executor and builds one effective [Operation](operations-events.md). For example, a workspace deny rule can narrow requested network access. The network driver and executor receive the same resolved configuration. `PVisor::resolve_operation` previews admission without launching a workload or reserving that plan for a future call.
+2. **Start the Execution.** Calling `start()` consumes the admitted Session. The runtime assigns an Execution ID, binds the Unix control endpoint when enabled and prepares the drivers. If preparation fails, the runtime cleans up resources such as mounts and sockets. If cancellation has already arrived, it skips `Executor::execute`.
+3. **Collect the result.** The executor returns `ExecutorOutput`. `ExecutionContext` coordinates teardown, validates observations and finalizes the result. Retained executions follow the [completion protocol](execution-model.md#execution-completion). File acceptance remains a separate operation.
 
-The executor returns `ExecutorOutput`; the Session continues with cleanup, observation checks and result storage.
-
-For example, when a request allows networking but workspace policy denies it, admission derives an effective network configuration and passes the same configuration to the network driver and executor. Preparation must not reread mutable configuration and allow recorded decisions to diverge from installed egress.
-
-Source entry points: `pvisor/src/runtime/run.rs::resolve_run`, `pvisor/src/execution_context.rs` and `pvisor/src/runtime/session_service/managed.rs`.
-
-`SessionSpec` supplies the task inputs. `PVisor::resolve_operation` lets callers inspect admission before launch. The resulting `session.execute` Operation records the program, arguments, working directory and placement. Driver observations report which controls actually took effect.
-
-Admission preserves snapshots of requested and effective operations. Actual policy changes are recorded as Rewritten; selected VM/Overlay placement as Placed. Interception happens at driver boundaries: file operations enter OverlayFS/OverlayCore and traffic enters OverlayNet. They share policy definitions, but individual file and network operations are not currently promoted to separate public Operations.
-
-For example, the network driver narrows requested Ambient capability to Deny. Requested preserves original permissions, Rewritten stores before/after snapshots, Placed describes final placement, and the executor runs the effective configuration. These snapshots record actual policy handling; a general rule interpreter is outside the current implementation scope.
+The admission and dispatch code lives in `crates/pvisor/src/runtime/admission.rs`. See `execution_context/lifecycle.rs` for teardown and `runtime/session_service/managed.rs` for managed completion.
 
 ## One lifecycle owner
 
-`PVisor::session` and `SessionService::prepare_managed` construct an admitted Session. Calling `start` on it assigns the Execution ID and binds control before driver preparation. See the [execution model](execution-model.md).
+| Entry | Who waits and publishes state |
+| --- | --- |
+| `PVisor::start_session(spec)` | Equivalent to admitting and starting the task. The caller owns the `ExecutionHandle`, waits for completion and handles any external registration. |
+| `SessionService::prepare_managed` | Checks the continuation configuration against the admitted executor. Starting returns a `RunningSession`. A runtime task joins the Execution and finishes the attached Session. |
+| Managed `start_registered` | Also publishes discovery before returning. If registration fails after acceptance, the runtime requests cancellation and waits for cleanup. Effects may already exist. |
 
-`ExecutionContext` coordinates drivers, cancellation, timeouts, cleanup, observations and terminal publication. Executors return `ExecutorOutput`. Callers can wait on `ExecutionHandle` or subscribe to events. `ExecutionHandle::execution()` supplies status and live controls. Cancellation only requests termination.
-
-Process and VM executors clean up their managed process groups. Containers use the runtime termination interface. See [isolation design](isolation.md) for descendants outside the group and platform gaps.
+Executors supervise the workload. Process and VM executors clean up their managed process groups. OCI execution uses the container runtime's termination interface. See [isolation design](isolation.md) for descendants outside the group and platform gaps.
 
 ## Observing execution
 
-Use `Execution::subscribe()` for live status and `ExecutionHandle::wait()` for completion. See [Operations and outcomes](operations-events.md).
+`ExecutionHandle::execution()` gives access to one live Execution. Read its snapshot, subscribe to status changes or request cancellation. Updates can coalesce. Wait for completion to learn the result. See [Operations and outcomes](operations-events.md).
 
 ## Policy, controls and evidence
 
@@ -201,7 +196,8 @@ Core shares file/network policy evaluation. User, workspace, session and executo
 
 | Record | Question answered |
 | --- | --- |
-| `run.json` | What are the Session's identity, state, executor and local resources? |
+| `session.json` | Which Execution belongs to the Session and which profile governs it? |
+| `run.json` | Which executor, resources and live endpoint belong to this Execution? |
 | `completion.json` | Which result and exact Bundle bytes have committed together for this Execution? |
 | Run Bundle | What are the result, control observations, artifacts and file/network summaries? |
 | Gateway trace | Which model requests and responses passed through Gateway? |

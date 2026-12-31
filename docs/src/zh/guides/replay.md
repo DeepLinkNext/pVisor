@@ -2,7 +2,7 @@
 
 要复现一次失败或从历史步骤重试，先准备新沙箱和 Agent 的原生轨迹，再运行 `pvisor replay`。默认会重新执行选定边界之前的工具调用，用新沙箱的结果重建上下文，然后让 Agent 继续。工具调用可能再次产生文件或远程副作用，运行前应按任务需要设置沙箱权限。
 
-原生轨迹由 Agent 自身保存；[Gateway capture](capture.md)产生的是模型流量 Event Journal。SandboxReplay 通过原生轨迹适配器处理会话，并在 [Run 与 Execution 模型](../design/execution-model.md) 中创建派生 Run。
+回放输入来自 Agent 保存的原生轨迹。[Gateway 捕获](capture.md)记录模型流量，Replay 将工具调用和续跑边界写入 `replay-events.jsonl`。只有[托管回放](../design/replay.md)会通过同目录下的 `pvisor` 启动任务。
 
 <span id="3"></span>
 
@@ -18,7 +18,7 @@ pvisor --version
 pvisor replay --help
 ~~~
 
-如果在沙箱外构建后复制二进制，构建机与目标沙箱的操作系统、CPU 架构和动态链接运行时必须兼容。Agent runtime 也必须与所选 replay profile 的固定版本一致；各适配器的机制与固定版本见[回放设计](../design/replay.md)。
+复制源码构建的程序时，把 `pvisor` 和 `pvisor-replay` 一起放在沙箱内可信的安装目录。构建机与目标沙箱的操作系统、CPU 架构和动态链接运行时必须兼容。Agent runtime 也必须与所选 replay profile 的固定版本一致；各适配器的机制与固定版本见[回放设计](../design/replay.md)。
 
 <span id="4"></span>
 

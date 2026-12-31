@@ -1,16 +1,16 @@
-# Lazy image V2: compressed directory indexes and content pools
+# Reading prerelease Lazy Image V2
 
-V2 is the shared storage format for server, filesystem, S3 and Docker local pools. All filesystem metadata lives in a lazily loaded index; small files are packed by directory, and data objects contain only content and placement tables. Implementation: `crates/pvisor/src/image/cache/portable/`.
+Existing `pvisor-v2:` revisions remain readable and can be exported unchanged. New images use [Image Pack V1](experimental/image-pack/index.md). To publish in the current format, prepare the original OCI image in a separate V1 pool and update references after verification. Retain the old pool while readers still pin it.
 
-New images use [pVisor Image Pack V1](experimental/image-pack/index.md). The following describes the prerelease V2 format; existing V2 images remain readable, but writers no longer create them.
+The following layout, packing rules and publication sequence describe how prerelease V2 objects were produced. The compatibility reader lives in `crates/pvisor/src/image/cache/portable/`.
 
-| Item | Current contract |
+| Item | Prerelease V2 format |
 | --- | --- |
 | Storage version | `format_version=2`, `pvisor-radix-v2`, `pvisor-v2:` handles |
 | Routing | XXH3-64 with seed `0x707669736f727632` of raw basename bytes; 4 bits per level |
 | Integrity | SHA-256; the fast routing hash provides no integrity guarantee |
 | Compression | Independent Zstd level 3 frames with the standard seekable footer |
-| Migration | V1 reader and publisher removed; republish OCI sources into an empty directory/prefix |
+| Compatibility | The older raw/paged `pvisor-v1:` format is unsupported. Its bytes differ from Image Pack V1. |
 | Performance evidence | [Native Docker comparison](../lab-notes/image-format-performance-analysis.md); storage, startup and memory measured separately |
 
 ## Metadata and directory boundaries {#architecture}
@@ -21,13 +21,13 @@ Leaf records inline the name, type, size, mode, uid/gid, inode/nlink, mtime/nsec
 
 Index and data-frame payloads use pinned bincode 2.0.1 standard encoding (little-endian, variable-length integers); controls remain JSON. Outer format markers and handle versions select the decoder. Changing a version field cannot convert old objects.
 
-Branches record each child frame's position, compressed/uncompressed lengths, encoded-byte SHA-256 and entry count. Parents logically contain subtrees without recompressing already compressed children. All frames are written child-before-parent into one `index.bin`; references encode the hierarchy. Readers use direct Range GETs and do not download the global seekable footer for a lookup. The small `root.bin` holds the root record authenticated by COMMIT, anchoring the authenticated tree and replacing V1's global page-checksum catalog.
+Branches record each child frame's position, compressed/uncompressed lengths, encoded-byte SHA-256 and entry count. Parents logically contain subtrees without recompressing already compressed children. All frames are written child-before-parent into one `index.bin`; references encode the hierarchy. Readers use direct Range GETs and do not download the global seekable footer for a lookup. The small `root.bin` holds the root record authenticated by COMMIT, anchoring the authenticated tree and replacing the old paged format's global checksum catalog.
 
 Directory enumeration sorts by `(XXH3(name), name_bytes)`, with at most 256 entries per page. Continuations are directory-bound opaque cookies, never file indexes. Each page returns complete attributes. Authenticated subtree counts skip unrelated nodes instead of downloading the entire directory for every page.
 
 ## Content pools and small-file placement {#content}
 
-| Parameter | Current value/meaning |
+| Parameter | V2 packing rules |
 | --- | --- |
 | Small-file threshold | Regular files ≤64 KiB; empty files have no content object |
 | Pack target ceiling | 1 MiB deduplicated raw payload, at most 4,096 items |
@@ -72,13 +72,11 @@ Charges survive eviction until the last active reference is released. One `index
 
 ## Filesystem integration and local storage {#filesystem-access}
 
-Docker pulls/builds, daemonless VM Sessions and cache services use the same `<image-store>/pool-v2`; see the [local image directory](../reference/shared-image-cache.md#local-image-store) for defaults and overrides. Local pools have a `pool-format.json` marker but share the filesystem/S3 compressed physical format, without a separate PVPOOL envelope. Ordinary pool reads retain bounded decoded memory rather than a persistent complete extracted image. Non-pool direct readers may persist encoded frames under `<user-cache>/pvisor/cache-v2/objects/`; disk caches have no aggregate eviction quota.
+Local V2 revisions can still reference `<image-store>/pool-v2` and its `pool-format.json` marker. New local pulls and builds write to `image-pack-v1/`. See [local image storage](../reference/shared-image-cache.md#local-image-store) for discovery and retention. A cache directory named `cache-v2` does not select the image format.
 
 VM direct lowers and host FUSE share the reader. VMs use private metadata/sparse-file projections; ordinary guest READs use backend content, while copy-up, complete exports and checksums may read whole files. Guest mmap still uses virtio-fs and the guest page cache, with no new DAX path. Existing verified file-block caches in remote VM adapters may still persist raw blocks and must be distinguished from local pools. First preparation still downloads and applies OCI layers; this format does not provide lazy registry-layer extraction.
 
-Arbitrary xattrs, ACLs and security labels are not represented. Local pool imports reject unrepresentable xattrs and device nodes; direct publication also provides no xattr/ACL fidelity contract. Existing ownership/mode overrides remain supported; macOS local pools ignore only the host provenance attribute. Protocols 1/2, connection pools and reader-prefetch switches belong to transport and are independent of storage V1 retirement.
-
-V1 handles, formats and pool markers fail explicitly, without in-place rewriting or automatic deletion. A new pull can rebuild V2 from OCI; containers pinned to old handles need recreation. Old directory-based instances keep their existing path behavior. RAFS is not binary-compatible with this format, and standard seekable framing does not make it directly mountable as a Nydus image.
+V2 does not represent arbitrary xattrs, ACLs or security labels. The cache socket uses protocol 2 independently of the stored format. Standard seekable frames do not make a V2 image directly mountable as a Nydus image.
 
 ## Cache boundaries and cost model {#cache-costs}
 
@@ -100,6 +98,6 @@ Capacity savings mainly avoid resident extracted copies. Indexes, placement tabl
 
 The [V2 measurements](../lab-notes/lazy-image-v2-results.md) cover complete local inventories, prepared instances, remote cold/warm clients and large-working-set read costs separately against same-digest native Docker. Capacity includes metadata and normal content sharing on both sides; service preparation and client waiting have separate clocks. Cold clients have empty private caches, not cold host page caches. Loopback results do not establish WAN performance.
 
-The [native Docker engineering record](../lab-notes/image-format-performance-analysis.md) retains full launch/exit and whole-group memory accounting. Separate guest kernels, container memory limits and guest RAM have different scopes. Lower image disk usage does not establish a universal startup, per-instance memory or throughput advantage. Storage V1 is no longer the main benefit comparator, and historical transport-optimization switches must not be confused with storage-format versions.
+The [native Docker engineering record](../lab-notes/image-format-performance-analysis.md) retains full launch, exit and group memory measurements. Those measurements describe V2. Use the [Image Pack startup benchmark](../benchmarks/lazy-image-startup.md) for current-format transfer and startup costs.
 
 Real S3/WAN, concurrent startup, random mmap working sets, writes/copy-up, import peaks and long-term cache reclamation still require independent validation. O(N) publisher planning, the individual index-object limit and missing online GC remain scaling boundaries. Static compression ratios establish neither unlimited image capacity nor stable long-term disk use.

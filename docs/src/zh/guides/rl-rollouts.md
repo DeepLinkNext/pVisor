@@ -15,12 +15,12 @@ pvisor inspect --files ../rollout-001 -- cat answer.txt
 
 ## 单次 rollout 的现有拼装方式
 
-当前可以将一次命令执行、模型流量记录和原生 Agent 轨迹作为一个评测样本。先为样本准备干净 workspace，再运行命令并保留任务 ID、Run Bundle、Event Journal 与 Agent 原生轨迹。reward 的计算、任务队列、模型训练和跨节点调度由现有框架负责。
+当前可以将一次命令执行、模型流量记录和原生 Agent 轨迹作为一个评测样本。先为样本准备干净 workspace，再运行命令并保留任务 ID、Run Bundle、可选的 Gateway 轨迹 与 Agent 原生轨迹。reward 的计算、任务队列、模型训练和跨节点调度由现有框架负责。
 
 | 产物 | 用途 | 不能替代 |
 | --- | --- | --- |
 | Run Bundle | 结果、控制与文件变化 | 训练框架的 reward 与数据集元数据 |
-| Gateway Journal | 经过网关的模型调用 | 未捕获流量与 Agent 原生 session |
+| Gateway 轨迹 | 经过网关的模型调用 | 未捕获流量与 Agent 原生 session |
 | Agent 原生轨迹 | 对应适配器的工具前缀回放 | 进程内存快照 |
 | 逻辑检查点 | 分叉暂存文件状态 | 完整环境和外部服务状态 |
 

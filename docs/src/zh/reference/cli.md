@@ -7,11 +7,27 @@
 | 在独立 Linux VM 中运行镜像 | `pvisor run IMAGE [COMMAND]` | 默认不挂载项目。Linux 上要审查挂载目录的改动，请用 [`:stage`](#container-staged-binds)；`:rw` 直接写入宿主目录。 |
 | 用宿主内核运行 Linux 本机工具，先审查再写回 | [`pvisor run @host COMMAND`](#run-host-process) | 工作区改动自动暂存。无法启用必要控制时拒绝启动。 |
 | 在 VM 中使用宿主工具（Linux x86_64/KVM） | [`pvisor run @root COMMAND`](#run-host-tools) | 暂存改动，默认只写回项目范围。VM 可以读取宿主上可读的文件，包括凭据。 |
-| 自定义任务 | `pvisor spawn [OPTIONS] -- COMMAND` | 默认在 Host 上直接写入工作区。Linux Host 可用 [`--safe` 或 `--stage PATH`](#暂存与存储) 启用暂存。 |
+| 自定义任务 | `pvisor run --session [OPTIONS] -- COMMAND`（Unix） | 默认在 Host 上直接写入工作区。Linux Host 可用 [`--safe` 或 `--stage PATH`](#暂存与存储) 启用暂存。 |
+
+### 在 Unix 上选择原生任务 {#run-task}
+
+只有**顶层 `run` 后的第一个参数**能切换到任务解析器。下列入口与 `spawn` 使用相同的任务选项。
+
+| 入口 | 输入 |
+| --- | --- |
+| `pvisor run --session [OPTIONS] -- COMMAND` | 显式指定选项的原生任务。普通 Host 任务默认直接写入工作区。 |
+| `pvisor run --config FILE` | TOML [任务配置](config.md)。在 `--` 后指定命令会替换配置中的命令。 |
+| `pvisor run --spec FILE --result-file OUTPUT` | 为 Host 执行准备的 JSON `SessionSpec`，跳过配置合并。 |
+
+也支持 `--config=FILE` 和 `--spec=FILE`。这些参数出现在镜像名、`@host` 或 `@root` 后时，会原样传给工作负载。例如，`pvisor run alpine:3.20 echo --config=demo.toml` 会输出 `--config=demo.toml`。`container run` 不支持切换到任务解析器。
+
+脚本可调用 `pvisor --session-contract`，从 schema 1 的 JSON 中读取 `task`、`run`、`apply`、`status` 和 `exec` 支持的长选项。宿主环境另用 `pvisor doctor` 检查。
+
+### 命令简写与兼容入口 {#bare-commands}
 
 在 Linux x86_64/KVM 上，**`pvisor -- COMMAND` 现在等价于 [`pvisor run @root COMMAND`](#run-host-tools)**。VM 默认断网，暂存写入，可以读取宿主上可读的文件，包括凭据。缺少 VM 支持时直接报错，不回退到宿主执行。其他平台请使用 `run IMAGE`。
 
-`--` 后的内容原样传给工作负载。要联网、分配终端或指定容器名，请使用完整写法，例如 `pvisor run -it --name dev @root /bin/sh`。为兼容旧脚本，`--` 前带原生任务参数（如 `--name`、`--timeout`）仍走 `spawn`，可能直接写入宿主。需要旧版原生行为时请显式写 `pvisor spawn -- COMMAND`。
+`--` 后的内容原样传给工作负载。要联网、分配终端或指定容器名，请使用完整写法，例如 `pvisor run -it --name dev @root /bin/sh`。为兼容旧脚本，`--` 前带原生任务参数（如 `--name`、`--timeout`）仍走 `spawn`，可能直接写入宿主。原生任务请显式写 `pvisor run --session -- COMMAND` 或 `pvisor spawn -- COMMAND`。
 
 用 `pvisor ps -a` [查找已退出的容器](sessions.md)。原生任务还可以用暂存目录定位。执行环境的限制见[执行指南](../guides/executors/index.md)，Windows 见[平台支持](platforms.md)。
 
@@ -24,7 +40,7 @@
 每个分区内的选项按长名称的字母顺序排列。多级命令也支持这种查询方式，
 例如 `pvisor help image pull`。
 未知子命令返回退出码 `2`，不会启动同名的宿主程序。
-要显式运行程序，请使用 `pvisor spawn -- COMMAND`。
+要显式运行原生任务，请使用 `pvisor run --session -- COMMAND`。
 未知的 CLI 选项返回[退出码 125](exit-codes.md)。
 
 ```bash
@@ -39,7 +55,7 @@ pvisor help apply
 
 ## 从 `spawn` 迁移实验 {#spawn-migration}
 
-已有实验、插件和回放可以继续使用 `spawn`，尚未设定移除日期。退役提示只出现在帮助中，不向实验输出添加警告。新工作负载优先用 `run` 或 `container run`，选项放在**目标之前**。
+已有实验、插件和回放可以继续使用 `spawn`，尚未设定移除日期。退役提示只出现在帮助中，不向实验输出添加警告。镜像、`@host` 和 `@root` 使用 `run` 或 `container run`，选项放在**目标之前**。保留原生任务选项时，使用[顶层 `run --session`](#run-task)。
 
 | 选项 | 支持的目标 | 行为 |
 | --- | --- | --- |
@@ -61,7 +77,7 @@ pvisor run --name trial --cpu 2 --memory 512MiB --timeout 30s \
 pvisor review trial --diff
 ```
 
-不要直接把脚本中的 `spawn` 替换成 `run`。`@root` 能读取宿主上可读的文件，保留的改动也包括工作区外的写入。`@host` 会暂存工作区改动，普通宿主 `spawn` 默认直写。依赖预制根文件系统、`--config`、`--spec`、自定义策略或捕获配置且 `run` 无法等价表达的实验，请继续使用 `spawn`。镜像目标在查找镜像前就会拒绝上表后三项前台专用选项。
+不要直接把脚本中的 `spawn` 替换成 `run`。`@root` 能读取宿主上可读的文件，保留的改动也包括工作区外的写入。`@host` 会暂存工作区改动，普通宿主 `spawn` 默认直写。使用预制根文件系统、自定义策略或捕获配置时，选用原生任务解析器。例如，`spawn --config run.toml` 可改为 `run --config run.toml`。镜像目标在查找镜像前就会拒绝上表后三项前台专用选项。
 
 ## 容器命令 {#container-commands}
 
