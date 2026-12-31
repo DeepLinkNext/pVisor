@@ -333,10 +333,14 @@ for (const kind of ["pi", "dsh", "codex"]) {
       const bin = path.join(f.root, "cli-bin");
       await mkdir(bin);
       await symlink(f.binary, path.join(bin, "pvisor"));
-      ok(await execute("sh", ["-eu", "-c", examples.handoff], {
+      const terminal = fileURLToPath(new URL("./handoff_terminal.py", import.meta.url));
+      ok(await execute("python3", [terminal, examples.handoff], {
         cwd: f.project,
         env: { ...process.env, stage: run.selector, PATH: `${bin}${path.delimiter}${process.env.PATH}` },
       }));
+      const remaining = ok(await f.backend.operate("review", { selector: run.selector, include_diff: false }));
+      assert.equal(remaining.review_status, "complete");
+      assert.deepEqual(remaining.changes, []);
     }
     assert.equal(await readFile(path.join(f.project, "accepted.txt"), "utf8"), "candidate\n");
     await absent(f.project, "discarded.txt");
