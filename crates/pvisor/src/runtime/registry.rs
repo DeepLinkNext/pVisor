@@ -496,17 +496,23 @@ impl ExecutionRecord {
         Ok(record)
     }
 
+    pub(super) fn read_status_target(stage: &Path) -> anyhow::Result<Self> {
+        let (mut record, active_stage) = Self::read_metadata(stage)?;
+        if !is_live(&active_stage)? {
+            super::execution::project_record(&mut record, None)?;
+        }
+        record.reconcile_overlay()?;
+        Ok(record)
+    }
+
     /// Recheck a pinned query's routing fields without claiming an offline result.
     /// Live queries may not take the lease, so a terminal publication in progress
     /// still needs the normal receipt check here.
     pub(super) fn read_query_target(stage: &Path) -> anyhow::Result<Self> {
-        let (mut record, active_stage) = Self::read_metadata(stage)?;
-        if !is_live(&active_stage)? {
-            super::execution::project_record(&mut record, None)?;
-        } else if record.state.is_stopped() {
+        let mut record = Self::read_status_target(stage)?;
+        if record.state.is_stopped() {
             Completion::observe_record(&mut record)?;
         }
-        record.reconcile_overlay()?;
         Ok(record)
     }
 
@@ -820,8 +826,15 @@ pub fn lookup_session_id(
     id: &Path,
     storage: &Path,
 ) -> Result<Option<ExecutionRecord>, SessionLookupError> {
-    let roots = default_run_roots();
-    lookup_run_id_in(id, storage, &roots).map_err(SessionLookupError)
+    lookup_session_id_using(ExecutionRecord::read, id, storage)
+}
+
+pub(super) fn lookup_session_id_using(
+    read: ReadExecution,
+    id: &Path,
+    storage: &Path,
+) -> Result<Option<ExecutionRecord>, SessionLookupError> {
+    lookup_run_id_in(read, id, storage, &default_run_roots()).map_err(SessionLookupError)
 }
 
 fn default_run_roots() -> Vec<PathBuf> {
@@ -859,7 +872,10 @@ fn indexed_stage(storage: &Path, id: &str) -> anyhow::Result<Option<PathBuf>> {
     Ok(Some(index.stage_dir))
 }
 
+pub(super) type ReadExecution = fn(&Path) -> anyhow::Result<ExecutionRecord>;
+
 fn lookup_run_id_in(
+    read: ReadExecution,
     id: &Path,
     storage: &Path,
     roots: &[PathBuf],
@@ -906,8 +922,7 @@ fn lookup_run_id_in(
     }
     let mut matches = std::collections::BTreeMap::new();
     for stage in candidates {
-        let record = ExecutionRecord::read(&stage)
-            .with_context(|| format!("read Session {}", stage.display()))?;
+        let record = read(&stage).with_context(|| format!("read Session {}", stage.display()))?;
         anyhow::ensure!(record.session_id == id, "Session record owner mismatch");
         matches.insert(record.stage_dir().canonicalize()?, record);
     }
@@ -922,21 +937,29 @@ fn lookup_run_id_in(
 /// over its discovery index. `last` and omitted selectors use the enclosing
 /// stage or nearest registered workspace in the current working directory.
 pub fn resolve_session(selector: Option<&Path>, storage: &Path) -> anyhow::Result<ExecutionRecord> {
+    resolve_session_using(ExecutionRecord::read, selector, storage)
+}
+
+pub(super) fn resolve_session_using(
+    read: ReadExecution,
+    selector: Option<&Path>,
+    storage: &Path,
+) -> anyhow::Result<ExecutionRecord> {
     let Some(selector) = selector.filter(|selector| *selector != Path::new("last")) else {
         let current = std::env::current_dir().context("resolve current workspace for `last`")?;
-        return resolve_last(&current);
+        return resolve_last(read, &current);
     };
     if selector.exists() || selector.components().count() > 1 {
-        return resolve_path(selector);
+        return resolve_path(read, selector);
     }
-    lookup_session_id(selector, storage)?
+    lookup_session_id_using(read, selector, storage)?
         .with_context(|| format!("pVisor Run not found: {}", selector.display()))
 }
 
-fn resolve_last(current: &Path) -> anyhow::Result<ExecutionRecord> {
+fn resolve_last(read: ReadExecution, current: &Path) -> anyhow::Result<ExecutionRecord> {
     for stage in current.ancestors() {
         if stage.join(EXECUTION_RECORD_FILENAME).is_file() {
-            let record = ExecutionRecord::read(stage)?;
+            let record = read(stage)?;
             let recorded_stage = record.stage_dir();
             anyhow::ensure!(
                 recorded_stage == stage || recorded_stage.starts_with(stage.join("executions")),
@@ -960,12 +983,14 @@ fn resolve_last(current: &Path) -> anyhow::Result<ExecutionRecord> {
         }
         Some(root.components().count())
     };
-    if let Some(record) = latest_workspace_run(discover_runs(Some(current))?, matching_depth) {
+    if let Some(record) = latest_workspace_run(discover_runs(read, Some(current))?, matching_depth)
+    {
         return Ok(record);
     }
     for ancestor in current.ancestors() {
         let storage = ancestor.join(".pvisor/capture");
-        if let Some(record) = latest_workspace_run(read_run_index(&storage, true)?, matching_depth)
+        if let Some(record) =
+            latest_workspace_run(read_run_index(read, &storage, true)?, matching_depth)
         {
             return Ok(record);
         }
@@ -978,7 +1003,10 @@ fn resolve_last(current: &Path) -> anyhow::Result<ExecutionRecord> {
     );
 }
 
-fn discover_runs(mut local_index: Option<&Path>) -> anyhow::Result<Vec<ExecutionRecord>> {
+fn discover_runs(
+    read: ReadExecution,
+    mut local_index: Option<&Path>,
+) -> anyhow::Result<Vec<ExecutionRecord>> {
     let strict = local_index.is_some();
     let mut records = Vec::new();
     for root in default_run_roots() {
@@ -995,18 +1023,18 @@ fn discover_runs(mut local_index: Option<&Path>) -> anyhow::Result<Vec<Execution
         }) {
             local_index = None;
         }
-        records.extend(read_run_index(&root, strict)?);
+        records.extend(read_run_index(read, &root, strict)?);
         for entry in entries {
             let storage = entry?.path();
-            if let Ok(record) = ExecutionRecord::read(&storage) {
+            if let Ok(record) = read(&storage) {
                 records.push(record);
             } else if storage.is_dir() {
-                records.extend(read_run_index(&storage, strict)?);
+                records.extend(read_run_index(read, &storage, strict)?);
             }
         }
     }
     if let Some(index) = local_index {
-        records.extend(read_run_index(index, strict)?);
+        records.extend(read_run_index(read, index, strict)?);
     }
     records.sort_by_key(|record| std::cmp::Reverse(record.started_at_unix_ms));
     let mut stages = std::collections::BTreeSet::new();
@@ -1029,7 +1057,7 @@ fn latest_workspace_run(
         .map(|(_, record)| record)
 }
 
-fn resolve_path(path: &Path) -> anyhow::Result<ExecutionRecord> {
+fn resolve_path(read: ReadExecution, path: &Path) -> anyhow::Result<ExecutionRecord> {
     // Preserve the recorded spelling of an explicit stage. A rebound workspace
     // must be rejected by the project scope check, not retarget the Session.
     let absolute = if path.is_absolute() && path.join(EXECUTION_RECORD_FILENAME).is_file() {
@@ -1040,10 +1068,9 @@ fn resolve_path(path: &Path) -> anyhow::Result<ExecutionRecord> {
     if absolute.join(".pvisor/runs").is_dir() {
         // A damaged stage must never fall through to another registered Session.
         if discovery_present(&absolute.join(EXECUTION_RECORD_FILENAME))? {
-            return ExecutionRecord::read(&absolute)
-                .with_context(|| format!("read Session {}", absolute.display()));
+            return read(&absolute).with_context(|| format!("read Session {}", absolute.display()));
         }
-        return all_executions(&absolute)?
+        return read_run_index(read, &absolute, false)?
             .into_iter()
             .next()
             .with_context(|| format!("no pVisor Runs found under {}", absolute.display()));
@@ -1069,23 +1096,25 @@ fn resolve_path(path: &Path) -> anyhow::Result<ExecutionRecord> {
     candidates.extend(absolute.ancestors().map(Path::to_path_buf));
     for stage in candidates {
         if stage.join(EXECUTION_RECORD_FILENAME).is_file() {
-            return ExecutionRecord::read(&stage);
+            return read(&stage);
         }
         if stage.join("overlay.json").is_file() {
             let overlay = load_overlay_record(&stage)?;
-            if let Ok(record) = ExecutionRecord::read(&overlay.stage_dir) {
+            if let Ok(record) = read(&overlay.stage_dir) {
                 return Ok(record);
             }
         }
     }
 
-    if let Some(record) = latest_workspace_run(discover_runs(None).unwrap_or_default(), |record| {
-        let root = record.workspace.as_deref()?;
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        absolute
-            .starts_with(&root)
-            .then(|| root.components().count())
-    }) {
+    if let Some(record) =
+        latest_workspace_run(discover_runs(read, None).unwrap_or_default(), |record| {
+            let root = record.workspace.as_deref()?;
+            let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            absolute
+                .starts_with(&root)
+                .then(|| root.components().count())
+        })
+    {
         return Ok(record);
     }
 
@@ -1094,7 +1123,7 @@ fn resolve_path(path: &Path) -> anyhow::Result<ExecutionRecord> {
     for ancestor in absolute.ancestors() {
         let storage = ancestor.join(".pvisor").join("capture");
         if storage.is_dir() {
-            for record in all_executions(&storage)? {
+            for record in read_run_index(read, &storage, false)? {
                 if record.overlay.as_ref().is_some_and(|overlay| {
                     path_within(&absolute, &overlay.target)
                         || path_within(&absolute, &overlay.merged_dir)
@@ -1113,11 +1142,11 @@ fn path_within(path: &Path, root: &Path) -> bool {
     path.starts_with(root)
 }
 
-pub fn all_executions(storage: &Path) -> anyhow::Result<Vec<ExecutionRecord>> {
-    read_run_index(storage, false)
-}
-
-fn read_run_index(storage: &Path, strict: bool) -> anyhow::Result<Vec<ExecutionRecord>> {
+fn read_run_index(
+    read: ReadExecution,
+    storage: &Path,
+    strict: bool,
+) -> anyhow::Result<Vec<ExecutionRecord>> {
     let dir = storage.join(".pvisor").join("runs");
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -1148,7 +1177,7 @@ fn read_run_index(storage: &Path, strict: bool) -> anyhow::Result<Vec<ExecutionR
                 Ok(index) => index,
                 Err(_) => continue,
             };
-            match ExecutionRecord::read(&index.stage_dir) {
+            match read(&index.stage_dir) {
                 Ok(record) if record.session_id == index.session_id => records.push(record),
                 Err(error)
                     if strict
@@ -1226,9 +1255,13 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(all_executions(&root).unwrap()[0].stage_dir(), stage);
+        assert_eq!(
+            read_run_index(ExecutionRecord::read, &root, false).unwrap()[0].stage_dir(),
+            stage
+        );
         assert_eq!(
             lookup_run_id_in(
+                ExecutionRecord::read,
                 Path::new(&original.session_id),
                 &temp.path().join("unused"),
                 std::slice::from_ref(&root)
@@ -1245,7 +1278,11 @@ mod tests {
         assert!(collision.register_discovery(&root).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         fs::remove_dir_all(&stage).unwrap();
-        assert!(all_executions(&root).unwrap().is_empty());
+        assert!(
+            read_run_index(ExecutionRecord::read, &root, false)
+                .unwrap()
+                .is_empty()
+        );
         assert!(collision.register_discovery(&root).is_err());
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
@@ -1672,6 +1709,23 @@ mod tests {
                 .to_string()
                 .contains("unknown inspect session missing")
         );
+        use crate::session_service::{SessionSelection, SessionService, StatusRequest};
+        let mut unconfirmed = selected.clone();
+        unconfirmed.state = ExecutionRecordState::Completed;
+        unconfirmed.finished_at_unix_ms = Some(crate::unix_now_ms());
+        unconfirmed.write().unwrap();
+        let request = || StatusRequest {
+            session: SessionSelection {
+                selector: Some(stage.clone()),
+                storage: stage.clone(),
+            },
+        };
+        let full = SessionService::status(&Default::default(), request()).unwrap();
+        let lifecycle = SessionService::lifecycle_status(&Default::default(), request()).unwrap();
+        assert!(full.live && lifecycle.live);
+        assert_eq!(full.record.state, ExecutionRecordState::Unknown);
+        assert_eq!(lifecycle.task.state, ExecutionRecordState::Unknown);
+        selected.write().unwrap();
         handle.execution().cancel();
         handle.wait().await.unwrap();
         assert!(!control_ping(&stage));
@@ -1825,13 +1879,21 @@ mod tests {
             "nested/run-test",
         ] {
             assert!(
-                lookup_run_id_in(Path::new(id), temp.path(), &[]).is_err(),
+                lookup_run_id_in(ExecutionRecord::read, Path::new(id), temp.path(), &[]).is_err(),
                 "{id}"
             );
         }
         let root = temp.path().join("not-a-directory");
         fs::write(&root, b"not a discovery directory").unwrap();
-        assert!(lookup_run_id_in(Path::new("absent"), temp.path(), &[root]).is_err());
+        assert!(
+            lookup_run_id_in(
+                ExecutionRecord::read,
+                Path::new("absent"),
+                temp.path(),
+                &[root]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1841,7 +1903,11 @@ mod tests {
         let root = temp.path().join("default");
         let roots = [root.clone(), root.clone()];
         let id = Path::new("run-test");
-        assert!(lookup_run_id_in(id, &storage, &roots).unwrap().is_none());
+        assert!(
+            lookup_run_id_in(ExecutionRecord::read, id, &storage, &roots)
+                .unwrap()
+                .is_none()
+        );
 
         let stage = storage.join("stage");
         fs::create_dir_all(stage.join("upper")).unwrap();
@@ -1849,7 +1915,7 @@ mod tests {
             .write()
             .unwrap();
         assert_eq!(
-            lookup_run_id_in(id, &storage, &roots)
+            lookup_run_id_in(ExecutionRecord::read, id, &storage, &roots)
                 .unwrap()
                 .unwrap()
                 .stage_dir(),
@@ -1860,9 +1926,11 @@ mod tests {
         record(&other, &other, &other.join("upper"))
             .write()
             .unwrap();
-        assert!(lookup_run_id_in(id, &storage, &roots).is_err());
+        assert!(lookup_run_id_in(ExecutionRecord::read, id, &storage, &roots).is_err());
         fs::write(other.join(EXECUTION_RECORD_FILENAME), b"corrupt").unwrap();
-        assert!(lookup_run_id_in(Path::new("absent"), &storage, &roots).is_err());
+        assert!(
+            lookup_run_id_in(ExecutionRecord::read, Path::new("absent"), &storage, &roots).is_err()
+        );
     }
 
     #[test]
@@ -1887,14 +1955,30 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-            let selected = lookup_run_id_in(Path::new("run-test"), &storage, &roots)
-                .unwrap()
-                .unwrap();
+            let selected = lookup_run_id_in(
+                ExecutionRecord::read,
+                Path::new("run-test"),
+                &storage,
+                &roots,
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(selected.stage_dir(), stage);
-            assert!(lookup_run_id_in(Path::new("other"), &storage, &roots).is_err());
+            assert!(
+                lookup_run_id_in(ExecutionRecord::read, Path::new("other"), &storage, &roots)
+                    .is_err()
+            );
         }
         fs::write(path, br#"{"run_id":"other","run_id":"run-test"}"#).unwrap();
-        assert!(lookup_run_id_in(Path::new("run-test"), &storage, &roots).is_err());
+        assert!(
+            lookup_run_id_in(
+                ExecutionRecord::read,
+                Path::new("run-test"),
+                &storage,
+                &roots
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1905,7 +1989,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap())?;
         let id = Path::new("run-test");
         fs::write(&path, b"corrupt")?;
-        let error = lookup_run_id_in(id, &storage, &[]).unwrap_err();
+        let error = lookup_run_id_in(ExecutionRecord::read, id, &storage, &[]).unwrap_err();
         assert!(
             error.to_string().contains("read Session index"),
             "{error:#}"
@@ -1915,7 +1999,7 @@ mod tests {
             stage_dir: temp.path().join("missing"),
         };
         fs::write(&path, serde_json::to_vec(&index)?)?;
-        let error = lookup_run_id_in(id, &storage, &[]).unwrap_err();
+        let error = lookup_run_id_in(ExecutionRecord::read, id, &storage, &[]).unwrap_err();
         assert_eq!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::NotFound
@@ -1993,7 +2077,7 @@ mod tests {
             )?;
             let id = selection.selector.as_deref().unwrap();
             for result in [
-                lookup_run_id_in(id, &selection.storage, &[])
+                lookup_run_id_in(ExecutionRecord::read, id, &selection.storage, &[])
                     .and_then(|record| record.context("missing Session")),
                 resolve_session(Some(id), &selection.storage),
                 SessionService::resolve(&ServiceContext::default(), &selection),
@@ -2052,7 +2136,10 @@ mod tests {
                 "run-test"
             );
             for path in [&stage, &upper, &storage] {
-                assert_eq!(resolve_path(path)?.session_id, "run-test");
+                assert_eq!(
+                    resolve_path(ExecutionRecord::read, path)?.session_id,
+                    "run-test"
+                );
             }
             Ok(())
         })
@@ -2089,21 +2176,34 @@ mod tests {
             serde_json::to_vec(&stale).unwrap(),
         )
         .unwrap();
-        assert_eq!(resolve_last(&workspace).unwrap().session_id, "newer-outer");
-        assert_eq!(resolve_path(&workspace).unwrap().session_id, "nested");
+        assert_eq!(
+            resolve_last(ExecutionRecord::read, &workspace)
+                .unwrap()
+                .session_id,
+            "newer-outer"
+        );
+        assert_eq!(
+            resolve_path(ExecutionRecord::read, &workspace)
+                .unwrap()
+                .session_id,
+            "nested"
+        );
 
         let unreadable = session_index_path(&workspace, "unreadable");
         fs::create_dir(&unreadable).unwrap();
-        let error = resolve_last(&workspace).unwrap_err();
+        let error = resolve_last(ExecutionRecord::read, &workspace).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains(&unreadable.display().to_string())
         );
         assert_eq!(
-            resolve_path(&temp.path().join("newer-outer/stage"))
-                .unwrap()
-                .session_id,
+            resolve_path(
+                ExecutionRecord::read,
+                &temp.path().join("newer-outer/stage")
+            )
+            .unwrap()
+            .session_id,
             "newer-outer"
         );
     }
@@ -2116,7 +2216,9 @@ mod tests {
 
         // No Run is registered for `workspace`; `last` must not silently return
         // a Run that belongs to some other workspace.
-        let error = resolve_last(&workspace).unwrap_err().to_string();
+        let error = resolve_last(ExecutionRecord::read, &workspace)
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains("no pVisor Run found for the current workspace"),
             "{error}"

@@ -255,12 +255,13 @@ class ReleasePackagingTests(unittest.TestCase):
                         capture_output=True,
                     )
             old_inode = destination.stat().st_ino
-            process = subprocess.Popen([str(destination), "30"])
+            # Multicall coreutils select the command from argv[0].
+            process = subprocess.Popen(["sleep", "30"], executable=destination)
             try:
                 wheel_stage.copy_artifact(source, destination)
                 self.assertNotEqual(destination.stat().st_ino, old_inode)
                 self.assertIsNone(process.poll())
-                subprocess.run([str(destination)], check=True, timeout=3)
+                subprocess.run(["true"], executable=destination, check=True, timeout=3)
             finally:
                 process.terminate()
                 process.wait(timeout=3)

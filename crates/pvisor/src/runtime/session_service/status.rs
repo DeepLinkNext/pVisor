@@ -1,10 +1,18 @@
 //! Bounded read model for both recorded-owner and offline Session queries.
 use super::{ServiceContext, SessionSelection, SessionService, execution_blocker_for_session};
-use crate::runtime::{load_apply_records, overlay_status};
+use crate::host_transport::{EndpointUnavailable, InstanceCommand};
+use crate::runtime::{
+    instance_control::{Owner, local_owner},
+    load_apply_records, overlay_status,
+    registry::{
+        ExecutionRecord, SessionLookupError, lookup_session_id_using, resolve_session_using,
+    },
+};
 use anyhow::{Context, ensure};
 use pvisor_core::operation::FilesystemObservation;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MAX_STATUS_BYTES: usize = 256 * 1024;
 const MAX_SAMPLES: usize = 5;
@@ -387,7 +395,79 @@ fn reconcile_offline(
     Ok(selected.map(|(session, _)| session))
 }
 
+fn query_status<T: serde::de::DeserializeOwned>(
+    context: &ServiceContext<'_>,
+    selection: &SessionSelection,
+    command: InstanceCommand,
+    project: impl FnOnce(
+        ExecutionRecord,
+        Option<Arc<Owner>>,
+        Option<crate::Session>,
+    ) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let needs_completion = context.check_record.is_none();
+    let mut record = if !needs_completion {
+        SessionService::resolve(context, selection)?
+    } else {
+        let record = SessionService::resolve_status_target(
+            selection.selector.as_deref(),
+            &selection.storage,
+        )?;
+        context.check(&record)?;
+        record
+    };
+    let owner = local_owner(&record);
+    if owner.is_none()
+        && !record.state.is_stopped()
+        && let Some(endpoint) = record.live_control.as_ref()
+        && endpoint.pid != std::process::id()
+        && endpoint.is_available()
+    {
+        match endpoint.exchange_checked(
+            &record.session_id,
+            record
+                .execution_id
+                .as_deref()
+                .context("live Session has no Execution identity")?,
+            command,
+            context.check_cancelled,
+        ) {
+            Ok(value) => return Ok(serde_json::from_value(value)?),
+            Err(error) if error.is::<EndpointUnavailable>() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let session = if owner.is_none() {
+        reconcile_offline(context, &mut record)?
+    } else {
+        if needs_completion && record.state.is_stopped() {
+            super::super::completion::Completion::observe_record(&mut record)?;
+        }
+        None
+    };
+    project(record, owner, session)
+}
+
 impl SessionService {
+    /// Resolve a status selector for identity, generation and owner routing.
+    /// The record carries no verified completion. Pass its identity to a status
+    /// query to validate completion and reject a replacement Execution.
+    pub fn resolve_status_target(
+        selector: Option<&Path>,
+        storage: &Path,
+    ) -> anyhow::Result<ExecutionRecord> {
+        resolve_session_using(ExecutionRecord::read_status_target, selector, storage)
+    }
+
+    /// Discover one exact status target with the same collision and error rules
+    /// as Session lookup. A record selected here carries no verified completion.
+    pub fn lookup_status_target(
+        id: &Path,
+        storage: &Path,
+    ) -> Result<Option<ExecutionRecord>, SessionLookupError> {
+        lookup_session_id_using(ExecutionRecord::read_status_target, id, storage)
+    }
+
     /// Observe lifecycle without enumerating stage, apply or checkpoint files.
     /// Live reads route to the identity-checked owner. Offline reads reconcile
     /// completion under existing leases; unknown completion stays unknown.
@@ -395,26 +475,19 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: StatusRequest,
     ) -> anyhow::Result<LifecycleStatus> {
-        let mut record = Self::resolve_query(context, &request.session)?;
-        let owner = super::super::instance_control::local_owner(&record);
-        if let Some(endpoint) = record.live_control.as_ref().filter(|e| e.is_available())
-            && owner.is_none()
-            && endpoint.pid != std::process::id()
-        {
-            let value = endpoint.exchange_checked(
-                &record.session_id,
-                record
-                    .execution_id
-                    .as_deref()
-                    .context("live Session has no Execution identity")?,
-                crate::host_transport::InstanceCommand::LifecycleStatus {},
-                context.check_cancelled,
-            )?;
-            return Ok(serde_json::from_value(value)?);
-        }
-        if owner.is_none() {
-            reconcile_offline(context, &mut record)?;
-        }
+        query_status(
+            context,
+            &request.session,
+            InstanceCommand::LifecycleStatus {},
+            |record, owner, _| Self::project_lifecycle(context, record, owner),
+        )
+    }
+
+    fn project_lifecycle(
+        context: &ServiceContext<'_>,
+        record: ExecutionRecord,
+        owner: Option<Arc<Owner>>,
+    ) -> anyhow::Result<LifecycleStatus> {
         context.check(&record)?;
         let task = status_record(record);
         let state = if let Some(owner) = &owner {
@@ -450,41 +523,24 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: StatusRequest,
     ) -> anyhow::Result<StatusResponse> {
-        let mut record = Self::resolve_query(context, &request.session)?;
-        let owner = super::super::instance_control::local_owner(&record);
-        let endpoint = record
-            .live_control
-            .as_ref()
-            .filter(|endpoint| endpoint.is_available());
-        if let Some(endpoint) = endpoint
-            && owner.is_none()
-            && endpoint.pid != std::process::id()
-        {
-            match endpoint.exchange_checked(
-                &record.session_id,
-                record
-                    .execution_id
-                    .as_deref()
-                    .context("live Session has no Execution identity")?,
-                crate::host_transport::InstanceCommand::SessionStatus {},
-                context.check_cancelled,
-            ) {
-                Ok(value) => return Ok(serde_json::from_value(value)?),
-                Err(error)
-                    if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                        )
-                    }) => {}
-                Err(error) => return Err(error),
-            }
-        }
+        query_status(
+            context,
+            &request.session,
+            InstanceCommand::SessionStatus {},
+            Self::project_status,
+        )
+    }
+
+    fn project_status(
+        record: ExecutionRecord,
+        owner: Option<Arc<Owner>>,
+        session: Option<crate::Session>,
+    ) -> anyhow::Result<StatusResponse> {
         let live = owner.is_some();
-        let session = if !live {
-            reconcile_offline(context, &mut record)?
-        } else {
+        let session = if live {
             crate::Session::read(&record)?
+        } else {
+            session
         };
         let workspace_checkpoint_count =
             crate::runtime::checkpoint::list_checkpoints(&record)?.len();

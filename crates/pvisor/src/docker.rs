@@ -1504,8 +1504,9 @@ impl Store {
                 if attach {
                     output = Some(self.output(&instance)?);
                 }
-                instance =
-                    session.admit_generation(self, Admission::NewOwner(&owner_lease, deadline))?;
+                instance = session
+                    .admit_generation(self, Admission::NewOwner(&owner_lease, deadline))?
+                    .into_instance()?;
                 let spawn = self.spawn_owner(&instance, owner_lease, None, None);
                 if let Err(error) = spawn {
                     let error = match staging::failed_admission(self, &instance) {
@@ -1846,11 +1847,14 @@ impl Store {
     }
 
     fn disposable_wal_child(&self, instance: &Instance) -> bool {
+        instance.state == "running" && self.has_disposable_wal(instance)
+    }
+
+    fn has_disposable_wal(&self, instance: &Instance) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             let dir = self.directory(&instance.id);
-            instance.state == "running"
-                && instance.compose.is_none()
+            instance.compose.is_none()
                 && live_fork::validate(&instance.config).is_ok()
                 && dir.join("fork.json").is_file()
                 && dir.join("work/branch-wal/window").is_file()
@@ -2485,16 +2489,18 @@ pub fn internal_if_requested(args: &[std::ffi::OsString]) -> anyhow::Result<bool
         )?;
         return Ok(true);
     }
-    let instance = store
-        .observe_instance_by_id(args[3].to_str().context("invalid ID")?)?
-        .context("container Session disappeared")?;
-    ensure!(
-        instance.generation == args[4].to_str().context("invalid generation")?,
-        "stale container generation"
-    );
+    let id = args[3].to_str().context("invalid ID")?;
+    let generation = args[4].to_str().context("invalid generation")?;
     if mode.ends_with("-owner") {
-        owner(&store, instance)?;
+        owner(&store, id, generation)?;
     } else {
+        let instance = store
+            .observe_instance_by_id(id)?
+            .context("container Session disappeared")?;
+        ensure!(
+            instance.generation == generation,
+            "stale container generation"
+        );
         let kernel = GuestKernel::selected()?;
         #[cfg(target_os = "linux")]
         if let Some(lower) = ImageRoot::inherited()? {
@@ -2642,24 +2648,26 @@ fn readiness_interval(fork: bool, elapsed: Duration) -> Duration {
     }
 }
 
-fn owner(store: &Store, mut instance: Instance) -> anyhow::Result<()> {
+fn owner(store: &Store, id: &str, generation: &str) -> anyhow::Result<()> {
     use std::os::fd::FromRawFd;
-    let directory = store.directory(&instance.id);
-    // Private self-exec consumes fd 0, which the admitting parent has already
-    // locked. Closing its copy never releases our inherited open description.
+    ensure!(valid_container_id(id), "invalid container ID");
+    let directory = store.directory(id);
+    // Private self-exec consumes the owner's locked file description on fd 0.
     let lock = unsafe { File::from_raw_fd(libc::STDIN_FILENO) };
     validate_owner_lease(&lock, &directory.join("owner.lock"))?;
-    {
+    let session = {
         let _guard = store.lock()?;
         let current = store
-            .observe_instance_by_id(&instance.id)?
+            .read_session(id)?
             .context("container Session disappeared")?;
         ensure!(
-            current.generation == instance.generation && current.state == "starting",
+            current.active_execution() == generation
+                && current.state() == crate::SessionState::Starting,
             "stale owner admission"
         );
-    }
-    lifecycle::supervise(store, &mut instance, &lock)?;
+        current
+    };
+    lifecycle::supervise(store, session, &lock)?;
     drop(lock);
     // Detached owners have no frontend to reap them; the OS adopts them.
     std::process::exit(0)
@@ -2683,16 +2691,17 @@ fn runner_exit(status: std::process::ExitStatus) -> anyhow::Result<i32> {
 
 fn run_owner_generation(
     store: &Store,
-    instance: &mut Instance,
+    session: &mut ContainerSession,
     owner: &File,
 ) -> anyhow::Result<Duration> {
-    let directory = store.directory(&instance.id);
+    let directory = session.root().to_path_buf();
+    let mut instance = session.clone().into_instance()?;
     let mut stages = Vec::new();
     let mut spawned = false;
     let mut reaped_owner = None;
     let mut running_since = None;
     let result = (|| -> anyhow::Result<i32> {
-        stages = staging::prepare(store, instance)?;
+        stages = staging::prepare(store, &instance)?;
         let mut listeners = Vec::new();
         for port in &mut instance.config.ports {
             let listener = bind_published_port(port)?;
@@ -2701,17 +2710,18 @@ fn run_owner_generation(
         }
         if !instance.config.ports.is_empty() {
             let _guard = store.lock()?;
-            let mut session = store.selected_session(instance)?;
+            let mut current = store.refresh_session(session)?;
             ensure!(
-                session.state() == crate::SessionState::Starting,
+                current.state() == crate::SessionState::Starting,
                 "stale port publication"
             );
-            session
+            current
                 .container_profile_mut()?
                 .config
                 .ports
                 .clone_from(&instance.config.ports);
-            session.write()?;
+            current.write()?;
+            *session = current;
         }
         let stdout = OpenOptions::new()
             .append(true)
@@ -2745,18 +2755,18 @@ fn run_owner_generation(
         };
         let (_network, mut child) = spawn_vm(
             command,
-            instance,
+            &instance,
             #[cfg(target_os = "linux")]
             image.as_mut(),
         )?;
         spawned = true;
-        let endpoint = socket(instance)?;
+        let endpoint = socket(&instance)?;
         // Close and join listeners before committing completion/releasing the
         // owner lease. Stop must not acknowledge while a listener is still live.
         let mut publications = PublishedListeners::start(listeners, &endpoint)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let mut prepared_running = if ram.is_some() {
-            Some(live_fork::RunningRecord::prepare(store, instance)?)
+            Some(live_fork::RunningRecord::prepare(store, session)?)
         } else {
             None
         };
@@ -2777,19 +2787,19 @@ fn run_owner_generation(
             if let Some(health) = &mut health {
                 health::Monitor::check(health)?;
             }
-            if instance.state == "starting"
+            if session.state() == crate::SessionState::Starting
                 && endpoint.exists()
-                && let Ok(Reply::Ready) = store.request(instance, &Request::Ping {})
+                && let Ok(Reply::Ready) = store.request(&instance, &Request::Ping {})
             {
                 crate::util::startup_mark_session("oci.start.ping.ready", &instance.generation);
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 if prepared_running.is_some() {
-                    live_fork::reseed_linux(store, instance)?;
+                    live_fork::reseed_linux(store, &instance)?;
                 }
                 running_since = Some(Instant::now());
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 let published = if let Some(prepared) = prepared_running.take() {
-                    *instance = prepared.publish(store, instance)?;
+                    *session = prepared.publish(store, session)?;
                     true
                 } else {
                     false
@@ -2800,7 +2810,7 @@ fn run_owner_generation(
                     None
                 } else {
                     let guard = store.lock()?;
-                    store.transition(instance, Transition::Ready)?;
+                    store.advance_session(session, Transition::Ready)?;
                     Some(guard)
                 };
                 fs::write(
@@ -2839,13 +2849,22 @@ fn run_owner_generation(
             std::thread::sleep(readiness_interval(restoring, started.elapsed()));
         }
     })();
-    settle_owner_generation(store, instance, &mut stages, result, spawned, reaped_owner)?;
+    settle_owner_generation(
+        store,
+        session,
+        &instance,
+        &mut stages,
+        result,
+        spawned,
+        reaped_owner,
+    )?;
     Ok(running_since.map(|time| time.elapsed()).unwrap_or_default())
 }
 
 fn settle_owner_generation(
     store: &Store,
-    instance: &mut Instance,
+    session: &mut ContainerSession,
+    instance: &Instance,
     stages: &mut [staging::Stage],
     result: anyhow::Result<i32>,
     spawned: bool,
@@ -2891,26 +2910,27 @@ fn settle_owner_generation(
     };
     // A reaped one-shot child cannot restart, change its binding or be removed
     // while its owner holds the inherited lease. Its exit touches only its own files.
-    let _guard = if let Some(owner) = reaped_owner.filter(|_| store.disposable_wal_child(instance))
-    {
+    let catalog_guard = if let Some(owner) = reaped_owner.filter(|_| {
+        session.state() == crate::SessionState::Running && store.has_disposable_wal(instance)
+    }) {
         let dir = store.directory(&instance.id);
         validate_owner_lease(owner, &dir.join("owner.lock"))?;
-        let current = store
-            .read_session::<CachedImage>(&instance.id)?
-            .context("missing fork Session")?;
         ensure!(
-            !instance.generation.is_empty()
-                && current.active_execution() == instance.generation
-                && current.owner_epoch() == instance.owner_epoch
-                && current.state() == crate::SessionState::Running
-                && !lease_active(&dir.join("vm.lock"))?,
-            "fork owner no longer owns the reaped generation"
+            !lease_active(&dir.join("vm.lock"))?,
+            "fork owner has not reaped the VM"
         );
         None
     } else {
         Some(store.lock()?)
     };
-    finish_instance(store, instance, code, error)?;
+    let current = store.refresh_session(session)?;
+    if catalog_guard.is_none() {
+        ensure!(
+            current.state() == crate::SessionState::Running,
+            "fork owner no longer owns the reaped generation"
+        );
+    }
+    *session = finish_session(store, current, code, error)?;
     let _ = fs::remove_file(socket(instance)?);
     if instance.config.branchable {
         let _ = fs::remove_file(socket(instance)?.with_extension("fork"));
@@ -2930,11 +2950,19 @@ fn finish_instance(
     code: i32,
     error: Option<String>,
 ) -> anyhow::Result<()> {
-    let finished = store
-        .selected_session(instance)?
-        .transition(Transition::Exit(code))?;
-    let directory = store.directory(&instance.id);
-    let log_len = |name| match fs::metadata(directory.join(name)) {
+    *instance =
+        finish_session(store, store.selected_session(instance)?, code, error)?.into_instance()?;
+    Ok(())
+}
+
+fn finish_session(
+    store: &Store,
+    session: ContainerSession,
+    code: i32,
+    error: Option<String>,
+) -> anyhow::Result<ContainerSession> {
+    let finished = session.transition(Transition::Exit(code))?;
+    let log_len = |name| match fs::metadata(finished.root().join(name)) {
         Ok(metadata) => Some(metadata.len()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
         Err(_) => None,
@@ -2943,7 +2971,7 @@ fn finish_instance(
         .zip(log_len("stderr.log"))
         .map(|(stdout, stderr)| LogEnd { stdout, stderr });
     let completion = Completion {
-        generation: instance.generation.clone(),
+        generation: finished.active_execution().to_owned(),
         code,
         error,
         log_end,
@@ -2951,14 +2979,15 @@ fn finish_instance(
     // The Session selects the generation. Readers of older generations keep
     // their exact receipt even when a successor is already running.
     crate::util::write_private_json(
-        &store
-            .root
-            .join("results")
-            .join(format!("{}-{}.json", instance.id, instance.generation)),
+        &store.root.join("results").join(format!(
+            "{}-{}.json",
+            finished.session_id(),
+            finished.active_execution()
+        )),
         &completion,
     )?;
-    *instance = finished.publish()?;
-    Ok(())
+    finished.write()?;
+    Ok(finished)
 }
 
 fn validate_owner_lease(file: &File, path: &Path) -> anyhow::Result<()> {
@@ -4056,7 +4085,9 @@ mod tests {
                 fs::remove_dir(source.path()).unwrap();
                 let owner =
                     acquire_lease(&store.directory(&instance.id).join("owner.lock")).unwrap();
-                run_owner_generation(&store, &mut instance, &owner).unwrap();
+                let mut session = store.selected_session(&instance).unwrap();
+                run_owner_generation(&store, &mut session, &owner).unwrap();
+                instance = session.into_instance().unwrap();
                 fs::create_dir(source.path()).unwrap();
             } else {
                 // Same finalization used when the parent cannot self-exec.
@@ -4087,11 +4118,13 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn docker_staged_pre_vm_failure_keeps_unsealed_session_unauthorized() {
-        let (_tmp, store, mut instance, _source) = staged_fixture();
+        let (_tmp, store, instance, _source) = staged_fixture();
         let mut stages = staging::prepare(&store, &instance).unwrap();
+        let mut session = store.selected_session(&instance).unwrap();
         settle_owner_generation(
             &store,
-            &mut instance,
+            &mut session,
+            &instance,
             &mut stages,
             Err(anyhow::anyhow!("bind failed")),
             false,
@@ -4099,7 +4132,8 @@ mod tests {
         )
         .unwrap();
         drop(stages);
-        assert_eq!(instance.state, "exited");
+        assert_eq!(session.state(), crate::SessionState::Terminal);
+        let instance = store.resolve(&instance.id).unwrap();
         assert!(store.staged_mount_stage(&instance.id, None).is_err());
         assert!(staging::lock_previous(&store, &instance).is_ok());
         store.remove(&instance.id, false).unwrap();
@@ -4108,11 +4142,13 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn docker_staged_admission_marker_failure_still_finalizes_instance() {
-        let (_tmp, store, mut instance, _source) = staged_fixture();
+        let (_tmp, store, instance, _source) = staged_fixture();
         fs::create_dir(store.directory(&instance.id).join("failed-admission.json")).unwrap();
+        let mut session = store.selected_session(&instance).unwrap();
         settle_owner_generation(
             &store,
-            &mut instance,
+            &mut session,
+            &instance,
             &mut [],
             Err(anyhow::anyhow!("prepare failed")),
             false,
@@ -4120,14 +4156,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(store.resolve(&instance.id).unwrap().state, "exited");
-        assert_eq!(instance.exit_code, Some(125));
+        assert_eq!(session.profile().exit_code, Some(125));
         assert!(store.remove(&instance.id, false).is_err());
     }
 
     #[test]
     #[cfg(target_os = "linux")]
     fn docker_staged_seal_failure_finalizes_instance_but_retains_unknown_session() {
-        let (_tmp, store, mut instance, _source) = staged_fixture();
+        let (_tmp, store, instance, _source) = staged_fixture();
         let mut stages = staging::prepare(&store, &instance).unwrap();
         let stage = store.staged_mounts(&instance.id).unwrap()[0]
             .stage
@@ -4135,10 +4171,20 @@ mod tests {
             .unwrap();
         // Force completion publication failure without a VMM or target writes.
         fs::create_dir(stage.join("run-bundle.json")).unwrap();
-        settle_owner_generation(&store, &mut instance, &mut stages, Ok(0), true, None).unwrap();
+        let mut session = store.selected_session(&instance).unwrap();
+        settle_owner_generation(
+            &store,
+            &mut session,
+            &instance,
+            &mut stages,
+            Ok(0),
+            true,
+            None,
+        )
+        .unwrap();
         drop(stages);
         assert_eq!(store.resolve(&instance.id).unwrap().state, "exited");
-        assert_eq!(instance.exit_code, Some(125));
+        assert_eq!(session.profile().exit_code, Some(125));
         assert!(!stage.join("completion.json").exists());
         assert!(store.staged_mount_stage(&instance.id, None).is_err());
         assert!(staging::lock_previous(&store, &instance).is_err());
@@ -5767,25 +5813,34 @@ mod tests {
         ] {
             fs::write(dir.join(file), []).unwrap();
         }
-        let settle = |instance: &mut Instance, lease: &File| {
-            settle_owner_generation(&store, instance, &mut [], Ok(137), true, Some(lease))
+        let settle = |instance: &Instance, lease: &File| {
+            let mut session = store.selected_session(instance)?;
+            settle_owner_generation(
+                &store,
+                &mut session,
+                instance,
+                &mut [],
+                Ok(137),
+                true,
+                Some(lease),
+            )
         };
         let vm = acquire_lease(&dir.join("vm.lock")).unwrap();
-        assert!(settle(&mut child, &owner).is_err());
+        assert!(settle(&child, &owner).is_err());
         drop(vm);
         let foreign = tempfile::tempfile().unwrap();
-        assert!(settle(&mut child, &foreign).is_err());
+        assert!(settle(&child, &foreign).is_err());
         let mut stale = child.clone();
         stale.owner_epoch = uuid();
-        assert!(settle(&mut stale, &owner).is_err());
+        assert!(settle(&stale, &owner).is_err());
         stale = child.clone();
         stale.generation = uuid();
-        assert!(settle(&mut stale, &owner).is_err());
+        assert!(settle(&stale, &owner).is_err());
         assert!(!store.has_completed(&child).unwrap());
         let catalog = store.lock().unwrap();
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
-            scope.spawn(move || tx.send(settle(&mut child.clone(), &owner)).unwrap());
+            scope.spawn(move || tx.send(settle(&child, &owner)).unwrap());
             let result = rx.recv_timeout(Duration::from_secs(3));
             drop(catalog);
             result.unwrap().unwrap();

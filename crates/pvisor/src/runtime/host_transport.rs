@@ -4,6 +4,7 @@
 //! [`SESSION_CONTROL_MAX_FRAME_BYTES`] excluding the delimiter. Codec functions do
 //! not validate envelopes or authorize commands: endpoint owners retain version,
 //! target, secret, admission and timeout checks.
+use anyhow::Context;
 use pvisor_core::host_protocol::{
     SESSION_CONTROL_MAX_FRAME_BYTES, SessionControlError, SessionControlErrorCode, SessionTarget,
 };
@@ -316,6 +317,10 @@ pub fn bind_instance_socket(
     with_instance_socket(path, |path| std::os::unix::net::UnixListener::bind(path))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Session control endpoint unavailable")]
+pub(super) struct EndpointUnavailable;
+
 impl LiveControlRecord {
     /// Submit one bounded, explicitly targeted command. No automatic replay after
     /// a write, cancellation or missing response: the operation may have happened.
@@ -355,7 +360,18 @@ impl LiveControlRecord {
             command,
         };
         request.validate()?;
-        let mut stream = self.connect()?;
+        let mut stream = self.connect().map_err(|error| {
+            if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) || error.raw_os_error() == Some(libc::ESRCH)
+            }) {
+                error.context(EndpointUnavailable)
+            } else {
+                error
+            }
+        })?;
         stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
         stream.set_read_timeout(Some(std::time::Duration::from_secs(315)))?;
         let interrupt = stream.try_clone()?;
@@ -421,11 +437,13 @@ impl LiveControlRecord {
             "instance control socket changed; refusing connection"
         );
         anyhow::ensure!(
-            self.pid > 0
-                && self.pid <= i32::MAX as u32
-                && unsafe { libc::kill(self.pid as i32, 0) } == 0,
-            "instance control owner is no longer alive"
+            self.pid > 0 && self.pid <= i32::MAX as u32,
+            "invalid instance control owner PID"
         );
+        if unsafe { libc::kill(self.pid as i32, 0) } < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("instance control owner unavailable");
+        }
         Ok(())
     }
 

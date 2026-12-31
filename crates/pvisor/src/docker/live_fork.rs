@@ -261,13 +261,13 @@ pub(super) fn reseed_linux(store: &Store, instance: &Instance) -> anyhow::Result
 }
 
 pub(super) struct RunningRecord(
-    std::thread::JoinHandle<anyhow::Result<(tempfile::NamedTempFile, Instance)>>,
+    std::thread::JoinHandle<anyhow::Result<(tempfile::NamedTempFile, ContainerSession)>>,
 );
 
 impl RunningRecord {
-    pub(super) fn prepare(store: &Store, instance: &Instance) -> anyhow::Result<Self> {
+    pub(super) fn prepare(store: &Store, selected: &ContainerSession) -> anyhow::Result<Self> {
         let session = store
-            .selected_session(instance)?
+            .refresh_session(selected)?
             .transition(Transition::Ready)?;
         let mut temp = tempfile::NamedTempFile::new_in(session.root())?;
         let worker = std::thread::Builder::new()
@@ -275,22 +275,26 @@ impl RunningRecord {
             .spawn(move || {
                 temp.write_all(&session.record_bytes()?)?;
                 temp.as_file().sync_all()?;
-                Ok((temp, session.into_instance()?))
+                Ok((temp, session))
             })?;
         Ok(Self(worker))
     }
-    pub(super) fn publish(self, store: &Store, selected: &Instance) -> anyhow::Result<Instance> {
+    pub(super) fn publish(
+        self,
+        store: &Store,
+        selected: &ContainerSession,
+    ) -> anyhow::Result<ContainerSession> {
         let (temp, running) = self
             .0
             .join()
             .map_err(|_| anyhow::anyhow!("Session record preparation panicked"))??;
         let guard = store.lock()?;
-        let current = store.selected_session(selected)?;
+        let current = store.refresh_session(selected)?;
         ensure!(
             current.state() == crate::SessionState::Starting
-                && current.session_id() == running.id
-                && current.active_execution() == running.generation
-                && current.owner_epoch() == running.owner_epoch,
+                && current.session_id() == running.session_id()
+                && current.active_execution() == running.active_execution()
+                && current.owner_epoch() == running.owner_epoch(),
             "stale fork readiness"
         );
         temp.persist(
@@ -1148,7 +1152,7 @@ mod tests {
         let (_tmp, store, _) = super::super::tests::fixture();
         let mut instance = store.create(super::super::tests::request())?;
         store.transition(&mut instance, Transition::Start)?;
-        let first = instance.clone();
+        let first = store.selected_session(&instance)?;
         let prepared = RunningRecord::prepare(&store, &first)?;
         finish_instance(&store, &mut instance, 125, None)?;
         store.transition(&mut instance, Transition::Start)?;

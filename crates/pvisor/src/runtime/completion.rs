@@ -789,6 +789,84 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    fn owner_disappearing_after_status_probe_uses_offline_evidence(
+        #[values(false, true)] committed: bool,
+        #[values(false, true)] lifecycle: bool,
+    ) {
+        use crate::host_transport::{self, LiveControlRecord};
+        use crate::session_service::{
+            ServiceContext, SessionSelection, SessionService, StatusRequest,
+        };
+        use std::fs;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let stage = tempfile::tempdir().unwrap();
+        let (mut record, result) = fixture(stage.path());
+        let directory = host_transport::allocate_host_directory("status-exit-").unwrap();
+        let path = directory.path().join("control.sock");
+        let listener = host_transport::bind_instance_socket(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let endpoint = LiveControlRecord {
+            path: path.clone(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            pid: unsafe { libc::getppid() } as u32,
+            protocol: host_transport::INSTANCE_CONTROL_PROTOCOL.into(),
+            binary: std::env::current_exe().unwrap(),
+            binary_digest: "test".into(),
+        };
+        assert!(endpoint.is_available());
+        record.live_control = Some(endpoint);
+        record.write().unwrap();
+        if committed {
+            Completion::commit(&record, &result).unwrap();
+        }
+        let lease = crate::runtime::StageLease::acquire(stage.path()).unwrap();
+        let owner = Mutex::new(Some((listener, lease)));
+        let checks = AtomicUsize::new(0);
+        let check = || {
+            // exchange_checked invokes this after the availability probe.
+            if checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                drop(owner.lock().unwrap().take().unwrap());
+                fs::remove_file(&path)?;
+            }
+            Ok(())
+        };
+        let context = ServiceContext {
+            check_cancelled: Some(&check),
+            ..Default::default()
+        };
+        let request = StatusRequest {
+            session: SessionSelection {
+                selector: Some(stage.path().into()),
+                storage: stage.path().into(),
+            },
+        };
+        let (state, live) = if lifecycle {
+            let response = SessionService::lifecycle_status(&context, request).unwrap();
+            (response.state, response.live)
+        } else {
+            let response = SessionService::status(&context, request).unwrap();
+            (response.state, response.live)
+        };
+        assert!(owner.lock().unwrap().is_none());
+        assert!(!live);
+        assert_eq!(
+            state,
+            if committed {
+                crate::StatusState::Completed
+            } else {
+                crate::StatusState::Unknown
+            }
+        );
+    }
+
     #[test]
     fn status_reconciles_session_state_from_the_receipt_or_marks_it_unknown() {
         use super::super::session_execution::SESSION_SCHEMA_VERSION;
