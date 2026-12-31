@@ -266,9 +266,10 @@ impl Monitor {
                     };
                     update(&mut status, &config, check_started, code, output);
                     let _guard = store.lock()?;
-                    let current = store.resolve(&instance.id)?;
+                    let current = store.selected_session(&instance)?;
                     ensure!(
-                        current.generation == instance.generation && current.state == "running",
+                        current.state() == crate::SessionState::Running
+                            && store.active(&instance)?,
                         "health owner lost its container generation"
                     );
                     crate::util::write_private_json(

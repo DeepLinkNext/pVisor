@@ -173,17 +173,48 @@ impl Store {
         &self,
         selected: &Instance<B>,
     ) -> anyhow::Result<ContainerSession<B>> {
+        self.read_selected_session(&selected.id, &selected.generation, &selected.owner_epoch)
+    }
+
+    pub(super) fn refresh_session(
+        &self,
+        selected: &ContainerSession,
+    ) -> anyhow::Result<ContainerSession> {
+        self.read_selected_session(
+            selected.session_id(),
+            selected.active_execution(),
+            selected.owner_epoch(),
+        )
+    }
+
+    fn read_selected_session<B: serde::de::DeserializeOwned>(
+        &self,
+        id: &str,
+        generation: &str,
+        owner_epoch: &str,
+    ) -> anyhow::Result<ContainerSession<B>> {
         let session = self
-            .read_session(&selected.id)?
+            .read_session(id)?
             .context("container Session disappeared")?;
         ensure!(
-            session.active_execution() == selected.generation
-                && session.owner_epoch() == selected.owner_epoch,
+            session.active_execution() == generation && session.owner_epoch() == owner_epoch,
             "stale container generation or owner epoch"
         );
         Ok(session)
     }
 
+    pub(super) fn advance_session(
+        &self,
+        selected: &mut ContainerSession,
+        change: Transition,
+    ) -> anyhow::Result<()> {
+        let next = self.refresh_session(selected)?.transition(change)?;
+        next.write()?;
+        *selected = next;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn transition(
         &self,
         selected: &mut Instance,
@@ -262,7 +293,7 @@ impl ContainerSession {
         mut self,
         store: &Store,
         admission: Admission<'_>,
-    ) -> anyhow::Result<Instance> {
+    ) -> anyhow::Result<Self> {
         let root = store.directory(self.session_id());
         ensure!(self.root() == root, "foreign container store");
         let (change, deadline) = match admission {
@@ -285,7 +316,9 @@ impl ContainerSession {
             }
         }
         deadline.check()?;
-        self.transition(change)?.publish()
+        let admitted = self.transition(change)?;
+        admitted.write()?;
+        Ok(admitted)
     }
 }
 
@@ -307,50 +340,65 @@ mod tests {
         let mut first = store
             .selected_session(&created)?
             .admit_generation(&store, Admission::NewOwner(&lease, Default::default()))?;
-        assert_eq!(first.owner_epoch, first.generation);
-        let generation = first.generation.clone();
+        assert_eq!(first.owner_epoch(), first.active_execution());
+        let generation = first.active_execution().to_owned();
         if ready {
-            store.transition(&mut first, Transition::Ready)?;
+            store.advance_session(&mut first, Transition::Ready)?;
         }
-        finish_instance(&store, &mut first, 7, None)?;
+        first = finish_session(&store, store.refresh_session(&first)?, 7, None)?;
         let results = store.root.join("results");
-        assert!(!results.join(format!("{}.json", first.id)).exists());
-        store.transition(&mut first, Transition::Backoff)?;
-        assert_eq!(first.generation, generation);
-        assert_eq!(first.owner_epoch, generation);
-        assert_eq!(first.exit_code, Some(7));
+        assert!(
+            !results
+                .join(format!("{}.json", first.session_id()))
+                .exists()
+        );
+        store.advance_session(&mut first, Transition::Backoff)?;
+        assert_eq!(first.active_execution(), generation);
+        assert_eq!(first.owner_epoch(), generation);
+        assert_eq!(first.profile().exit_code, Some(7));
         let mut next = store
-            .selected_session(&first)?
+            .refresh_session(&first)?
             .admit_generation(&store, Admission::AutomaticRetry)?;
-        assert_eq!(first.id, next.id);
-        assert_ne!(first.generation, next.generation);
-        assert_eq!(first.owner_epoch, next.owner_epoch);
-        assert_eq!(next.restart_count, 1);
-        assert_eq!(next.exit_code, None);
-        let saved = store.selected_session(&next)?;
-        assert_eq!(saved.active_execution(), next.generation);
-        assert_eq!(saved.owner_epoch(), first.owner_epoch);
+        assert_eq!(first.session_id(), next.session_id());
+        assert_ne!(first.active_execution(), next.active_execution());
+        assert_eq!(first.owner_epoch(), next.owner_epoch());
+        assert_eq!(next.profile().restart_count, 1);
+        assert_eq!(next.profile().exit_code, None);
+        assert!(store.refresh_session(&first).is_err());
+        let saved = store.refresh_session(&next)?;
+        assert_eq!(saved.active_execution(), next.active_execution());
+        assert_eq!(saved.owner_epoch(), first.owner_epoch());
         assert_eq!(saved.profile().restart_count, 1);
-        assert_eq!(store.completion(&first)?.unwrap().code, 7);
+        assert_eq!(
+            store
+                .completion_for(first.session_id(), first.active_execution())?
+                .unwrap()
+                .code,
+            7
+        );
         crate::util::write_private_json(
-            &results.join(format!("{}.json", next.id)),
-            &serde_json::json!({"generation":next.generation,"code":0}),
+            &results.join(format!("{}.json", next.session_id())),
+            &serde_json::json!({"generation":next.active_execution(),"code":0}),
         )?;
-        assert!(store.completion(&next)?.is_none());
-        finish_instance(&store, &mut next, 3, None)?;
-        store.transition(&mut next, Transition::Backoff)?;
-        store.transition(&mut next, Transition::CancelRetry)?;
-        assert_eq!(next.state, "exited");
-        assert_eq!(next.exit_code, Some(3));
+        assert!(
+            store
+                .completion_for(next.session_id(), next.active_execution())?
+                .is_none()
+        );
+        next = finish_session(&store, store.refresh_session(&next)?, 3, None)?;
+        store.advance_session(&mut next, Transition::Backoff)?;
+        store.advance_session(&mut next, Transition::CancelRetry)?;
+        assert_eq!(next.state(), SessionState::Terminal);
+        assert_eq!(next.profile().exit_code, Some(3));
         drop(lease);
-        let lease = acquire_lease(&store.directory(&next.id).join("owner.lock"))?;
+        let lease = acquire_lease(&store.directory(next.session_id()).join("owner.lock"))?;
         let last = store
-            .selected_session(&next)?
+            .refresh_session(&next)?
             .admit_generation(&store, Admission::NewOwner(&lease, Default::default()))?;
-        assert_eq!(last.owner_epoch, last.generation);
-        assert_ne!(last.owner_epoch, next.owner_epoch);
-        assert_eq!(last.restart_count, 0);
-        assert_eq!(last.id, created.id);
+        assert_eq!(last.owner_epoch(), last.active_execution());
+        assert_ne!(last.owner_epoch(), next.owner_epoch());
+        assert_eq!(last.profile().restart_count, 0);
+        assert_eq!(last.session_id(), created.id);
         Ok(())
     }
 
@@ -409,7 +457,7 @@ mod tests {
         let replacement = store
             .selected_session(&observed)?
             .admit_generation(&store, Admission::NewOwner(&lease, Default::default()))?;
-        assert_ne!(replacement.owner_epoch, current.owner_epoch);
+        assert_ne!(replacement.owner_epoch(), current.owner_epoch);
         assert!(store.completion(&current)?.is_none());
         Ok(())
     }

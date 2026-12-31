@@ -24,6 +24,7 @@ pub(crate) fn container_argument<'a>(name: &'a str, id: &'a str) -> &'a str {
 pub(crate) enum MountHint<'a> {
     Review(&'a super::review::ReviewArgs),
     Select,
+    Status,
     Unsupported(&'static str),
 }
 
@@ -34,9 +35,16 @@ pub(crate) struct Source {
 }
 
 impl Source {
-    fn selector(selector: Option<PathBuf>, storage: &Path) -> anyhow::Result<Self> {
+    fn selector(selector: Option<PathBuf>, storage: &Path, status: bool) -> anyhow::Result<Self> {
         Ok(Self {
-            record: pvisor::resolve_session(selector.as_deref(), storage)?,
+            record: if status {
+                pvisor::session_service::SessionService::resolve_status_target(
+                    selector.as_deref(),
+                    storage,
+                )?
+            } else {
+                pvisor::resolve_session(selector.as_deref(), storage)?
+            },
             apply_selector: selector,
             container: None,
         })
@@ -62,12 +70,13 @@ pub(crate) fn resolve(
     mount: Option<&Path>,
     hint: MountHint<'_>,
 ) -> anyhow::Result<Source> {
+    let status = matches!(hint, MountHint::Status);
     let Some(selector) = selector else {
         ensure!(mount.is_none(), "--mount requires a container name/id");
-        return Source::selector(None, storage);
+        return Source::selector(None, storage, status);
     };
     if mount.is_none()
-        && let Some(source) = session_source(selector, storage)?
+        && let Some(source) = find_session_source(selector, storage, status)?
     {
         return Ok(source);
     }
@@ -96,9 +105,15 @@ pub(crate) fn resolve(
             MountHint::Select => format!(
                 "choose the intended guest target and add or replace --mount in the original command (example: {option}); keep the same selection and approval flags"
             ),
-            MountHint::Unsupported(command) => format!(
+            MountHint::Status | MountHint::Unsupported(_) => {
+                let command = match hint {
+                    MountHint::Unsupported(command) => command,
+                    _ => "status",
+                };
+                format!(
                 "{command} does not support --mount. To inspect changes only: pvisor review {} {option} --diff", info.id
-            ),
+                )
+            }
         };
         anyhow::anyhow!("{error}; {suggestion}")
     })?;
@@ -120,6 +135,14 @@ pub(crate) fn resolve(
 /// Only a confirmed miss permits container selection. Preserve path components
 /// for apply's separate checks on internal stage paths and symlink aliases.
 pub(crate) fn session_source(selector: &Path, storage: &Path) -> anyhow::Result<Option<Source>> {
+    find_session_source(selector, storage, false)
+}
+
+fn find_session_source(
+    selector: &Path,
+    storage: &Path,
+    status: bool,
+) -> anyhow::Result<Option<Source>> {
     if selector == Path::new("last") {
         if let Some(container) = Store::find_existing_container("last")? {
             anyhow::bail!(
@@ -127,10 +150,10 @@ pub(crate) fn session_source(selector: &Path, storage: &Path) -> anyhow::Result<
                 container.id()
             );
         }
-        return Source::selector(Some(selector.to_owned()), storage).map(Some);
+        return Source::selector(Some(selector.to_owned()), storage, status).map(Some);
     }
     if selector.file_name() != Some(selector.as_os_str()) {
-        return Source::selector(Some(selector.to_owned()), storage).map(Some);
+        return Source::selector(Some(selector.to_owned()), storage, status).map(Some);
     }
     if present(selector)? {
         if let Some(name) = selector.to_str()
@@ -146,9 +169,14 @@ pub(crate) fn session_source(selector: &Path, storage: &Path) -> anyhow::Result<
                 container.id()
             );
         }
-        return Source::selector(Some(Path::new(".").join(selector)), storage).map(Some);
+        return Source::selector(Some(Path::new(".").join(selector)), storage, status).map(Some);
     }
-    let Some(record) = pvisor::lookup_session_id(selector, storage)? else {
+    let lookup = if status {
+        pvisor::session_service::SessionService::lookup_status_target
+    } else {
+        pvisor::lookup_session_id
+    };
+    let Some(record) = lookup(selector, storage)? else {
         return Ok(None);
     };
     let stage = record.stage_dir();

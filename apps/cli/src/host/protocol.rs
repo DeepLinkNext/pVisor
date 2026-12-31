@@ -177,6 +177,7 @@ impl SessionCommand {
         let record = match &*self {
             Self::Review(a) => stage(a.mount.as_deref(), MountHint::Review(a))?,
             Self::Drop(a) => stage(a.mount.as_deref(), MountHint::Select)?,
+            Self::Status(args) if !args.review && !args.diff => stage(None, MountHint::Status)?,
             Self::Status(_) => stage(None, MountHint::Unsupported("status"))?,
             Self::Inspect(_) => stage(None, MountHint::Unsupported("inspect --files"))?,
             Self::Checkpoint(_) | Self::Fork(_) | Self::Suspend(_) | Self::Resume(_) => {

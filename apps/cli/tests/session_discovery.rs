@@ -132,31 +132,22 @@ fn finish(mut command: Command) -> Output {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
-fn stopped_queries_validate_at_selection_and_under_the_execution_lease() {
+fn stopped_status_verifies_the_bundle_once_after_selection() {
     let f = Fixture::new();
     let stage = f.runs.join("query-stage");
-    let launch = f.run(&[
-        "spawn",
-        "--filesystem",
-        "host",
-        "--overlaynet",
-        "off",
-        "--no-agent-defaults",
-        "--stage",
-        stage.to_str().unwrap(),
-        "--stdio",
-        "capture",
-        "--",
-        "/bin/true",
-    ]);
-    assert!(launch.status.success(), "{launch:?}");
-    let record = pvisor::ExecutionRecord::read(&stage).unwrap();
-    for (command, selector, extra) in [
-        ("status", stage.as_path(), &["--lifecycle"][..]),
-        ("status", stage.as_path(), &[]),
-        ("review", stage.as_path(), &[]),
-        ("status", Path::new(&record.session_id), &["--lifecycle"]),
+    std::fs::create_dir_all(&stage).unwrap();
+    let stage = stage.canonicalize().unwrap();
+    let mut record = execution_fixture::record(&stage, "query-session", "query-execution", None);
+    record.workspace = Some(f.workspace.canonicalize().unwrap());
+    execution_fixture::publish(&record, None);
+    record.register_discovery(&f.runs).unwrap();
+
+    for (command, selector, extra, expected) in [
+        ("status", stage.as_path(), &["--lifecycle"][..], 1),
+        ("status", stage.as_path(), &[], 1),
+        ("review", stage.as_path(), &[], 2),
+        ("status", Path::new(&record.session_id), &["--lifecycle"], 1),
+        ("status", Path::new("last"), &["--lifecycle"], 1),
     ] {
         let mut query = f.command(&f.workspace);
         query
@@ -175,7 +166,23 @@ fn stopped_queries_validate_at_selection_and_under_the_execution_lease() {
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .filter(|span| span["stage"] == "completion.validate_bundle")
             .count();
-        assert_eq!(validations, 2, "{command} {extra:?}: {stderr}");
+        assert_eq!(validations, expected, "{command} {extra:?}: {stderr}");
+    }
+
+    let bundle = pvisor::ExecutionBundle::path(&stage);
+    let mut bytes = std::fs::read(&bundle).unwrap();
+    bytes.push(b' ');
+    std::fs::write(bundle, bytes).unwrap();
+    for extra in [&[][..], &["--lifecycle"][..]] {
+        let mut query = f.command(&f.workspace);
+        query
+            .args(["status", &record.session_id, "--json"])
+            .args(extra);
+        let output = finish(query);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("completion Bundle digest mismatch")
+        );
     }
 }
 

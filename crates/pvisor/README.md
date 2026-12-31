@@ -48,7 +48,9 @@ The caller either owns the Execution handle or delegates terminal publication to
 `RunningSession`. OverlayFS, OverlayNet and Gateway belong to the Execution.
 
 The Docker and Compose adapters use `Session<ContainerProfile<B>>` for persistent
-container state. Native adapters share `pvisor_core::SessionLifecycle` and own
+container state. The Docker owner uses that typed state for readiness, completion
+and automatic retries. VM launch and catalog callers receive an Instance view.
+Native adapters share `pvisor_core::SessionLifecycle` and own
 their backend resources.
 
 For Linux safe Host Sessions, live workspace mounts that would sit under a
@@ -130,8 +132,10 @@ boundary aborts setup rather than falling back to chroot.
 checkpoints or apply ledgers. A signal-only Guest port does not imply exec.
 It omits inventory counts rather than inventing zero. Offline completion still
 reads and validates the recorded Bundle; this is not an O(1) history index.
-Full and lifecycle-only queries share the same live identity check and offline
-receipt reconciliation. Neither treats a terminal notification as a receipt.
+Full and lifecycle-only queries share owner routing and offline receipt
+reconciliation. Native status selection pins the Session, Execution and workspace
+generation from routing metadata. If the listener disappears before connection,
+the query checks the current generation and its completion under the existing leases.
 `pvisor-core` defines Operations, Events and cross-component contracts. This crate
 owns Session lifecycle, scheduling, policy adaptation and execution. The
 `pvisor-cli` application owns Session lifecycle commands, the per-Session owner

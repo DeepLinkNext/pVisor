@@ -125,9 +125,9 @@ fn retry(policy: RestartPolicy, code: i32, attempts: u32) -> bool {
     }
 }
 
-fn stopped(store: &Store, instance: &Instance) -> anyhow::Result<bool> {
-    match File::open(store.directory(&instance.id).join("stop-request.json")) {
-        Ok(file) => Ok(serde_json::from_reader::<_, String>(file)? == instance.generation),
+fn stopped(session: &ContainerSession) -> anyhow::Result<bool> {
+    match File::open(session.root().join("stop-request.json")) {
+        Ok(file) => Ok(serde_json::from_reader::<_, String>(file)? == session.active_execution()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
@@ -135,17 +135,17 @@ fn stopped(store: &Store, instance: &Instance) -> anyhow::Result<bool> {
 
 pub(super) fn supervise(
     store: &Store,
-    instance: &mut Instance,
+    mut session: ContainerSession,
     owner: &File,
 ) -> anyhow::Result<()> {
     let mut attempts = 0u32;
     loop {
-        let runtime = run_owner_generation(store, instance, owner)?;
-        if instance.config.restart == RestartPolicy::No {
+        let runtime = run_owner_generation(store, &mut session, owner)?;
+        if session.profile().config.restart == RestartPolicy::No {
             return Ok(());
         }
         let result = store
-            .completion(instance)?
+            .completion_for(session.session_id(), session.active_execution())?
             .context("missing owner generation completion")?;
         if runtime >= Duration::from_secs(10) {
             attempts = 0;
@@ -153,29 +153,29 @@ pub(super) fn supervise(
         {
             let _guard = store.lock()?;
             if result.error.is_some()
-                || stopped(store, instance)?
-                || !retry(instance.config.restart, result.code, attempts)
+                || stopped(&session)?
+                || !retry(session.profile().config.restart, result.code, attempts)
             {
                 return Ok(());
             }
-            store.transition(instance, Transition::Backoff)?;
+            store.advance_session(&mut session, Transition::Backoff)?;
         }
         // Keep the same owner lease throughout backoff and all successors.
         let delay = Duration::from_millis((100u64 << attempts.min(10)).min(60_000));
         let deadline = Instant::now() + delay;
         while Instant::now() < deadline {
-            if stopped(store, instance)? {
+            if stopped(&session)? {
                 let _guard = store.lock()?;
-                return store.transition(instance, Transition::CancelRetry);
+                return store.advance_session(&mut session, Transition::CancelRetry);
             }
             std::thread::sleep(Duration::from_millis(20));
         }
         let _guard = store.lock()?;
-        if stopped(store, instance)? {
-            return store.transition(instance, Transition::CancelRetry);
+        if stopped(&session)? {
+            return store.advance_session(&mut session, Transition::CancelRetry);
         }
-        *instance = store
-            .selected_session(instance)?
+        session = store
+            .refresh_session(&session)?
             .admit_generation(store, Admission::AutomaticRetry)?;
         attempts = attempts.saturating_add(1);
     }
