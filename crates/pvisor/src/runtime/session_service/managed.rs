@@ -213,6 +213,9 @@ impl Session<TaskLaunch<'_, SessionConfig>> {
     }
 
     /// Start a durable task and publish discovery before returning its handle.
+    /// `home` must be a trusted Run home, not a project or arbitrary directory.
+    /// Its first registration indexes legacy child stores before switching
+    /// exact ID queries to direct lookup. A failed upgrade is retryable.
     /// `register` can publish an already reserved application name. A failed
     /// registration cancels and drains the accepted Execution; it does not
     /// undo workload effects or erase the recovery record.
@@ -231,7 +234,7 @@ impl Session<TaskLaunch<'_, SessionConfig>> {
         let publish = || {
             let prepared = handle.record.as_ref().context("missing discovery record")?;
             let record = selected_execution(handle, prepared)?;
-            record.register_discovery(home)?;
+            record.register_in_home(home)?;
             register(&record)
         };
         if let Err(error) = publish() {

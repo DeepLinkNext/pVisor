@@ -429,6 +429,7 @@ impl ExecutionRecord {
     /// The complete mode-0600 index is synced before atomic no-replace publication.
     /// Concurrent registration of the same Run ID and canonical stage is idempotent;
     /// an existing different, malformed or nonregular entry is never replaced.
+    /// A different owner at the root or its ID-named child also blocks registration.
     /// State updates at the same stage require no index update. The referenced Run
     /// record remains authoritative; registration grants no mutation authority.
     ///
@@ -436,55 +437,28 @@ impl ExecutionRecord {
     /// final directory sync fails). They do not roll back or stop an Execution.
     /// The caller owns cancellation/draining after an accepted launch.
     pub fn register_discovery(&self, root: &Path) -> anyhow::Result<()> {
-        use std::io::{Read, Write};
-        use std::os::unix::fs::OpenOptionsExt;
-
         self.validate_schema()?;
-        let stage = self.stage_dir().canonicalize()?;
-        let current = Self::read(&stage)?;
-        anyhow::ensure!(
-            current.session_id == self.session_id,
-            "Run discovery owner mismatch"
-        );
-        let index = SessionIndex {
-            session_id: self.session_id.clone(),
-            stage_dir: stage,
-        };
-        let path = session_index_path(root, &self.session_id);
-        let directory = path.parent().expect("Run index has a parent");
-        Persistence::create_dir_all_durable(directory)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        temporary.write_all(&serde_json::to_vec_pretty(&index)?)?;
-        temporary.as_file().sync_all()?;
-        match temporary.persist_noclobber(&path) {
-            Ok(_) => {}
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                let mut file = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-                    .open(&path)?;
-                let metadata = file.metadata()?;
-                anyhow::ensure!(
-                    metadata.is_file(),
-                    "Run discovery index is not a regular file"
-                );
-                let mut bytes = Vec::new();
-                Read::by_ref(&mut file)
-                    .take(65537)
-                    .read_to_end(&mut bytes)?;
-                anyhow::ensure!(bytes.len() <= 65536, "Run discovery index is oversized");
-                let existing: SessionIndex = serde_json::from_slice(&bytes)?;
-                anyhow::ensure!(
-                    existing.session_id == index.session_id
-                        && existing.stage_dir.canonicalize()? == index.stage_dir,
-                    "Run discovery index conflicts with {}",
-                    path.display()
-                );
-                file.sync_all()?;
-            }
-            Err(error) => return Err(error.error.into()),
+        SessionIndex::register(root, &self.session_id, &self.stage_dir())
+    }
+
+    pub(super) fn register_in_home(&self, home: &Path) -> anyhow::Result<()> {
+        prepare_run_home(home)?;
+        // Only initialize the fallback home when it actually contains this Run.
+        if let Some(parent) = self.storage.parent()
+            && parent != home
+            && parent == std::env::temp_dir().join("pvisor-runs")
+        {
+            let meta = fs::symlink_metadata(parent)?;
+            anyhow::ensure!(
+                meta.is_dir()
+                    && meta.uid() == unsafe { libc::geteuid() }
+                    && meta.mode() & 0o022 == 0,
+                "unsafe temporary Run home: {}",
+                parent.display()
+            );
+            prepare_run_home(parent)?;
         }
-        Persistence::sync_directory(directory)
+        self.register_discovery(home)
     }
 
     pub fn read(stage: &Path) -> anyhow::Result<Self> {
@@ -579,6 +553,81 @@ struct SessionIndex {
     #[serde(rename = "run_id")]
     session_id: String,
     stage_dir: PathBuf,
+}
+
+impl SessionIndex {
+    fn register(root: &Path, id: &str, stage: &Path) -> anyhow::Result<()> {
+        exact_id(Path::new(id))?;
+        let stage = stage.canonicalize()?;
+        let current = ExecutionRecord::read(&stage)?;
+        anyhow::ensure!(current.session_id == id, "Run discovery owner mismatch");
+        let direct = root.join(id);
+        for path in [root, &direct] {
+            if path != stage && stage_identity(path)?.as_deref() == Some(id) {
+                anyhow::ensure!(
+                    ExecutionRecord::read(path)?.stage_dir().canonicalize()?
+                        == current.stage_dir().canonicalize()?,
+                    "Run discovery owner conflicts with {}",
+                    path.display()
+                );
+            }
+        }
+        if let Some(local) = indexed_stage(&direct, id)? {
+            anyhow::ensure!(
+                local.canonicalize()? == stage,
+                "Run discovery index conflicts with {}",
+                direct.display()
+            );
+        }
+        Self {
+            session_id: id.to_owned(),
+            stage_dir: stage,
+        }
+        .publish(root)
+    }
+
+    fn read(path: &Path) -> anyhow::Result<(Self, File)> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        anyhow::ensure!(
+            file.metadata()?.is_file(),
+            "Run discovery index is not a regular file"
+        );
+        let mut bytes = Vec::new();
+        (&file).take(65537).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= 65536, "Run discovery index is oversized");
+        Ok((serde_json::from_slice(&bytes)?, file))
+    }
+
+    fn publish(&self, root: &Path) -> anyhow::Result<()> {
+        use std::io::Write;
+        let path = session_index_path(root, &self.session_id);
+        let directory = path.parent().expect("Run index has a parent");
+        Persistence::create_dir_all_durable(directory)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        temporary.write_all(&serde_json::to_vec_pretty(self)?)?;
+        temporary.as_file().sync_all()?;
+        match temporary.persist_noclobber(&path) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let (existing, file) = Self::read(&path)?;
+                anyhow::ensure!(
+                    existing.session_id == self.session_id
+                        && existing.stage_dir.canonicalize()? == self.stage_dir,
+                    "Run discovery index conflicts with {}",
+                    path.display()
+                );
+                file.sync_all()?;
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+        Persistence::sync_directory(directory)
+    }
 }
 
 /// Exclusive process-lifetime lease. Its file is intentionally retained.
@@ -816,8 +865,9 @@ impl std::error::Error for SessionLookupError {
 
 /// Strictly discover an exact Session ID, without interpreting paths or `last`.
 ///
-/// Searches the selected storage and both default roots (including storage
-/// indexes beneath those roots). `Ok(None)` alone establishes absence and
+/// Searches the selected storage and both default roots. Indexed homes use
+/// the ID-named child and exact index paths; unconverted homes retain strict
+/// legacy discovery. `Ok(None)` alone establishes absence and
 /// permits a caller to try another namespace. All candidate identities must be
 /// readable; index and record owners must agree. Multiple canonical stages for
 /// one ID are errors, even if selected storage contains a matching index.
@@ -866,7 +916,7 @@ fn indexed_stage(storage: &Path, id: &str) -> anyhow::Result<Option<PathBuf>> {
     if !discovery_present(&path)? {
         return Ok(None);
     }
-    let index: SessionIndex = serde_json::from_slice(&fs::read(&path)?)
+    let (index, _) = SessionIndex::read(&path)
         .with_context(|| format!("read Session index {}", path.display()))?;
     anyhow::ensure!(index.session_id == id, "Session index owner mismatch");
     Ok(Some(index.stage_dir))
@@ -874,49 +924,129 @@ fn indexed_stage(storage: &Path, id: &str) -> anyhow::Result<Option<PathBuf>> {
 
 pub(super) type ReadExecution = fn(&Path) -> anyhow::Result<ExecutionRecord>;
 
+fn exact_id(id: &Path) -> anyhow::Result<&str> {
+    let id = id.to_str().context("Session ID must be UTF-8")?;
+    anyhow::ensure!(
+        !id.is_empty() && Path::new(id).file_name().and_then(|name| name.to_str()) == Some(id),
+        "expected an exact Session ID"
+    );
+    Ok(id)
+}
+
+fn stage_identity(stage: &Path) -> anyhow::Result<Option<String>> {
+    #[derive(Deserialize)]
+    struct Identity {
+        run_id: String,
+    }
+    let path = stage.join(EXECUTION_RECORD_FILENAME);
+    if !discovery_present(&path)? {
+        return Ok(None);
+    }
+    let identity: Identity = serde_json::from_slice(&super::completion::read_file(&path)?)
+        .with_context(|| format!("read Session identity {}", stage.display()))?;
+    anyhow::ensure!(!identity.run_id.trim().is_empty(), "empty Session identity");
+    Ok(Some(identity.run_id))
+}
+
+const RUN_LAYOUT: &str = ".pvisor/run-layout";
+const INDEXED: &[u8] = b"pvisor-run-index/v1\n";
+
+fn indexed_home(root: &Path) -> anyhow::Result<bool> {
+    let path = root.join(RUN_LAYOUT);
+    if !discovery_present(&path)? {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        super::completion::read_file(&path)? == INDEXED,
+        "unsupported Run home layout: {}",
+        root.display()
+    );
+    Ok(true)
+}
+
+fn legacy_stores(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut stores = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            stores.push(entry.path());
+        }
+    }
+    Ok(stores)
+}
+
+// Only managed registration upgrades a home. Publish the marker last: a
+// partial promotion is safe to retry and cannot hide a legacy collision.
+fn prepare_run_home(root: &Path) -> anyhow::Result<()> {
+    if indexed_home(root)? {
+        return Ok(());
+    }
+    let directory = root.join(".pvisor");
+    Persistence::create_dir_all_durable(&directory)?;
+    let lock = File::open(&directory)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    if indexed_home(root)? {
+        return Ok(());
+    }
+    for store in legacy_stores(root)? {
+        let promote = |id: &str, stage: &Path| -> anyhow::Result<()> {
+            if store.file_name() == Some(id.as_ref()) {
+                // Both the record and its local index are directly addressable.
+                return Ok(());
+            }
+            SessionIndex::register(root, id, stage)
+        };
+        let owner = stage_identity(&store)?;
+        if let Some(id) = &owner {
+            promote(id, &store)?;
+        }
+        let dir = store.join(".pvisor/runs");
+        if !discovery_present(&dir)? {
+            continue;
+        }
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let (index, _) = SessionIndex::read(&path)?;
+            anyhow::ensure!(
+                session_index_path(&store, &index.session_id) == path,
+                "Session index owner mismatch"
+            );
+            if owner.as_ref() != Some(&index.session_id) || index.stage_dir != store {
+                promote(&index.session_id, &index.stage_dir)?;
+            }
+        }
+    }
+    Persistence::atomic_write(&root.join(RUN_LAYOUT), INDEXED, 0o600)
+}
+
 fn lookup_run_id_in(
     read: ReadExecution,
     id: &Path,
     storage: &Path,
     roots: &[PathBuf],
 ) -> anyhow::Result<Option<ExecutionRecord>> {
-    let id = id.to_str().context("Session ID must be UTF-8")?;
-    anyhow::ensure!(
-        !id.is_empty() && Path::new(id).file_name().and_then(|name| name.to_str()) == Some(id),
-        "expected an exact Session ID"
-    );
+    let id = exact_id(id)?;
     let mut stores = std::collections::BTreeSet::from([storage.to_path_buf()]);
     for root in roots {
         if !discovery_present(root)? {
             continue;
         }
         stores.insert(root.clone());
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                stores.insert(entry.path());
-            }
+        if indexed_home(root)? {
+            stores.insert(root.join(id));
+        } else {
+            stores.extend(legacy_stores(root)?);
         }
     }
     // Multiple indexes and the Run directory can name the same stage. Check
     // every index owner, then validate each distinct path's evidence once.
     let mut candidates = std::collections::BTreeSet::new();
     for store in stores {
-        let metadata = store.join(EXECUTION_RECORD_FILENAME);
-        if discovery_present(&metadata)? {
-            // Discovery needs the ID, not the completion evidence of every
-            // unrelated workload. A missing or ambiguous ID is still an error.
-            #[derive(Deserialize)]
-            struct Identity {
-                run_id: String,
-            }
-            let identity: Identity =
-                serde_json::from_slice(&super::completion::read_file(&metadata)?)
-                    .with_context(|| format!("read Session identity {}", store.display()))?;
-            anyhow::ensure!(!identity.run_id.trim().is_empty(), "empty Session identity");
-            if identity.run_id == id {
-                candidates.insert(store.clone());
-            }
+        if stage_identity(&store)?.as_deref() == Some(id) {
+            candidates.insert(store.clone());
         }
         candidates.extend(indexed_stage(&store, id)?);
     }
@@ -1835,6 +1965,132 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
         assert!(ExecutionRecord::read(temp.path()).is_err());
         assert!(StageLease::acquire_new(temp.path()).is_err());
+    }
+
+    #[test]
+    fn indexed_home_resolves_hits_and_misses_without_opening_siblings() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("runs");
+        let roots = std::slice::from_ref(&root);
+        let lookup =
+            |id: &str| lookup_run_id_in(ExecutionRecord::read, Path::new(id), &root, roots);
+        let publish = |path: &Path, id: &str| -> anyhow::Result<ExecutionRecord> {
+            fs::create_dir_all(path)?;
+            let run = crate::execution_fixture::record(path, id, "execution", None);
+            crate::execution_fixture::publish(&run, None);
+            Ok(run)
+        };
+        let direct = publish(&root.join("run-direct"), "run-direct")?;
+        let legacy = publish(&root.join("old-name"), "run-legacy")?;
+        let nested = publish(&temp.path().join("outside"), "run-nested")?;
+        nested.register_discovery(&root.join("old-store"))?;
+        assert_eq!(
+            lookup("run-legacy")?.unwrap().stage_dir(),
+            legacy.stage_dir()
+        );
+        assert!(!root.join(RUN_LAYOUT).exists());
+        let external = publish(&temp.path().join("external"), "run-external")?;
+        external.register_in_home(&root)?;
+
+        // Neither a miss nor a hit may try to parse an unrelated identity.
+        let unrelated = root.join("unrelated");
+        fs::create_dir(&unrelated)?;
+        fs::write(unrelated.join(EXECUTION_RECORD_FILENAME), b"corrupt")?;
+        external.register_in_home(&root)?;
+        for run in [direct, legacy, nested, external] {
+            assert_eq!(
+                lookup(&run.session_id)?.unwrap().stage_dir(),
+                run.stage_dir()
+            );
+        }
+        assert!(lookup("absent")?.is_none());
+        assert!(lookup("unrelated").is_err());
+        fs::write(session_index_path(&root, "run-direct"), b"corrupt")?;
+        assert!(lookup("run-direct").is_err());
+        fs::write(root.join(RUN_LAYOUT), b"unknown version")?;
+        assert!(lookup("absent").is_err());
+        assert!(prepare_run_home(&root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn registration_indexes_the_selected_and_used_temporary_homes() -> anyhow::Result<()> {
+        isolated_discovery(|storage| {
+            fs::create_dir(&storage)?;
+            let home = default_session_home();
+            let fallback = std::env::temp_dir().join("pvisor-runs");
+            let stage = fallback.join("run-fallback");
+            fs::create_dir_all(&stage)?;
+            let run = crate::execution_fixture::record(&stage, "run-fallback", "exec", None);
+            crate::execution_fixture::publish(&run, None);
+            run.register_in_home(&home)?;
+            for root in [&home, &fallback] {
+                assert!(indexed_home(root)?);
+                fs::create_dir(root.join("unrelated"))?;
+                fs::write(root.join("unrelated/run.json"), b"corrupt")?;
+            }
+            assert!(lookup_session_id(Path::new("absent"), &storage)?.is_none());
+            let found = lookup_session_id(Path::new("run-fallback"), &storage)?.unwrap();
+            assert_eq!(found.stage_dir(), stage);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn migration_does_not_hide_a_legacy_collision_or_replace_an_owner() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("home");
+        let first = root.join("one");
+        let second = root.join("two");
+        for stage in [&first, &second] {
+            fs::create_dir_all(stage.join("upper"))?;
+            record(stage, stage, &stage.join("upper")).write()?;
+        }
+        let original = record(&first, &first, &first.join("upper"));
+        original.register_discovery(&root)?;
+        let index = session_index_path(&root, &original.session_id);
+        let bytes = fs::read(&index)?;
+        assert!(prepare_run_home(&root).is_err());
+        assert!(!root.join(RUN_LAYOUT).exists());
+        assert_eq!(fs::read(&index)?, bytes);
+        let lookup = || {
+            lookup_run_id_in(
+                ExecutionRecord::read,
+                Path::new("run-test"),
+                &root,
+                std::slice::from_ref(&root),
+            )
+        };
+        assert!(lookup().unwrap_err().to_string().contains("ambiguous"));
+        fs::remove_dir_all(&second)?;
+        prepare_run_home(&root)?;
+        assert_eq!(lookup()?.unwrap().stage_dir(), first);
+        let conflict = root.join("run-test");
+        fs::create_dir_all(conflict.join("upper"))?;
+        record(&conflict, &conflict, &conflict.join("upper")).write()?;
+        assert!(original.register_discovery(&root).is_err());
+        assert!(lookup().unwrap_err().to_string().contains("ambiguous"));
+        assert_eq!(fs::read(&index)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn migration_rejects_an_unreadable_legacy_owner_and_preserves_the_index() -> anyhow::Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let stage = temp.path().join("stage");
+        fs::create_dir_all(stage.join("upper"))?;
+        let run = record(&stage, &stage, &stage.join("upper"));
+        run.write()?;
+        let local = session_index_path(&stage, &run.session_id);
+        let foreign = temp.path().join("foreign");
+        fs::rename(&local, &foreign)?;
+        std::os::unix::fs::symlink(&foreign, &local)?;
+        assert!(prepare_run_home(temp.path()).is_err());
+        assert!(!temp.path().join(RUN_LAYOUT).exists());
+        assert!(local.is_symlink());
+        assert!(foreign.is_file());
+        Ok(())
     }
 
     #[test]

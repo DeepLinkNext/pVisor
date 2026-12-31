@@ -749,8 +749,10 @@ ambiguity remain; this is not a universal exactly-once dispatcher.
 
 `lookup_session_id` and `resolve_session` use the same strict lookup for bare
 IDs across the selected storage and default Session roots. Only `Ok(None)` from
-`lookup_session_id` permits trying another selector namespace. Discovery reads
-the identity of each candidate but validates completion only for matching IDs.
+`lookup_session_id` permits trying another selector namespace. In an indexed
+home, exact hits and misses check only the home, the ID-named child and their
+matching `.pvisor/runs/<hex-id>.json` entries, not sibling directories.
+The selected store is checked independently. Discovery validates completion only for matching IDs.
 Unreadable identities, corrupt matches or indexes, conflicting owners, multiple distinct stages for one ID and discovery
 I/O failures return `SessionLookupError`. An explicit stage selects its own
 record even when it also indexes other Sessions. A discovery directory alone
@@ -760,6 +762,14 @@ Lookup does not reserve the stage. Both `create_logical_checkpoint` and
 `SessionService` recheck the selected Session, Execution and workspace generation
 under lease before publishing a workspace checkpoint. An explicit checkpoint
 name must be unused. Retrying a service request ID reuses its committed receipt.
+
+The first `start_registered` in a trusted Run home checks the previous layout
+once under a directory lock. It promotes off-layout stages and nested aliases
+to the home index without overwriting existing owners. The `.pvisor/run-layout`
+marker is published last. Until then, read-only queries use strict legacy
+discovery, including after an interrupted upgrade. Unknown markers fail closed.
+After the switch, register any new stage not named for its ID explicitly;
+copying a directory into the home does not register it.
 
 The CLI explicitly registers accepted launches in its selected default Run home,
 including stages stored elsewhere. `ExecutionRecord::register_discovery(root)` publishes
