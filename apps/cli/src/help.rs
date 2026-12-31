@@ -282,7 +282,7 @@ fn decorate(command: Command, aliases: &Aliases) -> Command {
         .unwrap_or_default();
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     if path == "run" {
-        extra = crate::cli::TASK_INTRO.to_owned();
+        extra = format!("{}\n\n{extra}", crate::cli::TASK_INTRO);
     }
     #[cfg(unix)]
     if matches!(path, "exec" | "kill") {
