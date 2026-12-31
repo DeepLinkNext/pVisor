@@ -343,7 +343,9 @@ def docker(root, binary):
     (volume,) = instance.glob("stages/*/*/upper")
     verify(root, instance / "upper", volume)
     wait_for_teardown(instance)
-    cli("drop", "verify", "--mount", "/work")
+    bind = ("verify", "--mount", "/work")
+    review = json.loads(cli("review", *bind, "--json").stdout)
+    cli("drop", *bind, "--reviewed", review["review_context"]["review_id"])
     (root / "repo/restart").touch()
     assert "RESTART_OK" in cli("start", "-a", "verify").stdout
     assert (root / "repo/source").read_bytes() == b"original"
