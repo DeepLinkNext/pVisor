@@ -943,7 +943,7 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `run` | `--platform`, `--name`, `--rm`, `-d`, `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, `--entrypoint`, `-v`, `-p`, `--cpus`, `-m/--memory`, `-M`, `--memory-pool`, `--managed-memory`, `--shared-kernel-base`, `--branchable`, `--network`/`--net bridge/none/NAME`, `--ip`, `-l/--label`, `--restart`, `--stop-signal`, `--stop-timeout`, `--no-healthcheck` |
 | `build` | Local context, `-f`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
 | `pull` | `--platform` and `--username` with `--password-stdin` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh` |
-| `image publish` | Publish an ordinary image with `--to` and `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`. Ordinary OCI push is unsupported. |
+| `push`, `image push`, `image publish` | Publish an ordinary image with `--to` and `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`. Ordinary OCI push is unsupported. |
 | `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format` |
 | `rmi` | Multiple references/IDs, `-f` |
 | `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |

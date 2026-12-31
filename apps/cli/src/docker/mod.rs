@@ -84,7 +84,6 @@ pub(super) enum DockerCommand {
     /// Manage local volumes.
     Volume(volume::VolumeArgs),
     Pull(transfer::Pull),
-    #[command(hide = true)]
     Push(transfer::Publish),
     Images(ListImages),
     Rmi(RemoveImages),
@@ -173,9 +172,8 @@ pub(super) enum ContainerCommand {
 pub(super) enum ImageCommand {
     Build(Box<build::Build>),
     Pull(transfer::Pull),
-    /// Publish a lazy image to a directory, S3 or GCS.
-    #[command(alias = "push")]
-    Publish(transfer::Publish),
+    #[command(visible_alias = "publish")]
+    Push(transfer::Publish),
     #[command(visible_alias = "list")]
     Ls(ListImages),
     #[command(visible_alias = "remove")]
@@ -218,10 +216,10 @@ impl DockerCommand {
             Self::Image { command } => match command {
                 ImageCommand::Build(args) => Self::Build(*args),
                 ImageCommand::Pull(args) => Self::Pull(args),
+                ImageCommand::Push(args) => Self::Push(args),
                 ImageCommand::Ls(args) => Self::Images(args),
                 ImageCommand::Rm(args) => Self::Rmi(args),
                 command @ (ImageCommand::Inspect(_)
-                | ImageCommand::Publish(_)
                 | ImageCommand::PruneStaging
                 | ImageCommand::Prune(_)
                 | ImageCommand::Df(_)
@@ -775,10 +773,7 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
         DockerCommand::Builder(args) => builder::run(args),
         DockerCommand::Compose(args) => compose::run(args),
         DockerCommand::Volume(args) => volume::run(args),
-        DockerCommand::Push(args)
-        | DockerCommand::Image {
-            command: ImageCommand::Publish(args),
-        } => transfer::publish(args),
+        DockerCommand::Push(args) => transfer::publish(args),
         DockerCommand::Pull(args) => transfer::pull(args),
         DockerCommand::Images(args) => image::images(args),
         DockerCommand::Export(args) => crate::session::export::export(args).map(|()| 0),

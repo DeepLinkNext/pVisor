@@ -760,6 +760,7 @@ fn help_exposes_aliases_examples_and_sorted_long_options() {
         ("container", "ls", "list, ps"),
         ("container", "rm", "remove"),
         ("image", "ls", "list"),
+        ("image", "push", "publish"),
         ("image", "rm", "remove"),
         ("network", "ls", "list"),
         ("network", "rm", "remove"),
@@ -785,6 +786,7 @@ fn help_exposes_aliases_examples_and_sorted_long_options() {
             ("container", "ls") => Some("ps"),
             ("container", "rm") => Some("rm"),
             ("image", "ls") => Some("images"),
+            ("image", "push") => Some("push"),
             ("image", "rm") => Some("rmi"),
             _ => None,
         };
@@ -907,7 +909,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "image",
-            "build df help inspect ls prune prune-staging publish pull rm stats verify",
+            "build df help inspect ls prune prune-staging pull push rm stats verify",
         ),
         ("network", "create help inspect ls rm"),
         ("system", "help info"),
@@ -976,7 +978,7 @@ fn kernel_help_discovers_commands() {
     );
     assert_eq!(
         command_names(&help, "Commands").join(" "),
-        "cp export help inspect kill logs restart rm rmi start stop wait"
+        "cp export help inspect kill logs push restart rm rmi start stop wait"
     );
     assert_eq!(
         command_names(&help, "Coding agents"),
@@ -1105,19 +1107,11 @@ fn isolated_core_keeps_session_commands_and_runs_without_extensions() {
     let help = String::from_utf8_lossy(&output.stdout);
     for name in [
         "daemon", "run", "build", "status", "kill", "pull", "images", "rmi", "exec", "ps", "start",
-        "stop", "rm", "logs", "inspect", "fork", "apply", "drop", "help",
+        "stop", "rm", "logs", "inspect", "fork", "apply", "drop", "help", "push",
     ] {
         assert!(help.contains(&format!("\n  {name} ")), "{help}");
     }
-    for name in [
-        "env",
-        "memory-pool",
-        "tui",
-        "replay",
-        "cache",
-        "spawn",
-        "push",
-    ] {
+    for name in ["env", "memory-pool", "tui", "replay", "cache", "spawn"] {
         assert!(!help.contains(&format!("\n  {name} ")), "{help}");
     }
     let config = temporary.path().join("host.toml");

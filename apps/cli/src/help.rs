@@ -431,7 +431,7 @@ fn usage(command: Command, name: &str) -> Command {
         "rmi" | "image rm" => "[OPTIONS] IMAGE [IMAGE...]",
         "pull" | "image pull" => "[OPTIONS] NAME[:TAG|@DIGEST]",
         "build" | "image build" => "[OPTIONS] PATH",
-        "push" | "image publish" => "[OPTIONS] <IMAGE> --to <URI>",
+        "push" | "image push" => "[OPTIONS] <IMAGE> --to <URI>",
         "image inspect" => "[OPTIONS] IMAGE [IMAGE...]",
         "container inspect" => "[OPTIONS] CONTAINER [CONTAINER...]",
         "inspect" => {
@@ -512,7 +512,6 @@ fn examples(path: &str) -> &'static [&'static str] {
             "alpine:lazy --from \"$SOURCE\"",
             "alpine:lazy --from \"$SOURCE\" --refresh",
         ],
-        "image publish" => &["alpine:3.20 --to file:///tmp/images"],
         "push" | "image push" => &[
             "alpine:3.20 --to file:///tmp/images",
             "myapp:dev --to s3://my-bucket/releases",
