@@ -12,6 +12,7 @@ use anyhow::{Context, ensure};
 use pvisor_core::operation::FilesystemObservation;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MAX_STATUS_BYTES: usize = 256 * 1024;
 const MAX_SAMPLES: usize = 5;
@@ -394,20 +395,16 @@ fn reconcile_offline(
     Ok(selected.map(|(session, _)| session))
 }
 
-enum StatusSource<T> {
-    Remote(T),
-    Local {
-        record: ExecutionRecord,
-        owner: Option<std::sync::Arc<Owner>>,
-        session: Option<crate::Session>,
-    },
-}
-
-fn status_source<T: serde::de::DeserializeOwned>(
+fn query_status<T: serde::de::DeserializeOwned>(
     context: &ServiceContext<'_>,
     selection: &SessionSelection,
     command: InstanceCommand,
-) -> anyhow::Result<StatusSource<T>> {
+    project: impl FnOnce(
+        ExecutionRecord,
+        Option<Arc<Owner>>,
+        Option<crate::Session>,
+    ) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let needs_completion = context.check_record.is_none();
     let mut record = if !needs_completion {
         SessionService::resolve(context, selection)?
@@ -435,7 +432,7 @@ fn status_source<T: serde::de::DeserializeOwned>(
             command,
             context.check_cancelled,
         ) {
-            Ok(value) => return Ok(StatusSource::Remote(serde_json::from_value(value)?)),
+            Ok(value) => return Ok(serde_json::from_value(value)?),
             Err(error) if error.is::<EndpointUnavailable>() => {}
             Err(error) => return Err(error),
         }
@@ -448,11 +445,7 @@ fn status_source<T: serde::de::DeserializeOwned>(
         }
         None
     };
-    Ok(StatusSource::Local {
-        record,
-        owner,
-        session,
-    })
+    project(record, owner, session)
 }
 
 impl SessionService {
@@ -482,14 +475,19 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: StatusRequest,
     ) -> anyhow::Result<LifecycleStatus> {
-        let (record, owner) = match status_source(
+        query_status(
             context,
             &request.session,
             InstanceCommand::LifecycleStatus {},
-        )? {
-            StatusSource::Remote(response) => return Ok(response),
-            StatusSource::Local { record, owner, .. } => (record, owner),
-        };
+            |record, owner, _| Self::project_lifecycle(context, record, owner),
+        )
+    }
+
+    fn project_lifecycle(
+        context: &ServiceContext<'_>,
+        record: ExecutionRecord,
+        owner: Option<Arc<Owner>>,
+    ) -> anyhow::Result<LifecycleStatus> {
         context.check(&record)?;
         let task = status_record(record);
         let state = if let Some(owner) = &owner {
@@ -525,15 +523,19 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: StatusRequest,
     ) -> anyhow::Result<StatusResponse> {
-        let (record, owner, session) =
-            match status_source(context, &request.session, InstanceCommand::SessionStatus {})? {
-                StatusSource::Remote(response) => return Ok(response),
-                StatusSource::Local {
-                    record,
-                    owner,
-                    session,
-                } => (record, owner, session),
-            };
+        query_status(
+            context,
+            &request.session,
+            InstanceCommand::SessionStatus {},
+            Self::project_status,
+        )
+    }
+
+    fn project_status(
+        record: ExecutionRecord,
+        owner: Option<Arc<Owner>>,
+        session: Option<crate::Session>,
+    ) -> anyhow::Result<StatusResponse> {
         let live = owner.is_some();
         let session = if live {
             crate::Session::read(&record)?
