@@ -10,6 +10,14 @@ home=root/'home'; home.mkdir(); stage=root/'stage'
 env={'PATH':os.environ['PATH'],'HOME':str(home),'TERM':'xterm-256color','PVISOR_RUN_HOME':str(root/'runs')}
 def cli(*args, **kw):
     return subprocess.run([binary,*map(str,args)],cwd=project,env=env,capture_output=True,text=True,timeout=10,**kw)
+def review(target):
+    result=cli('review',target,'--json')
+    assert result.returncode==0, result.stderr
+    return json.loads(result.stdout)
+def discard(target, inventory):
+    token=inventory['review_context']['review_id']
+    assert token, inventory['review_context']
+    return cli('drop',target,'--reviewed',token)
 def state():
     r=cli('status',stage,'--lifecycle','--json')
     return json.loads(r.stdout) if r.returncode==0 else {}
@@ -95,14 +103,14 @@ try:
             assert cli('exec',peer_stage,'true').returncode==0
             assert cli('kill',stage,'--json').returncode==0
             run.communicate(timeout=60)
-            dropped=cli('drop',stage)
+            dropped=discard(stage,review(stage))
             assert dropped.returncode==0, (dropped.stdout,dropped.stderr)
             peer_status=json.loads(cli('status',peer_stage,'--lifecycle','--json').stdout)
             assert peer_status['state']=='running', peer_status
         finally:
             cli('kill',peer_stage,'--json')
             peer.communicate(timeout=60)
-            dropped=cli('drop',peer_stage)
+            dropped=discard(peer_stage,review(peer_stage))
             assert dropped.returncode==0, (dropped.stdout,dropped.stderr)
     elif mode=='pty':
         pid,master=pty.fork()
@@ -147,14 +155,12 @@ finally:
     killed=cli('kill',stage,'--json')
     out,err=run.communicate(timeout=60)
 assert cli('exec',stage,'true').returncode!=0, 'stopped Session was implicitly restarted'
-review=cli('review',stage,'--json')
-assert review.returncode==0, review.stderr
+reviewed=review(stage)
 if mode=='ordinary':
-    reviewed=json.loads(review.stdout)
     assert 'filesystem' in reviewed, {'review':reviewed, 'kill':(killed.returncode,killed.stdout,killed.stderr), 'owner':(run.returncode,out,err)}
     assert any(x['path']=='child.txt' for x in reviewed['filesystem']['changes']), reviewed
 if mode!='overlap':
-    dropped=cli('drop',stage)
+    dropped=discard(stage,reviewed)
     assert dropped.returncode==0, (dropped.stdout,dropped.stderr,killed.stdout,killed.stderr,out,err,state())
 "#;
 
@@ -276,7 +282,10 @@ try:
     assert f"pvisor review {row['Id']} --diff" in refused and 'pvisor drop -i coding' not in refused, refused
     assert (work/'coding').read_text() == 'unrelated'
     (work/'coding').unlink()
-    assert 'pvisor rm coding' in cli('drop','coding')
+    assert 'drop --reviewed' in cli('drop','coding',ok=False)
+    reviewed = json.loads(cli('review','coding','--json'))
+    assert reviewed['run']['run_id'] == row['Id']
+    assert 'pvisor rm coding' in cli('drop','coding','--reviewed',reviewed['review_context']['review_id'])
     assert 'dropped' in terminal('ps','-a')
     cli('rm','coding')
     assert not cli('ps','-aq')
