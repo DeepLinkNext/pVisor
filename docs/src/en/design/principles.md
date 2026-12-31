@@ -10,7 +10,7 @@ Shared operations, policies, Placement, outcomes and interaction contracts belon
 
 ## Separate requests, decisions and facts
 
-Requests describe intent, policy decisions describe effective constraints, Placement describes the selected execution location, and observations describe what happened. Rewrites preserve both original and effective snapshots rather than overwriting the request. See [Capabilities and evidence](../concepts/capabilities-and-evidence.md) for the boundary between plans and actual controls.
+Requests describe intent, policy decisions describe effective constraints, Placement describes the selected execution location, and observations describe what happened. Admission produces one effective Operation. Retain the original input separately if you need to compare it with that plan. See [Capabilities and evidence](../concepts/capabilities-and-evidence.md) for the boundary between plans and actual controls.
 
 ## Preserve known causal dependencies
 
@@ -18,7 +18,7 @@ If a step depends on an earlier result, it must wait for that result. Capture po
 
 ## One lifecycle owner
 
-Session owns resource preparation, execution, cancellation, cleanup and terminal publication for an Execution. Drivers report output and observations rather than publishing the terminal state of the entire Session. Cancellation is a request; completion is a result. Recording failures and execution failures are reported separately.
+Session owns admission, durable transitions and staged changes. Execution owns the live workload, cancellation and result. Drivers report output and observations rather than publishing the terminal state of the entire Session. Cancellation is a request; completion is a result. Recording failures and execution failures are reported separately.
 
 ## Guarantees require actual boundaries
 
@@ -32,4 +32,4 @@ With staging enabled, workspace changes stay in the Overlay; explicit review and
 
 Public records should explain effective requests, placement, results and provenance. Deterministic replay also requires initial state, external inputs and the corresponding execution mechanism.
 
-See [Core architecture](architecture.md), [Operation and Event](operations-events.md) and [Isolation design](isolation.md) for mechanisms.
+See [Core architecture](architecture.md), [Operations and outcomes](operations-events.md) and [Isolation design](isolation.md) for mechanisms.

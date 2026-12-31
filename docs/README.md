@@ -589,10 +589,11 @@ administrator. Do not work around the failure with source copies or HTML rewrite
 - [Daemon quickstart](src/zh/guides/daemon/index.md): single-node sandbox management, the pinned OpenSandbox API profile and prepared-image prerequisites; [English](src/en/guides/daemon/index.md).
 - [Daemon architecture](src/zh/design/daemon/index.md): local admission, lifecycle, durable ownership, APIs and recovery boundaries; per-sandbox supervisors embed native pVisor VM execution; [English](src/en/design/daemon/index.md).
 - [Core architecture](src/zh/design/architecture.md): core owns definitions; pvisor owns scheduling and execution; drivers implement actual boundaries.
-- [Operation and Event](src/zh/design/operations-events.md): requests, actual rewrites, Placement, outcomes, causal facts and reconstruction limits.
+- [Operations and outcomes](src/zh/design/operations-events.md) covers effective plans, live snapshots and observed results.
+- [Capture and replay files](src/zh/design/journal.md) covers Core trace framing and the separate Gateway and Replay consumers.
 - [Design principles](src/zh/design/principles.md): ownership, causality and evidence rules.
 
-These articles describe the current implementation. Keep field and sequencing contracts in the Operation/Event article rather than duplicating them in component guides.
+These articles describe the current implementation. Keep completion ordering in the execution model, record versions in the record matrix and trace recovery in the capture and replay article.
 
 ## Engineering requirements and follow-ups
 
@@ -631,9 +632,9 @@ make maintainer decisions.
   defaults against serialization and parse the actual TOML fences. CLI precedence
   remains behavioral review, with existing `cli_lists_replace_config_lists` and
   file-access-priority tests. This covers fields, not a complete TOML schema.
-- `reference/run-bundle`: 78 fields across the Bundle's own structs, environment,
-  lineage, and ChangeEntry have source-checked names/types; presence rules were
-  reviewed against serde attributes.
+- For `reference/run-bundle`, the same check compares names and types for the
+  Bundle's own structs, environment, lineage and `ChangeEntry`. Review presence
+  rules against serde attributes when changing these fields.
   Linked nested protocols remain owned by their definitions; this does not claim
   a full generated JSON Schema.
 - `reference/json-output`: status, review context, kill, and all five checkpoint

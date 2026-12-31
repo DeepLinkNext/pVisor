@@ -1,6 +1,6 @@
 # Session、Operation 与 Execution
 
-Session 持有任务及其持久状态。每次执行都有独立的 Execution ID。执行结束后，执行记录与待接受的文件仍会保留。
+Session 在多次尝试间保留任务身份。每个 Execution 管理一次尝试的工作负载、在线控制和结果。保留存储后，调用方可以在进程退出后核验结果、审查暂存文件。
 
 创建和查找 Session 的方法见[Session 与存储](../concepts/sessions.md)。CLI 沿用 `run-*` ID、`run.json` 与 Run Bundle 文件名。
 
@@ -18,9 +18,13 @@ Run Bundle 记录生效计划和观察结果。参见[操作与结果](operation
 
 进程退出和重启后，Session ID 仍标识同一项任务。`status`、`apply` 和 `drop` 通过该标识选择任务。使用 `status --review` 查看 Run Bundle 与暂存改动。
 
+Unix 镜像容器使用 `Session<ContainerProfile>`。profile 保存镜像、命令和资源配置，Docker 命令读取由 Session 生成的视图。同一所有者自动重试时会创建新的 Execution，所有者代次（owner epoch）不变。更换所有者时会更新代次，防止旧所有者为后续执行发布结果。
+
+`wait`、已结束执行的日志和暂存挂载审查都核对所选代次的完成证据。各暂存挂载分别持有租约、写回目标和审查清单。挂载的 Bundle 记录已封存的文件改动，不提供独立的隔离证明。见[容器暂存挂载](../reference/cli.md#container-staged-binds)。Windows 原生容器与 containerd 任务各自管理存储和身份。
+
 ## Session 内的执行记录
 
-Execution 标识由某个执行器完成的一次执行。当前 `PVisor::start_session` 每次调用创建一个 Execution。pvisor 使用 `ExecutionContext` 管理本次执行的资源准备、取消、清理和终态公布；`Session` 保存跨执行的持久状态。
+Execution 标识由某个执行器完成的一次执行。`PVisor::start_session` 每次成功调用启动一个 Execution。pvisor 使用 `ExecutionContext` 管理本次执行的资源准备、取消、清理和终态公布；`Session` 保存跨执行的持久状态。
 
 准入只解析一次驱动网络配置，应用分层策略后，将最终配置传入 Execution 准备。Gateway、显式代理和 VM 网络消费这份配置，不重新读取原始配置。Guest workspace overlay 要求执行器显式声明支持；执行器名称是描述性记录，不是能力判断。网络不可绕过标记由实际 VM 网络 attachment 路径决定，后端名称不作为判断依据。
 
@@ -42,24 +46,24 @@ Session 生命周期与在线 VM 控制共享一个 `Execution` owner，通过 `
 
 `Session` 负责跨 Execution 的持久阶段，状态字段私有，捕获、恢复、完成与终结均应用带类型的转移。存储模块负责获取 lease 并持久化结果。普通记录读取与持锁恢复共用唯一的完成投影；迟到回执不能覆盖恢复后的后继，也不能恢复已撤销的继续执行权。查询模型统一生成有效 `state`，CLI 文本与 JSON 只负责渲染，不再从存活推断运行。`paused` 表示在线 VM 暂停，`hibernated` 表示原生终止已确认。
 
-每个 Execution 只有一个宿主实例控制 socket。同进程的查询、工作区 inspect 与执行捕获直接调用已注册的 owner。owner 使用唯一的有界 inspect 挂载表，并在清理可写工作区之前关闭挂载。已接受的捕获任务在前端超时后继续运行，请求回执、Session 锁与 suspended head 的终止确认保持有效。
+启用实例控制时，一个宿主实例控制 socket 服务于一次 Execution。同进程的查询、工作区 inspect 与执行捕获直接调用已注册的 owner。owner 使用唯一的有界 inspect 挂载表，并在清理可写工作区之前关闭挂载。已接受的捕获任务在前端超时后继续运行，请求回执、Session 锁与 suspended head 的终止确认保持有效。
 
 ## Execution 完成协议 {#execution-completion}
 
 保留存储的 Execution 使用 `completion.json` 确认执行结果。回执包含 `ExecutionResult` 和已保存 Bundle 字节的 BLAKE3 摘要，并校验 Session／Execution 身份、终态、退出码及起止时间。Execution 和 Session 记录的状态是这份结果的投影；单独看到终态字段、Bundle 文件或进程退出，都不足以确认完成。
 
-正常收尾由 ExecutionContext 串行推进：
+对保留存储的原生任务，`ExecutionContext` 按以下顺序收尾。
 
 1. 停止受管理的写入者，清理附件并核对观察；暂存文件按 stage 合同同步和 seal。
 2. 保存 Bundle，将收尾阶段已知的结果、观察和警告固定下来。
-3. 保存 执行状态投影，提交绑定该结果与 Bundle 的完成回执。
-4. 发布 `Completed` 和 `execution.completed`、`execution.failed`、`execution.cancelled` 或 `execution.hibernated` 终态事件；持久 Session 服务在 Execution join 后完成 Session 状态发布。
+3. 将终态写入 `run.json` 并清除 `live_control`，随后依据已保存的 Bundle 提交 `completion.json`。
+4. 更新在线 Execution 快照。对托管任务，运行时等待 Execution 结束，再更新关联 Session 的状态。
 
-回执提交后，终态事件写入失败作为审计缺口通过运行返回和日志报告。该失败不改写已绑定的 Bundle，也不补发一个相反终态。执行结果与事件是否完整分别核对；没有终态事件，仍可能已有有效完成回执。
+即使命令成功退出，写入回执失败也可能导致提交结果不明。检查 `ExecutionResult.completion_error`，取得原 Execution 的租约并核对记录后再操作。实时状态显示已结束或日志中出现完成信息，都不足以消除这种不确定性。
 
-owner 退出且 Execution 不再被持有时，读取与恢复检查回执。回执有效则按其结果核对 执行记录和仍指向该 Execution 的 Session；已经推进到后续 Execution 或撤销恢复权的 Session 不被旧结果覆盖。缺少回执时保留 stage 并显示 Unknown；`review` 不提供未确认的执行结果，`apply`、`drop` 和需要已停止状态的捕获拒绝执行。损坏、摘要不符或身份不匹配返回错误，不能改写记录来制造成功。
+owner 退出且 Execution 不再被持有时，读取与恢复检查回执。回执有效则按其结果核对执行记录和仍指向该 Execution 的 Session；已经推进到后续 Execution 或撤销恢复权的 Session 不被旧结果覆盖。缺少回执时保留 stage 并显示 Unknown；`review` 不提供未确认的执行结果，`apply`、`drop` 和需要已停止状态的捕获拒绝执行。损坏、摘要不符或身份不匹配返回错误，不能改写记录来制造成功。
 
-回执把 Execution 的结果与 Bundle 绑定，不覆盖 Journal、apply ledger、快照发布及外部服务的一笔总事务。内存运行没有这份磁盘回执。读取时要求版本与[记录与版本矩阵](records-and-versions.md#execution-records)一致，不迁移旧格式。响应丢失后的处理见[失败语义](failure-semantics.md#reconciliation)。
+文件写回、快照发布、可选轨迹与外部服务各有独立的提交点。内存运行没有这份磁盘回执。读取时要求版本与[记录与版本矩阵](records-and-versions.md#execution-records)一致，不迁移旧格式。响应丢失后的处理见[失败语义](failure-semantics.md#reconciliation)。
 
 源码入口：`pvisor/src/execution_context/lifecycle.rs`、`runtime/execution/mod.rs`、`runtime/completion.rs`、`runtime/registry.rs` 和 `runtime/session_service/views.rs`。`completion.rs` 的测试覆盖重复提交、身份与摘要校验、缺失回执和状态投影；平台与进程故障覆盖须单独验收。
 
@@ -77,7 +81,7 @@ owner 退出且 Execution 不再被持有时，读取与恢复检查回执。回
 
 ## Checkpoint：文件系统快照
 
-默认 `fork --state workspace` 对已停止的暂存任务 的 upper 层创建快照。检查点保留暂存文件、首次修改时的冲突基线和来源关系，不保存进程内存、外部服务状态，也不冻结所有 lower 层。快照内容同步落盘后才发布 manifest。嵌入式调用方通过 `restore_logical_checkpoint(checkpoint, destination_upper, destination_preimages)` 同时恢复文件和冲突基线。
+默认 `fork --state workspace` 对已停止的暂存任务的 upper 层创建快照。检查点保留暂存文件、原像记录中的冲突基线和来源关系，不保存进程内存、外部服务状态，也不冻结所有 lower 层。快照内容同步落盘后才发布 manifest。嵌入式调用方通过 `restore_logical_checkpoint(checkpoint, destination_upper, destination_preimages)` 同时恢复文件和冲突基线。
 
 原生 VM 的 `checkpoint --kind execution` 则封存 CPU、RAM、设备和文件系统的一致执行点。`suspend` 以原 VM 的终止回执确认暂停，`resume` 保留 Session ID、生成新 Execution；execution fork 创建新 Session 和独立写入层。暂停状态下 apply/drop 不可用，须先 kill 撤销恢复权。支持的 profile 与兼容性限制见 [CLI 参考](../reference/cli.md#full-vm-execution-checkpoints)。
 

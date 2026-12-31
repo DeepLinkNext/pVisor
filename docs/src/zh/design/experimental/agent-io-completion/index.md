@@ -29,9 +29,9 @@ guest 页缓存可以合并小写入、提前返回普通 write。Linux FUSE 的
 | Gateway `ModelWaitLifecycle` | upstream 前 enter、回复前 delivery barrier、取消清理 | M0 已绑定 native offload/resume；完整结果 spool 与资源再准入仍待接入 |
 | OverlayNet host TCP | egress 授权、host socket、反压 | 独立 HTTP/TLS 下载、结果 spool、完成唤醒 |
 | VM pause/offload/resume | CPU 停止、设备 RAM gate、回收与恢复 | M0 已实现暂停归属与陈旧等待隔离；尚未释放或重新申请资源配额 |
-| AgentCtl 协作静默 | 固定参与者、generation、匹配 ACK | VM 内受限 transport 与 I/O 任务协议 |
+| Session 控制 | 宿主校验所选 Session 和 Execution | guest 传输、参与者跟踪和 I/O 任务确认 |
 
-这些状态来自当前 `feature/emb_meta`：`fw/patches/0042-fuse-batched-writeback.patch`、`crates/pvisor-vm/src/devices/virtio/fs/worker/scheduler.rs`、`crates/pvisor-gateway/src/model_wait.rs`、`crates/pvisor-overlaynet/src/vm.rs` 与 `crates/pvisor/src/runtime/agentctl.rs`。Gateway 的嵌入式配置已可显式安装 Execution 绑定的 native model-wait 原型，默认关闭；AgentCtl 当前是 host Unix socket，VM executor 主动删除对应环境变量，不能直接把 Host 凭据转给 guest。
+嵌入式 Gateway 可显式启用绑定到 Execution 的模型等待原型，默认关闭。实现见 `crates/pvisor/src/runtime/model_wait.rs` 和 `crates/pvisor-gateway/src/model_wait.rs`。[Session 控制端点](../../architecture.md#session-control)归宿主管理，不提供 guest 任务传输或静默确认。
 
 普通 HTTPS 的 TLS 状态在 guest 内。当前 TCP bridge 的每流 host 接收额度为 64 KiB，smoltcp 另有 64 KiB 缓冲；guest 停读后最终反压。完整下载需要 host 拥有应用层请求及结果落点，才能在 guest 卸载后持续推进。
 
@@ -104,7 +104,7 @@ ack 可以释放 blob/spool，operation ID、参数摘要、dispatch/结果状�
 
 新增 guest 通道只授予本 Execution 的任务能力，可研究已有显式 vsock 能力；不转发 Host 控制凭据。重试相同 operation ID 和参数在本 Execution 去重，参数冲突拒绝。等待连接断开只说明 waiter 离开，不能推断任务没有执行。远程 POST/LLM 等副作用的跨 Execution 重试需要供应方幂等键或结果核对；取消未决与结果未知分别记录。
 
-下载复用 OverlayNet 的出口授权，每次重定向重新授权；LLM 复用 Gateway 的凭据、协议转换和 capture。结果先进入有界内存/spool。批量文件任务经过现有文件系统 owner、Core 操作锁、原像/Journal、dirty tracking 和缓存失效；supervisor 不能直接修改正在使用的 upper。
+下载复用 OverlayNet 的出口授权，每次重定向重新授权；LLM 复用 Gateway 的凭据、协议转换和 capture。结果先进入有界内存/spool。批量文件任务经过现有文件系统 owner、Core 操作锁、原像日志、dirty tracking 和缓存失效；supervisor 不能直接修改正在使用的 upper。
 
 LLM 可先复用 `enter` / `before_delivery` 实现单次等待闭环。现有 SSE 恢复边界是首个非空网络 chunk，可能只是 heartbeat。整段推理睡眠需要独立结果 spool、最大字节/期限、可交付数据条件和断连语义；避免每个 heartbeat 或 token 都恢复 VM。
 
@@ -138,7 +138,7 @@ Execution 退出按停止提交、取消可取消任务、排空已接管 stage 
 
 M0 验证整个控制闭环，M1 同时推进大规模异步写入的数据所有权；M2 再调整内存和并发，避免容量变化掩盖串行等待。M4 需要维护可信的 guest 执行视图、host 复制日志及读取一致性，复用 EXP-002 的对象/版本设计；不能只延迟 namespace RPC 就宣称透明异步完成。
 
-M0 不能假设已有 VM AgentCtl 全参与者通道。未来安全等待确认输入已接管和参与者静默，不要求所有 host 任务 completed，否则会消除 I/O 与内存卸载的重叠窗口。
+M0 尚无收集全部 guest 参与者确认的通道。未来安全等待确认输入已接管和参与者静默，不要求所有 host 任务 completed，否则会消除 I/O 与内存卸载的重叠窗口。
 
 #### M0：已移除的原生等待原型 {#native-model-wait}
 
@@ -176,6 +176,6 @@ host 缓存基础的 Linux 验证：`mise run test -- pvisor-vm -- --test-thread
 | host 拥有字节的异步 WRITE 队列 | 普通工具透明受益，存储等待可与 guest 卸载重叠 | 需要对象存活、可见性、错误、同步及预算合同 |
 | 完整 Agent I/O 任务 | 下载/模型/批量保存可长期脱离 guest，减少数据穿越 VM | 薄适配与受限任务通道；任意现有 TLS 程序不能自动转为完整任务 |
 | io_uring 或工作线程后端 | 减少线程/系统调用成本、提高后端并发 | 在 host 接管输入之后比较；仍需顺序、数据生命周期与完成处理 |
-| guest 独占可写执行视图 | 更多元数据操作可在 guest 本地执行并批量复制 | 对权限、Journal、copy-up、恢复和失败语义要求最高，放在 M4 |
+| guest 独占可写执行视图 | 更多元数据操作可在 guest 本地执行并批量复制 | 对权限、原像日志、copy-up、恢复和失败语义要求最高，放在 M4 |
 
 优先建立 host 输入接管和 Execution 完成闭环，再用测量选择缓冲容量及后端执行器。完整任务把下载到 blob、后续写 stage 串在 host 内，具备省去 guest 协议处理和数据往返的空间；通用文件路径则保留透明性，按依赖逐步扩大异步范围。

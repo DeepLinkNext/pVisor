@@ -124,7 +124,7 @@ nav = [
       { "Architecture overview" = "design/index.md" },
       { "Core design principles" = "design/principles.md" },
       { "Core architecture" = "design/architecture.md" },
-      { "Session, Operation, Execution and Event" = "design/execution-model.md" },
+      { "Session, Operation and Execution" = "design/execution-model.md" },
     ] },
     { "VM and virtual devices" = [
       { "Execution, devices and consistency" = "design/vm-runtime.md" },
@@ -142,7 +142,7 @@ nav = [
     ] },
     { "Filesystem subsystem" = [
       { "File architecture, requests and staging" = "design/overlayfs.md" },
-      { "Lazy Image V2: Compressed Directory Indexes and Content Pools" = "design/lazy-image-v2.md" },
+      { "Reading prerelease Lazy Image V2" = "design/lazy-image-v2.md" },
     ] },
     { "Network subsystem" = [
       { "Network architecture, egress and protocols" = "design/overlaynet.md" },
@@ -201,7 +201,7 @@ nav = [
     ] },
     { "Development and debugging" = [
       { "Engineering guide" = "community/development.md" },
-      { "Reproduce the Run lifecycle" = "community/examples.md" },
+      { "Test file changes, network access and capture" = "community/examples.md" },
     ] },
     { "Testing and semantic specifications" = [
       { "Testing and Scrut" = "community/testing.md" },

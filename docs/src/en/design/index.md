@@ -24,25 +24,23 @@ The Runtime starts and manages execution environments through Executors. In the 
 
 Consider a VM tool execution: an Agent reads `config.toml`, queries an external HTTPS service and modifies the configuration. Workspace staging is enabled, retaining file changes as candidates for subsequent review. See the [local workflow quick start](../start/first-run.md) for enabling staging and default write behavior.
 
-### Session, Execution and Session
+### Session, Operation and Execution
 
-Three concepts connect task identity, actual execution and resource management:
-
-| Concept | Role in this execution |
+| Concept | Role in this task |
 | --- | --- |
-| **Session** | Gives the managed task a persistent identity linking state, records and candidate results. |
-| **Execution** | Identifies one actual execution; the example's reads, queries and modifications occur within this execution. |
-| **Session** | The internal Runtime object managing this execution's resources, organizing preparation, cleanup and result persistence. |
+| **Session** | Keeps the task identity, lifecycle state, staged changes and checkpoint selection across attempts. |
+| **Operation** | Describes the admitted command, effective rules and placement. |
+| **Execution** | Owns live status, cancellation and controls for one attempt. Each attempt has its own ID and result. |
 
 An Agent's application task can include multiple model interactions and tool calls; the caller decides how to map them to Sessions. See [Execution model](execution-model.md) for Session/Execution identity changes during checkpoint restoration and branching.
 
-![Sequence from SessionSpec through preparation, launch facts, execution, cleanup and terminal publication](assets/execution-sequence.svg)
+![From SessionSpec through admission and driver preparation to completion](assets/execution-sequence.svg)
 
 Execution proceeds through three stages:
 
 1. **Preparation.** Resolve requests and policies, check executor capabilities, and prepare file, network and execution resources.
-2. **Execution.** Commit required launch records before starting tools, associating execution with the current Execution. Tools read the configuration, query the service and retain file changes in the stage.
-3. **Completion.** After tools exit, clean up resources and check installed controls. When storage is retained, save the Bundle, commit an Execution completion receipt binding the result to its Bundle digest, then publish terminal events. File candidates still await caller review and acceptance; see the [Execution completion protocol](execution-model.md#execution-completion).
+2. **Execution.** The executor runs the tool with the prepared resources. The tool reads the configuration, queries the service and stages its edits.
+3. **Completion.** The runtime cleans up and checks the controls the drivers observed. For retained tasks it saves the Bundle and execution record, then commits the [completion receipt](execution-model.md#execution-completion). The user can review and accept files separately.
 
 Cancellation requests, tool exit and task completion are distinct events; Runtime and the durable Session service must still finish cleanup and save results. See [Execution model](execution-model.md) for preparation failure, cancellation and completion rules, and [Core architecture](architecture.md) for the call sequence.
 
@@ -114,13 +112,13 @@ Multi-file Apply is an ordered sequence of operations. External readers may see 
 
 Agent execution environments often use similar tools and dependencies, while an individual task accesses only some files. pVisor separates image directory structure from file contents, allowing identical content to be reused across images and supported demand-loading paths to fetch content as tasks access it.
 
-**Content sharing** reduces duplicate storage: each image retains its own paths, permissions, directories and hard-link identities, while the V2 content pool reuses equal content within its supported layouts. Large-file chunks can be shared across images; small files are packed in groups, so partially overlapping sets do not guarantee per-file physical deduplication. Sharing image content does not establish shared guest RAM across VMs.
+**Content sharing** lets multiple paths reference the same immutable data while preserving separate names, permissions and inode identities. [Image Pack V1](experimental/image-pack/index.md#layout) groups compressed frames into blobs. Sharing a blob on disk does not imply sharing guest RAM.
 
 **Demand reads** reduce upfront preparation by fetching required content when files are accessed. A run pins the image, platform and content version at startup rather than following mutable tags, preventing mixed versions within a task. Content sharing determines what can be reused; demand reads determine when to fetch it.
 
 ![A pinned image revision maps paths to content blocks for range reads](assets/image-read.svg)
 
-The file service uses pinned-version metadata to locate content. Cache hits are read directly; misses fetch and verify content from a local or remote backend before returning the requested range. See [Shared image cache](lazy-image-v2.md) for indexes, content blocks and version publication rules.
+The file service locates content through the pinned index. On a cache miss it fetches and verifies the required ranges before returning bytes to the guest. See [version selection](experimental/image-pack/index.md#versions) for the relationship between tags, handles and revisions.
 
 A full pull retains all encoded image content locally. With a published [Image Pack](experimental/image-pack/index.md), clients can instead fetch data as the application accesses it. See [on-demand container startup](../benchmarks/lazy-image-startup.md).
 
@@ -229,6 +227,6 @@ See [Research directions](research/index.md) for hypotheses and evaluation metho
 
 ## 11. Module collaboration and integration with higher-level systems {#results}
 
-pVisor organizes execution through Runtime, enforces access rules through file and network services, manages resources through lifecycle, image and memory mechanisms, and separately retains candidate changes, recoverable state and execution events. Together, these modules provide a managed execution environment in which callers can inspect results, handle failures and, where supported, continue or branch tasks.
+After an Execution stops, check the Bundle and completion receipt for its result. Review the stage to decide which files to accept. To resume or branch a task, check which checkpoints the executor supports. Each decision relies on a different record.
 
 In local workflows, callers can review and accept candidate file changes. In execution infrastructure, higher-level frameworks assign tasks, collect feedback and decide subsequent actions, while pVisor manages sandboxes on execution nodes. Available capabilities differ by integration path. See [Choose an integration method](../guides/infrastructure/integration.md) for interfaces and support scope, and [Single-node daemon architecture](daemon/index.md) for the Daemon's runtime, resource pool and API boundaries.

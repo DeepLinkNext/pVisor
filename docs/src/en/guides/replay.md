@@ -2,7 +2,7 @@
 
 To reproduce a failure or retry from a historical step, prepare a fresh sandbox and the agent's native trajectory, then run `pvisor replay`. By default it reruns tool calls before the selected boundary, rebuilds context from the new results and lets the agent continue. Tool calls may repeat file or remote side effects; set sandbox permissions for the task before running.
 
-The agent saves its native trajectory; [Gateway capture](capture.md) produces a model-traffic Event Journal. SandboxReplay processes sessions through native-trajectory adapters and creates a derived Run in the [Run and Execution model](../design/execution-model.md).
+Use the agent's own trajectory as input. [Gateway capture](capture.md) records model traffic, while Replay writes tool and continuation boundaries to `replay-events.jsonl`. Only [managed replay](../design/replay.md) launches a task through the adjacent `pvisor` executable.
 
 <span id="3-install-and-run-location"></span>
 
@@ -18,7 +18,7 @@ pvisor --version
 pvisor replay --help
 ~~~
 
-If you build outside the sandbox and copy the binary in, the build machine and the target sandbox must share a compatible operating system, CPU architecture, and dynamic runtime. The agent runtime must also match the pinned version of the replay profile you select; adapter mechanisms and pinned versions are documented in [Replay design](../design/replay.md).
+When copying a source build into the sandbox, keep `pvisor` and `pvisor-replay` together in a trusted installation directory. For both executables, the build machine and the target sandbox must share a compatible operating system, CPU architecture, and dynamic runtime. The agent runtime must also match the pinned version of the replay profile you select; adapter mechanisms and pinned versions are documented in [Replay design](../design/replay.md).
 
 <span id="4-minimal-usage"></span>
 

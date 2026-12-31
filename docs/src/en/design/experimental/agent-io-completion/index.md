@@ -29,9 +29,9 @@ The pipeline needs an explicit ownership handoff: the host must own the input by
 | Gateway `ModelWaitLifecycle` | enter before upstream, delivery barrier before replies, cancellation cleanup | M0 now invokes native offload/resume; full result spool and resource readmission remain |
 | OverlayNet host TCP | Egress authorization, host sockets, backpressure | Independent HTTP/TLS downloads, result spool, completion wakeup |
 | VM pause/offload/resume | CPU stop, device RAM gate, reclamation and restoration | M0 now owns pauses and fences stale waits; resource reservations are not released or reacquired |
-| AgentCtl cooperative quiescence | Fixed participants, generation, matching ACKs | Scoped VM guest transport and I/O task protocol |
+| Session control | Host-side checks of the selected Session and Execution | Guest transport, participant tracking and acknowledgements for I/O tasks |
 
-These observations refer to current `feature/emb_meta`: `fw/patches/0042-fuse-batched-writeback.patch`, `crates/pvisor-vm/src/devices/virtio/fs/worker/scheduler.rs`, `crates/pvisor-gateway/src/model_wait.rs`, `crates/pvisor-overlaynet/src/vm.rs` and `crates/pvisor/src/runtime/agentctl.rs`. Embedded Gateway configuration can now explicitly install an Execution-bound native model-wait prototype, disabled by default. AgentCtl currently uses a host Unix socket; the VM executor removes its environment variables, so Host credentials cannot simply be forwarded to the guest.
+Embedded Gateway configuration can enable the Execution-bound model-wait prototype. It is off by default. See `crates/pvisor/src/runtime/model_wait.rs` and `crates/pvisor-gateway/src/model_wait.rs`. The [Session control endpoint](../../architecture.md#session-control) belongs to the host. It supplies no guest task transport or quiescence acknowledgements.
 
 Ordinary HTTPS retains TLS state in the guest. The current TCP bridge gives each flow 64 KiB of host receive credits, plus a separate 64 KiB smoltcp buffer. Guest inactivity eventually causes backpressure. A full download needs a host-owned application request and result destination to continue while the guest is offloaded.
 
@@ -104,7 +104,7 @@ Ack can release blob/spool data, while lightweight operation ID, parameter diges
 
 A new guest channel grants only the current Execution's task capabilities; existing explicit vsock support is a possible transport. It does not forward Host control credentials. Within one Execution, retries with identical operation IDs and parameters deduplicate; conflicting parameters fail. A disconnected waiter does not prove the task never executed. Cross-Execution retries of remote POST/LLM effects require provider idempotency keys or reconciliation. Pending cancellation and unknown outcome are recorded separately.
 
-Downloads reuse OverlayNet egress authorization and reauthorize every redirect. LLM tasks reuse Gateway credentials, protocol conversion and capture. Results enter bounded memory/spool first. Bulk filesystem tasks pass through the existing filesystem owner, Core operation locks, preimage/Journal handling, dirty tracking and cache invalidation. The supervisor cannot directly modify an active upper.
+Downloads reuse OverlayNet egress authorization and reauthorize every redirect. LLM tasks reuse Gateway credentials, protocol conversion and capture. Results enter bounded memory/spool first. Bulk filesystem tasks pass through the existing filesystem owner, Core operation locks, preimage logging handling, dirty tracking and cache invalidation. The supervisor cannot directly modify an active upper.
 
 LLM integration can initially reuse enter / before_delivery for one waiting interval. Existing SSE restoration happens on the first nonempty network chunk, which may be a heartbeat. Sleeping through a full inference requires independent result spool, byte/deadline limits, a deliverable-data condition and disconnect semantics. Avoid restoring the VM for every heartbeat or token.
 
@@ -138,7 +138,7 @@ Trading memory for performance requires comparing actually reclaimed guest memor
 
 M0 validates the control loop while M1 advances ownership for large-scale asynchronous writes. M2 then tunes memory and concurrency so capacity changes do not hide serialized waits. M4 requires a trustworthy guest execution view, host replication log and read consistency, reusing EXP-002 object/version design. Delaying namespace RPCs alone cannot establish transparent asynchronous completion.
 
-M0 cannot assume an existing all-participant VM AgentCtl transport. Future safe-wait acknowledgment requires adopted inputs and quiescent participants, without requiring every host task to be completed, which would remove the overlap window.
+M0 has no channel for collecting acknowledgements from all guest participants. Future safe-wait acknowledgment requires adopted inputs and quiescent participants, without requiring every host task to be completed, which would remove the overlap window.
 
 #### M0: retired native wait prototype {#native-model-wait}
 
@@ -179,6 +179,6 @@ On real KVM, `native_model_wait_case` passed `running`, `pause`, `offload`, `man
 | Host-owned asynchronous WRITE queue | Transparent benefit for ordinary tools; storage waits overlap guest offload | Requires object lifetime, visibility, error, synchronization and budget contracts |
 | Complete Agent I/O tasks | Downloads/models/bulk saves run independently for longer and reduce data crossing the VM | Thin adapter and scoped task transport; arbitrary existing TLS programs cannot automatically become complete tasks |
 | io_uring or worker-thread backend | Reduce thread/syscall costs and increase backend concurrency | Compare after host input adoption; ordering, buffer lifetime and completion handling still apply |
-| Guest exclusively owning a writable execution view | More metadata operations complete locally and replicate in batches | Highest authorization, Journal, copy-up, recovery and failure-semantic cost; deferred to M4 |
+| Guest exclusively owning a writable execution view | More metadata operations complete locally and replicate in batches | Highest authorization, preimage logging, copy-up, recovery and failure-semantic cost; deferred to M4 |
 
 Establish host input adoption and the Execution completion loop first, then measure buffer capacities and backend executors. Complete tasks can connect download-to-blob and subsequent stage writes within the host, creating room to remove guest protocol processing and data round trips. The general filesystem path retains transparency and expands asynchronous coverage according to dependencies.

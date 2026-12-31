@@ -18,10 +18,10 @@
 
 ## 查找原生任务 {#selectors}
 
-`spawn` 的 `--name` 是任务标签，不保证唯一。普通宿主任务不一定出现在 `ps` 里。请用任务 ID 或暂存目录定位。例如，在已配置 Codex 且支持 `--safe` 暂存的环境中，选择项目外的新目录：
+[原生任务](cli.md#run-task) 的 `run --session --name` 和 `spawn --name` 都设置任务标签，标签不保证唯一。普通宿主任务不一定出现在 `ps` 里。请用任务 ID 或暂存目录定位。例如，在已配置 Codex 且支持 `--safe` 暂存的环境中，选择项目外的新目录：
 
 ```bash
-pvisor spawn --safe --stage ../stage-001 -- codex
+pvisor run --session --safe --stage ../stage-001 -- codex
 pvisor status ../stage-001
 pvisor review ../stage-001 --diff
 ```

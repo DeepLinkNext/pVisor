@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="760" viewBox="0 0 1080 760" role="img" aria-labelledby="title desc"><title id="title">一次执行：谁在何时拥有结果</title><desc id="desc">自上向下表示时间；箭头表示调用或回执。虚线是取消请求。</desc><defs><marker id="a" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7 Z" fill="#a8cefa"/></marker><marker id="change" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7 Z" fill="#e2bd80"/></marker></defs><rect width="1080" height="760" fill="#0d1b30"/><g font-family="system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,sans-serif" fill="#e9eef8">
-<text x="28" y="37" font-size="24" font-weight="600">一次执行：谁在何时拥有结果</text>
-<text x="28" y="67" font-size="15">自上向下表示时间；箭头表示调用或回执。虚线是取消请求。</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="760" viewBox="0 0 1080 760" role="img" aria-labelledby="title desc"><title id="title">保留存储时的任务执行与提交顺序</title><desc id="desc">时间自上向下。实线箭头表示调用和返回，虚线表示取消请求。</desc><defs><marker id="a" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7 Z" fill="#a8cefa"/></marker><marker id="change" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0 0 L7 3.5 L0 7 Z" fill="#e2bd80"/></marker></defs><rect width="1080" height="760" fill="#0d1b30"/><g font-family="system-ui,-apple-system,BlinkMacSystemFont,Segoe UI,PingFang SC,sans-serif" fill="#e9eef8">
+<text x="28" y="37" font-size="24" font-weight="600">保留存储时的任务执行与提交顺序</text>
+<text x="28" y="67" font-size="15">时间自上向下。实线箭头表示调用和返回，虚线表示取消请求。</text>
 <rect x="20" y="164" width="1040" height="108" fill="#1a304c"/>
 <rect x="20" y="278" width="1040" height="163" fill="#12243b"/>
 <rect x="20" y="450" width="1040" height="115" fill="#1a304c"/>
@@ -27,9 +27,9 @@
 <polyline points="677,325 405,325" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <text x="450" y="348" font-size="14">附件 / 已安装控制</text>
 <polyline points="405,378 952,378" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
-<text x="575" y="367" font-size="14">2 提交必要启动事实</text>
+<text x="575" y="367" font-size="14">2 保存准备阶段的 run.json</text>
 <polyline points="952,411 405,411" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
-<text x="573" y="433" font-size="14">回执成功才派发</text>
+<text x="573" y="433" font-size="14">准备完成，可派发</text>
 <polyline points="405,466 677,466" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <text x="510" y="455" font-size="14">3 execute</text>
 <polyline points="128,497 405,497" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)" stroke-dasharray="5 4"/>
@@ -39,7 +39,7 @@
 <polyline points="405,589 677,589" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <text x="455" y="578" font-size="14">4 清理与观察核对</text>
 <polyline points="405,632 952,632" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
-<text x="490" y="621" font-size="14">5 Bundle → 完成回执 → 终态事件（保留存储时）</text>
+<text x="490" y="621" font-size="14">5 Bundle → 终态 run.json → completion.json</text>
 <polyline points="405,676 128,676" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <text x="220" y="666" font-size="14">ExecutionResult</text>
-<text x="28" y="727" font-size="15">RunningSession 另持有 Execution join 与 Session 完成发布；前端不拥有最终提交。</text></g></svg>
+<text x="28" y="727" font-size="15">托管任务中，运行时等待 Execution 结束并发布 Session 状态，随后 RunningSession::wait 返回。</text></g></svg>

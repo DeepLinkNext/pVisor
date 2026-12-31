@@ -1,10 +1,10 @@
 # Failure semantics and retries
 
-pVisor errors must be interpreted alongside their execution phase. Admission rejection, host I/O failure, lost receipts and caller cancellation leave different state. Before retrying, pin the original Session, Execution, request/event ID and target, then distinguish rejection, accepted-but-unknown and completed work. Submitting a new ID bypasses the original reconciliation relationship.
+pVisor errors must be interpreted alongside their execution phase. Admission rejection, host I/O failure, lost receipts and caller cancellation leave different state. Before retrying, pin the original Session, Execution, request ID and target, then distinguish rejection, accepted-but-unknown and completed work. Submitting a new ID bypasses the original reconciliation relationship.
 
 ## One execution has several commit points {#commit-boundaries}
 
-![Execution moves from preparation and startup facts through dispatch, cleanup and publication](assets/execution-sequence.svg)
+![Execution moves from admission and preparation through dispatch, cleanup and publication](assets/execution-sequence.svg)
 
 Session prepares file and network resources before dispatch. Cleanup, stage sealing, Bundle and terminal publication continue after executor exit. Apply, capture, snapshot publication and Session-head updates have separate commit boundaries.
 
@@ -58,7 +58,7 @@ Callers reconcile terminal state and cleanup before releasing stages, snapshot l
 
 | Entry (under `crates/` unless prefixed with `apps/`) | Owned decisions |
 | --- | --- |
-| `pvisor/src/execution_context.rs`, `execution_context/lifecycle.rs` | Preparation, dispatch, cleanup and fact publication |
+| `pvisor/src/execution_context.rs`, `execution_context/lifecycle.rs` | Preparation, dispatch, cleanup and result persistence |
 | `pvisor/src/runtime/session_service/managed.rs` | Accepted Execution join, frontend cancellation and terminal publication |
 | `pvisor/src/runtime/completion.rs`, `session_service/views.rs` | Result/Bundle binding, projection reconciliation and review boundaries for Unknown |
 | `apps/cli/src/host/` | Frontend/owner bootstrap, private cancellation channel, direct durable-operation routing and process cleanup |

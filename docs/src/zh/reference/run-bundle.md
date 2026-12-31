@@ -8,7 +8,7 @@ Run Bundle 是一次任务的交接记录：执行了什么、如何结束、留
 
 | 字段 | 来源与用途 |
 | --- | --- |
-| `schema_version` / `generated_at_unix_ms` | 格式版本与生成时间；当前版本 5 |
+| `schema_version` / `generated_at_unix_ms` | 格式版本与生成时间；当前版本 6 |
 | `project_apply_scope` | 可选的启动时项目写回授权；未显式 opt-in 时省略 |
 | `run` | Session/Execution 身份、命令、终态、时间、退出码、失败、输出、指标和结果产物 |
 | `executor_plan` | 可选准入计划；不能作为控制已安装的证明 |
@@ -22,7 +22,7 @@ Run Bundle 是一次任务的交接记录：执行了什么、如何结束、留
 | `operation` / `run_observation` | 可选的有效操作与结果/规则/边界观察 |
 | `artifacts` | 捕获等本地文件引用；引用不等于文件内容被嵌入 |
 
-`run.state` 的执行终态为 `completed`、`failed` 或 `cancelled`；它与 `filesystem.state` 的应用生命周期不同。执行成功不代表文件已 apply。
+`run.state` 的执行终态为 `completed`、`failed`、`cancelled` 或 `hibernated`；它与 `filesystem.state` 的应用生命周期不同。执行成功不代表文件已 apply。
 
 ## 读取与分享
 
@@ -31,7 +31,7 @@ pvisor status --review --json ../stage-001 > ../bundle-001.json
 jq '{schema_version, run: {id: .run.run_id, state: .run.state}, safety, resources}' ../bundle-001.json
 ```
 
-Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Session/Execution 及协议 2 的 `completion.json` 回执，包括 Bundle 摘要。读取器校验绑定与必需的观察字段。owner 退出后缺少已提交回执的 Execution 保持 Unknown，并拒绝应用工作区变更。
+Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema 3 的执行记录（`run.json`） 及协议 2 的 `completion.json` 回执，包括 Bundle 摘要。读取器校验绑定与必需的观察字段。owner 退出后缺少已提交回执的 Execution 保持 Unknown，并拒绝应用工作区变更。
 
 命令参数、路径、stdout/stderr、捕获载荷仍可能含秘密；变量值未记录不代表整个 Bundle 已脱敏。分享前检查 Bundle 和它引用的产物。源码类型见 `crates/pvisor/src/runtime/bundle.rs`；目录与清理规则见 [Session 与存储](../concepts/sessions.md)。
 
@@ -70,7 +70,7 @@ Bundle 以 `0600` 写入。schema-6 Bundle 必须匹配 schema-3 Session/Executi
 | `run.agent` | `String` | 必需 | Agent 标签 |
 | `run.command` | `Vec<String>` | 必需 | 实际命令参数数组 |
 | `run.executor` | `Option<ExecutorIdentity>` | 空时省略 | 所选执行器身份；不是安装证据 |
-| `run.state` | `ExecutionState` | 必需 | 执行状态；completed、failed、cancelled 为终态 |
+| `run.state` | `ExecutionState` | 必需 | 本次执行的终态，包括挂起后的 `hibernated` |
 | `run.started_at_unix_ms` | `u64` | 必需 | 执行开始时间，Unix 毫秒 |
 | `run.finished_at_unix_ms` | `u64` | 必需 | 执行结束时间，Unix 毫秒 |
 | `run.duration_ms` | `u64` | 必需 | 执行时长，毫秒 |
