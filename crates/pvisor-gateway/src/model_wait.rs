@@ -40,7 +40,7 @@ pub struct ModelStreamBuffer {
     /// Maximum copied payload bytes retained before requesting delivery (1 byte
     /// to 16 MiB). An oversized transport chunk stops buffering immediately; its
     /// unconsumed suffix is retained for ordered delivery without another read.
-    /// Transport/TLS buffers, that one transport chunk and capture storage are
+    /// Transport/TLS buffers and that one transport chunk are
     /// outside this limit. This is per request, not a node-wide memory budget.
     pub max_bytes: usize,
     /// Nonzero maximum buffering interval per batch, at most 60 seconds, starting

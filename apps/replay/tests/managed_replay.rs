@@ -56,7 +56,7 @@ fn all_inputs_reject_an_unknown_agent_before_launch() {
 }
 
 #[test]
-fn installed_replay_dispatches_spawn_preserves_safe_and_returns_the_outer_status() {
+fn installed_replay_dispatches_run_config_preserves_safe_and_returns_the_outer_status() {
     let root = tempfile::tempdir().unwrap();
     let replay = root.path().join("pvisor-replay");
     std::fs::copy(env!("CARGO_BIN_EXE_pvisor-replay"), &replay).unwrap();
@@ -65,7 +65,7 @@ fn installed_replay_dispatches_spawn_preserves_safe_and_returns_the_outer_status
         &core,
         r#"#!/bin/sh
 printf '%s\n' "$@" > "$0.args"
-test "$1" = spawn || exit 64
+test "$1" = run || exit 64
 test "$2" = --config || exit 65
 cp "$3" "$0.config"
 exit 37
@@ -107,7 +107,7 @@ safe = {safe}
             .unwrap();
         assert_eq!(status.code(), Some(37));
         let args = std::fs::read_to_string(core.with_extension("args")).unwrap();
-        assert_eq!(args.lines().next(), Some("spawn"));
+        assert_eq!(args.lines().next(), Some("run"));
         assert_eq!(args.lines().any(|arg| arg == "--safe"), safe);
         let resolved: pvisor::SessionConfig =
             toml::from_str(&std::fs::read_to_string(core.with_extension("config")).unwrap())

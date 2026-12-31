@@ -3,7 +3,7 @@
 use anyhow::{Context, ensure};
 use clap::{Parser, ValueEnum};
 use pvisor::{OverlayHint, PVisor, VmExecutor, VmSettings};
-use pvisor_core::{Invocation, SessionSpec, StdioMode};
+use pvisor_core::{SessionSpec, StdioMode};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -302,7 +302,7 @@ async fn run() -> anyhow::Result<()> {
         .build();
     let mut spec = SessionSpec::process("memory-savings", "integrity", "/usr/bin/python3");
     spec.runtime.timeout_ms = Some(220_000);
-    let Invocation::Process(p) = &mut spec.invocation;
+    let p = &mut spec.invocation;
     p.args = vec!["-B".into(), "-c".into(), GUEST.into(), a.pattern.clone()];
     p.cwd = Some("/workspace".into());
     p.stdout = StdioMode::Capture;

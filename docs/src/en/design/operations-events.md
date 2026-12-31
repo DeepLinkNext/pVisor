@@ -24,4 +24,4 @@ Three parts of the Bundle answer different questions.
 
 For example, a proxy can allow a request and then fail to connect. The network snapshot contributes to `net.aggregate`, leaving `succeeded` unset. The failure count takes the larger of the general and TCP connect failure counts because they can overlap. Aggregate counts cannot identify which allowlist rule matched.
 
-[Gateway capture and replay files](journal.md) record model traffic and continuation boundaries separately. Neither file authorizes applying changes or repeating a workload.
+[Replay files](journal.md) describe tool and continuation boundaries. They do not authorize applying changes or repeating a workload.

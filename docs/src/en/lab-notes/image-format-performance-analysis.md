@@ -2,7 +2,7 @@
 
 ## Motivation {#motivation}
 
-pVisor V2 substantially reduces disk inventories for these real images; native Docker containers start faster and have lower per-instance memory increments for the lightweight shell workload. V2 offers compressed image delivery and a separate VM boundary per instance. Image compression does not establish superiority on every runtime metric. See the [V2 measurements](lazy-image-v2-results.md) for separate complete-delivery, remote-fetch and repeated-local-mmap results. Cohorts are not pooled.
+In this historical comparison, pVisor V2 used less disk space for the tested images. Native Docker containers started faster and used less additional memory per instance for the lightweight shell workload. These results do not describe [Image Pack V1](../benchmarks/lazy-image-startup.md).
 
 Independent inventories of four pinned images save 71%–73%, and their actual shared store saves 74%. Prepared Ubuntu Ready medians are 80.69 ms for Docker and 106.38 ms for the pVisor VM. With four instances, baseline-subtracted increments are 8.46 MiB and 48.83 MiB per instance. Complete deployment accounting also includes image caches and daemon fixed costs; totals alone cannot establish per-instance cost.
 

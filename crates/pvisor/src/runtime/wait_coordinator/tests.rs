@@ -76,7 +76,7 @@ impl WaitControl for FakeControl {
         let next = self.idle_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         *self.idle_wake.lock().unwrap() = Some(wake.clone());
         self.calls.send_modify(|calls| calls.push("arm.next"));
-        self.execute(OperationKind::Resume, ControlOrigin::ModelWait)
+        self.execute(OperationKind::Resume {}, ControlOrigin::ModelWait)
             .await?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send((!wake.is_cancelled()).then_some(next)).unwrap();
@@ -100,7 +100,7 @@ impl WaitControl for FakeControl {
         if !self.idle.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        self.execute(OperationKind::Pause, ControlOrigin::ModelWait)
+        self.execute(OperationKind::Pause {}, ControlOrigin::ModelWait)
             .await?;
         Ok(true)
     }
@@ -143,9 +143,9 @@ impl WaitControl for FakeControl {
             anyhow::bail!("uncertain native transition");
         }
         let state = match operation {
-            OperationKind::Pause => VmState::Paused,
+            OperationKind::Pause {} => VmState::Paused,
             OperationKind::Offload { .. } => VmState::Offloaded,
-            OperationKind::Resume => VmState::Running,
+            OperationKind::Resume {} => VmState::Running,
             _ => anyhow::bail!("unsupported fake operation"),
         };
         *self.state.lock().unwrap() = if state == VmState::Running {
@@ -247,11 +247,11 @@ async fn human_pause_blocks_delivery_until_explicit_resume() {
     let (coordinator, control) = fixture();
     let entry = entered(&coordinator).await;
     control.called(1).await;
-    coordinator.control(OperationKind::Pause).await.unwrap();
+    coordinator.control(OperationKind::Pause {}).await.unwrap();
     let delivery = tokio::spawn(async move { entry.before_delivery().await });
     tokio::task::yield_now().await;
     assert!(!delivery.is_finished());
-    coordinator.control(OperationKind::Resume).await.unwrap();
+    coordinator.control(OperationKind::Resume {}).await.unwrap();
     delivery.await.unwrap().unwrap();
     assert_eq!(
         control.recorded(),
@@ -264,15 +264,15 @@ async fn delivery_rechecks_human_pause_after_early_manual_resume() {
     let (coordinator, control) = fixture();
     let entry = entered(&coordinator).await;
     control.called(1).await;
-    coordinator.control(OperationKind::Resume).await.unwrap();
+    coordinator.control(OperationKind::Resume {}).await.unwrap();
     entry.cleanup_completed().await.unwrap();
     // The supplier still has not replied: the call slot must remain reserved.
     assert!(coordinator.reserve().is_err());
-    coordinator.control(OperationKind::Pause).await.unwrap();
+    coordinator.control(OperationKind::Pause {}).await.unwrap();
     let delivery = tokio::spawn(async move { entry.before_delivery().await });
     tokio::task::yield_now().await;
     assert!(!delivery.is_finished());
-    coordinator.control(OperationKind::Resume).await.unwrap();
+    coordinator.control(OperationKind::Resume {}).await.unwrap();
     delivery.await.unwrap().unwrap();
     assert_eq!(
         control.recorded(),
@@ -290,7 +290,7 @@ async fn delivery_rechecks_termination_after_early_manual_resume() {
     let (coordinator, control) = fixture();
     let entry = entered(&coordinator).await;
     control.called(1).await;
-    coordinator.control(OperationKind::Resume).await.unwrap();
+    coordinator.control(OperationKind::Resume {}).await.unwrap();
     entry.cleanup_completed().await.unwrap();
     coordinator.cancellation.cancel();
     assert!(entry.before_delivery().await.is_err());
@@ -302,7 +302,7 @@ async fn explicit_resume_invalidates_old_timers_and_stale_cancel_cannot_wake_new
     let (coordinator, control) = fixture();
     let old = entered(&coordinator).await;
     control.called(1).await;
-    coordinator.control(OperationKind::Resume).await.unwrap();
+    coordinator.control(OperationKind::Resume {}).await.unwrap();
     old.before_delivery().await.unwrap();
     let next = entered(&coordinator).await;
     old.cancel();
@@ -384,11 +384,11 @@ async fn manual_control_survives_caller_cancellation() {
     let gate = control.block("session.pause");
     let caller_coordinator = coordinator.clone();
     let caller =
-        tokio::spawn(async move { caller_coordinator.control(OperationKind::Pause).await });
+        tokio::spawn(async move { caller_coordinator.control(OperationKind::Pause {}).await });
     control.called(1).await;
     caller.abort();
     gate.add_permits(1);
-    coordinator.control(OperationKind::Resume).await.unwrap();
+    coordinator.control(OperationKind::Resume {}).await.unwrap();
     assert_eq!(control.state(), ExecutionState::Running);
     assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
 }
@@ -457,7 +457,7 @@ async fn response_during_pause_waits_for_pause_ack_then_resumes() {
 async fn cancellation_unblocks_delivery_held_by_human_pause() {
     let (coordinator, control) = fixture();
     let entry = entered(&coordinator).await;
-    coordinator.control(OperationKind::Pause).await.unwrap();
+    coordinator.control(OperationKind::Pause {}).await.unwrap();
     coordinator.cancellation.cancel();
     assert!(entry.before_delivery().await.is_err());
     assert_eq!(control.recorded(), ["session.pause"]);
@@ -473,8 +473,7 @@ async fn actual_gateway_http_delivery_waits_for_native_adapter_resume() {
     };
     use pvisor_gateway::{
         config::ProxyConfig,
-        runtime::in_process::{InProcessCapture, InProcessRuntime},
-        sink::NoopCaptureObserver,
+        runtime::in_process::{InProcessGateway, InProcessRuntime},
     };
     for streaming in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -529,14 +528,10 @@ api_key = "test-key"
 "#
         ))
         .unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        pvisor_gateway::runtime::session_env::write_root_session(storage.path(), "http-session")
-            .unwrap();
-        let gateway = InProcessCapture::start_with_runtime(
+        let gateway = InProcessGateway::start_with_runtime(
             config,
-            storage.path().into(),
-            Arc::new(NoopCaptureObserver::new()),
             InProcessRuntime {
+                root_session_id: Some("http-session".into()),
                 execution_id: Some("http-execution".into()),
                 model_wait: Some(adapter),
                 ..Default::default()
@@ -798,11 +793,11 @@ async fn manual_pause_after_guest_idle_offload_retains_delivery_ownership() {
     let (coordinator, control) = idle_offload_fixture();
     let entry = entered(&coordinator).await;
     control.called(2).await;
-    coordinator.control(OperationKind::Pause).await.unwrap();
+    coordinator.control(OperationKind::Pause {}).await.unwrap();
     let delivery = tokio::spawn(async move { entry.before_delivery().await });
     tokio::task::yield_now().await;
     assert!(!delivery.is_finished());
-    coordinator.control(OperationKind::Resume).await.unwrap();
+    coordinator.control(OperationKind::Resume {}).await.unwrap();
     delivery.await.unwrap().unwrap();
     assert_eq!(
         control.recorded(),
@@ -885,6 +880,32 @@ async fn host_observed_overlap_forwards_after_cleanup_and_disables_future_pauses
     );
 }
 
+#[rstest::rstest]
+#[case::starting(ExecutionState::Starting, true)]
+#[case::created(ExecutionState::Created, true)]
+#[case::running(ExecutionState::Running, true)]
+#[case::suspended(ExecutionState::Suspended, false)]
+#[case::completed(ExecutionState::Completed, false)]
+#[tokio::test]
+async fn passive_delivery_never_resumes_an_automatic_owner(
+    #[case] state: ExecutionState,
+    #[case] allowed: bool,
+) {
+    let (coordinator, control) = fixture();
+    *control.state.lock().unwrap() = state;
+    if state == ExecutionState::Suspended {
+        coordinator.state.lock().await.automatic = Some(42);
+    }
+    let result = tokio::time::timeout(Duration::from_secs(1), coordinator.passive_delivery())
+        .await
+        .unwrap();
+    assert_eq!(result.is_ok(), allowed);
+    assert!(control.recorded().is_empty());
+    if state == ExecutionState::Suspended {
+        assert_eq!(coordinator.state.lock().await.automatic, Some(42));
+    }
+}
+
 #[tokio::test]
 async fn passive_host_wait_retains_manual_pause_and_drop_releases_observation() {
     let (coordinator, control) = idle_fixture();
@@ -892,12 +913,12 @@ async fn passive_host_wait_retains_manual_pause_and_drop_releases_observation() 
     assert!(coordinator.observe().unwrap().is_none());
     first.cancel();
     first.cleanup_completed().await.unwrap();
-    coordinator.control(OperationKind::Pause).await.unwrap();
+    coordinator.control(OperationKind::Pause {}).await.unwrap();
     let c = coordinator.clone();
     let delivery = tokio::spawn(async move { c.passive_delivery().await });
     tokio::task::yield_now().await;
     assert!(!delivery.is_finished());
-    coordinator.control(OperationKind::Resume).await.unwrap();
+    coordinator.control(OperationKind::Resume {}).await.unwrap();
     delivery.await.unwrap().unwrap();
     coordinator.finish_passive();
     assert_eq!(control.recorded(), ["session.pause", "session.resume"]);
@@ -1078,7 +1099,7 @@ async fn manual_resume_permanently_ends_automatic_rounds_for_this_request() {
     let (coordinator, control) = rounds_fixture();
     let entry = entered(&coordinator).await;
     control.called(2).await;
-    coordinator.control(OperationKind::Resume).await.unwrap();
+    coordinator.control(OperationKind::Resume {}).await.unwrap();
     entry.cleanup_completed().await.unwrap();
     tokio::time::advance(Duration::from_secs(10)).await;
     assert_eq!(

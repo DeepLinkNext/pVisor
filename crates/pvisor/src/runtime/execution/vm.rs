@@ -38,8 +38,8 @@ impl Execution {
         command: HostExecutionCommand,
     ) -> Result<HostExecutionResult, SessionControlError> {
         let value = match command {
-            HostExecutionCommand::Status => None,
-            HostExecutionCommand::Terminate => {
+            HostExecutionCommand::Status {} => None,
+            HostExecutionCommand::Terminate {} => {
                 self.cancel();
                 None
             }
@@ -101,7 +101,7 @@ impl Execution {
     /// Pause all vCPUs and await native acknowledgement. Device I/O and the wall-time
     /// deadline remain active. Unsupported executors reject; uncertain effects fail closed.
     pub async fn pause(&self) -> anyhow::Result<()> {
-        self.control(pvisor_core::operation::OperationKind::Pause)
+        self.control(pvisor_core::operation::OperationKind::Pause {})
             .await
             .map(|_| ())
     }
@@ -109,7 +109,7 @@ impl Execution {
     /// Resume the same live Execution and await native acknowledgement. Repeated calls
     /// are idempotent while available; this does not restore a terminated VM.
     pub async fn resume(&self) -> anyhow::Result<()> {
-        self.control(pvisor_core::operation::OperationKind::Resume)
+        self.control(pvisor_core::operation::OperationKind::Resume {})
             .await
             .map(|_| ())
     }
@@ -296,39 +296,23 @@ impl Execution {
 
     async fn perform_control(
         &self,
-        kind: pvisor_core::operation::OperationKind,
+        kind: OperationKind,
         idle_epoch: Option<u64>,
         id: &str,
-    ) -> anyhow::Result<(pvisor_core::operation::Value, Option<u64>)> {
-        let mut operation = self.control_operation.clone();
-        operation.kind = kind.clone();
-        operation.rules.clear();
-        operation
-            .placements
-            .retain(|placement| matches!(placement, pvisor_core::operation::Placement::Vm { .. }));
-        operation.validate()?;
+    ) -> anyhow::Result<(Value, Option<u64>)> {
         #[cfg(test)]
         self.test_boundary("vm.control_requested").await?;
         let command = kind.name();
         log::debug!(target: "pvisor::vm_control", "vm.control_requested {}", serde_json::json!({"command":command}));
         self.ensure_live()?;
         self.mark_dispatched(id).await?;
-        match if idle_epoch.is_some() {
-            self.vm_control.command_with_idle(kind, idle_epoch).await
-        } else {
-            self.vm_control.command(kind).await
-        } {
+        match self.vm_control.command_with_idle(kind, idle_epoch).await {
             Ok(reply) => {
                 let state = reply
                     .state
                     .ok_or_else(|| anyhow::anyhow!("VM control returned no state"))?;
                 let value = if let Some(checkpoint) = reply.checkpoint {
-                    anyhow::ensure!(
-                        checkpoint.source_session_id == operation.session_id
-                            && checkpoint.source_execution_id
-                                == self.status().execution.execution_id.as_str(),
-                        "checkpoint belongs to another execution"
-                    );
+                    // State::apply checks both identities against the owner at commit.
                     Value::ExecutionCheckpoint { checkpoint }
                 } else {
                     Value::Vm {
@@ -371,7 +355,7 @@ impl crate::runtime::wait_coordinator::WaitControl for Execution {
             .resume_prepare(wake, async {
                 let (_, next) = self
                     .exchange(
-                        pvisor_core::operation::OperationKind::Resume,
+                        pvisor_core::operation::OperationKind::Resume {},
                         Some(epoch),
                         ControlOrigin::ModelWait,
                     )
@@ -389,7 +373,7 @@ impl crate::runtime::wait_coordinator::WaitControl for Execution {
     async fn idle_pause(&self, epoch: u64) -> anyhow::Result<bool> {
         let value = self
             .exchange(
-                pvisor_core::operation::OperationKind::Pause,
+                pvisor_core::operation::OperationKind::Pause {},
                 Some(epoch),
                 ControlOrigin::ModelWait,
             )

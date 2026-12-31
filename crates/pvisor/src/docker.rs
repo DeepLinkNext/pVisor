@@ -119,7 +119,7 @@ pub fn parse_port_mapping(value: &str) -> anyhow::Result<Port> {
 }
 
 /// Persistent image identity and launch defaults. Published records require a
-/// V2 binding; the backing parameter also models private, unpublished build stages.
+/// V1 Image Pack binding; the backing parameter also models private, unpublished build stages.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Image<Backing = CachedImage> {
@@ -131,7 +131,7 @@ pub struct Image<Backing = CachedImage> {
     pub digest: String,
     /// Canonical OCI platform (`linux/amd64` or `linux/arm64`).
     pub platform: String,
-    /// Immutable V2 binding for published images; private builds use a distinct backing type.
+    /// Immutable Image Pack binding for published images; private builds use a distinct backing type.
     pub cache: Backing,
     /// Image environment. Host environment is never implicitly inherited.
     pub env: BTreeMap<String, String>,
@@ -572,17 +572,26 @@ fn private_directory(path: &Path) -> anyhow::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.recursive(true).mode(0o700).create(path)?;
     }
-    check_private_directory(path)
+    ensure!(
+        existing_private_directory(path)?,
+        "missing private directory: {}",
+        path.display()
+    );
+    Ok(())
 }
 
-fn check_private_directory(path: &Path) -> anyhow::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
+fn existing_private_directory(path: &Path) -> anyhow::Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
     ensure!(
         meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
         "container storage must be an owned private directory: {}",
         path.display()
     );
-    Ok(())
+    Ok(true)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -656,7 +665,7 @@ impl Store {
     }
     /// Open isolated storage for this UID, including images beneath `root/images`.
     /// Environment image defaults do not affect this explicit root. Symlink roots
-    /// and shared permissions fail. Published records require V2 bindings.
+    /// and shared permissions fail. Published records require Image Pack V1 bindings.
     pub fn open(root: PathBuf) -> anyhow::Result<Self> {
         private_directory(&root)?;
         let images = crate::image::store::LocalStore::open(root.join("images"))?;
@@ -718,11 +727,21 @@ impl Store {
         Ok(file)
     }
     fn catalog(&self) -> anyhow::Result<BTreeMap<String, Image>> {
-        let path = self.root.join("images.json");
-        if !path.exists() {
-            return Ok(BTreeMap::new());
-        }
-        let records: Vec<Image> = serde_json::from_reader(File::open(path)?)?;
+        Self::catalog_at(&self.root)
+    }
+
+    fn catalog_at(root: &Path) -> anyhow::Result<BTreeMap<String, Image>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join("images.json"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(file.metadata()?.is_file(), "invalid image catalog");
+        let records: Vec<Image> = serde_json::from_reader(file)?;
         let mut images = BTreeMap::new();
         for image in records {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -794,12 +813,17 @@ impl Store {
                     "legacy container record requires its owning binary; recreate it as a Session"
                 );
             }
-            if entry
-                .path()
-                .join(crate::runtime::session_execution::STATE)
-                .is_file()
-                && let Some(instance) = read(&id)?
-            {
+            let state = entry.path().join(crate::runtime::session_execution::STATE);
+            match fs::symlink_metadata(&state) {
+                Ok(meta) => ensure!(
+                    meta.is_file(),
+                    "invalid container Session: {}",
+                    state.display()
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(instance) = read(&id)? {
                 instances.push(instance);
             }
         }
@@ -808,16 +832,19 @@ impl Store {
     }
 
     fn observe_instance_by_id(&self, id: &str) -> anyhow::Result<Option<Instance>> {
+        Self::observe_instance_at(&self.root, id)
+    }
+
+    fn observe_instance_at(root: &Path, id: &str) -> anyhow::Result<Option<Instance>> {
         ensure!(valid_container_id(id), "invalid container ID");
-        let Some(session) = self.read_session::<CachedImage>(id)? else {
+        let Some(session) = Self::read_session_at::<CachedImage>(root, id)? else {
             return Ok(None);
         };
         let needs_owner = session.requires_live_owner();
         let instance = session.into_instance()?;
-        if needs_owner && !self.active(&instance)? {
+        if needs_owner && !Self::active_at(root, &instance)? {
             // The owner can commit its receipt and release its lease after we read the record.
-            let code = self
-                .completion(&instance)?
+            let code = Self::completion_at(root, id, &instance.generation)?
                 .map_or(137, |receipt| receipt.code);
             return Ok(Some(instance.observed_exit(code)));
         }
@@ -825,13 +852,13 @@ impl Store {
     }
 
     fn active(&self, instance: &Instance) -> anyhow::Result<bool> {
-        if !self.directory(&instance.id).exists() {
-            return Ok(false);
-        }
-        Ok(
-            lease_active(&self.directory(&instance.id).join("owner.lock"))?
-                || lease_active(&self.directory(&instance.id).join("vm.lock"))?,
-        )
+        Self::active_at(&self.root, instance)
+    }
+
+    fn active_at(root: &Path, instance: &Instance) -> anyhow::Result<bool> {
+        let directory = Self::directory_at(root, &instance.id);
+        Ok(lease_active(&directory.join("owner.lock"))?
+            || lease_active(&directory.join("vm.lock"))?)
     }
     /// Reclaim interrupted local image imports created with staging leases.
     /// Active imports, legacy staging and published images are preserved.
@@ -3229,23 +3256,19 @@ fn run_vm<Backing>(
     } else {
         None
     };
-    let _lease = acquire_lease(&store.directory(&instance.id).join("vm.lock"))?;
+    let directory = store.directory(&instance.id);
+    let _lease = acquire_lease(&directory.join("vm.lock"))?;
     let endpoint = socket(&instance)?;
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", target_arch = "x86_64")
     ))]
-    let branch_pool: Option<PathBuf> =
-        match File::open(store.directory(&instance.id).join("pressure-managed")) {
+    let pager = {
+        let branch_pool: Option<PathBuf> = match File::open(directory.join("pressure-managed")) {
             Ok(file) => serde_json::from_reader(file)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-    #[cfg(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    ))]
-    let pager = {
         let metrics = crate::env::os(crate::env::ram::METRICS_ENV).is_some();
         match branch_pool {
             Some(pool) => Some(crate::executor::vm::prepare_managed_pool(&pool, metrics)?),
@@ -3259,7 +3282,6 @@ fn run_vm<Backing>(
     };
     // Pins must outlive the VMM and its filesystem workers.
     let mut file_shares = Vec::new();
-    let directory = store.directory(&instance.id);
     managed::validate_config(&instance.config)?;
     let managed_branch = directory.join("pressure-managed").try_exists()?;
     let managed_ram = (managed_branch || instance.config.managed_memory)
@@ -3296,21 +3318,20 @@ fn run_vm<Backing>(
         access
             .read_only
             .extend(VmPlatform::bundled_firmware_path(kernel)?);
+        if let Some(owner) = &image_root._owner {
+            access.read_only.extend_from_slice(&owner.read_only);
+            access.read_write.extend_from_slice(&owner.read_write);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Only grant reads beneath the backing roots verified by the index.
+            if let Some((_, paths)) = &index {
+                access.read_only.extend_from_slice(paths);
+            }
+            access.pager = pager.is_some();
+        }
         access
     };
-    #[cfg(target_os = "linux")]
-    if let Some(owner) = &image_root._owner {
-        access.read_only.extend_from_slice(&owner.read_only);
-        access.read_write.extend_from_slice(&owner.read_write);
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        // Only grant reads beneath the backing roots verified by the index.
-        if let Some((_, paths)) = &index {
-            access.read_only.extend_from_slice(paths);
-        }
-        access.pager = pager.is_some();
-    }
     let mut lowers = vec![image_root.rootfs().to_owned()];
     let mut lower_mutability = vec![private_lower_mutability(
         image_root.native_lower_immutable,
@@ -3336,11 +3357,7 @@ fn run_vm<Backing>(
         "live OCI fork requires Linux x86-64"
     );
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let mut source_endpoint = None;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let mut memory_endpoint = None;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if instance.config.branchable {
+    let fork_endpoint = if instance.config.branchable {
         live_fork::validate(&instance.config)?;
         // The snapshot profile pins this exact lower owner (including lazy
         // snapshot bindings); it does not use ordinary VM cache admission.
@@ -3355,6 +3372,7 @@ fn run_vm<Backing>(
                 access.read_write.push(redo);
             }
             let restore = saved.restore(&directory, &endpoint, kernel)?;
+            let mut memory_endpoint = None;
             let delta = if managed_branch {
                 Some(
                     managed_ram
@@ -3371,21 +3389,18 @@ fn run_vm<Backing>(
                 None
             };
             boot = Boot::LiveFork(restore, delta);
+            Some(live_fork::ForkEndpoint::Restored {
+                memory: memory_endpoint,
+            })
         } else {
-            let mut image_root = image_root;
             boot = Boot::Fresh(Some(live_fork::memory_file()?));
-            source_endpoint = Some(live_fork::Source::new(
-                store,
-                &instance,
-                &mut image_root,
-                kernel,
-            )?);
-            // Keep the attached backend in the VMM for its entire lifetime.
-            source_endpoint.as_mut().unwrap().keep_image(image_root);
+            let source = live_fork::Source::new(store, &instance, image_root, kernel)?;
+            access.read_write.push(directory.join("fork-staging"));
+            Some(live_fork::ForkEndpoint::Source(Box::new(source)))
         }
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let is_restored = matches!(boot, Boot::LiveFork(..));
+    } else {
+        None
+    };
     let root = OverlayConfig {
         lower_mutability,
         lower_dirs: lowers,
@@ -3480,10 +3495,6 @@ fn run_vm<Backing>(
         // WAL publication atomically exchanges the upper in its parent.
         access.read_write.push(directory.clone());
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if source_endpoint.is_some() {
-        access.read_write.push(directory.join("fork-staging"));
-    }
     let vm = LaunchPlan {
         config: VmConfig {
             kernel,
@@ -3515,22 +3526,25 @@ fn run_vm<Backing>(
             all(target_os = "linux", target_arch = "x86_64")
         ))]
         {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            {
-                use pvisor_vm::api::VmControl;
-                if let Some(source) = source_endpoint.take() {
+            #[cfg(target_os = "linux")]
+            let is_restored = match fork_endpoint {
+                Some(live_fork::ForkEndpoint::Source(source)) => {
                     source.serve(handle.clone())?;
+                    false
                 }
-                if is_restored {
+                Some(live_fork::ForkEndpoint::Restored { memory }) => {
+                    use pvisor_vm::api::VmControl;
                     handle.resume().map_err(io::Error::other)?;
-                    if let Some(listener) = memory_endpoint.take() {
+                    if let Some(listener) = memory {
                         live_fork::serve_memory(listener, handle.clone())?;
                     }
+                    true
                 }
-            }
+                None => false,
+            };
             crate::executor::vm::start_diagnostics(&handle)?;
             if let Some(pager) = pager {
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                #[cfg(target_os = "linux")]
                 if !is_restored {
                     // Cold-pager registration takes its own CPU/device barrier.
                     use pvisor_vm::api::VmControl;

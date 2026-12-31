@@ -356,16 +356,18 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 "service has no unique container; use compose up -d"
             );
             invocation[0] = instances[0].id.clone();
-            return super::container::exec(Exec {
-                session: false,
-                interactive,
-                tty: !no_tty,
-                env,
-                env_files: vec![],
-                cwd,
-                user,
-                invocation,
-            });
+            return super::container::exec(
+                Exec {
+                    interactive,
+                    tty: !no_tty,
+                    env,
+                    env_files: vec![],
+                    cwd,
+                    user,
+                    invocation,
+                },
+                true,
+            );
         }
     }
     Ok(0)

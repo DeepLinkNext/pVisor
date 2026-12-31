@@ -32,11 +32,7 @@ struct Descriptor {
 }
 
 pub(crate) fn encode(image: Image, pool: &Path) -> anyhow::Result<Vec<u8>> {
-    let guest_index_v1 = if portable::legacy_handle(&image.cache.handle) {
-        None
-    } else {
-        generate(&image.cache.handle, pool)?
-    };
+    let guest_index_v1 = generate(&image.cache.handle, pool)?;
     Ok(serde_json::to_vec(&Publication {
         image,
         guest_index_v1,
@@ -83,13 +79,15 @@ fn parse(template: &[u8]) -> anyhow::Result<Publication> {
         "oversized guest publication"
     );
     let publication: Publication = serde_json::from_slice(template)?;
+    ensure!(
+        portable::immutable_handle(&publication.image.cache.handle),
+        "expected an Image Pack V1 publication"
+    );
     if let Some(index) = &publication.guest_index_v1 {
         digest_hex(&index.sha256)?;
         digest_hex(&index.decoded_sha256)?;
         ensure!(
-            portable::immutable_handle(&publication.image.cache.handle)
-                && !portable::legacy_handle(&publication.image.cache.handle)
-                && (1..=MAX_BYTES).contains(&index.bytes)
+            (1..=MAX_BYTES).contains(&index.bytes)
                 && (ALIGNMENT..=MAX_BYTES).contains(&index.decoded_bytes)
                 && index.decoded_bytes.is_multiple_of(ALIGNMENT),
             "invalid published guest index descriptor"

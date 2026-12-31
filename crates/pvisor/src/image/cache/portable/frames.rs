@@ -1,4 +1,4 @@
-//! V2 independent Zstandard frames, authenticated references and seekable footer.
+//! Image Pack independent Zstandard frames, authenticated references and seekable footer.
 //! The root authenticates encoded bytes before decoding; all sizes are bounded.
 use super::*;
 use bincode::{Decode, Encode};

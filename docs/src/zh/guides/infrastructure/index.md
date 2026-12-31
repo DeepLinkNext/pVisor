@@ -37,7 +37,7 @@ Agent 改完代码，等模型回复后再跑测试。如果测试只读刚改�
 
 文件分支见[工作区检查点](../fork-checkpoint.md)，执行恢复见[CLI 合同](../../reference/cli.md#full-vm-execution-checkpoints)，轨迹续跑见[回放指南](../replay.md)。这些方式不能互相替代所保存的状态。
 
-轨迹记录与回放也可用于[本地 Agent 工作流](../index.md#trajectories)。先用单个任务验证[捕获](../capture.md)与[回放](../replay.md)，再将同一流程接入推理或评测服务。
+模型路由与回放也可用于[本地 Agent 工作流](../index.md#trajectories)。先用单个任务验证[路由](../capture.md)与[回放](../replay.md)，再将同一流程接入推理或评测服务。
 
 ## 为评测与 RL 交付样本 {#rl}
 
@@ -45,7 +45,7 @@ Agent 改完代码，等模型回复后再跑测试。如果测试只读刚改�
 
 批量运行时，给每次尝试独立的工作区和执行 ID。把任务 ID、执行 ID、输入版本、轨迹位置和得分记在一起。执行失败、访问被拒和记录失败要分开标记，别把环境故障算成模型答错。
 
-需要模型通信记录时显式启用[捕获](../capture.md)。多节点任务的交接与集中证据仍由外部编排集成负责，当前设计与缺口见[执行与编排研究](../../design/research/index.md#ownership)。
+需要模型通信记录时请保留 Agent 的原生轨迹。多节点任务的交接与集中证据仍由外部编排集成负责，当前设计与缺口见[执行与编排研究](../../design/research/index.md#ownership)。
 
 ## 按生命周期管理资源 {#resources}
 

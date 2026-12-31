@@ -133,7 +133,7 @@ impl NetworkAccess {
         client: ClientBinding,
         handle: &str,
     ) -> anyhow::Result<(Self, ClientBinding)> {
-        super::portable::metadata_prefix(handle)?;
+        super::portable::validate_handle(handle)?;
         // Keep sun_path short even when the image store has a long pathname.
         // Only the socket lives here; credentials remain in the hidden owner.
         let directory = tempfile::Builder::new()

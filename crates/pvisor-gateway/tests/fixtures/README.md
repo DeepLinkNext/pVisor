@@ -1,6 +1,6 @@
 # LLM 测试数据（fixtures）
 
-本目录大部分文件来自 [agentgateway](https://github.com/agentgateway/agentgateway) 的 LLM 协议转换回归测试集，供 `pvisor-gateway` 的 conversion 与 capture 测试使用。
+本目录大部分文件来自 [agentgateway](https://github.com/agentgateway/agentgateway) 的 LLM 协议转换回归测试集，供 `pvisor-gateway` 的协议转换与用量统计测试使用。
 
 ## 来源
 
@@ -42,10 +42,10 @@ fixtures/
 
 | 测试 | 说明 |
 |------|------|
-| `tests/ag_fixture_tests.rs` | 经生产 `understanding` 和 `translate_*_for_bridge` 入口对照 AG snap 做 messages/responses ↔ completions 与 Gemini native 转换；capture 用户/助手/usage 矩阵（见 `tests/support/ag_capture_cases.rs`） |
+| `tests/ag_fixture_tests.rs` | 经生产 `understanding` 和 `translate_*_for_bridge` 入口对照 AG snap 验证 messages/responses ↔ completions 与 Gemini native 转换及用量统计 |
 | `tests/llm_fixtures.rs` | 基础 smoke 回归 |
 | `tests/semantic_conversion.rs` | 生产入口的 Codex 历史、并行 tool call/result 与 Gemini 结果顺序回归 |
-| `src/conversion/*`、`src/dialogue_extract/*` | 部分单元测试通过 `include_str!` 引用本目录 |
+| `src/conversion/*` | 部分单元测试通过 `include_str!` 引用本目录 |
 
 协议解析与流式转换还通过 `crates/pvisor-gateway/fuzz/` 下的两个 cargo-fuzz target
 覆盖任意输入、分块边界和不完整 SSE frame。

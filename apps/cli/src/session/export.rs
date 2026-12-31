@@ -15,7 +15,7 @@ pub(crate) struct ExportArgs {
     #[arg(long, short = 'o', value_name = "PATH")]
     output: Option<PathBuf>,
     /// Task lookup storage, independent of the export destination.
-    #[arg(long, value_name = "DIR", default_value = super::DEFAULT_STORAGE)]
+    #[arg(long = "store", value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true, requires = "selection")]
     storage: PathBuf,
     /// Export this project-relative file or subtree. Repeatable.
     #[arg(long = "path", value_name = "PROJECT_RELATIVE", requires = "output")]
@@ -28,6 +28,33 @@ pub(crate) struct ExportArgs {
     json: bool,
 }
 
+pub(crate) fn container(selector: &str, output: Option<PathBuf>) -> anyhow::Result<()> {
+    let store = pvisor::docker::Store::discover()?;
+    if let Some(output) = output {
+        // Spool before publishing: source/admission errors never leave an
+        // empty destination. Existing files are never silently replaced.
+        let mut spool = tempfile::tempfile()?;
+        store.export_rootfs(selector, &mut spool)?;
+        use std::io::Seek;
+        spool.rewind()?;
+        let mut destination = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&output)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    anyhow::anyhow!("export destination {output:?} already exists; nothing was replaced. Choose a new file with --output")
+                } else {
+                    error.into()
+                }
+            })?;
+        std::io::copy(&mut spool, &mut destination)?;
+    } else {
+        store.export_rootfs(selector, &mut std::io::stdout())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
     if !args.all && args.paths.is_empty() {
         let selector = args
@@ -35,30 +62,7 @@ pub(crate) fn export(args: ExportArgs) -> anyhow::Result<()> {
             .as_ref()
             .and_then(|path| path.to_str())
             .ok_or_else(|| anyhow::anyhow!("rootfs export requires a container name or ID"))?;
-        let store = pvisor::docker::Store::discover()?;
-        if let Some(output) = args.output {
-            // Spool before publishing: source/admission errors never leave an
-            // empty destination. Existing files are never silently replaced.
-            let mut spool = tempfile::tempfile()?;
-            store.export_rootfs(selector, &mut spool)?;
-            use std::io::Seek;
-            spool.rewind()?;
-            let mut destination = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&output)
-                .map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        anyhow::anyhow!("export destination {output:?} already exists; nothing was replaced. Choose a new file with --output")
-                    } else {
-                        error.into()
-                    }
-                })?;
-            std::io::copy(&mut spool, &mut destination)?;
-        } else {
-            store.export_rootfs(selector, &mut std::io::stdout())?;
-        }
-        return Ok(());
+        return container(selector, args.output);
     }
     let source = super::stage_source::resolve(
         args.selector.as_deref(),

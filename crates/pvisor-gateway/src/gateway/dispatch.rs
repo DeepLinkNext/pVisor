@@ -5,22 +5,13 @@ use axum::Router;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
 use pvisor_overlaynet::api::OverlayProxy;
 
 use pvisor_overlaynet::api::{OverlayRequestContext, OverlayServerState, OverlaySink};
 
-use super::llm_capture::llm_capture;
+use super::forward::forward;
+use super::identity::{ephemeral_session_id, extract_session_from_headers};
 use super::state::GatewayState;
-use crate::config::ProxyConfig;
-use crate::runtime::debug::{self, is_debug_enabled};
-use crate::session::storage::resolve_capture_route_with_root;
-
-#[derive(Clone)]
-pub(crate) struct GatewayRequestContext {
-    config: std::sync::Arc<ProxyConfig>,
-    debug_on: bool,
-}
 
 pub(crate) fn build_router(state: GatewayState) -> Router {
     let client_token = state.client_token.clone();
@@ -60,34 +51,29 @@ pub(crate) fn build_router(state: GatewayState) -> Router {
 
 #[async_trait]
 impl OverlaySink for GatewayState {
-    type RequestContext = GatewayRequestContext;
+    type RequestContext = ();
 
     fn request_context(
         &self,
         request: &Request,
     ) -> anyhow::Result<OverlayRequestContext<Self::RequestContext>> {
-        let route = resolve_capture_route_with_root(
-            request.headers(),
-            &Bytes::new(),
-            &self.config.session_header,
-            self.root_session.clone(),
-        );
-        // Capture files and client-selected sessions never grant policy authority.
-        let config = std::sync::Arc::clone(&self.config);
-        let debug_on = is_debug_enabled(&config, self.storage.as_path());
+        let session_id =
+            extract_session_from_headers(request.headers(), &self.config.session_header)
+                .or_else(|| self.root_session.clone())
+                .unwrap_or_else(ephemeral_session_id);
         Ok(OverlayRequestContext {
             policy: self.network_policy.clone(),
-            root_session_id: route.root_session,
+            root_session_id: self.root_session.clone(),
             execution_id: self.execution_id.clone(),
-            session_id: route.session_id,
-            sink: GatewayRequestContext { config, debug_on },
+            session_id,
+            sink: (),
         })
     }
 
     async fn handle(
         &self,
         request: Request,
-        peer: std::net::SocketAddr,
+        _peer: std::net::SocketAddr,
         context: &OverlayRequestContext<Self::RequestContext>,
     ) -> anyhow::Result<Response> {
         if !self.gateway_enabled {
@@ -97,14 +83,7 @@ impl OverlaySink for GatewayState {
             )
                 .into_response());
         }
-        llm_capture(
-            self.clone(),
-            request,
-            peer,
-            std::sync::Arc::clone(&context.sink.config),
-            context.sink.debug_on,
-        )
-        .await
+        forward(self, request, &context.session_id).await
     }
 
     fn download_wait(
@@ -125,52 +104,8 @@ impl OverlaySink for GatewayState {
 
     fn observe(
         &self,
-        context: &pvisor_overlaynet::api::OverlayRequestContext<Self::RequestContext>,
-        event: pvisor_overlaynet::api::ProxyEvent<'_>,
+        _context: &OverlayRequestContext<()>,
+        _event: pvisor_overlaynet::api::ProxyEvent<'_>,
     ) {
-        match event {
-            pvisor_overlaynet::api::ProxyEvent::Denied { host, reason } => {
-                if context.sink.debug_on {
-                    debug::log_network_denied(
-                        self.storage.as_path(),
-                        host,
-                        context.policy.mode_str(),
-                        reason.as_str(),
-                        &context.session_id,
-                    );
-                }
-            }
-            pvisor_overlaynet::api::ProxyEvent::Dispatched { request, target } => {
-                if context.sink.debug_on {
-                    debug::log_dispatch(
-                        self.storage.as_path(),
-                        request.method().as_str(),
-                        &request.uri().to_string(),
-                        &context.session_id,
-                        target,
-                    );
-                }
-            }
-            pvisor_overlaynet::api::ProxyEvent::Response { target, status } => {
-                if context.sink.debug_on {
-                    debug::log_proxy_result(
-                        self.storage.as_path(),
-                        target,
-                        status.as_u16(),
-                        &context.session_id,
-                    );
-                }
-            }
-            pvisor_overlaynet::api::ProxyEvent::Failed { target, error } => {
-                if context.sink.debug_on {
-                    debug::log_proxy_error(
-                        self.storage.as_path(),
-                        target,
-                        error,
-                        &context.session_id,
-                    );
-                }
-            }
-        }
     }
 }

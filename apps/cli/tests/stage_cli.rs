@@ -611,7 +611,7 @@ fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_proj
     assert_eq!(result.session_id.as_str(), id);
     assert!(stderr.contains(&format!("pvisor review {id} --diff")));
     assert!(stderr.contains(&format!("pvisor apply {id}")));
-    assert!(stderr.contains(&format!("pvisor drop {id}")));
+    assert!(stderr.contains(&format!("pvisor drop -i {id}")));
     assert!(stderr.contains(&format!("pvisor rm {id}")));
     let inspect = fixture.run(fixture.command().args(["container", "inspect", &id[..12]]));
     success(&inspect);
@@ -654,7 +654,15 @@ fn native_root_run_retains_changes_at_volume_path_and_applies_only_selected_proj
     assert!(!outside_file.exists());
     assert_eq!(fs::read(&outside_upper).unwrap(), b"outside\n");
 
-    success(&fixture.run(fixture.command().arg("drop").arg(&stage)));
+    let remaining = fixture.run(fixture.command().args(["review", "--json"]).arg(&stage));
+    success(&remaining);
+    let remaining: serde_json::Value = serde_json::from_slice(&remaining.stdout).unwrap();
+    success(
+        &fixture.run(fixture.command().arg("drop").arg(&stage).args([
+            "--reviewed",
+            remaining["review_context"]["review_id"].as_str().unwrap(),
+        ])),
+    );
     assert_eq!(fs::read(&project_file).unwrap(), b"guest\n");
     assert!(!outside_file.exists());
 }
@@ -683,7 +691,15 @@ fn native_root_run_without_volume_retains_changes_in_default_store() {
             "{review:?}"
         );
         assert!(!fixture.path("workspace/result.txt").exists());
-        success(&fixture.run(fixture.command().args(["drop", "last"])));
+        let review = fixture.run(fixture.command().args(["review", "last", "--json"]));
+        success(&review);
+        let review: serde_json::Value = serde_json::from_slice(&review.stdout).unwrap();
+        success(&fixture.run(fixture.command().args([
+            "drop",
+            "last",
+            "--reviewed",
+            review["review_context"]["review_id"].as_str().unwrap(),
+        ])));
     }
 }
 
@@ -762,13 +778,14 @@ print("stage-identity-ok")
 fn native_host_root_stage_preserves_host_and_supports_review_and_drop() {
     let fixture = native_fixture();
     if std::env::var_os("PVISOR_TEST_STAGE_DIAGNOSTICS").is_some() {
+        fs::write(fixture.path("vm.toml"), "[run]\nexecutor = 'vm'\n").unwrap();
         for (name, args) in [
             (
                 "spawn-true",
                 vec![
-                    "spawn",
-                    "--executor",
-                    "vm",
+                    "run",
+                    "--config",
+                    "../vm.toml",
                     "--rootfs",
                     "host",
                     "--overlaynet",
@@ -1048,7 +1065,10 @@ exit 23
             "missing retained change: {remaining}"
         );
     }
-    let dropped = fixture.run(fixture.command().arg("drop").arg(&stage));
+    let dropped = fixture.run(fixture.command().arg("drop").arg(&stage).args([
+        "--reviewed",
+        remaining["review_context"]["review_id"].as_str().unwrap(),
+    ]));
     success(&dropped);
     assert_host(b"guest-workspace");
     let output = fixture.run(

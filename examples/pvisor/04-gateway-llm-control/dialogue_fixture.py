@@ -1,11 +1,9 @@
 TURNS = [
     "What does pVisor own?",
-    "Where is the captured trajectory?",
+    "Does Gateway save our dialogue?",
 ]
 
 REPLIES = [
     "pVisor owns one Run and its Execution lifecycle.",
-    "Gateway writes the visible dialogue into the Run workspace.",
+    "No. Gateway routes requests without saving a local transcript.",
 ]
-
-REPLY_BY_USER = dict(zip(TURNS, REPLIES, strict=True))

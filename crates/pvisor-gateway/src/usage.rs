@@ -1,11 +1,11 @@
-//! Token usage extraction and rough USD cost estimation.
+//! Checked token usage extraction and aggregation.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::conversion::{MAX_SSE_FRAME_BYTES, MAX_STREAM_ITEMS, sse_frame_data};
 use crate::llm::LlmUsage;
-use crate::provider::ProviderKind;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenUsage {
@@ -18,7 +18,7 @@ pub struct TokenUsage {
     pub reasoning_tokens: u64,
 }
 
-/// Streaming capture metrics (TTFT + incremental usage).
+/// Streaming metrics (TTFT + incremental usage).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StreamMetrics {
     pub usage: TokenUsage,
@@ -26,7 +26,8 @@ pub struct StreamMetrics {
 }
 
 impl TokenUsage {
-    pub(crate) fn semantic_usage(&self) -> Result<LlmUsage> {
+    /// Convert provider counters to semantic usage; reject an overflowing total.
+    pub fn semantic_usage(&self) -> Result<LlmUsage> {
         Ok(LlmUsage {
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
@@ -89,29 +90,94 @@ fn checked_token_add(left: u64, right: u64, field: &str) -> Result<u64> {
         .with_context(|| format!("token usage overflow in {field}"))
 }
 
-/// Sum usage from SSE `data:` lines, including nested Messages usage.
+/// Extract counters from a single SSE stream. Messages replace supplied fields;
+/// Chat, Responses and Gemini report snapshots. Untyped standalone usage
+/// records represent independent amounts and are summed with checked arithmetic.
 ///
-/// Empty, terminal and malformed JSON lines are ignored. Returns an error if
-/// extracting any event or adding any counter overflows; no partial sum is returned.
+/// Empty, terminal and malformed JSON frames are ignored. Oversized frames
+/// and counter overflow return an error, never a partial result.
 pub fn extract_usage_from_sse(raw: &str) -> Result<TokenUsage> {
-    let mut merged = TokenUsage::default();
-    for line in raw.lines() {
-        let line = line.trim();
-        let Some(json_str) = line.strip_prefix("data:") else {
+    let mut usage = TokenUsage::default();
+    let mut fields = Map::new();
+    let normalized;
+    let raw = if raw.contains("\r\n") {
+        normalized = raw.replace("\r\n", "\n");
+        &normalized
+    } else {
+        raw
+    };
+    for frame in raw.split("\n\n") {
+        anyhow::ensure!(
+            frame.len() <= MAX_SSE_FRAME_BYTES,
+            "provider SSE frame exceeds {MAX_SSE_FRAME_BYTES} bytes"
+        );
+        let Ok(event) = serde_json::from_str::<Value>(&sse_frame_data(frame)) else {
             continue;
         };
-        let json_str = json_str.trim();
-        if json_str.is_empty() || json_str == "[DONE]" {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(json_str) {
-            merged.merge(&extract_usage_from_response(&v)?)?;
-            if let Some(msg) = v.get("message") {
-                merged.merge(&extract_usage_from_response(msg)?)?;
+        let (body, partial) = match event.get("type").and_then(Value::as_str) {
+            Some("message_start") => (event.get("message").unwrap_or(&event), Some(&mut fields)),
+            Some("message_delta") => (&event, Some(&mut fields)),
+            Some("response.completed" | "response.incomplete" | "response.failed") => {
+                (event.get("response").unwrap_or(&event), None)
             }
+            _ if event.get("choices").is_some() || event.get("usageMetadata").is_some() => {
+                (&event, None)
+            }
+            _ => {
+                usage.merge(&extract_usage_from_response(&event)?)?;
+                if let Some(message) = event.get("message") {
+                    usage.merge(&extract_usage_from_response(message)?)?;
+                }
+                continue;
+            }
+        };
+        if let Some((snapshot, _)) = stream_usage(body, partial)? {
+            usage = snapshot;
         }
     }
-    Ok(merged)
+    Ok(usage)
+}
+
+pub(crate) fn stream_usage(
+    body: &Value,
+    partial: Option<&mut Map<String, Value>>,
+) -> Result<Option<(TokenUsage, LlmUsage)>> {
+    if let Some(previous) = partial {
+        let mut fields = previous.clone();
+        if let Some(update) = body.get("usage").and_then(Value::as_object) {
+            fields.extend(update.clone());
+            anyhow::ensure!(
+                fields.len() <= MAX_STREAM_ITEMS
+                    && serde_json::to_vec(&fields)?.len() <= MAX_SSE_FRAME_BYTES,
+                "streaming usage exceeds one frame"
+            );
+        }
+        let merged = Value::Object(fields);
+        let result = stream_snapshot(&merged)?;
+        // Commit only once both the raw and semantic totals have been checked.
+        if let Value::Object(fields) = merged {
+            *previous = fields;
+        }
+        return Ok(result);
+    }
+    match usage_object(body) {
+        Some(value) => stream_snapshot(value),
+        None => Ok(None),
+    }
+}
+
+fn stream_snapshot(value: &Value) -> Result<Option<(TokenUsage, LlmUsage)>> {
+    let Some(usage) = provider_counters(value)? else {
+        return Ok(None);
+    };
+    let semantic = usage.semantic_usage()?;
+    Ok(Some((usage, semantic)))
+}
+
+fn usage_object(body: &Value) -> Option<&Value> {
+    body.get("usage")
+        .or_else(|| body.get("Usage"))
+        .or_else(|| body.get("usageMetadata"))
 }
 
 /// Extract provider counters, rejecting an unrepresentable inferred total.
@@ -133,22 +199,16 @@ pub fn extract_usage_from_sse(raw: &str) -> Result<TokenUsage> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn extract_usage_from_response(body: &Value) -> Result<TokenUsage> {
-    let usage = body
-        .get("usage")
-        .or_else(|| body.get("Usage"))
-        .or_else(|| body.get("usageMetadata"));
-    let Some(usage) = usage else {
+    let Some(usage) = usage_object(body) else {
         return Ok(TokenUsage::default());
     };
-    let mut u = provider_counters(usage);
-    if u.total_tokens == 0 {
-        u.total_tokens = u.inferred_total()?;
-    }
-    Ok(u)
+    Ok(provider_counters(usage)?.unwrap_or_default())
 }
 
 pub(crate) fn parse_semantic_usage(usage: &Value) -> Result<LlmUsage> {
-    provider_counters(usage).semantic_usage()
+    provider_counters(usage)?
+        .unwrap_or_default()
+        .semantic_usage()
 }
 
 const CACHE_READ: &[&str] = &[
@@ -182,9 +242,14 @@ pub(crate) fn present_details(usage: &Value) -> impl Iterator<Item = &'static st
     .filter_map(|(name, paths)| counter(usage, paths).map(|_| name))
 }
 
-fn provider_counters(usage: &Value) -> TokenUsage {
-    let count = |paths: &[&str]| counter(usage, paths).unwrap_or_default();
-    TokenUsage {
+fn provider_counters(usage: &Value) -> Result<Option<TokenUsage>> {
+    let mut present = false;
+    let mut count = |paths: &[&str]| {
+        let value = counter(usage, paths);
+        present |= value.is_some();
+        value.unwrap_or_default()
+    };
+    let mut counters = TokenUsage {
         input_tokens: count(&["/prompt_tokens", "/input_tokens", "/promptTokenCount"]),
         output_tokens: count(&[
             "/completion_tokens",
@@ -195,110 +260,17 @@ fn provider_counters(usage: &Value) -> TokenUsage {
         cache_read_tokens: count(CACHE_READ),
         cache_write_tokens: count(CACHE_WRITE),
         reasoning_tokens: count(REASONING),
-    }
-}
-
-/// Per-million-token USD list prices (rough public list; override via config later).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelPricing {
-    pub input_per_million: f64,
-    pub output_per_million: f64,
-}
-
-impl Default for ModelPricing {
-    fn default() -> Self {
-        Self {
-            input_per_million: 1.0,
-            output_per_million: 2.0,
-        }
-    }
-}
-
-pub fn default_pricing_table() -> Vec<(&'static str, ModelPricing)> {
-    vec![
-        (
-            "gpt-4o",
-            ModelPricing {
-                input_per_million: 2.5,
-                output_per_million: 10.0,
-            },
-        ),
-        (
-            "gpt-4o-mini",
-            ModelPricing {
-                input_per_million: 0.15,
-                output_per_million: 0.6,
-            },
-        ),
-        (
-            "claude-3-5-sonnet",
-            ModelPricing {
-                input_per_million: 3.0,
-                output_per_million: 15.0,
-            },
-        ),
-        (
-            "deepseek-chat",
-            ModelPricing {
-                input_per_million: 0.27,
-                output_per_million: 1.1,
-            },
-        ),
-        (
-            "gemini-2.0-flash",
-            ModelPricing {
-                input_per_million: 0.1,
-                output_per_million: 0.4,
-            },
-        ),
-    ]
-}
-
-pub fn estimate_cost_usd(model: &str, provider: ProviderKind, usage: &TokenUsage) -> f64 {
-    let table = default_pricing_table();
-    let model_key = model.to_ascii_lowercase();
-    let fallback = ModelPricing {
-        input_per_million: match provider {
-            ProviderKind::Anthropic => 3.0,
-            ProviderKind::Gemini | ProviderKind::Vertex => 0.15,
-            _ => 1.0,
-        },
-        output_per_million: match provider {
-            ProviderKind::Anthropic => 15.0,
-            ProviderKind::Gemini | ProviderKind::Vertex => 0.6,
-            _ => 2.0,
-        },
     };
-    let price = table
-        .iter()
-        .filter(|(m, _)| model_key.contains(m))
-        .max_by_key(|(m, _)| m.len())
-        .map(|(_, p)| p)
-        .unwrap_or(&fallback);
-    (usage.input_tokens as f64 / 1_000_000.0) * price.input_per_million
-        + (usage.output_tokens as f64 / 1_000_000.0) * price.output_per_million
+    if counters.total_tokens == 0 {
+        counters.total_tokens = counters.inferred_total()?;
+    }
+    Ok(present.then_some(counters))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn longer_model_names_select_their_own_price() {
-        let usage = TokenUsage {
-            input_tokens: 1_000_000,
-            ..Default::default()
-        };
-        assert_eq!(
-            estimate_cost_usd("gpt-4o-mini", ProviderKind::OpenAi, &usage),
-            0.15
-        );
-        assert_eq!(
-            estimate_cost_usd("gpt-4o", ProviderKind::OpenAi, &usage),
-            2.5
-        );
-    }
 
     #[test]
     fn openai_usage() {
@@ -320,16 +292,5 @@ mod tests {
                    data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":12}}\n\n";
         let u = extract_usage_from_sse(sse).unwrap();
         assert_eq!(u.output_tokens, 12);
-    }
-
-    #[test]
-    fn cost_positive() {
-        let u = TokenUsage {
-            input_tokens: 1_000_000,
-            output_tokens: 0,
-            ..Default::default()
-        };
-        let c = estimate_cost_usd("gpt-4o", ProviderKind::OpenAi, &u);
-        assert!(c > 2.0);
     }
 }

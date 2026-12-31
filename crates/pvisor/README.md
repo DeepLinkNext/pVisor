@@ -2,8 +2,8 @@
 
 This crate provides the execution layer behind pVisor's container runtime for
 AI agents and cloud workloads. The [CLI](../../apps/cli/README.md) starts each
-`run IMAGE` container in its own VM. Embedded callers can also select host
-and native OCI executors, which have [different isolation boundaries](../../docs/src/en/security/executor-boundaries.md).
+`run IMAGE` container in its own VM. Embedded callers can select host and VM
+executors, which have [different isolation boundaries](../../docs/src/en/security/executor-boundaries.md).
 
 ## Image access and execution state
 
@@ -257,7 +257,7 @@ flowchart TD
     Entry[CLI / PVisor API] --> Session[Session: persistent state]
     Core[pvisor-core contracts and policies] -.-> Session
     Session --> Context[ExecutionContext: current execution]
-    Context --> Executor[Host / OCI container / pvisor-vm]
+    Context --> Executor[Host / pvisor-vm]
     Context --> Drivers[OverlayFS / OverlayNet / optional Gateway]
     Session --> Records[execution record / Run Bundle / completion receipt]
     Records --> Review[status / inspect / apply / drop]
@@ -269,8 +269,8 @@ flowchart TD
 | Session control | Host-authorized, version 3 requests bound to the selected Session and Execution |
 | Capabilities | Models, tools, filesystem read/write, network, secrets, subprocess, and resources, with evidence recorded per dimension |
 | Filesystem effects | Copy-on-write staging, classified review, logical checkpoint/fork, repeated selective apply, terminal apply/drop, and an apply ledger |
-| Network and model access | Gateway capture plus OverlayNet policy; enforcement strength depends on executor and is never inferred from a product label |
-| Execution placement | Host process, native OCI container executor, or `pvisor-vm` (Linux KVM / macOS HVF) using an OCI image, prepared rootfs, or Linux host rootfs |
+| Network and model access | Gateway routing plus OverlayNet policy; enforcement strength depends on executor and is never inferred from a product label |
+| Execution placement | Host process or `pvisor-vm` (Linux KVM / macOS HVF) using an OCI image, prepared rootfs, or Linux host rootfs |
 | Evidence | Run Bundle and completion receipt, executor observations, filesystem changes, network counters, output and artifact references |
 
 With `--stage PATH`, the product loop is `SessionSpec → admission → Execution →
@@ -279,7 +279,10 @@ host Sessions without staging write through to the workspace. `--safe`
 retains the workspace stage in Session storage by default; `--stage PATH` selects
 another location. HOME and VM rootfs writes have separate lifetimes; see
 [staging and storage](../../docs/src/en/reference/cli.md#暂存与存储).
-Capture is a Gateway capability, not a second product.
+Use `gateway.mode = "route"` to forward model requests without a local
+transcript. `GatewayDriverConfig.model_events` accepts a bounded channel for
+call IDs and delivery transitions, without headers or bodies. Slow or disconnected
+readers can miss notifications. Model waits use a separate delivery barrier.
 
 Linux Host safe Sessions also support a stage inside the workspace (for example
 `--stage ./experiment`). The stage and its merged backing remain hidden from
@@ -344,8 +347,7 @@ When a driver reports final interception counters, the Bundle lists `run.json`
 under both `run-record` and `network-capture`. The latter identifies the
 `network_interception_metrics` snapshot, including an observed zero. It is
 absent when the driver supplied no counters. The plain proxy does not start
-Gateway or write a model transcript. The separate `capture` directory role
-refers to Gateway output.
+Gateway or write a model transcript. `network-capture` is not a dialogue log.
 
 Local sandbox evidence comes from individual control installation receipts on a
 parent-retained inode. The launcher unlinks its pathname and closes the descriptor
@@ -523,23 +525,8 @@ Guest workspace overlays require `Executor::supports_guest_workspace_overlay`
 (default false), independently of VM network attachment support. Executor names
 remain persisted descriptions, not runtime capability checks.
 
-Containers use the host architecture. `--container-platform` (configuration:
-`container.platform = "linux-amd64"` or `"linux-arm64"`) optionally asserts that
-native platform; an explicit non-native selection is rejected before execution,
-including with a prepared rootfs. It does not enable
-cross-platform emulation or artifact auto-discovery. A configured platform also
-requires the container executor rather than being ignored by host/VM execution.
-Without the option, image preparation and container execution use the native platform.
-
-The native OCI executor puts the resolved workload argv in `process.args` and
-starts it directly with `runc` (or explicitly selected `crun`). The host Session
-owns OverlayFS staging, any OverlayNet/Gateway proxy, stdio, cancellation,
-deadlines and completion. The container receives the mounted workspace view and
-proxy configuration; proxy use in `host` network mode remains cooperative.
-The OCI bundle and runtime state are host-private. No pVisor executable, Session
-control socket, or result handoff directory is mounted. The runtime's init PID file
-distinguishes launch failure from a workload exit; no workload file is accepted
-as outcome or enforcement evidence.
+VM container execution uses the native platform; selecting an image platform
+does not enable cross-platform emulation.
 
 ## Native VM wait observation
 
@@ -556,7 +543,7 @@ observe_vcpu_waits = true
 
 Embedded callers set `VmSettings::observe_vcpu_waits` before constructing
 `VmExecutor`. Resume and execution fork retain the executor's VM settings.
-Run configuration rejects observation for Host and native OCI tasks.
+Run configuration rejects observation for Host tasks.
 
 The native runner calls `pvisor_vm::api::VcpuObservationControl::
 set_vcpu_observation(true)` on the built VM handle. Failure aborts VM startup;
@@ -581,7 +568,7 @@ it. The source checkpoint stays pinned until the child pin is removed.
 Workspace forks reject explicit grants with a default-allow policy because the
 child's driver settings cannot represent that combination without losing grants.
 
-`pvisor spawn` starts a terminal frontend and one owner over an inherited private
+`pvisor run --config FILE` starts a terminal frontend and one owner over an inherited private
 socketpair. The owner stays in the original session, in its own process group;
 Linux makes it the subreaper and retains pidfd-based descendant cleanup. For an
 interactive Session the frontend gives the original controlling terminal to the
@@ -824,9 +811,11 @@ come from the built runtime, and invocation/policy inputs come from the admitted
 SessionSpec. The caller's unrelated settings cannot replace these captured inputs.
 Executors returning no continuation settings are rejected by managed VM admission
 before startup; bare `PVisor::start_session` remains available. Host processes and VMs
-are the two built-in execution environments. `SessionConfig` also retains the
-`container` adapter for forwarding native OCI requests to `runc` or `crun`.
-Running an OCI image in a VM still records a VM, not a forwarded container.
+are the two built-in execution environments. `SessionConfig` rejects the
+retired `container` executor and its settings rather than falling back to Host.
+Existing Host and VM task records can still contain the exact unused default
+table serialized by earlier builds. No OCI settings are restored.
+Running an OCI image in a VM records a VM.
 See [Core](../pvisor-core/README.md) for executor record compatibility.
 Executor wrappers must forward this method. For terminal reporting, use
 `PVisorBuilder::on_executor_output` before teardown without wrapping the executor.
@@ -852,9 +841,13 @@ Projection reads the caller's
 environment and filesystem but does not create storage or start a workload.
 Prepared JSON requests and restored executions already have a spec and skip this step.
 
-`PVisorConfig::from_session_config` combines the prepared overlay with a single
+`PVisorConfig::from_session_config(config, overlay)` combines the prepared overlay with a single
 network policy for OverlayNet and Gateway. Pass it to `PVisorBuilder::config`
-and set storage and the executor separately. Capture requires the `gateway` feature.
+and set storage and the executor separately. Model routing requires the `gateway` feature.
+Without explicit storage, drivers that require it use a per-Session directory
+under `PVISOR_RUN_HOME` or `~/.pvisor/runs`, with a temporary Run root when
+the default path overlaps a lower layer. Plain unstaged local execution without
+a network driver can still run without a durable record.
 
 `plan_for` previews runtime defaults, not the final child environment. Storage,
 overlay, standalone proxy and Gateway launches all offer `PVISOR_NETWORK_POLICY`
@@ -1000,7 +993,7 @@ Native control authority remains available through the handle/service. The daemo
 supervisor endpoint. Ordinary CLI controls discover the owner from the Session:
 
 ```bash
-pvisor spawn --executor vm -- /bin/sleep 600
+pvisor run --config vm.toml -- /bin/sleep 600
 pvisor status last --json
 pvisor suspend last --vm-pause
 pvisor resume last
@@ -1027,26 +1020,16 @@ stronger CPU/device quiescence boundary. Successful live replies are JSON;
 typed Host errors and transport/parsing failures exit nonzero but need not
 produce JSON. Non-VM controls are unsupported, not signal emulation.
 
-Core's `host_protocol` defines `HostVmCommand` and `HostVmResult`; this crate
+Core's `host_protocol` defines `HostVmCommand` and `HostExecutionResult`; this crate
 exports them with the Host envelopes and `host_vm_exchange` for embedded callers.
-The exchange takes an `SessionControlRequest<HostVmCommand>` and returns an
-`SessionControlResponse<HostVmResult>`. Successful CLI output contains the result's
+The exchange takes a `SessionControlRequest<HostVmCommand>` and returns a
+`SessionControlResponse<HostExecutionResult>`. Successful CLI output contains the result's
 `status` and `value` fields.
 
-| Run CLI | `[vm]` field | Default |
-| --- | --- | --- |
-| `--vm-control-socket PATH` | `control_socket` | Unset: owner uses `/tmp/pvisor-host-<effective-UID>/sessions/<session-id>/<execution-id>/control.sock` (canonical `/tmp`) |
-| `--vm-ram-backing FILE` | `ram_backing` | Unset: execution-local file in ordinary file-backed mode |
-| `--vm-ram-compression[=BOOL]` | `ram_compression` | `false`; Linux FUSE backing only |
-| `--vm-cold-ram-compression[=BOOL]` | `cold_ram_compression` | `false`; Linux x86_64 local cold pager |
-| `--vm-ram-dedup[=BOOL]` | `ram_dedup` | `false`; best-effort host advice |
-| `--vm-memory-pool SOCKET` | `memory_pool` | Unset; experimental Linux physical/sealed-compressed or Apple Silicon legacy pool |
-| `--vm-node-socket SOCKET` | `node_socket` | Unset; same-host resource service |
-| `--vm-snapshot-filesystem-pool DIR` | `snapshot_filesystem_pool` | Unset; Linux x86_64 no-network native checkpoint lower pool |
-
-Boolean flags accept bare=true or `=true` / `=false`; omission preserves config.
-VM options require an explicitly selected VM, including `=false`. Path
-options override only their corresponding field. Custom CLI and embedded control
+Use `pvisor run --config FILE` with `run.executor = "vm"`. Configure RAM backing,
+compression, dedup, external pools and debug endpoints in the
+[`[vm]` table](../../docs/src/en/reference/cli.md#vm-memory-options).
+Custom CLI and embedded control
 paths must remain under the canonical private Host authority root, with checked
 `0700` ancestors. Existing sockets are never overwritten. The socket is removed
 at termination and is never exported as guest discovery metadata.
@@ -1155,7 +1138,7 @@ It does not cover upstream connection/header latency or extend the guest lease.
 
 `max_bytes` accepts 1 byte through 16 MiB; `max_wait` must be >0 and <=60 seconds.
 These are Host limits, not measured optimal thresholds. The copy buffer contains
-at most `max_bytes` payload bytes. HTTP/TLS transport memory, capture storage and
+at most `max_bytes` payload bytes. HTTP/TLS transport memory, protocol state and
 one already-received chunk's unread suffix are additional: an oversized chunk
 ends buffering immediately without another upstream read. The suffix is retained
 and replayed once after the copied prefix. This is not a total process RSS or
@@ -1165,7 +1148,7 @@ fallbacks do not acquire additional prefix buffers.
 Response headers/data wait for acknowledged resume. An already-started pause or
 offload is allowed to finish (including Host backing publication) before resume;
 therefore `max_wait` bounds collection, not end-to-end delivery latency. Each
-batch crosses a resume barrier and uses the existing translation, capture and
+batch crosses a resume barrier and uses the existing translation and
 backpressure path. While a batch is queued, a delivery hold prevents rearming.
 An internal marker acknowledges consumption of all prior output queue items by
 the HTTP body writer; it is not a TCP ACK or proof of guest application consumption.
@@ -1305,8 +1288,7 @@ acquire/release adapter. Embedded callers retain explicit resource ownership and
 must release consumers before backing owners.
 
 Linux x86_64 also has default-off experimental instance-local live cold
-compression: `VmSettings.cold_ram_compression` / `[vm].cold_ram_compression` or
-`pvisor spawn --vm --vm-cold-ram-compression -- COMMAND`. With the flag enabled,
+compression: `VmSettings.cold_ram_compression` / `[vm].cold_ram_compression`. With it enabled,
 the runner automatically starts the runtime-owned userfaultfd pager over private
 anonymous ordinary RAM using `LocalColdRamStore`, without a live backing file,
 FUSE or a service. This is separate from `vm.ram_compression` (FUSE backing).
@@ -1377,6 +1359,8 @@ Session projection. Waiters, output followers and staged bind checks use
 the same exact generation lookup. A per-ID file cannot replace a missing
 generation receipt.
 
+`docker::Store::existing_inventory()` observes existing default catalogs without
+creating storage. It counts image IDs, not tags, and is not a reservation.
 `docker::Store::discover()` presents image VMs and explicitly registered
 `run @host` / `run @root` Sessions through `containers` and `find_container`.
 `Store::open` remains isolated. The Run home's `.pvisor/containers` index binds
@@ -1414,7 +1398,7 @@ streams in the Execution stage. Logs and completion evidence may contain secrets
 
 `docker::Create.managed_memory` is an explicit Linux x86-64 opt-in for a
 cooperative pressure scheduler. It preserves ordinary OCI image resolution,
-V2 caches, overlays, guest exec and the existing per-container owner. It adds a
+Image Pack caches, overlays, guest exec and the existing per-container owner. It adds a
 private raw (uncompressed) RAM file and a same-UID host-only control socket for
 that exact container ID/launch generation. `docker::managed` exposes Status,
 Offload-with-existing-backing and Resume using the existing `VmControl`; it
@@ -1841,8 +1825,8 @@ Cold faults still fetch decoded data over virtio-fs; the compressed pack is not
 directly mapped into guest memory.
 Copy-up may materialize a whole file in the projection before copying into upper;
 normal projection teardown removes it. Old directory records, missing platform
-fields and retired raw/paged V1 storage are rejected. Pinned prerelease radix V2
-images remain readable; new writers use Image Pack V1. Re-pull or rebuild to
+fields, retired raw/paged V1 and prerelease Lazy Image V2 storage are rejected.
+Readers and writers use Image Pack V1. Re-pull or rebuild to
 publish in the new format. Existing stores are not converted or deleted.
 
 Remote bindings set `CachedImage.repository` to an immutable S3 or HTTP(S)
@@ -1947,7 +1931,7 @@ and 2,000,000 content spans; object limits can be reached first. Publication sti
 plans metadata in O(N) memory while staging encoded content on disk and bounding
 upload concurrency. See [the storage design](../../docs/src/en/design/experimental/image-pack/index.md).
 
-Fixed V2 direct-image attachments additionally register a stable *logical*
+Fixed Image Pack direct-image attachments additionally register a stable *logical*
 namespace lease; legacy sources do not. Experimental
 `PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE=1` lets eligible no-journal VM image views
 use the existing guest directory mirror without declaring their growing physical
@@ -1958,14 +1942,14 @@ caches, DAX and data-object qualification are unchanged by this switch alone. Ca
 enabled logical-mirror owner is explicitly unsupported.
 
 Separate `PVISOR_VM_FS_LOGICAL_DATA_CACHE=1` additionally opts eligible Linux
-no-journal V2 views into independent guest content-page caching. It uses the
+no-journal Image Pack views into independent guest content-page caching. It uses the
 leased logical object/length domain, not native placeholder inode identity.
 Native open-description checks, verified content reads, upper separation and
 capture refusal remain. Guest/host writeback and DAX are outside this experiment;
 the flag defaults off and old peers retain ordinary reads.
 
 `PVISOR_VM_FS_REUSE_LAZY_NODES=1` is a default-off direct-image experiment.
-Only fixed V2 sources reuse a positive Node after this projection has completed
+Only fixed Image Pack sources reuse a positive Node after this projection has completed
 its full no-symlink ancestor walk and native publication. Reuse consults the
 existing inode/path tables; no second metadata cache or negative cache is added.
 Unprojected names, legacy sources and traversal failures retain the original
@@ -1978,7 +1962,7 @@ EOF rules, and does not retain guest buffers after the request. A failed request
 may have copied a verified prefix but must publish an error, not a partial success.
 Native FD reads and the host FUSE owned-buffer path are unchanged.
 
-`PVISOR_VM_FS_DIRECT_LAZY_COPY=1` lets fixed V2 direct-image producers fill Core's
+`PVISOR_VM_FS_DIRECT_LAZY_COPY=1` lets fixed Image Pack producers fill Core's
 private upper temporary file from verified blocks, without first materializing
 and syncing a complete native lower copy. It is default-off, rejects other values,
 retains preimage/metadata/source validation and full-length checks, and never
@@ -2202,8 +2186,8 @@ configuration/source types. Existing public cache constant import paths remain
 compatible; this is not a global environment registry or a new cross-crate API.
 
 Use `Execution::subscribe()` for live status, `ExecutionHandle::wait()` for
-the result and `log` for diagnostics. Only Gateway capture and Replay keep
-domain-specific traces. Durable metadata uses `pvisor_core::persistence::Persistence`.
+the result and `log` for diagnostics. Replay owns its own event log.
+Durable metadata uses `pvisor_core::persistence::Persistence`.
 
 Application sources live under `../../apps/cli/`: `src/cli.rs`, `src/session/`,
 `src/docker/`, `src/host/`, `src/terminal/`, `src/companions.rs`,
@@ -2220,7 +2204,7 @@ application where they describe frontend behavior.
 
 ## Lazy image reader and transport
 
-Lazy storage V2 uses compressed directory frames and `pvisor-v2:` immutable
+Image Pack V1 uses compressed directory frames and `pvisor-image-pack:v1:` immutable
 handles. Reader and transport capabilities below are independent of the storage
 version; OCI contents, guest commands, copy-up/export ownership and the
 physical-lower stability declaration retain their contracts.
@@ -2397,7 +2381,7 @@ of the live workspace. Prepare the base with `SnapshotStore::prepare_rootfs`
 and use the returned base's `reference().id` for `BASE_ID`.
 
 ```bash
-pvisor spawn --vm --rootfs-base-store /opt/pvisor-bases --rootfs-base BASE_ID -- /bin/sh
+pvisor run --config vm.toml --rootfs-base-store /opt/pvisor-bases --rootfs-base BASE_ID -- /bin/sh
 ```
 
 The source must be quiescent and independent of the store. Initial preparation

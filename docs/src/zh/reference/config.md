@@ -6,7 +6,7 @@
 
 ## 当前可用的配置入口
 
-在 Unix 上，用 `pvisor run --config FILE` 读取 TOML 格式的 `SessionConfig`，用 `pvisor run --spec FILE --result-file PATH` 读取准备好的 JSON 格式 `SessionSpec`。[任务选择参数](cli.md#run-task) 必须紧跟 `run`。项目的 `run.toml` 需要显式传入，工作区的 `policy.toml` 会自动加载，详见[策略字段](policy.md)。
+在 Unix 上，用 `pvisor run --config FILE` 读取 TOML 格式的 `SessionConfig`，用 `pvisor run --spec FILE --result-file PATH` 读取准备好的 JSON 格式 `SessionSpec`。选择[一种输入](cli.md#run-task)，将所有选项放在工作负载前。项目的 `run.toml` 需要显式传入，工作区的 `policy.toml` 会自动加载，详见[策略字段](policy.md)。
 
 下面的示例在 Linux 宿主执行任务，捕获标准输入输出，并把改动暂存在项目外。请将配置存为 `run.toml`，选择一个新的暂存目录。
 
@@ -30,7 +30,7 @@ policy = "deny"
 
 ```bash
 pvisor run --config run.toml
-pvisor status --review ../stage-config-001
+pvisor review --details ../stage-config-001
 pvisor inspect --files ../stage-config-001 -- cat result.txt
 ```
 
@@ -49,7 +49,7 @@ command = ["/bin/sleep", "10"]
 observe_vcpu_waits = true
 ```
 
-`vm.observe_vcpu_waits` 是布尔值，默认关闭。开启后只做 EXP-001 M0 观测，不自动卸载内存。要求 Linux x86_64/KVM 或 Apple Silicon macOS/HVF 的 VM executor；HVF 运行验收尚未完成。恢复和执行分叉保留该设置。请从输入文件中删除已退役的 `[features]` 表和 `container.pvisor_binary`。
+`vm.observe_vcpu_waits` 是布尔值，默认关闭。开启后只做 EXP-001 M0 观测，不自动卸载内存。要求 Linux x86_64/KVM 或 Apple Silicon macOS/HVF 的 VM executor；HVF 运行验收尚未完成。恢复和执行分叉保留该设置。
 
 ## Daemon 配置 {#daemon}
 
@@ -82,7 +82,7 @@ observe_vcpu_waits = true
 | --- | --- | --- |
 | `vm.observe_vcpu_waits` | 布尔值，`false` | 仅观测原生 VM |
 | `filesystem` | `host`（默认）/ `sandbox` | `--filesystem`；它是顶层字符串，不是 `[filesystem]` 表 |
-| `run.executor` | `host`（默认）/ `container` / `vm` | `--executor` |
+| `run.executor` | `host`（默认）/ `vm` | `--vm` 选择 VM |
 | `run.command` | 字符串数组，默认空 | `--` 后的命令；实际运行必须提供 |
 | `run.agent` | 字符串，`agent` | `--name` |
 | `run.timeout_ms` | 可选整数，毫秒 | `--timeout`；CLI 接受时长字符串 |
@@ -93,9 +93,8 @@ observe_vcpu_waits = true
 | `overlayfs.stage` / `max_size` | 可选路径 / 字节数 | `--stage` / `--overlayfs-max-size`；存在 `[overlayfs]` 即请求暂存 |
 | `overlayfs.mount` / `access` | 表数组 | `--mount` / `--access`；规则语法见[文件策略](../guides/policies/files.md) |
 | `overlaynet` | 网络模式、策略和规则 | `mode` 默认 `auto`，`listen` 默认 `127.0.0.1:0`，`policy` 默认 `public` |
-| `gateway` | 可选捕获与路由 | `mode` 默认 `off`；capture 需要编译 Gateway feature |
+| `gateway` | 可选模型路由 | `mode` 默认 `off`；`route` 需要编译 Gateway feature |
 | `policies.session/workspace/user` | 策略层 | 不同层取最严格约束 |
-| `container` | OCI 参数 | runtime 默认 `runc`、network 默认 `host`；image/rootfs 二选一 |
 | `vm` | VM 参数 | `memory_mib = 2048`、`cpus = 2`；macOS 必须提供 Linux rootfs/image |
 
 类型与默认值来自 `crates/pvisor/src/config.rs`。标为内部解析或 `serde(skip)` 的字段不是配置接口。
@@ -103,17 +102,20 @@ observe_vcpu_waits = true
 ## 覆盖规则与常见错误
 
 - 显式 CLI 标量覆盖配置值；命令替换 `run.command`。
+- 使用 VM 设置前将 `run.executor` 设为 `vm`。即使指定 `--vm`，也会拒绝已退役的 `container` 值和 `[container]` 表。
 - 重复列表选项通常替换整份配置列表；`--mount` 替换整份挂载列表，`--access` 追加规则，`--clear-access` 才清空默认与配置规则。
 - `--safe` 位于配置与显式 CLI 之间，并清空配置的 `run.pass_env`；之后显式的 `--pass-env` 生效。
 - 未知字段被拒绝；`filesystem = "sandbox"` 不能写成 `[filesystem] mode = "sandbox"`。
 - 含路径的配置没有“以配置文件目录为根”的通用承诺；从预期工作区启动，跨环境使用绝对路径。
 
 
-`[vm].memory_pool` 是实验性外部池的 socket 路径，默认未设置；CLI 对应 `--vm-memory-pool SOCKET`，Rust SDK 对应 `VmSettings.memory_pool`。Linux 协商物理页共享或 sealed 压缩对象；压缩模式要求内核缺页 userfaultfd，并在服务丢失后保留本地恢复。Apple Silicon 保留 legacy 远程池。见[daemon 池模式](../guides/daemon/index.md#memory-pool)。
+`[vm].memory_pool` 是实验性外部池的 socket 路径，默认未设置；`-M` 选择 `auto`，Rust SDK 对应 `VmSettings.memory_pool`。Linux 协商物理页共享或 sealed 压缩对象；压缩模式要求内核缺页 userfaultfd，并在服务丢失后保留本地恢复。Apple Silicon 保留 legacy 远程池。见[daemon 池模式](../guides/daemon/index.md#memory-pool)。
 
 ## 常用分组的具体字段 {#settings}
 
 ### Run 与资源额度
+
+`--memory` 推荐使用 `MiB` 或 `GiB`。两种入口的 `1GiB` 都是 1,073,741,824 字节。为兼容旧脚本，`1GB` 在原生任务中是 1,000,000,000 字节，在 Docker 风格的 `run` 中是 1,073,741,824 字节。
 
 `[run]` 的 `command` 是字符串数组，不经 shell 自动展开。需要管道或重定向时显式使用 `/bin/sh -c`。`executor` 默认 `host`，`stdio` 默认 `inherit`，`policy` 默认 `observe`，`timeout_ms` 默认未设置。
 
@@ -135,26 +137,23 @@ observe_vcpu_waits = true
 
 `[overlaynet]` 的 `mode` 取 `auto`、`off`、`proxy`，`policy` 取 `public`、`deny`、`allowlist`。`allow` 是目标字符串数组，`rules`、`deny`、`limits` 是结构化表数组。默认列表为空；端口、协议与地址规则见[策略字段](policy.md)。
 
-### Container 与 VM
+将 `--overlaynet-policy` 和 `--overlaynet-rule` 换为 `[overlaynet]` 下的 `policy`
+和每项授权对应的 `[[overlaynet.rules]]` 表。VM 联网用 `mode = "auto"`，
+宿主代理用 `mode = "proxy"`。新的 `--overlaynet-allow` 列表会**替换**
+全部授权，包括端口和私有 IP 设置。`--safe` 在显式 CLI 覆盖前用预设替换正向授权，
+保留配置中的拒绝规则和限速。
+
+### VM
 
 | 表 | 字段及默认值 |
 | --- | --- |
-| `container` | `runtime = "runc"`，`image = ""`，`network = "host"`，`read_only_rootfs = false`，`mounts = []` |
-| `container` 可选字段 | `rootfs`、`platform`、`workdir`、`user` |
-| `container.mounts` 每项 | `source`、`target`，`read_only = false` |
 | `vm` | `memory_mib = 2048`，`cpus = 2`，`rootfs_immutable = false`，`ram_compression = false`，`cold_ram_compression = false`，`ram_dedup = false` |
 | `vm` 可选字段 | `rootfs`、`prepared_rootfs`、`image`、`image_store`、`library_dir`、`control_socket`、`ram_backing`、`memory_pool`、`node_socket`、`snapshot_filesystem_pool` |
 
-`container.platform` 取 `linux-amd64` 或 `linux-arm64`，是可选的原生宿主架构断言。匹配值会被接受；跨架构值会被拒绝，即使设置了预制 `container.rootfs`。host 和 VM 配置会拒绝已配置的平台。它不启用模拟执行。见[容器准备](../guides/executors/container.md)。`container.network` 取 `host`、`bridge` 或 `none`，但 CNI 支持尚未实现，当前会拒绝 `bridge`。
-
 #### VM 控制与内存覆盖 {#vm-control-memory}
 
-所有控制/内存字段都有 CLI 对应项，见[选项表](cli.md#vm-memory-options)。
-`--vm-ram-compression`、`--vm-cold-ram-compression` 和 `--vm-ram-dedup`
-接受裸标志（`true`）或 `=true` / `=false`。省略时保留 TOML 值；
-显式 `=false` 关闭配置的 `true`。在 `[run]` 下设置 `executor = "vm"`，
-或使用 `--vm` / `--executor vm`。`[vm]` 表和 VM 专用参数均不选择执行器。
-非 VM 执行拒绝 VM 专用参数和 `vm.control_socket`。
+用下例中的布尔字段配置内存压缩和去重。
+`--cpu` 和 `--memory` 覆盖资源时不重置这些字段。参见[VM 设置表](cli.md#vm-memory-options)。
 
 调试时启用去重并指定固定控制路径的 live VM：
 
@@ -172,12 +171,11 @@ ram_dedup = true
 
 ```bash
 install -d -m 0700 /tmp/pvisor-host-1000
-pvisor spawn --config vm-control.toml
-pvisor spawn --config vm-control.toml --vm-ram-dedup=false
+pvisor run --config vm-control.toml
 ```
 
-将 TOML 保存为 `vm-control.toml`；前一个 Execution 结束并释放 socket 后再
-依次执行命令。该 Linux 示例假设有效 UID 为 `1000`；替换为自己的有效 UID
+将 TOML 保存为 `vm-control.toml`；前一个 Execution 结束并释放 socket 后方可
+复用路径。该 Linux 示例假设有效 UID 为 `1000`；替换为自己的有效 UID
 和规范化 `/tmp`（macOS 通常是 `/private/tmp`）。`vm.control_socket`
 是可选的仅宿主调试创建路径，默认未设置。省略时，owner 在
 `/tmp/pvisor-host-<有效 UID>/sessions/<session-id>/<execution-id>/control.sock`
@@ -193,13 +191,12 @@ socket 为 `0600`，不覆盖已有路径。执行器将整个权限根目录排
 `--vm-socket PATH` 仅作调试覆盖，同时要求 `--vm-session-id` 和
 `--vm-execution-id`；当前调试路径的取消限制见
 [owner 控制边界](../design/architecture.md#host-limits)。这些子命令局部选项
-必须放在支持的命令之后，不是 `[vm]` 配置字段。`ctrl` 不是兼容别名。
+必须放在支持的命令之后，不是 `[vm]` 配置字段。
 活 `resume`（包括 `--vm-load`）继续同一 Execution，不是快照重启，也不预触
 全部 RAM 页；已停止 Session 的普通 resume 恢复封存检查点。非 VM 控制不受支持。
 
-`--vm-node-socket SOCKET` 覆盖 `vm.node_socket`；
-`--vm-snapshot-filesystem-pool DIR` 覆盖 `vm.snapshot_filesystem_pool`。
-省略路径标志保留配置。快照池必须由宿主管理，位于 VM 可写根及快照 store
+节点服务和快照池分别使用
+`vm.node_socket` 和 `vm.snapshot_filesystem_pool`。快照池必须由宿主管理，位于 VM 可写根及快照 store
 之外，并与 Session 位于同一卷；其 Linux x86_64 无网络 profile 不代表通用 VM
 快照支持。本地冷 pager 的单一选项同时启用回收与压缩，不是独立开关。
 它与 backing/FUSE 压缩、去重、外部池、快照捕获/恢复、快照文件系统池及
@@ -210,7 +207,7 @@ VM 的内存以 MiB 为单位，CPU 是正整数。`ram_backing` 保存 RAM 文�
 
 `[vm].cold_ram_compression = true`（`VmSettings.cold_ram_compression`）在使用
 VM executor 时启用实验性的 Linux x86_64 实例本地 live 压缩；
-CLI 对应参数为 `--vm-cold-ram-compression`。默认值为 `false`，采用
+默认值为 `false`，采用
 私有匿名 RAM，没有 live backing 文件，不需要 FUSE 或外部服务，区别于
 `ram_compression`。必须具备 userfaultfd syscall 或 `/dev/userfaultfd` 的
 内核缺页权限；编译支持不代表权限，缺少权限时启动失败，不回退或修改
@@ -222,7 +219,7 @@ CLI 对应参数为 `--vm-cold-ram-compression`。默认值为 `false`，采用
 进行且无需 guest 参与的驱逐/refault 探测，不是普通 pause 或读访问热度
 检测器，不承诺生产密度。
 
-`[vm].ram_dedup = true` 或 `--vm-ram-dedup` 为 VM 请求尽力而为的宿主 RAM 去重建议。它与 `memory_pool`、`ram_compression`、`cold_ram_compression` 及 `PVISOR_EXPERIMENTAL_MEMORY_POOL` 互斥。Linux 建议面向普通私有匿名 RAM 与恢复的私有 COW 映射；live `MAP_SHARED` RAM 被跳过，不转换映射。macOS 对其他条件合格的映射报告不支持。runner 将安装报告写入 stderr，建议失败仍继续运行；`accepted_bytes` 不是已合并字节、节省，也不证明扫描已启用。不修改全局 KSM 参数或增设服务。启用前先核对[去重边界与共享风险](../design/memory-optimization/deduplication.md#direction)。
+`[vm].ram_dedup = true` 为 VM 请求尽力而为的宿主 RAM 去重建议。它与 `memory_pool`、`ram_compression`、`cold_ram_compression` 及 `PVISOR_EXPERIMENTAL_MEMORY_POOL` 互斥。Linux 建议面向普通私有匿名 RAM 与恢复的私有 COW 映射；live `MAP_SHARED` RAM 被跳过，不转换映射。macOS 对其他条件合格的映射报告不支持。runner 将安装报告写入 stderr，建议失败仍继续运行；`accepted_bytes` 不是已合并字节、节省，也不证明扫描已启用。不修改全局 KSM 参数或增设服务。启用前先核对[去重边界与共享风险](../design/memory-optimization/deduplication.md#direction)。
 
 `[vm].snapshot_filesystem_pool` 为首次启动及从快照恢复的 VM capture 启用不可变 lower 引用，也覆盖不同 VM 的首次 capture。首次 seal 后，控制连接持有已验证的 owner；后续 capture 验证完整原 lower 并复用已封存的 pool 树，不扩大 runner 的访问范围。原生调用方应使用宿主管理的绝对路径，与 Session store 位于同一卷，并处于所有 VM 可写根和快照 store 之外。首次缓存未命中时，每个不可变摘要创建一棵 pool 树；并发未命中按摘要串行，命中不产生临时 lower 副本。此选项启用的原生 v5 快照以独立持有的 64 KiB 压缩块保留私有文件内容，复用未变化的内容；恢复时重建私有可写 inode，并保留完整元数据及硬链接关系。运行中的块 owner 在父快照退役和 GC 后仍然有效。封存先按解码后的内容标识查找 pool 块，命中时完整校验并直接复用，仅未命中才压缩；完整 RAM 压缩封存也使用这一路径。原生 capture 直接编码经过宿主认证的冻结私有目录，不产生中间私有数据树；导入、恢复和暂停任务的文件导出均不打开记录中的原始私有路径。完整数据校验仍保留；延迟和密度收益需要实测。此配置不支持网络、共享内存池、普通与 live 冷 RAM 压缩及显式 RAM backing。备份须保留 pool 与相关 Session store，或导出完整快照。
 
@@ -274,11 +271,9 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 负项缓存、WB 和 DAX 不因此开启；显式 `PVISOR_VM_FS_READONLY_FLUSH_ELISION=0`
 保留原 FLUSH。准备费用与运行耗时分别测量。
 
-### 捕获与记录
+### Gateway 路由
 
-`[gateway]` 默认 `mode = "off"`，捕获模式为 `capture`。默认 `admin_listen = "127.0.0.1:0"`、`level = "dialogue"`、`session_header = "x-pvisor-session-id"`、`debug = false`、`routes = []`。请移除已停用的 `profile` 和 `zcode_builtin_config`，自行设置客户端端点并[显式配置 Gateway 路由](../guides/capture.md)。
-
-捕获写入 Run 目录下的 `.capture/events.trace.jsonl`。请从旧配置移除已退役的 `record` 表。参见[Session 与存储](../concepts/sessions.md)。
+`[gateway]` 默认 `mode = "off"`。用 `mode = "route"` 和[显式路由](../guides/capture.md)转发模型请求，不保存本地对话。标准输出捕获（`run.stdio = "capture"`）和 Run Bundle 独立于 Gateway。
 
 ## 完整配置字段表 {#all-fields}
 
@@ -292,15 +287,14 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | TOML 路径 / 条目字段 | Rust 类型 | 默认值 | 用途 |
 | --- | --- | --- | --- |
 | `run` | `TaskSettings` | `{}` | 命令与进程设置 |
-| `container` | `ContainerSettings` | `{}` | 选择 OCI 执行器时使用 |
 | `vm` | `VmSettings` | `{}` | VM 执行器设置 |
 | `filesystem` | `FilesystemMode` | `"host"` | `host` 或 `sandbox`；访问控制独立于暂存 |
 | `overlayfs` | `Option<OverlayFsSettings>` | `未设置` | 省略时直接写入；即使是空表也请求暂存 |
 | `overlaynet` | `OverlayNetSettings` | `{}` | 网络驱动与基础策略 |
-| `gateway` | `GatewaySettings` | `{}` | 模型流量捕获与路由 |
+| `gateway` | `GatewaySettings` | `{}` | 模型路由 |
 | `policies` | `pvisor_core::SessionPolicies` | `{}` | 额外的 session、workspace、user 约束 |
 | `run.agent` | `String` | `"agent"` | `--name`；保持默认时 CLI 取命令名 |
-| `run.executor` | `TaskExecutorKind` | `"host"` | `--executor`：host、container、vm |
+| `run.executor` | `TaskExecutorKind` | `"host"` | host 或 vm；`--vm` 可覆盖此选择 |
 | `run.profile` | `pvisor_core::ExecutionProfile` | `"default"` | `default` 或 `safe`；safe 请求沙箱准入与 CLI safe 预设，不表示选择性代理网络不可绕过 |
 | `run.timeout_ms` | `Option<u64>` | `未设置` | 实际经过时间，毫秒；`--timeout 30s` |
 | `run.stdio` | `TaskStdio` | `"inherit"` | inherit 或 capture；`--stdio` |
@@ -310,29 +304,17 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `run.filesystem` | `Vec<FilesystemCapability>` | `[]` | 工作区以外的宿主权限；条目字段见下方 |
 | `run.resource_limits` | `ResourceLimits` | `{}` | 请求额度；运行后对照 Bundle 的有效额度 |
 | `run.command` | `Vec<String>` | `[]` | 参数数组；`--` 后命令替换它；不自动经 shell 展开 |
-| `container.runtime` | `PathBuf` | `"runc"` | OCI runtime 程序；`--container-runtime` |
-| `container.image` | `String` | `""` | OCI 镜像引用；`--container-image` |
-| `container.rootfs` | `Option<PathBuf>` | `未设置` | 已有 rootfs，替代镜像；`--container-rootfs` |
-| `container.platform` | `Option<ContainerPlatform>` | `未设置` | 原生架构断言：linux-amd64 或 linux-arm64；仅 container；`--container-platform` |
-| `container.network` | `ContainerNetwork` | `"host"` | host、bridge、none；`--container-network` |
-| `container.workdir` | `Option<PathBuf>` | `未设置` | 未挂载 Run cwd 时的容器目录；`--container-workdir` |
-| `container.user` | `Option<String>` | `未设置` | uid、uid:gid 或用户名；`--container-user` |
-| `container.read_only_rootfs` | `bool` | `false` | 镜像根目录只读；`--container-read-only-rootfs` |
-| `container.mounts` | `Vec<ContainerMount>` | `[]` | bind mounts；重复 `--container-mount` 替换列表 |
-| `container.mounts[].source` | `PathBuf` | `必需` | 宿主路径 |
-| `container.mounts[].target` | `PathBuf` | `必需` | 容器路径 |
-| `container.mounts[].read_only` | `bool` | `false` | 只读 bind mount |
 | `vm.observe_vcpu_waits` | `bool` | `false` | 观测原生 vCPU 等待；不启用自动卸载 |
 | `vm.control_socket` | `Option<PathBuf>` | `未设置` | 仅宿主可用的 live Execution 端点；默认自动私有 socket；须已有同 UID 0700 父目录及新路径；`--vm-control-socket` |
 | `vm.ram_backing` | `Option<PathBuf>` | `未设置` | 新建 RAM backing 路径；拒绝已有文件；`--vm-ram-backing` |
-| `vm.ram_compression` | `bool` | `false` | Seekable 压缩 backing；`--vm-ram-compression` |
-| `vm.cold_ram_compression` | `bool` | `false` | 实验性 Linux x86_64 本地 live pager；需内核缺页 userfaultfd 权限；无 FUSE/外部池；`--vm-cold-ram-compression` |
-| `vm.ram_dedup` | `bool` | `false` | 显式启用尽力而为的宿主 RAM 去重建议；`--vm-ram-dedup`；与内存池/压缩互斥；接受建议不等于节省 |
-| `vm.memory_pool` | `Option<PathBuf>` | `未设置` | 实验性 Linux 物理/sealed 压缩或 macOS legacy pool socket；`--vm-memory-pool` |
-| `vm.snapshot_filesystem_pool` | `Option<PathBuf>` | `未设置` | 宿主管理的不可变快照 lower 池；仅 Linux x86-64 无网络私有 RAM 配置；`--vm-snapshot-filesystem-pool` |
-| `vm.node_socket` | `Option<PathBuf>` | `未设置` | 同宿主 node 资源服务 socket；恢复时保留共享只读 RAM backing 的引用，直到 native VM 退出；`--vm-node-socket` |
+| `vm.ram_compression` | `bool` | `false` | Seekable 压缩 backing |
+| `vm.cold_ram_compression` | `bool` | `false` | 实验性 Linux x86_64 本地 live pager；需内核缺页 userfaultfd 权限；无 FUSE/外部池 |
+| `vm.ram_dedup` | `bool` | `false` | 显式启用尽力而为的宿主 RAM 去重建议；与内存池/压缩互斥；接受建议不等于节省 |
+| `vm.memory_pool` | `Option<PathBuf>` | `未设置` | 实验性 Linux 物理/sealed 压缩或 macOS legacy pool socket；`-M` 自动选择 |
+| `vm.snapshot_filesystem_pool` | `Option<PathBuf>` | `未设置` | 宿主管理的不可变快照 lower 池；仅 Linux x86-64 无网络私有 RAM 配置 |
+| `vm.node_socket` | `Option<PathBuf>` | `未设置` | 同宿主 node 资源服务 socket；恢复时保留共享只读 RAM backing 的引用，直到 native VM 退出 |
 | `vm.rootfs` | `Option<PathBuf>` | `未设置` | Linux 根目录；Linux CLI 默认宿主 `/`；`--rootfs` |
-| `vm.prepared_rootfs` | `Option<PreparedRootfs>` | `未设置` | 持久封存 rootfs 选择器；VM-only，省略保持原行为 |
+| `vm.prepared_rootfs` | `Option<PreparedBase>` | `未设置` | 持久封存 rootfs 选择器；VM-only，省略保持原行为 |
 | `vm.prepared_rootfs.store` | `PathBuf` | `未设置` | 选择时必填；私有 SnapshotStore，执行调用者 cwd 下解析并持久化 canonical 路径；`--rootfs-base-store` |
 | `vm.prepared_rootfs.base` | `BaseReference` | `未设置` | 选择时必填；已由 store 持久 pin 的基底标识 |
 | `vm.prepared_rootfs.base.id` | `String` | `未设置` | 选择时必填；64 位小写十六进制 seal SHA-256；`--rootfs-base` |
@@ -359,18 +341,16 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `overlayfs.access[].level` | `FilesystemAccessLevel` | `必需` | deny、read、warn、stage、write |
 | `overlaynet.mode` | `OverlayNetMode` | `"auto"` | auto、off、proxy；`--overlaynet`；auto 在 VM 中使用 smoltcp |
 | `overlaynet.listen` | `String` | `"127.0.0.1:0"` | 代理地址；端口 0 由操作系统分配；`--overlaynet-listen` |
-| `overlaynet.policy` | `OverlayNetPolicy` | `"public"` | public、deny、allowlist；`--overlaynet-policy` |
+| `overlaynet.policy` | `OverlayNetPolicy` | `"public"` | public、deny、allowlist |
 | `overlaynet.allow` | `Vec<String>` | `[]` | 兼容的目标字符串授权；优先使用结构化 rules |
-| `overlaynet.rules` | `Vec<NetworkAccessRule>` | `[]` | 结构化授权；字段见 network_rule；`--overlaynet-rule` 替换 |
+| `overlaynet.rules` | `Vec<NetworkAccessRule>` | `[]` | 结构化授权；要求 `policy = "allowlist"` |
 | `overlaynet.deny` | `Vec<NetworkAccessRule>` | `[]` | 结构化拒绝；`--overlaynet-deny` 替换 |
 | `overlaynet.limits` | `Vec<NetworkBandwidthLimit>` | `[]` | 带宽条目；字段见 bandwidth_limit；`--overlaynet-limit` 替换 |
 | `overlaynet.peers` | `Option<PeerNetworkSettings>` | `未设置` | 显式加入同宿主 VM 网络；要求 auto 模式与不受限的网络策略 |
-| `gateway.mode` | `GatewayMode` | `"off"` | off 或 capture；`--gateway-mode` |
+| `gateway.mode` | `GatewayMode` | `"off"` | off 或 route；`--gateway-mode` |
 | `gateway.admin_listen` | `String` | `"127.0.0.1:0"` | 管理地址；端口 0 由操作系统分配；`--gateway-admin-listen` |
-| `gateway.level` | `CaptureLevel` | `"dialogue"` | summary、dialogue、full；`--gateway-level` |
 | `gateway.session_header` | `String` | `"x-pvisor-session-id"` | Session 关联头；`--gateway-session-header` |
-| `gateway.debug` | `bool` | `false` | Gateway 调试；`--gateway-debug` |
-| `gateway.routes` | `Vec<ModelRoute>` | `[]` | 模型路由条目；`--gateway-route` 替换列表 |
+| `gateway.routes` | `Vec<ModelRoute>` | `[]` | 每条路由一个 `[[gateway.routes]]` 表 |
 | `run.resource_limits.memory_bytes` | `Option<u64>` | `未设置` | 字节；`--memory` |
 | `run.resource_limits.processes` | `Option<u64>` | `未设置` | 进程/线程数量；`--max-processes` |
 | `run.resource_limits.cpu_time_ms` | `Option<u64>` | `未设置` | CPU 毫秒；`--max-cpu-time`；独立于任务超时 |

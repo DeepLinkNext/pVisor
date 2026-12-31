@@ -1,8 +1,7 @@
 //! Atomic environment objects with raw or durable compressed RAM. VM freezing belongs to the executor.
 use super::{
     FilesystemLayer, RamBlocks, RawRamIndex, SnapshotLayer, SnapshotRamReader, TreeInventory,
-    blocks, copy_owned_tree, copy_owned_tree_checked, copy_sealed_tree, file_hash, native_path,
-    verify_tree,
+    blocks, copy_owned_tree, copy_owned_tree_checked, copy_sealed_tree, file_hash, verify_tree,
 };
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
@@ -1192,38 +1191,34 @@ impl PendingEnvironment {
             }
         }
         #[cfg(target_os = "linux")]
-        let mut filesystem_capture_stats = None;
-        #[cfg(target_os = "linux")]
-        let filesystem_blocks = if matches!(publication_source, PublicationSource::Chunked)
-            || matches!(publication_source, PublicationSource::Native { .. })
-                && self.filesystem_pool != self.store
-        {
-            let blocks = if let Some(sources) = direct_sources {
-                let (tree, blocks, stats) = super::FilesystemBlocks::capture_sources(
-                    &self.filesystem_pool,
-                    &filesystem,
-                    sources,
-                    &self.staging.path().join("filesystem-blocks"),
-                )?;
-                filesystem = tree;
-                filesystem_capture_stats = Some(stats);
-                super::layers::complete_inventory(&filesystem, &filesystem_layers)?;
-                blocks
+        let (filesystem_blocks, filesystem_capture_stats) =
+            if matches!(publication_source, PublicationSource::Chunked)
+                || matches!(publication_source, PublicationSource::Native { .. })
+                    && self.filesystem_pool != self.store
+            {
+                let (blocks, stats) = if let Some(sources) = direct_sources {
+                    let (tree, blocks, stats) = super::FilesystemBlocks::capture_sources(
+                        &self.filesystem_pool,
+                        &filesystem,
+                        sources,
+                        &self.staging.path().join("filesystem-blocks"),
+                    )?;
+                    filesystem = tree;
+                    super::layers::complete_inventory(&filesystem, &filesystem_layers)?;
+                    (blocks, stats)
+                } else {
+                    super::FilesystemBlocks::capture_with_stats(
+                        &self.filesystem_pool,
+                        &destination,
+                        &filesystem,
+                        &self.staging.path().join("filesystem-blocks"),
+                    )?
+                };
+                super::layers::remove_private_tree(&destination)?;
+                (Some(blocks), Some(stats))
             } else {
-                let (blocks, stats) = super::FilesystemBlocks::capture_with_stats(
-                    &self.filesystem_pool,
-                    &destination,
-                    &filesystem,
-                    &self.staging.path().join("filesystem-blocks"),
-                )?;
-                filesystem_capture_stats = Some(stats);
-                blocks
+                (None, None)
             };
-            super::layers::remove_private_tree(&destination)?;
-            Some(blocks)
-        } else {
-            None
-        };
         write_synced(&self.staging.path().join("machine.json"), machine)?;
         // Detach the sealed RAM inode from writable capture descriptors which
         // callers may still hold. They cannot mutate the published payload.
@@ -1287,25 +1282,14 @@ impl PendingEnvironment {
             fs::remove_file(capture_path)?;
         }
         let manifest = EnvironmentManifest {
-            version: if stage_bases.is_some() {
-                if compressed { 5 } else { 4 }
-            } else if cfg!(target_os = "linux") && {
+            version: match &publication_source {
+                PublicationSource::Stage(_) if compressed => 5,
+                PublicationSource::Stage(_) => 4,
                 #[cfg(target_os = "linux")]
-                {
-                    filesystem_blocks.is_some()
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    false
-                }
-            } {
-                5
-            } else if !filesystem_layers.is_empty() {
-                4
-            } else if compressed {
-                2
-            } else {
-                3
+                _ if filesystem_blocks.is_some() => 5,
+                _ if !filesystem_layers.is_empty() => 4,
+                _ if compressed => 2,
+                _ => 3,
             },
             compatibility,
             stage_bases,
@@ -1357,26 +1341,8 @@ impl PendingEnvironment {
         let _publishing = gate(&self.store, false)?;
         fs::remove_file(self.staging.path().join("writer.lock"))?;
         let destination = self.store.join("objects").join(&id);
-        let old = native_path(self.staging.path())?;
-        let new = native_path(&destination)?;
-        #[cfg(target_os = "macos")]
-        let rc = unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) };
-        #[cfg(target_os = "linux")]
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                old.as_ptr(),
-                libc::AT_FDCWD,
-                new.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        ensure!(
-            rc == 0,
-            "environment publication: {}",
-            std::io::Error::last_os_error()
-        );
+        crate::util::rename_noreplace(self.staging.path(), &destination)
+            .context("environment publication")?;
         File::open(self.store.join("objects"))?.sync_all()?;
         File::open(self.store.join("pending"))?.sync_all()?;
         Ok(NativePublication {
@@ -1531,8 +1497,8 @@ impl PublishedEnvironment {
                 ensure!(
                     unsafe {
                         libc::copyfile(
-                            native_path(&source)?.as_ptr(),
-                            native_path(destination)?.as_ptr(),
+                            super::native_path(&source)?.as_ptr(),
+                            super::native_path(destination)?.as_ptr(),
                             std::ptr::null_mut(),
                             libc::COPYFILE_METADATA | libc::COPYFILE_NOFOLLOW,
                         )

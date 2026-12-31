@@ -68,6 +68,12 @@ struct Ownership {
     next_offload_at: Option<Instant>,
 }
 
+enum Release<'a> {
+    Cleanup(u64),
+    Delivery(&'a WaitEntry),
+    Passive,
+}
+
 pub(crate) struct WaitCoordinator {
     // Gateway owns a separate Tokio runtime which can shut down before cleanup.
     // Accepted work must stay on the Session owner's runtime instead.
@@ -221,7 +227,7 @@ impl WaitEntry {
             .coordinator
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("model wait owner stopped"))?;
-        owner.release(self, true).await?;
+        owner.release(Release::Delivery(self)).await?;
         Ok(round.generation)
     }
 
@@ -257,7 +263,7 @@ impl WaitEntry {
             .ok_or_else(|| anyhow::anyhow!("model wait owner stopped"))?;
         // Explicit resume can end automatic cleanup long before the supplier
         // replies. Recheck current human ownership and termination at delivery.
-        coordinator.release(self, true).await?;
+        coordinator.release(Release::Delivery(self)).await?;
         self.retired.cancel();
         coordinator.clear_active(self.id);
         Ok(())
@@ -426,31 +432,7 @@ impl WaitCoordinator {
         if let Some(entry) = active {
             entry.cleanup_completed().await?;
         }
-        let mut changed = self.changed.subscribe();
-        loop {
-            let ownership = self.state.lock().await;
-            anyhow::ensure!(
-                !self.cancellation.is_cancelled() && self.available(),
-                "execution ended during model wait"
-            );
-            if !ownership.manual_pause {
-                anyhow::ensure!(
-                    matches!(
-                        self.control.state(),
-                        ExecutionState::Running
-                            | ExecutionState::Created
-                            | ExecutionState::Starting
-                    ),
-                    "VM is not running for model delivery"
-                );
-                return Ok(());
-            }
-            drop(ownership);
-            tokio::select! {
-                _ = self.cancellation.cancelled() => anyhow::bail!("execution cancelled during model wait"),
-                result = changed.changed() => { result?; },
-            }
-        }
+        self.release(Release::Passive).await
     }
 
     fn clear_active(&self, id: u64) {
@@ -523,7 +505,7 @@ impl WaitCoordinator {
                 false
             };
             if !rearmed && result.is_ok() {
-                result = self.release(entry, false).await;
+                result = self.release(Release::Cleanup(entry.id)).await;
             }
             round
                 .completion
@@ -703,7 +685,7 @@ impl WaitCoordinator {
                 return Ok(());
             }
             ownership.automatic = Some(entry.id);
-            OperationKind::Pause
+            OperationKind::Pause {}
         };
         // Do not drop this future on wake: completion includes backing publication.
         self.control
@@ -764,7 +746,7 @@ impl WaitCoordinator {
         Ok(true)
     }
 
-    async fn release(&self, entry: &WaitEntry, delivery: bool) -> anyhow::Result<()> {
+    async fn release(&self, release: Release<'_>) -> anyhow::Result<()> {
         let mut changed = self.changed.subscribe();
         loop {
             let mut ownership = self.state.lock().await;
@@ -772,18 +754,20 @@ impl WaitCoordinator {
                 !self.cancellation.is_cancelled() && self.available(),
                 "execution ended during model wait"
             );
-            if delivery {
-                anyhow::ensure!(!entry.retired.is_cancelled(), "model wait already retired");
-            }
-            if ownership.manual_pause && !delivery {
-                // Human ownership needs no automatic resume. Actual response
-                // delivery has its own live barrier and still waits below.
-                return Ok(());
-            }
+            let owner = match release {
+                // Cleanup can finish under a human pause, delivery cannot.
+                Release::Cleanup(_) if ownership.manual_pause => return Ok(()),
+                Release::Cleanup(id) => Some(id),
+                Release::Delivery(entry) => {
+                    anyhow::ensure!(!entry.retired.is_cancelled(), "model wait already retired");
+                    Some(entry.id)
+                }
+                Release::Passive => None,
+            };
             if !ownership.manual_pause {
-                if ownership.automatic == Some(entry.id) {
+                if owner.is_some() && ownership.automatic == owner {
                     self.control
-                        .execute(OperationKind::Resume, ControlOrigin::ModelWait)
+                        .execute(OperationKind::Resume {}, ControlOrigin::ModelWait)
                         .await?;
                     ownership.automatic = None;
                 }
@@ -816,8 +800,8 @@ impl WaitCoordinator {
         anyhow::ensure!(
             matches!(
                 operation,
-                OperationKind::Pause
-                    | OperationKind::Resume
+                OperationKind::Pause {}
+                    | OperationKind::Resume {}
                     | OperationKind::Offload { .. }
                     | OperationKind::Checkpoint { .. }
                     | OperationKind::Suspend { .. }
@@ -852,9 +836,9 @@ impl WaitCoordinator {
         }
         let paused = matches!(
             operation,
-            OperationKind::Pause | OperationKind::Offload { .. }
+            OperationKind::Pause {} | OperationKind::Offload { .. }
         );
-        let resumed = matches!(operation, OperationKind::Resume);
+        let resumed = matches!(operation, OperationKind::Resume {});
         if paused {
             ownership.manual_pause = true;
         }

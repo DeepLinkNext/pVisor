@@ -19,17 +19,17 @@ Run these in the project directory where the command started. If you used an exp
 ```bash
 pvisor status last
 pvisor inspect --files last -- git status --short
-pvisor status --review last
+pvisor review --details last
 ```
 
-`status` tells you whether the Run is still running or has stopped. `inspect --files` runs a command in the read-only Run view, which separates staged changes from changes in the real project. `status --review` shows the persisted Run Bundle and Evidence to help you decide before you apply or drop.
+`status` tells you whether the Run is still running or has stopped. `inspect --files` runs a command in the read-only Run view, which separates staged changes from changes in the real project. `review --details` shows the persisted Run Bundle and Evidence to help you decide before you apply or drop.
 
 ## The agent changed the project directly
 
 First check whether the launch command used staging:
 
 ```bash
-pvisor spawn --stage ../stage-task-001 -- AGENT_COMMAND
+pvisor run --config host.toml --stage ../stage-task-001 -- AGENT_COMMAND
 ```
 
 By default, the host executor sees the host filesystem. Without `--stage`, edits go straight into the project. You can't pick which files to apply afterward. Use `--filesystem sandbox` to restrict file access and `--stage` to review edits before writing them back. If staging was already on, check the recorded stage path and executor warnings before you retry.
@@ -49,12 +49,12 @@ pvisor inspect --files last -- git status --short
 
 The agent modifies the Run-owned view. Writes outside that view may be recorded as an external Effect or may be something the executor cannot provide. Keep the stage outside the project directory, identify the task by an explicit stage path, and do not compare the generated Run directory with the project root by filename alone.
 
-## Capture output is missing
+## No Gateway transcript
 
-A run can have a complete execution record without any model traffic logs. Check the Run Bundle, then confirm that Gateway capture was enabled and inspect `.capture/events.trace.jsonl` under the Run directory.
+Gateway does not store conversations. Check the Run Bundle for execution evidence and aggregate network counters. For replay, retain the agent's native session files.
 
-If model calls are missing, check proxy or base-URL configuration using the [model traffic capture steps](capture.md), then start a new task.
+If model calls fail, check the proxy or base URL using the [Gateway routing guide](capture.md).
 
 ## Before filing an issue
 
-Provide the pVisor version, operating system, executor, the full command, and the relevant `status` and `status --review` output, with credentials and private workspace contents removed. The most helpful report says which capability was requested, which mechanism the Bundle recorded, and where the actual result differed.
+Provide the pVisor version, operating system, executor, the full command, and the relevant `status` and `review --details` output, with credentials and private workspace contents removed. The most helpful report says which capability was requested, which mechanism the Bundle recorded, and where the actual result differed.

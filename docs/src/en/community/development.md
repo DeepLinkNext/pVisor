@@ -32,7 +32,7 @@ The Cargo workspace is organized by product responsibility. Its default member i
 | `crates/pvisor-vm/` | Native VM runtime, portable API, private VMM/platform implementations, embedded guest and kernel/firmware integration |
 | `apps/cli/src/daemon/` | Linux x86_64 sandbox API, native guest protocol adapters and cross-platform cache/pool components |
 | `crates/pvisor-core/` | Operation, Placement, policies, external interactions, file publication and trace framing |
-| `crates/pvisor-gateway/` | Agent protocol forwarding/conversion, capture and projections |
+| `crates/pvisor-gateway/` | Model request authorization, forwarding, protocol conversion and delivery coordination |
 | `crates/pvisor-overlay-core/` | FUSE-independent OverlayFS operations and file access controls |
 | `crates/pvisor-overlayfs/` | FUSE adaptation and mounts |
 | `crates/pvisor-overlaynet/` | Egress policy, HTTP proxy and VM virtio-net path |

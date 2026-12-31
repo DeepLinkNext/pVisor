@@ -6,7 +6,7 @@
 
 ## 当前处理流水线
 
-在 Unix 上，`pvisor replay` 调用同一安装目录里的 `pvisor-replay`。默认在当前环境执行。指定执行器等运行时选项时，`apps/replay/src/managed.rs` 构造 `SessionConfig`，调用同目录的 `pvisor spawn --config`，由外层任务管理隔离和文件暂存。
+在 Unix 上，`pvisor replay` 调用同一安装目录里的 `pvisor-replay`。默认在当前环境执行。指定执行器等运行时选项时，`apps/replay/src/managed.rs` 构造 `SessionConfig`，调用同目录的 `pvisor run --config`，由外层任务管理隔离和文件暂存。
 
 Replay 锁定状态目录，读取[工具调用和续跑记录](journal.md#recovery)。工具开始后，必须有对应的结束记录和随后的运行终态。续跑尚未结束时，即使已经记录运行失败，也不能复用该状态。换新沙箱重新开始前，要先核对可能已经发生的外部副作用。
 

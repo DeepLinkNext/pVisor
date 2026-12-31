@@ -97,7 +97,7 @@ test("terminal uses a new DSH Bash tab and sends one literal same-instance exec,
   const selector = "/state/it's a stage";
   const fetcher = async () => Response.json({
     schema_version: 1, selector, terminal_status: "ready", session_id: "native",
-    argv: ["/usr/bin/pvisor", "exec", "--session", "-it", selector, "/bin/sh"],
+    argv: ["/usr/bin/pvisor", "exec", "-it", selector, "/bin/sh"],
   });
   const result = await plugin.openDshTerminal(ctx, "session", selector, undefined, fetcher);
   assert.equal(result.status, "launch_sent");

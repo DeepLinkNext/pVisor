@@ -185,6 +185,12 @@ export function execute(binary, args, { cwd, env, signal, deadlineMs = 30_000, o
   });
 }
 
+function readReview(binary, task, signal) {
+  return execute(binary, ["review", task.stage, "--json"], {
+    cwd: task.project, signal, outputLimit: REVIEW_LIMIT,
+  });
+}
+
 // Native drop deliberately refuses rollback of an applied Session. Only classify
 // that as an adapter no-op after independent native reads confirm terminal,
 // empty, already-applied state and a preview with no pending apply/recovery.
@@ -441,9 +447,13 @@ export class Backend {
           ...(previous ? ["--workspace-from", previous.stage] : []), "--network", "none", "--timeout", `${seconds}s`,
           execution.rootfs.slice("image=".length), ...argv];
       } else {
-        args = ["run", "--session", "--no-agent-defaults", "--safe", "--executor", execution.selected,
-          "--overlaynet-deny-all", "--stdio", "capture", "--stage", stage, "--timeout", `${seconds}s`];
-        if (execution.selected === "vm") args.push("--rootfs", execution.rootfs);
+        const config = path.join(directory, "run.toml");
+        const vm = execution.selected === "vm";
+        await writeFile(config, `[run]\nexecutor = "${vm ? "vm" : "host"}"\nprofile = "safe"\nstdio = "capture"\n`,
+          { flag: "wx", mode: 0o600 });
+        args = ["run", "--config", config, "--no-agent-defaults",
+          "--overlaynet-deny-all", "--stage", stage, "--timeout", `${seconds}s`];
+        if (vm) args.push("--rootfs", execution.rootfs);
         if (profile) {
           args.push("--mount", `${profile.root}:read`);
           for (const key of Object.keys(rustTaskEnvironment(profile, "/private-home"))) {
@@ -522,9 +532,7 @@ export class Backend {
     fields(input, ["selector"]);
     const task = await this.task(input.selector);
     const binary = await this.#runtime();
-    const observed = await execute(binary, ["status", task.stage, "--review", "--json"], {
-      cwd: task.project, signal, outputLimit: REVIEW_LIMIT,
-    });
+    const observed = await readReview(binary, task, signal);
     if (observed.exit_code !== 0 || observed.interrupted || observed.truncated) {
       throw new Error(`Task output unavailable; native review failed or exceeded its 8 MiB budget: ${observed.stderr}`);
     }
@@ -620,14 +628,14 @@ export class Backend {
     }
     return { selector: observed.selector, project: observed.project, terminal_status: "ready",
       execution_id: status.run.execution_id, session_id: status.run.run_id,
-      argv: [binary, "exec", "--session", "-it", observed.stage, "/bin/sh"] };
+      argv: [binary, "exec", "-it", observed.stage, "/bin/sh"] };
   }
 
   /** Lightweight status never enumerates file or writeback history. */
   async lifecycle(input, signal) {
     fields(input, ["selector"]);
     const task = await this.task(input.selector);
-    return readLifecycle(await this.#runtime(), task, signal);
+    return readLifecycle(await this.#runtime({ statusOnly: true }), task, signal);
   }
 
   /** Paginate only this project's adapter tasks; native status owns lifecycle truth. */
@@ -683,7 +691,7 @@ export class Backend {
     const page = records.slice(offset, offset + limit);
     const items = new Array(page.length);
     // Share runtime validation per page; per-row deadlines prevent one stale owner from blocking discovery.
-    const runtime = page.length ? this.#runtime() : null;
+    const runtime = page.length ? this.#runtime({ statusOnly: true }) : null;
     let nextIndex = 0;
     const readNext = async () => {
       while (nextIndex < page.length) {
@@ -766,12 +774,33 @@ export class Backend {
     }
     const pathArgs = selecting ? selection(input.paths).map((item) => `--path=${item}`) : [];
     const task = await this.task(input.selector);
-    if (action === "review") {
-      const binary = await this.#runtime();
-      const json = await execute(binary, ["review", task.stage, "--json"], {
-        cwd: task.project, signal, outputLimit: REVIEW_LIMIT,
-      });
+    const binary = await this.#runtime({ selecting, statusOnly: action === "status" });
+    if (action === "review" || action === "drop") {
+      const json = await readReview(binary, task, signal);
       const inventory = structuredReview(json, task.project);
+      if (action === "drop") {
+        const id = inventory.review_context?.review_id;
+        if (inventory.review_status !== "complete" || json.signal) {
+          return { ...task, ...json, exit_code: 1, stdout: "", stderr: inventory.review_error || "Review interrupted" };
+        }
+        // Pin this decision. Never refresh a rejected ID and retry discard.
+        const result = typeof id === "string" && id.trim()
+          ? await execute(binary, ["drop", task.stage, "--reviewed", id], { cwd: task.project, signal })
+          : { exit_code: 1, signal: null, interrupted: false, stdout: "", stderr: "No review ID; nothing discarded.", truncated: false };
+        if (result.exit_code !== 0 && !result.interrupted && !result.signal) {
+          try {
+            if (await isAlreadyApplied(binary, task, signal)) {
+              return { ...task, ...result, exit_code: 0, native_exit_code: id ? result.exit_code : null,
+                stdout: "Already applied; no staged candidates to discard. Applied files were not rolled back.",
+                stderr: "", status: "already_applied", noop: true };
+            }
+          } catch {
+            // Unavailable or malformed evidence must not turn a refusal into success.
+          }
+          signal?.throwIfAborted();
+        }
+        return { ...task, ...result };
+      }
       if (inventory.review_status !== "complete" || input.include_diff === false) {
         return { ...task, ...json, stdout: "", ...inventory, diff_status: "not_collected" };
       }
@@ -783,35 +812,21 @@ export class Backend {
         diff_status: detail.exit_code !== 0 || detail.interrupted ? "unavailable" :
           detail.truncated ? "truncated" : "separate_observation" };
     }
-    const binary = await this.#runtime({ selecting });
     let args;
     if (selecting) {
       args = ["apply", task.stage, "--json"];
       if (action === "preview") {
-        args.push("--dry-run", "--json-diff");
+        args.push("--dry-run", "--diff");
       } else {
         args.push("--approved", approvalId);
       }
       args.push(...pathArgs);
     } else {
-      args = [action, task.stage];
-      if (action === "status") args.push("--json");
+      args = ["status", task.stage, "--json"];
     }
     const result = { ...task, ...await execute(binary, args, {
       cwd: task.project, signal, outputLimit: action === "preview" ? REVIEW_LIMIT : OUTPUT_LIMIT,
     }) };
-    if (action === "drop" && result.exit_code !== 0 && !result.interrupted && !result.signal) {
-      try {
-        if (await isAlreadyApplied(binary, task, signal)) {
-          return { ...task, exit_code: 0, native_exit_code: result.exit_code, signal: null, interrupted: false,
-            stdout: "Already applied; no staged candidates to discard. Applied files were not rolled back.",
-            stderr: "", truncated: false, status: "already_applied", noop: true };
-        }
-      } catch {
-        // Unavailable or malformed evidence must not turn a real refusal into success.
-      }
-      signal?.throwIfAborted();
-    }
     return action === "preview" ? presentApplyPreview(result, input) : result;
   }
 }

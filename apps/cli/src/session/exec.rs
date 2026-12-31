@@ -1,15 +1,6 @@
 //! Session exec frontend. The owner admits commands; the caller owns terminal IO.
 #[cfg(target_os = "linux")]
 use anyhow::{Context, ensure};
-use std::path::Path;
-
-pub(crate) fn select(selector: &Path) -> anyhow::Result<pvisor::ExecutionRecord> {
-    super::selected(
-        &Default::default(),
-        Some(selector),
-        Path::new(super::DEFAULT_STORAGE),
-    )
-}
 
 pub(crate) fn run(
     select: impl FnOnce() -> anyhow::Result<pvisor::ExecutionRecord>,

@@ -29,33 +29,21 @@ pub fn default_storage(lower_dirs: &[PathBuf], session_id: &str) -> anyhow::Resu
     }
 }
 
-/// Resolve existing symlink ancestors before validating a new branch path,
-/// without creating directories inside the source Session on rejected requests.
-pub fn fork_stage_candidate(path: &Path) -> anyhow::Result<PathBuf> {
-    let path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    fn resolve(path: &Path) -> anyhow::Result<PathBuf> {
-        if path.try_exists()? {
-            return Ok(path.canonicalize()?);
-        }
-        let name = path.file_name().context("invalid child stage path")?;
-        let parent = path.parent().context("child stage has no parent")?;
-        Ok(resolve(parent)?.join(name))
-    }
-    resolve(&path)
-}
+/// Branch destinations follow the same rules as other candidate paths.
+pub use canonical_candidate as fork_stage_candidate;
 
 /// Canonicalize an existing prefix without creating a requested destination.
-/// Missing suffixes must be ordinary names; symlinked ancestors are resolved.
+/// Missing suffixes must be ordinary names. Existing symlinks must resolve,
+/// including the final component; a dangling link is not a missing directory.
 pub fn canonical_candidate(path: &Path) -> anyhow::Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_owned()
     } else {
         std::env::current_dir()?.join(path)
     };
+    // A trailing slash makes lstat follow the last link. Strip it and `.`
+    // without collapsing `..` across an unresolved component.
+    let absolute: PathBuf = absolute.components().collect();
     let mut prefix = absolute.as_path();
     let mut suffix = Vec::new();
     loop {

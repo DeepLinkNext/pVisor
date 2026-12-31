@@ -76,7 +76,7 @@ fn fixture(prepared: bool) -> PathBuf {
     fs::write(root.join("w/sentinel"), b"host unchanged").unwrap();
     if prepared {
         let mut spec = pvisor_core::SessionSpec::process("result-destination", "test", "/bin/sh");
-        let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.cwd = Some(root.join("w").to_str().unwrap().to_owned());
         process.args = vec!["-c".into(), "printf once >> effects".into()];
         fs::write(root.join("spec.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
@@ -147,7 +147,7 @@ fn successful_external_retry(root: &Path, destination: &Path, prepared: bool) {
     assert_eq!(status["state"], "completed");
     let pid = status["run"]["pid"].as_u64().unwrap();
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
-    checked(
+    let review = checked(
         command(root, &root.join("w"))
             .arg("review")
             .arg(&stage)
@@ -163,10 +163,15 @@ fn successful_external_retry(root: &Path, destination: &Path, prepared: bool) {
         assert_eq!(fs::read(upper.join("accepted")).unwrap(), b"changed");
         assert!(!root.join("w/effects").exists());
         assert!(!root.join("w/accepted").exists());
+        let review: serde_json::Value = serde_json::from_slice(&review.stdout).unwrap();
         checked(
             command(root, &root.join("w"))
                 .arg("drop")
                 .arg(&stage)
+                .args([
+                    "--reviewed",
+                    review["review_context"]["review_id"].as_str().unwrap(),
+                ])
                 .output()
                 .unwrap(),
         );
@@ -207,7 +212,7 @@ fn existing_result_file_refuses_launch_across_frontends() {
             &["run", "--result-file", kind, "@host", "touch", "effects"][..],
             &["run", "--result-file", kind, "@root", "touch", "effects"],
             &["spawn", "--result-file", kind, "--", "touch", "effects"],
-            &["--spec", "../spec.json", "--result-file", kind],
+            &["run", "--spec", "../spec.json", "--result-file", kind],
         ] {
             let output = command(&root, &workspace).args(args).output().unwrap();
             assert!(!output.status.success(), "{args:?} {kind}: {output:?}");

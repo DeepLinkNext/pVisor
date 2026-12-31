@@ -9,7 +9,7 @@ use pvisor::{ExecutionHandle, OverlayHint, PVisor, VmExecutor, VmSettings};
 use pvisor_core::operation::{
     ExecutionCheckpoint, ExecutionSuspension, OperationKind, SnapshotRamStorage,
 };
-use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
+use pvisor_core::{ExecutionState, SessionSpec, StdioMode};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -387,7 +387,7 @@ impl Worker {
 fn spec(a: &Args, workspace: &Path, id: usize) -> SessionSpec {
     let mut s = SessionSpec::process("memory-scale", "integrity", "/usr/bin/python3");
     s.runtime.timeout_ms = Some(165_000);
-    let Invocation::Process(p) = &mut s.invocation;
+    let p = &mut s.invocation;
     p.args = vec![
         "-c".into(),
         GUEST.into(),

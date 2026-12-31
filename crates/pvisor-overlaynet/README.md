@@ -59,7 +59,7 @@ transport cleanup, not an inactivity timeout or periodic write probe.
 Also owns the libkrun VM driver: a non-bypassable virtio-net path whose
 in-process smoltcp stack serves synthetic DNS, then terminates and
 re-originates policy-authorized IPv4 TCP. The Rust guest supervisor configures
-its static IPv4 address and route directly, without waiting for DHCP. Gateway capture is reachable through
+its static IPv4 address and route directly, without waiting for DHCP. Gateway is reachable through
 the guest's virtual router; Gateway and ordinary VM egress share the Execution
 controller, metrics, and bandwidth buckets.
 
@@ -101,8 +101,7 @@ truncated SYN frames through a one-slot backend, checks uninterrupted UDP DNS,
 and then requires an unrelated valid TCP DNS SYN to receive SYN-ACK. This
 guards against rejected packets pinning the table and resetting healthy flows.
 
-Does not own LLM protocol adaptation, upstream selection, session correlation,
-capture events, or trace file writes.
+Does not own LLM protocol adaptation, upstream selection or model delivery.
 [`pvisor-gateway`](../pvisor-gateway/README.md) implements `OverlaySink`
 for those. pVisor owns Session configuration, executor selection, and the recorded
 interception profile.

@@ -12,7 +12,7 @@
 | [1.1 文件系统隔离](pvisor/01-filesystem-isolation) | lower 值、upper 文件数、Bundle changes |
 | [1.2 changeset 管理](pvisor/02-changeset-management) | review/apply/drop 文件数 |
 | [1.3 pVisor 网络边界](pvisor/03-network-isolation) | 允许和拒绝指定目标，以及直连与代理访问的区别 |
-| [1.4 Gateway 捕获与管控 LLM](pvisor/04-gateway-llm-control) | upstream POST、sink requests、LLM events |
+| [1.4 Gateway 转发与管控 LLM](pvisor/04-gateway-llm-control) | upstream POST、sink requests、无本地对话记录 |
 
 ## Run
 

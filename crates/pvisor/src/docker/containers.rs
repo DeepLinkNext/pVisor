@@ -29,10 +29,9 @@ fn directory(home: &Path) -> PathBuf {
 }
 
 fn bindings(dir: &Path) -> anyhow::Result<Vec<StagedContainer>> {
-    if !dir.try_exists()? {
+    if !existing_private_directory(dir)? {
         return Ok(Vec::new());
     }
-    check_private_directory(dir)?;
     let mut entries = vec![];
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -200,6 +199,40 @@ impl Store {
         Self::container_entries(self.all()?, self.run_home.as_deref())
     }
 
+    /// Observe default container identities and count distinct local image IDs
+    /// without initializing either store. Missing catalogs are empty; unreadable
+    /// or invalid catalogs fail. Concurrent publications may change between
+    /// reads, so this snapshot is not admission or mutation authority.
+    pub fn existing_inventory() -> anyhow::Result<(Vec<Container>, usize)> {
+        let root = Self::default_root()?;
+        let containers = Self::existing_containers(&root, Self::observe_instance_at)?;
+        let images = if existing_private_directory(&root)? {
+            Self::catalog_at(&root)?
+                .into_values()
+                .map(|image| image.id)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        } else {
+            0
+        };
+        Ok((containers, images))
+    }
+
+    fn existing_containers(
+        root: &Path,
+        read: impl Fn(&Path, &str) -> anyhow::Result<Option<Instance>>,
+    ) -> anyhow::Result<Vec<Container>> {
+        let images = if existing_private_directory(root)?
+            && existing_private_directory(&root.join("instances"))?
+        {
+            let root = root.canonicalize()?;
+            Self::scan_instances(&root, |id| read(&root, id))?
+        } else {
+            Vec::new()
+        };
+        Self::container_entries(images, Some(&crate::default_session_home()))
+    }
+
     fn container_entries(
         images: Vec<Instance>,
         home: Option<&Path>,
@@ -229,20 +262,10 @@ impl Store {
     /// ambiguous or unreadable identities are errors. This unlocked snapshot
     /// does not reserve the name or authorize operations on its stage.
     pub fn find_existing_container(selector: &str) -> anyhow::Result<Option<Container>> {
-        let root = Self::default_root()?;
-        let instances = root.join("instances");
-        let images = if instances.try_exists()? {
-            check_private_directory(&root)?;
-            check_private_directory(&instances)?;
-            let root = root.canonicalize()?;
-            Self::scan_instances(&root, |id| {
-                ensure!(valid_container_id(id), "invalid container ID");
-                Self::load_instance_at(&root, id)
-            })?
-        } else {
-            Vec::new()
-        };
-        let entries = Self::container_entries(images, Some(&crate::default_session_home()))?;
+        let entries = Self::existing_containers(&Self::default_root()?, |root, id| {
+            ensure!(valid_container_id(id), "invalid container ID");
+            Self::load_instance_at(root, id)
+        })?;
         Ok(Container::select(&entries, selector)?.cloned())
     }
 

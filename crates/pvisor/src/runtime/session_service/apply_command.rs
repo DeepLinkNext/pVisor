@@ -1460,7 +1460,7 @@ mod tests {
                     path.display()
                 );
             }
-            let mut teardown = session.teardown(Some(0), true, false);
+            let mut teardown = session.teardown(true, false);
             assert!(
                 teardown.error_message().is_none(),
                 "{:?}",

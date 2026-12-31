@@ -1,4 +1,4 @@
-//! V2 compressed directory radix indexes and content-only seekable blobs.
+//! Image Pack V1 directory indexes and content-only seekable blobs.
 use super::storage::{MAX_OBJECT, Storage};
 use super::{ImageTotals, MAX_READ, Request, Response, hash};
 pub(super) use aggregate::ImageFrame;
@@ -45,7 +45,7 @@ const MAX_SPANS: usize = 2_000_000;
 const CHUNK_BYTES: u32 = 1024 * 1024;
 pub(super) const MAX_CONTROL: usize = 1024 * 1024;
 const BINARY_NAMES: [&str; 2] = ["index.bin", "objects.bin"];
-use format::{Format, Version};
+use format::{Packing, VERSION};
 
 fn metadata_limit(name: &str) -> usize {
     if BINARY_NAMES.contains(&name) {
@@ -59,15 +59,20 @@ pub(super) fn immutable_handle(value: &str) -> bool {
     Handle::parse(value).is_ok()
 }
 
-pub(crate) fn legacy_handle(value: &str) -> bool {
-    Handle::parse(value).is_ok_and(|handle| handle.version == Version::LegacyV2)
+pub(super) fn validate_handle(value: &str) -> anyhow::Result<()> {
+    Handle::parse(value).map(|_| ())
 }
 
-#[cfg(test)]
-use format::Packing;
+pub(crate) fn reject_retired_handle(value: &str) -> anyhow::Result<()> {
+    ensure!(
+        !value.starts_with("pvisor-v2:"),
+        "retired Lazy Image V2 handle; use Image Pack V1"
+    );
+    Ok(())
+}
 
-pub(super) fn is_legacy_format_marker(bytes: &[u8]) -> anyhow::Result<bool> {
-    Ok(Format::decode(bytes)? == Format::LegacyV2)
+pub(super) fn validate_marker(bytes: &[u8]) -> anyhow::Result<()> {
+    Packing::decode(bytes).map(|_| ())
 }
 /// Exact immutable metadata basenames accepted by services and pinned proxies.
 pub(super) fn metadata_object_name(name: &str) -> bool {
@@ -94,11 +99,8 @@ pub(crate) fn export_pool(
     let cache = PortableCache::new(storage.clone(), None, true);
     let handle = Handle::parse(handle)?;
     let loaded = cache.load(&handle)?;
-    let format = Format::from_commit(&loaded.commit)?;
-    let (reachable, legacy) = match format {
-        Format::V1(_) => (Some(loaded.reachable_blobs()?), None),
-        Format::LegacyV2 => (None, Some(loaded.legacy_dependencies(&cache)?)),
-    };
+    let format = Packing::from_commit(&loaded.commit)?;
+    let reachable = loaded.reachable_blobs()?;
     let prefix = handle.prefix();
     let commit_bytes = cache.immutable(
         &format!("{prefix}/COMMIT.json"),
@@ -124,21 +126,13 @@ pub(crate) fn export_pool(
                 used == bytes.len() && objects.len() <= MAX_SPANS,
                 "invalid object inventory"
             );
-            if let Some(reachable) = &reachable {
-                ensure!(
-                    objects
-                        .iter()
-                        .map(|(key, length)| (key.as_str(), *length))
-                        .eq(reachable.inventory()),
-                    "export inventory disagrees with reachable blobs"
-                );
-            }
-            if let Some(legacy) = &legacy {
-                ensure!(
-                    objects.iter().map(|(key, _)| key).eq(legacy.keys()),
-                    "export inventory disagrees with reachable legacy objects"
-                );
-            }
+            ensure!(
+                objects
+                    .iter()
+                    .map(|(key, length)| (key.as_str(), *length))
+                    .eq(reachable.inventory()),
+                "export inventory disagrees with reachable blobs"
+            );
             for (object, length) in objects {
                 let data = storage
                     .get(&object)?
@@ -147,12 +141,7 @@ pub(crate) fn export_pool(
                     data.len() as u64 == length,
                     "content dependency length mismatch"
                 );
-                if let Some(reachable) = &reachable {
-                    reachable.verify(&object, &data)?;
-                }
-                if let Some(legacy) = &legacy {
-                    legacy[&object].verify(&data)?;
-                }
+                reachable.verify(&object, &data)?;
                 target.put(&object, data, true)?;
             }
         }
@@ -249,14 +238,12 @@ struct Head {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Commit {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    format: Option<String>,
+    format: String,
     format_version: u32,
     image_key: String,
     platform: String,
     manifest_digest: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    packing: Option<format::Packing>,
+    packing: Packing,
     metadata: BTreeMap<String, Descriptor>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -281,20 +268,16 @@ struct Configuration {
 }
 #[derive(Clone, Debug)]
 struct Handle {
-    version: Version,
     image_key: String,
     platform: String,
     revision: String,
 }
 impl Handle {
     fn parse(value: &str) -> anyhow::Result<Self> {
-        let (version, body) = if let Some(body) = value.strip_prefix("pvisor-image-pack:v1:") {
-            (Version::ImagePackV1, body)
-        } else if let Some(body) = value.strip_prefix("pvisor-v2:") {
-            (Version::LegacyV2, body)
-        } else {
-            bail!("unsupported immutable image handle; old raw/paged V1 is retired");
-        };
+        reject_retired_handle(value)?;
+        let body = value.strip_prefix("pvisor-image-pack:v1:").context(
+            "unsupported immutable image handle; raw/paged V1 is retired, use Image Pack V1",
+        )?;
         let (image_key, rest) = body
             .split_once(':')
             .context("missing image handle platform")?;
@@ -305,19 +288,14 @@ impl Handle {
         check_hex(revision)?;
         platform_architecture(platform)?;
         Ok(Self {
-            version,
             image_key: image_key.into(),
             platform: platform.into(),
             revision: revision.into(),
         })
     }
     fn encode(&self) -> String {
-        let prefix = match self.version {
-            Version::ImagePackV1 => "pvisor-image-pack:v1",
-            Version::LegacyV2 => "pvisor-v2",
-        };
         format!(
-            "{prefix}:{}:{}:{}",
+            "pvisor-image-pack:v1:{}:{}:{}",
             self.image_key, self.platform, self.revision
         )
     }
@@ -396,7 +374,6 @@ impl PortableCache {
 
     fn prepared_head(&self, head: Head) -> anyhow::Result<Response> {
         let handle = Handle {
-            version: Version::from_record(head.format_version)?,
             image_key: head.image_key,
             platform: head.platform,
             revision: head.revision[7..].into(),
@@ -453,9 +430,7 @@ impl PortableCache {
             }
             Request::Ping => {
                 self.storage
-                    .read_checked("format.json", None, MAX_CONTROL, |bytes| {
-                        Format::decode(bytes).map(|_| ())
-                    })?;
+                    .read_checked("format.json", None, MAX_CONTROL, validate_marker)?;
                 Ok((Response::Ready, Vec::new()))
             }
             Request::Prepare {
@@ -553,13 +528,7 @@ impl PortableCache {
         let mut body_digest = None;
         match &content.content {
             binary::Content::Empty => bail!("nonempty file has empty content"),
-            binary::Content::Packed(packed) => {
-                let slot = self.read_packed(packed, digest, size, offset, end)?;
-                sink.write_all(&slot)?;
-                if offset == 0 && end == size {
-                    body_digest = Some(*digest);
-                }
-            }
+            binary::Content::Reserved => bail!("unsupported content tag"),
             binary::Content::PackedFrame(packed) => {
                 let slot = self.read_v1_packed(packed, digest, size, offset, end)?;
                 sink.write_all(&slot)?;
@@ -575,27 +544,15 @@ impl PortableCache {
                 );
                 for ordinal in offset / chunk_bytes..=(end - 1) / chunk_bytes {
                     let chunk = image.0.chunk(root, ordinal)?;
-                    let len = chunk.len();
+                    let len = chunk.bytes;
                     let position = ordinal * chunk_bytes;
                     binary::check_chunk_len(len, size, ordinal)?;
                     let start = offset.saturating_sub(position);
                     let stop = end.min(position + len as u64) - position;
                     let exact_chunk = offset == position && end == position + u64::from(len);
-                    match chunk {
-                        binary::LocatedChunk::Legacy(digest, len) => {
-                            let bytes =
-                                self.read_chunk(&digest, len, start as usize, stop as usize)?;
-                            sink.write_all(&bytes)?;
-                            if exact_chunk {
-                                body_digest = Some(digest);
-                            }
-                        }
-                        binary::LocatedChunk::V1(chunk) => {
-                            self.read_v1_chunk(&root.digest, ordinal, &chunk, start..stop, sink)?;
-                            if exact_chunk {
-                                body_digest = Some(chunk.digest);
-                            }
-                        }
+                    self.read_v1_chunk(&root.digest, ordinal, &chunk, start..stop, sink)?;
+                    if exact_chunk {
+                        body_digest = Some(chunk.digest);
                     }
                 }
             }
@@ -707,7 +664,7 @@ impl PortableCache {
             !self.read_only,
             "image absent from read-only cache; use a publisher"
         );
-        Format::for_write(&self.storage)?;
+        Packing::for_write(&self.storage)?;
         let import_store = match &local {
             Some(store) => store.clone(),
             None => crate::image::store::LocalStore::discover(self.local_store.clone())?,
@@ -754,7 +711,7 @@ impl PortableCache {
             return Ok(image);
         }
         let image = self.read_revision(handle)?;
-        let marker = Format::from_commit(&image.commit)?.encode()?;
+        let marker = Packing::from_commit(&image.commit)?.encode()?;
         self.immutable(
             "format.json",
             &hash(&marker),
@@ -790,12 +747,12 @@ impl PortableCache {
         )?;
         let commit: Commit = serde_json::from_slice(&bytes)?;
         ensure!(
-            commit.format_version == handle.version.record()
+            commit.format_version == VERSION
                 && commit.image_key == handle.image_key
                 && commit.platform == handle.platform,
             "COMMIT identity mismatch"
         );
-        Format::from_commit(&commit)?;
+        Packing::from_commit(&commit)?;
         crate::image::oci::digest_hex(&commit.manifest_digest)?;
         let expected = [
             "manifest.json",
@@ -834,7 +791,7 @@ impl PortableCache {
         let root = get("root.bin")?;
         let manifest: Manifest = serde_json::from_slice(&manifest_bytes)?;
         ensure!(
-            manifest.format_version == handle.version.record()
+            manifest.format_version == VERSION
                 && image_key(&manifest.reference) == handle.image_key
                 && manifest.platform == handle.platform
                 && manifest.manifest_digest == commit.manifest_digest,
@@ -842,7 +799,7 @@ impl PortableCache {
         );
         let config: Configuration = serde_json::from_slice(&config_bytes)?;
         ensure!(
-            config.format_version == handle.version.record()
+            config.format_version == VERSION
                 && config.architecture == platform_architecture(&handle.platform)?,
             "configuration platform mismatch"
         );
@@ -951,10 +908,6 @@ fn head_key(canonical: &str, platform: &str) -> String {
         image_key(canonical)
     )
 }
-fn data_key(digest: &str) -> anyhow::Result<String> {
-    let h = crate::image::oci::digest_hex(digest)?;
-    Ok(format!("data/sha256/{}/{}/{h}", &h[..2], &h[2..4]))
-}
 fn check_hex(hex: &str) -> anyhow::Result<()> {
     ensure!(
         hex.len() == 64
@@ -969,7 +922,7 @@ fn decode_head(bytes: &[u8], key: &str, platform: &str) -> anyhow::Result<Head> 
     ensure!(bytes.len() <= MAX_CONTROL, "HEAD exceeds size limit");
     let head: Head = serde_json::from_slice(bytes)?;
     ensure!(
-        matches!(head.format_version, 1 | 2)
+        head.format_version == VERSION
             && head.image_key == key
             && head.platform == platform
             && head.generation > 0,

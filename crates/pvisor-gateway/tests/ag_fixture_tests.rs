@@ -1,4 +1,4 @@
-//! Conversion + capture regression tests driven by agentgateway LLM fixtures.
+//! Protocol conversion and usage regression tests driven by agentgateway LLM fixtures.
 //!
 //! Source and license: `tests/fixtures/README.md`.
 
@@ -9,24 +9,18 @@ use std::collections::BTreeMap;
 use pvisor_gateway::conversion::{
     ProtocolBridge, StreamTranslator, translate_request_for_bridge, translate_response_for_bridge,
 };
-use pvisor_gateway::dialogue_extract::{
-    count_visible_user_messages, extract_assistant_text_from_json, extract_assistant_turn_from_sse,
-    extract_user_message_from_request_body,
-};
+use pvisor_gateway::llm::{LlmContentPart, LlmRequest, LlmRole};
 use pvisor_gateway::protocol::ProtocolKind;
 use pvisor_gateway::understanding::understand_request;
 use pvisor_gateway::usage::{extract_usage_from_response, extract_usage_from_sse};
 use serde_json::Value;
-use support::ag_capture_cases::{
-    ASSISTANT_JSON_CASES, ASSISTANT_SSE_CASES, USAGE_JSON_FIXTURES, USER_CAPTURE_CASES,
-};
 use support::ag_fixtures::{
-    COMPLETIONS_TO_GEMINI, COMPLETIONS_TO_MESSAGES, CaseReport, GEMINI_TO_COMPLETIONS,
-    MESSAGES_TO_COMPLETIONS, RESPONSES_TO_COMPLETIONS, ag_snap_request, ag_snap_response,
-    assert_json_eq, assert_messages_response_eq, client_model_from_completions_fixture,
-    completions_messages_snap, fixture_exists, for_each_existing, for_each_existing_case,
-    load_json_fixture, messages_completions_snap, parse_ag_sse_snap, parse_sse_events,
-    read_fixture, read_fixture_bytes, sse_event_names, translate_openai_sse_fixture,
+    COMPLETIONS_TO_GEMINI, COMPLETIONS_TO_MESSAGES, GEMINI_TO_COMPLETIONS, MESSAGES_TO_COMPLETIONS,
+    RESPONSES_TO_COMPLETIONS, ag_snap_request, ag_snap_response, assert_json_eq,
+    assert_messages_response_eq, client_model_from_completions_fixture, completions_messages_snap,
+    fixture_exists, for_each_existing, for_each_existing_case, load_json_fixture,
+    messages_completions_snap, parse_ag_sse_snap, parse_sse_events, read_fixture,
+    read_fixture_bytes, sse_event_names, translate_openai_sse_fixture,
     upstream_model_from_messages_fixture,
 };
 
@@ -45,7 +39,7 @@ fn ag_messages_request_matches_completions_snap() {
             let parsed = understand_request(ProtocolKind::Messages, &body).unwrap();
             let out = translate_request_for_bridge(
                 ProtocolBridge::MessagesToCompletions,
-                &parsed.semantic,
+                &parsed,
                 &upstream,
                 None,
             )
@@ -64,7 +58,7 @@ fn ag_messages_tool_history_survives_without_tool_declarations() {
     let parsed = understand_request(ProtocolKind::Messages, &body).unwrap();
     let out = translate_request_for_bridge(
         ProtocolBridge::MessagesToCompletions,
-        &parsed.semantic,
+        &parsed,
         "upstream-model",
         None,
     )
@@ -131,7 +125,7 @@ fn ag_responses_request_to_completions() {
             let parsed = understand_request(ProtocolKind::Responses, &body).unwrap();
             let out = translate_request_for_bridge(
                 ProtocolBridge::ResponsesToCompletions,
-                &parsed.semantic,
+                &parsed,
                 "upstream-model",
                 None,
             )
@@ -159,15 +153,11 @@ fn ag_completions_request_matches_gemini_native_goldens() {
         ".vertex-gemini.snap",
         |case| {
             let body = read_fixture_bytes(&format!("requests/completions/{case}.json"));
-            let request: Value = serde_json::from_slice(&body).unwrap();
-            let model = request
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or("gemini-2.5-pro");
             let parsed = understand_request(ProtocolKind::ChatCompletions, &body).unwrap();
+            let model = parsed.request.model.as_deref().unwrap_or("gemini-2.5-pro");
             let out = translate_request_for_bridge(
                 ProtocolBridge::CompletionsToGemini,
-                &parsed.semantic,
+                &parsed,
                 model,
                 None,
             )
@@ -285,7 +275,10 @@ fn ag_completions_stream_translates_to_messages_sse() {
     let events = sse_event_names(&out);
     assert!(events.contains(&"message_start"), "events: {events:?}");
     assert!(events.contains(&"content_block_delta"));
-    let text = translator.streaming_capture_snapshot().unwrap_or_default();
+    let text: String = parse_sse_events(&out)
+        .into_iter()
+        .filter_map(|(_, event)| event["delta"]["text"].as_str().map(str::to_owned))
+        .collect();
     assert!(text.contains("Hi"), "accumulated: {text}");
     assert!(text.contains("help"));
 }
@@ -343,121 +336,53 @@ fn ag_local_stream_head_fixture() {
     assert!(translator.finish_stream().is_err());
 }
 
-// --- capture: user dialogue matrix ---
+fn user_parts(request: &LlmRequest) -> impl Iterator<Item = &LlmContentPart> {
+    request
+        .messages
+        .iter()
+        .filter(|message| message.role == LlmRole::User)
+        .flat_map(|message| &message.parts)
+}
 
-#[test]
-fn ag_capture_user_dialogue_matrix() {
-    let mut report = CaseReport::default();
-    for case in USER_CAPTURE_CASES {
-        if !fixture_exists(case.path) {
-            report.record_skipped();
-            continue;
-        }
-        let body = read_fixture_bytes(case.path);
-        let v = load_json_fixture(case.path);
-        let turns = count_visible_user_messages(&v);
-        assert!(
-            turns >= case.min_turns,
-            "{}: expected >={} user turns, got {turns}",
-            case.path,
-            case.min_turns
-        );
-        let user = extract_user_message_from_request_body(&body)
-            .unwrap_or_else(|| panic!("{}: expected user content", case.path));
-        assert!(!user.trim().is_empty(), "{}: empty user content", case.path);
-        for needle in case.must_contain {
-            assert!(
-                user.contains(needle),
-                "{}: user content missing {needle:?}\n---\n{user}",
-                case.path
-            );
-        }
-        report.record_ran();
-    }
-    report.assert_min_ran(8, "user dialogue matrix");
+fn has_user_text(request: &LlmRequest) -> bool {
+    user_parts(request)
+        .any(|part| matches!(part, LlmContentPart::Text { text, .. } if !text.trim().is_empty()))
 }
 
 #[test]
-fn ag_capture_user_from_messages_requests() {
+fn ag_messages_requests_include_user_input() {
     let report = for_each_existing_case(
         MESSAGES_TO_COMPLETIONS,
         "requests/messages/",
         ".json",
         |case| {
             let body = read_fixture_bytes(&format!("requests/messages/{case}.json"));
-            let user = extract_user_message_from_request_body(&body);
-            assert!(user.is_some(), "{case}: expected user text");
-            assert!(!user.unwrap().trim().is_empty(), "{case}: empty user text");
+            let parsed = understand_request(ProtocolKind::Messages, &body).unwrap();
+            if case == "cache_control" {
+                assert!(user_parts(&parsed.request).any(|part| matches!(part,
+                    LlmContentPart::Image { media_type: Some(mime), .. } if mime == "image/png"
+                )));
+            } else {
+                assert!(has_user_text(&parsed.request), "{case}");
+            }
         },
     );
     report.assert_min_ran(3, "messages request user extract");
 }
 
 #[test]
-fn ag_capture_user_from_responses_requests() {
+fn ag_responses_requests_include_user_input() {
     let report = for_each_existing_case(
         RESPONSES_TO_COMPLETIONS,
         "requests/responses/",
         ".json",
         |case| {
             let body = read_fixture_bytes(&format!("requests/responses/{case}.json"));
-            let user = extract_user_message_from_request_body(&body);
-            assert!(user.is_some(), "{case}: expected user text");
+            let parsed = understand_request(ProtocolKind::Responses, &body).unwrap();
+            assert!(has_user_text(&parsed.request), "{case}");
         },
     );
     report.assert_min_ran(5, "responses request user extract");
-}
-
-// --- capture: assistant dialogue matrix ---
-
-#[test]
-fn ag_capture_assistant_json_matrix() {
-    let mut report = CaseReport::default();
-    for case in ASSISTANT_JSON_CASES {
-        if !fixture_exists(case.path) {
-            report.record_skipped();
-            continue;
-        }
-        let body = load_json_fixture(case.path);
-        let text = extract_assistant_text_from_json(&body)
-            .unwrap_or_else(|| panic!("{}: expected assistant text", case.path));
-        for needle in case.must_contain {
-            assert!(
-                text.contains(needle),
-                "{}: assistant missing {needle:?}\n---\n{text}",
-                case.path
-            );
-        }
-        report.record_ran();
-    }
-    report.assert_min_ran(5, "assistant JSON matrix");
-}
-
-#[test]
-fn ag_capture_assistant_sse_matrix() {
-    let mut report = CaseReport::default();
-    for case in ASSISTANT_SSE_CASES {
-        if !fixture_exists(case.path) {
-            report.record_skipped();
-            continue;
-        }
-        let raw = read_fixture(case.path);
-        let sse = if case.translate_completions_to_messages {
-            completions_sse_prefix_to_messages(&raw, "claude-test")
-        } else {
-            raw
-        };
-        let text = extract_assistant_turn_from_sse(&sse);
-        for needle in case.must_contain {
-            assert!(
-                text.contains(needle),
-                "{}: SSE assistant missing {needle:?}\n---\n{text}",
-                case.path
-            );
-        }
-        report.record_ran();
-    }
-    report.assert_min_ran(4, "assistant SSE matrix");
 }
 
 fn completions_sse_prefix_to_messages(raw: &str, model: &str) -> String {
@@ -471,8 +396,6 @@ fn completions_sse_prefix_to_messages(raw: &str, model: &str) -> String {
     for chunk in raw.as_bytes().chunks(512) {
         output.extend_from_slice(&translator.push_chunk(chunk).unwrap());
     }
-    // Capture also consumes partial streams; EOF validation belongs to the
-    // complete-stream tests, not this prefix extraction helper.
     String::from_utf8(output).unwrap()
 }
 
@@ -572,10 +495,17 @@ fn normalized_message_events(sse: &str) -> Vec<(String, Value)> {
     events
 }
 
-// --- capture: usage ---
+const USAGE_JSON_FIXTURES: &[&str] = &[
+    "response/completions/basic.json",
+    "response/completions/gemini_with_completion_tokens.json",
+    "response/completions/gemini_zero_completion_tokens.json",
+    "response/anthropic/basic.json",
+    "response/anthropic/tool.json",
+    "response/responses/basic.json",
+];
 
 #[test]
-fn ag_capture_usage_json_matrix() {
+fn ag_usage_json_matrix() {
     let report = for_each_existing(USAGE_JSON_FIXTURES, |path| {
         let body = load_json_fixture(path);
         let usage = extract_usage_from_response(&body).unwrap();
@@ -588,32 +518,34 @@ fn ag_capture_usage_json_matrix() {
 }
 
 #[test]
-fn ag_capture_usage_from_completions_stream() {
+fn ag_usage_from_completions_stream() {
     let raw = read_fixture("local/response/completions/stream_tool_call.txt");
     let usage = extract_usage_from_sse(&raw).unwrap();
     assert!(usage.total_tokens > 0, "usage: {usage:?}");
 }
 
 #[test]
-fn ag_capture_usage_from_completions_response() {
+fn ag_usage_from_completions_response() {
     let body = load_json_fixture("response/completions/basic.json");
     let usage = extract_usage_from_response(&body).unwrap();
     assert!(usage.total_tokens > 0 || usage.input_tokens + usage.output_tokens > 0);
 }
 
-// --- capture: multimodal ---
-
 #[test]
-fn ag_completions_full_fixture_includes_image_placeholder() {
+fn ag_completions_full_fixture_includes_image_and_question() {
     let path = "requests/completions/full.json";
     if !fixture_exists(path) {
         panic!("missing required fixture {path}");
     }
     let body = read_fixture_bytes(path);
-    let user = extract_user_message_from_request_body(&body).unwrap();
-    assert!(user.contains("What's in this image?"));
-    assert!(user.contains("[image: base64:"));
-    assert!(user.contains("image/png"));
+    let parsed = understand_request(ProtocolKind::ChatCompletions, &body).unwrap();
+    assert!(user_parts(&parsed.request).any(|part| matches!(part,
+        LlmContentPart::Text { text, .. } if text.contains("What's in this image?")
+    )));
+    assert!(user_parts(&parsed.request).any(|part| {
+        matches!(part, LlmContentPart::Image { .. })
+            && serde_json::to_string(part).unwrap().contains("image/png")
+    }));
 }
 
 #[test]
@@ -624,6 +556,7 @@ fn ag_responses_stream_image_fixture_has_generation_events() {
     }
     let raw = read_fixture(path);
     assert!(raw.contains("image_generation_call"));
-    let text = extract_assistant_turn_from_sse(&raw);
-    assert!(text.contains("[image_generated:"));
+    let mut stream =
+        StreamTranslator::new(ProtocolBridge::Passthrough, ProtocolKind::Responses, "m").unwrap();
+    assert_eq!(stream.push_chunk(raw.as_bytes()).unwrap(), raw.as_bytes());
 }

@@ -3,7 +3,7 @@ use anyhow::{Context, ensure};
 use pvisor::{ExecutionHandle, OverlayHint, PVisor, VmExecutor, VmSettings};
 #[path = "support/vm_log.rs"]
 mod vm_log;
-use pvisor_core::{ExecutionState, Invocation, SessionSpec};
+use pvisor_core::{ExecutionState, SessionSpec};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -131,7 +131,7 @@ async fn run() -> anyhow::Result<()> {
         std::env::var("PVISOR_CASE_VM_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into()),
     );
     spec.runtime.timeout_ms = Some(240_000);
-    let Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     process.args = vec!["-c".into(), GUEST.into()];
     process.cwd = Some("/workspace".into());
     process.stdout = pvisor_core::StdioMode::Capture;

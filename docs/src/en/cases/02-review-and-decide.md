@@ -36,7 +36,7 @@ Execution and assertions: [Scrut S-USE-007](https://github.com/DeepLinkNext/pVis
 
 ### S-USE-008: Stop a task before deciding
 
-For a stuck task, use `kill --session`, confirm it has stopped, then discard files. Do not apply a live task.
+For a stuck task, use `kill ./stage` with its stage path, confirm it has stopped, then discard files. Do not apply a live task.
 
 **Contract**: A live task refuses apply; after kill it is cancelled and no longer live, with no workspace edit.
 

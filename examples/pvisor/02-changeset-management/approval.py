@@ -57,7 +57,7 @@ def exercise(binary, root, execute):
     if not token:
         raise RuntimeError("No review ID. Stop and inspect review --history.")
     selection = ("--path", "obsolete.txt")
-    preview = call("apply", "--reviewed", token, *selection, "--dry-run", "--json-diff")
+    preview = call("apply", "--reviewed", token, *selection, "--dry-run", "--diff")
     if (
         preview["status"] != "ready"
         or preview["scope"]["target"] != str(project)

@@ -28,27 +28,34 @@ mod network;
 mod progress;
 mod query;
 mod run;
+mod system;
 mod transfer;
 mod volume;
 
 impl DockerCommand {
     pub(super) fn failure_exit_code(&self) -> i32 {
-        if matches!(
-            self,
-            DockerCommand::Run(_)
-                | DockerCommand::Container {
-                    command: ContainerCommand::Run(_)
-                }
-        ) {
-            125
-        } else {
-            1
+        match self {
+            Self::Run(run) if !run.has_file_input() => 125,
+            Self::Container {
+                command: ContainerCommand::Run(_),
+            } => 125,
+            _ => 1,
         }
     }
 }
 
 #[derive(Debug, Subcommand)]
 pub(super) enum DockerCommand {
+    /// Show pVisor version information.
+    Version(system::Output),
+    /// Display local runtime and container information.
+    Info(system::Output),
+    /// Manage pVisor.
+    #[command(subcommand)]
+    System(system::SystemCommand),
+    /// Export a stopped container as tar or selected project results.
+    #[command(long_about = crate::session::export::EXPORT_LONG_ABOUT)]
+    Export(crate::session::export::ExportArgs),
     Build(build::Build),
     /// Manage local build cache.
     Builder(builder::BuilderArgs),
@@ -56,7 +63,7 @@ pub(super) enum DockerCommand {
     Compose(compose::ComposeArgs),
     #[command(
         disable_help_flag = true,
-        override_usage = "pvisor run [OPTIONS] TARGET [COMMAND [ARG...]]"
+        override_usage = "pvisor run [OPTIONS] IMAGE [COMMAND] [ARG...]\n  pvisor run [OPTIONS] @host|@root [COMMAND] [ARG...]\n  pvisor run --config FILE [OPTIONS] [-- COMMAND [ARG...]]\n  pvisor run --spec FILE --result-file FILE [--stage PATH]"
     )]
     Run(Box<ContainerArgs>),
     /// Manage containers.
@@ -77,7 +84,8 @@ pub(super) enum DockerCommand {
     /// Manage local volumes.
     Volume(volume::VolumeArgs),
     Pull(transfer::Pull),
-    Push(transfer::Push),
+    #[command(hide = true)]
+    Push(transfer::Publish),
     Images(ListImages),
     Rmi(RemoveImages),
     Exec(Exec),
@@ -128,10 +136,17 @@ pub(super) enum ContainerCommand {
     },
     #[command(
         disable_help_flag = true,
-        override_usage = "pvisor container run [OPTIONS] TARGET [COMMAND [ARG...]]"
+        override_usage = "pvisor container run [OPTIONS] IMAGE [COMMAND] [ARG...]\n  pvisor container run [OPTIONS] @host|@root [COMMAND] [ARG...]"
     )]
     Run(Box<ContainerArgs>),
     Exec(Exec),
+    /// Export a stopped container's filesystem as a tar archive.
+    Export {
+        /// Write a new file instead of standard output.
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        container: String,
+    },
     #[command(visible_alias = "list", visible_alias = "ps")]
     Ls(List),
     Start(Start),
@@ -158,8 +173,8 @@ pub(super) enum ContainerCommand {
 pub(super) enum ImageCommand {
     Build(Box<build::Build>),
     Pull(transfer::Pull),
-    Push(transfer::Push),
     /// Publish a lazy image to a directory, S3 or GCS.
+    #[command(alias = "push")]
     Publish(transfer::Publish),
     #[command(visible_alias = "list")]
     Ls(ListImages),
@@ -180,18 +195,16 @@ pub(super) enum ImageCommand {
 }
 
 impl DockerCommand {
-    fn ungroup(self) -> anyhow::Result<Self> {
-        Ok(match self {
+    fn ungroup(self) -> Self {
+        match self {
             Self::Container { command } => match command {
                 command @ (ContainerCommand::Branch { .. }
+                | ContainerCommand::Export { .. }
                 | ContainerCommand::Offload { .. }
                 | ContainerCommand::Inspect(_)
                 | ContainerCommand::Resume { .. }) => Self::Container { command },
                 ContainerCommand::Run(args) => Self::Run(args),
-                ContainerCommand::Exec(args) => {
-                    ensure!(!args.session, "use pvisor exec --session for native tasks");
-                    Self::Exec(args)
-                }
+                ContainerCommand::Exec(args) => Self::Exec(args),
                 ContainerCommand::Ls(args) => Self::Ps(args),
                 ContainerCommand::Start(args) => Self::Start(args),
                 ContainerCommand::Stop(args) => Self::Stop(args),
@@ -200,19 +213,15 @@ impl DockerCommand {
                 ContainerCommand::Restart(args) => Self::Restart(args),
                 ContainerCommand::Wait(args) => Self::Wait(args),
                 ContainerCommand::Cp(args) => Self::Cp(args),
-                ContainerCommand::Kill(args) => {
-                    ensure!(!args.session, "use pvisor kill --session for native tasks");
-                    Self::Kill(args)
-                }
+                ContainerCommand::Kill(args) => Self::Kill(args),
             },
             Self::Image { command } => match command {
                 ImageCommand::Build(args) => Self::Build(*args),
                 ImageCommand::Pull(args) => Self::Pull(args),
-                ImageCommand::Push(args) => Self::Push(args),
-                ImageCommand::Publish(args) => Self::Push(args.into()),
                 ImageCommand::Ls(args) => Self::Images(args),
                 ImageCommand::Rm(args) => Self::Rmi(args),
                 command @ (ImageCommand::Inspect(_)
+                | ImageCommand::Publish(_)
                 | ImageCommand::PruneStaging
                 | ImageCommand::Prune(_)
                 | ImageCommand::Df(_)
@@ -220,21 +229,16 @@ impl DockerCommand {
                 | ImageCommand::Stats(_)) => Self::Image { command },
             },
             command => command,
-        })
+        }
     }
 }
 
 /// Run an image in a VM. Linux also supports @host and @root.
 #[derive(Debug, Args)]
-#[command(
-    after_help = "Task options (top-level run only, put the selector first)
-  run --config FILE, run --spec FILE --result-file FILE, or run --session [TASK OPTIONS]
-  Use run --session --help for options. As with spawn, plain Host tasks write directly.
-
-Linux targets (use ps, inspect and wait by name or ID)
+#[command(after_help = "Linux targets (use ps, inspect and wait by name or ID)
   @host runs a required command with staged writes on the host kernel.
   Use --name, -i, -t (existing terminal) and --network none (the only mode).
-  No Agent network grants or Gateway capture.
+  No Agent network grants or Gateway routing.
   @root uses Linux x86_64/KVM with a live host root and staged writes.
   Readable files including HOME, .env and credentials remain visible.
   --network none is the default. --network bridge permits controlled IPv4
@@ -243,11 +247,12 @@ Linux targets (use ps, inspect and wait by name or ID)
   and cannot undo external effects. Use -v PATH:/:stage for custom storage.
   Review by name or ID. A non-root export with --path includes artifacts
   and a deletion manifest. System apply requires a root-owned stage and
-  effective root and is not an atomic upgrade."
-)]
+  effective root and is not an atomic upgrade.")]
 pub(super) struct ContainerArgs {
     #[command(flatten)]
     foreground: crate::session::args::ForegroundOptions,
+    #[command(flatten)]
+    file: crate::session::args::FileOptions,
     /// Run COMMAND in an offline image VM with the current project staged in DIR. Capture output for review.
     #[arg(long, value_name = "DIR")]
     workspace_stage: Option<PathBuf>,
@@ -290,7 +295,7 @@ pub(super) struct ContainerArgs {
     /// Override the image entrypoint.
     #[arg(long)]
     entrypoint: Option<String>,
-    /// Bind or volume: HOST:GUEST[:ro|rw|stage]. :stage requires Linux and no --rm. On Apple Silicon see pvisor help spawn for VM workspaces.
+    /// Bind or volume: HOST:GUEST[:ro|rw|stage]. :stage requires Linux and no --rm. On Apple Silicon see --workspace-stage for VM workspaces.
     #[arg(short = 'v', long = "volume")]
     volumes: Vec<String>,
     /// Publish a TCP port ([[HOST_IP:]HOST_PORT:]PORT).
@@ -298,19 +303,20 @@ pub(super) struct ContainerArgs {
     ports: Vec<String>,
     /// Native vCPU count (default 2); fractional Docker CPU quotas are unsupported.
     #[arg(long, visible_alias = "cpu")]
-    cpus: Option<u8>,
-    /// Set total guest RAM (default 512m); also accepts KiB, MiB and GiB.
-    #[arg(short = 'm', long, value_parser = memory)]
-    memory: Option<u32>,
+    cpus: Option<u16>,
+    /// Set total guest RAM (default 512MiB); use KiB, MiB or GiB.
+    #[arg(short = 'm', long, alias = "mem")]
+    memory: Option<String>,
     /// Experimental shared pool: auto finds/starts the same-user daemon; a socket requires an existing pool.
-    #[arg(long, value_name = "auto|SOCKET")]
+    #[arg(
+        long,
+        value_name = "auto|SOCKET",
+        conflicts_with = "vm_shared_memory_pool"
+    )]
     memory_pool: Option<PathBuf>,
     /// Enable cooperative daemon memory controls (Linux); does not enable automatic offload.
-    #[arg(long, conflicts_with_all = ["memory_pool", "shared_memory_pool", "shared_kernel_base", "branchable"])]
+    #[arg(long, conflicts_with_all = ["memory_pool", "vm_shared_memory_pool", "shared_kernel_base", "branchable"])]
     managed_memory: bool,
-    /// Use the same-user shared memory pool, starting its daemon if needed (--memory-pool auto).
-    #[arg(short = 'M', conflicts_with = "memory_pool")]
-    shared_memory_pool: bool,
     /// Share boot-kernel RAM through a private directory (Apple Silicon; experimental).
     #[arg(long, value_name = "DIR")]
     shared_kernel_base: Option<PathBuf>,
@@ -339,17 +345,87 @@ pub(super) struct ContainerArgs {
     #[arg(long)]
     branchable: bool,
     /// Image, @root or @host, followed by the literal workload arguments.
-    #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_names = ["TARGET", "COMMAND"])]
+    #[arg(required_unless_present_any = ["config", "spec"], num_args = 1.., trailing_var_arg = true, value_names = ["TARGET", "COMMAND"])]
     invocation: Vec<String>,
 }
 
 impl ContainerArgs {
-    fn vm_resources(&self) -> VmShape {
-        let defaults = VmShape::default();
-        VmShape {
-            cpus: self.cpus.unwrap_or(defaults.cpus),
-            memory_mib: self.memory.unwrap_or(defaults.memory_mib),
+    fn has_file_input(&self) -> bool {
+        self.file.config.is_some() || self.file.spec.is_some()
+    }
+
+    pub(super) fn resolve_input(
+        self: Box<Self>,
+        command: &clap::Command,
+        matches: &clap::ArgMatches,
+        argv: &[std::ffi::OsString],
+        grouped: bool,
+    ) -> anyhow::Result<crate::cli::Command> {
+        use crate::cli::Command;
+        use crate::session::args::{FileOptions, TaskArgs};
+        ensure!(
+            !grouped || !self.has_file_input(),
+            "use top-level run for --config or --spec"
+        );
+        TaskArgs::validate_spec_options(command, matches)?;
+        let file_input = self.has_file_input();
+        let overrides = FileOptions::override_ids(command).collect::<Vec<_>>();
+        for arg in command.get_arguments() {
+            let id = arg.get_id().as_str();
+            if matches.value_source(id) != Some(clap::parser::ValueSource::CommandLine)
+                || matches!(
+                    id,
+                    "invocation"
+                        | "timeout"
+                        | "name"
+                        | "cpus"
+                        | "memory"
+                        | "result_file"
+                        | "no_agent_defaults"
+                        | "vm_shared_memory_pool"
+                )
+            {
+                continue;
+            }
+            if matches!(id, "config" | "spec" | "stage") || overrides.contains(&arg.get_id()) {
+                ensure!(file_input, "unexpected argument {arg} without --config");
+            } else {
+                ensure!(!file_input, "{arg} cannot be combined with --config");
+            }
         }
+        if !file_input {
+            return Ok(Command::Container(DockerCommand::Run(self)));
+        }
+        if !self.invocation.is_empty() {
+            ensure!(
+                argv.iter()
+                    .rev()
+                    .nth(self.invocation.len())
+                    .is_some_and(|arg| arg == "--"),
+                "--config cannot be combined with a target; use -- COMMAND to replace run.command"
+            );
+        }
+        let task = self
+            .file
+            .into_task(self.invocation, self.name, self.cpus, self.memory)?;
+        Ok(Command::Task(Box::new(self.foreground.apply(task))))
+    }
+
+    fn vm_resources(&self) -> anyhow::Result<VmShape> {
+        let defaults = VmShape::default();
+        Ok(VmShape {
+            cpus: self
+                .cpus
+                .map(u8::try_from)
+                .transpose()?
+                .unwrap_or(defaults.cpus),
+            memory_mib: self
+                .memory
+                .as_deref()
+                .map(memory)
+                .transpose()?
+                .unwrap_or(defaults.memory_mib),
+        })
     }
 
     fn validate_session_options(&self) -> anyhow::Result<()> {
@@ -366,7 +442,7 @@ impl ContainerArgs {
             ("--publish", !self.ports.is_empty()),
             (
                 "--memory-pool/-M",
-                self.memory_pool.is_some() || self.shared_memory_pool,
+                self.memory_pool.is_some() || self.file.shared_memory_pool(),
             ),
             ("--managed-memory", self.managed_memory),
             ("--shared-kernel-base", self.shared_kernel_base.is_some()),
@@ -431,7 +507,7 @@ impl ContainerArgs {
             "@root requires Linux x86_64/KVM (no fallback); use pvisor run IMAGE COMMAND on other platforms"
         );
         self.validate_session_options()?;
-        let VmShape { cpus, memory_mib } = self.vm_resources();
+        let VmShape { cpus, memory_mib } = self.vm_resources()?;
         ensure!((1..=8).contains(&cpus), "@root --cpus must be 1 through 8");
         let network = match self.network.as_deref() {
             None | Some("none") => pvisor::OverlayNetMode::Off,
@@ -610,10 +686,11 @@ pub(super) struct Inspect {
     /// Look up tasks in this directory.
     #[arg(
         long = "store",
-        visible_alias = "output-dir",
         short = 'o',
+        value_name = "DIR",
         requires = "files",
-        default_value = ".pvisor/capture"
+        default_value_os_t = pvisor::default_session_home(),
+        hide_default_value = true
     )]
     output_dir: PathBuf,
     /// Additional resource names, or the command for --files.
@@ -621,12 +698,9 @@ pub(super) struct Inspect {
     after_separator: Vec<String>,
 }
 
-/// Send a signal to containers; --session explicitly selects native tasks.
+/// Signal containers or cancel native tasks by stage path or ID.
 #[derive(Debug, Args)]
 pub(super) struct Kill {
-    /// Cancel native tasks instead of signaling containers (KILL or TERM only).
-    #[arg(long)]
-    session: bool,
     /// Signal to send to the container.
     #[arg(short = 's', long, default_value = "KILL")]
     signal: String,
@@ -635,14 +709,9 @@ pub(super) struct Kill {
     /// Emit one JSON object per successful operation.
     #[arg(long)]
     json: bool,
-    /// Look up tasks in this directory.
-    #[arg(
-        short = 'o',
-        long,
-        requires = "session",
-        default_value = ".pvisor/capture"
-    )]
-    output_dir: PathBuf,
+    /// Look up a native task using this store (KILL or TERM only).
+    #[arg(short = 'o', long = "store", value_name = "DIR")]
+    output_dir: Option<PathBuf>,
 }
 
 /// Restart one or more containers.
@@ -667,12 +736,9 @@ pub(super) struct Copy {
     destination: String,
 }
 
-/// Run a command in a running container.
+/// Run a command in a container or a live Linux Host sandbox.
 #[derive(Debug, Args)]
 pub(super) struct Exec {
-    /// Interpret TARGET as a live task selector (Linux Host sandbox only).
-    #[arg(long)]
-    session: bool,
     /// Keep standard input open.
     #[arg(short, long)]
     interactive: bool,
@@ -697,16 +763,28 @@ pub(super) struct Exec {
 }
 
 pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
-    let command = command.ungroup()?;
+    let grouped = matches!(command, DockerCommand::Container { .. });
+    let command = command.ungroup();
     match command {
+        DockerCommand::Version(args) => system::version(args),
+        DockerCommand::Info(args) | DockerCommand::System(system::SystemCommand::Info(args)) => {
+            system::info(args)
+        }
         DockerCommand::Build(args) => build::run(args),
         DockerCommand::Network(args) => network::run(args),
         DockerCommand::Builder(args) => builder::run(args),
         DockerCommand::Compose(args) => compose::run(args),
         DockerCommand::Volume(args) => volume::run(args),
-        DockerCommand::Push(args) => transfer::publish(args),
+        DockerCommand::Push(args)
+        | DockerCommand::Image {
+            command: ImageCommand::Publish(args),
+        } => transfer::publish(args),
         DockerCommand::Pull(args) => transfer::pull(args),
         DockerCommand::Images(args) => image::images(args),
+        DockerCommand::Export(args) => crate::session::export::export(args).map(|()| 0),
+        DockerCommand::Container {
+            command: ContainerCommand::Export { container, output },
+        } => crate::session::export::container(&container, output).map(|()| 0),
         DockerCommand::Container {
             command:
                 ContainerCommand::Branch {
@@ -762,10 +840,10 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
         DockerCommand::Container { .. } | DockerCommand::Image { .. } => {
             unreachable!("ungrouped command")
         }
-        DockerCommand::Kill(args) => container::kill(args),
+        DockerCommand::Kill(args) => container::kill(args, grouped),
         DockerCommand::Ps(args) => query::containers(args),
         DockerCommand::Run(args) => run::start(*args),
-        DockerCommand::Exec(args) => container::exec(args),
+        DockerCommand::Exec(args) => container::exec(args, grouped),
         DockerCommand::Rmi(args) => image::rmi(Store::discover()?, args),
         DockerCommand::Start(args) => container::start(args),
         DockerCommand::Stop(args) => container::stop(Store::discover()?, args),
@@ -859,30 +937,24 @@ mod tests {
                     .chain(options.clone())
                     .chain(["@host"])
                     .chain(command);
-                let DockerCommand::Run(run) = Cli::try_parse_from(argv)
-                    .unwrap()
-                    .command
-                    .ungroup()
-                    .unwrap()
+                let DockerCommand::Run(run) = Cli::try_parse_from(argv).unwrap().command.ungroup()
                 else {
                     panic!("missing run");
                 };
-                let crate::cli::Command::Spawn(expected) = crate::cli::Cli::try_parse_from(
-                    ["pvisor", "spawn", "--safe", "--executor", "host"]
+                let expected = crate::session::args::TaskArgs::try_parse_from(
+                    ["task", "--safe"]
                         .into_iter()
                         .chain(["--overlaynet-deny-all", "--gateway-mode", "off"])
                         .chain(spawn_options.clone())
                         .chain(["--"])
                         .chain(command),
                 )
-                .unwrap()
-                .command
-                else {
-                    panic!("missing spawn");
-                };
+                .unwrap();
+                let mut expected = serde_json::to_value(expected).unwrap();
+                expected["run"]["executor"] = "host".into();
                 assert_eq!(
                     serde_json::to_value(run.into_host_run().unwrap()).unwrap(),
-                    serde_json::to_value(expected).unwrap()
+                    expected
                 );
             }
         }
@@ -897,7 +969,7 @@ mod tests {
             panic!("missing run");
         };
         assert_eq!(
-            run.vm_resources(),
+            run.vm_resources().unwrap(),
             VmShape {
                 cpus: 2,
                 memory_mib: 512
@@ -927,7 +999,7 @@ mod tests {
                 panic!()
             };
             assert_eq!(
-                args.vm_resources(),
+                args.vm_resources().unwrap(),
                 VmShape {
                     cpus: 3,
                     memory_mib: 1024
@@ -983,11 +1055,7 @@ mod tests {
                     "--feature",
                     "guest-only",
                 ]);
-            let DockerCommand::Run(args) = Cli::try_parse_from(argv)
-                .unwrap()
-                .command
-                .ungroup()
-                .unwrap()
+            let DockerCommand::Run(args) = Cli::try_parse_from(argv).unwrap().command.ungroup()
             else {
                 panic!()
             };
@@ -1039,7 +1107,7 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            args.vm_resources(),
+            args.vm_resources().unwrap(),
             VmShape {
                 cpus: 2,
                 memory_mib: 512
@@ -1094,7 +1162,7 @@ mod tests {
             "--help",
         ])
         .unwrap();
-        let DockerCommand::Run(args) = parsed.command.ungroup().unwrap() else {
+        let DockerCommand::Run(args) = parsed.command.ungroup() else {
             panic!()
         };
         assert_eq!(args.invocation, ["alpine", "echo", "-h", "--help"]);
@@ -1115,7 +1183,7 @@ mod tests {
                 "guest-only",
             ]);
             let parsed = Cli::try_parse_from(argv).unwrap();
-            let DockerCommand::Exec(args) = parsed.command.ungroup().unwrap() else {
+            let DockerCommand::Exec(args) = parsed.command.ungroup() else {
                 panic!()
             };
             let (env, unset) = environment(&args.env, &args.env_files).unwrap();
@@ -1151,9 +1219,9 @@ mod tests {
         let DockerCommand::Run(args) = parsed.command else {
             panic!()
         };
-        assert!(args.shared_memory_pool);
+        assert!(args.file.shared_memory_pool());
         assert!(args.memory_pool.is_none());
-        assert_eq!(args.memory, Some(256));
+        assert_eq!(args.vm_resources().unwrap().memory_mib, 256);
         assert_eq!(args.invocation, ["alpine", "echo", "-M"]);
         assert!(
             Cli::try_parse_from(["pvisor", "run", "-M", "--memory-pool", "auto", "alpine"])
@@ -1275,14 +1343,12 @@ mod tests {
             "pull",
             "--username",
             "deploy",
-            "--password",
-            "p",
+            "--password-stdin",
             "harbor.internal/task:1",
         ])
         .unwrap()
         .command
-        .ungroup()
-        .unwrap();
+        .ungroup();
         let DockerCommand::Pull(transfer::Pull {
             username: grouped_user,
             image: grouped_image,

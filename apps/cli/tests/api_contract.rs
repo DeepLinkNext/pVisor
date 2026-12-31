@@ -15,11 +15,13 @@ fn executable_preserves_help_and_parser_exit_codes() -> anyhow::Result<()> {
     let output = Command::new(binary).arg("--help").output()?;
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
-    assert!(std::str::from_utf8(&output.stdout)?.contains("Usage:\n  pvisor <COMMAND>"));
+    assert!(std::str::from_utf8(&output.stdout)?.starts_with("Usage:  pvisor [OPTIONS] COMMAND\n"));
 
     let output = Command::new(binary).arg("--not-a-pvisor-option").output()?;
     assert_eq!(output.status.code(), Some(125), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
-    assert!(std::str::from_utf8(&output.stderr)?.contains("unexpected argument"));
+    let diagnostic = std::str::from_utf8(&output.stderr)?;
+    assert!(diagnostic.contains("unknown flag: --not-a-pvisor-option"));
+    assert!(diagnostic.contains("Run 'pvisor --help'"));
     Ok(())
 }

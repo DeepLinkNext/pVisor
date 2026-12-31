@@ -1,4 +1,4 @@
-//! Self-contained immutable V2 publications for object storage and static mirrors.
+//! Self-contained immutable Image Pack publications for object storage and static mirrors.
 use super::{
     location::Repository,
     portable::MAX_CONTROL,

@@ -10,24 +10,18 @@ pub use crate::protocol::ProtocolKind;
 pub use crate::provider::ProviderKind;
 pub use pvisor_core::network::{NetworkConfig, NetworkMode};
 
-/// Top-level config for capture proxy / daemon.
+/// Gateway listeners, routing and access policy.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
     pub listen: String,
-    /// Admin API for `capture status` (default `127.0.0.1:9876`).
+    /// Status listener (default `127.0.0.1:9876`).
     #[serde(default = "default_admin_listen")]
     pub admin_listen: String,
     #[serde(default = "default_agent_id")]
     pub agent_id: String,
     #[serde(default = "default_session_header")]
     pub session_header: String,
-    /// What to persist in trajectory: `summary` (metadata), `dialogue` (default, user/assistant text), `full` (raw bodies).
-    #[serde(default)]
-    pub capture_level: CaptureLevel,
-    /// Log every proxied / captured HTTP request to stderr and `{storage}/.capture/debug.log`.
-    #[serde(default)]
-    pub debug: bool,
     /// Harbor-aligned egress policy for forward-proxy traffic (`CONNECT` + absolute-URI).
     #[serde(default)]
     pub network: NetworkConfig,
@@ -51,7 +45,7 @@ fn default_session_header() -> String {
     "x-pvisor-session-id".to_string()
 }
 
-pub use pvisor_core::gateway::{CaptureLevel, ModelRoute};
+pub use pvisor_core::gateway::ModelRoute;
 
 impl ProxyConfig {
     pub fn from_toml_str(s: &str) -> anyhow::Result<Self> {
@@ -88,7 +82,7 @@ impl ProxyConfig {
     }
 
     pub(crate) fn validate_and_compile(&self) -> anyhow::Result<pvisor_core::NetworkPolicy> {
-        let policy = pvisor_core::NetworkPolicy::from_config(self)?;
+        let policy = pvisor_core::NetworkPolicy::compile(&self.network)?;
         if self.overlay.auto_apply && self.overlay.auto_discard {
             anyhow::bail!("overlay auto_apply and auto_discard are mutually exclusive");
         }
@@ -149,7 +143,7 @@ pub fn provider_kind(route: &ModelRoute) -> ProviderKind {
         .unwrap_or(ProviderKind::OpenAi)
 }
 
-/// Provider used for indexing / cost when protocol selects an Anthropic upstream.
+/// Provider selected for authorization, including a dedicated Anthropic upstream.
 pub fn effective_provider(route: &ModelRoute, protocol: ProtocolKind) -> ProviderKind {
     if protocol == ProtocolKind::Messages && route.upstream_anthropic.is_some() {
         return ProviderKind::Anthropic;
@@ -373,6 +367,20 @@ mod tests {
             effective_provider(&r, ProtocolKind::ChatCompletions),
             ProviderKind::OpenAi
         );
+    }
+
+    #[test]
+    fn routing_config_rejects_recording_fields_including_defaults() {
+        for setting in [
+            "capture_level = 'full'",
+            "capture_level = 'dialogue'",
+            "debug = true",
+            "debug = false",
+        ] {
+            let source = format!("listen = '127.0.0.1:0'\nmodels = []\n{setting}");
+            let error = ProxyConfig::from_toml_str(&source).unwrap_err();
+            assert!(error.to_string().contains("unknown field"), "{error}");
+        }
     }
 
     #[test]

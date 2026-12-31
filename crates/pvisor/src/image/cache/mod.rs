@@ -63,7 +63,7 @@ pub(crate) use network::run_internal_if_requested as run_image_access_internal;
 pub(crate) use pool::{open_local_image, publish_local_image, published_local_image};
 pub(crate) use portable::pool_contains_handle;
 pub use portable::{PoolPruneOptions, PoolPruneReport, PoolUsage, PoolVerifyReport};
-pub(crate) use portable::{export_pool, legacy_handle};
+pub(crate) use portable::{export_pool, reject_retired_handle};
 pub(crate) use portable::{pool_usage, prune_pool, verify_pool};
 pub(crate) use repository::{
     publish_repository, read_repository_config, read_repository_template, validate_destination,

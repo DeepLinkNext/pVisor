@@ -432,7 +432,7 @@ mod tests {
                 .executor(Arc::new(SlowRelease))
                 .build();
             let mut spec = pvisor_core::SessionSpec::process("slow-release", "sh", "/bin/sh");
-            let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.args = vec!["-c".into(), "exit 0".into()];
             let managed = pvisor::session_service::SessionService::start_managed(
                 &visor,
@@ -540,7 +540,7 @@ mod tests {
                 })
                 .build();
             let mut spec = pvisor_core::SessionSpec::process("terminal-hook", "sh", "/bin/sh");
-            let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.args = vec!["-c".into(), "kill -INT $$".into()];
             let handle = runtime.start_session(spec).await.unwrap();
             assert!(matches!(
@@ -595,7 +595,7 @@ mod tests {
                     .on_executor_output(crate::session::execution::notify_executor_output)
                     .build();
                 let mut spec = pvisor_core::SessionSpec::process(format!("exit-{code}"), "sh", "/bin/sh");
-                let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
+                let process = &mut spec.invocation;
                 process.args = vec!["-c".into(), format!("exit {code}")];
                 let result = runtime.start_session(spec).await.unwrap().wait().await.unwrap();
                 assert_eq!(result.exit_code, Some(code));
@@ -611,7 +611,7 @@ mod tests {
                     .on_executor_output(crate::session::execution::notify_executor_output)
                     .build();
                 let mut spec = pvisor_core::SessionSpec::process(format!("signal-{signal}"), "sh", "/bin/sh");
-                let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
+                let process = &mut spec.invocation;
                 process.args = vec!["-c".into(), format!("kill -{signal} $$")];
                 let result = runtime.start_session(spec).await.unwrap().wait().await.unwrap();
                 assert_eq!(result.executor_observations.termination_signal, Some(signal));

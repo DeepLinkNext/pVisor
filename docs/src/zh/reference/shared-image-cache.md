@@ -22,7 +22,9 @@ Docker 兼容命令、未选择远程后端的 spawn 和 cache server 共用一�
 └── projections/
 ```
 
-`staging` 中的下载和解包目录通常在导入结束时删除。进程崩溃后，可用 `pvisor image prune-staging` 清理带导入租约的废弃临时目录。正在进行的导入、旧版本创建的临时目录和已发布的镜像均保留。`pvisor image prune` 对本地池做标记-清扫：catalog 标签和容器固定 revision 是根，默认 24 小时宽限内的未引用 revision/对象保留；`--all`、`--until`、`--keep-storage`、`--dry-run`、`--json` 控制清扫，并顺带回收废弃导入和过期投影；活动投影持有生命周期租约，会被跳过。`pvisor image df` 报告格式、池和投影占用；`pvisor image verify` 读取并校验所有可达内容对象，损坏时失败。keep 目标不会删除被引用数据，后台不会自动调度 GC。`configs` 保存按摘要校验的原始 OCI 配置。新本地镜像使用 `image-pack-v1`，已固定的预发布 V2 镜像保留原位置。Docker pull 仍查询 registry，但可复用相同 digest 的共享池内容。build 的各个标签独立提交。`rmi` 只移除 catalog 引用，不回收共享内容；活动和已停止任务保留固定 revision。
+`staging` 中的下载和解包目录通常在导入结束时删除。进程崩溃后，可用 `pvisor image prune-staging` 清理带导入租约的废弃临时目录。正在进行的导入、旧版本创建的临时目录和已发布的镜像均保留。`pvisor image prune` 对本地池做标记-清扫：catalog 标签和容器固定 revision 是根，默认 24 小时宽限内的未引用 revision/对象保留；`--all`、`--until`、`--keep-storage`、`--dry-run`、`--json` 控制清扫，并顺带回收废弃导入和过期投影；活动投影持有生命周期租约，会被跳过。`pvisor image df` 报告格式、池和投影占用；`pvisor image verify` 读取并校验所有可达内容对象，损坏时失败。keep 目标不会删除被引用数据，后台不会自动调度 GC。
+
+`configs` 保存按摘要校验的原始 OCI 配置。本地镜像只支持 [Image Pack V1](../design/experimental/image-pack/index.md#validation)，拒绝不支持的句柄，不自动迁移。Docker pull 仍查询 registry，但可复用相同 digest 的共享池内容。build 的各个标签独立提交。`rmi` 只移除 catalog 引用，不回收共享内容；活动和已停止任务保留固定 revision。
 
 租约无法读取或无效时，命令保留对应目录并继续检查其他目录，最终以错误状态退出并报告已清理数量和首个出错路径。
 
@@ -168,9 +170,9 @@ cargo run --locked -p pvisor --example cache_probe -- \
 
 ## VM 自动懒加载
 
-未选择文件系统或 S3 后端时，当 `pvisor spawn --executor vm --rootfs image=IMAGE -- COMMAND` 准备 OCI 镜像时，它用一个两秒的 `ping` 握手探测默认 socket。有兼容的服务端在线时自动选择懒加载；socket 缺失或连接被拒（陈旧 socket）时使用同一个本地 Image Pack 池准备并按需读取。认证、协议和超时错误会被报告，而不是静默绕过。
+未选择文件系统或 S3 后端时，当 `pvisor run --config vm.toml --rootfs image=IMAGE -- COMMAND` 准备 OCI 镜像时，它用一个两秒的 `ping` 握手探测默认 socket。有兼容的服务端在线时自动选择懒加载；socket 缺失或连接被拒（陈旧 socket）时使用同一个本地 Image Pack 池准备并按需读取。认证、协议和超时错误会被报告，而不是静默绕过。
 
-显式设置 `PVISOR_CACHE_SERVER` 时要求该服务可用。设置 `PVISOR_CACHE_SERVER=off` 强制使用本地 Image Pack 池。显式 rootfs 目录和原生容器执行保持原有行为。
+显式设置 `PVISOR_CACHE_SERVER` 时要求该服务可用。设置 `PVISOR_CACHE_SERVER=off` 强制使用本地 Image Pack 池。显式 rootfs 目录不受影响。
 
 VM 客户端将不可变只读 lower 直接接入 virtio-fs 文件服务，保留现有的可写 upper，不建立中间宿主 FUSE 挂载。host 工具仍通过 FUSE 适配器访问同一后端。元数据按需获取，并在后端使用期间保留在内存中。`metadata_generation` 固定为 revision 的 COMMIT 摘要；socket/文件系统/S3 客户端可持久缓存校验过的属性和目录页，重建 OCI 解包目录不改变已发布 revision。socket/文件系统/S3 客户端将内容以 1 MiB 块缓存到 `<user-cache>/pvisor/blocks/<endpoint-hash>/<read-handle-hash>/`，
 按文件/块为键。macOS 上 `<user-cache>` 为 `~/Library/Caches`；Linux 上为 `$XDG_CACHE_HOME`，通常为 `~/.cache`。此块缓存独立于 `--image-store` 和 `PVISOR_IMAGE_STORE`。小文件占用一个不填充的块；大文件只获取被访问的块。每个后端都会在按文件为键的内存缓存中保留已校验内容，上限 8 MiB 和 4096 块，FIFO 淘汰。热读只复制请求的切片，不重新打开或重新哈希磁盘块。内存未命中时，磁盘块会再次校验；磁盘损坏不会改变已校验并保留在内存中的字节。新块经校验和后原子发布，并通过文件锁在本地进程间共享；损坏的磁盘块会被重新获取。VM 维护私有元数据投影和稀疏占位文件，但 guest READ 使用后端内容，不读取空洞。内核预读可能获取相邻字节，copy-up 和文件摘要需要完整原文件，完整快照或自包含目录导出会补齐全树；普通按需读取不提取完整镜像。
@@ -204,7 +206,7 @@ TCP 要求至少 16 字节的令牌，且只接受字面 loopback IP 端点。�
 
 ## 线格式
 
-服务端和 VM bridge 只接受协议 2。客户端在实际请求前发送一次无副作用 Ping；被拒绝或遇到 EOF 时明确失败，不自动降级。顺序复用最多保留四条客户端连接；关闭连接复用仍发送 V2。协议 2 可以传输 Image Pack V1 和保留的预发布 V2 修订版本。帧为四字节大端长度和 UTF-8 JSON，JSON 上限 1 MiB；read 与 metadata 的成功响应之后携带声明长度的原始字节。传输体不压缩（metadata 对象自身可以压缩），必须校验长度与 SHA-256。
+服务端和 VM bridge 只接受协议 2。客户端在实际请求前发送一次无副作用 Ping；被拒绝或遇到 EOF 时明确失败，不自动降级。顺序复用最多保留四条客户端连接；关闭连接复用仍使用协议 2 传输 Image Pack V1 修订版本。帧为四字节大端长度和 UTF-8 JSON，JSON 上限 1 MiB；read 与 metadata 的成功响应之后携带声明长度的原始字节。传输体不压缩（metadata 对象自身可以压缩），必须校验长度与 SHA-256。
 
 请求信封：
 

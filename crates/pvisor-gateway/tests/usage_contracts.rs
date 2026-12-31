@@ -2,8 +2,6 @@ use proptest::prelude::*;
 use pvisor_gateway::{
     conversion::{ProtocolBridge, StreamTranslator, translate_response_for_bridge},
     protocol::ProtocolKind,
-    provider::ProviderKind,
-    session::index::SessionIndexStore,
     understanding::understand_response_value,
     usage::{TokenUsage, extract_usage_from_response, extract_usage_from_sse},
 };
@@ -155,7 +153,7 @@ fn only_numeric_overrides_replace_usage_details(
     stream.finish_stream().unwrap();
     assert_eq!(stream.metrics().usage, expected);
     assert_eq!(
-        stream.semantic_response().response.usage,
+        Some(stream.metrics().usage.semantic_usage().unwrap()),
         json.semantic.response.usage
     );
 }
@@ -183,7 +181,7 @@ fn responses_usage_round_trip_preserves_details_and_separates_totals(
     let tail = stream.finish_stream().unwrap();
     assert_eq!(stream.metrics().usage, usage([7, 3, reported, 4, 0, 2]));
     assert_eq!(
-        stream.semantic_response().response.usage,
+        Some(stream.metrics().usage.semantic_usage().unwrap()),
         response.semantic.response.usage
     );
     let terminal = std::str::from_utf8(&tail)
@@ -272,7 +270,7 @@ fn explicit_totals_and_missing_usage_keep_existing_policy() {
 #[case::cache_read(3)]
 #[case::cache_write(4)]
 #[case::reasoning(5)]
-fn merge_and_session_overflow_are_atomic(#[case] field: usize) {
+fn merge_overflow_is_atomic_and_allows_a_later_valid_merge(#[case] field: usize) {
     let mut initial = [1; 6];
     initial[field] = u64::MAX;
     let mut current = usage(initial);
@@ -286,71 +284,13 @@ fn merge_and_session_overflow_are_atomic(#[case] field: usize) {
     );
     assert_eq!(current, usage(initial));
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = SessionIndexStore::open(dir.path()).unwrap();
-    let handle = store.clone_handle();
-    handle
-        .record_request("agent", "session", ProviderKind::OpenAi, "chat", "old")
-        .unwrap();
-    handle
-        .record_response(
-            "agent",
-            "session",
-            ProviderKind::OpenAi,
-            "old",
-            &current,
-            0.25,
-        )
-        .unwrap();
-    handle
-        .record_request("agent", "session", ProviderKind::OpenAi, "chat", "old")
-        .unwrap();
-    handle.flush_if_dirty().unwrap();
-    let path = dir.path().join(".capture/sessions.json");
-    let before = std::fs::read(&path).unwrap();
-    assert!(
-        handle
-            .record_response(
-                "agent",
-                "session",
-                ProviderKind::Anthropic,
-                "new",
-                &delta,
-                1.0
-            )
-            .is_err()
-    );
-    handle.flush_if_dirty().unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    // Force a write to check memory as well as the clean on-disk snapshot.
-    store.save().unwrap();
-    let saved = SessionIndexStore::load(dir.path()).unwrap();
-    let before: Value = serde_json::from_slice(&before).unwrap();
-    assert_eq!(
-        serde_json::to_value(&saved.sessions).unwrap(),
-        before["sessions"]
-    );
     let mut valid = [1; 6];
     valid[field] = 0;
-    handle
-        .record_response(
-            "agent",
-            "session",
-            ProviderKind::OpenAi,
-            "valid",
-            &usage(valid),
-            0.5,
-        )
-        .unwrap();
-    handle.flush_if_dirty().unwrap();
-    let saved = SessionIndexStore::load(dir.path()).unwrap();
+    current.merge(&usage(valid)).unwrap();
     assert_eq!(
-        counts(&saved.sessions[0].usage),
+        counts(&current),
         std::array::from_fn(|i| if i == field { u64::MAX } else { 2 })
     );
-    assert_eq!(saved.sessions[0].estimated_cost_usd, 0.75);
-    assert_eq!(saved.sessions[0].model, "valid");
-    assert!(!saved.sessions[0].active);
 }
 
 #[rstest::rstest]
@@ -444,7 +384,6 @@ fn overflow_passthrough_preserves_bytes_but_never_completes(#[case] protocol: Pr
             .to_vec();
         output.extend_from_slice(&stream.push_chunk(&raw.as_bytes()[split..]).unwrap());
         assert_eq!(output, raw.as_bytes());
-        assert_eq!(stream.upstream_snapshot(), raw.as_bytes());
         assert!(stream.finish_stream().is_err());
         assert!(stream.finish_stream().is_err());
     }

@@ -1,45 +1,16 @@
-# Native OCI containers
+# Migrating native OCI tasks
 
-For VM isolation, use [`pvisor run IMAGE`](../../start/first-run.md#docker-style). This page covers a different path: the native `spawn --executor container` executor calls `runc` or `crun` directly and runs OCI userspace on the Linux **host kernel**. It does not need Docker or Podman.
+The native OCI executor is retired. `run.executor = "container"` and the
+`[container]` table are rejected, not translated to host execution.
 
-```bash
-pvisor spawn --executor container \
-  --container-image ubuntu:24.04 \
-  --stage ../stage-container -- /bin/sh
-```
-
-Select `--executor container` or set `run.executor = "container"` in TOML. Use `--container-rootfs PATH` for an existing rootfs or `--container-image IMAGE` to prepare the image with the bundled OCI image store.
-
-`--container-platform linux/amd64` or `linux/arm64` is an optional native architecture assertion, not a cross-architecture execution or download selector. A matching assertion is accepted; a mismatched assertion is rejected before launch, including with `--container-rootfs`. Host and VM configurations reject this option rather than ignoring it. In TOML, use `container.platform = "linux-amd64"` or `"linux-arm64"`.
-
-Install `runc` (the default) or select `crun` explicitly. The example below assumes Linux x86_64. See the [CLI reference](../../reference/cli.md), [configuration fields](../../reference/config.md#settings) and [container cases](../../reference/cases.md).
-
-## How it works
-
-pVisor prepares the workspace and proxy on the host and writes the workload argv into the OCI bundle. The OCI runtime starts the workload. One host task owns the deadline, output, result, and any workspace changes retained for review.
+For an OCI image, use a [VM-backed container](../../reference/cli.md#container-commands):
 
 ```bash
-pvisor spawn --executor container \
-  --container-image example/codex-agent:latest \
-  --container-platform linux/amd64 \
-  --container-network none \
-  --container-mount \
-    'source="/host/cache", target="/cache", read_only=false' \
-  -- codex
+pvisor run --rm --network none alpine:3.20 /bin/true
 ```
 
-## Network modes
-
-| Mode | Purpose | Limit |
-| --- | --- | --- |
-| `--container-network host` | Use a Gateway or an explicit OverlayNet proxy | Required: the injected proxy address is host loopback |
-| `--container-network none` | Run offline | Cannot be combined with a proxy or Gateway that needs host networking |
-| `bridge` | — | Requires external CNI configuration; currently rejected |
-
-## Known gaps
-
-- The container executor records container isolation; **complete capability enforcement evidence is unavailable**.
-- `--safe` refuses to start on a container.
-- With host networking, selective network policy is cooperative, just as it is on the host.
-
-Use a [VM](vm.md) when you need an independent kernel or a non-bypassable network boundary.
+For a prepared Linux rootfs, configure a [VM task](vm.md). Review its mounts,
+network policy, user and resource limits before launch. Removing the executor
+setting alone selects the host by default and can write directly to your project.
+The separate [containerd shim](../infrastructure/integration.md#containerd)
+is unaffected.

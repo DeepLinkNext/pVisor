@@ -34,7 +34,7 @@
 | --- | --- | --- |
 | Linux host 选择性出口 | network namespace 隔离直接网络，经 Unix socket 桥接到宿主代理；忽略代理的客户端通常连接失败 | 选择性代理仍属 cooperative；强制路径需选 VM 或 host 全部拒绝模式 |
 | 文件修改 | 在允许写入的路径直接修改 | 启用暂存后支持 review、按路径 apply、冲突检查与 drop |
-| HTTPS 与凭据 | 可配置 TLS termination、请求过滤、凭据替身与出口注入 | Gateway 侧重 LLM 协议、供应商凭据路由和轨迹捕获 |
+| HTTPS 与凭据 | 可配置 TLS termination、请求过滤、凭据替身与出口注入 | Gateway 侧重 LLM 协议转换、供应商凭据路由和交付协调 |
 | 状态与恢复 | 进程内代理／配置管理及违规记录；持久化由嵌入方承担 | 持久化任务、Run Bundle 与受条件约束的 checkpoint/restore |
 | 接入 | npm CLI 与 TypeScript 库；另有独立代理接口 | 原生 CLI、Rust runtime 与单节点 daemon；运行 Agent CLI 不要求语言 SDK |
 

@@ -118,6 +118,7 @@ pub struct TaskProfile {
     /// Previous stage retained during successor admission.
     previous_stage: PathBuf,
     /// Captured execution configuration, not frontend override authority.
+    #[serde(deserialize_with = "stored_config")]
     config: crate::SessionConfig,
     /// Captured invocation and policy inputs for continuation.
     spec: SessionSpec,
@@ -133,6 +134,37 @@ pub struct TaskProfile {
     forks: BTreeMap<String, ForkRequest>,
     /// Snapshot stores pinned by this Session's records.
     stores: BTreeSet<PathBuf>,
+}
+
+// Older Host and VM records serialized an unused default table on every task.
+// Accept only that exact value in storage, never in a new launch configuration.
+fn stored_config<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<crate::SessionConfig, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Stored {
+        #[serde(default, rename = "container", deserialize_with = "inert_defaults")]
+        _container: (),
+        #[serde(flatten)]
+        config: crate::SessionConfig,
+    }
+    fn inert_defaults<'de, D: serde::Deserializer<'de>>(input: D) -> Result<(), D::Error> {
+        let table = serde_json::Value::deserialize(input)?;
+        if table
+            != serde_json::json!({
+                "runtime": "runc", "image": "", "rootfs": null, "platform": null,
+                "network": "host", "workdir": null, "user": null,
+                "read_only_rootfs": false, "mounts": []
+            })
+        {
+            return Err(serde::de::Error::custom(
+                "retired native OCI settings in task record",
+            ));
+        }
+        Ok(())
+    }
+    Ok(Stored::deserialize(input)?.config)
 }
 
 impl std::ops::Deref for Session {
@@ -1130,6 +1162,62 @@ mod tests {
             .set_len(MAX_SESSION_BYTES + 1)
             .unwrap();
         assert!(read().is_err(), "oversized records must not be read");
+    }
+
+    #[test]
+    fn stored_task_uses_the_same_strict_gateway_schema_as_launch() {
+        let (_root, session, ..) = fixture();
+        let record = serde_json::to_value(session).unwrap();
+        decode_task_session(&serde_json::to_vec(&record).unwrap()).unwrap();
+        let gateway = &record["profile"]["config"]["gateway"];
+        assert!(gateway.get("level").is_none() && gateway.get("debug").is_none());
+        for (key, value) in [
+            ("mode", "capture".into()),
+            ("level", "dialogue".into()),
+            ("level", "full".into()),
+            ("debug", false.into()),
+            ("debug", true.into()),
+            ("unknown", true.into()),
+        ] {
+            let mut invalid = record.clone();
+            invalid["profile"]["config"]["gateway"][key] = value;
+            assert!(
+                serde_json::from_value::<crate::SessionConfig>(
+                    invalid["profile"]["config"].clone()
+                )
+                .is_err(),
+                "{key}"
+            );
+            assert!(
+                decode_task_session(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+                "{key}"
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::host("host")]
+    #[case::vm("vm")]
+    fn stored_task_accepts_only_inert_oci_defaults(#[case] executor: &str) {
+        let (_root, session, ..) = fixture();
+        let mut record = serde_json::to_value(session).unwrap();
+        record["profile"]["config"]["run"]["executor"] = executor.into();
+        record["profile"]["config"]["container"] = serde_json::json!({
+            "runtime":"runc","image":"","rootfs":null,"platform":null,"network":"host",
+            "workdir":null,"user":null,"read_only_rootfs":false,"mounts":[]
+        });
+        let read =
+            |record: &serde_json::Value| decode_task_session(&serde_json::to_vec(record).unwrap());
+        let restored = serde_json::to_value(read(&record).unwrap()).unwrap();
+        assert_eq!(restored["profile"]["config"]["run"]["executor"], executor);
+        assert!(restored["profile"]["config"].get("container").is_none());
+        let mut retired = record.clone();
+        retired["profile"]["config"]["run"]["executor"] = "container".into();
+        assert!(read(&retired).is_err());
+        record["profile"]["config"]["container"]["image"] = "alpine".into();
+        assert!(read(&record).is_err());
+        record["profile"]["config"]["container"] = serde_json::Value::Null;
+        assert!(read(&record).is_err());
     }
 
     #[test]

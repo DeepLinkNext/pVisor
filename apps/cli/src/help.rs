@@ -14,6 +14,9 @@ pub(crate) fn options(args: &[OsString]) -> &[OsString] {
 
 // Only command names can introduce help. A guest may receive literal "help --help".
 pub(crate) fn normalize(command: &Command, args: &mut Vec<OsString>) {
+    if args.len() > 2 && args[1] == "--help" && !args[2].as_encoded_bytes().starts_with(b"-") {
+        args[1] = "help".into();
+    }
     if !args
         .last()
         .is_some_and(|arg| arg == "--help" || arg == "-h")
@@ -40,11 +43,136 @@ pub(crate) fn normalize(command: &Command, args: &mut Vec<OsString>) {
 pub(crate) fn prepare(mut command: Command) -> Command {
     // Clap adds global options and the help subtree during build.
     command.build();
-    decorate(command)
+    let aliases = docker_aliases(&command);
+    decorate(command, &aliases)
+}
+
+#[cfg(unix)]
+fn docker_command(name: &str) -> bool {
+    use clap::Subcommand;
+    crate::docker::DockerCommand::has_subcommand(name)
+}
+
+#[cfg(unix)]
+pub(crate) fn docker_diagnostic(error: &clap::Error, root: &Command, args: &[OsString]) -> bool {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let mut command = root;
+    let mut name = String::from("pvisor");
+    let args = if args.first().is_some_and(|arg| arg == "help") {
+        &args[1..]
+    } else {
+        args
+    };
+    if let Some(child) = args.first().and_then(|arg| root.find_subcommand(arg)) {
+        if !docker_command(child.get_name()) {
+            return false;
+        }
+        command = child;
+        name.push(' ');
+        name.push_str(command.get_name());
+        // Use Clap's partial matches only for diagnostics, never for dispatch.
+        // Parent options can precede the operation (compose -f FILE ps).
+        if child.has_subcommands()
+            && let Ok(matches) = child.clone().ignore_errors(true).try_get_matches_from(args)
+        {
+            let mut current = &matches;
+            while let Some((sub, nested)) = current.subcommand() {
+                let Some(selected) = command.find_subcommand(sub) else {
+                    return false;
+                };
+                command = selected;
+                name.push(' ');
+                name.push_str(command.get_name());
+                current = nested;
+            }
+        }
+    }
+    let message = match error.kind() {
+        ErrorKind::UnknownArgument if crate::options::unknown_option(error) => {
+            let Some(ContextValue::String(flag)) = error.get(ContextKind::InvalidArg) else {
+                return false;
+            };
+            if flag.starts_with("--") {
+                format!("unknown flag: {flag}")
+            } else {
+                format!(
+                    "unknown shorthand flag: '{}' in {flag}",
+                    flag.trim_start_matches('-')
+                )
+            }
+        }
+        ErrorKind::InvalidSubcommand => {
+            let Some(ContextValue::String(sub)) = error.get(ContextKind::InvalidSubcommand) else {
+                return false;
+            };
+            format!("unknown command: {name} {sub}")
+        }
+        ErrorKind::MissingRequiredArgument
+        | ErrorKind::TooFewValues
+        | ErrorKind::WrongNumberOfValues
+        | ErrorKind::UnknownArgument
+            if !command.has_subcommands() =>
+        {
+            let Some(message) = positional_error(command, &name, error) else {
+                return false;
+            };
+            message
+        }
+        _ => return false,
+    };
+    eprintln!("error: {message}");
+    if let Some(ContextValue::String(suggestion)) = error.get(ContextKind::SuggestedArg) {
+        eprintln!("Did you mean '{suggestion}'?");
+    }
+    let mut command = usage(command.clone(), &name);
+    eprintln!(
+        "\n{}\n\nRun '{name} --help' for more information",
+        command.render_usage()
+    );
+    true
+}
+
+#[cfg(unix)]
+fn positional_error(command: &Command, name: &str, error: &clap::Error) -> Option<String> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let extra = error.kind() == ErrorKind::UnknownArgument;
+    if !extra {
+        let positional = |arg: &str| arg.starts_with('<') && !arg.contains("--");
+        match error.get(ContextKind::InvalidArg)? {
+            ContextValue::Strings(args) if args.iter().all(|s| positional(s)) => {}
+            ContextValue::String(arg) if positional(arg) => {}
+            _ => return None,
+        }
+    }
+    let mut min = 0;
+    let mut max = 0usize;
+    let mut positions = command
+        .get_positionals()
+        .filter(|arg| !arg.is_last_set())
+        .peekable();
+    while let Some(arg) = positions.next() {
+        let range = arg.get_num_args()?;
+        // A conditional requirement (e.g. run without --config) is known
+        // only after Clap has selected the missing positional.
+        if arg.is_required_set() || (!extra && min == 0 && positions.peek().is_none()) {
+            min += range.min_values();
+        }
+        max = max.saturating_add(range.max_values());
+    }
+    let constraint = match (min, max) {
+        (0, 0) if extra => return Some(format!("'{name}' accepts no arguments")),
+        (0, 1) if extra => return Some(format!("'{name}' accepts at most 1 argument")),
+        (0, _) => return None,
+        (n, m) if n == m => "",
+        (_, usize::MAX) if !extra => "at least ",
+        _ => return None,
+    };
+    let noun = if min == 1 { "argument" } else { "arguments" };
+    Some(format!("'{name}' requires {constraint}{min} {noun}"))
 }
 
 pub(crate) fn command_list(heading: &str, commands: Vec<&Command>) -> String {
-    let mut rows: Vec<_> = commands
+    let rows: Vec<_> = commands
         .into_iter()
         .map(|sub| {
             let mut label = sub.get_name().to_owned();
@@ -60,7 +188,6 @@ pub(crate) fn command_list(heading: &str, commands: Vec<&Command>) -> String {
             (label, about)
         })
         .collect();
-    rows.sort_unstable();
     let width = rows
         .iter()
         .map(|(name, _)| name.len())
@@ -73,7 +200,52 @@ pub(crate) fn command_list(heading: &str, commands: Vec<&Command>) -> String {
     list
 }
 
-fn decorate(command: Command) -> Command {
+type Aliases = std::collections::BTreeMap<String, String>;
+
+// Build the help index from registered names, including aliases such as `container ps`.
+fn docker_aliases(root: &Command) -> Aliases {
+    let mut result = Aliases::new();
+    for group in ["container", "image", "network", "volume", "system"] {
+        let Some(parent) = root.find_subcommand(group) else {
+            continue;
+        };
+        for sub in parent.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+            let action = sub.get_name();
+            let mut paths = std::iter::once(action)
+                .chain(sub.get_visible_aliases())
+                .map(|name| format!("pvisor {group} {name}"))
+                .collect::<Vec<_>>();
+            let short = match (group, action) {
+                ("container", "ls") => Some("ps"),
+                ("image", "ls") => Some("images"),
+                ("image", "rm") => Some("rmi"),
+                #[cfg(unix)]
+                ("container" | "image" | "system", action)
+                    if action != "inspect" && docker_command(action) =>
+                {
+                    Some(action)
+                }
+                _ => None,
+            };
+            if let Some(name) = short
+                && root
+                    .find_subcommand(name)
+                    .is_some_and(|cmd| !cmd.is_hide_set())
+            {
+                paths.push(format!("pvisor {name}"));
+            }
+            if paths.len() > 1 {
+                let list = paths.join(", ");
+                for path in paths {
+                    result.insert(path, list.clone());
+                }
+            }
+        }
+    }
+    result
+}
+
+fn decorate(command: Command, aliases: &Aliases) -> Command {
     let name = command
         .get_bin_name()
         .unwrap_or(command.get_name())
@@ -86,6 +258,7 @@ fn decorate(command: Command) -> Command {
             "pvisor checkpoint" => "list",
             "pvisor daemon" => "start",
             "pvisor compose" => "up",
+            "pvisor system" => "info",
             _ => "ls",
         };
         let text = format!(
@@ -99,13 +272,29 @@ fn decorate(command: Command) -> Command {
     }
     let path = name.strip_prefix("pvisor ").unwrap_or(&name);
     let grouped_inspect = matches!(path, "image inspect" | "container inspect");
-    let aliases = command.get_visible_aliases().collect::<Vec<_>>();
+    #[cfg(unix)]
+    let docker = docker_command(path.split(' ').next().unwrap_or(path));
+    #[cfg(windows)]
+    let docker = false;
     let mut extra = command
         .get_after_help()
         .map(ToString::to_string)
         .unwrap_or_default();
-    if !aliases.is_empty() {
-        extra.push_str(&format!("Aliases:\n  {}", aliases.join(", ")));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if path == "run" {
+        extra = crate::cli::TASK_INTRO.to_owned();
+    }
+    #[cfg(unix)]
+    if matches!(path, "exec" | "kill") {
+        extra = "Native tasks: use ./stage, an absolute stage path, last or a full run-UUID.\n\
+                 A registered container ID keeps container semantics."
+            .into();
+    }
+    if !docker {
+        let names = command.get_visible_aliases().collect::<Vec<_>>();
+        if !names.is_empty() {
+            extra.push_str(&format!("Aliases:\n  {}", names.join(", ")));
+        }
     }
     let samples = examples(path);
     if !samples.is_empty() {
@@ -117,16 +306,44 @@ fn decorate(command: Command) -> Command {
             extra.push_str(format!("\n  {name} {args}").trim_end());
         }
     }
-    let command = match path {
-        "push" | "image push" | "image publish" =>
-            command.override_usage(format!("{name} [OPTIONS] <IMAGE> --to <URI>")),
-        "image inspect" => command.override_usage("pvisor image inspect [OPTIONS] <IMAGE>..."),
-        "container inspect" => command.override_usage("pvisor container inspect [OPTIONS] <CONTAINER>..."),
-        "inspect" => command.override_usage("pvisor inspect [OPTIONS] [--] NAME...\n  pvisor inspect --files [OPTIONS] [SOURCE] [-- COMMAND...]"),
-        _ => command,
+    let command = if docker {
+        usage(command, &name)
+    } else {
+        command
     };
+    #[cfg(unix)]
+    let task_overrides: Vec<_> = crate::session::args::FileOptions::override_ids(&command)
+        .cloned()
+        .collect();
     let command = command
         .mut_args(|arg| {
+            #[cfg(unix)]
+            if matches!(path, "run" | "container run") {
+                let id = arg.get_id().as_str();
+                if matches!(
+                    id,
+                    "workspace_stage"
+                        | "workspace_from"
+                        | "managed_memory"
+                        | "memory_pool"
+                        | "vm_shared_memory_pool"
+                        | "shared_kernel_base"
+                        | "branchable"
+                        | "timeout"
+                        | "result_file"
+                        | "no_agent_defaults"
+                ) {
+                    return arg.help_heading("pVisor extensions");
+                }
+                if task_overrides.contains(arg.get_id()) {
+                    return arg.hide(true);
+                }
+                if matches!(id, "config" | "spec" | "stage") {
+                    return arg
+                        .hide(path == "container run")
+                        .help_heading("Native tasks");
+                }
+            }
             if grouped_inspect
                 && matches!(
                     arg.get_id().as_str(),
@@ -140,40 +357,89 @@ fn decorate(command: Command) -> Command {
             {
                 return arg.hide(true);
             }
-            if matches!(
-                (path, arg.get_id().as_str()),
-                (
-                    "container exec" | "container kill",
-                    "session" | "output_dir"
-                )
-            ) {
-                return arg.hide(true);
+            if matches!(path, "kill" | "container kill") {
+                if path == "container kill" && arg.get_id() == "output_dir" {
+                    return arg.hide(true);
+                }
+                if matches!(arg.get_id().as_str(), "json" | "output_dir") {
+                    return arg.help_heading("pVisor extensions");
+                }
             }
             arg
         })
-        .mut_subcommands(decorate);
+        .mut_subcommands(|sub| decorate(sub, aliases));
     let command = crate::options::sorted(command);
     let group = command.has_subcommands() && command.get_name() != "pvisor";
-    if group
-        && command
-            .get_arguments()
-            .all(|arg| arg.is_hide_set() || arg.get_long() == Some("help"))
-    {
+    let has_options = command
+        .get_arguments()
+        .any(|arg| !arg.is_hide_set() && arg.get_long() != Some("help"));
+    if group && (docker || !has_options) {
+        let mut children: Vec<_> = command
+            .get_subcommands()
+            .filter(|sub| !sub.is_hide_set())
+            .collect();
+        children.sort_by_key(|sub| sub.get_name());
         let list = command_list(
-            "Available Commands",
-            command
-                .get_subcommands()
-                .filter(|sub| !sub.is_hide_set())
-                .collect(),
+            if docker {
+                "Commands"
+            } else {
+                "Available Commands"
+            },
+            children,
         );
+        if docker {
+            let template = if has_options {
+                "{usage-heading}  {usage}\n\n{about-with-newline}\nOptions:\n{options}{after-help}"
+            } else {
+                "{usage-heading}  {usage}\n\n{about}{after-help}"
+            };
+            return command
+                .help_template(template)
+                .after_help(format!("{list}\n\nRun '{name} COMMAND --help' for more information on a command.\n\n{extra}"));
+        }
         command
             .after_help(format!("{list}\n\n{extra}"))
             .help_template("{about-with-newline}\n{usage-heading}\n  {usage}{after-help}")
+    } else if docker {
+        let mut template = String::from("{usage-heading}  {usage}\n\n{about-with-newline}");
+        if let Some(names) = aliases.get(&name) {
+            template.push_str(&format!("\nAliases:\n  {names}\n"));
+        }
+        template.push_str("\n{all-args}{after-help}");
+        command.help_template(template).after_help(extra)
     } else if extra.is_empty() {
         command
     } else {
         command.after_help(extra)
     }
+}
+
+fn usage(command: Command, name: &str) -> Command {
+    let suffix = match name.strip_prefix("pvisor ").unwrap_or(name) {
+        "builder" | "container" | "image" | "network" | "system" | "volume" => "COMMAND",
+        "compose" => "[OPTIONS] COMMAND",
+        "ps" | "container ls" | "version" | "info" | "system info" => "[OPTIONS]",
+        "exec" | "container exec" => "[OPTIONS] CONTAINER COMMAND [ARG...]",
+        "kill" | "container kill" | "start" | "container start" | "stop" | "container stop"
+        | "restart" | "container restart" | "rm" | "container rm" => {
+            "[OPTIONS] CONTAINER [CONTAINER...]"
+        }
+        "wait" | "container wait" => "CONTAINER [CONTAINER...]",
+        "logs" | "container logs" => "[OPTIONS] CONTAINER",
+        "container export" => "[OPTIONS] CONTAINER",
+        "images" | "image ls" => "[OPTIONS] [REPOSITORY[:TAG]]",
+        "rmi" | "image rm" => "[OPTIONS] IMAGE [IMAGE...]",
+        "pull" | "image pull" => "[OPTIONS] NAME[:TAG|@DIGEST]",
+        "build" | "image build" => "[OPTIONS] PATH",
+        "push" | "image publish" => "[OPTIONS] <IMAGE> --to <URI>",
+        "image inspect" => "[OPTIONS] IMAGE [IMAGE...]",
+        "container inspect" => "[OPTIONS] CONTAINER [CONTAINER...]",
+        "inspect" => {
+            "[OPTIONS] [--] NAME...\n  pvisor inspect --files [OPTIONS] [SOURCE] [-- COMMAND...]"
+        }
+        _ => return command,
+    };
+    command.override_usage(format!("{name} {suffix}"))
 }
 
 fn examples(path: &str) -> &'static [&'static str] {
@@ -185,6 +451,9 @@ fn examples(path: &str) -> &'static [&'static str] {
         _ => {}
     }
     match path {
+        "version" => &["", "--format {{.Client.Version}}"],
+        "info" | "system info" => &["", "--format json"],
+        "system" => &["info"],
         "daemon" => &["start --cache-server --memory-pool", "status", "stop"],
         "daemon start" => &[
             "--cache-server --memory-pool",
@@ -212,10 +481,16 @@ fn examples(path: &str) -> &'static [&'static str] {
         "cp" | "container cp" => &["web:/etc/hosts ./hosts", "./app.conf web:/tmp/app.conf"],
         "exec" | "container exec" => &["-it web sh", "web printenv PATH"],
         "export" => &["-o web.tar web", "last --output ./results --path src"],
+        "container export" => &["-o web.tar web"],
         "onboard" => &["", "--demo"],
         "agent" => &["codex"],
-        "agent codex" => &["", "login --device-auth", "resume --last"],
-        "codex" => &["", "--resume", "--review", "--history"],
+        "agent codex" => &[
+            "",
+            "-- login --device-auth",
+            "-- resume --last",
+            "-- --help",
+        ],
+        "codex" => &["Fix-tests", "--resume", "--review", "--history"],
         "doctor" | "image df" | "image verify" => &["", "--json"],
         "image stats" => &["--json", "--endpoint tcp://127.0.0.1:8081"],
         "image inspect" => &["alpine:3.20", "--format '{{.Pvisor.Source}}' alpine:lazy"],
@@ -224,7 +499,7 @@ fn examples(path: &str) -> &'static [&'static str] {
         "images" | "image ls" => &["", "-q"],
         "inspect" => &["web", "--format json web", "--files last -- ls"],
         "container inspect" => &["web", "--format json web"],
-        "kill" => &["-s TERM web", "--session last"],
+        "kill" => &["-s TERM web", "last"],
         "container kill" => &["-s TERM web"],
         "logs" | "container logs" => &["web", "-f web"],
         "network" => &["ls", "inspect dev"],
@@ -261,7 +536,7 @@ fn examples(path: &str) -> &'static [&'static str] {
         "wait" | "container wait" => &["web", "web db"],
         "apply" => &[
             "edit --interactive",
-            "edit --reviewed REVIEW_ID --path src --dry-run --json --json-diff",
+            "edit --reviewed REVIEW_ID --path src --dry-run --diff --json",
             "edit --approved APPROVAL_ID --path src --json",
         ],
         "checkpoint" => &["list last", "create last --kind workspace"],
@@ -285,12 +560,12 @@ fn examples(path: &str) -> &'static [&'static str] {
             "../stage-review --json",
         ],
         #[cfg(target_os = "macos")]
-        "spawn" | "run --session" => &[
+        "spawn" => &[
             "-- echo hello",
             "--vm --rootfs image=alpine:3.20 --stage ../stage-review -- /bin/sh",
         ],
         #[cfg(not(target_os = "macos"))]
-        "spawn" | "run --session" => &["-- echo hello", "--safe --stage ../stage-review -- claude"],
+        "spawn" => &["-- echo hello", "--safe --stage ../stage-review -- claude"],
         "status" => &["last", "last --lifecycle --json"],
         _ => &[],
     }

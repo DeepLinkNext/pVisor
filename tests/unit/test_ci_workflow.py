@@ -231,6 +231,24 @@ class CiWorkflowTests(unittest.TestCase):
             ["docker-cli", "docker-compose"],
         )
 
+    def test_wheel_smoke_uses_the_complete_distribution_version(self):
+        workflows = ROOT / ".github/workflows"
+        distribution = yaml.safe_load((workflows / "distribution.yml").read_text())
+        inputs = distribution["jobs"]["wheels"]["with"]
+        self.assertEqual(inputs["version"], "${{ inputs.version }}")
+        self.assertEqual(inputs["local_version"], "${{ inputs.local_version }}")
+        wheel = yaml.safe_load((workflows / "wheel.yml").read_text())
+        self.assertTrue(wheel[True]["workflow_call"]["inputs"]["version"]["required"])
+        smoke = next(
+            step
+            for step in wheel["jobs"]["build"]["steps"]
+            if "--smoke-wheel" in step.get("run", "")
+        )
+        self.assertEqual(smoke["env"]["EXPECTED_VERSION"], "${{ inputs.version }}")
+        self.assertIn('--version "$EXPECTED_VERSION"', smoke["run"])
+        self.assertNotIn("import pvisor", smoke["run"])
+        self.assertNotIn("from pvisor", smoke["run"])
+
     def test_publication_consumes_shared_verified_artifacts_after_acceptance(self):
         workflows = ROOT / ".github/workflows"
         shared = yaml.safe_load((workflows / "distribution.yml").read_text())["jobs"]

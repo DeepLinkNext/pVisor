@@ -4,7 +4,7 @@
 
 Start with a simple task, add limits, staging, VM, container and networking, then complete review, branching and trajectory replay. Each case explains purpose, preparation and expected results before executable commands. IDs allow individual regressions.
 
-`spawn` creates a task; `status`, `inspect --files`, `apply`, `drop`, `fork` and `kill --session` operate on it directly. `replay` creates a task from a trajectory. Labels such as A01 identify regressions and reports.
+Some historical scripts still require `--executor` or `.capture/` recording. These are frozen specifications, not current launch instructions. For current usage see [native tasks](cli.md#run-task) and [Gateway routing](../guides/capture.md). Labels such as A01 identify regressions and reports.
 
 ## Choose by need
 
@@ -18,7 +18,7 @@ Start with a simple task, add limits, staging, VM, container and networking, the
 | VM, host rootfs or OCI images | E01–E06 |
 | Native OCI containers | F01–F04 |
 | Proxy configuration or network denial | G01–G07 |
-| Gateway or trajectory recording | H01–H02 |
+| Model routing | [Gateway configuration](../guides/capture.md) |
 | Configuration files or SessionSpec | I01–I03 |
 | Combine capabilities | J01–J03 |
 | Review, selective apply, fork or terminate | K01–K04 |
@@ -65,7 +65,7 @@ Host staging requires Linux, user/mount namespaces and FUSE. These VM cases requ
 
 ## A. Basic invocation and identity
 
-**Migration note:** A01, A02 and A07 below describe the previous host behavior and still await specification review. For current commands, `pvisor -- COMMAND` uses the [offline `@root` VM](cli.md#run-host-tools) with staged writes. Use `pvisor spawn -- COMMAND` for a native task with direct host writes by default.
+`pvisor -- COMMAND` uses the [offline `@root` VM](cli.md#run-host-tools) with staged writes. Native tasks with `pvisor run --config FILE -- COMMAND` default to direct Host writes. Scripts must pass `drop --reviewed ID`.
 
 ### S-DOC-001: A01 Minimal invocation without run
 
@@ -482,7 +482,7 @@ Execution and assertions: [Scrut S-DOC-029](https://github.com/DeepLinkNext/pVis
 
 ## F. Native OCI containers
 
-Use these when an OCI runtime should launch directly. F01 is minimal; F02 changes networking; F03 selects host rootfs; F04 combines advanced settings.
+For runnable commands use [native OCI configuration](../guides/executors/container.md). F01 is minimal; F02 changes networking; F03 selects host rootfs; F04 combines advanced settings.
 
 These examples use native OCI bundles and runc/crun without a Docker/Podman daemon. F01–F03 use the fixture-selected runtime; F04 explicitly chooses runc. Provision an image or rootfs compatible with the native architecture. The runtime starts the workload directly.
 
@@ -649,37 +649,14 @@ Preparation: curl installed.
 
 Execution and assertions: [Scrut S-DOC-040](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-040.md).
 
-## H. Gateway and recording
+## H. Gateway
 
-Use these for audit, model routing or replay. H01 configures Gateway; H02 records JSONL Events.
+For model routing, configure [Gateway routes](../guides/capture.md). Check the proxy listener and aggregate counters in the Run Bundle. Gateway does not write model conversations or task lifecycle events to a trace.
 
-### S-DOC-041: H01 Combined Gateway capture
+The following frozen specifications require recording and do not describe supported launches:
 
-
-Suggested use: Connect Gateway, route models or record trajectories.
-
-Preparation: Linux user/mount namespaces or macOS Seatbelt available.
-
-**Semantics**: Gateway/stage are created. The upstream is a placeholder and /bin/true makes no model calls, so conversation contents are not tested. Management listen and run-record gateway_listen are different service addresses.
-
-**Rationale**: Configure routes, management port, full capture, session headers, diagnostics and Markdown projection with retained stage.
-
-**Violation example**: Fail Gateway/stage creation or record an invalid loopback gateway_listen.
-
-Execution and assertions: [Scrut S-DOC-041](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-041.md).
-
-### S-DOC-042: H02 JSON recording
-
-
-Suggested use: Connect Gateway, route models or record trajectories.
-
-**Semantics**: With Gateway capture enabled, `.capture/events.trace.jsonl` in the task directory is nonempty. A JSON header precedes ordered start and end events for the task. The retired `--record-destination` option must be rejected before launch.
-
-**Rationale**: Gateway records capture boundaries even when the command makes no model requests. No general execution journal is needed.
-
-**Violation example**: Produce an empty file, a non-object header, missing events or events from another task, or launch the command with the retired option.
-
-Execution and assertions: [Scrut S-DOC-042](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md).
+- S-DOC-041: [H01](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-041.md)
+- S-DOC-042: [H02](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md)
 
 ## I. Specs and control plane
 
@@ -737,11 +714,7 @@ Suggested use: Validate combined capabilities before deployment.
 
 Preparation: Linux user/mount namespaces and FUSE available.
 
-**Semantics**: The original workspace is unchanged. The stage includes `result.txt`, and the result retains stdout and resource requests. Gateway writes start and end events to `.capture/events.trace.jsonl` under the selected stage. Networking is denied.
-
-**Rationale**: Combine host stage, deny-all, output capture, JSON Events and limits while writing a result in the isolated view.
-
-**Violation example**: Leak result.txt into the workspace or omit trajectory/resource/network evidence.
+**Scope**: The frozen case also requires Gateway recording. For a current task, check that `result.txt` stays in the stage and the Run Bundle reports stdout, resource requests and network denial.
 
 Execution and assertions: [Scrut S-DOC-046](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-046.md).
 
@@ -752,11 +725,7 @@ Suggested use: Validate combined capabilities before deployment.
 
 Preparation: Linux with access to /dev/kvm. Set PVISOR_CASE_IMAGE for the script. PVISOR_CASE_AGENT must execute inside the guest.
 
-**Semantics**: The VM uses the requested memory and retains the stage and its `.capture` directory with Gateway start and end events. Conversation output depends on actual Gateway calls; the assertions do not inspect conversation contents.
-
-**Rationale**: Check image startup, staging, smoltcp and Gateway recording together. CI uses `/usr/bin/true` to check startup and recording without contacting the placeholder upstream.
-
-**Violation example**: Lose the stage, `.capture` directory, start or end event, or the 4 GiB memory request.
+**Scope**: The frozen case also requires Gateway recording. For a current task, verify the stage, 4 GiB memory request and network controls. `/usr/bin/true` does not exercise a model route.
 
 Execution and assertions: [Scrut S-DOC-047](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-047.md).
 

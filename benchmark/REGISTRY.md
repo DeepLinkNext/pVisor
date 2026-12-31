@@ -196,7 +196,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **历史同执行器对照：** `stage-lazy-20261017-a` 在同一 Host staged 执行器上读取四个文件，
   不测 VM 应用启动。该批次的[来源及两份 CSV 摘要](https://github.com/DeepLinkNext/pVisor/blob/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/overrides/assets/benchmarks/lazy-stage.provenance.json)
   与[原表](https://github.com/DeepLinkNext/pVisor/tree/492b19957b7acc1e9f0112b62d4c49232cec0418/docs/overrides/assets/benchmarks/data/lazy)
-  仅供历史核验。V2 对原生 Docker 批次保留在 `lab-notes/lazy-image-v2-results.md`；同执行器实验仍可按
+  仅供历史核验。V2 对原生 Docker 的[原始发布摘要与图表哈希](https://github.com/DeepLinkNext/pVisor/blob/2995835b42e0474a09b9f126913135b0351a9c87/docs/overrides/assets/benchmarks/lazy-image-v2.provenance.json)保留在历史提交中；同执行器实验仍可按
   [stage 对照协议](startup/README.md#stage-lazy)运行。
 
 - **当前压缩存储全路径复测：** `benchmark/storage/lazy_benefits.py` 复用原生 Docker 库存／运行时适配器，分别以独立 `storage`、`runtime`、`remote` 批次回答本地磁盘、预准备实例成本和按需供给收益。四种固定 amd64 镜像单独及组合库存各三次；运行时三次预热、三十轮随机配对和五组内存协议不变。远程批次以同 digest Ubuntu shell、Python 标准库校验和完整文件遍历／mmap 校验三种工作集独立统计，三次预热、三十轮随机配对，每臂冷客户端后紧接热客户端。Docker 从新的私有 rootless daemon 空库存经只读本机 OCI registry 拉取；pVisor 从预先发布的同镜像 cache 服务经计数代理取数，每对使用空客户端目录，热复用内容但创建新 VM；不清全局页缓存。应用 CPU 0,1、服务 2,3，2 CPU／512 MiB 容器限额与 2 vCPU／512 MiB guest RAM，明确不同边界与辅助进程预算，不声称等整机内存。时钟包括 pull+run 或实际 lazy spawn 到正确 Ready／正常退出，排除服务准备和私有 daemon 启动；服务发布从已验证的压缩 OCI blobs 出发，registry manifest 解析仍需访问上游，单列准备耗时和完整服务库存，不与 loopback Docker 导入作速度比。逐次核对 digest、内容／版本、私有文件、VM Bundle、冷非零／热零内容响应、完整响应计数与资源清理；代理保留原始帧并校验 body digest，统计应用响应而非 WAN wire bytes。任何错误使批次无效，不删慢样本，N30 不报告 P99；分布分离报告簇比例和中位数。整文件扫描不能外推随机写入或 DAX，mmap 指 guest page cache。此用户决策批次不与旧格式、旧 OverlayBD 或 OpenSandbox 工程批次拼接；本地结果可改变用户页的容量／启动判断。

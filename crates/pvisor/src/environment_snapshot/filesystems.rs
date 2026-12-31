@@ -1,6 +1,6 @@
 //! Authenticated immutable tree copies with durable per-Execution references.
 //! Only marker inodes are hard-linked; filesystem data/topology stays intact.
-use super::{TreeInventory, copy_guest_tree, native_path, store, verify_tree};
+use super::{TreeInventory, copy_guest_tree, store, verify_tree};
 use anyhow::{Context, ensure};
 use serde::Serialize;
 use std::{
@@ -178,23 +178,8 @@ pub(super) fn share(
             file.sync_all()?;
         }
         File::open(temporary.path())?.sync_all()?;
-        let old = native_path(temporary.path())?;
-        let new = native_path(&object)?;
-        #[cfg(target_os = "linux")]
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                old.as_ptr(),
-                libc::AT_FDCWD,
-                new.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        #[cfg(target_os = "macos")]
-        let rc = unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) };
-        if rc != 0 {
-            let error = std::io::Error::last_os_error();
+        let published = crate::util::rename_noreplace(temporary.path(), &object);
+        if let Err(error) = &published {
             ensure!(
                 error.kind() == std::io::ErrorKind::AlreadyExists,
                 "shared filesystem publication: {error}"
@@ -202,7 +187,7 @@ pub(super) fn share(
         }
         #[cfg(target_os = "linux")]
         {
-            created_here = rc == 0;
+            created_here = published.is_ok();
         }
         File::open(&content)?.sync_all()?;
         File::open(store_root.join("pending"))?.sync_all()?;
@@ -485,20 +470,7 @@ pub(super) fn adopt(
             output.sync_all()?;
         }
         File::open(temporary.path())?.sync_all()?;
-        let old = native_path(temporary.path())?;
-        let new = native_path(&object)?;
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                old.as_ptr(),
-                libc::AT_FDCWD,
-                new.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if rc != 0 {
-            let error = std::io::Error::last_os_error();
+        if let Err(error) = crate::util::rename_noreplace(temporary.path(), &object) {
             ensure!(
                 error.kind() == std::io::ErrorKind::AlreadyExists,
                 "immutable layer adoption: {error}"

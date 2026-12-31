@@ -189,7 +189,7 @@ with separate default-path levels and coverage limits. It does not replace the n
 <details markdown="1">
 <summary>Storage paths, clocks and valid observations</summary>
 
-This comparison uses the common directory rootfs, without lazy cache. See the [V2 read experiment](../lab-notes/lazy-image-v2-results.md#local-access) for historical compressed-image access costs.
+This comparison uses a common directory rootfs and does not measure on-demand image reads.
 
 Native/host output uses Btrfs; staged uses FUSE; both pVisor VM modes use virtio-fs, OverlayFS and staged output. Ordinary CLI Sessions use `spawn`; host writeback and product DAX are disabled, with guest writeback requested off/on. Docker uses a new private rootless overlay2 daemon, writable-layer output and read-only bound input; output is copied out after exit for the common oracle.
 

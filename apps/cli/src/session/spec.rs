@@ -123,8 +123,6 @@ mod tests {
         let spec = SessionSpec::process("run-prepared", "test", "true");
         std::fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
         let args = preset_args(&[
-            "--executor",
-            "host",
             "--vm-control-socket",
             "/private/control.sock",
             "--spec",

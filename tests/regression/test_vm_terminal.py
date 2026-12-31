@@ -30,13 +30,14 @@ class VmTerminalTests(unittest.TestCase):
                 os.setsid()
                 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
+            config = tmp_path / "vm.toml"
+            config.write_text('[run]\nexecutor = "vm"\n[vm]\nimage = "ubuntu:latest"\n')
             child = subprocess.Popen(
                 [
                     vm_bin,
-                    "spawn",
-                    "--vm",
-                    "--rootfs",
-                    "image=ubuntu:latest",
+                    "run",
+                    "--config",
+                    str(config),
                     "--",
                     "bash",
                 ],

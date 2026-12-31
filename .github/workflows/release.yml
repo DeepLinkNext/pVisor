@@ -288,7 +288,8 @@ jobs:
           chmod go-w "$(brew --cellar)"
           brew test pvisor/release-test/pvisor
           pvisor_bin="$(brew --prefix pvisor/release-test/pvisor)/bin/pvisor"
-          hello="$("$pvisor_bin" spawn --executor host -- /bin/echo hello)"
+          printf '[run]\nexecutor = "host"\ncommand = ["/bin/echo", "hello"]\n' > "$RUNNER_TEMP/hello.toml"
+          hello="$("$pvisor_bin" run --config "$RUNNER_TEMP/hello.toml" --no-agent-defaults)"
           test "$hello" = hello
           brew uninstall pvisor/release-test/pvisor
       - uses: actions/upload-artifact@v4

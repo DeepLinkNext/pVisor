@@ -413,7 +413,7 @@ mod tests {
 
     #[test]
     fn large_captures_remain_readable_inline_or_as_stage_artifacts() {
-        use pvisor_core::{Invocation, SessionSpec, StdioMode};
+        use pvisor_core::{SessionSpec, StdioMode};
         let runtime = tokio::runtime::Runtime::new().unwrap();
         for byte in [b'a', 0] {
             let root = tempfile::tempdir().unwrap();
@@ -425,7 +425,7 @@ mod tests {
             let mut spec = SessionSpec::process("capture", "fixture", "/bin/cat");
             spec.runtime.timeout_ms = Some(15_000);
             spec.runtime.max_output_bytes = 13 * 1024 * 1024;
-            let Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.stdout = StdioMode::Capture;
             process.args = vec![input.to_str().unwrap().into()];
             let result = runtime.block_on(async {

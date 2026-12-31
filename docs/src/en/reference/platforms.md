@@ -47,7 +47,6 @@ pool calls live in [automatic pool discovery](https://github.com/DeepLinkNext/pV
 | --- | --- | --- | --- |
 | VM-backed execution | KVM, readable/writable `/dev/kvm`; Linux x86_64 guest | HVF, Hypervisor signing; Linux aarch64 guest | WHP enabled followed by reboot; nested hosts must expose virtualization; Linux x86_64 guest |
 | host tasks (`spawn`), [`run @host`](cli.md#run-host-process) | FUSE for staging; user namespaces and Landlock for sandbox | Direct writes and optional Seatbelt controls only; no Host staging or `@host` | Not ported |
-| Native OCI tasks (`container` / `--executor container`) | `crun`/`runc` and a matching static Linux injected binary | Unsupported | Unsupported |
 | Docker-style VM containers and network policy | Implementation and separate contracts | Implementation; each capability needs HVF validation | Experimental WHP profile: image/lifecycle, bridge/none and stdin/PTY |
 | Experimental Compose | Native KVM VMs | Native HVF VMs | Unsupported |
 | Live container CoW branches and managed memory | Linux x86_64/KVM, explicit opt-in | Unsupported | Unsupported |
@@ -56,7 +55,7 @@ pool calls live in [automatic pool discovery](https://github.com/DeepLinkNext/pV
 | Gateway | Depends on executor and configuration | Host execution path exists | Excluded from this CLI |
 
 [Docker-style container commands](cli.md#container-commands) such as `pvisor run`
-use one Linux VM per container. They are separate from native OCI tasks and do
+use one Linux VM per container. They do
 not implement the Docker Engine API. Linux arm64 has source paths requiring
 host-specific build/KVM evidence and a matching rootfs; OCI also needs a
 `linux/arm64` injected binary. The x86_64 wheel does not cover arm64. Intel macOS

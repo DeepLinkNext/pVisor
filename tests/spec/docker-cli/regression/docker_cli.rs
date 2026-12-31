@@ -462,13 +462,17 @@ impl Native {
         }
         let workspace = root.join("workspace");
         fs::create_dir(&workspace).unwrap();
+        let config = root.join("vm.toml");
+        fs::write(&config, "[run]\nexecutor = 'vm'\nstdio = 'capture'\n").unwrap();
         let output = command
             .current_dir(workspace)
             .env("PVISOR_RUN_HOME", root.join("sessions"))
             .env("PVISOR_STARTUP_TIMING", "0")
-            .args(["spawn", "--executor", "vm", "--rootfs"])
+            .args(["run", "--config"])
+            .arg(config)
+            .arg("--rootfs")
             .arg(std::env::var_os("PVISOR_DOCKER_TEST_ROOTFS").unwrap())
-            .args(["--stdio", "capture", "--", "/bin/sh", "-c", script])
+            .args(["--", "/bin/sh", "-c", script])
             .output()
             .unwrap();
         assert_eq!(

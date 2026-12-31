@@ -6,7 +6,7 @@
 
 Include:
 
-- The pVisor version or commit, platform, and executor (host, container, or VM);
+- The pVisor version or commit, platform, and executor (host or VM);
 - the command or configuration you used, plus a Run Bundle when it is safe to share;
 - the boundary you expected, and what the workload actually did;
 - minimal reproduction steps, if you have them.

@@ -7,8 +7,8 @@ ownership and failure boundary; it does not share content across instances.
 ## Target and current status {#status}
 
 Linux x86_64 supports an experimental instance-local live pager. Enable the
-default-off `VmSettings.cold_ram_compression` (`[vm].cold_ram_compression`) or
-`--vm-cold-ram-compression`; the runner automatically starts it over private
+default-off `VmSettings.cold_ram_compression` (`cold_ram_compression = true`
+under `[vm]`); the runner automatically starts it over private
 anonymous RAM with a `LocalColdRamStore`. This is not `vm.ram_compression`,
 which uses FUSE compressed file backing. The guest keeps running independently
 of guest applications; this is not ordinary pause or whole-VM offload.

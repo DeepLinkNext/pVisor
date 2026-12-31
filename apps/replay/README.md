@@ -17,6 +17,7 @@ managed replay or `pvisor replay`. The two packages do not import each other.
 
 Configure replay through `ReplayTaskConfig` in the `task` field. The CLI keeps its `[run]` table and `--run-id` selector.
 Direct options and TOML select managed execution using the same runtime settings.
+Managed replay supports Host and VM execution, not the retired native OCI executor.
 All inputs reject unsupported agents with exit code 11 before launching a Session.
 
 Implementation guards scan every Rust source recursively and exempt only the

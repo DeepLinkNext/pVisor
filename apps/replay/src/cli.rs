@@ -96,7 +96,7 @@ struct ReplayArgs {
     #[arg(long)]
     safe: bool,
 
-    /// Optional outer execution provider: host, container, or vm.
+    /// Optional outer execution provider: host or vm.
     #[arg(long, value_name = "KIND")]
     executor: Option<String>,
 

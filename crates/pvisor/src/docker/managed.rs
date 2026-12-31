@@ -216,7 +216,7 @@ impl Control {
         );
         ensure!(!self.failed, "native control uncertain; teardown required");
         let result = match &request.command {
-            HostVmCommand::Status => {
+            HostVmCommand::Status {} => {
                 let paused = self.vm.is_paused().map_err(anyhow::Error::msg)?;
                 ensure!(
                     paused == (self.status.state == VmState::Offloaded),
@@ -252,7 +252,7 @@ impl Control {
                     },
                 })
             }
-            HostVmCommand::Resume => {
+            HostVmCommand::Resume {} => {
                 ensure!(
                     self.status.state == VmState::Offloaded,
                     "resume requires Offloaded"
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(result.state, VmState::Offloaded);
         assert_eq!(result.memory.unwrap().backed_bytes, 4096);
         assert!(c.apply(&r).is_err()); // no repeated writeback after duplicate delivery
-        let r = request(&c, HostVmCommand::Resume);
+        let r = request(&c, HostVmCommand::Resume {});
         assert_eq!(c.apply(&r).unwrap().state, VmState::Running);
         assert!(c.apply(&r).is_err());
         assert_eq!(vm.calls.load(Ordering::SeqCst), 2);
@@ -499,7 +499,7 @@ mod tests {
             serde_json::json!({"state":"running","memory":null,"offload_refusal":"device_busy"})
         );
         assert_eq!(vm.calls.load(Ordering::SeqCst), 0);
-        let status = request(&c, HostVmCommand::Status);
+        let status = request(&c, HostVmCommand::Status {});
         assert_eq!(c.apply(&status).unwrap().offload_refusal, None);
         let retry = request(&c, HostVmCommand::Offload { file: None });
         assert_eq!(c.apply(&retry).unwrap().state, VmState::Offloaded);
@@ -517,7 +517,7 @@ mod tests {
                 "state": "running", "memory": null, "offload_refusal": "branch_delta_budget"
             })
         );
-        let r = request(&c, HostVmCommand::Status);
+        let r = request(&c, HostVmCommand::Status {});
         let status = c.apply(&r).unwrap();
         assert_eq!(status.state, VmState::Running);
         assert!(
@@ -526,7 +526,7 @@ mod tests {
                 .get("offload_refusal")
                 .is_none()
         );
-        let r = request(&c, HostVmCommand::Resume);
+        let r = request(&c, HostVmCommand::Resume {});
         assert!(c.apply(&r).is_err());
         let r = request(&c, HostVmCommand::Offload { file: None });
         assert_eq!(c.apply(&r).unwrap().state, VmState::Offloaded);
@@ -539,9 +539,9 @@ mod tests {
         vm.fail.store(true, Ordering::SeqCst);
         let r = request(&c, HostVmCommand::Offload { file: None });
         assert!(c.apply(&r).is_err());
-        let r = request(&c, HostVmCommand::Resume);
+        let r = request(&c, HostVmCommand::Resume {});
         assert!(c.apply(&r).is_err());
-        let r = request(&c, HostVmCommand::Status);
+        let r = request(&c, HostVmCommand::Status {});
         assert!(c.apply(&r).is_err());
         assert_eq!(vm.calls.load(Ordering::SeqCst), 1);
     }
@@ -553,7 +553,7 @@ mod tests {
         ep.start(vm).unwrap();
         let (dev, ino) = ep.identity;
         assert_eq!(
-            exchange(&ep.path, dev, ino, &target, HostVmCommand::Status)
+            exchange(&ep.path, dev, ino, &target, HostVmCommand::Status {})
                 .unwrap()
                 .state,
             VmState::Running
@@ -571,12 +571,12 @@ mod tests {
             VmState::Offloaded
         );
         assert_eq!(
-            exchange(&ep.path, dev, ino, &target, HostVmCommand::Resume)
+            exchange(&ep.path, dev, ino, &target, HostVmCommand::Resume {})
                 .unwrap()
                 .state,
             VmState::Running
         );
-        assert!(exchange(&ep.path, dev, ino + 1, &target, HostVmCommand::Status).is_err());
+        assert!(exchange(&ep.path, dev, ino + 1, &target, HostVmCommand::Status {}).is_err());
         let path = ep.path.clone();
         drop(ep);
         assert!(!path.exists());
@@ -611,7 +611,7 @@ mod tests {
             version: 1,
             request_id: uuid::Uuid::new_v4().to_string(),
             target,
-            command: HostVmCommand::Status,
+            command: HostVmCommand::Status {},
         };
         write_host_frame_sync(&mut client, &request).unwrap();
         let mut files = Vec::new();

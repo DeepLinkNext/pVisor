@@ -185,7 +185,15 @@ fn single_bind_auto_selects_for_review_apply_and_drop() {
         "result-0"
     );
     assert!(
-        !f.named("drop", &[]).status.success(),
+        !f.named(
+            "drop",
+            &[
+                "--reviewed",
+                review["review_context"]["review_id"].as_str().unwrap()
+            ]
+        )
+        .status
+        .success(),
         "drop must not undo an applied stage"
     );
     assert_eq!(
@@ -193,7 +201,14 @@ fn single_bind_auto_selects_for_review_apply_and_drop() {
         "result-0"
     );
     let pending = Fixture::new(1);
-    success(&pending.named("drop", &[]));
+    let review = object(&pending.named("review", &["--json"]), 0);
+    success(&pending.named(
+        "drop",
+        &[
+            "--reviewed",
+            review["review_context"]["review_id"].as_str().unwrap(),
+        ],
+    ));
     assert!(!pending.stages[0].join("upper/result").exists());
     assert!(!pending.sources[0].join("result").exists());
 }
@@ -255,7 +270,19 @@ fn multiple_binds_require_exact_guest_selector_and_mutate_only_selected_stage() 
         fs::read_to_string(f.sources[1].join("result")).unwrap(),
         "result-1"
     );
-    success(&f.named("drop", &["--mount", "/workspace-0"]));
+    let review = object(
+        &f.named("review", &["--mount", "/workspace-0", "--json"]),
+        0,
+    );
+    success(&f.named(
+        "drop",
+        &[
+            "--mount",
+            "/workspace-0",
+            "--reviewed",
+            review["review_context"]["review_id"].as_str().unwrap(),
+        ],
+    ));
     assert!(!f.stages[0].join("upper/result").exists());
     assert_eq!(
         fs::read_to_string(f.sources[1].join("result")).unwrap(),
@@ -338,6 +365,17 @@ fn session_sources_are_preserved_and_mount_explicitly_selects_container() {
             explicit.push("--dry-run");
         }
         explicit.extend(["--mount", "/workspace-0"]);
+        let review;
+        if operation == "drop" {
+            review = object(
+                &f.named("review", &["--mount", "/workspace-0", "--json"]),
+                0,
+            );
+            explicit.extend([
+                "--reviewed",
+                review["review_context"]["review_id"].as_str().unwrap(),
+            ]);
+        }
         success(&f.named(operation, &explicit));
     }
 }

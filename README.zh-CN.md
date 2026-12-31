@@ -46,7 +46,9 @@ pvisor run --rm --network none alpine:3.20 echo hello
 
 你应该能看到 `hello`。`--network none` 只关闭客户机的网络，首次运行时宿主仍要下载 Alpine。命令退出后，`--rm` 删除容器，保留镜像缓存。
 
-**已登录 Codex？** 用当前源码[让 Codex 在 VM 里修复失败测试](docs/src/zh/guides/agents/codex.md#codex-vm)。审查代码和更新说明，只把代码写回。
+**需要 VM 内的原生 Codex？** 在可信项目中使用 `pvisor agent codex`。它会直接写入当前目录，使用独立的登录卷。首次使用可运行 `pvisor agent codex -- login --device-auth`。
+
+**已登录宿主 Codex，想先审查再写回？** 用当前源码[让 Codex 委派 VM 任务来修复失败测试](docs/src/zh/guides/agents/codex.md#codex-vm)。审查代码和更新说明，只把代码写回。
 
 ```bash
 pvisor codex "修复失败的测试"
@@ -84,7 +86,7 @@ pVisor 支持[一部分 Docker CLI 命令](apps/cli/README.md#docker-command-pro
 | `./project:/work:rw` | 改动立即写入宿主目录。 |
 | `./project:/work:stage` | 改动先暂存，确认接收后才写回。仅限 Linux。 |
 
-在 Apple Silicon Mac 上，[用 `spawn --vm` 暂存当前目录](docs/src/zh/start/first-run.md#macos-stage)。用 `--stage` 指定项目外的暂存区，再用同一路径执行 `review`、`apply -i` 和 `drop -i`。请保留 `--vm`，普通 `spawn` 默认直接写宿主。
+在 Apple Silicon Mac 上，[用断网的镜像 VM 暂存当前目录](docs/src/zh/start/first-run.md#macos-stage)。用 `--workspace-stage` 指定项目外的暂存区，再用同一路径执行 `review`、`apply -i` 和 `drop -i`。
 
 <a id="linux-预览宿主工具与容器暂存挂载"></a>
 <a id="审查容器中的文件改动linux-预览"></a>
@@ -222,7 +224,7 @@ python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
 | 试用实验性 Rust 客户机内核 | [构建、选择与限制](guest/kernel/README.md#experimental-selection) |
 
 Linux/KVM 上的 Daemon 支持部分 OpenSandbox 和 E2B SDK 接口，不提供暂存文件的审批与写回。
-新任务优先用 `pvisor run`。普通宿主 `spawn` 默认直接写入工作区，[已计划退役](https://deeplinknext.github.io/pVisor/zh/reference/cli/#spawn-migration)。
+[原生任务](https://deeplinknext.github.io/pVisor/zh/reference/cli/#run-task)请用 `pvisor run --config FILE`。普通宿主任务默认直接写入工作区。
 
 ## 文档
 

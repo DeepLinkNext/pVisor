@@ -148,8 +148,8 @@ impl State {
                 ensure!(
                     matches!(
                         kind,
-                        OperationKind::Pause
-                            | OperationKind::Resume
+                        OperationKind::Pause {}
+                            | OperationKind::Resume {}
                             | OperationKind::Offload { .. }
                             | OperationKind::Checkpoint { .. }
                             | OperationKind::Suspend { .. }
@@ -206,8 +206,8 @@ impl State {
                         );
                     }
                     (
-                        OperationKind::Pause
-                        | OperationKind::Resume
+                        OperationKind::Pause {}
+                        | OperationKind::Resume {}
                         | OperationKind::Offload { .. },
                         Value::Vm { .. },
                     ) => {}
@@ -359,7 +359,6 @@ pub struct Execution {
     owner: Arc<Mutex<Owner>>,
     status: watch::Sender<ExecutionSnapshot>,
     vm_control: crate::executor::vm::control::VmControl,
-    control_operation: pvisor_core::operation::Operation,
     #[cfg(test)]
     gate: Option<Arc<dyn TestGate>>,
     cancellation: CancellationToken,
@@ -459,17 +458,16 @@ impl Execution {
     pub(crate) fn new(
         initial: ExecutionStatus,
         vm_control: crate::executor::vm::control::VmControl,
-        control_operation: pvisor_core::operation::Operation,
         #[cfg(test)] gate: Option<Arc<dyn TestGate>>,
         cancellation: CancellationToken,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         #[cfg(test)]
         let inputs = vec![Input::Initialized {
             status: initial.clone(),
         }];
         let state = State::new(initial);
         let (status, _) = watch::channel(state.snapshot());
-        Ok(Self {
+        Self {
             owner: Arc::new(Mutex::new(Owner {
                 state,
                 #[cfg(test)]
@@ -477,13 +475,12 @@ impl Execution {
             })),
             status,
             vm_control,
-            control_operation,
             #[cfg(test)]
             gate,
             cancellation,
             #[cfg(feature = "gateway")]
             wait_coordinator: None,
-        })
+        }
     }
 
     /// Subscribe to coherent status and progress. Notifications may coalesce.

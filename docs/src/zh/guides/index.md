@@ -50,4 +50,4 @@ pvisor review edit --diff
 
 ## 记录和回放 Agent 交互 {#trajectories}
 
-用[捕获](capture.md)和[回放](replay.md)保留受支持的模型对话。恢复运行中的机器需要[执行状态](infrastructure/integration.md#capabilities)，只有对话记录不够。将结果交给训练循环见 [RL rollout](rl-rollouts.md)。
+用 [Gateway](capture.md) 转发模型请求，用 Agent 原生轨迹[回放](replay.md)。恢复运行中的机器需要[执行状态](infrastructure/integration.md#capabilities)，只有对话记录不够。将结果交给训练循环见 [RL rollout](rl-rollouts.md)。

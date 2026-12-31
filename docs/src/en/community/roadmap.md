@@ -6,7 +6,7 @@ The current focus is single-machine execution reliability, shared-resource cost 
 | --- | --- |
 | Local lifecycle/staging reliability | Regressions for completion, cancellation, timeout, fork and batch apply on macOS/Linux; inspect records and remaining changes after failure |
 | Boundaries agree with evidence | Verify file/network controls per executor; Bundles distinguish plans, installation receipts, unobserved counts and zeros; labels cannot hide missing controls |
-| Gateway capture reliability | Regressions for bounded queues, commit failures, shutdown and recovery; distinguish enqueue from durable commit |
+| Gateway forwarding reliability | Verify long streams, backpressure, disconnection, model waits and shutdown without storing conversations |
 | Replay validation | Pin supported versions per adapter; verify complete tool batches and the first continuation-request boundary; reports state samples and limitations |
 | Documentation/distribution consistency | Entry examples run; each default behavior has one authoritative definition |
 
@@ -20,7 +20,7 @@ Linux host selective egress still uses a cooperative proxy, so the `--safe` labe
 
 ## Small-file delivery for lazy images {#lazy-image-small-files}
 
-Implemented: [Image Pack V1](../design/experimental/image-pack/index.md) supports image publication and on-demand reads of compressed data. See the [container startup measurements](../benchmarks/lazy-image-startup.md). Historical [Lazy Image V2](../design/lazy-image-v2.md) storage, read and memory results remain in the [experiment records](../lab-notes/lazy-image-v2-results.md).
+Implemented: [Image Pack V1](../design/experimental/image-pack/index.md) supports image publication and on-demand reads of compressed data. See the [container startup measurements](../benchmarks/lazy-image-startup.md).
 
 Next acceptance work:
 

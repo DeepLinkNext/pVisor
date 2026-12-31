@@ -11,7 +11,7 @@ mod probe {
     use pvisor::{
         CooperativeModelWait, GatewayDriverConfig, OverlayHint, PVisor, VmExecutor, VmSettings,
     };
-    use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
+    use pvisor_core::{ExecutionState, SessionSpec, StdioMode};
     use serde_json::{Value, json};
     use std::{path::PathBuf, sync::Arc, time::Duration};
     use tokio::{
@@ -249,17 +249,15 @@ api_key="local-fixture"
                 },
             ))
             .gateway(
-                GatewayDriverConfig::new(proxy)
-                    .output_dir(root.join("run"))
-                    .cooperative_model_wait(CooperativeModelWait {
-                        require_guest_idle: true,
-                        downloads: false,
-                        filesystem_reads: false,
-                        stream_buffer: None,
-                        rounds: (cpus == 2).then(pvisor::ModelWaitRounds::default),
-                        pause_after: Duration::from_millis(20),
-                        offload_after: None,
-                    }),
+                GatewayDriverConfig::new(proxy).cooperative_model_wait(CooperativeModelWait {
+                    require_guest_idle: true,
+                    downloads: false,
+                    filesystem_reads: false,
+                    stream_buffer: None,
+                    rounds: (cpus == 2).then(pvisor::ModelWaitRounds::default),
+                    pause_after: Duration::from_millis(20),
+                    offload_after: None,
+                }),
             )
             .build();
         let mut spec = SessionSpec::process(
@@ -268,7 +266,7 @@ api_key="local-fixture"
             std::env::var("PVISOR_CASE_VM_PYTHON").unwrap_or("/opt/miniconda3/bin/python".into()),
         );
         spec.runtime.timeout_ms = Some(60_000 + rounds as u64 * 2000);
-        let Invocation::Process(p) = &mut spec.invocation;
+        let p = &mut spec.invocation;
         p.args = vec![
             "-B".into(),
             "-u".into(),

@@ -40,6 +40,9 @@ fn documented_policy_examples_deserialize() {
 #[test]
 fn documented_invalid_fields_and_file_paths_are_rejected() {
     for retired in [
+        "[run]\nexecutor = 'container'",
+        "[container]",
+        "[[container.mounts]]\nsource = '/tmp'\ntarget = '/work'",
         "[container]\npvisor_binary = '/unused'",
         "[features]\nworkload-aware-memory-offloading = true",
         "[features]\nvm-vcpu-observe = false",
@@ -68,7 +71,7 @@ fn vm_observation_is_opt_in_and_round_trips_without_a_registry() {
     let wire = serde_json::to_value(config).unwrap();
     assert_eq!(wire["vm"]["observe_vcpu_waits"], true);
     assert!(wire.get("features").is_none());
-    assert!(wire["container"].get("pvisor_binary").is_none());
+    assert!(wire.get("container").is_none());
     assert!(
         serde_json::from_value::<SessionConfig>(wire)
             .unwrap()

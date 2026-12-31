@@ -44,7 +44,7 @@ management directories authenticated by the launch binding are excluded.
 
 The store verifies content, compatibility and ownership. Imported base seals
 require a version 2 digest-bound content index. Deletion checks heads, branch
-references and reader leases. `drop` and `kill --session` do not release branch references.
+references and reader leases. `drop` and `kill` do not release branch references.
 `gc` handles unused RAM objects, pending objects, tombstones and workspace
 transactions within the Session's stores, not published checkpoints across Sessions.
 

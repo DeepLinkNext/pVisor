@@ -33,17 +33,12 @@ pub(super) fn consume_local_token(headers: &mut HeaderMap, expected: &str) -> bo
 }
 use crate::provider::ProviderKind;
 
-pub fn resolve_upstream_api_key(
+fn resolve_upstream_api_key(
     route: &ModelRoute,
     client_headers: &HeaderMap,
-) -> anyhow::Result<(Option<String>, &'static str)> {
+) -> anyhow::Result<Option<String>> {
     if let Some(k) = api_key_value(route)? {
-        let source = route
-            .api_key_env
-            .as_deref()
-            .map(|_| "daemon_env")
-            .unwrap_or("inline_api_key");
-        return Ok((Some(k), source));
+        return Ok(Some(k));
     }
     let client_key = if provider_kind(route) == ProviderKind::Gemini {
         google_api_key(client_headers).or_else(|| client_auth_token(client_headers))
@@ -51,7 +46,7 @@ pub fn resolve_upstream_api_key(
         client_auth_token(client_headers)
     };
     if let Some(k) = client_key {
-        return Ok((Some(k), "client_header"));
+        return Ok(Some(k));
     }
     if route.api_key_env.is_some() || route.api_key.is_some() {
         anyhow::bail!(
@@ -60,16 +55,16 @@ pub fn resolve_upstream_api_key(
             route.api_key_env.as_deref().unwrap_or("api_key in config")
         );
     }
-    Ok((None, "none"))
+    Ok(None)
 }
 
-/// Forward client headers and attach route API key with the correct scheme.
-pub fn apply_upstream_headers(
+pub(super) fn apply_upstream_headers(
     mut req: RequestBuilder,
     client_headers: &HeaderMap,
     route: &ModelRoute,
     protocol: ProtocolKind,
 ) -> anyhow::Result<RequestBuilder> {
+    let key = resolve_upstream_api_key(route, client_headers)?;
     let provider = provider_kind(route);
     let anthropic_style = provider == ProviderKind::Anthropic || protocol == ProtocolKind::Messages;
 
@@ -86,8 +81,6 @@ pub fn apply_upstream_headers(
         req = req.header(name, value);
     }
 
-    let (key, _source) = resolve_upstream_api_key(route, client_headers)?;
-
     if let Some(key) = key {
         if provider == ProviderKind::Gemini {
             req = req.header("x-goog-api-key", key);
@@ -96,12 +89,6 @@ pub fn apply_upstream_headers(
         } else {
             req = req.bearer_auth(key);
         }
-    } else if route.api_key_env.is_some() || route.api_key.is_some() {
-        anyhow::bail!(
-            "api key not available for model route `{}` (set {} or pass client auth header)",
-            route.name,
-            route.api_key_env.as_deref().unwrap_or("api_key in config")
-        );
     }
 
     Ok(req)
@@ -186,15 +173,14 @@ mod tests {
         headers.insert("trailer", HeaderValue::from_static("x-checksum"));
         headers.insert("x-request-id", HeaderValue::from_static("request-1"));
 
-        let built = apply_upstream_headers(
+        let request = apply_upstream_headers(
             reqwest::Client::new().post("https://example.com/v1/chat/completions"),
             &headers,
             &r,
             ProtocolKind::ChatCompletions,
         )
-        .unwrap()
-        .build()
         .unwrap();
+        let built = request.build().unwrap();
         for name in ["connection", "x-private-hop", "x-second-hop", "trailer"] {
             assert!(built.headers().get(name).is_none(), "forwarded {name}");
         }

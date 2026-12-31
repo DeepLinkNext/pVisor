@@ -9,14 +9,13 @@ use crate::executor::sandbox::{SANDBOX_ARG0_ENV, SANDBOX_PLAN_ENV, SANDBOX_SETUP
 #[cfg(target_os = "linux")]
 use crate::executor::sandbox::{SandboxPlan, landlock_runtime_available};
 use crate::executor::{
-    ExecutionContext, Executor, ExecutorOutput, SessionEnd as End, drain_output, stdio,
+    ExecutionContext, Executor, ExecutorOutput, join_capture, start_capture, stdio,
 };
 use async_trait::async_trait;
 use pvisor_core::{
     CapabilityDimension, CapabilityEnforcementEvidence, CapabilityEnforcementPlan,
     ExecutionFailure, ExecutionFailureKind, ExecutionState, ExecutorKind, ExecutorObservations,
-    ExecutorPlan, Invocation, IsolationKind, ProcessInvocation, ProcessOutput, ResourceLimits,
-    SessionSpec, StdioMode,
+    ExecutorPlan, IsolationKind, ProcessInvocation, ResourceLimits, SessionSpec, StdioMode,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use pvisor_core::{FilesystemAccess, NetworkCapability};
@@ -26,6 +25,31 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Command as StdCommand, Stdio};
 use tokio::process::Command;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sandbox_cwd(spec: &SessionSpec) -> std::io::Result<PathBuf> {
+    spec.invocation
+        .cwd
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or(std::env::current_dir()?)
+        .canonicalize()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn grant_path(cwd: &Path, path: &str) -> std::io::Result<PathBuf> {
+    let path = cwd.join(path);
+    if !path.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "filesystem capability path does not exist: {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(path)
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_read_only_grants(
@@ -72,7 +96,7 @@ fn validate_cgroup_relative_path(relative: &Path) -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 impl ResourceCgroup {
-    fn prepare(limits: &ResourceLimits) -> std::io::Result<Option<Self>> {
+    fn prepare(command: &mut Command, limits: &ResourceLimits) -> std::io::Result<Option<Self>> {
         if limits.memory_bytes.is_none() && limits.processes.is_none() {
             return Ok(None);
         }
@@ -86,20 +110,15 @@ impl ResourceCgroup {
         let parent = Path::new("/sys/fs/cgroup").join(relative);
         let path = parent.join(format!("pvisor-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir(&path)?;
-        let configure = (|| {
-            if let Some(bytes) = limits.memory_bytes {
-                std::fs::write(path.join("memory.max"), bytes.to_string())?;
-            }
-            if let Some(processes) = limits.processes {
-                std::fs::write(path.join("pids.max"), processes.to_string())?;
-            }
-            Ok::<_, std::io::Error>(())
-        })();
-        if let Err(error) = configure {
-            let _ = std::fs::remove_dir(&path);
-            return Err(error);
+        let group = Self { path };
+        if let Some(bytes) = limits.memory_bytes {
+            std::fs::write(group.path.join("memory.max"), bytes.to_string())?;
         }
-        Ok(Some(Self { path }))
+        if let Some(processes) = limits.processes {
+            std::fs::write(group.path.join("pids.max"), processes.to_string())?;
+        }
+        group.install(command)?;
+        Ok(Some(group))
     }
 
     fn install(&self, command: &mut Command) -> std::io::Result<()> {
@@ -604,11 +623,8 @@ impl ProcessExecutor {
         self.sandbox_launcher.is_some()
     }
 
-    fn spawn_command(
-        &self,
-        spec: &SessionSpec,
-        invocation: &ProcessInvocation,
-    ) -> std::io::Result<PreparedCommand> {
+    fn spawn_command(&self, spec: &SessionSpec) -> std::io::Result<PreparedCommand> {
+        let invocation = &spec.invocation;
         // Resolve a bare command against the host PATH before changing cwd to
         // an OverlayFS merged root. The executable belongs to the host-process
         // executor and need not exist inside the projected lower filesystem.
@@ -620,7 +636,13 @@ impl ProcessExecutor {
         }
         let (mut command, sandbox_plan, resources) = if let Some(launcher) = &self.sandbox_launcher
         {
-            platform_launcher_command(launcher, spec, invocation, &program, self.landlock_only)?
+            let program = program.canonicalize().map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("resolve Agent executable {}: {error}", program.display()),
+                )
+            })?;
+            platform_launcher_command(launcher, spec, &program, self.landlock_only)?
         } else {
             let mut command = Command::new(program);
             command.args(&invocation.args);
@@ -863,16 +885,10 @@ fn apply_resource_limits(limits: &ResourceLimits) -> std::io::Result<()> {
 fn platform_launcher_command(
     launcher: &Path,
     spec: &SessionSpec,
-    invocation: &ProcessInvocation,
     program: &Path,
     landlock_only: bool,
 ) -> std::io::Result<(Command, Option<String>, SandboxResources)> {
-    let program = program.canonicalize().map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!("resolve Agent executable {}: {error}", program.display()),
-        )
-    })?;
+    let invocation = &spec.invocation;
     let mut sandbox_root = if !landlock_only && crate::executor::sandbox::sandbox_required(spec) {
         SandboxResources::create_outside(&projected_state_roots(invocation))?
     } else {
@@ -882,8 +898,7 @@ fn platform_launcher_command(
     let filesystem_isolated = filesystem_isolation(spec);
     let plan = rootless_plan(
         spec,
-        invocation,
-        &program,
+        program,
         sandbox_root
             .path()
             .expect("created sandbox root")
@@ -907,7 +922,7 @@ fn platform_launcher_command(
     command
         .arg(INTERNAL_SANDBOX_ARG)
         .arg("--")
-        .arg(&program)
+        .arg(program)
         .args(&invocation.args);
     Ok((command, Some(plan_path), sandbox_root))
 }
@@ -916,27 +931,16 @@ fn platform_launcher_command(
 fn platform_launcher_command(
     launcher: &Path,
     spec: &SessionSpec,
-    invocation: &ProcessInvocation,
     program: &Path,
     // Landlock is Linux-only; macOS keeps its Seatbelt plan.
     _landlock_only: bool,
 ) -> std::io::Result<(Command, Option<String>, SandboxResources)> {
-    let program = program.canonicalize().map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!("resolve Agent executable {}: {error}", program.display()),
-        )
-    })?;
+    let invocation = &spec.invocation;
     let resources = SandboxResources::create()?;
     let filesystem_isolated = filesystem_isolation(spec);
-    let cwd = invocation
-        .cwd
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or(std::env::current_dir()?);
-    let cwd = cwd.canonicalize()?;
+    let cwd = sandbox_cwd(spec)?;
     let restrict_reads = crate::executor::sandbox::sandbox_required(spec);
-    let mut readable_paths = vec![program.clone(), launcher.canonicalize()?];
+    let mut readable_paths = vec![program.to_owned(), launcher.canonicalize()?];
     let mut writable_paths = vec![
         cwd.clone(),
         resources
@@ -990,21 +994,7 @@ fn platform_launcher_command(
     }
     if filesystem_isolated || restrict_reads {
         for capability in &spec.capabilities.filesystem {
-            let path = PathBuf::from(&capability.path);
-            let path = if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            };
-            if !path.exists() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "filesystem capability path does not exist: {}",
-                        path.display()
-                    ),
-                ));
-            }
+            let path = grant_path(&cwd, &capability.path)?;
             match capability.access {
                 // Read grants only matter once reads are restricted; ambient
                 // reads stay available when only writes are isolated.
@@ -1091,8 +1081,8 @@ fn platform_launcher_command(
 fn platform_launcher_command(
     _launcher: &std::path::Path,
     _spec: &SessionSpec,
-    _invocation: &ProcessInvocation,
     _program: &std::path::Path,
+    _landlock_only: bool,
 ) -> std::io::Result<(Command, Option<String>, SandboxResources)> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -1115,7 +1105,6 @@ struct FilesystemPlan {
 #[cfg(target_os = "linux")]
 fn rootless_plan(
     spec: &SessionSpec,
-    invocation: &ProcessInvocation,
     program: &Path,
     root: PathBuf,
     attestation: PathBuf,
@@ -1128,12 +1117,8 @@ fn rootless_plan(
             "Landlock-only filesystem isolation cannot enforce network isolation",
         ));
     }
-    let cwd = invocation
-        .cwd
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or(std::env::current_dir()?);
-    let cwd = cwd.canonicalize()?;
+    let invocation = &spec.invocation;
+    let cwd = sandbox_cwd(spec)?;
     let mut read_only = Vec::new();
     let mut read_write = vec![cwd.clone()];
     // The PID-namespace init mounts a fresh procfs here. Grant read access to
@@ -1283,21 +1268,7 @@ fn rootless_plan(
 
     if filesystem.isolated {
         for capability in &spec.capabilities.filesystem {
-            let path = PathBuf::from(&capability.path);
-            let path = if path.is_absolute() {
-                path
-            } else {
-                cwd.join(path)
-            };
-            if !path.exists() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "filesystem capability path does not exist: {}",
-                        path.display()
-                    ),
-                ));
-            }
+            let path = grant_path(&cwd, &capability.path)?;
             match capability.access {
                 FilesystemAccess::Read => push_existing(&mut read_only, &path),
                 FilesystemAccess::ReadWrite => push_existing(&mut read_write, &path),
@@ -1534,8 +1505,7 @@ impl Executor for ProcessExecutor {
 
     async fn execute(&self, context: &ExecutionContext) -> ExecutorOutput {
         let mut startup = crate::startup_profile::Span::start("process.prepare");
-        let spec = context.spec().clone();
-        let Invocation::Process(invocation) = &spec.invocation;
+        let spec = context.spec();
         context
             .execution()
             .starting(Some("spawning local process".into()))
@@ -1546,44 +1516,24 @@ impl Executor for ProcessExecutor {
             mut resources,
             #[cfg(target_os = "linux")]
             exec,
-        } = match self.spawn_command(&spec, invocation) {
+        } = match self.spawn_command(spec) {
             Ok(command) => command,
             Err(error) => {
-                return ExecutorOutput {
-                    executor_observations: Default::default(),
-
-                    state: ExecutionState::Failed,
-
-                    exit_code: None,
-                    failure: Some(ExecutionFailure {
-                        kind: ExecutionFailureKind::Spawn,
-                        message: error.to_string(),
-                        retryable: false,
-                    }),
-                    output: ProcessOutput::default(),
-                    value: None,
-                    metrics: Default::default(),
-                    artifacts: Vec::new(),
-                    warnings: Vec::new(),
-                };
+                return ExecutorOutput::startup_failure(
+                    ExecutionFailureKind::Spawn,
+                    error.to_string(),
+                );
             }
         };
         let mut warnings = Vec::new();
         let mut metrics = std::collections::BTreeMap::new();
+        let limits = &spec.runtime.resource_limits;
         #[cfg(target_os = "linux")]
-        let _resource_cgroup = match ResourceCgroup::prepare(&spec.runtime.resource_limits) {
-            Ok(Some(cgroup)) => match cgroup.install(&mut command) {
-                Ok(()) => {
-                    metrics.insert("resource.cgroup_v2".into(), 1.0);
-                    Some(cgroup)
-                }
-                Err(error) => {
-                    warnings.push(format!(
-                        "cgroup v2 resource controller unavailable; using inherited rlimits: {error}"
-                    ));
-                    None
-                }
-            },
+        let _resource_cgroup = match ResourceCgroup::prepare(&mut command, limits) {
+            Ok(Some(cgroup)) => {
+                metrics.insert("resource.cgroup_v2".into(), 1.0);
+                Some(cgroup)
+            }
             Ok(None) => None,
             Err(error) => {
                 warnings.push(format!(
@@ -1597,53 +1547,26 @@ impl Executor for ProcessExecutor {
         #[cfg(unix)]
         let _foreground = match ForegroundProcessGroup::prepare(
             &mut command,
-            (invocation.stdin == StdioMode::Inherit).then_some(libc::STDIN_FILENO),
+            (spec.invocation.stdin == StdioMode::Inherit).then_some(libc::STDIN_FILENO),
         ) {
             Ok(foreground) => foreground,
             Err(error) => {
-                return ExecutorOutput {
-                    executor_observations: Default::default(),
-                    state: ExecutionState::Failed,
-                    exit_code: None,
-                    failure: Some(ExecutionFailure {
-                        kind: ExecutionFailureKind::Infrastructure,
-                        message: format!("failed to give terminal to child process: {error}"),
-                        retryable: false,
-                    }),
-                    output: ProcessOutput::default(),
-                    value: None,
-                    metrics: Default::default(),
-                    artifacts: Vec::new(),
-                    warnings: Vec::new(),
-                };
+                return ExecutorOutput::startup_failure(
+                    ExecutionFailureKind::Infrastructure,
+                    format!("failed to give terminal to child process: {error}"),
+                );
             }
         };
-        crate::util::startup_mark_session(
-            "process.spawn_begin",
-            context.spec().session_id.as_str(),
-        );
-        let (mut child, [out_log, err_log]) = match super::logs::prepare(context)
+        crate::util::startup_mark_session("process.spawn_begin", spec.session_id.as_str());
+        let (mut child, logs) = match super::logs::prepare(context)
             .and_then(|logs| command.spawn().map(|child| (child, logs)))
         {
             Ok(started) => started,
             Err(error) => {
-                return ExecutorOutput {
-                    executor_observations: Default::default(),
-
-                    state: ExecutionState::Failed,
-
-                    exit_code: None,
-                    failure: Some(ExecutionFailure {
-                        kind: ExecutionFailureKind::Spawn,
-                        message: error.to_string(),
-                        retryable: false,
-                    }),
-                    output: ProcessOutput::default(),
-                    value: None,
-                    metrics: Default::default(),
-                    artifacts: Vec::new(),
-                    warnings: Vec::new(),
-                };
+                return ExecutorOutput::startup_failure(
+                    ExecutionFailureKind::Spawn,
+                    error.to_string(),
+                );
             }
         };
         #[cfg(target_os = "linux")]
@@ -1653,21 +1576,14 @@ impl Executor for ProcessExecutor {
         });
         let process_group = child.id();
         let drain_stop = tokio_util::sync::CancellationToken::new();
-        let stdout_task = child.stdout.take().map(|stdout| {
-            let limit = spec.runtime.max_output_bytes;
-            let stop = drain_stop.clone();
-            tokio::spawn(drain_output(stdout, limit, Some(stop), out_log))
-        });
-        let stderr_task = child.stderr.take().map(|stderr| {
-            let limit = spec.runtime.max_output_bytes;
-            let stop = drain_stop.clone();
-            tokio::spawn(drain_output(stderr, limit, Some(stop), err_log))
-        });
-
-        crate::util::startup_mark_session(
-            "process.spawn_ready",
-            context.spec().session_id.as_str(),
+        let tasks = start_capture(
+            &mut child,
+            spec.runtime.max_output_bytes,
+            Some(drain_stop.clone()),
+            logs,
         );
+
+        crate::util::startup_mark_session("process.spawn_ready", spec.session_id.as_str());
         context.execution().ready().await;
 
         let end = context
@@ -1676,19 +1592,9 @@ impl Executor for ProcessExecutor {
 
         terminate_process_tree(&mut child, process_group, spec.runtime.termination_grace_ms).await;
 
-        let capture = async {
-            let stdout = match stdout_task {
-                Some(task) => task.await.ok().and_then(Result::ok),
-                None => None,
-            };
-            let stderr = match stderr_task {
-                Some(task) => task.await.ok().and_then(Result::ok),
-                None => None,
-            };
-            (stdout, stderr)
-        };
+        let capture = join_capture(tasks);
         tokio::pin!(capture);
-        let (stdout, stderr) = match tokio::time::timeout(
+        let output = match tokio::time::timeout(
             std::time::Duration::from_millis(spec.runtime.termination_grace_ms),
             &mut capture,
         )
@@ -1703,16 +1609,6 @@ impl Executor for ProcessExecutor {
                 capture.await
             }
         };
-        let mut output = ProcessOutput::default();
-        if let Some(captured) = stdout {
-            output.stdout = Some(captured.text);
-            output.stdout_truncated = captured.truncated;
-        }
-        if let Some(captured) = stderr {
-            output.stderr = Some(captured.text);
-            output.stderr_truncated = captured.truncated;
-        }
-
         let installed_controls = resources.observed_controls();
         let sandbox_attested = installed_controls.is_some();
         let sandbox_setup_failed = self.is_sandboxed() && !sandbox_attested;
@@ -1722,7 +1618,6 @@ impl Executor for ProcessExecutor {
             executor_observations.enforcement = installed_controls.unwrap_or_default();
             // Report installed rlimits even when macOS cannot enforce requested memory.
             // The aggregate Resources evidence below still requires every requested limit.
-            let limits = &spec.runtime.resource_limits;
             if limits.processes.is_some()
                 || limits.cpu_time_ms.is_some()
                 || limits.open_files.is_some()
@@ -1731,10 +1626,7 @@ impl Executor for ProcessExecutor {
             {
                 metrics.insert("resource.posix_rlimit".into(), 1.0);
             }
-            if !spec.runtime.resource_limits.is_empty()
-                && !(cfg!(target_os = "macos")
-                    && spec.runtime.resource_limits.memory_bytes.is_some())
-            {
+            if !limits.is_empty() && !(cfg!(target_os = "macos") && limits.memory_bytes.is_some()) {
                 executor_observations.enforcement = executor_observations
                     .enforcement
                     .enforced(CapabilityDimension::Resources, "posix-rlimit");
@@ -1758,45 +1650,25 @@ impl Executor for ProcessExecutor {
                 }),
             )
         } else {
-            match end {
-                End::Exited(Ok(status)) => {
+            end.outcome(
+                format_args!(
+                    "execution exceeded {} ms deadline",
+                    spec.runtime.timeout_ms.unwrap_or_default()
+                ),
+                |status| {
                     #[cfg(unix)]
                     {
                         use std::os::unix::process::ExitStatusExt;
                         executor_observations.termination_signal = status.signal();
                     }
                     process_exit_outcome(status)
-                }
-                End::Exited(Err(error)) => (
-                    ExecutionState::Failed,
-                    None,
-                    Some(ExecutionFailure {
-                        kind: ExecutionFailureKind::Infrastructure,
-                        message: error.to_string(),
-                        retryable: true,
-                    }),
-                ),
-                End::Cancelled => (ExecutionState::Cancelled, None, None),
-                End::Deadline => (
-                    ExecutionState::Failed,
-                    None,
-                    Some(ExecutionFailure {
-                        kind: ExecutionFailureKind::DeadlineExceeded,
-                        message: format!(
-                            "execution exceeded {} ms deadline",
-                            spec.runtime.timeout_ms.unwrap_or_default()
-                        ),
-                        retryable: false,
-                    }),
-                ),
-            }
+                },
+            )
         };
 
         ExecutorOutput {
             executor_observations,
-
             state,
-
             exit_code,
             failure,
             output,
@@ -1816,6 +1688,7 @@ impl Executor for ProcessExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::drain_output;
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
@@ -1911,7 +1784,7 @@ mod tests {
                 .unwrap()
                 .block_on(async {
                     let mut spec = SessionSpec::process("pty-session-boundary", "test", "/bin/sh");
-                    let Invocation::Process(process) = &mut spec.invocation;
+                    let process = &mut spec.invocation;
                     process.args = vec![
                         "-c".into(),
                         if case == "background" {
@@ -2065,7 +1938,7 @@ mod tests {
             ("kill -KILL $$", 128 + libc::SIGKILL, Some(libc::SIGKILL)),
         ] {
             let mut spec = SessionSpec::process("process-exit-status", "test", "/bin/sh");
-            let Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.args = vec!["-c".into(), script.into()];
             process.stdout = StdioMode::Capture;
             process.stderr = StdioMode::Capture;
@@ -2097,7 +1970,7 @@ mod tests {
     #[tokio::test]
     async fn requested_cancellation_is_not_a_signal_exit_failure() {
         let mut spec = SessionSpec::process("process-cancel-status", "test", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["-c".into(), "while :; do sleep 1; done".into()];
         process.stdout = StdioMode::Capture;
         process.stderr = StdioMode::Capture;
@@ -2133,7 +2006,7 @@ mod tests {
             ),
         ] {
             let mut spec = SessionSpec::process("process-cleanup", "test", "/bin/sh");
-            let Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.args = vec!["-c".into(), script.into()];
             process.stdout = StdioMode::Capture;
             process.stderr = StdioMode::Capture;
@@ -2248,7 +2121,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let mut spec = SessionSpec::process("run", "agent", "/usr/bin/true");
         {
-            let Invocation::Process(invocation) = &mut spec.invocation;
+            let invocation = &mut spec.invocation;
             invocation.cwd = Some(temporary.path().display().to_string());
             invocation.inherit_env = false;
             invocation
@@ -2259,8 +2132,7 @@ mod tests {
 
         let executor =
             ProcessExecutor::seatbelt_with_launcher(std::env::current_exe().unwrap()).unwrap();
-        let Invocation::Process(invocation) = &spec.invocation;
-        let prepared = executor.spawn_command(&spec, invocation).unwrap();
+        let prepared = executor.spawn_command(&spec).unwrap();
         let environment = prepared
             .command
             .as_std()
@@ -2295,7 +2167,7 @@ mod tests {
         let application = application.canonicalize().unwrap();
         let mut spec = SessionSpec::process("run", "agent", "/usr/bin/true");
         spec.capabilities.network = NetworkCapability::Deny;
-        let Invocation::Process(invocation) = &mut spec.invocation;
+        let invocation = &mut spec.invocation;
         invocation.cwd = Some(workspace.display().to_string());
         invocation.inherit_env = false;
         invocation
@@ -2320,8 +2192,7 @@ mod tests {
                     "overlay_merged": staged.then_some(workspace.display().to_string()),
                 }),
             );
-            let Invocation::Process(invocation) = &spec.invocation;
-            let prepared = executor.spawn_command(&spec, invocation).unwrap();
+            let prepared = executor.spawn_command(&spec).unwrap();
             let writable = prepared
                 .command
                 .as_std()
@@ -2382,7 +2253,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(&unrelated, bundle.join("link")).unwrap();
         let mut spec = SessionSpec::process("bundle", "test", program.to_str().unwrap());
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.inherit_env = false;
         process.cwd = Some(workspace.display().to_string());
         spec.metadata.insert(
@@ -2397,10 +2268,8 @@ mod tests {
                     access: FilesystemAccess::Read,
                 });
         }
-        let Invocation::Process(process) = &spec.invocation;
         let plan = rootless_plan(
             &spec,
-            process,
             &program,
             root.join("root"),
             root.join("attestation"),
@@ -2433,7 +2302,7 @@ mod tests {
             std::fs::create_dir_all(path).unwrap();
         }
         let mut spec = SessionSpec::process("run", "bash", "/bin/bash");
-        let Invocation::Process(invocation) = &mut spec.invocation;
+        let invocation = &mut spec.invocation;
         invocation.inherit_env = false;
         invocation.cwd = Some(merged.display().to_string());
         invocation
@@ -2448,11 +2317,9 @@ mod tests {
         invocation
             .env
             .insert("TOOL_HOME".into(), application.display().to_string());
-        let Invocation::Process(invocation) = &spec.invocation;
 
         let normal = rootless_plan(
             &spec,
-            invocation,
             Path::new("/bin/bash"),
             temporary.path().join("root"),
             temporary.path().join("attestation"),
@@ -2481,10 +2348,8 @@ mod tests {
             "pvisor.runtime.implant".into(),
             serde_json::json!({"overlay_merged": merged.display().to_string()}),
         );
-        let Invocation::Process(invocation) = &spec.invocation;
         let safe = rootless_plan(
             &spec,
-            invocation,
             Path::new("/bin/bash"),
             temporary.path().join("root"),
             temporary.path().join("attestation"),
@@ -2523,7 +2388,7 @@ mod tests {
             "pvisor.runtime.implant".into(),
             serde_json::json!({"overlay_merged": merged}),
         );
-        let Invocation::Process(invocation) = &mut spec.invocation;
+        let invocation = &mut spec.invocation;
         invocation.cwd = Some(workspace.display().to_string());
         invocation.inherit_env = false;
         for target in [None, Some(temporary.path().join("missing")), Some(file)] {
@@ -2532,10 +2397,8 @@ mod tests {
                 spec.metadata
                     .insert("pvisor.workspace".into(), serde_json::json!(target));
             }
-            let Invocation::Process(invocation) = &spec.invocation;
             let error = match rootless_plan(
                 &spec,
-                invocation,
                 Path::new("/bin/true"),
                 temporary.path().join("root"),
                 temporary.path().join("attestation"),
@@ -2566,7 +2429,7 @@ mod tests {
         );
         spec.metadata
             .insert("pvisor.workspace".into(), serde_json::json!(workspace));
-        let Invocation::Process(invocation) = &mut spec.invocation;
+        let invocation = &mut spec.invocation;
         invocation.cwd = Some(workspace.display().to_string());
         invocation.inherit_env = false;
         let file = temporary.path().join("file");
@@ -2585,10 +2448,8 @@ mod tests {
                 "pvisor.runtime.implant".into(),
                 serde_json::json!({"overlay_merged": source}),
             );
-            let Invocation::Process(invocation) = &spec.invocation;
             let plan = rootless_plan(
                 &spec,
-                invocation,
                 Path::new("/bin/true"),
                 temporary.path().join("root"),
                 temporary.path().join("attestation"),
@@ -2634,10 +2495,8 @@ mod tests {
                         .is_planned(CapabilityDimension::Network)
                 );
             }
-            let Invocation::Process(invocation) = &spec.invocation;
             let error = rootless_plan(
                 &spec,
-                invocation,
                 Path::new("/bin/true"),
                 PathBuf::from("/unused"),
                 PathBuf::from("/unused"),
@@ -2705,17 +2564,15 @@ mod tests {
             std::fs::create_dir_all(path).unwrap();
         }
         let mut spec = SessionSpec::process("run", "bash", "/bin/bash");
-        let Invocation::Process(invocation) = &mut spec.invocation;
+        let invocation = &mut spec.invocation;
         invocation.inherit_env = false;
         invocation.cwd = Some(workspace.display().to_string());
         invocation
             .env
             .insert("HOME".into(), home.display().to_string());
-        let Invocation::Process(invocation) = &spec.invocation;
 
         let plan = rootless_plan(
             &spec,
-            invocation,
             Path::new("/bin/bash"),
             temporary.path().join("root"),
             temporary.path().join("attestation"),
@@ -2748,7 +2605,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let mut spec = SessionSpec::process("run", "agent", "/bin/true");
         {
-            let Invocation::Process(invocation) = &mut spec.invocation;
+            let invocation = &mut spec.invocation;
             invocation.cwd = Some(temporary.path().display().to_string());
             invocation.inherit_env = false;
             invocation
@@ -2758,8 +2615,7 @@ mod tests {
 
         let executor =
             ProcessExecutor::rootless_with_launcher(std::env::current_exe().unwrap()).unwrap();
-        let Invocation::Process(invocation) = &spec.invocation;
-        let command = executor.spawn_command(&spec, invocation).unwrap();
+        let command = executor.spawn_command(&spec).unwrap();
         let plan_path = command
             .command
             .as_std()
@@ -2784,14 +2640,13 @@ mod tests {
             serde_json::Value::String("host".into()),
         );
         {
-            let Invocation::Process(invocation) = &mut spec.invocation;
+            let invocation = &mut spec.invocation;
             invocation.cwd = Some(temporary.path().display().to_string());
         }
 
         let executor =
             ProcessExecutor::rootless_with_launcher(std::env::current_exe().unwrap()).unwrap();
-        let Invocation::Process(invocation) = &spec.invocation;
-        let command = executor.spawn_command(&spec, invocation).unwrap();
+        let command = executor.spawn_command(&spec).unwrap();
         let plan_path = command
             .command
             .as_std()
@@ -2813,7 +2668,7 @@ mod tests {
         std::os::unix::fs::symlink("/bin/sh", &alias).unwrap();
         let mut spec = SessionSpec::process("run", "agent", alias.to_str().unwrap());
         {
-            let Invocation::Process(invocation) = &mut spec.invocation;
+            let invocation = &mut spec.invocation;
             invocation.args = vec!["-c".into(), "exit 0".into()];
             invocation.cwd = Some(temporary.path().display().to_string());
             invocation.inherit_env = false;
@@ -2828,8 +2683,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         let executor =
             ProcessExecutor::seatbelt_with_launcher(std::env::current_exe().unwrap()).unwrap();
-        let Invocation::Process(invocation) = &spec.invocation;
-        let prepared = executor.spawn_command(&spec, invocation).unwrap();
+        let prepared = executor.spawn_command(&spec).unwrap();
         let command = prepared.command.as_std();
         let arg0 = command
             .get_envs()

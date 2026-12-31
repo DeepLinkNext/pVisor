@@ -340,13 +340,8 @@ impl Store {
 
     /// Return the neutral image pool path used in portable launch descriptors.
     /// This path is never opened on import; the receiving catalog rebinds it.
-    pub fn portable_image_pool_location(handle: &str) -> PathBuf {
-        let pool = if cache::legacy_handle(handle) {
-            "pool-v2"
-        } else {
-            crate::image::store::LocalStore::POOL_DIR
-        };
-        Path::new("/pvisor/store/images").join(pool)
+    pub fn portable_image_pool_location(_handle: &str) -> PathBuf {
+        Path::new("/pvisor/store/images").join(crate::image::store::LocalStore::POOL_DIR)
     }
 
     /// Return this store's local image pool path without creating it.

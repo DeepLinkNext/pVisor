@@ -8,15 +8,15 @@ description: "用已登录的 Codex CLI 在 pVisor VM 里修复测试，审查�
 
 在可信项目目录中运行以下命令。首次启动会联网构建本地镜像，无需宿主安装 Node.js 或 Codex。
 
-直接运行 `pvisor codex` 即可打开同一个原生界面。要传递原生参数，请使用 `pvisor agent codex`。给 `pvisor codex` 添加任务或审查选项会进入下方的暂存流程。
+用 `pvisor agent codex` 在 VM 内运行原生 Codex。`pvisor codex` 只用于暂存任务和审查；不带参数时显示用法，不会启动 Agent。
 
 ```bash
-pvisor agent codex login --device-auth
+pvisor agent codex -- login --device-auth
 pvisor agent codex
-pvisor agent codex resume --last
+pvisor agent codex -- resume --last
 ```
 
-`pvisor agent` 只选择智能体。`codex` 后面的参数直接传给镜像入口，包括 `--help`。镜像使用桥接网络，当前目录以可读写方式挂载，**修改直接落到宿主项目**。登录和历史保存在独立的 `pvisor-codex-home` 卷里。用 `pvisor agent codex logout` 退出登录。
+`pvisor agent codex --help` 只显示本地帮助，不构建镜像。原生选项放在 `--` 后：`pvisor agent codex -- --help` 会在 VM 内启动 Codex。镜像使用桥接网络，当前目录以可读写方式挂载，**修改直接落到宿主项目**。登录和历史保存在独立的 `pvisor-codex-home` 卷里。用 `pvisor agent codex -- logout` 退出登录。
 
 ## 用宿主 Codex 和离线 VM 审查改动 {#codex-vm}
 
@@ -102,7 +102,9 @@ pvisor codex --review
     使用 Bash 或兼容的宿主 Shell 执行：
 
     ```bash title="Shell"
-    pvisor spawn --safe \
+    task=$(mktemp)
+    printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+    pvisor run --config "$task" \
       --overlaynet-allow api.openai.com:443 \
       --pass-env OPENAI_API_KEY -- sh -c '
       printenv OPENAI_API_KEY | codex login --with-api-key && exec codex
@@ -159,7 +161,9 @@ CLI 新启动默认不传入 `CODEX_HOME`。如需自定义路径，可在宿主
 需要不可绕过的网络边界或固定的 Linux 用户空间时：
 
 ```bash
-pvisor spawn --safe --vm --rootfs image=my-agent-image:latest -- codex
+task=$(mktemp)
+printf '[run]\nexecutor = "vm"\nprofile = "safe"\n[vm]\nimage = "my-agent-image:latest"\n' > "$task"
+pvisor run --config "$task" -- codex
 ```
 
 镜像中必须安装 Codex。VM 的准备与限制见 [libkrun VM](../executors/vm.md)。

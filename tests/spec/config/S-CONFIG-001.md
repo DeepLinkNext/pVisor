@@ -19,6 +19,9 @@ $ python3 "$TESTDIR/../fixture.py" use S-CONFIG-001 --timeout 30 <<'CASE'
 > expect_refused pvisor --config broken.toml
 > expect_refused pvisor --spec broken.json --result-file result.json
 > expect_refused pvisor --config absent.toml
+> expect_refused pvisor run --config broken.toml
+> expect_refused pvisor run --spec broken.json --result-file result.json
+> expect_refused pvisor run --config absent.toml
 > cmp expected result.json
 > assert_absent must-not-exist
 > test -z "$(find "$PVISOR_RUN_HOME" -mindepth 1 -print)"

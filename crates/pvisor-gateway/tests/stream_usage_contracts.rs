@@ -1,8 +1,8 @@
 use proptest::prelude::*;
 use pvisor_gateway::{
     conversion::{ProtocolBridge, StreamTranslator},
-    llm::LlmContentPart,
     protocol::ProtocolKind,
+    usage::extract_usage_from_sse,
 };
 use serde_json::{Value, json};
 
@@ -41,31 +41,54 @@ fn translator() -> StreamTranslator {
     .unwrap()
 }
 
-fn assert_usage(stream: &StreamTranslator, input: u64, output: u64, text: &str) {
+#[rstest::rstest]
+#[case::chat(ProtocolKind::ChatCompletions,
+    json!({"choices":[], "usage":{"completion_tokens":5}}),
+    json!({"choices":[], "usage":{"completion_tokens":0}}))]
+#[case::gemini(ProtocolKind::Gemini,
+    json!({"usageMetadata":{"candidatesTokenCount":5}}),
+    json!({"usageMetadata":{"candidatesTokenCount":0}}))]
+#[case::responses(ProtocolKind::Responses,
+    json!({"type":"response.completed","response":{"usage":{"output_tokens":5}}}),
+    json!({"type":"response.completed","response":{"usage":{"output_tokens":0}}}))]
+fn provider_usage_snapshots_replace_counters_including_zero(
+    #[case] protocol: ProtocolKind,
+    #[case] first: Value,
+    #[case] reset: Value,
+) {
+    let mut stream =
+        StreamTranslator::new(ProtocolBridge::Passthrough, protocol, "client").unwrap();
+    let mut raw = Vec::new();
+    for (event, expected) in [(first, 5), (json!({}), 5), (reset, 0)] {
+        let bytes = frame(event);
+        raw.extend_from_slice(&bytes);
+        assert_eq!(stream.push_chunk(&bytes).unwrap(), bytes);
+        assert_eq!(stream.metrics().usage.total_tokens, expected);
+        assert_eq!(
+            extract_usage_from_sse(std::str::from_utf8(&raw).unwrap()).unwrap(),
+            stream.metrics().usage
+        );
+    }
+}
+
+fn assert_usage(stream: &StreamTranslator, input: u64, output: u64, wire: &[u8], text: &str) {
     let usage = &stream.metrics().usage;
     assert_eq!(usage.input_tokens, input);
     assert_eq!(usage.output_tokens, output);
     assert_eq!(usage.total_tokens, input + output);
     assert_eq!(usage.cache_read_tokens, 20);
     assert_eq!(usage.cache_write_tokens, 10);
-    let semantic = stream.semantic_response();
-    let usage = semantic.response.usage.as_ref().unwrap();
+    let usage = usage.semantic_usage().unwrap();
     assert_eq!(usage.input_tokens, input);
     assert_eq!(usage.output_tokens, output);
     assert_eq!(usage.cache_read_tokens, 20);
     assert_eq!(usage.cache_write_tokens, 10);
-    let actual: String = semantic
-        .response
-        .candidates
-        .iter()
-        .flat_map(|candidate| &candidate.message.parts)
-        .filter_map(|part| {
-            if let LlmContentPart::Text { text, .. } = part {
-                Some(text.as_str())
-            } else {
-                None
-            }
-        })
+    let actual: String = std::str::from_utf8(wire)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter_map(|frame| frame["delta"]["text"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(actual, text);
 }
@@ -86,9 +109,39 @@ fn messages_partial_usage_keeps_omitted_fields_and_exact_forwarding(#[case] last
     }
     output.extend_from_slice(&stream.finish_stream().unwrap());
     assert_eq!(output, raw);
-    assert_eq!(stream.upstream_snapshot(), raw);
-    assert_usage(&stream, 70, last, "你好😀");
+    assert_usage(&stream, 70, last, &output, "你好😀");
+    assert_eq!(
+        extract_usage_from_sse(std::str::from_utf8(&raw).unwrap()).unwrap(),
+        stream.metrics().usage
+    );
     assert!(stream.finish_stream().unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[case::zero(json!({"output_tokens":0}), 0)]
+#[case::absent(Value::Null, 5)]
+fn messages_all_zero_snapshot_is_distinct_from_no_update(
+    #[case] update: Value,
+    #[case] expected: u64,
+) {
+    let raw = [
+        json!({"type":"message_start","message":{"usage":{"input_tokens":0}}}),
+        json!({"type":"message_delta","usage":{"output_tokens":5}}),
+        json!({"type":"message_delta","usage":update}),
+        json!({"type":"message_stop"}),
+    ]
+    .into_iter()
+    .flat_map(frame)
+    .collect::<Vec<_>>();
+    let mut stream = translator();
+    assert_eq!(stream.push_chunk(&raw).unwrap(), raw);
+    stream.finish_stream().unwrap();
+    assert_eq!(stream.metrics().usage.total_tokens, expected);
+    let crlf = std::str::from_utf8(&raw).unwrap().replace('\n', "\r\n");
+    assert_eq!(
+        extract_usage_from_sse(&crlf).unwrap(),
+        stream.metrics().usage
+    );
 }
 
 #[rstest::rstest]
@@ -100,7 +153,7 @@ fn every_two_chunk_boundary_preserves_usage_and_utf8() {
         output.extend_from_slice(&stream.push_chunk(&raw[split..]).unwrap());
         output.extend_from_slice(&stream.finish_stream().unwrap());
         assert_eq!(output, raw, "split={split}");
-        assert_usage(&stream, 70, 0, "你好😀");
+        assert_usage(&stream, 70, 0, &output, "你好😀");
     }
 }
 
@@ -110,14 +163,16 @@ fn separate_decoders_never_share_usage_state() {
     let mut second = translator();
     let first_frames = frames(70, 5, 7, "one");
     let second_frames = frames(30, 2, 0, "two");
+    let mut first_wire = Vec::new();
+    let mut second_wire = Vec::new();
     for (a, b) in first_frames.iter().zip(&second_frames) {
-        first.push_chunk(a).unwrap();
-        second.push_chunk(b).unwrap();
+        first_wire.extend_from_slice(&first.push_chunk(a).unwrap());
+        second_wire.extend_from_slice(&second.push_chunk(b).unwrap());
     }
     first.finish_stream().unwrap();
     second.finish_stream().unwrap();
-    assert_usage(&first, 70, 7, "one");
-    assert_usage(&second, 30, 0, "two");
+    assert_usage(&first, 70, 7, &first_wire, "one");
+    assert_usage(&second, 30, 0, &second_wire, "two");
 }
 
 #[rstest::rstest]
@@ -167,7 +222,6 @@ proptest! {
         }
         output.extend_from_slice(&stream.finish_stream().unwrap());
         prop_assert_eq!(&output, &raw);
-        prop_assert_eq!(stream.upstream_snapshot(), raw.as_slice());
-        assert_usage(&stream, input, last, &text);
+        assert_usage(&stream, input, last, &output, &text);
     }
 }

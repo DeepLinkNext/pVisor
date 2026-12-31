@@ -10,7 +10,7 @@ An agent can stay in your IDE while its tests run in a separate VM. Decide which
 
 - **Local script, strictly offline:** use [Linux `run @host`](../../start/first-run.md#agent-style) or keep `--overlaynet-deny-all` in the [native script example](custom-scripts.md). `--safe` alone can grant network access even to a shell.
 - **Existing IDE or agent conversation:** delegate individual commands to pVisor, or use the [Pi, DSH and Codex task plugins](plugins.md). Only delegated tasks run under pVisor; the IDE and built-in tools keep their own permissions.
-- **Whole CLI agent using a remote model API:** `@host` cannot reach it. The [Claude Code example](claude-code.md#repair-task) and steps below use native `spawn --safe` on Linux. Its selective proxy cannot block direct sockets. For mandatory destination limits, use a [prepared VM](../executors/vm.md) with [OverlayNet](../policies/network.md).
+- **Whole CLI agent using a remote model API:** `@host` cannot reach it. The [Claude Code example](claude-code.md#repair-task) and steps below use `run --config` with the safe profile on Linux. Its selective proxy cannot block direct sockets. For mandatory destination limits, use a [prepared VM](../executors/vm.md) with [OverlayNet](../policies/network.md).
 
 <div class="pv-guide-steps" markdown="1">
 
@@ -31,7 +31,9 @@ An agent can stay in your IDE while its tests run in a separate VM. Decide which
     Run at the root of the project to modify, for example with `ANTHROPIC_API_KEY` already set:
 
     ```bash title="Shell"
-    pvisor spawn --safe --pass-env ANTHROPIC_API_KEY -- claude
+    task=$(mktemp)
+    printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+    pvisor run --config "$task" --pass-env ANTHROPIC_API_KEY -- claude
     ```
 
     Specify the goal, allowed file scope, and required tests. Wait for the agent to finish and exit back to the launching terminal. For model connectivity or dependency-download failures, check destinations and credentials against the network table below. Retain errors and task records before changing configuration and retrying.
@@ -53,11 +55,11 @@ Retain the agent's own approval settings and decide from actual tool prompts. pV
 
 ## Files, credentials, and networking {#controls}
 
-- **Writes:** Plain host `spawn` writes through by default. Linux host `spawn --safe` stages workspace changes. Discarding them cannot reverse a push, API request or charge.
+- **Writes:** Plain Host tasks write through by default. The Linux Host safe profile stages workspace changes. Discarding them cannot reverse a push, API request or charge.
 - **Reads:** In the staged view, `--safe` denies `.ssh`, `.gnupg` and names such as `id_rsa`. For `.env`, `*.pem` and `*.key`, the default is `warn`: it reports the path but allows access. Remove secrets or set [deny rules](../policies/files.md) before launch. `--no-agent-defaults` skips personal agent configuration and presets; even on [`@root`](../../reference/cli.md#run-host-tools), where it is the default, it does not hide files.
 - **Credentials:** Linux host `--safe` discards private HOME changes at exit. Pass only required variables with `--pass-env NAME` or let Gateway hold the key. See [credentials and environment](../policies/credentials.md).
 
-**Network:** Without Gateway routes or overrides, `spawn --safe` requests these HTTPS destinations (port 443) by **direct executable name**. A wrapper matches its own name, not the agent inside it. Allowing a host also permits non-inference requests to that host.
+**Network:** Without Gateway routes or overrides, `run.profile = "safe"` requests these HTTPS destinations (port 443) by **direct executable name**. A wrapper matches its own name, not the agent inside it. Allowing a host also permits non-inference requests to that host.
 
 | Agent | Executable | `--safe` default allowlist | Guide |
 | --- | --- | --- | --- |
@@ -76,9 +78,11 @@ Unrecognized names get no preset grants. `--overlaynet-allow HOST:PORT` replaces
 Take aider as the example: install it in the selected executor, pick the provider in the agent's own configuration, then explicitly allow its API destination and pass the credential variable (variable names come from the agent's own documentation, such as `OPENAI_API_KEY` or `GEMINI_API_KEY`):
 
 ```bash title="Shell"
-pvisor spawn --safe --overlaynet-allow api.openai.com:443 \
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" --overlaynet-allow api.openai.com:443 \
   --pass-env OPENAI_API_KEY -- aider
-pvisor status --review last
+pvisor review --details last
 pvisor apply last --path src
 ```
 

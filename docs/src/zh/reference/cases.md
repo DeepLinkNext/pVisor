@@ -4,7 +4,7 @@
 
 从最简单的任务开始，逐步加入资源限制、stage、VM、容器和网络功能，最后走完审查、分支与轨迹回放流程。
 每个 case 先说明用途、准备和预期结果，再给出可执行命令；编号便于单独回归。
-`spawn` 创建任务；`status`、`inspect --files`、`apply`、`drop`、`fork`、`kill --session` 直接操作任务。`replay` 从轨迹启动任务。编号（如 A01）只用于回归报告和问题定位。
+部分历史脚本仍要求 `--executor` 或 `.capture/` 录制。这些是冻结规范，不是当前启动指令。新用法见[原生任务](cli.md#run-task)和 [Gateway 路由](../guides/capture.md)。编号（如 A01）只用于回归报告和问题定位。
 
 
 
@@ -20,7 +20,7 @@
 | 使用 VM、宿主 rootfs 或 OCI 镜像 | E01–E06 |
 | 使用原生 OCI 容器 | F01–F04 |
 | 配置网络代理或禁止网络 | G01–G07 |
-| 接入 Gateway 或记录轨迹 | H01–H02 |
+| 模型路由 | [Gateway 配置](../guides/capture.md) |
 | 从配置文件或 SessionSpec 执行 | I01–I03 |
 | 参考多能力组合 | J01–J03 |
 | 审查、选择性提交、分支或终止任务 | K01–K04 |
@@ -81,7 +81,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 ## A. 基础调用与身份
 
-**迁移说明：** 下方 A01、A02 和 A07 记录旧版宿主行为，对应规范仍待人工审查。当前 `pvisor -- COMMAND` 在[默认断网的 `@root` VM](cli.md#run-host-tools) 中执行并暂存写入。需要默认直写宿主的原生任务时，请用 `pvisor spawn -- COMMAND`。
+`pvisor -- COMMAND` 在[默认断网的 `@root` VM](cli.md#run-host-tools) 中执行并暂存写入。`pvisor run --config FILE -- COMMAND` 的原生任务默认直写宿主。脚本丢弃改动必须使用 `drop --reviewed ID`。
 
 ### S-DOC-001：A01 省略 `run` 的最简调用
 
@@ -499,7 +499,7 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 ## F. Container
 
-需要复用 OCI rootfs、但不想运行 Docker/Podman daemon 时使用原生 OCI container。请按 F01 → F04 逐步增加复杂度；F04 组合高级配置。
+可执行命令见[原生 OCI 配置](../guides/executors/container.md)。F01 是最小配置，F02 修改网络，F03 选择宿主 rootfs，F04 组合高级配置。
 
 这些例子使用原生 OCI bundle，由 pVisor 准备文件系统并调用 runc/crun，
 不依赖 Docker/Podman daemon。F01–F03 使用测试环境选定的 runtime，F04 显式选择 runc。
@@ -669,37 +669,14 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 运行与断言：[Scrut S-DOC-040](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-040.md)。
 
-## H. Gateway 与记录
+## H. Gateway
 
-需要审计、模型路由或轨迹回放时使用这一组。H01 是 Gateway 配置示例，H02 把事件写成 JSONL。
+要转发模型请求，请配置 [Gateway 路由](../guides/capture.md)，在 Run Bundle 中检查代理监听地址和汇总计数。Gateway 不向轨迹文件写入模型对话或任务生命周期事件。
 
-### S-DOC-041：H01 Gateway capture 完整组合
+下列冻结规范要求录制，不适用于当前任务启动：
 
-
-建议场景：适合接入 Gateway、模型路由或记录轨迹的任务。
-
-准备：Linux user/mount namespace 或 macOS Seatbelt 可用。
-
-**语义**：Gateway 与 stage 成功建立。示例上游是占位地址，`/bin/true` 不发送模型请求；此例不验证对话内容。管理监听地址与运行记录中的 `gateway_listen` 不是同一个服务地址。
-
-**理由**：为需要模型请求记录的 Agent 配置 Gateway。示例设置路由、管理监听端口、完整记录级别、会话头、诊断输出和 Markdown 投影，并保留 stage。
-
-**违反示例**：Gateway/stage 未建立，或 gateway_listen 不是有效的 loopback 地址。
-
-运行与断言：[Scrut S-DOC-041](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-041.md)。
-
-### S-DOC-042：H02 JSON 记录
-
-
-建议场景：适合接入 Gateway、模型路由或记录轨迹的任务。
-
-**语义**：启用 Gateway 捕获后，任务目录中的 `.capture/events.trace.jsonl` 非空。首行是 JSON 格式头，后续记录按顺序包含本次任务的开始和结束事件。已退役的 `--record-destination` 必须在启动前被拒绝。
-
-**理由**：即使命令没有发送模型请求，也能从 Gateway 轨迹核对捕获的起止边界，不需要通用执行日志。
-
-**违反示例**：事件文件为空、首行不是 JSON 对象、事件缺失或属于其他任务，或旧参数仍可启动命令。
-
-运行与断言：[Scrut S-DOC-042](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md)。
+- S-DOC-041：[H01](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-041.md)
+- S-DOC-042：[H02](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md)
 
 ## I. Spec 与控制面
 
@@ -757,11 +734,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 准备：Linux user/mount namespace 和 FUSE 可用。
 
-**语义**：原 workspace 不变；stage 记录 `result.txt`，结果保存 stdout 和资源请求，Gateway 将起止事件写入指定 stage 下的 `.capture/events.trace.jsonl`，网络标记为禁止连接。
-
-**理由**：组合使用 host stage、禁止网络、输出采集、JSON 事件和资源限制。命令在隔离视图中写入一个结果文件。
-
-**违反示例**：多能力组合让 result.txt 穿透工作区，或轨迹、资源、网络证据缺失。
+**范围**：冻结规范还要求 Gateway 录制。对于当前任务，检查 `result.txt` 是否只在暂存区中，以及 Run Bundle 是否包含 stdout、资源请求和禁止网络连接的结果。
 
 运行与断言：[Scrut S-DOC-046](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-046.md)。
 
@@ -772,11 +745,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 准备：Linux；可访问 /dev/kvm；为脚本设置 PVISOR_CASE_IMAGE；PVISOR_CASE_AGENT 指向 guest 中也可执行的 Agent。
 
-**语义**：VM 以请求的内存运行，保留 stage 和 `.capture` 轨迹目录，其中包含 Gateway 的起止事件。是否产生模型对话取决于 Agent 是否真的调用 Gateway；当前断言不检查对话内容。
-
-**理由**：组合验证镜像启动、暂存区、smoltcp 网络和 Gateway 轨迹。CI 使用 `/usr/bin/true` 验证启动和轨迹，不访问示例上游。
-
-**违反示例**：VM 未保留 stage、`.capture` 目录或起止事件，或丢失 4GiB 内存请求。
+**范围**：冻结规范还要求 Gateway 录制。对于当前任务，检查暂存区、4 GiB 内存请求和网络控制。`/usr/bin/true` 不会使用模型路由。
 
 运行与断言：[Scrut S-DOC-047](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-047.md)。
 

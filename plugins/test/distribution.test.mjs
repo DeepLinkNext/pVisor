@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { resolveRuntime } from "../runtime.mjs";
-import { contract } from "./session-contract.mjs";
+import { contract } from "./capabilities.mjs";
 
 async function fixture(t) {
   const root = await mkdtemp(path.join(tmpdir(), "pvisor-runtime-test-"));
@@ -13,19 +13,36 @@ async function fixture(t) {
   await mkdir(bin);
   const binary = path.join(bin, "pvisor");
   const write = (output = contract) => writeFile(binary,
-    `#!${process.execPath}\nif(process.argv[2]!=="--session-contract")process.exit(1);\nconsole.log(JSON.stringify(${JSON.stringify(output)}));\n`, { mode: 0o755 });
+    `#!${process.execPath}\nif(process.argv[2]!=="--capabilities")process.exit(1);\nconsole.log(JSON.stringify(${JSON.stringify(output)}));\n`, { mode: 0o755 });
   await write();
   return { root, bin, binary, write };
 }
 
-test("only the versioned Session contract can establish native capabilities", async (t) => {
+test("the CLI must return a valid versioned capabilities response", async (t) => {
   const f = await fixture(t);
   assert.equal(await resolveRuntime(f.binary, { selecting: true, terminal: true }), f.binary);
-  for (const invalid of [null, { ...contract, schema_version: 2 }, { ...contract, task: [] },
-    { ...contract, operation: "other" }, { ...contract, status: ["--json"] }, { ...contract, exec: "--session" }]) {
+  await f.write({ ...contract, apply_diff_json: "true" });
+  await assert.rejects(resolveRuntime(f.binary, { selecting: true }), /Invalid apply_diff_json/);
+  await f.write({ ...contract, apply: [...contract.apply, "--json-diff"], apply_diff_json: false });
+  await assert.rejects(resolveRuntime(f.binary, { selecting: true }), /requires apply_diff_json: true/);
+  assert.equal(await resolveRuntime(f.binary), f.binary);
+  for (const invalid of [null, { ...contract, schema_version: 2 }, { ...contract, run: [] },
+    { ...contract, operation: "session_contract" }, { ...contract, status: ["--json"] }, { ...contract, exec: "--session" }]) {
     await f.write(invalid);
     await assert.rejects(resolveRuntime(f.binary), /Incompatible pVisor/);
   }
+});
+
+test("status ignores unrelated launch flags, terminal still requires interactive exec", async (t) => {
+  const f = await fixture(t);
+  await f.write({ operation: "capabilities", schema_version: 1, run: contract.run, status: contract.status });
+  assert.equal(await resolveRuntime(f.binary), f.binary);
+  await assert.rejects(resolveRuntime(f.binary, { selecting: true }), /apply lacks --path/);
+  await f.write({ operation: "capabilities", schema_version: 1, status: contract.status, exec_stage_path: true });
+  assert.equal(await resolveRuntime(f.binary, { statusOnly: true }), f.binary);
+  await assert.rejects(resolveRuntime(f.binary, { terminal: true }), /exec lacks --interactive/);
+  await f.write({ ...contract, exec: ["--interactive"] });
+  await assert.rejects(resolveRuntime(f.binary, { terminal: true }), /exec lacks --tty/);
 });
 
 test("exit 125 and malformed JSON never trigger help probes", async (t) => {
@@ -36,10 +53,10 @@ test("exit 125 and malformed JSON never trigger help probes", async (t) => {
     await writeFile(f.binary, `#!${process.execPath}
 import { appendFileSync } from "node:fs";
 appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ")+"\\n");
-if(process.argv[2]==="--session-contract"){${fail}}
+if(process.argv[2]==="--capabilities"){${fail}}
 else console.log(${JSON.stringify(Object.values(contract).flat().join(" "))});`);
     await assert.rejects(resolveRuntime(f.binary), /Incompatible pVisor/);
-    assert.equal(await readFile(log, "utf8"), "--session-contract\n");
+    assert.equal(await readFile(log, "utf8"), "--capabilities\n");
   }
 });
 
@@ -84,13 +101,13 @@ test("incompatible runtime is refused for PATH and overrides without fallback, i
   const f = await fixture(t);
   assert.equal(await resolveRuntime(f.binary), f.binary);
   await f.write({ ...contract, apply: [] });
-  await assert.rejects(resolveRuntime(f.binary), /apply lacks --path.*Homebrew or pip/);
+  await assert.rejects(resolveRuntime(f.binary, { selecting: true }), /apply lacks --path.*Homebrew or pip/);
   const good = path.join(f.root, "good");
   await mkdir(good);
   await writeFile(path.join(good, "pvisor"), `#!${process.execPath}\nconsole.log(JSON.stringify(${JSON.stringify(contract)}));\n`, { mode: 0o755 });
-  await assert.rejects(resolveRuntime(undefined, { searchPath: `${f.bin}${path.delimiter}${good}` }), /apply lacks --path/);
-  await f.write({ ...contract, task: [] });
-  await assert.rejects(resolveRuntime(f.binary), /task lacks --safe/);
+  await assert.rejects(resolveRuntime(undefined, { selecting: true, searchPath: `${f.bin}${path.delimiter}${good}` }), /apply lacks --path/);
+  await f.write({ ...contract, run: ["--workspace-stage", "--network", "--timeout"] });
+  await assert.rejects(resolveRuntime(f.binary), /run lacks --config/);
   await f.write();
   assert.equal(await resolveRuntime(f.binary), f.binary);
 });

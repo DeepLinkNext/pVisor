@@ -8,15 +8,15 @@ description: "Ask a signed-in Codex CLI to fix a test in a pVisor VM, review two
 
 Run these commands in a trusted project. The first launch builds a local image over the network. No host Node.js or Codex installation is required.
 
-Run `pvisor codex` without arguments to open the same native interface. Use `pvisor agent codex` for native arguments. Adding a task or review options to `pvisor codex` selects the staged workflow below.
+Use `pvisor agent codex` for native Codex in a VM. `pvisor codex` is reserved for staged tasks and review; without arguments it prints usage and does not launch an agent.
 
 ```bash
-pvisor agent codex login --device-auth
+pvisor agent codex -- login --device-auth
 pvisor agent codex
-pvisor agent codex resume --last
+pvisor agent codex -- resume --last
 ```
 
-`pvisor agent` selects a provider. Arguments after `codex` go directly to the image entrypoint, including `--help`. The VM uses bridge networking and mounts the current directory read-write. **Edits immediately affect the host project.** The `pvisor-codex-home` volume stores guest login and history. Sign out with `pvisor agent codex logout`.
+`pvisor agent codex --help` prints local help without building the image. Pass native options after `--`: `pvisor agent codex -- --help` runs Codex inside the VM. The VM uses bridge networking and mounts the current directory read-write. **Edits immediately affect the host project.** The `pvisor-codex-home` volume stores guest login and history. Sign out with `pvisor agent codex -- logout`.
 
 ## Review edits with host Codex and an offline VM {#codex-vm}
 
@@ -102,7 +102,9 @@ Run Codex in your project, inspect its staged changes, and accept selected files
     Run from Bash or a compatible host shell:
 
     ```bash title="Shell"
-    pvisor spawn --safe \
+    task=$(mktemp)
+    printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+    pvisor run --config "$task" \
       --overlaynet-allow api.openai.com:443 \
       --pass-env OPENAI_API_KEY -- sh -c '
       printenv OPENAI_API_KEY | codex login --with-api-key && exec codex
@@ -159,7 +161,9 @@ Under `--safe`, deliver credentials explicitly with `--pass-env OPENAI_API_KEY`,
 For mandatory networking or fixed Linux userspace:
 
 ```bash
-pvisor spawn --safe --vm --rootfs image=my-agent-image:latest -- codex
+task=$(mktemp)
+printf '[run]\nexecutor = "vm"\nprofile = "safe"\n[vm]\nimage = "my-agent-image:latest"\n' > "$task"
+pvisor run --config "$task" -- codex
 ```
 
 The image must contain Codex. See [libkrun VM](../executors/vm.md) for prerequisites and limits.

@@ -8,7 +8,7 @@ use std::{
 
 pub(crate) const HELP: &str = "Check local prerequisites without starting a workload, pulling images or contacting external services. Exit 0 means the report was written, not that a run will succeed.";
 
-pub(crate) const MAC_WORKSPACE: &str = "On Apple Silicon, stage the current project with pvisor spawn --vm. See pvisor help spawn or https://deeplinknext.github.io/pVisor/start/first-run/#macos-stage";
+pub(crate) const MAC_WORKSPACE: &str = "On Apple Silicon, stage the current project with pvisor run --workspace-stage DIR IMAGE COMMAND. See pvisor run --help or https://deeplinknext.github.io/pVisor/start/first-run/#macos-stage";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {

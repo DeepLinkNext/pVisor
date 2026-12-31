@@ -1,4 +1,4 @@
-# Capture and replay files
+# Replay files
 
 ## Which file to inspect {#ownership}
 
@@ -6,7 +6,6 @@ Ordinary runs keep no event history. Use the [Run Bundle](../reference/run-bundl
 
 | File | Owner and purpose |
 | --- | --- |
-| `.capture/events.trace.jsonl` | [Gateway](gateway.md) records observed model traffic and rebuilds conversations and call links |
 | `replay-events.jsonl` | [Replay](replay.md) records tool and continuation boundaries under a run lock |
 
 ## JSONL format {#format}
@@ -21,7 +20,7 @@ The header's `journal` value must match every `position.journal`. The offset cou
 
 One writer holds an exclusive file lock. Each call appends one validated line and synchronizes data. Repeating a call can append another line. The writer keeps no ID index or dependency graph. Reading a closed trace takes a shared lock.
 
-Gateway checks committed IDs in its story worker. Replay holds `run.lock` while checking the run's tool and continuation boundaries. These checks belong to the applications, so a second call to `TraceFile::append` with the same ID can still advance the offset.
+Replay holds `run.lock` while checking the run's tool and continuation boundaries. A second call to `TraceFile::append` with the same ID can still advance the offset.
 
 ## Recovery {#recovery}
 

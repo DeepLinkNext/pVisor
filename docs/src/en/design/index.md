@@ -144,9 +144,7 @@ Selective Host/container network policy primarily relies on explicit proxies, wh
 
 ### Egress authorization and model observations {#_7}
 
-OverlayNet controls whether a connection may be established, but cannot read model messages inside ordinary TLS ciphertext. Gateway handles model requests routed through explicit protocol configuration, providing routing, protocol conversion and optional recording. It observes only model interactions that pass through it; other network requests and file writes remain managed by their respective paths.
-
-Allowing an HTTPS connection therefore does not mean its model calls have been recorded. See [Gateway design](gateway.md) for model protocols and recording scope.
+OverlayNet controls whether a connection may be established, but cannot read model messages inside ordinary TLS ciphertext. [Gateway](gateway.md) routes explicitly configured model requests, converts protocols and coordinates response delivery. Its counters cover only traffic that passes through it.
 
 ## 7. Memory sharing, write isolation and compression {#resources}
 

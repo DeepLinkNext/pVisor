@@ -45,6 +45,8 @@ def main():
             raise RuntimeError(f"{command}: exit {result.returncode}: {result.stderr}")
         return json.loads(result.stdout)
 
+    config = work / "run.toml"
+    config.write_text('[run]\nexecutor = "host"\nprofile = "safe"\nstdio = "capture"\n')
     outputs, commands, codes = {}, {}, {}
     for name, shell, expected, options in [
         ("run-bundle", 'mkdir -p src; printf "ready\\n" > src/result.txt; rm obsolete.txt', 0, []),
@@ -53,11 +55,10 @@ def main():
     ]:
         stage = work / name
         command = [
-            "spawn",
-            "--safe",
+            "run",
+            "--config",
+            str(config),
             "--overlaynet-deny-all",
-            "--stdio",
-            "capture",
             "--stage",
             str(stage),
             *options,
@@ -72,12 +73,12 @@ def main():
                 f"{name}: expected exit {expected}, got {result.returncode}: {result.stderr}"
             )
         commands[name], codes[name] = command, result.returncode
-        outputs[name] = query(["status", "--review", "--json", str(stage)])
+        outputs[name] = query(["review", "--json", str(stage)])
         if name == "run-bundle":
             for output, command_args in {
                 "status": ["status", "--json", str(stage)],
                 "checkpoint-list": ["checkpoint", "list", str(stage), "--json"],
-                "kill-stopped": ["kill", "--session", str(stage), "--json"],
+                "kill-stopped": ["kill", str(stage), "--json"],
             }.items():
                 outputs[output] = query(command_args)
 

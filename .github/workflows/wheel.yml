@@ -3,6 +3,10 @@ name: Build Wheels
 on:
   workflow_call:
     inputs:
+      version:
+        description: Complete expected package version, including any nightly suffix
+        required: true
+        type: string
       artifact_prefix:
         required: true
         type: string
@@ -54,10 +58,11 @@ jobs:
 
       - name: Verify native archive installation and companion symlinks
         shell: bash
+        env:
+          EXPECTED_VERSION: ${{ inputs.version }}
         run: |
           for wheel in dist/pvisor_sandbox-*.whl; do
-            version="$(python3 -c 'from pvisor import __version__; print(__version__)')"
-            python3 scripts/ci/build_release_assets.py "$wheel" --version "$version" --smoke-wheel
+            python3 scripts/ci/build_release_assets.py "$wheel" --version "$EXPECTED_VERSION" --smoke-wheel
           done
 
       - uses: actions/upload-artifact@v4

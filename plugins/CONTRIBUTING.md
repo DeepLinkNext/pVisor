@@ -167,8 +167,9 @@ Session. Portable terminal-service fixtures do not replace real DSH UI acceptanc
 `backend.mjs` translates to native commands and owns adapter identity and process
 supervision. `tools.mjs` is the shared model-facing schema. Host adapters own
 only host registration and approvals. `runtime.mjs` selects an operator-specified
-absolute CLI path or `pvisor` from the host PATH and validates schema 1
-`--session-contract` before use. Do not probe help text or retry with `spawn`.
+absolute CLI path or `pvisor` from the host PATH and checks `pvisor --capabilities`
+for `schema_version: 1` and `operation: "capabilities"` before use.
+Do not probe help text or retry with `spawn`.
 It ignores empty and relative PATH entries and never
 downloads or installs software. Homebrew/venv symlinks are supported. Invalid
 overrides and incompatible selected runtimes never fall back. The npm package
@@ -187,7 +188,7 @@ Portable tests simulate VM selection/failure; native Host tests explicitly
 choose `host` rather than weakening the new default. Run real VM acceptance
 only with a prepared guest rootfs and compatible firmware.
 
-Captured task output is read through native `status --review --json`, which
+Captured task output is read through native `review --json`, which
 validates the owning runtime's completion contract. Never read completion.json,
 Bundle files or upper trees directly from the adapter. Bound review collection
 to 8 MiB and displayed task streams to 256 KiB each. Preserve unavailable output
@@ -220,8 +221,9 @@ Do not clean or retry uncertain artifacts, consume source candidates or silently
 broaden policy for unsupported backends. Native manifests are returned as-is.
 
 `presentation.mjs` formats native apply plans; it never invents changes or test
-results. Require `--json-diff` and `--approved` for selection previews and
-publication. Require a bounded `diff` string in the ready JSON preview.
+results. Require `--approved`, `--diff` and `apply_diff_json: true` before
+preview or acceptance. Use `--dry-run --diff --json` for a single locked
+preview and require a bounded `diff` string in the ready result.
 Never retry a failed preview. Submit the preview's selection-bound `approval_id`
 via `--approved` once; never substitute the inventory `plan`. Retain the exact selector and paths
 outside Agent control. This is not a reservation or atomic apply guarantee. Keep native

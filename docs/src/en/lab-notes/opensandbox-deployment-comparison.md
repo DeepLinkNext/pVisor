@@ -86,7 +86,7 @@ Choose a pool by content similarity, residency time and access frequency. Identi
 
 ### Image disk and reproduction {#provenance}
 
-Image inventory is a separate storage experiment; see the [V2 disk data](lazy-image-v2-results.md#storage). It excludes API state, runtime writable layers and the whole OpenSandbox service directory, so it is not a complete disk comparison of the same SDK configuration.
+The [image inventory comparison](image-format-performance-analysis.md#disk) excludes API state, runtime writable layers and the whole OpenSandbox service directory, so it is not a complete disk comparison of the same SDK configuration.
 
 The startup and memory figures are **fixed-version historical evidence from 2026-10-24**. This is documentation migration without new sampling, not a performance retest of current main. Daemon SHA-256 is `74461c7ad588633228d44a8ada5d8335de50ea55ca9c5c543886c6533540f575`; the memory host is a Ryzen 7 9700X with kernel 7.2.11-200.fc44.
 

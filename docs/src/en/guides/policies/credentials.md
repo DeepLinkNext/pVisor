@@ -10,7 +10,7 @@ Fresh CLI launches project a small baseline environment. Credentials in readable
 | Explicit `--pass-env NAME` | Hands the named variable to the agent |
 | `--clear-pass-env` | Clears `run.pass_env` from the config file; later `--pass-env` flags still apply |
 
-`--safe` clears `run.pass_env` from the config file, so under `--safe` credentials can only be delivered with an explicit `--pass-env` on the command line. The variables actually projected are listed in the Environment and resources section of `status --review`.
+`--safe` clears `run.pass_env` from the config file, so under `--safe` credentials can only be delivered with an explicit `--pass-env` on the command line. The variables actually projected are listed in the Environment and resources section of `review --details`.
 
 pVisor also injects runtime variables such as `PVISOR_RUN_ID`; when a network proxy is enabled it injects `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and their lowercase forms.
 
@@ -27,15 +27,24 @@ The `--safe` preset denies access to `.ssh`, `.gnupg` and private-key files with
 | Environment variable | `--pass-env OPENAI_API_KEY` | Yes, and it can use it however it likes |
 | Gateway-held | Configure a Gateway route with `api_key_env` pointing at a trusted-side variable | No; the agent only connects to the Gateway |
 
-```bash
-pvisor spawn --safe \
-  --gateway-mode capture \
-  --gateway-route \
-    'name="openai", provider="openai", upstream="https://api.openai.com/v1", api_key_env="OPENAI_API_KEY"' \
-  -- my-agent
+Save the route in `openai.toml`. Supply the key in the host environment.
+
+```toml
+[gateway]
+mode = "route"
+
+[[gateway.routes]]
+name = "openai"
+provider = "openai"
+upstream = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
 ```
 
-Prefer the Gateway: the key stays on the trusted side and model requests can still be recorded. See [Gateway capture](../capture.md) for configuration details.
+```bash
+pvisor run --config openai.toml --safe -- my-agent
+```
+
+Prefer [Gateway routing](../capture.md): the key stays on the trusted side and the task does not save a model transcript.
 
 Gateway-held keys are delegated only to supported model POST endpoints; unknown
 or administrative actions are rejected before forwarding. Model discovery is

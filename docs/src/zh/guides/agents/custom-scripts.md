@@ -26,9 +26,9 @@
 1. ### 运行并检查报告 {#inspect-script}
 
     ```bash title="Shell"
-    pvisor spawn --safe --overlaynet-deny-all -- ./agent.sh
-    pvisor status --review last
-    pvisor inspect --files last -- cat output/report.txt
+    pvisor run --name report @host ./agent.sh
+    pvisor review --details report
+    pvisor inspect --files report -- cat output/report.txt
     ```
 
     最后一条命令应输出 `Report generated`。审查记录应列出 `output/report.txt` 和 `scratch.txt`；原目录此时尚无报告或笔记。命令失败也可能留下候选文件，先检查记录再决定。
@@ -36,8 +36,8 @@
 1. ### 接收报告并清理 {#accept-report}
 
     ```bash title="Shell"
-    pvisor apply last --path output
-    pvisor drop last
+    pvisor apply report --path output
+    pvisor rm -i report
     cat output/report.txt
     test ! -e scratch.txt && echo 'scratch.txt: absent'
     ```
@@ -49,7 +49,7 @@
 ## 行为
 
 - 命令在暂存视图中运行，能看到项目当前的文件，写入进入暂存区。
-- `pvisor spawn` 原样返回命令的退出码，脚本和 CI 可据此判断成败。
+- `pvisor run @host` 返回命令的退出码，脚本和 CI 可据此判断成败。
 - 命令非零退出时，文件改动仍保留在暂存区，可以审查后决定 apply 或 drop。
 - `--` 之后的内容原样作为命令和参数传递。
 

@@ -6,7 +6,7 @@ Use the [CLI reference](cli.md) for command-line options and the [policy referen
 
 ## Configuration entry points available today
 
-On Unix, `pvisor run --config FILE` reads a TOML `SessionConfig`. Use `pvisor run --spec FILE --result-file PATH` for a prepared JSON `SessionSpec`. Put the [task selector](cli.md#run-task) immediately after `run`. A project `run.toml` must be passed explicitly. Workspace `policy.toml` loads automatically, as described in [policy fields](policy.md).
+On Unix, `pvisor run --config FILE` reads a TOML `SessionConfig`. Use `pvisor run --spec FILE --result-file PATH` for a prepared JSON `SessionSpec`. Choose [one input](cli.md#run-task) and put all options before the workload. A project `run.toml` must be passed explicitly. Workspace `policy.toml` loads automatically, as described in [policy fields](policy.md).
 
 This Linux Host example captures stdio and stages the output outside the project. Save it as `run.toml` and choose a fresh stage directory.
 
@@ -30,7 +30,7 @@ policy = "deny"
 
 ```bash
 pvisor run --config run.toml
-pvisor status --review ../stage-config-001
+pvisor review --details ../stage-config-001
 pvisor inspect --files ../stage-config-001 -- cat result.txt
 ```
 
@@ -49,7 +49,7 @@ command = ["/bin/sleep", "10"]
 observe_vcpu_waits = true
 ```
 
-`vm.observe_vcpu_waits` is a boolean, off by default. It enables EXP-001 M0 observation, not automatic offload. It requires a VM executor on Linux x86_64/KVM or Apple Silicon macOS/HVF; HVF runtime validation remains outstanding. Resume and execution fork preserve the setting. Remove the retired `[features]` table and `container.pvisor_binary` from input files.
+`vm.observe_vcpu_waits` is a boolean, off by default. It enables EXP-001 M0 observation, not automatic offload. It requires a VM executor on Linux x86_64/KVM or Apple Silicon macOS/HVF; HVF runtime validation remains outstanding. Resume and execution fork preserve the setting.
 
 ## Daemon configuration {#daemon}
 
@@ -82,7 +82,7 @@ Keep all runtime paths absolute and unchanged on daemon restart. Per-sandbox `co
 | --- | --- | --- |
 | `vm.observe_vcpu_waits` | Boolean, `false` | Native VM observation only |
 | `filesystem` | `host` (default) / `sandbox` | `--filesystem`; top-level string, not a `[filesystem]` table |
-| `run.executor` | `host` (default) / `container` / `vm` | `--executor` |
+| `run.executor` | `host` (default) / `vm` | `--vm` selects a VM |
 | `run.command` | String array, empty | Command after `--`; required to execute |
 | `run.agent` | String, `agent` | `--name` |
 | `run.timeout_ms` | Optional integer, milliseconds | `--timeout` takes duration strings |
@@ -93,9 +93,8 @@ Keep all runtime paths absolute and unchanged on daemon restart. Per-sandbox `co
 | `overlayfs.stage` / `max_size` | Optional path / bytes | `--stage` / `--overlayfs-max-size`; an overlayfs table requests staging |
 | `overlayfs.mount` / `access` | Arrays of tables | `--mount` / `--access`; [file policy](../guides/policies/files.md) defines grammar |
 | `overlaynet` | Mode, policy and rules | `mode` defaults to `auto`, `listen` to `127.0.0.1:0`, `policy` to `public` |
-| `gateway` | Optional capture/routes | Default mode `off`; capture requires Gateway feature |
+| `gateway` | Optional model routing | `mode` defaults to `off`; `route` requires the Gateway feature |
 | `policies.session/workspace/user` | Policy layers | Strictest intersection |
-| `container` | OCI settings | Default runtime `runc`, network `host`; image or rootfs |
 | `vm` | VM settings | `memory_mib = 2048`, `cpus = 2`; macOS requires Linux rootfs/image |
 
 Definitions come from `crates/pvisor/src/config.rs`. Internally resolved and `serde(skip)` fields are not configuration interfaces.
@@ -103,17 +102,20 @@ Definitions come from `crates/pvisor/src/config.rs`. Internally resolved and `se
 ## Overrides and common mistakes
 
 - Explicit CLI scalars replace config values; the command replaces `run.command`.
+- Set `run.executor` to `vm` before using VM settings. The retired `container` value and `[container]` table are rejected even with `--vm`.
 - Repeated list options generally replace the configured list. `--mount` replaces the entire mount list; `--access` appends; `--clear-access` clears preset/config rules.
 - `--safe` presets sit between config and explicit CLI and clear configured pass_env; explicit `--pass-env` then applies.
 - Unknown fields reject loading. Use `filesystem = "sandbox"`, not `[filesystem] mode = "sandbox"`.
 - There is no general config-directory-relative path guarantee. Start from the intended workspace and use absolute paths across environments.
 
 
-`[vm].memory_pool` selects an experimental external pool socket, unset by default. CLI uses `--vm-memory-pool SOCKET`; Rust SDK uses `VmSettings.memory_pool`. Linux negotiates physical-page sharing or sealed compressed objects; compressed mode requires kernel-fault userfaultfd and retains local recovery after service loss. Apple Silicon retains its legacy remote pool. See [daemon pool modes](../guides/daemon/index.md#memory-pool).
+`[vm].memory_pool` selects an experimental external pool socket, unset by default. `-M` selects `auto`; Rust SDK uses `VmSettings.memory_pool`. Linux negotiates physical-page sharing or sealed compressed objects; compressed mode requires kernel-fault userfaultfd and retains local recovery after service loss. Apple Silicon retains its legacy remote pool. See [daemon pool modes](../guides/daemon/index.md#memory-pool).
 
 ## Fields in commonly used groups {#settings}
 
 ### Run and resource limits
+
+Use `MiB` or `GiB` for `--memory`. `1GiB` means 1,073,741,824 bytes on both paths. For compatibility `1GB` means 1,000,000,000 bytes for native tasks and 1,073,741,824 bytes for Docker-style `run`.
 
 `[run].command` is a string array without automatic shell expansion. For pipes or redirection, explicitly use `/bin/sh -c`. Defaults are `executor = "host"`, `stdio = "inherit"`, `policy = "observe"`, and no `timeout_ms`.
 
@@ -135,26 +137,25 @@ Enforcement depends on the executor. Check requested, effective, mechanisms, and
 
 `[overlaynet].mode` accepts `auto`, `off`, or `proxy`; `policy` accepts `public`, `deny`, or `allowlist`. `allow` is an array of destination strings; `rules`, `deny`, and `limits` are structured table arrays. Lists default to empty. See [Policy fields](policy.md) for port, transport, and address rules.
 
-### Container and VM
+Replace `--overlaynet-policy` and `--overlaynet-rule` with `policy` under `[overlaynet]`
+and one `[[overlaynet.rules]]` table per grant. Use `mode = "auto"` for VM
+networking or `mode = "proxy"` for a host proxy. A new
+`--overlaynet-allow` list **replaces** the grants, including port and private-IP
+settings. `--safe` replaces positive grants with its preset before CLI overrides;
+configured denials and bandwidth limits survive the preset.
+
+### VM
 
 | Table | Fields and defaults |
 | --- | --- |
-| `container` | `runtime = "runc"`, `image = ""`, `network = "host"`, `read_only_rootfs = false`, `mounts = []` |
-| Optional `container` fields | `rootfs`, `platform`, `workdir`, `user` |
-| Each `container.mounts` entry | `source`, `target`, `read_only = false` |
 | `vm` | `memory_mib = 2048`, `cpus = 2`, `rootfs_immutable = false`, `ram_compression = false`, `cold_ram_compression = false`, `ram_dedup = false` |
 | Optional `vm` fields | `rootfs`, `prepared_rootfs`, `image`, `image_store`, `library_dir`, `control_socket`, `ram_backing`, `memory_pool`, `node_socket`, `snapshot_filesystem_pool` |
 
-`container.platform` accepts `linux-amd64` or `linux-arm64` as an optional native host architecture assertion. Matching values are accepted; cross-architecture values are rejected even with a prepared `container.rootfs`. Host and VM configurations reject a configured platform. It does not enable emulation. See [container setup](../guides/executors/container.md). `container.network` accepts `host`, `bridge`, or `none`, but `bridge` is currently rejected without implemented CNI support.
-
 #### VM control and memory overrides {#vm-control-memory}
 
-All control/memory fields have CLI equivalents; see the [option table](cli.md#vm-memory-options).
-`--vm-ram-compression`, `--vm-cold-ram-compression` and `--vm-ram-dedup`
-accept bare flags (`true`) or `=true` / `=false`. Omitted flags preserve TOML
-values; explicit `=false` disables a configured `true`. Set `executor = "vm"`
-in `[run]` or use `--vm` / `--executor vm`. Neither `[vm]` nor VM-specific
-flags select an executor. Non-VM launches reject VM flags and `vm.control_socket`.
+Set compression and deduplication with the boolean fields below.
+`--cpu` and `--memory` override resources without resetting those fields.
+See the [VM settings table](cli.md#vm-memory-options).
 
 For debugging a live VM with dedup enabled and a fixed control path:
 
@@ -172,12 +173,11 @@ ram_dedup = true
 
 ```bash
 install -d -m 0700 /tmp/pvisor-host-1000
-pvisor spawn --config vm-control.toml
-pvisor spawn --config vm-control.toml --vm-ram-dedup=false
+pvisor run --config vm-control.toml
 ```
 
-Save the TOML as `vm-control.toml`; run the commands sequentially after the
-previous Execution releases its socket. This Linux example assumes effective UID
+Save the TOML as `vm-control.toml`. Before reusing the path, wait for the
+previous Execution to release its socket. This Linux example assumes effective UID
 `1000`; substitute your effective UID and canonical `/tmp` (usually
 `/private/tmp` on macOS). `vm.control_socket` is an optional host-only debug
 creation path, unset by default. When omitted, the owner binds
@@ -195,14 +195,13 @@ Session record without copying an address from startup output: `status SESSION`,
 `resume SESSION`. `--vm-socket PATH` is a debug override requiring `--vm-session-id`
 and `--vm-execution-id`; see [owner control limits](../design/architecture.md#host-limits)
 for its current cancellation limitation. These command-local options follow the
-supported command and are not `[vm]` fields. `ctrl` is not a compatibility alias.
+supported command and are not `[vm]` fields.
 Live `resume` (including `--vm-load`) continues the same Execution, without snapshot
 restart or eager RAM prefaulting. Ordinary stopped-Session resume restores a sealed
 checkpoint. Non-VM controls are unsupported.
 
-`--vm-node-socket SOCKET` overrides `vm.node_socket`;
-`--vm-snapshot-filesystem-pool DIR` overrides `vm.snapshot_filesystem_pool`.
-Omitted path flags preserve config. The snapshot pool must be host-owned,
+Configure node services and the snapshot pool with
+`vm.node_socket` and `vm.snapshot_filesystem_pool`. The snapshot pool must be host-owned,
 outside VM-writable roots and snapshot stores, and on the Session's volume; its
 Linux x86_64 no-network profile is not general VM snapshot support. The local
 cold pager's single option enables both reclaim and compression, not independent
@@ -216,7 +215,7 @@ VM memory is measured in MiB and CPU count is a positive integer. `ram_backing` 
 
 `[vm].cold_ram_compression = true` (`VmSettings.cold_ram_compression`) enables
 experimental Linux x86_64 instance-local live compression when using the VM
-executor; `--vm-cold-ram-compression` enables it on the CLI. It defaults to
+executor. It defaults to
 `false` and uses private anonymous RAM, without a live backing file, FUSE or an
 external service. It is distinct from `ram_compression`. Kernel-fault
 userfaultfd syscall or `/dev/userfaultfd` authority is required; compiled support
@@ -229,7 +228,7 @@ ACL commands, mapping/build restrictions, bounded budgets and validated refaults
 This is ongoing guest-independent eviction/refault probing, not ordinary pause
 or a read-access heat detector, and does not promise production density.
 
-`[vm].ram_dedup = true` or `--vm-ram-dedup` requests best-effort host RAM dedup advice for a VM. It conflicts with `memory_pool`, `ram_compression`, `cold_ram_compression` and `PVISOR_EXPERIMENTAL_MEMORY_POOL`. Linux advice targets ordinary private anonymous RAM and restored private COW mappings; live `MAP_SHARED` RAM is skipped without conversion. macOS reports unsupported for otherwise eligible mappings. The runner reports installation to stderr and continues on advice failure; `accepted_bytes` is not merged bytes, savings or proof that scanning is enabled. No global KSM settings or services change. Review [deduplication boundaries and sharing risks](../design/memory-optimization/deduplication.md#direction) before opting in.
+`[vm].ram_dedup = true` requests best-effort host RAM dedup advice for a VM. It conflicts with `memory_pool`, `ram_compression`, `cold_ram_compression` and `PVISOR_EXPERIMENTAL_MEMORY_POOL`. Linux advice targets ordinary private anonymous RAM and restored private COW mappings; live `MAP_SHARED` RAM is skipped without conversion. macOS reports unsupported for otherwise eligible mappings. The runner reports installation to stderr and continues on advice failure; `accepted_bytes` is not merged bytes, savings or proof that scanning is enabled. No global KSM settings or services change. Review [deduplication boundaries and sharing risks](../design/memory-optimization/deduplication.md#direction) before opting in.
 
 `[vm].snapshot_filesystem_pool` opts into immutable lower references during native capture of initial and restored VMs, including the first capture of different VMs. After the first seal, the live control connection retains verified owners; subsequent captures authenticate complete original lowers and reuse their sealed pool trees without broader runner access. Native callers should use an absolute host-owned path on the same volume as Session stores, outside all VM-writable roots and snapshot stores. The first miss creates one pool copy per immutable id; concurrent misses serialize per id and hits create no temporary lower copies. Opt-in native v5 snapshots retain private file contents as independently owned 64 KiB compressed frames, reusing unchanged content; restores rebuild private writable inodes with complete metadata and hard-link topology. Live frame owners survive parent retirement/GC. Sealing checks decoded-content identities before compression, fully verifies pool hits and encodes only misses; this also applies to full compressed RAM sealing. Native capture encodes authenticated frozen private roots directly, without an intermediate private-tree copy; import, restore and suspended artifact export never open their recorded original paths. Complete data validation remains; latency/density benefits require measurement. This profile excludes networking, shared memory pools, ordinary and live cold RAM compression, and explicit RAM backing. Retain the pool with its Session stores or export complete snapshots.
 
@@ -298,11 +297,9 @@ negative caching, WB or DAX, or change live directory visibility. Explicit
 `PVISOR_VM_FS_READONLY_FLUSH_ELISION=0` preserves the original FLUSH. Measure
 preparation costs separately from execution time.
 
-### Capture and recording
+### Gateway routing
 
-`[gateway]` defaults to `mode = "off"`; capture uses `capture`. Other defaults are `admin_listen = "127.0.0.1:0"`, `level = "dialogue"`, `session_header = "x-pvisor-session-id"`, `debug = false`, `routes = []`. Remove the retired `profile` and `zcode_builtin_config` options. Configure the client's endpoint and [explicit Gateway routes](../guides/capture.md).
-
-Capture writes to `.capture/events.trace.jsonl` in the Run directory. Remove the retired `record` table from older configurations. See [Sessions and storage](../concepts/sessions.md).
+`[gateway]` defaults to `mode = "off"`. Use `mode = "route"` with [explicit routes](../guides/capture.md) for model forwarding without a local transcript. Standard output capture (`run.stdio = "capture"`) and the Run Bundle are independent of Gateway.
 
 ## Complete configuration field reference {#all-fields}
 
@@ -316,15 +313,14 @@ Field names and types are checked against the Rust serde structures during the d
 | TOML path / entry field | Rust type | Default | Purpose |
 | --- | --- | --- | --- |
 | `run` | `TaskSettings` | `{}` | Command and process settings |
-| `container` | `ContainerSettings` | `{}` | OCI executor settings; used when selected |
 | `vm` | `VmSettings` | `{}` | VM executor settings |
 | `filesystem` | `FilesystemMode` | `"host"` | `host` or `sandbox`; access control independent of staging |
 | `overlayfs` | `Option<OverlayFsSettings>` | `unset` | Omitted: direct writes; even an empty table requests staging |
 | `overlaynet` | `OverlayNetSettings` | `{}` | Network driver and base policy |
-| `gateway` | `GatewaySettings` | `{}` | Model capture and routing |
+| `gateway` | `GatewaySettings` | `{}` | Model routing |
 | `policies` | `pvisor_core::SessionPolicies` | `{}` | Additional session, workspace and user restrictions |
 | `run.agent` | `String` | `"agent"` | `--name`; CLI derives command name when left at default |
-| `run.executor` | `TaskExecutorKind` | `"host"` | `--executor`: host, container, vm |
+| `run.executor` | `TaskExecutorKind` | `"host"` | host or vm; `--vm` overrides this selection |
 | `run.profile` | `pvisor_core::ExecutionProfile` | `"default"` | `default` or `safe`; safe requests sandbox admission and the CLI safe preset, without implying non-bypassable selective proxy networking |
 | `run.timeout_ms` | `Option<u64>` | `unset` | Wall time in ms; `--timeout 30s` |
 | `run.stdio` | `TaskStdio` | `"inherit"` | inherit or capture; `--stdio` |
@@ -334,29 +330,17 @@ Field names and types are checked against the Rust serde structures during the d
 | `run.filesystem` | `Vec<FilesystemCapability>` | `[]` | Host capabilities outside the workspace; entry fields below |
 | `run.resource_limits` | `ResourceLimits` | `{}` | Requested limits; compare effective values in the Bundle |
 | `run.command` | `Vec<String>` | `[]` | Argument vector; command after `--` replaces it; no shell expansion |
-| `container.runtime` | `PathBuf` | `"runc"` | OCI runtime executable; `--container-runtime` |
-| `container.image` | `String` | `""` | OCI image reference; `--container-image` |
-| `container.rootfs` | `Option<PathBuf>` | `unset` | Prepared rootfs instead of image; `--container-rootfs` |
-| `container.platform` | `Option<ContainerPlatform>` | `unset` | Native architecture assertion: linux-amd64 or linux-arm64; container only; `--container-platform` |
-| `container.network` | `ContainerNetwork` | `"host"` | host, bridge, none; `--container-network` |
-| `container.workdir` | `Option<PathBuf>` | `unset` | Container cwd when no Run cwd is mounted; `--container-workdir` |
-| `container.user` | `Option<String>` | `unset` | uid, uid:gid, or name; `--container-user` |
-| `container.read_only_rootfs` | `bool` | `false` | Read-only image root; `--container-read-only-rootfs` |
-| `container.mounts` | `Vec<ContainerMount>` | `[]` | Bind mounts; repeated `--container-mount` replaces list |
-| `container.mounts[].source` | `PathBuf` | `required` | Host path |
-| `container.mounts[].target` | `PathBuf` | `required` | Container path |
-| `container.mounts[].read_only` | `bool` | `false` | Read-only bind mount |
 | `vm.observe_vcpu_waits` | `bool` | `false` | Observe native vCPU waits; does not enable offload |
 | `vm.control_socket` | `Option<PathBuf>` | `unset` | Host-only live Execution endpoint; default automatic private socket; existing same-UID 0700 parent and new path required; `--vm-control-socket` |
 | `vm.ram_backing` | `Option<PathBuf>` | `unset` | New RAM backing path; existing files rejected; `--vm-ram-backing` |
-| `vm.ram_compression` | `bool` | `false` | Seekable compressed backing; `--vm-ram-compression` |
-| `vm.cold_ram_compression` | `bool` | `false` | Experimental Linux x86_64 local live pager; kernel-fault userfaultfd authority required; no FUSE/pool; `--vm-cold-ram-compression` |
-| `vm.ram_dedup` | `bool` | `false` | Opt-in best-effort host RAM dedup advice; `--vm-ram-dedup`; conflicts with memory pool/compression; accepted advice is not savings |
-| `vm.memory_pool` | `Option<PathBuf>` | `unset` | Experimental Linux physical/sealed-compressed or macOS legacy pool socket; `--vm-memory-pool` |
-| `vm.snapshot_filesystem_pool` | `Option<PathBuf>` | `unset` | Host-owned immutable snapshot lower pool; Linux x86-64 no-network private-RAM profile; `--vm-snapshot-filesystem-pool` |
-| `vm.node_socket` | `Option<PathBuf>` | `unset` | Same-host node resource socket; restored shared read-only RAM stays pinned until native VM exit; `--vm-node-socket` |
+| `vm.ram_compression` | `bool` | `false` | Seekable compressed backing |
+| `vm.cold_ram_compression` | `bool` | `false` | Experimental Linux x86_64 local live pager; kernel-fault userfaultfd authority required; no FUSE/pool |
+| `vm.ram_dedup` | `bool` | `false` | Opt-in best-effort host RAM dedup advice; conflicts with memory pool/compression; accepted advice is not savings |
+| `vm.memory_pool` | `Option<PathBuf>` | `unset` | Experimental Linux physical/sealed-compressed or macOS legacy pool socket; `-M` for auto |
+| `vm.snapshot_filesystem_pool` | `Option<PathBuf>` | `unset` | Host-owned immutable snapshot lower pool; Linux x86-64 no-network private-RAM profile |
+| `vm.node_socket` | `Option<PathBuf>` | `unset` | Same-host node resource socket; restored shared read-only RAM stays pinned until native VM exit |
 | `vm.rootfs` | `Option<PathBuf>` | `unset` | Linux directory; CLI defaults to host `/` on Linux; `--rootfs` |
-| `vm.prepared_rootfs` | `Option<PreparedRootfs>` | `unset` | Durable sealed-rootfs selector; VM only; omitted keeps previous behavior |
+| `vm.prepared_rootfs` | `Option<PreparedBase>` | `unset` | Durable sealed-rootfs selector; VM only; omitted keeps previous behavior |
 | `vm.prepared_rootfs.store` | `PathBuf` | `unset` | Required when selected; private SnapshotStore, resolved from execution caller cwd and persisted canonically; `--rootfs-base-store` |
 | `vm.prepared_rootfs.base` | `BaseReference` | `unset` | Required when selected; base identity durably pinned by the store |
 | `vm.prepared_rootfs.base.id` | `String` | `unset` | Required when selected; 64 lowercase hexadecimal SHA-256 seal identity; `--rootfs-base` |
@@ -383,18 +367,16 @@ Field names and types are checked against the Rust serde structures during the d
 | `overlayfs.access[].level` | `FilesystemAccessLevel` | `required` | deny, read, warn, stage, write |
 | `overlaynet.mode` | `OverlayNetMode` | `"auto"` | auto, off, proxy; `--overlaynet`; auto uses smoltcp in VM |
 | `overlaynet.listen` | `String` | `"127.0.0.1:0"` | Proxy address; port 0 requests an OS-assigned port; `--overlaynet-listen` |
-| `overlaynet.policy` | `OverlayNetPolicy` | `"public"` | public, deny, allowlist; `--overlaynet-policy` |
+| `overlaynet.policy` | `OverlayNetPolicy` | `"public"` | public, deny, allowlist |
 | `overlaynet.allow` | `Vec<String>` | `[]` | Legacy destination string grants; prefer structured rules |
-| `overlaynet.rules` | `Vec<NetworkAccessRule>` | `[]` | Structured grants; network_rule fields below; `--overlaynet-rule` replaces |
+| `overlaynet.rules` | `Vec<NetworkAccessRule>` | `[]` | Structured grants; requires `policy = "allowlist"` |
 | `overlaynet.deny` | `Vec<NetworkAccessRule>` | `[]` | Structured denials; `--overlaynet-deny` replaces |
 | `overlaynet.limits` | `Vec<NetworkBandwidthLimit>` | `[]` | Bandwidth entries; bandwidth_limit fields below; `--overlaynet-limit` replaces |
 | `overlaynet.peers` | `Option<PeerNetworkSettings>` | `unset` | Explicit same-host VM network membership; requires auto mode and unrestricted policy |
-| `gateway.mode` | `GatewayMode` | `"off"` | off or capture; `--gateway-mode` |
+| `gateway.mode` | `GatewayMode` | `"off"` | off or route; `--gateway-mode` |
 | `gateway.admin_listen` | `String` | `"127.0.0.1:0"` | Admin address; port 0 requests an OS-assigned port; `--gateway-admin-listen` |
-| `gateway.level` | `CaptureLevel` | `"dialogue"` | summary, dialogue, full; `--gateway-level` |
 | `gateway.session_header` | `String` | `"x-pvisor-session-id"` | Session correlation header; `--gateway-session-header` |
-| `gateway.debug` | `bool` | `false` | Gateway debugging; `--gateway-debug` |
-| `gateway.routes` | `Vec<ModelRoute>` | `[]` | Model route entries; `--gateway-route` replaces list |
+| `gateway.routes` | `Vec<ModelRoute>` | `[]` | One `[[gateway.routes]]` table per route |
 | `run.resource_limits.memory_bytes` | `Option<u64>` | `unset` | Bytes; `--memory` |
 | `run.resource_limits.processes` | `Option<u64>` | `unset` | Process/thread count; `--max-processes` |
 | `run.resource_limits.cpu_time_ms` | `Option<u64>` | `unset` | CPU milliseconds; `--max-cpu-time`; distinct from wall timeout |

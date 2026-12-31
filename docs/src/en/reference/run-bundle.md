@@ -2,7 +2,7 @@
 
 A Run Bundle is the handoff record for a task: what ran, how it ended, which changes remain, and which controls were installed. Reviews, CI, and batch sessions can consume the same record.
 
-Start with `pvisor status --review STAGE` for a summary. Automation can use `--json` and select its reader by `schema_version`. The full file is the `run-bundle.json` path printed with the task output.
+Start with `pvisor review --details STAGE` for a summary. Automation can use `--json` and select its reader by `schema_version`. The full file is the `run-bundle.json` path printed with the task output.
 
 ## Top-level schema-6 records
 
@@ -27,7 +27,7 @@ Execution terminal states `completed`, `failed`, `cancelled` and `hibernated` in
 ## Reading and sharing
 
 ```bash
-pvisor status --review --json ../stage-001 > ../bundle-001.json
+pvisor review --json ../stage-001 > ../bundle-001.json
 jq '{schema_version, run: {id: .run.run_id, state: .run.state}, safety, resources}' ../bundle-001.json
 ```
 

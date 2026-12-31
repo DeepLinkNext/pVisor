@@ -5,7 +5,7 @@
 | 顺序 | 你遇到的问题 | 使用的命令 | 可执行场景 |
 |---|---|---|---|
 | [1. 首次运行](01-first-session.md) | 如何记录脚本、处理失败和超时？ | `spawn`、`status`、`--config` | S-USE-001–004 |
-| [2. 审查与决定](02-review-and-decide.md) | Agent 改了哪些文件，哪些可以接受？ | `review`、`inspect --files`、`apply`、`drop`、`kill --session` | S-USE-005–008 |
+| [2. 审查与决定](02-review-and-decide.md) | Agent 改了哪些文件，哪些可以接受？ | `review`、`inspect --files`、`apply`、`drop`、`kill` | S-USE-005–008 |
 | [3. 保存与分支](03-checkpoint-and-fork.md) | 如何保留方案，比较两个独立尝试？ | `checkpoint create/list/show`、`fork` | S-USE-009–011 |
 | [4. 声明边界](04-boundaries.md) | 如何限制文件访问和网络连接？ | `--safe`、`--access`、`--overlaynet-deny-all` | S-USE-012–014 |
 | [5. 轨迹与恢复](05-tools-and-restoration.md) | 该恢复文件、Agent 历史还是整个 VM？ | `replay`、capability 查询 | S-USE-015–016 |
@@ -20,7 +20,8 @@
 sandbox=$(mktemp -d)
 mkdir "$sandbox/workspace"
 cd "$sandbox/workspace"
-pvisor spawn --stage "$sandbox/draft" -- /bin/sh -c 'printf proposal > report.txt'
+printf '[run]\nexecutor = "host"\n' > "$sandbox/host.toml"
+pvisor run --config "$sandbox/host.toml" --stage "$sandbox/draft" -- /bin/sh -c 'printf proposal > report.txt'
 pvisor review "$sandbox/draft" --diff
 pvisor inspect --files "$sandbox/draft" -- /bin/cat report.txt
 pvisor apply "$sandbox/draft" --path report.txt
@@ -33,13 +34,13 @@ cat report.txt
 
 | 需求 | 工具与入口 | 下一步 |
 |---|---|---|
-| 为真实模型请求路由、捕获轨迹 | `pvisor spawn --gateway-mode capture --gateway-route ...` | [捕获指南](../guides/capture.md)，以及 `mise run examples -- 04-gateway-llm-control` 的本地 mock 请求测试 |
+| 转发模型请求，不录制对话 | `pvisor run --config gateway.toml` | [Gateway 指南](../guides/capture.md)，以及 `mise run examples -- 04-gateway-llm-control` 的本地 mock 请求测试 |
 | 从原生 Agent 轨迹准备恢复 | `pvisor replay`，派发到同目录的 `pvisor-replay` | [第五章](05-tools-and-restoration.md)、[回放指南](../guides/replay.md) |
-| 选择 OCI 容器或 VM 执行 | `pvisor spawn --executor container` / `--executor vm` | [容器](../guides/executors/container.md)、[VM](../guides/executors/vm.md)；需要对应 runtime/rootfs |
+| 选择 OCI 容器或 VM 执行 | `pvisor run --config container.toml` / `pvisor run --config vm.toml` | [容器](../guides/executors/container.md)、[VM](../guides/executors/vm.md)；需要对应 runtime/rootfs |
 | 保存 CPU、RAM、设备和完整文件树 | 原生 VM execution checkpoint / 快照存储 SDK | [Execution checkpoint 契约](../reference/cli.md#full-vm-execution-checkpoints)；要求兼容的独立 rootfs、无网络任务，不是 daemon 能力 |
 | 管理 OCI 文件缓存或共享冷页池 | `pvisor daemon start --cache-server` / `pvisor daemon start --sandbox-server --memory-pool` | [共享镜像缓存](../reference/shared-image-cache.md)、[daemon 池](../guides/daemon/index.md#memory-pool) |
 
-Gateway 捕获需要启用 `gateway` feature 的构建；wheel 和 `mise run build -- release` 包含该能力。没有安装伴随二进制时，核心任务命令仍能使用；`pvisor --help` 按操作对象列出已安装的可选命令。完整 VM 快照需要 KVM 或 Apple Silicon Hypervisor 和可用 FUSE 后端；普通 VM 任务在兼容的独立 rootfs、无网络 profile 下支持 execution checkpoint；用 `status --json` 检查能力和拒绝原因。
+Gateway 路由需要启用 `gateway` feature 的构建；wheel 和 `mise run build -- release` 包含该能力。没有安装伴随二进制时，核心任务命令仍能使用；`pvisor --help` 按操作对象列出已安装的可选命令。完整 VM 快照需要 KVM 或 Apple Silicon Hypervisor 和可用 FUSE 后端；普通 VM 任务在兼容的独立 rootfs、无网络 profile 下支持 execution checkpoint；用 `status --json` 检查能力和拒绝原因。
 
 ## 同一份文档，执行同一套检查
 

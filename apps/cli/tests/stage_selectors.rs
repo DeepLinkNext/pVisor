@@ -165,6 +165,34 @@ fn selected_stage_keeps_its_identity_when_it_indexes_a_newer_session() {
 }
 
 #[test]
+fn project_capture_directory_is_not_a_task_discovery_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let legacy = ".pvisor/capture";
+    task(&root, legacy, FIRST);
+    for selector in [FIRST, "last", "."] {
+        let output = run(&root, &["status", selector, "--json"]);
+        assert!(!output.status.success(), "{selector}: {output:?}");
+    }
+
+    let explicit = run(&root, &["status", FIRST, "--store", legacy, "--json"]);
+    assert!(explicit.status.success(), "{explicit:?}");
+    let value: Value = serde_json::from_slice(&explicit.stdout).unwrap();
+    assert_eq!(value["run"]["stage"], json!(root.join(legacy)));
+
+    task(&root, "runs/current", FIRST);
+    for selector in [FIRST, "last", "."] {
+        let value = status(&root, selector, FIRST);
+        assert_eq!(value["run"]["stage"], json!(root.join("runs/current")));
+    }
+    let ambiguous = run(&root, &["status", FIRST, "--store", legacy, "--json"]);
+    assert!(!ambiguous.status.success(), "{ambiguous:?}");
+    assert!(
+        String::from_utf8_lossy(&ambiguous.stderr).contains("ambiguous existing Session selector")
+    );
+}
+
+#[test]
 fn duplicate_discovered_ids_require_an_explicit_stage() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -172,7 +200,8 @@ fn duplicate_discovered_ids_require_an_explicit_stage() {
     task(&root, "runs/two", FIRST);
     for args in [
         &["status", FIRST][..],
-        &["kill", "--session", FIRST],
+        &["kill", FIRST],
+        &["exec", FIRST, "true"],
         &["review", FIRST],
     ] {
         let output = run(&root, args);
@@ -228,6 +257,27 @@ fn names_are_resolved_each_time_but_exact_task_ids_survive_name_reuse() {
     let output = run(&root, &["status", &SECOND[..12]]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("runs/short"));
+}
+
+#[test]
+fn docker_control_names_never_resolve_to_local_paths_or_task_labels() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    task(&root, "edit", "local");
+    task(&root, "runs/native", "edit");
+    for args in [&["exec", "edit", "true"][..], &["kill", "edit"]] {
+        let direct = run(&root, args);
+        let grouped = run(&root, &[&["container"][..], args].concat());
+        assert!(!direct.status.success());
+        assert_eq!(direct.status, grouped.status);
+        assert_eq!(direct.stderr, grouped.stderr);
+        assert!(
+            String::from_utf8_lossy(&direct.stderr).contains("No such container: edit"),
+            "{direct:?}"
+        );
+    }
+    assert!(!root.join("edit/session.lock").exists());
+    assert!(!root.join("runs/native/session.lock").exists());
 }
 
 #[test]

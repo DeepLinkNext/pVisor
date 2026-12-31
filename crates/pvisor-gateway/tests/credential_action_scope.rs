@@ -11,7 +11,6 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pvisor_gateway::config::ProxyConfig;
 use pvisor_gateway::serve_with_listeners_and_shutdown;
-use pvisor_gateway::sink::NoopCaptureObserver;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
@@ -98,7 +97,7 @@ async fn mock_upstream() -> (Service, Arc<Mutex<Vec<Received>>>) {
     )
 }
 
-async fn gateway(mock: &Service, gemini: bool, forward: bool) -> (Service, tempfile::TempDir) {
+async fn gateway(mock: &Service, gemini: bool, forward: bool) -> Service {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -119,30 +118,18 @@ async fn gateway(mock: &Service, gemini: bool, forward: bool) -> (Service, tempf
         mock.address, mock.address
     ))
     .unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    let path = storage.path().to_path_buf();
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(async move {
-        serve_with_listeners_and_shutdown(
-            config,
-            path,
-            Arc::new(NoopCaptureObserver::new()),
-            listener,
-            admin,
-            async {
-                let _ = stopped.await;
-            },
-        )
+        serve_with_listeners_and_shutdown(config, listener, admin, async {
+            let _ = stopped.await;
+        })
         .await
     });
-    (
-        Service {
-            address,
-            stop,
-            task,
-        },
-        storage,
-    )
+    Service {
+        address,
+        stop,
+        task,
+    }
 }
 
 // Use a raw origin-form request so reqwest cannot normalize the attack path
@@ -188,7 +175,7 @@ fn request_body() -> Value {
 #[tokio::test]
 async fn administrative_methods_paths_and_normalization_bypasses_never_reach_upstream() {
     let (mock, received) = mock_upstream().await;
-    let (gateway, _storage) = gateway(&mock, false, false).await;
+    let gateway = gateway(&mock, false, false).await;
     for (method, path) in [
         ("DELETE", "/v1/files/review-file"),
         ("POST", "/v1/files"),
@@ -306,7 +293,7 @@ async fn administrative_methods_paths_and_normalization_bypasses_never_reach_ups
 #[tokio::test]
 async fn supported_model_actions_and_local_discovery_keep_their_delegated_behavior() {
     let (mock, received) = mock_upstream().await;
-    let (gateway, _storage) = gateway(&mock, false, false).await;
+    let gateway = gateway(&mock, false, false).await;
     for path in ["/models", "/v1/models", "/v1/models/", "/v1beta/models"] {
         assert_eq!(
             raw_request(&gateway, "GET", path, "", &json!({})).await,
@@ -368,7 +355,7 @@ async fn supported_model_actions_and_local_discovery_keep_their_delegated_behavi
 #[tokio::test]
 async fn native_gemini_actions_bind_policy_and_upstream_to_the_uri_model() {
     let (mock, received) = mock_upstream().await;
-    let (gateway, _storage) = gateway(&mock, true, true).await;
+    let gateway = gateway(&mock, true, true).await;
     for version in ["v1", "v1beta"] {
         for operation in ["generateContent", "streamGenerateContent", "countTokens"] {
             let path = format!("/{version}/models/{MODEL}:{operation}?alt=sse");

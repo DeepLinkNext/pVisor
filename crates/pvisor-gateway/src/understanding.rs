@@ -1,42 +1,23 @@
-//! Parse provider wire requests into the typed LLM event payload.
-//!
-//! The original JSON remains available for exact wire capture. This module
-//! extracts the provider-neutral semantics once, before model rewrite or
-//! protocol conversion, so capture and future renderers share one contract.
+//! Parse provider requests and responses for protocol translation.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use crate::llm::{
     LlmCandidate, LlmContentPart, LlmGenerationParams, LlmImageSource, LlmMessage, LlmProtocol,
     LlmRequest, LlmRequestEventPayload, LlmResponse, LlmResponseEventPayload, LlmResponseFormat,
-    LlmRole, LlmToolChoice, LlmToolChoiceMode, LlmToolDefinition, LlmUsage,
+    LlmRole, LlmToolChoice, LlmToolChoiceMode, LlmToolDefinition,
 };
 use anyhow::{Context, Result};
-use bytes::Bytes;
 use serde_json::{Map, Value};
 
-use crate::dialogue_extract::extract_user_message_from_request_body;
 use crate::protocol::ProtocolKind;
 use crate::usage::parse_semantic_usage;
 
-#[derive(Debug, Clone)]
-pub struct ParsedRequest {
-    pub body_json: Value,
-    pub semantic: Arc<LlmRequestEventPayload>,
-    /// Capture-oriented visible text applies product filters (for example
-    /// Claude Code system reminders) that do not belong in the semantic IR.
-    pub latest_visible_user_content: Option<String>,
-}
-
-pub fn understand_request(protocol: ProtocolKind, body: &Bytes) -> Result<ParsedRequest> {
+/// Parse a wire request into owned protocol semantics. Invalid JSON or a
+/// non-object body fails before translation.
+pub fn understand_request(protocol: ProtocolKind, body: &[u8]) -> Result<LlmRequestEventPayload> {
     let body_json: Value = serde_json::from_slice(body).context("parse LLM request")?;
-    let semantic = understand_request_value(protocol, &body_json)?;
-    Ok(ParsedRequest {
-        body_json,
-        semantic: Arc::new(semantic),
-        latest_visible_user_content: extract_user_message_from_request_body(body),
-    })
+    understand_request_value(protocol, &body_json)
 }
 
 pub fn understand_request_value(
@@ -75,38 +56,6 @@ pub fn understand_response_value(
         output_format: protocol.into(),
         response,
     })
-}
-
-pub fn understand_stream_summary(
-    protocol: ProtocolKind,
-    model: &str,
-    assistant_content: Option<&str>,
-    usage: LlmUsage,
-) -> LlmResponseEventPayload {
-    let candidates = assistant_content
-        .filter(|content| !content.is_empty())
-        .map(|content| {
-            vec![LlmCandidate {
-                index: 0,
-                message: LlmMessage::new(LlmRole::Assistant, vec![LlmContentPart::text(content)]),
-                finish_reason: None,
-                extensions: BTreeMap::from([(
-                    "capture.completeness".into(),
-                    Value::String("visible_text".into()),
-                )]),
-            }]
-        })
-        .unwrap_or_default();
-    LlmResponseEventPayload {
-        output_format: protocol.into(),
-        response: LlmResponse {
-            id: None,
-            model: Some(model.into()),
-            candidates,
-            usage: Some(usage),
-            extensions: BTreeMap::from([("capture.streaming".into(), Value::Bool(true))]),
-        },
-    }
 }
 
 impl From<ProtocolKind> for LlmProtocol {
@@ -1121,8 +1070,17 @@ mod tests {
         assert_eq!(parsed.request.model.as_deref(), Some("claude-test"));
         assert_eq!(parsed.request.system.len(), 1);
         assert_eq!(parsed.request.messages.len(), 3);
-        assert_eq!(parsed.request.tool_names(), ["shell"]);
-        assert_eq!(parsed.request.visible_user_turns(), 1);
+        assert_eq!(parsed.request.tools.len(), 1);
+        assert_eq!(parsed.request.tools[0].name, "shell");
+        assert_eq!(parsed.request.messages[0].role, LlmRole::User);
+        assert_eq!(
+            parsed.request.messages[0].parts,
+            [LlmContentPart::text("hello")]
+        );
+        assert!(matches!(
+            &parsed.request.messages[2].parts[0],
+            LlmContentPart::ToolResult { call_id, .. } if call_id == "call-1"
+        ));
         assert_eq!(parsed.request.generation.max_output_tokens, Some(64));
         assert!(matches!(
             &parsed.request.messages[1].parts[0],
@@ -1132,7 +1090,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_gemini_native_contents_for_capture() {
+    fn parses_gemini_native_contents() {
         let body = json!({
             "systemInstruction":{"parts":[{"text":"system"}]},
             "contents":[
@@ -1142,7 +1100,11 @@ mod tests {
             "generationConfig":{"maxOutputTokens":32,"temperature":0.2}
         });
         let parsed = understand_request_value(ProtocolKind::Gemini, &body).unwrap();
-        assert_eq!(parsed.request.latest_user_text().as_deref(), Some("hello"));
+        assert_eq!(parsed.request.messages[0].role, LlmRole::User);
+        assert_eq!(
+            parsed.request.messages[0].parts,
+            [LlmContentPart::text("hello")]
+        );
         assert_eq!(parsed.request.generation.max_output_tokens, Some(32));
         assert!(matches!(
             parsed.request.messages[1].parts[0],

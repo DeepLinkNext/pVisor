@@ -1,7 +1,7 @@
 //! Provider-neutral LLM semantics used by Gateway protocol conversion.
 //!
 //! These types are the stable boundary between protocol adapters. They do not
-//! model HTTP framing: exact client and upstream wire bodies stay on the event.
+//! model HTTP framing.
 
 use std::collections::BTreeMap;
 
@@ -216,45 +216,6 @@ pub struct LlmRequest {
     pub extensions: LlmExtensions,
 }
 
-impl LlmRequest {
-    pub fn visible_user_turns(&self) -> usize {
-        self.messages
-            .iter()
-            .filter(|message| {
-                message.role == LlmRole::User
-                    && message.parts.iter().any(|part| {
-                        matches!(part, LlmContentPart::Text { text, .. } if !text.trim().is_empty())
-                            || matches!(part, LlmContentPart::Image { .. })
-                    })
-            })
-            .count()
-    }
-
-    pub fn latest_user_text(&self) -> Option<String> {
-        self.messages.iter().rev().find_map(|message| {
-            (message.role == LlmRole::User)
-                .then(|| {
-                    message
-                        .parts
-                        .iter()
-                        .filter_map(|part| match part {
-                            LlmContentPart::Text { text, .. } if !text.trim().is_empty() => {
-                                Some(text.as_str())
-                            }
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .filter(|text| !text.is_empty())
-        })
-    }
-
-    pub fn tool_names(&self) -> Vec<String> {
-        self.tools.iter().map(|tool| tool.name.clone()).collect()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LlmRequestEventPayload {
     pub input_format: LlmProtocol,
@@ -390,9 +351,13 @@ mod tests {
         let value = serde_json::to_value(&payload).unwrap();
         let decoded: LlmRequestEventPayload = serde_json::from_value(value).unwrap();
         assert_eq!(decoded, payload);
-        assert_eq!(decoded.request.visible_user_turns(), 1);
-        assert_eq!(decoded.request.latest_user_text().as_deref(), Some("hello"));
-        assert_eq!(decoded.request.tool_names(), ["shell"]);
+        assert_eq!(decoded.request.messages.len(), 1);
+        assert_eq!(decoded.request.messages[0].role, LlmRole::User);
+        assert_eq!(
+            decoded.request.messages[0].parts,
+            [LlmContentPart::text("hello")]
+        );
+        assert_eq!(decoded.request.tools[0].name, "shell");
     }
 
     #[test]

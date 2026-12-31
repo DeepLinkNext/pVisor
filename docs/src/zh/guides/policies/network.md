@@ -1,6 +1,6 @@
 # 使用 OverlayNet 控制网络访问
 
-OverlayNet 让 pVisor 对网络出口执行允许、拒绝和限速规则。Host/container Run 使用进程内
+OverlayNet 让 pVisor 对网络出口执行允许、拒绝和限速规则。Host Run 使用进程内
 HTTP proxy；libkrun VM Run 使用进程内 smoltcp 数据面处理 IPv4 TCP 和 DNS。请结合
 [Capability 与 Evidence 模型](../../concepts/capabilities-and-evidence.md)理解这些控制。
 
@@ -8,12 +8,11 @@ HTTP proxy；libkrun VM Run 使用进程内 smoltcp 数据面处理 IPv4 TCP 和
 
 | 执行路径 | 控制范围 | 直接出口 |
 | --- | --- | --- |
-| 普通 host／container 显式代理 | 经过代理的 HTTP/HTTPS | 忽略代理、`NO_PROXY`、直接 socket 可绕过 |
+| 普通 host 显式代理 | 经过代理的 HTTP/HTTPS | 忽略代理、`NO_PROXY`、直接 socket 可绕过 |
 | Linux host deny-all | 私有 network namespace | 阻止直接 IP 出口；保留 Run 内必要通信 |
 | macOS host deny-all | Seatbelt socket 策略 | 阻止直接外部 IP 和 ambient Unix socket；保留声明的本地通信 |
 | macOS host `--safe` | Seatbelt 与分配的 loopback proxy | 直接外部连接被阻止；代理执行选择性规则 |
 | Linux host `--safe` 的选择性代理 | supervisor loopback proxy | 仍是协作式；需要强制网络边界时选择 VM 或 deny-all |
-| container `--container-network none` | OCI 网络隔离 | 离线；不能同时使用要求 host 网络的本地 proxy/Gateway |
 | VM `auto` | pVisor smoltcp IPv4 TCP/DNS 数据面 | guest 无直接网络旁路；不支持的 UDP、IPv6、ICMP、QUIC、入站转发失败关闭 |
 | VM `off` | 不配置 guest 网络 | 离线 |
 
@@ -24,7 +23,9 @@ HTTP proxy；libkrun VM Run 使用进程内 smoltcp 数据面处理 IPv4 TCP 和
 在 Agent 命令之前传入一个或多个 `--overlaynet-allow`：
 
 ```bash
-pvisor spawn \
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\n' > "$task"
+pvisor run --config "$task" \
   --overlaynet-allow api.openai.com:443 \
   --overlaynet-allow pypi.org:443 \
   -- agent-command
@@ -40,10 +41,10 @@ pvisor spawn \
 | 模式 | Executor | 边界 |
 |---|---|---|
 | `off` | 任意 | 关闭 OverlayNet |
-| `proxy` | Host/container | cooperative host proxy |
+| `proxy` | Host | cooperative host proxy |
 | `auto` | VM（推荐） | 不可绕过的 smoltcp 数据面 |
 
-省略该参数时，策略参数和 Gateway capture 会按 executor 自动推导模式。
+省略该参数时，策略参数和 `--gateway-mode route` 会按 executor 自动推导模式。
 
 ## 选择策略
 
@@ -62,7 +63,7 @@ allow、deny 和 limit 参数都可以重复。显式 deny 的优先级高于 al
 目标可以是精确 hostname、通配后缀、IP 或 CIDR，并可附带端口：
 
 ```bash
-pvisor spawn \
+pvisor run --config "$task" \
   --overlaynet-allow '*.example.com:443' \
   --overlaynet-allow 203.0.113.10:443 \
   --overlaynet-deny 169.254.0.0/16 \
@@ -72,11 +73,10 @@ pvisor spawn \
 ### 拒绝普通出口
 
 ```bash
-pvisor spawn --overlaynet-deny-all -- agent-command
+pvisor run --config "$task" --overlaynet-deny-all -- agent-command
 ```
 
-Host Run 会安装上表中的 namespace／Seatbelt 网络边界；容器应使用
-`--container-network none` 阻断代理之外的连接。VM `auto` 拒绝普通 guest TCP 出口。
+Host Run 会安装上表中的 namespace／Seatbelt 网络边界。VM `auto` 拒绝普通 guest TCP 出口。
 deny-all 不阻止已配置的内部 Gateway 路由；需要完全离线时关闭 Gateway，并在 VM 上使用 `off`。
 
 `--overlaynet-deny-all` 不支持再叠加 allow 例外。目标是“默认全部拒绝，只允许少数
@@ -88,7 +88,7 @@ deny-all 不阻止已配置的内部 Gateway 路由；需要完全离线时关�
 同时设置全局限制和更严格的目标限制：
 
 ```bash
-pvisor spawn \
+pvisor run --config "$task" \
   --overlaynet-limit 10mbps \
   --overlaynet-limit api.openai.com:443=2mbps \
   -- agent-command
@@ -106,7 +106,7 @@ pvisor spawn \
 command = ["agent-command"]
 
 [overlaynet]
-mode = "auto" # VM 使用 smoltcp；host/container 使用 "proxy"
+mode = "auto" # VM: smoltcp; host: "proxy"
 policy = "allowlist"
 
 [[overlaynet.rules]]
@@ -127,7 +127,7 @@ bytes_per_second = 250000
 运行：
 
 ```bash
-pvisor spawn --config run.toml
+pvisor run --config run.toml
 ```
 
 transport 支持 `http`、`https` 和 `tcp_tunnel`。`ports` 或 `transports` 为空时，表示该
@@ -144,26 +144,25 @@ IP/CIDR 策略时，应使用能返回具体地址的 resolver。
 
 ## 理解哪些客户端会被控制
 
-对于 host/container Run，pVisor 会向 Agent 进程注入 `HTTP_PROXY`、`HTTPS_PROXY`、
+对于 host Run，pVisor 会向 Agent 进程注入 `HTTP_PROXY`、`HTTPS_PROXY`、
 对应的小写形式和 `ALL_PROXY`。遵守这些设置的 HTTP 客户端会经过 OverlayNet；代理
 支持普通 HTTP 转发和 HTTPS `CONNECT` 隧道。
 
-以下路径不在普通 cooperative host/container 代理策略边界内：
+以下路径不在普通 cooperative host 代理策略边界内：
 
 - 客户端忽略或删除代理环境变量；
 - 目标被加入 `NO_PROXY`；
 - 程序直接创建 socket；
 - 不经过 HTTP proxy 的 DNS 和 UDP 流量。
 
-因此 host/container cooperative-proxy Run 会报告
+因此 host cooperative-proxy Run 会报告
 `safety.network_non_bypassable = false`。如果必须
-阻止直接出口，使用 `pvisor spawn --overlaynet-deny-all -- COMMAND`：Linux 会创建私有
+阻止直接出口，使用 `pvisor run --config "$task" --overlaynet-deny-all -- COMMAND`：Linux 会创建私有
 network namespace；macOS 会用 Seatbelt 阻断非 loopback IP 与宿主 ambient Unix socket，同时保留
-loopback proxy 和 Session 私有目录内 IPC。Container Run 也可以使用 `--container-network none`。
+loopback proxy 和 Session 私有目录内 IPC。
 VM executor 默认使用 `[overlaynet] mode = "auto"`，guest 使用静态 IPv4 地址，由 smoltcp
-提供合成 DNS 与受策略控制的 IPv4 TCP；`mode = "off"` 会让 VM 离线。Gateway capture
-通过 guest 虚拟路由器暴露；container executor 使用进程内 proxy 时仍要求
-`--container-network host`。
+提供合成 DNS 与受策略控制的 IPv4 TCP；`mode = "off"` 会让 VM 离线。Gateway
+通过 guest 虚拟路由器暴露。
 
 ## Session、workspace 与 user 策略
 
@@ -204,7 +203,7 @@ deny = ["generated/private/**"]
 文件策略跨层按 deny、warn、allow 取最严格决策；allow 不能覆盖其他层限制。
 文件 glob 相对于暂存工作区视图。策略在 Execution 内固定，修改文件只影响后续 Session。
 
-网络层策略会为 host/container 的 `auto` 启用显式 proxy，该边界仍是协作式。
+网络层策略会为 host 的 `auto` 启用显式 proxy，该边界仍是协作式。
 文件层策略在未配置暂存工作区时创建暂存视图。VM `auto` 使用不可绕过的网络
 驱动；`off` 保持离线。
 
@@ -217,18 +216,18 @@ OverlayFS 视图和网络驱动；缺少驱动时拒绝启动。
 一条独立 Run：
 
 ```bash
-pvisor spawn \
+pvisor run --config "$task" \
   --overlaynet-deny 169.254.0.0/16 \
   -- agent-command
 
-pvisor status --review --json last | jq '{policy: .network.policy,
+pvisor review --json last | jq '{policy: .network.policy,
      interception: .network.interception,
      counters: .network.intercepted,
      non_bypassable: .safety.network_non_bypassable}'
 ```
 
 这些 counter 描述由当前 OverlayNet driver 处理的流量。它们无法统计绕过 cooperative
-host/container proxy 的流量；VM smoltcp profile 在已支持的 TCP/DNS 数据面之外没有
+host proxy 的流量；VM smoltcp profile 在已支持的 TCP/DNS 数据面之外没有
 guest 网络旁路。
 
 ## 常见问题
@@ -236,9 +235,8 @@ guest 网络旁路。
 | 现象 | 检查项 |
 |---|---|
 | 已允许的 hostname 解析到 loopback 或私网地址后仍被拒绝 | 使用显式 IP/CIDR，或仅在范围足够窄的结构化规则上设置 `allow_private_ips = true` |
-| 使用 `--overlaynet-deny-all` 后请求仍然成功 | 检查 executor、实际安装的网络边界及内部 Gateway 路由；容器离线使用 `--container-network none` |
-| pVisor 无法绑定代理端口 | 使用 `--overlaynet-listen 127.0.0.1:19082` 选择一个空闲的非零端口 |
-| 容器无法连接代理 | 使用 `--container-network host` |
+| 使用 `--overlaynet-deny-all` 后请求仍然成功 | 检查 executor、实际安装的网络边界及内部 Gateway 路由 |
+| pVisor 无法绑定代理端口 | 使用 `overlaynet.listen = "127.0.0.1:19082"` 选择一个空闲的非零端口 |
 | VM 的 `proxy` 模式被拒绝 | 使用 `auto` 选择 smoltcp，或使用 `off` 让 guest 离线 |
 
 可以运行

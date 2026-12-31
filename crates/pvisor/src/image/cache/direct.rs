@@ -467,7 +467,7 @@ pub struct DirectImage {
 }
 
 #[cfg(target_os = "linux")]
-/// Host-only reference to an immutable V2 image projection. Its logical contents
+/// Host-only reference to an immutable Image Pack projection. Its logical contents
 /// remain authenticated by the cache; retaining it does not materialize files.
 /// The source and branches may populate placeholders, but never mutate image
 /// contents. No automatic GC of this experimental retained projection exists.

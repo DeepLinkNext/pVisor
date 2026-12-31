@@ -464,36 +464,7 @@ run_dir="$(find "$work_dir/runs" -mindepth 1 -maxdepth 1 -type d -name 'run-*' -
 test -n "$run_dir"
 upstream_posts="$(grep -c 'POST /v1/chat/completions' "$work_dir/mock.log")"
 test "$upstream_posts" = 2
-PYTHONPATH="$example_dir" python3 - "$run_dir/.capture/events.trace.jsonl" <<'PYTHON'
-import json
-import sys
-from pathlib import Path
-
-from dialogue_fixture import REPLIES, TURNS
-
-events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
-assert events[0]["format"] == "pvisor.trace/6"
-llm = [
-    {
-        "kind": record["event"]["data"]["name"],
-        "call_id": record["event"]["data"]["payload"]["correlation"]["call_id"],
-        "payload": record["event"]["data"]["payload"]["content"],
-    }
-    for record in events[1:]
-    if record["event"]["data"].get("name") in {"llm.request", "llm.response"}
-]
-assert [event["kind"] for event in llm] == ["llm.request", "llm.response"] * 2
-assert len({event["call_id"] for event in llm}) == 2
-messages = []
-for index, (user, reply) in enumerate(zip(TURNS, REPLIES, strict=True)):
-    request, response = llm[index * 2:index * 2 + 2]
-    assert request["call_id"] == response["call_id"]
-    messages.append({"role": "user", "content": user})
-    assert request["payload"]["http"]["request_body"]["messages"] == messages
-    assert response["payload"]["status"] == 200
-    assert response["payload"]["assistant_content"] == reply
-    messages.append({"role": "assistant", "content": reply})
-PYTHON
+test ! -e "$run_dir/.capture"
 jq -e '
   .run.state == "completed" and
   .network.intercepted.requests_seen == 2 and
@@ -501,7 +472,7 @@ jq -e '
   .network.intercepted.failures == 0
 ' "$run_dir/run-bundle.json" >/dev/null
 
-echo 'RESULT example=gateway-llm-control upstream_posts=2 sink_requests=2 llm_events=4 failures=0'
+echo 'RESULT example=gateway-llm-control upstream_posts=2 sink_requests=2 transcript=false failures=0'
 '''
 
 [tasks.examples]
@@ -725,10 +696,11 @@ run = '''
 set -euo pipefail
 if [[ $# -gt 0 ]]; then echo "too many arguments for smoke" >&2; exit 2; fi
 mise run build --
-for command in spawn run status inspect apply drop replay; do
+for command in run status review inspect apply drop replay; do
   "$CARGO_TARGET_DIR/debug/pvisor" "$command" --help >/dev/null
 done
-"$CARGO_TARGET_DIR/debug/pvisor" status --help | grep -Fq -- '--review'
+"$CARGO_TARGET_DIR/debug/pvisor" run --help | grep -F -- '--config' >/dev/null
+"$CARGO_TARGET_DIR/debug/pvisor" review --help | grep -F -- '--diff' >/dev/null
 '''
 
 [tasks.test]

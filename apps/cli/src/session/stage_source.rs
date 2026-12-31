@@ -11,7 +11,7 @@ pub(crate) fn container_argument<'a>(name: &'a str, id: &'a str) -> &'a str {
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
         && !present(Path::new(name)).unwrap_or(true)
         && matches!(
-            pvisor::lookup_session_id(Path::new(name), Path::new(super::DEFAULT_STORAGE)),
+            pvisor::lookup_session_id(Path::new(name), &pvisor::default_session_home()),
             Ok(None)
         )
     {
@@ -76,7 +76,15 @@ pub(crate) fn resolve(
         return Source::selector(None, storage, status);
     };
     if mount.is_none()
-        && let Some(source) = find_session_source(selector, storage, status)?
+        && let Some(source) = find_session_source(
+            selector,
+            storage,
+            if status {
+                Lookup::Status
+            } else {
+                Lookup::Stage
+            },
+        )?
     {
         return Ok(source);
     }
@@ -135,14 +143,41 @@ pub(crate) fn resolve(
 /// Only a confirmed miss permits container selection. Preserve path components
 /// for apply's separate checks on internal stage paths and symlink aliases.
 pub(crate) fn session_source(selector: &Path, storage: &Path) -> anyhow::Result<Option<Source>> {
-    find_session_source(selector, storage, false)
+    find_session_source(selector, storage, Lookup::Stage)
+}
+
+/// For exec and kill, only explicit paths may select a local workspace.
+pub(crate) fn control_target(
+    selector: &str,
+    storage: &Path,
+) -> anyhow::Result<Option<pvisor::ExecutionRecord>> {
+    // A Docker name must not scan the task history or resolve to a task label.
+    let task_id = selector
+        .strip_prefix("run-")
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+    if !selector.contains('/') && selector != "last" && !task_id {
+        return Ok(None);
+    }
+    Ok(
+        find_session_source(Path::new(selector), storage, Lookup::Control)?
+            .map(|source| source.record),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Stage,
+    Status,
+    Control,
 }
 
 fn find_session_source(
     selector: &Path,
     storage: &Path,
-    status: bool,
+    lookup: Lookup,
 ) -> anyhow::Result<Option<Source>> {
+    let status = lookup == Lookup::Status;
+    let control = lookup == Lookup::Control;
     if selector == Path::new("last") {
         if let Some(container) = Store::find_existing_container("last")? {
             anyhow::bail!(
@@ -155,7 +190,7 @@ fn find_session_source(
     if selector.file_name() != Some(selector.as_os_str()) {
         return Source::selector(Some(selector.to_owned()), storage, status).map(Some);
     }
-    if present(selector)? {
+    if !control && present(selector)? {
         if let Some(name) = selector.to_str()
             && let Some(container) = Store::find_existing_container(name)
                 .with_context(|| {
@@ -185,6 +220,11 @@ fn find_session_source(
     {
         let same_task = matches!(&container, Container::Staged(binding)
             if container.id() == record.session_id && binding.record()?.stage_dir() == stage);
+        // An exact registered ID keeps container signal semantics. A stage
+        // path or last explicitly requests cooperative task cancellation.
+        if same_task && control {
+            return Ok(None);
+        }
         if !same_task {
             let hint = if container.id() == record.session_id {
                 "a unique container ID prefix"

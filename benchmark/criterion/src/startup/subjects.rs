@@ -32,7 +32,9 @@ pub(super) fn argv(backend: Backend, input: &Inputs, trial: &Path) -> Result<Vec
         Backend::PvisorHost | Backend::PvisorStaged | Backend::PvisorVm => {
             add(&[
                 &text(&input.binary),
-                "spawn",
+                "run",
+                "--config",
+                &text(&trial.join("run.toml")),
                 "--no-agent-defaults",
                 "--overlaynet",
                 "off",
@@ -52,7 +54,6 @@ pub(super) fn argv(backend: Backend, input: &Inputs, trial: &Path) -> Result<Vec
                     .as_ref()
                     .context("VM requires prepared assets")?;
                 add(&[
-                    "--vm",
                     "--rootfs",
                     &text(&assets.join("rootfs")),
                     "--cpu",
@@ -233,6 +234,7 @@ mod tests {
                 assert!(args[0].starts_with("/frozen/"));
             }
             if backend.pvisor() {
+                assert_eq!(args[1..4], ["run", "--config", "/batch/trial/run.toml"]);
                 assert!(args.iter().any(|arg| arg == "inherit"));
                 assert!(args.iter().any(|arg| arg == PAYLOAD));
             }

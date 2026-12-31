@@ -197,17 +197,17 @@ fn prepared_rootfs_selector_roundtrips_and_legacy_defaults_stay_unowned() {
             .get("prepared_rootfs")
             .is_none()
     );
-    let selector = pvisor::PreparedRootfs {
+    let selector = pvisor::PreparedBase {
         store: "/private/owned-store".into(),
         base: BaseReference { id: "a".repeat(64) },
     };
     let encoded = serde_json::to_string(&selector).unwrap();
     assert_eq!(
-        serde_json::from_str::<pvisor::PreparedRootfs>(&encoded).unwrap(),
+        serde_json::from_str::<pvisor::PreparedBase>(&encoded).unwrap(),
         selector
     );
     assert!(
-        serde_json::from_str::<pvisor::PreparedRootfs>("{\"store\":\"/tmp\",\"immutable\":true}")
+        serde_json::from_str::<pvisor::PreparedBase>("{\"store\":\"/tmp\",\"immutable\":true}")
             .is_err()
     );
 }
@@ -224,7 +224,7 @@ fn sdk_executor_consumes_the_prepared_selector_and_rejects_source_override() {
     let store = SnapshotStore::new(&temp.path().join("store")).unwrap();
     let base = store.prepare_rootfs(&source).unwrap();
     let mut settings = pvisor::VmSettings {
-        prepared_rootfs: Some(pvisor::PreparedRootfs {
+        prepared_rootfs: Some(pvisor::PreparedBase {
             store: temp.path().join("store"),
             base: base.reference().clone(),
         }),

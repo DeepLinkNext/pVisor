@@ -14,7 +14,7 @@ In [First run](../start/first-run.md#agent-style), `edit-demo` creates two files
 | --- | --- | --- |
 | `pvisor review edit-demo --diff` | Neither file | Both files |
 | `pvisor apply edit-demo --path hello.txt` | Only `hello.txt` | `scratch.txt` |
-| `pvisor drop edit-demo` | Still only `hello.txt` | None |
+| `pvisor drop -i edit-demo` | Still only `hello.txt` | None |
 | `pvisor rm edit-demo` | Still only `hello.txt` | None; container name released |
 
 `drop` discards only pending changes. It leaves the container in place and cannot undo applied files or remote requests. Resolve staged changes before removing the container with `rm`.

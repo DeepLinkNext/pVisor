@@ -29,6 +29,24 @@ pub struct ExecutorOutput {
     pub executor_observations: ExecutorObservations,
 }
 impl ExecutorOutput {
+    pub(crate) fn startup_failure(kind: ExecutionFailureKind, message: String) -> Self {
+        Self {
+            state: ExecutionState::Failed,
+            exit_code: None,
+            failure: Some(ExecutionFailure {
+                kind,
+                message,
+                retryable: false,
+            }),
+            output: Default::default(),
+            value: None,
+            metrics: Default::default(),
+            artifacts: Vec::new(),
+            warnings: Vec::new(),
+            executor_observations: Default::default(),
+        }
+    }
+
     fn into_result(
         self,
         spec: &SessionSpec,
@@ -74,9 +92,33 @@ pub(crate) enum SessionEnd {
     Deadline,
 }
 
-pub(crate) fn exit_outcome(
-    status: std::process::ExitStatus,
-) -> (ExecutionState, Option<i32>, Option<ExecutionFailure>) {
+type Outcome = (ExecutionState, Option<i32>, Option<ExecutionFailure>);
+
+impl SessionEnd {
+    pub(crate) fn outcome(
+        self,
+        deadline_message: impl std::fmt::Display,
+        on_exit: impl FnOnce(std::process::ExitStatus) -> Outcome,
+    ) -> Outcome {
+        let failure = match self {
+            Self::Exited(Ok(status)) => return on_exit(status),
+            Self::Cancelled => return (ExecutionState::Cancelled, None, None),
+            Self::Deadline => ExecutionFailure {
+                kind: ExecutionFailureKind::DeadlineExceeded,
+                message: deadline_message.to_string(),
+                retryable: false,
+            },
+            Self::Exited(Err(error)) => ExecutionFailure {
+                kind: ExecutionFailureKind::Infrastructure,
+                message: error.to_string(),
+                retryable: true,
+            },
+        };
+        (ExecutionState::Failed, None, Some(failure))
+    }
+}
+
+pub(crate) fn exit_outcome(status: std::process::ExitStatus) -> Outcome {
     if status.success() {
         return (ExecutionState::Completed, status.code(), None);
     }
@@ -113,7 +155,6 @@ impl ExecutionContext {
             network_policy,
         } = resolved;
         let descriptor = &preparation.executor;
-        let operation = &preparation.operation;
         #[cfg(feature = "gateway")]
         runtime
             .validate_model_wait(descriptor.kind)
@@ -140,12 +181,10 @@ impl ExecutionContext {
         let execution = crate::Execution::new(
             initial,
             vm_control.clone(),
-            operation.clone(),
             #[cfg(test)]
             gate,
             cancellation.clone(),
-        )
-        .map_err(PVisorError::Prepare)?;
+        );
         #[cfg(feature = "gateway")]
         let (runtime, wait_coordinator) = runtime.bind_model_wait(execution.clone());
         #[cfg(feature = "gateway")]
@@ -332,13 +371,10 @@ impl ExecutionContext {
             "execution.teardown_begin",
             self.spec().session_id.as_str(),
         );
-        let teardown = self.drivers.take().map(|session| {
-            session.teardown(
-                result.exit_code,
-                invoked,
-                result.state == ExecutionState::Hibernated,
-            )
-        });
+        let teardown = self
+            .drivers
+            .take()
+            .map(|session| session.teardown(invoked, result.state == ExecutionState::Hibernated));
         crate::util::startup_mark_session(
             "execution.teardown_ready",
             self.spec().session_id.as_str(),
@@ -430,8 +466,11 @@ impl ExecutionContext {
         {
             tracing::warn!(%cleanup_error, "persist ExecutionContext startup failure");
         }
-        let result = failed_output(format!("ExecutionContext startup failed: {error:#}"))
-            .into_result(&self.spec, &self.execution_id, self.created_at_unix_ms);
+        let result = ExecutorOutput::startup_failure(
+            ExecutionFailureKind::Infrastructure,
+            format!("ExecutionContext startup failed: {error:#}"),
+        )
+        .into_result(&self.spec, &self.execution_id, self.created_at_unix_ms);
         self.execution
             .finish(
                 result.state,
@@ -439,24 +478,6 @@ impl ExecutionContext {
                 result.finished_at_unix_ms,
             )
             .await;
-    }
-}
-
-fn failed_output(message: String) -> ExecutorOutput {
-    ExecutorOutput {
-        state: ExecutionState::Failed,
-        exit_code: None,
-        failure: Some(ExecutionFailure {
-            kind: ExecutionFailureKind::Infrastructure,
-            message,
-            retryable: false,
-        }),
-        output: Default::default(),
-        value: None,
-        metrics: Default::default(),
-        artifacts: Vec::new(),
-        warnings: Vec::new(),
-        executor_observations: Default::default(),
     }
 }
 
@@ -715,6 +736,39 @@ pub(crate) async fn terminate_process_tree(
 
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case::cancelled(SessionEnd::Cancelled, ExecutionState::Cancelled, None)]
+    #[case::deadline(
+        SessionEnd::Deadline,
+        ExecutionState::Failed,
+        Some((ExecutionFailureKind::DeadlineExceeded, "limit", false))
+    )]
+    #[case::wait_error(
+        SessionEnd::Exited(Err(std::io::Error::other("wait"))),
+        ExecutionState::Failed,
+        Some((ExecutionFailureKind::Infrastructure, "wait", true))
+    )]
+    fn no_exit_status_skips_backend_exit_mapping(
+        #[case] end: SessionEnd,
+        #[case] expected_state: ExecutionState,
+        #[case] expected_failure: Option<(ExecutionFailureKind, &str, bool)>,
+    ) {
+        let (state, code, failure) = end.outcome("limit", |_| panic!("unexpected exit status"));
+        assert_eq!(state, expected_state);
+        assert_eq!(code, None);
+        assert_eq!(
+            failure
+                .as_ref()
+                .map(|f| (f.kind, f.message.as_str(), f.retryable)),
+            expected_failure,
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -11,7 +11,7 @@ pub(super) fn builder(
     agent_defaults: bool,
 ) -> anyhow::Result<pvisor::PVisorBuilder> {
     #[allow(unused_mut)]
-    let mut drivers = PVisorConfig::from_session_config(config, storage, overlay)?;
+    let mut drivers = PVisorConfig::from_session_config(config, overlay)?;
     #[cfg(feature = "gateway")]
     if agent_defaults && let Some(gateway) = &mut drivers.gateway {
         gateway.client_args = Some(pvisor_gateway::injection::client_gateway_config_args);

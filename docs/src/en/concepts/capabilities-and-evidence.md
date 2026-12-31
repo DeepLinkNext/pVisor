@@ -45,9 +45,9 @@ Execution is rejected when a required control cannot be satisfied. Modes that al
 Requested permissions → admission plan → installed controls → execution and observations → terminal result and Run Bundle
 ```
 
-`status --review` displays the Run Bundle's controls, warnings and staged changes. File observations cover only operations that reach OverlayFS; network observations cover only traffic that reaches OverlayNet. `null` means unobserved; zero means observed with no hits. Operation counts are not a substitute for the final file diff.
+`review --details` displays the Run Bundle's controls, warnings and staged changes. File observations cover only operations that reach OverlayFS; network observations cover only traffic that reaches OverlayNet. `null` means unobserved; zero means observed with no hits. Operation counts are not a substitute for the final file diff.
 
-Optional Gateway capture records model traffic. It does not contain the Bundle's file changes, outputs, artifacts or control inventory. See [Operations and outcomes](../design/operations-events.md).
+Gateway routing does not create a transcript. See the Bundle for file changes, outputs, artifacts and control inventory. See [Operations and outcomes](../design/operations-events.md).
 
 ## Guarantee scope
 

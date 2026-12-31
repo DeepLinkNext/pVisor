@@ -3,8 +3,8 @@
 
 use super::OverlayHint;
 use pvisor_core::{
-    CapabilityDimension, CapabilityEnforcementPlan, ExecutionResult, ExecutionState, ExecutorKind,
-    ExecutorPlan, FilesystemAccess, NetworkCapability, SessionSpec,
+    CapabilityDimension, ExecutionResult, ExecutionState, ExecutorKind, ExecutorPlan,
+    FilesystemAccess, NetworkCapability, SessionSpec,
     operation::{
         Binding, Context, Failure, FilesystemObservation, OPERATION_VERSION, Operation,
         OperationDecision, OperationKind, OperationObservation, Outcome, Placement, RuleCounters,
@@ -16,7 +16,6 @@ use std::collections::BTreeMap;
 pub(crate) fn compile(
     spec: &SessionSpec,
     executor: &ExecutorPlan,
-    evidence: &CapabilityEnforcementPlan,
     overlay: &OverlayHint,
 ) -> anyhow::Result<Operation> {
     let mut placements = Vec::new();
@@ -54,7 +53,8 @@ pub(crate) fn compile(
             dimension,
             target,
             action: action.into(),
-            enforcement_plan: evidence
+            enforcement_plan: executor
+                .capability_plan
                 .dimensions
                 .get(&dimension)
                 .cloned()
@@ -201,7 +201,7 @@ pub(crate) fn compile(
         }
         _ => {}
     }
-    let pvisor_core::Invocation::Process(process) = &spec.invocation;
+    let process = &spec.invocation;
     push(
         "env.projection".into(),
         CapabilityDimension::Secrets,

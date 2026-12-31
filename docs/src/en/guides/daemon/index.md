@@ -2,7 +2,7 @@
 
 Use OpenSandbox 1.1.0 or E2B Python SDK 2.59.0 to drive local Linux VM sandboxes. The daemon owns resource admission, persistent ownership, lifecycle and expiration cleanup. Each sandbox has an independent supervisor that clients can reconnect to after an API restart.
 
-Use native tasks through `pvisor spawn` when you need workspace review and merging. The daemon provides a tested core SDK subset without task stage/apply or checkpoint/fork APIs. Callers own cross-node placement, workflows and business retries.
+Use native tasks through `pvisor run --config FILE` when you need workspace review and merging. The daemon provides a tested core SDK subset without task stage/apply or checkpoint/fork APIs. Callers own cross-node placement, workflows and business retries.
 
 ## Prerequisites {#prerequisites}
 
@@ -212,7 +212,7 @@ The host account, daemon/firmware and authorized images must be trusted. Private
 
 ## Native tasks, cache and pressure scheduling {#native}
 
-A daemon sandbox ID is not a task ID; do not pass it to `pvisor checkpoint`, `fork`, `apply` or `drop`. A daemon pause is a confirmed vCPU pause on the same live Execution, not a sealed RAM/CPU/device/filesystem snapshot. Native task file review, checkpoints and model capture continue through the `pvisor spawn` path: execution steps are in the [VM guide](../executors/vm.md), node-local task file checkpoints in [checkpoints and forks](../fork-checkpoint.md), and model-request routing/capture in the [Gateway guide](../capture.md). A compatible standalone-rootfs, network-free VM task can use execution checkpoints; check capability and blockers with `pvisor status --json`.
+A daemon sandbox ID is not a task ID; do not pass it to `pvisor checkpoint`, `fork`, `apply` or `drop`. A daemon pause is a confirmed vCPU pause on the same live Execution, not a sealed RAM/CPU/device/filesystem snapshot. Native tasks use `pvisor run --config FILE`: see the [VM guide](../executors/vm.md), [checkpoints and forks](../fork-checkpoint.md) and [Gateway routing](../capture.md). A compatible standalone-rootfs, network-free VM task can use execution checkpoints; check capability and blockers with `pvisor status --json`.
 
 Use `pvisor push` for publication and the Rust client for cache diagnostics. See the [shared image cache reference](../../reference/shared-image-cache.md) for publication, backends, authentication and access. Daemon state is stored separately from native tasks and cache stores; the Daemon API key authorizes neither the standalone cache nor node-runtime IPC.
 

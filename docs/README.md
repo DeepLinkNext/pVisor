@@ -590,7 +590,7 @@ administrator. Do not work around the failure with source copies or HTML rewrite
 - [Daemon architecture](src/zh/design/daemon/index.md): local admission, lifecycle, durable ownership, APIs and recovery boundaries; per-sandbox supervisors embed native pVisor VM execution; [English](src/en/design/daemon/index.md).
 - [Core architecture](src/zh/design/architecture.md): core owns definitions; pvisor owns scheduling and execution; drivers implement actual boundaries.
 - [Operations and outcomes](src/zh/design/operations-events.md) covers effective plans, live snapshots and observed results.
-- [Capture and replay files](src/zh/design/journal.md) covers Core trace framing and the separate Gateway and Replay consumers.
+- [Replay files](src/zh/design/journal.md) covers Core trace framing and Replay recovery.
 - [Design principles](src/zh/design/principles.md): ownership, causality and evidence rules.
 
 These articles describe the current implementation. Keep completion ordering in the execution model, record versions in the record matrix and trace recovery in the capture and replay article.
@@ -608,8 +608,8 @@ make maintainer decisions.
   on a Linux amd64 host with matching binaries. A host that cannot run S-LAZY-005
   does not count as full feature acceptance.
 - Before freezing V1, preserve a complete independently verified fixture and
-  check that desktop and Linux release binaries read it. Exercise prerelease
-  V2 compatibility and rejection of invalid or unreachable objects on export.
+  check that desktop and Linux release binaries read it. Confirm that readers
+  reject prerelease V2 and exports reject invalid or unreachable objects.
 - In isolated real S3 and GCS prefixes, verify the intended identities and IAM,
   empty-pool bootstrap, prepare, push/import, reads across blob boundaries, two
   competing publishers, lost acknowledgements, credential expiry or denial, and

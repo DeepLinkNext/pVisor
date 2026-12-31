@@ -52,4 +52,4 @@ With the cache populated, no task fetched image content again. Docker now starte
 
 ### Sources and reproduction {#preparation}
 
-[Full experiment summary](../assets/benchmarks/image-pack.provenance.json) · [Experiment protocol](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/storage/image-pack.md) · [Startup with a local image](startup.md) · [Historical V2 results](../lab-notes/lazy-image-v2-results.md)
+[Full experiment summary](../assets/benchmarks/image-pack.provenance.json) · [Experiment protocol](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/storage/image-pack.md) · [Startup with a local image](startup.md)

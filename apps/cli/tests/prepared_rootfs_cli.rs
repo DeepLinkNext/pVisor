@@ -202,7 +202,7 @@ fn isolated_host_case(name: &str) -> bool {
     false
 }
 
-fn prepare(root: &Path) -> pvisor::PreparedRootfs {
+fn prepare(root: &Path) -> pvisor::PreparedBase {
     fs::create_dir(root.join("source")).unwrap();
     fs::write(root.join("source/file"), b"owned").unwrap();
     let store = root.join("store");
@@ -210,7 +210,7 @@ fn prepare(root: &Path) -> pvisor::PreparedRootfs {
         .unwrap()
         .prepare_rootfs(&root.join("source"))
         .unwrap();
-    pvisor::PreparedRootfs {
+    pvisor::PreparedBase {
         store: store.canonicalize().unwrap(),
         base: base.reference().clone(),
     }
@@ -262,7 +262,7 @@ fn prepared_workspace_persists_and_retired_prepare_does_not_create_a_store() {
         .unwrap();
     assert!(!output.status.success());
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown command: pvisor cache"));
     assert!(!nested.exists());
 }
 
@@ -381,7 +381,7 @@ fn workspace_owner_rejects_wrong_purpose_and_json_spec_in_private_namespace() {
             .unwrap();
         assert!(!output.status.success());
         assert_eq!(output.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unknown command: pvisor cache"));
         assert!(!destination.exists());
     }
     assert_eq!(
@@ -420,7 +420,7 @@ fn prepared_rootfs_persists_and_retired_prepare_does_not_create_a_store() {
         .unwrap();
     assert!(!output.status.success());
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown command: pvisor cache"));
     assert!(
         !nested.exists(),
         "the removed command must not initialize the destination"
@@ -477,11 +477,14 @@ fn prepared_selector_rejects_host_container_and_json_spec_in_private_namespace()
     let selected = prepare(temp.path());
     let id = selected.base.id;
     let store = selected.store.to_str().unwrap();
+    fs::write(
+        temp.path().join("container.toml"),
+        "[run]\nexecutor = 'container'",
+    )
+    .unwrap();
     for (args, expected) in [
         (
             vec![
-                "--executor",
-                "host",
                 "--rootfs-base-store",
                 store,
                 "--rootfs-base",
@@ -493,8 +496,8 @@ fn prepared_selector_rejects_host_container_and_json_spec_in_private_namespace()
         ),
         (
             vec![
-                "--executor",
-                "container",
+                "--config",
+                "container.toml",
                 "--rootfs-base-store",
                 store,
                 "--rootfs-base",
@@ -502,7 +505,7 @@ fn prepared_selector_rejects_host_container_and_json_spec_in_private_namespace()
                 "--",
                 "true",
             ],
-            "prepared rootfs cannot be combined with container execution",
+            "unknown variant `container`",
         ),
     ] {
         let output = run(temp.path(), &args);
@@ -617,7 +620,7 @@ fn normal_owner_authenticates_catalog_before_vm_start_and_rejects_exposure() {
         assert!(!output.status.success());
         assert_eq!(output.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
+        assert!(stderr.contains("unknown command: pvisor cache"), "{stderr}");
         assert!(
             !destination.exists(),
             "the removed command must not initialize the destination"

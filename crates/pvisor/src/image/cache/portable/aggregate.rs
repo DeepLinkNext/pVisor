@@ -461,9 +461,7 @@ impl PortableCache {
 }
 
 fn slot_range(data: &Data, slot: u32) -> anyhow::Result<std::ops::Range<usize>> {
-    let Data::Slots { offsets, .. } = data else {
-        bail!("invalid Image Pack slot frame")
-    };
+    let Data::Slots { offsets, .. } = data;
     let slot = slot as usize;
     ensure!(
         slot < offsets.len().saturating_sub(1),
@@ -473,9 +471,7 @@ fn slot_range(data: &Data, slot: u32) -> anyhow::Result<std::ops::Range<usize>> 
 }
 
 fn slot_bytes(data: &Data, slot: u32) -> anyhow::Result<&[u8]> {
-    let Data::Slots { bytes, .. } = data else {
-        bail!("invalid Image Pack slot frame")
-    };
+    let Data::Slots { bytes, .. } = data;
     Ok(&bytes[slot_range(data, slot)?])
 }
 
@@ -566,9 +562,7 @@ impl Reachable {
             frames::validate(frame, payload.len() as u64, frames::MAX_FRAME_RAW)?;
             let end = offset + u64::from(frame.encoded);
             let data: Data = frames::unpack(frame, &payload[offset as usize..end as usize])?;
-            let Data::Slots { offsets, bytes } = &data else {
-                bail!("invalid Image Pack slot frame")
-            };
+            let Data::Slots { offsets, bytes } = &data;
             validate_slots(frame.count, offsets, bytes)?;
             ensure!(
                 reference.slots.len() as u64 == frame.count,

@@ -2,7 +2,7 @@
 
 Run Bundle 是一次任务的交接记录：执行了什么、如何结束、留下哪些改动，以及哪些控制实际生效。评审、CI 和批量任务都可以读取同一份记录。
 
-先用 `pvisor status --review STAGE` 看摘要；自动化使用 `--json`，按 `schema_version` 选择读取逻辑。完整文件位于任务输出提示的 `run-bundle.json`。
+先用 `pvisor review --details STAGE` 看摘要；自动化使用 `--json`，按 `schema_version` 选择读取逻辑。完整文件位于任务输出提示的 `run-bundle.json`。
 
 ## schema 6 的顶层记录
 
@@ -27,7 +27,7 @@ Run Bundle 是一次任务的交接记录：执行了什么、如何结束、留
 ## 读取与分享
 
 ```bash
-pvisor status --review --json ../stage-001 > ../bundle-001.json
+pvisor review --json ../stage-001 > ../bundle-001.json
 jq '{schema_version, run: {id: .run.run_id, state: .run.state}, safety, resources}' ../bundle-001.json
 ```
 

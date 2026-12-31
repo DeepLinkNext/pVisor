@@ -12,7 +12,7 @@
 
 要限制可见的宿主目录，优先选择镜像。`@root` 默认断网，但仍可读取实时宿主文件系统，包括可读凭据。需要交互式 Shell 时用 `pvisor run -it @root /bin/sh`。要在虚拟机外使用本机工具并禁止出站连接，用 `pvisor run --network none @host COMMAND`。
 
-高级原生任务 `spawn` 默认在宿主上直写。用 `spawn --vm` [自定义 VM 配置](vm.md)，或用 `spawn --executor container` 通过 `runc` 或 `crun` 在宿主内核上运行[原生 OCI 容器](container.md)。原生 OCI 不支持 `--safe`。在支持的平台上，`--safe` 无法安装所需文件和网络控制时拒绝启动。
+原生任务默认在宿主上直写。用 `run --config vm.toml` [自定义 VM 配置](vm.md)。在支持的平台上，`--safe` 无法安装所需文件和网络控制时拒绝启动。旧配置请参阅[迁移原生 OCI 任务](container.md)。
 
 <a id="_3"></a>
 
@@ -20,4 +20,4 @@
 
 挂载、路径访问与暂存参数见 [CLI 文件系统参数](../../reference/cli.md#文件系统参数)；需要限定具体文件时，按[文件策略](../policies/files.md)配置。
 
-运行后查看 `pvisor status --review`，核对 Run Bundle 中实际安装的控制与警告。各执行器的隔离范围和平台限制见[执行器边界](../../security/executor-boundaries.md)。
+运行后查看 `pvisor review --details`，核对 Run Bundle 中实际安装的控制与警告。各执行器的隔离范围和平台限制见[执行器边界](../../security/executor-boundaries.md)。

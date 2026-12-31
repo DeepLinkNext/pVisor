@@ -39,9 +39,11 @@ for platform prerequisites. Launch your Agent host with `pvisor` on its PATH.
 Desktop apps may not inherit your terminal PATH; set `PVISOR_PLUGIN_BINARY` in
 the host environment to the absolute installed CLI path if needed. The plugin
 never downloads a runtime or installs packages. This checkout requires a Unix
-CLI with schema 1 `--session-contract` and `status --lifecycle`. An unsupported
+CLI with schema 1 `pvisor --capabilities` and `status --lifecycle`. An unsupported
 option, malformed response or missing required flag stops the operation.
-The plugin does not parse CLI help or retry with older commands.
+The plugin checks `run`, not the legacy `task` list, for launches. Lifecycle
+queries need no launch or apply flags. Selection still requires `apply_diff_json`
+and approval support. The plugin does not parse CLI help or retry with older commands.
 Task output reports the native Session and Execution IDs;
 the plugin directory remains a project-local lookup key, not lifecycle authority.
 
@@ -55,7 +57,7 @@ pi install npm:pvisor-agent-plugins@0.1.12
 
 Start a new Pi session in the target project. Ask it to call `pvisor_doctor`,
 then `pvisor_spawn`. The extension adds tools without overriding Pi's native tools.
-For whole-Agent staging, launch Pi itself through `pvisor spawn --safe` instead;
+For whole-Agent staging, launch Pi itself through `pvisor run --config host.toml --safe` instead;
 do not nest task plugins inside that outer Session.
 
 ### DSH Web and Desktop
@@ -132,10 +134,11 @@ The view caps file rows at 200 and rendered diff lines at 2000 with notices.
 Discarded file candidates cannot
 be recovered from the now-empty stage. Diff and inventory are separate reads.
 
-With a runtime advertising `exec --session` in the Session contract, a
+When `pvisor --capabilities` reports `exec_stage_path: true` and `exec`
+includes `--interactive` and `--tty`, a
 running Linux Host task with live exec support exposes an **打开终端** action.
 It opens DSH's own terminal and replaces its bootstrap Bash with
-`pvisor exec --session -it STAGE /bin/sh`. The command starts inside the
+`pvisor exec -it STAGE /bin/sh`. The command starts inside the
 existing sandbox, with its original cwd, environment and isolation policy.
 Closing this terminal ends only its exec processes; ending the main task
 ends all attached shells. Paused/stopped tasks are refused, never resumed or
@@ -259,8 +262,8 @@ Do not remove safety flags to make a failed task work.
 ### Choose the execution environment
 
 The plugin reads the `vm` field of `pvisor doctor --json`.
-On Linux, explicitly selecting `host` skips VM preflight but still requires the
-native Session contract.
+On Linux, explicitly selecting `host` skips VM preflight but still requires
+the CLI capability check.
 On macOS neither explicit Host staging nor Host fallback is available.
 
 ```sh
@@ -336,7 +339,7 @@ top-level `stdout`/`stderr` contain captured task output, bounded to 256 KiB per
 stream; `cli` contains the bounded launcher diagnostics. `exit_code` is the CLI
 exit, `task_exit_code`/`task_state` come from native validated review, and
 `truncated` preserves native and adapter output truncation. The adapter reads
-`status --review --json` with an 8 MiB collection budget, not private completion
+`review --json` with an 8 MiB collection budget, not private completion
 records. Missing/invalid/oversized completion returns `output_status: unavailable`
 and `output_error`, never fabricated success. Interrupted owners are not inspected
 automatically; query the same selector later with `pvisor_output`.
@@ -347,7 +350,7 @@ the adapters never use `last`.
 | Tool | Effect |
 | --- | --- |
 | `pvisor_doctor` | Check CLI and environment; optional `probe: true` starts one real safe task and retains its selector. Startup success is not isolation certification |
-| `pvisor_spawn` | Start one staged task via `pvisor run --session` or an image VM via `pvisor run --workspace-stage` and retain its Session |
+| `pvisor_spawn` | Start one staged task via `pvisor run --config FILE` or an image VM via `pvisor run --workspace-stage` and retain its Session |
 | `pvisor_fork` | Start a new command from retained Host file state; explicit source/argv, inherited native policy and timeout, independent child selector and lineage |
 | `pvisor_export` | Call native export for explicit paths to a new child directory under the operator artifact root; no acceptance, source consumption or extra approval |
 | `pvisor_output` | Recover bounded captured output from a terminal task, without rerunning it |
@@ -465,7 +468,9 @@ Use `pvisor_tasks` to recover selectors instead of copying them from chat.
 Select explicit candidates for DSH's `pvisor_drop_batch` or Pi's
 `/pvisor drop-batch {"selectors":["/absolute/stage-a","/absolute/stage-b"]}`.
 Drop does not ask for additional confirmation. All explicitly listed selectors
-(1–50) are validated before any mutation, then native drop rechecks each Session. Partial
+(1–50) are validated before any mutation. For each explicit discard the adapter
+checks a complete `review --json` inventory and passes its ID to `drop --reviewed`.
+It never retries with a fresh ID after a mismatch. Partial
 failure and cancellation are reported per task; there is no rollback. A terminal,
 fully applied Session with no candidates or pending apply returns a successful
 `already_applied` no-op, not `dropped`; batch cleanup does not count it as failure.
@@ -512,7 +517,9 @@ and bounded text diff stay in the preview result.
 Conflicts appear as readable blockers, not a JSON dump; blocked/invalid previews
 never ask for approval. Native JSON stays in `stdout`, with `summary`, `diff`,
 `preview_state` and `approval_ready` available separately.
-Apply preview and acceptance require `--json-diff` and `--approved`. A single
+Apply preview and acceptance require `--approved` and a combined diff preview.
+The adapter requires `apply_diff_json: true` before preview or acceptance.
+It uses `--dry-run --diff --json` for preview. A single
 dry run returns the plan and bounded selected diff under the same locks.
 For a nonempty selection, the adapter requires a selection-bound `approval_id`
 and submits it once with the original paths after confirmation. An inventory
@@ -544,7 +551,7 @@ pvisor status "$stage" --json
 pvisor review "$stage" --diff
 pvisor apply "$stage" --path accepted.txt --dry-run --diff
 pvisor apply "$stage" --path accepted.txt
-pvisor drop "$stage"
+pvisor drop -i "$stage"
 ```
 
 The native CLI is an operator interface, not an extra approval mechanism for

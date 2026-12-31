@@ -2,7 +2,7 @@
 
 <span id="security-overview"></span>
 
-`pvisor run IMAGE` 的容器进程使用独立客户机内核。`run @host` 和原生 `spawn --executor container` 则共用宿主内核。选择运行方式前先核对[执行器边界](executor-boundaries.md)。
+`pvisor run IMAGE` 的容器进程使用独立客户机内核。`run @host` 则共用宿主内核。选择运行方式前先核对[执行器边界](executor-boundaries.md)。
 
 VM 隔离不会把可写挂载变成只读，也不会隐藏已挂载的密钥。分别限制挂载、凭据和网络访问。暂存可以丢弃未接收的文件改动，不能撤回已发出的请求。运行后用记录核对实际生效的控制。
 
@@ -27,7 +27,7 @@ pVisor 不提供密码学远程证明，也不是敌对多租户隔离。
 
 ## 对一次任务做安全评审
 
-列出任务可接触的文件、凭据、网络和外部服务，按[威胁模型](threat-model.md)确定可信侧，并用[加固建议](hardening.md)配置所需控制。原生任务执行后通过 `pvisor status --review` 核对实际控制、警告与文件改动；结合[已知限制](known-limitations.md)决定是否接受结果。缺失的观察保留为未知，协作式控制不能视为强制隔离。
+列出任务可接触的文件、凭据、网络和外部服务，按[威胁模型](threat-model.md)确定可信侧，并用[加固建议](hardening.md)配置所需控制。原生任务执行后通过 `pvisor review --details` 核对实际控制、警告与文件改动；结合[已知限制](known-limitations.md)决定是否接受结果。缺失的观察保留为未知，协作式控制不能视为强制隔离。
 
 ## 发现边界问题时
 

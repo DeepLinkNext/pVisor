@@ -41,23 +41,20 @@ def execute(task, candidate_patch):
         return subprocess.check_output([pvisor, *args], cwd=workspace, text=True)
 
     # ROOTFS is an optional offline override; normally pVisor prepares the OCI image.
+    config = root / "run.toml"
+    config.write_text(
+        '[run]\nexecutor = "vm"\ntimeout_ms = 300000\nstdio = "capture"\n'
+        '[vm]\ncpus = 1\n[overlaynet]\nmode = "off"\n'
+    )
     command = [
         pvisor,
-        "spawn",
-        "--executor",
-        "vm",
+        "run",
+        "--config",
+        str(config),
         "--rootfs",
         os.environ.get("ROOTFS", f"image={task['image']}"),
-        "--overlaynet",
-        "off",
-        "--cpu",
-        "1",
         "--memory",
         "1GiB",
-        "--timeout",
-        "300s",
-        "--stdio",
-        "capture",
         "--stage",
         str(stage),
         "--mount",
@@ -75,7 +72,7 @@ def execute(task, candidate_patch):
         raise ExecutionError(f"Cannot launch pVisor; files retained at {root}") from error
     # Retain the record even when the guest exits unsuccessfully.
     try:
-        bundle = json.loads(cli("status", "--review", "--json", str(stage)))
+        bundle = json.loads(cli("review", "--json", str(stage)))
     except (subprocess.CalledProcessError, json.JSONDecodeError) as error:
         raise ExecutionError(
             f"VM setup failed; see CLI output above. Files retained at {root}"
@@ -88,7 +85,7 @@ def execute(task, candidate_patch):
     ):
         raise ExecutionError(f"VM or task preparation failed; records retained at {root}")
     try:
-        result = json.loads(cli("inspect", str(stage), "--", "cat", "result.json"))
+        result = json.loads(cli("inspect", "--files", str(stage), "--", "cat", "result.json"))
         if len(result["steps"]) != len(task["steps"]) or not result["steps"]:
             raise ValueError("Missing tool feedback")
     except (subprocess.CalledProcessError, ValueError, KeyError, TypeError) as error:
@@ -105,7 +102,10 @@ def execute(task, candidate_patch):
     passed = all(s["exit_code"] == 0 and not s["timed_out"] for s in sample["steps"])
     if passed:
         try:
-            cli("drop", str(stage))
+            review_id = bundle.get("review_context", {}).get("review_id")
+            if not review_id:
+                raise ExecutionError(f"No review ID for cleanup; files retained at {root}")
+            cli("drop", str(stage), "--reviewed", review_id)
         except subprocess.CalledProcessError as error:
             raise ExecutionError(f"Cleanup failed; feedback already saved at {root}") from error
     return sample

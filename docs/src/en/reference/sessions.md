@@ -18,10 +18,12 @@ Each command looks up names again. After `rm`, a new container can reuse the nam
 
 ## Finding a native task {#selectors}
 
-For a [native task](cli.md#run-task), `run --session --name` and `spawn --name` set a label that need not be unique. Ordinary host tasks may not appear in `ps`. Use the task ID or stage directory instead. For example, with Codex configured and `--safe` staging available, choose a fresh directory outside the project:
+For a [native task](cli.md#run-task), `run --config FILE --name` and `spawn --name` set a label that need not be unique. Ordinary host tasks may not appear in `ps`. Use the task ID or stage directory instead. For example, with Codex configured and safe staging available, choose a fresh directory outside the project:
 
 ```bash
-pvisor run --session --safe --stage ../stage-001 -- codex
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" --stage ../stage-001 -- codex
 pvisor status ../stage-001
 pvisor review ../stage-001 --diff
 ```
@@ -33,8 +35,8 @@ Inside a stage directory, `last` selects the enclosing task. In a project, it se
 Each command resolves `last` again. If you review A and then start B in the same workspace, `apply last` may select B. To keep working with A, use its stage directory or full ID:
 
 ```bash
-pvisor status --review ../stage-001      # stage path
-pvisor status --review run-20260102-abc  # or the task ID
+pvisor review --details ../stage-001      # stage path
+pvisor review --details run-20260102-abc  # or the task ID
 ```
 
 `last` fails if no task matches. Some internal paths accepted for inspection are invalid for writeback. See the [`apply` reference](cli.md#apply) for accepted sources.

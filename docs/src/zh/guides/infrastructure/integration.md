@@ -7,12 +7,12 @@
 | 入口 | 适合的调用方 | 管理的身份与生命周期 | 接入前提 |
 | --- | --- | --- | --- |
 | `pvisor run IMAGE`、`@host`、`@root` | 容器用户与多服务工具负载 | 容器名和 ID，实验性 Compose 管理项目资源 | [镜像容器](../../reference/cli.md#container-commands)需要 VM 支持和兼容镜像。Linux `@host` 使用本机工具，不启动 VM。 |
-| `pvisor run --session` / `pvisor spawn` | 开发者、脚本、CI、通过子进程集成的 evaluator | 用任务 ID 和暂存目录管理运行、审查和检查点 | 按所选 host、OCI 或 VM 执行器准备环境；用机器可读输出关联任务 |
+| `pvisor run --config FILE` | 开发者、脚本、CI、通过子进程集成的 evaluator | 用任务 ID 和暂存目录管理运行、审查和检查点 | 按所选 host 或 VM 执行器准备环境；用机器可读输出关联任务 |
 | Rust `pvisor` Runtime | 需要直接控制执行与清理的 Rust 应用 | `PVisor`、`ExecutionHandle` 与 Session service；应用持有运行时并完成等待与清理 | 固定 crate 版本，配置 executor/drivers，并遵守生命周期与持久化合同 |
 | `pvisor daemon start --sandbox-server` | 使用 HTTP 生命周期 API 的平台服务 | daemon sandbox ID；本机准入、TTL、supervisor 与持久状态 | Linux x86_64、KVM、委派 cgroup v2、可信 prepared image 与受支持的 guest 执行引擎 |
 | `containerd-shim-pvisor-v2` | containerd / CRI 调用链 | containerd task / exec 身份及相应任务生命周期 | Linux 与 containerd 配置；VM 路径另需 `vm` 构建特性及 KVM |
 
-下表的 CLI 列指通过 `pvisor run --session` 或 `pvisor spawn` 创建的原生任务。容器操作见 [CLI 参考](../../reference/cli.md)。daemon 沙箱 ID 和 containerd task ID 不能替代本地容器或任务 ID。
+下表的 CLI 列指通过 `pvisor run --config FILE` 或 `pvisor spawn` 创建的原生任务。容器操作见 [CLI 参考](../../reference/cli.md)。daemon 沙箱 ID 和 containerd task ID 不能替代本地容器或任务 ID。
 
 ## 当前能力矩阵 {#capabilities}
 
@@ -39,7 +39,7 @@ Rust 应用直接管理 executor、drivers、等待和清理。取消请求、�
 
 ## containerd 集成 {#containerd}
 
-shim 将 containerd task/exec 操作接到 host 或显式选择的 VM 路径。它与原生 CLI 的 OCI executor 是不同入口：后者通过 `pvisor spawn --executor container` 调用 `runc`/`crun` 并保持原生任务流程。
+shim 将 containerd task/exec 操作接到 host 或显式选择的 VM 路径。它独立于已退役的原生 OCI 任务执行器。
 
 VM shim 的 CPU/RAM 注解配置 VM 形状；部分宿主 OCI 约束被接受为 no-op，不能据此推断对应限制已在 guest 中强制生效。注册、guest exec、挂载和支持范围见 [shim README](https://github.com/DeepLinkNext/pVisor/blob/main/apps/shim/README.md)。从注册成功到实际部署，还需验证工作负载要求的控制和数据路径。
 

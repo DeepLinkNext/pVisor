@@ -41,7 +41,7 @@ pub(crate) struct ForkArgs {
     /// Durable idempotency key for an execution branch.
     #[arg(long)]
     request_id: Option<String>,
-    #[arg(long, short = 'o', default_value = super::DEFAULT_STORAGE)]
+    #[arg(long = "store", short = 'o', value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true)]
     output_dir: PathBuf,
     /// Agent command; defaults to the source task's command.
     #[arg(last = true, allow_hyphen_values = true)]

@@ -5,19 +5,15 @@
 
 #[cfg(feature = "gateway")]
 use crate::GatewayDriverConfig;
-#[cfg(feature = "gateway")]
-use crate::TrajectoryEventSink;
 use crate::config::{NetworkDriverConfig, PVisorConfig};
 use crate::executor::Executor;
 use crate::executor::process::ProcessExecutor;
-use crate::runtime::{
-    ImplantPlan, OverlayHint, RuntimeCapabilities, RuntimeSupervisor, RuntimeSupervisorBuilder,
-};
+use crate::runtime::{ImplantPlan, OverlayHint, RuntimeSupervisor};
 
 use pvisor_core::ControlController;
 use pvisor_core::{
     CapabilityDimension, CapabilityEnforcementPlan, EnforcementPlanLevel, ExecutionId,
-    ExecutionResult, ExecutorPlan, Invocation, IsolationKind, NetworkCapability, PolicyMode,
+    ExecutionResult, ExecutorPlan, IsolationKind, NetworkCapability, PolicyMode,
     RUNTIME_SCHEMA_VERSION, SessionSpec,
 };
 use std::sync::Arc;
@@ -82,33 +78,24 @@ impl ExecutionHandle {
 }
 
 /// Builder for a configured [`PVisor`].
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct PVisorBuilder {
-    runtime: RuntimeSupervisorBuilder,
+    runtime: RuntimeSupervisor,
     #[cfg(test)]
     gate: Option<Arc<dyn super::execution::TestGate>>,
     executor: Option<Arc<dyn Executor>>,
-    control_socket: Option<std::path::PathBuf>,
-    instance_control: bool,
+    control: InstanceControl,
     workspace_base: Option<Arc<super::owned_workspace::OwnedWorkspace>>,
     output_observer: Option<ExecutorOutputObserver>,
 }
 
 pub(crate) type ExecutorOutputObserver = Arc<dyn Fn(&crate::ExecutorOutput) + Send + Sync>;
 
-impl Default for PVisorBuilder {
-    fn default() -> Self {
-        Self {
-            runtime: RuntimeSupervisorBuilder::default(),
-            #[cfg(test)]
-            gate: None,
-            executor: None,
-            control_socket: None,
-            instance_control: true,
-            workspace_base: None,
-            output_observer: None,
-        }
-    }
+// Keep both requests until admission so setter order cannot hide a conflict.
+#[derive(Clone, Default)]
+struct InstanceControl {
+    disabled: bool,
+    socket: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for PVisorBuilder {
@@ -116,7 +103,7 @@ impl std::fmt::Debug for PVisorBuilder {
         f.debug_struct("PVisorBuilder")
             .field("runtime", &self.runtime)
             .field("executor", &self.executor.as_ref().map(|_| "<Executor>"))
-            .field("instance_control", &self.instance_control)
+            .field("instance_control", &!self.control.disabled)
             .field("owned_workspace", &self.workspace_base.is_some())
             .field("output_observer", &self.output_observer.is_some())
             .finish()
@@ -129,43 +116,30 @@ impl PVisorBuilder {
     }
 
     /// Apply the top-level pVisor configuration.
-    pub fn config(mut self, config: PVisorConfig) -> Self {
+    pub fn config(self, config: PVisorConfig) -> Self {
+        let builder = self.overlay(config.overlay).network(config.network);
         #[cfg(feature = "gateway")]
         if let Some(gateway) = config.gateway {
-            self.runtime = self.runtime.gateway(gateway);
+            return builder.gateway(gateway);
         }
-        self.runtime = self.runtime.overlay(config.overlay);
-        self.runtime = self.runtime.network(config.network);
-        self
+        builder
     }
 
     /// Enable pVisor's built-in Agent protocol Gateway driver.
     #[cfg(feature = "gateway")]
     pub fn gateway(mut self, gateway: GatewayDriverConfig) -> Self {
-        self.runtime = self.runtime.gateway(gateway);
+        self.runtime.gateway = Some(gateway);
         self
     }
 
     /// Configure the Execution network policy and interception-driver selection.
     pub fn network(mut self, network: NetworkDriverConfig) -> Self {
-        self.runtime = self.runtime.network(network);
+        self.runtime.network = Some(network);
         self
     }
 
-    /// Inject the structured trajectory output port used by the Gateway driver.
-    #[cfg(feature = "gateway")]
-    pub fn trajectory_sink(mut self, sink: Arc<dyn TrajectoryEventSink>) -> Self {
-        self.runtime = self.runtime.trajectory_sink(sink);
-        self
-    }
-
-    pub fn overlay(mut self, mut overlay: OverlayHint) -> Self {
-        if let Some(owner) = &self.workspace_base
-            && overlay.lower_dirs.is_empty()
-        {
-            overlay.lower_dirs.push(owner.target.clone());
-        }
-        self.runtime = self.runtime.overlay(overlay);
+    pub fn overlay(mut self, overlay: OverlayHint) -> Self {
+        self.runtime.overlay = overlay;
         self
     }
 
@@ -195,7 +169,6 @@ impl PVisorBuilder {
         let owner = Arc::new(super::owned_workspace::OwnedWorkspace::new(
             base, target, executor,
         )?);
-        self.runtime = self.runtime.workspace_target(&owner.target);
         self.executor = Some(owner.executor());
         self.workspace_base = Some(owner);
         Ok(self)
@@ -218,12 +191,12 @@ impl PVisorBuilder {
 
     /// Set durable Session storage independently of the optional Gateway.
     pub fn storage(mut self, storage: impl Into<std::path::PathBuf>) -> Self {
-        self.runtime = self.runtime.storage(storage.into());
+        self.runtime.storage = Some(storage.into());
         self
     }
 
     pub fn control_controller(mut self, controller: Arc<dyn ControlController>) -> Self {
-        self.runtime = self.runtime.control_controller(controller);
+        self.runtime.controller = Some(controller);
         self
     }
 
@@ -236,7 +209,7 @@ impl PVisorBuilder {
     /// Override the VM host control endpoint. Its existing parent must be a
     /// private, same-effective-user, non-symlink directory with mode 0700.
     pub fn control_socket(mut self, path: impl Into<std::path::PathBuf>) -> Self {
-        self.control_socket = Some(path.into());
+        self.control.socket = Some(path.into());
         self
     }
 
@@ -244,7 +217,7 @@ impl PVisorBuilder {
     /// their own endpoint can disable it without changing native control authority.
     /// A custom control_socket combined with false is rejected at run admission.
     pub fn instance_control(mut self, enabled: bool) -> Self {
-        self.instance_control = enabled;
+        self.control.disabled = !enabled;
         self
     }
 
@@ -256,16 +229,20 @@ impl PVisorBuilder {
         self
     }
 
-    pub fn build(self) -> PVisor {
+    pub fn build(mut self) -> PVisor {
+        if let Some(owner) = &self.workspace_base
+            && self.runtime.overlay.lower_dirs.is_empty()
+        {
+            self.runtime.overlay.lower_dirs.push(owner.target.clone());
+        }
         PVisor {
             executor: self
                 .executor
                 .unwrap_or_else(|| Arc::new(ProcessExecutor::default())),
             #[cfg(test)]
             gate: self.gate,
-            runtime: self.runtime.build(),
-            control_socket: self.control_socket,
-            instance_control: self.instance_control,
+            runtime: self.runtime,
+            control: self.control,
             workspace_base: self.workspace_base,
             output_observer: self.output_observer,
         }
@@ -282,8 +259,7 @@ pub struct PVisor {
     #[cfg(test)]
     gate: Option<Arc<dyn super::execution::TestGate>>,
     runtime: RuntimeSupervisor,
-    control_socket: Option<std::path::PathBuf>,
-    instance_control: bool,
+    control: InstanceControl,
     workspace_base: Option<Arc<super::owned_workspace::OwnedWorkspace>>,
     output_observer: Option<ExecutorOutputObserver>,
 }
@@ -319,7 +295,7 @@ impl ExecutionPreparation {
             .get("pvisor.lineage")
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?;
-        let Invocation::Process(process) = &spec.invocation;
+        let process = &spec.invocation;
         let environment = crate::runtime::EnvironmentProjection {
             inherits_host: process.inherit_env,
             projected_keys: process.env.keys().cloned().collect(),
@@ -370,10 +346,6 @@ impl PVisor {
         PVisorBuilder::new()
     }
 
-    pub fn capabilities(&self) -> RuntimeCapabilities {
-        self.runtime.capabilities()
-    }
-
     /// Dry-run implant plan (env / network markers) without starting capture.
     pub fn plan_for(&self, spec: &SessionSpec) -> ImplantPlan {
         self.runtime.plan_for(spec)
@@ -403,22 +375,83 @@ impl PVisor {
         spec.metadata.remove("pvisor.stage");
         let executor = Arc::clone(&self.executor);
         let mut descriptor = executor.descriptor();
+        self.bind_workspace(&mut spec)?;
+        apply_execution_profile(&mut spec)?;
+        let proxy = self.runtime.proxy_network_is_configured();
+        let vm_executor = descriptor.kind == pvisor_core::ExecutorKind::VirtualMachine;
+        if spec.runtime.cpu_qos.is_some()
+            && !(cfg!(target_os = "linux") && vm_executor && executor.supports_cpu_qos())
+        {
+            return Err(PVisorError::InvalidSpec(
+                "CPU QoS requires a Linux VM executor".into(),
+            ));
+        }
+        let vm_network_executor = vm_executor && executor.supports_vm_network_attachment();
+        if self.runtime.vm_network_is_requested()
+            && descriptor.isolation == IsolationKind::VirtualMachine
+            && !vm_network_executor
+        {
+            return Err(PVisorError::InvalidSpec(format!(
+                "executor `{}` reports virtual-machine isolation but does not support pVisor VM network attachments",
+                descriptor.name
+            )));
+        }
+        let overlay = &self.runtime.overlay;
+        validate_policy_drivers(&spec, overlay, vm_executor || proxy)?;
+        let (network, capability) = self.runtime.effective_network(&spec);
+        spec.capabilities.network = capability;
+        let network_policy =
+            pvisor_core::NetworkPolicy::compile(&network).map_err(PVisorError::Prepare)?;
+        // Only runtime preparation can supply a bound listener.
+        spec.metadata
+            .remove(crate::executor::sandbox::SANDBOX_PROXY_KEY);
+        descriptor.capability_plan = effective_capability_plan(
+            &descriptor,
+            executor.capability_plan(&spec, proxy),
+            &spec,
+            proxy,
+            vm_network_executor && self.runtime.vm_network_is_enforcing(),
+        );
+        validate_enforcement(&spec, &descriptor, proxy)?;
+        let operation = crate::runtime::operation::compile(&spec, &descriptor, overlay)
+            .map_err(PVisorError::Prepare)?;
+        let mut preparation = ExecutionPreparation::new(
+            &spec,
+            descriptor,
+            operation,
+            vm_executor && executor.supports_guest_workspace_overlay(),
+            network,
+        )
+        .map_err(PVisorError::Prepare)?;
+        preparation.workspace_base = self.workspace_base.clone();
+        preparation.stage_size_bytes = overlay.stage_size_bytes;
+        preparation.output_observer = self.output_observer.clone();
+        Ok(AdmittedExecution {
+            preparation,
+            spec,
+            executor,
+            vm_network_executor,
+            network_policy,
+        })
+    }
+
+    fn bind_workspace(&self, spec: &mut SessionSpec) -> Result<(), PVisorError> {
         if let Some(owner) = &self.workspace_base {
             owner
-                .check_executor(&executor)
+                .check_executor(&self.executor)
                 .map_err(PVisorError::Prepare)?;
-            let storage = self.runtime.storage_path().ok_or_else(|| {
+            let storage = self.storage_path().ok_or_else(|| {
                 PVisorError::InvalidSpec(
                     "owned workspace requires explicit durable Session storage".into(),
                 )
             })?;
             owner
-                .validate_overlay(self.runtime.overlay_hint(), storage)
+                .validate_overlay(&self.runtime.overlay, storage)
                 .map_err(PVisorError::Prepare)?;
             owner
                 .check_paths(self.runtime.write_paths())
                 .map_err(PVisorError::Prepare)?;
-            if let Some(path) = &self.control_socket {
+            if let Some(path) = &self.control.socket {
                 owner
                     .check_paths([path.as_path()])
                     .map_err(PVisorError::Prepare)?;
@@ -443,162 +476,7 @@ impl PVisor {
                 ));
             }
         }
-        if spec.runtime.profile == pvisor_core::ExecutionProfile::Safe {
-            if spec
-                .metadata
-                .get("pvisor.filesystem.mode")
-                .and_then(serde_json::Value::as_str)
-                == Some("host")
-            {
-                return Err(PVisorError::InvalidSpec(
-                    "safe profile requires filesystem confinement".into(),
-                ));
-            }
-            spec.metadata.insert(
-                crate::executor::sandbox::REQUIRED_SANDBOX_KEY.into(),
-                true.into(),
-            );
-            spec.metadata.insert(
-                crate::executor::sandbox::LANDLOCK_SANDBOX_KEY.into(),
-                true.into(),
-            );
-        }
-        let vm_executor = descriptor.kind == pvisor_core::ExecutorKind::VirtualMachine;
-        if spec.runtime.cpu_qos.is_some()
-            && !(cfg!(target_os = "linux") && vm_executor && executor.supports_cpu_qos())
-        {
-            return Err(PVisorError::InvalidSpec(
-                "CPU QoS requires a Linux VM executor".into(),
-            ));
-        }
-        let vm_network_executor = vm_executor && executor.supports_vm_network_attachment();
-        if self.runtime.vm_network_is_requested()
-            && descriptor.isolation == pvisor_core::IsolationKind::VirtualMachine
-            && !vm_network_executor
-        {
-            return Err(PVisorError::InvalidSpec(format!(
-                "executor `{}` reports virtual-machine isolation but does not support pVisor VM network attachments",
-                descriptor.name
-            )));
-        }
-        let has_file_policy = spec
-            .policies
-            .scopes()
-            .iter()
-            .any(|(_, layer)| layer.filesystem.is_some());
-        let overlay = self.runtime.overlay_hint();
-        if overlay.stage_size_bytes.is_some()
-            && (overlay.stage_dir.is_none() || overlay.auto_apply || overlay.auto_discard)
-        {
-            return Err(PVisorError::InvalidSpec(
-                "overlayfs.max_size requires a retained stage with manual apply/drop".into(),
-            ));
-        }
-        if has_file_policy
-            && overlay.lower_dirs.is_empty()
-            && overlay.stage_dir.is_none()
-            && overlay.upper_dir.is_none()
-            && overlay.merged_dir.is_none()
-        {
-            return Err(PVisorError::InvalidSpec(
-                "ExecutionContext file policy requires a configured OverlayFS view".into(),
-            ));
-        }
-        if spec
-            .policies
-            .scopes()
-            .iter()
-            .any(|(_, layer)| layer.network.is_some())
-            && !vm_executor
-            && !self.runtime.proxy_network_is_configured()
-        {
-            return Err(PVisorError::InvalidSpec(
-                "ExecutionContext network policy requires a configured network driver".into(),
-            ));
-        }
-        let (network, capability) = self.runtime.effective_network(&spec);
-        spec.capabilities.network = capability;
-        let network_policy =
-            pvisor_core::NetworkPolicy::compile(&network).map_err(PVisorError::Prepare)?;
-        // Runtime preparation supplies this capability from the bound listener.
-        spec.metadata
-            .remove(crate::executor::sandbox::SANDBOX_PROXY_KEY);
-        let capability_plan = effective_capability_plan(
-            &descriptor,
-            executor.capability_plan(&spec, self.runtime.proxy_network_is_configured()),
-            &spec,
-            self.runtime.proxy_network_is_configured(),
-            vm_network_executor && self.runtime.vm_network_is_enforcing(),
-        );
-        if crate::executor::sandbox::sandbox_required(&spec) {
-            for dimension in [
-                CapabilityDimension::FilesystemRead,
-                CapabilityDimension::FilesystemWrite,
-                CapabilityDimension::Network,
-            ] {
-                let cooperative_linux_proxy = cfg!(target_os = "linux")
-                    && dimension == CapabilityDimension::Network
-                    && self.runtime.proxy_network_is_configured()
-                    && !matches!(spec.capabilities.network, NetworkCapability::Deny);
-                let cooperative_rootless_chroot = cfg!(target_os = "linux")
-                    && descriptor.isolation == IsolationKind::RootlessProcess
-                    && !crate::executor::sandbox::landlock_required(&spec)
-                    && matches!(
-                        dimension,
-                        CapabilityDimension::FilesystemRead | CapabilityDimension::FilesystemWrite
-                    );
-                if !capability_plan.is_planned(dimension)
-                    && !cooperative_linux_proxy
-                    && !cooperative_rootless_chroot
-                {
-                    return Err(PVisorError::UnsupportedPolicy {
-                        executor: descriptor.name,
-                        dimensions: format!("required sandbox: {dimension}"),
-                    });
-                }
-            }
-        }
-        if spec.runtime.policy_mode == PolicyMode::Enforce {
-            let missing = capability_plan
-                .missing_dimensions(&spec.capabilities, &spec.runtime.resource_limits);
-            if !missing.is_empty() {
-                return Err(PVisorError::UnsupportedPolicy {
-                    executor: descriptor.name,
-                    dimensions: missing
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                });
-            }
-        }
-        let operation = crate::runtime::operation::compile(
-            &spec,
-            &descriptor,
-            &capability_plan,
-            self.runtime.overlay_hint(),
-        )
-        .map_err(PVisorError::Prepare)?;
-        // Plans stay typed; caller metadata cannot supply trusted runtime decisions.
-        descriptor.capability_plan = capability_plan;
-        let mut preparation = ExecutionPreparation::new(
-            &spec,
-            descriptor,
-            operation,
-            vm_executor && executor.supports_guest_workspace_overlay(),
-            network,
-        )
-        .map_err(PVisorError::Prepare)?;
-        preparation.workspace_base = self.workspace_base.clone();
-        preparation.stage_size_bytes = overlay.stage_size_bytes;
-        preparation.output_observer = self.output_observer.clone();
-        Ok(AdmittedExecution {
-            preparation,
-            spec,
-            executor,
-            vm_network_executor,
-            network_policy,
-        })
+        Ok(())
     }
 
     /// Admit a task without binding control endpoints or starting a workload.
@@ -624,7 +502,7 @@ impl PVisor {
     }
 
     pub(crate) fn storage_path(&self) -> Option<&std::path::Path> {
-        self.runtime.storage_path()
+        self.runtime.storage.as_deref()
     }
 }
 impl crate::Session<crate::TaskLaunch<'_>> {
@@ -647,7 +525,7 @@ impl<C> crate::Session<crate::TaskLaunch<'_, C>> {
                 config,
             },
         ) = self.begin_execution()?;
-        if !visor.instance_control && visor.control_socket.is_some() {
+        if visor.control.disabled && visor.control.socket.is_some() {
             return Err(PVisorError::InvalidSpec(
                 "custom control socket conflicts with disabled instance control".into(),
             ));
@@ -660,8 +538,8 @@ impl<C> crate::Session<crate::TaskLaunch<'_, C>> {
         let execution_id = ExecutionId::new(format!("execution-{}", uuid::Uuid::new_v4()));
         // Bind and persist before starting any execution task.
         #[cfg(unix)]
-        let control_server = if visor.instance_control {
-            if visor.control_socket.is_some()
+        let control_server = if !visor.control.disabled {
+            if visor.control.socket.is_some()
                 && resolved.preparation.executor.kind != pvisor_core::ExecutorKind::VirtualMachine
             {
                 return Err(PVisorError::InvalidSpec(
@@ -670,7 +548,7 @@ impl<C> crate::Session<crate::TaskLaunch<'_, C>> {
             }
             Some(
                 super::instance_control::InstanceControlServer::bind(
-                    visor.control_socket.as_deref(),
+                    visor.control.socket.as_deref(),
                     &lifecycle.id,
                     execution_id.as_str(),
                 )
@@ -705,6 +583,104 @@ impl<C> crate::Session<crate::TaskLaunch<'_, C>> {
     }
 }
 
+fn host_filesystem(spec: &SessionSpec) -> bool {
+    spec.metadata
+        .get("pvisor.filesystem.mode")
+        .and_then(serde_json::Value::as_str)
+        == Some("host")
+}
+
+fn apply_execution_profile(spec: &mut SessionSpec) -> Result<(), PVisorError> {
+    use crate::executor::sandbox::{LANDLOCK_SANDBOX_KEY, REQUIRED_SANDBOX_KEY};
+    if spec.runtime.profile != pvisor_core::ExecutionProfile::Safe {
+        return Ok(());
+    }
+    if host_filesystem(spec) {
+        return Err(PVisorError::InvalidSpec(
+            "safe profile requires filesystem confinement".into(),
+        ));
+    }
+    for key in [REQUIRED_SANDBOX_KEY, LANDLOCK_SANDBOX_KEY] {
+        spec.metadata.insert(key.into(), true.into());
+    }
+    Ok(())
+}
+
+fn validate_policy_drivers(
+    spec: &SessionSpec,
+    overlay: &OverlayHint,
+    network_driver: bool,
+) -> Result<(), PVisorError> {
+    if overlay.stage_size_bytes.is_some()
+        && (overlay.stage_dir.is_none() || overlay.auto_apply || overlay.auto_discard)
+    {
+        return Err(PVisorError::InvalidSpec(
+            "overlayfs.max_size requires a retained stage with manual apply/drop".into(),
+        ));
+    }
+    let scopes = spec.policies.scopes();
+    if scopes.iter().any(|(_, layer)| layer.filesystem.is_some())
+        && overlay.lower_dirs.is_empty()
+        && overlay.stage_dir.is_none()
+        && overlay.upper_dir.is_none()
+        && overlay.merged_dir.is_none()
+    {
+        return Err(PVisorError::InvalidSpec(
+            "ExecutionContext file policy requires a configured OverlayFS view".into(),
+        ));
+    }
+    if !network_driver && scopes.iter().any(|(_, layer)| layer.network.is_some()) {
+        return Err(PVisorError::InvalidSpec(
+            "ExecutionContext network policy requires a configured network driver".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_enforcement(
+    spec: &SessionSpec,
+    descriptor: &ExecutorPlan,
+    proxy: bool,
+) -> Result<(), PVisorError> {
+    use crate::executor::sandbox::{landlock_required, sandbox_required};
+    let plan = &descriptor.capability_plan;
+    if sandbox_required(spec) {
+        let rootless_chroot = cfg!(target_os = "linux")
+            && descriptor.isolation == IsolationKind::RootlessProcess
+            && !landlock_required(spec);
+        let cooperative_proxy = cfg!(target_os = "linux")
+            && proxy
+            && !matches!(spec.capabilities.network, NetworkCapability::Deny);
+        for (dimension, cooperative) in [
+            (CapabilityDimension::FilesystemRead, rootless_chroot),
+            (CapabilityDimension::FilesystemWrite, rootless_chroot),
+            (CapabilityDimension::Network, cooperative_proxy),
+        ] {
+            if !cooperative && !plan.is_planned(dimension) {
+                return Err(PVisorError::UnsupportedPolicy {
+                    executor: descriptor.name.clone(),
+                    dimensions: format!("required sandbox: {dimension}"),
+                });
+            }
+        }
+    }
+    // Cooperative exceptions above do not satisfy explicit enforcement.
+    if spec.runtime.policy_mode == PolicyMode::Enforce {
+        let missing = plan.missing_dimensions(&spec.capabilities, &spec.runtime.resource_limits);
+        if !missing.is_empty() {
+            return Err(PVisorError::UnsupportedPolicy {
+                executor: descriptor.name.clone(),
+                dimensions: missing
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn effective_capability_plan(
     descriptor: &ExecutorPlan,
     mut plan: CapabilityEnforcementPlan,
@@ -715,11 +691,7 @@ fn effective_capability_plan(
     if matches!(
         descriptor.isolation,
         IsolationKind::RootlessProcess | IsolationKind::SandboxedProcess
-    ) && spec
-        .metadata
-        .get("pvisor.filesystem.mode")
-        .and_then(serde_json::Value::as_str)
-        == Some("host")
+    ) && host_filesystem(spec)
     {
         plan.dimensions.remove(&CapabilityDimension::FilesystemRead);
         plan.dimensions
@@ -791,7 +763,7 @@ pub(super) fn validate_spec(spec: &SessionSpec) -> Result<(), PVisorError> {
             "agent.name must not be empty".into(),
         ));
     }
-    let pvisor_core::Invocation::Process(process) = &spec.invocation;
+    let process = &spec.invocation;
     if process.program.trim().is_empty() {
         return Err(PVisorError::InvalidSpec(
             "process program must not be empty".into(),
@@ -833,8 +805,7 @@ mod tests {
     use crate::runtime::execution::TestPhases;
     use async_trait::async_trait;
     use pvisor_core::{
-        ExecutionFailureKind, ExecutionState, ExecutorKind, Invocation, NetworkCapability,
-        StdioMode,
+        ExecutionFailureKind, ExecutionState, ExecutorKind, NetworkCapability, StdioMode,
     };
 
     #[test]
@@ -862,7 +833,7 @@ mod tests {
             .prepare_rootfs(&root_source)
             .unwrap();
         let mut settings = crate::VmSettings {
-            prepared_rootfs: Some(crate::PreparedRootfs {
+            prepared_rootfs: Some(crate::PreparedBase {
                 store: root_store,
                 base: root_base.reference().clone(),
             }),
@@ -927,7 +898,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let record = session.record();
-        let Invocation::Process(process) = &resolved.spec.invocation;
+        let process = &resolved.spec.invocation;
         assert_eq!(
             process.env["PVISOR_NETWORK_POLICY"],
             runtime.plan_for(&resolved.spec).env["PVISOR_NETWORK_POLICY"]
@@ -1001,7 +972,7 @@ mod tests {
         .unwrap();
         store.collect_abandoned().unwrap();
         assert!(store.open_base(&reference).is_ok());
-        let teardown = session.teardown(Some(0), true, false);
+        let teardown = session.teardown(true, false);
         assert!(
             teardown.error_message().is_none(),
             "{:?}",
@@ -1137,7 +1108,7 @@ mod tests {
         }));
         spec.metadata
             .insert("pvisor.stage".into(), serde_json::json!("/stale"));
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.inherit_env = false;
         process.env.insert("ADDED".into(), "value".into());
         let resolved = PVisor::new().resolve_session(spec).unwrap();
@@ -1164,7 +1135,7 @@ mod tests {
     async fn cancellation_finishes_the_execution() {
         let runtime = PVisor::builder().build();
         let mut spec = SessionSpec::process("cancellation", "agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["-c".into(), "sleep 30".into()];
         let handle = runtime.start_session(spec).await.unwrap();
         assert!(handle.execution().pause().await.is_err());
@@ -1202,7 +1173,7 @@ mod tests {
         let mut spec = SessionSpec::process("prepared-markers", "agent", "/bin/true");
         let key = "PVISOR_NETWORK_POLICY";
         if let Some(value) = explicit {
-            let Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.env.insert(key.into(), value.into());
         }
         let preview = runtime.plan_for(&spec);
@@ -1218,7 +1189,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let Invocation::Process(process) = &resolved.spec.invocation;
+        let process = &resolved.spec.invocation;
         assert_eq!(preview.env[key], if proxy { "deny" } else { "ambient" });
         assert_eq!(process.env[key], explicit.unwrap_or(&preview.env[key]));
         assert_eq!(process.env.contains_key("HTTP_PROXY"), proxy);
@@ -1231,12 +1202,7 @@ mod tests {
             env.projected_keys.iter().any(|k| k == key),
             explicit.is_some()
         );
-        assert!(
-            session
-                .teardown(None, false, false)
-                .error_message()
-                .is_none()
-        );
+        assert!(session.teardown(false, false).error_message().is_none());
     }
 
     #[tokio::test]
@@ -1253,7 +1219,7 @@ mod tests {
             ))
             .build();
         let mut spec = SessionSpec::process("proxy-execution", "agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.inherit_env = false;
         process.args = vec![
             "-c".into(),
@@ -1394,7 +1360,7 @@ mod tests {
             .test_gate(Arc::new(CheckCompletion(storage.path().to_path_buf())))
             .build();
         let mut spec = SessionSpec::process("audit-gap", "agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
         let result = runtime
             .start_session(spec)
@@ -1448,7 +1414,7 @@ mod tests {
                     .build();
                 let mut spec =
                     SessionSpec::process("completion-publication-fault", "test", "/bin/sh");
-                let Invocation::Process(process) = &mut spec.invocation;
+                let process = &mut spec.invocation;
                 process.args = vec![
                     "-c".into(),
                     format!("printf x >> \"$1\"; exit {code}"),
@@ -1648,7 +1614,7 @@ mod tests {
         spec.runtime.policy_mode = PolicyMode::Enforce;
         spec.capabilities.network = NetworkCapability::Deny;
         spec.capabilities.allow_subprocess = true;
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["-c".into(), format!("touch {}", marker.display())];
         let handle = runtime.start_session(spec).await.unwrap();
         handle.execution().cancel();
@@ -1748,7 +1714,7 @@ mod tests {
     async fn process_run_completes_and_publishes_status() {
         let runtime = PVisor::new();
         let mut spec = SessionSpec::process("run-success", "test-agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["-c".into(), "printf pvisor".into()];
         process.stdout = StdioMode::Capture;
         process.stderr = StdioMode::Capture;
@@ -1773,7 +1739,7 @@ mod tests {
     async fn process_has_no_cooperative_control_channel() {
         let runtime = PVisor::new();
         let mut spec = SessionSpec::process("session-only", "test-agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec![
             "-c".into(),
             r#"test -z "$(env | grep ^PVISOR_AGENTCTL_)" "#.into(),
@@ -1795,7 +1761,7 @@ mod tests {
             .test_gate(sink.clone())
             .build();
         let mut spec = SessionSpec::process("run-bundle-failure", "test-agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec![
             "-c".into(),
             "mkdir -p \"$1\" && mkdir \"$1/run-bundle.json\"".into(),
@@ -1853,7 +1819,7 @@ mod tests {
         let storage = temporary.path().join("storage");
         let runtime = PVisor::builder().storage(&storage).build();
         let mut spec = SessionSpec::process("run-storage-only", "test-agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.inherit_env = false;
         process.args = vec![
             "-c".into(),
@@ -1892,7 +1858,7 @@ mod tests {
         let storage = temporary.path().join("storage");
         let runtime = PVisor::builder().storage(&storage).build();
         let mut spec = SessionSpec::process("run-secret-projection", "test-agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
         process.inherit_env = false;
         process
@@ -1955,7 +1921,7 @@ mod tests {
     async fn process_run_cancels_the_process_tree() {
         let runtime = PVisor::new();
         let mut spec = SessionSpec::process("run-cancel", "test-agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["-c".into(), "sleep 30 & wait".into()];
         process.stdout = StdioMode::Capture;
         process.stderr = StdioMode::Capture;
@@ -1975,7 +1941,7 @@ mod tests {
     async fn process_deadline_is_a_typed_failure() {
         let runtime = PVisor::new();
         let mut spec = SessionSpec::process("run-timeout", "test-agent", "/bin/sleep");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["30".into()];
         process.stdout = StdioMode::Null;
         process.stderr = StdioMode::Null;
@@ -2017,7 +1983,7 @@ mod tests {
         let marker = tempfile::tempdir().unwrap();
         let mut spec = SessionSpec::process("safe-embedded", "agent", "/bin/sh");
         spec.runtime.profile = pvisor_core::ExecutionProfile::Safe;
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec![
             "-c".into(),
             format!("touch {}/started", marker.path().display()),
@@ -2105,7 +2071,7 @@ upstream = "https://example.com"
             })
             .build();
         let mut spec = SessionSpec::process("run-overlay-only", "agent", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec![
             "-c".into(),
             "test \"$(cat base.txt)\" = base && printf changed > base.txt && printf new > new.txt"

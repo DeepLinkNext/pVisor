@@ -1,4 +1,4 @@
-//! Capture configuration records, independent of protocol conversion.
+//! Model routing records, independent of protocol conversion.
 use serde::{Deserialize, Serialize};
 
 /// The shared routing/policy grammar: exact name, leading/trailing `*`, or `*`.
@@ -13,33 +13,6 @@ pub fn model_matches(pattern: &str, model: &str) -> bool {
         return !suffix.is_empty() && model.ends_with(suffix);
     }
     pattern == model
-}
-
-/// Controls how much request/response content is written to trajectory records.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CaptureLevel {
-    /// Model, path, byte counts — no message text.
-    Summary,
-    /// User / assistant dialogue text (default).
-    #[default]
-    Dialogue,
-    /// Full parsed JSON bodies in `payload.body`.
-    Full,
-}
-
-impl CaptureLevel {
-    pub fn includes_user_text(self) -> bool {
-        !matches!(self, Self::Summary)
-    }
-
-    pub fn includes_assistant_text(self) -> bool {
-        !matches!(self, Self::Summary)
-    }
-
-    pub fn includes_full_body(self) -> bool {
-        matches!(self, Self::Full)
-    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

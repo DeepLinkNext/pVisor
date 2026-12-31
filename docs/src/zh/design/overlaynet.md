@@ -49,7 +49,7 @@ data plane 的 guest 路径。
 
 MVP 对通用 UDP、IPv6、ICMP、QUIC、入站连接、virtual/link-local/multicast/
 broadcast 目的地，以及耗尽的 flow/DNS 容量，均 fail closed。显式 Gateway
-capture 是内部 virtual-router 路由；所有普通出口共享同一策略和带宽注册表。
+使用内部 virtual-router 路由；所有普通出口共享同一策略和带宽注册表。
 host 与 container 透明拦截仍是后续工作。
 
 > 状态：原生 pvisor-vm driver 已在 Linux 和 Apple Silicon macOS 上实现。host-process
@@ -62,7 +62,7 @@ host 与 container 透明拦截仍是后续工作。
 
 `connect` 接收 IP 地址，域名策略却需要知道应用原先查询的名称。合成 DNS 因此保留 Execution 内的名称—地址映射；收到 SYN 时，OverlayNet 先还原逻辑目标，再经统一 egress 授权与宿主解析检查。配置了不透明 connector alias 时，最终真实地址仍受前述可见性限制。
 
-smoltcp 终止 guest TCP，宿主创建另一条 upstream TCP；两条连接的缓冲、握手和关闭分别管理。只有授权与 upstream 建立成功，guest 握手才继续。随后桥接字节并记录计数，TLS 内容仍由应用端点加解密。Gateway 明文 capture 需要单独的显式协议路由。
+smoltcp 终止 guest TCP，宿主创建另一条 upstream TCP；两条连接的缓冲、握手和关闭分别管理。只有授权与 upstream 建立成功，guest 握手才继续。随后桥接字节并记录计数，TLS 内容仍由应用端点加解密。Gateway 需要单独的显式协议路由。
 
 ## Loopback、RFC1918 与宿主可达性 {#local-network-boundaries}
 
@@ -124,14 +124,14 @@ transports = ["tcp_tunnel"]
 而不是暴露的配置值。`run.json` 记录实际挂上的 driver，因此 `pvisor status`
 报告真实 enforcement 级别。
 
-## Enforcement 与 capture 是分开的层
+## 强制控制与路由是分开的层
 
 透明拦截提供 **enforcement**（deny / allowlist）和流量记账。它刻意不解密：
 
 - Enforcement 不需要 MITM CA：中介 DNS 名和已授权目的地址对 VM MVP 已经足够；
   未来的 host netns driver 可以增加被动 SNI 解析。
-- LLM payload 的 **Capture** 仍走现有显式代理路径：Gateway 向已知 Agent CLI
-  注入代理配置并看到明文。在不可绕过 driver 下，不配合的流量不能离开
+- 模型路由走显式代理路径：Gateway 向已知 Agent CLI
+  注入代理配置并看到明文，但不保存对话。在不可绕过 driver 下，不配合的流量不能离开
   allowlist，但不会被解密。
 
 已知侵蚀：Encrypted ClientHello 最终会隐藏 SNI。当这很重要时，部署在 capture

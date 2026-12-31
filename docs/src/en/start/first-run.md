@@ -35,11 +35,10 @@ Start in a fresh empty directory in an interactive terminal. Run each block sepa
 mkdir agent-demo && cd agent-demo && pwd
 ```
 
-Use a shell as the agent. `--vm` runs it in a Linux VM and `--stage` keeps proposed changes outside the project. Keep `--vm` in the command. Plain `spawn` writes directly to the host by default.
+Use a shell as the agent. `--workspace-stage` runs it in an offline Linux image VM and keeps proposed changes outside the project.
 
 ```bash
-pvisor spawn --vm --rootfs image=alpine:3.20 \
-  --stage ../stage-vm --overlaynet off -- \
+pvisor run --workspace-stage ../stage-vm --network none alpine:3.20 \
   sh -ec 'echo useful > result.txt; echo temporary > scratch.txt'
 ```
 
@@ -215,7 +214,7 @@ pvisor run --name edit-demo --network none @host sh -c '
 '
 ```
 
-`@host` stages workspace edits automatically. Its only network mode, `--network none`, blocks external IP traffic and disables Gateway capture. If the name is taken, choose a fresh name and use it throughout.
+`@host` stages workspace edits automatically. Its only network mode, `--network none`, blocks external IP traffic and disables Gateway routing. If the name is taken, choose a fresh name and use it throughout.
 
 The command writes to files without printing their contents. Both files should remain staged. Check that neither appeared in the original directory:
 
@@ -331,7 +330,7 @@ Expect the same two lines again. `drop` discards pending changes and `rm` releas
 | Container name collides with a local path | Use `pvisor ps -a --no-trunc` to find the [full container ID](../reference/sessions.md) and use it instead of the name. |
 | `apply` refuses to run | Check that the container stopped, then inspect conflicts or incomplete records; see [review and apply](../guides/review-apply.md). |
 
-`@host` refuses to start if required controls cannot be installed. Do not substitute plain `spawn`: it writes directly to the original workspace on the host by default.
+`@host` refuses to start if required controls cannot be installed. A plain Host task in `run --config FILE` writes directly to the original workspace by default.
 
 ### Optional: split preview and approval {#automation}
 

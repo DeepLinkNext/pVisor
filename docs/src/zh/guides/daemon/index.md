@@ -2,7 +2,7 @@
 
 用 OpenSandbox 1.1.0 或 E2B Python SDK 2.59.0 驱动本机 Linux VM 沙箱。daemon 负责资源准入、持久归属、生命周期与过期清理；每个沙箱由独立 supervisor 持有，API 重启后可重新连接。
 
-需要工作区改动审查与合入时，使用原生任务的 `pvisor spawn`。daemon 提供已测试的核心 SDK 子集，不提供任务的 stage/apply 或 checkpoint/fork API。跨节点放置、工作流与业务重试由调用方管理。
+需要工作区改动审查与合入时，使用原生任务的 `pvisor run --config FILE`。daemon 提供已测试的核心 SDK 子集，不提供任务的 stage/apply 或 checkpoint/fork API。跨节点放置、工作流与业务重试由调用方管理。
 
 ## 前提条件 {#prerequisites}
 
@@ -208,7 +208,7 @@ JSON 快照包含 `pool` 占用、`gc` 运行/回收/配额状态，以及启用
 
 ## 原生任务、缓存与压力调度 {#native}
 
-daemon sandbox ID 不是任务 ID，不要传给 `pvisor checkpoint`、`fork`、`apply` 或 `drop`。daemon pause 是同一 live Execution 上已确认的 vCPU pause，不是封存 RAM/CPU/设备/文件系统快照。原生任务的文件审查、检查点与模型捕获继续走 `pvisor spawn` 路径：执行步骤见 [VM 指南](../executors/vm.md)，本机任务文件检查点见[检查点与分叉](../fork-checkpoint.md)，模型请求路由和捕获见 [Gateway 指南](../capture.md)。兼容的独立 rootfs、无网络 VM 任务可以使用 execution checkpoint；通过 `pvisor status --json` 检查 capability 与 blockers。
+daemon sandbox ID 不是任务 ID，不要传给 `pvisor checkpoint`、`fork`、`apply` 或 `drop`。daemon pause 是同一 live Execution 上已确认的 vCPU pause，不是封存 RAM/CPU/设备/文件系统快照。原生任务使用 `pvisor run --config FILE`，见 [VM 指南](../executors/vm.md)、[检查点与分叉](../fork-checkpoint.md)和 [Gateway 路由](../capture.md)。兼容的独立 rootfs、无网络 VM 任务可以使用 execution checkpoint；通过 `pvisor status --json` 检查 capability 与 blockers。
 
 镜像用 `pvisor push` 发布，缓存诊断使用 Rust 客户端。发布、后端、认证和访问见[共享镜像缓存参考](../../reference/shared-image-cache.md)。Daemon 状态与原生任务和缓存存储分开保存；Daemon API key 不授权独立缓存或 node 运行时 IPC。
 

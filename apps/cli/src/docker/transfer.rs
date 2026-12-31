@@ -1,7 +1,11 @@
 //! OCI pulls and immutable image publications.
 use super::*;
 
+/// Publish a lazy image to a directory, S3 or GCS.
 #[derive(Debug, Args)]
+#[command(
+    after_help = "The JSON receipt contains source, image_handle, digest and platform.\nPass source to pull --from. OCI registry push is unsupported."
+)]
 pub(crate) struct Publish {
     /// Local image name or ID.
     image: String,
@@ -10,32 +14,10 @@ pub(crate) struct Publish {
     to: String,
 }
 
-impl From<Publish> for Push {
-    fn from(value: Publish) -> Self {
-        Self {
-            image: value.image,
-            to: Some(value.to),
-        }
-    }
-}
-
-/// OCI push unsupported; --to opts into lazy image publication.
-#[derive(Debug, Args)]
-#[command(
-    after_help = "The JSON receipt contains source, image_handle, digest and platform.\nPass source to pull --from. OCI registry push is unsupported."
-)]
-pub(crate) struct Push {
-    /// Local image name or ID.
-    image: String,
-    /// Required destination (file:///, s3:// or gs://).
-    #[arg(long, value_name = "URI")]
-    to: Option<String>,
-}
-
 /// Pull an OCI image or import a pinned lazy image.
 #[derive(Debug, Args)]
 #[command(
-    after_help = "Lazy images\n  Set SOURCE to the source URL in the push receipt. Keep the publication\n  available for on-demand file reads. A failed refresh keeps the old image."
+    after_help = "Lazy images\n  Set SOURCE to the source URL in the image publish receipt. Keep the publication\n  available for on-demand file reads. A failed refresh keeps the old image."
 )]
 pub(crate) struct Pull {
     /// OCI reference or local name for the imported image.
@@ -44,13 +26,10 @@ pub(crate) struct Pull {
     #[arg(long, value_parser = ["linux/amd64", "linux/arm64", "linux/arm64/v8"], conflicts_with = "from")]
     pub(super) platform: Option<String>,
     /// OCI registry username for authenticated pulls.
-    #[arg(long, conflicts_with = "from")]
+    #[arg(long, conflicts_with = "from", requires = "password_stdin")]
     pub(super) username: Option<String>,
-    /// OCI registry password. Prefer --password-stdin to keep it out of argv.
-    #[arg(long, requires = "username")]
-    password: Option<String>,
     /// Read the OCI registry password from stdin.
-    #[arg(long, requires = "username", conflicts_with = "password")]
+    #[arg(long, requires = "username")]
     pub(super) password_stdin: bool,
     /// Import a fixed file:///, s3://, gs:// or HTTP(S) publication.
     #[arg(long, value_name = "SOURCE")]
@@ -60,12 +39,9 @@ pub(crate) struct Pull {
     refresh: bool,
 }
 
-pub(super) fn publish(args: Push) -> anyhow::Result<i32> {
-    let destination = args
-        .to
-        .context("OCI registry push is not implemented; lazy images require pvisor image publish IMAGE --to URI")?;
-    Store::validate_image_destination(&destination)?;
-    let receipt = Store::discover()?.push_image(&args.image, &destination)?;
+pub(super) fn publish(args: Publish) -> anyhow::Result<i32> {
+    Store::validate_image_destination(&args.to)?;
+    let receipt = Store::discover()?.push_image(&args.image, &args.to)?;
     println!("{}", serde_json::to_string(&receipt)?);
     Ok(0)
 }
@@ -82,23 +58,16 @@ pub(super) fn pull(args: Pull) -> anyhow::Result<i32> {
     let image = if let Some(source) = args.from {
         store.pull_image_repository(&args.image, &source, args.refresh)?
     } else {
-        if args.username.is_none() {
-            store.use_docker_config_credentials(&args.image)?;
-        }
         if let Some(username) = args.username {
-            let password = if args.password_stdin {
-                let mut secret = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut secret)
-                    .context("read registry password from stdin")?;
-                secret.trim_end_matches(['\r', '\n']).to_string()
-            } else {
-                args.password
-                    .context("registry --username needs --password or --password-stdin")?
-            };
+            let mut secret = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut secret)
+                .context("read registry password from stdin")?;
             store.set_registry_credentials(pvisor::docker::RegistryCredentials {
                 username,
-                password,
+                password: secret.trim_end_matches(['\r', '\n']).to_string(),
             });
+        } else {
+            store.use_docker_config_credentials(&args.image)?;
         }
         let mut display = progress::PullDisplay::new(&args.image);
         let mut progress = |event| display.update(event);

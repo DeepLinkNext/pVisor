@@ -1,6 +1,6 @@
 # Records and version matrix
 
-Identify the file before choosing a reader. A version-4 Session can point to a schema-3 Execution record with a schema-6 Bundle and a version-2 completion receipt. Gateway and Replay use a separate trace format. These versions are independent of the package version.
+Identify the file before choosing a reader. A version-4 Session can point to a schema-3 Execution record with a schema-6 Bundle and a version-2 completion receipt. Replay uses a separate trace format. These versions are independent of the package version.
 
 ## What each record establishes {#ownership}
 
@@ -9,7 +9,7 @@ Identify the file before choosing a reader. A version-4 Session can point to a s
 | SessionSpec / Operation | What is requested, with which effective policy and placement? | Installed controls or a started workload |
 | `session.json` / `run.json` | Which Execution, lifecycle, head and request ownership are current? | Successful external effects or atomic commit across all records |
 | Bundle / `completion.json` | Which result is bound to these observations? | Successful file acceptance or exactly-once external requests |
-| Gateway / Replay trace | Which model or replay steps did the writer observe? | Workload completion or a complete history of external effects |
+| Replay trace | Which replay steps did the writer observe? | Workload completion or a complete history of external effects |
 | Stage / preimage / apply ledger | What are candidate files based on, and which target updates occurred? | Atomic multi-file visibility to external readers |
 | Checkpoint / snapshot manifest | Which file or machine state can be restored under a profile? | Restoration across arbitrary hosts, binaries or architectures |
 | Session control | Who may control an Execution? | Authority derived from an ID alone |
@@ -24,7 +24,7 @@ The matrix follows current source declarations and reader branches. Format chang
 | --- | --- | --- | --- |
 | SessionSpec | `schema_version = 1` | Runtime rejects mismatched versions; input validation does not establish execution success | `pvisor-core/src/execution.rs`, `pvisor/src/runtime/admission.rs` |
 | Operation | `version = 2` | Exact `OPERATION_VERSION` check plus identity, kind, context, placement and rule validation | `pvisor-core/src/operation.rs` |
-| Gateway / Replay trace | `pvisor.trace/6` | Header, positions and bounded observations | `pvisor-core/src/trace.rs` |
+| Replay trace | `pvisor.trace/6` | Header, positions and bounded observations | `pvisor-core/src/trace.rs` |
 | Run Bundle | `schema_version = 6` | Requires matching Session/Execution completion receipt and Bundle digest | `pvisor/src/runtime/bundle.rs` |
 | ExecutionRecord (`run.json`) | `schema_version = 3` | Completion protocol 2 binds the terminal result and Bundle; a dead owner without a receipt yields Unknown; live control is cleared at termination | `pvisor/src/runtime/registry.rs` |
 | Execution completion receipt (`completion.json`) | `version = 2` | Binds `ExecutionResult` and Bundle BLAKE3; missing or inconsistent data cannot establish success | `pvisor/src/runtime/completion.rs` |
@@ -32,13 +32,13 @@ The matrix follows current source declarations and reader branches. Format chang
 
 Trace headers and domain observations have separate versions. A valid header alone does not establish that the payload is usable.
 
-Public persisted fields are in [Run Bundle](../reference/run-bundle.md); see [capture and replay files](journal.md#format) for trace framing.
+Public persisted fields are in [Run Bundle](../reference/run-bundle.md); see [replay files](journal.md#format) for trace framing.
 
 ## File state and restore payloads {#state-records}
 
 | Object | Current format | Reader and publication boundary | Source owner, under `crates/` |
 | --- | --- | --- | --- |
-| Image Pack | `pvisor-image-pack:v1:` handles | New pools write V1. Pinned prerelease `pvisor-v2:` data remains readable. A conditional HEAD update publishes a revision. | `pvisor/src/image/cache/portable.rs`, `portable/publish.rs` |
+| Image Pack | `pvisor-image-pack:v1:` handles | Only Image Pack V1 is supported. A conditional HEAD update publishes a revision. | `pvisor/src/image/cache/portable.rs`, `portable/publish.rs` |
 | Workspace checkpoint | `schema_version = 3`, explicit `kind = workspace` | Reader requires schema 3; it is not interpreted as execution machine state | `pvisor/src/runtime/checkpoint.rs` |
 | EnvironmentManifest | Writer selects 2, 3, 4 or 5 by profile | Checks RAM fields, file layout, digests and restore prerequisites | `pvisor/src/environment_snapshot/store.rs` |
 | Immutable base seal | `version = 2` | Requires the digest-bound content index | `pvisor/src/environment_snapshot/base.rs` |

@@ -53,7 +53,7 @@ impl Fixture {
 
     fn settings(&self) -> VmSettings {
         let mut settings = VmSettings {
-            prepared_rootfs: Some(pvisor::PreparedRootfs {
+            prepared_rootfs: Some(pvisor::PreparedBase {
                 store: self.root.join("rootfs-store"),
                 base: self.rootfs.clone(),
             }),
@@ -317,7 +317,7 @@ async fn executor_output_observer_runs_before_driver_terminal_publication() {
         })
         .build();
     let mut spec = SessionSpec::process("observer-order", "sh", "/bin/sh");
-    let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     process.args = vec!["-c".into(), "exit 0".into()];
     let result = runtime
         .start_session(spec)
@@ -586,7 +586,7 @@ async fn owned_workspace_native_restore_services_refuse_before_launch_or_stage_m
 async fn owned_workspace_managed_selector_cannot_replace_runtime_ownership() {
     let f = Fixture::new();
     let mut config = pvisor::SessionConfig::default();
-    config.vm.prepared_rootfs = Some(pvisor::PreparedRootfs {
+    config.vm.prepared_rootfs = Some(pvisor::PreparedBase {
         store: f.root.join("rootfs-store"),
         base: f.rootfs.clone(),
     });

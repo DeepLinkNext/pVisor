@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use pvisor_core::gateway::{CaptureLevel, ModelRoute};
+use pvisor_core::gateway::ModelRoute;
 use pvisor_core::network::{NetworkAccessRule, NetworkBandwidthLimit};
 use pvisor_core::{FilesystemCapability, ResourceLimits};
 #[cfg(feature = "gateway")]
@@ -21,7 +21,6 @@ use crate::runtime::OverlayHint;
 pub struct SessionConfig {
     #[serde(rename = "run")]
     pub task: TaskSettings,
-    pub container: ContainerSettings,
     pub vm: VmSettings,
     /// Process filesystem access policy. This is independent from OverlayFS
     /// change staging and from OverlayNet network policy.
@@ -183,71 +182,7 @@ impl Default for TaskSettings {
 pub enum TaskExecutorKind {
     #[default]
     Host,
-    Container,
     Vm,
-}
-
-/// OCI CLI configuration used by [`crate::ContainerExecutor`].
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, deny_unknown_fields)]
-pub struct ContainerSettings {
-    /// Native OCI runtime executable (runc or crun).
-    pub runtime: PathBuf,
-    /// Image reference used for the Agent process.
-    pub image: String,
-    /// Prepared OCI rootfs directory. When omitted, `image` is prepared by pVisor.
-    pub rootfs: Option<PathBuf>,
-    /// Optional native OCI platform assertion. Must match the host architecture;
-    /// cross-platform selection/emulation and artifact auto-discovery are unsupported.
-    pub platform: Option<ContainerPlatform>,
-    /// Container network namespace mode.
-    pub network: ContainerNetwork,
-    /// Container-native working directory used when the task has no mounted cwd.
-    pub workdir: Option<PathBuf>,
-    /// Optional container user (`uid`, `uid:gid`, or a named user).
-    pub user: Option<String>,
-    /// Mount the image root filesystem read-only.
-    pub read_only_rootfs: bool,
-    /// Additional explicit bind mounts. The runtime also mounts the resolved
-    /// host task cwd (including the staged view) and capture configuration when present.
-    pub mounts: Vec<ContainerMount>,
-}
-
-impl Default for ContainerSettings {
-    fn default() -> Self {
-        Self {
-            runtime: PathBuf::from("runc"),
-            image: String::new(),
-            rootfs: None,
-            platform: None,
-            network: ContainerNetwork::Host,
-            workdir: None,
-            user: None,
-            read_only_rootfs: false,
-            mounts: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum ContainerPlatform {
-    LinuxAmd64,
-    LinuxArm64,
-}
-
-impl std::str::FromStr for ContainerPlatform {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "linux/amd64" | "linux-amd64" | "amd64" | "x86_64" => Ok(Self::LinuxAmd64),
-            "linux/arm64" | "linux-arm64" | "arm64" | "aarch64" => Ok(Self::LinuxArm64),
-            _ => Err(format!(
-                "unsupported container platform `{value}`; expected linux/amd64 or linux/arm64"
-            )),
-        }
-    }
 }
 
 /// Identity of a sealed SnapshotStore generation, not ownership by itself.
@@ -275,13 +210,6 @@ pub struct PreparedBase {
     /// Existing durably pinned generation; not an arbitrary rootfs path.
     pub base: BaseReference,
 }
-
-/// Existing rootfs selector name, retaining its Rust and serialized contracts.
-///
-/// `VmExecutor::new` authenticates the rootfs catalog and retains a GC lease.
-/// The CLI also opens it before layout resolution. Execution capture/restore is
-/// unsupported; this alias does not change `vm.prepared_rootfs` JSON/TOML keys.
-pub type PreparedRootfs = PreparedBase;
 
 /// libkrun process isolation over a pVisor-provided Linux rootfs OverlayFS.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -327,7 +255,7 @@ pub struct VmSettings {
     /// new executors acquire ownership and restores reject this override.
     /// Omitted legacy configurations retain ordinary mutable rootfs semantics.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub prepared_rootfs: Option<PreparedRootfs>,
+    pub prepared_rootfs: Option<PreparedBase>,
     /// Explicit OCI image used instead of the host root filesystem.
     pub image: Option<String>,
     /// Content-addressed OCI cache. The platform cache directory is used when omitted.
@@ -403,26 +331,6 @@ impl Default for VmSettings {
             cpus: 2,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum ContainerNetwork {
-    /// Share the runtime host network. This keeps an in-process Gateway and
-    /// OverlayNet proxy reachable at their injected loopback addresses.
-    #[default]
-    Host,
-    Bridge,
-    None,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ContainerMount {
-    pub source: PathBuf,
-    pub target: PathBuf,
-    #[serde(default)]
-    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -681,9 +589,7 @@ pub enum OverlayNetPolicy {
 pub struct GatewaySettings {
     pub mode: GatewayMode,
     pub admin_listen: String,
-    pub level: CaptureLevel,
     pub session_header: String,
-    pub debug: bool,
     pub routes: Vec<ModelRoute>,
 }
 
@@ -692,9 +598,7 @@ impl Default for GatewaySettings {
         Self {
             mode: GatewayMode::Off,
             admin_listen: "127.0.0.1:0".into(),
-            level: CaptureLevel::Dialogue,
             session_header: "x-pvisor-session-id".into(),
-            debug: false,
             routes: Vec::new(),
         }
     }
@@ -705,7 +609,8 @@ impl Default for GatewaySettings {
 pub enum GatewayMode {
     #[default]
     Off,
-    Capture,
+    /// Forward authorized model requests without recording a local trajectory.
+    Route,
 }
 
 /// Resolved configuration for the internal OverlayNet + optional Gateway sink.
@@ -716,12 +621,13 @@ pub enum GatewayMode {
 #[cfg(feature = "gateway")]
 pub struct GatewayDriverConfig {
     pub proxy: ProxyConfig,
-    pub output_dir: PathBuf,
     pub gateway_enabled: bool,
     /// Optional frontend adapter producing argument prefixes from the program
     /// and the bound listener address. Disabled for plain proxies and by default.
     pub client_args: Option<fn(&str, &str) -> Vec<String>>,
     pub model_wait: Option<std::sync::Arc<dyn pvisor_gateway::model_wait::ModelWaitLifecycle>>,
+    /// Optional bounded notifications of model delivery, without payloads. Never blocks requests.
+    pub model_events: Option<tokio::sync::mpsc::Sender<pvisor_gateway::ModelEvent>>,
     /// Opt-in Host observation and native coordination of model calls per Execution.
     /// Mutually exclusive with `model_wait`; does not
     /// change scheduler reservations.
@@ -903,17 +809,12 @@ impl GatewayDriverConfig {
     pub fn new(proxy: ProxyConfig) -> Self {
         Self {
             proxy,
-            output_dir: PathBuf::from(".pvisor/run"),
             gateway_enabled: true,
             client_args: None,
             model_wait: None,
+            model_events: None,
             cooperative_model_wait: None,
         }
-    }
-
-    pub fn output_dir(mut self, output_dir: impl Into<PathBuf>) -> Self {
-        self.output_dir = output_dir.into();
-        self
     }
 
     pub fn gateway_enabled(mut self, enabled: bool) -> Self {
@@ -956,13 +857,12 @@ pub struct PVisorConfig {
 impl PVisorConfig {
     /// Assemble drivers from resolved settings and the caller's prepared overlay.
     ///
-    /// Gateway capture uses the same network policy as OverlayNet and writes under
-    /// `storage`. Invalid proxy settings or unavailable capture support return an
+    /// Gateway routing uses the same network policy as OverlayNet without recording
+    /// a transcript. Invalid settings or unavailable Gateway support return an
     /// error before any driver starts. This does not open storage, bind sockets,
     /// select an executor or start a Session.
     pub fn from_session_config(
         config: &SessionConfig,
-        storage: &Path,
         mut overlay: OverlayHint,
     ) -> anyhow::Result<Self> {
         use pvisor_core::network::{NetworkConfig, NetworkMode};
@@ -990,29 +890,26 @@ impl PVisorConfig {
             limits: settings.limits.clone(),
         };
         #[cfg(feature = "gateway")]
-        let gateway = if config.gateway.mode == GatewayMode::Capture {
+        let gateway = if config.gateway.mode == GatewayMode::Route {
             let proxy = ProxyConfig {
                 listen: settings.listen.clone(),
                 admin_listen: config.gateway.admin_listen.clone(),
                 agent_id: config.task.agent.clone(),
                 session_header: config.gateway.session_header.clone(),
-                capture_level: config.gateway.level,
-                debug: config.gateway.debug,
                 network: network.clone(),
                 overlay: Default::default(),
                 models: config.gateway.routes.clone(),
             };
             proxy.validate()?;
-            Some(GatewayDriverConfig::new(proxy).output_dir(storage))
+            Some(GatewayDriverConfig::new(proxy))
         } else {
             None
         };
         #[cfg(not(feature = "gateway"))]
         {
-            let _ = storage;
             anyhow::ensure!(
-                config.gateway.mode != GatewayMode::Capture,
-                "Gateway capture requires a build with the gateway feature"
+                config.gateway.mode == GatewayMode::Off,
+                "Gateway routing requires a build with the gateway feature"
             );
         }
         Ok(Self {
@@ -1032,7 +929,7 @@ mod tests {
 
     #[test]
     fn removed_gateway_options_are_rejected_even_when_null() {
-        for key in ["profile", "zcode_builtin_config"] {
+        for key in ["profile", "zcode_builtin_config", "debug", "level"] {
             let config = serde_json::json!({"gateway": {key: null}});
             assert!(serde_json::from_value::<SessionConfig>(config).is_err());
         }
@@ -1040,20 +937,26 @@ mod tests {
             "profile = 'zcode-bigmodel'",
             "zcode_builtin_config = '/tmp/catalog'",
         ] {
-            let source = format!("[gateway]\nmode = 'capture'\n{setting}");
+            let source = format!("[gateway]\nmode = 'route'\n{setting}");
             assert!(toml::from_str::<SessionConfig>(&source).is_err());
         }
     }
 
     #[test]
-    fn prepared_base_alias_and_workspace_selector_preserve_serialized_contracts() {
+    fn rootfs_and_workspace_selectors_share_the_prepared_base_contract() {
         let selector = PreparedBase {
             store: "/private/workspace-store".into(),
             base: BaseReference { id: "a".repeat(64) },
         };
-        let rootfs: PreparedRootfs = selector.clone();
+        let vm = VmSettings {
+            prepared_rootfs: Some(selector.clone()),
+            ..Default::default()
+        };
         let encoded = serde_json::to_value(&selector).unwrap();
-        assert_eq!(serde_json::to_value(&rootfs).unwrap(), encoded);
+        assert_eq!(
+            serde_json::to_value(&vm).unwrap()["prepared_rootfs"],
+            encoded
+        );
         assert_eq!(
             encoded,
             serde_json::json!({"store":"/private/workspace-store", "base":{"id":"a".repeat(64)}})
@@ -1098,13 +1001,8 @@ mod tests {
 filesystem = "sandbox"
 
 [run]
-executor = "container"
+executor = "host"
 command = ["codex"]
-
-[container]
-runtime = "podman"
-image = "example/agent:latest"
-network = "none"
 
 [overlayfs]
 
@@ -1128,7 +1026,7 @@ host = "169.254.0.0/16"
 bytes_per_second = 1250000
 
 [gateway]
-mode = "capture"
+mode = "route"
 
 [[gateway.routes]]
 name = "openai"
@@ -1141,10 +1039,7 @@ upstream = "https://api.openai.com/v1"
             config.overlayfs.as_ref().unwrap().mount[0].source,
             PathBuf::from("/tmp/lower")
         );
-        assert_eq!(config.task.executor, TaskExecutorKind::Container);
-        assert_eq!(config.container.runtime, Path::new("podman"));
-        assert_eq!(config.container.image, "example/agent:latest");
-        assert_eq!(config.container.network, ContainerNetwork::None);
+        assert_eq!(config.task.executor, TaskExecutorKind::Host);
         assert_eq!(config.overlaynet.mode, OverlayNetMode::Proxy);
         assert_eq!(config.overlaynet.rules.len(), 1);
         assert_eq!(config.overlaynet.rules[0].ports, [443]);

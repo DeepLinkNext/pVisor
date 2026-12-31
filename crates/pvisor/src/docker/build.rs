@@ -23,7 +23,7 @@ pub struct BuildOptions {
     pub context: PathBuf,
     /// Dockerfile path; relative paths are relative to the invoking directory.
     pub file: PathBuf,
-    /// Local tags published after build steps complete; each V2 HEAD commits
+    /// Local tags published after build steps complete; each Image Pack HEAD commits
     /// independently. The catalog changes only after all publications succeed.
     pub tags: Vec<String>,
     /// Explicit build arguments. Unspecified host environment is never forwarded.

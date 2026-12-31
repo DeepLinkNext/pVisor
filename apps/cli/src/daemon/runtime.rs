@@ -14,7 +14,7 @@
 //! unsupported option; native OverlayNet supplies the VM's outbound network.
 //!
 //! A required delegated cgroup v2 caps the entire supervisor/VM process tree.
-//! Pause/resume uses ExecutionHandle's acknowledged vCPU controls, not cgroup freeze,
+//! Pause/resume uses Execution's acknowledged vCPU controls, not cgroup freeze,
 //! checkpoint/restore, or rebuilding a VM. Loss of IPC never means Missing.
 //! Crash cleanup uses an inode-bound cgroup.kill, never a persisted PID. Durable
 //! deletion intent and the supervisor's exclusive lock fence late child launch.
@@ -580,7 +580,7 @@ impl NativeRuntime {
         if directory.join("deleting").try_exists()? {
             bail!("native deletion pending; retain reservation and retry delete");
         }
-        let reply = self.request(&identity, Operation::Inspect).await?;
+        let reply = self.request(&identity, Operation::Inspect {}).await?;
         Ok(reply.state)
     }
 }
@@ -757,7 +757,7 @@ impl Runtime for NativeRuntime {
         let _lease = self.operations.lock(id).await?;
         let identity = self.identity(id)?.context("sandbox is Missing")?;
         ensure_not_deleting(&self.directory(id)?)?;
-        let state = self.request(&identity, Operation::Pause).await?.state;
+        let state = self.request(&identity, Operation::Pause {}).await?.state;
         ensure!(
             state == RuntimeState::Paused,
             "native pause was not confirmed"
@@ -768,7 +768,7 @@ impl Runtime for NativeRuntime {
         let _lease = self.operations.lock(id).await?;
         let identity = self.identity(id)?.context("sandbox is Missing")?;
         ensure_not_deleting(&self.directory(id)?)?;
-        let state = self.request(&identity, Operation::Resume).await?.state;
+        let state = self.request(&identity, Operation::Resume {}).await?.state;
         ensure!(
             state == RuntimeState::Running,
             "native resume/readiness was not confirmed"
@@ -785,7 +785,7 @@ impl Runtime for NativeRuntime {
         };
         mark(&self.directory(id)?, "deleting")?;
         // A rejected/lost native acknowledgement never authorizes release.
-        let _ = self.request(&identity, Operation::Terminate).await;
+        let _ = self.request(&identity, Operation::Terminate {}).await;
         self.cleanup(&identity).await
     }
     async fn endpoint(&self, id: &str, port: u16) -> Result<String> {
@@ -1047,7 +1047,7 @@ impl NativeRuntime {
         if !warm {
             publish_run(sandbox_dir, &identity.generation, &handle)?;
             if let Err(error) = verify_live_controls(&service).await {
-                service.dispatch(HostExecutionCommand::Terminate).await?;
+                service.dispatch(HostExecutionCommand::Terminate {}).await?;
                 let _ = timeout(DELETE_TIMEOUT, handle.wait()).await;
                 return Err(error);
             }
@@ -1070,7 +1070,7 @@ impl NativeRuntime {
             .context("native readiness listener missing")?;
         let notified = timeout(READY_TIMEOUT, ready.wait(&service)).await;
         if !matches!(notified, Ok(Ok(()))) {
-            service.dispatch(HostExecutionCommand::Terminate).await?;
+            service.dispatch(HostExecutionCommand::Terminate {}).await?;
             let _ = timeout(DELETE_TIMEOUT, handle.wait()).await;
             bail!("native guest did not signal control readiness: {notified:?}");
         }
@@ -1096,16 +1096,16 @@ impl NativeRuntime {
                         let _ = timeout(Duration::from_secs(5), send_frame(&mut stream, &reply)).await;
                         continue;
                     }
-                    let deleted = matches!(request.command.operation, Operation::Terminate);
-                    let result = if matches!(request.command.operation, Operation::Inspect)
+                    let deleted = matches!(request.command.operation, Operation::Terminate {});
+                    let result = if matches!(request.command.operation, Operation::Inspect {})
                         && let Some(deadline) = startup_deadline.filter(|deadline| *deadline > tokio::time::Instant::now())
                     {
                         let observation = tokio::select! {
                             result = wait_for_startup_inspect(&mut stream, deadline, || {
-                                execute_control(&service, &identity, sandbox_dir, &client, &endpoints, Operation::Inspect)
+                                execute_control(&service, &identity, sandbox_dir, &client, &endpoints, Operation::Inspect {})
                             }) => result,
                             _ = publications.join_next() => {
-                                service.dispatch(HostExecutionCommand::Terminate).await?;
+                                service.dispatch(HostExecutionCommand::Terminate {}).await?;
                                 let _ = timeout(DELETE_TIMEOUT, handle.wait()).await;
                                 bail!("native publication failed");
                             }
@@ -1146,7 +1146,7 @@ impl NativeRuntime {
                 }
                 // Publication task death cannot leave a pretend healthy sandbox.
                 _ = publications.join_next() => {
-                    service.dispatch(HostExecutionCommand::Terminate).await?;
+                    service.dispatch(HostExecutionCommand::Terminate {}).await?;
                     let _ = timeout(DELETE_TIMEOUT, handle.wait()).await;
                     bail!("native publication failed");
                 }
@@ -1244,7 +1244,7 @@ async fn confirm_startup(
     // The wakeup is not readiness proof. Inspect still checks live state,
     // the guest service binding and the sandbox's cgroup limits.
     // The caller's overall readiness deadline covers the single exchange.
-    let reply = runtime.exchange(identity, Operation::Inspect).await?;
+    let reply = runtime.exchange(identity, Operation::Inspect {}).await?;
     ensure!(
         reply.state == RuntimeState::Running,
         "native run not running after startup notification"
@@ -1331,11 +1331,11 @@ async fn execute_control(
     endpoints: &BTreeMap<u16, String>,
     operation: Operation,
 ) -> Result<(RuntimeState, Option<String>)> {
-    if matches!(operation, Operation::Terminate) {
+    if matches!(operation, Operation::Terminate {}) {
         mark(directory, "deleting")?;
         timeout(
             CONTROL_TIMEOUT,
-            service.dispatch(HostExecutionCommand::Terminate),
+            service.dispatch(HostExecutionCommand::Terminate {}),
         )
         .await??;
         // Cancellation is not reaping proof; the caller still awaits ExecutionHandle::wait.
@@ -1343,13 +1343,13 @@ async fn execute_control(
     }
     ensure_not_deleting(directory)?;
     let command = match operation {
-        Operation::Pause => HostExecutionCommand::Operation {
-            kind: pvisor_core::OperationKind::Pause,
+        Operation::Pause {} => HostExecutionCommand::Operation {
+            kind: pvisor_core::OperationKind::Pause {},
         },
-        Operation::Resume => HostExecutionCommand::Operation {
-            kind: pvisor_core::OperationKind::Resume,
+        Operation::Resume {} => HostExecutionCommand::Operation {
+            kind: pvisor_core::OperationKind::Resume {},
         },
-        _ => HostExecutionCommand::Status,
+        _ => HostExecutionCommand::Status {},
     };
     let result = timeout(CONTROL_TIMEOUT, service.dispatch(command)).await??;
     let state = native_status(result.status)?;
@@ -1437,7 +1437,7 @@ fn make_session_spec(identity: &Identity) -> Result<pvisor_core::SessionSpec> {
         },
         argv.remove(0),
     );
-    let pvisor_core::Invocation::Process(process) = &mut run.invocation;
+    let process = &mut run.invocation;
     process.args = argv;
     process.env = env;
     process.inherit_env = false;
@@ -2393,14 +2393,14 @@ mod tests {
             .executor(Arc::new(VmLabelledProcess))
             .build();
         let mut run = pvisor_core::SessionSpec::process("shared-execution", "test", "/bin/sleep");
-        let pvisor_core::Invocation::Process(process) = &mut run.invocation;
+        let process = &mut run.invocation;
         process.args = vec!["60".into()];
         let handle = visor.start_session(run).await.unwrap();
         let service = handle.execution().clone();
         let ready = timeout(CONTROL_TIMEOUT, service.wait_ready()).await;
         if !matches!(ready, Ok(Ok(()))) {
             service
-                .dispatch(HostExecutionCommand::Terminate)
+                .dispatch(HostExecutionCommand::Terminate {})
                 .await
                 .unwrap();
             let _ = timeout(DELETE_TIMEOUT, handle.wait()).await;
@@ -2411,7 +2411,7 @@ mod tests {
             "unexpected auto VM endpoint"
         );
         let status = service
-            .dispatch(HostExecutionCommand::Status)
+            .dispatch(HostExecutionCommand::Status {})
             .await
             .unwrap();
         assert_eq!(status.status.execution.execution_id, *handle.execution_id());
@@ -2425,7 +2425,7 @@ mod tests {
             temp.path(),
             &health_client(None).unwrap(),
             &BTreeMap::new(),
-            Operation::Pause,
+            Operation::Pause {},
         )
         .await
         .unwrap_err();
@@ -2442,13 +2442,13 @@ mod tests {
                 temp.path(),
                 &health_client(None).unwrap(),
                 &BTreeMap::new(),
-                Operation::Inspect,
+                Operation::Inspect {},
             )
             .await
             .is_err()
         );
         service
-            .dispatch(HostExecutionCommand::Terminate)
+            .dispatch(HostExecutionCommand::Terminate {})
             .await
             .unwrap();
         timeout(DELETE_TIMEOUT, handle.wait())
@@ -2500,9 +2500,9 @@ mod tests {
                     cache: pvisor::docker::CachedImage {
                         repository: None,
                         mirrors: vec![],
-                        location: rootfs.join("images/pool-v2"),
+                        location: rootfs.join("images/image-pack-v1"),
                         handle: format!(
-                            "pvisor-v2:{}:linux-amd64:{}",
+                            "pvisor-image-pack:v1:{}:linux-amd64:{}",
                             "3".repeat(64),
                             "4".repeat(64)
                         ),
@@ -2576,8 +2576,7 @@ mod tests {
         assert_eq!(value["spec"]["protocol"], "e2b");
         let persisted: Identity = serde_json::from_value(value).unwrap();
         assert_eq!(persisted.image.image().cache.handle, open.cache.handle);
-        let pvisor_core::Invocation::Process(process) =
-            make_session_spec(&persisted).unwrap().invocation;
+        let process = make_session_spec(&persisted).unwrap().invocation;
         assert_eq!(process.program, "/bin/sleep");
         assert_eq!(process.args, ["infinity"]);
     }
@@ -2611,7 +2610,7 @@ mod tests {
                 tokio::join!(confirmation, async {
                     let (mut stream, _) = control.accept().await.unwrap();
                     let request: Request = receive_frame(&mut stream).await.unwrap();
-                    assert!(matches!(request.command.operation, Operation::Inspect));
+                    assert!(matches!(request.command.operation, Operation::Inspect {}));
                     admit_supervisor_request(&identity, "execution", &request).unwrap();
                     let response = Response {
                         version: SESSION_CONTROL_VERSION,
@@ -2772,7 +2771,7 @@ mod tests {
             validate_image_shape(identity.image.legacy_mut(), &temp.path().join("state")).is_ok()
         );
         let run = make_session_spec(&identity).unwrap();
-        let pvisor_core::Invocation::Process(process) = run.invocation;
+        let process = run.invocation;
         assert_eq!(process.program, "/bin/sleep");
         assert_eq!(process.args, ["60"]);
         assert!(!process.env.contains_key("PVISOR_EXECD_ACCESS_TOKEN"));
@@ -2798,7 +2797,7 @@ mod tests {
             .env
             .insert("EXECD_ACCESS_TOKEN".into(), "template-secret".into());
         let run = make_session_spec(&identity).unwrap();
-        let pvisor_core::Invocation::Process(process) = run.invocation;
+        let process = run.invocation;
         assert!(!process.env.contains_key("PVISOR_EXECD_ACCESS_TOKEN"));
         assert!(!process.env.contains_key("EXECD_ACCESS_TOKEN"));
         assert_eq!(process.env["PATH"], "/guest/bin");
@@ -3258,7 +3257,7 @@ mod tests {
     fn ownership_requires_owner_id_generation_and_secret() {
         let temp = tempfile::tempdir().unwrap();
         let (identity, _) = identity_fixture(temp.path());
-        let request = supervisor_request(&identity, "execution", Operation::Inspect);
+        let request = supervisor_request(&identity, "execution", Operation::Inspect {});
         assert!(admit_supervisor_request(&identity, "execution", &request).is_ok());
         for field in 0..8 {
             let mut bad = request.clone();
@@ -3324,15 +3323,14 @@ mod tests {
             .insert("PATH".into(), "/custom/guest/bin".into());
         identity.spec.memory_bytes += MIB - 1;
         let run = make_session_spec(&identity).unwrap();
-        let pvisor_core::Invocation::Process(process) = run.invocation;
+        let process = run.invocation;
         assert_eq!(process.program, "/bin/work");
         assert_eq!(process.args, ["a b;$HOME"]);
         assert!(!process.inherit_env);
         assert_eq!(process.env["PATH"], "/custom/guest/bin");
         assert_eq!(run.runtime.resource_limits.memory_bytes, Some(64 * MIB));
         identity.spec.entrypoint.clear();
-        let pvisor_core::Invocation::Process(process) =
-            make_session_spec(&identity).unwrap().invocation;
+        let process = make_session_spec(&identity).unwrap().invocation;
         assert_eq!(process.program, "/guest/default");
         assert!(process.args.is_empty());
     }
@@ -3599,7 +3597,7 @@ mod tests {
             }
             paths
         });
-        for operation in [Operation::Inspect, Operation::Resume] {
+        for operation in [Operation::Inspect {}, Operation::Resume {}] {
             let verified = std::cell::Cell::new(false);
             assert!(
                 observe_control(
@@ -3697,7 +3695,7 @@ mod tests {
             observe_control(
                 &directory,
                 &endpoints,
-                Operation::Inspect,
+                Operation::Inspect {},
                 || Ok(RuntimeState::Running),
                 || probe_native_services(&client, &endpoints, &identity),
                 || Ok(()),
@@ -3798,7 +3796,7 @@ mod tests {
     async fn shared_sync_client_and_daemon_exchange_host_envelopes() {
         let temp = tempfile::tempdir().unwrap();
         let (identity, _) = identity_fixture(temp.path());
-        let request = supervisor_request(&identity, "execution", Operation::Inspect);
+        let request = supervisor_request(&identity, "execution", Operation::Inspect {});
         let client_request = request.clone();
         let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         server.set_nonblocking(true).unwrap();
@@ -3834,7 +3832,7 @@ mod tests {
     async fn shared_codec_leaves_version_validation_to_the_envelope() {
         let temp = tempfile::tempdir().unwrap();
         let (identity, _) = identity_fixture(temp.path());
-        let mut request = supervisor_request(&identity, "execution", Operation::Inspect);
+        let mut request = supervisor_request(&identity, "execution", Operation::Inspect {});
         request.version = SESSION_CONTROL_VERSION + 1;
         let (mut sender, mut receiver) = UnixStream::pair().unwrap();
         sender

@@ -1,4 +1,4 @@
-//! V2 directory-local hash radix index. Attributes and content references are
+//! Image Pack directory-local hash radix index. Attributes and content references are
 //! inline in independently authenticated/compressed leaves, never a global table.
 pub(super) use super::frames::PAGE_BYTES;
 use super::frames::{self, Digest, FrameRef};
@@ -17,24 +17,12 @@ pub(super) struct SourceContent {
 #[derive(Clone, Debug, Encode, Decode)]
 pub(super) enum Content {
     Empty,
-    Packed(super::content::Packed),
+    // Preserve Image Pack V1's bincode discriminants for Chunks and PackedFrame.
+    Reserved,
     Chunks(FrameRef),
     PackedFrame(super::aggregate::Packed),
 }
 
-pub(super) enum LocatedChunk {
-    Legacy(Digest, u32),
-    V1(super::aggregate::Chunk),
-}
-
-impl LocatedChunk {
-    pub(super) fn len(&self) -> u32 {
-        match self {
-            Self::Legacy(_, len) => *len,
-            Self::V1(chunk) => chunk.bytes,
-        }
-    }
-}
 #[derive(Clone, Debug, Encode, Decode)]
 struct Attributes {
     kind: u8,
@@ -145,6 +133,10 @@ impl Record {
         );
         if let Some(content) = &self.content {
             ensure!(
+                !matches!(content, Content::Reserved),
+                "unsupported content tag"
+            );
+            ensure!(
                 matches!(content, Content::Empty) == (self.attrs.size == 0),
                 "empty content size mismatch"
             );
@@ -198,10 +190,8 @@ pub(super) enum Body {
         prefix: u64,
         children: Vec<RangeChild>,
     },
-    Chunks {
-        first: u64,
-        chunks: Vec<(Digest, u32)>,
-    },
+    // Tag 3 is invalid in Image Pack V1. ChunkBranch and BlobChunks use 4 and 5.
+    Reserved,
     ChunkBranch {
         first: u64,
         children: Vec<FrameRef>,
@@ -236,9 +226,7 @@ impl Node {
                     children.capacity() * std::mem::size_of::<RangeChild>()
                         + children.iter().map(|r| r.first.capacity()).sum::<usize>()
                 }
-                Body::Chunks { chunks, .. } => {
-                    chunks.capacity() * std::mem::size_of::<(Digest, u32)>()
-                }
+                Body::Reserved => 0,
                 Body::BlobChunks { chunks, .. } => {
                     chunks.capacity() * super::aggregate::Chunk::allocation_bytes()
                 }
@@ -431,15 +419,6 @@ impl LoadedImage {
                 let mut previous: Option<&[u8]> = None;
                 for entry in entries {
                     entry.validate(false)?;
-                    match entry.content.as_ref() {
-                        Some(Content::Packed(_)) => {
-                            ensure!(self.commit.format_version == 2, "V2 pack in Image Pack V1");
-                        }
-                        Some(Content::PackedFrame(_)) => {
-                            ensure!(self.commit.format_version == 1, "Image Pack frame in V2");
-                        }
-                        _ => {}
-                    }
                     ensure!(
                         previous.is_none_or(|p| name_order(p, &entry.name).is_lt()),
                         "unordered or duplicate index names"
@@ -502,24 +481,10 @@ impl LoadedImage {
                 }
                 ensure!(count == reference.count, "overflow entry count mismatch");
             }
-            Body::Chunks { chunks, .. } => {
-                ensure!(
-                    self.commit.format_version == 2
-                        && chunks.len() as u64 == reference.count
-                        && !chunks.is_empty(),
-                    "invalid chunk leaf"
-                );
-                ensure!(
-                    chunks
-                        .iter()
-                        .all(|(_, length)| (1..=CHUNK_BYTES).contains(length)),
-                    "invalid chunk length"
-                );
-            }
+            Body::Reserved => bail!("unsupported chunk tag"),
             Body::BlobChunks { chunks, .. } => {
                 ensure!(
-                    self.commit.format_version == 1
-                        && chunks.len() as u64 == reference.count
+                    chunks.len() as u64 == reference.count
                         && (1..=256).contains(&chunks.len())
                         && chunks
                             .iter()
@@ -771,27 +736,23 @@ impl LoadedImage {
             next_offset,
         })
     }
-    pub(super) fn chunk(&self, root: &FrameRef, ordinal: u64) -> anyhow::Result<LocatedChunk> {
+    pub(super) fn chunk(
+        &self,
+        root: &FrameRef,
+        ordinal: u64,
+    ) -> anyhow::Result<super::aggregate::Chunk> {
         ensure!(ordinal < root.count, "file chunk index out of range");
         let mut reference = root.clone();
         let mut first = 0;
         for _ in 0..32 {
             let node = self.node(&reference)?;
             match &node.body {
-                Body::Chunks {
-                    first: actual,
-                    chunks,
-                } => {
-                    ensure!(*actual == first, "chunk range mismatch");
-                    let (digest, bytes) = chunks[(ordinal - first) as usize];
-                    return Ok(LocatedChunk::Legacy(digest, bytes));
-                }
                 Body::BlobChunks {
                     first: actual,
                     chunks,
                 } => {
                     ensure!(*actual == first, "chunk range mismatch");
-                    return Ok(LocatedChunk::V1(chunks[(ordinal - first) as usize].clone()));
+                    return Ok(chunks[(ordinal - first) as usize].clone());
                 }
                 Body::ChunkBranch {
                     first: actual,
@@ -813,44 +774,6 @@ impl LoadedImage {
         }
         bail!("content traversal limit")
     }
-    pub(super) fn legacy_dependencies(
-        &self,
-        cache: &PortableCache,
-    ) -> anyhow::Result<BTreeMap<String, super::content::LegacyObject>> {
-        let mut packs = Vec::new();
-        let mut objects = BTreeMap::new();
-        let mut trees = BTreeMap::new();
-        let mut spans = 0;
-        self.walk_files(|entry| {
-            match entry.content {
-                Some(Content::Packed(packed)) => packs.push(packed),
-                Some(Content::Chunks(root)) => {
-                    let size = entry.record.attrs.size;
-                    if !visit_chunk_tree(&mut trees, &root, size, &mut spans)? {
-                        return Ok(());
-                    }
-                    for ordinal in 0..root.count {
-                        let LocatedChunk::Legacy(digest, length) = self.chunk(&root, ordinal)?
-                        else {
-                            bail!("Image Pack chunk in prerelease V2");
-                        };
-                        check_chunk_len(length, size, ordinal)?;
-                        let key = data_key(&frames::digest_string(&digest))?;
-                        let object = super::content::LegacyObject::Chunk(digest, length);
-                        ensure!(
-                            *objects.entry(key).or_insert(object) == object,
-                            "inconsistent legacy chunk reference"
-                        );
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        })?;
-        objects.extend(super::content::validate_public_packs(cache, packs)?);
-        Ok(objects)
-    }
-
     pub(super) fn reachable_blobs(&self) -> anyhow::Result<super::aggregate::Reachable> {
         let mut output = super::aggregate::Reachable::default();
         let mut trees = BTreeMap::new();
@@ -870,9 +793,7 @@ impl LoadedImage {
                         return Ok(());
                     }
                     for ordinal in 0..root.count {
-                        let LocatedChunk::V1(chunk) = self.chunk(&root, ordinal)? else {
-                            bail!("legacy chunk in Image Pack V1");
-                        };
+                        let chunk = self.chunk(&root, ordinal)?;
                         check_chunk_len(chunk.bytes, size, ordinal)?;
                         output.chunk(chunk)?;
                     }
@@ -1272,7 +1193,6 @@ pub(super) mod malformed_tests {
         let temp = tempfile::tempdir().unwrap();
         let storage = Storage::filesystem(temp.path().into(), false).unwrap();
         let handle = Handle {
-            version: Version::LegacyV2,
             image_key: "a".repeat(64),
             platform: "linux-amd64".into(),
             revision: "b".repeat(64),
@@ -1286,12 +1206,12 @@ pub(super) mod malformed_tests {
             )
             .unwrap();
         let commit = Commit {
-            format: None,
-            format_version: 2,
+            format: format::family(),
+            format_version: VERSION,
             image_key: handle.image_key.clone(),
             platform: handle.platform.clone(),
             manifest_digest: format!("sha256:{}", "c".repeat(64)),
-            packing: None,
+            packing: Packing::DEFAULT,
             metadata: BTreeMap::from([(
                 "index.bin".into(),
                 Descriptor {
@@ -1301,7 +1221,7 @@ pub(super) mod malformed_tests {
             )]),
         };
         let config = Configuration {
-            format_version: 2,
+            format_version: VERSION,
             architecture: "amd64".into(),
             env: BTreeMap::new(),
             entrypoint: vec![],
@@ -1320,161 +1240,29 @@ pub(super) mod malformed_tests {
         (temp, image)
     }
 
-    #[rstest::rstest]
-    #[case::reachable_inventory(false)]
-    #[case::unreachable_legacy_object(true)]
-    fn prerelease_v2_chunk_remains_readable_without_a_v2_writer(#[case] unreferenced: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = Storage::filesystem(temp.path().into(), false).unwrap();
-        let content = vec![17; 65537];
-        let digest = frames::digest(&content);
-        let len = content.len() as u32;
-        let mut blob = frames::Writer::default();
-        blob.push(
-            &super::super::content::Data::Slots {
-                offsets: vec![0, len],
-                bytes: content,
-            },
-            1,
-        )
-        .unwrap();
-        let blob = blob.finish().unwrap();
-        let object_key = data_key(&frames::digest_string(&digest)).unwrap();
-        storage.put(&object_key, blob.clone(), true).unwrap();
-
-        let mut index = frames::Writer::default();
-        let chunk_tree = index
-            .push(
-                &Body::Chunks {
-                    first: 0,
-                    chunks: vec![(digest, len)],
-                },
-                1,
-            )
-            .unwrap();
-        let child = Record {
-            name: b"file".into(),
+    #[test]
+    fn image_pack_tags_are_stable_and_reserved_content_is_rejected() {
+        assert_eq!(frames::encode(&Content::Reserved).unwrap(), [1]);
+        assert_eq!(frames::encode(&Body::Reserved).unwrap(), [3]);
+        assert_eq!(
+            frames::encode(&Body::BlobChunks {
+                first: 0,
+                chunks: vec![]
+            })
+            .unwrap()[0],
+            5
+        );
+        let record = Record {
+            name: b"file".to_vec(),
             attrs: Attributes {
-                size: u64::from(len),
+                size: 1,
                 ..attrs(1, 2)
             },
             directory: None,
-            content: Some(Content::Chunks(chunk_tree)),
-            digest: Some(digest),
+            content: Some(Content::Reserved),
+            digest: Some(frames::digest(b"x")),
         };
-        let directory = tree(&mut index, 1, 0, 0, vec![child]).unwrap();
-        let root = Record {
-            name: vec![],
-            attrs: attrs(0, 1),
-            directory: Some(directory),
-            content: None,
-            digest: None,
-        };
-        let canonical = "docker.io/library/legacy:test";
-        let manifest_digest = format!("sha256:{}", "c".repeat(64));
-        let mut inventory = vec![(object_key, blob.len() as u64)];
-        if unreferenced {
-            let extra_key = data_key(&hash(b"not reachable")).unwrap();
-            storage
-                .put(&extra_key, b"not reachable".to_vec(), true)
-                .unwrap();
-            inventory.push((extra_key, 13));
-            inventory.sort_unstable();
-        }
-        let metadata = [
-            (
-                "manifest.json",
-                serde_json::to_vec(&Manifest {
-                    format_version: 2,
-                    reference: canonical.into(),
-                    platform: "linux-amd64".into(),
-                    manifest_digest: manifest_digest.clone(),
-                    config_digest: None,
-                    layer_digests: None,
-                })
-                .unwrap(),
-            ),
-            (
-                "config.json",
-                serde_json::to_vec(&Configuration {
-                    format_version: 2,
-                    architecture: "amd64".into(),
-                    env: BTreeMap::new(),
-                    entrypoint: vec![],
-                    cmd: vec![],
-                    totals: ImageTotals::default(),
-                })
-                .unwrap(),
-            ),
-            ("root.bin", frames::encode(&root).unwrap()),
-            ("index.bin", index.finish().unwrap()),
-            ("objects.bin", frames::encode(&inventory).unwrap()),
-        ];
-        let commit = Commit {
-            format: None,
-            format_version: 2,
-            packing: None,
-            image_key: image_key(canonical),
-            platform: "linux-amd64".into(),
-            manifest_digest,
-            metadata: metadata
-                .iter()
-                .map(|(key, bytes)| {
-                    (
-                        (*key).into(),
-                        Descriptor {
-                            sha256: hash(bytes),
-                            bytes: bytes.len() as u64,
-                        },
-                    )
-                })
-                .collect(),
-        };
-        let bytes = serde_json::to_vec(&commit).unwrap();
-        let handle = Handle {
-            version: Version::LegacyV2,
-            image_key: commit.image_key,
-            platform: commit.platform,
-            revision: hash(&bytes)[7..].into(),
-        };
-        storage
-            .put("format.json", format::LEGACY.to_vec(), true)
-            .unwrap();
-        storage
-            .put(&format!("{}/COMMIT.json", handle.prefix()), bytes, true)
-            .unwrap();
-        for (name, bytes) in metadata {
-            storage
-                .put(&format!("{}/{name}", handle.prefix()), bytes, true)
-                .unwrap();
-        }
-        assert!(Format::for_write(&storage).is_err());
-        let cache = PortableCache::new(storage, None, true);
-        assert_eq!(
-            cache
-                .request(Request::Read {
-                    digest: handle.encode(),
-                    path: b"file".into(),
-                    offset: u64::from(len) - 2,
-                    length: 3,
-                })
-                .unwrap()
-                .1,
-            [17, 17]
-        );
-        let output = tempfile::tempdir().unwrap();
-        let export =
-            super::super::export_pool(temp.path(), &handle.encode(), &output.path().join("bundle"));
-        if unreferenced {
-            assert!(
-                export
-                    .unwrap_err()
-                    .to_string()
-                    .contains("export inventory disagrees")
-            );
-        } else {
-            export.unwrap();
-        }
+        assert!(record.validate(false).is_err());
     }
 
     #[test]

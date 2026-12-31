@@ -11,7 +11,7 @@ import { Backend, execute, selection } from "../backend.mjs";
 import registerPi from "../pi.mjs";
 import { registerDsh } from "../dsh.mjs";
 import { callTool, tools } from "../tools.mjs";
-import { contract } from "./session-contract.mjs";
+import { contract } from "./capabilities.mjs";
 
 async function fixture(t) {
   t.mock.method(os, "platform", () => "linux");
@@ -24,18 +24,19 @@ async function fixture(t) {
   await writeFile(binary, `#!${process.execPath}
 import { appendFileSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 const args = process.argv.slice(2);
-if (args[0] === "--session-contract") {
+if (args[0] === "--capabilities") {
   console.log(JSON.stringify(${JSON.stringify(contract)}));
   process.exit(0);
 }
-if (args[0] === "status" && args.includes("--review")) {
+if (args[0] === "review" && args.includes("--json")) {
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args })+"\\n");
   const code = JSON.parse(readFileSync(args[1]+"/fixture-result.json","utf8")).code;
   console.log(JSON.stringify({schema_version:6,filesystem:{target:process.cwd()},
     run:{run_id:"fixture",execution_id:"fixture-execution",state:code?"failed":"completed",
       exit_code:code,finished_at_unix_ms:1,output:{stdout:"task stdout",stderr:"task stderr"}}}));
   process.exit(0);
 }
-if (args[0] === "run" && args[1] === "--session") {
+if (args[0] === "run" && args[1] === "--config") {
   const stage=args[args.indexOf("--stage")+1];
   mkdirSync(stage,{recursive:true});
   writeFileSync(stage+"/fixture-result.json",JSON.stringify({code:args.includes("fail")?7:0}));
@@ -72,9 +73,11 @@ test("run always selects safe Host staging, exact argv, deny-all and deadline", 
   assert.notEqual(call.home, process.env.HOME);
   assert.equal(call.cache, path.join(call.home, ".cache"));
   await assert.rejects(readFile(call.home), { code: "ENOENT" });
+  const config = path.join(path.dirname(result.stage), "run.toml");
+  assert.equal(await readFile(config, "utf8"), '[run]\nexecutor = "host"\nprofile = "safe"\nstdio = "capture"\n');
   assert.deepEqual(call.args, [
-    "run", "--session", "--no-agent-defaults", "--safe", "--executor", "host",
-    "--overlaynet-deny-all", "--stdio", "capture", "--stage", result.stage,
+    "run", "--config", config, "--no-agent-defaults",
+    "--overlaynet-deny-all", "--stage", result.stage,
     "--timeout", "17s", "--", ...argv,
   ]);
   const record = JSON.parse(await readFile(path.join(path.dirname(result.stage), "task.json"), "utf8"));
@@ -87,15 +90,15 @@ test("failure retains exact task identity and never retries or accepts", async (
   const f = await fixture(t);
   const result = await f.backend.run({ argv: ["fail"] });
   assert.equal(result.exit_code, 7);
-  assert.equal((await f.calls()).length, 1);
+  assert.deepEqual((await f.calls())[1].args, ["review", result.stage, "--json"]);
   await f.backend.operate("status", { selector: result.selector });
   await f.backend.operate("review", { selector: result.selector });
   await f.backend.operate("preview", { selector: result.selector, paths: ["file with spaces", "src"] });
   const calls = await f.calls();
-  assert.deepEqual(calls[1].args, ["status", result.stage, "--json"]);
-  assert.deepEqual(calls[2].args, ["review", result.stage, "--json"]);
-  assert.deepEqual(calls[3].args, ["apply", result.stage, "--json", "--dry-run", "--json-diff", "--path=file with spaces", "--path=src"]);
-  assert.equal(calls.length, 4);
+  assert.deepEqual(calls[2].args, ["status", result.stage, "--json"]);
+  assert.deepEqual(calls[3].args, ["review", result.stage, "--json"]);
+  assert.deepEqual(calls[4].args, ["apply", result.stage, "--json", "--dry-run", "--diff", "--path=file with spaces", "--path=src"]);
+  assert.equal(calls.length, 5);
 });
 
 test("reject config overrides, invalid argv, deadlines and selectors before execution", async (t) => {
@@ -148,7 +151,7 @@ test("DOC-PLUGINS-08: unsafe state permissions and replaced task directories fai
   await rename(directory, replacement);
   await symlink(replacement, directory);
   await assert.rejects(f.backend.operate("status", { selector: result.selector }), /symlink/);
-  assert.equal((await f.calls()).length, 1);
+  assert.equal((await f.calls()).length, 2);
 });
 
 test("process output is bounded while both streams are drained", async () => {

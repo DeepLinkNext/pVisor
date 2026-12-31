@@ -177,7 +177,6 @@ struct Suite {
     binary: PathBuf,
     binary_digest: String,
     batch: PathBuf,
-    entry: String,
     session: Option<PreparedSession>,
     checked: BTreeSet<PathBuf>,
     sequence: u64,
@@ -190,16 +189,9 @@ impl Suite {
             "native" => Command::new("/usr/bin/true"),
             "host-run" => {
                 let mut c = Command::new(&self.binary);
-                c.args([
-                    &self.entry,
-                    "--no-agent-defaults",
-                    "--overlaynet",
-                    "off",
-                    "--stdio",
-                    "capture",
-                    "--",
-                    "/usr/bin/true",
-                ]);
+                c.args(["run", "--config"])
+                    .arg(self.batch.join("host.toml"))
+                    .args(["--no-agent-defaults", "--", "/usr/bin/true"]);
                 c
             }
             "status" | "review" => {
@@ -331,25 +323,23 @@ fn prepare(binary: &Path, batch: &Path) -> Result<Suite> {
         b"pvisor benchmark sentinel\n",
     )?;
     let binary = binary.canonicalize()?;
-    let help = observe(Command::new(&binary).arg("--help"), Duration::from_secs(30))?;
+    fs::write(
+        batch.join("host.toml"),
+        "[run]\nexecutor = 'host'\nstdio = 'capture'\n[overlaynet]\nmode = 'off'\n",
+    )?;
+    let help = observe(
+        Command::new(&binary).args(["run", "--help"]),
+        Duration::from_secs(30),
+    )?;
     fs::write(batch.join("help.json"), serde_json::to_vec_pretty(&help)?)?;
     require_success(&help)?;
     let text = String::from_utf8(help.stdout)?;
-    let entry = ["spawn", "run"]
-        .into_iter()
-        .find(|candidate| {
-            text.lines().any(|line| {
-                line.starts_with("  ") && line.split_whitespace().next() == Some(candidate)
-            })
-        })
-        .context("binary does not list Session spawn or run")?
-        .to_owned();
+    ensure!(text.contains("run --config"), "binary lacks run --config");
     let digest = format!("{:x}", Sha256::digest(fs::read(&binary)?));
     let mut suite = Suite {
         binary,
         binary_digest: digest.clone(),
         batch: batch.to_owned(),
-        entry,
         session: None,
         checked: BTreeSet::new(),
         sequence: 0,
@@ -609,7 +599,7 @@ mod tests {
     #[test]
     fn diagnostics_override_retained_disabled_timing_without_mutating_spec() {
         let spec = json!({
-            "argv":["/prepared/pvisor", "spawn", "--", "/usr/bin/true"],
+            "argv":["/prepared/pvisor", "run", "--config", "/prepared/host.toml", "--", "/usr/bin/true"],
             "cwd":"/workspace",
             "env":{
                 "PVISOR_STARTUP_PROFILE":"0", "PVISOR_STARTUP_TIMING":"0",
@@ -630,7 +620,9 @@ mod tests {
             assert_eq!(command.get_current_dir(), Some(Path::new("/workspace")));
             let arguments: Vec<_> = command.get_args().collect();
             assert!(arguments.ends_with(&[
-                std::ffi::OsStr::new("spawn"),
+                std::ffi::OsStr::new("run"),
+                std::ffi::OsStr::new("--config"),
+                std::ffi::OsStr::new("/prepared/host.toml"),
                 std::ffi::OsStr::new("--"),
                 std::ffi::OsStr::new("/usr/bin/true")
             ]));
@@ -674,9 +666,9 @@ mod tests {
             &binary,
             r#"#!/bin/sh
 set -eu
-if [ "$1" = --help ]; then printf '  spawn  Start a Session\n'; exit 0; fi
+if [ "$*" = "run --help" ]; then printf 'Usage: pvisor run --config FILE\n'; exit 0; fi
 test ! -t 0
-if [ "$1" = spawn ]; then
+if [ "$1" = run ] && [ "$2" = --config ] && test -s "$3"; then
   mkdir -p "$PVISOR_RUN_HOME/run-$$"
   printf '{"run":{"run_id":"run-%s","session_id":"s","execution_id":"e","command":["/usr/bin/true"],"state":"completed","exit_code":0},"safety":{"host_process":true,"filesystem_changes_staged":false}}' "$$" > "$PVISOR_RUN_HOME/run-$$/run-bundle.json"
 else

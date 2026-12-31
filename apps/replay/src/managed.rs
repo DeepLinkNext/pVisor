@@ -30,7 +30,6 @@ pub(crate) fn run_managed(
     outer.task.agent = format!("replay-{}", config.replay.agent);
     outer.task.executor = match config.task.executor.as_deref().unwrap_or("host") {
         "host" => TaskExecutorKind::Host,
-        "container" => TaskExecutorKind::Container,
         "vm" | "kvm" => TaskExecutorKind::Vm,
         other => {
             return Err(configuration_error(format!(
@@ -111,7 +110,7 @@ pub(crate) fn run_managed(
         .map_err(|error| configuration_error(format!("flush managed run config: {error}")))?;
 
     let mut command = Command::new(&executable);
-    command.args(["spawn", "--config"]).arg(file.path());
+    command.args(["run", "--config"]).arg(file.path());
     if config.task.safe {
         command.arg("--safe");
     }

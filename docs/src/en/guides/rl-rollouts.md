@@ -5,22 +5,24 @@ Treat each rollout as an independent task: prepare a workspace, run the agent, c
 First validate result collection with an offline task:
 
 ```bash
-pvisor spawn --safe --overlaynet-deny-all --stdio capture \
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\nstdio = "capture"\n' > "$task"
+pvisor run --config "$task" --overlaynet-deny-all \
   --stage ../rollout-001 -- /bin/sh -c 'printf "candidate\n" > answer.txt'
-pvisor status --review --json ../rollout-001 > rollout-001.bundle.json
+pvisor review --json ../rollout-001 > rollout-001.bundle.json
 pvisor inspect --files ../rollout-001 -- cat answer.txt
 ```
 
-Expect a completed task, exit code zero, and a staged `answer.txt`. Have the evaluator read the candidate in the Stage, then run `pvisor drop ../rollout-001` after scoring. Training candidates do not need to be applied to the baseline.
+Expect a completed task, exit code zero, and a staged `answer.txt`. Have the evaluator read the candidate in the Stage, then run `review_id=$(jq -er '.review_context.review_id' rollout-001.bundle.json)
+pvisor drop ../rollout-001 --reviewed "${review_id:?}"` after scoring. Training candidates do not need to be applied to the baseline.
 
 ## How to assemble one rollout today
 
-An evaluation sample today can be one command execution, its model traffic capture, and the native agent trajectory. Prepare a clean workspace for the sample, then run the command and keep the task ID, Run Bundle, optional Gateway trace, and native agent trajectory. Reward computation, the task queue, model training, and cross-node scheduling stay with your existing framework.
+Prepare a clean workspace for each sample. Run the command and keep the task ID, Run Bundle and native agent trajectory. Reward computation, the task queue, model training and cross-node scheduling stay with your existing framework.
 
 | Artifact | Purpose | Does not replace |
 | --- | --- | --- |
 | Run Bundle | Outcome, controls, and file changes | Training-framework reward and dataset metadata |
-| Gateway trace | Model calls through the Gateway | Uncaptured traffic and native agent sessions |
 | Native agent trajectory | Tool-prefix replay for the matching adapter | Process memory snapshots |
 | Logical checkpoint | Forking staged file state | Full environment and external service state |
 
@@ -46,9 +48,10 @@ fi
 jq -n --arg task_id sample-001 --argjson reward "$reward" \
   '{task_id: $task_id, reward: $reward, bundle: "rollout-001.bundle.json"}' \
   > rollout-001.score.json
-pvisor drop ../rollout-001
+review_id=$(jq -er '.review_context.review_id' rollout-001.bundle.json)
+pvisor drop ../rollout-001 --reviewed "${review_id:?}"
 ```
 
 This reward checks content only; replace it with unit tests, environment scores, or human labels for real tasks. If execution checks or file reading fail, retain diagnostics as a failed sample and stop normal scoring. In CI, use `set -e` or explicitly check every return value.
 
-Configure the agent's native trajectory output using [Agent integrations](agents/index.md); follow [Model traffic capture](capture.md) for Gateway recording. Associate trajectories, Bundles, and scores with one task/execution ID. For batches, reuse the [parallel workspace workflow](parallel-agents.md#batch) with a fresh Stage for every sample.
+Configure the agent's native trajectory output using [Agent integrations](agents/index.md). [Gateway routing](capture.md) does not save a transcript. Associate trajectories, Bundles, and scores with one task/execution ID. For batches, reuse the [parallel workspace workflow](parallel-agents.md#batch) with a fresh Stage for every sample.

@@ -631,13 +631,16 @@ fn trial(output: &Path, protocol: &Value, request: &Value, proxy: &Proxy) -> Res
         } else {
             protocol["rootfs"].as_str().unwrap().into()
         };
+        let config = folder.join("run.toml");
+        fs::write(&config, "[run]\nexecutor = 'vm'\n")?;
         let mut argv = strings(&[
             "taskset",
             "-c",
             &cpus,
             "/tmp/lazy-binaries/pvisor",
-            "spawn",
-            "--vm",
+            "run",
+            "--config",
+            config.to_str().context("config path")?,
             "--rootfs",
             &rootfs,
             "--no-agent-defaults",

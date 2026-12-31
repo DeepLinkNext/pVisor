@@ -6,17 +6,17 @@
 
 ## 总览
 
-| 维度 | host（Linux） | host（macOS） | container | VM |
-| --- | --- | --- | --- | --- |
-| 工作区写入 | `@host` 经 FUSE 暂存；普通 `spawn` 默认直写 | 仅直写，Seatbelt 不提供暂存 | 可选 Linux FUSE 暂存 | 经 virtio-fs 服务的写时复制工作区 |
-| 宿主其他路径的写入 | `--filesystem sandbox`：namespace、投影根目录与 Landlock | `--filesystem sandbox`：Seatbelt 写入范围 | 镜像用户空间与配置的挂载 | 独立 guest；根目录写入进临时 upper，退出丢弃 |
-| 读取 | 默认 ambient；`--filesystem sandbox` 下受投影根目录与 Landlock 约束 | 默认保留宿主读取权限。配置文件系统策略后，核对已安装的 Seatbelt 读取机制与授权路径。[已知限制](known-limitations.md) | 镜像内容与配置的挂载 | 只有 rootfs 与声明的挂载；`--rootfs host` 会暴露宿主内容 |
-| 视图内敏感路径 | `--access` 规则与 `--safe` 预设，经 OverlayFS 执行 | 同左 | 同左 | 同左，并作用于根视图 |
-| 网络（选择性策略） | 协作式代理，可被绕过 | `--safe` 下阻断直接连接，代理执行选择性规则 | 协作式代理，需 host 网络 | 不可绕过的 smoltcp 数据面 |
-| 网络（全部拒绝） | 私有 network namespace | Seatbelt 阻断非 loopback IP 与 ambient Unix socket | `--container-network none` | `--overlaynet off` |
-| HOME 与凭据 | `--safe`：HOME 写时复制视图；凭据需显式 `--pass-env` | `--safe`：私有 HOME；原主目录的访问取决于实际读取范围与显式共享 | 只有显式挂载与传入的变量 | 取决于 rootfs；`--rootfs host` 保留宿主 HOME |
-| 子进程 | user/mount/PID namespace；进程组清理 | 进程组清理 | 容器进程树 | guest 内核内 |
-| `--safe` 是否可用 | 可用 | 可用 | **拒绝启动**（缺少完整强制边界） | 可用，要求 `auto` 网络 |
+| 维度 | host（Linux） | host（macOS） | VM |
+| --- | --- | --- | --- |
+| 工作区写入 | `@host` 经 FUSE 暂存；普通 `spawn` 默认直写 | 仅直写，Seatbelt 不提供暂存 | 经 virtio-fs 服务的写时复制工作区 |
+| 宿主其他路径的写入 | `--filesystem sandbox`：namespace、投影根目录与 Landlock | `--filesystem sandbox`：Seatbelt 写入范围 | 独立 guest；根目录写入进临时 upper，退出丢弃 |
+| 读取 | 默认 ambient；`--filesystem sandbox` 下受投影根目录与 Landlock 约束 | 默认保留宿主读取权限。配置文件系统策略后，核对已安装的 Seatbelt 读取机制与授权路径。[已知限制](known-limitations.md) | 只有 rootfs 与声明的挂载；`--rootfs host` 会暴露宿主内容 |
+| 视图内敏感路径 | `--access` 规则与 `--safe` 预设，经 OverlayFS 执行 | 同左 | 同左，并作用于根视图 |
+| 网络（选择性策略） | 协作式代理，可被绕过 | `--safe` 下阻断直接连接，代理执行选择性规则 | 不可绕过的 smoltcp 数据面 |
+| 网络（全部拒绝） | 私有 network namespace | Seatbelt 阻断非 loopback IP 与 ambient Unix socket | `--overlaynet off` |
+| HOME 与凭据 | `--safe`：HOME 写时复制视图；凭据需显式 `--pass-env` | `--safe`：私有 HOME；原主目录的访问取决于实际读取范围与显式共享 | 取决于 rootfs；`--rootfs host` 保留宿主 HOME |
+| 子进程 | user/mount/PID namespace；进程组清理 | 进程组清理 | guest 内核内 |
+| `--safe` 是否可用 | 可用 | 可用 | 可用，要求 `auto` 网络 |
 
 ## 单机 daemon 边界 {#daemon}
 
@@ -27,10 +27,10 @@
 ## 读表时要注意
 
 - **一个维度的控制不提升其他维度。** 暂存文件不能证明网络已隔离；捕获到模型请求也不能证明没有其他连接。
-- **子进程维度目前没有执行器声称完整强制。** 因此 `--strict`（要求每个请求维度都有不可绕过的强制证据）在 host、container、VM 上都会以 `UnsupportedPolicy` 退出。它用于验证失败关闭的行为，不是一个现成的更强沙箱预设。
+- **子进程维度目前没有执行器声称完整强制。** 因此 `--strict`（要求每个请求维度都有不可绕过的强制证据）在 host 和 VM 上都会以 `UnsupportedPolicy` 退出。它用于验证失败关闭的行为，不是一个现成的更强沙箱预设。
 - **macOS VM 不是敌对多租户边界**：VMM 仍拥有调用用户的宿主权限。
 - **主动脱离进程组的后代**不受 host 进程组清理约束。
 
 ## 在 Run Bundle 中核对
 
-`pvisor status --review` 的 Safety boundary 一节列出每个维度实际的控制和警告；`--json` 中 `executor_observations` 是强制力证据，`safety.*` 摘要从它派生。等级含义（`Unenforced`、`Cooperative`、`Enforced`）见[能力、证据与保证边界](../concepts/capabilities-and-evidence.md)。
+`pvisor review --details` 的 Safety boundary 一节列出每个维度实际的控制和警告；`--json` 中 `executor_observations` 是强制力证据，`safety.*` 摘要从它派生。等级含义（`Unenforced`、`Cooperative`、`Enforced`）见[能力、证据与保证边界](../concepts/capabilities-and-evidence.md)。

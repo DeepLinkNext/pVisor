@@ -6,52 +6,11 @@ use super::drivers::{
 use super::implant::{ImplantPlan, OverlayHint};
 #[cfg(feature = "gateway")]
 use crate::GatewayDriverConfig;
-#[cfg(feature = "gateway")]
-use crate::TrajectoryEventSink;
 use crate::{NetworkDriverConfig, OverlayNetMode};
 use pvisor_core::{ControlController, PolicyControlController};
 use pvisor_core::{ExecutionId, NetworkCapability, SessionSpec};
 use std::path::PathBuf;
 use std::sync::Arc;
-
-/// Runtime mechanisms available on this host, not the installed controls for a Run.
-///
-/// `network` and `filesystem` report non-bypassable policy enforcement, not
-/// proxy injection or a staged filesystem projection.
-#[derive(Debug, Clone)]
-pub struct RuntimeCapabilities {
-    pub gateway: bool,
-    pub network: bool,
-    pub filesystem: bool,
-    pub providers: Vec<&'static str>,
-    /// Network interception support available to a VM Execution. This is not a
-    /// claim that every configured executor is currently enforcing it.
-    pub vm_network: bool,
-}
-
-impl Default for RuntimeCapabilities {
-    fn default() -> Self {
-        let vm_network = vm_network_supported();
-        let mut providers = vec![
-            "local-process",
-            "overlaynet-explicit-proxy",
-            "fs-overlay-staging",
-        ];
-        if cfg!(feature = "gateway") {
-            providers.push("in-process-capture");
-        }
-        if vm_network {
-            providers.push("overlaynet-vm-smoltcp");
-        }
-        Self {
-            gateway: cfg!(feature = "gateway"),
-            network: false,
-            filesystem: false,
-            providers,
-            vm_network,
-        }
-    }
-}
 
 fn vm_network_supported() -> bool {
     cfg!(any(
@@ -102,23 +61,22 @@ fn network_config_from_capability(
     }
 }
 
-/// Builder for Execution prepare options (capture / overlay). Crate-private;
-/// public configuration goes through [`crate::PVisorBuilder`].
+/// Driver bindings configured by PVisorBuilder. Model waits bind per Execution.
 #[derive(Clone, Default)]
-pub struct RuntimeSupervisorBuilder {
+pub(crate) struct RuntimeSupervisor {
     #[cfg(feature = "gateway")]
-    gateway: Option<GatewayDriverConfig>,
-    storage: Option<PathBuf>,
+    pub(super) gateway: Option<GatewayDriverConfig>,
     #[cfg(feature = "gateway")]
-    sink: Option<Arc<dyn TrajectoryEventSink>>,
-    overlay: OverlayHint,
-    controller: Option<Arc<dyn ControlController>>,
-    network: Option<NetworkDriverConfig>,
+    bound_model_wait: Option<Arc<dyn pvisor_gateway::model_wait::ModelWaitLifecycle>>,
+    pub(super) storage: Option<PathBuf>,
+    pub(super) overlay: OverlayHint,
+    pub(super) controller: Option<Arc<dyn ControlController>>,
+    pub(super) network: Option<NetworkDriverConfig>,
 }
 
-impl std::fmt::Debug for RuntimeSupervisorBuilder {
+impl std::fmt::Debug for RuntimeSupervisor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RuntimeSupervisorBuilder")
+        f.debug_struct("RuntimeSupervisor")
             .field("storage", &self.storage)
             .field("overlay", &self.overlay)
             .field("network", &self.network)
@@ -126,93 +84,13 @@ impl std::fmt::Debug for RuntimeSupervisorBuilder {
     }
 }
 
-impl RuntimeSupervisorBuilder {
-    pub(crate) fn workspace_target(mut self, target: &std::path::Path) -> Self {
-        if self.overlay.lower_dirs.is_empty() {
-            self.overlay.lower_dirs.push(target.to_owned());
-        }
-        self
-    }
-
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[cfg(feature = "gateway")]
-    pub fn gateway(mut self, gateway: GatewayDriverConfig) -> Self {
-        self.gateway = Some(gateway);
-        self
-    }
-
-    pub fn storage(mut self, storage: PathBuf) -> Self {
-        self.storage = Some(storage);
-        self
-    }
-
-    #[cfg(feature = "gateway")]
-    pub fn trajectory_sink(mut self, sink: Arc<dyn TrajectoryEventSink>) -> Self {
-        self.sink = Some(sink);
-        self
-    }
-
-    pub fn overlay(mut self, overlay: OverlayHint) -> Self {
-        self.overlay = overlay;
-        self
-    }
-
-    pub fn control_controller(mut self, controller: Arc<dyn ControlController>) -> Self {
-        self.controller = Some(controller);
-        self
-    }
-
-    pub fn network(mut self, network: NetworkDriverConfig) -> Self {
-        self.network = Some(network);
-        self
-    }
-
-    pub fn build(self) -> RuntimeSupervisor {
-        RuntimeSupervisor {
-            #[cfg(feature = "gateway")]
-            gateway: self.gateway,
-            #[cfg(feature = "gateway")]
-            bound_model_wait: None,
-            storage: self.storage,
-            #[cfg(feature = "gateway")]
-            sink: self.sink,
-            overlay: self.overlay,
-            custom_controller: self.controller.is_some(),
-            controller: self
-                .controller
-                .unwrap_or_else(|| Arc::new(PolicyControlController)),
-            network: self.network,
-        }
-    }
-}
-
-/// Capture / network / overlay prepare options for one Execution.
-#[derive(Clone)]
-pub struct RuntimeSupervisor {
-    #[cfg(feature = "gateway")]
-    gateway: Option<GatewayDriverConfig>,
-    /// Execution-bound adapter, separate from the immutable configured policy.
-    #[cfg(feature = "gateway")]
-    bound_model_wait: Option<Arc<dyn pvisor_gateway::model_wait::ModelWaitLifecycle>>,
-    storage: Option<PathBuf>,
-    #[cfg(feature = "gateway")]
-    sink: Option<Arc<dyn TrajectoryEventSink>>,
-    overlay: OverlayHint,
-    custom_controller: bool,
-    controller: Arc<dyn ControlController>,
-    network: Option<NetworkDriverConfig>,
-}
-
-impl Default for RuntimeSupervisor {
-    fn default() -> Self {
-        RuntimeSupervisorBuilder::new().build()
-    }
-}
-
 impl RuntimeSupervisor {
+    fn controller(&self) -> Arc<dyn ControlController> {
+        self.controller
+            .clone()
+            .unwrap_or_else(|| Arc::new(PolicyControlController))
+    }
+
     pub(crate) fn continuation_drivers(&self, config: &mut crate::SessionConfig) {
         #[allow(unused_mut)]
         let mut network = self.network.clone().unwrap_or_default();
@@ -241,30 +119,18 @@ impl RuntimeSupervisor {
         #[cfg(feature = "gateway")]
         if let Some(gateway) = &self.gateway {
             config.gateway.mode = if gateway.gateway_enabled {
-                crate::GatewayMode::Capture
+                crate::GatewayMode::Route
             } else {
                 crate::GatewayMode::Off
             };
             config.gateway.admin_listen = gateway.proxy.admin_listen.clone();
-            config.gateway.level = gateway.proxy.capture_level;
             config.gateway.session_header = gateway.proxy.session_header.clone();
-            config.gateway.debug = gateway.proxy.debug;
             config.gateway.routes = gateway.proxy.models.clone();
         }
     }
 
-    pub(crate) fn storage_path(&self) -> Option<&std::path::Path> {
-        self.storage.as_deref()
-    }
     pub(crate) fn write_paths(&self) -> Vec<&std::path::Path> {
-        let paths = self.storage.iter().map(PathBuf::as_path);
-        #[cfg(feature = "gateway")]
-        let paths = paths.chain(
-            self.gateway
-                .iter()
-                .map(|gateway| gateway.output_dir.as_path()),
-        );
-        paths.collect()
+        self.storage.iter().map(PathBuf::as_path).collect()
     }
 
     #[cfg(feature = "gateway")]
@@ -315,9 +181,6 @@ impl RuntimeSupervisor {
                 coordinator
             });
         (runtime, coordinator)
-    }
-    pub(crate) fn overlay_hint(&self) -> &OverlayHint {
-        &self.overlay
     }
     fn network_mode(&self) -> OverlayNetMode {
         self.network
@@ -378,10 +241,6 @@ impl RuntimeSupervisor {
         self.network_mode() == OverlayNetMode::Proxy
     }
 
-    pub fn capabilities(&self) -> RuntimeCapabilities {
-        RuntimeCapabilities::default()
-    }
-
     fn validate_peers(
         &self,
         vm_network: bool,
@@ -399,7 +258,7 @@ impl RuntimeSupervisor {
                 "peer networking requires a native VM with overlaynet mode auto"
             );
             anyhow::ensure!(
-                !self.custom_controller,
+                self.controller.is_none(),
                 "peer networking does not support custom control controllers"
             );
             anyhow::ensure!(
@@ -437,7 +296,7 @@ impl RuntimeSupervisor {
         let is_vm = preparation.executor.kind == pvisor_core::ExecutorKind::VirtualMachine;
         if is_vm && network_mode == OverlayNetMode::Proxy {
             anyhow::bail!(
-                "overlaynet mode `proxy` is only valid for host/container execution; use `auto` for VM smoltcp networking"
+                "overlaynet mode `proxy` is only valid for host execution; use `auto` for VM smoltcp networking"
             );
         }
         #[cfg(feature = "gateway")]
@@ -447,23 +306,37 @@ impl RuntimeSupervisor {
             );
         }
         network.limits.extend_from_slice(supervisor_limits);
+        let staged = !overlay.lower_dirs.is_empty()
+            || overlay.stage_dir.is_some()
+            || overlay.upper_dir.is_some()
+            || overlay.work_dir.is_some()
+            || overlay.merged_dir.is_some();
+        let storage = match &self.storage {
+            Some(path) => path.clone(),
+            None if staged || vm_network || self.proxy_network_is_configured() => {
+                super::session_service::paths::default_storage(
+                    &overlay.lower_dirs,
+                    spec.session_id.as_str(),
+                )?
+            }
+            None => {
+                let plan = self.plan_with_network(spec, &spec.capabilities.network);
+                apply_implant(spec, &plan);
+                return Ok(None);
+            }
+        };
         #[cfg(feature = "gateway")]
         if let Some(gateway) = &self.gateway {
             let mut gateway = gateway.clone();
             gateway.proxy.network = network;
-            let storage = self
-                .storage
-                .clone()
-                .unwrap_or_else(|| PathBuf::from(".pvisor/capture"));
             let session = prepare_gateway_execution(
                 spec,
                 preparation,
                 GatewayPrepareOpts {
                     config: &gateway,
                     storage: &storage,
-                    sink: self.sink.clone(),
                     overlay_override: overlay,
-                    controller: Arc::clone(&self.controller),
+                    controller: self.controller(),
                     bound_model_wait: self.bound_model_wait.clone(),
                     vm_network,
                     peers: self
@@ -480,37 +353,18 @@ impl RuntimeSupervisor {
             .network
             .as_ref()
             .filter(|cfg| cfg.mode == OverlayNetMode::Proxy);
-        let staged = !overlay.lower_dirs.is_empty()
-            || overlay.stage_dir.is_some()
-            || overlay.upper_dir.is_some()
-            || overlay.work_dir.is_some()
-            || overlay.merged_dir.is_some();
-        let storage = match &self.storage {
-            Some(path) => path.clone(),
-            None if staged => PathBuf::from(".pvisor/capture"),
-            None if vm_network || proxy.is_some() => {
-                let path = super::registry::default_session_home().join(spec.session_id.as_str());
-                std::fs::create_dir_all(&path)?;
-                path
-            }
-            None => {
-                let plan = self.plan_with_network(spec, &spec.capabilities.network);
-                apply_implant(spec, &plan);
-                return Ok(None);
-            }
-        };
         let driver = if vm_network {
             LocalNetwork::Vm(VmNetworkPrepareOpts {
                 peers: self.network.as_ref().and_then(|cfg| cfg.peers.clone()),
                 network,
-                controller: Arc::clone(&self.controller),
+                controller: self.controller(),
                 execution_id: execution_id.to_string(),
             })
         } else if let Some(proxy) = proxy {
             LocalNetwork::Proxy {
                 listen: proxy.listen.clone(),
                 network,
-                controller: Arc::clone(&self.controller),
+                controller: self.controller(),
             }
         } else {
             LocalNetwork::None
@@ -543,15 +397,6 @@ impl RuntimeSupervisor {
                 .push("network: in-process OverlayNet proxy configured".into());
             plan.mark_explicit_proxy();
         }
-        #[cfg(feature = "gateway")]
-        if let Some(gateway) = &self.gateway {
-            plan.env.insert(
-                "PVISOR_CAPTURE_STORAGE".into(),
-                gateway.output_dir.display().to_string(),
-            );
-            plan.notes.push("capture: storage path exported".into());
-        }
-
         if network != &spec.capabilities.network {
             plan.notes.push(
                 "network: requested policy overridden by runtime configuration or scoped rules"
@@ -628,9 +473,10 @@ models = []
         }
         let custom: Arc<dyn pvisor_gateway::model_wait::ModelWaitLifecycle> = Arc::new(CustomWait);
         let configured = GatewayDriverConfig::new(test_proxy()).model_wait(custom.clone());
-        let runtime = RuntimeSupervisorBuilder::new()
-            .gateway(configured.clone())
-            .build();
+        let runtime = RuntimeSupervisor {
+            gateway: Some(configured.clone()),
+            ..Default::default()
+        };
         assert!(Arc::ptr_eq(
             runtime
                 .gateway
@@ -647,9 +493,12 @@ models = []
                 .validate_model_wait(pvisor_core::ExecutorKind::Process)
                 .is_ok()
         );
-        let conflicting = RuntimeSupervisorBuilder::new()
-            .gateway(configured.cooperative_model_wait(crate::CooperativeModelWait::default()))
-            .build();
+        let conflicting = RuntimeSupervisor {
+            gateway: Some(
+                configured.cooperative_model_wait(crate::CooperativeModelWait::default()),
+            ),
+            ..Default::default()
+        };
         assert!(
             conflicting
                 .validate_model_wait(pvisor_core::ExecutorKind::VirtualMachine)
@@ -667,18 +516,20 @@ models = []
         let default = GatewayDriverConfig::new(test_proxy());
         assert!(default.cooperative_model_wait.is_none());
         let configured = default.cooperative_model_wait(crate::CooperativeModelWait::default());
-        let runtime = RuntimeSupervisorBuilder::new()
-            .gateway(configured.clone())
-            .build();
+        let runtime = RuntimeSupervisor {
+            gateway: Some(configured.clone()),
+            ..Default::default()
+        };
         assert!(
             runtime
                 .validate_model_wait(ExecutorKind::VirtualMachine)
                 .is_ok()
         );
         assert!(runtime.validate_model_wait(ExecutorKind::Process).is_err());
-        let disabled = RuntimeSupervisorBuilder::new()
-            .gateway(configured.gateway_enabled(false))
-            .build();
+        let disabled = RuntimeSupervisor {
+            gateway: Some(configured.gateway_enabled(false)),
+            ..Default::default()
+        };
         assert!(
             disabled
                 .validate_model_wait(ExecutorKind::VirtualMachine)
@@ -713,9 +564,12 @@ models = []
                 offload_after: Some(Duration::from_secs(1)),
             },
         ] {
-            let runtime = RuntimeSupervisorBuilder::new()
-                .gateway(GatewayDriverConfig::new(test_proxy()).cooperative_model_wait(policy))
-                .build();
+            let runtime = RuntimeSupervisor {
+                gateway: Some(
+                    GatewayDriverConfig::new(test_proxy()).cooperative_model_wait(policy),
+                ),
+                ..Default::default()
+            };
             assert!(
                 runtime
                     .validate_model_wait(ExecutorKind::VirtualMachine)
@@ -725,13 +579,13 @@ models = []
     }
 
     #[test]
-    fn capabilities_report_vm_smoltcp_only_on_supported_hosts() {
-        let capabilities = RuntimeCapabilities::default();
-        assert_eq!(capabilities.vm_network, vm_network_supported());
-        assert_eq!(
-            capabilities.providers.contains(&"overlaynet-vm-smoltcp"),
-            vm_network_supported()
-        );
+    fn vm_network_enforcement_requires_auto_mode_and_platform_support() {
+        let mut runtime = RuntimeSupervisor::default();
+        assert_eq!(runtime.vm_network_is_enforcing(), vm_network_supported());
+        for mode in [OverlayNetMode::Off, OverlayNetMode::Proxy] {
+            runtime.network = Some(NetworkDriverConfig::new(mode, Default::default()));
+            assert!(!runtime.vm_network_is_enforcing());
+        }
     }
 
     #[test]
@@ -739,16 +593,17 @@ models = []
     fn explicit_network_config_is_the_execution_policy_source() {
         let mut proxy = test_proxy();
         proxy.network.mode = pvisor_core::network::NetworkMode::Public;
-        let supervisor = RuntimeSupervisorBuilder::new()
-            .gateway(GatewayDriverConfig::new(proxy))
-            .network(NetworkDriverConfig::new(
+        let supervisor = RuntimeSupervisor {
+            gateway: Some(GatewayDriverConfig::new(proxy)),
+            network: Some(NetworkDriverConfig::new(
                 OverlayNetMode::Proxy,
                 pvisor_core::network::NetworkConfig {
                     mode: pvisor_core::network::NetworkMode::NoNetwork,
                     ..Default::default()
                 },
-            ))
-            .build();
+            )),
+            ..Default::default()
+        };
         let spec = SessionSpec::process("configured-policy", "test", "true");
 
         let network = supervisor.resolve_network_config(&spec);
@@ -761,7 +616,7 @@ models = []
 
     #[test]
     fn absent_network_config_preserves_the_run_spec_policy() {
-        let supervisor = RuntimeSupervisorBuilder::new().build();
+        let supervisor = RuntimeSupervisor::default();
         let mut spec = SessionSpec::process("spec-policy", "test", "true");
         spec.capabilities.network = NetworkCapability::Deny;
 
@@ -778,15 +633,16 @@ models = []
         let mut spec = SessionSpec::process("volatile", "test", "true");
         spec.capabilities.network = NetworkCapability::Deny;
         let mut admitted = crate::PVisor::new().resolve_session(spec)?;
-        let supervisor = RuntimeSupervisorBuilder::new()
-            .network(NetworkDriverConfig::new(
+        let supervisor = RuntimeSupervisor {
+            network: Some(NetworkDriverConfig::new(
                 OverlayNetMode::Auto,
                 pvisor_core::network::NetworkConfig {
                     mode: pvisor_core::network::NetworkMode::Public,
                     ..Default::default()
                 },
-            ))
-            .build();
+            )),
+            ..Default::default()
+        };
         assert_ne!(
             supervisor.plan_for(&admitted.spec).env["PVISOR_NETWORK_POLICY"],
             "deny"
@@ -799,7 +655,7 @@ models = []
             &ExecutionId::new("volatile"),
         )?;
         assert!(drivers.is_none());
-        let pvisor_core::Invocation::Process(process) = &admitted.spec.invocation;
+        let process = &admitted.spec.invocation;
         assert_eq!(process.env["PVISOR_NETWORK_POLICY"], "deny");
         assert!(!process.env.contains_key("PVISOR_STORAGE"));
         Ok(())
@@ -832,7 +688,7 @@ models = []
             },
         ];
 
-        let supervisor = RuntimeSupervisorBuilder::new().build();
+        let supervisor = RuntimeSupervisor::default();
         for capability in cases {
             let mut spec = SessionSpec::process("roundtrip-policy", "test", "true");
             spec.capabilities.network = capability.clone();
@@ -848,14 +704,15 @@ models = []
     fn failed_proxy_bind_publishes_failure_and_releases_storage() -> anyhow::Result<()> {
         let busy = std::net::TcpListener::bind("127.0.0.1:0")?;
         let storage = tempfile::tempdir()?;
-        let supervisor = RuntimeSupervisorBuilder::new()
-            .storage(storage.path().to_owned())
-            .network(NetworkDriverConfig {
+        let supervisor = RuntimeSupervisor {
+            storage: Some(storage.path().to_owned()),
+            network: Some(NetworkDriverConfig {
                 mode: OverlayNetMode::Proxy,
                 listen: busy.local_addr()?.to_string(),
                 ..Default::default()
-            })
-            .build();
+            }),
+            ..Default::default()
+        };
         let mut spec = SessionSpec::process("busy-proxy", "test", "true");
         let preparation = crate::PVisor::new()
             .resolve_session(spec.clone())?
@@ -884,7 +741,14 @@ models = []
 
     #[test]
     #[cfg(feature = "gateway")]
-    fn gateway_bindings_and_diagnostics_do_not_rewrite_resolved_policy() {
+    fn gateway_bindings_do_not_record_or_rewrite_resolved_policy() {
+        for enabled in [false, true] {
+            check_gateway_bindings(enabled);
+        }
+    }
+
+    #[cfg(feature = "gateway")]
+    fn check_gateway_bindings(enabled: bool) {
         let temporary = tempfile::tempdir().unwrap();
         let proxy = ProxyConfig::from_toml_str(
             r#"
@@ -898,14 +762,13 @@ api_key = "test-frozen-key"
 "#,
         )
         .unwrap();
-        let configured = GatewayDriverConfig::new(proxy)
-            .output_dir(temporary.path())
-            .gateway_enabled(false);
+        let configured = GatewayDriverConfig::new(proxy).gateway_enabled(enabled);
         let frozen = configured.proxy.to_toml_string().unwrap();
-        let supervisor = RuntimeSupervisorBuilder::new()
-            .storage(temporary.path().to_path_buf())
-            .gateway(configured)
-            .build();
+        let supervisor = RuntimeSupervisor {
+            storage: Some(temporary.path().to_path_buf()),
+            gateway: Some(configured),
+            ..Default::default()
+        };
         let mut spec = SessionSpec::process("binding-policy", "test", "true");
         let preparation = crate::PVisor::new()
             .resolve_session(spec.clone())
@@ -924,15 +787,18 @@ api_key = "test-frozen-key"
         let record = session.record();
         let actual = record.overlaynet_listen.unwrap();
         assert_ne!(actual, "127.0.0.1:0");
-        assert!(record.gateway_listen.is_none());
-        let diagnostic = pvisor_gateway::runtime::session_config::load_session_proxy_config(
-            temporary.path(),
-            spec.session_id.as_str(),
-        )
-        .unwrap();
-        assert_eq!(diagnostic.listen, actual);
-        assert_ne!(diagnostic.admin_listen, "127.0.0.1:0");
-        assert!(diagnostic.models[0].api_key.is_none());
+        assert_eq!(record.gateway_listen.as_ref(), enabled.then_some(&actual));
+        assert_eq!(spec.invocation.env.contains_key("OPENAI_BASE_URL"), enabled);
+        assert!(!spec.invocation.env.contains_key("PVISOR_CAPTURE_STORAGE"));
+        assert!(!spec.invocation.env.contains_key("PVISOR_CAPTURE_CONFIG"));
+        assert!(
+            !spec
+                .invocation
+                .env
+                .keys()
+                .any(|key| key.starts_with("PVISOR_CAPTURE_"))
+        );
+        assert!(!temporary.path().join(".capture").exists());
         assert_eq!(
             supervisor
                 .gateway
@@ -943,19 +809,21 @@ api_key = "test-frozen-key"
                 .unwrap(),
             frozen
         );
-        drop(session.teardown(Some(0), false, false));
+        drop(session.teardown(false, false));
+        assert!(!temporary.path().join(".capture").exists());
     }
 
     #[test]
     #[cfg(feature = "gateway")]
     fn offline_vm_rejects_gateway_configuration() {
-        let supervisor = RuntimeSupervisorBuilder::new()
-            .network(NetworkDriverConfig::new(
+        let supervisor = RuntimeSupervisor {
+            network: Some(NetworkDriverConfig::new(
                 OverlayNetMode::Off,
                 Default::default(),
-            ))
-            .gateway(GatewayDriverConfig::new(test_proxy()))
-            .build();
+            )),
+            gateway: Some(GatewayDriverConfig::new(test_proxy())),
+            ..Default::default()
+        };
         let mut spec = SessionSpec::process("offline-vm", "test", "true");
         let mut preparation = crate::PVisor::new()
             .resolve_session(spec.clone())
@@ -995,7 +863,10 @@ mod peer_admission_tests {
 
     #[test]
     fn peer_admission_refuses_host_restricted_policy_and_custom_controller() {
-        let runtime = RuntimeSupervisorBuilder::new().network(driver()).build();
+        let runtime = RuntimeSupervisor {
+            network: Some(driver()),
+            ..Default::default()
+        };
         assert!(
             runtime
                 .validate_peers(true, &Default::default(), &[])
@@ -1011,10 +882,11 @@ mod peer_admission_tests {
             ..Default::default()
         };
         assert!(runtime.validate_peers(true, &denied, &[]).is_err());
-        let runtime = RuntimeSupervisorBuilder::new()
-            .network(driver())
-            .control_controller(Arc::new(PolicyControlController))
-            .build();
+        let runtime = RuntimeSupervisor {
+            network: Some(driver()),
+            controller: Some(Arc::new(PolicyControlController)),
+            ..Default::default()
+        };
         assert!(
             runtime
                 .validate_peers(true, &Default::default(), &[])

@@ -611,7 +611,7 @@ fn images_share_content_survive_source_removal_and_copy_up_without_raw_mirror() 
                 .0,
                 Response::Prepared { .. }
             ),
-            "V2 pool and filesystem share one physical encoding"
+            "Image Pack pool and filesystem share one physical encoding"
         );
         let cached = binding(&location, &handle, None);
         assert!(open_local_image(&cached, "arm64", &digest, &scratch, None).is_err());

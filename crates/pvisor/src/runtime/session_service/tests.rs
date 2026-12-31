@@ -217,6 +217,23 @@ fn fork_stage_candidate_resolves_relative_paths_from_current_directory() {
     );
 }
 
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::dangling_leaf("dangling")]
+#[case::dangling_directory("dangling/")]
+#[case::dangling_directory_dot("dangling/.")]
+#[case::dangling_ancestor("dangling/child")]
+#[case::traversal_after_missing_component("missing/../child")]
+fn unresolved_stage_paths_are_rejected_without_creating_directories(#[case] path: &str) {
+    let root = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("missing", root.path().join("dangling")).unwrap();
+    let candidate = root.path().join(path);
+    assert!(fork_stage_candidate(&candidate).is_err());
+    assert!(super::paths::canonical_candidate(&candidate).is_err());
+    assert!(root.path().join("dangling").is_symlink());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn embedded_status_and_drop_publish_generation_without_cli() {
     let root = tempfile::tempdir().unwrap();

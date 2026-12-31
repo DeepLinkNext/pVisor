@@ -17,14 +17,16 @@ For a manual decision, open `pvisor apply edit` and check the final preview, inc
 For a native task, start the agent from the project directory:
 
 ```bash
-pvisor spawn --safe --stage ../stage-001 -- codex
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" --stage ../stage-001 -- codex
 pvisor review ../stage-001 --diff
 pvisor inspect --files ../stage-001 -- git status --short
 ```
 
 Without `--stage`, `--safe` keeps workspace changes in the task store. To choose a location, pass `--stage PATH`, using a fresh directory outside the project for each Run.
 
-`last` resolves the most recent task for the current workspace. If you passed `--stage`, address that path instead of `last`. `status --review` shows evidence and changes, and `inspect --files` runs check commands in a read-only view. See [Finding containers and tasks](../reference/sessions.md).
+`last` resolves the most recent task for the current workspace. If you passed `--stage`, address that path instead of `last`. `review --details` shows evidence and changes, and `inspect --files` runs check commands in a read-only view. See [Finding containers and tasks](../reference/sessions.md).
 
 ## Apply in batches
 
@@ -99,7 +101,7 @@ read -r -p 'Remaining review ID: ' REMAINING_ID
 pvisor drop edit --reviewed "${REMAINING_ID:?}" --json
 ```
 
-Check for a successful exit and `status: dropped` or `already_dropped` before removing the container. A mismatch or unresolved apply blocks a new discard. If discard was already committed, a retry can finish cleanup without making a new decision. Plain `drop` prompts on terminal input; redirected input or `--json` without `--reviewed` discards immediately.
+Check for a successful exit and `status: dropped` or `already_dropped` before removing the container. A mismatch or unresolved apply blocks a new discard. If discard was already committed, retry with the same ID to finish cleanup. Plain `drop` prompts only with terminal input and output. Redirected input or output and `--json` require `--reviewed ID`.
 
 Drop removes only the staged changes that have not been applied. It cannot undo applied batches, network calls, or other external effects. To keep the current state and try another approach, see [checkpoints and forks](fork-checkpoint.md).
 
@@ -108,10 +110,10 @@ Drop removes only the staged changes that have not been applied. It cannot undo 
 Confirm the task has stopped, then read the record in this order: outcome and exit code → actual file and network boundaries and warnings → denied or failed accesses → net file changes. Allow rules and captures do not replace mandatory-control evidence.
 
 ```bash
-pvisor status --review --diff ../stage-001
+pvisor review --details --diff ../stage-001
 pvisor inspect --files ../stage-001 -- git diff -- src
 pvisor apply ../stage-001 --interactive --path src
-pvisor status --review ../stage-001
+pvisor review --details ../stage-001
 ```
 
 After a successful selective apply, the host `src` shows the selected changes and the other unapplied paths remain in the review list. `changed_files` alone does not tell you whether a change is any good; text diffs have a total-byte and per-file limit, so inspect binary or truncated content separately.

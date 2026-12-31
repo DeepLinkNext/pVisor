@@ -8,8 +8,7 @@ use crate::config::VmSettings;
 use crate::executor::{ExecutionContext, Executor, ExecutorOutput};
 use async_trait::async_trait;
 use pvisor_core::{
-    CapabilityEnforcementPlan, ExecutionFailure, ExecutionFailureKind, ExecutionState,
-    ExecutorKind, ExecutorPlan, IsolationKind, ProcessOutput,
+    CapabilityEnforcementPlan, ExecutionFailureKind, ExecutorKind, ExecutorPlan, IsolationKind,
 };
 
 const UNSUPPORTED_MESSAGE: &str =
@@ -125,23 +124,7 @@ impl Executor for VmExecutor {
     }
 
     async fn execute(&self, _context: &ExecutionContext) -> ExecutorOutput {
-        ExecutorOutput {
-            executor_observations: Default::default(),
-
-            state: ExecutionState::Failed,
-
-            exit_code: None,
-            failure: Some(ExecutionFailure {
-                kind: ExecutionFailureKind::Spawn,
-                message: UNSUPPORTED_MESSAGE.into(),
-                retryable: false,
-            }),
-            output: ProcessOutput::default(),
-            value: None,
-            metrics: Default::default(),
-            artifacts: Vec::new(),
-            warnings: Vec::new(),
-        }
+        ExecutorOutput::startup_failure(ExecutionFailureKind::Spawn, UNSUPPORTED_MESSAGE.into())
     }
 }
 

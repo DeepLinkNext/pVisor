@@ -132,7 +132,6 @@ If `doctor` is missing or commands or keys differ from the tutorial, check the b
 command -v pvisor
 pvisor --version
 pvisor run --help
-pvisor spawn --help
 pvisor review --help
 pvisor apply --help
 pvisor drop --help
@@ -144,7 +143,7 @@ Check the path first. For the pip commands above, expect
 environment or put the intended `bin` directory first in `PATH` and recheck.
 Release and development binaries can print the same version.
 
-For interactive review, look for `review --diff`, `review --files`, `apply --interactive --path` and `drop --interactive`. The Mac demo also needs `spawn --vm` and `--stage`. The Linux image demo needs `-v HOST:GUEST:stage`. Only the local tools demo requires `run @host`.
+For interactive review, look for `review --diff`, `review --files`, `apply --interactive --path` and `drop --interactive`. The Mac demo also needs `run --workspace-stage`. The Linux image demo needs `-v HOST:GUEST:stage`. Only the local tools demo requires `run @host`.
 
 [Separate approval](first-run.md#automation) also needs `apply --reviewed`, `apply --approved` and `drop --reviewed`. The CI guide uses `apply --require-changes`. Combined foreground cleanup requires `rm --interactive`.
 

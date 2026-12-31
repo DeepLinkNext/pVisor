@@ -42,7 +42,7 @@ impl SessionService {
         }
         let (required, name) = match resolved.preparation.executor.kind {
             ExecutorKind::Process => (crate::TaskExecutorKind::Host, "host"),
-            ExecutorKind::Container => (crate::TaskExecutorKind::Container, "container"),
+            ExecutorKind::Container => anyhow::bail!("native OCI execution is no longer supported"),
             ExecutorKind::VirtualMachine => (crate::TaskExecutorKind::Vm, "vm"),
         };
         anyhow::ensure!(
@@ -92,7 +92,7 @@ impl SessionService {
         config.task.timeout_ms = spec.runtime.timeout_ms;
         config.task.resource_limits = spec.runtime.resource_limits.clone();
         config.task.agent = spec.agent.name.clone();
-        let pvisor_core::Invocation::Process(process) = &spec.invocation;
+        let process = &spec.invocation;
         // Literal invocation values and image defaults are not host environment grants.
         config
             .task
@@ -127,7 +127,7 @@ impl Session<TaskLaunch<'_, SessionConfig>> {
     /// capture; the permission to write caller stdio is never serialized.
     /// Stream setup can fail at startup, before the workload is invoked.
     pub fn with_foreground_logs(mut self) -> anyhow::Result<Self> {
-        let pvisor_core::Invocation::Process(process) = &self.profile().resolved.spec.invocation;
+        let process = &self.profile().resolved.spec.invocation;
         anyhow::ensure!(
             self.profile().config.overlayfs.is_some()
                 && matches!(
@@ -353,7 +353,7 @@ mod tests {
     use crate::runtime::{ExecutionRecordState, registry::StageLease};
     use crate::{ExecutionContext, Executor, ProcessExecutor, Session, SessionState};
     use async_trait::async_trait;
-    use pvisor_core::{ExecutionState, ExecutorPlan, Invocation, IsolationKind};
+    use pvisor_core::{ExecutionState, ExecutorPlan, IsolationKind};
     use std::{path::Path, sync::Arc};
     use tokio::sync::{oneshot, watch};
 
@@ -465,7 +465,7 @@ mod tests {
 
     fn spec() -> SessionSpec {
         let mut spec = SessionSpec::process("managed-session", "test", "/bin/sh");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
         // The caller's claimed stage is not authority for handoff.
         spec.metadata.insert(
@@ -624,7 +624,7 @@ mod tests {
             .storage(file.join("stage"))
             .build();
         let mut command = spec();
-        let Invocation::Process(process) = &mut command.invocation;
+        let process = &mut command.invocation;
         process.args = vec![
             "-c".into(),
             "echo ran > \"$1\"".into(),

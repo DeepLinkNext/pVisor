@@ -7,15 +7,21 @@ mod semantic;
 mod tool_call;
 mod typed_stream;
 
-/// Maximum accepted JSON request body. Accepted bodies are retained verbatim
-/// for replay, so the capture and conversion paths share the same bound.
+/// Maximum accepted JSON request body.
 pub const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum buffered non-streaming provider response.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum SSE frame size in bytes, excluding the blank-line delimiter.
 pub const MAX_SSE_FRAME_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum complete streaming response retained for durable raw capture.
-pub const MAX_STREAM_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_STREAM_ITEMS: usize = 1024;
+
+pub(crate) fn sse_frame_data(frame: &str) -> String {
+    frame
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("data:").map(str::trim))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 pub use tool_call::{decode_stream_arguments_delta, unquote_chat_tool_arguments};
 pub use typed_stream::TypedStreamTranslator as StreamTranslator;

@@ -274,9 +274,30 @@ mod linux {
                 let root = folder.join("rootfs");
                 fs::create_dir_all(root.join("bench"))?;
                 fs::copy(&self.worker, root.join("bench/net-worker"))?;
+                let config = folder.join("network.toml");
+                fs::write(
+                    &config,
+                    format!(
+                        r#"[run]
+executor = "vm"
+
+[overlaynet]
+mode = "auto"
+policy = "allowlist"
+
+[[overlaynet.rules]]
+host = "localhost.localdomain"
+ports = [{}]
+allow_private_ips = true
+"#,
+                        self.port
+                    ),
+                )?;
                 command
                     .arg(self.output.join(format!("frozen/{arm}")))
-                    .args(["spawn", "--no-agent-defaults", "--vm", "--rootfs"])
+                    .args(["run", "--config"])
+                    .arg(config)
+                    .args(["--no-agent-defaults", "--rootfs"])
                     .arg(root)
                     .arg("--vm-library-dir")
                     .arg(&self.firmware)
@@ -292,17 +313,6 @@ mod linux {
                         "--stage",
                     ])
                     .arg(folder.join("stage"))
-                    .args([
-                        "--overlaynet",
-                        "auto",
-                        "--overlaynet-policy",
-                        "allowlist",
-                        "--overlaynet-rule",
-                    ])
-                    .arg(format!(
-                        "host = \"localhost.localdomain\", ports = [{}], allow_private_ips = true",
-                        self.port
-                    ))
                     .args(["--", "/bench/net-worker"]);
             }
             command

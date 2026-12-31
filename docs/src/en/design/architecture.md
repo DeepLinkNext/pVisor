@@ -28,7 +28,7 @@ For the overall diagram and an end-to-end task walkthrough see [Design and inter
 
 The [daemon](daemon/index.md) VM-only `NativeRuntime` starts execution through `PVisor::start_session` in independent supervisors and reuses in-process `Execution` for controls on the same live Execution. It retains Execution handles and VMs across API restart; the daemon separately owns SDK authentication, admission and confirmed cleanup. Native Session stage/apply, checkpoint/fork and Gateway interfaces keep separate ownership and are not automatically exposed through runtime reuse.
 
-Core defines Session lifecycle rules and control messages. The runtime owns admission and host sockets. Drivers enforce file, network and isolation policies. The `gateway` feature enables capture.
+Core defines Session lifecycle rules and control messages. The runtime owns admission and host sockets. Drivers enforce file, network and isolation policies. The `gateway` feature enables model routing.
 
 ## Technical layers and resource ownership {#technical-layers}
 
@@ -40,9 +40,9 @@ The CLI and embedded callers submit tasks directly to the runtime. The daemon st
 
 File paths converge at `FilesystemService`. The Linux Host FUSE adapter and VM virtio-fs entry share OverlayCore authorization, layered lookup, copy-up and preimage semantics. Each entry retains its inode, handle, protocol-permission and queue state. The VM calls the file service directly without an intermediate host FUSE mount. Staged candidates and target workspace files have separate publication points; [Filesystem design](overlayfs.md#filesystem-service) owns write and recovery ordering.
 
-OverlayNet owns connection authorization and forwarding. VM virtio-net delivers Ethernet frames to the host userspace data plane. Explicit proxy and VM NIC attachment have different coverage. Optional Gateway consumes model-protocol requests for routing, conversion, credential delegation and capture; ordinary network forwarding does not automatically acquire model semantics. See [Network design](overlaynet.md) and [Gateway](gateway.md) for attachment relationships.
+OverlayNet owns connection authorization and forwarding. VM virtio-net delivers Ethernet frames to the host userspace data plane. Explicit proxy and VM NIC attachment have different coverage. Gateway routes model requests, converts protocols and delegates credentials. Ordinary network forwarding does not interpret model messages. See [Network design](overlaynet.md) and [Gateway](gateway.md) for attachment relationships.
 
-The image cache supplies pinned-revision metadata and verified content reads to the file service. The VM owns live mappings and device state; host storage owns image objects, RAM backing, snapshot directories and publication transactions. Cache hits, shared file contents and shared physical RAM pages belong to different layers. [Shared image cache](lazy-image-v2.md) and [Memory mechanisms](memory-optimization/index.md) own their reference and reclamation rules.
+The image cache supplies pinned-revision metadata and verified content reads to the file service. The VM owns live mappings and device state; host storage owns image objects, RAM backing, snapshot directories and publication transactions. Cache hits, shared file contents and shared physical RAM pages belong to different layers. See the reference and reclamation rules for [shared image storage](../reference/shared-image-cache.md#local-image-store) and [memory](memory-optimization/index.md).
 
 ### State inside a VM {#vm-ownership}
 
@@ -75,7 +75,7 @@ Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `pvisor-overla
 | `pvisor-shim` | `pvisor_shim::api`; `Shim` and `ShimRuntime` | Private containerd registration, task and VM adapters |
 | `pvisor-cli` | `pvisor_cli::api`; `Application` and `CommandLine` | Private parsers, dispatch, terminal and companion handling |
 | `pvisor` | Crate root and domain modules | Execution, Session lifecycle and driver coordination |
-| `pvisor-gateway` | `serve` at the crate root and domain modules | Protocol conversion, forwarding and trajectory capture |
+| `pvisor-gateway` | `serve` at the crate root and domain modules | Protocol conversion, forwarding and delivery coordination |
 
 Import contracts from the owning crate. An `api` module declares public data and trait methods and can re-export opaque owners. State, method bodies, validation, platform dispatch and resource management stay private. Declarations are uniform across supported platforms and features; capability queries and explicit unsupported errors describe actual support.
 
@@ -90,7 +90,7 @@ stopped stage. Native VM capture uses a separate execution checkpoint.
 
 ### Session owner and request ownership {#host-session-service}
 
-On Unix, `pvisor run --session` and `pvisor spawn` keep a terminal frontend and one self-executed owner. They inherit
+On Unix, `pvisor run --config FILE` uses a terminal frontend and one self-executed owner. They inherit
 stdio and exchange cancellation/exit information over a private socketpair. The
 owner stays in the original session in a separate process group. Interactive
 execution uses the original controlling terminal, with foreground ownership
@@ -200,7 +200,7 @@ Core shares file/network policy evaluation. User, workspace, session and executo
 | `run.json` | Which executor, resources and live endpoint belong to this Execution? |
 | `completion.json` | Which result and exact Bundle bytes have committed together for this Execution? |
 | Run Bundle | What are the result, control observations, artifacts and file/network summaries? |
-| Gateway trace | Which model requests and responses passed through Gateway? |
+| Gateway status | How many requests are active and what traffic did the proxy observe? |
 | Overlay diff/preimages | Which changes await review and what original state must apply check? |
 
 A durable Execution's completion receipt binds its result and Bundle. [Execution completion](execution-model.md#execution-completion) covers commit ordering and reconciliation when a receipt is absent. [Replay design](replay.md) covers native agent trajectory recovery.

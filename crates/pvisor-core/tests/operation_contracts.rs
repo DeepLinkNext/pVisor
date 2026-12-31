@@ -9,6 +9,28 @@ use pvisor_core::{
 use std::collections::BTreeMap;
 
 #[test]
+fn process_invocation_requires_the_process_wire_tag() {
+    use pvisor_core::SessionSpec;
+    use serde_json::json;
+
+    let mut wire = json!({
+        "run_id": "task", "agent": {"name": "agent"},
+        "invocation": {"kind": "process", "program": "echo", "args": ["hello"]}
+    });
+    let spec: SessionSpec = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(spec.invocation.program, "echo");
+    assert_eq!(spec.invocation.args, ["hello"]);
+    assert_eq!(
+        serde_json::to_value(spec).unwrap()["invocation"]["kind"],
+        "process"
+    );
+    wire["invocation"]["kind"] = json!("remote");
+    assert!(serde_json::from_value::<SessionSpec>(wire.clone()).is_err());
+    wire["invocation"].as_object_mut().unwrap().remove("kind");
+    assert!(serde_json::from_value::<SessionSpec>(wire).is_err());
+}
+
+#[test]
 fn executor_records_preserve_supported_identities_and_reject_retired_kinds() {
     use pvisor_core::{ExecutorIdentity, ExecutorKind, ExecutorPlan, IsolationKind};
     use serde_json::json;
@@ -144,7 +166,7 @@ fn execution_checkpoint_is_bound_to_its_run_encoding_and_capture_operation() {
             "{corruption}"
         );
     }
-    operation.kind = OperationKind::Pause;
+    operation.kind = OperationKind::Pause {};
     assert!(observation(checkpoint).validate(&operation).is_err());
     for request_id in [" ".to_owned(), "x".repeat(257)] {
         assert!(
@@ -240,8 +262,8 @@ proptest! {
 fn vm_control_primitives_round_trip_and_require_matching_results() {
     use pvisor_core::operation::{VmMemory, VmState};
     for (kind, state) in [
-        (OperationKind::Pause, VmState::Paused),
-        (OperationKind::Resume, VmState::Running),
+        (OperationKind::Pause {}, VmState::Paused),
+        (OperationKind::Resume {}, VmState::Running),
     ] {
         let mut operation = plan();
         operation.kind = kind;
@@ -322,7 +344,7 @@ fn vm_control_contract_rejects_bad_paths_unknown_fields_and_mismatched_states() 
         );
     }
     let mut operation = plan();
-    operation.kind = OperationKind::Pause;
+    operation.kind = OperationKind::Pause {};
     operation.rules.clear();
     let mut observation = OperationObservation {
         outcome: Outcome::success(Value::Vm {

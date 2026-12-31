@@ -17,14 +17,16 @@ pvisor review edit --diff
 如果使用原生任务，请在项目目录中启动 Agent：
 
 ```bash
-pvisor spawn --safe --stage ../stage-001 -- codex
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" --stage ../stage-001 -- codex
 pvisor review ../stage-001 --diff
 pvisor inspect --files ../stage-001 -- git status --short
 ```
 
 不传 `--stage` 时，`--safe` 把工作区改动保留在任务存储中；需要指定位置时，用 `--stage PATH`，放在项目外，且每次 Run 使用新目录。
 
-`last` 解析当前工作区最新的任务。使用了 `--stage` 时，用该路径代替 `last`。`status --review` 展示证据和改动，`inspect --files` 在只读视图中执行检查命令。见 [容器与任务的查找和存储](../reference/sessions.md)。
+`last` 解析当前工作区最新的任务。使用了 `--stage` 时，用该路径代替 `last`。`review --details` 展示证据和改动，`inspect --files` 在只读视图中执行检查命令。见 [容器与任务的查找和存储](../reference/sessions.md)。
 
 ## 分批应用
 
@@ -96,7 +98,7 @@ read -r -p 'Remaining review ID: ' REMAINING_ID
 pvisor drop edit --reviewed "${REMAINING_ID:?}" --json
 ```
 
-确认命令成功退出，且 `status` 为 `dropped` 或 `already_dropped` 后再删除容器。ID 不匹配或存在未完成的写回时，拒绝新的丢弃决定。若已持久化丢弃决定，重试可以继续清理，不会再次决定。普通 `drop` 在终端输入时默认询问；不带 `--reviewed` 时，重定向输入或指定 `--json` 会直接丢弃。
+确认命令成功退出，且 `status` 为 `dropped` 或 `already_dropped` 后再删除容器。ID 不匹配或存在未完成的写回时，拒绝新的丢弃决定。若已持久化丢弃决定，可用同一 ID 重试以继续清理。普通 `drop` 仅在输入和输出都是终端时询问；重定向输入或输出或指定 `--json` 时必须提供 `--reviewed ID`。
 
 丢弃只移除尚未应用的暂存改动，不能撤销已应用批次、网络调用或其他外部影响。想在丢弃前保留当前状态、换个思路继续，见[逻辑检查点与分叉](fork-checkpoint.md)。
 
@@ -105,10 +107,10 @@ pvisor drop edit --reviewed "${REMAINING_ID:?}" --json
 先确认任务已停止，再按以下顺序读记录：结果与退出码 → 实际文件/网络边界和警告 → 拒绝或失败的访问 → 净文件改动。允许规则和捕获记录不能代替强制力证据。
 
 ```bash
-pvisor status --review --diff ../stage-001
+pvisor review --details --diff ../stage-001
 pvisor inspect --files ../stage-001 -- git diff -- src
 pvisor apply ../stage-001 --interactive --path src
-pvisor status --review ../stage-001
+pvisor review --details ../stage-001
 ```
 
 成功的选择性 apply 后，宿主 `src` 应出现所选改动，审查清单里其他未应用路径仍保留。只看 `changed_files` 不能判断改动质量；文本 diff 有总字节数和单文件大小限制，二进制文件或被截断的内容需另行检查。

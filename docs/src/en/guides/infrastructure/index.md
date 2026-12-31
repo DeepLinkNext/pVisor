@@ -37,7 +37,7 @@ An inference request may need several consecutive tool calls that accumulate res
 
 See [workspace checkpoints](../fork-checkpoint.md) for file branches, the [CLI contract](../../reference/cli.md#full-vm-execution-checkpoints) for execution restoration, and the [replay guide](../replay.md) for trajectory continuation. These methods retain different kinds of state.
 
-Trajectory capture and replay also apply to [local Agent workflows](../index.md#trajectories). Validate [capture](../capture.md) and [replay](../replay.md) with one task before integrating the same workflow into inference or evaluation services.
+Model routing and replay also apply to [local Agent workflows](../index.md#trajectories). Validate [routing](../capture.md) and [replay](../replay.md) with one task before integrating the same workflow into inference or evaluation services.
 
 ## Deliver samples for evaluation and RL {#rl}
 
@@ -45,7 +45,7 @@ Connect your evaluator to the [single-rollout example](../rl-rollouts.md) on one
 
 For batch runs, give each attempt its own workspace and execution ID. Store the task ID, execution ID, input versions, trajectory location and score together. Track execution failures, access denials and recording errors separately so an infrastructure failure doesn't count as a wrong answer.
 
-Explicitly enable [capture](../capture.md) when model communication records are needed. External orchestration integrations own multi-node handoff and centralized evidence; see [execution and orchestration research](../../design/research/index.md#ownership) for the design and current gaps.
+Keep agent-native records when model history is needed. External orchestration integrations own multi-node handoff and centralized evidence; see [execution and orchestration research](../../design/research/index.md#ownership) for the design and current gaps.
 
 ## Manage resources across the lifecycle {#resources}
 

@@ -1,4 +1,4 @@
-//! OpenAI-compatible `/v1/models` view of the capture gateway config.
+//! OpenAI-compatible `/v1/models` view of configured routes.
 
 use serde_json::{Value, json};
 

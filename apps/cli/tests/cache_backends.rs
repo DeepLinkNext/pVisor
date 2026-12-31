@@ -1010,8 +1010,7 @@ fn main() {
             .args(["--config"])
             .arg(&config)
             .args([
-                "--executor",
-                "vm",
+                "--vm",
                 "--no-agent-defaults",
                 "--gateway-mode",
                 "off",

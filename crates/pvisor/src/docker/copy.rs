@@ -538,9 +538,18 @@ struct CopyMode {
     destination_directory: bool,
 }
 
-fn directory_syntax(path: &Path) -> bool {
-    let raw = path.as_os_str().as_bytes();
-    raw.ends_with(b"/") || raw.ends_with(b"/.") || raw == b"." || raw == b".."
+impl CopyMode {
+    fn from_paths(source: &Path, destination: &Path) -> Self {
+        // Normalization discards trailing slash and /. semantics.
+        let raw = destination.as_os_str().as_bytes();
+        Self {
+            contents: source.as_os_str().as_bytes().ends_with(b"/."),
+            destination_directory: raw.ends_with(b"/")
+                || raw.ends_with(b"/.")
+                || raw == b"."
+                || raw == b"..",
+        }
+    }
 }
 
 fn transfer(
@@ -691,50 +700,12 @@ impl Store {
         source: &Path,
         destination: &Path,
     ) -> anyhow::Result<()> {
-        let contents = source.as_os_str().as_bytes().ends_with(b"/.");
-        let destination_directory = directory_syntax(destination);
+        let mode = CopyMode::from_paths(source, destination);
         let source = normal(source)?;
         let (host, target) = Host::endpoint(destination)?;
-        let guard = self.lock()?;
-        let instance = self.resolve(selector)?;
-        ensure!(
-            !instance.config.mounts.iter().any(|mount| mount.staged),
-            "cp refuses staged containers"
-        );
-        if self.active(&instance)? {
-            ensure!(instance.state == "running", "container is not ready for cp");
-            drop(guard);
-            transfer(
-                &Guest {
-                    store: self,
-                    instance: &instance,
-                },
-                &source,
-                &host,
-                &target,
-                CopyMode {
-                    contents,
-                    destination_directory,
-                },
-                &self.root,
-            )
-        } else {
-            ensure!(
-                !matches!(instance.state.as_str(), "starting" | "restarting"),
-                "container lifecycle is unsettled"
-            );
-            transfer(
-                &Offline::new(self, &instance, &source)?,
-                &source,
-                &host,
-                &target,
-                CopyMode {
-                    contents,
-                    destination_directory,
-                },
-                &self.root,
-            )
-        }
+        self.with_copy_tree(selector, &source, |tree| {
+            transfer(tree, &source, &host, &target, mode, &self.root)
+        })
     }
 
     /// Copy ordinary host files/directories into a container, with the same
@@ -743,10 +714,20 @@ impl Store {
     /// setuid/setgid, xattrs or timestamps. Read-only live mounts reject writes.
     /// Destination parents must exist; omitted guest leading slash means root.
     pub fn copy_to(&self, source: &Path, selector: &str, destination: &Path) -> anyhow::Result<()> {
-        let contents = source.as_os_str().as_bytes().ends_with(b"/.");
-        let destination_directory = directory_syntax(destination);
+        let mode = CopyMode::from_paths(source, destination);
         let (host, from) = Host::endpoint(source)?;
         let destination = normal(destination)?;
+        self.with_copy_tree(selector, &destination, |tree| {
+            transfer(&host, &from, tree, &destination, mode, &self.root)
+        })
+    }
+
+    fn with_copy_tree(
+        &self,
+        selector: &str,
+        guest_path: &Path,
+        copy: impl FnOnce(&dyn Tree) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let guard = self.lock()?;
         let instance = self.resolve(selector)?;
         ensure!(
@@ -755,37 +736,18 @@ impl Store {
         );
         if self.active(&instance)? {
             ensure!(instance.state == "running", "container is not ready for cp");
+            // Only offline transfers need the catalog fence during I/O.
             drop(guard);
-            transfer(
-                &host,
-                &from,
-                &Guest {
-                    store: self,
-                    instance: &instance,
-                },
-                &destination,
-                CopyMode {
-                    contents,
-                    destination_directory,
-                },
-                &self.root,
-            )
+            copy(&Guest {
+                store: self,
+                instance: &instance,
+            })
         } else {
             ensure!(
                 !matches!(instance.state.as_str(), "starting" | "restarting"),
                 "container lifecycle is unsettled"
             );
-            transfer(
-                &host,
-                &from,
-                &Offline::new(self, &instance, &destination)?,
-                &destination,
-                CopyMode {
-                    contents,
-                    destination_directory,
-                },
-                &self.root,
-            )
+            copy(&Offline::new(self, &instance, guest_path)?)
         }
     }
 }
@@ -793,6 +755,24 @@ impl Store {
 #[cfg(test)]
 mod segmented_tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::ordinary("src", "dst", false, false)]
+    #[case::contents("src/.", "dst", true, false)]
+    #[case::directory("src/", "dst/", false, true)]
+    #[case::both("src/.", "dst/.", true, true)]
+    #[case::current("src", ".", false, true)]
+    #[case::parent("src", "..", false, true)]
+    fn copy_mode_uses_original_path_syntax(
+        #[case] source: &str,
+        #[case] destination: &str,
+        #[case] contents: bool,
+        #[case] directory: bool,
+    ) {
+        let mode = CopyMode::from_paths(Path::new(source), Path::new(destination));
+        assert_eq!(mode.contents, contents);
+        assert_eq!(mode.destination_directory, directory);
+    }
 
     #[rstest::rstest]
     fn stopped_upper_follows_persistent_branch_mode() -> anyhow::Result<()> {

@@ -14,17 +14,16 @@ async function executable(binary) {
   return binary;
 }
 
-async function probeRuntime(binary, { imageWorkspace, workspaceFrom, selecting, terminal }) {
+async function probeRuntime(binary, { imageWorkspace, workspaceFrom, selecting, terminal, statusOnly }) {
   try {
-    const { stdout } = await promisify(execFile)(binary, ["--session-contract"], {
+    const { stdout } = await promisify(execFile)(binary, ["--capabilities"], {
       timeout: 10_000, maxBuffer: 256 * 1024,
     });
     const contract = JSON.parse(stdout);
     const flags = (value) => Array.isArray(value) && value.every((flag) => typeof flag === "string");
-    if (contract?.operation !== "session_contract" || contract.schema_version !== 1 ||
-        !["task", "run", "apply", "status"].every((key) => flags(contract[key])) ||
-        (contract.exec !== undefined && !flags(contract.exec))) {
-      throw new Error("Invalid native Session contract");
+    if (contract?.operation !== "capabilities" || contract.schema_version !== 1 ||
+        !["run", "apply", "status", "exec"].every((key) => contract[key] === undefined || flags(contract[key]))) {
+      throw new Error("Invalid native CLI capabilities");
     }
     const requireFlags = (command, ...required) => {
       for (const flag of required) {
@@ -33,13 +32,27 @@ async function probeRuntime(binary, { imageWorkspace, workspaceFrom, selecting, 
         }
       }
     };
-    if (imageWorkspace) requireFlags("run", "--workspace-stage", "--network", "--timeout");
-    else requireFlags("task", "--safe", "--no-agent-defaults", "--stage", "--timeout", "--overlaynet-deny-all", "--executor", "--stdio");
-    requireFlags("status", "--json", "--lifecycle");
-    requireFlags("apply", "--path", "--dry-run", "--json");
-    if (selecting) requireFlags("apply", "--json-diff", "--approved");
+    if (terminal || statusOnly || !selecting) requireFlags("status", "--json", "--lifecycle");
+    if (terminal) {
+      if (contract.exec_stage_path !== true) {
+        throw new Error("CAPABILITY_UNSUPPORTED: exec lacks stage path support");
+      }
+      requireFlags("exec", "--interactive", "--tty");
+    }
+    if (!terminal && !statusOnly && !selecting) {
+      if (imageWorkspace) requireFlags("run", "--workspace-stage", "--network", "--timeout");
+      else requireFlags("run", "--config", "--no-agent-defaults", "--stage", "--timeout", "--overlaynet-deny-all", "--rootfs");
+    }
+    if (selecting) {
+      requireFlags("apply", "--path", "--dry-run", "--json", "--diff", "--approved");
+      if (Object.hasOwn(contract, "apply_diff_json") && typeof contract.apply_diff_json !== "boolean") {
+        throw new Error("Invalid apply_diff_json capability");
+      }
+      if (contract.apply_diff_json !== true) {
+        throw new Error("CAPABILITY_UNSUPPORTED: apply requires apply_diff_json: true");
+      }
+    }
     if (workspaceFrom) requireFlags("run", "--workspace-from");
-    if (terminal) requireFlags("exec", "--session");
     return binary;
   } catch (error) {
     throw new Error(`Incompatible pVisor at ${binary}: ${error.message}. ${installation} No downgraded execution is allowed.`);

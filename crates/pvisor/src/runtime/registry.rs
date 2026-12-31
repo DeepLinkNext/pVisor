@@ -987,18 +987,10 @@ fn resolve_last(read: ReadExecution, current: &Path) -> anyhow::Result<Execution
     {
         return Ok(record);
     }
-    for ancestor in current.ancestors() {
-        let storage = ancestor.join(".pvisor/capture");
-        if let Some(record) =
-            latest_workspace_run(read_run_index(read, &storage, true)?, matching_depth)
-        {
-            return Ok(record);
-        }
-    }
     anyhow::bail!(
         "no pVisor Run found for the current workspace ({}); `last` requires an enclosing \
          stage or a Run registered for this workspace. Pass the Session id or an explicit stage \
-         path, for example `pvisor status --review PATH`",
+         path, for example `pvisor review PATH --details`",
         current.display()
     );
 }
@@ -1118,28 +1110,7 @@ fn resolve_path(read: ReadExecution, path: &Path) -> anyhow::Result<ExecutionRec
         return Ok(record);
     }
 
-    // A target or merged path is not necessarily below stage_dir. Scan the
-    // nearest project storage and compare canonical roots.
-    for ancestor in absolute.ancestors() {
-        let storage = ancestor.join(".pvisor").join("capture");
-        if storage.is_dir() {
-            for record in read_run_index(read, &storage, false)? {
-                if record.overlay.as_ref().is_some_and(|overlay| {
-                    path_within(&absolute, &overlay.target)
-                        || path_within(&absolute, &overlay.merged_dir)
-                        || path_within(&absolute, overlay.upper.path())
-                }) {
-                    return Ok(record);
-                }
-            }
-        }
-    }
     anyhow::bail!("no pVisor Run metadata found for {}", path.display())
-}
-
-fn path_within(path: &Path, root: &Path) -> bool {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    path.starts_with(root)
 }
 
 fn read_run_index(
@@ -1676,7 +1647,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let stage = temp.path().join("stage");
         let mut spec = pvisor_core::SessionSpec::process("local-overlay", "test", "/bin/sleep");
-        let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["60".into()];
         let handle = crate::PVisor::builder()
             .storage(&stage)
@@ -2120,6 +2091,50 @@ mod tests {
                     "{error:#}"
                 );
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[cfg(feature = "gateway")]
+    fn gateway_defaults_to_per_task_storage() -> anyhow::Result<()> {
+        use pvisor_core::{ExecutionState, SessionSpec};
+        use pvisor_gateway::config::ProxyConfig;
+
+        isolated_discovery(|workspace| {
+            fs::create_dir(&workspace)?;
+            let proxy = ProxyConfig::from_toml_str(
+                "listen = '127.0.0.1:0'\nadmin_listen = '127.0.0.1:0'\nmodels = []",
+            )?;
+            let visor = crate::PVisor::builder()
+                .gateway(crate::GatewayDriverConfig::new(proxy))
+                .instance_control(false)
+                .build();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            for id in ["run-first", "run-second"] {
+                let mut spec = SessionSpec::process(id, "test", "/bin/sh");
+                spec.metadata
+                    .insert("pvisor.workspace".into(), serde_json::json!(workspace));
+                let stage = default_session_home().join(id);
+                spec.invocation.inherit_env = false;
+                spec.invocation.args = vec![
+                    "-c".into(),
+                    r#"test "$PVISOR_STORAGE" = "$1""#.into(),
+                    "sh".into(),
+                    stage.to_str().unwrap().into(),
+                ];
+                let result =
+                    rt.block_on(async { visor.start_session(spec).await?.wait().await })?;
+                assert_eq!(result.state, ExecutionState::Completed);
+                let found = lookup_session_id(Path::new(id), &default_session_home())?.unwrap();
+                assert_eq!(found.storage, stage);
+                assert_eq!(found.stage_dir(), stage);
+                assert!(found.gateway_listen.is_some());
+                assert!(!stage.join(".capture").exists());
+            }
+            assert!(!Path::new(".pvisor").exists());
             Ok(())
         })
     }

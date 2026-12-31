@@ -10,11 +10,12 @@ pvisor_example_reset
 mkdir -p "$work_dir/base"
 printf 'original\n' >"$work_dir/base/existing.txt"
 base="$work_dir/base"
+printf 'filesystem = "sandbox"\n[run]\nexecutor = "host"\nstdio = "capture"\n' >"$work_dir/run.toml"
 
 # The project workspace is reusable; pVisor creates an independent stage for this Run.
 (
   cd "$base"
-  "$pvisor_bin" spawn --filesystem sandbox --stage "$PVISOR_RUN_HOME/run-isolation" --stdio capture -- \
+  "$pvisor_bin" run --config "$work_dir/run.toml" --stage "$PVISOR_RUN_HOME/run-isolation" -- \
     /bin/sh -c 'printf "changed\n" > existing.txt; printf "new\n" > new.txt'
 )
 run_dir="$(find "$PVISOR_RUN_HOME" -mindepth 1 -maxdepth 1 -type d -name 'run-*' -print -quit)"

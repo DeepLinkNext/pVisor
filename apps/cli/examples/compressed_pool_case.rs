@@ -24,7 +24,7 @@ mod linux {
         OverlayHint, PVisor, VmExecutor, VmSettings,
         ram_backing::ipc::{PoolClient, SealedClient},
     };
-    use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
+    use pvisor_core::{ExecutionState, SessionSpec, StdioMode};
     use serde_json::json;
     use std::{
         fs,
@@ -195,7 +195,7 @@ print('daemon-pool-guest-ok', index, flush=True)
                     .build();
                 let mut spec = SessionSpec::process(format!("compressed-pool-{index}"), "pool-case",
                     std::env::var("PVISOR_CASE_VM_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into()));
-                let Invocation::Process(process) = &mut spec.invocation;
+                let process = &mut spec.invocation;
                 process.args = vec!["-c".into(), GUEST.into(), index.to_string(),
                     if mode == PoolMode::Physical { "physical" } else { "compressed" }.into()];
                 process.cwd = Some("/workspace".into());

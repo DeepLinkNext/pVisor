@@ -608,7 +608,7 @@ for (const kind of ["pi", "dsh", "codex"]) {
     assert.notEqual(/^parent-home=(.+)$/m.exec(parent.stdout)[1], /^child-home=(.+)$/m.exec(child.stdout)[1]);
     assert.ok(child.lineage?.parent_run_id);
     const readBundle = async (selector) => JSON.parse(ok(await execute(f.binary,
-      ["status", selector, "--review", "--json"], { cwd: f.project })).stdout);
+      ["review", selector, "--json"], { cwd: f.project })).stdout);
     const parentBundle = await readBundle(parent.selector);
     const childBundle = await readBundle(child.selector);
     assert.equal(childBundle.safety.network_non_bypassable, parentBundle.safety.network_non_bypassable);

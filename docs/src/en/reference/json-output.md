@@ -2,7 +2,7 @@
 
 Use JSON to connect tasks to scripts: check the outcome, inspect the actual boundaries, then choose which files to accept. The queries below provide a starting point for CI decisions.
 
-`status --json` is useful for task status; `status --review --json` returns the full review Run Bundle. Use the Bundle to review completed execution and check the [evidence fields](run-bundle.md).
+`status --json` is useful for task status; `review --json` returns the full review Run Bundle. Use the Bundle to review completed execution and check the [evidence fields](run-bundle.md).
 
 The downloadable JSON samples are historical Linux captures. They predate Session control v3 and Operation v2. Use them to test the filters below. New output omits the guest cooperation snapshot and uses `session.execute` for launch.
 
@@ -10,13 +10,15 @@ The downloadable JSON samples are historical Linux captures. They predate Sessio
 
 | Command | Object | Use |
 | --- | --- | --- |
+| `pvisor --capabilities` | Schema 1, operation `capabilities` | Check CLI options and supported combinations without probing the host |
+| `version --format json` | `Client.Version`, `Client.Os`, `Client.Arch`, `Server: null` | Identify the Unix client; there is no Docker Engine server |
+| `info --format json` | `Containers`, `ContainersRunning`, `ContainersPaused`, `ContainersStopped`, `Images` | Read local inventory; `Pvisor.ContainersOther` counts unclassified states |
 | `status --json` | Status and optional filesystem/network summaries | Liveness/stage overview; not complete control evidence |
-| `status --review --json` | Complete versioned Run Bundle | Post-run review and machine consumers |
 | `review --json` | Schema-6 Bundle plus `review_context` | Same review path; `--checkpoint ID` selects a saved workspace |
-| `kill --session --json` | Schema 1, operation `kill` | Distinguish a termination request from an already stopped Session |
+| `kill ./stage --json` | Schema 1, operation `kill` | Distinguish a termination request from an already stopped Session |
 | `checkpoint create/list/show/delete/gc --json` | Schema 1, operation `checkpoint.*` | Session-scoped workspace and execution checkpoint management |
 
-`--review --json` and `--diff` are mutually exclusive. Do not parse human review text.
+`review --json` and `--diff` are mutually exclusive. Do not parse human review text.
 
 ## Container changes {#container-changes}
 
@@ -63,7 +65,7 @@ Full inspect output can contain environment values and command arguments; avoid 
 
 ```bash
 pvisor status --json ../stage-001
-pvisor status --review --json ../stage-001 > ../review-001.json
+pvisor review --json ../stage-001 > ../review-001.json
 jq '.safety.network_non_bypassable' ../review-001.json
 jq '.filesystem.changes // [] | map({path, kind})' ../review-001.json
 jq '.network.intercepted // null' ../review-001.json
@@ -135,7 +137,9 @@ After partial acceptance, obtain a new ID from the remaining inventory. A succes
 existing discard decision, not a new approval. On failure check the nonzero exit
 and stderr; never retry without the ID.
 
-When `apply --help` lists `--json-diff`, use `apply SOURCE --path PATH --dry-run --json --json-diff`
+For a combined preview, require `apply_diff_json: true` in
+`pvisor --capabilities`. The individual flags alone do not establish
+combination support. Use `apply SOURCE --path PATH --dry-run --diff --json`
 to collect the plan and selected diff under the same locks. A `ready` preview
 adds a `diff` string to the schema-1 result. Diff bodies share 256 KiB;
 the string including skip and truncation notices is limited to 512 KiB.
@@ -161,6 +165,6 @@ All checkpoint success envelopes include `schema_version = 1`, `operation`, and 
 | `checkpoint.delete` | `checkpoint_id`, `deleted = true` |
 | `checkpoint.gc` | `scope`, `root`, `removed_transactions`, `execution_removed_transactions`, `published_checkpoints_deleted = 0` |
 
-`kill --session --json` returns `already_stopped = true` with the stored state for a stopped Session. Otherwise it returns `state = "stopping"`, `termination_requested = true`; this confirms the request, not completed shutdown. Poll status for the resulting state.
+`kill ./stage --json` returns `already_stopped = true` with the stored state for a stopped Session. Otherwise it returns `state = "stopping"`, `termination_requested = true`; this confirms the request, not completed shutdown. Poll status for the resulting state.
 
 Companion commands such as replay own their output formats. Use [`apply --json`](cli.md#apply-results) for the apply result and recovery evidence. Ordinary `run`, `resume`, `fork`, and `drop` do not emit a JSON success envelope. Read status or the Bundle and preserve the exit status. `suspend --json` succeeds only after checkpoint publication and native termination: it returns `schema_version = 1`, `operation = "suspend"`, `session_id`, `state = "suspended"`, `request_id`, `checkpoint_id`, `kind = "execution"`, and `checkpoint`. Unsupported profiles report errors on stderr without a checkpoint success object. `pvisor --help` lists the commands available in the current installation.

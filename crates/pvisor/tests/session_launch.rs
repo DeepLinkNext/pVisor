@@ -8,7 +8,7 @@ use pvisor::{
 };
 use pvisor_core::{
     ExecutionProfile, ExecutionState, ExecutorKind, ExecutorPlan, FilesystemAccess,
-    FilesystemCapability, Invocation, IsolationKind, PolicyMode, SessionSpec, StdioMode,
+    FilesystemCapability, IsolationKind, PolicyMode, SessionSpec, StdioMode,
 };
 use std::path::Path;
 use std::sync::{
@@ -81,7 +81,7 @@ async fn configured_application_home_requires_explicit_projection() {
             }
             let spec =
                 SessionService::configured_spec(&config, launch(root.path(), &storage)).unwrap();
-            let Invocation::Process(process) = &spec.invocation;
+            let process = &spec.invocation;
             assert_eq!(process.env["HOME"], std::env::var("HOME").unwrap());
             assert_eq!(
                 process.env["XDG_STATE_HOME"],
@@ -107,7 +107,7 @@ fn continuation_projects_only_explicit_host_names_still_in_the_invocation() {
     let mut config = SessionConfig::default();
     config.task.pass_env = vec!["REMOVED".into(), "EXPLICIT".into()];
     let mut spec = SessionSpec::process("projection", "test", "true");
-    let Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     process.inherit_env = false;
     process.env.insert("EXPLICIT".into(), "provided".into());
     process.env.insert("LITERAL".into(), "sdk-only".into());
@@ -118,7 +118,7 @@ fn continuation_projects_only_explicit_host_names_still_in_the_invocation() {
     let plan = SessionService::prepare_managed(&visor, spec, config).unwrap();
     assert!(!plan.config().task.inherit_env);
     assert_eq!(plan.config().task.pass_env, ["EXPLICIT"]);
-    let Invocation::Process(admitted) = &plan.spec().invocation;
+    let admitted = &plan.spec().invocation;
     assert_eq!(admitted.env["LITERAL"], "sdk-only");
 }
 
@@ -132,12 +132,12 @@ fn rootless_admission_does_not_infer_grants_or_arguments_from_the_program() {
         let mut spec = SessionSpec::process("client", "test", program);
         spec.runtime.profile = ExecutionProfile::Safe;
         spec.capabilities.network = pvisor_core::NetworkCapability::Deny;
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.inherit_env = false;
         process.args = vec!["--literal".into()];
         let prepared =
             SessionService::prepare_managed(&visor, spec, SessionConfig::default()).unwrap();
-        let Invocation::Process(process) = &prepared.spec().invocation;
+        let process = &prepared.spec().invocation;
         assert!(!process.inherit_env);
         assert_eq!(process.args, ["--literal"]);
         assert!(prepared.spec().capabilities.filesystem.is_empty());
@@ -170,7 +170,7 @@ fn configured_host_request_preserves_policy_stdio_limits_and_lineage_without_sta
         },
     )
     .unwrap();
-    let Invocation::Process(process) = &spec.invocation;
+    let process = &spec.invocation;
     assert_eq!(process.program, "/bin/echo");
     assert_eq!(process.args, ["literal ; argument"]);
     assert_eq!(process.cwd.as_deref(), workspace.to_str());
@@ -225,7 +225,7 @@ fn configured_stage_keeps_project_scope_separate_from_guest_cwd() {
         },
     )
     .unwrap();
-    let Invocation::Process(process) = &spec.invocation;
+    let process = &spec.invocation;
     assert_eq!(process.stdin, StdioMode::Null);
     assert_eq!(process.cwd.as_deref(), Some("/work"));
     assert_eq!(process.env["PVISOR_STAGE"], "1");
@@ -237,7 +237,6 @@ fn configured_stage_keeps_project_scope_separate_from_guest_cwd() {
     assert!(!spec.metadata.contains_key("pvisor.stage"));
     let drivers = PVisorConfig::from_session_config(
         &config,
-        &storage,
         OverlayHint {
             stage_dir: Some(storage.clone()),
             ..Default::default()
@@ -301,7 +300,7 @@ fn configured_image_uses_vm_environment_and_selects_an_external_snapshot_store()
         },
     )
     .unwrap();
-    let Invocation::Process(process) = &spec.invocation;
+    let process = &spec.invocation;
     assert!(!process.inherit_env);
     assert_eq!(process.env["HOME"], "/image/home");
     assert_eq!(process.cwd, None);
@@ -446,8 +445,7 @@ fn configured_drivers_preserve_overlay_and_network_selection() {
         protect_target: true,
         ..Default::default()
     };
-    let drivers =
-        PVisorConfig::from_session_config(&config, Path::new("/stage"), overlay.clone()).unwrap();
+    let drivers = PVisorConfig::from_session_config(&config, overlay.clone()).unwrap();
     assert_eq!(drivers.overlay, overlay);
     assert_eq!(drivers.network.mode, pvisor::OverlayNetMode::Proxy);
     assert_eq!(drivers.network.listen, "127.0.0.1:0");
@@ -455,18 +453,18 @@ fn configured_drivers_preserve_overlay_and_network_selection() {
         drivers.network.network.mode,
         pvisor_core::network::NetworkMode::NoNetwork
     );
-    config.gateway.mode = pvisor::GatewayMode::Capture;
-    let capture =
-        PVisorConfig::from_session_config(&config, Path::new("/stage"), OverlayHint::default());
+    assert!(toml::from_str::<SessionConfig>("[gateway]\nmode = 'capture'").is_err());
+    config.gateway.mode = pvisor::GatewayMode::Route;
+    let routing = PVisorConfig::from_session_config(&config, OverlayHint::default());
     #[cfg(feature = "gateway")]
     {
-        let capture = capture.unwrap();
-        let gateway = capture.gateway.unwrap();
-        assert_eq!(gateway.output_dir, Path::new("/stage"));
-        assert_eq!(gateway.proxy.network, capture.network.network);
+        let routing = routing.unwrap();
+        let gateway = routing.gateway.unwrap();
+        assert!(gateway.gateway_enabled);
+        assert_eq!(gateway.proxy.network, routing.network.network);
     }
     #[cfg(not(feature = "gateway"))]
-    assert!(capture.is_err());
+    assert!(routing.is_err());
 }
 
 struct SelectedExecutor {
@@ -520,7 +518,7 @@ async fn admitted_executor_is_selected_once_and_plan_has_no_startup_effects() {
     let selections = Arc::new(AtomicUsize::new(0));
     let visor = runtime(&stage, &selections, None);
     let mut spec = SessionSpec::process("admitted-session", "test", "/bin/sh");
-    let Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     process.args = vec!["-c".into(), "exit 7".into()];
     spec.runtime.timeout_ms = Some(10_000);
     let plan = SessionService::prepare_managed(&visor, spec, SessionConfig::default()).unwrap();
@@ -537,7 +535,6 @@ async fn admitted_executor_is_selected_once_and_plan_has_no_startup_effects() {
 
 #[rstest::rstest]
 #[case::vm_to_host(TaskExecutorKind::Vm)]
-#[case::container_to_host(TaskExecutorKind::Container)]
 fn host_refuses_foreign_continuation_before_startup(#[case] requested: TaskExecutorKind) {
     let root = tempfile::tempdir().unwrap();
     let stage = root.path().join("stage");
@@ -585,7 +582,7 @@ fn continuation_captures_selected_executor_and_runtime_settings() {
     unrelated.task.executor = TaskExecutorKind::Vm;
     unrelated.vm.cpus = 1;
     unrelated.vm.library_dir = Some(root.path().join("invalid-caller-library"));
-    unrelated.gateway.mode = pvisor::GatewayMode::Capture;
+    unrelated.gateway.mode = pvisor::GatewayMode::Route;
     let mut spec = SessionSpec::process("vm-session", "test", "/bin/true");
     let inputs = pvisor::VmExecutionInputs {
         guest_cwd: Some("/work".into()),
@@ -609,7 +606,7 @@ async fn caller_and_runtime_owned_sessions_bind_the_same_identity_before_launch(
     let stage = root.path().join("stage");
     let visor = PVisor::builder().storage(&stage).build();
     let mut spec = SessionSpec::process("one-session", "test", "/bin/sh");
-    let Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     process.args = vec!["-c".into(), "exit 0".into()];
     let caller = visor.session(spec.clone()).unwrap();
     let managed = SessionService::prepare_managed(&visor, spec, SessionConfig::default()).unwrap();

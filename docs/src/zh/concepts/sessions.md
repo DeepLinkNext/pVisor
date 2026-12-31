@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | `pvisor review edit-demo --diff` | 两个文件都不存在 | 两个文件 |
 | `pvisor apply edit-demo --path hello.txt` | 只有 `hello.txt` | `scratch.txt` |
-| `pvisor drop edit-demo` | 仍然只有 `hello.txt` | 无 |
+| `pvisor drop -i edit-demo` | 仍然只有 `hello.txt` | 无 |
 | `pvisor rm edit-demo` | 仍然只有 `hello.txt` | 无，容器名已释放 |
 
 `drop` 只丢弃未接受的改动，不删除容器，也不撤销已写回的文件或远程请求。先处理完暂存改动，再用 `rm` 清理容器。

@@ -1382,12 +1382,11 @@ class ReleasePackagingTests(unittest.TestCase):
                     for name in expected:
                         assert [name, "--version"] in commands
                         assert [name, "--help"] in commands
-                    for command in ("build", "pull", "push", "inspect"):
+                    for command in ("build", "pull", "publish", "inspect"):
                         assert ["pvisor", "image", command, "--help"] in commands
                     for command in (
                         "doctor",
                         "run",
-                        "spawn",
                         "replay",
                         "review",
                         "apply",
@@ -1396,6 +1395,7 @@ class ReleasePackagingTests(unittest.TestCase):
                     ):
                         assert ["pvisor", command, "--help"] in commands
                     assert ["pvisor", "daemon", "start", "--help"] in commands
+                    assert ["pvisor", "run", "--help"] in commands
                     assert ["pvisor", "image", "publish", "--help"] in commands
                     assert not any(
                         "cache" in command or "pvisor-memory-pool" in command
@@ -1490,24 +1490,27 @@ class ReleasePackagingTests(unittest.TestCase):
                     code, output = 0, ""
                     if args[0] == "rustc":
                         pass
-                    elif args[1] == "spawn":
-                        code = 1 if "--strict" in args else 0 if "vm" in args else 7
+                    elif args[1:3] == ["run", "--config"]:
+                        self.assertNotIn("--executor", args)
+                        vm = 'executor = "vm"' in Path(args[3]).read_text()
+                        self.assertTrue(vm or "--no-agent-defaults" in args)
+                        code = 1 if "--strict" in args else 0 if vm else 7
                         if "--strict" in args and fault == "strict-executed":
                             (directory / "workspace/forbidden").touch()
-                        if "vm" in args and fault == "vm-start":
+                        if vm and fault == "vm-start":
                             code = 1
                             failed_stage = Path(args[args.index("--stage") + 1])
                             failed_stage.mkdir()
                             (failed_stage / "run-bundle.json").write_text(
                                 json.dumps({"run": {"output": {"stderr": "VM startup error"}}})
                             )
-                    elif args[1] == "status":
+                    elif args[1] in ("status", "review"):
                         if state["execution"] == 2 and state["busy"]:
                             state["busy"] = False
                             return subprocess.CompletedProcess(
                                 command, 1, "", "Error: Session operation already in progress: busy"
                             )
-                        if "--review" in args:
+                        if args[1] == "review":
                             old_review = (
                                 fault == "old-initial-review" and state["execution"] == 0
                             ) or (fault == "old-final-review" and state["execution"] == 2)
@@ -1567,7 +1570,7 @@ class ReleasePackagingTests(unittest.TestCase):
                         "same-execution": "cold restore did not preserve Session",
                         "wrong-apply": "apply did not publish the reviewed bytes",
                         "strict-executed": "strict admission failed",
-                        "vm-start": "acceptance spawn returned",
+                        "vm-start": "acceptance run returned",
                         "old-initial-review": "fresh VM did not stage its writes",
                         "old-final-review": "final review did not validate",
                         "old-live-status": "status omitted summary schema 3",

@@ -1,6 +1,6 @@
 //! Compose volume ownership and removal, serialized by the Docker catalog lock.
 use super::*;
-use std::{ffi::CString, os::unix::fs::DirBuilderExt};
+use std::os::unix::fs::DirBuilderExt;
 
 // Outside the managed volume namespace, but on the same filesystem.
 const STAGING_PREFIX: &str = ".compose-create-";
@@ -175,26 +175,8 @@ fn stage(store: &Store, name: &str, project: &str, key: &str) -> anyhow::Result<
 }
 
 fn install(store: &Store, name: &str) -> anyhow::Result<()> {
-    let source = CString::new(stage_path(store, name).as_os_str().as_encoded_bytes())?;
-    let destination = CString::new(volume_path(store, name).as_os_str().as_encoded_bytes())?;
-    #[cfg(target_os = "linux")]
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let rc = unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error())
-            .with_context(|| format!("install Compose volume: {name}"));
-    }
-    Ok(())
+    crate::util::rename_noreplace(&stage_path(store, name), &volume_path(store, name))
+        .with_context(|| format!("install Compose volume: {name}"))
 }
 
 fn sync_volumes(store: &Store) -> anyhow::Result<()> {

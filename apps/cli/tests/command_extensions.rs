@@ -69,13 +69,13 @@ fn doctor_reports_local_evidence_without_creating_a_store_or_task() {
         "{text}"
     );
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        assert!(text.contains("pvisor help spawn"), "{text}");
+        assert!(text.contains("pvisor run --help"), "{text}");
         assert!(!text.contains("fuse: unsupported"), "{text}");
-        let help = invoke(&["help", "spawn"]);
+        let help = invoke(&["run", "--help"]);
         assert!(help.status.success());
         let help = String::from_utf8(help.stdout).unwrap();
         for step in [
-            "spawn --vm --rootfs image=alpine:3.20 --stage ../stage-vm --overlaynet off",
+            "run --workspace-stage ../stage-vm --network none alpine:3.20",
             "review ../stage-vm --diff",
             "apply ../stage-vm -i --path result.txt",
             "drop -i ../stage-vm",
@@ -150,9 +150,22 @@ fn owner_requires_non_writable_installation_ancestors() {
     let kernel = installation.join("pvisor");
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
     let sessions = temporary.path().join("sessions");
+    fs::write(
+        temporary.path().join("host.toml"),
+        "[run]\nexecutor = 'host'\n",
+    )
+    .unwrap();
     let run = || {
         Command::new(&kernel)
-            .args(["spawn", "--executor", "host", "--", "/bin/echo", "hello"])
+            .args([
+                "run",
+                "--config",
+                "host.toml",
+                "--no-agent-defaults",
+                "--",
+                "/bin/echo",
+                "hello",
+            ])
             .current_dir(temporary.path())
             .env("PVISOR_RUN_HOME", &sessions)
             .output()
@@ -430,7 +443,7 @@ fn unknown_daemon_and_image_arguments_leave_storage_untouched() {
     assert_rejected_without_storage(
         &["image", "prepare", "--name", "base", "--image", "ubuntu"],
         2,
-        "error: unrecognized subcommand 'prepare'",
+        "error: unknown command: pvisor image prepare",
     );
     assert_rejected_without_storage(
         &["daemon", "start", "--cache"],
@@ -469,7 +482,11 @@ fn retired_catalog_selection_cannot_read_or_create_a_store() {
         assert_rejected_without_storage(
             &[args, &["--images-dir", "retired"]].concat(),
             125,
-            "error: unexpected argument '--images-dir'",
+            if args[0] == "daemon" {
+                "error: unexpected argument '--images-dir'"
+            } else {
+                "error: unknown flag: --images-dir"
+            },
         );
     }
 }
@@ -709,7 +726,7 @@ fn session_pool_startup_remains_cancellable_while_the_resolver_waits() {
 }
 
 fn command_names<'a>(help: &'a str, heading: &str) -> Vec<&'a str> {
-    let (_, commands) = help.split_once(&format!("{heading}:\n")).expect(help);
+    let (_, commands) = help.split_once(&format!("\n{heading}:\n")).expect(help);
     let (commands, _) = commands.split_once("\n\n").expect(help);
     let names: Vec<_> = commands
         .lines()
@@ -723,7 +740,9 @@ fn command_names<'a>(help: &'a str, heading: &str) -> Vec<&'a str> {
             name
         })
         .collect();
-    assert!(names.windows(2).all(|pair| pair[0] < pair[1]), "{help}");
+    if heading != "Common Commands" {
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]), "{help}");
+    }
     names
 }
 
@@ -756,7 +775,24 @@ fn help_exposes_aliases_examples_and_sorted_long_options() {
         );
         assert!(!group_help.contains("[aliases:"));
         let help = invoke(&[group, action, "--help"]);
-        assert!(help.contains(&format!("\nAliases:\n  {aliases}\n")));
+        let mut names = vec![format!("pvisor {group} {action}")];
+        names.extend(
+            aliases
+                .split(", ")
+                .map(|alias| format!("pvisor {group} {alias}")),
+        );
+        let short = match (group, action) {
+            ("container", "ls") => Some("ps"),
+            ("container", "rm") => Some("rm"),
+            ("image", "ls") => Some("images"),
+            ("image", "rm") => Some("rmi"),
+            _ => None,
+        };
+        if let Some(short) = short {
+            names.push(format!("pvisor {short}"));
+            assert!(invoke(&[short, "--help"]).contains(&names.join(", ")));
+        }
+        assert!(help.contains(&format!("\nAliases:\n  {}\n", names.join(", "))));
         assert!(help.contains(&format!("\nExamples:\n  pvisor {group} {action}")));
         for alias in aliases.split(", ") {
             assert_eq!(invoke(&["help", group, alias]), help);
@@ -764,6 +800,10 @@ fn help_exposes_aliases_examples_and_sorted_long_options() {
     }
     assert_eq!(
         invoke(&["help", "container", "run", "--help"]),
+        invoke(&["container", "run", "--help"])
+    );
+    assert_eq!(
+        invoke(&["--help", "container", "run"]),
         invoke(&["container", "run", "--help"])
     );
     let help = invoke(&["run", "--help"]);
@@ -820,7 +860,11 @@ fn lazy_image_help_keeps_publication_and_catalog_workflows_visible() {
     assert!(!help(&["container", "inspect", "--help"]).contains("--files"));
     assert!(!help(&["container", "kill", "--help"]).contains("--session"));
     assert!(!help(&["container", "exec", "--help"]).contains("--session"));
-    assert!(help(&["kill", "--help"]).contains("--session"));
+    assert!(!help(&["container", "run", "--help"]).contains("--session"));
+    for name in ["run", "kill", "exec"] {
+        assert!(!help(&[name, "--help"]).contains("--session"));
+    }
+    assert!(help(&["run", "--help"]).contains("--config"));
     assert!(help(&["image", "publish", "--help"]).contains("<IMAGE> --to <URI>"));
 }
 
@@ -859,13 +903,14 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "container",
-            "branch cp exec help inspect kill logs ls offload restart resume rm run start stop wait",
+            "branch cp exec export help inspect kill logs ls offload restart resume rm run start stop wait",
         ),
         (
             "image",
-            "build df help inspect ls prune prune-staging publish pull push rm stats verify",
+            "build df help inspect ls prune prune-staging publish pull rm stats verify",
         ),
         ("network", "create help inspect ls rm"),
+        ("system", "help info"),
         ("volume", "create help inspect ls rm"),
     ] {
         let read = |args: [&str; 2]| {
@@ -881,22 +926,34 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         };
         let help = read([group, "--help"]);
         assert_eq!(help, read(["help", group]));
-        let options = if group == "compose" { " [OPTIONS]" } else { "" };
-        assert!(
-            help.contains(&format!("Usage:\n  pvisor {group}{options} <COMMAND>")),
-            "{help}"
-        );
+        let heading = if group == "checkpoint" {
+            assert!(
+                help.contains("Usage:\n  pvisor checkpoint <COMMAND>"),
+                "{help}"
+            );
+            "Available Commands"
+        } else {
+            let options = if group == "compose" { " [OPTIONS]" } else { "" };
+            assert!(
+                help.starts_with(&format!("Usage:  pvisor {group}{options} COMMAND\n")),
+                "{help}"
+            );
+            assert!(help.contains(&format!("Run 'pvisor {group} COMMAND --help'")));
+            let bare = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+                .arg(group)
+                .output()
+                .unwrap();
+            assert!(bare.status.success() && bare.stdout.is_empty(), "{bare:?}");
+            assert_eq!(bare.stderr, help.as_bytes(), "{group}");
+            "Commands"
+        };
         assert_eq!(help.contains("\nOptions:\n"), group == "compose", "{help}");
-        assert_eq!(
-            command_names(&help, "Available Commands").join(" "),
-            expected,
-            "{group}"
-        );
+        assert_eq!(command_names(&help, heading).join(" "), expected, "{group}");
     }
 }
 
 #[test]
-fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
+fn kernel_help_discovers_commands() {
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
         .env("PATH", "")
         .output()
@@ -907,10 +964,23 @@ fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
     assert!(help.contains("Run containers and agents in independent environments"));
     assert!(output.stderr.is_empty());
     assert!(!help.contains("--vm-"), "{help}");
-    let docker = command_names(&help, "Docker-compatible Commands");
+    assert!(help.starts_with("Usage:  pvisor [OPTIONS] COMMAND\n"));
+    assert!(help.contains("-v, --version") && help.contains("--capabilities"));
     assert_eq!(
-        docker.join(" "),
-        "build builder compose container cp exec export help image images inspect kill logs network ps pull push restart rm rmi run start stop volume wait"
+        command_names(&help, "Common Commands").join(" "),
+        "run exec ps build pull images version info"
+    );
+    assert_eq!(
+        command_names(&help, "Management Commands").join(" "),
+        "builder compose container image network system volume"
+    );
+    assert_eq!(
+        command_names(&help, "Commands").join(" "),
+        "cp export help inspect kill logs restart rm rmi start stop wait"
+    );
+    assert_eq!(
+        command_names(&help, "Coding agents"),
+        ["agent", "codex", "onboard"]
     );
     assert_eq!(
         command_names(&help, "Core changes"),
@@ -924,14 +994,16 @@ fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
         assert_eq!(command_names(&help, "Optional integrations"), ["replay"]);
     }
     assert_eq!(command_names(&help, "Infrastructure"), ["daemon", "doctor"]);
-    assert_eq!(command_names(&help, "Legacy entry points"), ["spawn"]);
+    assert!(!help.contains("Legacy entry points") && !help.contains("spawn"));
     let positions = [
-        "Docker-compatible Commands:",
+        "Common Commands:",
+        "Management Commands:",
+        "\nCommands:",
+        "Coding agents:",
         "Core changes:",
         "State management:",
         "Infrastructure:",
-        "Legacy entry points:",
-        "Options:",
+        "Global Options:",
         "Examples:",
     ]
     .map(|heading| help.find(heading).expect(&help));
@@ -961,7 +1033,10 @@ fn kernel_help_discovers_commands_and_explicit_spawn_executes_a_task() {
         let text = String::from_utf8_lossy(&output.stdout);
         assert_eq!(text, help);
     }
+}
 
+#[test]
+fn explicit_spawn_executes_a_task() {
     for option in ["--gateway-stream-markdown", "--unknown-pvisor-option"] {
         let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
             .args(["spawn", option, "--", "/bin/true"])
@@ -995,11 +1070,13 @@ fn explicit_host_execution_remains_available() {
     let temporary = tempfile::tempdir().unwrap();
     let kernel = temporary.path().join("pvisor");
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
+    let config = temporary.path().join("host.toml");
+    fs::write(&config, "[run]\nexecutor = 'host'\n").unwrap();
     let output = Command::new(&kernel)
+        .args(["run", "--config"])
+        .arg(config)
         .args([
-            "spawn",
-            "--executor",
-            "host",
+            "--no-agent-defaults",
             "--",
             "/bin/sh",
             "-c",
@@ -1027,16 +1104,28 @@ fn isolated_core_keeps_session_commands_and_runs_without_extensions() {
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
     for name in [
-        "daemon", "run", "build", "spawn", "status", "kill", "pull", "images", "rmi", "exec", "ps",
-        "start", "stop", "rm", "logs", "inspect", "fork", "apply", "drop", "help",
+        "daemon", "run", "build", "status", "kill", "pull", "images", "rmi", "exec", "ps", "start",
+        "stop", "rm", "logs", "inspect", "fork", "apply", "drop", "help",
     ] {
         assert!(help.contains(&format!("\n  {name} ")), "{help}");
     }
-    for name in ["env", "memory-pool", "tui", "replay", "cache"] {
+    for name in [
+        "env",
+        "memory-pool",
+        "tui",
+        "replay",
+        "cache",
+        "spawn",
+        "push",
+    ] {
         assert!(!help.contains(&format!("\n  {name} ")), "{help}");
     }
+    let config = temporary.path().join("host.toml");
+    fs::write(&config, "[run]\nexecutor = 'host'\n").unwrap();
     let output = Command::new(&kernel)
-        .args(["spawn", "/bin/sh", "-c", "printf standalone-kernel"])
+        .args(["run", "--config"])
+        .arg(config)
+        .args(["--", "/bin/sh", "-c", "printf standalone-kernel"])
         .env("PATH", temporary.path())
         .output()
         .unwrap();
@@ -1103,7 +1192,12 @@ fn path_cannot_supply_companions_and_unknown_commands_are_not_discovered() {
         let output = invoke(&args);
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"));
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            diagnostic.contains("unknown command: pvisor "),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("Run 'pvisor --help'"), "{diagnostic}");
     }
     for args in [&[][..], &["--help"], &["-h"], &["help"]] {
         let output = invoke(args);
@@ -1153,7 +1247,10 @@ fn unregistered_names_fail_closed_and_explicit_spawn_preserves_workload_argument
         assert_eq!(output.status.code(), Some(2), "{name}: {output:?}");
         assert!(output.stdout.is_empty(), "{name}");
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("unrecognized subcommand"), "{name}: {error}");
+        assert!(
+            error.contains(&format!("unknown command: pvisor {name}")),
+            "{error}"
+        );
         assert!(root.path().read_dir().unwrap().next().is_none(), "{name}");
         let output = invoke(&["spawn", name, "space argument", "--literal", ""]);
         assert_eq!(output.status.code(), Some(42), "{name}: {output:?}");

@@ -1,6 +1,5 @@
 //! CLI review presentation and bounded filesystem diff rendering.
 
-use super::DEFAULT_STORAGE;
 use anyhow::Context;
 use clap::Args;
 use pvisor::ExecutionRecord;
@@ -35,7 +34,7 @@ pub(crate) struct ReviewArgs {
     )]
     #[serde(default)]
     pub mount: Option<PathBuf>,
-    #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
+    #[arg(long = "store", short = 'o', value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true)]
     pub output_dir: PathBuf,
     /// Review the staged files saved in this workspace checkpoint.
     #[arg(long)]
