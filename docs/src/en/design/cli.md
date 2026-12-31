@@ -1,8 +1,10 @@
 # pVisor command model
 
-On Unix, `pvisor run IMAGE` creates a container-profile Session with its own VM and `pvisor spawn` creates a task-profile Session. `status`, `kill --session`, `inspect --files`, `fork`, `apply` and `drop` operate on Sessions directly; `replay` creates a Session from a trajectory. Docker resource lookup never falls back to a task. See [Execution model](execution-model.md) for Session and Execution identity. `SessionConfig.task` maps to the `[run]` TOML table. Configuration files must be passed explicitly; they are not implicit project policies.
+On Unix, `pvisor run IMAGE` creates a container-profile Session with its own VM. A [task selector](../reference/cli.md#run-task) immediately after top-level `run` chooses the native task parser shared with `spawn`. Docker resource lookup never falls back to a task. See the [execution model](execution-model.md) for identity and ownership.
 
-## Start with spawn
+## Selecting an execution path
+
+`SessionConfig.task` maps to the `[run]` TOML table. Configuration files must be passed explicitly.
 
 The bare command form selects the same offline, staged VM as `run @root` on Linux x86_64/KVM. Both use a live host root, including readable credentials. Neither falls back to host execution:
 
@@ -11,7 +13,7 @@ pvisor -- /bin/pwd
 pvisor run @root /bin/pwd
 ```
 
-Use `pvisor spawn -- COMMAND` for a native task. The legacy form with native task options before `--` still selects `spawn`.
+Use `pvisor run --session -- COMMAND` for a native task. The compatibility form with native task options before `--` still selects `spawn`.
 
 `--stage PATH` retains the changeset in that directory. An ordinary host Session without staging writes directly to the workspace. `--safe` retains staged workspace changes by default; see [Staging and storage](../reference/cli.md#暂存与存储). The selected host, container or VM provider records actual capabilities and limits in the Run Bundle.
 
@@ -30,19 +32,18 @@ Provider selection preserves the Session contract while changing each capability
 
 ## Inspect and decide
 
-A completed Session remains a record. Staged effects require explicit acceptance or discard:
+On Linux, start in a project without a `result.txt` file and choose a fresh stage outside the project. These commands leave the host file untouched.
 
 ```bash
-pvisor review last
-# Compatibility entry: pvisor status --review last
-pvisor inspect --files last -- git status --short
-pvisor apply last --path src
-pvisor apply last --include 'tests/**' --exclude 'tests/generated/**'
-pvisor apply last --all
-# 或：pvisor drop last
+pvisor run --session --stage ../stage-demo -- /bin/sh -c 'printf "ready\n" > result.txt'
+pvisor review ../stage-demo --diff
+pvisor inspect --files ../stage-demo -- cat result.txt
+pvisor apply ../stage-demo --path result.txt --dry-run --diff
 ```
 
-`review` and `status --review` explain the historical Run Bundle's execution evidence and reread staged changes in the selected workspace; `inspect --files` runs a command in the read-only Session view; `apply` commits selected paths and retains the rest; `drop` discards remaining file changes while preserving the Session and checkpoints. Both require an explicit Session and a confirmed stopped terminal state. Reset creates a new stage generation so old metadata cannot overwrite a new decision.
+`review` (also `status --review`) combines the historical Bundle with a fresh look at the staged files. `inspect --files` runs a command in a read-only view. The final command previews the writeback.
+
+To accept the file, repeat the last command without `--dry-run --diff`. Other staged changes remain pending. To discard the pending changes, use `pvisor drop ../stage-demo`. Both operations require a confirmed stopped task. Dropping changes preserves the task record and checkpoints.
 
 ## Checkpoint and fork
 
@@ -51,7 +52,7 @@ By default, `fork` creates a logical filesystem checkpoint of a stopped Session 
 ```bash
 pvisor checkpoint create last --request-id before-refactor --json
 pvisor checkpoint list last --json
-pvisor fork last --state workspace --stage ./stage/branch -- codex
+pvisor fork last --state workspace --stage ../stage/branch -- codex
 ```
 
 Workspace checkpoints require the staged task to stop first.
@@ -72,11 +73,11 @@ The public workflow is simple: start a Session, inspect evidence, then decide wh
 
 ## Core commands and service boundaries
 
-Root help separates Docker-compatible commands from Agent Commands. The latter include Session operations, the built-in `pvisor daemon` command and the installed `replay` companion. The manager, memory pool, cache worker and VM supervisors run as separate processes using the same `pvisor` executable. Ordinary Sessions do not require a running daemon. See the [CLI reference](../reference/cli.md) for the command list and `pvisor help COMMAND` for options.
+The built-in `pvisor daemon` command launches separate processes for the manager, memory pool, cache worker and VM supervisors using the same executable. Ordinary tasks do not require a running daemon. `pvisor replay` dispatches to the adjacent `pvisor-replay` executable. See the [CLI reference](../reference/cli.md) or `pvisor help COMMAND`.
 
 | Responsibility | Entry |
 |---|---|
-| Session lifecycle and branches | `spawn`, `status`, `kill --session`, `suspend`, `resume`, `fork` |
+| Task lifecycle and branches | `run --session`, `spawn`, `status`, `kill --session`, `suspend`, `resume`, `fork` |
 | Inspect, review and accept file changes | `inspect --files`, `review`, `apply`, `drop` |
 | Immutable Session checkpoints | `checkpoint` |
 | Trajectory replay | `replay` |
@@ -126,13 +127,13 @@ trees and terminal handoff; `host/executable.rs` verifies executable identity
 with `host/macho.rs` checking loaded and on-disk Mach-O UUIDs on macOS.
 `runtime/host_transport.rs` shares private paths, bounded newline JSON and peer
 checks. Instance control uses `pvisor-instance-control-4`, independently of caller
-binary digest. Only `spawn`, `fork` and `resume` bootstrap the same-binary owner;
-other commands execute directly or send
-instance-protocol commands to it.
+binary digest. The native task parser routes `run` task selectors to the `spawn` path.
+`spawn`, `fork` and `resume` bootstrap the same-binary owner. Other Session
+commands run directly or send instance-protocol commands to that owner.
 Core owns shared Host envelopes and supervisor definitions.
 See [owner lifecycle](architecture.md#host-session-service) and
 [owner control](architecture.md#owner-internal-control).
 
 `session/args.rs` and `session/config.rs` parse and merge launch options. `session/spawn.rs` starts configured Sessions; `session/spec.rs` runs prepared JSON without reapplying defaults. `session/layout.rs` resolves workspace and storage paths. `session/execution.rs` wires drivers, reports executor outcomes and waits for completion. `session/fork.rs` handles workspace branches and native execution restoration. `runtime/session_execution.rs` owns durable Session state, request receipts and native terminal acknowledgement; it does not infer suspension from a saved filesystem.
 
-Lazy image ownership separates host FUSE mounts from VM direct backend attachments. VM preparation returns a direct attachment; host mount teardown cannot run on that attachment. Gateway persists canonical events and excludes drafts before actor dispatch.
+Lazy image ownership separates host FUSE mounts from VM direct backend attachments. VM preparation returns a direct attachment; host mount teardown cannot run on that attachment. See [Gateway](gateway.md) for model routing and capture.

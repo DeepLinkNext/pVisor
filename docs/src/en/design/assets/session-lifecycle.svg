@@ -18,17 +18,17 @@
 <polyline points="561,188 576,188" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <rect x="576" y="149" width="165" height="79" rx="2" fill="#142840" stroke="#6485a8" stroke-width="1.4"/>
 <text x="658.5" y="182.5" font-size="17" font-weight="600" text-anchor="middle">④ Publish</text>
-<text x="658.5" y="206.5" font-size="14" text-anchor="middle">result + Session record</text>
+<text x="658.5" y="206.5" font-size="14" text-anchor="middle">Bundle + receipt</text>
 <polyline points="741,188 756,188" fill="none" stroke="#a8cefa" stroke-width="1.8" stroke-linejoin="round" marker-end="url(#a)"/>
 <rect x="756" y="149" width="165" height="79" rx="2" fill="#193d40" stroke="#74b7b0" stroke-width="1.4"/>
 <text x="838.5" y="182.5" font-size="17" font-weight="600" text-anchor="middle">⑤ Accept</text>
 <text x="838.5" y="206.5" font-size="14" text-anchor="middle">review → apply/drop</text>
 <rect x="36" y="331" width="270" height="81" rx="2" fill="#142840" stroke="#6485a8" stroke-width="1.4"/>
-<text x="171.0" y="365.5" font-size="17" font-weight="600" text-anchor="middle">Session</text>
+<text x="171.0" y="365.5" font-size="17" font-weight="600" text-anchor="middle">ExecutionContext</text>
 <text x="171.0" y="389.5" font-size="14" text-anchor="middle">resources / cancel / cleanup</text>
 <rect x="345" y="331" width="270" height="81" rx="2" fill="#142840" stroke="#6485a8" stroke-width="1.4"/>
 <text x="480.0" y="365.5" font-size="17" font-weight="600" text-anchor="middle">RunningSession</text>
-<text x="480.0" y="389.5" font-size="14" text-anchor="middle">Execution join → Server::finish</text>
+<text x="480.0" y="389.5" font-size="14" text-anchor="middle">Execution join → Session::finish</text>
 <rect x="654" y="331" width="270" height="81" rx="2" fill="#142840" stroke="#6485a8" stroke-width="1.4"/>
 <text x="789.0" y="365.5" font-size="17" font-weight="600" text-anchor="middle">Developer or verifier</text>
 <text x="789.0" y="389.5" font-size="14" text-anchor="middle">select files to publish</text>

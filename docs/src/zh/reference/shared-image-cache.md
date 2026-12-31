@@ -64,13 +64,13 @@ Docker Hub 短名和完整名共用一个 canonical catalog 身份，pull/build 
 
 ```sh
 pvisor pull alpine:3.20
-SOURCE=$(pvisor push alpine:3.20 --to s3://your-bucket/releases | jq -er .source)
+SOURCE=$(pvisor image publish alpine:3.20 --to s3://your-bucket/releases | jq -er .source)
 pvisor image pull alpine:published --from "$SOURCE"
 ```
 
 将 `--to` 换为 `file:///ABSOLUTE/PATH` 可写入离线目录，然后在可访问该目录的主机直接用回执的 `file:///` URL 执行 `image pull --from`；不需要启动 HTTP 服务。也可以把同一发布包交给静态 HTTP(S) 镜像站。导入只读取描述符、OCI 配置和根元数据，文件内容按需读取。使用 `file:///` 导入后，目录必须保留，且不应原地修改。
 
-普通镜像的 `image push` 会为支持的 Image Pack V1 目录树预生成 RNGK 索引。使用回执中的固定地址导入时，`image pull` 只保存索引描述。首次用 RNGK 打开镜像时，客户端才下载并校验 `guest-index-v1.zst`，后续启动复用本地索引。Linux 固件不下载该文件。旧发布包仍可使用，RNGK 会在本地构建索引。导入带新索引的发布包前，请先升级旧版客户端。
+普通镜像的 `image publish` 会为支持的 Image Pack V1 目录树预生成 RNGK 索引。使用回执中的固定地址导入时，`image pull` 只保存索引描述。首次用 RNGK 打开镜像时，客户端才下载并校验 `guest-index-v1.zst`，后续启动复用本地索引。Linux 固件不下载该文件。旧发布包仍可使用，RNGK 会在本地构建索引。导入带新索引的发布包前，请先升级旧版客户端。
 
 S3 默认通过 HTTPS 使用 SigV4。发布需要 `s3:GetObject` 和 `s3:PutObject`，读取只需 `s3:GetObject`。认证由宿主环境凭据或工作负载角色提供。使用 S3 兼容服务时，配置 `AWS_ENDPOINT` 和区域。
 
@@ -144,7 +144,7 @@ cache/
 └── progress.rs         # 镜像总量与加载/下载进度
 ```
 
-`image/store.rs` 负责本地路径选择、临时导入和共享拉取锁。`image/oci.rs` 负责 registry 解析、已准备镜像记录、blob 校验和层解包。VM 本地准备、Docker 命令与缓存服务端共用 `LocalStore` 和 V2 池。外部调用方继续使用 `cache` 模块导出的 API；协议与传输的内部辅助项保持在缓存子系统内部。
+`image/store.rs` 负责本地路径选择、临时导入和共享拉取锁。`image/oci.rs` 负责 registry 解析、已准备镜像记录、blob 校验和层解包。VM 本地准备、Docker 命令与缓存服务端共用 `LocalStore` 和 Image Pack 池。外部调用方继续使用 `cache` 模块导出的 API；协议与传输的内部辅助项保持在缓存子系统内部。
 
 ## 用法
 
@@ -168,9 +168,9 @@ cargo run --locked -p pvisor --example cache_probe -- \
 
 ## VM 自动懒加载
 
-未选择文件系统或 S3 后端时，当 `pvisor spawn --executor vm --rootfs image=IMAGE -- COMMAND` 准备 OCI 镜像时，它用一个两秒的 `ping` 握手探测默认 socket。有兼容的服务端在线时自动选择懒加载；socket 缺失或连接被拒（陈旧 socket）时使用同一个本地 V2 池准备并按需读取。认证、协议和超时错误会被报告，而不是静默绕过。
+未选择文件系统或 S3 后端时，当 `pvisor spawn --executor vm --rootfs image=IMAGE -- COMMAND` 准备 OCI 镜像时，它用一个两秒的 `ping` 握手探测默认 socket。有兼容的服务端在线时自动选择懒加载；socket 缺失或连接被拒（陈旧 socket）时使用同一个本地 Image Pack 池准备并按需读取。认证、协议和超时错误会被报告，而不是静默绕过。
 
-显式设置 `PVISOR_CACHE_SERVER` 时要求该服务可用。设置 `PVISOR_CACHE_SERVER=off` 强制使用本地 V2 池。显式 rootfs 目录和原生容器执行保持原有行为。
+显式设置 `PVISOR_CACHE_SERVER` 时要求该服务可用。设置 `PVISOR_CACHE_SERVER=off` 强制使用本地 Image Pack 池。显式 rootfs 目录和原生容器执行保持原有行为。
 
 VM 客户端将不可变只读 lower 直接接入 virtio-fs 文件服务，保留现有的可写 upper，不建立中间宿主 FUSE 挂载。host 工具仍通过 FUSE 适配器访问同一后端。元数据按需获取，并在后端使用期间保留在内存中。`metadata_generation` 固定为 revision 的 COMMIT 摘要；socket/文件系统/S3 客户端可持久缓存校验过的属性和目录页，重建 OCI 解包目录不改变已发布 revision。socket/文件系统/S3 客户端将内容以 1 MiB 块缓存到 `<user-cache>/pvisor/blocks/<endpoint-hash>/<read-handle-hash>/`，
 按文件/块为键。macOS 上 `<user-cache>` 为 `~/Library/Caches`；Linux 上为 `$XDG_CACHE_HOME`，通常为 `~/.cache`。此块缓存独立于 `--image-store` 和 `PVISOR_IMAGE_STORE`。小文件占用一个不填充的块；大文件只获取被访问的块。每个后端都会在按文件为键的内存缓存中保留已校验内容，上限 8 MiB 和 4096 块，FIFO 淘汰。热读只复制请求的切片，不重新打开或重新哈希磁盘块。内存未命中时，磁盘块会再次校验；磁盘损坏不会改变已校验并保留在内存中的字节。新块经校验和后原子发布，并通过文件锁在本地进程间共享；损坏的磁盘块会被重新获取。VM 维护私有元数据投影和稀疏占位文件，但 guest READ 使用后端内容，不读取空洞。内核预读可能获取相邻字节，copy-up 和文件摘要需要完整原文件，完整快照或自包含目录导出会补齐全树；普通按需读取不提取完整镜像。
@@ -204,12 +204,12 @@ TCP 要求至少 16 字节的令牌，且只接受字面 loopback IP 端点。�
 
 ## 线格式
 
-服务端和 VM bridge 只接受协议 2。客户端在实际请求前发送一次无副作用 Ping；被拒绝或遇到 EOF 时明确失败，不自动降级。顺序复用最多保留四条客户端连接；关闭连接复用仍发送 V2。存储格式 V2 与传输协议独立。帧为四字节大端长度和 UTF-8 JSON，JSON 上限 1 MiB；read 与 metadata 的成功响应之后携带声明长度的原始字节。传输体不压缩（metadata 对象自身可以压缩），必须校验长度与 SHA-256。
+服务端和 VM bridge 只接受协议 2。客户端在实际请求前发送一次无副作用 Ping；被拒绝或遇到 EOF 时明确失败，不自动降级。顺序复用最多保留四条客户端连接；关闭连接复用仍发送 V2。协议 2 可以传输 Image Pack V1 和保留的预发布 V2 修订版本。帧为四字节大端长度和 UTF-8 JSON，JSON 上限 1 MiB；read 与 metadata 的成功响应之后携带声明长度的原始字节。传输体不压缩（metadata 对象自身可以压缩），必须校验长度与 SHA-256。
 
 请求信封：
 
 ```json
-{"version":2,"token":null,"request":{"op":"read","digest":"pvisor-v2:IMAGE_KEY:linux-amd64:REVISION","path":[101,116,99,47,111,115,45,114,101,108,101,97,115,101],"offset":0,"length":1048576}}
+{"version":2,"token":null,"request":{"op":"read","digest":"pvisor-image-pack:v1:IMAGE_KEY:linux-amd64:REVISION","path":[101,116,99,47,111,115,45,114,101,108,101,97,115,101],"offset":0,"length":1048576}}
 ```
 
 路径和目录名是 Unix 文件名字节的 JSON 数组，以保留非 UTF-8 文件名。路径相对于镜像根；空路径表示根目录。绝对路径、向上遍历和 NUL 会被拒绝。符号链接作为元数据返回，服务端路径解析绝不跟随它们。guest 文件系统遍历在 guest 树内解析符号链接。
@@ -224,7 +224,7 @@ TCP 要求至少 16 字节的令牌，且只接受字面 loopback IP 端点。�
 | `open` | `handle`, `architecture` | `prepared` |
 | `metadata` | `handle`, `object_name`, `offset`, `length` | `data` + bytes |
 
-`prepare` 为客户端架构请求 Linux 镜像，与服务端架构无关。缓存 worker 从 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）读取私有 registry 凭据。已发布的 V2 HEAD 记录平台摘要和启动配置，不依赖持久 raw 准备记录。本地池标签可离线使用到显式刷新或替换；可写文件系统/S3 后端对可变 HEAD 复用五分钟，对不可变摘要 HEAD 则复用到 refresh。设 `refresh: true` 强制 registry 解析。导入失败保留旧 HEAD，并清理临时目录。registry 连接超时为 10 秒，阻塞请求及 body 读取超时为 30 秒。瞬态 blob 传输失败用新临时文件重试一次；429/503 按不超过十秒的 Retry-After 重试一次；过期标签不会静默回退到陈旧数据。本地引用/平台锁串行化本地导入；远程 HEAD 通过条件更新发布。`read`、`stat`、`list` 要求已发布的不可变句柄，不隐式拉取镜像。
+`prepare` 为客户端架构请求 Linux 镜像，与服务端架构无关。缓存 worker 从 Docker config（`DOCKER_CONFIG` 或 `$HOME/.docker/config.json`）读取私有 registry 凭据。已发布的 Image Pack HEAD 记录平台摘要和启动配置，不依赖持久 raw 准备记录。本地池标签可离线使用到显式刷新或替换；可写文件系统/S3 后端对可变 HEAD 复用五分钟，对不可变摘要 HEAD 则复用到 refresh。设 `refresh: true` 强制 registry 解析。导入失败保留旧 HEAD，并清理临时目录。registry 连接超时为 10 秒，阻塞请求及 body 读取超时为 30 秒。瞬态 blob 传输失败用新临时文件重试一次；429/503 按不超过十秒的 Retry-After 重试一次；过期标签不会静默回退到陈旧数据。本地引用/平台锁串行化本地导入；远程 HEAD 通过条件更新发布。`read`、`stat`、`list` 要求已发布的不可变句柄，不隐式拉取镜像。
 
 目录页包含与 `stat` 相同的属性，避免为每个子项单独请求。页最多 256 个条目，并会缩小以适应 JSON
 帧上限（含长字节数组名和符号链接目标）。目录属性为必填字段，仅包含名字的响应会被拒绝。持久化的页在多次挂载间保留其属性。

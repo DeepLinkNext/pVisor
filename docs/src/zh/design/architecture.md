@@ -13,7 +13,8 @@ Core 定义合同。运行时负责准入，并提供查询状态、控制执行
 | 所有者 | 职责 |
 | --- | --- |
 | `pvisor-core` | Operation、策略决定、Placement、Outcome、校验、文件发布与轨迹格式 |
-| `pvisor` | 请求解析、能力准入、实际策略改写、放置选择、调度、执行和 Execution 生命周期 |
+| `pvisor` | Session 准入、执行器选择、在线控制、完成确认和 Unix 镜像容器 |
+| `pvisor-containers` | 跨平台目录和基于 WHP 的 Windows 原生容器执行 |
 | `pvisor-overlay-core` | 文件授权接入、写时复制、preimage、review/apply/recovery/drop |
 | `pvisor-overlayfs` | 宿主 FUSE 挂载与文件操作接入 |
 | `pvisor-overlaynet` | 网络解析、代理转发和 VM 网络接入；落实 core 定义的策略 |
@@ -27,13 +28,13 @@ Core 定义合同。运行时负责准入，并提供查询状态、控制执行
 
 [Daemon](daemon/index.md) 的 VM-only `NativeRuntime` 在独立 supervisor 中通过 `PVisor::start_session` 启动执行，并复用进程内 `Execution` 控制同一 live Execution。它保留 ExecutionHandle，可跨 API 重启继续持有 VM；daemon 自行负责 SDK 鉴权、准入和确认清理。原生 Session 的 stage/apply、checkpoint/fork 和 Gateway 接口仍有独立归属，不因复用 runtime 自动暴露给 SDK。
 
-Core 定义 Session 生命周期和控制消息。运行时负责准入和宿主控制端点，嵌入调用方提供审批通道。驱动执行文件、网络和隔离策略。捕获功能由 `gateway` feature 启用。
+Core 定义 Session 生命周期和控制消息。运行时负责准入和宿主控制端点。驱动执行文件、网络和隔离策略。捕获功能由 `gateway` feature 启用。
 
 ## 技术分层与资源归属 {#technical-layers}
 
-![执行入口、Runtime、宿主服务与 VM 内部的 CPU、RAM、设备和平台实现](assets/pvisor-architecture.svg)
+![CLI、嵌入式调用方和独立 supervisor 经由运行时连接执行器、数据服务和持久化记录](assets/system-map.svg)
 
-执行入口提交配置，Runtime 组织 Session 和 Execution，宿主服务提供文件、网络、镜像和持久存储。Host、OCI 和 VM 是不同的执行路径；图中向下展开 VM 的内部状态及其与宿主的关系。crate 依赖表达代码复用，资源归属决定谁负责停止、同步和释放。
+CLI 和嵌入式调用方直接向运行时提交任务。Daemon 为每台 VM 启动独立的 supervisor，因此 API 服务重启时工作负载可以继续运行。运行时选择 Host、OCI 或 VM 执行器，并为本次执行准备文件和网络服务。Guest 如何使用宿主资源见 [VM 架构图](index.md)。
 
 ### 宿主数据服务 {#host-services}
 
@@ -69,7 +70,7 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 | `pvisor-core` | 领域模块与根级 re-export | 共享身份、协议、纯校验与策略定义；不拥有执行资源 |
 | `pvisor-overlay-core` | 公开模块与根级接口 | 文件语义与双入口文件服务 |
 | `pvisor-overlaynet` | `pvisor_overlaynet::api`；代理、出口、VM 传输和观测 trait | connector、peer 成员、计数器和 worker 生命周期私有；策略记录归 Core 所有 |
-| `pvisor-replay` | `pvisor_replay::api`；拥有请求、统一加载/执行 trait 与结果/错误记录 | 适配器、校验、进程监管和 journal 所有权私有 |
+| `pvisor-replay` | `pvisor_replay::api`；拥有请求、统一加载/执行 trait 与结果/错误记录 | 内部负责适配、校验、进程监管和回放轨迹写入 |
 | `pvisor-containers` | `pvisor_containers::api`；目录和生命周期 trait | store、镜像和原生传输实现私有 |
 | `pvisor-shim` | `pvisor_shim::api`；`Shim` 与 `ShimRuntime` | containerd 注册、任务与 VM 适配器私有 |
 | `pvisor-cli` | `pvisor_cli::api`；`Application` 与 `CommandLine` | 解析、分派、终端处理与伴随程序定位私有 |
@@ -86,13 +87,13 @@ CLI 把在线请求交给 Session 的持有进程。该进程验证调用方身�
 
 ### Session owner 与请求所有权 {#host-session-service}
 
-`pvisor spawn` 保留终端前端和一个 self-exec owner。两者直接继承 stdio，
+在 Unix 上，`pvisor run --session` 和 `pvisor spawn` 都保留终端前端和一个 self-exec owner。两者直接继承 stdio，
 通过私有 socketpair 传递取消与退出信息。owner 留在原 session，使用独立
 进程组。交互执行沿用原控制终端，退出后恢复前台进程组；终端 Ctrl-C 可以
 直接到达工作负载。Linux 将 owner 设为 subreaper，保留 pidfd 后代回收。
 
-进入执行器前，owner 绑定私有 socket，并将 `live_control` 写入宿主 Session
-记录。规范地址为：
+进入执行器前，owner 绑定私有 socket，并将 `live_control` 写入宿主的
+`run.json`（`ExecutionRecord`）。socket 使用以下路径。
 
 ```text
 /tmp/pvisor-host-<UID>/sessions/<session-id>/<execution-id>/control.sock
@@ -116,7 +117,7 @@ stage 声明的 lower 可变性；声明缺失或 lower 已重绑定时使用 Mu
 
 ### owner 控制 {#owner-internal-control}
 
-每个 Execution 只有一个宿主实例监听。本地调用按精确 Session／Execution 与 stage
+启用实例控制的 Execution 只有一个宿主监听端点。本地调用按精确 Session／Execution 与 stage
 身份选择 owner，无需连接该监听。Execution 任务持有注册；即使调用方仍保留
 owner 引用，退出清理也会移除发现记录。
 
@@ -153,31 +154,25 @@ owner 子进程；owner 负责取消、断线和后代清理。Linux 使用 subr
 
 ## 一条生产执行路径
 
-实际顺序是先解析 SessionSpec，确定有效策略与执行器能力，再准备文件、网络和运行附件。必要启动事实提交成功后才调用 `Executor::execute`。准备本身可能创建目录或 socket，所以提交失败仍需要清理已准备资源。
+1. **准入。** `PVisor::session(spec)` 校验 `SessionSpec`，确定执行器，生成一份生效的 [Operation](operations-events.md)。例如，工作区的拒绝规则可以收窄请求的网络权限。网络驱动和执行器使用同一份解析结果。`PVisor::resolve_operation` 可以预览准入结果，既不启动工作负载，也不为下次调用锁定计划。
+2. **启动。** 调用 `start()` 会消耗已准入的 Session。运行时分配 Execution ID，按需绑定 Unix 控制端点，然后准备驱动。准备失败时，运行时清理挂载和 socket 等资源。如果派发前已经收到取消请求，就跳过 `Executor::execute`。
+3. **收尾。** 执行器返回 `ExecutorOutput`。`ExecutionContext` 协调清理、校验观察并确定结果。保留存储时遵循[完成协议](execution-model.md#execution-completion)。文件写回需要单独操作。
 
-执行器返回 `ExecutorOutput`，Session 继续做清理、控制观察核对和结果保存。
-
-例如，请求允许网络访问而 workspace 策略拒绝全部网络时，准入形成有效网络配置，再将同一配置交给网络驱动和执行器；准备阶段不应重新读取可变配置，避免记录与实际出口不一致。
-
-源码入口：`pvisor/src/runtime/run.rs::resolve_run`、`pvisor/src/execution_context.rs`、`pvisor/src/runtime/session_service/managed.rs`。
-
-`SessionSpec` 提供任务输入。调用方可以在启动前通过 `PVisor::resolve_operation` 审查准入结果。`session.execute` 操作记录程序、参数、工作目录和执行位置。驱动观测结果反映控制措施是否生效。
-
-准入保留请求与有效操作的快照。实际策略变化记录为 Rewritten，选定的 VM／Overlay 放置记录为 Placed。拦截发生在实际驱动边界：文件操作进入 OverlayFS／OverlayCore，网络流量进入 OverlayNet。它们共享策略定义，但当前并没有将每个文件或网络操作都提升为独立的公共 Operation。
-
-例如，网络驱动把请求的 Ambient 能力收窄为 Deny：Requested 保留原始权限，Rewritten 保存收窄前后快照，Placed 描述最终放置，执行器按有效配置运行。这些快照记录实际策略处理；通用规则解释器不在当前实现范围内。
+准入与派发见 `crates/pvisor/src/runtime/admission.rs`。资源清理见 `execution_context/lifecycle.rs`，托管执行的完成流程见 `runtime/session_service/managed.rs`。
 
 ## 一个生命周期所有者
 
-`PVisor::session` 与 `SessionService::prepare_managed` 构造已通过准入检查的 Session。调用 `start` 后，Session 分配 Execution ID，在准备驱动前绑定控制端点。详见[执行模型](execution-model.md)。
+| 入口 | 谁等待执行结束并发布状态 |
+| --- | --- |
+| `PVisor::start_session(spec)` | 等价于依次准入和启动任务。调用方持有 `ExecutionHandle`，负责等待完成和外部注册。 |
+| `SessionService::prepare_managed` | 根据已准入的执行器校验后续恢复配置。启动后返回 `RunningSession`。运行时任务等待 Execution 结束，并完成关联 Session 的状态更新。 |
+| 托管入口 `start_registered` | 返回前还会发布发现记录。若执行已获接纳而注册失败，运行时会请求取消并等待清理。此时工作负载可能已产生副作用。 |
 
-`ExecutionContext` 负责驱动准备、取消、超时、清理、观测校验和终态发布。执行器返回 `ExecutorOutput`。调用方通过 `ExecutionHandle` 等待完成、订阅事件，通过 `ExecutionHandle::execution()` 查询状态或请求控制。取消请求发出后，仍需等待终止确认。
-
-进程和 VM 执行器清理受管理的进程组，容器使用运行时的终止接口。进程组之外的后代和平台差异见[隔离设计](isolation.md)。
+执行器监管工作负载。进程和 VM 执行器清理受管理的进程组，OCI 执行使用容器运行时的终止接口。进程组之外的后代与平台差异见[隔离设计](isolation.md)。
 
 ## 观察执行
 
-使用 `Execution::subscribe()` 订阅实时状态，使用 `ExecutionHandle::wait()` 等待完成。参见[操作与结果](operations-events.md)。
+通过 `ExecutionHandle::execution()` 获取当前 Execution，读取快照、订阅状态变化或请求取消。相邻的状态更新可能合并。调用方需要等待执行结束才能取得结果。参见[操作与结果](operations-events.md)。
 
 ## 策略、控制与证据
 
@@ -189,7 +184,8 @@ core 共享文件／网络策略求值。user、workspace、session 和执行器
 
 | 记录 | 回答的问题 |
 | --- | --- |
-| `run.json` | 这项 Session 的身份、状态、执行器及本地资源是什么？ |
+| `session.json` | Session 当前指向哪次执行，使用哪个 profile？ |
+| `run.json` | 这次执行使用哪个执行器、哪些资源和在线控制端点？ |
 | `completion.json` | 当前 Execution 的哪个结果与哪一份 Bundle 字节已经绑定提交？ |
 | Run Bundle | 结果、控制观察、产物及文件／网络摘要是什么？ |
 | Gateway 轨迹 | 哪些模型请求和响应经过了 Gateway？ |

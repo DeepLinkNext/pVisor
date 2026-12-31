@@ -7,11 +7,27 @@ Use `pvisor run IMAGE` to run an OCI image in its own VM. Use `exec` to run more
 | Run an image in its own Linux VM | `pvisor run IMAGE [COMMAND]` | No project is mounted by default. On Linux, use [`:stage`](#container-staged-binds) to review bind changes; `:rw` writes directly to the host directory. |
 | Review local Linux edits using the host kernel | [`pvisor run @host COMMAND`](#run-host-process) | Workspace changes are staged automatically. Startup fails if required controls are unavailable. |
 | Use host tools inside a VM (Linux x86_64/KVM) | [`pvisor run @root COMMAND`](#run-host-tools) | Writes are staged. Default apply covers only the project. The VM can read accessible host files, including credentials. |
-| Configure a task | `pvisor spawn [OPTIONS] -- COMMAND` | Defaults to direct Host workspace writes. On Linux Host, use [`--safe` or `--stage PATH`](#暂存与存储) to enable staging. |
+| Configure a task | `pvisor run --session [OPTIONS] -- COMMAND` (Unix) | Defaults to direct Host workspace writes. On Linux Host, use [`--safe` or `--stage PATH`](#暂存与存储) to enable staging. |
+
+### Selecting a native task on Unix {#run-task}
+
+Only the **first argument after top-level `run`** selects the task parser. These forms accept the same task options as `spawn`.
+
+| Entry | Input |
+| --- | --- |
+| `pvisor run --session [OPTIONS] -- COMMAND` | Native task with explicit options. Plain Host tasks write through by default. |
+| `pvisor run --config FILE` | TOML [task configuration](config.md). An explicit command after `--` replaces the configured command. |
+| `pvisor run --spec FILE --result-file OUTPUT` | Prepared JSON `SessionSpec` for Host execution. Configuration merging is skipped. |
+
+`--config=FILE` and `--spec=FILE` also work. After an image, `@host` or `@root`, these strings are workload arguments. For example, `pvisor run alpine:3.20 echo --config=demo.toml` prints `--config=demo.toml`. The task selector is unavailable under `container run`.
+
+Scripts can query `pvisor --session-contract` to list the parser's long options for `task`, `run`, `apply`, `status` and `exec` in schema 1 JSON. Use `pvisor doctor` separately to check the host.
+
+### Bare commands and compatibility {#bare-commands}
 
 **`pvisor -- COMMAND` now runs as [`pvisor run @root COMMAND`](#run-host-tools)** on Linux x86_64/KVM. The VM starts offline, stages writes and can read accessible host files, including credentials. Without VM support the command fails; it never retries on the host. Use `run IMAGE` on other platforms.
 
-Everything after `--` is literal workload input. For network access, a terminal or a container name, use the full form, for example `pvisor run -it --name dev @root /bin/sh`. Native task options before `--` (such as `--name` or `--timeout`) still select `spawn` for compatibility and can write directly to the host. Use `pvisor spawn -- COMMAND` explicitly for the previous native behavior.
+Everything after `--` is literal workload input. For network access, a terminal or a container name, use the full form, for example `pvisor run -it --name dev @root /bin/sh`. Native task options before `--` (such as `--name` or `--timeout`) still select `spawn` for compatibility and can write directly to the host. Use `pvisor run --session -- COMMAND` or `pvisor spawn -- COMMAND` explicitly for a native task.
 
 Use `pvisor ps -a` to [find a stopped container](sessions.md). Native tasks can also be addressed by stage directory. See the [executor guides](../guides/executors/index.md) for environment limits and [platform support](platforms.md) for Windows.
 
@@ -24,7 +40,7 @@ Use `pvisor container --help` to list commands and aliases. Both
 and options sorted by long name within each section. The same lookup works
 for nested commands such as `pvisor help image pull`.
 An unknown subcommand exits with code `2` without launching a host program of that name.
-To run a program explicitly, use `pvisor spawn -- COMMAND`.
+To run a native task explicitly, use `pvisor run --session -- COMMAND`.
 An unknown CLI option returns [exit code 125](exit-codes.md).
 
 ```bash
@@ -39,7 +55,7 @@ not measure the complete process-entry or argument-parsing overhead.
 
 ## Migrating experiments from `spawn` {#spawn-migration}
 
-Existing experiments, plugins and replay can keep using `spawn`. No removal date is set. The notice appears in help, without adding warnings to experiment output. For new workloads, use `run` or `container run` and put options **before** the target.
+Existing experiments, plugins and replay can keep using `spawn`. No removal date is set. The notice appears in help, without adding warnings to experiment output. For images, `@host` or `@root`, use `run` or `container run` and put options **before** the target. To keep native task options, use [top-level `run --session`](#run-task).
 
 | Option | Supported targets | Behavior |
 | --- | --- | --- |
@@ -62,7 +78,7 @@ pvisor run --name trial --cpu 2 --memory 512MiB --timeout 30s \
 pvisor review trial --diff
 ```
 
-Do not mechanically replace `spawn` with `run`. `@root` can read accessible host files and retains changes beyond the workspace. `@host` stages workspace writes, unlike plain host `spawn`. Keep `spawn` for prepared root filesystems, `--config`, `--spec`, custom policy or capture settings that `run` cannot reproduce. Image targets reject the three foreground-only options above before image lookup.
+Do not mechanically replace `spawn` with `run`. `@root` can read accessible host files and retains changes beyond the workspace. `@host` stages workspace writes, unlike plain host `spawn`. Use the native task parser for prepared root filesystems, custom policy or capture settings. For example, `spawn --config run.toml` becomes `run --config run.toml`. Image targets reject the three foreground-only options above before image lookup.
 
 ## Container commands {#container-commands}
 

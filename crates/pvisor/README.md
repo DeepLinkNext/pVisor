@@ -132,7 +132,7 @@ It omits inventory counts rather than inventing zero. Offline completion still
 reads and validates the recorded Bundle; this is not an O(1) history index.
 Full and lifecycle-only queries share the same live identity check and offline
 receipt reconciliation. Neither treats a terminal notification as a receipt.
-`pvisor-core` defines Operations, Events and cross-component contracts. This crate
+`pvisor-core` defines Operations, trace framing and shared records. This crate
 owns Session lifecycle, scheduling, policy adaptation and execution. The
 `pvisor-cli` application owns Session lifecycle commands, the per-Session owner
 bootstrap, terminal/rendering code and companion discovery.
@@ -261,20 +261,20 @@ flowchart TD
 
 | Product area | Current responsibility |
 | --- | --- |
-| Session lifecycle | One logical `Run`, currently one `Execution` per execution, cancellation, deadlines, terminal publication, and parent lineage |
+| Session lifecycle | One Session across attempts, one Execution per attempt, cancellation, deadlines, completion and parent lineage |
 | Session control | Host-authorized, version 3 requests bound to the selected Session and Execution |
 | Capabilities | Models, tools, filesystem read/write, network, secrets, subprocess, and resources, with evidence recorded per dimension |
 | Filesystem effects | Copy-on-write staging, classified review, logical checkpoint/fork, repeated selective apply, terminal apply/drop, and an apply ledger |
 | Network and model access | Gateway capture plus OverlayNet policy; enforcement strength depends on executor and is never inferred from a product label |
 | Execution placement | Host process, native OCI container executor, or `pvisor-vm` (Linux KVM / macOS HVF) using an OCI image, prepared rootfs, or Linux host rootfs |
-| Evidence | Run Bundle, lifecycle events, capability enforcement, filesystem changes, network counters, output, and artifact references |
+| Evidence | Run Bundle and completion receipt, executor observations, filesystem changes, network counters, output and artifact references |
 
 With `--stage PATH`, the product loop is `SessionSpec → admission → Execution →
 ExecutionResult + private Run Bundle + staged Effects → review/apply/drop`. Ordinary
 host Sessions without staging write through to the workspace. `--safe`
 retains the workspace stage in Session storage by default; `--stage PATH` selects
 another location. HOME and VM rootfs writes have separate lifetimes; see
-[staging and storage](../../docs/src/en/reference/cli.md#staging-and-storage).
+[staging and storage](../../docs/src/en/reference/cli.md#暂存与存储).
 Capture is a Gateway capability, not a second product.
 
 Linux Host safe Sessions also support a stage inside the workspace (for example
@@ -286,35 +286,25 @@ backing layouts.
 Durable Executions require execution record schema 3, Bundle schema 6 and
 completion protocol 2. Readers reject other versions and missing protocol fields
 without migrating or rewriting the records.
-ExecutionContext durably prepares the Bundle and terminal execution projection, then atomically
-publishes `completion.json` binding the typed result to the Bundle's BLAKE3 digest.
-Only after that receipt commits does it publish the Completed fact and terminal
-run event. An unconfirmed receipt suppresses both notifications and retains the
-stage for reconciliation; a possibly committed receipt is never rewritten as a
-failure after a lost acknowledgement. Identical receipt commits are idempotent;
-a different result cannot replace one. Without retained storage, event publication
-retains its existing failure semantics.
+After teardown the runtime writes the Run Bundle, updates the terminal
+`ExecutionRecord` in `run.json`, then publishes `completion.json`. The receipt
+binds the typed result to the Bundle's BLAKE3 digest. An identical receipt
+commit is idempotent. A different result cannot replace it.
 
-Completion publication errors preserve the observed workload state, exit code,
-failure and timestamps. `ExecutionResult.completion_error` separately identifies the
-Run-projection/receipt/task phase and Rejected/Unknown publication; it never
-permits rerunning the workload. No terminal fact/event is emitted after that
-error, and the immutable Bundle/receipt is not rewritten. Managed Sessions remain
-Unknown until leased receipt reconciliation. A visible matching receipt is not a
-durability acknowledgement: identical commit retries and reconciliation perform
-a new parent-directory barrier before claiming persistence success. Missing
-receipts stay Unknown and do not authorize apply or workload retry. Executions
-without retained storage omit this field too; omission alone is not durability.
+A publication error preserves the observed workload state, exit code, failure
+and timestamps. `ExecutionResult.completion_error` identifies the phase
+(`ExecutionProjection`, `Receipt` or `CommitTask`) and publication outcome
+(`Rejected` or `Unknown`). Retain the stage and reconcile the original Execution
+under lease. A lost acknowledgement can leave a visible receipt, so an identical
+commit retry or reconciliation repeats the parent-directory sync before claiming
+durability. A missing receipt leaves a managed Session's outcome unknown and
+does not authorize apply or a workload retry. Executions without retained storage
+also omit the error field, so its absence alone cannot establish durability.
 
-Event delivery is separate from committed execution: rejected/unknown terminal
-appends never replace a committed result or publish a contradictory terminal.
-Post-commit audit gaps appear in the returned result's warnings, without rewriting
-the immutable Bundle/receipt. They are not appended to the committed Bundle;
-automatic event backfill after a crash is not implemented.
 Readers reject missing/changed Bundles and
 foreign Execution receipts. An offline Execution without a receipt is `Unknown`,
 with its stage retained and workspace mutation refused. `status` reconciles stale
-Run/Session projections under their metadata and Execution leases; it never takes a live
+Execution and Session projections under their metadata and Execution leases. It never takes a live
 Execution's lease or infers success from owner death. Review and mutation readers
 also validate completion after acquiring their own Execution lease; that lease is
 not evidence of another live execution. Review returns a typed `ReviewUnavailable`
@@ -700,14 +690,15 @@ and admission contracts.
 
 ### Shared runtime implementation
 
-`Execution` owns Execution status, cancellation, history and live VM controls.
+`Execution` owns status, cancellation, pending controls and live VM transitions.
 `ExecutionContext::execution()` and `ExecutionHandle::execution()` select that same owner;
-`ExecutionHandle` retains completion and event subscriptions. Workspace checkpoints require a stopped stage.
+`ExecutionHandle::wait()` consumes the handle and returns the result. Subscribe
+through `Execution::subscribe()` for state snapshots. Updates can coalesce.
+Workspace checkpoints require a stopped stage.
 Executors report `starting`/`ready` directly to Execution, and frontends use its
 status, subscription and control methods. Built-in model waits use the
 single Host-observed coordinator.
 
-Session lifecycle and live VM controls share that Execution-local execution owner.
 One transition function applies typed lifecycle, queued/dispatched control,
 success/failure and completion facts. The watch snapshot is its projection; no
 executor or control adapter writes that channel directly. Existing VM transition
@@ -952,22 +943,18 @@ contents. Wall-clock timestamps can move backwards and are not a monotonic audit
 clock. Capture completion and replay tool receipts have narrower scopes than a
 complete-run capture or an exactly-once external side-effect guarantee.
 
-New durable Executions write Run schema 3 with `completion_protocol = 2` and Bundle
-schema 6. After native teardown, the runtime writes the Bundle, commits a private
-`completion.json` binding the exact Bundle BLAKE3 digest and terminal ExecutionResult,
-then publishes completion notifications. Once committed, Bundle bytes and the
-completion result are immutable; later audit publication failures are returned
-as warnings and do not replace the terminal outcome. Completion reads are bounded
+See [Execution completion](../../docs/src/en/design/execution-model.md#execution-completion)
+for publication order and recovery. Completion reads are bounded
 to 64 MiB and reject symlinks, FIFOs and other non-regular files.
 
-Stopped status reconciles Run and active Session projections from the receipt under
+Stopped status reconciles the Execution and active Session projections from the receipt under
 their mutation leases; it never re-executes the workload or overwrites a successor
 Execution. Before a receipt is confirmed, an owner lost to a crash is `Unknown`:
 retained files are not approved, and review/apply/drop/checkpoint refuse mutation.
 A Bundle or terminal execution record alone does not prove completion. A failed final
 sync may leave a receipt visible; reopening validates its full binding before
-projecting it. These local receipts do not make remote side effects or
-event delivery exactly once, and are not power-loss acceptance evidence.
+projecting it. A local receipt cannot prove exactly-once remote effects or survival
+across power loss.
 
 The private completion/status regression also obstructs Session JSON replacement
 after a valid completion receipt commits. It exercises the publication step
@@ -1216,8 +1203,9 @@ Explicit controls through Execution and the Host VM endpoint
 share the coordinator. Human pause/offload holds delivery until explicit resume;
 resume invalidates the old wait timers. Checkpoint/save-and-stop conflicts with
 an active wait or a manual pause. Invalid primitives are rejected before effects.
-Control failures after admission conservatively cancel the Execution because a
-generic error can follow a native effect or failed event publication. Request
+Execution latches cancellation when a control's effect is uncertain or an
+automatic pause cannot be released. A known manual rejection preserves the live
+Execution. Request
 drop/shutdown cleanup is latched and runs on the Session runtime, independently
 of the Gateway runtime. Execution cancellation/termination never triggers resume;
 this is live-process coordination, not restart or crash recovery.
@@ -2632,8 +2620,8 @@ one connection after starting the adapter; the connection is only a wakeup.
 
 ## Links
 
-- [Operation and Event](../../docs/src/zh/design/operations-events.md): operation requests, actual rewrites,
-  VM/Overlay placement, execution facts and boundary observations.
+- [Operations and outcomes](../../docs/src/en/design/operations-events.md) explains
+  effective policy, placement, executor observations and rule counters.
 - [The pVisor model](../../docs/src/zh/why/index.md)
 - [Get started](../../docs/src/en/start/first-run.md)
 - [Isolation architecture](../../docs/src/zh/design/isolation.md)

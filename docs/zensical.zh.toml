@@ -124,7 +124,7 @@ nav = [
       { "架构总览" = "design/index.md" },
       { "核心设计原则" = "design/principles.md" },
       { "核心架构" = "design/architecture.md" },
-      { "Session、Operation、Execution 与 Event" = "design/execution-model.md" },
+      { "Session、Operation 与 Execution" = "design/execution-model.md" },
     ] },
     { "VM 与虚拟设备" = [
       { "执行、设备与一致性" = "design/vm-runtime.md" },
@@ -142,7 +142,7 @@ nav = [
     ] },
     { "文件系统子系统" = [
       { "文件架构、请求与暂存" = "design/overlayfs.md" },
-      { "Lazy Image V2：压缩目录索引与内容池" = "design/lazy-image-v2.md" },
+      { "读取预发布的惰性镜像 V2" = "design/lazy-image-v2.md" },
     ] },
     { "网络子系统" = [
       { "网络架构、出口与协议" = "design/overlaynet.md" },
@@ -201,7 +201,7 @@ nav = [
     ] },
     { "开发与调试" = [
       { "工程说明" = "community/development.md" },
-      { "复现 Run 生命周期" = "community/examples.md" },
+      { "验证文件改动、网络访问和流量捕获" = "community/examples.md" },
     ] },
     { "测试与语义规格" = [
       { "测试与 Scrut" = "community/testing.md" },

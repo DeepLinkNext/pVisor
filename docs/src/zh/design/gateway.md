@@ -1,6 +1,6 @@
 # Gateway 实现
 
-Gateway 是嵌入 pVisor 的运行时驱动，负责模型调用路由和已观察流量的记录。它随 Run 启停，公共 CLI 不提供独立 Gateway daemon。
+Gateway 是嵌入 pVisor 的运行时驱动，负责模型调用路由和已观察流量的记录。它随 Execution 启停，公共 CLI 不提供独立 Gateway daemon。
 
 [Sandbox daemon](daemon/index.md) 未嵌入该 Gateway。它的 execd/egress 端点代理转发预制 OpenSandbox 服务，不提供模型路由／捕获、推理空闲 pause 协调或 CPU 预留释放。即使都转发 HTTP，这仍是不同数据路径。
 
@@ -14,6 +14,8 @@ Agent → 注入的代理或 base URL → OverlayNet HTTP 路径
 协议适配器把支持的请求和响应转换为捕获记录。每个 story 的准备、轨迹写入及索引更新由一个 worker 和一个有界 FIFO mailbox 统一持有。直接 `apply`、异步捕获与快照／屏障命令共用此所有者。Run registry 锁只覆盖同步 enrichment。
 
 Gateway 在应用捕获策略和脱敏后写入[轨迹条目](journal.md#format)。流式捕获仅记录最终响应或取消。
+
+Gateway 在报告就绪前编译出站规则。每个目标仍需单独进行策略判定、适用的控制器授权和解析后地址检查。修改诊断用的 `proxy.toml` 不会改变生效规则或凭据。
 
 ## 委托凭据的动作范围 {#delegated-credential-actions}
 
@@ -49,7 +51,7 @@ story worker 在追加前检查已知 ID。写入后更新请求关联和会话�
 
 flush 等待已接受任务及其等待的 backfill，报告拒绝或失败的工作，但不阻止生产者继续准入，也不是被拒事件诊断 writer 的屏障。子 Agent 链接 backfill 流向主 story；同 story 的 backfill 在所有者内直接执行，不等待自己的 mailbox。缺失 backfill 回执就是捕获缺口。shutdown 停止准入、排空已接受的尾部任务／backfill；即使另一个 story 报告缺口，也会写入最终索引。
 
-失败的已准备 backfill 保留 `prepared_story`（目标 StoryContext）与 `prepared_record_json`，包含已赋值的 event ID 和 timestamp。恢复将此保留记录提交给目标 story 的同一个有界所有者，绕过准备与 Run re-enrichment，避免已匹配的链接丢失或获得新身份。保留载荷仍受捕获级别过滤和敏感 body 脱敏约束。没有 `prepared_story` 的条目仍通过普通 `apply` 重试旧 source event；诊断是重试输入，不证明 Journal 已提交。
+失败的已准备 backfill 保留 `prepared_story`（目标 StoryContext）与 `prepared_record_json`，包含已赋值的 event ID 和 timestamp。恢复将此保留记录提交给目标 story 的同一个有界所有者，绕过准备与 Run re-enrichment，避免已匹配的链接丢失或获得新身份。保留载荷仍受捕获级别过滤和敏感 body 脱敏约束。没有 `prepared_story` 的条目仍通过普通 `apply` 重试旧 source event；诊断是重试输入，不证明轨迹已写入。
 
 shutdown 显式等待有界被拒事件 writer 中的有序 marker，即使其他 runtime clone 仍持有 writer。Marker 保证尝试追加排在它之前的诊断，并报告 writer I/O 错误；它不对 dead-letter 文件执行 fsync，也不建立持久化证据。被该队列拒绝或在 marker 之后进入的诊断不在保证范围内。普通 `flush` 不等待此 marker。
 
@@ -65,8 +67,8 @@ shutdown 显式等待有界被拒事件 writer 中的有序 marker，即使其�
 | --- | --- | --- |
 | 协议解析与转发 | `pvisor-gateway` | 模型协议转换与调用观察 |
 | 引擎与 story 调度所有者 | `pvisor-gateway/src/engine` | 轨迹写入、因果身份和按需重建对话 |
-| 事件词汇 | `pvisor-core` | 共享序列化记录；sink 实现与接入归运行组件 |
-| 运行时集成 | `pvisor` | Run 生命周期、路由配置、事件 sink 和关闭 |
+| 轨迹格式 | `pvisor-core/src/trace.rs` | 条目校验、分帧、同步和尾部恢复 |
+| 运行时集成 | `pvisor` | Execution 生命周期、路由配置、捕获接入和关闭 |
 | 网络路径 | `pvisor-overlaynet` | 代理传输和策略接入 |
 
-使用方式见[捕获指南](../guides/capture.md)。网络强制控制见 [OverlayNet](overlaynet.md)，事件契约见 [Operation 与 Event](operations-events.md)，组件归属见[核心架构](architecture.md)。
+使用方式见[捕获指南](../guides/capture.md)。网络强制控制见 [OverlayNet](overlaynet.md)，轨迹格式见[捕获与回放文件](journal.md)，组件归属见[核心架构](architecture.md)。

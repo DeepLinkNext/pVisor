@@ -4,7 +4,8 @@
 
 这组示例依次展示 pVisor 的事务工作区、changeset、显式网络代理和 Gateway。每个
 `run.sh` 只保留场景准备、pVisor 命令和产物展示；`mise run examples` 中的场景配方
-调用同一个 `run.sh`，再对 lower/upper、Run Bundle、日志或事件日志 执行回归断言。
+调用同一个 `run.sh`，再核对 lower/upper、Run Bundle 和日志。Gateway 示例还会检查
+`.capture/events.trace.jsonl` 中的请求与响应。
 这里不拥有隔离后端或 Gateway 实现。
 
 | 示例 | 可复现结论 |

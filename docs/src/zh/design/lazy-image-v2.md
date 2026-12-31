@@ -1,16 +1,16 @@
-# 惰性镜像 V2：压缩目录索引与内容池
+# 读取预发布的惰性镜像 V2
 
-V2 是服务器、文件系统、S3 与 Docker 本地池共同使用的存储格式。所有文件系统元数据进入可惰性加载的索引；小文件按目录聚合，数据对象只保存内容与定位表。实现入口为 `crates/pvisor/src/image/cache/portable/`。
+已有的 `pvisor-v2:` 修订版本仍可读取和原样导出。新镜像使用 [Image Pack V1](experimental/image-pack/index.md)。要按现行格式发布，请在独立的 V1 池中重新准备原始 OCI 镜像，验证后再切换引用。仍有读取方固定在旧版本上时，应保留旧池。
 
-新镜像使用 [pVisor Image Pack V1](experimental/image-pack/index.md)。以下记录预发布 V2 的格式；当前 reader 可读取已有 V2，但 writer 不再生成它。
+下列布局、打包规则和发布顺序描述预发布 V2 对象的生成方式。兼容读取器位于 `crates/pvisor/src/image/cache/portable/`。
 
-| 项目 | 当前合同 |
+| 项目 | 预发布 V2 格式 |
 | --- | --- |
 | 存储版本 | `format_version=2`、`pvisor-radix-v2`、`pvisor-v2:` 句柄 |
 | 路由 | basename 原始字节的固定 seed `0x707669736f727632` 的 XXH3-64；每层 4 bits |
 | 完整性 | SHA-256；快速路由 hash 不承担完整性校验 |
 | 压缩 | 独立 Zstd level 3 frame，标准 seekable 尾表 |
-| 迁移 | V1 读取器与发布器已删除；从 OCI 重新发布到空目录／前缀 |
+| 兼容性 | 不支持更早的原始分页格式 `pvisor-v1:`。该格式与 Image Pack V1 的字节布局不同。 |
 | 性能证据 | [原生 Docker 对照](../lab-notes/image-format-performance-analysis.md)；存储、启动与内存分开测量 |
 
 ## 元数据与目录边界 {#architecture}
@@ -21,13 +21,13 @@ V2 是服务器、文件系统、S3 与 Docker 本地池共同使用的存储格
 
 索引与数据 frame 的 payload 使用固定依赖版本 bincode 2.0.1 的 standard 编码（little-endian、变长整数），控制对象保持 JSON。外层 format marker 与句柄版本决定解码器，不能仅改版本字段来转换旧对象。
 
-分支记录保存子 frame 的位置、压缩／解压长度、编码字节 SHA-256 和条目数。父节点在逻辑上包含子树，但不会把已经压缩的子 frame 再压缩一遍。所有 frame 按子节点在先、父节点在后的顺序写入一个 `index.bin`；父子关系通过引用表达。读取器用引用直接 Range GET，不为一次 lookup 下载全局 seekable 尾表。小型 `root.bin` 保存根记录，受 COMMIT 认证；它连接整棵认证树，替代 V1 的全局页校验目录。
+分支记录保存子 frame 的位置、压缩／解压长度、编码字节 SHA-256 和条目数。父节点在逻辑上包含子树，但不会把已经压缩的子 frame 再压缩一遍。所有 frame 按子节点在先、父节点在后的顺序写入一个 `index.bin`；父子关系通过引用表达。读取器用引用直接 Range GET，不为一次 lookup 下载全局 seekable 尾表。小型 `root.bin` 保存根记录，受 COMMIT 认证；它连接整棵认证树，替代旧分页格式的全局页校验目录。
 
 目录枚举按照 `(XXH3(name), name_bytes)` 排序，分页最多 256 项；continuation 是绑定目录的 opaque cookie，调用方不得把它解释成文件下标。每页同时返回完整属性。遍历使用子树计数跳过无关节点，而不是为每页从头下载整个目录。
 
 ## 内容池与小文件定位 {#content}
 
-| 参数 | 当前值／含义 |
+| 参数 | V2 打包规则 |
 | --- | --- |
 | 小文件阈值 | 普通文件 ≤64 KiB；空文件无内容对象 |
 | pack 目标上限 | 去重后原始 payload 1 MiB，最多 4,096 项 |
@@ -72,13 +72,11 @@ data/sha256/<aa>/<bb>/<plaintext-chunk-sha256>
 
 ## 文件系统接入与本地存储 {#filesystem-access}
 
-Docker pull/build、无 daemon 的 spawn 和 cache server 都写同一个 `<image-store>/pool-v2`；默认目录和覆盖规则见[本地镜像目录](../reference/shared-image-cache.md#local-image-store)。本地池通过 `pool-format.json` 标识，但与文件系统／S3 使用同一压缩物理格式，不再套一层专用 PVPOOL 编码。普通池读取只保留有界解码内存，没有持久的完整解压镜像副本。非池直接读取器可把编码 frame 保存在 `<user-cache>/pvisor/cache-v2/objects/`；磁盘缓存没有总量淘汰配额。
+本地 V2 修订版本仍可能引用 `<image-store>/pool-v2` 及其 `pool-format.json` 标记。新拉取和构建的镜像写入 `image-pack-v1/`。目录选择与保留规则见[本地镜像目录](../reference/shared-image-cache.md#local-image-store)。缓存目录名 `cache-v2` 不决定镜像格式。
 
 VM direct lower 与 host FUSE 共用读取器。VM 使用私有元数据／稀疏文件投影；普通 guest READ 从后端读取，copy-up、完整导出与校验可能读取整个文件。guest mmap 继续走 virtio-fs 和 guest page cache，没有新增 DAX。远程 VM 适配器原有的已校验文件块缓存仍可能持久保存原始块，应与本地池区分。镜像首次准备仍须下载、应用 OCI 层；本格式不实现 registry layer 的远端按需解压。
 
-任意 xattr、ACL 与安全标签未纳入格式。本地池导入拒绝无法表示的 xattr 与设备节点；直接发布也不提供 xattr／ACL 保真合同。保留现有 ownership/mode override；macOS 本地池只忽略宿主 provenance 属性。协议 1／2、连接池与 reader prefetch 的开关属于传输层，与存储格式 V1 的退役无关。
-
-V1 handle／format／pool marker 会返回明确错误，不原地改写，也不自动删除旧目录。新 pull 可以从 OCI 构建 V2，已经固定旧 handle 的容器需要重新创建。旧目录型实例仍按其原有路径处理。RAFS 不与此格式二进制兼容；标准 seekable framing 也不意味着可以直接挂载为 Nydus 镜像。
+V2 不表示任意 xattr、ACL 或安全标签。缓存 socket 使用协议 2，与存储格式独立。使用标准 seekable 帧并不意味着可以将 V2 镜像直接挂载为 Nydus 镜像。
 
 ## 缓存边界与成本模型 {#cache-costs}
 
@@ -100,6 +98,6 @@ V1 handle／format／pool marker 会返回明确错误，不原地改写，也�
 
 [V2 实验记录](../lab-notes/lazy-image-v2-results.md)分别统计本地完整库存、预准备实例、远程冷／热客户端以及大工作集的读取代价，主对照是同 digest 的原生 Docker。容量包含双方元数据和正常内容共享；服务端准备与客户端等待分开计量。客户端冷表示私有缓存为空，不表示宿主页缓存冷；本机 loopback 结果不能外推 WAN。
 
-[原生 Docker 工程记录](../lab-notes/image-format-performance-analysis.md)保留完整启动／退出和整组内存口径。独立 guest kernel、容器内存 limit 和 VM guest RAM 不等价；较少的镜像磁盘占用不构成启动、每实例内存或吞吐全面领先的证据。V1 存储格式不再作为当前收益的主对照，历史传输优化开关也不能与存储格式版本混称。
+[原生 Docker 工程记录](../lab-notes/image-format-performance-analysis.md)保留完整的启动、退出和整组内存测量。这些结果对应 V2。现行格式的传输与启动开销见 [Image Pack 启动基准](../benchmarks/lazy-image-startup.md)。
 
 尚需独立验证真实 S3／WAN、并发启动、随机 mmap 工作集、写入／copy-up、导入峰值及长期缓存回收。发布器 O(N) 规划、单索引对象上限和无在线 GC 仍是扩展边界，不能用静态压缩率推导无限镜像数量或长期磁盘稳定性。

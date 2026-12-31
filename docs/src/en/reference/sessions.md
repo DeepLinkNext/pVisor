@@ -18,10 +18,10 @@ Each command looks up names again. After `rm`, a new container can reuse the nam
 
 ## Finding a native task {#selectors}
 
-`spawn --name` sets a label that need not be unique. Ordinary host tasks may not appear in `ps`. Use the task ID or stage directory instead. For example, with Codex configured and `--safe` staging available, choose a fresh directory outside the project:
+For a [native task](cli.md#run-task), `run --session --name` and `spawn --name` set a label that need not be unique. Ordinary host tasks may not appear in `ps`. Use the task ID or stage directory instead. For example, with Codex configured and `--safe` staging available, choose a fresh directory outside the project:
 
 ```bash
-pvisor spawn --safe --stage ../stage-001 -- codex
+pvisor run --session --safe --stage ../stage-001 -- codex
 pvisor status ../stage-001
 pvisor review ../stage-001 --diff
 ```

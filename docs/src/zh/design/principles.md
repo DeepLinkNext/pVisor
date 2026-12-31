@@ -10,7 +10,7 @@ Operation 描述请求。pVisor 负责执行并发布状态和结果。
 
 ## 请求、决定与事实分开
 
-请求描述意图，策略决定描述有效约束，Placement 描述选定的执行位置，观察描述实际发生的情况。改写保存原始和有效快照，不能覆盖原始请求；计划与实际控制的证据边界见[能力与证据](../concepts/capabilities-and-evidence.md)。
+请求描述意图，策略决定描述有效约束，Placement 描述选定的执行位置，观察描述实际发生的情况。准入生成一份生效的 Operation。需要对比请求和计划时，调用方应另存原始输入。计划与实际控制的证据边界见[能力与证据](../concepts/capabilities-and-evidence.md)。
 
 ## 保持已知因果依赖
 
@@ -18,7 +18,7 @@ Operation 描述请求。pVisor 负责执行并发布状态和结果。
 
 ## 一个生命周期所有者
 
-一次 Execution 的资源准备、执行、取消、清理和终态公布归 Session。驱动报告输出与观察，不自行公布整项工作的终态。取消是请求，完成是结果；记录失败和执行失败分别报告。
+Session 管理准入、持久状态变化和暂存改动。Execution 管理在线工作负载、取消和执行结果。驱动报告输出与观察，不自行公布整项工作的终态。取消是请求，完成是结果；记录失败和执行失败分别报告。
 
 ## 保证必须对应实际边界
 
@@ -32,4 +32,4 @@ Operation 描述请求。pVisor 负责执行并发布状态和结果。
 
 公开记录应能说明生效的请求、放置、结果与来源。确定性重放还需要初始状态、外部输入和对应执行机制。
 
-具体机制见[核心架构](architecture.md)、[Operation 与 Event](operations-events.md)和[隔离设计](isolation.md)。
+具体机制见[核心架构](architecture.md)、[操作与结果](operations-events.md)和[隔离设计](isolation.md)。

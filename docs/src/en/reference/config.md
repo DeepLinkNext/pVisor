@@ -6,9 +6,9 @@ Use the [CLI reference](cli.md) for command-line options and the [policy referen
 
 ## Configuration entry points available today
 
-`--config` reads TOML `SessionConfig`; `--spec` reads resolved JSON `SessionSpec`. They are different formats. Run files are explicit inputs; a project `run.toml` is not auto-loaded. Workspace `policy.toml` is automatic; see [policy fields](policy.md).
+On Unix, `pvisor run --config FILE` reads a TOML `SessionConfig`. Use `pvisor run --spec FILE --result-file PATH` for a prepared JSON `SessionSpec`. Put the [task selector](cli.md#run-task) immediately after `run`. A project `run.toml` must be passed explicitly. Workspace `policy.toml` loads automatically, as described in [policy fields](policy.md).
 
-This host task writes a staged result outside the project and captures stdio:
+This Linux Host example captures stdio and stages the output outside the project. Save it as `run.toml` and choose a fresh stage directory.
 
 ```toml
 filesystem = "sandbox"
@@ -29,7 +29,7 @@ policy = "deny"
 ```
 
 ```bash
-pvisor spawn --config run.toml
+pvisor run --config run.toml
 pvisor status --review ../stage-config-001
 pvisor inspect --files ../stage-config-001 -- cat result.txt
 ```

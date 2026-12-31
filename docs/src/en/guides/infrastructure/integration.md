@@ -6,13 +6,13 @@ Choose the CLI for containers and file review, the Runtime for direct lifecycle 
 
 | Entry point | Intended caller | Identity and lifecycle managed | Prerequisites |
 | --- | --- | --- | --- |
-| `pvisor run` CLI | Container users and multi-service tool workloads | Container names and IDs; experimental Compose manages project resources | [Image containers](../../reference/cli.md#container-commands) need VM support and a compatible image. Linux `@host` uses local tools without a VM. |
-| `pvisor spawn` CLI | Developers, scripts, CI, and evaluators integrating through subprocesses | Task IDs and stage directories for execution, review and checkpoints | Prepare the selected host, OCI, or VM executor; associate tasks through machine-readable output |
+| `pvisor run IMAGE`, `@host`, `@root` | Container users and multi-service tool workloads | Container names and IDs; experimental Compose manages project resources | [Image containers](../../reference/cli.md#container-commands) need VM support and a compatible image. Linux `@host` uses local tools without a VM. |
+| `pvisor run --session` / `pvisor spawn` | Developers, scripts, CI, and evaluators integrating through subprocesses | Task IDs and stage directories for execution, review and checkpoints | Prepare the selected host, OCI, or VM executor; associate tasks through machine-readable output |
 | Rust `pvisor` Runtime | Rust applications requiring direct execution and cleanup control | `PVisor`, `ExecutionHandle`, and Session service; the application owns the runtime and completes waiting and cleanup | Pin crate versions, configure executors/drivers, and follow lifecycle and persistence contracts |
 | `pvisor daemon start --sandbox-server` | Platform services using an HTTP lifecycle API | Daemon sandbox ID; local admission, TTL, supervisors, and persistent state | Linux x86_64, KVM, delegated cgroup v2, trusted prepared images, and a supported guest execution engine |
 | `containerd-shim-pvisor-v2` | containerd / CRI call chains | containerd task / exec identity and the corresponding task lifecycle | Linux and containerd configuration; VM execution also needs the `vm` build feature and KVM |
 
-The CLI column below covers native tasks started with `pvisor spawn`. For container operations, see the [CLI reference](../../reference/cli.md). Daemon sandbox IDs and containerd task IDs cannot substitute for local container or task IDs.
+The CLI column below covers native tasks started with `pvisor run --session` or `pvisor spawn`. For container operations, see the [CLI reference](../../reference/cli.md). Daemon sandbox IDs and containerd task IDs cannot substitute for local container or task IDs.
 
 ## Current capability matrix {#capabilities}
 
@@ -25,7 +25,7 @@ Conditional support requires checking the executor, profile, and configuration. 
 | Workspace checkpoint/fork | Subject to support conditions | Integrate through the Session service contract | Not exposed | Checkpoint not implemented |
 | Full execution checkpoint/resume/fork | Supported VM profiles | Native execution-state services; the same profile limits apply | Not exposed; pause/resume controls live vCPUs only | Checkpoint and pause/resume not implemented |
 | Model communication capture | Explicit Gateway configuration | Embedding application configures the Gateway driver | API not exposed | API not exposed |
-| Outcomes and evidence | Task records, Bundles, and JSON output | Collect through the selected Session/Session service contract | Lifecycle state, command and file interfaces; no Run Bundle export | Task events, exit status, and I/O; no native Bundle interface |
+| Outcomes and evidence | Task records, Bundles, and JSON output | Wait on `ExecutionHandle` or `RunningSession` and verify retained Bundles | Lifecycle state, command and file interfaces; no Run Bundle export | Task events, exit status, and I/O; no native Bundle interface |
 
 Native execution checkpoints currently require supported VM profiles with no networking and private RAM. Restoration requires the same host boot, binary, and firmware; shared pools and other configurations have separate restrictions. See the [CLI reference](../../reference/cli.md#full-vm-execution-checkpoints) for complete conditions and capability queries.
 

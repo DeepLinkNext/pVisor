@@ -37,6 +37,8 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 | `crates/pvisor-overlay-core/` | 不依赖 FUSE 的 OverlayFS 操作和文件访问控制 |
 | `crates/pvisor-overlayfs/` | FUSE 适配及挂载 |
 | `crates/pvisor-overlaynet/` | 出站策略、HTTP 代理和 VM virtio-net 数据通路 |
+| `crates/pvisor-containers/` | Windows 原生容器运行时与跨平台目录 |
+| `crates/pvisor-linux-compat/` | 对照内核、Linux 固件与 Rust 客户机内核的 Linux 兼容性探针 |
 | `crates/pvisor-guest/` | Linux PID 1、启动契约与原生进程/文件控制引擎 |
 | `apps/shim/` | containerd Runtime v2 shim，可选 VM 执行 |
 | `pvisor/`、`setup.py`、`scripts/packaging/` | Python 版本标记和原生脚本 wheel 打包 |
@@ -50,25 +52,24 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 workspace 内的直接普通依赖关系（包含目标平台限定的边；以下名称省略 `pvisor-` 前缀）：
 
 ```text
-cli ──> pvisor, core, journal, overlaynet, overlay-core, vm
-pvisor ──> core, journal, overlaynet, overlayfs, overlay-core, guest, vm
+cli ──> pvisor, core, guest, containers, overlaynet, overlay-core, vm
 cli --features gateway ──> gateway, pvisor/gateway
+pvisor ──> core, overlaynet, overlayfs, overlay-core, guest, vm
 pvisor --features gateway ──> gateway
-vm ──> overlay-core, guest
-daemon ──> pvisor, core, guest
-replay ──> core, journal
-replay --features cli（Unix 默认启用）──> pvisor
-shim ──> guest, overlay-core
-shim --features vm ──> vm, overlaynet, core
-gateway ──> core, journal, overlaynet
+replay ──> core
+replay --features cli ──> pvisor
+shim ──> core, guest, overlay-core
+shim --features vm ──> vm, overlaynet
+containers ──> core, guest, vm, overlaynet
+vm ──> core, overlay-core, guest
+gateway ──> core, overlaynet
 overlaynet ──> core
 overlayfs ──> core, overlay-core
-overlay-core ──> core, journal
-journal ──> core
-core, guest ──> 不依赖其他 workspace crate
+overlay-core ──> core
+core, guest, linux-compat ──> 不依赖其他 workspace crate
 ```
 
-`pvisor` 没有 CLI 或 Clap 普通依赖；Clap 仅作为示例使用的开发依赖。
+daemon 属于 `apps/cli`。Replay 是独立应用，默认的 `cli` feature 启用托管启动。`pvisor` 没有 CLI 或 Clap 普通依赖；Clap 仅作为示例使用的开发依赖。
 用 `cargo build --locked -p pvisor-cli -p pvisor-replay` 同时构建两个 Unix 程序。用 `cargo build --locked -p pvisor-replay --lib --no-default-features` 单独构建不依赖 `pvisor` 或 Clap 的回放库。
 
 ### pVisor 源码模块
@@ -78,11 +79,11 @@ core, guest ──> 不依赖其他 workspace crate
 | `apps/cli/src/cli.rs`、`windows.rs` | 根命令解析、帮助和分派 |
 | `apps/cli/src/session/`、`docker/` | Session 和 Docker 命令适配 |
 | `apps/cli/src/host/`、`terminal/` | 前端和 owner 启动、信号、终端处理和输出 |
-| `pvisor/src/runtime/session_service/` | 持久 Session 生命周期、workspace、fork、capture、视图与策略 |
-| `pvisor/src/runtime/execution_service.rs` | 同一进程内 live Execution 的 status/pause/resume/termination，供 Session 与 daemon 复用 |
-| `pvisor/src/session*`、`runtime/execution/mod.rs` | 一次 Execution 的驱动准备、执行与收尾 |
-| `pvisor/src/runtime/completion.rs` | Bundle 字节与终态结果绑定的完成提交及读取验证 |
-| `pvisor/src/docker.rs`、`image/` | 逐容器 VM、镜像目录与共享压缩镜像池；普通 OCI 执行器仍是独立路径 |
+| `crates/pvisor/src/runtime/session_service/` | 持久 Session 生命周期、workspace、fork、capture、视图与策略 |
+| `crates/pvisor/src/runtime/execution/mod.rs` | 同一进程内 live Execution 的 status/pause/resume/termination，供 Session 与 daemon 复用 |
+| `crates/pvisor/src/execution_context/lifecycle.rs` | 一次 Execution 的驱动准备、执行与收尾 |
+| `crates/pvisor/src/runtime/completion.rs` | Bundle 字节与终态结果绑定的完成提交及读取验证 |
+| `crates/pvisor/src/docker.rs`、`image/` | 逐容器 VM、镜像目录与共享压缩镜像池；普通 OCI 执行器仍是独立路径 |
 | `apps/cli/src/daemon/sandbox/`、`runtime.rs` | API、准入、记录、supervisor 与 cgroup/VM 归属 |
 | `apps/cli/src/daemon/native/` | OpenSandbox/E2B guest 协议适配 |
 | `apps/replay/src/adapter/`、`bridge/` | 轨迹规划、Agent 选择与原生续跑协议桥 |
@@ -93,10 +94,7 @@ CLI 拥有参数和展示；runtime 拥有执行与持久 Session；VM、文件�
 
 ### 核心实现边界
 
-core 定义操作与共享策略；pvisor 实现准入、Placement 和调度。
-Session 统一拥有 Execution 的资源与终态；执行器负责执行并返回观察，OverlayCore 负责文件应用与恢复。
-运行时持有 Session 控制端点。嵌入调用方提供 Core 审批通道。完整职责见[核心架构](../design/architecture.md)，
-字段见[操作与结果](../design/operations-events.md)。
+Core 定义共享的生命周期转移、策略记录、文件发布和轨迹格式。Session 管理准入、暂存改动与检查点选择。Execution 管理运行中的工作负载、在线控制与完成证据。完整职责见[核心架构](../design/architecture.md)，字段见[操作与结果](../design/operations-events.md)。
 
 ## 核心规模统计与依赖边界 {#core-reduction-budget}
 
@@ -155,7 +153,7 @@ VM 文件系统检查在 Linux guest 内运行，需要 root、Python 和 tar；
 
 需要指定 Rust 集成测试或过滤条件时，在 `--` 后传给 nextest，例如：
 `mise run test-rust -- pvisor-gateway -- --test llm_fixtures`。
-nextest 不运行 doctest；需要时使用 `cargo test --doc -p <package>`。
+nextest 不运行 doctest。请用 `mise run test-doc -- <package>` 单独验证文档示例。
 
 ## CI 分工
 

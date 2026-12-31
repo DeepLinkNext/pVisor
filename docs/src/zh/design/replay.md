@@ -6,7 +6,11 @@
 
 ## 当前处理流水线
 
-`engine.rs::execute` 校验请求与目录，调用 `adapter::build_plan` 读取原生轨迹并选择完整工具批次，校验步数预算与固定 Agent 版本，再为本次回放分配独立 state/output 目录。`after_step` 必须在已有完整批次范围内，不能把同一轮的工具调用切开。
+在 Unix 上，`pvisor replay` 调用同一安装目录里的 `pvisor-replay`。默认在当前环境执行。指定执行器等运行时选项时，`apps/replay/src/managed.rs` 构造 `SessionConfig`，调用同目录的 `pvisor spawn --config`，由外层任务管理隔离和文件暂存。
+
+Replay 锁定状态目录，读取[工具调用和续跑记录](journal.md#recovery)。工具开始后，必须有对应的结束记录和随后的运行终态。续跑尚未结束时，即使已经记录运行失败，也不能复用该状态。换新沙箱重新开始前，要先核对可能已经发生的外部副作用。
+
+`apps/replay/src/engine.rs` 校验请求与目录，调用 `adapter::build_plan` 读取原生轨迹并选择完整工具批次，校验步数预算与固定 Agent 版本，再为本次回放分配独立 state/output 目录。`after_step` 必须在已有完整批次范围内，不能把同一轮的工具调用切开。
 
 | 阶段 | 作用与产物 |
 | --- | --- |

@@ -1,10 +1,10 @@
 # 失败语义与重试
 
-pVisor 中的错误需要连同发生阶段理解。准入拒绝、宿主 I/O 失败、回执丢失和调用方取消，留下的状态不同。重试前先固定原 Session、Execution、request/event ID 与目标，再区分“没有接纳”“已接纳但结果未知”“已经完成”；换一个 ID 再提交会绕开原有核对关系。
+pVisor 中的错误需要连同发生阶段理解。准入拒绝、宿主 I/O 失败、回执丢失和调用方取消，留下的状态不同。重试前先固定原 Session、Execution、request ID 与目标，再区分“没有接纳”“已接纳但结果未知”“已经完成”；换一个 ID 再提交会绕开原有核对关系。
 
 ## 一次执行包含多个提交点 {#commit-boundaries}
 
-![执行从准备、启动事实、派发进入清理与结果发布](assets/execution-sequence.svg)
+![执行从准入、准备、派发进入清理与结果发布](assets/execution-sequence.svg)
 
 Session 在派发前准备文件和网络资源。执行器退出后，清理、stage seal、Bundle 与终态发布继续发生。文件 apply、捕获、快照发布和 Session head 更新有各自的提交边界。
 
@@ -58,7 +58,7 @@ resume 先保存恢复请求与目标 Execution 路径。重复请求若发现�
 
 | 入口（除 `apps/` 开头的路径外，均在 `crates/` 下） | 负责的判断 |
 | --- | --- |
-| `pvisor/src/execution_context.rs`、`execution_context/lifecycle.rs` | 准备、派发、清理和事实发布 |
+| `pvisor/src/execution_context.rs`、`execution_context/lifecycle.rs` | 准备、派发、清理和结果保存 |
 | `pvisor/src/runtime/session_service/managed.rs` | 已接受 Execution 的 join、前端取消与终态发布 |
 | `pvisor/src/runtime/completion.rs`、`session_service/views.rs` | 结果与 Bundle 绑定、状态投影核对和 Unknown 的审查边界 |
 | `apps/cli/src/host/` | 前端/owner 启动、私有取消通道、直接持久操作路由与进程清理 |

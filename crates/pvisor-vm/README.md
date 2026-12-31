@@ -636,7 +636,8 @@ observer 之后、runner 以 workload 退出码结束进程之前，在 VMM 事�
 6. **底层验证也守住边界。** 需要访问寄存器、设备队列或内部状态的测试放在本 crate 内；其他 crate 的测试使用公开 API。不能为了测试重新公开实现模块。
 
 公开 API 的缺失文档由 `#![deny(missing_docs)]` 强制拒绝；`mise run lint-api-docs`
-对 VM、OverlayFS 与 Journal 运行 warnings-denied rustdoc，并由 CI 执行。
+在 CI 中对 `pvisor-vm` 等 crate 运行 rustdoc，任何警告都会导致检查失败。
+完整包列表见 [mise.toml](../../mise.toml)。
 
 API 中的 `PermissionSemantics`、`RamReclaim`、`RamMappingSnapshot` 和内存回调类型也是内部运行时使用的唯一类型定义；内部不复制等价记录。快照恢复验证和 COW 映射共用 RAM 清单及文件大小校验，映射过程另外检查拓扑和宿主页对齐。
 
