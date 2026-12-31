@@ -4133,6 +4133,7 @@ mod tests {
         .unwrap();
         drop(stages);
         assert_eq!(session.state(), crate::SessionState::Terminal);
+        let instance = store.resolve(&instance.id).unwrap();
         assert!(store.staged_mount_stage(&instance.id, None).is_err());
         assert!(staging::lock_previous(&store, &instance).is_ok());
         store.remove(&instance.id, false).unwrap();
