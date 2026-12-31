@@ -14,7 +14,11 @@ fn embed_guest() {
     // Cargo may reuse this script across checkouts sharing CARGO_TARGET_DIR.
     // Relative watches resolve against the current package, not the previous
     // checkout whose absolute paths were recorded in cached script output.
-    for source in ["../../Cargo.toml", "../../Cargo.lock", "../../guest/pvisor-init"] {
+    for source in [
+        "../../Cargo.toml",
+        "../../Cargo.lock",
+        "../../guest/pvisor-init",
+    ] {
         println!("cargo:rerun-if-changed={source}");
     }
     let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
