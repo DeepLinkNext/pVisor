@@ -29,6 +29,10 @@ the actual commands, `prepared.rs` owns checks and resource lifetime, and
 `report.rs` snapshots the selected Criterion estimates. A new backend for the
 same workload and protocol needs no extra registry row or JSON locator.
 
+The Criterion CLI, memory input preparer and dedicated workers share the
+memory and storage modules through `src/lib.rs`. The CLI owns sampling;
+worker executables dispatch only their own protocols.
+
 The default `storage-tls` feature supplies host-only private HTTPS registry
 support. Build static guest fixtures with `--no-default-features` so their
 compilation does not require a cross-built OpenSSL. This does not disable any

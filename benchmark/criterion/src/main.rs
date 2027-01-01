@@ -9,7 +9,6 @@ mod harness;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "storage/pack.rs"]
 mod image_pack;
-mod memory;
 mod network;
 mod process;
 mod registry;
@@ -19,8 +18,6 @@ mod shared_paths;
 #[cfg(target_os = "linux")]
 mod startup;
 mod startup_plan;
-#[cfg(all(target_os = "linux", feature = "storage-tls"))]
-mod storage;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod suite;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -33,6 +30,9 @@ mod vm_matrix;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use criterion::{Criterion, SamplingMode};
+use pvisor_benchmarks::memory;
+#[cfg(all(target_os = "linux", feature = "storage-tls"))]
+use pvisor_benchmarks::storage;
 use std::{
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
