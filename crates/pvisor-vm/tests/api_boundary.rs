@@ -2,45 +2,17 @@
 use pvisor_vm::api::{
     self, SnapshotControl, VmBuilder, VmConfig, VmConfiguration, VmControl, VmRuntime,
 };
-use syn::visit::{self, Visit};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::LazyLock;
+
+#[path = "../../../tests/api_boundary.rs"]
+mod boundary;
+
 #[test]
 fn api_is_unconditional_and_contains_no_implementation() {
-    struct Guard;
-    impl<'ast> Visit<'ast> for Guard {
-        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-            assert!(
-                !attr.path().is_ident("cfg") && !attr.path().is_ident("cfg_attr"),
-                "API shape must not depend on a target/feature"
-            );
-            visit::visit_attribute(self, attr);
-        }
-        fn visit_item_impl(&mut self, _: &'ast syn::ItemImpl) {
-            panic!("API implementations must live in private adapters")
-        }
-        fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {
-            panic!("API function bodies must live in private adapters")
-        }
-        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-            assert!(
-                item.default.is_none(),
-                "API traits declare contracts, not default implementations"
-            );
-            visit::visit_trait_item_fn(self, item);
-        }
-    }
-    Guard.visit_file(&syn::parse_file(include_str!("../src/api.rs")).unwrap());
-    let modules = syn::parse_file(include_str!("../src/runtime_modules.rs")).unwrap();
-    let public = modules
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            syn::Item::Mod(m) if matches!(m.vis, syn::Visibility::Public(_)) => {
-                Some(m.ident.to_string())
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(public, ["api"]);
+    boundary::check_root(Some("runtime_modules.rs"));
+    boundary::check_api(&["pvisor_core::guest_kernel::{GuestKernel, VmShape}"]);
 }
 
 #[test]
@@ -105,39 +77,66 @@ fn explicit_configuration_keeps_kernel_and_shape_together() {
 
 #[test]
 fn private_adapters_do_not_define_public_inherent_methods() {
-    for source in [
-        include_str!("../src/portable.rs"),
-        include_str!("../src/windows/portable.rs"),
-        include_str!("../src/windows/builder.rs"),
-        include_str!("../src/transport.rs"),
-        include_str!("../src/ram_delta.rs"),
-        include_str!("../src/handle.rs"),
-        include_str!("../src/memory.rs"),
-        include_str!("../src/shared_kernel.rs"),
-        include_str!("../src/ram_dedup.rs"),
-        include_str!("../src/vcpu_observation.rs"),
-        include_str!("../src/firmware_store.rs"),
-        include_str!("../src/cold_ram.rs"),
-        include_str!("../src/shared_ram_macos.rs"),
-        include_str!("../src/cold_ram_scan.rs"),
-        include_str!("../src/cold_ram_linux.rs"),
-        include_str!("../src/cold_ram_shared.rs"),
-        include_str!("../src/ram_file.rs"),
+    boundary::check_adapters(Some(private_backend_impl), |_, _| {});
+}
+
+fn private_backend_impl(path: &Path, item: &syn::ItemImpl) -> bool {
+    let syn::Type::Path(ty) = &*item.self_ty else {
+        return false;
+    };
+    if ty.path.segments.len() != 1 {
+        return false;
+    }
+    let name = ty.path.segments[0].ident.to_string();
+    // The Unix backend Builder<B> is not the API's VmBuilder.
+    if path == Path::new("builder.rs") {
+        return name == "Builder";
+    }
+    // These backend records share names with distinct types declared in api.rs.
+    if (path == Path::new("vmm/ram.rs") && name == "RamBlock")
+        || (path == Path::new("vmm/snapshot.rs") && name == "MachineRestore")
+    {
+        return true;
+    }
+    static API_TYPES: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+        syn::parse_file(include_str!("../src/api.rs"))
+            .unwrap()
+            .items
+            .into_iter()
+            .filter_map(|item| match item {
+                syn::Item::Struct(item) => Some(item.ident.to_string()),
+                syn::Item::Enum(item) => Some(item.ident.to_string()),
+                syn::Item::Type(item) => Some(item.ident.to_string()),
+                _ => None,
+            })
+            .collect()
+    });
+    let backend_path = path.strip_prefix("windows").unwrap_or(path);
+    let imported = [
+        "arch", "arch_gen", "cpuid", "devices", "hvf", "kernel", "polly", "smbios", "utils", "vmm",
+    ]
+    .iter()
+    .any(|backend| backend_path.starts_with(backend));
+    imported && !API_TYPES.contains(&name)
+}
+
+#[test]
+fn private_backend_exceptions_do_not_cover_api_owners_or_new_adapters() {
+    for (path, owner, allowed) in [
+        ("builder.rs", "Builder<B>", true),
+        ("builder.rs", "VmBuilder", false),
+        ("windows/builder.rs", "Builder", false),
+        ("windows/vmm/new.rs", "Device", true),
+        ("vmm/ram.rs", "RamBlock", true),
+        ("vmm/ram.rs", "api::RamBlock", false),
+        ("vmm/ram.rs", "VmmHandle", false),
+        ("windows/new.rs", "Owner", false),
     ] {
-        for item in syn::parse_file(source).unwrap().items {
-            if let syn::Item::Impl(implementation) = item {
-                if implementation.trait_.is_none() {
-                    for member in implementation.items {
-                        if let syn::ImplItem::Fn(method) = member {
-                            assert!(
-                                !matches!(method.vis, syn::Visibility::Public(_)),
-                                "public methods must be declared in api.rs traits: {}",
-                                method.sig.ident
-                            );
-                        }
-                    }
-                }
-            }
-        }
+        let item = syn::parse_str(&format!("impl {owner} {{ pub fn bypass() {{}} }}")).unwrap();
+        assert_eq!(
+            private_backend_impl(Path::new(path), &item),
+            allowed,
+            "{path}: {owner}"
+        );
     }
 }

@@ -74,6 +74,15 @@ Use workspace dev-dependencies and existing runners. Property and ordinary
 example tests run through nextest; changed API doctests also require
 `mise run test-doc -- <package>` and rustdoc with warnings denied.
 
+Migrated crates include [the shared Rust boundary guards](api_boundary.rs) in
+their `api_boundary` target (`api_contract` for OverlayFS). The guards parse
+the crate root, `api.rs` and Rust sources under `src/`, including inactive
+platform code. Keep permitted re-exports, stronger visibility rules and behavior
+inventories in the owning crate's tests. The VM checks both `lib.rs` and its
+`runtime_modules.rs` include and distinguishes private backend types from API
+owners. These source checks do not expand macros or resolve type aliases.
+Run one target with `mise run test -- pvisor-init -- --test api_boundary`.
+
 ## Execution
 
 | Command | Scope |

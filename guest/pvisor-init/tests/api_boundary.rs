@@ -4,69 +4,18 @@ use syn::{
     visit::{self, Visit},
 };
 
+#[path = "../../../tests/api_boundary.rs"]
+mod boundary;
+
 #[test]
 fn only_api_is_public_and_declarations_are_uniform() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let lib = syn::parse_file(&fs::read_to_string(root.join("lib.rs")).unwrap()).unwrap();
-    assert!(lib.attrs.iter().any(|a| a.path().is_ident("deny")
-        && a.meta.require_list().unwrap().tokens.to_string() == "missing_docs"));
-    let mut public = Vec::new();
-    for item in lib.items {
-        let syn::Item::Mod(module) = item else {
-            panic!("lib.rs must contain only module declarations")
-        };
-        assert!(
-            module.content.is_none(),
-            "implementation belongs in a private file"
-        );
-        if matches!(module.vis, Visibility::Public(_)) {
-            assert!(module.attrs.is_empty(), "public API must be unconditional");
-            public.push(module.ident.to_string());
-        }
-    }
-    assert_eq!(public, ["api"]);
-    struct Declarations;
-    impl<'ast> Visit<'ast> for Declarations {
-        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-            assert!(
-                !attr.path().is_ident("cfg") && !attr.path().is_ident("cfg_attr"),
-                "keep platform selection in implementations"
-            );
-            visit::visit_attribute(self, attr);
-        }
-        fn visit_item_impl(&mut self, _: &'ast syn::ItemImpl) {
-            panic!("move API implementations into private modules");
-        }
-        fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {
-            panic!("declare behavior in an API trait");
-        }
-        fn visit_trait_item_fn(&mut self, method: &'ast syn::TraitItemFn) {
-            assert!(
-                method.default.is_none(),
-                "API traits must not have default bodies"
-            );
-            visit::visit_trait_item_fn(self, method);
-        }
-        fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {
-            panic!("API must not expose nested implementation modules");
-        }
-        fn visit_macro(&mut self, _: &'ast syn::Macro) {
-            panic!("API declarations must not be hidden in macros");
-        }
-        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-            assert!(
-                !matches!(item.vis, Visibility::Public(_)),
-                "declare guest data contracts in api.rs"
-            );
-            visit::visit_item_use(self, item);
-        }
-    }
-    Declarations
-        .visit_file(&syn::parse_file(&fs::read_to_string(root.join("api.rs")).unwrap()).unwrap());
+    boundary::check_root(None);
+    boundary::check_api(&[]);
 }
 
 #[test]
 fn private_sources_cannot_add_public_paths_or_inherent_methods() {
+    boundary::check_adapters(None, |_, _| {});
     struct Private;
     impl<'ast> Visit<'ast> for Private {
         fn visit_visibility(&mut self, vis: &'ast Visibility) {
