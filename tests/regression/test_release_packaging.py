@@ -240,28 +240,33 @@ class ReleasePackagingTests(unittest.TestCase):
 
     @unittest.skipIf(os.name != "posix", "uses POSIX executable lifecycle")
     def test_native_artifact_replacement_preserves_a_running_image(self):
-        with workspace() as (tmp_path, resources):
+        with workspace() as (tmp_path, _):
             destination = tmp_path / "pvisor"
-            # Do not import macOS system-only file flags into the owned fixture.
-            shutil.copy("/bin/sleep", destination)
             source = tmp_path / "replacement"
-            shutil.copy("/usr/bin/true", source)
-            if sys.platform == "darwin":
-                # Copied Apple platform signatures are not valid for our owned paths.
-                for executable in (source, destination):
-                    subprocess.run(
-                        ["codesign", "--force", "--sign", "-", str(executable)],
-                        check=True,
-                        capture_output=True,
-                    )
+            # Multicall utilities can dispatch on the executable path even with a custom argv[0].
+            for path, body in (
+                (destination, "return getchar() != 'x';"),
+                (source, 'puts("replacement"); return 0;'),
+            ):
+                subprocess.run(
+                    ["cc", "-x", "c", "-", "-o", path],
+                    input=f"#include <stdio.h>\nint main(void) {{ {body} }}\n",
+                    text=True,
+                    check=True,
+                    timeout=30,
+                )
             old_inode = destination.stat().st_ino
-            # Multicall coreutils select the command from argv[0].
-            process = subprocess.Popen(["sleep", "30"], executable=destination)
-            try:
-                wheel_stage.copy_artifact(source, destination)
-                self.assertNotEqual(destination.stat().st_ino, old_inode)
-                self.assertIsNone(process.poll())
-                subprocess.run(["true"], executable=destination, check=True, timeout=3)
-            finally:
-                process.terminate()
-                process.wait(timeout=3)
+            with subprocess.Popen([destination], stdin=subprocess.PIPE) as process:
+                try:
+                    wheel_stage.copy_artifact(source, destination)
+                    self.assertNotEqual(destination.stat().st_ino, old_inode)
+                    self.assertIsNone(process.poll())
+                    output = subprocess.check_output(
+                        [destination], stdin=subprocess.DEVNULL, timeout=3
+                    )
+                    self.assertEqual(output, b"replacement\n")
+                    process.communicate(b"x", timeout=3)
+                    self.assertEqual(process.returncode, 0)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
