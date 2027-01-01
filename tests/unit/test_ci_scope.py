@@ -190,7 +190,8 @@ class ExecutionPlanTests(unittest.TestCase):
             "conclusion": "success",
         }
         api.return_value = {"workflow_runs": [run]}
-        self.assertIsNone(ci_scope.baseline_run(event, {"mise.lock"}))
+        for path in ("mise.lock", "tasks/build.toml", "tasks/benchmark.toml"):
+            self.assertIsNone(ci_scope.baseline_run(event, {path}))
         api.assert_not_called()
         self.assertEqual(ci_scope.baseline_run(event, {"crates/pvisor/src/lib.rs"}), 7)
         for change in [

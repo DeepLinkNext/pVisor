@@ -1,0 +1,151 @@
+[sign-vm-tests]
+description = "sign-vm-tests"
+hide = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cargo nextest list --locked --message-format json "$@" > "$work/suites.json"
+jq -j '."rust-suites"[] | select(."package-name" == "pvisor-vm" or ."package-name" == "pvisor" or ."package-name" == "pvisor-cli") | ."binary-path" + "\u0000"' "$work/suites.json" > "$work/binaries"
+while IFS= read -r -d '' binary; do
+  codesign --force --sign - --entitlements "$MISE_PROJECT_ROOT/crates/pvisor/macos-hypervisor.entitlements" "$binary"
+done < "$work/binaries"
+'''
+
+[test-environment-snapshot]
+description = "test-environment-snapshot"
+hide = true
+usage = 'flag "--report <path>" help="保存快照领域证据（测试结果由 unittest 报告）"'
+depends = [{ task = "vm-probe-build", args = ["pvisor", "vm_environment_snapshot", "--offline"] }]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+mise run vm-probe-guest --
+export PVISOR_VM_PROBE_BINARY="$CARGO_TARGET_DIR/debug/examples/vm_environment_snapshot"
+export PVISOR_VM_PROBE_REPORT="${usage_report:-$CARGO_TARGET_DIR/vm-validation/environment-linux.json}"
+python3 -m unittest -v tests.hardware.environment_snapshot
+'''
+
+[test-hvf-cold-restore]
+alias = "test:vm:hvf-cold-restore"
+hide = true
+description = "真实 macOS HVF CPU/RAM 冷恢复验证"
+usage = 'flag "--report <path>" help="保存快照领域证据（测试结果由 unittest 报告）"'
+depends = [{ task = "vm-probe-build", args = ["pvisor-vm", "hvf_cold_restore_case"] }]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+export PVISOR_VM_PROBE_BINARY="$CARGO_TARGET_DIR/debug/examples/hvf_cold_restore_case"
+export PVISOR_VM_PROBE_REPORT="${usage_report:-$CARGO_TARGET_DIR/vm-validation/hvf-cold-restore.json}"
+python3 -m unittest -v tests.hardware.hvf_cold_restore
+'''
+
+[test-linux-cold-restore]
+description = "test-linux-cold-restore"
+hide = true
+usage = 'flag "--report <path>" help="保存整机恢复领域证据（测试结果由 unittest 报告）"'
+depends = [{ task = "vm-probe-build", args = ["pvisor", "vm_linux_cold_restore", "--offline"] }]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+mise run vm-probe-guest --
+export PVISOR_VM_PROBE_BINARY="$CARGO_TARGET_DIR/debug/examples/vm_linux_cold_restore"
+export PVISOR_VM_PROBE_REPORT="${usage_report:-$CARGO_TARGET_DIR/vm-validation/linux-machine.json}"
+python3 -m unittest -v tests.hardware.linux_cold_restore
+'''
+
+[test-vm-snapshot-state]
+alias = "test:vm:snapshot-state"
+hide = true
+description = "VMM 所有者线程与 GIC 状态检查"
+usage = 'flag "--report <path>" help="保存 CPU/RAM/GIC 领域证据（测试结果由 unittest 报告）"'
+depends = [{ task = "vm-probe-build", args = ["pvisor-vm", "threaded_cold_restore_case", "--offline"] }]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+export PVISOR_VM_PROBE_BINARY="$CARGO_TARGET_DIR/debug/examples/threaded_cold_restore_case"
+export PVISOR_VM_PROBE_REPORT="${usage_report:-$CARGO_TARGET_DIR/vm-validation/vm-snapshot-state.json}"
+python3 -m unittest -v tests.hardware.vm_snapshot_state
+'''
+
+[test-vm-lifecycle]
+alias = "test:vm:lifecycle"
+hide = true
+description = "真实 KVM/HVF ready 屏障、失败清理与同进程重试；缺前提失败"
+usage = 'arg "[args]..." var_max=0'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) abort_test=ready_abort_kvm ;;
+  Darwin-arm64) abort_test=ready_abort_hvf ;;
+  *) echo "requires Linux x86_64/KVM or Apple Silicon/HVF" >&2; exit 2 ;;
+esac
+case "${PVISOR_GUEST_KERNEL-linux}" in
+  linux)
+    firmware="${PVISOR_CASE_VM_FIRMWARE_PATH:?set an absolute trusted local firmware path}"
+    if [[ "$firmware" != /* || ! -f "$firmware" ]]; then
+      echo "PVISOR_CASE_VM_FIRMWARE_PATH must name an existing absolute firmware file" >&2
+      exit 2
+    fi
+    ;;
+  rust-native)
+    if [[ "$abort_test" != ready_abort_kvm || -n "${PVISOR_CASE_VM_FIRMWARE_PATH+x}" \
+          || ! -d "${PVISOR_BUILD_NATIVE_KERNEL_BUNDLE:-}" ]]; then
+      echo "Rust lifecycle requires Linux x86_64/KVM, PVISOR_BUILD_NATIVE_KERNEL_BUNDLE, and no PVISOR_CASE_VM_FIRMWARE_PATH" >&2
+      exit 2
+    fi
+    ;;
+  *) echo "PVISOR_GUEST_KERNEL must be linux or rust-native" >&2; exit 2 ;;
+esac
+mise run test -- pvisor-vm -- --test ready_before_execution --test "$abort_test" \
+  --profile vm-lifecycle --run-ignored only --no-tests fail --test-threads 1
+'''
+
+[vm-case-driver]
+description = "vm-case-driver"
+hide = true
+usage = 'arg "[args]..." var_max=0'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --locked -p pvisor --release --example vm_control_case --target-dir "$CARGO_TARGET_DIR"
+driver="$CARGO_TARGET_DIR/release/examples/vm_control_case"
+test -x "$driver"
+if [[ "$(uname -s)" == Darwin ]]; then
+  codesign --force --sign - --entitlements "$MISE_PROJECT_ROOT/crates/pvisor/macos-hypervisor.entitlements" "$driver"
+  codesign --verify --strict "$driver"
+fi
+'''
+
+[vm-probe-build]
+description = "vm-probe-build"
+hide = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -lt 2 ]]; then echo "usage: mise run vm-probe-build package example args" >&2; exit 2; fi
+if [[ "$(uname -s)-$(uname -m)" != Darwin-arm64 ]]; then
+  echo "VM restore probes require Apple Silicon macOS with Hypervisor entitlement" >&2
+  exit 2
+fi
+package="$1"
+example="$2"
+shift 2
+cargo build --locked -p "$package" --example "$example" --target-dir "$CARGO_TARGET_DIR" "$@"
+binary="$CARGO_TARGET_DIR/debug/examples/$example"
+test -x "$binary"
+codesign --force --sign - --entitlements "$MISE_PROJECT_ROOT/crates/pvisor/macos-hypervisor.entitlements" "$binary"
+codesign --verify --strict "$binary"
+'''
+
+[vm-probe-guest]
+description = "vm-probe-guest"
+hide = true
+usage = 'arg "[args]..." var_max=0'
+run = [
+    'mkdir -p "$CARGO_TARGET_DIR/debug/probes"',
+    'rustc --edition 2024 --target aarch64-unknown-linux-musl -C linker=rust-lld -C opt-level=2 crates/pvisor-vm/src/probes/guest_linux.rs -o "$CARGO_TARGET_DIR/debug/probes/guest_linux"',
+    'rustc --edition 2024 --target aarch64-unknown-linux-musl -C linker=rust-lld -C panic=abort -C opt-level=2 crates/pvisor-vm/src/probes/guest_closed_stdio.rs -o "$CARGO_TARGET_DIR/debug/probes/guest_closed_stdio"',
+]

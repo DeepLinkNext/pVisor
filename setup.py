@@ -37,14 +37,14 @@ class BinaryScripts(Command):
     def initialize_options(self) -> None:
         self.build_dir = None
         self.scripts = None
-        self.force = None
+        # Switching profiles can select an older file than the last wheel's copy.
+        self.force = True
         self.executable = None
 
     def finalize_options(self) -> None:
         self.set_undefined_options(
             "build",
             ("build_scripts", "build_dir"),
-            ("force", "force"),
             ("executable", "executable"),
         )
         self.scripts = self.distribution.scripts

@@ -1,4 +1,5 @@
 include Cargo.toml Cargo.lock rust-toolchain.toml mise.toml mise.lock uv.lock .cargo/config.toml NOTICE LICENSE
+include tasks/*.toml
 recursive-include apps *
 include plugins/package.json plugins/*.mjs
 recursive-include crates *
@@ -17,6 +18,7 @@ recursive-include guest/firmware/utils *
 recursive-include guest/kernel *
 global-exclude *.pyc *.pyo
 prune target
+prune crates/*/fuzz/target
 prune guest/kernel/target
 prune vendor/*/target
 exclude vendor/hyper/Cargo.lock

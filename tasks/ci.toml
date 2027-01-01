@@ -1,0 +1,145 @@
+[ci]
+description = "顺序执行默认检查或指定任务（带参数的命令用引号包住）"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# == 0 ]]; then exec mise run ci:default; fi
+for command in "$@"; do
+  read -r -a words <<< "$command"
+  if [[ -z "${words[0]:-}" ]]; then echo "empty CI command" >&2; exit 2; fi
+  if [[ "${words[0]}" == -* ]]; then echo "invalid CI task: ${words[0]}" >&2; exit 2; fi
+  mise run "${words[0]}" -- "${words[@]:1}"
+done
+'''
+
+["ci:default"]
+hide = true
+run = [
+    { task = "fmt-rust", args = ["--check"] },
+    { task = "fmt-py", args = ["--check"] },
+    { task = "lint" },
+    { task = "test:all" },
+    { task = "build" },
+]
+
+[ci-plan]
+alias = "ci:plan"
+hide = true
+description = "Preview the full CI plan or a committed diff with --base REV"
+run = 'python3 -I scripts/ci/ci_scope.py "$@"'
+
+[ci-docs]
+alias = "ci:docs"
+hide = true
+description = "Check documentation contracts and build both sites"
+run = [
+    { task = "test-py", args = ["tests.unit.test_docs"] },
+    { task = "docs-build", args = ["--require-recorded"] },
+]
+
+[ci-fast]
+alias = "ci:fast"
+hide = true
+description = "Validate workflows, tasks and sources before compiling products"
+shell = "bash -e -c"
+run = [
+    "mise tasks validate",
+    { task = "lint-workflows" },
+    { task = "fmt-py", args = ["--check"] },
+    { task = "lint-py" },
+    'if [ "${CI_CHECK_RUST:-true}" = true ]; then mise run fmt-rust -- --check; fi',
+]
+
+[ci-clippy]
+alias = "ci:clippy"
+hide = true
+description = "Lint the planned packages or the whole workspace"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+while read -r package; do args+=(-p "$package"); done < <(jq -r '.[]' <<< "${CI_PACKAGES:-[]}")
+mise run lint-rust -- "${args[@]}"
+mise run lint-api-docs
+'''
+
+[ci-guest]
+alias = "ci:guest"
+hide = true
+description = "Stage only the content-addressed guest payload and receipt for downstream builds"
+usage = 'arg "<input>" { choices "kernel" "firmware" }'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+case "$usage_input" in
+  kernel)
+    mise run setup:kernel
+    bundle="$(mise run guest:rngk)"
+    files=("$bundle/kernel.bin" "$bundle/kernel.json" "$bundle/pvisor-kernel.SOURCE")
+    ;;
+  firmware)
+    library="$(mise run guest:linux -- --target x86_64-unknown-linux-musl)"
+    files=("$library" "${library%/*}/libkrunfw.SOURCE")
+    ;;
+esac
+mkdir -p "$RUNNER_TEMP/guest"
+cd "$CARGO_TARGET_DIR"
+for file in "${files[@]}"; do
+  [[ "$file" == "$CARGO_TARGET_DIR/"* ]]
+  cp --parents "${file#"$CARGO_TARGET_DIR"/}" "$RUNNER_TEMP/guest/"
+done
+'''
+
+[ci-runtime]
+alias = "ci:runtime"
+hide = true
+description = "Build and freeze Linux test binaries and matching VM inputs"
+usage = 'arg "[args]..." var_max=0'
+depends = ["smoke"]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+product="$CARGO_TARGET_DIR/product/debug"
+firmware=$(jq -er '.guest.linux' "$product/manifest.json")
+files=(libkrunfw.SOURCE)
+while read -r _ name; do files+=("$name"); done < scripts/packaging/product-binaries.txt
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+for file in "${files[@]}"; do cp "$product/$file" .; done
+jq -er '.sha256 | to_entries[] | "\(.value)  \(.key)"' "$product/manifest.json" | sha256sum -c -
+cp "$firmware" libkrunfw.so.5
+echo "$(jq -er '.firmware_sha256' libkrunfw.SOURCE)  libkrunfw.so.5" | sha256sum -c -
+echo "$GITHUB_SHA" > source.sha
+files+=(libkrunfw.so.5 source.sha)
+sha256sum "${files[@]}" > SHA256SUMS
+tar -czf "$RUNNER_TEMP/podman-runtime.tgz" "${files[@]}" SHA256SUMS
+'''
+
+[ci-restore-runtime]
+alias = "ci:restore"
+hide = true
+description = "Verify and restore the same-run frozen Linux product"
+usage = 'arg "[destination]"'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+dest="${usage_destination:-$CARGO_TARGET_DIR/debug}"
+mkdir -p "$dest"
+tar -xzf "$RUNNER_TEMP/podman-runtime.tgz" -C "$dest"
+cd "$dest"
+sha256sum -c SHA256SUMS
+test "$(cat source.sha)" = "$GITHUB_SHA"
+test -x pvisor && test -x pvisor-agent && test -x pvisor-replay && test -s libkrunfw.so.5
+'''
+
+[ci-feature-matrix]
+alias = "ci:feature-matrix"
+hide = true
+description = "Discover feature jobs and their Linux prerequisite declarations"
+run = "python3 scripts/tasks/feature-matrix.py"
+
+[archive-feature-evidence]
+description = "Archive owned CI evidence with original permissions and link identities"
+hide = true
+run = 'bash scripts/tasks/archive-feature-evidence.sh "$@"'

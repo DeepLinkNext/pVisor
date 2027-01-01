@@ -17,12 +17,40 @@ zig = "0.13.0"
 rust = { version = "nightly-2026-07-21", components = "rustfmt,clippy", profile = "minimal", install_env = { CI = "true" } }
 
 [task_config]
-includes = ["tests/tasks.toml"]
+includes = [
+    "tasks/build.toml",
+    "tasks/guest.toml",
+    "tasks/quality.toml",
+    "tasks/test.toml",
+    "tasks/vm.toml",
+    "tasks/ci.toml",
+    "tasks/package.toml",
+    "tasks/benchmark.toml",
+    "tasks/examples.toml",
+    "tasks/docs.toml",
+    "tests/tasks.toml",
+]
 
 [vars]
 target_dir = "{{ get_env(name='CARGO_TARGET_DIR', default=config_root ~ '/target') }}"
+native_target = '''
+{%- set requested = get_env(name="CARGO_BUILD_TARGET", default="") -%}
+{%- if requested == "" -%}
+  {{ arch(x64="x86_64", arm64="aarch64") }}-{{ os(linux="unknown-linux-musl", macos="apple-darwin") }}
+{%- elif requested == "x86_64" -%}
+  x86_64-unknown-linux-musl
+{%- elif requested == "aarch64" or requested == "arm64" -%}
+  aarch64-{{ os(linux="unknown-linux-musl", macos="apple-darwin") }}
+{%- else -%}
+  {{ requested }}
+{%- endif -%}'''
+host_arch = "{{ arch(x64='x86_64', arm64='aarch64') }}"
+guest_arch = "{{ vars.native_target | split(pat='-') | first }}"
+# A shared Cargo target directory must not mix supervisors from different checkouts.
+init_cache = "guest-init/{{ config_root | hash }}"
 
 [env]
+PVISOR_TARGET = "{{vars.native_target}}"
 # All native tasks and their subprocesses share the selected Rust toolchain.
 CARGO_TARGET_DIR = "{{ [config_root, vars.target_dir] | join_path | absolute }}"
 # Task inspection must also work before the project tools are installed.
@@ -33,94 +61,6 @@ UV_PYTHON_DOWNLOADS = "never"
 # too (/var is a symlink to /private/var), while preserving an explicit TMPDIR.
 TMPDIR = "{{ get_env(name='TMPDIR', default=get_env(name='TEMP', default='/tmp')) | canonicalize }}"
 
-[tasks.benchmark]
-description = "按 micro / runtime / e2e / capacity --list 找负载；suite 查看三条容器路径"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-cargo run --release --locked --manifest-path "$MISE_PROJECT_ROOT/benchmark/criterion/Cargo.toml" --bin pvisor-benchmarks -- "$@"
-'''
-
-[tasks.microbench]
-description = "benchmark -- vm-micro 的兼容入口（Linux FW / RNGK / Firecracker）"
-file = "scripts/tasks/microbench.sh"
-
-[tasks.benchmark-compare]
-description = "按 --entry 选择进程或 VM 门禁，只读 Criterion 估计值"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-cargo run --release --locked --manifest-path "$MISE_PROJECT_ROOT/benchmark/criterion/Cargo.toml" --bin benchmark-compare -- "$@"
-'''
-
-[tasks.benchmark-prepare-memory]
-description = "Rust 内存实验输入/fixture 准备；不采样、不发布数字"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-cargo run --release --locked --manifest-path "$MISE_PROJECT_ROOT/benchmark/criterion/Cargo.toml" --bin pvisor-memory-prepare -- "$@"
-'''
-
-[tasks.build]
-description = "profile: debug / release / performance；component: all / product / shim / shim-vm"
-file = "scripts/tasks/build.sh"
-
-[tasks.cases]
-description = "Scrut 功能规格；--feature 选择功能，--suite doc/stage/use/vm 选择历史 ID 域"
-file = "scripts/tasks/cases.sh"
-
-[tasks.archive-feature-evidence]
-description = "Archive owned CI evidence with original permissions and link identities"
-hide = true
-run = 'bash scripts/tasks/archive-feature-evidence.sh "$@"'
-
-[tasks.cases-feature]
-description = "单个 feature 的原生 Scrut 规格；保留显式 XFAIL，缺前提仍失败"
-file = "scripts/tasks/cases-feature.sh"
-
-[tasks.ci-feature-matrix]
-description = "Discover feature jobs and their Linux prerequisite declarations"
-run = "python3 scripts/tasks/feature-matrix.py"
-
-[tasks.cases-feature-strict]
-description = "单个 feature 的全 PASS 门禁；XFAIL、SKIP、XPASS 均失败，不代表人工批准"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-exec bash scripts/tasks/cases-feature.sh "$@" --strict
-'''
-
-[tasks.test-feature-native]
-description = "Docker/Compose 原生 Cargo 回归；FEATURE [--hardware]，不重复其他 feature"
-file = "scripts/tasks/test-feature-native.sh"
-
-[tasks.test-feature-contracts]
-description = "Podman 上游命令行兼容性与本地容器回归；docker-cli podman|bats|go-0|go-1"
-file = "scripts/tasks/test-feature-contracts.sh"
-
-[tasks.scrut]
-description = "Run the pinned Scrut release; install only into the project target directory"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ -n "${PVISOR_CI_SCRUT:-}" ]]; then exec "$PVISOR_CI_SCRUT" "$@"; fi
-# Cargo checks its installation metadata and skips an already installed release.
-# Scrut 0.4.3's --version prints a build timestamp, not its Cargo version.
-cargo install scrut --version '=0.4.3' --locked --root "$CARGO_TARGET_DIR/scrut"
-exec "$CARGO_TARGET_DIR/scrut/bin/scrut" "$@"
-'''
-
-[tasks.test-spec-fixtures]
-description = "Check feature inventory, native Scrut matching and scenario resource contracts"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-mise run scrut -- --help >/dev/null
-export SCRUT_BIN="$CARGO_TARGET_DIR/scrut/bin/scrut"
-python3 -m unittest discover -s tests/spec/fixtures/regression -p 'test_*.py' "$@"
-'''
-
 [tasks.check]
 description = "默认检查 CLI；可传 -p PACKAGE、--target 等 Cargo 参数"
 run = '''
@@ -130,195 +70,37 @@ if [[ $# -eq 0 ]]; then set -- -p pvisor-cli; fi
 cargo check --locked "$@"
 '''
 
-[tasks.check-application-boundaries]
-description = "报告运行时规模并检查应用依赖边界；不限制指标增长"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-python3 scripts/ci/check_application_boundaries.py "$@"
-'''
-
-[tasks.check-core-budget]
-hide = true
-run = 'mise run check-application-boundaries -- "$@"'
-
-[tasks.check-release-artifacts]
-description = "检查双平台发行制品的完整性与元数据；其余参数传给校验器"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-python3 scripts/ci/check_release_artifacts.py "$@"
-'''
-
-[tasks.check-release-version]
-description = "检查版本、tag、主干关系与 lockfile；其余参数传给校验器"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-python3 scripts/ci/check_release_version.py "$@"
-'''
-
-[tasks.ci]
-description = "顺序执行 mise 任务；无参数时执行默认本地检查序列（带参数的命令用引号包住）"
-file = "scripts/tasks/ci.sh"
-
-[tasks.ci-plan]
-description = "Preview the full CI plan or a committed diff with --base REV"
-run = 'python3 -I scripts/ci/ci_scope.py "$@"'
-
-[tasks.ci-docs]
-description = "Check documentation contracts and build both sites"
-run = ["mise run test-py -- tests.unit.test_docs", "mise run docs-build -- --require-recorded"]
-
-[tasks.ci-fast]
-description = "Validate workflows, tasks and sources before compiling products"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-mise tasks validate
-mise run lint-workflows
-mise run fmt-py -- --check
-mise run lint-py
-if [[ "${CI_CHECK_RUST:-true}" == true ]]; then mise run fmt-rust -- --check; fi
-'''
-
-[tasks.ci-clippy]
-description = "Lint the planned packages or the whole workspace"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-args=()
-while read -r package; do args+=(-p "$package"); done < <(jq -r '.[]' <<< "${CI_PACKAGES:-[]}")
-mise run lint-rust -- "${args[@]}"
-mise run lint-api-docs
-'''
-
-[tasks.ci-guest]
-description = "Stage only the content-addressed guest payload and receipt for downstream builds"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-case "$1" in
-  kernel)
-    bundle="$(mise run kernel -- build --prepare-toolchain)"
-    files=("$bundle/kernel.bin" "$bundle/kernel.json" "$bundle/pvisor-kernel.SOURCE")
-    ;;
-  firmware)
-    library="$(mise run fw -- build --target x86_64-unknown-linux-musl)"
-    files=("$library" "${library%/*}/libkrunfw.SOURCE")
-    ;;
-  *) exit 2 ;;
-esac
-mkdir -p "$RUNNER_TEMP/guest"
-cd "$CARGO_TARGET_DIR"
-for file in "${files[@]}"; do
-  [[ "$file" == "$CARGO_TARGET_DIR/"* ]]
-  cp --parents "${file#"$CARGO_TARGET_DIR"/}" "$RUNNER_TEMP/guest/"
-done
-'''
-
-[tasks.ci-runtime]
-description = "Build and freeze Linux test binaries and matching VM inputs"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-mise run smoke
-firmware="$(mise run fw -- build --target x86_64-unknown-linux-musl)"
-files=(libkrunfw.so.5 libkrunfw.SOURCE source.sha)
-while read -r _ name; do files+=("$name"); done < scripts/packaging/product-binaries.txt
-cd "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/debug"
-cp "$firmware" libkrunfw.so.5
-echo "$GITHUB_SHA" > source.sha
-sha256sum "${files[@]}" > SHA256SUMS
-tar -czf "$RUNNER_TEMP/podman-runtime.tgz" "${files[@]}" SHA256SUMS
-'''
-
-[tasks.ci-restore-runtime]
-description = "Verify and restore the same-run frozen Linux product"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-dest="${1:-$CARGO_TARGET_DIR/debug}"
-mkdir -p "$dest"
-tar -xzf "$RUNNER_TEMP/podman-runtime.tgz" -C "$dest"
-cd "$dest"
-sha256sum -c SHA256SUMS
-test "$(cat source.sha)" = "$GITHUB_SHA"
-test -x pvisor && test -x pvisor-agent && test -x pvisor-replay && test -s libkrunfw.so.5
-'''
-
 [tasks.clean]
 description = "清理构建产物，保留开发环境和运行记录"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for clean" >&2; exit 2; fi
-cargo clean --target-dir "$CARGO_TARGET_DIR" --profile dev
-cargo clean --target-dir "$CARGO_TARGET_DIR" --profile release
-cargo clean --target-dir "$CARGO_TARGET_DIR" --profile performance
-rm -rf build dist docs/site "$CARGO_TARGET_DIR/fw"
-'''
+usage = 'arg "[args]..." var_max=0'
+run = [
+    'cargo clean --target-dir "$CARGO_TARGET_DIR" --profile dev',
+    'cargo clean --target-dir "$CARGO_TARGET_DIR" --profile release',
+    'cargo clean --target-dir "$CARGO_TARGET_DIR" --profile performance',
+    'rm -rf build dist docs/site "$CARGO_TARGET_DIR/fw"',
+    'rm -rf "$CARGO_TARGET_DIR/{{vars.init_cache}}"',
+    'rm -rf "$CARGO_TARGET_DIR/product" "$CARGO_TARGET_DIR/.guest-inputs"',
+]
 
 [tasks.default]
+hide = true
 description = "展示公开任务"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for default" >&2; exit 2; fi
-mise tasks ls
-'''
-
-[tasks.docs-build]
-description = "构建并检查双语文档；支持 --require-recorded"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-python3 benchmark/docs.py check
-python3 scripts/docs/check_reference.py
-python3 scripts/docs/check_site.py --preflight-build
-rm -rf docs/site
-PVISOR_DOCS_LIVE=0 uv run --locked --only-group dev zensical build --clean --strict -f docs/zensical.en.toml
-PVISOR_DOCS_LIVE=0 uv run --locked --only-group dev zensical build --clean --strict -f docs/zensical.zh.toml
-python3 scripts/docs/check_site.py "$@"
-'''
-
-[tasks.docs-record-json]
-description = "使用本地 CLI 采集文档中的 JSON 示例和来源记录"
-run = 'python3 scripts/docs/record_json.py "$@"'
-
-[tasks.docs-serve]
-description = "本地 zh/en 预览；其余参数传给 Zensical"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -lt 1 ]]; then set -- "$@" en; fi
-case "$1" in
-  zh|en) config="docs/zensical.$1.toml" ;;
-  *) echo "expected zh or en, got: $1" >&2; exit 2 ;;
-esac
-shift
-if ! python3 scripts/docs/check_site.py --preflight-build; then
-  echo "warning: documentation preflight failed; continuing live preview" >&2
-fi
-export PVISOR_DOCS_LIVE=1
-exec uv run --locked --only-group dev zensical serve -f "$config" "$@"
-'''
+usage = 'arg "[args]..." var_max=0'
+run = "mise tasks ls"
 
 [tasks.doctor]
 description = "诊断工具与系统能力；suite: dev/build/test/fw/docs/isolation"
+usage = 'arg "[suite]" default="dev" { choices "dev" "build" "test" "fw" "docs" "isolation" }'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# -gt 1 ]]; then echo "too many arguments for doctor" >&2; exit 2; fi
-if [[ $# -lt 1 ]]; then set -- "$@" dev; fi
-case "$1" in
+case "$usage_suite" in
   dev) tools=(mise cargo rustc python3 uv jq actionlint); nextest=1 ;;
   build) tools=(mise cargo rustc python3 uv); nextest=0 ;;
   test) tools=(mise cargo python3 uv jq); nextest=1 ;;
   fw) tools=(python3 uv make cc); nextest=0 ;;
   docs) tools=(python3 uv); nextest=0 ;;
   isolation) tools=(cargo unshare fusermount3 timeout); nextest=1 ;;
-  *) echo "unknown doctor suite: $1" >&2; exit 2 ;;
 esac
 missing=0
 for tool in "${tools[@]}"; do
@@ -330,13 +112,13 @@ for tool in "${tools[@]}"; do
   fi
 done
 if [[ "$nextest" == 1 ]]; then cargo nextest --version || missing=1; fi
-if [[ "$1" == build || "$1" == dev ]]; then
+if [[ "$usage_suite" == build || "$usage_suite" == dev ]]; then
   if [[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]]; then
     command -v zig >/dev/null || missing=1
     cargo zigbuild --help >/dev/null || missing=1
   fi
 fi
-if [[ "$1" == isolation ]]; then
+if [[ "$usage_suite" == isolation ]]; then
   test "$(uname -s)" == Linux || missing=1
   test -c /dev/fuse && test -r /dev/fuse && test -w /dev/fuse || missing=1
   timeout 10s unshare --user --map-root-user --mount --pid --fork --net /bin/true || missing=1
@@ -344,642 +126,18 @@ fi
 exit "$missing"
 '''
 
-[tasks.example-01-filesystem-isolation]
-description = "example-01-filesystem-isolation"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for example-01-filesystem-isolation" >&2; exit 2; fi
-
-example_dir="$MISE_PROJECT_ROOT/examples/pvisor/01-filesystem-isolation"
-work_root="${WORK_ROOT:-$example_dir/.work}"
-work_dir="$work_root/filesystem-isolation"
-export WORK_ROOT="$work_root"
-
-bash "$example_dir/run.sh"
-
-base="$work_dir/base"
-run_dir="$(find "$work_dir/runs" -mindepth 1 -maxdepth 1 -type d -name 'run-*' -print -quit)"
-test -n "$run_dir"
-test "$(cat "$base/existing.txt")" = original
-test ! -e "$base/new.txt"
-test "$(cat "$run_dir/upper/existing.txt")" = changed
-test "$(cat "$run_dir/upper/new.txt")" = new
-jq -e '
-  .run.state == "completed" and
-  .filesystem.state == "staged" and
-  .filesystem.changed_files == 2 and
-  .safety.filesystem_changes_staged == true and
-  .safety.filesystem_non_bypassable == true
-' "$run_dir/run-bundle.json" >/dev/null
-
-echo 'RESULT example=filesystem-isolation base_unchanged=true staged_changes=2'
-'''
-
-[tasks.example-02-changeset-management]
-description = "example-02-changeset-management"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for example-02-changeset-management" >&2; exit 2; fi
-
-example_dir="$MISE_PROJECT_ROOT/examples/pvisor/02-changeset-management"
-work_root="${WORK_ROOT:-$example_dir/.work}"
-work_dir="$work_root/changeset-management"
-export WORK_ROOT="$work_root"
-
-bash "$example_dir/run.sh"
-
-base="$work_dir/base"
-jq -e '.run.state == "completed" and .filesystem.changed_files == 2' \
-  "$work_dir/apply-review.json" >/dev/null
-jq -e '.run.state == "completed" and .filesystem.changed_files == 1' \
-  "$work_dir/drop-review.json" >/dev/null
-test "$(cat "$base/existing.txt")" = accepted
-test "$(cat "$base/accepted.txt")" = accepted
-test ! -e "$base/rejected.txt"
-
-echo 'RESULT example=changeset-management reviewed=3 applied=2 dropped=1'
-'''
-
-[tasks.example-03-network-isolation]
-description = "example-03-network-isolation"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for example-03-network-isolation" >&2; exit 2; fi
-
-example_dir="$MISE_PROJECT_ROOT/examples/pvisor/03-network-isolation"
-work_root="${WORK_ROOT:-$example_dir/.work}"
-work_dir="$work_root/network-isolation"
-export WORK_ROOT="$work_root"
-
-command -v jq >/dev/null
-bash "$example_dir/run.sh"
-
-test "$(cat "$work_dir/allowed.status")" = 0
-test "$(tr -d '\r\n' <"$work_dir/allowed.stdout")" = allowed
-test "$(cat "$work_dir/denied.status")" = 22
-grep -Fq 'denied (explicit-deny)' "$work_dir/denied.stdout"
-test "$(cat "$work_dir/direct.status")" = 0
-test "$(tr -d '\r\n' <"$work_dir/direct.stdout")" = allowed
-
-bundle_count=0
-completed_count=0
-failed_count=0
-while IFS= read -r bundle; do
-  bundle_count=$((bundle_count + 1))
-  case "$(jq -r '.run.state' "$bundle")" in
-    completed) completed_count=$((completed_count + 1)) ;;
-    failed) failed_count=$((failed_count + 1)) ;;
-    *) exit 1 ;;
-  esac
-done < <(find "$work_dir/runs" -name run-bundle.json -type f -print)
-test "$bundle_count" = 3
-test "$completed_count" = 2
-test "$failed_count" = 1
-
-echo 'RESULT example=network-isolation allowed=true denied=true direct_bypass=true'
-'''
-
-[tasks.example-04-gateway-llm-control]
-description = "example-04-gateway-llm-control"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for example-04-gateway-llm-control" >&2; exit 2; fi
-
-example_dir="$MISE_PROJECT_ROOT/examples/pvisor/04-gateway-llm-control"
-work_root="${WORK_ROOT:-$example_dir/.work}"
-work_dir="$work_root/gateway-llm-control"
-export WORK_ROOT="$work_root"
-
-bash "$example_dir/run.sh"
-
-run_dir="$(find "$work_dir/runs" -mindepth 1 -maxdepth 1 -type d -name 'run-*' -print -quit)"
-test -n "$run_dir"
-upstream_posts="$(grep -c 'POST /v1/chat/completions' "$work_dir/mock.log")"
-test "$upstream_posts" = 2
-test ! -e "$run_dir/.capture"
-jq -e '
-  .run.state == "completed" and
-  .network.intercepted.requests_seen == 2 and
-  .network.intercepted.sink_requests == 2 and
-  .network.intercepted.failures == 0
-' "$run_dir/run-bundle.json" >/dev/null
-
-echo 'RESULT example=gateway-llm-control upstream_posts=2 sink_requests=2 transcript=false failures=0'
-'''
-
-[tasks.examples]
-description = "不传参数运行默认场景集合；传参数选择场景"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-mise run build -- release
-if [[ $# -eq 0 ]]; then
-  set -- 01-filesystem-isolation 02-changeset-management 03-network-isolation 04-gateway-llm-control
-fi
-for scenario in "$@"; do
-  case "$scenario" in
-    01-filesystem-isolation|02-changeset-management|03-network-isolation|04-gateway-llm-control) ;;
-    *) echo "unknown pVisor example: $scenario" >&2; exit 2 ;;
-  esac
-done
-export PVISOR_BIN="$CARGO_TARGET_DIR/release/pvisor"
-export WORK_ROOT="${WORK_ROOT:-$CARGO_TARGET_DIR/pvisor-examples}"
-for scenario in "$@"; do
-  mise run "example-$scenario" --
-done
-'''
-
-[tasks.fmt]
-description = "格式化受维护的 Rust 与 Python 源码"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for fmt" >&2; exit 2; fi
-mise run fmt-rust --
-mise run fmt-py --
-'''
-
-[tasks.fmt-py]
-description = "支持 --check 等 formatter 参数"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-ruff format python tests examples benchmark scripts setup.py "$@"
-'''
-
-[tasks.fmt-rust]
-description = "支持 --check 等 formatter 参数"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-cargo fmt --all -- "$@"
-'''
-
-[tasks.fw]
-description = "action: build / extract / test；其余参数传给对应操作"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -lt 1 ]]; then echo "usage: mise run fw action args" >&2; exit 2; fi
-action="$1"
-shift
-case "$action" in
-  build) uv run --locked --only-group dev python scripts/packaging/firmware.py --target-dir "$CARGO_TARGET_DIR" "$@" ;;
-  extract) python3 scripts/packaging/extract_kernel.py "$@" ;;
-  test) uv run --locked --only-group dev python -m unittest discover -s guest/firmware/tests -v "$@" ;;
-  *) echo "expected build, extract or test, got: $action" >&2; exit 2 ;;
-esac
-'''
-
-[tasks.kernel]
-description = "实验性 Rust native kernel；action: build / test"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -lt 1 ]]; then echo "usage: mise run kernel build|test args" >&2; exit 2; fi
-action="$1"
-shift
-case "$action" in
-  build)
-    for arg in "$@"; do if [[ "$arg" == "--offline" ]]; then export UV_OFFLINE=1; fi; done
-    uv run --locked --only-group dev python guest/kernel/build.py --build-dir "$CARGO_TARGET_DIR/pvisor-kernel" "$@"
-    ;;
-  test) uv run --locked --only-group dev python -m unittest discover -s guest/kernel/tests -v "$@" ;;
-  *) echo "expected build or test, got: $action" >&2; exit 2 ;;
-esac
-'''
-
-[tasks.linux-compat]
-description = "Rust Linux ABI kit: list / check [--filter category/subject/case]"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-[[ $(uname -s) == Linux ]] || { echo "Linux host required" >&2; exit 2; }
-target="$(uname -m)-unknown-linux-musl"
-case "$target" in
-  x86_64-*) ;;
-  *) echo "unsupported target: $target" >&2; exit 2 ;;
-esac
-cargo rustc --locked -p pvisor-linux-compat --target "$target" --bin pvisor-linux-compat -- -C linker=rust-lld
-kit="$CARGO_TARGET_DIR/$target/debug/pvisor-linux-compat"
-if [[ $# == 0 ]]; then set -- check; fi
-if [[ $1 == check ]]; then
-  shift
-  kernel="${PVISOR_REFERENCE_KERNEL:-/boot/vmlinuz-$(uname -r)}"
-  [[ -r "$kernel" ]] || { echo "Set PVISOR_REFERENCE_KERNEL to a readable stock Linux bzImage" >&2; exit 2; }
-  firmware="${PVISOR_CASE_VM_FIRMWARE_PATH:-$(mise run fw -- build --target "$target")}"
-  export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="${PVISOR_BUILD_NATIVE_KERNEL_BUNDLE:-$(mise run kernel -- build)}"
-  cargo build --locked -p pvisor-vm --example vm_api_case
-  exec "$kit" check --kernel "$kernel" --runner "$CARGO_TARGET_DIR/debug/examples/vm_api_case" --firmware "$firmware" "$@"
-fi
-exec "$kit" "$@"
-'''
-
-[tasks.install-cli]
-description = "install-cli"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for install-cli" >&2; exit 2; fi
-mise run build -- release
-install_root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
-mkdir -p "$install_root/bin"
-while read -r _ binary; do
-  install -m 755 "$CARGO_TARGET_DIR/release/$binary" "$install_root/bin/$binary"
-done < "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt"
-if [[ "$(uname -s)" == Darwin ]]; then
-  install -m 644 "$CARGO_TARGET_DIR/release/libkrunfw.SOURCE" "$install_root/bin/libkrunfw.SOURCE"
-fi
-'''
-
-[tasks.lint]
-description = "聚合 Rust、Python 和 workflow lint"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for lint" >&2; exit 2; fi
-mise run lint-rust --
-mise run lint-api-docs --
-mise run lint-py --
-mise run lint-workflows --
-'''
-
-[tasks.lint-api-docs]
-description = "严格验证以 api 模块为公开入口的 crate 文档"
-env = { RUSTDOCFLAGS = "-D warnings" }
-run = "cargo doc --locked --no-deps -p pvisor-vm -p pvisor-overlayfs -p pvisor-core -p pvisor-containers -p pvisor-agent -p pvisor-replay -p pvisor-overlaynet -p pvisor-init -p pvisor-shim -p pvisor-cli"
-
-[tasks.lint-py]
-description = "Python 静态检查"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for lint-py" >&2; exit 2; fi
-ruff check python tests examples benchmark scripts setup.py
-'''
-
-[tasks.lint-rust]
-description = "Rust 静态检查"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -eq 0 ]]; then set -- --workspace; fi
-cargo clippy --all-targets --locked "$@" -- -D warnings
-'''
-
-[tasks.lint-workflows]
-description = "使用本机 actionlint；CI 和本地使用同一入口"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for lint-workflows" >&2; exit 2; fi
-actionlint
-'''
-
-[tasks.repair-wheel]
-description = "cibuildwheel runs this inside its build environment, sharing the firmware receipt."
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -lt 2 ]]; then echo "usage: mise run repair-wheel wheel destination" >&2; exit 2; fi
-if [[ $# -gt 2 ]]; then echo "too many arguments for repair-wheel" >&2; exit 2; fi
-if [[ "$(uname -s)" == Darwin ]]; then
-  cp "$1" "$2"
-else
-  auditwheel repair -w "$2" "$1"
-fi
-mkdir -p "$(dirname "$PVISOR_FW_SOURCE_ARCHIVE")"
-mise run fw -- build --source-output "$CARGO_TARGET_DIR/libkrunfw.SOURCE" --source-archive "$PVISOR_FW_SOURCE_ARCHIVE"
-'''
-
-[tasks.set-nightly-version]
-description = "set-nightly-version"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-python3 scripts/ci/set_nightly_local_version.py "$@"
-cargo metadata --format-version 1 >/dev/null
-# The root Python package version is also recorded in uv.lock.
-# Refresh it before wheel/setup tasks enforce --locked.
-uv lock
-'''
-
-[tasks.sign-vm-tests]
-description = "sign-vm-tests"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-cargo nextest list --locked --message-format json "$@" > "$work/suites.json"
-jq -j '."rust-suites"[] | select(."package-name" == "pvisor-vm" or ."package-name" == "pvisor" or ."package-name" == "pvisor-cli") | ."binary-path" + "\u0000"' "$work/suites.json" > "$work/binaries"
-while IFS= read -r -d '' binary; do
-  codesign --force --sign - --entitlements "$MISE_PROJECT_ROOT/crates/pvisor/macos-hypervisor.entitlements" "$binary"
-done < "$work/binaries"
-'''
-
-[tasks.smoke]
-description = "构建并检查主要 CLI 命令入口"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for smoke" >&2; exit 2; fi
-mise run build --
-for command in run status review inspect apply drop replay; do
-  "$CARGO_TARGET_DIR/debug/pvisor" "$command" --help >/dev/null
-done
-"$CARGO_TARGET_DIR/debug/pvisor" run --help | grep -F -- '--config' >/dev/null
-"$CARGO_TARGET_DIR/debug/pvisor" review --help | grep -F -- '--diff' >/dev/null
-'''
-
-[tasks.test]
-description = "无参数：Rust、脚本、Python 和 API doctest；传包名：仅指定 Rust 包"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-mise run test-rust -- "$@"
-if [[ $# -eq 0 ]]; then
-  mise run test-scripts --
-  mise run test-py --
-  mise run test-benchmark-tools --
-  mise run test-doc --
-fi
-'''
-
-[tasks.test-doc]
-description = "公开接口 doctest；可传 Cargo 包名选择范围"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -eq 0 ]]; then set -- pvisor-vm pvisor-overlay-core pvisor-overlayfs pvisor-core pvisor-containers pvisor-agent pvisor-replay pvisor-overlaynet pvisor-init pvisor-shim pvisor-cli; fi
-args=()
-for package in "$@"; do args+=(-p "$package"); done
-cargo test --locked --doc "${args[@]}"
-'''
-
-[tasks.test-environment-snapshot]
-description = "test-environment-snapshot"
-hide = true
-usage = 'flag "--report <path>" help="保存快照领域证据（测试结果由 unittest 报告）"'
-depends = [{ task = "vm-probe-build", args = ["pvisor", "vm_environment_snapshot", "--offline"] }]
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-mise run vm-probe-guest --
-export PVISOR_VM_PROBE_BINARY="$CARGO_TARGET_DIR/debug/examples/vm_environment_snapshot"
-export PVISOR_VM_PROBE_REPORT="${usage_report:-$CARGO_TARGET_DIR/vm-validation/environment-linux.json}"
-python3 -m unittest -v tests.hardware.environment_snapshot
-'''
-
-[tasks.test-hvf-cold-restore]
-description = "真实 macOS HVF CPU/RAM 冷恢复验证"
-usage = 'flag "--report <path>" help="保存 CPU/RAM 领域证据（测试结果由 unittest 报告）"'
-depends = [{ task = "vm-probe-build", args = ["pvisor-vm", "hvf_cold_restore_case"] }]
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-export PVISOR_VM_PROBE_BINARY="$CARGO_TARGET_DIR/debug/examples/hvf_cold_restore_case"
-export PVISOR_VM_PROBE_REPORT="${usage_report:-$CARGO_TARGET_DIR/vm-validation/hvf-cold-restore.json}"
-python3 -m unittest -v tests.hardware.hvf_cold_restore
-'''
-
-[tasks.test-isolation]
-description = "严格 rootless/FUSE 回归；mise 检查前提，nextest 构建运行并输出 JUnit"
-depends = ["test-isolation-preflight"]
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "test-isolation does not accept test filters" >&2; exit 2; fi
-cargo nextest run --locked -p pvisor-cli \
-  --test rootless_local --test run_config_cli --test prepared_rootfs_cli \
-  --profile rootless --no-tests fail --no-capture
-'''
-
-[tasks.test-isolation-preflight]
-description = "清除旧的 rootless 结果，并严格检查运行前提"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-evidence="$CARGO_TARGET_DIR/nextest/rootless"
-mkdir -p "$evidence"
-rm -f "$evidence/junit.xml" "$evidence/list.json" "$evidence/binaries.json" "$evidence/cargo-metadata.json"
-mise run doctor -- isolation
-'''
-
-[tasks.test-linux-cold-restore]
-description = "test-linux-cold-restore"
-hide = true
-usage = 'flag "--report <path>" help="保存整机恢复领域证据（测试结果由 unittest 报告）"'
-depends = [{ task = "vm-probe-build", args = ["pvisor", "vm_linux_cold_restore", "--offline"] }]
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-mise run vm-probe-guest --
-export PVISOR_VM_PROBE_BINARY="$CARGO_TARGET_DIR/debug/examples/vm_linux_cold_restore"
-export PVISOR_VM_PROBE_REPORT="${usage_report:-$CARGO_TARGET_DIR/vm-validation/linux-machine.json}"
-python3 -m unittest -v tests.hardware.linux_cold_restore
-'''
-
-[tasks.test-agent-plugins]
-description = "Pi、DSH 和 Codex 任务适配器的 Node.js 契约与 stdio 传输测试"
-run = "node --test plugins/test/*.test.mjs"
-
-[tasks.test-agent-plugins-smoke]
-description = "使用真实 pvisor CLI 验证暂存、审查、选择性 apply 和 drop；需要 Host 暂存环境"
-run = "node plugins/smoke.mjs"
-
-[tasks.test-agent-plugins-native]
-description = "通过 Pi、DSH 和 Codex stdio 路由执行文档场景；需要真实 CLI 和 Host 暂存环境"
-run = "node --test plugins/test/*.native.mjs"
-
-[tasks.test-home-demo]
-description = "使用 Node 原生 runner 验证主页说明模型；不宣称验证真实 pVisor 执行"
-raw_args = true
-run = 'node --test "$@" tests/home_demo.test.mjs'
-
-[tasks.test-py]
-description = "Python 单元与进程回归；参数直接交给 unittest，默认发现 tests/"
-raw_args = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-export PYTHONPATH="$MISE_PROJECT_ROOT/benchmark/support${PYTHONPATH:+:$PYTHONPATH}"
-uv run --locked --only-group dev python -m unittest "$@"
-'''
-
-[tasks.test-py-unit]
-description = "Python 逻辑、格式与 mock 边界单元测试；不启动真实子进程"
-raw_args = true
-run = 'PVISOR_PY_TEST_GROUP=unit mise run test-py -- discover -s tests -t . "$@"'
-
-[tasks.test-py-regression]
-description = "Python 真实进程、工具链与集成回归；可选环境前提见 tests/README.md"
-raw_args = true
-run = 'PVISOR_PY_TEST_GROUP=regression mise run test-py -- discover -s tests -t . "$@"'
-
-[tasks.test-benchmark-tools]
-description = "Criterion Rust 契约与 Python 归档/展示工具回归；不执行产品性能测量"
-raw_args = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-mise run test -- pvisor-benchmarks -- --manifest-path "$MISE_PROJECT_ROOT/benchmark/criterion/Cargo.toml"
-export PYTHONPATH="$MISE_PROJECT_ROOT/benchmark/support${PYTHONPATH:+:$PYTHONPATH}"
-status=0
-for suite in support tests network history/filesystem history/memory; do
-  echo "Testing benchmark/$suite"
-  uv run --locked --only-group dev python -m unittest discover -s "benchmark/$suite" "$@" || status=1
-done
-exit "$status"
-'''
-
-[tasks.test-rust]
-description = "Debug nextest；支持 Cargo 包名和已有简称，-- 后转发 nextest 参数"
-file = "scripts/tasks/test-rust.sh"
-
-[tasks.test-vm-snapshot-state]
-description = "VMM 所有者线程与 GIC 状态检查"
-usage = 'flag "--report <path>" help="保存 CPU/RAM/GIC 领域证据（测试结果由 unittest 报告）"'
-depends = [{ task = "vm-probe-build", args = ["pvisor-vm", "threaded_cold_restore_case", "--offline"] }]
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-export PVISOR_VM_PROBE_BINARY="$CARGO_TARGET_DIR/debug/examples/threaded_cold_restore_case"
-export PVISOR_VM_PROBE_REPORT="${usage_report:-$CARGO_TARGET_DIR/vm-validation/vm-snapshot-state.json}"
-python3 -m unittest -v tests.hardware.vm_snapshot_state
-'''
-
-[tasks.test-vm-lifecycle]
-description = "真实 KVM/HVF ready 屏障、失败清理与同进程重试；缺前提失败"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "test-vm-lifecycle does not accept filters" >&2; exit 2; fi
-case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) abort_test=ready_abort_kvm ;;
-  Darwin-arm64) abort_test=ready_abort_hvf ;;
-  *) echo "requires Linux x86_64/KVM or Apple Silicon/HVF" >&2; exit 2 ;;
-esac
-case "${PVISOR_GUEST_KERNEL-linux}" in
-  linux)
-    firmware="${PVISOR_CASE_VM_FIRMWARE_PATH:?set an absolute trusted local firmware path}"
-    if [[ "$firmware" != /* || ! -f "$firmware" ]]; then
-      echo "PVISOR_CASE_VM_FIRMWARE_PATH must name an existing absolute firmware file" >&2
-      exit 2
-    fi
-    ;;
-  rust-native)
-    if [[ "$abort_test" != ready_abort_kvm || -n "${PVISOR_CASE_VM_FIRMWARE_PATH+x}" \
-          || ! -d "${PVISOR_BUILD_NATIVE_KERNEL_BUNDLE:-}" ]]; then
-      echo "Rust lifecycle requires Linux x86_64/KVM, PVISOR_BUILD_NATIVE_KERNEL_BUNDLE, and no PVISOR_CASE_VM_FIRMWARE_PATH" >&2
-      exit 2
-    fi
-    ;;
-  *) echo "PVISOR_GUEST_KERNEL must be linux or rust-native" >&2; exit 2 ;;
-esac
-mise run test -- pvisor-vm -- --test ready_before_execution --test "$abort_test" \
-  --profile vm-lifecycle --run-ignored only --no-tests fail --test-threads 1
-'''
-
-[tasks.vm-case-driver]
-description = "vm-case-driver"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for vm-case-driver" >&2; exit 2; fi
-cargo build --locked -p pvisor --release --example vm_control_case --target-dir "$CARGO_TARGET_DIR"
-driver="$CARGO_TARGET_DIR/release/examples/vm_control_case"
-test -x "$driver"
-if [[ "$(uname -s)" == Darwin ]]; then
-  codesign --force --sign - --entitlements "$MISE_PROJECT_ROOT/crates/pvisor/macos-hypervisor.entitlements" "$driver"
-  codesign --verify --strict "$driver"
-fi
-'''
-
-[tasks.vm-probe-build]
-description = "vm-probe-build"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -lt 2 ]]; then echo "usage: mise run vm-probe-build package example args" >&2; exit 2; fi
-if [[ "$(uname -s)-$(uname -m)" != Darwin-arm64 ]]; then
-  echo "VM restore probes require Apple Silicon macOS with Hypervisor entitlement" >&2
-  exit 2
-fi
-package="$1"
-example="$2"
-shift 2
-cargo build --locked -p "$package" --example "$example" --target-dir "$CARGO_TARGET_DIR" "$@"
-binary="$CARGO_TARGET_DIR/debug/examples/$example"
-test -x "$binary"
-codesign --force --sign - --entitlements "$MISE_PROJECT_ROOT/crates/pvisor/macos-hypervisor.entitlements" "$binary"
-codesign --verify --strict "$binary"
-'''
-
-[tasks.vm-probe-guest]
-description = "vm-probe-guest"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for vm-probe-guest" >&2; exit 2; fi
-mkdir -p "$CARGO_TARGET_DIR/debug/probes"
-rustc --edition 2024 --target aarch64-unknown-linux-musl -C linker=rust-lld -C opt-level=2 crates/pvisor-vm/src/probes/guest_linux.rs -o "$CARGO_TARGET_DIR/debug/probes/guest_linux"
-rustc --edition 2024 --target aarch64-unknown-linux-musl -C linker=rust-lld -C panic=abort -C opt-level=2 crates/pvisor-vm/src/probes/guest_closed_stdio.rs -o "$CARGO_TARGET_DIR/debug/probes/guest_closed_stdio"
-'''
-
-[tasks.wheel]
-description = "支持 release / debug；验证通过后输出 wheel"
-file = "scripts/tasks/wheel.sh"
-
 [tasks.setup]
-description = "同步锁定的 Python 开发依赖；默认 full 含 guest 编译目标，python 仅准备 Python"
+description = "同步开发依赖；full 含 guest 编译目标，kernel 另装 RNGK 编译工具"
+usage = 'arg "[scope]" default="full" { choices "full" "python" "kernel" }'
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# -gt 1 ]]; then echo "usage: setup [full|python]" >&2; exit 2; fi
-case "${1:-full}" in
-  full|python) ;;
-  *) echo "usage: setup [full|python]" >&2; exit 2 ;;
-esac
+if [[ "$usage_scope" == kernel ]]; then exec mise run setup:kernel; fi
 uv sync --locked --only-group dev
-if [[ "${1:-full}" == python ]]; then exit 0; fi
+if [[ "$usage_scope" == python ]]; then exit 0; fi
 case "$(uname -m)" in
   arm64|aarch64) rustup target add aarch64-unknown-linux-musl ;;
   x86_64) rustup target add x86_64-unknown-linux-musl ;;
   *) echo "unsupported guest architecture" >&2; exit 2 ;;
 esac
-'''
-
-[tasks.accept-wheel]
-description = "验收安装后的 wheel：真实 VM 冷恢复、stage/apply 与准入拒绝"
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ $# -ne 2 ]]; then echo "usage: accept-wheel WHEEL LOG_JSON" >&2; exit 2; fi
-python3 scripts/packaging/verify_wheel.py "$1" --install-smoke --acceptance-log "$2"
-'''
-
-[tasks.publish-release]
-description = "按摘要校验已有发布内容，只上传缺失制品"
-hide = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-python3 scripts/ci/publish_release.py "$@"
 '''

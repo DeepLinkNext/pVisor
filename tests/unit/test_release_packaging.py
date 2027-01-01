@@ -481,6 +481,9 @@ class ReleasePackagingTests(unittest.TestCase):
                         )
                         self.native_kernel.reset_mock()
                         self.native_kernel.return_value = native
+                        resources.enter_context(
+                            mock.patch.dict(os.environ, PVISOR_BUILD_GUEST_INIT="ambient-init")
+                        )
                         if selector:
                             resources.enter_context(
                                 mock.patch.dict(
@@ -572,6 +575,7 @@ class ReleasePackagingTests(unittest.TestCase):
                         for env in environments:
                             assert env[cargo_variable] == str(selected)
                             assert env["PVISOR_BUILD_NATIVE_KERNEL_BUNDLE"] == str(native)
+                            assert "PVISOR_BUILD_GUEST_INIT" not in env
                             assert "PVISOR_LIBKRUNFW_PATH" not in env
                             assert ("PVISOR_KRUNFW_PATH" in env) != (
                                 "PVISOR_KRUNFW_KERNEL_BUNDLE" in env
@@ -768,36 +772,29 @@ class ReleasePackagingTests(unittest.TestCase):
             assert resolved.library_name == firmware.name
 
     def test_standalone_daemon_build_is_retired(self):
-        assert "daemon" not in wheel_stage.BUILD_COMPONENTS
+        assert "pvisor-daemon" not in wheel_stage._cargo_command(wheel_stage.BuildOptions())
         assert "pvisor-daemon" not in wheel_stage.EXPECTED_BINARIES
 
-    def test_wheel_build_stages_both_commands_in_one_build(self):
-        with workspace() as (tmp_path, resources):
-            resources.enter_context(
-                mock.patch.object(wheel_stage, "_is_macos", lambda options: False)
-            )
-            calls = []
-            resources.enter_context(
+    def test_wheel_build_stages_all_commands_in_one_build(self):
+        for target in ("x86_64-unknown-linux-musl", "aarch64-apple-darwin"):
+            with (
+                self.subTest(target=target),
+                workspace() as (root, _),
                 mock.patch.object(
-                    wheel_stage, "_resolve_firmware", lambda options: _resolved_fixture(tmp_path)
-                )
-            )
-
-            def build_component(options, *, component="cli", firmware=None):
-                calls.append(component)
-                names = wheel_stage.CLI_BINARIES
-                return {name: tmp_path / name for name in names}
-
-            resources.enter_context(
-                mock.patch.object(wheel_stage, "_build_component", build_component)
-            )
-            artifacts = wheel_stage._build(wheel_stage.BuildOptions())
-            assert calls == ["cli"]
-            assert set(artifacts) == set(wheel_stage.EXPECTED_BINARIES)
-            assert wheel_stage.EXPECTED_BINARIES == wheel_verify.EXPECTED_BINARIES
-            assert "pvisor-daemon" not in wheel_verify.COMPANION_BINARIES
-            assert "pvisor-cluster" not in artifacts
-            assert "pvisor-worker" not in artifacts
+                    wheel_stage, "_resolve_firmware", return_value=_resolved_fixture(root)
+                ),
+                mock.patch.object(wheel_stage, "_prepare_zig_file_limit"),
+                mock.patch.object(wheel_stage.subprocess, "Popen") as popen,
+            ):
+                popen.return_value.stdout = self.cargo_messages(root, APPLICATION_BINARIES)
+                popen.return_value.wait.return_value = 0
+                artifacts = wheel_stage._build(wheel_stage.BuildOptions(target=target))
+                popen.assert_called_once()
+                assert set(artifacts) == set(wheel_stage.EXPECTED_BINARIES)
+                assert wheel_stage.EXPECTED_BINARIES == wheel_verify.EXPECTED_BINARIES
+                assert "pvisor-daemon" not in wheel_verify.COMPANION_BINARIES
+                assert "pvisor-cluster" not in artifacts
+                assert "pvisor-worker" not in artifacts
 
     def test_macos_wheel_signs_native_components(self):
         with workspace() as (tmp_path, resources):
@@ -913,105 +910,34 @@ class ReleasePackagingTests(unittest.TestCase):
                 "libkrunfw.SOURCE"
             }
 
-    def test_shim_vm_build_uses_static_musl(self):
-        command = wheel_stage._cargo_command(
-            wheel_stage.BuildOptions(target="x86_64-unknown-linux-musl"), component="shim-vm"
-        )
-        assert command[:2] == ["cargo", "zigbuild"]
-        assert command[command.index("-p") + 1] == "pvisor-shim"
-        assert command[command.index("--features") + 1] == "vm"
+    @staticmethod
+    def cargo_messages(directory, names):
+        return [
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "executable": str(directory / name),
+                    "target": {"name": name, "kind": ["bin"]},
+                }
+            )
+            for name in names
+        ]
 
-    def test_all_build_selects_platform_binaries_and_reuses_firmware(self):
-        for target, components in (
-            ("x86_64-unknown-linux-musl", ["cli", "shim-vm", "guest"]),
-            ("aarch64-unknown-linux-musl", ["cli", "guest"]),
-            ("aarch64-apple-darwin", ["cli"]),
-        ):
-            with self.subTest(target=target), workspace() as (root, resources):
-                firmware = _resolved_fixture(root)
-                resolve = resources.enter_context(
-                    mock.patch.object(wheel_stage, "_resolve_firmware", return_value=firmware)
-                )
-                calls = []
-
-                def build_component(options, *, component="cli", firmware=None):
-                    calls.append((component, firmware))
-                    names = {
-                        "cli": APPLICATION_BINARIES,
-                        "shim-vm": ("containerd-shim-pvisor-v2",),
-                        "guest": ("pvisor-init",),
-                    }[component]
-                    return {name: root / name for name in names}
-
-                resources.enter_context(
-                    mock.patch.object(wheel_stage, "_build_component", build_component)
-                )
-                options = wheel_stage.BuildOptions(target=target)
-                artifacts = wheel_stage._build_all(options)
-                expected = set(wheel_stage.EXPECTED_BINARIES)
-                if "shim-vm" in components:
-                    expected.update(("containerd-shim-pvisor-v2", "pvisor-init"))
-                elif "guest" in components:
-                    expected.add("pvisor-init")
-                assert set(artifacts) == expected
-                resolve.assert_called_once_with(options)
-                assert [component for component, _ in calls] == components
-                for component, resolved in calls:
-                    assert resolved is (None if component == "guest" else firmware)
-
-    def test_guest_build_selects_only_the_standalone_guest(self):
-        command = wheel_stage._cargo_command(
-            wheel_stage.BuildOptions(target="x86_64-unknown-linux-musl"), component="guest"
-        )
-        assert command[command.index("-p") + 1] == "pvisor-init"
-        assert command[command.index("--bin") + 1] == "pvisor-init"
-        assert "--features" not in command
-
-    def test_host_shim_build_skips_firmware_and_requires_reported_binary(self):
-        import json
-        from types import SimpleNamespace
-
-        with workspace() as (root, resources):
-            firmware = resources.enter_context(mock.patch.object(wheel_stage, "_resolve_firmware"))
-            resources.enter_context(mock.patch.object(wheel_stage, "_prepare_zig_file_limit"))
-            binary = root / "containerd-shim-pvisor-v2"
-            options = wheel_stage.BuildOptions(target="x86_64-unknown-linux-musl")
-            for outcome in ("success", "missing", "failed"):
-                with self.subTest(outcome=outcome):
-                    process = SimpleNamespace(
-                        stdout=[
-                            json.dumps(
-                                {
-                                    "reason": "compiler-artifact",
-                                    "executable": str(binary),
-                                    "target": {"name": binary.name, "kind": ["bin"]},
-                                }
-                            )
-                        ]
-                        if outcome != "missing"
-                        else [],
-                        wait=lambda: 1 if outcome == "failed" else 0,
-                    )
-                    with mock.patch.object(
-                        wheel_stage.subprocess, "Popen", return_value=process
-                    ) as popen:
-                        if outcome == "success":
-                            assert wheel_stage._build_component(options, component="shim") == {
-                                binary.name: binary
-                            }
-                        else:
-                            with self.assertRaises(
-                                subprocess.CalledProcessError
-                                if outcome == "failed"
-                                else RuntimeError
-                            ):
-                                wheel_stage._build_component(options, component="shim")
-                        command = popen.call_args.args[0]
-                        assert command[:2] == ["cargo", "zigbuild"]
-                        assert command[command.index("-p") + 1] == "pvisor-shim"
-                        assert "--no-default-features" in command
-                        assert "--features" not in command
-            firmware.assert_not_called()
+    def test_missing_report_never_reuses_a_stale_executable(self):
+        for component, binary in (("shim", "containerd-shim-pvisor-v2"), ("init", "pvisor-init")):
+            with self.subTest(component=component), workspace() as (root, _):
+                output = root / "release"
+                output.mkdir()
+                (output / binary).write_text("stale")
+                (root / binary).write_text("new")
+                (root / binary).chmod(0o755)
+                args = (root, "x86_64-unknown-linux-musl", "release", component, None)
+                with self.assertRaisesRegex(RuntimeError, "Cargo did not report"):
+                    wheel_stage.artifacts.publish(*args, [])
+                self.assertEqual((output / binary).read_text(), "stale")
+                wheel_stage.artifacts.publish(*args, self.cargo_messages(root, [binary]))
+                self.assertEqual((output / binary).read_text(), "new")
+                self.assertFalse((output / "libkrunfw.SOURCE").exists())
 
     def test_linux_wheel_requires_no_firmware_shared_library(self):
         with workspace() as (tmp_path, resources):
@@ -1066,34 +992,10 @@ class ReleasePackagingTests(unittest.TestCase):
             assert resolved.path == source
             assert resolved.library_name == source.name
 
-    def test_macos_build_invokes_cli_pipeline_once(self):
-        with workspace() as (tmp_path, resources):
-            calls = []
-            resources.enter_context(
-                mock.patch.object(
-                    wheel_stage, "_resolve_firmware", lambda options: _resolved_fixture(tmp_path)
-                )
-            )
-            resources.enter_context(
-                mock.patch.object(wheel_stage, "_is_macos", lambda options: True)
-            )
-
-            def build_component(options, *, component="cli", firmware=None):
-                calls.append(component)
-                names = wheel_stage.CLI_BINARIES
-                return {name: tmp_path / name for name in names}
-
-            resources.enter_context(
-                mock.patch.object(wheel_stage, "_build_component", build_component)
-            )
-            artifacts = wheel_stage._build(wheel_stage.BuildOptions())
-            assert calls == ["cli"]
-            assert set(artifacts) == set(wheel_stage.EXPECTED_BINARIES)
-
-    def test_all_native_builds_prepare_firmware_before_cargo(self):
-        for component in ["native", "shim"]:
+    def test_standalone_wheel_prepares_firmware_before_cargo(self):
+        for profile in ("dev", "release"):
             for configured in [None, "PVISOR_KRUNFW_PATH", "PVISOR_KRUNFW_KERNEL_BUNDLE"]:
-                with self.subTest(component=component, configured=configured):
+                with self.subTest(profile=profile, configured=configured):
                     with workspace() as (tmp_path, resources):
                         import json
                         from types import SimpleNamespace
@@ -1122,11 +1024,7 @@ class ReleasePackagingTests(unittest.TestCase):
                                     },
                                 )
                             )
-                        names = (
-                            ("containerd-shim-pvisor-v2",)
-                            if component == "shim"
-                            else wheel_stage.CLI_BINARIES
-                        )
+                        names = wheel_stage.CLI_BINARIES
                         events = []
                         resources.enter_context(
                             mock.patch.object(
@@ -1180,9 +1078,10 @@ class ReleasePackagingTests(unittest.TestCase):
                         resources.enter_context(
                             mock.patch.object(wheel_stage.subprocess, "Popen", popen)
                         )
-                        artifacts = wheel_stage._build_component(
-                            wheel_stage.BuildOptions(target="x86_64-unknown-linux-musl"),
-                            component={"shim": "shim-vm", "native": "cli"}[component],
+                        artifacts = wheel_stage._build(
+                            wheel_stage.BuildOptions(
+                                target="x86_64-unknown-linux-musl", profile=profile
+                            ),
                         )
                         assert set(artifacts) == set(names)
                         assert events == ["firmware", "limit", "cargo"]
@@ -1227,7 +1126,7 @@ class ReleasePackagingTests(unittest.TestCase):
 
             resources.enter_context(mock.patch.object(wheel_stage, "_resolve_firmware", firmware))
             resources.enter_context(mock.patch.object(wheel_stage.subprocess, "Popen", popen))
-            wheel_stage._build_component(wheel_stage.BuildOptions(target="aarch64-apple-darwin"))
+            wheel_stage._build(wheel_stage.BuildOptions(target="aarch64-apple-darwin"))
             assert events == ["firmware", "cargo"]
             assert not (binaries / source.name).exists()
             record = json.loads((binaries / "libkrunfw.SOURCE").read_text())
@@ -1257,10 +1156,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 mock.patch.object(wheel_stage.subprocess, "Popen", unexpected_cargo)
             )
             with self.assertRaisesRegex(RuntimeError, "missing firmware"):
-                wheel_stage._build_component(
-                    wheel_stage.BuildOptions(target="x86_64-unknown-linux-musl"),
-                    component="cli",
-                )
+                wheel_stage._build(wheel_stage.BuildOptions(target="x86_64-unknown-linux-musl"))
 
     def test_macos_wheel_includes_cli_and_rejects_retired_cache(self):
         with workspace() as (tmp_path, resources):
@@ -1633,83 +1529,61 @@ class ReleasePackagingTests(unittest.TestCase):
             assert {Path(path).name for path in namespace["wheel_scripts"]()} == payloads
             assert (scripts / "pvisor-memory-pool").is_file()
 
-    def test_native_build_cli_dispatch_and_profile_outputs(self):
-        for selector, profile, binary in (
-            (None, "dev", "pvisor"),
-            ("--all", "release", "pvisor"),
-            (None, "performance", "pvisor"),
-            ("--shim", "dev", "containerd-shim-pvisor-v2"),
-            ("--shim-vm", "release", "containerd-shim-pvisor-v2"),
+    def test_product_wheel_uses_verified_copies_without_rebuilding_or_resigning(self):
+        for profile, target in (
+            ("dev", "x86_64-unknown-linux-musl"),
+            ("release", "aarch64-apple-darwin"),
+            ("performance", "aarch64-unknown-linux-musl"),
         ):
-            with self.subTest(component=selector), workspace() as (root, resources):
-                source = root / "native"
-                source.mkdir()
-                (source / binary).write_bytes(b"executable")
-                for name in ("libkrunfw.5.dylib", "libkrunfw.SOURCE"):
-                    (source / name).write_bytes(name.encode())
-                argv = [
-                    "stage_wheel_binaries.py",
-                    "--profile",
-                    profile,
-                    "--target-dir",
-                    str(root / "output"),
-                ]
-                target = "x86_64-unknown-linux-musl"
-                if selector:
-                    argv.append(selector)
-                    if selector == "--all":
-                        argv.extend(("--target", target))
-                else:
-                    target = "aarch64-apple-darwin"
-                    argv.extend(("--target", target))
-                resources.enter_context(mock.patch.dict(os.environ, {}, clear=True))
-                resources.enter_context(mock.patch.object(sys, "argv", argv))
-                build = resources.enter_context(
-                    mock.patch.object(wheel_stage, "_build", return_value={binary: source / binary})
+            with (
+                self.subTest(profile=profile),
+                workspace() as (root, _),
+                mock.patch.object(build_backend, "WHEEL_DATA", root / "wheel-data"),
+                mock.patch.object(build_backend, "_resolve_firmware") as resolve,
+                mock.patch.object(build_backend, "_build") as build,
+                mock.patch.object(build_backend, "_sign_macos_pvisor") as sign,
+            ):
+                options = build_backend.options_from_build_backend(
+                    {
+                        "cargo-target-dir": str(root),
+                        "cargo-profile": profile,
+                        "cargo-target": target,
+                        "pvisor-product": "true",
+                    },
+                    editable=False,
                 )
-                all_build = resources.enter_context(
-                    mock.patch.object(
-                        wheel_stage, "_build_all", return_value={binary: source / binary}
-                    )
-                )
-                daemon = resources.enter_context(
-                    mock.patch.object(
-                        wheel_stage, "_build_component", return_value={binary: source / binary}
-                    )
-                )
-                wheel_stage.main()
-                options = wheel_stage.BuildOptions(
-                    target=target, profile=profile, target_dir=str(root / "output")
-                )
-                if selector == "--all":
-                    all_build.assert_called_once_with(options)
-                    build.assert_not_called()
-                    daemon.assert_not_called()
-                elif selector in ("--shim", "--shim-vm"):
-                    daemon.assert_called_once_with(options, component=selector[2:])
-                    build.assert_not_called()
-                else:
-                    build.assert_called_once_with(options)
-                    daemon.assert_not_called()
-                directory = root / "output" / ("debug" if profile == "dev" else profile)
-                expected = {binary} if selector == "--shim" else {binary, "libkrunfw.SOURCE"}
-                assert {path.name for path in directory.iterdir()} == expected
+                directory = "debug" if profile == "dev" else profile
+                output = root / "product" / directory
+                output.mkdir(parents=True)
+                expected = {*APPLICATION_BINARIES, "libkrunfw.SOURCE"}
                 for name in expected:
-                    assert (directory / name).read_bytes() == (source / name).read_bytes()
-
-    def test_native_build_cli_rejects_conflicting_components(self):
-        for args in (
-            ["--daemon"],
-            ["--shim", "--shim-vm"],
-            ["--shim", "--target", "aarch64-apple-darwin"],
-            ["--shim-vm", "--target", "aarch64-apple-darwin"],
-            ["--profile", "unknown"],
-        ):
-            with self.subTest(args=args), mock.patch.dict(os.environ, {}, clear=True):
-                with (
-                    mock.patch.object(sys, "argv", ["stage_wheel_binaries.py", *args]),
-                    mock.patch.object(sys, "stderr"),
-                ):
-                    with self.assertRaises(SystemExit) as error:
-                        wheel_stage.main()
-                    assert error.exception.code == 2
+                    (output / name).write_bytes(name.encode())
+                manifest = {
+                    "schema_version": 1,
+                    "profile": directory,
+                    "target": target,
+                    "sha256": {
+                        name: build_backend.firmware_build.sha256(output / name)
+                        for name in expected
+                    },
+                }
+                path = output / "manifest.json"
+                with self.assertRaises(FileNotFoundError):
+                    build_backend.stage_wheel_binaries(options)
+                path.write_text(json.dumps(manifest))
+                scripts = build_backend.stage_wheel_binaries(options)
+                self.assertEqual({p.name for p in scripts.iterdir()}, expected)
+                for key in ("schema_version", "profile", "target", "sha256"):
+                    path.write_text(json.dumps(manifest | {key: "wrong"}))
+                    with self.assertRaisesRegex(RuntimeError, "Incompatible native product"):
+                        build_backend.stage_wheel_binaries(options)
+                path.write_text(json.dumps(manifest))
+                for name in expected:
+                    (output / name).write_bytes(b"changed after build")
+                    with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                        build_backend.stage_wheel_binaries(options)
+                    self.assertEqual((scripts / name).read_bytes(), name.encode())
+                    (output / name).write_bytes(name.encode())
+                resolve.assert_not_called()
+                build.assert_not_called()
+                sign.assert_not_called()

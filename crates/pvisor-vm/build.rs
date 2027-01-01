@@ -1,10 +1,39 @@
 //! Embed the Rust guest supervisor. Its build never needs a C cross-compiler.
-use std::{env, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command};
+
+mod build_init;
 
 fn embed_guest() {
     if env::var_os("CARGO_FEATURE_INIT_BLOB").is_none() {
         return;
     }
+    println!("cargo:rerun-if-env-changed=PVISOR_BUILD_GUEST_INIT");
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+    let binary = match env::var_os("PVISOR_BUILD_GUEST_INIT") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            assert!(
+                path.is_absolute() && path.is_file(),
+                "PVISOR_BUILD_GUEST_INIT must name an existing absolute file: {}",
+                path.display()
+            );
+            println!("cargo:rerun-if-changed={}", path.display());
+            path
+        }
+        None => build_guest(&arch),
+    };
+
+    let bytes = fs::read(&binary)
+        .unwrap_or_else(|error| panic!("read guest init {}: {error}", binary.display()));
+    build_init::validate(&bytes, &arch)
+        .unwrap_or_else(|error| panic!("invalid guest init {}: {error}", binary.display()));
+    // Embed the exact bytes we checked, even if another build replaces the input.
+    let snapshot = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("pvisor-init");
+    fs::write(&snapshot, bytes).expect("stage embedded guest supervisor");
+    println!("cargo:rustc-env=PVISOR_GUEST_BINARY={}", snapshot.display());
+}
+
+fn build_guest(arch: &str) -> PathBuf {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .parent()
         .unwrap()
@@ -21,9 +50,8 @@ fn embed_guest() {
     ] {
         println!("cargo:rerun-if-changed={source}");
     }
-    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     assert!(
-        matches!(arch.as_str(), "aarch64" | "x86_64"),
+        matches!(arch, "aarch64" | "x86_64"),
         "unsupported guest architecture {arch}"
     );
     let target = format!("{arch}-unknown-linux-musl");
@@ -56,9 +84,8 @@ fn embed_guest() {
         status.success(),
         "guest build failed; install its stdlib with: rustup target add {target}"
     );
-    let binary = target_dir.join(&target).join("release/pvisor-init");
     println!("cargo:rerun-if-changed=../../target/pvisor-init/{target}/release/pvisor-init");
-    println!("cargo:rustc-env=PVISOR_GUEST_BINARY={}", binary.display());
+    target_dir.join(target).join("release/pvisor-init")
 }
 
 fn platform() {

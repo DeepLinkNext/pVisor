@@ -38,14 +38,52 @@ and a `setup` scope (`none`, `python`, or `full`); tool versions stay in `mise.t
 CI disables automatic tool installation after provisioning so nested tasks keep
 the requested scope. Full local setup and builds retain the complete tools.
 
+For CLI work, `mise run dev` builds host debug binaries without preparing the
+two kernels or enabling Gateway. Before the first product, VM shim or wheel
+build on a fresh toolchain, run `mise run setup -- kernel`. This installs the
+Rust source, compiler development libraries, LLVM tools and bare-metal target.
+Native builds check the guest caches without installing these components.
+
 ```bash
-mise run build            # debug build
+mise run dev              # host binaries for local iteration
+mise run setup -- kernel  # once per toolchain and guest architecture
+mise run build:product    # debug CLI, agent and replay with embedded guest inputs
+mise run build:product -- release
+mise run build            # debug build of all supported components
+mise run smoke            # build and check the debug product
 mise run test             # Rust tests via cargo nextest, then Python tests
 mise run test -- pvisor-core # limit Rust tests to one package
 mise run ci -- "fmt-rust --check" "fmt-py --check"        # formatting
 mise run lint             # clippy and ruff
 mise run docs-build       # build and check the documentation site
 ```
+
+`build:product`, `build:shim`, `build:shim-vm` and `build:all` accept `debug`
+(default), `release` or `performance`. `mise run build -- PROFILE COMPONENT`
+remains equivalent. `all` also builds the standalone guest init on Linux and
+the VM-enabled containerd shim on Linux x86_64. `product` skips those separate
+executables, not the guest inputs embedded in the CLI.
+
+`mise run guest:init` builds the embedded supervisor as a release Linux musl
+executable, even for debug hosts. `dev` only needs this guest input. The
+product and VM shim also share `guest:linux` and `guest:rngk`. Direct Cargo
+builds with `init-blob` still prepare their own supervisor by default.
+
+Use `$CARGO_TARGET_DIR/product/PROFILE` (default `target/product/PROFILE`) for
+the product executables, `libkrunfw.SOURCE` and `manifest.json`. The manifest
+records guest paths for local probes and SHA-256 digests for packaging.
+`mise run wheel` verifies the staged files against those digests. Direct
+PEP 517 builds without mise still compile from source. The old `target/PROFILE`
+paths remain usable but may be replaced by a host Cargo build.
+
+`mise.toml` pins tools and loads the task files in [tasks/](tasks/).
+`mise tasks ls` lists common entry points. Use `mise tasks ls --hidden --extended`
+to find specialized tasks, their aliases and the file that defines each one.
+Use `mise tasks deps ci:runtime` to see prerequisites and
+`mise run --dry-run build:product -- release` to inspect a build. After changing
+a task, run `mise tasks validate` and `mise run test-task-routing`. The existing hyphenated
+names and their namespaced aliases (for example `ci-runtime` and `ci:runtime`)
+run the same task.
 
 See [development](https://deeplinknext.github.io/pVisor/community/development/)
 for platform setup (Linux FUSE, KVM/HVF, OCI runtimes).

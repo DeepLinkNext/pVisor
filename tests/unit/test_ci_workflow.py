@@ -170,6 +170,25 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(standalone["jobs"]["macos"]["uses"], jobs["macos"]["uses"])
         self.assertNotIn("macos-latest", str(standalone["jobs"]))
 
+    def test_benchmarks_and_examples_build_only_the_release_product(self):
+        workflows = ROOT / ".github/workflows"
+        for workflow, job in (
+            ("pvisor-benchmark", "build"),
+            ("ci-product", "pvisor-isolation-regression"),
+        ):
+            with self.subTest(workflow=workflow):
+                jobs = yaml.safe_load((workflows / f"{workflow}.yml").read_text())["jobs"]
+                commands = [
+                    line.strip()
+                    for step in jobs[job]["steps"]
+                    for line in step.get("run", "").splitlines()
+                ]
+                builds = [line for line in commands if line.startswith("mise run build")]
+                self.assertEqual(builds, ["mise run build:product -- release"])
+                for line in commands:
+                    if "stage_wheel_binaries.py" in line:
+                        self.assertNotIn("--all", line)
+
     def test_planner_owns_all_job_conditions_and_runtime_dependencies(self):
         workflows = ROOT / ".github/workflows"
         preflight = yaml.safe_load((workflows / "ci-preflight.yml").read_text())["jobs"]

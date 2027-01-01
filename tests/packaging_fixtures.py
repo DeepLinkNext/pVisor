@@ -4,7 +4,6 @@ import importlib.util
 import sys
 import zipfile
 from pathlib import Path
-from unittest import mock
 
 from tests.fixtures import ROOT
 
@@ -39,10 +38,9 @@ def _load_packaging_script(name):
     return module
 
 
-wheel_stage = _load_packaging_script("stage_wheel_binaries")
+build_backend = _load_packaging_script("build_backend")
+wheel_stage = build_backend
 wheel_verify = _load_packaging_script("verify_wheel")
-with mock.patch.dict(sys.modules, {"stage_wheel_binaries": wheel_stage}):
-    build_backend = _load_packaging_script("build_backend")
 
 
 def _resolved_fixture(tmp_path):

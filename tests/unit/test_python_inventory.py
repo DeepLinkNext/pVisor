@@ -68,8 +68,12 @@ class PythonInventoryTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(sys.modules))
 
     def test_ci_partitions_cover_every_module_once(self):
-        tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
-        tasks.update(tomllib.loads((TESTS / "tasks.toml").read_text()))
+        config = tomllib.loads((ROOT / "mise.toml").read_text())
+        tasks = config["tasks"]
+        for path in config["task_config"]["includes"]:
+            included = tomllib.loads((ROOT / path).read_text())
+            self.assertFalse(tasks.keys() & included.keys(), path)
+            tasks.update(included)
         suites = {}
         for group in ("unit", "regression"):
             task = f"test-py-{group}"

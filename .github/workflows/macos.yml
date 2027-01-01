@@ -70,6 +70,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-macos-runtime
+      - run: mise run setup:kernel
       - name: Build, sign and smoke-test the shared product
         id: smoke
         run: mise run smoke

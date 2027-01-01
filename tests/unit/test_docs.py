@@ -84,7 +84,7 @@ class NativeDocumentationTests(unittest.TestCase):
             extensions = config["project"]["markdown_extensions"]
             self.assertFalse(any(name.startswith("docs.") for name in extensions))
             self.assertIn("tables", extensions)
-        tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
+        tasks = tomllib.loads((ROOT / "tasks/docs.toml").read_text())
         for name in ("docs-build", "docs-serve"):
             self.assertNotIn("cargo ", tasks[name]["run"])
 

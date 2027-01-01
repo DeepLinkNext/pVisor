@@ -35,14 +35,20 @@ for plugin in github:nextest-rs/nextest cargo:cargo-zigbuild; do
   esac
 done
 # Routing uses file selection; native Scrut parsing has its own fixture gate.
+# Start the fixture as a new project. Mise 2026.8 otherwise restores the
+# parent's CARGO_TARGET_DIR over the fixture's explicit override.
+unset __MISE_DIFF
+unset CARGO_BUILD_TARGET PVISOR_KRUNFW_KERNEL_BUNDLE PVISOR_LIBKRUNFW_PATH PVISOR_KRUNFW_PATH PVISOR_BUILD_GUEST_INIT
 export PVISOR_TASK_TEST_LOG="$work/commands" CARGO_TARGET_DIR="$work/target with spaces" CARGO_INSTALL_ROOT="$work/install"
 export PVISOR_TASK_TEST_PYTHON="$(python3 -c 'import sys; print(sys.executable)')"
 mkdir "$work/bin" "$work/tests"
 mkdir -p "$work/scripts/tasks" "$work/tests/tasks" "$work/scripts/packaging"
 cp "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt" "$work/scripts/packaging/"
+cp "$MISE_PROJECT_ROOT"/scripts/packaging/{artifacts,firmware}.py "$work/scripts/packaging/"
 cp "$MISE_PROJECT_ROOT"/scripts/tasks/*.sh "$work/scripts/tasks/"
 cp "$MISE_PROJECT_ROOT/scripts/tasks/contract_results.py" "$work/scripts/tasks/"
 cp "$MISE_PROJECT_ROOT"/tests/tasks/*.sh "$work/tests/tasks/"
+cp -R "$MISE_PROJECT_ROOT/tasks" "$work/tasks"
 cp -R "$MISE_PROJECT_ROOT/tests/spec" "$work/tests/spec"
 ln -s "$MISE_PROJECT_ROOT/tests/podman" "$work/tests/podman"
 # Put the fixture tools first even when mise resolves an inherited Python.
@@ -51,6 +57,16 @@ _.path = ["./bin"]
 ' "$MISE_PROJECT_ROOT/mise.toml" > "$work/mise.toml"
 cp "$MISE_PROJECT_ROOT/tests/tasks.toml" "$work/tests/tasks.toml"
 mise trust "$work/mise.toml"
+mise -C "$work" tasks validate
+mise -C "$work" tasks ls --name-only > "$work/public"
+mise -C "$work" tasks ls --hidden --name-only > "$work/all"
+for task in setup dev build build:product guest:init test smoke wheel; do
+  grep -Fxq "$task" "$work/public"
+done
+for task in build:cargo ci-runtime test-feature-contracts test-vm-lifecycle; do
+  grep -Fxq "$task" "$work/all"
+  if grep -Fxq "$task" "$work/public"; then echo "internal task listed: $task" >&2; exit 1; fi
+done
 cat > "$work/bin/tool" <<'SH'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -109,25 +125,89 @@ if [[ "$name" == scrut ]]; then
   exec "$PVISOR_TASK_TEST_PYTHON" -c 'import json,sys; print(json.dumps([{"location":p,"result":{"kind":"success"}} for p in sys.argv[4:]]))' "$@"
 fi
 if [[ "$name" == python3 && "$1" == scripts/docs/check_site.py && "${PVISOR_TASK_TEST_BAD_DOCS_PREFLIGHT:-0}" == 1 ]]; then exit 1; fi
-if [[ "$name" == python3 && "$1" == scripts/packaging/stage_wheel_binaries.py ]]; then
-  if [[ "${PVISOR_TASK_TEST_BAD_BUILD:-0}" == 1 ]]; then exit 1; fi
-  profile=debug
+if [[ "$name" == python3 && "$1" == scripts/packaging/artifacts.py ]]; then
+  exec "$PVISOR_TASK_TEST_PYTHON" "$@"
+fi
+if [[ "$name" == uv && "${6:-}" == scripts/packaging/firmware.py ]]; then
+  if [[ -z "${PVISOR_KRUNFW_KERNEL_BUNDLE:-}${PVISOR_LIBKRUNFW_PATH:-}${PVISOR_KRUNFW_PATH:-}" ]]; then
+    export PVISOR_KRUNFW_PATH="$CARGO_TARGET_DIR/firmware.so"
+    echo firmware > "$PVISOR_KRUNFW_PATH"
+  fi
+  exec "$PVISOR_TASK_TEST_PYTHON" "${@:6}"
+fi
+if [[ "$name" == uv && "${6:-}" == guest/kernel/build.py ]]; then
+  if [[ "${PVISOR_TASK_TEST_BAD_KERNEL:-0}" == 1 ]]; then exit 1; fi
+  bundle="$CARGO_TARGET_DIR/native bundle"
+  mkdir -p "$bundle"
+  : > "$bundle/kernel.bin"
+  : > "$bundle/kernel.json"
+  empty=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  printf '{"artifacts":{"kernel.bin":"%s","kernel.json":"%s"}}\n' "$empty" "$empty" > "$bundle/pvisor-kernel.SOURCE"
+  echo "$bundle"
+  exit 0
+fi
+if [[ "$name" == cargo && "$*" == 'build --locked --release -p pvisor-init --bin pvisor-init '* ]]; then
+  test -z "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}${RUSTC_WORKSPACE_WRAPPER:-}${CARGO_BUILD_TARGET:-}${PVISOR_BUILD_GUEST_INIT:-}"
+  test "$8" = --target && test "${10}" = --target-dir
+  test "${12}" = --config && test "${13}" = "target.$9.linker=\"rust-lld\""
+  [[ "${11}" == "$CARGO_TARGET_DIR/guest-init/"* ]]
+  if [[ "${PVISOR_TASK_TEST_BAD_INIT:-0}" == 1 ]]; then exit 1; fi
+  binary="${11}/$9/release/pvisor-init"
+  mkdir -p "${binary%/*}"
+  echo "$9" > "$binary"
+  chmod +x "$binary"
+  exit 0
+fi
+if [[ "$name" == cargo && "$*" == 'build --locked -p pvisor-cli -p pvisor-agent -p pvisor-replay' ]]; then
+  case "$(uname -m)" in
+    arm64|aarch64) arch=aarch64 ;;
+    x86_64) arch=x86_64 ;;
+  esac
+  test "$(cat "$PVISOR_BUILD_GUEST_INIT")" = "$arch-unknown-linux-musl"
+fi
+if [[ "$name" == cargo && " $* " == *" --message-format=json-render-diagnostics "* ]]; then
+  names=()
   for ((i=0; i<$#; i++)); do
     if [[ "${args[$i]}" == --profile ]]; then profile=${args[$((i+1))]}; fi
+    if [[ "${args[$i]}" == --bin ]]; then names+=("${args[$((i+1))]}"); fi
   done
   if [[ "$profile" == dev ]]; then profile=debug; fi
-  names=(pvisor pvisor-agent pvisor-replay)
-  for arg in "$@"; do
-    case "$arg" in
-      --all) names+=(pvisor-init containerd-shim-pvisor-v2) ;;
-      --shim|--shim-vm) names=(containerd-shim-pvisor-v2) ;;
-    esac
-  done
-  mkdir -p "$CARGO_TARGET_DIR/$profile"
+  if [[ " $* " == *" --features "* ]]; then
+    test "$PVISOR_BUILD_NATIVE_KERNEL_BUNDLE" = "$CARGO_TARGET_DIR/native bundle"
+    test "$(cat "$PVISOR_BUILD_GUEST_INIT")" = "${PVISOR_TARGET%%-*}-unknown-linux-musl"
+    snapshot="$CARGO_TARGET_DIR/embedded-init"
+    cp "$PVISOR_BUILD_GUEST_INIT" "$snapshot"
+    if [[ "${PVISOR_TASK_TEST_STALE_INIT:-0}" == 1 ]]; then echo stale > "$snapshot"; fi
+    jq -cn --arg path "$snapshot" '{reason:"build-script-executed",env:[["PVISOR_GUEST_BINARY",$path]]}'
+    test -z "${PVISOR_LIBKRUNFW_PATH:-}"
+    if [[ -n "${PVISOR_KRUNFW_KERNEL_BUNDLE:-}" ]]; then
+      test -z "${PVISOR_KRUNFW_PATH:-}" && test -f "$PVISOR_KRUNFW_KERNEL_BUNDLE/kernel.bin"
+    else
+      test -f "$PVISOR_KRUNFW_PATH"
+    fi
+  else
+    test -z "${PVISOR_BUILD_GUEST_INIT:-}"
+    test -z "${PVISOR_KRUNFW_PATH:-}${PVISOR_KRUNFW_KERNEL_BUNDLE:-}${PVISOR_BUILD_NATIVE_KERNEL_BUNDLE:-}"
+  fi
+  native="$CARGO_TARGET_DIR/$PVISOR_TARGET/$profile"
+  mkdir -p "$native"
   for binary in "${names[@]}"; do
-    printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/$profile/$binary"
-    chmod +x "$CARGO_TARGET_DIR/$profile/$binary"
+    cat > "$native/$binary" <<'BIN'
+#!/bin/sh
+echo "$*" >> "$PVISOR_TASK_TEST_LOG.smoke"
+case "$*" in
+  'run --help') echo --config ;;
+  'review --help') echo --diff; exit "${PVISOR_TASK_TEST_BAD_HELP:-0}" ;;
+esac
+BIN
+    chmod +x "$native/$binary"
+    if [[ "${PVISOR_TASK_TEST_MISSING:-}" != "$binary" ]]; then
+      jq -cn --arg name "$binary" --arg path "$native/$binary" \
+        '{reason:"compiler-artifact",target:{name:$name,kind:["bin"]},executable:$path}'
+    fi
   done
+  if [[ "${PVISOR_TASK_TEST_BAD_BUILD:-0}" == 1 ]]; then exit 1; fi
+  exit 0
 fi
 if [[ "$name" == cargo && "$1" == nextest && "$2" == list ]]; then
   if [[ "${PVISOR_TASK_TEST_BAD_LIST:-0}" == 1 ]]; then exit 1; fi
@@ -168,6 +248,10 @@ if [[ "$name" == cargo && "$1" == build ]]; then
   fi
 fi
 if [[ "$name" == uv && "$1" == sync && "${PVISOR_TASK_TEST_BAD_SYNC:-0}" == 1 ]]; then exit 1; fi
+if [[ "$name" == uv && " $* " == *" cibuildwheel "* ]]; then
+  [[ "$CIBW_BEFORE_BUILD" == *"run build:product -- debug" ]]
+  test "$CIBW_CONFIG_SETTINGS" = 'cargo-profile=dev pvisor-product=true'
+fi
   if [[ "$name" == uv || "$name" == uvx ]]; then
   if [[ " $* " == *" zensical serve "* ]]; then test "${PVISOR_DOCS_LIVE:-0}" == 1; fi
   if [[ " $* " == *" zensical build "* ]]; then test "${PVISOR_DOCS_LIVE:-0}" == 0; fi
@@ -191,6 +275,28 @@ command_line() { printf '%q\t' "$@"; printf '\n'; }
 run() { : > "$PVISOR_TASK_TEST_LOG"; local task="$1"; shift; mise -C "$work" run "$task" -- "$@" > "$work/stdout" 2> "$work/stderr"; }
 expect_failure() { if run "$@"; then echo "expected failure: $*" >&2; exit 1; fi; }
 check_line() { command_line "$@" > "$work/expected-line"; grep -Fxq -- "$(cat "$work/expected-line")" "$PVISOR_TASK_TEST_LOG" || { cat "$PVISOR_TASK_TEST_LOG" >&2; return 1; }; }
+check_build() {
+  local profile=$1 component=${2:-product} target=${3:-x86_64-unknown-linux-musl} driver=build count=1
+  if [[ "$target" == x86_64-unknown-linux-musl ]]; then driver=zigbuild; fi
+  local cargo=(cargo "$driver" --locked --profile "$profile" --message-format=json-render-diagnostics)
+  test "$(grep -Fc 'scripts/packaging/firmware.py' "$PVISOR_TASK_TEST_LOG")" -eq 1
+  test "$(grep -Fc 'guest/kernel/build.py' "$PVISOR_TASK_TEST_LOG")" -eq 1
+  test "$(grep -Fc $'cargo\tbuild\t--locked\t--release\t-p\tpvisor-init\t' "$PVISOR_TASK_TEST_LOG")" -eq 1
+  check_line uv run --locked --only-group dev python guest/kernel/build.py --build-dir "$CARGO_TARGET_DIR/pvisor-kernel" --architecture "${target%%-*}"
+  if [[ "$component" != shim-vm ]]; then
+    check_line "${cargo[@]}" -p pvisor-cli -p pvisor-agent -p pvisor-replay --features pvisor-cli/gateway --bin pvisor --bin pvisor-agent --bin pvisor-replay --target "$target"
+  fi
+  if [[ "$component" == shim-vm || ( "$component" == all && "$driver" == zigbuild ) ]]; then
+    check_line "${cargo[@]}" -p pvisor-shim --bin containerd-shim-pvisor-v2 --features vm --target "$target"
+  fi
+  if [[ "$component" == all && "$target" != aarch64-apple-darwin ]]; then
+    check_line "${cargo[@]}" -p pvisor-init --bin pvisor-init --target "$target"
+    count=2
+    if [[ "$driver" == zigbuild ]]; then count=3; fi
+  fi
+  test "$(grep -Fc -- '--message-format=json-render-diagnostics' "$PVISOR_TASK_TEST_LOG")" -eq "$count"
+  if grep -Eq 'rustup|prepare-toolchain|stage_wheel_binaries|build_backend' "$PVISOR_TASK_TEST_LOG"; then exit 1; fi
+}
 signature_lines() {
   command_line cargo nextest list --locked --message-format json "$@"
   for package in pvisor-vm pvisor pvisor-cli; do
@@ -214,8 +320,17 @@ expect_failure setup python extra
 test ! -s "$PVISOR_TASK_TEST_LOG"
 PVISOR_TASK_TEST_BAD_SYNC=1 expect_failure setup
 test "$(wc -l < "$PVISOR_TASK_TEST_LOG")" -eq 1
-CARGO_TARGET_DIR='relative with spaces' run build debug shim
-check_line python3 scripts/packaging/stage_wheel_binaries.py --profile dev --target-dir "$work/relative with spaces" --shim
+CARGO_BUILD_TARGET=aarch64-unknown-linux-musl run setup kernel
+check_line rustup component add rust-src rustc-dev llvm-tools-preview
+check_line rustup target add aarch64-unknown-none-softfloat
+CARGO_BUILD_TARGET=aarch64-apple-darwin run dev
+check_line cargo build --locked -p pvisor-cli -p pvisor-agent -p pvisor-replay
+test "$(wc -l < "$PVISOR_TASK_TEST_LOG")" -eq 2
+export CARGO_BUILD_TARGET=x86_64-unknown-linux-musl
+PVISOR_BUILD_GUEST_INIT=/ignored CARGO_TARGET_DIR='relative with spaces' run build debug shim
+check_line cargo zigbuild --locked --profile dev --message-format=json-render-diagnostics -p pvisor-shim --bin containerd-shim-pvisor-v2 --no-default-features --target x86_64-unknown-linux-musl
+test -x "$work/relative with spaces/debug/containerd-shim-pvisor-v2"
+if grep -Eq 'firmware.py|guest/kernel|pvisor-init' "$PVISOR_TASK_TEST_LOG"; then exit 1; fi
 : > "$PVISOR_TASK_TEST_LOG"
 (cd "$work/tests" && mise run check -- -p pvisor-core) > "$work/stdout" 2> "$work/stderr"
 check_line cargo check --locked -p pvisor-core
@@ -337,14 +452,86 @@ fi
 
 expect_failure build release unknown
 test ! -s "$PVISOR_TASK_TEST_LOG"
+expect_failure build debug shim shim-vm
+test ! -s "$PVISOR_TASK_TEST_LOG"
 expect_failure build unknown shim
 test ! -s "$PVISOR_TASK_TEST_LOG"
+expect_failure build:product typo
+test ! -s "$PVISOR_TASK_TEST_LOG"
+expect_failure build:shim release extra
+test ! -s "$PVISOR_TASK_TEST_LOG"
+expect_failure examples unknown
+test ! -s "$PVISOR_TASK_TEST_LOG"
+PVISOR_TASK_TEST_BAD_BUILD=1 expect_failure examples 01-filesystem-isolation
+check_build release
+expect_failure smoke unexpected
+test ! -s "$PVISOR_TASK_TEST_LOG"
 PVISOR_TASK_TEST_BAD_BUILD=1 expect_failure build debug shim-vm
-test "$(wc -l < "$PVISOR_TASK_TEST_LOG")" -eq 1
+check_build dev shim-vm
+test ! -e "$CARGO_TARGET_DIR/debug/containerd-shim-pvisor-v2"
+PVISOR_TASK_TEST_BAD_KERNEL=1 expect_failure build:product
+if grep -Fq 'cargo' "$PVISOR_TASK_TEST_LOG"; then exit 1; fi
+PVISOR_TASK_TEST_BAD_INIT=1 expect_failure build:product
+if grep -Fq -- '--message-format=json-render-diagnostics' "$PVISOR_TASK_TEST_LOG"; then exit 1; fi
+PVISOR_TASK_TEST_STALE_INIT=1 expect_failure build:product
+grep -Fq 'Cargo did not embed the selected guest init' "$work/stderr"
+CARGO_BUILD_TARGET=aarch64-apple-darwin expect_failure build:shim
+test ! -s "$PVISOR_TASK_TEST_LOG"
+CARGO_BUILD_TARGET=aarch64-apple-darwin expect_failure build:shim-vm
+if grep -Fq 'cargo' "$PVISOR_TASK_TEST_LOG"; then exit 1; fi
+RUSTFLAGS=host CARGO_ENCODED_RUSTFLAGS=host RUSTC_WORKSPACE_WRAPPER=host \
+  PVISOR_BUILD_GUEST_INIT="$work/ignored" PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$work/ignored" run build
+check_build dev all
+jq -e '.guest.init | endswith("/x86_64-unknown-linux-musl/release/pvisor-init")' \
+  "$CARGO_TARGET_DIR/product/debug/manifest.json" >/dev/null
+PVISOR_TASK_TEST_MISSING=pvisor-agent expect_failure build:product
+grep -Fq 'Cargo did not report expected binaries: pvisor-agent' "$work/stderr"
+PVISOR_TASK_TEST_MISSING=containerd-shim-pvisor-v2 expect_failure build:shim
+PVISOR_TASK_TEST_BAD_BUILD=1 expect_failure build:shim
+if grep -Fq 'artifacts.py' "$PVISOR_TASK_TEST_LOG"; then exit 1; fi
+for target in aarch64-unknown-linux-musl aarch64-apple-darwin; do
+  CARGO_BUILD_TARGET="$target" run build:all release
+  check_build release all "$target"
+done
+grep -Fq $'codesign\t--verify\t--strict' "$PVISOR_TASK_TEST_LOG"
+CARGO_BUILD_TARGET=aarch64-apple-darwin PVISOR_TASK_TEST_BAD_VERIFY=1 expect_failure build:product
+mkdir -p "$work/kernel bundle"
+touch "$work/kernel bundle/kernel.bin" "$work/kernel bundle/kernel.json"
+PVISOR_KRUNFW_KERNEL_BUNDLE="$work/kernel bundle" run build:shim-vm performance
+check_build performance shim-vm
+PVISOR_KRUNFW_KERNEL_BUNDLE="$work/kernel bundle" PVISOR_KRUNFW_PATH="$work/missing" expect_failure build:product
+if grep -Fq 'cargo' "$PVISOR_TASK_TEST_LOG"; then exit 1; fi
+run build
+check_build dev all
+run build:all release
+check_build release all
+run build release product
+check_build release
+run build:product performance
+check_build performance
+run smoke
+check_build dev
+grep -Fxq 'agent --version' "$PVISOR_TASK_TEST_LOG.smoke"
+grep -Fxq 'replay --version' "$PVISOR_TASK_TEST_LOG.smoke"
+PVISOR_TASK_TEST_BAD_HELP=1 expect_failure verify:product
+check_build dev
 if [[ "$(uname -s)" == Linux ]]; then
+  export RUNNER_TEMP="$work/runner temp" GITHUB_SHA=fixture
+  mkdir -p "$RUNNER_TEMP"
+  PVISOR_TASK_TEST_BAD_HELP=1 expect_failure ci:runtime
+  test ! -e "$RUNNER_TEMP/podman-runtime.tgz"
+  : > "$PVISOR_TASK_TEST_LOG"
+  mise -C "$work" run ci-runtime ::: smoke ::: build:product > "$work/stdout" 2> "$work/stderr"
+  check_build dev
+  run ci:restore "$work/restored runtime"
+  test -x "$work/restored runtime/pvisor"
+  test ! -e "$work/restored runtime/pvisor-init"
+  test ! -e "$work/restored runtime/containerd-shim-pvisor-v2"
+  GITHUB_SHA=other expect_failure ci-restore-runtime "$work/wrong revision"
   mkdir -p "$CARGO_TARGET_DIR/release"
   printf retained > "$CARGO_TARGET_DIR/release/pvisor-memory-pool"
   run install-cli
+  check_build release
   installed_binaries=(pvisor pvisor-agent pvisor-replay)
   for binary in "${installed_binaries[@]}"; do test -x "$CARGO_INSTALL_ROOT/bin/$binary"; done
   test "$(find "$CARGO_INSTALL_ROOT/bin" -type f | wc -l)" -eq "${#installed_binaries[@]}"
@@ -410,6 +597,7 @@ selection="S-DOC-001,\$(touch $work/injected)"
 expect_failure cases --case "$selection" --keep
 test ! -e "$work/injected"
 run cases --suite use --case S-USE-001,S-USE-002 --case=S-USE-003 --output "$work/report with spaces.json" --keep
+check_build release
 check_line scrut test --renderer json "$work/tests/spec/session/S-USE-001.md" "$work/tests/spec/session/S-USE-002.md" "$work/tests/spec/session/S-USE-003.md"
 PVISOR_TASK_TEST_BAD_RUN=1 expect_failure cases --suite use --case S-USE-001
 check_line scrut test --renderer json "$work/tests/spec/session/S-USE-001.md"
@@ -424,6 +612,7 @@ run cases-feature config --list
 grep -Fq 'S-CONFIG-999.md' "$work/stdout"
 test ! -s "$PVISOR_TASK_TEST_LOG"
 run cases-feature config --case S-CONFIG-999 --subject-bin "$CARGO_TARGET_DIR/release/pvisor"
+if grep -Fq -- '--message-format=json-render-diagnostics' "$PVISOR_TASK_TEST_LOG"; then exit 1; fi
 check_line scrut test --renderer json "$work/tests/spec/config/S-CONFIG-999.md"
 test "$(cat "$PVISOR_TASK_TEST_LOG.strict")" == 0
 test -f "$CARGO_TARGET_DIR/cases-config.json"
@@ -541,6 +730,8 @@ expect_failure accept-wheel only-one-argument
 test ! -s "$PVISOR_TASK_TEST_LOG"
 
 run wheel
+check_build release
+grep -Fq 'pvisor-product=true' "$PVISOR_TASK_TEST_LOG"
 test -f "$work/dist/pvisor_sandbox-a.whl"
 test -f "$work/dist/pvisor_sandbox-b.whl"
 test -f "$work/dist/pvisor-firmware-source-linux-x86_64.tar.gz"
@@ -549,6 +740,7 @@ grep -Fq $'uv\trun\t--locked\t--only-group\tdev\ttwine\tcheck\t' "$PVISOR_TASK_T
 test "$(find "$CARGO_TARGET_DIR" -maxdepth 1 -name 'wheel.*' | wc -l)" -eq 0
 rm -rf "$work/dist"
 PVISOR_WHEEL_PORTABLE=1 run wheel debug
+if grep -Fq -- '--message-format=json-render-diagnostics' "$PVISOR_TASK_TEST_LOG"; then exit 1; fi
 grep -Fq $'uv\trun\t--locked\t--only-group\tdev\tcibuildwheel\t' "$PVISOR_TASK_TEST_LOG"
 rm -rf "$work/dist"
 mkdir "$work/dist"

@@ -1,7 +1,7 @@
 # 工程说明
 
 
-从仓库根目录运行命令。`mise tasks ls` 展示公开任务；`mise run ci` 执行默认本地检查序列，`mise run ci -- check "test pvisor-core"` 顺序执行指定任务，失败即停止。内部任务仍可调用，但不在默认帮助中展示。
+从仓库根目录运行命令。`mise tasks ls` 展示常用入口，`mise tasks ls --hidden --extended` 列出所有任务、别名和定义文件。`mise run ci` 执行默认本地检查序列，`mise run ci -- check "test pvisor-core"` 顺序执行指定任务，失败即停止。
 
 安装 [mise](https://mise.jdx.dev/installing-mise.html) 2026.8.5 或更新版本后，准备开发环境：
 
@@ -11,6 +11,8 @@ mise install --locked
 mise run setup
 mise run doctor
 ```
+
+开发宿主 CLI 时使用 `mise run dev`。首次使用新的 Rust 工具链构建产品前，先运行 `mise run setup -- kernel`，安装 Rust 源码、编译器开发库、LLVM 工具和对应 Guest 架构的裸机编译目标。原生构建复用校验过的内核输入，不重复安装这些组件。
 
 `mise.toml` 固定 Rust（含 rustfmt、Clippy）、Python 3.12、uv、Ruff、actionlint、jq、Zig、nextest 和 cargo-zigbuild 的版本。`setup` 安装当前架构的 Linux musl guest target，并通过 `uv.lock` 同步 `.venv` 的开发依赖；不安装 pVisor 本身，也不触发固件构建。Python 产品仍支持 3.10+，开发工具使用 3.12。
 
@@ -42,6 +44,7 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 | `crates/pvisor-linux-compat/` | 对照内核、Linux 固件与 Rust 客户机内核的 Linux 兼容性探针 |
 | `guest/pvisor-init/` | Linux PID 1、启动契约与原生进程/文件控制引擎 |
 | `apps/shim/` | containerd Runtime v2 shim，可选 VM 执行 |
+| `tasks/` | `mise.toml` 加载的构建、测试、打包和 CI 任务 |
 | `python/pvisor/`、`setup.py`、`scripts/packaging/` | Python 版本标记和原生脚本 wheel 打包 |
 | `apps/*/tests/`、`crates/*/tests/`、`guest/pvisor-init/tests/` | Rust 集成测试；单元测试跟随所属模块 |
 | `tests/unit/`、`tests/regression/`、`tests/hardware/` | Python 单元、真实进程回归和显式硬件测试；共享 driver 与资源留在 `tests/` |
@@ -99,7 +102,7 @@ Core 定义共享的生命周期转移、策略记录、文件发布和轨迹格
 
 ## 核心规模统计与依赖边界 {#core-reduction-budget}
 
-运行 `mise run check-application-boundaries` 检查默认运行时和应用的依赖边界。CI 另传入 `target/release/pvisor` 来报告二进制大小。
+运行 `mise run check-application-boundaries` 检查默认运行时和应用的依赖边界。CI 另传入 `target/product/release/pvisor` 来报告二进制大小。
 `scripts/ci/check_application_boundaries.py` 拒绝应用和终端界面依赖进入 `pvisor` 的普通依赖闭包，并拒绝 Replay、Gateway 和终端界面依赖进入默认 `pvisor-cli` 闭包。
 脚本记录工具链、运行时／应用依赖数、运行时闭包源码行数、Core 公开声明数和应用二进制字节数。
 这些指标只用于报告：增长不会导致 CI 失败，不再维护已提交的预算基线或规模、数量上限参数。
@@ -109,6 +112,8 @@ Core 定义共享的生命周期转移、策略记录、文件发布和轨迹格
 
 | 命令 | 作用 |
 |---|---|
+| `mise run dev` | 构建宿主 CLI、Agent 和 Replay，不开启 Gateway，不嵌入产品内核 |
+| `mise run build:product` / `mise run build:product -- release` | 构建这三个命令，开启 Gateway 并嵌入两个 Guest 内核 |
 | `mise run build` / `mise run build -- release` | 构建当前平台支持的全部 workspace 可执行文件；macOS 签署 Hypervisor entitlement |
 | `mise run install-cli` | 将已签名的 release CLI 安装到 `CARGO_INSTALL_ROOT` 或 `~/.cargo` |
 | `mise run wheel` / `mise run wheel -- debug` | 构建全新 wheel，通过安装验证后再放入 `dist/` |
@@ -180,10 +185,9 @@ Linux 隔离任务要求用户命名空间与 FUSE，文件系统、网络和 Ga
 ## VM guest 启动
 
 `pvisor-init` 同时提供共享的 `GuestConfig` 库和 `pvisor-init` 可执行文件。
-构建 `pvisor-vm` 的 `init-blob` feature 时，`crates/pvisor-vm/build.rs` 使用 Rust 自带
-`rust-lld`，按 VM 架构把 guest 编译成 release Linux musl ELF。
-独立的 `target/pvisor-init/` 目录避免与外层 Cargo 构建争抢产物锁。
-`pvisor-vm` 将内嵌的 ELF 暴露为 `/init.pvisor`，由它担任 guest PID 1。
+`mise run guest:init` 使用 `rust-lld`，按 VM 架构构建 release Linux musl ELF，即使宿主使用 debug 配置也一样。产品 CLI 和 VM shim 共用这份输入。`mise run dev` 只准备 supervisor，不编译两个内核。
+
+启用 `init-blob` 时，`crates/pvisor-vm/build.rs` 校验选定的 ELF，将它内嵌为 `/init.pvisor`，由它担任 guest PID 1。显式输入无效时构建失败。直接使用 Cargo 且未指定输入时，仍在独立的 `target/pvisor-init/` 目录编译 supervisor，避免与外层 Cargo 构建争抢产物锁。
 调用方如果提供自定义 init，也必须放在同一路径。
 
 CLI 和 shim 注入 `/.pvisor-guest.json`，传递 argv、环境变量、cwd、工作区挂载、
@@ -201,6 +205,8 @@ PyPI 分发名使用 `pvisor-sandbox`，Python 导入包、安装后的 CLI 和�
 环境变量使用 `PVISOR_*`。wheel 文件名形如 `pvisor_sandbox-<version>-py3-none-<platform>.whl`。
 
 ## 构建环境
+
+运行 `mise tasks deps build:product` 查看 Guest 前置任务。产品可执行文件、`libkrunfw.SOURCE` 和 `manifest.json` 默认位于 `target/product/PROFILE`。验证 VM 时使用这个目录，因为宿主 Cargo 构建可能覆盖 `target/PROFILE` 中的兼容副本。`mise run wheel` 根据清单中的摘要校验暂存文件。单独通过 PEP 517 构建 wheel 时从源码编译，无需安装 mise。
 
 仓库使用 `mise.toml` 固定的 Rust 工具链、默认 LLVM backend 和平台 linker。`mise run setup` 安装当前架构的 guest target；guest supervisor 使用 Rust 自带 linker 构建成静态 Linux musl ELF。macOS VM 构建不需要 Zig。
 

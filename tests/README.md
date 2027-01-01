@@ -182,7 +182,7 @@ pass, [preflight](../.github/workflows/ci-preflight.yml),
 [Windows](../.github/workflows/windows-vm.yml) owns native WHP checks;
 PR CI checks the bilingual site, and [Documentation](../.github/workflows/docs.yml)
 builds and deploys it on qualifying pushes to `main`.
-These workflows and `mise.toml` define the executed selections.
+These workflows and the [mise task definitions](../tasks/) define the executed selections.
 
 ### Product feature jobs
 
