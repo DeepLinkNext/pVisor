@@ -45,7 +45,7 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: >-
           mise run test-rust -- pvisor-init pvisor-containers pvisor-shim
-          pvisor-core pvisor-gateway pvisor-overlay-core pvisor-overlayfs pvisor-overlaynet pvisor-replay
+          pvisor-core pvisor-gateway pvisor-overlay-core pvisor-overlayfs pvisor-overlaynet pvisor-agent pvisor-replay
       - name: Agent plugins / Node 22
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         uses: ./.github/actions/test-agent-plugins

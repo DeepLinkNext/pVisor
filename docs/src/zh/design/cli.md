@@ -78,7 +78,7 @@ pvisor fork last --state workspace --stage ../stage/branch -- codex
 
 ## 核心命令与服务边界
 
-内置命令 `pvisor daemon` 使用同一个可执行文件为管理器、内存池、缓存 worker 和 VM supervisor 启动独立进程。普通任务不依赖常驻服务。`pvisor replay` 将请求交给同目录下的 `pvisor-replay`。命令和参数见 [CLI 参考](../reference/cli.md)或 `pvisor help COMMAND`。
+内置命令 `pvisor daemon` 使用同一个可执行文件为管理器、内存池、缓存 worker 和 VM supervisor 启动独立进程。普通任务不依赖常驻服务。`pvisor agent` 和 `pvisor replay` 分别将请求交给同目录下的 `pvisor-agent` 和 `pvisor-replay`。命令和参数见 [CLI 参考](../reference/cli.md)或 `pvisor help COMMAND`。
 
 | 职责 | 入口 |
 |---|---|

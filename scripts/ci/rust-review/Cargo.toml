@@ -1,0 +1,17 @@
+[package]
+name = "rust-review"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+syn = { version = "2", features = ["full", "visit"] }
+toml_edit = { version = "0.22", default-features = false, features = ["parse"] }
+
+[profile.dev]
+debug = 0

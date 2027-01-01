@@ -12,12 +12,13 @@ macOS 托管 runner 保留构建和常规测试，暂不运行 HVF 实机用例�
 
 ## 安装组件 {#binaries}
 
-Linux/macOS 的完整 wheel 和 native archive 包含两个同版本、同目录的宿主程序。
+Linux/macOS 的完整 wheel 和 native archive 包含三个同版本、同目录的宿主程序。
 普通非交互任务不要求常驻 Daemon；其他组件按所用功能调用。
 
 | 程序与归属 | 何时使用 | Windows 状态 |
 | --- | --- | --- |
-| `pvisor` / `pvisor-cli` | Docker 兼容和 Agent 命令；自行启动普通任务管理进程 | `pvisor.exe`：原生容器命令子集；不支持任务 |
+| `pvisor` / `pvisor-cli` | Docker 兼容命令和伴随程序分派；自行启动普通任务管理进程 | `pvisor.exe`：原生容器命令子集；不支持任务 |
+| `pvisor-agent` / `pvisor-agent` | `pvisor agent` 通过同目录的 `pvisor` 运行原生 Codex 或委托暂存任务 | 未移植 |
 | `pvisor-replay` / `pvisor-replay` | `pvisor replay`；managed replay 再调用同目录 `pvisor`，沿用任务/轨迹契约 | 未移植 |
 | `pvisor daemon` / 内置子命令 | `pvisor daemon`、cache/sandbox 服务；`--vm-memory-pool auto` 通过它发现或启动共享内存池 | 未移植 |
 

@@ -231,8 +231,7 @@ fn linked_frontend_dispatches_companions_from_the_real_installation() {
     fs::copy(env!("CARGO_BIN_EXE_pvisor"), installation.join("pvisor")).unwrap();
     let kernel = links.join("pvisor");
     symlink(installation.join("pvisor"), &kernel).unwrap();
-    {
-        let name = "replay";
+    for name in ["agent", "replay"] {
         let filename = format!("pvisor-{name}");
         let companion = installation.join(&filename);
         fs::write(&companion, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 42\n").unwrap();
@@ -318,6 +317,7 @@ fn discovery_is_inert_and_dispatch_preserves_arguments_and_exit() {
     )
     .unwrap();
     fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::copy(&plugin, temporary.path().join("pvisor-agent")).unwrap();
     let list = Command::new(&kernel)
         .arg("--help")
         .env("PATH", temporary.path())
@@ -329,6 +329,7 @@ fn discovery_is_inert_and_dispatch_preserves_arguments_and_exit() {
         String::from_utf8_lossy(&list.stderr)
     );
     let help = String::from_utf8_lossy(&list.stdout);
+    assert_eq!(command_names(&help, "Coding agents"), ["agent", "onboard"]);
     assert_eq!(command_names(&help, "Optional integrations"), ["replay"]);
     assert!(help.find("State management:").unwrap() < help.find("Optional integrations:").unwrap());
     assert!(help.find("Optional integrations:").unwrap() < help.find("Infrastructure:").unwrap());
@@ -341,6 +342,21 @@ fn discovery_is_inert_and_dispatch_preserves_arguments_and_exit() {
     assert_eq!(invalid.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("unrecognized subcommand 'missing'"));
     assert!(!marker.exists(), "invalid help started replay");
+    for (args, expected) in [
+        (vec!["help", "agent", "codex"], "help\ncodex\n"),
+        (
+            vec!["agent", "codex", "--", "--help"],
+            "codex\n--\n--help\n",
+        ),
+        (
+            vec!["agent", "delegate", "codex", "task with spaces"],
+            "delegate\ncodex\ntask with spaces\n",
+        ),
+    ] {
+        let output = Command::new(&kernel).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(42));
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
     let output = Command::new(&kernel)
         .args(["replay", "space argument", "--literal", ""])
         .env("PATH", format!("{}:/bin", temporary.path().display()))
@@ -956,10 +972,10 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
 
 #[test]
 fn kernel_help_discovers_commands() {
-    let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .env("PATH", "")
-        .output()
-        .unwrap();
+    let installation = tempfile::tempdir().unwrap();
+    let kernel = installation.path().join("pvisor");
+    fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
+    let output = Command::new(&kernel).env("PATH", "").output().unwrap();
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(!help.contains("\n  env "));
@@ -980,10 +996,7 @@ fn kernel_help_discovers_commands() {
         command_names(&help, "Commands").join(" "),
         "cp export help inspect kill logs push restart rm rmi start stop tag untag wait"
     );
-    assert_eq!(
-        command_names(&help, "Coding agents"),
-        ["agent", "codex", "onboard"]
-    );
+    assert_eq!(command_names(&help, "Coding agents"), ["onboard"]);
     assert_eq!(
         command_names(&help, "Core changes"),
         ["apply", "drop", "review"]
@@ -1026,10 +1039,7 @@ fn kernel_help_discovers_commands() {
         assert!(!help.contains(heading), "{help}");
     }
     for args in [vec!["--help"], vec!["-h"], vec!["help"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-            .args(args)
-            .output()
-            .unwrap();
+        let output = Command::new(&kernel).args(args).output().unwrap();
         assert!(output.status.success());
         assert!(output.stderr.is_empty(), "{:?}", output.stderr);
         let text = String::from_utf8_lossy(&output.stdout);
@@ -1163,7 +1173,7 @@ fn path_cannot_supply_companions_and_unknown_commands_are_not_discovered() {
             .unwrap()
     };
     let unknown = ["probe", "cache", "memory-pool", "cluster", "worker"];
-    for name in ["replay", "tui"].into_iter().chain(unknown) {
+    for name in ["agent", "replay", "tui"].into_iter().chain(unknown) {
         let file = format!("pvisor-{name}");
         let path = untrusted.path().join(&file);
         fs::write(&path, "#!/bin/sh\n: > executed\nexit 42\n").unwrap();
@@ -1172,9 +1182,11 @@ fn path_cannot_supply_companions_and_unknown_commands_are_not_discovered() {
             fs::copy(path, installation.path().join(file)).unwrap();
         }
     }
-    let output = invoke(&["help", "replay"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("companion is not installed"));
+    for args in [["help", "replay"], ["help", "agent"], ["agent", "codex"]] {
+        let output = invoke(&args);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("companion is not installed"));
+    }
     for args in [
         ["help", "tui"],
         ["help", "probe"],

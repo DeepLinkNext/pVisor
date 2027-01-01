@@ -1,10 +1,14 @@
 //! Phase-memory experiments. No subprocess elapsed time is a memory observation.
 mod allocator;
 mod common;
-mod fixture;
+pub mod fixture;
 #[cfg(target_os = "linux")]
 mod linux;
 mod process;
+
+#[cfg(target_os = "linux")]
+pub use linux::worker_main;
+pub use process::OwnedChild;
 
 use criterion::{
     Criterion, SamplingMode, Throughput,

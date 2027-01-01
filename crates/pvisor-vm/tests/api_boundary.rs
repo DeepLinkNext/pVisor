@@ -5,6 +5,7 @@ use pvisor_vm::api::{
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::LazyLock;
+use syn::visit::Visit;
 
 #[path = "../../../tests/api_boundary.rs"]
 mod boundary;
@@ -12,7 +13,10 @@ mod boundary;
 #[test]
 fn api_is_unconditional_and_contains_no_implementation() {
     boundary::check_root(Some("runtime_modules.rs"));
-    boundary::check_api(&["pvisor_core::guest_kernel::{GuestKernel, VmShape}"]);
+    boundary::check_api(&[
+        "crate::control_handles::{FrozenMachine, VmmHandle}",
+        "pvisor_core::guest_kernel::{GuestKernel, VmShape}",
+    ]);
 }
 
 #[test]
@@ -80,6 +84,33 @@ fn private_adapters_do_not_define_public_inherent_methods() {
     boundary::check_adapters(Some(private_backend_impl), |_, _| {});
 }
 
+fn api_types() -> BTreeSet<String> {
+    // Opaque owners may be re-exported instead of declared in api.rs.
+    struct Exports(BTreeSet<String>);
+    impl<'ast> Visit<'ast> for Exports {
+        fn visit_use_name(&mut self, name: &'ast syn::UseName) {
+            self.0.insert(name.ident.to_string());
+        }
+    }
+
+    let api = syn::parse_file(include_str!("../src/api.rs")).unwrap();
+    let mut exports = Exports(BTreeSet::new());
+    for item in api.items {
+        let ident = match item {
+            syn::Item::Struct(item) => item.ident,
+            syn::Item::Enum(item) => item.ident,
+            syn::Item::Type(item) => item.ident,
+            syn::Item::Use(item) if matches!(item.vis, syn::Visibility::Public(_)) => {
+                exports.visit_use_tree(&item.tree);
+                continue;
+            }
+            _ => continue,
+        };
+        exports.0.insert(ident.to_string());
+    }
+    exports.0
+}
+
 fn private_backend_impl(path: &Path, item: &syn::ItemImpl) -> bool {
     let syn::Type::Path(ty) = &*item.self_ty else {
         return false;
@@ -98,19 +129,7 @@ fn private_backend_impl(path: &Path, item: &syn::ItemImpl) -> bool {
     {
         return true;
     }
-    static API_TYPES: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
-        syn::parse_file(include_str!("../src/api.rs"))
-            .unwrap()
-            .items
-            .into_iter()
-            .filter_map(|item| match item {
-                syn::Item::Struct(item) => Some(item.ident.to_string()),
-                syn::Item::Enum(item) => Some(item.ident.to_string()),
-                syn::Item::Type(item) => Some(item.ident.to_string()),
-                _ => None,
-            })
-            .collect()
-    });
+    static API_TYPES: LazyLock<BTreeSet<String>> = LazyLock::new(api_types);
     let backend_path = path.strip_prefix("windows").unwrap_or(path);
     let imported = [
         "arch", "arch_gen", "cpuid", "devices", "hvf", "kernel", "polly", "smbios", "utils", "vmm",
@@ -130,6 +149,8 @@ fn private_backend_exceptions_do_not_cover_api_owners_or_new_adapters() {
         ("vmm/ram.rs", "RamBlock", true),
         ("vmm/ram.rs", "api::RamBlock", false),
         ("vmm/ram.rs", "VmmHandle", false),
+        ("windows/vmm/new.rs", "FrozenMachine<'_>", false),
+        ("control_handles.rs", "VmmHandle", false),
         ("windows/new.rs", "Owner", false),
     ] {
         let item = syn::parse_str(&format!("impl {owner} {{ pub fn bypass() {{}} }}")).unwrap();

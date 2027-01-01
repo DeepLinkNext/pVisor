@@ -25,6 +25,7 @@ pub(crate) fn validate(selection: Selection) -> io::Result<Selection> {
     Ok(selection)
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn fits_memory(
     guest_address: u64,
     size: u64,

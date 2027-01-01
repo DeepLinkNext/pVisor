@@ -75,7 +75,7 @@ The public workflow is simple: start a Session, inspect evidence, then decide wh
 
 ## Core commands and service boundaries
 
-The built-in `pvisor daemon` command launches separate processes for the manager, memory pool, cache worker and VM supervisors using the same executable. Ordinary tasks do not require a running daemon. `pvisor replay` dispatches to the adjacent `pvisor-replay` executable. See the [CLI reference](../reference/cli.md) or `pvisor help COMMAND`.
+The built-in `pvisor daemon` command launches separate processes for the manager, memory pool, cache worker and VM supervisors using the same executable. Ordinary tasks do not require a running daemon. `pvisor agent` and `pvisor replay` dispatch to the adjacent `pvisor-agent` and `pvisor-replay` executables, respectively. See the [CLI reference](../reference/cli.md) or `pvisor help COMMAND`.
 
 | Responsibility | Entry |
 |---|---|

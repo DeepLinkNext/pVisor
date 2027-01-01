@@ -90,6 +90,7 @@ pub(crate) fn max_order_from(addr: Paddr) -> BuddyOrder {
 /// # Panics
 ///
 /// Panics if the address is not aligned to the `order`.
+#[cfg(ktest)]
 pub(crate) fn split_to_order(
     addr: Paddr,
     order: BuddyOrder,

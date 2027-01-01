@@ -47,6 +47,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RUSTUP_TOOLCHAIN: stable
         run: python3 -I scripts/ci/ci_scope.py --github
+      - name: Review incremental Rust changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          python3 -I scripts/ci/rust-review/test_review.py
+          cargo run --locked --manifest-path scripts/ci/rust-review/Cargo.toml -- "$BASE_SHA"
 
   fast:
     needs: repository-checks
@@ -217,6 +225,7 @@ jobs:
             cd "$build/release"
             shopt -s nullglob
             binaries=(pvisor pvisor-replay)
+            if [[ -x pvisor-agent ]]; then binaries+=(pvisor-agent); fi
             if [[ "$COHORT" == main && -x pvisor-daemon ]]; then binaries+=(pvisor-daemon); fi
             tar -chzf "$artifact/runtime.tgz" "${binaries[@]}" libkrunfw*
           )

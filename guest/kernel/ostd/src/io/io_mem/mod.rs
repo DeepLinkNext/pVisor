@@ -3,6 +3,10 @@
 //! I/O memory and its allocator that allocates memory I/O (MMIO) to device drivers.
 
 mod allocator;
+#[cfg(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", feature = "cvm_guest")
+))]
 pub(crate) mod util;
 
 use core::{

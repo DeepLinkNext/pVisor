@@ -20,6 +20,8 @@ jobs:
       - uses: ./.github/actions/setup-build-env
         with:
           tools: python uv jq rust
+      - name: Check declared workspace dependency directions
+        run: mise run check-application-boundaries -- --workspace-only
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-clippy
@@ -44,7 +46,7 @@ jobs:
       - run: mise run test-doc
       - run: >-
           mise run test-rust -- pvisor-init pvisor-containers pvisor-core
-          pvisor-overlay-core pvisor-overlayfs pvisor-overlaynet pvisor-replay
+          pvisor-overlay-core pvisor-overlayfs pvisor-overlaynet pvisor-agent pvisor-replay
 
   rust-gateway:
     if: contains(fromJSON(inputs.plan).preflight, 'rust-gateway')

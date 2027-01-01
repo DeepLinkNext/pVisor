@@ -1049,10 +1049,7 @@ impl LookupParentResult {
         }
     }
 
-    pub(crate) fn create_open(
-        self,
-        args: crate::fs::file::OpenArgs,
-    ) -> Result<crate::fs::file::InodeHandle> {
+    pub(crate) fn create_open(self, args: OpenArgs) -> Result<crate::fs::file::InodeHandle> {
         self.parent
             .create_open_child(&self.unresolved_name, args, self.parent_observed)
     }

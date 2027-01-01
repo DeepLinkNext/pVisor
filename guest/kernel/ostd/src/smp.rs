@@ -210,7 +210,7 @@ cpu_local! {
 /// inter-processor interrupts.
 pub(crate) unsafe fn do_inter_processor_call(_trapframe: &TrapFrame) {
     // No races because we are in IRQs.
-    let this_cpu_id = crate::cpu::CpuId::current_racy();
+    let this_cpu_id = CpuId::current_racy();
 
     if RESCHEDULE
         .get_on_cpu(this_cpu_id)

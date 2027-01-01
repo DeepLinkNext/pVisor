@@ -24,6 +24,7 @@ Core 定义合同。运行时负责准入，并提供查询状态、控制执行
 | `pvisor-cli` | 主 CLI、缓存前端、Host Session 适配与伴随程序分派 |
 | `pvisor-shim` | containerd Runtime v2 shim（`io.containerd.pvisor.v2`）；OCI container 与可选 VM 两种执行层的生命周期、exec 与 FIFO/PTY IO |
 | `pvisor-vm` | VM、设备、冻结、snapshot 与 RAM 映射；统一 api、私有平台实现 |
+| `pvisor-agent` | 通过同目录的 `pvisor` 启动原生 Agent 或委托宿主 Agent 执行暂存任务 |
 | `pvisor-replay` | 独立 CLI 与回放引擎；检查工具回执，通过同目录 `pvisor` 启动托管 Session |
 
 [Daemon](daemon/index.md) 的 VM-only `NativeRuntime` 在独立 supervisor 中通过 `PVisor::start_session` 启动执行，并复用进程内 `Execution` 控制同一 live Execution。它保留 ExecutionHandle，可跨 API 重启继续持有 VM；daemon 自行负责 SDK 鉴权、准入和确认清理。原生 Session 的 stage/apply、checkpoint/fork 和 Gateway 接口仍有独立归属，不因复用 runtime 自动暴露给 SDK。
@@ -70,6 +71,7 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 | `pvisor-core` | 领域模块与根级 re-export | 共享身份、协议、纯校验与策略定义；不拥有执行资源 |
 | `pvisor-overlay-core` | 公开模块与根级接口 | 文件语义与双入口文件服务 |
 | `pvisor-overlaynet` | `pvisor_overlaynet::api`；代理、出口、VM 传输和观测 trait | connector、peer 成员、计数器和 worker 生命周期私有；策略记录归 Core 所有 |
+| `pvisor-agent` | `pvisor_agent::api`；`Application` 和 `CommandLine` | 内部负责原生镜像启动和宿主适配 |
 | `pvisor-replay` | `pvisor_replay::api`；拥有请求、统一加载/执行 trait 与结果/错误记录 | 内部负责适配、校验、进程监管和回放轨迹写入 |
 | `pvisor-containers` | `pvisor_containers::api`；目录和生命周期 trait | store、镜像和原生传输实现私有 |
 | `pvisor-shim` | `pvisor_shim::api`；`Shim` 与 `ShimRuntime` | containerd 注册、任务与 VM 适配器私有 |

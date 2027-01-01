@@ -127,8 +127,7 @@ impl VmConfiguration for VmBuilder {
             .virtual_file(tag, path, data.into(), mode, one_shot)
     }
     fn network(&mut self, stream: impl Into<NetworkStream>, mac: [u8; 6]) -> io::Result<()> {
-        self.inner
-            .network(stream.into(), mac, NetworkOptions::default())
+        self.network_with_options(stream, mac, NetworkOptions::default())
     }
     fn task_stdio(&mut self, stdin: i32, stdout: i32, stderr: i32) -> io::Result<()> {
         Err(unsupported("task_stdio"))
@@ -142,7 +141,7 @@ impl VmConfiguration for VmBuilder {
         mac: [u8; 6],
         options: NetworkOptions,
     ) -> io::Result<()> {
-        self.inner.network(stream.into(), mac, options)
+        self.inner.network(stream.into().inner, mac, options)
     }
     fn vsock_port(&mut self, guest_port: u32, host_path: PathBuf, listen: bool) -> io::Result<()> {
         Err(unsupported("vsock_port"))

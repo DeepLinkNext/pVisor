@@ -429,6 +429,7 @@ pvisor daemon stop
 
 ## 按任务查找命令
 
+- **运行 Codex：** `pvisor agent codex` 从 VM 直接写入可信项目。需要暂存改动时，用 `pvisor agent delegate codex "修复测试"` 委托宿主 Codex。两者都需要 [Agent 伴随程序](../guides/agents/codex.md)。
 - **审查暂存改动：** 用 `review` 查看差异，用 `apply` 接受选中的改动，或用 `drop` 丢弃剩余改动。
 - **理解执行边界：** 使用 `status` 和 `inspect --files`，然后阅读[执行指南](../guides/executors/index.md)。
 - **继续轨迹：** 只有在已有受支持轨迹时才使用 `replay`，先阅读[回放指南](../guides/replay.md)。

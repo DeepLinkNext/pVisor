@@ -114,8 +114,6 @@ impl LocalWorkerPool {
     }
 
     fn idle_current_worker(&self, worker: &Arc<Worker>) -> bool {
-        use crate::time::wait::WaitTimeout;
-
         let ready = || (worker.is_destroying() || self.has_pending_work_items()).then_some(());
         // One permanent worker per activated CPU sleeps without a periodic timer.
         let primary = self
@@ -339,8 +337,6 @@ impl Monitor {
     }
 
     fn run_monitor_loop(self: &Arc<Self>) {
-        use crate::time::wait::WaitTimeout;
-
         let clock = MonotonicClock::get();
         let mut check_at = None;
         loop {

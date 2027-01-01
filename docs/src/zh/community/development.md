@@ -28,7 +28,8 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 | 目录 | 职责 |
 |---|---|
 | `crates/pvisor/` | 可嵌入运行时、Session/Execution 编排、执行器、持久化 Session 服务、镜像准备和缓存机制 |
-| `apps/cli/` | `pvisor` 命令、终端适配和 replay 伴随程序分派 |
+| `apps/cli/` | `pvisor` 命令、终端适配和伴随程序分派 |
+| `apps/agent/` | `pvisor-agent` 命令、原生 Agent 镜像及暂存任务委托 |
 | `apps/replay/` | `pvisor-replay` 命令、托管启动、回放引擎、原生 Agent 适配器和续跑协议桥 |
 | `crates/pvisor-vm/` | 原生 VM 运行时、跨平台 API、私有 VMM／平台实现、内嵌 guest 和内核／固件接入 |
 | `apps/cli/src/daemon/` | Linux x86_64 sandbox API、原生 guest 协议适配，以及跨平台缓存/池组件 |
@@ -70,7 +71,7 @@ core, init, linux-compat ──> 不依赖其他 workspace crate
 ```
 
 daemon 属于 `apps/cli`。Replay 是独立应用，默认的 `cli` feature 启用托管启动。`pvisor` 没有 CLI 或 Clap 普通依赖；Clap 仅作为示例使用的开发依赖。
-用 `cargo build --locked -p pvisor-cli -p pvisor-replay` 同时构建两个 Unix 程序。用 `cargo build --locked -p pvisor-replay --lib --no-default-features` 单独构建不依赖 `pvisor` 或 Clap 的回放库。
+用 `cargo build --locked -p pvisor-cli -p pvisor-agent -p pvisor-replay` 同时构建三个 Unix 程序。用 `cargo build --locked -p pvisor-replay --lib --no-default-features` 单独构建不依赖 `pvisor` 或 Clap 的回放库。
 
 ### pVisor 源码模块
 

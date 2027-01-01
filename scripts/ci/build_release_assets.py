@@ -110,6 +110,8 @@ class Pvisor < Formula
       assert_match version.to_s, shell_output("#{{bin}}/#{{name}} --version")
     end
     # Homebrew's test sandbox cannot nest pVisor's Seatbelt; CI runs Sessions outside it.
+    system bin/"pvisor", "agent", "codex", "--help"
+    system bin/"pvisor", "agent", "delegate", "codex", "--help"
     system bin/"pvisor", "replay", "--help"
     system bin/"pvisor", "daemon", "start", "--help"
   end
@@ -200,7 +202,7 @@ def smoke_archive(wheel: Path, version: str) -> None:
             check=True,
             timeout=60,
         )
-        for command in ("replay",):
+        for command in ("agent", "replay"):
             subprocess.run(
                 [str(links / "pvisor"), command, "--help"], env=env, check=True, timeout=60
             )

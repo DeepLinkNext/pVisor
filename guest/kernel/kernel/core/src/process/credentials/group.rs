@@ -31,10 +31,6 @@ impl Gid {
     pub(crate) const fn new_root() -> Self {
         Self(ROOT_GID)
     }
-
-    pub(crate) const fn is_root(&self) -> bool {
-        self.0 == ROOT_GID
-    }
 }
 
 const ROOT_GID: u32 = 0;

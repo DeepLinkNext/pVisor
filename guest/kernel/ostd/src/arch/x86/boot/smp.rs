@@ -104,7 +104,7 @@ pub(crate) fn count_processors() -> Option<u32> {
 /// 1. we're in the boot context of the BSP,
 /// 2. all APs have not yet been booted, and
 /// 3. the arguments are valid to boot APs.
-pub(crate) unsafe fn bringup_all_aps(info_ptr: *const PerApRawInfo, pt_ptr: Paddr, num_cpus: u32) {
+pub(crate) unsafe fn bringup_all_aps(info_ptr: *const PerApRawInfo, pt_ptr: Paddr, _num_cpus: u32) {
     // SAFETY: The code and data to boot AP is valid to write because
     // there are no readers and we are the only writer at this point.
     unsafe {
@@ -115,7 +115,7 @@ pub(crate) unsafe fn bringup_all_aps(info_ptr: *const PerApRawInfo, pt_ptr: Padd
 
     // SAFETY: We've properly prepared all the resources to boot APs.
     if_tdx_enabled!({
-        unsafe { wake_up_aps_via_mailbox(num_cpus) };
+        unsafe { wake_up_aps_via_mailbox(_num_cpus) };
     } else {
         unsafe { send_boot_ipis() };
     });

@@ -1,4 +1,5 @@
 use anyhow::Context;
+use std::path::Path;
 use std::process::Command;
 
 #[derive(Debug, clap::Args)]
@@ -24,7 +25,7 @@ pub(crate) struct Args {
     history: bool,
 }
 
-fn adapter() -> anyhow::Result<(tempfile::TempDir, Command)> {
+fn adapter(runtime: &Path) -> anyhow::Result<(tempfile::TempDir, Command)> {
     let dir = tempfile::Builder::new().prefix("pvisor-codex-").tempdir()?;
     // Ship the matching adapter with the CLI, independent of cwd and npm.
     macro_rules! unpack {
@@ -50,41 +51,25 @@ fn adapter() -> anyhow::Result<(tempfile::TempDir, Command)> {
         "fanout.mjs"
     );
     let mut node = Command::new("node");
-    node.arg(dir.path().join("codex.mjs")).env(
-        "PVISOR_PLUGIN_BINARY",
-        std::env::current_exe()?.canonicalize()?,
-    );
+    node.arg(dir.path().join("codex.mjs"))
+        .env("PVISOR_PLUGIN_BINARY", runtime);
     Ok((dir, node))
 }
 
-#[derive(serde::Deserialize)]
-pub(crate) struct DemoImage {
-    pub(crate) image: String,
-    pub(crate) store: Option<std::path::PathBuf>,
-}
-
-pub(crate) fn project_image() -> anyhow::Result<Option<DemoImage>> {
-    let (_dir, mut node) = adapter()?;
-    let result = match node
-        .arg("--onboard")
-        .stderr(std::process::Stdio::inherit())
-        .output()
-    {
+pub(crate) fn project_image(runtime: &Path) -> anyhow::Result<i32> {
+    let (_dir, mut node) = adapter(runtime)?;
+    match node.arg("--onboard").status() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("Node.js not found. Using the standalone Alpine demo.");
-            return Ok(None);
+            println!("null");
+            Ok(0)
         }
-        result => result?,
-    };
-    anyhow::ensure!(
-        result.status.success(),
-        "Project setup failed. Try pvisor onboard --demo for the standalone demo."
-    );
-    Ok(serde_json::from_slice(&result.stdout)?)
+        result => Ok(result?.code().unwrap_or(1)),
+    }
 }
 
-pub(crate) fn run(args: Args) -> anyhow::Result<i32> {
-    let (_dir, mut node) = adapter()?;
+pub(crate) fn run(runtime: &Path, args: Args) -> anyhow::Result<i32> {
+    let (_dir, mut node) = adapter(runtime)?;
     if let Some(image) = args.image {
         node.arg("--image").arg(image);
     }

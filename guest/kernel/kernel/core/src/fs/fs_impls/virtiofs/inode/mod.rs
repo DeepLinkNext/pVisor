@@ -505,8 +505,8 @@ impl Inode for VirtioFsInode {
             return stage.lock().metadata(self.ino());
         }
         if let Some(fh) = open
-            .and_then(|open| (open as &dyn Any).downcast_ref::<super::file::VirtioFsFile>())
-            .and_then(super::file::VirtioFsFile::lower_handle)
+            .and_then(|open| (open as &dyn Any).downcast_ref::<VirtioFsFile>())
+            .and_then(VirtioFsFile::lower_handle)
         {
             self.handle_metadata(fh)
         } else {
