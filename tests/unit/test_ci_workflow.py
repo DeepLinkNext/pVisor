@@ -124,16 +124,26 @@ class CiWorkflowTests(unittest.TestCase):
             self.assertEqual(set(gate["needs"]), set(jobs) - {name})
             self.assertEqual(len(gate["needs"]), len(set(gate["needs"])))
 
-    def test_expensive_branches_wait_for_preflight_not_each_other(self):
+    def test_expensive_branches_wait_only_for_fast_checks(self):
         workflows = ROOT / ".github/workflows"
         pipeline = yaml.safe_load((workflows / "pvisor-benchmark.yml").read_text())
         jobs = pipeline["jobs"]
         self.assertEqual(set(jobs["build"]["strategy"]["matrix"]["cohort"]), {"main", "candidate"})
         self.assertEqual(dependencies(jobs["repository-checks"]), set())
-        self.assertEqual(dependencies(jobs["preflight"]), {"repository-checks"})
+        self.assertEqual(dependencies(jobs["fast"]), {"repository-checks"})
+        self.assertEqual(jobs["fast"]["uses"], "./.github/workflows/ci-fast.yml")
+        self.assertEqual(
+            jobs["fast"]["with"]["plan"], "${{ needs.repository-checks.outputs.plan }}"
+        )
+        fast = yaml.safe_load((workflows / "ci-fast.yml").read_text())["jobs"]["fast"]
+        self.assertIn("mise run ci-fast", [step.get("run") for step in fast["steps"]])
+        self.assertEqual(dependencies(jobs["preflight"]), {"fast"})
+        self.assertEqual(jobs["preflight"]["uses"], "./.github/workflows/ci-preflight.yml")
+        for job in ("preflight", "product-tests"):
+            self.assertEqual(jobs[job]["with"]["plan"], "${{ needs.fast.outputs.plan }}")
         for job in ("build", "macos", "product-tests"):
-            self.assertEqual(dependencies(jobs[job]), {"preflight"})
-            self.assertIn("fromJSON(needs.preflight.outputs.plan)", jobs[job]["if"])
+            self.assertEqual(dependencies(jobs[job]), {"fast"})
+            self.assertIn("fromJSON(needs.fast.outputs.plan)", jobs[job]["if"])
             self.assertNotIn("!cancelled()", jobs[job]["if"])
         self.assertEqual(dependencies(jobs["vm-guest"]), {"build"})
         self.assertEqual(
@@ -152,26 +162,32 @@ class CiWorkflowTests(unittest.TestCase):
             self.assertEqual(set(pipeline[True][event]), {"branches"})
         standalone = yaml.safe_load((workflows / "ci.yml").read_text())
         self.assertEqual(set(standalone[True]), {"workflow_call", "workflow_dispatch"})
-        self.assertNotIn("with", standalone["jobs"]["preflight"])
-        self.assertEqual(dependencies(standalone["jobs"]["product"]), {"preflight"})
-        self.assertEqual(dependencies(standalone["jobs"]["macos"]), {"preflight"})
+        self.assertEqual(standalone["jobs"]["fast"], {"uses": jobs["fast"]["uses"]})
+        self.assertEqual(standalone["jobs"]["preflight"], jobs["preflight"])
+        self.assertEqual(dependencies(standalone["jobs"]["product"]), {"fast"})
+        self.assertEqual(standalone["jobs"]["product"]["with"], jobs["product-tests"]["with"])
+        self.assertEqual(dependencies(standalone["jobs"]["macos"]), {"fast"})
         self.assertEqual(standalone["jobs"]["macos"]["uses"], jobs["macos"]["uses"])
         self.assertNotIn("macos-latest", str(standalone["jobs"]))
 
     def test_planner_owns_all_job_conditions_and_runtime_dependencies(self):
         workflows = ROOT / ".github/workflows"
-        fast = yaml.safe_load((workflows / "ci-preflight.yml").read_text())["jobs"]
+        preflight = yaml.safe_load((workflows / "ci-preflight.yml").read_text())["jobs"]
         product = yaml.safe_load((workflows / "ci-product.yml").read_text())["jobs"]
-        self.assertEqual(set(fast) - {"fast", "gate"}, ci_scope.PREFLIGHT)
+        self.assertEqual(set(preflight) - {"gate"}, ci_scope.PREFLIGHT)
         self.assertEqual(set(product) - {"ci"}, ci_scope.PRODUCT)
         for job in ci_scope.PREFLIGHT:
-            self.assertEqual(dependencies(fast[job]), {"fast"})
-            self.assertIn(f".preflight, '{job}'", fast[job]["if"])
+            self.assertEqual(dependencies(preflight[job]), set())
+            self.assertEqual(
+                preflight[job]["if"], f"contains(fromJSON(inputs.plan).preflight, '{job}')"
+            )
         for job in ci_scope.PRODUCT:
             self.assertEqual(
                 product[job]["if"], f"contains(fromJSON(inputs.plan).product, '{job}')"
             )
             expected = set()
+            if job == "feature-cases":
+                expected.add("spec-fixtures")
             if job in ci_scope.RUNTIME_USERS:
                 expected.add("linux-product")
             if job in ci_scope.GUEST_USERS:
@@ -181,6 +197,17 @@ class CiWorkflowTests(unittest.TestCase):
             self.assertEqual(dependencies(product[job]), expected)
         self.assertEqual(
             product["feature-cases"]["strategy"]["matrix"], "${{ fromJSON(inputs.plan).features }}"
+        )
+        fixtures = product["spec-fixtures"]["steps"]
+        self.assertIn("mise run test-spec-fixtures", [step.get("run") for step in fixtures])
+        self.assertEqual(fixtures[-1]["with"]["name"], "scrut-linux")
+        self.assertEqual(
+            {
+                step["with"]["name"]
+                for step in product["feature-cases"]["steps"]
+                if step.get("uses", "").startswith("actions/download-artifact@")
+            },
+            {"scrut-linux", "podman-runtime"},
         )
         self.assertNotIn("mise run smoke", str(product))
         self.assertEqual(str(product).count("mise run ci-runtime"), 1)
@@ -253,19 +280,20 @@ class CiWorkflowTests(unittest.TestCase):
         workflows = ROOT / ".github/workflows"
         shared = yaml.safe_load((workflows / "distribution.yml").read_text())["jobs"]
         standalone = yaml.safe_load((workflows / "ci.yml").read_text())["jobs"]
+        self.assertEqual(shared["fast"], standalone["fast"])
         self.assertEqual(shared["preflight"], standalone["preflight"])
         self.assertEqual(shared["macos"], standalone["macos"])
         self.assertEqual(shared["quality"]["uses"], standalone["product"]["uses"])
         self.assertEqual(shared["quality"]["with"], standalone["product"]["with"])
-        self.assertEqual(dependencies(shared["quality"]), {"preflight"})
+        self.assertEqual(dependencies(shared["quality"]), {"fast"})
         self.assertEqual(shared["wheels"]["uses"], "./.github/workflows/wheel.yml")
-        self.assertEqual(dependencies(shared["wheels"]), {"preflight"})
+        self.assertEqual(dependencies(shared["wheels"]), {"fast"})
         self.assertEqual(dependencies(shared["acceptance"]), {"wheels"})
         self.assertEqual(dependencies(shared["prepare-native"]), {"wheels"})
         self.assertEqual(dependencies(shared["installer"]), {"prepare-native"})
         self.assertEqual(
             dependencies(shared["verify"]),
-            {"preflight", "quality", "macos", "acceptance", "installer"},
+            {"fast", "preflight", "quality", "macos", "acceptance", "installer"},
         )
         self.assertEqual(shared["verify"]["name"], "Verify release artifact set")
         self.assertEqual(

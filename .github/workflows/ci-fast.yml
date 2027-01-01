@@ -1,0 +1,46 @@
+name: CI fast checks
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        type: string
+        default: ""
+    outputs:
+      plan:
+        value: ${{ jobs.fast.outputs.plan }}
+
+permissions:
+  contents: read
+
+jobs:
+  fast:
+    name: Validate plan and sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      plan: ${{ steps.scope.outputs.plan }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-build-env
+        with:
+          tools: python jq ruff actionlint ${{ (!inputs.plan || contains(fromJSON(inputs.plan).preflight, 'checks')) && 'rust' || '' }}
+          setup: none
+      - id: scope
+        env:
+          PLAN: ${{ inputs.plan }}
+        run: |
+          if [[ -z "$PLAN" ]]; then PLAN=$(mise run ci-plan); fi
+          jq -e '
+            (.preflight | type == "array") and
+            (.product | type == "array") and
+            (if .product | index("feature-cases") then
+              (.product | index("linux-product") != null) and
+              (.product | index("spec-fixtures") != null) and
+              (.features.include | map(.feature) | length > 0 and length == (unique | length))
+            else true end)
+          ' <<< "$PLAN"
+          echo "plan=$PLAN" >> "$GITHUB_OUTPUT"
+      - run: mise run ci-fast
+        env:
+          CI_CHECK_RUST: ${{ contains(fromJSON(steps.scope.outputs.plan).preflight, 'checks') }}

@@ -14,23 +14,29 @@ permissions:
   contents: read
 
 jobs:
+  fast:
+    uses: ./.github/workflows/ci-fast.yml
+
   preflight:
+    needs: fast
     uses: ./.github/workflows/ci-preflight.yml
+    with:
+      plan: ${{ needs.fast.outputs.plan }}
 
   product:
-    needs: preflight
+    needs: fast
     uses: ./.github/workflows/ci-product.yml
     with:
-      plan: ${{ needs.preflight.outputs.plan }}
+      plan: ${{ needs.fast.outputs.plan }}
 
   macos:
-    needs: preflight
+    needs: fast
     uses: ./.github/workflows/macos.yml
 
   ci:
     name: CI
     if: always()
-    needs: [preflight, product, macos]
+    needs: [fast, preflight, product, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

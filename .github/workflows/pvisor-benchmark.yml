@@ -48,11 +48,17 @@ jobs:
           RUSTUP_TOOLCHAIN: stable
         run: python3 -I scripts/ci/ci_scope.py --github
 
-  preflight:
+  fast:
     needs: repository-checks
-    uses: ./.github/workflows/ci-preflight.yml
+    uses: ./.github/workflows/ci-fast.yml
     with:
       plan: ${{ needs.repository-checks.outputs.plan }}
+
+  preflight:
+    needs: fast
+    uses: ./.github/workflows/ci-preflight.yml
+    with:
+      plan: ${{ needs.fast.outputs.plan }}
 
   docs:
     needs: repository-checks
@@ -69,8 +75,8 @@ jobs:
 
   build:
     name: Build benchmark / ${{ matrix.cohort }}
-    needs: preflight
-    if: fromJSON(needs.preflight.outputs.plan).benchmark
+    needs: fast
+    if: fromJSON(needs.fast.outputs.plan).benchmark
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -87,12 +93,12 @@ jobs:
     steps:
       - name: Restore exact main build
         id: restore
-        if: matrix.cohort == 'main' && fromJSON(needs.preflight.outputs.plan).baseline
+        if: matrix.cohort == 'main' && fromJSON(needs.fast.outputs.plan).baseline
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ fromJSON(needs.preflight.outputs.plan).baseline }}
+          run-id: ${{ fromJSON(needs.fast.outputs.plan).baseline }}
           name: benchmark-build-candidate
           path: ${{ runner.temp }}/baseline
       - name: Check baseline identity and payloads
@@ -543,24 +549,24 @@ jobs:
 
   macos:
     name: macOS
-    needs: preflight
-    if: fromJSON(needs.preflight.outputs.plan).core || fromJSON(needs.preflight.outputs.plan).runtime
+    needs: fast
+    if: fromJSON(needs.fast.outputs.plan).core || fromJSON(needs.fast.outputs.plan).runtime
     uses: ./.github/workflows/macos.yml
     with:
-      run_core: ${{ fromJSON(needs.preflight.outputs.plan).core }}
-      run_runtime: ${{ fromJSON(needs.preflight.outputs.plan).runtime }}
+      run_core: ${{ fromJSON(needs.fast.outputs.plan).core }}
+      run_runtime: ${{ fromJSON(needs.fast.outputs.plan).runtime }}
 
   product-tests:
     name: Product tests
-    needs: preflight
-    if: fromJSON(needs.preflight.outputs.plan).product[0] != null
+    needs: fast
+    if: fromJSON(needs.fast.outputs.plan).product[0] != null
     uses: ./.github/workflows/ci-product.yml
     with:
-      plan: ${{ needs.preflight.outputs.plan }}
+      plan: ${{ needs.fast.outputs.plan }}
 
   ci:
     name: CI
-    needs: [repository-checks, preflight, docs, build, vm-guest, compare, product-tests, macos]
+    needs: [repository-checks, fast, preflight, docs, build, vm-guest, compare, product-tests, macos]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -574,8 +580,9 @@ jobs:
             (.["repository-checks"].outputs.plan | fromjson) as $plan |
             ([$plan.benchmark, $plan.core, $plan.runtime, $plan.docs] | all(type == "boolean")) and
             ($plan.product | type == "array") and
-            .["repository-checks"].result == "success" and .preflight.result == "success" and
-            (.preflight.outputs.plan | fromjson) == $plan and
+            .["repository-checks"].result == "success" and
+            .fast.result == "success" and (.fast.outputs.plan | fromjson) == $plan and
+            .preflight.result == "success" and
             .docs.result == expected($plan.docs and env.GITHUB_EVENT_NAME == "pull_request") and
             .["product-tests"].result == expected($plan.product | length > 0) and
             .build.result == expected($plan.benchmark) and

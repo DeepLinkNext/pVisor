@@ -81,10 +81,30 @@ jobs:
     with:
       shared_kernel: true
 
+  spec-fixtures:
+    if: contains(fromJSON(inputs.plan).product, 'spec-fixtures')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-build-env
+        with:
+          tools: python rust jq github:nextest-rs/nextest
+          setup: none
+      - uses: Swatinem/rust-cache@v2
+      - run: mise run test-spec-fixtures
+      - uses: actions/upload-artifact@v4
+        if: contains(fromJSON(inputs.plan).product, 'feature-cases')
+        with:
+          name: scrut-linux
+          path: target/scrut/bin/scrut
+          if-no-files-found: error
+          retention-days: 7
+
   feature-cases:
     name: Feature ${{ matrix.feature }} / Scrut / Linux / ${{ github.event.inputs.case_gate || 'normal' }}
     if: contains(fromJSON(inputs.plan).product, 'feature-cases')
-    needs: linux-product
+    needs: [linux-product, spec-fixtures]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -842,7 +862,7 @@ jobs:
   ci:
     name: Product gate
     if: always()
-    needs: [linux-kernel, linux-firmware, firmware, linux-compat, native-components, rust-test, linux-product, cli-test, podman-contracts, gateway-features, pvisor-isolation-regression, windows, feature-cases, feature-native, root-stage, wal-cold-scan]
+    needs: [linux-kernel, linux-firmware, firmware, linux-compat, native-components, rust-test, linux-product, cli-test, podman-contracts, gateway-features, pvisor-isolation-regression, windows, spec-fixtures, feature-cases, feature-native, root-stage, wal-cold-scan]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

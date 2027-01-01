@@ -150,8 +150,9 @@ For a specific Rust integration test/filter, pass nextest arguments after `--`, 
 | Publish Release | Stable `v*` tags validate and publish releases. Manual runs build candidates or resume a channel from a verified tag run. |
 
 Preview committed changes with `mise run ci-plan -- --base "$(git merge-base origin/main HEAD)"`.
-Run `mise run ci-fast` before pushing. After preflight, product, macOS and performance jobs
-run independently. The Linux isolation job requires user namespaces and FUSE and uses one
+Run `mise run ci-fast` before pushing. Once fast checks pass, CI runs the selected
+Rust, Python and Node checks in parallel with product tests, macOS and performance checks.
+The Linux isolation job requires user namespaces and FUSE and uses one
 release build for the filesystem, network and Gateway examples.
 
 Require the final `CI` check. It accepts skips only when the plan excludes a check or

@@ -157,8 +157,9 @@ Passing implementation tests does not approve a semantic claim.
 
 [PR CI](../.github/workflows/pvisor-benchmark.yml) owns the required aggregate.
 [Manual correctness](../.github/workflows/ci.yml) uses the same
-[preflight](../.github/workflows/ci-preflight.yml) and
-[product checks](../.github/workflows/ci-product.yml) with a full plan.
+[fast checks](../.github/workflows/ci-fast.yml) with a full plan. After they
+pass, [preflight](../.github/workflows/ci-preflight.yml),
+[product checks](../.github/workflows/ci-product.yml) and macOS run in parallel.
 [Windows](../.github/workflows/windows-vm.yml) owns native WHP checks;
 PR CI checks the bilingual site, and [Documentation](../.github/workflows/docs.yml)
 builds and deploys it on qualifying pushes to `main`.
@@ -188,8 +189,9 @@ shard placed first in the matrix. Native Cargo concurrency is capped at two;
 Each upstream, local Bats and Go shard has an independent 30-minute budget.
 The `linux-product` job publishes the frozen static artifact independently of
 the Linux CLI tests. The plugin scenarios, Scrut jobs, VM,
-Gateway, native features and Bats/Go shards reuse it. Fixture preflight
-publishes its tested Scrut executable for the selected Linux feature jobs.
+Gateway, native features and Bats/Go shards reuse it. The `spec-fixtures` job
+runs alongside the Linux builds. Each Scrut feature job waits for both the
+tested `scrut-linux` executable and the frozen `podman-runtime` artifact.
 Kernel and firmware producers publish only the selected payloads and receipts.
 Compatibility consumes both directly; root stage and WAL scan use the kernel
 without waiting for the CLI. Product builds revalidate the staged cache inputs.
@@ -262,8 +264,8 @@ For a combined Linux/KVM and macOS/HVF qualification, pass `--require-vm` to
 both exact wheels must then have `vm-recovery` receipts. Hosted macOS smoke alone
 cannot satisfy that stronger gate.
 
-Wheel builds proceed alongside product checks after preflight; final distribution verification
-still requires both CI and installed-wheel acceptance to succeed.
+Wheel builds start alongside preflight, product checks and macOS after fast checks.
+Final distribution verification requires all branches and installed-wheel acceptance to succeed.
 Manual `Publish Release` builds may validate a candidate branch without publishing.
 Stable tag pushes still require main ancestry; channel recovery still requires main
 and a previously accepted, unchanged stable tag run.
