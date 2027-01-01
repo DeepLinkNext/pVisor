@@ -111,6 +111,7 @@ fn private_adapters_do_not_define_public_inherent_methods() {
         include_str!("../src/windows/builder.rs"),
         include_str!("../src/transport.rs"),
         include_str!("../src/ram_delta.rs"),
+        include_str!("../src/control_handles.rs"),
         include_str!("../src/handle.rs"),
         include_str!("../src/memory.rs"),
         include_str!("../src/shared_kernel.rs"),

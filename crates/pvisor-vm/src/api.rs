@@ -55,6 +55,7 @@ use std::{
     time::Duration,
 };
 
+pub use crate::control_handles::{FrozenMachine, VmmHandle};
 pub use pvisor_core::guest_kernel::{GuestKernel, VmShape};
 
 /// Explicit VM inputs. Defaults to Linux with two vCPUs and 512 MiB.
@@ -982,14 +983,6 @@ pub struct Capabilities {
 pub struct VmBuilder {
     pub(crate) inner: crate::builder::Builder,
 }
-/// Weak live control reference; transitions are serialized internally.
-#[derive(Clone)]
-pub struct VmmHandle {
-    pub(crate) idle: Arc<crate::guest_idle::IdleGate>,
-    pub(crate) vmm: std::sync::Weak<std::sync::Mutex<crate::vmm::Vmm>>,
-    pub(crate) transition: Arc<std::sync::Mutex<()>>,
-    pub(crate) cold_pager_started: Arc<std::sync::atomic::AtomicBool>,
-}
 /// EXP-001 M0: diagnostic execution phase, not a Linux runqueue assertion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VcpuObservedState {
@@ -1100,11 +1093,6 @@ pub trait VcpuObservationControl {
     /// Clone the consistent latest snapshot under the collector lock. Does not
     /// kick CPUs, start workers or grant an idle lease; stopped owners return an error.
     fn vcpu_observation(&self) -> Result<VcpuObservationSnapshot, String>;
-}
-
-/// Access available only within a quiescence callback; cannot escape its lifetime.
-pub struct FrozenMachine<'a> {
-    pub(crate) inner: &'a mut crate::vmm::Vmm,
 }
 
 #[derive(Clone, Copy, Debug)]

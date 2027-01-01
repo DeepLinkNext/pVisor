@@ -28,7 +28,7 @@ impl Drop for Mapping {
     }
 }
 #[cfg(windows)]
-struct Mapping(vm_memory::MmapRegion<()>);
+type Mapping = vm_memory::MmapRegion<()>;
 impl KernelOwner {
     pub(crate) fn embedded(
         &mut self,
@@ -55,7 +55,7 @@ impl KernelOwner {
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), address, bytes.len());
             }
-            self.mapping = Some(Mapping(mapping));
+            self.mapping = Some(mapping);
             address
         };
         #[cfg(unix)]

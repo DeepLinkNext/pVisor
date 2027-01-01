@@ -10,10 +10,7 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, AtomicI32},
-        Arc, Mutex,
-    },
+    sync::{atomic::AtomicI32, Arc, Mutex},
 };
 
 pub(crate) struct Builder {
@@ -157,7 +154,12 @@ impl Builder {
         self.firmware = Some(crate::firmware_store::canonical_file(&path)?);
         Ok(())
     }
-    pub(crate) fn network(&mut self, stream: NetworkStream, mac: [u8; 6], options: NetworkOptions) -> io::Result<()> {
+    pub(crate) fn network(
+        &mut self,
+        stream: crate::transport::Stream,
+        mac: [u8; 6],
+        options: NetworkOptions,
+    ) -> io::Result<()> {
         #[cfg(feature = "net")]
         {
             use std::os::windows::io::AsRawHandle;
@@ -168,12 +170,12 @@ impl Builder {
             if mac == [0; 6] || mac[0] & 1 != 0 || !self.resources.net.list.is_empty() {
                 return Err(invalid("network requires one unicast MAC and one attachment"));
             }
-            if unsafe { GetFileType(stream.inner.as_raw_handle().cast()) } != FILE_TYPE_PIPE {
+            if unsafe { GetFileType(stream.as_raw_handle().cast()) } != FILE_TYPE_PIPE {
                 return Err(invalid("Windows network stream must be an owned overlapped byte pipe"));
             }
             self.resources.add_network_interface(crate::vmm::vmm_config::net::NetworkInterfaceConfig {
                 iface_id: "net0".into(),
-                backend: crate::devices::virtio::net::device::VirtioNetBackend::Stream(stream.inner),
+                backend: crate::devices::virtio::net::device::VirtioNetBackend::Stream(stream),
                 mac, features: 0,
             }).map_err(|e| io::Error::other(e.to_string()))
         }
@@ -351,10 +353,8 @@ impl Builder {
         // Devices own their configuration now; release duplicate synthetic bytes.
         self.resources.fs.clear();
         on_ready(VmmHandle {
-            idle: Arc::new(crate::guest_idle::IdleGate),
             vmm: Arc::downgrade(&vm),
             transition: Arc::new(Mutex::new(())),
-            cold_pager_started: Arc::new(AtomicBool::new(false)),
         })?;
         vm.lock()
             .map_err(|_| io::Error::other("poisoned VMM"))?

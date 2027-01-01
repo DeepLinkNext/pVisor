@@ -19,7 +19,7 @@ pub(crate) struct Span {
 
 impl Span {
     pub(crate) fn new(stage: &'static str, role: &'static str) -> Self {
-        Self::configured(stage, role, *ENABLED)
+        Self::configured(stage, role, enabled())
     }
 
     fn configured(stage: &'static str, role: &'static str, enabled: bool) -> Self {
@@ -95,6 +95,17 @@ mod tests {
         assert!(span.started.is_none());
         span.complete(Some(12));
         assert!(span.record().is_none());
+    }
+
+    #[test]
+    fn next_span_keeps_the_role_and_resets_the_outcome() {
+        let first = Span::configured("setup", "runner", false);
+        let mut next = first.next("boot");
+        assert_eq!(next.role, "runner");
+        assert_eq!(next.stage, "boot");
+        assert_eq!(next.outcome, "unknown");
+        assert_eq!(next.started.is_some(), enabled());
+        next.started = None;
     }
 
     #[test]
