@@ -218,6 +218,28 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(dependencies(windows["whp"]), {"native", "firmware"})
         self.assertNotIn("if", windows["whp"])
 
+    def test_macos_only_prepares_firmware_for_product_builds(self):
+        root = ROOT / ".github"
+        setup = yaml.safe_load((root / "actions/setup-build-env/action.yml").read_text())
+        defaults = setup["inputs"]
+        for workflow, job, firmware in (
+            ("macos", "core", "false"),
+            ("macos", "runtime", "true"),
+            ("wheel", "build", "true"),
+        ):
+            with self.subTest(workflow=workflow, job=job):
+                jobs = yaml.safe_load((root / f"workflows/{workflow}.yml").read_text())["jobs"]
+                step = next(
+                    step
+                    for step in jobs[job]["steps"]
+                    if step.get("uses") == "./.github/actions/setup-build-env"
+                )
+                inputs = step.get("with", {})
+                self.assertEqual(
+                    inputs.get("native-firmware", defaults["native-firmware"]["default"]), firmware
+                )
+                self.assertEqual(inputs.get("setup", defaults["setup"]["default"]), "full")
+
     def test_macos_shares_one_product_build_across_runtime_suites(self):
         jobs = yaml.safe_load((ROOT / ".github/workflows/macos.yml").read_text())["jobs"]
         self.assertEqual(set(jobs), {"core", "runtime"})
