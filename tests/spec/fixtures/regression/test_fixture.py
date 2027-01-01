@@ -399,7 +399,7 @@ if os.fork() == 0:
 os._exit(0)
 PY
 for ((i=0; i<100; i++)); do
-    test ! -f "$CASE_ROOT/detached-pid" || break
+    test -s "$CASE_ROOT/detached-pid" && break
     sleep 0.01
 done
 test -s "$CASE_ROOT/detached-pid"
