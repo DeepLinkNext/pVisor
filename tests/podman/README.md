@@ -8,8 +8,9 @@ is needed for this gate.
 
 ## Run
 
-Prepare Linux/KVM or Apple Silicon/HVF, matching firmware, Bash 4.3+, Bats
-1.8+ and GNU coreutils (`timeout` on `PATH`). From the repository root:
+Run the full profile as a non-root Linux user with KVM, a private
+`/run/user/$(id -u)` for the networking case, matching firmware, Bash 4.3+,
+Bats 1.8+ and GNU coreutils. From the repository root:
 
 ```sh
 mise run build
@@ -23,8 +24,8 @@ fixture (default `docker.io/library/alpine:3.20`); prefer a native manifest
 digest. Use a temporary directory without spaces: Podman's helpers expand
 temporary paths without quoting.
 
-On macOS, sign a private binary copy and provide its adjacent firmware
-before running the task:
+On Apple Silicon/HVF, use the [local regressions](../spec/docker-cli/regression/README.md)
+with GNU `timeout` on `PATH`. Sign a private binary copy with adjacent firmware:
 
 ```sh
 runtime_dir=$(mktemp -d)
@@ -57,8 +58,10 @@ Review its setup and cleanup as well as the test body. Keep the
 
 ## Coverage and limits
 
-This profile checks `run --rm` exit codes, stdin, user HOME, quoted labels,
-build contexts, external definitions, `COPY` hard links, ownership and image
-removal. It does not certify all of Podman. The vendored Go suite depends on
+This profile checks `run` errors, stdin and user defaults, `ps` and `inspect`
+templates, stop/restart and removal, live `cp`, `exec` stdin and TTY, rootless
+bridge startup, tags, concurrent image removal, build contexts, ignore rules,
+parallel builds, `COPY` hard links and ownership. It does not certify all of
+Podman. The vendored Go suite depends on
 Podman internals and is not run. [Local Docker CLI regressions](../spec/docker-cli/regression/README.md)
 and [fault campaigns](../hardware/container/README.md) are separate evidence.

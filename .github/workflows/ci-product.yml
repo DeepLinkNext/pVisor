@@ -687,6 +687,14 @@ jobs:
       - name: Install Bats
         if: matrix.suite == 'podman' || matrix.suite == 'bats'
         run: bash scripts/ci/ubuntu-apt-get.sh update -qq && bash scripts/ci/ubuntu-apt-get.sh install -y -qq --no-install-recommends bats
+      - name: Require a rootless user runtime directory for upstream networking
+        if: matrix.suite == 'podman'
+        run: |
+          test "$(id -u)" != 0
+          if ! test -d "/run/user/$(id -u)"; then
+            sudo systemctl start "user-runtime-dir@$(id -u).service"
+          fi
+          test -O "/run/user/$(id -u)"
       - name: Run contract shard
         env:
           SUITE: ${{ matrix.suite }}
