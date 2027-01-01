@@ -58,7 +58,8 @@ pub(super) fn open_kvm() -> anyhow::Result<std::fs::File> {
 fn check_api_version(device: &std::fs::File) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::os::fd::AsRawFd;
-    // KVM_GET_API_VERSION requires a zero argument even though it returns no buffer.
+    // SAFETY: The borrowed File keeps the fd open. KVM_GET_API_VERSION takes
+    // a zero argument and does not access any userspace buffer.
     let version = unsafe { libc::ioctl(device.as_raw_fd(), 0xAE00, 0 as libc::c_ulong) };
     if version < 0 {
         return Err(std::io::Error::last_os_error()).context("query KVM API version on /dev/kvm");
