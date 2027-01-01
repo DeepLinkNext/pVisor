@@ -93,6 +93,36 @@ Preserve existing assertions, exception reasons and approval records. Passing
 tests are execution evidence, not human approval. Missing prerequisites in an
 explicit acceptance gate must fail rather than produce a misleading success.
 
+## Review a committed specification diff
+
+From the repository root, compare a branch with its fork point or inspect two
+specific commits (the default head is `HEAD`):
+
+```sh
+python3 -I scripts/ci/scrut_spec_diff.py --base "$(git merge-base origin/main HEAD)"
+python3 -I scripts/ci/scrut_spec_diff.py --base HEAD^ --head HEAD
+```
+
+The Repository cleanliness job adds the same report to the GitHub step summary,
+before case selection. PRs compare the merge base with the actual PR head, not
+GitHub's synthetic merge. Pushes compare `before` with `after`; manual runs
+compare the first parent with the selected commit. A new branch or root commit
+uses the empty tree. Missing revisions fail the report. If the summary is
+truncated, its command reproduces the full diff locally.
+
+Review the patches for **all** changed `tests/spec/<feature>/S-*.md` documents,
+including new IDs outside the migration guard. The filename is the case ID.
+Moves keep that ID; a different ID paired by Git similarity is only a possible
+rename. Unpaired removals and additions stay visible separately.
+
+Labels flag changed lines, not parsed Scrut semantics. Check `$` and `>` lines
+for commands and assertions, `PASS` and `(PASS|XFAIL)` lines for expected
+outcomes, and `--xfail-` lines for platform or reason changes. Other text
+includes claims, violation examples, settings and unfamiliar formats. ID
+references are textual hints. The report neither runs commands from the
+documents nor judges whether a change weakens a case. It does not update
+digests or grant approval.
+
 ## Scenario resource ownership
 
 `fixture.py` assigns a fresh workspace, HOME, XDG directories, Session directory,
