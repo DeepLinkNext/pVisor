@@ -18,6 +18,63 @@ fn call(directory: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn compose_non_unicode_environment_is_lazy_and_never_echoed() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let invalid = std::ffi::OsStr::from_bytes(b"SYNTHETIC_ONLY_\xff");
+    let invoke = |service: &str, mode: &[&str]| {
+        fs::write(
+            root.join("compose.yaml"),
+            format!("services:\n  app:\n    image: alpine\n    {service}\n"),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("PVISOR_DOCKER_HOME", root.join("store"))
+            .env(invalid, "unused")
+            .env("BAD_INPUT", invalid)
+            .args(["compose", "-p", "demo", "config"])
+            .args(mode)
+            .output()
+            .unwrap();
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("SYNTHETIC_ONLY"));
+        }
+        output
+    };
+    fs::write(root.join(".env"), "BAD_INPUT=lower-priority\n").unwrap();
+    fs::write(root.join("app.env"), "RESULT=$BAD_INPUT\n").unwrap();
+    for mode in [&[][..], &["-q"][..], &["--services"][..]] {
+        for service in [
+            "",
+            "environment: {BAD_INPUT: explicit}",
+            "command: ['$$BAD_INPUT']",
+        ] {
+            assert!(invoke(service, mode).status.success());
+        }
+        for service in [
+            "command: ['${BAD_INPUT:-default}']",
+            "environment: [BAD_INPUT]",
+            "env_file: app.env",
+            "build: {context: ., args: [BAD_INPUT]}",
+        ] {
+            let output = invoke(service, mode);
+            assert_eq!(output.status.code(), Some(1), "{service}");
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("BAD_INPUT must be Unicode"));
+        }
+    }
+    fs::write(root.join(".env"), "RESULT=$BAD_INPUT\n").unwrap();
+    assert_eq!(invoke("", &["-q"]).status.code(), Some(1));
+    assert!(!root.join("store").exists());
+}
+
 #[test]
 fn compose_help_and_config_do_not_create_a_store_or_session() {
     let directory = tempfile::tempdir().unwrap();
@@ -51,6 +108,95 @@ fn compose_help_and_config_do_not_create_a_store_or_session() {
 }
 
 #[test]
+fn compose_bind_preflight_checks_sources_without_printing_environment_or_opening_storage() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::write(
+        root.join("compose.yaml"),
+        "name: course
+services:
+  lab:
+    image: alpine
+    environment: {TOKEN: synthetic-marker}
+    volumes: ['./input:/in:ro', './output:/out', 'logs:/logs']
+volumes:
+  logs: {external: true}
+",
+    )
+    .unwrap();
+    fs::write(root.join("input"), "sample").unwrap();
+    let check = ["compose", "config", "--check-binds"];
+    assert!(call(root, &["compose", "config", "-q"]).status.success());
+    let missing = call(root, &check);
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    let error = String::from_utf8(missing.stderr).unwrap();
+    assert!(
+        error.contains("service lab") && error.contains("output"),
+        "{error}"
+    );
+    assert!(!error.contains("synthetic-marker"));
+
+    fs::create_dir(root.join("output")).unwrap();
+    let result = call(root, &check);
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "{result:?}"
+    );
+    let text = String::from_utf8(result.stdout).unwrap();
+    assert!(text.contains("Project: course (2 host binds)"), "{text}");
+    assert!(text.contains("\"/in\" (read-only)"), "{text}");
+    assert!(text.contains("\"/out\" (direct host writes)"), "{text}");
+    assert!(!text.contains("synthetic-marker"));
+    let quiet = call(root, &["compose", "config", "--check-binds", "-q"]);
+    assert!(quiet.status.success() && quiet.stdout.is_empty());
+    assert!(
+        !call(root, &["compose", "config", "--check-binds", "--services"])
+            .status
+            .success()
+    );
+    assert!(!root.join("store").exists() && !root.join("sessions").exists());
+}
+
+#[test]
+fn compose_migration_reports_incompatible_service_paths_together() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    fs::write(
+        root.join("compose.yaml"),
+        "services:
+  web:
+    image: alpine
+    ports: ['8080:80', {target: 443, published: 8443}]
+    networks: [private]
+  worker:
+    image: alpine
+    volumes: [{type: bind, source: ./synthetic-marker, target: /data}]
+networks: {private: {}}
+",
+    )
+    .unwrap();
+    for args in [
+        ["compose", "config", "--check-binds"],
+        ["compose", "config", "-q"],
+        ["compose", "up", "-d"],
+    ] {
+        let output = call(root, &args);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        for hint in [
+            "services.web.networks: use the project default network",
+            "services.web.ports[1]: use short TCP syntax",
+            "services.worker.volumes[0]: use short syntax",
+            "writable binds change host files directly",
+        ] {
+            assert!(error.contains(hint), "{args:?}: {error}");
+        }
+        assert!(!error.contains("synthetic-marker"));
+    }
+    assert!(!root.join("store").exists() && !root.join("sessions").exists());
+}
+
+#[test]
 fn compose_invalid_config_options_and_selection_fail_before_storage() {
     let directory = tempfile::tempdir().unwrap();
     fs::write(
@@ -67,6 +213,11 @@ fn compose_invalid_config_options_and_selection_fail_before_storage() {
         vec!["compose", "pull", "missing"],
         vec!["compose", "stop", "missing"],
         vec!["compose", "ps", "missing"],
+        vec!["compose", "ps", "--format", "yaml"],
+        vec!["compose", "ps", "-q", "--format", "json"],
+        vec!["compose", "port", "missing", "8080"],
+        vec!["compose", "port", "app", "80/udp"],
+        vec!["compose", "port", "app", "0"],
         vec!["compose", "exec", "-T", "missing", "true"],
         vec![
             "compose",
@@ -108,6 +259,7 @@ fn compose_discovers_parent_files_and_empty_queries_are_project_scoped() {
     assert!(!child.join("store").exists());
     for args in [
         vec!["compose", "ps", "-aq"],
+        vec!["compose", "ps", "--format", "json"],
         vec!["compose", "logs"],
         vec!["compose", "stop"],
         vec!["compose", "down"],

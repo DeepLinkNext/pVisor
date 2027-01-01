@@ -42,15 +42,39 @@ pvisor --version
 pvisor --help
 ```
 
-Pip installs the released CLI, not this checkout. If help lists `doctor`, run
-`pvisor doctor --json` and check `vm.can_create_vm` and `vm.firmware`.
-This checks prerequisites, not guest boot. Test the installed CLI with Alpine:
+Pip installs the released CLI, not this checkout. In a new terminal, run
+`source ~/.venvs/pvisor/bin/activate` again. Use `command -v pvisor` to check
+which installation you're testing.
+
+If help lists `doctor`, run `pvisor doctor`. If `pvisor doctor --help` lists
+`--check-vm`, use `pvisor doctor --check-vm` to stop a script on a failed VM
+probe or missing firmware. Otherwise check `vm.can_create_vm` and `vm.firmware`
+in `pvisor doctor --json`. [Fix missing prerequisites](docs/src/en/start/installation.md#docker-prerequisites)
+before testing guest boot with Alpine:
 
 ```bash
 pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
 You should see `hello`. On the first run, the host downloads Alpine even though `--network none` keeps the guest offline. When the command exits, `--rm` removes the container but keeps the cached image.
+
+### Coming from Docker?
+
+Keep the usual `run`, `ps -a`, `exec`, `logs`, `stop` and `rm` commands.
+pVisor uses its own containers and images, not your Docker daemon. Check
+`pvisor run --help` for supported flags **before** replacing `docker` in a script.
+
+For Compose, start with one file in a trusted project. Run `pvisor compose -f compose.yaml config -q`
+to validate the supported subset without printing the resolved environment.
+If `pvisor compose config --help` lists `--check-binds`, inspect host paths before starting services:
+
+```bash
+pvisor compose -f compose.yaml config --check-binds
+```
+
+Check that each path belongs to this project. Writable binds change host files
+immediately; use `:ro` for inputs. This check doesn't pull images, validate named
+volumes or start VMs. When ready, use `pvisor compose -f compose.yaml up -d`.
 
 ### Try the current source build
 

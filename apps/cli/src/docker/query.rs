@@ -348,13 +348,7 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
         let ports;
         let (row, started_ms, config) = match &listing {
             Listing::Image(i) => {
-                ports = i
-                    .config
-                    .ports
-                    .iter()
-                    .map(|p| format!("{}:{}->{}/tcp", p.address, p.host, p.guest))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                ports = port::display(&i.config.ports);
                 (
                     PsRow {
                         id,

@@ -6,12 +6,15 @@ use std::{
     io::{IsTerminal, Write},
 };
 
-pub(crate) const HELP: &str = "Check local prerequisites without starting a workload, pulling images or contacting external services. Exit 0 means the report was written, not that a run will succeed.";
+pub(crate) const HELP: &str = "Check local prerequisites without starting a workload, pulling images or contacting external services. Exit 0 normally means the report was written. Use --check-vm to require empty VM creation and firmware discovery. Neither verifies guest boot.";
 
 pub(crate) const MAC_WORKSPACE: &str = "On Apple Silicon, stage the current project with pvisor run --workspace-stage DIR IMAGE COMMAND. See pvisor run --help or https://deeplinknext.github.io/pVisor/start/first-run/#macos-stage";
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct Args {
+    /// Exit 1 after reporting if VM creation or firmware discovery did not pass.
+    #[arg(long)]
+    check_vm: bool,
     /// Print one JSON report instead of text.
     #[arg(long)]
     json: bool,
@@ -110,20 +113,26 @@ fn host_checks(_: bool) -> [Check; 3] {
     std::array::from_fn(|_| check("unsupported", "Linux Host staging only"))
 }
 
+fn vm_ready(vm: &vm_check::Report) -> bool {
+    vm.can_create_vm && matches!(vm.firmware, "embedded" | "bundled_unloaded")
+}
+
+const FIRMWARE_HINT: &str = "VM firmware unavailable. Check PVISOR_GUEST_KERNEL and reinstall the matching package. For a source checkout, run `mise run build` instead of `cargo build`. Retry `pvisor doctor --check-vm`.";
+
 // The VM workspace needs a trusted Session owner but not Host staging or FUSE.
 fn onboarding_blocker(owner: &Check, vm: &vm_check::Report) -> Option<String> {
     if owner.status != "available" {
         Some(format!("Session owner unavailable: {}", owner.reason))
     } else if !vm.can_create_vm {
         Some(vm.reason.clone())
-    } else if vm.firmware == "missing" {
-        Some("Missing VM firmware; check the selected guest kernel and installation.".into())
+    } else if !vm_ready(vm) {
+        Some(FIRMWARE_HINT.into())
     } else {
         None
     }
 }
 
-pub(crate) fn print(args: Args) -> anyhow::Result<()> {
+pub(crate) fn print(args: Args) -> anyhow::Result<i32> {
     let owner = owner();
     #[cfg(target_os = "linux")]
     let scratch = match pvisor::check_host_scratch() {
@@ -138,8 +147,11 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let scratch = check("unsupported", "Linux Host staging only");
-    let [fuse, filesystem, network] = host_checks(owner.status == "available");
+    let owner_available = owner.status == "available";
+    let [fuse, filesystem, network] = host_checks(owner_available);
     let vm = vm_check::report();
+    let ready = vm_ready(&vm);
+    let exit = i32::from(args.check_vm && !ready);
     let host_checks_passed = [&owner, &fuse, &filesystem, &network, &scratch]
         .iter()
         .all(|c| c.status == "available");
@@ -159,11 +171,11 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
     } else if vm.backend == "unsupported" {
         "Use Linux x86_64/KVM or Apple Silicon macOS/HVF for run IMAGE."
     } else if !vm.can_create_vm {
-        "For run IMAGE, check hypervisor access and install matching packaged firmware if missing; repeat pvisor doctor --json."
-    } else if vm.firmware == "missing" {
-        "For run IMAGE, check PVISOR_GUEST_KERNEL and install matching packaged firmware or a build with an embedded kernel; repeat pvisor doctor --json."
+        "Check hypervisor access before running an image. See https://deeplinknext.github.io/pVisor/start/installation/"
+    } else if !ready {
+        FIRMWARE_HINT
     } else {
-        "Test guest boot (the host may pull a toolchain image):\n  pvisor run --rm --network none alpine:3.20 echo hello"
+        "Test guest boot (the host may download Alpine; the guest stays offline):\n  pvisor run --rm --network none alpine:3.20 echo hello"
     };
     let (root, staged_bind) = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         (
@@ -215,26 +227,8 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
             consts::OS,
             consts::ARCH
         )?;
-        if !args.verbose && out.is_terminal() {
-            if let Some(reason) = &blocker {
-                writeln!(out, "Workspace demo blocked: {reason}")?;
-                writeln!(out, "Run IMAGE: {image}")?;
-                if host_checks_passed {
-                    writeln!(out, "{host}")?;
-                }
-            } else {
-                writeln!(
-                    out,
-                    "VM prerequisites passed. Try isolation and writeback in a temporary project (may pull a toolchain image):\n  pvisor onboard"
-                )?;
-            }
-            writeln!(
-                out,
-                "Local prerequisites only. Details: pvisor doctor --verbose"
-            )?;
-            return Ok(out.flush()?);
-        }
-        if let Ok(path) = std::env::current_exe() {
+        let brief = !args.verbose && out.is_terminal();
+        if !brief && let Ok(path) = std::env::current_exe() {
             writeln!(out, "CLI: {path:?}")?;
         }
         writeln!(
@@ -243,10 +237,26 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
             vm.backend, vm.reason, vm.firmware
         )?;
         writeln!(out, "Run IMAGE: {image}")?;
-        if let Some(reason) = &blocker {
-            writeln!(out, "Workspace demo blocked: {reason}")?;
-        } else {
-            writeln!(out, "Try isolation and writeback: pvisor onboard")?;
+        if ready || (!brief && !owner_available) {
+            if let Some(reason) = &blocker {
+                writeln!(out, "Workspace demo blocked: {reason}")?;
+            } else {
+                writeln!(
+                    out,
+                    "Try staged edits in a temporary project: pvisor onboard --demo"
+                )?;
+            }
+        }
+        if brief {
+            if host_checks_passed {
+                writeln!(out, "{host}")?;
+            }
+            writeln!(
+                out,
+                "Local prerequisites only. Details: pvisor doctor --verbose"
+            )?;
+            out.flush()?;
+            return Ok(exit);
         }
         writeln!(
             out,
@@ -266,7 +276,7 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
         writeln!(out, "@root: {root}\n\n{scope}")?;
     }
     out.flush()?;
-    Ok(())
+    Ok(exit)
 }
 
 #[cfg(unix)]
@@ -482,6 +492,19 @@ mod tests {
         if let Some(profile) = profile {
             assert_eq!(profile.store.unwrap(), std::path::Path::new("/tmp/cache"));
         }
+    }
+
+    #[rstest::rstest]
+    #[case::embedded(true, "embedded", true)]
+    #[case::packaged(true, "bundled_unloaded", true)]
+    #[case::missing(true, "missing", false)]
+    #[case::unavailable(false, "embedded", false)]
+    #[case::unsupported(false, "unsupported", false)]
+    fn vm_preflight(#[case] created: bool, #[case] firmware: &'static str, #[case] ready: bool) {
+        let mut vm = vm_check::report();
+        vm.can_create_vm = created;
+        vm.firmware = firmware;
+        assert_eq!(super::vm_ready(&vm), ready);
     }
 
     #[rstest::rstest]

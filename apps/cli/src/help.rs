@@ -290,6 +290,12 @@ fn decorate(command: Command, aliases: &Aliases) -> Command {
                  A registered container ID keeps container semantics."
             .into();
     }
+    if path == "compose" {
+        extra = "Coming from Docker Compose? Use one file and put -f and -p before the command.\n\
+                 Validate configuration and bind sources with config --check-binds. No pulls or VM startup.\n\
+                 Writable binds change host files immediately. Use :ro for read-only access."
+            .into();
+    }
     if !docker {
         let names = command.get_visible_aliases().collect::<Vec<_>>();
         if !names.is_empty() {
@@ -426,6 +432,7 @@ fn usage(command: Command, name: &str) -> Command {
         }
         "wait" | "container wait" => "CONTAINER [CONTAINER...]",
         "logs" | "container logs" => "[OPTIONS] CONTAINER",
+        "port" | "container port" => "CONTAINER [PRIVATE_PORT[/tcp]]",
         "container export" => "[OPTIONS] CONTAINER",
         "images" | "image ls" => "[OPTIONS] [REPOSITORY[:TAG]]",
         "rmi" | "image rm" => "[OPTIONS] IMAGE [IMAGE...]",
@@ -464,18 +471,19 @@ fn examples(path: &str) -> &'static [&'static str] {
         "build" | "image build" => &["-t myapp:dev .", "-f Dockerfile.prod -t myapp:prod ."],
         "builder" => &["prune --filter until=24h"],
         "builder prune" => &["--filter until=24h", "--keep-storage 2GB"],
-        "compose" => &["-f compose.yaml config", "up -d", "ps"],
+        "compose" => &["-f compose.yaml config --check-binds", "up -d", "ps"],
         "compose build" => &["web", "--no-cache web"],
-        "compose config" => &["--quiet", "--services"],
+        "compose config" => &["--check-binds", "--quiet", "--services"],
         "compose down" => &["", "--remove-orphans"],
         "compose exec" => &["web sh", "-T web printenv PATH"],
         "compose logs" => &["", "-f web"],
-        "compose ps" => &["-a", "-q web"],
+        "compose ps" => &["-a", "-q web", "--format json"],
+        "compose port" => &["web 8080"],
         "compose pull" => &["", "web db"],
         "compose start" => &["", "web"],
         "compose stop" => &["web", "-t 30 web db"],
         "compose up" => &["-d", "--build --wait web"],
-        "container" => &["ls -a", "run --rm alpine:3.20 echo hello"],
+        "container" => &["ls -a", "run --rm --network none alpine:3.20 echo hello"],
         "container branch" => &["base --names worker1 worker2"],
         "container exists" => &["web"],
         "container offload" | "container resume" => &["worker1"],
@@ -483,8 +491,9 @@ fn examples(path: &str) -> &'static [&'static str] {
         "exec" | "container exec" => &["-it web sh", "web printenv PATH"],
         "export" => &["-o web.tar web", "last --output ./results --path src"],
         "container export" => &["-o web.tar web"],
-        "onboard" => &["", "--demo"],
-        "doctor" | "image df" | "image verify" => &["", "--json"],
+        "onboard" => &["--demo", ""],
+        "doctor" => &["", "--check-vm", "--json"],
+        "image df" | "image verify" => &["", "--json"],
         "image owners" => &[
             "",
             "--migrate /srv/home-a --migrate /srv/home-b",
@@ -503,6 +512,7 @@ fn examples(path: &str) -> &'static [&'static str] {
         "kill" => &["-s TERM web", "last"],
         "container kill" => &["-s TERM web"],
         "logs" | "container logs" => &["web", "-f web"],
+        "port" | "container port" => &["web", "web 8080/tcp"],
         "network" => &["ls", "inspect dev"],
         "network create" => &["dev", "--subnet 192.168.50.0/24 dev"],
         "network inspect" | "network rm" => &["dev"],
@@ -522,13 +532,16 @@ fn examples(path: &str) -> &'static [&'static str] {
         "rmi" | "image rm" => &["myapp:dev"],
         #[cfg(target_os = "linux")]
         "run" | "container run" => &[
-            "--rm alpine:3.20 echo hello",
+            "--rm --network none alpine:3.20 echo hello",
             "-it --rm alpine:3.20 sh",
             "--network none @host echo hello",
             "-it -v ../stage-review:/:stage @root /bin/sh",
         ],
         #[cfg(not(target_os = "linux"))]
-        "run" | "container run" => &["--rm alpine:3.20 echo hello", "-it --rm alpine:3.20 sh"],
+        "run" | "container run" => &[
+            "--rm --network none alpine:3.20 echo hello",
+            "-it --rm alpine:3.20 sh",
+        ],
         "start" | "container start" => &["web", "web db"],
         "stop" | "container stop" => &["web", "-t 30 web db"],
         "volume" => &["create app-data", "ls"],

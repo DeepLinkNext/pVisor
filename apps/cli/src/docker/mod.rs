@@ -25,6 +25,7 @@ mod format;
 mod image;
 mod maintenance;
 mod network;
+mod port;
 mod progress;
 mod query;
 mod run;
@@ -94,6 +95,7 @@ pub(super) enum DockerCommand {
     Untag(Untag),
     Exec(Exec),
     Ps(List),
+    Port(port::PortArgs),
     Start(Start),
     Stop(Stop),
     Rm(Remove),
@@ -157,6 +159,7 @@ pub(super) enum ContainerCommand {
     },
     #[command(visible_alias = "list", visible_alias = "ps")]
     Ls(List),
+    Port(port::PortArgs),
     Start(Start),
     Stop(Stop),
     #[command(visible_alias = "remove")]
@@ -222,6 +225,7 @@ impl DockerCommand {
                 ContainerCommand::Run(args) => Self::Run(args),
                 ContainerCommand::Exec(args) => Self::Exec(args),
                 ContainerCommand::Ls(args) => Self::Ps(args),
+                ContainerCommand::Port(args) => Self::Port(args),
                 ContainerCommand::Start(args) => Self::Start(args),
                 ContainerCommand::Stop(args) => Self::Stop(args),
                 ContainerCommand::Rm(args) => Self::Rm(args),
@@ -908,6 +912,7 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
         }
         DockerCommand::Kill(args) => container::kill(args, grouped),
         DockerCommand::Ps(args) => query::containers(args),
+        DockerCommand::Port(args) => port::run(args),
         DockerCommand::Run(args) => run::start(*args),
         DockerCommand::Exec(args) => container::exec(args, grouped),
         DockerCommand::Rmi(args) => image::rmi(Store::discover()?, args),

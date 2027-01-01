@@ -29,6 +29,9 @@ enum ComposeCommand {
         /// Print only service names.
         #[arg(long)]
         services: bool,
+        /// Check local bind sources and show direct host writes instead of YAML. Use -q for errors only.
+        #[arg(long, conflicts_with = "services")]
+        check_binds: bool,
     },
     /// Pull service images without creating containers.
     Pull(Services),
@@ -81,7 +84,16 @@ enum ComposeCommand {
         /// Print only container IDs.
         #[arg(short, long)]
         quiet: bool,
+        /// Print a table or one JSON object per container.
+        #[arg(long, value_enum, conflicts_with = "quiet")]
+        format: Option<PsFormat>,
         services: Vec<String>,
+    },
+    /// Show host addresses for a running service's published TCP port.
+    Port {
+        service: String,
+        #[arg(value_parser = port::guest_port, value_name = "PRIVATE_PORT")]
+        port: std::num::NonZeroU16,
     },
     /// Show logs prefixed by service name.
     Logs {
@@ -136,6 +148,12 @@ enum ComposeCommand {
     },
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum PsFormat {
+    Table,
+    Json,
+}
+
 #[derive(Debug, Args)]
 struct Services {
     services: Vec<String>,
@@ -168,6 +186,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         | ComposeCommand::Build { .. }
         | ComposeCommand::Up { .. } => Project::load,
         ComposeCommand::Ps { .. }
+        | ComposeCommand::Port { .. }
         | ComposeCommand::Logs { .. }
         | ComposeCommand::Exec { .. }
         | ComposeCommand::Start(_)
@@ -184,18 +203,49 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         | ComposeCommand::Logs { services, .. }
         | ComposeCommand::Stop { services, .. } => services,
         ComposeCommand::Exec { invocation, .. } => &invocation[..1],
+        ComposeCommand::Port { service, .. } => std::slice::from_ref(service),
         _ => &[],
     };
     project.order(selection, false)?;
-    if let ComposeCommand::Config { quiet, services } = args.command {
-        if !quiet {
-            if services {
-                for service in project.order(&[], false)? {
-                    println!("{service}");
+    if let ComposeCommand::Config {
+        quiet,
+        services,
+        check_binds,
+    } = args.command
+    {
+        if check_binds {
+            let binds = project.check_binds()?;
+            if !quiet {
+                let mut out = io::stdout().lock();
+                writeln!(
+                    out,
+                    "Project: {} ({} host binds)",
+                    project.name(),
+                    binds.len()
+                )?;
+                for (service, mount) in binds {
+                    let access = if mount.read_only {
+                        "read-only"
+                    } else {
+                        "direct host writes"
+                    };
+                    writeln!(
+                        out,
+                        "  {service}: {:?} -> {:?} ({access})",
+                        mount.source, mount.target
+                    )?;
                 }
-            } else {
-                print!("{}", project.config()?);
+                writeln!(
+                    out,
+                    "Configuration and bind sources only. Named volumes, images and VM startup not checked."
+                )?;
             }
+        } else if !quiet && services {
+            for service in project.order(&[], false)? {
+                println!("{service}");
+            }
+        } else if !quiet {
+            print!("{}", project.config()?);
         }
         return Ok(0);
     }
@@ -281,36 +331,70 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 volumes,
             )?;
         }
+        ComposeCommand::Port { service, port } => {
+            let instances = project.instances(&store, std::slice::from_ref(&service))?;
+            let instance = instances.first().with_context(|| {
+                format!("service {service} has no container; use compose up -d")
+            })?;
+            ensure!(
+                instance.state == "running",
+                "service {service} is not running"
+            );
+            port::write_ports(io::stdout().lock(), port::published(instance), Some(port))?;
+        }
         ComposeCommand::Ps {
             all,
             quiet,
+            format,
             services,
         } => {
-            if !quiet {
-                println!("NAME\tSERVICE\tSTATUS\tCONTAINER ID");
+            let json = matches!(format, Some(PsFormat::Json));
+            let mut out = io::stdout().lock();
+            if !quiet && !json {
+                writeln!(out, "NAME\tSERVICE\tSTATUS\tCONTAINER ID\tPORTS")?;
             }
             for instance in project.instances(&store, &services)? {
                 if !all && instance.state != "running" {
                     continue;
                 }
                 if quiet {
-                    println!("{}", instance.id);
+                    writeln!(out, "{}", instance.id)?;
+                    continue;
+                }
+                let service = &instance
+                    .compose
+                    .as_ref()
+                    .context("container has no Compose metadata")?
+                    .service;
+                let health = store
+                    .health(&instance.id)?
+                    .map(|status| status.state.to_string())
+                    .unwrap_or_default();
+                let ports = port::published(&instance);
+                if json {
+                    let publishers: Vec<_> = ports.iter().map(|p| serde_json::json!({
+                        "URL": p.address, "TargetPort": p.guest, "PublishedPort": p.host, "Protocol": "tcp"
+                    })).collect();
+                    let row = serde_json::json!({
+                        "ID": instance.id, "Name": instance.name, "Service": service,
+                        "Project": project.name(), "Image": instance.image.reference,
+                        "State": instance.state, "Health": health, "ExitCode": instance.exit_code,
+                        "Ports": port::display(ports), "Publishers": publishers,
+                    });
+                    writeln!(out, "{row}")?;
                 } else {
-                    let health = store
-                        .health(&instance.id)?
-                        .map(|status| format!(" ({})", status.state))
-                        .unwrap_or_default();
-                    println!(
-                        "{}\t{}\t{}{health}\t{}",
+                    let status = if health.is_empty() {
+                        instance.state.as_str().to_owned()
+                    } else {
+                        format!("{} ({health})", instance.state)
+                    };
+                    writeln!(
+                        out,
+                        "{}\t{service}\t{status}\t{}\t{}",
                         instance.name,
-                        instance
-                            .compose
-                            .as_ref()
-                            .context("container has no Compose metadata")?
-                            .service,
-                        instance.state,
-                        instance.id
-                    );
+                        instance.id,
+                        port::display(ports)
+                    )?;
                 }
             }
         }

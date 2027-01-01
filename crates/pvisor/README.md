@@ -1515,6 +1515,8 @@ effects can remain on error. See the CLI README for bounds and supported syntax.
 
 `docker::compose::Project` owns the bounded, image-based Compose loader and
 project lifecycle. The frontend only parses arguments and renders output.
+The loader snapshots native environment values and decodes only referenced
+ones. Non-Unicode value errors identify the variable without echoing its data.
 Project mutations serialize with a private per-project lease; the normal
 catalog and container generation locks remain authoritative. Membership and
 resolved-configuration hashes are published with container records; ordinary
@@ -1550,6 +1552,8 @@ field validation, retaining explicit-key and merge-sequence precedence.
 of service names, dependencies, labels or named volumes.
 The loader parses mounts, published ports, memory, stop signals and timeouts
 once. Admission resolves current filesystem identities from the typed mounts.
+`Project::check_binds` uses the same host path resolution for a read-only
+preview without opening a store. It does not pin files or validate named volumes.
 Service hashes and config export retain the spelling of these scalars. Interpolated
 CPU counts, retries and boolean fields use the same typed values as YAML literals.
 Compose resolves command/entrypoint null, empty and argument-list overrides
@@ -2888,7 +2892,9 @@ under that store. `Create.network_name` selects a definition and
 `bridge` by default; omitted SDK selectors and build RUN retain their isolated
 link for compatibility. None networking has no NIC. A user-defined network is
 created explicitly, and its name/ID resolves to a private runtime group keyed by
-the network ID. Config names may contain dots and up to 128 bytes; they never
+the network ID. Full 64-hex IDs never fall back to names. Short selectors
+must match just one network across names and ID prefixes, including for
+forced removal. Config names may contain dots and up to 128 bytes; they never
 become filesystem path components. Subnets are RFC1918 or 192.0.2.0/24, /24 only.
 Catalog serialization reserves unique addresses across concurrent creations and
 stops until container removal; network removal refuses any remaining attachments.
