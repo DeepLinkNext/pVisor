@@ -24,6 +24,11 @@ from typing import NamedTuple
 ROOT = Path(__file__).resolve().parents[2]
 FW = ROOT / "guest/firmware"
 MACOS_DEPLOYMENT_TARGET = "11.0"
+PRODUCT_TARGETS = {
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+    "aarch64-apple-darwin",
+}
 
 
 class ResolvedFirmware(NamedTuple):
@@ -554,9 +559,24 @@ def main() -> None:
     parser.add_argument("--target-dir", default=os.getenv("CARGO_TARGET_DIR"))
     parser.add_argument("--jobs", "-j")
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--resolve", action="store_true", help="Honor explicit product inputs")
     parser.add_argument("--source-output", type=Path)
     parser.add_argument("--source-archive", type=Path)
     args = parser.parse_args()
+    if args.resolve:
+        target = args.target or host_target()
+        if target not in PRODUCT_TARGETS:
+            parser.error(f"unsupported product target: {target}")
+        if args.source_archive:
+            parser.error("--source-archive requires a repository firmware build")
+        resolved = resolve_firmware(
+            target, target_dir=args.target_dir, jobs=args.jobs, offline=args.offline
+        )
+        if args.source_output:
+            args.source_output.parent.mkdir(parents=True, exist_ok=True)
+            args.source_output.write_text(resolved.source_record)
+        print(resolved.path)
+        return
     source = build_firmware(
         args.target or host_target(),
         target_dir=args.target_dir,

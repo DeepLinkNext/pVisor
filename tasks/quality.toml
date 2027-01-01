@@ -1,0 +1,71 @@
+[fmt]
+description = "格式化受维护的 Rust 与 Python 源码"
+usage = 'arg "[args]..." var_max=0'
+run = [{ task = "fmt-rust" }, { task = "fmt-py" }]
+
+[fmt-py]
+alias = "fmt:python"
+hide = true
+description = "支持 --check 等 formatter 参数"
+raw_args = true
+run = 'ruff format python tests examples benchmark scripts setup.py'
+
+[fmt-rust]
+alias = "fmt:rust"
+hide = true
+description = "支持 --check 等 formatter 参数"
+raw_args = true
+run = 'cargo fmt --all --'
+
+[lint]
+description = "聚合 Rust、Python 和 workflow lint"
+usage = 'arg "[args]..." var_max=0'
+run = [
+    { task = "lint-rust" },
+    { task = "lint-api-docs" },
+    { task = "lint-py" },
+    { task = "lint-workflows" },
+]
+
+[lint-api-docs]
+alias = "lint:api-docs"
+hide = true
+description = "严格验证以 api 模块为公开入口的 crate 文档"
+env = { RUSTDOCFLAGS = "-D warnings" }
+run = "cargo doc --locked --no-deps -p pvisor-vm -p pvisor-overlayfs -p pvisor-core -p pvisor-containers -p pvisor-agent -p pvisor-replay -p pvisor-overlaynet -p pvisor-init -p pvisor-shim -p pvisor-cli"
+
+[lint-py]
+alias = "lint:python"
+hide = true
+description = "Python 静态检查"
+usage = 'arg "[args]..." var_max=0'
+run = "ruff check python tests examples benchmark scripts setup.py"
+
+[lint-rust]
+alias = "lint:rust"
+hide = true
+description = "Rust 静态检查"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -eq 0 ]]; then set -- --workspace; fi
+cargo clippy --all-targets --locked "$@" -- -D warnings
+'''
+
+[lint-workflows]
+alias = "lint:workflows"
+hide = true
+description = "使用本机 actionlint；CI 和本地使用同一入口"
+usage = 'arg "[args]..." var_max=0'
+run = "actionlint"
+
+[check-application-boundaries]
+alias = "review:dependencies"
+hide = true
+description = "报告运行时规模并检查应用依赖边界；不限制指标增长"
+raw_args = true
+run = 'python3 scripts/ci/check_application_boundaries.py'
+
+[check-core-budget]
+hide = true
+run = 'mise run check-application-boundaries -- "$@"'

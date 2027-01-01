@@ -10,6 +10,7 @@ import tarfile
 import unittest
 import zipfile
 
+import tomllib
 import yaml
 
 from tests.fixtures import ROOT, workspace
@@ -22,8 +23,14 @@ class ReleasePackagingTests(unittest.TestCase):
         unpack = adapter.split("unpack!(", 1)[1].split(");", 1)[0]
         inputs = {f"plugins/{name}" for name in re.findall(r'"([^"]+)"', unpack)}
         self.assertIn("plugins/paths.mjs", inputs)
+        inputs.add("mise.toml")
+        inputs.update(tomllib.loads((ROOT / "mise.toml").read_text())["task_config"]["includes"])
         inputs.update(
             {
+                "scripts/packaging/artifacts.py",
+                "scripts/packaging/build_backend.py",
+                "scripts/packaging/firmware.py",
+                "scripts/packaging/product-binaries.txt",
                 "apps/agent/Cargo.toml",
                 "apps/agent/images/codex/Dockerfile",
                 "apps/agent/src/delegate.rs",
@@ -38,6 +45,9 @@ class ReleasePackagingTests(unittest.TestCase):
             }
         )
         with workspace() as (root, _):
+            cached = "crates/pvisor-gateway/fuzz/target/debug/local-build"
+            (root / cached).parent.mkdir(parents=True)
+            (root / cached).touch()
             for name in (
                 "pyproject.toml",
                 "setup.py",
@@ -65,6 +75,7 @@ class ReleasePackagingTests(unittest.TestCase):
             with tarfile.open(archive) as package:
                 files = {m.name.partition("/")[2] for m in package if m.isfile()}
             self.assertEqual(inputs - files, set())
+            self.assertNotIn(cached, files)
 
     @unittest.skipUnless(shutil.which("cc") and os.name == "posix", "requires a C compiler")
     def test_export_firmware_bundle_without_overwriting_an_existing_export(self):
@@ -122,6 +133,17 @@ class ReleasePackagingTests(unittest.TestCase):
             for target in ("x86_64", "aarch64"):
                 (vdso / f"vdso_{target}.so").write_bytes(b"guest assembly build input")
 
+            inventory = root / "scripts/packaging/product-binaries.txt"
+            inventory.parent.mkdir(parents=True)
+            inventory.write_text("cli pvisor\n")
+            product = root / "target/wheel-data/scripts/pvisor"
+            product.parent.mkdir(parents=True)
+            product.write_bytes(b"verified product")
+            os.utime(product, (100, 100))
+            stale = root / f"build/scripts-{sys.version_info.major}.{sys.version_info.minor}/pvisor"
+            stale.parent.mkdir(parents=True)
+            stale.write_bytes(b"newer timestamp, wrong profile")
+
             # Test the wheel packager without rebuilding native executables.
             result = subprocess.run(
                 [
@@ -137,6 +159,10 @@ class ReleasePackagingTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             (wheel,) = (root / "dist").glob("*.whl")
             with zipfile.ZipFile(wheel) as archive:
+                (script,) = (
+                    name for name in archive.namelist() if name.endswith("/scripts/pvisor")
+                )
+                self.assertEqual(archive.read(script), b"verified product")
                 modules = set()
                 for entry in archive.namelist():
                     root_name, _, member = entry.partition("/")
@@ -224,7 +250,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 code = (
                     "import json, resource, subprocess, sys\n"
                     f"sys.path.insert(0, {str(ROOT / 'scripts/packaging')!r})\n"
-                    "from stage_wheel_binaries import _prepare_zig_file_limit\n"
+                    "from build_backend import _prepare_zig_file_limit\n"
                     f"resource.setrlimit(resource.RLIMIT_NOFILE, ({soft}, {hard}))\n"
                     "_prepare_zig_file_limit()\n"
                     "child = subprocess.check_output([sys.executable, '-c', "
@@ -261,7 +287,7 @@ class ReleasePackagingTests(unittest.TestCase):
             old_inode = destination.stat().st_ino
             with subprocess.Popen([destination], stdin=subprocess.PIPE) as process:
                 try:
-                    wheel_stage.copy_artifact(source, destination)
+                    wheel_stage.artifacts.copy_artifact(source, destination)
                     self.assertNotEqual(destination.stat().st_ino, old_inode)
                     self.assertIsNone(process.poll())
                     output = subprocess.check_output(

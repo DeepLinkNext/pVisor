@@ -1,0 +1,134 @@
+["setup:kernel"]
+hide = true
+description = "为选定架构安装 RNGK 专用 Rust 组件与裸机编译目标"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+case "$PVISOR_TARGET" in
+  x86_64-unknown-linux-musl) target=x86_64-unknown-none ;;
+  aarch64-unknown-linux-musl|aarch64-apple-darwin) target=aarch64-unknown-none-softfloat ;;
+  *) echo "unsupported product target: $PVISOR_TARGET" >&2; exit 2 ;;
+esac
+rustup component add rust-src rustc-dev llvm-tools-preview
+rustup target add "$target"
+'''
+
+# Each producer validates its own cache. The init cache is separate from the host.
+["guest:inputs"]
+hide = true
+depends = [
+    { task = "guest:linux", args = ["--for-product"] },
+    { task = "guest:rngk", args = ["--for-product"] },
+    { task = "guest:init", args = ["{{vars.guest_arch}}"] },
+]
+
+["guest:init"]
+description = "构建供 VM 嵌入的 release Linux musl PID 1，不构建内核"
+usage = 'arg "[arch]" default="{{vars.guest_arch}}" { choices "x86_64" "aarch64" }'
+wait_for = [{ task = "guest:rngk", args = ["--for-product"] }]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+target="$usage_arch-unknown-linux-musl"
+cache="$CARGO_TARGET_DIR/{{vars.init_cache}}"
+unset CARGO_BUILD_TARGET CARGO_ENCODED_RUSTFLAGS RUSTFLAGS RUSTC_WORKSPACE_WRAPPER PVISOR_BUILD_GUEST_INIT
+cargo build --locked --release -p pvisor-init --bin pvisor-init \
+  --target "$target" --target-dir "$cache" --config "target.$target.linker=\"rust-lld\""
+binary="$cache/$target/release/pvisor-init"
+test -s "$binary"
+test -x "$binary"
+echo "$binary"
+'''
+
+["guest:cleanup"]
+hide = true
+run = 'rm -rf "$CARGO_TARGET_DIR/.guest-inputs/{{mise_pid}}"'
+
+["guest:linux"]
+description = "构建 Linux Guest 固件，输出库路径"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == --for-product ]]; then
+  inputs="$CARGO_TARGET_DIR/.guest-inputs/{{mise_pid}}"
+  mkdir -p "$inputs"
+  set -- --resolve --target "$PVISOR_TARGET" --source-output "$inputs/linux.SOURCE"
+  exec > "$inputs/linux.path"
+fi
+uv run --locked --only-group dev python scripts/packaging/firmware.py --target-dir "$CARGO_TARGET_DIR" "$@"
+'''
+
+["guest:rngk"]
+description = "构建 Rust native kernel，输出 bundle 路径"
+raw_args = true
+# Avoid two simultaneous cold kernel builds on developer machines.
+wait_for = [{ task = "guest:linux", args = ["--for-product"] }]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == --for-product ]]; then
+  inputs="$CARGO_TARGET_DIR/.guest-inputs/{{mise_pid}}"
+  mkdir -p "$inputs"
+  set -- --architecture "${PVISOR_TARGET%%-*}"
+  exec > "$inputs/rngk.path"
+  trap 'echo "RNGK build failed. For a fresh toolchain, run: mise run setup -- kernel" >&2' ERR
+fi
+for arg in "$@"; do if [[ "$arg" == "--offline" ]]; then export UV_OFFLINE=1; fi; done
+uv run --locked --only-group dev python guest/kernel/build.py --build-dir "$CARGO_TARGET_DIR/pvisor-kernel" "$@"
+'''
+
+[fw]
+hide = true
+description = "action: build / extract / test；其余参数传给对应操作"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  build)   exec mise run guest:linux -- "${@:2}" ;;
+  extract) exec python3 scripts/packaging/extract_kernel.py "${@:2}" ;;
+  test)    exec uv run --locked --only-group dev python -m unittest discover -s guest/firmware/tests -v "${@:2}" ;;
+  *) echo "expected build, extract or test" >&2; exit 2 ;;
+esac
+'''
+
+[kernel]
+hide = true
+description = "实验性 Rust native kernel；action: build / test"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  build) exec mise run guest:rngk -- "${@:2}" ;;
+  test)  exec uv run --locked --only-group dev python -m unittest discover -s guest/kernel/tests -v "${@:2}" ;;
+  *) echo "expected build or test" >&2; exit 2 ;;
+esac
+'''
+
+[linux-compat]
+alias = "guest:compat"
+hide = true
+description = "Rust Linux ABI kit: list / check [--filter category/subject/case]"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $(uname -s) == Linux ]] || { echo "Linux host required" >&2; exit 2; }
+target="$(uname -m)-unknown-linux-musl"
+case "$target" in
+  x86_64-*) ;;
+  *) echo "unsupported target: $target" >&2; exit 2 ;;
+esac
+cargo rustc --locked -p pvisor-linux-compat --target "$target" --bin pvisor-linux-compat -- -C linker=rust-lld
+kit="$CARGO_TARGET_DIR/$target/debug/pvisor-linux-compat"
+if [[ $# == 0 ]]; then set -- check; fi
+if [[ $1 == check ]]; then
+  shift
+  kernel="${PVISOR_REFERENCE_KERNEL:-/boot/vmlinuz-$(uname -r)}"
+  [[ -r "$kernel" ]] || { echo "Set PVISOR_REFERENCE_KERNEL to a readable stock Linux bzImage" >&2; exit 2; }
+  firmware="${PVISOR_CASE_VM_FIRMWARE_PATH:-$(mise run guest:linux -- --target "$target")}"
+  export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="${PVISOR_BUILD_NATIVE_KERNEL_BUNDLE:-$(mise run guest:rngk)}"
+  cargo build --locked -p pvisor-vm --example vm_api_case
+  exec "$kit" check --kernel "$kernel" --runner "$CARGO_TARGET_DIR/debug/examples/vm_api_case" --firmware "$firmware" "$@"
+fi
+exec "$kit" "$@"
+'''

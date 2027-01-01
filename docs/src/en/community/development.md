@@ -1,7 +1,7 @@
 # Engineering guide
 
 
-Run commands from the repository root. `mise tasks ls` lists public tasks; `mise run ci` runs the local check sequence, and `mise run ci -- check "test pvisor-core"` runs selected tasks in order and stops on failure. Internal tasks stay callable but are hidden from the default help.
+Run commands from the repository root. `mise tasks ls` lists common entry points. Use `mise tasks ls --hidden --extended` to see all tasks, aliases and source files. `mise run ci` runs the local check sequence, and `mise run ci -- check "test pvisor-core"` runs selected tasks in order and stops on failure.
 
 Install [mise](https://mise.jdx.dev/installing-mise.html) 2026.8.5 or newer, then prepare the development environment:
 
@@ -11,6 +11,8 @@ mise install --locked
 mise run setup
 mise run doctor
 ```
+
+Use `mise run dev` for host CLI work. Before your first product build on a fresh Rust toolchain, run `mise run setup -- kernel` to install the Rust source, compiler development libraries, LLVM tools and bare-metal target for the guest architecture. Native builds reuse validated kernel inputs without reinstalling these components.
 
 `mise.toml` pins Rust (including rustfmt and Clippy), Python 3.12, uv, Ruff, actionlint, jq, Zig, nextest and cargo-zigbuild. `setup` installs the current architecture's Linux musl guest target and syncs development dependencies into `.venv` from `uv.lock`; it neither installs pVisor itself nor builds firmware. The Python product still supports 3.10+; development tools use 3.12.
 
@@ -41,6 +43,7 @@ The Cargo workspace is organized by product responsibility. Its default member i
 | `crates/pvisor-linux-compat/` | Linux compatibility probes for the reference kernel, Linux firmware and Rust guest kernel |
 | `guest/pvisor-init/` | Linux PID 1, shared launch contracts and native process/file control engine |
 | `apps/shim/` | containerd Runtime v2 shim; optional VM execution |
+| `tasks/` | Build, test, package and CI tasks loaded by `mise.toml` |
 | `python/pvisor/`, `setup.py`, `scripts/packaging/` | Python version marker and native-script wheel packaging |
 | `apps/*/tests/`, `crates/*/tests/`, `guest/pvisor-init/tests/` | Rust integration tests; unit tests stay with their modules |
 | `tests/unit/`, `tests/regression/`, `tests/hardware/` | Python unit, real-process regression and explicit hardware tests; shared drivers/resources stay in `tests/` |
@@ -97,12 +100,14 @@ Core defines the shared lifecycle transitions, policy records, file publication 
 
 ## Core metrics and dependency boundaries {#core-reduction-budget}
 
-Run `mise run check-application-boundaries` to check the default runtime and application dependencies. CI passes `target/release/pvisor` to also report the binary size. `scripts/ci/check_application_boundaries.py` rejects application and terminal UI dependencies in the normal `pvisor` closure, and Replay, Gateway and terminal UI dependencies in the default `pvisor-cli` closure. The script reports the toolchain, runtime/application dependency counts, runtime-closure source lines, public Core declarations and application binary bytes. These metrics are informational: growth does not fail CI, and no committed baseline or maximum-size/count options are maintained. Forbidden dependency edges still fail the architecture check. Compare the reported metrics on the same platform/toolchain.
+Run `mise run check-application-boundaries` to check the default runtime and application dependencies. CI passes `target/product/release/pvisor` to also report the binary size. `scripts/ci/check_application_boundaries.py` rejects application and terminal UI dependencies in the normal `pvisor` closure, and Replay, Gateway and terminal UI dependencies in the default `pvisor-cli` closure. The script reports the toolchain, runtime/application dependency counts, runtime-closure source lines, public Core declarations and application binary bytes. These metrics are informational: growth does not fail CI, and no committed baseline or maximum-size/count options are maintained. Forbidden dependency edges still fail the architecture check. Compare the reported metrics on the same platform/toolchain.
 
 ## Contributor commands
 
 | Command | Purpose |
 | --- | --- |
+| `mise run dev` | Build the host CLI, Agent and Replay without Gateway or embedded product kernels |
+| `mise run build:product` / `mise run build:product -- release` | Build those three commands with Gateway and both guest kernels |
 | `mise run build` / `mise run build -- release` | Build all workspace executables supported on this platform; sign Hypervisor entitlement on macOS |
 | `mise run install-cli` | Install signed release CLI to `CARGO_INSTALL_ROOT` or `~/.cargo` |
 | `mise run wheel` / `mise run wheel -- debug` | Build a fresh wheel; place it in `dist/` after installation validation |
@@ -165,7 +170,9 @@ The shared setup action installs the same mise tools and Python development depe
 
 ## VM guest startup
 
-`pvisor-init` provides the shared `GuestConfig` library and the `pvisor-init` executable. With `pvisor-vm`'s `init-blob` feature, `crates/pvisor-vm/build.rs` uses Rust's `rust-lld` to build a release Linux musl ELF for the VM architecture. Separate `target/pvisor-init/` avoids competing with the outer Cargo artifact lock. `pvisor-vm` exposes the embedded ELF as `/init.pvisor`, which runs as guest PID 1. Callers supplying their own init must place it at the same path.
+`pvisor-init` provides the shared `GuestConfig` library and the `pvisor-init` executable. `mise run guest:init` uses `rust-lld` to build a release Linux musl ELF for the VM architecture, including for debug hosts. The product CLI and VM shim share that input. `mise run dev` prepares the supervisor without building either kernel.
+
+With `init-blob` enabled, `crates/pvisor-vm/build.rs` checks the selected ELF and embeds it as `/init.pvisor`, which runs as guest PID 1. An invalid explicit input fails the build. Direct Cargo builds without an explicit input still compile the supervisor under `target/pvisor-init/` to avoid the outer Cargo artifact lock. Callers supplying their own init must place it at the same guest path.
 
 CLI/shim inject `/.pvisor-guest.json` containing argv, environment, cwd, workspace mounts, limits, optional networking and shim agent arguments. The supervisor initializes guest filesystems/console I/O, mounts the workspace, configures networking, launches the workload directly and reaps children. On exit, it reports the workload exit code using libkrun's private rootfs ioctl `0x7602`, then syncs/reboots. Nonzero exit fails the Execution; normal VM shutdown without a reported code fails with 125.
 
@@ -176,6 +183,8 @@ See [Guest init comparison](https://github.com/DeepLinkNext/pVisor/blob/555e7501
 The PyPI distribution uses `pvisor-sandbox`; the Python import package, installed CLI and runtime Rust crate use `pvisor`; the application crate is `pvisor-cli`, and companion crates use `pvisor-*`; environment variables use `PVISOR_*`. Wheel names follow `pvisor_sandbox-<version>-py3-none-<platform>.whl`.
 
 ## Build environment
+
+Use `mise tasks deps build:product` to inspect the guest prerequisites. The product executables, `libkrunfw.SOURCE` and `manifest.json` live in `target/product/PROFILE` by default. Use this directory for VM work: a host Cargo build can replace the compatibility copies in `target/PROFILE`. `mise run wheel` verifies the staged files against the manifest hashes. A standalone PEP 517 wheel build compiles from source without requiring mise.
 
 Use the Rust toolchain pinned in `mise.toml`, the default LLVM backend and platform linker. `mise run setup` installs the current architecture's guest target. Rust's bundled linker builds the guest supervisor as a static Linux musl ELF; macOS VM builds do not require Zig.
 

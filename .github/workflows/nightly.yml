@@ -69,14 +69,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          native="$(mise run kernel -- build --prepare-toolchain)"
-          mise run build -- release product
-          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --release --locked \
+          mise run setup:kernel
+          mise run build:product -- release
+          product=target/product/release
+          native="$(jq -er '.guest.rngk' "$product/manifest.json")"
+          init="$(jq -er '.guest.init' "$product/manifest.json")"
+          PVISOR_BUILD_GUEST_INIT="$init" PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --release --locked \
             -p pvisor-vm --example vm_api_case -p pvisor --example vm_root_stage --target-dir target
           mkdir -p "$RUNNER_TEMP/runtime/bin"
           binaries=()
-          while read -r _ name; do binaries+=("target/release/$name"); done < scripts/packaging/product-binaries.txt
-          cp "${binaries[@]}" target/release/libkrunfw.SOURCE \
+          while read -r _ name; do binaries+=("$product/$name"); done < scripts/packaging/product-binaries.txt
+          cp "${binaries[@]}" "$product/libkrunfw.SOURCE" \
             target/release/examples/{vm_api_case,vm_root_stage} "$native/kernel.json" "$RUNNER_TEMP/runtime/bin/"
           rustup target add x86_64-unknown-linux-musl
           rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld -O \

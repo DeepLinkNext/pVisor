@@ -1,0 +1,136 @@
+[examples]
+description = "不传参数运行默认场景集合；传参数选择场景"
+usage = '''
+arg "[scenarios]..." {
+  choices "01-filesystem-isolation" "02-changeset-management" "03-network-isolation" "04-gateway-llm-control"
+}
+'''
+depends = [{ task = "build:product", args = ["release"] }]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+export PVISOR_BIN="$CARGO_TARGET_DIR/product/release/pvisor"
+export WORK_ROOT="${WORK_ROOT:-$CARGO_TARGET_DIR/pvisor-examples}"
+for scenario in ${usage_scenarios:-01-filesystem-isolation 02-changeset-management 03-network-isolation 04-gateway-llm-control}; do
+  mise run "example-$scenario" --
+done
+'''
+
+[example-01-filesystem-isolation]
+description = "example-01-filesystem-isolation"
+hide = true
+usage = 'arg "[args]..." var_max=0'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+example_dir="$MISE_PROJECT_ROOT/examples/pvisor/01-filesystem-isolation"
+export WORK_ROOT="${WORK_ROOT:-$example_dir/.work}"
+work_dir="$WORK_ROOT/filesystem-isolation"
+bash "$example_dir/run.sh"
+
+base="$work_dir/base"
+run_dir="$(find "$work_dir/runs" -mindepth 1 -maxdepth 1 -type d -name 'run-*' -print -quit)"
+test -n "$run_dir"
+test "$(cat "$base/existing.txt")" = original
+test ! -e "$base/new.txt"
+test "$(cat "$run_dir/upper/existing.txt")" = changed
+test "$(cat "$run_dir/upper/new.txt")" = new
+jq -e '
+  .run.state == "completed" and
+  .filesystem.state == "staged" and
+  .filesystem.changed_files == 2 and
+  .safety.filesystem_changes_staged == true and
+  .safety.filesystem_non_bypassable == true
+' "$run_dir/run-bundle.json" >/dev/null
+
+echo 'RESULT example=filesystem-isolation base_unchanged=true staged_changes=2'
+'''
+
+[example-02-changeset-management]
+description = "example-02-changeset-management"
+hide = true
+usage = 'arg "[args]..." var_max=0'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+example_dir="$MISE_PROJECT_ROOT/examples/pvisor/02-changeset-management"
+export WORK_ROOT="${WORK_ROOT:-$example_dir/.work}"
+work_dir="$WORK_ROOT/changeset-management"
+bash "$example_dir/run.sh"
+
+base="$work_dir/base"
+jq -e '.run.state == "completed" and .filesystem.changed_files == 2' \
+  "$work_dir/apply-review.json" >/dev/null
+jq -e '.run.state == "completed" and .filesystem.changed_files == 1' \
+  "$work_dir/drop-review.json" >/dev/null
+test "$(cat "$base/existing.txt")" = accepted
+test "$(cat "$base/accepted.txt")" = accepted
+test ! -e "$base/rejected.txt"
+
+echo 'RESULT example=changeset-management reviewed=3 applied=2 dropped=1'
+'''
+
+[example-03-network-isolation]
+description = "example-03-network-isolation"
+hide = true
+usage = 'arg "[args]..." var_max=0'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+example_dir="$MISE_PROJECT_ROOT/examples/pvisor/03-network-isolation"
+export WORK_ROOT="${WORK_ROOT:-$example_dir/.work}"
+work_dir="$WORK_ROOT/network-isolation"
+command -v jq >/dev/null
+bash "$example_dir/run.sh"
+
+test "$(cat "$work_dir/allowed.status")" = 0
+test "$(tr -d '\r\n' <"$work_dir/allowed.stdout")" = allowed
+test "$(cat "$work_dir/denied.status")" = 22
+grep -Fq 'denied (explicit-deny)' "$work_dir/denied.stdout"
+test "$(cat "$work_dir/direct.status")" = 0
+test "$(tr -d '\r\n' <"$work_dir/direct.stdout")" = allowed
+
+bundle_count=0
+completed_count=0
+failed_count=0
+while IFS= read -r bundle; do
+  bundle_count=$((bundle_count + 1))
+  case "$(jq -r '.run.state' "$bundle")" in
+    completed) completed_count=$((completed_count + 1)) ;;
+    failed) failed_count=$((failed_count + 1)) ;;
+    *) exit 1 ;;
+  esac
+done < <(find "$work_dir/runs" -name run-bundle.json -type f -print)
+test "$bundle_count" = 3
+test "$completed_count" = 2
+test "$failed_count" = 1
+
+echo 'RESULT example=network-isolation allowed=true denied=true direct_bypass=true'
+'''
+
+[example-04-gateway-llm-control]
+description = "example-04-gateway-llm-control"
+hide = true
+usage = 'arg "[args]..." var_max=0'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+example_dir="$MISE_PROJECT_ROOT/examples/pvisor/04-gateway-llm-control"
+export WORK_ROOT="${WORK_ROOT:-$example_dir/.work}"
+work_dir="$WORK_ROOT/gateway-llm-control"
+bash "$example_dir/run.sh"
+
+run_dir="$(find "$work_dir/runs" -mindepth 1 -maxdepth 1 -type d -name 'run-*' -print -quit)"
+test -n "$run_dir"
+upstream_posts="$(grep -c 'POST /v1/chat/completions' "$work_dir/mock.log")"
+test "$upstream_posts" = 2
+test ! -e "$run_dir/.capture"
+jq -e '
+  .run.state == "completed" and
+  .network.intercepted.requests_seen == 2 and
+  .network.intercepted.sink_requests == 2 and
+  .network.intercepted.failures == 0
+' "$run_dir/run-bundle.json" >/dev/null
+
+echo 'RESULT example=gateway-llm-control upstream_posts=2 sink_requests=2 transcript=false failures=0'
+'''

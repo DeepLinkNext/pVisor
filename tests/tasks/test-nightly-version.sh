@@ -15,7 +15,7 @@ from pathlib import Path
 
 root, work = map(Path, sys.argv[1:])
 config = tomllib.loads((root / "mise.toml").read_text())
-task = config["tasks"]["set-nightly-version"]
+task = tomllib.loads((root / "tasks/package.toml").read_text())["set-nightly-version"]
 # Nested mise tasks resolve shims in this project, not in the parent repository.
 # Declare the same tool versions so CI needs no global tool configuration.
 tools = []

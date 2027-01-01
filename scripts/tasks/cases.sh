@@ -81,8 +81,8 @@ rm -f -- "$report"
 profile=release
 if [[ "$suite" == stage ]]; then profile=debug; fi
 if [[ -z "$subject" ]]; then
-  mise run build -- "$profile"
-  subject="$CARGO_TARGET_DIR/$profile/pvisor"
+  mise run build:product -- "$profile"
+  subject="$CARGO_TARGET_DIR/product/$profile/pvisor"
 fi
 [[ -x "$subject" ]] || { echo "subject is not executable: $subject" >&2; exit 2; }
 export SUBJECT_BIN

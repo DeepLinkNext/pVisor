@@ -2560,6 +2560,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "object_store"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3424,6 +3433,7 @@ dependencies = [
  "linux-loader",
  "log",
  "nix 0.30.1",
+ "object",
  "proptest",
  "pvisor",
  "pvisor-core",

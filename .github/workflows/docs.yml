@@ -11,6 +11,7 @@ on:
       - 'tests/fixtures.py'
       - 'mise.toml'
       - 'mise.lock'
+      - 'tasks/**'
       - 'tests/tasks.toml'
       - 'scripts/tasks/**'
       - 'tests/tasks/**'
