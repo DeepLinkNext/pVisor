@@ -197,7 +197,7 @@ pub(super) enum ImageCommand {
     PruneStaging,
     /// Reclaim unreferenced image data.
     Prune(maintenance::PruneImages),
-    /// List pool owners or preview a migration or retirement. Emits JSON.
+    /// List pool owners or preview ownership changes as JSON.
     Owners(maintenance::ImageOwners),
     /// Show image pool disk usage.
     Df(maintenance::DfImages),
