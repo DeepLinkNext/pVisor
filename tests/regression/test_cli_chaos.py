@@ -1,6 +1,5 @@
 """Safety contracts for the opt-in CLI chaos runner; no VM is launched."""
 
-import importlib.util
 import json
 import subprocess
 import sys
@@ -9,23 +8,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.fixtures import ROOT, workspace
-
-spec = importlib.util.spec_from_file_location("cli_chaos", ROOT / "tests/podman/cli_chaos.py")
-chaos = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(chaos)
-audit_spec = importlib.util.spec_from_file_location(
-    "audit_cli_chaos", ROOT / "tests/podman/audit_cli_chaos.py"
-)
-audit_cli = importlib.util.module_from_spec(audit_spec)
-audit_spec.loader.exec_module(audit_cli)
+from tests.fixtures import workspace
+from tests.hardware.container import audit_cli_chaos as audit_cli
+from tests.hardware.container import cli_chaos as chaos
 
 
 class CliChaosSafetyTests(unittest.TestCase):
     def test_optimized_python_cannot_disable_the_runtime_or_audit_oracles(self):
-        for script in ["cli_chaos.py", "audit_cli_chaos.py"]:
+        for script in [chaos.__file__, audit_cli.__file__]:
             output = subprocess.run(
-                [sys.executable, "-O", str(ROOT / "tests/podman" / script), "--help"],
+                [sys.executable, "-O", script, "--help"],
                 capture_output=True,
                 timeout=5,
             )

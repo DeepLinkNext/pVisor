@@ -23,13 +23,13 @@ it never deletes the store or hides a cleanup error.
 
 ```sh
 rustc --edition=2024 -O --target x86_64-unknown-linux-musl -C linker=rust-lld \
-  tests/podman/application_http.rs -o /absolute/path/to/app-http
-python3 tests/podman/application_chaos.py \
+  tests/hardware/container/application_http.rs -o /absolute/path/to/app-http
+python3 tests/hardware/container/application_chaos.py \
   --binary /absolute/path/to/frozen/pvisor \
   --http-binary /absolute/path/to/app-http \
   --image mirror.gcr.io/library/alpine@sha256:c64c687cbea9300178b30c95835354e34c4e4febc4badfe27102879de0483b5e \
   --output /absolute/new/evidence-directory --seed 11 --rounds 36
-python3 tests/podman/audit_application_chaos.py /absolute/new/evidence-directory
+python3 tests/hardware/container/audit_application_chaos.py /absolute/new/evidence-directory
 ```
 
 The seed reproduces scenario selection and payloads, not operating-system

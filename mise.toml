@@ -96,7 +96,7 @@ description = "Docker/Compose 原生 Cargo 回归；FEATURE [--hardware]，不�
 file = "scripts/tasks/test-feature-native.sh"
 
 [tasks.test-feature-contracts]
-description = "Docker 基础命令 KVM/HVF 黑盒回归；docker-cli bats|go-0|go-1"
+description = "Podman 上游命令行兼容性与本地容器回归；docker-cli podman|bats|go-0|go-1"
 file = "scripts/tasks/test-feature-contracts.sh"
 
 [tasks.scrut]

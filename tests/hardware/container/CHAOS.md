@@ -21,12 +21,12 @@ performance benchmark.
   cleanup fails, the report retains the directory for diagnosis rather than
   deleting authority needed to recover a live VM. Other stores are untouched.
 
-Build/sign pVisor as described in the parent README, then run from the repository:
+Use the [signed runtime](../../podman/README.md) and run from the repository:
 
 ```sh
 PVISOR_BINARY="$PWD/target/release/pvisor" \
 PVISOR_TEST_IMAGE=alpine:3.20 \
-python3 tests/podman/chaos.py --seed 11 --rounds 60 --report /tmp/chaos-11.json
+python3 tests/hardware/container/chaos.py --seed 11 --rounds 60 --report /tmp/chaos-11.json
 ```
 
 The seed reproduces workload selection and data, not operating-system scheduling.

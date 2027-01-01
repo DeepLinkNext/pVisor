@@ -258,7 +258,7 @@ class Soak:
                     "app",
                     [
                         sys.executable,
-                        "tests/podman/application_chaos.py",
+                        Path(__file__).with_name("application_chaos.py"),
                         "--binary",
                         self.args.binary,
                         "--http-binary",
@@ -279,7 +279,8 @@ class Soak:
                     timeout=1300,
                 )
                 self.call(
-                    "audit", [sys.executable, "tests/podman/audit_application_chaos.py", dest]
+                    "audit",
+                    [sys.executable, Path(__file__).with_name("audit_application_chaos.py"), dest],
                 )
                 self.record("app-120-rounds")
             except Exception as error:

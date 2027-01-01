@@ -1,17 +1,13 @@
 """Safety contracts for the opt-in chaos runner; no VM or registry is needed."""
 
-import importlib.util
 import signal
 import subprocess
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.fixtures import ROOT, workspace
-
-spec = importlib.util.spec_from_file_location("podman_chaos", ROOT / "tests/podman/chaos.py")
-chaos = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(chaos)
+from tests.fixtures import workspace
+from tests.hardware.container import chaos
 
 
 class ChaosSafetyTests(unittest.TestCase):

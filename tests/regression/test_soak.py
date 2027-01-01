@@ -1,6 +1,5 @@
 """Failure evidence and timeout safety for the opt-in real-VM soak."""
 
-import importlib.util
 import json
 import sys
 import unittest
@@ -8,11 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.fixtures import ROOT, workspace
-
-spec = importlib.util.spec_from_file_location("soak", ROOT / "tests/podman/soak.py")
-soak = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(soak)
+from tests.fixtures import workspace
+from tests.hardware.container import soak
 
 
 class SoakSafetyTests(unittest.TestCase):

@@ -664,7 +664,7 @@ jobs:
     strategy:
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        suite: [bats, go-0, go-1]
+        suite: [podman, bats, go-0, go-1]
         kernel: [linux, rust-native]
     steps:
       - uses: actions/checkout@v4
@@ -680,12 +680,12 @@ jobs:
         run: mise run ci-restore-runtime -- "$RUNNER_TEMP/podman-runtime"
       - uses: ./.github/actions/setup-rootless-kvm
       - uses: actions/setup-go@v5
-        if: matrix.suite != 'bats'
+        if: startsWith(matrix.suite, 'go-')
         with:
           go-version: "1.23.12"
           cache: false
       - name: Install Bats
-        if: matrix.suite == 'bats'
+        if: matrix.suite == 'podman' || matrix.suite == 'bats'
         run: bash scripts/ci/ubuntu-apt-get.sh update -qq && bash scripts/ci/ubuntu-apt-get.sh install -y -qq --no-install-recommends bats
       - name: Run contract shard
         env:

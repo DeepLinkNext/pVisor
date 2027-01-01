@@ -13,15 +13,24 @@
 - `upstream-sha256.json` records SHA-256 of each imported file. The normal
   Python regression test checks file contents and inventory against it.
 
-Local adaptations (Apache-2.0, pVisor contributors):
+## Native system tests
+
+The `podman` shard runs the exact [selection](system.list) from `upstream/test/system/`.
+The [fixture](helpers.bash) replaces `basic_setup` and `basic_teardown` for
+private pVisor stores. It loads the upstream command and assertion helpers
+unchanged. The `.bats` files retain their own hooks. In particular, the
+build file's best-effort cleanup is not a test of Podman's prune options.
+No Podman registry, remote service or global reset is started.
+
+## Local adaptations (Apache-2.0, pVisor contributors)
 
 Active `system/` and `e2e/` paths in this map are relative to
-`../spec/docker-cli/regression/`; `command.py` and the verbatim upstream
-inventory remain here. Moving the ports does not change their provenance.
+`../spec/docker-cli/regression/`. These tests are separate from the native
+system test result.
 
 | Active file/case | Upstream source | Adaptation |
 | --- | --- | --- |
-| `system/helpers.bash`, `command.py` | `test/system/helpers.bash` | pVisor-only dispatch, private store, exact-name cleanup, 120-second timeout; no Podman environment setup/reset |
+| `system/helpers.bash` | `test/system/helpers.bash` | Direct CLI invocation, private store, exact-name cleanup and 120-second timeout |
 | `system/030-run.bats`: exit, missing executable, stdin, env/workdir | `test/system/030-run.bats` | Select common Docker CLI options, fixed Alpine workload, bounded execution |
 | `system/030-run.bats`: bind mount, read-only mount | `test/system/160-volumes.bats` | No volume-management commands or SELinux relabel option; verify user-visible files |
 | `e2e/cli_test.go`: `TestRunStreamsAndExit` | `test/e2e/run_test.go` | Separate stream assertions and workload exit status, using standard Go testing |
@@ -69,25 +78,19 @@ inventory remain here. Moving the ports does not change their provenance.
 | `e2e/build_test.go`: empty directories/links and ignore | `test/e2e/build_test.go`: remote context empty dirs/symlinks and remote .dockerignore | Test the local filesystem contracts with COPY instead of ADD; retain directory/link identity, bytes and all selected filter assertions; remote service/transport and ADD remain unported |
 | `e2e/build_test.go`: COPY hardlinks, ownership, launch defaults/args | `test/system/070-build.bats`: COPY hardlinks, context ownership, workdir/cmd/env/label | Retain all four cross-directory inode-equality checks and UID:GID cmp; execute WORKDIR/CMD/ENV/build arguments and verify label through public OCI export; secret mounts, DNS and other parts of the mixed upstream metadata case remain unported |
 | `e2e/build_test.go`: five RUN-cache contracts | `test/system/070-build.bats`: cache reuse/invalidation; `test/e2e/build_test.go`: explicit cache use and prune | Extend with nondeterministic guest UUID output, selective COPY/ARG invalidation, no-cache refresh, successful-prefix/failed-step behavior, missing-parent checkpoint identity, concurrent builders, multi-stage/target/base replacement and Docker-style builder prune filters/retention/image safety; RUN cache mounts and Podman image-prune syntax remain unported |
-| `system/900-unsupported.bats.disabled`, `e2e/unsupported_test.go.disabled` | Sources recorded beside each commented command | Explicit exclusions with reasons; not executable tests or passing coverage |
 
-The active files are ports of selected scenarios, not verbatim copies or a
-claim that the entire upstream suites run on pVisor. The active cases run only
-the top-level pVisor container commands and check expected behavior, without a Docker comparison.
-Explicitly disabled commands/options and Docker-daemon interoperation cases
-are commented in the two
-`.disabled` files; they do not produce skips or passes. Every other upstream case
-without an explicit port remains unported and unvalidated, not automatically
-unsupported. Future ports should update this table and keep upstream copies
-unchanged. Runtime failures of active cases must remain failures.
+## Exclusions
 
-Docker dependency exclusions:
+Only the exact native selection is evidence of upstream compatibility.
+Unselected cases are unvalidated, not automatically unsupported or skipped.
+The [public CLI reference](../../docs/src/en/reference/cli.md) defines support.
 
-- Upstream `test/e2e/push_test.go`, "podman push to docker daemon", starts/checks
-  Docker and invokes `docker images`/`docker rmi`. It is explicitly disabled in
-  `e2e/unsupported_test.go.disabled`; pVisor also lacks the push transport.
-- The former local Docker engine selector, fixture tagging and Docker volume
-  cleanup have been removed. Image/volume contracts still run in private pVisor
-  stores; they need no Docker daemon and are not skipped.
-- The pinned upstream copies remain verbatim reference material. Their original
-  runners, including any Docker-dependent cases, are not invoked by this profile.
+- Podman Ginkgo tests import libpod and its test harness. The local Go suite
+  exercises public commands instead. It does not run Docker interoperation
+  such as `test/e2e/push_test.go`'s "podman push to docker daemon".
+- Podman-specific service, pod, Kubernetes, Quadlet, registry, OCI runtime,
+  host namespace, SELinux and cgroup assertions are outside this VM profile.
+- Cases mixing shared operations with Podman-only flags, diagnostics or
+  output formats are not partially executed. For example, `075-exec.bats`
+  uses `rm -t0`, and the basic `070-build.bats` case requires `--format=docker`
+  and a `COMMIT` log line. Local tests cover the corresponding pVisor contracts.
