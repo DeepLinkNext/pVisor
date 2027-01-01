@@ -29,7 +29,7 @@ jobs:
       - uses: ./.github/actions/setup-build-env
         id: setup
         with:
-          native-firmware: "true"
+          tools: python uv jq rust github:nextest-rs/nextest
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-macos-core

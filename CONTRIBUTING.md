@@ -124,14 +124,16 @@ mise run ci-clippy               # workspace Clippy and strict API docs
 
 1. Documentation PRs build the site without a product build or Pages credentials.
    Only the separate [documentation workflow](.github/workflows/docs.yml) deploys.
-2. [Preflight](.github/workflows/ci-preflight.yml) runs cheap checks before
-   selected Rust, Python, Node and Scrut fixture jobs. For source-only workspace
-   changes Clippy follows Cargo's reverse dependencies, including optional, target
-   and test edges. Runtime contracts also cover non-Cargo consumers.
-3. After preflight, [product checks](.github/workflows/ci-product.yml),
-   [macOS](.github/workflows/macos.yml) and performance checks run independently.
-   Linux builds share the kernel and firmware. The smoke build supplies
+2. [Fast checks](.github/workflows/ci-fast.yml) validate the plan, workflows,
+   task definitions and formatting, and run Python lint. Once they pass,
+   [Rust, Python and Node preflight](.github/workflows/ci-preflight.yml),
+   [product checks](.github/workflows/ci-product.yml),
+   [macOS](.github/workflows/macos.yml) and performance checks run in parallel.
+   For source-only workspace changes Clippy follows Cargo's reverse dependencies,
+   including optional, target and test edges. Runtime contracts also cover non-Cargo consumers.
+3. Linux builds share the kernel and firmware. The product build supplies
    frozen binaries and matching firmware to the selected runtime tests.
+   Only the Scrut feature jobs also wait for the tested `scrut-linux` executable.
    Changes confined to `tests/spec/<feature>/S-*.md` select those features;
    changing shared inputs or removing an owner widens discovery.
 4. Each gate checks required successes and expected skips. The final `CI` check

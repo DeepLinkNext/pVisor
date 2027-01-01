@@ -28,22 +28,28 @@ permissions:
   contents: read
 
 jobs:
+  fast:
+    uses: ./.github/workflows/ci-fast.yml
+
   preflight:
+    needs: fast
     uses: ./.github/workflows/ci-preflight.yml
+    with:
+      plan: ${{ needs.fast.outputs.plan }}
 
   quality:
     name: Full product CI at release SHA
-    needs: preflight
+    needs: fast
     uses: ./.github/workflows/ci-product.yml
     with:
-      plan: ${{ needs.preflight.outputs.plan }}
+      plan: ${{ needs.fast.outputs.plan }}
 
   macos:
-    needs: preflight
+    needs: fast
     uses: ./.github/workflows/macos.yml
 
   wheels:
-    needs: preflight
+    needs: fast
     uses: ./.github/workflows/wheel.yml
     with:
       version: ${{ inputs.version }}
@@ -204,7 +210,7 @@ jobs:
 
   verify:
     name: Verify release artifact set
-    needs: [preflight, quality, macos, acceptance, installer]
+    needs: [fast, preflight, quality, macos, acceptance, installer]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

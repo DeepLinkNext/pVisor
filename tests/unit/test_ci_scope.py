@@ -205,10 +205,11 @@ class ExecutionPlanTests(unittest.TestCase):
     def test_case_only_and_removed_owner(self):
         plan = ci_scope.execution_plan({"tests/spec/checkpoint/S-001.md"})
         self.assertEqual(
-            plan["product"], ["feature-cases", "linux-firmware", "linux-kernel", "linux-product"]
+            plan["product"],
+            ["feature-cases", "linux-firmware", "linux-kernel", "linux-product", "spec-fixtures"],
         )
         self.assertEqual([r["feature"] for r in plan["features"]["include"]], ["checkpoint"])
-        self.assertIn("spec-fixtures", plan["preflight"])
+        self.assertEqual(plan["preflight"], [])
         for paths in [
             {"tests/spec/deleted/S-001.md"},
             {"tests/spec/checkpoint/S-001.md", "Cargo.lock"},

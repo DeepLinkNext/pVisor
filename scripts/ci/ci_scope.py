@@ -34,7 +34,7 @@ JOBS = {
 }
 
 
-PREFLIGHT = {"checks", "rust-core", "rust-gateway", "python", "agent-plugins", "spec-fixtures"}
+PREFLIGHT = {"checks", "rust-core", "rust-gateway", "python", "agent-plugins"}
 PRODUCT = {
     "linux-kernel",
     "linux-firmware",
@@ -42,6 +42,7 @@ PRODUCT = {
     "rust-test",
     "cli-test",
     "feature-native",
+    "spec-fixtures",
     "feature-cases",
     "podman-contracts",
     "gateway-features",
@@ -108,7 +109,7 @@ def select(path):
     if path.startswith("tests/podman/"):
         return {"podman-contracts", "python"}
     if path.startswith("tests/spec/") and Path(path).match("tests/spec/*/S-*.md"):
-        return {"spec-fixtures", "feature-cases", "core"}
+        return {"feature-cases", "core"}
     if path.startswith("examples/"):
         return {"python", "pvisor-isolation-regression"}
     if path.startswith("guest/kernel/"):
@@ -222,6 +223,8 @@ def execution_plan(paths=None, reuse=None):
             if "pvisor-gateway" not in affected_packages:
                 rust.discard("rust-gateway")
             jobs.update(rust)
+    if "feature-cases" in jobs:
+        jobs.add("spec-fixtures")
     if jobs & RUNTIME_USERS:
         jobs.add("linux-product")
     if jobs & GUEST_USERS:

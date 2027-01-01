@@ -5,39 +5,14 @@ on:
     inputs:
       plan:
         type: string
-        default: ""
-    outputs:
-      plan:
-        value: ${{ jobs.fast.outputs.plan }}
+        required: true
 
 permissions:
   contents: read
 
 jobs:
-  fast:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      plan: ${{ steps.scope.outputs.plan }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-build-env
-        with:
-          tools: python ruff actionlint ${{ (!inputs.plan || contains(fromJSON(inputs.plan).preflight, 'checks')) && 'rust' || '' }}
-          setup: none
-      - id: scope
-        env:
-          PLAN: ${{ inputs.plan }}
-        run: |
-          if [[ -z "$PLAN" ]]; then PLAN=$(mise run ci-plan); fi
-          echo "plan=$PLAN" >> "$GITHUB_OUTPUT"
-      - run: mise run ci-fast
-        env:
-          CI_CHECK_RUST: ${{ contains(fromJSON(steps.scope.outputs.plan).preflight, 'checks') }}
-
   checks:
-    needs: fast
-    if: contains(fromJSON(needs.fast.outputs.plan).preflight, 'checks')
+    if: contains(fromJSON(inputs.plan).preflight, 'checks')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -50,11 +25,10 @@ jobs:
           shared-key: ci-clippy
       - run: mise run ci-clippy
         env:
-          CI_PACKAGES: ${{ toJSON(fromJSON(needs.fast.outputs.plan).packages) }}
+          CI_PACKAGES: ${{ toJSON(fromJSON(inputs.plan).packages) }}
 
   rust-core:
-    needs: fast
-    if: contains(fromJSON(needs.fast.outputs.plan).preflight, 'rust-core')
+    if: contains(fromJSON(inputs.plan).preflight, 'rust-core')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -73,8 +47,7 @@ jobs:
           pvisor-overlay-core pvisor-overlayfs pvisor-overlaynet pvisor-replay
 
   rust-gateway:
-    needs: fast
-    if: contains(fromJSON(needs.fast.outputs.plan).preflight, 'rust-gateway')
+    if: contains(fromJSON(inputs.plan).preflight, 'rust-gateway')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -88,8 +61,7 @@ jobs:
       - run: mise run test -- pvisor-gateway
 
   agent-plugins:
-    needs: fast
-    if: contains(fromJSON(needs.fast.outputs.plan).preflight, 'agent-plugins')
+    if: contains(fromJSON(inputs.plan).preflight, 'agent-plugins')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -101,35 +73,13 @@ jobs:
         with:
           node: ${{ matrix.node }}
 
-  spec-fixtures:
-    needs: fast
-    if: contains(fromJSON(needs.fast.outputs.plan).preflight, 'spec-fixtures')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/setup-build-env
-        with:
-          tools: python rust jq github:nextest-rs/nextest
-          setup: none
-      - uses: Swatinem/rust-cache@v2
-      - run: mise run test-spec-fixtures
-      - uses: actions/upload-artifact@v4
-        if: contains(fromJSON(needs.fast.outputs.plan).product, 'feature-cases')
-        with:
-          name: scrut-linux
-          path: target/scrut/bin/scrut
-          if-no-files-found: error
-          retention-days: 7
-
   python:
-    needs: fast
-    if: contains(fromJSON(needs.fast.outputs.plan).preflight, 'python')
+    if: contains(fromJSON(inputs.plan).preflight, 'python')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      RUN_SCRIPTS: ${{ fromJSON(needs.fast.outputs.plan).scripts }}
-      BENCH_TOOLS: ${{ fromJSON(needs.fast.outputs.plan).benchmark-tools }}
+      RUN_SCRIPTS: ${{ fromJSON(inputs.plan).scripts }}
+      BENCH_TOOLS: ${{ fromJSON(inputs.plan).benchmark-tools }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-build-env
@@ -152,21 +102,16 @@ jobs:
 
   gate:
     if: always()
-    needs: [fast, checks, rust-core, rust-gateway, agent-plugins, spec-fixtures, python]
+    needs: [checks, rust-core, rust-gateway, agent-plugins, python]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
       - env:
           RESULTS: ${{ toJSON(needs) }}
+          PLAN: ${{ inputs.plan }}
         run: |
           jq -e '
-            . as $results | (.fast.outputs.plan | fromjson) as $plan |
-            ($plan.preflight + ["fast"]) as $run |
-            ($plan.preflight | type == "array") and
-            ($plan.product | type == "array") and
-            (if $plan.product | index("feature-cases") then
-              ($plan.features.include | map(.feature) | length > 0 and length == (unique | length))
-            else true end) and
+            . as $results | (env.PLAN | fromjson).preflight as $run |
             all($run[]; $results[.].result == "success") and
             all(to_entries[]; .key as $id | .value.result ==
               (if $run | index($id) then "success" else "skipped" end))

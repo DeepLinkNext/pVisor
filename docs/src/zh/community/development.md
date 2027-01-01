@@ -166,7 +166,8 @@ nextest 不运行 doctest。请用 `mise run test-doc -- <package>` 单独验证
 | Publish Release | 稳定版 `v*` 标签触发验证和发布。手动运行可构建候选版本，或从已验证的标签运行恢复指定渠道的发布。 |
 
 用 `mise run ci-plan -- --base "$(git merge-base origin/main HEAD)"` 预览已提交变更的检查计划。
-推送前先运行 `mise run ci-fast`。预检通过后，产品测试、macOS 和性能检查各自并行。
+推送前先运行 `mise run ci-fast`。快速检查通过后，CI 并行执行计划选中的
+Rust、Python 和 Node 检查、产品测试、macOS 任务及性能检查。
 Linux 隔离任务要求用户命名空间与 FUSE，文件系统、网络和 Gateway 示例共用一次 release 构建。
 
 将最终的 `CI` 设为必需检查。只有计划明确排除或复用已验证结果的任务才能跳过，
