@@ -53,14 +53,18 @@ fn options(context: &Path) -> BuildOptions {
     }
 }
 
+fn stage_store(work: &Path) -> Store {
+    Store::open(work.join("store")).unwrap()
+}
+
 fn checkpoint_fixture() -> (tempfile::TempDir, Store, Built) {
     let work = tempfile::tempdir().unwrap();
-    let store = Store::open(work.path().join("store")).unwrap();
+    let store = Store::open(work.path().join("docker-home")).unwrap();
     let context = work.path().join("context");
     fs::create_dir(&context).unwrap();
     fs::write(context.join("payload"), "cache contents").unwrap();
     let mut stage = Stage::new(
-        store.clone(),
+        stage_store(work.path()),
         scratch(work.path()).unwrap(),
         "test".into(),
         &options(&context),
@@ -291,9 +295,10 @@ fn cache_prune_evicts_oldest_entries_and_orphaned_locks() {
 
 #[test]
 fn sealed_filesystem_is_reused_for_metadata_only_publication() {
-    let (work, store, built) = checkpoint_fixture();
+    let (work, _, built) = checkpoint_fixture();
     let root = built.image.cache.temporary_root().unwrap().to_owned();
     let original = built.image.id.clone();
+    let store = stage_store(work.path());
     let mut stage = Stage::new(store, built, "next".into(), &options(work.path())).unwrap();
     stage.config["Labels"]["cache"] = "metadata".into();
     let finished = stage.finish(work.path(), BTreeMap::new()).unwrap();
@@ -310,7 +315,7 @@ fn stage_root_enables_virtual_metadata_without_opening_host_storage() {
     let metadata = fs::symlink_metadata(base.image.cache.temporary_root().unwrap()).unwrap();
     let expected =
         filesystem::identity(base.image.cache.temporary_root().unwrap(), &metadata).unwrap();
-    let store = Store::open(work.path().join("store")).unwrap();
+    let store = stage_store(work.path());
     let stage = Stage::new(store, base, "test".into(), &options(&context)).unwrap();
     let upper = stage.store.directory(&stage.instance.id).join("upper");
     let physical = fs::symlink_metadata(&upper).unwrap();
