@@ -41,6 +41,7 @@ mkdir "$work/bin" "$work/tests"
 mkdir -p "$work/scripts/tasks" "$work/tests/tasks" "$work/scripts/packaging"
 cp "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt" "$work/scripts/packaging/"
 cp "$MISE_PROJECT_ROOT"/scripts/tasks/*.sh "$work/scripts/tasks/"
+cp "$MISE_PROJECT_ROOT/scripts/tasks/contract_results.py" "$work/scripts/tasks/"
 cp "$MISE_PROJECT_ROOT"/tests/tasks/*.sh "$work/tests/tasks/"
 cp -R "$MISE_PROJECT_ROOT/tests/spec" "$work/tests/spec"
 ln -s "$MISE_PROJECT_ROOT/tests/podman" "$work/tests/podman"
@@ -60,20 +61,25 @@ args=("$@")
 if [[ "$name" == python3 && "${2:-}" == --check ]]; then
   exec "$PVISOR_TASK_TEST_PYTHON" "$@"
 fi
-if [[ "$name" == python3 && "$1" == */tests/spec/report.py ]]; then
+if [[ "$name" == python3 && ( "$1" == */tests/spec/report.py || "$1" == scripts/tasks/contract_results.py ) ]]; then
   exec "$PVISOR_TASK_TEST_PYTHON" "$@"
 fi
 if [[ "$name" == python3 && "$1" == - ]]; then
   exec "$PVISOR_TASK_TEST_PYTHON" "$@"
 fi
 if [[ "$name" == go && "${2:-}" == -list ]]; then
-  printf '%s\n' TestAlpha TestBeta TestNewCase Test4
+  printf '%s\n' TestAlpha TestBeta TestNewCase
+  if [[ "${PVISOR_TASK_TEST_EMPTY:-0}" != 1 ]]; then echo Test4; fi
+  printf 'ok  \tcommand-line-arguments\t0.002s\n'
 fi
-if [[ ( "$name" == go || "$name" == bats ) && "${PVISOR_TASK_TEST_BAD_RUN:-0}" == 1 ]]; then exit 1; fi
-if [[ "$name" == bats && "${3:-}" == --filter ]]; then
+if [[ "$name" == bats && "$1" == --count ]]; then
+  echo "${PVISOR_TASK_TEST_COUNT:-2}"
+fi
+podman_tap() {
   test "$PODMAN" -ef "$PVISOR_BINARY"
   test ! -e "$5/setup_suite.bash"
   cmp tests/podman/helpers.bash "$5/helpers.bash"
+  printf '1..%d\n' "$(wc -l < tests/podman/system.list)"
   i=0
   while read -r file title; do
     cmp "$PODMAN_SYSTEM/$file" "$5/$file"
@@ -83,6 +89,15 @@ if [[ "$name" == bats && "${3:-}" == --filter ]]; then
     if [[ "$i" == 1 && "${PVISOR_TASK_TEST_SKIP:-0}" == 1 ]]; then title+=" # skip"; fi
     printf 'ok %s %s %s\n' "$i" "$file" "$title"
   done < tests/podman/system.list
+}
+if [[ ( "$name" == go && "${2:-}" == -json ) || ( "$name" == bats && "$1" == --tap ) ]]; then
+  if [[ "$name" == bats && "${3:-}" == --filter ]]; then
+    podman_tap "$@"
+  else
+    cat "$PVISOR_TASK_TEST_LOG.report"
+  fi
+  echo 'runner diagnostic' >&2
+  if [[ "${PVISOR_TASK_TEST_BAD_RUN:-0}" == 1 ]]; then exit 1; fi
 fi
 if [[ "$name" == cargo && "$1" == install && "$2" == scrut ]]; then
   mkdir -p "$CARGO_TARGET_DIR/scrut/bin"
@@ -431,25 +446,94 @@ check_line cargo nextest run --locked -p pvisor-cli --test compose_cli --test do
 PVISOR_TASK_TEST_BAD_NATIVE=1 expect_failure test-feature-native docker-cli
 PVISOR_TASK_TEST_BAD_NATIVE=1 expect_failure test-feature-native docker-compose
 
-export PVISOR_BINARY="$CARGO_TARGET_DIR/release/pvisor"
+export PVISOR_BINARY="$CARGO_TARGET_DIR/release/pvisor" TMPDIR="$work"
+report="$PVISOR_TASK_TEST_LOG.report"
 export CONTRACT_LOGS="$work/podman logs"
 run test-feature-contracts docker-cli podman
 cmp "$work/tests/podman/system.list" "$CONTRACT_LOGS/passed.txt"
 PVISOR_TASK_TEST_SKIP=1 expect_failure test-feature-contracts docker-cli podman
+test ! -e "$CONTRACT_LOGS/passed.txt"
 PVISOR_TASK_TEST_BAD_RUN=1 expect_failure test-feature-contracts docker-cli podman
+
 export CONTRACT_LOGS="$work/bats logs"
+system="$work/tests/spec/docker-cli/regression/system"
+mv "$system" "$work/original-system"
+mkdir "$system"
+printf '@test "one #2574" { true; }\n' > "$system/a.bats"
+printf '@test "two " { true; }\n' > "$system/b.bats"
+printf '1..2\nok 1 one #2574\nok 2 two \n' > "$report"
 run test-feature-contracts docker-cli bats
+check_line bats --count tests/spec/docker-cli/regression/system
 check_line bats --tap --print-output-on-failure tests/spec/docker-cli/regression/system
+printf 'one #2574\ntwo \n' > "$work/expected"
+cmp "$work/expected" "$CONTRACT_LOGS/selected.txt"
+cmp "$work/expected" "$CONTRACT_LOGS/passed.txt"
+cmp "$report" "$CONTRACT_LOGS/bats.tap"
+grep -Fxq 'runner diagnostic' "$CONTRACT_LOGS/bats.tap.stderr"
 PVISOR_TASK_TEST_BAD_RUN=1 expect_failure test-feature-contracts docker-cli bats
+test ! -e "$CONTRACT_LOGS/passed.txt"
+test "$(cat "$CONTRACT_LOGS/bats.tap.status")" == 1
+cmp "$report" "$CONTRACT_LOGS/bats.tap"
+PVISOR_TASK_TEST_COUNT=1 expect_failure test-feature-contracts docker-cli bats
+for invalid in '1..0' '1..2\nok 1 one #2574' '1..2\nok 1 one #2574\nok 2 two  # SKIP why' \
+  '1..2\nok 1 one #2574\nok 2 one #2574' '1..2\nok 1 one #2574\nok 2 other' \
+  '1..2\nok 1 one #2574\nok 2 two \nnot ok 3 extra' '1..2\nok 1 one #2574\nok 1 two '; do
+  printf '%b\n' "$invalid" > "$report"
+  expect_failure test-feature-contracts docker-cli bats
+done
+mv "$system" "$work/fixture-system"
+mkdir "$system"
+PVISOR_TASK_TEST_COUNT=0 expect_failure test-feature-contracts docker-cli bats
+grep -Fq 'empty or duplicate contract selection' "$work/stderr"
+
+go_report() {
+  local event
+  for event; do
+    if [[ "$event" == *:* ]]; then
+      printf '{"Package":"command-line-arguments","Action":"%s","Test":"%s"}\n' "${event%%:*}" "${event#*:}"
+    else
+      printf '{"Package":"command-line-arguments","Action":"%s"}\n' "$event"
+    fi
+  done > "$report"
+}
 for shard in 0 1; do
-  CONTRACT_LOGS="$work/go-$shard" run test-feature-contracts docker-cli "go-$shard"
+  export CONTRACT_LOGS="$work/go-$shard"
+  if [[ "$shard" == 0 ]]; then
+    filter='^(Test4)$'
+    go_report start run:Test4 run:Test4/sub pause:Test4/sub cont:Test4/sub pass:Test4/sub pass:Test4 pass
+  else
+    filter='^(TestAlpha|TestBeta|TestNewCase)$'
+    go_report start run:TestAlpha pass:TestAlpha run:TestBeta pass:TestBeta run:TestNewCase pass:TestNewCase pass
+  fi
+  run test-feature-contracts docker-cli "go-$shard"
   check_line go test -list '^Test' tests/spec/docker-cli/regression/e2e/*.go
+  check_line go test -json -count=1 -timeout=20m -run "$filter" tests/spec/docker-cli/regression/e2e/*.go
+  cmp "$CONTRACT_LOGS/selected.txt" "$CONTRACT_LOGS/passed.txt"
+  cmp "$report" "$CONTRACT_LOGS/go.jsonl"
 done
 # Every discovered name goes to exactly one shard, including a newly added test.
 cat "$work/go-0/selected.txt" "$work/go-1/selected.txt" | LC_ALL=C sort > "$work/selected"
 printf '%s\n' Test4 TestAlpha TestBeta TestNewCase > "$work/expected"
 diff -u "$work/expected" "$work/selected"
+export CONTRACT_LOGS="$work/go-0"
+go_report start run:Test4 pass:Test4 pass
 PVISOR_TASK_TEST_BAD_RUN=1 expect_failure test-feature-contracts docker-cli go-0
+test ! -e "$CONTRACT_LOGS/passed.txt"
+test "$(cat "$CONTRACT_LOGS/go.jsonl.status")" == 1
+cmp "$report" "$CONTRACT_LOGS/go.jsonl"
+PVISOR_TASK_TEST_EMPTY=1 expect_failure test-feature-contracts docker-cli go-0
+grep -Fq 'empty or duplicate contract selection' "$work/stderr"
+for invalid in 'pass' 'run:Test4 skip:Test4 pass' 'run:Test4 fail:Test4 pass' \
+  'run:Test4 run:Test4/sub skip:Test4/sub pass:Test4 pass' 'run:Test4 run:Test4/sub pass:Test4 pass' \
+  'run:Test4 pass:Test4 pass:Test4 pass' 'run:Test4 pass:Test4 run:TestBeta pass:TestBeta pass' \
+  'run:Test4 pass:Test4' 'run:Test4 pass:Test4 fail'; do
+  read -r -a events <<< "$invalid"
+  go_report start "${events[@]}"
+  expect_failure test-feature-contracts docker-cli go-0
+done
+go_report start run:Test4 pass:Test4 pass
+echo '{' >> "$report"
+expect_failure test-feature-contracts docker-cli go-0
 
 run accept-wheel "$work/wheel with spaces.whl" "$work/evidence with spaces.json"
 check_line python3 scripts/packaging/verify_wheel.py "$work/wheel with spaces.whl" --install-smoke --acceptance-log "$work/evidence with spaces.json"

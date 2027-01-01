@@ -11,15 +11,33 @@ case "$suite" in
 esac
 : "${PVISOR_BINARY:?set PVISOR_BINARY to a frozen runtime}"
 : "${CONTRACT_LOGS:?set CONTRACT_LOGS to a private evidence directory}"
+logs=$CONTRACT_LOGS
+unset CONTRACT_LOGS
+[[ "$logs" = /* ]] || logs="$PWD/$logs"
+mkdir -p "$logs"
+# Never reuse a previous attempt's selection or pass evidence.
+rm -f -- "$logs"/{environment,selected,passed,filter}.txt "$logs"/{discovered.txt,bats.tap,go.jsonl}{,.stderr,.status}
 test -x "$PVISOR_BINARY"
 [[ "$PVISOR_BINARY" = /* ]] || export PVISOR_BINARY="$PWD/$PVISOR_BINARY"
 export PVISOR_TEST_IMAGE="${PVISOR_TEST_IMAGE:-docker.io/library/alpine:3.20}"
-mkdir -p "$CONTRACT_LOGS"
+
+results() {
+  python3 scripts/tasks/contract_results.py "$suite" "$logs" "$@"
+}
+capture() {
+  local report="$logs/$1" status=0
+  shift
+  "$@" 2>"$report.stderr" | tee "$report" || status=$?
+  printf '%s\n' "$status" > "$report.status"
+  cat "$report.stderr" >&2
+  return "$status"
+}
+
 {
   uname -a
   "$PVISOR_BINARY" --version
   printf 'suite=%s\nPVISOR_TEST_IMAGE=%s\n' "$suite" "$PVISOR_TEST_IMAGE"
-} | tee "$CONTRACT_LOGS/environment.txt"
+} | tee "$logs/environment.txt"
 fixture=$(mktemp -d)
 cleanup() {
   if [[ $? == 0 ]]; then
@@ -32,9 +50,12 @@ trap cleanup EXIT
 export PVISOR_TEST_SEED_HOME="$fixture/seed" PVISOR_IMAGE_STORE="$fixture/images"
 export PVISOR_DOCKER_HOME="$fixture/store" PVISOR_RUN_HOME="$fixture/runs"
 PVISOR_DOCKER_HOME="$PVISOR_TEST_SEED_HOME" timeout -k 10 120 "$PVISOR_BINARY" pull "$PVISOR_TEST_IMAGE"
+if [[ "$suite" == podman || "$suite" == bats ]]; then
+  unset BATS_FILE_EXTENSION
+  bats --version | tee -a "$logs/environment.txt"
+fi
 if [[ "$suite" == podman ]]; then
   test -s tests/podman/system.list
-  bats --version | tee -a "$CONTRACT_LOGS/environment.txt"
   export PODMAN_SYSTEM="$PWD/tests/podman/upstream/test/system"
   export PVISOR_CONTRACT_ROOT="$fixture" TMPDIR="$fixture"
   # Upstream expands $PODMAN and $IMAGE unquoted.
@@ -47,37 +68,24 @@ if [[ "$suite" == podman ]]; then
   ln -s "$PVISOR_BINARY" "$PODMAN"
   mkdir "$fixture/system"
   cp tests/podman/helpers.bash "$PODMAN_SYSTEM"/helpers.{network,registry}.bash "$fixture/system/"
-  selection="$CONTRACT_LOGS/selected.txt"
-  cp tests/podman/system.list "$selection"
+  results select tests/podman/system.list
+  selection="$logs/selected.txt"
   while read -r file; do
     cp "$PODMAN_SYSTEM/$file" "$fixture/system/"
   done < <(cut -d' ' -f1 "$selection" | sort -u)
   filter=$(cut -d'"' -f2 "$selection" | sed 's/[][\\.^$*+?(){}|]/\\&/g' | paste -sd '|' -)
-  bats --tap --print-output-on-failure --filter "^($filter)$" "$fixture/system" 2>&1 | tee "$CONTRACT_LOGS/bats.tap"
-  # Bats permits zero matches and skips. Require every requested file/title exactly once.
-  sed -nE 's/^ok [0-9]+ ([^ ]+) (.*)$/\1 "\2"/p' "$CONTRACT_LOGS/bats.tap" > "$CONTRACT_LOGS/passed.txt"
-  diff -u "$selection" "$CONTRACT_LOGS/passed.txt"
+  capture bats.tap bats --tap --print-output-on-failure --filter "^($filter)$" "$fixture/system"
 elif [[ "$suite" == bats ]]; then
-  bats --version | tee -a "$CONTRACT_LOGS/environment.txt"
-  bats --tap --print-output-on-failure tests/spec/docker-cli/regression/system 2>&1 | tee "$CONTRACT_LOGS/bats.tap"
+  system=tests/spec/docker-cli/regression/system
+  capture discovered.txt bats --count "$system"
+  results select "$system"
+  capture bats.tap bats --tap --print-output-on-failure "$system"
 else
-  go version | tee -a "$CONTRACT_LOGS/environment.txt"
-  go test -list '^Test' tests/spec/docker-cli/regression/e2e/*.go > "$CONTRACT_LOGS/discovered.txt"
-  export CONTRACT_SHARD="${suite#go-}"
-  python3 - <<'PY'
-import hashlib
-import os
-import re
-from pathlib import Path
-
-logs = Path(os.environ["CONTRACT_LOGS"])
-tests = [s for s in (logs / "discovered.txt").read_text().splitlines() if re.fullmatch(r"Test\w+", s)]
-index = int(os.environ["CONTRACT_SHARD"])
-selected = [s for s in tests if int.from_bytes(hashlib.sha256(s.encode()).digest(), "big") % 2 == index]
-if not selected:
-    raise SystemExit("empty contract shard")
-(logs / "selected.txt").write_text("\n".join(selected) + "\n")
-(logs / "filter.txt").write_text("^(" + "|".join(selected) + ")$")
-PY
-  go test -json -count=1 -timeout=20m -run "$(cat "$CONTRACT_LOGS/filter.txt")" tests/spec/docker-cli/regression/e2e/*.go 2>&1 | tee "$CONTRACT_LOGS/go.jsonl"
+  go version | tee -a "$logs/environment.txt"
+  files=(tests/spec/docker-cli/regression/e2e/*.go)
+  capture discovered.txt go test -list '^Test' "${files[@]}"
+  results select
+  filter=$(cat "$logs/filter.txt")
+  capture go.jsonl go test -json -count=1 -timeout=20m -run "$filter" "${files[@]}"
 fi
+results verify
