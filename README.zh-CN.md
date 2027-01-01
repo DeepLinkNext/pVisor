@@ -36,15 +36,25 @@ Agent 只跑一条测试时，可能用不到镜像里的大部分工具。如�
 python3 -m venv ~/.venvs/pvisor
 source ~/.venvs/pvisor/bin/activate
 python -m pip install pvisor-sandbox
+pvisor --version
+pvisor --help
 ```
 
-运行 Alpine，检查安装是否成功：
+pip 安装的是发行版，不是当前仓库的源码。如果帮助中列出了 `doctor`，运行
+`pvisor doctor --json`，检查 `vm.can_create_vm` 和 `vm.firmware`。
+这一步只检查前置条件。要验证客户机能否启动，请运行 Alpine：
 
 ```bash
 pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
 你应该能看到 `hello`。`--network none` 只关闭客户机的网络，首次运行时宿主仍要下载 Alpine。命令退出后，`--rm` 删除容器，保留镜像缓存。
+
+### 试用当前源码版
+
+如果帮助中没有 `onboard`，请先[从源码构建](docs/src/zh/start/installation.md#nightly-source)，再在同一终端核对 `pvisor --help`。
+运行 `pvisor doctor --verbose` 查看平台详情，再用 `pvisor onboard --demo`
+在临时 Alpine 项目中验证隔离和单次写回。在可信项目中，`pvisor onboard` 还可能下载并缓存工具链镜像。
 
 **需要 VM 内的原生 Codex？** 先用 `pvisor agent --help` 检查安装。两种工作流都需要与 `pvisor` 同目录的 `pvisor-agent`。在可信项目中使用 `pvisor agent codex`，它会直接写入当前目录，使用独立的登录卷。首次使用可运行 `pvisor agent codex -- login --device-auth`。
 
