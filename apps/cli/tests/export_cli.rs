@@ -88,6 +88,7 @@ fn export_help_is_listed_and_inert_and_root_explains_both_network_choices() {
         "approval settings",
         "--cpus",
         "--memory",
+        "0 selects the 512MiB default",
         "--workspace-stage <DIR>",
         "--workspace-from <STAGE>",
         "never overwritten",
@@ -165,7 +166,7 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
     for (command, digest) in [
         (
             "run",
-            "8e5bfccae39ff04b4953332baf8325dde6977621829834e42abfa5eb4c6f130b",
+            "2b4465202b3928ca78d821e2881b201634c399b19431dc47b09427821eb5f8c1",
         ),
         (
             "spawn",
