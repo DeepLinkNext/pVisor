@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Report runtime size metrics and enforce default application boundaries.
+"""Check declared workspace dependencies and default application closures.
 
-Source lines, dependency counts, public declarations and binary bytes are
-informational. Growth does not fail CI. Forbidden dependency edges remain
-architecture errors, independently of the reported metric values.
+Every member must declare its allowed direct providers here. Build scripts
+obey the same boundaries as production code. Source lines, dependency counts,
+public declarations and binary bytes are informational; growth does not fail CI.
 """
 
 import argparse
@@ -11,6 +11,43 @@ import json
 import re
 import subprocess
 from pathlib import Path
+
+EXECUTION_COMPONENTS = {
+    "pvisor-core",
+    "pvisor-init",
+    "pvisor-overlay-core",
+    "pvisor-overlaynet",
+    "pvisor-vm",
+}
+WORKSPACE_DEPENDENCIES = {
+    # Shared records, guest bootstrap and the standalone compatibility probe.
+    "pvisor-core": set(),
+    "pvisor-init": set(),
+    "pvisor-linux-compat": set(),
+    # Drivers and adapters depend on contracts, never on their runtime callers.
+    "pvisor-overlay-core": {"pvisor-core"},
+    "pvisor-overlaynet": {"pvisor-core"},
+    "pvisor-overlayfs": {"pvisor-core", "pvisor-overlay-core"},
+    "pvisor-gateway": {"pvisor-core", "pvisor-overlaynet"},
+    "pvisor-vm": {"pvisor-core", "pvisor-init", "pvisor-overlay-core"},
+    # Native Windows containers and the Unix runtime compose their own drivers.
+    "pvisor-containers": {"pvisor-core", "pvisor-init", "pvisor-overlaynet", "pvisor-vm"},
+    "pvisor": EXECUTION_COMPONENTS | {"pvisor-overlayfs", "pvisor-gateway"},
+    # Applications consume libraries, not one another.
+    "pvisor-agent": set(),
+    "pvisor-cli": EXECUTION_COMPONENTS | {"pvisor", "pvisor-containers", "pvisor-gateway"},
+    "pvisor-replay": {"pvisor-core", "pvisor"},
+    "pvisor-shim": EXECUTION_COMPONENTS,
+}
+OPTIONAL_ONLY = {
+    ("pvisor", "pvisor-gateway"),
+    ("pvisor-cli", "pvisor-gateway"),
+    ("pvisor-replay", "pvisor"),
+    ("pvisor-shim", "pvisor-vm"),
+    ("pvisor-shim", "pvisor-overlaynet"),
+}
+# VM filesystem tests use the runtime's environment snapshot helpers.
+DEV_ONLY = {("pvisor-vm", "pvisor")}
 
 RUNTIME_FORBIDDEN = {
     "pvisor-agent",
@@ -34,6 +71,60 @@ APP_FORBIDDEN = {
     "crossterm",
     "vt100",
 }
+
+
+def workspace_packages():
+    # --no-deps lists only members, with declarations for every target and feature.
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], text=True
+    )
+    return json.loads(metadata)["packages"]
+
+
+def dependency_violation(owner, provider, kind, optional):
+    edge = (owner, provider)
+    if edge in DEV_ONLY:
+        return None if kind == "dev" else "allowed only in dev-dependencies"
+    allowed = WORKSPACE_DEPENDENCIES[owner]
+    if provider not in allowed:
+        return f"allowed workspace dependencies: {', '.join(sorted(allowed)) or 'none'}"
+    if edge in OPTIONAL_ONLY and kind != "dev" and not optional:
+        return "must be optional"
+    return None
+
+
+def check_workspace_boundaries(packages):
+    members = {package["name"] for package in packages}
+    errors = []
+    for package in packages:
+        owner = package["name"]
+        manifest = package["manifest_path"]
+        if owner not in WORKSPACE_DEPENDENCIES:
+            errors.append(
+                f"{manifest}: unclassified workspace member {owner}; "
+                "define its allowed providers in WORKSPACE_DEPENDENCIES"
+            )
+            continue
+        for dep in package["dependencies"]:
+            # Cargo's name is the package, not the local alias in rename.
+            provider = dep["name"]
+            if provider not in members:
+                continue
+            kind = dep["kind"] or "normal"
+            reason = dependency_violation(owner, provider, kind, dep["optional"])
+            if not reason:
+                continue
+
+            details = [kind]
+            if dep["optional"]:
+                details.append("optional")
+            if dep["target"]:
+                details.append(dep["target"])
+            if dep["rename"]:
+                details.append(f"as {dep['rename']}")
+            errors.append(f"{manifest}: {owner} -> {provider} ({', '.join(details)}): {reason}")
+    if errors:
+        raise AssertionError("workspace dependency violations:\n" + "\n".join(sorted(errors)))
 
 
 def dependency_closure(package):
@@ -74,13 +165,25 @@ def source_lines(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--workspace-only",
+        action="store_true",
+        help="check Cargo manifests only, without resolving closures or reporting metrics",
+    )
+    mode.add_argument(
         "binary",
         nargs="?",
         type=Path,
         help="default pvisor-cli application binary (informational byte size only)",
     )
     args = parser.parse_args()
+    members = workspace_packages()
+    check_workspace_boundaries(members)
+    if args.workspace_only:
+        print(f"Checked dependency directions for {len(members)} workspace members.")
+        return
+
     packages = dependency_closure("pvisor")
     app_packages = dependency_closure("pvisor-cli")
     check_boundaries(packages, app_packages)
@@ -113,4 +216,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except AssertionError as error:
+        raise SystemExit(str(error)) from None

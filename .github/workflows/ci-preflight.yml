@@ -20,6 +20,8 @@ jobs:
       - uses: ./.github/actions/setup-build-env
         with:
           tools: python uv jq rust
+      - name: Check declared workspace dependency directions
+        run: mise run check-application-boundaries -- --workspace-only
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: ci-clippy
