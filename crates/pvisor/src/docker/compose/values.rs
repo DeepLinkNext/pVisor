@@ -1,6 +1,47 @@
 use super::*;
 use serde::{Deserializer, de::Error};
 
+// Interpolation produces strings. Coerce only fields with a numeric or boolean
+// contract; environment, command and label values must retain their spelling.
+pub(super) fn boolean<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    match serde_yaml::Value::deserialize(d)? {
+        serde_yaml::Value::Bool(value) => Ok(value),
+        serde_yaml::Value::String(text) if text == "true" => Ok(true),
+        serde_yaml::Value::String(text) if text == "false" => Ok(false),
+        _ => Err(D::Error::custom("expected true or false")),
+    }
+}
+
+fn unsigned<'de, D, T>(d: D, message: &str) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: TryFrom<u64>,
+{
+    let value = match serde_yaml::Value::deserialize(d)? {
+        serde_yaml::Value::Null => return Ok(None),
+        serde_yaml::Value::Number(number) => number.as_u64(),
+        serde_yaml::Value::String(text) if text.bytes().all(|b| b.is_ascii_digit()) => {
+            text.parse::<u64>().ok()
+        }
+        _ => None,
+    };
+    value
+        .and_then(|n| T::try_from(n).ok())
+        .map(Some)
+        .ok_or_else(|| D::Error::custom(message))
+}
+
+pub(super) fn cpus<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u8>, D::Error> {
+    unsigned(
+        d,
+        "cpus must be a positive whole vCPU count, not a fractional CPU quota",
+    )
+}
+
+pub(super) fn retries<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    unsigned(d, "healthcheck retries must be a positive integer")
+}
+
 // Only the spelling participates in config export and service identity.
 #[derive(Clone, Debug, Serialize)]
 #[serde(transparent)]

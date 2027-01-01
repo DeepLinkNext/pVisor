@@ -51,13 +51,13 @@ impl Dependencies {
 pub(super) struct Definition {
     #[serde(default)]
     test: Option<Words>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "values::boolean")]
     disable: bool,
     #[serde(default)]
     interval: Option<String>,
     #[serde(default)]
     timeout: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "values::retries")]
     retries: Option<u32>,
     #[serde(default)]
     start_period: Option<String>,

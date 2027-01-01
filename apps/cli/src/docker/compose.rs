@@ -130,7 +130,7 @@ enum ComposeCommand {
         /// Remove containers for services absent from the file.
         #[arg(long)]
         remove_orphans: bool,
-        /// Explicitly remove owned named volumes and container anonymous volumes.
+        /// Remove owned named and anonymous volumes. Same-named projects share resources across directories.
         #[arg(short, long)]
         volumes: bool,
     },
@@ -268,6 +268,12 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
             volumes,
             ..
         } => {
+            if volumes && args.project_name.is_none() {
+                eprintln!(
+                    "Warning: down -v targets project {:?} across directories in this store. Use a distinct -p NAME for each checkout.",
+                    project.name()
+                );
+            }
             project.down(
                 &store,
                 timeout.map(Duration::from_secs),

@@ -14,7 +14,9 @@ pub(in crate::docker) fn is_staged_name(name: &str) -> bool {
 pub(super) struct Definition {
     #[serde(default)]
     pub(super) name: Option<String>,
-    #[serde(default)]
+    #[serde(skip)]
+    pub(super) generated_name: bool,
+    #[serde(default, deserialize_with = "values::boolean")]
     external: bool,
     #[serde(default)]
     driver: Option<String>,
@@ -33,6 +35,7 @@ impl Definition {
             !self.external || self.driver.is_none(),
             "external volumes cannot specify a driver"
         );
+        self.generated_name = self.name.is_none();
         let name = self.name.get_or_insert_with(|| {
             if self.external {
                 key.into()
