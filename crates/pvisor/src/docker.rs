@@ -46,6 +46,7 @@ mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live_fork;
 mod logs;
+pub use logs::{LogOptions, LogStart};
 mod metadata;
 mod session;
 pub use session::ContainerProfile;
@@ -2958,6 +2959,13 @@ fn run_owner_generation(
             .mode(0o600)
             .open(directory.join("stderr.log"))?;
         let stderr_offset = stderr.metadata()?.len();
+        let mut log_clock = if instance.compose.is_some() {
+            logs::Clock::open(&directory, &stdout, &stderr)
+                .inspect_err(|e| eprintln!("Compose log timestamps unavailable: {e}"))
+                .ok()
+        } else {
+            None
+        };
         let mut command = Command::new(std::env::current_exe()?);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let ram = live_fork::inherited_ram(&directory)?;
@@ -2998,7 +3006,14 @@ fn run_owner_generation(
         let mut health = None;
         loop {
             publications.check()?;
-            if let Some(status) = child.try_wait()? {
+            let status = child.try_wait()?;
+            if let Some(clock) = &mut log_clock
+                && let Err(error) = clock.observe()
+            {
+                eprintln!("Compose log timestamps unavailable: {error}");
+                log_clock = None;
+            }
+            if let Some(status) = status {
                 ensure!(
                     fs::read(directory.join(format!("boot-{}", instance.generation)))
                         .is_ok_and(|bytes| bytes == b"ready"),

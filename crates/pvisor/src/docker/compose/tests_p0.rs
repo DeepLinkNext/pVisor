@@ -1424,6 +1424,20 @@ fn equal_launch_values_keep_distinct_config_identity(
 }
 
 #[test]
+fn compose_pairs_reject_non_scalar_values_and_non_string_list_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    for field in [
+        "environment: {PORT: [8000]}",
+        "labels: {version: {major: 1}}",
+        "build: {args: {VERSION: .nan}}",
+        "environment: [false]",
+    ] {
+        let yaml = format!("services: {{api: {{image: app, {field}}}}}");
+        assert!(load(dir.path(), &yaml).is_err(), "{field}");
+    }
+}
+
+#[test]
 fn list_and_map_forms_preserve_empty_values_and_embedded_equals() {
     let root = tempfile::tempdir().unwrap();
     let load_pairs = |pairs: &str| {

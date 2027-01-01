@@ -3,6 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod building;
+mod operations;
 mod readiness;
 pub(super) use readiness::milliseconds;
 mod reconcile;
@@ -15,6 +16,15 @@ mod tests_p0;
 pub(super) mod volumes;
 
 pub use building::BuildSettings;
+
+/// Whether to resolve service environment files or use persisted containers.
+#[derive(Clone, Copy)]
+pub enum LoadMode {
+    /// Load all inputs for validation, building or new service admission.
+    Admission,
+    /// Use persisted service environments for existing containers only.
+    Existing,
+}
 
 /// When `up` builds a service's local image.
 #[derive(Clone, Copy, Debug, Default)]
@@ -104,7 +114,10 @@ struct Document {
 #[serde(default, deny_unknown_fields)]
 struct Service {
     image: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        deserialize_with = "building::definition",
+        skip_serializing_if = "Option::is_none"
+    )]
     build: Option<building::Definition>,
     #[serde(deserialize_with = "arguments")]
     command: Option<Vec<String>>,
@@ -217,22 +230,51 @@ fn labels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Str
 }
 
 fn pairs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Environment, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Input {
-        Map(Environment),
-        List(Vec<String>),
+    use serde::de::Error;
+    use serde_yaml::Value;
+    let mut result = Environment::new();
+    match Value::deserialize(d)? {
+        Value::Mapping(map) => {
+            for (key, value) in map {
+                let Value::String(key) = key else {
+                    return Err(D::Error::custom("expected a string key"));
+                };
+                let value = match value {
+                    Value::Null => None,
+                    Value::String(text) => Some(text),
+                    Value::Bool(flag) => Some(flag.to_string()),
+                    Value::Number(number) if number.as_f64().is_some_and(f64::is_finite) => {
+                        Some(number.to_string())
+                    }
+                    _ => {
+                        return Err(D::Error::custom(format!(
+                            "{key}: expected a string, number, boolean or null"
+                        )));
+                    }
+                };
+                result.insert(key, value);
+            }
+        }
+        Value::Sequence(list) => {
+            for entry in list {
+                let Value::String(entry) = entry else {
+                    return Err(D::Error::custom(
+                        "expected a list of NAME or NAME=VALUE strings",
+                    ));
+                };
+                match entry.split_once('=') {
+                    Some((key, value)) => result.insert(key.to_owned(), Some(value.to_owned())),
+                    None => result.insert(entry, None),
+                };
+            }
+        }
+        _ => {
+            return Err(D::Error::custom(
+                "expected a mapping or a list of NAME[=VALUE] strings",
+            ));
+        }
     }
-    Ok(match Input::deserialize(d)? {
-        Input::Map(map) => map,
-        Input::List(list) => list
-            .into_iter()
-            .map(|entry| match entry.split_once('=') {
-                Some((key, value)) => (key.to_owned(), Some(value.to_owned())),
-                None => (entry, None),
-            })
-            .collect(),
-    })
+    Ok(result)
 }
 
 /// An opaque, validated image-based Compose project.
@@ -263,7 +305,7 @@ impl Project {
     /// Image-dependent executable validation occurs during admission, not load.
     /// No shell or host command is executed. Config output can contain secrets.
     pub fn load(file: Option<&Path>, name: Option<&str>) -> anyhow::Result<Self> {
-        Self::load_config(file, name, true)
+        Self::load_with_env_files(file, name, &[], LoadMode::Admission)
     }
 
     /// Load a definition for operations on existing containers.
@@ -271,14 +313,20 @@ impl Project {
     /// Existing containers use their persisted environment, so this path
     /// does not read service `env_file` files.
     pub fn load_for_existing(file: Option<&Path>, name: Option<&str>) -> anyhow::Result<Self> {
-        Self::load_config(file, name, false)
+        Self::load_with_env_files(file, name, &[], LoadMode::Existing)
     }
 
-    fn load_config(
+    /// Load as in [`Self::load`] or [`Self::load_for_existing`] with explicit
+    /// project variable files. Nonempty paths replace the optional project
+    /// `.env`; paths are relative to the caller, and every file is required.
+    /// Later entries win, then the shell. No process environment is changed.
+    pub fn load_with_env_files(
         file: Option<&Path>,
         name: Option<&str>,
-        for_admission: bool,
+        env_files: &[PathBuf],
+        mode: LoadMode,
     ) -> anyhow::Result<Self> {
+        let for_admission = matches!(mode, LoadMode::Admission);
         let file = match file {
             Some(file) => file.canonicalize().context("read Compose file")?,
             None => discover_file()?,
@@ -286,11 +334,15 @@ impl Project {
         let base = file.parent().context("Compose file has no parent")?;
         let shell: BTreeMap<String, String> = std::env::vars().collect();
         let mut variables = BTreeMap::new();
-        let dotenv = base.join(".env");
-        match fs::read_to_string(&dotenv) {
-            Ok(text) => read_environment(&text, &mut variables, &shell)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("read Compose .env"),
+        let default = [base.join(".env")];
+        let optional = env_files.is_empty();
+        for path in if optional { &default[..] } else { env_files } {
+            let text = match fs::read_to_string(path) {
+                Err(error) if optional && error.kind() == io::ErrorKind::NotFound => continue,
+                result => result.with_context(|| format!("read Compose variable file {path:?}"))?,
+            };
+            read_environment(&text, &mut variables, &shell)
+                .with_context(|| format!("invalid Compose variable file {path:?}"))?;
         }
         variables.extend(shell.clone());
         let mut value: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&file)?)?;
@@ -362,7 +414,9 @@ impl Project {
                 "service {key} needs an image or build"
             );
             if let Some(build) = &mut service.build {
-                build.resolve(base, &variables)?;
+                build
+                    .resolve(base, &variables)
+                    .with_context(|| format!("service {key}"))?;
             }
             service.generated_container_name = service.container_name.is_none();
             let container = service
@@ -644,11 +698,37 @@ impl Project {
         options: &UpOptions,
         progress: &mut dyn FnMut(PullProgress),
     ) -> anyhow::Result<Vec<Instance>> {
+        self.up_until(store, services, options, progress, &|| false)
+    }
+
+    /// Like [`Self::up`], but check an interruption flag before starting each
+    /// member and while waiting for dependencies. On interruption return the
+    /// admitted prefix for [`Self::stop_attached`]. In-progress builds, starts
+    /// and explicit `wait` readiness checks retain their own timeouts.
+    pub fn up_until(
+        &self,
+        store: &Store,
+        services: &[String],
+        options: &UpOptions,
+        progress: &mut dyn FnMut(PullProgress),
+        cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<Vec<Instance>> {
         ensure!(
             self.service_env_files_resolved,
             "Compose up requires resolved service env files"
         );
         let _lease = self.lease(store)?;
+        self.up_locked(store, services, options, progress, cancelled)
+    }
+
+    fn up_locked(
+        &self,
+        store: &Store,
+        services: &[String],
+        options: &UpOptions,
+        progress: &mut dyn FnMut(PullProgress),
+        cancelled: &dyn Fn() -> bool,
+    ) -> anyhow::Result<Vec<Instance>> {
         ensure!(
             !options.wait_timeout.is_zero(),
             "readiness timeout must be positive"
@@ -665,7 +745,10 @@ impl Project {
         for instance in instances {
             let service = instance.compose.as_ref().unwrap().service.clone();
             if options.dependencies {
-                self.wait_dependencies(store, &service, deadline)?;
+                self.wait_dependencies_until(store, &service, deadline, cancelled)?;
+            }
+            if cancelled() {
+                return Ok(started);
             }
             let completed_job = self.is_completion_job(&service)
                 && instance.state == "exited"
@@ -691,28 +774,8 @@ impl Project {
     /// Running services are not monitored for subsequent exits by this call.
     pub fn start(&self, store: &Store, services: &[String]) -> anyhow::Result<Vec<Instance>> {
         let _lease = self.lease(store)?;
-        let instances = self.instances(store, services)?;
-        ensure!(
-            instances.len() == self.order(services, false)?.len(),
-            "service has no container; use compose up -d"
-        );
-        instances
-            .into_iter()
-            .map(|instance| {
-                let instance = if instance.state == "running" {
-                    instance
-                } else {
-                    store.start(&instance.id)?
-                };
-                ensure!(
-                    instance.state != "exited" || instance.exit_code == Some(0),
-                    "service {} exited during start with code {:?}; inspect compose logs",
-                    instance.name,
-                    instance.exit_code
-                );
-                Ok(instance)
-            })
-            .collect()
+        let members = self.existing_members(store, services)?;
+        Self::start_existing(store, members, false)
     }
 
     /// Stop selected recorded members in reverse dependency order, retaining
@@ -818,7 +881,16 @@ impl Project {
     }
 
     fn create_request(&self, name: &str, store: &Store, image: &Image) -> anyhow::Result<Create> {
-        let service = &self.document.services[name];
+        self.service_request(name, &self.document.services[name], store, image)
+    }
+
+    fn service_request(
+        &self,
+        name: &str,
+        service: &Service,
+        store: &Store,
+        image: &Image,
+    ) -> anyhow::Result<Create> {
         let environment = &service.environment;
         let defaults = VmShape::default();
         let mut mounts = vec![];

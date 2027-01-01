@@ -100,6 +100,59 @@ fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh and sleep"]
+fn compose_native_foreground_restart_and_disposable_jobs() {
+    let case = Case::new();
+    case.write(serde_json::json!({
+        "services": {
+            "db": {
+                "image": "fixture:latest", "command": ["sh", "-c", "exec sleep 90"]
+            },
+            "api": {
+                "image": "fixture:latest", "depends_on": ["db"],
+                "environment": {"ROLE": "orders"},
+                "command": ["sh", "-c", "echo ready; exec sleep 90"]
+            },
+            "report": {
+                "image": "fixture:latest", "command": ["sh", "-c", "echo done"]
+            }
+        }
+    }));
+    case.call(&["up", "--wait", "api"], 0);
+    let original = case.instance("api");
+    let db = case.instance("db");
+    let job = case.call(
+        &["run", "--rm", "api", "sh", "-c", "echo \"$ROLE\"; exit 17"],
+        17,
+    );
+    assert_eq!(job.stdout, b"orders\n");
+    assert_eq!(case.store.instances(true).unwrap().len(), 2);
+    case.call(&["restart", "-t", "1", "api"], 0);
+    let restarted = case.instance("api");
+    assert_eq!(original.id, restarted.id);
+    assert_ne!(original.generation, restarted.generation);
+    assert_eq!(case.instance("db").generation, db.generation);
+    for _ in 0..2 {
+        let result = case.call(&["up", "--foreground", "report"], 0);
+        assert_eq!(result.stdout, b"report | done\n");
+    }
+    assert_eq!(
+        case.call(&["logs", "report"], 0).stdout,
+        b"report | done\nreport | done\n"
+    );
+    let tail = case.call(&["logs", "--tail", "1", "--timestamps", "report"], 0);
+    let line = std::str::from_utf8(&tail.stdout).unwrap();
+    let stamp = line
+        .strip_prefix("report | ")
+        .unwrap()
+        .strip_suffix(" done\n")
+        .unwrap();
+    chrono::DateTime::parse_from_rfc3339(stamp).unwrap();
+    case.call(&["down", "-t", "1"], 0);
+    assert!(case.store.instances(true).unwrap().is_empty());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Linux virtualization, firmware and an image with GNU sed/coreutils"]

@@ -943,7 +943,7 @@ escalation. Values below `-1` are rejected before contacting a container.
 | Command | Implemented options |
 | --- | --- |
 | `run` | `--platform`, `--name`, `--rm`, `-d`, `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, `--entrypoint`, `-v`, `-p`, `--cpus`, `-m/--memory`, `-M`, `--memory-pool`, `--managed-memory`, `--shared-kernel-base`, `--branchable`, `--network`/`--net bridge/none/NAME`, `--ip`, `-l/--label`, `--restart`, `--stop-signal`, `--stop-timeout`, `--no-healthcheck` |
-| `build` | Local context, `-f`, `--ignorefile`, `--format oci/docker`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
+| `build` | Local context, `--check`, `-f`, `--ignorefile`, `--format oci/docker`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
 | `pull` | `--platform` and `--username` with `--password-stdin` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh` |
 | `push`, `image push`, `image publish` | Publish an ordinary image with `--to` and `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`. Ordinary OCI push is unsupported. |
 | `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format`, `--sort repository` |
@@ -1192,10 +1192,12 @@ pvisor compose config -q
 pvisor compose pull
 pvisor compose up -d
 pvisor compose ps
-pvisor compose logs -f web
+pvisor compose logs --tail 20 --timestamps web
+pvisor compose run --rm web python --version
 pvisor compose exec -T web python -c 'print("hello")'
 pvisor compose stop
 pvisor compose start
+pvisor compose restart web
 pvisor compose down
 ```
 
@@ -1210,8 +1212,11 @@ Long mappings additionally support `condition: service_started`,
 require an effective check; successful completion jobs are not rerun by unchanged
 `up` (explicit `start` can rerun them). Failed health/completion conditions and
 startup errors block downstream startup; already-started services are not rolled back.
+Without a health check, `up --wait` waits for a running process. Its HTTP
+listener may not be ready yet. Probe the endpoint in `healthcheck.test` and
+use `condition: service_healthy` for clients that need it during startup.
 
-Place `-f FILE` and `-p/--project-name NAME` **before the subcommand**. One file
+Place `-f FILE`, `--env-file PATH` and `-p/--project-name NAME` **before the subcommand**. One Compose file
 is supported. Omission searches the current directory and parents, preferring
 `compose.yaml`, `compose.yml`, `docker-compose.yaml`, then `docker-compose.yml`
 in each directory. Project naming uses `-p`, `COMPOSE_PROJECT_NAME`, top-level
@@ -1316,15 +1321,29 @@ fails the wait; old execution health cannot satisfy a successor's readiness.
 Local builds accept `build: ./context` or a mapping with `context` (default `.`),
 `dockerfile` (relative to the context), `args` (map/list), `target`, and
 `network: default|none`. Contexts resolve relative to the Compose file.
+When `dockerfile` is omitted, `build` and `up` use the same `Dockerfile` then
+`Containerfile` lookup and ignore rules as [standalone builds](#vm-isolated-image-builds-experimental).
+`config --images` lists one effective image reference per service in the same
+order as `config --services`, without opening the store or reading Dockerfiles.
 Image-only services are skipped by `compose build`. Build-only services receive
 the tag `<project>-<service>:latest`; `image` overrides that tag when provided.
 
 ```bash
+pvisor compose config --images
+pvisor compose build --check --with-dependencies app
+pvisor compose build --build-arg VERSION=1 app
 pvisor compose build
 pvisor compose build --no-cache --pull app
 pvisor compose up -d --build app
 pvisor compose up -d --no-build
 ```
+
+Naming services builds only those services by default. `--with-dependencies`
+also selects transitive `depends_on` dependencies, once each, in dependency
+order. `--check` checks the same selection without building or publishing.
+Repeatable `--build-arg NAME[=VALUE]` overrides `build.args` for each selected
+build. The last value wins, `NAME=` is empty, and bare `NAME` forwards that
+host variable if set. Overrides do not change interpolation or later builds.
 
 `up` builds missing local images when a build section exists; `--build` always
 invokes the builder, and `--no-build` never builds. This bounded profile is
@@ -1338,6 +1357,13 @@ cache, context admission and Dockerfile limits. Each build RUN uses 2 vCPUs,
 Build arguments are persisted in local cache records and must not contain secrets.
 
 Shell variables override the file directory's `.env` for interpolation.
+`compose --env-file base.env --env-file dev.env config` replaces that optional
+file with required files relative to the invoking directory. Later files win;
+shell variables still take precedence. Service `env_file` remains relative to
+the Compose file and does not set project-level interpolation variables.
+In `build.args`, `environment` and `labels` mappings, finite numbers and
+booleans become strings. Quote values such as `"2.00"` to preserve spelling.
+List entries must be strings. Null and empty strings remain distinct.
 `cpus` and `healthcheck.retries` accept decimal integer strings after expansion,
 such as `cpus: ${CORES:-2}`. `tty`, `stdin_open`, `healthcheck.disable` and volume
 `external` accept `true` or `false` strings. `config` emits native numbers and
@@ -1362,7 +1388,11 @@ contain secrets; `config -q`
 validates without printing values, and `config --services` lists service keys.
 Configuration validation never opens the Docker store or launches a Session.
 
-`up` requires `-d` or `--wait` (which implies detached mode). `--wait` waits for
+`up` follows service output in a terminal. Use `--foreground` to attach when
+redirecting output, or `-d` to detach. Ctrl+C stops the attached service
+owners in reverse dependency order, retaining containers and volumes. A
+replacement or manual restart is not stopped by an older frontend.
+`--wait` implies detached mode and waits for
 selected services to be running/healthy, or required completion jobs to exit 0.
 `--wait-timeout SECONDS` bounds readiness/dependency waits after preparation
 (default 60 s); VM startup and transport operations retain their own bounds.
@@ -1371,15 +1401,26 @@ selected services whose resolved runtime configuration or local image ID changed
 `--force-recreate` replaces every selected member; `--no-recreate` keeps existing
 members even after changes. These flags conflict. `up -t/--timeout` controls
 replacement stop grace (default 10 seconds). `--no-deps` omits dependencies.
-`up SERVICE...` otherwise includes dependencies; `pull`, `start`, `stop`,
+`up SERVICE...` otherwise includes dependencies; `pull`, `start`, `stop`, `restart`,
 `logs`, and `ps` select only the named services, or all services when omitted.
 `start` reports an already-observed nonzero exit as failure, including failed
 guest initialization. A successfully completed task may return `exited` with
 code 0. It does not wait for subsequent workload exits; use `up --wait` for
 readiness rather than treating `start` as a liveness monitor.
+`restart` stops existing containers in reverse dependency order and starts
+them in dependency order. It keeps the admitted image, configuration, ID and
+writable files. Use `up` to apply changes.
+`run --rm [--no-deps] SERVICE [COMMAND...]` runs a noninteractive one-off
+command, preserving the entrypoint, service environment, mounts and network.
+It starts dependencies unless disabled. It does not publish service ports,
+claim the service's DNS name, or apply its restart policy. Exit removes the
+job and returns its exit code, leaving dependencies and named volumes intact.
 `ps -a` includes stopped containers and `-q` prints full IDs. `logs -f` follows
 selected services concurrently, prefixing output by service; streams are not
-timestamp-merged. `exec` defaults to interactive TTY; use `-T` for scripts and
+timestamp-merged. `--tail N` selects the last N lines of each output stream;
+`--tail 0 -f` follows new bytes. `--timestamps` shows the UTC host observation
+time for each line's first bytes, shared within an observed batch, or
+`[unknown]` for unindexed history. `exec` defaults to interactive TTY; use `-T` for scripts and
 `--interactive=false` to close stdin. Guest exec exit status is preserved.
 `stop` and `down` accept `-t/--timeout SECONDS`; omission uses recorded service grace.
 
@@ -1420,7 +1461,7 @@ Explicit anonymous mount syntax,
 remote/inline build contexts, build secrets/SSH/cache mounts, nonlocal volume
 drivers/options, custom/external/multiple networks, long-form ports/mounts,
 dependency `restart`/`required` options, profiles, scaling, multiple-file merging,
-secrets/config objects, staged binds and attached `up` are not implemented.
+secrets/config objects and staged binds are not implemented.
 VM/platform and networking limits are the same as `run`.
 
 Validation: `mise run test -- pvisor-cli -- -E 'binary(compose_cli)'`
@@ -1462,8 +1503,9 @@ Additional native edge cases live in
 
 | Case | Assertions |
 | --- | --- |
-| [`compose_native_gnu_atomic_replacement_preserves_virtual_permissions`](../../tests/spec/docker-compose/regression/compose_edge_cases.rs#L106) | Linux real GNU sed/cp preserve guest UID/GID/mode across atomic replacement on rootfs and managed volume; `PVISOR_COMPOSE_TEST_GNU` selects a GNU-tool image (default Debian bookworm-slim) |
-| [`compose_native_rootfs_symlink_ownership_survives_restart_without_changing_target`](../../tests/spec/docker-compose/regression/compose_edge_cases.rs#L138) | Linux rootfs lower/upper symlink `lchown`, unchanged managed-volume target ownership, and retained link identity/data across same-container restart |
+| [`compose_native_foreground_restart_and_disposable_jobs`](../../tests/spec/docker-compose/regression/compose_edge_cases.rs#L105) | Job exit and removal, restart identity, current foreground output and timestamped log history |
+| [`compose_native_gnu_atomic_replacement_preserves_virtual_permissions`](../../tests/spec/docker-compose/regression/compose_edge_cases.rs#L159) | Linux real GNU sed/cp preserve guest UID/GID/mode across atomic replacement on rootfs and managed volume; `PVISOR_COMPOSE_TEST_GNU` selects a GNU-tool image (default Debian bookworm-slim) |
+| [`compose_native_rootfs_symlink_ownership_survives_restart_without_changing_target`](../../tests/spec/docker-compose/regression/compose_edge_cases.rs#L191) | Linux rootfs lower/upper symlink `lchown`, unchanged managed-volume target ownership, and retained link identity/data across same-container restart |
 | `compose_native_nonroot_unix_socket_and_boot_hostname_survive_restart` | Rootfs AF_UNIX bind/health as UID 65534, socket identity/umask and cross-user denial, unique non-loopback boot hostname, generated-hosts refresh across restart |
 | `compose_native_nonroot_atomic_file_replacement_and_missing_source_recovery` | UID 65534 health/exec identity, cwd/env, ro/rw authority, old inode after atomic host replacement, new inode on restart, deleted-source failure and retry without replacing the container |
 | `compose_native_failed_completion_job_recovers_without_rerunning_success` | Exit 17 blocks the dependent, fixing input retries the same job container, successful jobs are reused across repeated up and dependent restart |
@@ -1903,6 +1945,7 @@ privately before use; macOS copies retain the existing signing procedure.
 ## VM-isolated image builds (experimental)
 
 ```bash
+pvisor build --check .
 pvisor build -t app:local --network=none .
 pvisor run --rm app:local
 pvisor build -f Dockerfile -t app:local --build-arg VERSION=1 \
@@ -1913,6 +1956,20 @@ pvisor builder prune --all --force --filter until=24h --keep-storage 2GB
 ```
 
 `build` looks for `Dockerfile`, then `Containerfile`, unless `-f` is explicit.
+Progress on stderr identifies the stage and step; Compose also identifies the
+service. The target (last stage by default) selects its transitive FROM and
+COPY --from dependencies. Unrelated stages do not pull bases or execute RUN.
+A variable in `COPY --from` conservatively retains all earlier stages. Numeric
+stage references keep their original zero-based numbering.
+`--check` validates the local context directory, definition syntax, stage
+references, native platform and ignore rules. `--target` selects a stage by
+name or zero-based index. `--check -q` is silent on success. For local COPY,
+it checks that literal paths and globs match visible entries after filtering,
+without following links or reading file payloads. Actual builds still check
+variable-dependent paths, previous-stage files, storage boundaries and image
+contents. Checks never open storage, pull bases, execute RUN or publish.
+`--check` conflicts with `--pull`, `--no-cache`, `--iidfile` and `--output`.
+
 `--ignorefile PATH` replaces default rules. Otherwise a definition-specific
 `.dockerignore` wins, then `.dockerignore` or `.containerignore` (the latter
 first for `Containerfile`). `--format docker` selects Docker schema 2 media

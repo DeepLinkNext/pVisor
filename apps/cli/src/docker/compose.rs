@@ -1,12 +1,19 @@
 //! Compose syntax and rendering; project ownership belongs to the runtime.
 use super::*;
-use pvisor::docker::compose::{BuildPolicy, BuildSettings, Project, RecreatePolicy, UpOptions};
+use crate::host::frontend::Frontend;
+use pvisor::docker::compose::{
+    BuildPolicy, BuildSettings, LoadMode, Project, RecreatePolicy, UpOptions,
+};
+use std::io::IsTerminal;
 
 #[derive(Debug, Args)]
 pub(crate) struct ComposeArgs {
     /// Use a single Compose YAML or JSON file.
     #[arg(short, long)]
     file: Option<PathBuf>,
+    /// Read project variables instead of .env; repeatable, later files win.
+    #[arg(long = "env-file", value_name = "PATH")]
+    env_files: Vec<PathBuf>,
     /// Override the project name.
     #[arg(short = 'p', long)]
     project_name: Option<String>,
@@ -27,27 +34,44 @@ enum ComposeCommand {
         #[arg(short, long)]
         quiet: bool,
         /// Print only service names.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "images")]
         services: bool,
+        /// Print one image reference per service, including generated build tags.
+        #[arg(long, conflicts_with = "quiet")]
+        images: bool,
     },
     /// Pull service images without creating containers.
     Pull(Services),
     /// Build local service images.
     Build {
+        /// Override a build argument for each selected build; NAME reads the host.
+        #[arg(long = "build-arg", value_name = "NAME[=VALUE]")]
+        build_args: Vec<String>,
+        /// Check local build inputs without pulling, running or publishing.
+        #[arg(long, conflicts_with_all = ["pull", "no_cache"])]
+        check: bool,
         /// Skip cached build steps.
         #[arg(long)]
         no_cache: bool,
         /// Pull base images before building.
         #[arg(long)]
         pull: bool,
+        /// Also build services required by depends_on, transitively.
+        #[arg(long)]
+        with_dependencies: bool,
+        /// Select services (default: all). Image-only services are skipped.
+        #[arg(value_name = "SERVICE")]
         services: Vec<String>,
     },
-    /// Create and start services in the background.
+    /// Start services; follow logs in a terminal unless detached.
     Up {
-        /// Run in the background (required unless using --wait).
-        #[arg(short, long, required_unless_present = "wait")]
+        /// Run in the background.
+        #[arg(short, long)]
         detach: bool,
-        /// Wait for running or healthy services in the background.
+        /// Follow service logs even when redirected. Ctrl+C stops attached services.
+        #[arg(long, conflicts_with_all = ["detach", "wait"])]
+        foreground: bool,
+        /// Wait for health checks, or just process startup if none is defined.
         #[arg(long)]
         wait: bool,
         /// Bound dependency/readiness waits in seconds (VM startup has its own bound).
@@ -71,6 +95,8 @@ enum ComposeCommand {
         /// Wait this many seconds before forcing a stop.
         #[arg(short = 't', long)]
         timeout: Option<u64>,
+        /// Select services (default: all). Dependencies start first unless --no-deps.
+        #[arg(value_name = "SERVICE")]
         services: Vec<String>,
     },
     /// List project containers.
@@ -88,7 +114,25 @@ enum ComposeCommand {
         /// Follow log output.
         #[arg(short, long)]
         follow: bool,
+        /// Show the last N lines per output stream before following.
+        #[arg(short = 'n', long, value_name = "N")]
+        tail: Option<usize>,
+        /// Show UTC host observation times; older unindexed lines show [unknown].
+        #[arg(short = 't', long)]
+        timestamps: bool,
         services: Vec<String>,
+    },
+    /// Run a disposable service command without publishing its ports.
+    Run {
+        /// Remove the one-off container on exit (required).
+        #[arg(long, required = true)]
+        rm: bool,
+        /// Do not start dependencies.
+        #[arg(long)]
+        no_deps: bool,
+        /// Service name followed by an optional replacement command and arguments.
+        #[arg(required = true, num_args = 1.., trailing_var_arg = true, value_name = "SERVICE [COMMAND...]")]
+        invocation: Vec<String>,
     },
     /// Run a command in a service container (interactive TTY by default).
     Exec {
@@ -112,6 +156,13 @@ enum ComposeCommand {
     },
     /// Start existing service containers.
     Start(Services),
+    /// Restart existing services without applying configuration changes.
+    Restart {
+        /// Wait this many seconds before forcing each stop.
+        #[arg(short = 't', long)]
+        timeout: Option<u64>,
+        services: Vec<String>,
+    },
     /// Stop services and retain their writable files.
     Stop {
         /// Wait this many seconds before forcing a stop.
@@ -155,43 +206,59 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
             .context("--project-only requires an explicit --project-name")?;
         Project::validate_name(name)?;
         ensure!(
-            args.file.is_none(),
-            "--project-only cannot be combined with --file"
+            args.file.is_none() && args.env_files.is_empty(),
+            "--project-only cannot be combined with --file or --env-file"
         );
         ensure!(!volumes, "--project-only preserves volumes");
         Project::down_project_only(&Store::discover()?, name, timeout.map(Duration::from_secs))?;
         return Ok(0);
     }
-    let load = match args.command {
+    if let ComposeCommand::Up {
+        detach: false,
+        wait: false,
+        foreground: false,
+        ..
+    } = &args.command
+    {
+        ensure!(
+            io::stdout().is_terminal(),
+            "compose up without a terminal requires -d, --wait or --foreground"
+        );
+    }
+    let mode = match args.command {
         ComposeCommand::Config { .. }
         | ComposeCommand::Pull(_)
         | ComposeCommand::Build { .. }
-        | ComposeCommand::Up { .. } => Project::load,
+        | ComposeCommand::Run { .. }
+        | ComposeCommand::Up { .. } => LoadMode::Admission,
         ComposeCommand::Ps { .. }
         | ComposeCommand::Logs { .. }
         | ComposeCommand::Exec { .. }
         | ComposeCommand::Start(_)
+        | ComposeCommand::Restart { .. }
         | ComposeCommand::Stop { .. }
-        | ComposeCommand::Down { .. } => Project::load_for_existing,
+        | ComposeCommand::Down { .. } => LoadMode::Existing,
     };
-    let project = load(args.file.as_deref(), args.project_name.as_deref())?;
-    // Configuration and selection failures must not initialize Docker storage.
-    let selection = match &args.command {
-        ComposeCommand::Pull(args) | ComposeCommand::Start(args) => &args.services[..],
-        ComposeCommand::Up { services, .. }
-        | ComposeCommand::Build { services, .. }
-        | ComposeCommand::Ps { services, .. }
-        | ComposeCommand::Logs { services, .. }
-        | ComposeCommand::Stop { services, .. } => services,
-        ComposeCommand::Exec { invocation, .. } => &invocation[..1],
-        _ => &[],
-    };
-    project.order(selection, false)?;
-    if let ComposeCommand::Config { quiet, services } = args.command {
+    let project = Project::load_with_env_files(
+        args.file.as_deref(),
+        args.project_name.as_deref(),
+        &args.env_files,
+        mode,
+    )?;
+    if let ComposeCommand::Config {
+        quiet,
+        services,
+        images,
+    } = args.command
+    {
         if !quiet {
             if services {
                 for service in project.order(&[], false)? {
                     println!("{service}");
+                }
+            } else if images {
+                for image in project.image_names()? {
+                    println!("{image}");
                 }
             } else {
                 print!("{}", project.config()?);
@@ -199,24 +266,55 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         }
         return Ok(0);
     }
+    if let ComposeCommand::Build {
+        build_args,
+        check,
+        no_cache,
+        pull,
+        services,
+        with_dependencies,
+    } = args.command
+    {
+        let selected = project.order(&services, with_dependencies)?;
+        let overrides = build::arguments(&build_args)?;
+        if check {
+            for service in project.check_build(&selected, &overrides)? {
+                println!("{service}: build check passed");
+            }
+        } else {
+            let settings = BuildSettings { no_cache, pull };
+            for image in
+                project.build_with_args(&Store::discover()?, &selected, &settings, &overrides)?
+            {
+                println!("{}", image.reference);
+            }
+        }
+        return Ok(0);
+    }
+    // Configuration and selection failures must not initialize Docker storage.
+    let selection = match &args.command {
+        ComposeCommand::Pull(args) | ComposeCommand::Start(args) => &args.services[..],
+        ComposeCommand::Up { services, .. }
+        | ComposeCommand::Ps { services, .. }
+        | ComposeCommand::Logs { services, .. }
+        | ComposeCommand::Restart { services, .. }
+        | ComposeCommand::Stop { services, .. } => services,
+        ComposeCommand::Exec { invocation, .. } | ComposeCommand::Run { invocation, .. } => {
+            &invocation[..1]
+        }
+        _ => &[],
+    };
+    project.order(selection, false)?;
     let store = Store::discover()?;
     match args.command {
-        ComposeCommand::Config { .. } => unreachable!(),
+        ComposeCommand::Config { .. } | ComposeCommand::Build { .. } => unreachable!(),
         ComposeCommand::Pull(args) => {
             let mut display = progress::PullDisplay::new(project.name());
             project.pull(&store, &args.services, &mut |event| display.update(event))?;
         }
-        ComposeCommand::Build {
-            services,
-            no_cache,
-            pull,
-        } => {
-            for image in project.build(&store, &services, &BuildSettings { no_cache, pull })? {
-                println!("{}", image.reference);
-            }
-        }
         ComposeCommand::Up {
             services,
+            detach,
             build,
             no_build,
             force_recreate,
@@ -248,11 +346,59 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 wait,
                 wait_timeout: Duration::from_secs(wait_timeout),
             };
-            for instance in project.up(&store, &services, &options, &mut |event| {
-                display.update(event)
-            })? {
+            let frontend = (!detach && !wait).then(Frontend::new).transpose()?;
+            let instances = project.up_until(
+                &store,
+                &services,
+                &options,
+                &mut |event| display.update(event),
+                &|| frontend.as_ref().and_then(Frontend::interruption).is_some(),
+            )?;
+            if let Some(frontend) = &frontend {
+                let result = logs(
+                    &store,
+                    &instances,
+                    docker::LogOptions {
+                        follow: true,
+                        start: docker::LogStart::Current,
+                        ..Default::default()
+                    },
+                    Some(frontend),
+                );
+                if frontend.interruption().is_some() || result.is_err() {
+                    project.stop_attached(&store, &instances, options.timeout)?;
+                }
+                result?;
+                return Ok(0);
+            }
+            for instance in instances {
                 println!("{}\t{}", instance.name, instance.state);
             }
+        }
+        ComposeCommand::Restart { services, timeout } => {
+            for instance in project.restart(&store, &services, timeout.map(Duration::from_secs))? {
+                println!("{}\t{}", instance.name, instance.state);
+            }
+        }
+        ComposeCommand::Run {
+            invocation,
+            no_deps,
+            ..
+        } => {
+            let mut display = progress::PullDisplay::new(project.name());
+            let (instance, output) = project.run_once(
+                &store,
+                &invocation[0],
+                &invocation[1..],
+                !no_deps,
+                &mut |event| display.update(event),
+            )?;
+            let _signals = if instance.state == "exited" {
+                None
+            } else {
+                Some(run::Signals::forward(store, instance.clone())?)
+            };
+            return output.follow(&instance.generation, &mut io::stdout(), &mut io::stderr());
         }
         ComposeCommand::Start(args) => {
             for instance in project.start(&store, &args.services)? {
@@ -314,39 +460,23 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 }
             }
         }
-        ComposeCommand::Logs { follow, services } => {
+        ComposeCommand::Logs {
+            follow,
+            services,
+            tail,
+            timestamps,
+        } => {
             let instances = project.instances(&store, &services)?;
-            let cancelled = std::sync::atomic::AtomicBool::new(false);
-            std::thread::scope(|scope| -> anyhow::Result<()> {
-                let mut jobs = vec![];
-                for instance in instances {
-                    let store = &store;
-                    let cancelled = &cancelled;
-                    jobs.push(scope.spawn(move || {
-                        let service = &instance
-                            .compose
-                            .as_ref()
-                            .context("container has no Compose metadata")?
-                            .service;
-                        let result = store.logs_until(
-                            &instance.id,
-                            follow,
-                            &mut Prefix::new(service, io::stdout()),
-                            &mut Prefix::new(service, io::stderr()),
-                            &|| cancelled.load(std::sync::atomic::Ordering::Relaxed),
-                        );
-                        if result.is_err() {
-                            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        result
-                    }));
-                }
-                for job in jobs {
-                    job.join()
-                        .map_err(|_| anyhow::anyhow!("Compose log reader panicked"))??;
-                }
-                Ok(())
-            })?;
+            logs(
+                &store,
+                &instances,
+                docker::LogOptions {
+                    follow,
+                    start: tail.map_or(docker::LogStart::All, docker::LogStart::Tail),
+                    timestamps,
+                },
+                None,
+            )?;
         }
         ComposeCommand::Exec {
             no_tty,
@@ -377,6 +507,48 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn logs(
+    store: &Store,
+    instances: &[docker::Instance],
+    options: docker::LogOptions,
+    frontend: Option<&Frontend>,
+) -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut jobs = vec![];
+        for instance in instances {
+            let cancelled = &cancelled;
+            jobs.push(scope.spawn(move || {
+                let service = &instance
+                    .compose
+                    .as_ref()
+                    .context("container has no Compose metadata")?
+                    .service;
+                let result = store.compose_logs(
+                    instance,
+                    options,
+                    &mut Prefix::new(service, io::stdout()),
+                    &mut Prefix::new(service, io::stderr()),
+                    &|| {
+                        cancelled.load(Ordering::Relaxed)
+                            || frontend.and_then(Frontend::interruption).is_some()
+                    },
+                );
+                if result.is_err() {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                result
+            }));
+        }
+        for job in jobs {
+            job.join()
+                .map_err(|_| anyhow::anyhow!("Compose log reader panicked"))??;
+        }
+        Ok(())
+    })
 }
 
 struct Prefix<W> {
