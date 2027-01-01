@@ -3,9 +3,8 @@ use super::{agent, args::*, safe};
 use anyhow::{Context, bail};
 pub(super) use pvisor::session_service::validate_prepared_workspace_request;
 use pvisor::{
-    ContainerExecutor, ContainerNetwork, FilesystemAccessLevel, FilesystemMode, GatewayMode,
-    OverlayFsCommit, OverlayFsSettings, OverlayNetMode, OverlayNetPolicy, SessionConfig,
-    TaskExecutorKind, TaskPolicy, VmExecutor,
+    FilesystemAccessLevel, FilesystemMode, GatewayMode, OverlayFsCommit, OverlayFsSettings,
+    OverlayNetMode, OverlayNetPolicy, SessionConfig, TaskExecutorKind, TaskPolicy, VmExecutor,
 };
 use pvisor_core::{FilesystemAccess, FilesystemCapability, SessionSpec};
 use std::path::{Path, PathBuf};
@@ -85,6 +84,7 @@ pub(super) fn normalize_filesystem_config(config: &mut SessionConfig) -> anyhow:
     let Some(filesystem) = config.overlayfs.as_mut() else {
         return Ok(());
     };
+    reject_ask_file_policy(&filesystem.access_policy)?;
     let mut mount_target: Option<PathBuf> = None;
     for mount in std::mem::take(&mut filesystem.mount) {
         let target = mount.target.unwrap_or_else(|| mount.source.clone());
@@ -102,7 +102,7 @@ pub(super) fn normalize_filesystem_config(config: &mut SessionConfig) -> anyhow:
             FilesystemAccessLevel::Deny
             | FilesystemAccessLevel::Ask
             | FilesystemAccessLevel::Warn => anyhow::bail!(
-                "filesystem mounts require read, stage, or write; use --access for deny, ask, or warn"
+                "filesystem mounts require read, stage, or write; use --access for deny or warn"
             ),
             FilesystemAccessLevel::Stage => {
                 filesystem.compose.push(mount.source);
@@ -143,15 +143,11 @@ pub(super) fn normalize_filesystem_config(config: &mut SessionConfig) -> anyhow:
             FilesystemAccessLevel::Read
             | FilesystemAccessLevel::Stage
             | FilesystemAccessLevel::Write => anyhow::bail!(
-                "filesystem access rules use deny, ask, or warn; use --mount for read, stage, or write"
+                "filesystem access rules use deny or warn; use --mount for read, stage, or write"
             ),
         }
     }
-    filesystem.access_policy = pvisor_core::FileAccessPolicy::new_with_ask(
-        deny,
-        filesystem.access_policy.ask().to_vec(),
-        warn,
-    )?;
+    filesystem.access_policy = pvisor_core::FileAccessPolicy::new(deny, warn)?;
     Ok(())
 }
 
@@ -183,7 +179,7 @@ fn apply_command_defaults(config: &mut SessionConfig) {
 pub(super) fn network_driver(executor: TaskExecutorKind) -> OverlayNetMode {
     match executor {
         TaskExecutorKind::Vm => OverlayNetMode::Auto,
-        TaskExecutorKind::Host | TaskExecutorKind::Container => OverlayNetMode::Proxy,
+        TaskExecutorKind::Host => OverlayNetMode::Proxy,
     }
 }
 
@@ -284,11 +280,10 @@ pub(super) fn warn_safe_preset(config: &SessionConfig, explicit_grants: bool, of
             overlay.access_policy.warn()
         );
     }
-    if !config.container.mounts.is_empty()
-        || config
-            .overlayfs
-            .as_ref()
-            .is_some_and(|overlay| !overlay.compose.is_empty())
+    if config
+        .overlayfs
+        .as_ref()
+        .is_some_and(|overlay| !overlay.compose.is_empty())
     {
         run_log!(
             "pVisor --safe warning: configured extra file shares are preserved; sensitive files in these paths remain accessible"
@@ -310,9 +305,9 @@ pub(super) fn apply_task_options(config: &mut SessionConfig, args: TaskArgs) -> 
     // Reject legacy rules before --clear-access can erase them.
     reject_ask_config(config)?;
     // Resolve preset inputs first; explicit grants and restrictions still win below.
-    apply_execution_options(config, &args.run, args.command, args.container, args.vm)?;
+    apply_execution_options(config, &args.run, args.command, args.vm)?;
     apply_gateway(config, args.gateway, args.overlaynet.overlaynet);
-    if args.run.safe {
+    if args.run.policy.safe {
         config.task.profile = pvisor_core::ExecutionProfile::Safe;
     }
     if config.task.profile == pvisor_core::ExecutionProfile::Safe {
@@ -323,24 +318,20 @@ pub(super) fn apply_task_options(config: &mut SessionConfig, args: TaskArgs) -> 
         };
         safe::apply_defaults(config, grants);
     }
-    if args.run.clear_pass_env {
+    if args.run.policy.clear_pass_env {
         config.task.pass_env.clear();
     }
-    if !args.run.pass_env.is_empty() {
-        config.task.pass_env = args.run.pass_env;
+    if !args.run.policy.pass_env.is_empty() {
+        config.task.pass_env = args.run.policy.pass_env;
     }
     if args.stage.is_some() {
         config.filesystem = FilesystemMode::Sandbox;
     }
-    if let Some(mode) = args.run.filesystem {
+    if let Some(mode) = args.run.policy.filesystem {
         config.filesystem = mode;
     }
     apply_filesystem(config, args.stage, args.overlayfs)?;
     apply_network(config, args.overlaynet);
-    anyhow::ensure!(
-        !config.vm.observe_vcpu_waits || config.task.executor == TaskExecutorKind::Vm,
-        "vm.observe_vcpu_waits requires --executor vm"
-    );
     validate_prepared_workspace_request(config)?;
     reject_ask_config(config)?;
     apply_command_defaults(config);
@@ -351,23 +342,17 @@ fn apply_execution_options(
     config: &mut SessionConfig,
     run: &TaskOverrides,
     command: Vec<String>,
-    container: ContainerOverrides,
     mut vm: VmOverrides,
 ) -> anyhow::Result<()> {
-    let executor = match (run.executor, vm.vm) {
-        (None | Some(TaskExecutorKind::Vm), true) => TaskExecutorKind::Vm,
-        (Some(_), true) => bail!("--vm cannot be combined with a non-vm --executor"),
-        (selected, false) => selected.unwrap_or(config.task.executor),
-    };
+    let executor = run.executor.unwrap_or(if vm.vm {
+        TaskExecutorKind::Vm
+    } else {
+        config.task.executor
+    });
     let rootfs_source = vm.rootfs.take();
-    let container_rootfs = executor == TaskExecutorKind::Container;
-    anyhow::ensure!(
-        container_rootfs || container == ContainerOverrides::default(),
-        "container options require --executor container or run.executor = 'container'"
-    );
     anyhow::ensure!(
         rootfs_source.is_none() || executor != TaskExecutorKind::Host,
-        "--rootfs requires --executor vm or container"
+        "--rootfs requires --vm or run.executor = 'vm'"
     );
     anyhow::ensure!(
         vm.rootfs_base.is_some() == vm.rootfs_base_store.is_some(),
@@ -375,17 +360,17 @@ fn apply_execution_options(
     );
     if vm.rootfs_base.is_some() || config.vm.prepared_rootfs.is_some() {
         anyhow::ensure!(
-            !container_rootfs,
-            "prepared rootfs cannot be combined with container execution"
-        );
-        anyhow::ensure!(
             executor == TaskExecutorKind::Vm,
             "prepared rootfs requires the VM executor"
         );
     }
     anyhow::ensure!(
         executor == TaskExecutorKind::Vm || (vm == VmOverrides::default() && run.cpu.is_none()),
-        "VM options require --vm, --executor vm or run.executor = 'vm'"
+        "VM options require --vm or run.executor = 'vm'"
+    );
+    anyhow::ensure!(
+        executor == TaskExecutorKind::Vm || config.vm == pvisor::VmSettings::default(),
+        "[vm] configuration requires --vm or run.executor = 'vm'"
     );
     config.task.executor = executor;
     if let (Some(id), Some(store)) = (&vm.rootfs_base, &vm.rootfs_base_store) {
@@ -393,7 +378,7 @@ fn apply_execution_options(
             rootfs_source.is_none() && config.vm.rootfs.is_none() && config.vm.image.is_none(),
             "prepared rootfs conflicts with configured host/path/image rootfs sources"
         );
-        config.vm.prepared_rootfs = Some(pvisor::PreparedRootfs {
+        config.vm.prepared_rootfs = Some(pvisor::PreparedBase {
             store: store.clone(),
             base: pvisor::environment_snapshot::BaseReference { id: id.clone() },
         });
@@ -408,31 +393,15 @@ fn apply_execution_options(
             !host_rootfs || cfg!(target_os = "linux"),
             "--rootfs host is only supported on Linux"
         );
-        anyhow::ensure!(
-            container.container_rootfs.is_none() && container.container_image.is_none(),
-            "--rootfs conflicts with --container-rootfs and --container-image"
-        );
         if let Some(path) = source.strip_prefix("image=") {
             anyhow::ensure!(!path.is_empty(), "--rootfs image=<PATH> requires a path");
-            if container_rootfs {
-                config.container.image = path.to_string();
-                config.container.rootfs = None;
-            } else {
-                config.vm.image = Some(path.to_string());
-                config.vm.rootfs = None;
-                config.vm.rootfs_immutable = false;
-            }
+            config.vm.image = Some(path.to_string());
+            config.vm.rootfs = None;
         } else {
-            let root = PathBuf::from(if host_rootfs { "/" } else { source });
-            if container_rootfs {
-                config.container.rootfs = Some(root);
-                config.container.image.clear();
-            } else {
-                config.vm.rootfs = Some(root);
-                config.vm.image = None;
-                config.vm.rootfs_immutable = false;
-            }
+            config.vm.rootfs = Some(PathBuf::from(if host_rootfs { "/" } else { source }));
+            config.vm.image = None;
         }
+        config.vm.rootfs_immutable = false;
     }
     if let Some(value) = &run.name {
         config.task.agent.clone_from(value);
@@ -440,70 +409,34 @@ fn apply_execution_options(
     if let Some(value) = run.timeout {
         config.task.timeout_ms = Some(value.0);
     }
-    if let Some(value) = run.stdio {
+    if let Some(value) = run.policy.stdio {
         config.task.stdio = value;
     }
-    if run.strict {
+    if run.policy.strict {
         config.task.policy = TaskPolicy::Enforce;
     }
     if let Some(value) = run.memory {
         config.task.resource_limits.memory_bytes = Some(value.0);
     }
-    if let Some(value) = run.max_processes {
+    if let Some(value) = run.policy.max_processes {
         config.task.resource_limits.processes = Some(value);
     }
-    if let Some(value) = run.max_cpu_time {
+    if let Some(value) = run.policy.max_cpu_time {
         config.task.resource_limits.cpu_time_ms = Some(value.0);
     }
-    if let Some(value) = run.max_open_files {
+    if let Some(value) = run.policy.max_open_files {
         config.task.resource_limits.open_files = Some(value);
     }
-    if let Some(value) = run.max_file_size {
+    if let Some(value) = run.policy.max_file_size {
         config.task.resource_limits.file_size_bytes = Some(value.0);
     }
     if !command.is_empty() {
         config.task.command = command;
     }
-    match executor {
-        TaskExecutorKind::Host => {}
-        TaskExecutorKind::Container => apply_container(config, container),
-        TaskExecutorKind::Vm => apply_vm(config, vm, run)?,
+    if executor == TaskExecutorKind::Vm {
+        apply_vm(config, vm, run)?;
     }
     Ok(())
-}
-
-fn apply_container(config: &mut SessionConfig, container: ContainerOverrides) {
-    if let Some(value) = container.container_runtime {
-        config.container.runtime = value;
-    }
-    if let Some(value) = container.container_image {
-        config.container.image = value;
-    }
-    if let Some(value) = container.container_rootfs {
-        config.container.rootfs = Some(value);
-    }
-    if let Some(value) = container.container_platform {
-        config.container.platform = Some(value);
-    }
-    if let Some(value) = container.container_network {
-        config.container.network = value;
-    }
-    if let Some(value) = container.container_workdir {
-        config.container.workdir = Some(value);
-    }
-    if let Some(value) = container.container_user {
-        config.container.user = Some(value);
-    }
-    if let Some(value) = container.container_read_only_rootfs {
-        config.container.read_only_rootfs = value;
-    }
-    if !container.container_mount.is_empty() {
-        config.container.mounts = container
-            .container_mount
-            .into_iter()
-            .map(|mount| mount.0)
-            .collect();
-    }
 }
 
 fn apply_vm(
@@ -527,21 +460,6 @@ fn apply_vm(
     }
     if let Some(value) = vm.vm_control_socket {
         config.vm.control_socket = Some(value);
-    }
-    if let Some(value) = vm.vm_node_socket {
-        config.vm.node_socket = Some(value);
-    }
-    if let Some(value) = vm.vm_snapshot_filesystem_pool {
-        config.vm.snapshot_filesystem_pool = Some(value);
-    }
-    if let Some(value) = vm.vm_ram_compression {
-        config.vm.ram_compression = value;
-    }
-    if let Some(value) = vm.vm_cold_ram_compression {
-        config.vm.cold_ram_compression = value;
-    }
-    if let Some(value) = vm.vm_ram_dedup {
-        config.vm.ram_dedup = value;
     }
     if let Some(value) = run.cpu {
         config.vm.cpus = value;
@@ -645,7 +563,6 @@ fn apply_network(config: &mut SessionConfig, options: OverlayNetOverrides) {
     let enables_overlaynet = !options.overlaynet_allow.is_empty()
         || !options.overlaynet_deny.is_empty()
         || !options.overlaynet_limit.is_empty()
-        || !options.overlaynet_rule.is_empty()
         || options.overlaynet_deny_all
         || options.overlaynet_listen.is_some();
     if let Some(value) = explicit_overlaynet_mode {
@@ -660,13 +577,6 @@ fn apply_network(config: &mut SessionConfig, options: OverlayNetOverrides) {
     }
     if let Some(value) = options.overlaynet_listen {
         config.overlaynet.listen = value;
-    }
-    if let Some(value) = options.overlaynet_policy {
-        config.overlaynet.policy = value;
-        if value != OverlayNetPolicy::Allowlist {
-            config.overlaynet.allow.clear();
-            config.overlaynet.rules.clear();
-        }
     }
     if options.overlaynet_deny_all {
         config.overlaynet.policy = OverlayNetPolicy::Deny;
@@ -698,13 +608,6 @@ fn apply_network(config: &mut SessionConfig, options: OverlayNetOverrides) {
             .map(|limit| limit.0)
             .collect();
     }
-    if !options.overlaynet_rule.is_empty() {
-        config.overlaynet.rules = options
-            .overlaynet_rule
-            .into_iter()
-            .map(|rule| rule.0)
-            .collect();
-    }
     if enables_overlaynet && explicit_overlaynet_mode.is_none() {
         config.overlaynet.mode = network_driver(config.task.executor);
     }
@@ -717,29 +620,15 @@ fn apply_gateway(
 ) {
     if let Some(value) = options.gateway_mode {
         config.gateway.mode = value;
-        if value == GatewayMode::Capture && explicit_overlaynet_mode.is_none() {
+        if value == GatewayMode::Route && explicit_overlaynet_mode.is_none() {
             config.overlaynet.mode = network_driver(config.task.executor);
         }
     }
     if let Some(value) = options.gateway_admin_listen {
         config.gateway.admin_listen = value;
     }
-    if let Some(value) = options.gateway_level {
-        config.gateway.level = value.into();
-    }
     if let Some(value) = options.gateway_session_header {
         config.gateway.session_header = value;
-    }
-    if let Some(value) = options.gateway_debug {
-        config.gateway.debug = value;
-    }
-
-    if !options.gateway_route.is_empty() {
-        config.gateway.routes = options
-            .gateway_route
-            .into_iter()
-            .map(|route| route.0)
-            .collect();
     }
 }
 
@@ -771,7 +660,6 @@ fn validate_vm_rootfs_platform(config: &SessionConfig) -> anyhow::Result<()> {
 #[derive(Debug)]
 pub(super) enum ValidatedExecutor {
     Host,
-    Container(std::sync::Arc<ContainerExecutor>),
     Vm(Box<VmExecutor>),
 }
 
@@ -792,9 +680,8 @@ pub(super) fn validate(config: &SessionConfig) -> anyhow::Result<ValidatedExecut
     );
     config.vm.validate_ram_dedup()?;
     anyhow::ensure!(
-        cfg!(feature = "gateway")
-            || (config.gateway.mode == GatewayMode::Off && !config.gateway.debug),
-        "Gateway capture/debug requires a build with the gateway feature"
+        cfg!(feature = "gateway") || config.gateway.mode == GatewayMode::Off,
+        "Gateway routing requires a build with the gateway feature"
     );
     anyhow::ensure!(
         safe || !config
@@ -833,22 +720,8 @@ pub(super) fn validate(config: &SessionConfig) -> anyhow::Result<ValidatedExecut
             "filesystem workspace path must not contain .."
         );
     }
-    anyhow::ensure!(
-        config.container.platform.is_none() || config.task.executor == TaskExecutorKind::Container,
-        "container.platform requires the container executor and cannot be ignored by host/VM execution"
-    );
     let executor = match config.task.executor {
         TaskExecutorKind::Host => ValidatedExecutor::Host,
-        TaskExecutorKind::Container => {
-            if config.overlaynet.mode == OverlayNetMode::Proxy
-                && config.container.network != ContainerNetwork::Host
-            {
-                bail!("the in-process OverlayNet/Gateway requires container.network = \"host\"");
-            }
-            ValidatedExecutor::Container(std::sync::Arc::new(ContainerExecutor::new(
-                config.container.clone(),
-            )?))
-        }
         TaskExecutorKind::Vm => {
             let vm = VmExecutor::new(config.vm.clone())?;
             let rootfs = config
@@ -882,12 +755,11 @@ pub(super) fn validate(config: &SessionConfig) -> anyhow::Result<ValidatedExecut
         {
             bail!("OverlayNet policy options require --overlaynet auto or proxy");
         }
-        if config.gateway.mode == GatewayMode::Capture {
-            bail!("--gateway-mode capture requires OverlayNet auto or proxy");
+        if config.gateway.mode == GatewayMode::Route {
+            bail!("Gateway routing requires OverlayNet auto or proxy");
         }
     }
-    if config.overlaynet.mode == OverlayNetMode::Proxy
-        || config.gateway.mode == GatewayMode::Capture
+    if config.overlaynet.mode == OverlayNetMode::Proxy || config.gateway.mode == GatewayMode::Route
     {
         config
             .overlaynet
@@ -903,10 +775,10 @@ pub(super) fn validate(config: &SessionConfig) -> anyhow::Result<ValidatedExecut
     if config.overlaynet.policy != OverlayNetPolicy::Allowlist
         && (!config.overlaynet.allow.is_empty() || !config.overlaynet.rules.is_empty())
     {
-        bail!("OverlayNet allow entries and rules require --overlaynet-policy allowlist");
+        bail!("OverlayNet allow entries and rules require overlaynet.policy = 'allowlist'");
     }
     if config.gateway.mode == GatewayMode::Off && !config.gateway.routes.is_empty() {
-        bail!("Gateway routes require --gateway-mode capture");
+        bail!("Gateway routes require gateway.mode = 'route'");
     }
     Ok(executor)
 }
@@ -914,7 +786,6 @@ pub(super) fn validate(config: &SessionConfig) -> anyhow::Result<ValidatedExecut
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::Cli;
     use crate::session::test_support::preset_args;
     use clap::{CommandFactory, Parser};
     use pvisor::FilesystemMount;
@@ -1026,7 +897,7 @@ mod tests {
     fn safe_patch_validates_observation_after_explicit_vm_override() {
         let mut config = SessionConfig::default();
         config.vm.observe_vcpu_waits = true;
-        let args = preset_args(&["--safe", "--executor", "vm", "--", "true"]);
+        let args = preset_args(&["--safe", "--vm", "--", "true"]);
         apply_task_options(&mut config, args).unwrap();
         assert!(config.vm.observe_vcpu_waits);
         assert_eq!(config.task.executor, TaskExecutorKind::Vm);
@@ -1038,17 +909,13 @@ mod tests {
             toml::from_str("[run]\nexecutor = 'vm'\n[vm]\nobserve_vcpu_waits = true").unwrap();
         apply_task_options(&mut config, preset_args(&["--", "true"])).unwrap();
         assert!(config.vm.observe_vcpu_waits);
-        for executor in ["host", "container"] {
-            assert!(
-                apply_task_options(
-                    &mut config.clone(),
-                    preset_args(&["--executor", executor, "--", "true"])
-                )
+        config.task.executor = TaskExecutorKind::Host;
+        assert!(
+            apply_task_options(&mut config, preset_args(&["--", "true"]))
                 .unwrap_err()
                 .to_string()
-                .contains("requires --executor vm")
-            );
-        }
+                .contains("requires --vm")
+        );
     }
 
     #[test]
@@ -1086,7 +953,12 @@ mod tests {
         );
         let mut configured = SessionConfig::default();
         configured.vm.control_socket = Some(PathBuf::from("/private/control.sock"));
-        apply_task_options(&mut configured, preset_args(&["--", "true"])).unwrap();
+        assert!(
+            apply_task_options(&mut configured, preset_args(&["--", "true"]))
+                .unwrap_err()
+                .to_string()
+                .contains("[vm]")
+        );
         assert_eq!(configured.task.executor, TaskExecutorKind::Host);
         assert!(
             validate(&configured)
@@ -1098,34 +970,21 @@ mod tests {
 
     #[test]
     fn control_socket_does_not_override_explicit_non_vm_executor() {
-        for executor in ["host", "container"] {
-            let mut config = SessionConfig::default();
-            let error = apply_task_options(
-                &mut config,
-                preset_args(&[
-                    "--executor",
-                    executor,
-                    "--vm-control-socket",
-                    "/private/control.sock",
-                    "--",
-                    "true",
-                ]),
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("--executor vm"));
-        }
+        let mut config = SessionConfig::default();
+        config.task.executor = TaskExecutorKind::Host;
+        let error = apply_task_options(
+            &mut config,
+            preset_args(&["--vm-control-socket", "/private/control.sock", "--", "true"]),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("require --vm"));
     }
 
     #[test]
     fn executor_specific_options_never_select_or_replace_an_executor() {
         for flags in [
-            &["--container-image", "example"][..],
-            &["--executor", "host", "--rootfs", "/guest"],
-            &["--executor", "host", "--vm-ram-backing", "file"],
-            &["--executor", "container", "--vm-ram-dedup=false"],
-            &["--vm", "--container-image", "example"],
-            &["--executor", "vm", "--container-image", "example"],
-            &["--container-runtime", "runc", "--rootfs", "image=example"],
+            &["--rootfs", "/guest"][..],
+            &["--vm-ram-backing", "file"],
             &["--rootfs", "image=example"],
             &["--cpu", "2"],
             &["--image-store", "dir"],
@@ -1133,31 +992,17 @@ mod tests {
         ] {
             let mut config = SessionConfig::default();
             let error = apply_task_options(&mut config, preset_args(flags)).unwrap_err();
-            assert!(
-                error.to_string().contains("--executor"),
-                "{flags:?}: {error}"
-            );
+            assert!(error.to_string().contains("--vm"), "{flags:?}: {error}");
         }
     }
 
     #[test]
-    fn rootfs_uses_the_configured_executor_and_vm_alias_matches_explicit_vm() {
-        let mut container: SessionConfig = toml::from_str("[run]\nexecutor = 'container'").unwrap();
-        apply_task_options(
-            &mut container,
-            preset_args(&["--rootfs", "/guest", "--", "true"]),
-        )
-        .unwrap();
-        assert_eq!(
-            container.container.rootfs.as_deref(),
-            Some(Path::new("/guest"))
-        );
-        assert_eq!(container.vm, pvisor::VmSettings::default());
-        let mut vm = SessionConfig::default();
+    fn rootfs_uses_the_configured_executor_and_vm_flag_matches_toml() {
+        let mut vm: SessionConfig = toml::from_str("[run]\nexecutor = 'vm'").unwrap();
         let mut alias = SessionConfig::default();
         apply_task_options(
             &mut vm,
-            preset_args(&["--executor", "vm", "--rootfs", "image=test", "--", "true"]),
+            preset_args(&["--rootfs", "image=test", "--", "true"]),
         )
         .unwrap();
         apply_task_options(
@@ -1172,132 +1017,62 @@ mod tests {
         );
     }
 
-    #[test]
-    fn vm_memory_bool_overrides_parse_and_apply_without_clobbering_omissions() {
-        let mut defaults = SessionConfig::default();
-        let omitted = preset_args(&["--", "true"]);
-        apply_task_options(&mut defaults, omitted.clone()).unwrap();
-        assert!(!defaults.vm.cold_ram_compression && !defaults.vm.ram_dedup);
-        for (index, flag) in [
-            "--vm-ram-compression",
-            "--vm-cold-ram-compression",
-            "--vm-ram-dedup",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for (option, expected) in [
-                (None, None),
-                (Some(flag.to_owned()), Some(true)),
-                (Some(format!("{flag}=true")), Some(true)),
-                (Some(format!("{flag}=false")), Some(false)),
-            ] {
-                // No separator: a bare optional boolean must not consume the command.
-                let values = match option.as_deref() {
-                    Some(option) => vec![option, "echo", "hello"],
-                    None => vec!["echo", "hello"],
-                };
-                let args = preset_args(&values);
-                assert_eq!(
-                    [
-                        args.vm.vm_ram_compression,
-                        args.vm.vm_cold_ram_compression,
-                        args.vm.vm_ram_dedup,
-                    ][index],
-                    expected,
-                    "{flag}: {option:?}"
-                );
-                for initial in [false, true] {
-                    let mut config = SessionConfig::default();
-                    config.task.executor = TaskExecutorKind::Vm;
-                    match index {
-                        0 => config.vm.ram_compression = initial,
-                        1 => config.vm.cold_ram_compression = initial,
-                        2 => config.vm.ram_dedup = initial,
-                        _ => unreachable!(),
-                    }
-                    apply_task_options(&mut config, args.clone()).unwrap();
-                    assert_eq!(
-                        [
-                            config.vm.ram_compression,
-                            config.vm.cold_ram_compression,
-                            config.vm.ram_dedup,
-                        ][index],
-                        expected.unwrap_or(initial),
-                        "{flag}: {option:?}, initial={initial}"
-                    );
-                    assert_eq!(config.task.command, ["echo", "hello"]);
-                    assert_eq!(config.task.executor, TaskExecutorKind::Vm);
-                    if !initial && option.as_deref() == Some(flag) {
-                        assert_eq!(config.vm.ram_compression, flag == "--vm-ram-compression");
-                        assert!(config.vm.ram_backing.is_none() && config.vm.memory_pool.is_none());
-                        let settings = config.vm.clone();
-                        apply_task_options(&mut config, omitted.clone()).unwrap();
-                        assert_eq!(config.vm, settings, "{flag}");
-                        let decoded: SessionConfig =
-                            toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
-                        assert_eq!(decoded.vm, settings, "{flag}");
-                    }
-                }
-            }
-        }
+    #[rstest::rstest]
+    #[case("", [false, false, false])]
+    #[case("ram_compression = true", [true, false, false])]
+    #[case("cold_ram_compression = true", [false, true, false])]
+    #[case("ram_dedup = true", [false, false, true])]
+    fn vm_tuning_survives_resource_and_command_overrides(
+        #[case] setting: &str,
+        #[case] expected: [bool; 3],
+    ) {
+        let mut config: SessionConfig =
+            toml::from_str(&format!("[run]\nexecutor = 'vm'\n[vm]\n{setting}\n")).unwrap();
+        apply_task_options(
+            &mut config,
+            preset_args(&["--memory", "1GiB", "--", "echo", "hello"]),
+        )
+        .unwrap();
+        let vm = &config.vm;
+        assert_eq!(
+            [vm.ram_compression, vm.cold_ram_compression, vm.ram_dedup],
+            expected
+        );
+        assert!(vm.ram_backing.is_none() && vm.memory_pool.is_none());
+        assert_eq!(vm.memory_mib, 1024);
+        assert_eq!(config.task.command, ["echo", "hello"]);
+        let decoded: SessionConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(decoded.vm, config.vm);
     }
 
     #[test]
-    fn vm_memory_path_overrides_preserve_omitted_config() {
-        for flag in ["--vm-node-socket", "--vm-snapshot-filesystem-pool"] {
-            let args = preset_args(&[flag, "relative/path with spaces", "--", "true"]);
-            let mut config: SessionConfig = toml::from_str(
-                "[run]\nexecutor = 'vm'\n[vm]\nnode_socket = 'configured/node.sock'\nsnapshot_filesystem_pool = 'configured/snapshots'\n",
-            )
-            .unwrap();
-            apply_task_options(&mut config, preset_args(&["--", "true"])).unwrap();
-            assert_eq!(
-                config.vm.node_socket.as_deref(),
-                Some(Path::new("configured/node.sock"))
-            );
-            assert_eq!(
-                config.vm.snapshot_filesystem_pool.as_deref(),
-                Some(Path::new("configured/snapshots"))
-            );
-            if flag == "--vm-node-socket" {
-                assert_eq!(
-                    args.vm.vm_node_socket.as_deref(),
-                    Some(Path::new("relative/path with spaces"))
-                );
-                assert!(args.vm.vm_snapshot_filesystem_pool.is_none());
-            } else {
-                assert_eq!(
-                    args.vm.vm_snapshot_filesystem_pool.as_deref(),
-                    Some(Path::new("relative/path with spaces"))
-                );
-                assert!(args.vm.vm_node_socket.is_none());
-            }
-            apply_task_options(&mut config, args).unwrap();
-            assert_eq!(config.task.executor, TaskExecutorKind::Vm);
-            assert_eq!(
-                config.vm.node_socket.as_deref(),
-                Some(Path::new(if flag == "--vm-node-socket" {
-                    "relative/path with spaces"
-                } else {
-                    "configured/node.sock"
-                }))
-            );
-            assert_eq!(
-                config.vm.snapshot_filesystem_pool.as_deref(),
-                Some(Path::new(if flag == "--vm-snapshot-filesystem-pool" {
-                    "relative/path with spaces"
-                } else {
-                    "configured/snapshots"
-                }))
-            );
-            let settings = config.vm.clone();
-            apply_task_options(&mut config, preset_args(&["--", "true"])).unwrap();
-            assert_eq!(config.vm, settings);
-            let decoded: SessionConfig =
-                toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
-            assert_eq!(decoded.vm, config.vm);
-        }
+    fn configured_vm_paths_survive_cli_overrides() {
+        let mut config: SessionConfig = toml::from_str(
+            "[run]\nexecutor = 'vm'\n[vm]\nnode_socket = 'configured/node.sock'\nsnapshot_filesystem_pool = 'relative/path with spaces'\n",
+        ).unwrap();
+        let settings = config.vm.clone();
+        apply_task_options(&mut config, preset_args(&["--timeout", "1s", "--", "true"])).unwrap();
+        assert_eq!(config.vm, settings);
+        assert_eq!(
+            config.vm.node_socket.as_deref(),
+            Some(Path::new("configured/node.sock"))
+        );
+        assert_eq!(
+            config.vm.snapshot_filesystem_pool.as_deref(),
+            Some(Path::new("relative/path with spaces"))
+        );
+        let decoded: SessionConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(decoded.vm, config.vm);
+    }
+
+    #[rstest::rstest]
+    #[case("[vm]\nram_dedup = true", "host")]
+    #[case("[vm]\nnode_socket = 'socket'", "host")]
+    fn backend_settings_cannot_be_ignored(#[case] source: &str, #[case] executor: &str) {
+        let mut config: SessionConfig =
+            toml::from_str(&format!("[run]\nexecutor = '{executor}'\n{source}")).unwrap();
+        let error = apply_task_options(&mut config, preset_args(&["--", "true"])).unwrap_err();
+        assert!(error.to_string().contains("requires"), "{error}");
     }
 
     #[test]
@@ -1332,36 +1107,22 @@ mod tests {
         assert_eq!(config.task.executor, TaskExecutorKind::Vm);
         assert_eq!(config.vm.memory_pool.as_deref(), Some(Path::new("auto")));
         assert!(
-            Cli::try_parse_from([
-                "pvisor",
-                "spawn",
-                "-M",
-                "--vm-memory-pool",
-                "auto",
-                "--",
-                "bash"
-            ])
-            .is_err()
+            TaskArgs::try_parse_from(["task", "-M", "--vm-memory-pool", "auto", "--", "bash"])
+                .is_err()
         );
     }
 
     #[test]
     fn ram_dedup_conflicts_are_rejected_before_execution() {
-        for option in ["--vm-ram-compression", "--vm-memory-pool"] {
-            let values = if option == "--vm-memory-pool" {
-                vec![
-                    "--vm-ram-dedup",
-                    option,
-                    "/private/pool/socket",
-                    "--",
-                    "true",
-                ]
-            } else {
-                vec!["--vm-ram-dedup", option, "--", "true"]
-            };
-            let mut config = SessionConfig::default();
-            config.task.executor = TaskExecutorKind::Vm;
-            apply_task_options(&mut config, preset_args(&values)).unwrap();
+        for option in [
+            "ram_compression = true",
+            "memory_pool = '/private/pool/socket'",
+        ] {
+            let mut config: SessionConfig = toml::from_str(&format!(
+                "[run]\nexecutor = 'vm'\n[vm]\nram_dedup = true\n{option}"
+            ))
+            .unwrap();
+            apply_task_options(&mut config, preset_args(&["--", "true"])).unwrap();
             assert!(
                 validate(&config)
                     .unwrap_err()
@@ -1442,6 +1203,26 @@ mod tests {
     }
 
     #[test]
+    fn invalid_filesystem_settings_only_recommend_supported_levels() {
+        for (source, hint) in [
+            (
+                "[[overlayfs.mount]]\nsource = '/reference'\naccess = 'deny'",
+                "--access for deny or warn",
+            ),
+            (
+                "[[overlayfs.access]]\npath = 'secret'\nlevel = 'read'",
+                "access rules use deny or warn",
+            ),
+        ] {
+            let mut config = toml::from_str(source).unwrap();
+            let error = normalize_filesystem_config(&mut config)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(hint) && !error.contains("ask"), "{error}");
+        }
+    }
+
+    #[test]
     fn configured_ask_rules_are_rejected_even_when_cli_clears_them() {
         for source in [
             "[[overlayfs.access]]\npath = 'secrets/*.pem'\nlevel = 'ask'\n",
@@ -1480,6 +1261,7 @@ mod tests {
                 .to_string()
                 .contains("ask file policies")
         );
+        assert!(normalize_filesystem_config(&mut config).is_err());
         let layered = pvisor_core::FileAccessPolicy::layered(
             [(
                 pvisor_core::PolicyScope::User,
@@ -1646,22 +1428,16 @@ mod tests {
     }
 
     #[test]
-    fn safe_routed_capture_suppresses_direct_client_grants() {
-        let mut config = SessionConfig::default();
+    fn safe_routing_suppresses_direct_client_grants() {
+        let mut config: SessionConfig = toml::from_str(
+            "[gateway]\nmode = 'route'\n[[gateway.routes]]\nname = '*'\nupstream = 'https://model.example/v1'"
+        ).unwrap();
         apply_task_options(
             &mut config,
-            preset_args(&[
-                "--safe",
-                "--gateway-mode",
-                "capture",
-                "--gateway-route",
-                r#"name="*", upstream="https://model.example/v1""#,
-                "--",
-                "/opt/bin/claude",
-            ]),
+            preset_args(&["--safe", "--", "/opt/bin/claude"]),
         )
         .unwrap();
-        assert_eq!(config.gateway.mode, GatewayMode::Capture);
+        assert_eq!(config.gateway.mode, GatewayMode::Route);
         assert_eq!(config.gateway.routes.len(), 1);
         assert_eq!(config.overlaynet.policy, OverlayNetPolicy::Deny);
         assert!(config.overlaynet.allow.is_empty());
@@ -1702,12 +1478,11 @@ access = "read"
         );
 
         let mut config: SessionConfig = toml::from_str(source).unwrap();
+        config.task.executor = TaskExecutorKind::Host;
         apply_task_options(
             &mut config,
             preset_args(&[
                 "--safe",
-                "--executor",
-                "host",
                 "--overlaynet-allow",
                 "inference.example:8443",
                 "--pass-env",
@@ -1744,7 +1519,7 @@ access = "read"
     #[test]
     fn safe_requires_isolation_without_a_separate_sandbox_option() {
         let args = preset_args(&["--safe", "--", "/bin/true"]);
-        assert!(args.run.safe);
+        assert!(args.run.policy.safe);
         let mut config = SessionConfig::default();
         apply_task_options(&mut config, args).unwrap();
         assert_eq!(config.task.executor, TaskExecutorKind::Host);
@@ -1764,9 +1539,7 @@ access = "read"
         assert_eq!(config.task.executor, TaskExecutorKind::Vm);
         assert_eq!(config.overlaynet.mode, OverlayNetMode::Auto);
         assert!(
-            !Cli::command()
-                .find_subcommand("spawn")
-                .unwrap()
+            !TaskArgs::command()
                 .get_arguments()
                 .any(|arg| arg.get_long() == Some("sandbox"))
         );
@@ -1838,110 +1611,24 @@ sandbox = "required""#
         );
     }
 
+    #[rstest::rstest]
+    #[case::executor("[run]\nexecutor = 'container'")]
+    #[case::host("[run]\nexecutor = 'host'\n[container]\nnetwork = 'none'")]
+    #[case::vm("[run]\nexecutor = 'vm'\n[container]\nimage = 'test'")]
+    #[case::platform("[container]\nplatform = 'linux-amd64'")]
+    fn native_oci_settings_are_rejected_before_overrides(#[case] source: &str) {
+        assert!(toml::from_str::<SessionConfig>(source).is_err());
+    }
+
     #[test]
-    fn cli_selects_and_configures_container_executor() {
-        let args = preset_args(&[
-            "--executor",
-            "container",
-            "--container-runtime",
-            "podman",
-            "--container-image",
-            "example/agent:latest",
-            "--container-network",
-            "none",
-            "--container-read-only-rootfs",
-            "--container-mount",
-            r#"source="/tmp", target="/workspace", read_only=true"#,
-            "--",
-            "agent",
-        ]);
+    fn policy_selected_proxy_respects_explicit_off_and_vm_auto() {
         let mut config = SessionConfig::default();
-        apply_task_options(&mut config, args).unwrap();
-        assert_eq!(config.task.executor, TaskExecutorKind::Container);
-        assert_eq!(config.container.runtime, Path::new("podman"));
-        assert_eq!(config.container.image, "example/agent:latest");
-        assert_eq!(config.container.platform, None);
-        assert_eq!(config.container.network, ContainerNetwork::None);
-        assert!(config.container.read_only_rootfs);
-        assert_eq!(config.container.mounts.len(), 1);
-        assert!(config.container.mounts[0].read_only);
-        validate(&config).unwrap();
-    }
-
-    #[test]
-    fn cli_and_config_platform_selection_require_native_architecture() {
-        for (cli_platform, config_platform, architecture) in [
-            ("linux/amd64", "linux-amd64", "x86_64"),
-            ("linux/arm64", "linux-arm64", "aarch64"),
-        ] {
-            let args = preset_args(&[
-                "--executor",
-                "container",
-                "--container-image",
-                "example/agent:latest",
-                "--container-platform",
-                cli_platform,
-                "--",
-                "agent",
-            ]);
-            let mut cli_config = SessionConfig::default();
-            apply_task_options(&mut cli_config, args).unwrap();
-            assert_eq!(cli_config.task.executor, TaskExecutorKind::Container);
-            let file_config: SessionConfig = toml::from_str(&format!(
-                "[run]\nexecutor = 'container'\ncommand = ['agent']\n[container]\nimage = 'example/agent:latest'\nplatform = '{config_platform}'\n"
-            ))
-            .unwrap();
-            for config in [cli_config, file_config] {
-                let result = validate(&config);
-                if std::env::consts::ARCH == architecture {
-                    result.unwrap();
-                } else {
-                    assert!(
-                        result
-                            .unwrap_err()
-                            .to_string()
-                            .contains("cross-platform selection is not supported")
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn container_platform_cannot_be_ignored_by_a_host_or_vm_config() {
-        for executor in ["host", "vm"] {
-            let config: SessionConfig = toml::from_str(&format!(
-                "[run]\nexecutor = '{executor}'\ncommand = ['agent']\n[container]\nplatform = 'linux-amd64'\n"
-            ))
-            .unwrap();
-            assert!(
-                validate(&config)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("container.platform requires the container executor")
-            );
-        }
-    }
-
-    #[test]
-    fn policy_selected_proxy_obeys_the_same_container_checks_as_explicit_proxy() {
-        let mut config = SessionConfig::default();
-        config.task.executor = TaskExecutorKind::Container;
         config.task.command = vec!["true".into()];
-        config.container.image = "local".into();
-        config.container.network = ContainerNetwork::None;
         config.policies.workspace.network = Some(Default::default());
         config.policies.session.filesystem = Some(Default::default());
         resolve_policy_drivers(&mut config);
         assert!(config.overlayfs.is_some());
         assert_eq!(config.overlaynet.mode, OverlayNetMode::Proxy);
-        assert!(
-            validate(&config)
-                .unwrap_err()
-                .to_string()
-                .contains("container.network")
-        );
-
         config.overlaynet.mode = OverlayNetMode::Off;
         resolve_policy_drivers(&mut config);
         assert_eq!(config.overlaynet.mode, OverlayNetMode::Off);
@@ -1949,19 +1636,6 @@ sandbox = "required""#
         config.overlaynet.mode = OverlayNetMode::Auto;
         resolve_policy_drivers(&mut config);
         assert_eq!(config.overlaynet.mode, OverlayNetMode::Auto);
-    }
-
-    #[test]
-    fn proxy_requires_host_network_for_container_executor() {
-        let mut config = SessionConfig::default();
-        config.task.command = vec!["agent".into()];
-        config.task.executor = TaskExecutorKind::Container;
-        config.container.image = "example/agent:latest".into();
-        config.container.network = ContainerNetwork::Bridge;
-        config.task.workspace = Some("/tmp/run".into());
-        config.overlaynet.mode = OverlayNetMode::Proxy;
-        let error = validate(&config).unwrap_err();
-        assert!(error.to_string().contains("container.network = \"host\""));
     }
 
     #[test]
@@ -1993,18 +1667,11 @@ sandbox = "required""#
 
     #[test]
     fn ram_backing_flag_overrides_vm_config() {
-        let mut config = SessionConfig::default();
-        config.vm.ram_backing = Some("old.ram".into());
+        let mut config: SessionConfig =
+            toml::from_str("[vm]\nram_backing = 'old.ram'\nram_compression = true").unwrap();
         apply_task_options(
             &mut config,
-            preset_args(&[
-                "--vm",
-                "--vm-ram-backing",
-                "new ram.file",
-                "--vm-ram-compression",
-                "--",
-                "agent",
-            ]),
+            preset_args(&["--vm", "--vm-ram-backing", "new ram.file", "--", "agent"]),
         )
         .unwrap();
         assert_eq!(config.task.executor, TaskExecutorKind::Vm);
@@ -2046,15 +1713,7 @@ sandbox = "required""#
     #[test]
     fn unavailable_gateway_is_rejected_before_execution() {
         let mut config = SessionConfig::default();
-        config.gateway.mode = GatewayMode::Capture;
-        assert!(
-            validate(&config)
-                .unwrap_err()
-                .to_string()
-                .contains("gateway feature")
-        );
-        config.gateway.mode = GatewayMode::Off;
-        config.gateway.debug = true;
+        config.gateway.mode = GatewayMode::Route;
         assert!(
             validate(&config)
                 .unwrap_err()
@@ -2089,9 +1748,8 @@ sandbox = "required""#
     #[test]
     fn host_rootfs_conflicts_with_other_vm_rootfs_sources() {
         for rootfs_value in ["image=/tmp/rootfs-image", "/tmp/rootfs"] {
-            let error = Cli::try_parse_from([
-                "pvisor",
-                "spawn",
+            let error = TaskArgs::try_parse_from([
+                "task",
                 "--rootfs",
                 "host",
                 "--rootfs",
@@ -2107,9 +1765,9 @@ sandbox = "required""#
     #[cfg(target_os = "linux")]
     #[test]
     fn host_rootfs_rejects_an_explicit_non_vm_executor() {
-        let args = preset_args(&["--executor", "host", "--rootfs", "host", "--", "/bin/true"]);
+        let args = preset_args(&["--rootfs", "host", "--", "/bin/true"]);
         let error = apply_task_options(&mut SessionConfig::default(), args).unwrap_err();
-        assert!(error.to_string().contains("requires --executor vm"));
+        assert!(error.to_string().contains("requires --vm"));
     }
 
     #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
@@ -2145,8 +1803,7 @@ sandbox = "required""#
     #[test]
     fn explicit_off_is_not_overridden_by_vm_policy_flags() {
         let args = preset_args(&[
-            "--executor",
-            "vm",
+            "--vm",
             "--overlaynet",
             "off",
             "--overlaynet-deny-all",
@@ -2392,40 +2049,67 @@ sandbox = "required""#
     }
 
     #[test]
-    fn gateway_capture_enables_overlaynet_without_a_driver_flag() {
-        let args = preset_args(&[
-            "--gateway-mode",
-            "capture",
-            "--gateway-route",
-            r#"name="openai", upstream="https://api.openai.com/v1""#,
-            "--",
-            "true",
-        ]);
+    fn gateway_routing_enables_overlaynet_without_a_driver_flag() {
+        let args = preset_args(&["--gateway-mode", "route", "--", "true"]);
         let mut config = SessionConfig::default();
         apply_task_options(&mut config, args).unwrap();
-        assert_eq!(config.gateway.mode, GatewayMode::Capture);
+        assert_eq!(config.gateway.mode, GatewayMode::Route);
         assert_eq!(config.overlaynet.mode, OverlayNetMode::Proxy);
     }
 
     #[test]
-    fn cli_structured_rules_replace_config_rules() {
-        let mut config = SessionConfig::default();
-        config.overlaynet.rules = vec![NetworkAccessRule {
-            host: "old.example".into(),
-            ports: vec![80],
-            transports: Vec::new(),
-            allow_private_ips: false,
-        }];
-        let args = preset_args(&[
-            "--overlaynet-rule",
-            r#"host="new.example", ports=[443], transports=["tcp_tunnel"]"#,
-            "--",
-            "true",
-        ]);
-        apply_task_options(&mut config, args).unwrap();
+    fn capture_cannot_silently_become_unrecorded_routing() {
+        for setting in [
+            "mode = 'capture'",
+            "debug = true",
+            "debug = false",
+            "level = 'full'",
+            "level = 'dialogue'",
+        ] {
+            let source = format!("[gateway]\n{setting}");
+            assert!(
+                toml::from_str::<SessionConfig>(&source).is_err(),
+                "{setting}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_rules_survive_resource_overrides_but_not_a_new_allowlist() {
+        let mut config: SessionConfig = toml::from_str(
+            r#"
+[run]
+executor = "vm"
+[overlaynet]
+mode = "auto"
+policy = "allowlist"
+[[overlaynet.rules]]
+host = "localhost.localdomain"
+ports = [8080]
+allow_private_ips = true
+"#,
+        )
+        .unwrap();
+        apply_task_options(
+            &mut config,
+            preset_args(&["--memory", "256MiB", "--", "true"]),
+        )
+        .unwrap();
+        assert_eq!(config.overlaynet.mode, OverlayNetMode::Auto);
+        assert_eq!(config.overlaynet.policy, OverlayNetPolicy::Allowlist);
+        assert_eq!(config.overlaynet.rules.len(), 1);
+        assert_eq!(config.overlaynet.rules[0].host, "localhost.localdomain");
+        assert_eq!(config.overlaynet.rules[0].ports, [8080]);
+        assert!(config.overlaynet.rules[0].allow_private_ips);
+        apply_task_options(
+            &mut config,
+            preset_args(&["--overlaynet-allow", "new.example:443"]),
+        )
+        .unwrap();
         assert_eq!(config.overlaynet.rules.len(), 1);
         assert_eq!(config.overlaynet.rules[0].host, "new.example");
         assert_eq!(config.overlaynet.rules[0].ports, [443]);
+        assert!(!config.overlaynet.rules[0].allow_private_ips);
     }
 
     #[test]

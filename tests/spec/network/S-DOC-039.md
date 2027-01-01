@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-039 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run nonzero <<'CASE_COMMAND'
-> pvisor --overlaynet off --overlaynet-allow example.com:443 -- "$CASE_TRUE"
+> pvisor run --config ./pvisor.toml --overlaynet off --overlaynet-allow example.com:443 -- "$CASE_TRUE"
 > CASE_COMMAND
 >
 > stdout_has "OverlayNet policy options require --overlaynet auto or proxy"

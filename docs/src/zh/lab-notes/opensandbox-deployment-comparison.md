@@ -86,7 +86,7 @@ pVisor 原生 guest 后端适合频繁创建并执行短命令的本地 SDK 流�
 
 ### 镜像磁盘与复现 {#provenance}
 
-镜像库存属于独立存储实验，见[V2 镜像的磁盘数据](lazy-image-v2-results.md#storage)。它不含 API、运行写层及整个 OpenSandbox 服务目录，不能当作相同 SDK 配置的完整部署磁盘对比。
+[镜像库存对照](image-format-performance-analysis.md#disk)不含 API 状态、运行写层及整个 OpenSandbox 服务目录，不能当作相同 SDK 配置的完整部署磁盘对比。
 
 上述启动和内存是 **2026-10-24 的固定版本历史证据**，本次为文档迁移，没有重新采样，也不代表当前 main 的性能复测。daemon SHA-256 为 `74461c7ad588633228d44a8ada5d8335de50ea55ca9c5c543886c6533540f575`；内存宿主为 Ryzen 7 9700X / 内核 7.2.11-200.fc44。
 

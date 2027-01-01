@@ -6,7 +6,7 @@ Use the [trajectory replay guide](../guides/replay.md) to prepare a sandbox and 
 
 ## Current processing pipeline
 
-On Unix, `pvisor replay` dispatches to `pvisor-replay` in the same installation. The engine runs in the current environment unless runtime options request a managed task. For example, selecting an executor makes `apps/replay/src/managed.rs` build a `SessionConfig` and call the adjacent `pvisor spawn --config`. The outer task owns isolation and file staging.
+On Unix, `pvisor replay` dispatches to `pvisor-replay` in the same installation. The engine runs in the current environment unless runtime options request a managed task. For example, selecting an executor makes `apps/replay/src/managed.rs` build a `SessionConfig` and call the adjacent `pvisor run --config`. The outer task owns isolation and file staging.
 
 Replay locks its state directory and reads [tool and continuation records](journal.md#recovery). A tool start needs a matching finish followed by a terminal run record. An unfinished continuation blocks reuse even after a recorded run failure. Check possible external effects before starting over in a new sandbox.
 

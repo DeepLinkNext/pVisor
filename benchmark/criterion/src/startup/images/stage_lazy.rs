@@ -215,6 +215,7 @@ impl Stage {
             fs::create_dir(batch.join(name))?;
         }
         fs::copy(binary_dir.join("pvisor"), batch.join("tools/pvisor"))?;
+        fs::write(batch.join("host.toml"), "[run]\nexecutor = 'host'\n")?;
         fs::copy(
             binary_dir.join("examples/cache_probe"),
             batch.join("tools/cache_probe"),
@@ -540,9 +541,9 @@ exec "$@""#,
         }
         argv.extend(process::strings(&[
             EXECUTABLE,
-            "spawn",
-            "--executor",
-            "host",
+            "run",
+            "--config",
+            &format!("{}/host.toml", self.inside),
             "--no-agent-defaults",
             "--overlaynet",
             "off",
@@ -814,9 +815,9 @@ fi"#;
                 "-c",
                 &self.cpus,
                 EXECUTABLE,
-                "spawn",
-                "--executor",
-                "host",
+                "run",
+                "--config",
+                &format!("{}/host.toml", self.inside),
                 "--no-agent-defaults",
                 "--overlaynet",
                 "off",

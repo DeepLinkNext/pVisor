@@ -59,7 +59,7 @@ impl From<RamStorage> for SnapshotRamStorage {
 pub(crate) struct Selection {
     /// Foreground container name or ID, task ID, stage path, run.json or last.
     pub session: PathBuf,
-    #[arg(long, short = 'o', default_value = super::DEFAULT_STORAGE)]
+    #[arg(long = "store", short = 'o', value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true)]
     pub output_dir: PathBuf,
 }
 impl Selection {
@@ -102,14 +102,14 @@ pub(crate) struct ResumeCommandArgs {
 pub(crate) struct SuspendArgs {
     #[command(flatten)]
     selection: Selection,
-    #[arg(long, value_enum)]
+    #[arg(long, value_enum, conflicts_with_all = ["vm_pause", "vm_offload"])]
     ram_storage: Option<RamStorage>,
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["vm_pause", "vm_offload"])]
     request_id: Option<String>,
     #[arg(long)]
     json: bool,
     /// Maximum time to wait (for example 30s or 2m); timeout never kills the VM.
-    #[arg(long, default_value = "120s")]
+    #[arg(long, default_value = "120s", conflicts_with_all = ["vm_pause", "vm_offload"])]
     timeout: super::args::DurationMs,
 }
 
@@ -119,9 +119,9 @@ pub(crate) struct ResumeArgs {
     #[command(flatten)]
     selection: Selection,
     /// Read all captured RAM before starting the successor (already done for local macOS restores).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "vm_load")]
     eager_ram: bool,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "vm_load")]
     request_id: Option<String>,
 }
 

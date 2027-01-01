@@ -3,36 +3,7 @@ use crate::env::cache::BLOB_TARGET_ENV;
 
 const MIB: usize = 1024 * 1024;
 const FAMILY: &str = "pvisor-image-pack";
-pub(super) const LEGACY: &[u8] = br#"{"format_version":2,"hash_algorithm":"sha256","encoding":"zstd-seekable","chunk_bytes":1048576,"metadata_encoding":"pvisor-radix-v2","metadata_frame_bytes":65536,"route_hash":"xxh3-64","route_seed":"707669736f727632","route_radix_bits":4}"#;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Version {
-    ImagePackV1,
-    LegacyV2,
-}
-
-impl Version {
-    pub(super) fn from_record(value: u32) -> anyhow::Result<Self> {
-        match value {
-            1 => Ok(Self::ImagePackV1),
-            2 => Ok(Self::LegacyV2),
-            _ => bail!("unsupported image storage version {value}"),
-        }
-    }
-
-    pub(super) const fn record(self) -> u32 {
-        match self {
-            Self::ImagePackV1 => 1,
-            Self::LegacyV2 => 2,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Format {
-    V1(Packing),
-    LegacyV2,
-}
+pub(super) const VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,23 +50,18 @@ impl Packing {
             })
             .transpose()
     }
-}
 
-impl Format {
     pub(super) fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
         ensure!(
             bytes.len() <= MAX_CONTROL,
             "cache format marker is too large"
         );
-        if bytes == LEGACY {
-            return Ok(Self::LegacyV2);
-        }
         let marker: Marker = serde_json::from_slice(bytes).context("unsupported cache format")?;
         ensure!(
-            marker.format == FAMILY && marker.format_version == Version::ImagePackV1.record(),
+            marker.format == FAMILY && marker.format_version == VERSION,
             "unsupported cache format"
         );
-        let format = Self::V1(marker.packing.validate()?);
+        let format = marker.packing.validate()?;
         ensure!(
             format.encode()? == bytes,
             "noncanonical Image Pack format marker"
@@ -104,28 +70,19 @@ impl Format {
     }
 
     pub(super) fn encode(self) -> anyhow::Result<Vec<u8>> {
-        match self {
-            Self::V1(packing) => Ok(serde_json::to_vec(&Marker {
-                format: FAMILY.into(),
-                format_version: Version::ImagePackV1.record(),
-                packing,
-            })?),
-            Self::LegacyV2 => Ok(LEGACY.to_vec()),
-        }
+        Ok(serde_json::to_vec(&Marker {
+            format: FAMILY.into(),
+            format_version: VERSION,
+            packing: self,
+        })?)
     }
 
     pub(super) fn from_commit(commit: &Commit) -> anyhow::Result<Self> {
-        match (
-            Version::from_record(commit.format_version)?,
-            &commit.format,
-            commit.packing,
-        ) {
-            (Version::ImagePackV1, Some(family), Some(packing)) if family == FAMILY => {
-                Ok(Self::V1(packing.validate()?))
-            }
-            (Version::LegacyV2, None, None) => Ok(Self::LegacyV2),
-            _ => bail!("COMMIT format identity mismatch"),
-        }
+        ensure!(
+            commit.format_version == VERSION && commit.format == FAMILY,
+            "COMMIT format identity mismatch"
+        );
+        commit.packing.validate()
     }
 
     pub(super) fn for_write(storage: &Storage) -> anyhow::Result<Packing> {
@@ -143,15 +100,12 @@ impl Format {
         configured: Option<Packing>,
     ) -> anyhow::Result<Packing> {
         match existing {
-            Some(Self::V1(existing)) => {
+            Some(existing) => {
                 ensure!(
                     configured.is_none_or(|requested| requested == existing),
                     "{BLOB_TARGET_ENV} does not match the initialized Image Pack pool"
                 );
                 Ok(existing)
-            }
-            Some(Self::LegacyV2) => {
-                bail!("prerelease V2 is read-only; publish to a new Image Pack V1 root")
             }
             None => Ok(configured.unwrap_or(Packing::DEFAULT)),
         }
@@ -181,24 +135,19 @@ mod tests {
             blob_target_bytes: mib * MIB as u32,
         };
         assert_eq!(
-            Format::write_policy(marker.map(|mib| Format::V1(pack(mib))), config.map(pack)).ok(),
+            Packing::write_policy(marker.map(pack), config.map(pack)).ok(),
             result.map(pack),
         );
     }
 
     #[test]
-    fn legacy_v2_and_new_markers_are_distinct() {
-        assert_eq!(Format::decode(LEGACY).unwrap(), Format::LegacyV2);
-        assert!(Format::write_policy(Some(Format::LegacyV2), None).is_err());
-        let bytes = Format::V1(Packing::DEFAULT).encode().unwrap();
+    fn only_canonical_image_pack_v1_markers_are_supported() {
+        let bytes = Packing::DEFAULT.encode().unwrap();
         assert_eq!(
             bytes,
             br#"{"format":"pvisor-image-pack","format_version":1,"packing":{"blob_target_bytes":33554432}}"#
         );
-        assert_eq!(
-            Format::decode(&bytes).unwrap(),
-            Format::V1(Packing::DEFAULT)
-        );
-        assert!(Format::decode(br#"{"format":"pvisor-image-pack","format_version":2,"packing":{"blob_target_bytes":33554432}}"#).is_err());
+        assert_eq!(Packing::decode(&bytes).unwrap(), Packing::DEFAULT);
+        assert!(Packing::decode(br#"{"format":"pvisor-image-pack","format_version":2,"packing":{"blob_target_bytes":33554432}}"#).is_err());
     }
 }

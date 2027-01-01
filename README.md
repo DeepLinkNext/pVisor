@@ -50,9 +50,9 @@ You should see `hello`. On the first run, the host downloads Alpine even though 
 
 With a current source build, run `pvisor doctor` and then `pvisor onboard` in a trusted project to verify isolation and a single writeback in a disposable project. This can download and cache a toolchain image. Use `pvisor onboard --demo` for Alpine only. Use `pvisor doctor --verbose` for platform details.
 
-**Start native Codex in a VM** from a trusted project with `pvisor codex` or `pvisor agent codex`.
+**Start native Codex in a VM** from a trusted project with `pvisor agent codex`.
 The first launch builds the image. Codex gets direct write access to the current
-directory and a separate login in a named volume. Use `pvisor agent codex login --device-auth`
+directory and a separate login in a named volume. Use `pvisor agent codex -- login --device-auth`
 to sign in. No host Codex or Node.js installation is needed.
 
 **Prefer staged edits with a signed-in host Codex?** [Have Codex fix a failing test in a VM](docs/src/en/guides/agents/codex.md#codex-vm) with this source checkout. Review two edits and keep just the code.
@@ -97,7 +97,7 @@ Choose how its writes reach your project:
 | `./project:/work:rw` | Writes reach the host immediately. |
 | `./project:/work:stage` | Writes stay pending until you accept them. Linux only. |
 
-On Apple Silicon, [stage the current directory with `spawn --vm`](docs/src/en/start/first-run.md#macos-stage). Choose a `--stage` directory outside the project and pass that path to `review`, `apply -i` and `drop -i`. Keep `--vm`. Plain `spawn` writes directly to the host by default.
+On Apple Silicon, [stage the current directory in an offline image VM](docs/src/en/start/first-run.md#macos-stage). Choose a `--workspace-stage` directory outside the project and pass that path to `review`, `apply -i` and `drop -i`.
 
 <a id="linux-preview-host-tools-and-staged-container-binds"></a>
 <a id="review-changes-from-a-container-linux-preview"></a>
@@ -235,7 +235,7 @@ In a [separate memory experiment](docs/src/en/benchmarks/vm-memory/index.md), fo
 | Try the experimental Rust guest kernel | [Build, selection and limits](guest/kernel/README.md#experimental-selection) |
 
 The Linux/KVM daemon supports partial OpenSandbox and E2B SDK profiles, not staged file acceptance.
-For new workloads prefer `pvisor run`. Plain host `spawn` writes directly by default and is [planned for retirement](https://deeplinknext.github.io/pVisor/reference/cli/#spawn-migration).
+Use `pvisor run --config FILE` for [native tasks](https://deeplinknext.github.io/pVisor/reference/cli/#run-task). Plain Host tasks write directly by default.
 
 ## Documentation
 

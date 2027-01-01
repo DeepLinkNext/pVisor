@@ -56,7 +56,9 @@ Use Claude Code to fix a Python function that mishandles whitespace. After testi
 1. ### Launch the agent and give it the task {#task-agent}
 
     ```bash title="Shell"
-    pvisor spawn --safe --pass-env ANTHROPIC_API_KEY -- claude
+    task=$(mktemp)
+    printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+    pvisor run --config "$task" --pass-env ANTHROPIC_API_KEY -- claude
     ```
 
     Paste this task into the agent:
@@ -96,7 +98,7 @@ Use Claude Code to fix a Python function that mishandles whitespace. After testi
     If review confirmed that `experiment-notes.txt` remains an unaccepted candidate, discard it:
 
     ```bash title="Shell"
-    pvisor drop last
+    pvisor drop -i last
     python3 -B -m unittest -v
     ```
 
@@ -133,7 +135,9 @@ On macOS, `--safe` uses a temporary HOME, so any host-side logged-in session sta
 When the agent needs to install dependencies or reach a documentation site, add targets explicitly. `--overlaynet-allow` replaces the preset list, so list the model API alongside them:
 
 ```bash title="Shell"
-pvisor spawn --safe \
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" \
   --overlaynet-allow api.anthropic.com:443 \
   --overlaynet-allow pypi.org:443 \
   --pass-env ANTHROPIC_API_KEY -- claude

@@ -81,14 +81,15 @@ class PublicAssetTests(unittest.TestCase):
         ):
             self.assertFalse(is_public_csv(name))
 
-    def test_retired_stage_receipt_is_not_a_public_download(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp)
-            receipt = repo / "docs/overrides/assets/benchmarks/lazy-stage.provenance.json"
-            receipt.parent.mkdir(parents=True)
-            receipt.write_text("{}")
-            with self.assertRaisesRegex(ValueError, "unneeded public JSON"):
-                check_public_assets(repo)
+    def test_retired_image_receipts_are_not_public_downloads(self):
+        for name in ("lazy-stage", "lazy-image-v2"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp)
+                receipt = repo / f"docs/overrides/assets/benchmarks/{name}.provenance.json"
+                receipt.parent.mkdir(parents=True)
+                receipt.write_text("{}")
+                with self.assertRaisesRegex(ValueError, "unneeded public JSON"):
+                    check_public_assets(repo)
 
     def test_public_inventory_rejects_intermediate_json_and_duplicate_csv(self):
         with tempfile.TemporaryDirectory() as tmp:

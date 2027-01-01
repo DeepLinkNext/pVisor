@@ -10,26 +10,16 @@ use super::overlay::{
 };
 use super::registry::{ExecutionRecord, StageLease};
 use super::session_service::paths::canonical_candidate;
-#[cfg(feature = "gateway")]
-use crate::TrajectoryEventSink;
 use anyhow::Context as _;
 use pvisor_core::ControlController;
 #[cfg(feature = "gateway")]
 use pvisor_core::NetworkCapability;
 use pvisor_core::network::{NetworkConfig, NetworkPolicy};
-use pvisor_core::{ExecutionId, ExecutionState, Invocation, SessionSpec};
+use pvisor_core::{ExecutionId, ExecutionState, SessionSpec};
 #[cfg(feature = "gateway")]
-use pvisor_gateway::injection::proxy_environment_with_local_auth;
+use pvisor_gateway::injection::proxy_environment;
 #[cfg(feature = "gateway")]
-use pvisor_gateway::lifecycle::{
-    CaptureMode, append_lifecycle, root_session_route, session_ended_record, session_started_record,
-};
-#[cfg(feature = "gateway")]
-use pvisor_gateway::runtime::in_process::{InProcessCapture, InProcessRuntime};
-#[cfg(feature = "gateway")]
-use pvisor_gateway::runtime::session_config::snapshot_proxy_config;
-#[cfg(feature = "gateway")]
-use pvisor_gateway::runtime::session_env::write_root_session;
+use pvisor_gateway::runtime::in_process::{InProcessGateway, InProcessRuntime};
 use pvisor_overlayfs::api::{FilesystemMetrics, FsMetrics};
 use pvisor_overlaynet::api::{
     BandwidthRegistry, EgressContext, EgressRuntime, InterceptionMetrics,
@@ -40,24 +30,18 @@ use pvisor_overlaynet::api::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(feature = "gateway")]
-use std::time::Instant;
 
-/// Live controls for one Execution: capture proxy + optional overlay mount.
+/// Live controls for one Execution: network drivers and optional overlay mount.
 pub(crate) struct SessionDrivers {
     workspace_overlay: Option<crate::GuestOverlay>,
     proxy: Option<super::proxy::Proxy>,
     stage_size_bytes: Option<u64>,
     #[cfg(feature = "gateway")]
-    gateway: Option<InProcessCapture>,
+    gateway: Option<InProcessGateway>,
     vm_network: Option<Arc<std::sync::Mutex<Option<VmNetworkAttachment>>>>,
     network_metrics: Option<InterceptionMetrics>,
     fs_metrics: Option<FsMetrics>,
     overlay: Option<OverlayMount>,
-    #[cfg(feature = "gateway")]
-    sink: Option<Arc<dyn TrajectoryEventSink>>,
-    #[cfg(feature = "gateway")]
-    started_at: Instant,
     execution_record: ExecutionRecord,
     _lease: StageLease,
     _workspace_base: Option<Arc<super::owned_workspace::OwnedWorkspace>>,
@@ -103,10 +87,6 @@ impl SessionDrivers {
             network_metrics,
             fs_metrics: overlay.fs_metrics,
             overlay: overlay.mount,
-            #[cfg(feature = "gateway")]
-            sink: None,
-            #[cfg(feature = "gateway")]
-            started_at: Instant::now(),
             execution_record: record,
             _lease: overlay.lease,
             _workspace_base: preparation.workspace_base.clone(),
@@ -243,17 +223,7 @@ impl SessionDrivers {
     }
 
     pub(crate) fn teardown(
-        self,
-        exit_code: Option<i32>,
-        executed: bool,
-        hibernated: bool,
-    ) -> ExecutionTeardown {
-        self.teardown_inner(exit_code, executed, hibernated)
-    }
-
-    fn teardown_inner(
         mut self,
-        exit_code: Option<i32>,
         allow_apply: bool,
         preserve_backing: bool,
     ) -> ExecutionTeardown {
@@ -268,28 +238,6 @@ impl SessionDrivers {
             && let Err(error) = proxy.shutdown()
         {
             errors.push(format!("shutdown OverlayNet proxy: {error:#}"));
-        }
-        #[cfg(not(feature = "gateway"))]
-        let _ = exit_code;
-        #[cfg(feature = "gateway")]
-        let duration_ms = self.started_at.elapsed().as_millis() as u64;
-        #[cfg(feature = "gateway")]
-        if let Some(sink) = &self.sink
-            && let Err(err) = append_lifecycle(
-                sink.as_ref(),
-                &root_session_route(&self.execution_record.session_id),
-                &self.execution_record.agent,
-                session_ended_record(
-                    Some(self.execution_record.session_id.clone()),
-                    Some(self.execution_record.agent.clone()),
-                    CaptureMode::Session,
-                    "child_exit",
-                    exit_code,
-                    Some(duration_ms),
-                ),
-            )
-        {
-            errors.push(format!("append session.ended: {err:#}"));
         }
 
         let mut overlay_unmounted = true;
@@ -369,7 +317,7 @@ impl SessionDrivers {
     ) -> anyhow::Result<()> {
         let session_id = pvisor_core::SessionId::new(self.execution_record.session_id.clone());
         let started_at_unix_ms = self.execution_record.started_at_unix_ms;
-        let mut teardown = self.teardown_inner(None, false, false);
+        let mut teardown = self.teardown(false, false);
         let mut warnings = Vec::new();
         if let Some(error) = teardown.error_message() {
             warnings.push(format!("execution teardown after startup failure: {error}"));
@@ -516,7 +464,6 @@ pub(crate) struct GatewayPrepareOpts<'a> {
     pub config: &'a crate::GatewayDriverConfig,
     /// Durable pVisor Session storage and default OverlayFS stage.
     pub storage: &'a Path,
-    pub sink: Option<Arc<dyn TrajectoryEventSink>>,
     /// Extra overlay hint from CLI (overrides paths when set).
     pub overlay_override: OverlayHint,
     pub controller: Arc<dyn ControlController>,
@@ -649,7 +596,7 @@ fn initial_execution_record(
     storage: &Path,
     execution_id: String,
 ) -> anyhow::Result<ExecutionRecord> {
-    let Invocation::Process(process) = &spec.invocation;
+    let process = &spec.invocation;
     let command = std::iter::once(process.program.clone())
         .chain(process.args.iter().cloned())
         .collect::<Vec<_>>();
@@ -715,14 +662,6 @@ pub(crate) fn prepare_gateway_execution(
     let config = &opts.config.proxy;
     spec.agent.name = config.agent_id.clone();
     let storage = canonical_candidate(opts.storage)?;
-    let capture_storage = canonical_candidate(&opts.config.output_dir)?;
-
-    let sink: Arc<dyn TrajectoryEventSink> = Arc::new(pvisor_gateway::sink::RunCapture::new(
-        &capture_storage,
-        opts.config.gateway_enabled,
-        opts.sink,
-    )?);
-
     let network_metrics = InterceptionMetrics::default();
     let bandwidth_registry = BandwidthRegistry::default();
     let client_token = (opts.config.gateway_enabled
@@ -731,10 +670,8 @@ pub(crate) fn prepare_gateway_execution(
             .iter()
             .any(|route| route.api_key.is_some() || route.api_key_env.is_some()))
     .then(|| format!("pvisor-local-{}", uuid::Uuid::new_v4()));
-    let gateway = InProcessCapture::start_with_runtime(
+    let gateway = InProcessGateway::start_with_runtime(
         config.clone(),
-        capture_storage.clone(),
-        Arc::clone(&sink),
         InProcessRuntime {
             root_session_id: Some(spec.session_id.to_string()),
             client_token: client_token.clone(),
@@ -748,6 +685,7 @@ pub(crate) fn prepare_gateway_execution(
             },
             execution_id: Some(opts.execution_id.to_string()),
             gateway_enabled: opts.config.gateway_enabled,
+            model_events: opts.config.model_events.clone(),
             model_wait: opts
                 .bound_model_wait
                 .or_else(|| opts.config.model_wait.clone()),
@@ -757,20 +695,6 @@ pub(crate) fn prepare_gateway_execution(
         crate::executor::sandbox::SANDBOX_PROXY_KEY.into(),
         gateway.listen.clone().into(),
     );
-
-    // A Session has one top-level identity across pVisor and Gateway.
-    // Subagent capture sessions remain separate beneath this root.
-    write_root_session(&capture_storage, spec.session_id.as_str())?;
-    // Listener bindings are observations of this Execution, not resolved policy.
-    // Only the diagnostic copy carries the actual ports.
-    let mut diagnostic_config = config.clone();
-    diagnostic_config.listen = gateway.listen.clone();
-    diagnostic_config.admin_listen = gateway.admin_listen.clone();
-    let config_snapshot = snapshot_proxy_config(
-        &capture_storage,
-        spec.session_id.as_str(),
-        &diagnostic_config,
-    )?;
 
     let overlay = prepare_overlay(
         config.overlay.clone(),
@@ -813,36 +737,16 @@ pub(crate) fn prepare_gateway_execution(
     session.execution_record.overlaynet_listen = Some(listen.clone());
     session.execution_record.gateway_listen = opts.config.gateway_enabled.then(|| listen.clone());
     session.gateway = Some(gateway);
-    session.sink = Some(sink);
     let safe = spec.runtime.profile == pvisor_core::ExecutionProfile::Safe;
     session.finish_preparation(opts.execution_id, safe, |session| {
-        // Capture observers may read the record as soon as the start event arrives.
-        session.write_prepared_record()?;
-        let Invocation::Process(ref process) = spec.invocation;
-        append_lifecycle(
-            session.sink.as_ref().expect("Gateway observer").as_ref(),
-            &root_session_route(session.root_session()),
-            &session.execution_record.agent,
-            session_started_record(
-                Some(session.execution_record.session_id.clone()),
-                Some(session.execution_record.agent.clone()),
-                CaptureMode::Session,
-                Some(&listen),
-                Some(&process.program),
-            ),
-        )?;
-
         let implant = gateway_implant(
             spec,
             SessionImplantOpts {
                 preparation,
                 listen: &listen,
-                root_session: session.root_session(),
                 overlay: overlay_hint,
                 overlay_record: session.execution_record.overlay.as_ref(),
                 run_storage: &storage,
-                capture_storage: &capture_storage,
-                config_path: &config_snapshot,
                 gateway_enabled: opts.config.gateway_enabled,
                 vm_network: opts.vm_network,
                 local_gateway_token: client_token.as_deref(),
@@ -851,11 +755,11 @@ pub(crate) fn prepare_gateway_execution(
         if opts.config.gateway_enabled
             && let Some(prefix) = opts.config.client_args
         {
-            let Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.args.splice(..0, prefix(&process.program, &listen));
         }
         session.publish_implant(spec, &implant)?;
-        // VM proxy addresses require guest-reachable rewriting even when LLM capture is disabled.
+        // A proxy-only VM still needs guest-reachable addresses.
         if opts.vm_network {
             rewrite_vm_gateway_implant(spec, &listen);
         }
@@ -1055,7 +959,7 @@ fn rewrite_vm_gateway_implant(spec: &mut SessionSpec, listen: &str) {
         source_bases.push(format!("http://127.0.0.1:{gateway_port}"));
         source_bases.push(format!("https://127.0.0.1:{gateway_port}"));
     }
-    let Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     for value in process.env.values_mut() {
         for source in &source_bases {
             if value.contains(source) {
@@ -1291,7 +1195,7 @@ fn open_overlay(
             } else {
                 #[cfg(target_os = "linux")]
                 let private_mount = if crate::executor::sandbox::sandbox_required(spec) {
-                    let Invocation::Process(process) = &spec.invocation;
+                    let process = &spec.invocation;
                     super::overlay::private_host_mount(&mut record, process)?
                 } else {
                     None
@@ -1357,12 +1261,9 @@ fn workspace_attachment(
 struct SessionImplantOpts<'a> {
     preparation: &'a super::admission::ExecutionPreparation,
     listen: &'a str,
-    root_session: &'a str,
     overlay: OverlayHint,
     overlay_record: Option<&'a OverlayRecord>,
     run_storage: &'a Path,
-    capture_storage: &'a Path,
-    config_path: &'a Path,
     gateway_enabled: bool,
     vm_network: bool,
     local_gateway_token: Option<&'a str>,
@@ -1373,12 +1274,9 @@ fn gateway_implant(spec: &SessionSpec, opts: SessionImplantOpts<'_>) -> ImplantP
     let SessionImplantOpts {
         preparation,
         listen,
-        root_session,
         overlay,
         overlay_record,
         run_storage,
-        capture_storage,
-        config_path,
         gateway_enabled,
         vm_network,
         local_gateway_token,
@@ -1389,34 +1287,13 @@ fn gateway_implant(spec: &SessionSpec, opts: SessionImplantOpts<'_>) -> ImplantP
         ..ImplantPlan::for_session(spec, &spec.capabilities.network)
     };
 
-    plan.env.insert(
-        "PVISOR_CAPTURE_CONFIG".into(),
-        config_path.display().to_string(),
-    );
-    plan.env.insert(
-        "PVISOR_CAPTURE_STORAGE".into(),
-        capture_storage.display().to_string(),
-    );
     plan.env
         .insert("PVISOR_STORAGE".into(), run_storage.display().to_string());
     plan.notes
         .push("network service: in-process HTTP proxy started".into());
 
-    for (key, value) in
-        proxy_environment_with_local_auth(listen, root_session, local_gateway_token.is_some())
-    {
-        plan.env.insert(key, value);
-    }
-    if let Some(token) = local_gateway_token {
-        for key in [
-            "OPENAI_API_KEY",
-            "ANTHROPIC_AUTH_TOKEN",
-            "ANTHROPIC_API_KEY",
-            "GEMINI_API_KEY",
-        ] {
-            plan.env.insert(key.into(), token.into());
-        }
-    }
+    plan.env
+        .extend(proxy_environment(listen, local_gateway_token));
     if !gateway_enabled {
         for key in [
             "OPENAI_BASE_URL",
@@ -1443,7 +1320,7 @@ fn gateway_implant(spec: &SessionSpec, opts: SessionImplantOpts<'_>) -> ImplantP
     };
     plan.notes.push(match &spec.capabilities.network {
         NetworkCapability::Scoped { .. } => "network: session > workspace > user policy".into(),
-        NetworkCapability::Ambient => "network: ambient (from capture config)".into(),
+        NetworkCapability::Ambient => "network: ambient (from Gateway config)".into(),
         NetworkCapability::Deny if vm_network => {
             "network: deny on the non-bypassable VM data plane".into()
         }
@@ -1495,13 +1372,11 @@ fn mark_overlay(plan: &mut ImplantPlan, rec: &OverlayRecord) {
 }
 
 fn process_cwd(spec: &SessionSpec) -> Option<PathBuf> {
-    match &spec.invocation {
-        Invocation::Process(process) => process
-            .cwd
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok()),
-    }
+    spec.invocation
+        .cwd
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
 }
 
 fn overlay_cwd(
@@ -1523,7 +1398,7 @@ fn overlay_cwd(
 }
 
 pub(super) fn apply_implant(spec: &mut SessionSpec, plan: &ImplantPlan) {
-    let Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     for (key, value) in &plan.env {
         process
             .env
@@ -1674,7 +1549,7 @@ mod tests {
         std::fs::write(storage.join("events.jsonl"), [0u8; 1024]).unwrap();
         session.execution_record.overlay_lowers = vec![record.target.clone()];
         session.execution_record.overlay = Some(record);
-        let mut teardown = session.teardown(Some(0), true, false);
+        let mut teardown = session.teardown(true, false);
         assert!(teardown.error_message().is_none());
         let mut result: pvisor_core::ExecutionResult = serde_json::from_value(serde_json::json!({
             "run_id":spec.session_id,"execution_id":execution,"state":"completed",
@@ -1751,7 +1626,7 @@ mod tests {
             record.auto_apply = !discard;
             record.auto_discard = discard;
             session.execution_record.overlay = Some(record);
-            let mut teardown = session.teardown(None, true, true);
+            let mut teardown = session.teardown(true, true);
             assert!(teardown.error_message().is_none());
             teardown
                 .commit_state(pvisor_core::ExecutionState::Hibernated)
@@ -1895,7 +1770,7 @@ mod tests {
     }
 
     use super::rewrite_vm_gateway_implant;
-    use pvisor_core::{Invocation, SessionSpec};
+    use pvisor_core::SessionSpec;
 
     #[test]
     fn teardown_holds_the_lease_and_preparation_errors_commit_failure() {
@@ -1915,7 +1790,7 @@ mod tests {
             super::LocalNetwork::None,
         )
         .unwrap();
-        let mut teardown = session.teardown(None, false, false);
+        let mut teardown = session.teardown(false, false);
         assert!(
             teardown
                 .commit_state(pvisor_core::ExecutionState::Running)
@@ -2053,19 +1928,16 @@ mod tests {
             super::SessionImplantOpts {
                 preparation: &resolved.preparation,
                 listen: "127.0.0.1:19081",
-                root_session: "network-markers",
                 overlay: super::OverlayHint::default(),
                 overlay_record: None,
                 run_storage: root.path(),
-                capture_storage: root.path(),
-                config_path: &root.path().join("proxy.toml"),
                 gateway_enabled: false,
                 vm_network,
                 local_gateway_token: None,
             },
         );
         super::apply_implant(&mut resolved.spec, &plan);
-        let Invocation::Process(process) = &resolved.spec.invocation;
+        let process = &resolved.spec.invocation;
         for key in [
             "PVISOR_NETWORK_POLICY",
             "PVISOR_NETWORK_RULES",
@@ -2083,7 +1955,7 @@ mod tests {
     #[test]
     fn gateway_loopback_urls_and_embedded_arguments_are_rewritten() {
         let mut spec = SessionSpec::process("run-1", "agent", "codex");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process
             .env
             .insert("OPENAI_BASE_URL".into(), "http://127.0.0.1:19081/v1".into());
@@ -2093,7 +1965,7 @@ mod tests {
 
         rewrite_vm_gateway_implant(&mut spec, "127.0.0.1:19081");
 
-        let Invocation::Process(process) = &spec.invocation;
+        let process = &spec.invocation;
         assert_eq!(
             process.env.get("OPENAI_BASE_URL").map(String::as_str),
             Some("http://192.0.2.1:19081/v1")

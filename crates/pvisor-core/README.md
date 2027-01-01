@@ -5,12 +5,12 @@ Core definitions for pVisor operations and external interactions. pVisor owns sc
 | Module | Responsibility |
 | --- | --- |
 | `operation` | Operation input, policy decisions, ordered Placement, Outcome and observations |
-| `trace` | Unix JSONL framing for Gateway capture and Replay observations |
+| `trace` | Unix JSONL framing for Replay observations |
 | `persistence` | Unix atomic file replacement and directory sync |
 | `execution` | Execution input, identities, capability plans and results |
 | `policy`, `network` | Shared authorization definitions and pure evaluation |
 | `session` | Session identity, task admission, container transitions, process ordering and scoped policy |
-| `host_protocol` | Versioned Host envelopes, target/correlation validation, `HostVmCommand`/`HostVmResult` and typed private supervisor contracts |
+| `host_protocol` | Versioned Host envelopes, target/correlation validation, `HostVmCommand`/`HostExecutionResult` and typed private supervisor contracts |
 | `overlay` | Review/apply records, preimages and local inspection messages |
 | `audit` | Approval request/decision contracts and injected approval channel |
 | `cpu`, `memory` | Native CPU QoS, usage and memory observation contracts; not scheduler reservations |
@@ -37,6 +37,8 @@ the outcome. `SessionProcess` covers one init or attached process, not a cold
 restart. `host_protocol::supervisor_state` projects a confirmed VM observation;
 transport failure never proves resource absence.
 
+`SessionSpec.invocation` is a `ProcessInvocation`. Prepared JSON specs require
+`"kind": "process"` in `invocation` regardless of the selected executor.
 Executor records distinguish `process` (Host), `virtual_machine` (including
 OCI images run in a VM) and `container` (forwarded to an external OCI runtime).
 The reserved `wasm` and `remote` executor kinds and `wasm` isolation kind have
@@ -59,7 +61,13 @@ does not mean interactive approval is supported by the shipped CLI or runtime.
 
 `SessionLifecycle` binds a Session ID to its phase. Task admission checks the requested identity before opening endpoints. Container transitions validate the current phase. Shim tasks use single-process ordering. Native adapters retain leases, generation checks and resource ownership.
 
-The [Session control protocol](src/host_protocol.rs) uses version 3 request/response envelopes with request correlation, optional Session/Execution/generation targets and a common 1 MiB JSON payload limit. Pure validation bounds correlation/target identities to 1–256 bytes and rejects control characters; it neither authenticates nor resolves a target. Private supervisor commands require explicit Session, Execution and generation binding at the endpoint, with namespace owner and secret credentials separate from public host authentication tokens. Core also defines `HostVmCommand` (`Pause`, `Resume`, `Offload`, `Status`) and `HostVmResult` (`status`, `value`) for live VM controls. There is no `Load` wire operation: `--vm-load` selects `Resume`. Core defines structured commands/states/results only; transport, peer authentication and runtime controls remain outside core. `pvisor::host_vm_exchange` exchanges typed Host request/response envelopes for embedded callers.
+The [Session control protocol](src/host_protocol.rs) uses version 3 request/response envelopes with request correlation, optional Session/Execution/generation targets and a common 1 MiB JSON payload limit. Pure validation bounds correlation/target identities to 1–256 bytes and rejects control characters; it neither authenticates nor resolves a target. Private supervisor commands require explicit Session, Execution and generation binding at the endpoint, with namespace owner and secret credentials separate from public host authentication tokens.
+
+`HostVmCommand` (`Pause {}`, `Resume {}`, `Offload { file }`, `Status {}`) and
+`HostExecutionCommand` share `HostExecutionResult` (`status`, `value`).
+There is no `Load` wire operation: `--vm-load` selects `Resume`.
+Transport, peer authentication and runtime controls remain outside Core.
+`pvisor::host_vm_exchange` exchanges typed Host request/response envelopes for embedded callers.
 
 Supervisor command variants reject unknown fields, including parameterless
 inspect/pause/resume/terminate operations. This strict wire-shape check does not

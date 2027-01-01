@@ -166,7 +166,7 @@ impl ClientBinding {
     }
 
     pub(super) fn with_pinned_read_retry(mut self, handle: &str) -> anyhow::Result<Self> {
-        super::portable::metadata_prefix(handle)?;
+        super::portable::validate_handle(handle)?;
         self.pinned_read_retry = Some(handle.into());
         Ok(self)
     }
@@ -218,7 +218,7 @@ impl CacheClient {
     }
     pub(super) fn from_binding(binding: ClientBinding) -> anyhow::Result<Self> {
         if let Some(handle) = &binding.pinned_read_retry {
-            super::portable::metadata_prefix(handle)?;
+            super::portable::validate_handle(handle)?;
         }
         let mut client = Self::configured_repositories(
             binding.address,
@@ -393,6 +393,7 @@ impl CacheClient {
     }
 
     /// Returned bodies for `Read` and `Metadata` are bounded and SHA-256 checked.
+    /// A retired Lazy Image V2 handle cannot be forwarded to an older server.
     pub fn request(&self, request: Request) -> anyhow::Result<(Response, Vec<u8>)> {
         self.request_timeout(request, TIMEOUT)
     }
@@ -484,6 +485,16 @@ impl CacheClient {
                 pool,
             } => (endpoint, token, pool),
         };
+        match &request {
+            Request::Open { handle, .. }
+            | Request::Metadata { handle, .. }
+            | Request::Stat { digest: handle, .. }
+            | Request::List { digest: handle, .. }
+            | Request::Read { digest: handle, .. } => {
+                super::portable::reject_retired_handle(handle)?;
+            }
+            Request::Ping | Request::Stats | Request::Prepare { .. } => {}
+        }
         let expected = match &request {
             Request::Read { length, .. } | Request::Metadata { length, .. } => Some(*length),
             _ => None,
@@ -554,6 +565,9 @@ impl CacheClient {
             }
         };
         // Framed application errors are never transport retry candidates.
+        if let Response::Prepared { image_handle, .. } = &result.0 {
+            super::portable::validate_handle(image_handle)?;
+        }
         if let Response::Error { code, message } = &result.0 {
             let kind = match code.as_str() {
                 "not_found" => std::io::ErrorKind::NotFound,
@@ -839,7 +853,7 @@ pub(super) mod retry_tests {
 
     pub(in crate::image::cache) fn handle() -> String {
         format!(
-            "pvisor-v2:{}:linux-amd64:{}",
+            "pvisor-image-pack:v1:{}:linux-amd64:{}",
             "a".repeat(64),
             "b".repeat(64)
         )

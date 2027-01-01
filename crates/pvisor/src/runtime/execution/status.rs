@@ -149,7 +149,7 @@ mod tests {
         assert_eq!(response.state, StatusState::Created); // Liveness alone is not Running.
         owner.ready().await;
         let id = owner
-            .enqueue(OperationKind::Pause, ControlOrigin::Manual)
+            .enqueue(OperationKind::Pause {}, ControlOrigin::Manual)
             .await
             .unwrap();
         owner.mark_dispatched(&id).await.unwrap();

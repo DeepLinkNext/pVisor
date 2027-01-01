@@ -12,8 +12,8 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use pvisor_core::{
-    ExecutionProfile, FilesystemAccess, FilesystemCapability, Invocation, PolicyMode,
-    ProcessInvocation, SessionSpec, StdioMode,
+    ExecutionProfile, FilesystemAccess, FilesystemCapability, PolicyMode, ProcessInvocation,
+    SessionSpec, StdioMode,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -96,7 +96,7 @@ impl SessionService {
         validate_spec(&spec)?;
         spec.capabilities.filesystem =
             resolve_filesystem_grants(config, launch.workspace, launch.storage)?;
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = args.to_vec();
         process.stdin = if launch.stage.is_none_or(|stage| stage.interactive) {
             StdioMode::Inherit

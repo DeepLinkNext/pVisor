@@ -2,7 +2,7 @@
 
 pVisor Image Pack uses one immutable storage format for local image pools and remote distribution. Readers select the format version from the data and load only the index and content needed for directory lookups and file reads.
 
-> **EXP-004 · Initial implementation.** New images use Image Pack V1. [Prerelease Lazy Image V2](../../lazy-image-v2.md) remains readable and can be exported as-is. The socket protocol stays at version 2.
+> **EXP-004 · Initial implementation.** Only Image Pack V1 is supported. The socket protocol stays at version 2.
 
 ## Problem statement {#problem}
 
@@ -28,7 +28,7 @@ The image cache module in `pvisor` owns the implementation. Start with one priva
 
 ### Format identity and version dispatch {#versions}
 
-- `format.json` is the storage-root marker: `{"format":"pvisor-image-pack","format_version":1,"packing":{"blob_target_bytes":33554432}}`. Each root holds one format and one write policy; one process can connect to roots of different formats. The new local pool uses `<image-store>/image-pack-v1` instead of `pool-v2` and does not write `pool-format.json`.
+- `format.json` is the storage-root marker: `{"format":"pvisor-image-pack","format_version":1,"packing":{"blob_target_bytes":33554432}}`. Each root holds one write policy. The local pool uses `<image-store>/image-pack-v1` instead of `pool-v2` and does not write `pool-format.json`.
 - Handles use `pvisor-image-pack:v1:<image-key>:<platform>:<revision>`. `image-key` is the SHA-256 of the canonical source reference bytes; `revision` is the SHA-256 of the **original bytes** of `COMMIT.json`. Both are 64 lowercase hexadecimal characters. Object paths use `linux-amd64` or `linux-arm64-v8`; the caller-facing OCI platforms remain `linux/amd64` or `linux/arm64`. The OCI manifest digest identifies the source, independently of the packing revision.
 - Prepare or read by name parses the root marker before reading HEAD with the corresponding version. Only an explicit writer may initialize the marker at an empty, uninitialized root. Opening a pinned handle parses its family and version, checks the root marker when available, and verifies the `COMMIT` digest, format and platform before using the version decoder. A socket limited to admitted revision objects uses the handle and digest-verified `COMMIT` for the same binding without requiring the global marker.
 - Refuse unknown families or versions, missing required markers and cross-version records. Do not probe multiple decoders or fall back to OCI or another name. File extensions and environment variables do not decide decoding. The selected format defines directory order; authenticated image capabilities govern snapshot retention and stable namespaces, independent of string-prefix checks.
@@ -116,7 +116,7 @@ The digest chain verifies that bytes match a pinned handle; it does not establis
 2. **End-to-end preservation.** Extend existing [Lazy Image Scrut scenarios](https://github.com/DeepLinkNext/pVisor/tree/main/tests/spec/lazy-image) for the new identity and explicit migration. Preserve idempotence, exact reads, atomic refresh, read-only operation, CAS conflicts, lost acknowledgments and rejection of unreachable slots. Cover filesystem, loopback HTTP, the signed S3 fixture and socket reads. Record real S3 and KVM / HVF separately.
 3. **Aggregation.** Check object and footer frame counts for 32/64 MiB targets, reads across frames and objects, and matching handles when packing into a fresh pool versus one with a previous HEAD. Measure read amplification, latency and incremental upload volume on real S3 separately.
 
-Old raw/paged V1 is still rejected. Pinned prerelease radix V2 images and publications remain readable. To rebuild or publish in the new format, prepare the OCI source in the new pool, publish, then rebind references. No in-place rename, deletion or rewrite of existing instances occurs.
+Old raw/paged V1 and prerelease radix V2 images and publications are rejected. To rebuild or publish in the new format, prepare the OCI source in the new pool, publish, then rebind references. No in-place rename, deletion or rewrite of existing instances occurs.
 
 ## Alternatives and comparison {#alternatives}
 

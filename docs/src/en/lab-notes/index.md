@@ -15,7 +15,6 @@ Complete CSV/JSON, provenance summaries and raw records remain in each batch's l
 | [Same-host VM pairs: shared ring versus Firecracker networking](native-peer-firecracker.md) | Same-host comparison of 256 B RPC, sustained goodput, and VMM CPU |
 | [OpenSandbox: startup, disk and memory](opensandbox-performance-analysis.md) | Native guest creation wait, compressed image inventory and complete service-group memory |
 | [V2 versus native Docker: storage, startup and memory](image-format-performance-analysis.md) | Same-digest native Docker inventories, CLI readiness and complete deployment memory |
-| [Lazy Image V2: image delivery and reads](lazy-image-v2-results.md) | Historical cold and warm starts and local reads with the V2 cache service |
 | [Filesystem performance analysis](filesystem-performance-analysis.md) | Load measurements and retest records for OverlayFS configurations |
 | [Cache and asynchronous-write performance curves](filesystem-io-performance-analysis.md) | Engineering curves for request size, concurrency, synchronization, and write coalescing |
 | [Benchmark methodology and evidence](benchmark-methodology-evidence.md) | Measurement scope and evidence inventory of historical cohorts |

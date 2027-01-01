@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-009 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run nonzero <<'CASE_COMMAND'
-> pvisor --max-file-size 1KiB -- /bin/sh -c 'dd if=/dev/zero of=large bs=4096 count=1'
+> pvisor run --config ./pvisor.toml --max-file-size 1KiB -- /bin/sh -c 'dd if=/dev/zero of=large bs=4096 count=1'
 > CASE_COMMAND
 >
 > bundle_expect resources.requested.file_size_bytes 1024

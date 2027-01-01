@@ -2,7 +2,7 @@
 
 用 JSON 把任务接入脚本：先判断运行状态，再检查实际边界，最后选择接受哪些文件。下面的查询可以作为 CI 判断的起点。
 
-`status --json` 适合看任务状态；`status --review --json` 返回用于评审的完整 Run Bundle。做准入判断时使用后者，并核对[证据字段](run-bundle.md)。
+`status --json` 适合看任务状态；`review --json` 返回用于评审的完整 Run Bundle。做准入判断时使用后者，并核对[证据字段](run-bundle.md)。
 
 下载的 JSON 样例来自历史 Linux 实测，早于 Session 控制协议 v3 与 Operation v2。可以用它们验证下方筛选条件。当前输出已移除访客协作快照，启动操作使用 `session.execute`。
 
@@ -10,13 +10,15 @@
 
 | 命令 | 输出对象 | 适合 |
 | --- | --- | --- |
+| `pvisor --capabilities` | schema 1，operation 为 `capabilities` | 查询 CLI 支持的参数和组合，不探测宿主环境 |
+| `version --format json` | `Client.Version`、`Client.Os`、`Client.Arch`、`Server: null` | 识别 Unix 客户端；没有 Docker Engine 服务端 |
+| `info --format json` | `Containers`、`ContainersRunning`、`ContainersPaused`、`ContainersStopped`、`Images` | 查看本地清单；`Pvisor.ContainersOther` 统计未归类状态 |
 | `status --json` | 状态与可选文件系统/网络摘要 | 查看存活与暂存概况；不是完整控制证据 |
-| `status --review --json` | 完整、带 schema 版本的 Run Bundle | 结束后的审查与机器消费 |
 | `review --json` | schema-6 Bundle 加 `review_context` | 同一审查入口；`--checkpoint ID` 选择保存的工作区 |
-| `kill --session --json` | schema 1，operation 为 `kill` | 区分终止请求与已经停止的 Session |
+| `kill ./stage --json` | schema 1，operation 为 `kill` | 区分终止请求与已经停止的 Session |
 | `checkpoint create/list/show/delete/gc --json` | schema 1，operation 为 `checkpoint.*` | Session 内的 workspace 与 execution checkpoint 管理 |
 
-`--review --json` 与 `--diff` 互斥。机器处理时不要解析人读审查文本。
+`review --json` 与 `--diff` 互斥。机器处理时不要解析人读审查文本。
 
 ## 容器变更 {#container-changes}
 
@@ -60,7 +62,7 @@ pvisor inspect edit | jq -r '.[0].Pvisor.Changes.Mounts[]? | select(.State == "r
 
 ```bash
 pvisor status --json ../stage-001
-pvisor status --review --json ../stage-001 > ../review-001.json
+pvisor review --json ../stage-001 > ../review-001.json
 jq '.safety.network_non_bypassable' ../review-001.json
 jq '.filesystem.changes // [] | map({path, kind})' ../review-001.json
 jq '.network.intercepted // null' ../review-001.json
@@ -131,7 +133,8 @@ schema 数字属于输出格式，而非整个 CLI。`status --json` 使用 `sch
 `already_dropped`）。后者表示已有丢弃决定，不是新的批准。失败时检查非零退出码和
 标准错误，不要去掉 ID 重试。
 
-如果 `apply --help` 列出 `--json-diff`，可用 `apply SOURCE --path PATH --dry-run --json --json-diff`
+组合预览要求 `pvisor --capabilities` 返回 `apply_diff_json: true`。
+不要从两个独立参数推断组合支持。使用 `apply SOURCE --path PATH --dry-run --diff --json`
 在同一次持锁期间获取计划和选中路径的差异。状态为 `ready` 的预览会在版本 1 的响应中
 增加 `diff` 字符串。差异正文共用 256 KiB 配额；算上跳过和截断提示，
 整个字符串最多 512 KiB。空字符串不代表文件没有变化。普通 `--json` 响应、
@@ -154,6 +157,6 @@ checkpoint 的成功响应都包含 `schema_version = 1`、`operation`、`sessio
 | `checkpoint.delete` | `checkpoint_id`、`deleted = true` |
 | `checkpoint.gc` | `scope`、`root`、`removed_transactions`、`execution_removed_transactions`, `published_checkpoints_deleted = 0` |
 
-`kill --session --json` 对已经停止的 Session 返回 `already_stopped = true` 与已记录的 state；其他情况下返回 `state = "stopping"`、`termination_requested = true`，只确认终止请求，不表示已经退出。轮询 status 获取后续状态。
+`kill ./stage --json` 对已经停止的 Session 返回 `already_stopped = true` 与已记录的 state；其他情况下返回 `state = "stopping"`、`termination_requested = true`，只确认终止请求，不表示已经退出。轮询 status 获取后续状态。
 
 replay 等伴随命令拥有各自的输出格式。使用 [`apply --json`](cli.md#apply-results) 读取 apply 结果和恢复证据。普通 `run`、`resume`、`fork`、`drop` 不输出 JSON 成功响应。请读取 status 或 Bundle 并保留退出码。`suspend --json` 仅在检查点发布并确认原生退出后成功，返回 `schema_version = 1`、`operation = "suspend"`、`session_id`、`state = "suspended"`、`request_id`、`checkpoint_id`、`kind = "execution"` 和 `checkpoint`。不支持的 profile 向 stderr 报错，不会生成 checkpoint 成功对象。`pvisor --help` 列出当前安装中可用的命令。

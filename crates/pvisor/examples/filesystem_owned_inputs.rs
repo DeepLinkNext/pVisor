@@ -10,7 +10,7 @@ use pvisor::{
     environment_snapshot::{BaseReference, SnapshotStore},
     session_service::SessionService,
 };
-use pvisor_core::{Invocation, SessionSpec};
+use pvisor_core::SessionSpec;
 use pvisor_overlay_core::{LayerMutability, OverlayCore, OverlayLayout};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -276,7 +276,7 @@ async fn run(command: Command) -> anyhow::Result<i32> {
     let mut spec =
         SessionSpec::process(session_id.as_str(), "filesystem-owned-inputs", &payload[0]);
     spec.runtime.timeout_ms = Some(timeout_ms);
-    let Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     process.args = payload[1..].to_vec();
     process.cwd = Some("/work".into());
     process.inherit_env = false;

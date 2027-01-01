@@ -19,7 +19,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-038 --timeout 180 <<'CASE'
 > require_rootfs
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --vm --rootfs "$CASE_ROOTFS" -- "$CASE_TRUE"
+> pvisor run --config ./pvisor.toml --vm --rootfs "$CASE_ROOTFS" -- "$CASE_TRUE"
 > CASE_COMMAND
 >
 > bundle_expect network.interception.driver vm-smoltcp

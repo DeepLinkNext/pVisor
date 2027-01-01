@@ -62,7 +62,7 @@ fn cached_input_counts_match_between_complete_and_streamed_messages() {
                 written
             );
         }
-        // Capture metrics retain provider totals; only client wire rendering changes.
+        // Metrics retain provider totals; only client wire rendering changes.
         assert_eq!(translator.metrics().usage.input_tokens, input);
     }
 }
@@ -107,7 +107,7 @@ fn codex_like_request_to_completions() {
     let parsed = understand_request(ProtocolKind::Responses, &body).unwrap();
     let out = translate_request_for_bridge(
         ProtocolBridge::ResponsesToCompletions,
-        &parsed.semantic,
+        &parsed,
         "deepseek-chat",
         None,
     )
@@ -135,7 +135,7 @@ fn tool_roundtrip_request_to_completions() {
     let parsed = understand_request(ProtocolKind::Responses, &body).unwrap();
     let out = translate_request_for_bridge(
         ProtocolBridge::ResponsesToCompletions,
-        &parsed.semantic,
+        &parsed,
         "deepseek-chat",
         None,
     )

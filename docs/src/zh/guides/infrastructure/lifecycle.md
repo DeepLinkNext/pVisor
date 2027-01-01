@@ -56,9 +56,14 @@ PY
 启动 VM，保持第一个终端运行：
 
 ```bash
-pvisor spawn --executor vm --rootfs "$ROOTFS" \
+cat > ../vm.toml <<'TOML'
+[run]
+executor = "vm"
+[vm]
+ram_backing = "../guest.ram"
+TOML
+pvisor run --config ../vm.toml --rootfs "$ROOTFS" \
   --overlaynet off --memory 256MiB --cpu 1 --timeout 5m \
-  --vm-ram-backing "$PWD/../guest.ram" \
   --stage ../stage --mount "${PWD}:stage" \
   -- /usr/local/bin/python3 -u task.py
 ```
@@ -104,7 +109,7 @@ touch finish
 在第二个终端执行：
 
 ```bash
-pvisor status --review --json ../stage > ../result.bundle.json
+pvisor review --json ../stage > ../result.bundle.json
 pvisor inspect --files ../stage -- cat result.json > ../result.json
 python3 - <<'PY'
 import json
@@ -127,10 +132,10 @@ PY
 任务结束后 VM 已退出。保留需要的记录与结果，再丢弃未合入的候选：
 
 ```bash
-pvisor drop ../stage
+pvisor drop -i ../stage
 ```
 
-显式指定的 `guest.ram` 是调用方保存的 backing 文件，确认 VM 已退出且不再需要后自行清理。中途终止用 `pvisor kill --session ../stage`；5 分钟任务超时在暂停期间仍计时。
+显式指定的 `guest.ram` 是调用方保存的 backing 文件，确认 VM 已退出且不再需要后自行清理。中途终止用 `pvisor kill ../stage`；5 分钟任务超时在暂停期间仍计时。
 
 此流程于 2026-10-24 在 Linux x86_64/KVM、CLI `0.3.0+g35.b318715` 上验证：pause／offload 后计数停止，恢复后继续，Execution 不变，内存校验通过且退出码为 0。这是单 VM 功能验证，不是并发密度或自动模型等待管理测试。
 

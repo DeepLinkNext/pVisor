@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-006 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> TEST_PVISOR_VALUE=visible pvisor --pass-env TEST_PVISOR_VALUE -- /usr/bin/env
+> TEST_PVISOR_VALUE=visible pvisor run --config ./pvisor.toml --pass-env TEST_PVISOR_VALUE -- /usr/bin/env
 > CASE_COMMAND
 >
 > stdout_has "TEST_PVISOR_VALUE=visible"

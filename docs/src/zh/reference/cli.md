@@ -1,46 +1,66 @@
 # `pvisor` 命令参考
 
-用 `pvisor run IMAGE` 在独立 VM 中运行 OCI 镜像。通过 `exec` 在该容器里继续执行命令，退出后用 `ps -a` 查找它。参见 [Docker 风格的命令子集](#container-commands)或[原生 `spawn` 迁移指南](#spawn-migration)。
+用 `pvisor run IMAGE` 在独立 VM 中运行 OCI 镜像。通过 `exec` 在该容器里继续执行命令，退出后用 `ps -a` 查找它。参见 [Docker 风格的命令子集](#container-commands)或[原生任务输入](#run-task)。
 
 | 你想做什么 | 启动方式 | 文件改动写到哪里 |
 | --- | --- | --- |
 | 在独立 Linux VM 中运行镜像 | `pvisor run IMAGE [COMMAND]` | 默认不挂载项目。Linux 上要审查挂载目录的改动，请用 [`:stage`](#container-staged-binds)；`:rw` 直接写入宿主目录。 |
 | 用宿主内核运行 Linux 本机工具，先审查再写回 | [`pvisor run @host COMMAND`](#run-host-process) | 工作区改动自动暂存。无法启用必要控制时拒绝启动。 |
 | 在 VM 中使用宿主工具（Linux x86_64/KVM） | [`pvisor run @root COMMAND`](#run-host-tools) | 暂存改动，默认只写回项目范围。VM 可以读取宿主上可读的文件，包括凭据。 |
-| 自定义任务 | `pvisor run --session [OPTIONS] -- COMMAND`（Unix） | 默认在 Host 上直接写入工作区。Linux Host 可用 [`--safe` 或 `--stage PATH`](#暂存与存储) 启用暂存。 |
+| 自定义任务 | `pvisor run --config FILE`（Unix） | 默认在 Host 上直接写入工作区。Linux Host 可用 [`--safe` 或 `--stage PATH`](#暂存与存储) 启用暂存。 |
 
 ### 在 Unix 上选择原生任务 {#run-task}
 
-只有**顶层 `run` 后的第一个参数**能切换到任务解析器。下列入口与 `spawn` 使用相同的任务选项。
+`run` 统一解析一组选项。镜像、`@host`、`@root`、TOML 文件和预制 JSON 规格只选一种。
+文件参数可以放在其他选项之后。例如 `run --stage ../draft --config host.toml`
+和 `run --config host.toml --stage ../draft` 效果相同。
 
 | 入口 | 输入 |
 | --- | --- |
-| `pvisor run --session [OPTIONS] -- COMMAND` | 显式指定选项的原生任务。普通 Host 任务默认直接写入工作区。 |
 | `pvisor run --config FILE` | TOML [任务配置](config.md)。在 `--` 后指定命令会替换配置中的命令。 |
 | `pvisor run --spec FILE --result-file OUTPUT` | 为 Host 执行准备的 JSON `SessionSpec`，跳过配置合并。 |
 
-也支持 `--config=FILE` 和 `--spec=FILE`。这些参数出现在镜像名、`@host` 或 `@root` 后时，会原样传给工作负载。例如，`pvisor run alpine:3.20 echo --config=demo.toml` 会输出 `--config=demo.toml`。`container run` 不支持切换到任务解析器。
+也支持 `--config=FILE` 和 `--spec=FILE`。这些参数出现在镜像名、`@host` 或 `@root` 后时，会原样传给工作负载。例如，`pvisor run alpine:3.20 echo --config=demo.toml` 会输出 `--config=demo.toml`。`container run` 只接受目标。
 
-脚本可调用 `pvisor --session-contract`，从 schema 1 的 JSON 中读取 `task`、`run`、`apply`、`status` 和 `exec` 支持的长选项。宿主环境另用 `pvisor doctor` 检查。
+下文原生任务示例使用可信的配置文件：
+`host.toml` 在 `[run]` 中设置 `executor = "host"`，`vm.toml` 设置 `executor = "vm"`。
+显式文件替代个人 Agent 文件。`--config` 拒绝容器专用选项，覆盖命令前必须写 `--`。
+`--spec` 只接受 `--result-file` 和可选的 `--stage`。
 
-### 命令简写与兼容入口 {#bare-commands}
+在 Unix 上，单独运行 `pvisor --capabilities` 即可查询 CLI 支持的功能，不会启动任务。先确认 JSON 中的 `schema_version: 1` 和 `operation: "capabilities"`。`run` 汇总各输入模式的参数，`run_config_only` 标出其中仅限 `--config` 的参数。任务终端需检查 `exec_stage_path` 及 `exec` 的交互和 TTY 参数。宿主环境另用 `pvisor doctor` 检查。
 
-在 Linux x86_64/KVM 上，**`pvisor -- COMMAND` 现在等价于 [`pvisor run @root COMMAND`](#run-host-tools)**。VM 默认断网，暂存写入，可以读取宿主上可读的文件，包括凭据。缺少 VM 支持时直接报错，不回退到宿主执行。其他平台请使用 `run IMAGE`。
+### 命令简写与帮助 {#bare-commands}
 
-`--` 后的内容原样传给工作负载。要联网、分配终端或指定容器名，请使用完整写法，例如 `pvisor run -it --name dev @root /bin/sh`。为兼容旧脚本，`--` 前带原生任务参数（如 `--name`、`--timeout`）仍走 `spawn`，可能直接写入宿主。原生任务请显式写 `pvisor run --session -- COMMAND` 或 `pvisor spawn -- COMMAND`。
+在 Linux x86_64/KVM 上，**`pvisor -- COMMAND` 等价于 [`pvisor run @root COMMAND`](#run-host-tools)**。VM 默认断网，暂存写入，可以读取宿主上可读的文件，包括凭据。缺少 VM 支持时直接报错，不回退到宿主执行。其他平台请使用 `run IMAGE`。
+
+`--` 后的内容原样传给工作负载。要联网、分配终端或指定容器名，请使用完整写法，例如 `pvisor run -it --name dev @root /bin/sh`。`pvisor --name dev -- COMMAND` 等根命令任务参数会被拒绝，不会切换到宿主。给配置任务加标签可用 `pvisor run --config host.toml --name dev -- COMMAND`。
 
 用 `pvisor ps -a` [查找已退出的容器](sessions.md)。原生任务还可以用暂存目录定位。执行环境的限制见[执行指南](../guides/executors/index.md)，Windows 见[平台支持](platforms.md)。
 
-在 Unix 上，`pvisor --help` 按任务分组。**Infrastructure** 列出
-[`doctor`](#doctor)，**Core changes** 列出
-`review`、`apply` 和 `drop`，旧入口 `spawn` 位于 **Legacy entry points**。
+在 Unix 上，`pvisor --help` 按 Docker 风格先列出 **Common Commands**、
+**Management Commands** 和 **Commands**。**Infrastructure** 列出
+[`doctor`](#doctor)，**Core changes** 列出 `review`、`apply` 和 `drop`。
 
-用 `pvisor container --help` 查看容器子命令和别名。
-用 `pvisor help container run` 或 `pvisor container run --help` 查看示例和选项。
+用 `pvisor -v` 或 `pvisor --version` 查看简短版本号。`pvisor version` 显示本地客户端版本和平台。
+`pvisor info` 与 `pvisor system info` 按状态统计容器，并按镜像 ID 统计本地镜像数量。
+`info` 不会初始化尚不存在的存储目录，也不依赖 Docker daemon。
+要检查宿主能否运行工作负载，请使用 `doctor`。
+
+```bash
+pvisor version --format '{{.Client.Version}}'
+pvisor info -f '{{.ContainersRunning}}'
+pvisor system info --format json
+```
+
+用 `--store DIR` 查找任务。`export -o PATH` 指定导出目的地。
+
+用 `pvisor container --help` 查看容器子命令和别名。单独运行 `pvisor container` 等管理命令组时，
+帮助写入标准错误并成功退出。
+用 `pvisor help container run`、`pvisor --help container run` 或 `pvisor container run --help` 查看示例和选项。
 每个分区内的选项按长名称的字母顺序排列。多级命令也支持这种查询方式，
 例如 `pvisor help image pull`。
 未知子命令返回退出码 `2`，不会启动同名的宿主程序。
-要显式运行原生任务，请使用 `pvisor run --session -- COMMAND`。
+要显式运行原生任务，请使用 `pvisor run --config FILE`。
 未知的 CLI 选项返回[退出码 125](exit-codes.md)。
 
 ```bash
@@ -53,46 +73,25 @@ pvisor help apply
 打出 `process.entry` 和 `cli.parsed`；这些标记不测量完整的进程入口或参数
 解析开销。
 
-## 从 `spawn` 迁移实验 {#spawn-migration}
-
-已有实验、插件和回放可以继续使用 `spawn`，尚未设定移除日期。退役提示只出现在帮助中，不向实验输出添加警告。镜像、`@host` 和 `@root` 使用 `run` 或 `container run`，选项放在**目标之前**。保留原生任务选项时，使用[顶层 `run --session`](#run-task)。
-
-| 选项 | 支持的目标 | 行为 |
-| --- | --- | --- |
-| `--cpu N` | 镜像、`@root` | `--cpus N` 的别名。两种写法选一种，指定整数个 vCPU。 |
-| `--memory SIZE` | 镜像、`@root` | 在 Docker 单位之外还接受 `KiB`、`MiB`、`GiB`。迁移时推荐 `MiB` 或 `GiB`：`run` 按二进制解释 `MB`、`GB`，`spawn` 按十进制解释。 |
-| `--timeout DURATION` | `@host`、`@root` | 工作负载执行时限，区别于停止宽限期 `--stop-timeout`。可用 `ms`、`s`、`m`、`h`，纯数字表示毫秒。 |
-| `--result-file FILE` | `@host`、`@root` | 在宿主的任务存储目录之外新建私有文件（`0600`），写入最终 `ExecutionResult` JSON，工作负载非零退出也会写入。该结果文件不经过暂存。 |
-| `--no-agent-defaults` | `@host`、`@root` | 跳过个人 Agent 配置和预设。`@root` 已默认启用。需要明确禁止出站连接时用 `--network none`。 |
-
-使用 `run`、`spawn` 或 `--spec` 时，每次都为 `--result-file` 选择新路径。
-如果路径已存在，即使是悬空符号链接，pVisor 也会拒绝启动工作负载。
-如果路径在执行期间被占用，CLI 会报告导出错误，不会覆盖该路径。重试前请先检查工作负载已产生的影响。
-
-在 Linux x86_64/KVM 上用断网 VM 运行本机工具时，选择未占用的容器名和结果文件路径：
-
-```bash
-pvisor run --name trial --cpu 2 --memory 512MiB --timeout 30s \
-  --result-file ../trial-result.json @root /bin/pwd
-pvisor review trial --diff
-```
-
-不要直接把脚本中的 `spawn` 替换成 `run`。`@root` 能读取宿主上可读的文件，保留的改动也包括工作区外的写入。`@host` 会暂存工作区改动，普通宿主 `spawn` 默认直写。使用预制根文件系统、自定义策略或捕获配置时，选用原生任务解析器。例如，`spawn --config run.toml` 可改为 `run --config run.toml`。镜像目标在查找镜像前就会拒绝上表后三项前台专用选项。
-
 ## 容器命令 {#container-commands}
 
 `run`、`exec`、`ps`、`start`、`stop`、`restart`、`wait`、`cp`、`rm`、`logs`、
 `build`、`pull`、`inspect`、`kill`、`images`、`rmi`、`network`、`volume` 和 `builder`
 提供 Docker 风格的选项子集，每个镜像容器使用独立 VM，无需全局 daemon。
-用 `pvisor COMMAND --help` 查看支持的参数。
-`--safe`、`--stage`、`--executor` 等任务参数属于 `spawn`，不属于容器 `run`。
+用 `pvisor COMMAND --help` 查看支持的参数。`run --help` 将 Docker 风格的选项和
+pVisor 扩展分组列出。`--safe`、`--vm` 可覆盖 TOML 任务设置。
+`--stage` 需要文件输入；镜像请用 `--workspace-stage`。
+
+`pvisor container export [-o FILE] CONTAINER` 与 `pvisor export [-o FILE] CONTAINER`
+导出相同的已停止容器文件系统 tar 包。只有顶层 `export` 接受 `--path` 或 `--all` 来导出暂存的项目成果。
 
 `inspect [--] NAME...` 只查询容器和镜像元数据。`--` 表示选项结束，不会启动命令。
-`kill` 和 `container kill` 只向容器发送信号。即使名称为 `last` 或指向已有暂存目录，
-Docker 资源查找失败也不会切换到任务。原生任务使用 `status SESSION`、
-`inspect --files SESSION [-- COMMAND...]`、`exec --session SESSION COMMAND`
-或 `kill --session SESSION`。`container` 和 `image` 分组不提供这些任务模式。
 `inspect` 的 `--checkpoint` 必须配合 `--files`。
+
+`exec` 和 `kill` 默认使用容器名和 ID。`edit` 这样的普通名称不会选中同名目录或任务标签。
+操作原生任务时请用 `./edit` 等显式路径、`last` 或完整的 `run-UUID`。ID 有歧义时命令会拒绝执行。
+已注册的容器 ID 保留容器行为；要请求协作式取消，请使用暂存路径（仅支持 KILL 或 TERM）。
+`container exec` 和 `container kill` 只查找容器。
 
 ```bash
 pvisor pull alpine:3.20
@@ -111,15 +110,15 @@ pvisor rm redis
 `pull --platform linux/amd64` 或 `linux/arm64` 选择镜像架构，`linux/arm64/v8` 是别名。
 省略时使用原生架构。可以下载异构镜像，但尚未实现 CPU 模拟，`run` 和 `start` 只能运行原生镜像。
 私有 registry 返回 Bearer challenge 时，可用 `--username` 搭配
-`--password-stdin` 向 token 端点认证。`--password` 也受支持，但会让秘密出现在
-进程参数中。未给出 `--username` 时，会使用 `$DOCKER_CONFIG/config.json` 或
+`--password-stdin` 向 token 端点认证。为避免密码出现在进程参数中，CLI 拒绝 `--password`。
+未给出 `--username` 时，会使用 `$DOCKER_CONFIG/config.json` 或
 `~/.docker/config.json` 中的静态 `auths` 条目。当前不支持 Docker credential
 helper 或 Docker Engine API。
 
 `run IMAGE`、`run @host` 和 `run @root` 共用 `ps`、`inspect` 和 `wait`。
 可用名称、容器 ID 或唯一的 ID 前缀选择容器。退出后用 `ps -a` 查看。
 请保持 `PVISOR_RUN_HOME` 和 `PVISOR_DOCKER_HOME` 设置不变：名称在选定的两个存储中必须唯一。
-新的前台目标默认使用 ID 作为名称。通过 `spawn` 启动的安全暂存 Host
+新的前台目标默认使用 ID 作为名称。通过 `run --config` 启动的安全暂存 Host
 任务也按 ID 注册；它们的 `--name` 仍是可重复的 Agent 标签。普通宿主直写任务和历史
 任务不会自动注册。
 
@@ -132,7 +131,7 @@ helper 或 Docker Engine API。
 * `kill -s SIGNAL` 在 `@host` 上向主进程发信号，在 `@root` 上向 Guest 主进程组发信号。
   `stop` 默认发送 TERM，十秒后仍未结束则发送 KILL（`-t -1` 禁用升级）。
   用 `pvisor inspect --format '{{.Pvisor.SignalSupported}}' NAME` 查看当前信号通道是否可用。
-  没有通道时，两个命令都不会退回到取消操作。显式请求协作式取消请用 `kill --session ID`。
+  没有通道时，两个命令都不会退回到取消操作。显式请求协作式取消请用 `kill ./stage`。
 * `@root` 保留交互式标准输入和原有快照条件。信号通道不会开启 `exec` 或 Guest 网络。
   如果无法确认信号是否已送达，pVisor 不会重试，并禁用本次执行的后续信号和执行快照，防止恢复时重放。
   `@host` 有运行中的 Linux PID 命名空间代理时支持 `exec`。
@@ -155,16 +154,16 @@ pvisor rm edit-demo
 ```
 
 `pvisor run [OPTIONS] @host COMMAND [ARG...]` 及 `pvisor container run`
-复用 Linux 的 `spawn --safe --executor host` 预设，不创建 VM。必须提供命令，目标之后的参数全部交给工作负载。
+复用 Linux 的安全 Host 预设，不创建 VM。必须提供命令，目标之后的参数全部交给工作负载。
 它是前台容器。需要 Linux FUSE、user namespace 和必需的沙箱控制；
 启动失败不会改用宿主直写重试。
 
 `--name` 设置容器名称。没有 `-i` 或 `-t` 时，`@host` 不读取终端输入，但保留管道和文件重定向。
 需要终端输入时用 `-i`；`-t` 要求已有终端。
 `@host` 现在默认且仅支持 `--network none`，通过私有网络命名空间阻止外部 IP 连接。
-程序名不再授予网络权限。Gateway 捕获关闭；已配置 Gateway 路由或分层网络策略时拒绝启动。
-依赖原有 Agent 预设的实验可用 `pvisor spawn --safe --executor host -- COMMAND`，其选择性代理不能阻止直接建立 socket。
-不支持 guest 资源、挂载、环境覆盖、`-d` 和 `--rm`。高级配置请用 `spawn`；普通 `spawn` 在 Host 上仍默认直写。
+程序名不再授予网络权限。Gateway 路由关闭；已配置 Gateway 路由或分层网络策略时拒绝启动。
+依赖 Agent 预设的实验可用 `pvisor run --config host.toml --safe -- COMMAND` 并设置 `run.executor = "host"`，其选择性代理不能阻止直接建立 socket。
+不支持 guest 资源、挂载、环境覆盖、`-d` 和 `--rm`。`run --config FILE` 的普通 Host 任务仍默认直写。
 
 ### 用 `@root` 运行宿主已安装的工具 {#run-host-tools}
 
@@ -180,7 +179,7 @@ pvisor apply experiment --path example.txt
 pvisor rm experiment
 ```
 
-如果还有其他改动，请先审查，再用 `pvisor drop experiment` 丢弃不需要的文件，最后执行 `rm`。
+如果还有其他改动，请先审查，再用 `pvisor drop -i experiment` 丢弃不需要的文件，最后执行 `rm`。
 
 对于 `@root`，`-v PATH:/:stage` 指定一个尚未使用的宿主目录来保存改动，不是绑定挂载源。
 省略时使用默认任务存储，退出后打印路径。对于普通镜像，[`-v HOST:GUEST:stage`](#container-staged-binds)
@@ -189,12 +188,6 @@ pvisor rm experiment
 Guest 默认断网，显式传 `--network bridge` 才开启网络。宿主上可读的文件（包括凭据）仍然可见。
 `@root` 在前台运行，不接受 `-d`、`--rm`、端口转发或额外挂载。
 macOS 和 Windows 不支持。
-
-**从 `pvisor stage` 迁移：** 旧命令现在直接报错退出，不启动工作负载。
-将 `stage --stage PATH -- COMMAND` 改成 `run -v PATH:/:stage @root COMMAND`。
-选项放在 `@root` 前，之后的参数全部传给工作负载。只有需要保留旧版默认网络时，才在 `@root` 前加 `--network bridge`。
-`--name` 需指定未占用的容器名，省略时自动使用 ID。已有改动仍可通过原路径访问。
-`spawn --stage PATH` 和镜像容器的 `:stage` 挂载不变。
 
 ### Compose 项目（实验性） {#compose}
 
@@ -243,7 +236,7 @@ pvisor run --name edit -v ./project:/workspace:stage alpine:3.20 \
 pvisor review edit --diff
 pvisor apply edit --path src --dry-run --diff
 pvisor apply edit --path src
-pvisor drop edit
+pvisor drop -i edit
 pvisor rm edit
 ```
 
@@ -262,7 +255,7 @@ pvisor review edits --mount /workspace --diff
 pvisor apply edits --mount /workspace --all --dry-run --diff
 pvisor apply edits --mount /workspace --all
 pvisor review edits --mount /notes --diff
-pvisor drop edits --mount /notes
+pvisor drop -i edits --mount /notes
 pvisor rm edits
 ```
 
@@ -351,9 +344,8 @@ Linux/KVM 需要单独进行运行时验收。
 
 ### 发布懒加载镜像 {#image-publication}
 
-用 `pvisor image publish IMAGE --to URI` 发布本地镜像。`pvisor push IMAGE --to URI`
-和 `pvisor image push IMAGE --to URI` 保留这一显式扩展。不带 `--to` 的两种 `push`
-均请求尚不支持的 OCI Registry 推送，不会从缓存配置推断目的地。支持的发布地址为
+用 `pvisor image publish IMAGE --to URI` 发布本地镜像。不支持 OCI Registry 推送，
+不会从缓存配置推断目的地。支持的发布地址为
 绝对路径的 `file:///` 目录、S3 或 GCS。用 `pvisor pull IMAGE --from SOURCE`
 或 `pvisor image pull` 导入。导入还支持 HTTP(S)。下面用 `jq` 从发布回执中读取固定版本的源地址。
 
@@ -380,7 +372,7 @@ catalog 标签和容器固定 revision；默认宽限 24 小时，`--all`、`--u
 
 ## 任务管理进程与持久操作 {#session-control}
 
-`pvisor spawn` 启动前端和私有任务管理进程。活 status、kill、VM 控制与执行捕获
+`pvisor run --config FILE` 启动前端和私有任务管理进程。活 status、kill、VM 控制与执行捕获
 连接任务记录中的 owner；普通命令不需要 socket 参数。已停止任务的 status、
 review、apply、drop 和 inspect 在调用方持有 `session.lock` 时直接执行。
 有效 owner 仍持有 stage 时，apply/drop 拒绝执行。交互执行沿用原终端，允许
@@ -389,7 +381,7 @@ Ctrl-C 到达工作负载，并在退出后恢复前台进程组。
 实例协议为 `pvisor-instance-control-4`。同 UID 私有 socket 使用有界换行 JSON，不接收终端描述符。响应丢失、超时和取消后，副作用仍可能已经发生，命令不自动重试。
 
 新启动、已启用文件系统隔离的 Linux 宿主任务可用
-`pvisor exec --session -it SELECTOR /bin/sh` 连接 shell。shell 继承现有沙箱，
+`pvisor exec -it SELECTOR /bin/sh` 连接 shell。shell 继承现有沙箱，
 主任务退出时随之结束。暂停的任务和仅启用 Landlock 的 Host 路径拒绝连接。
 用 `pvisor status SELECTOR --lifecycle --json` 轻量轮询生命周期。
 `writeback_checked: false` 表示 `completed` 仅指执行结束。用完整 status 或
@@ -397,11 +389,6 @@ Ctrl-C 到达工作负载，并在退出后恢复前台进程组。
 
 控制协议所有权见 [Session 控制](../design/architecture.md#session-control)，
 持久状态见[记录矩阵](../design/records-and-versions.md)。
-
-## 迁移运行时实验设置 {#features}
-
-`pvisor feature` 和 `--feature` 已退役。原生 VM 等待观测改用 Run 配置中的
-[`vm.observe_vcpu_waits`](config.md#features)。Cargo 编译特性和 VM 内存参数不变。
 
 ## Daemon 与缓存命令 {#service}
 
@@ -428,8 +415,8 @@ pvisor daemon stop
 例如，在已安装 Codex 且支持 `--safe` 的 Linux Host 上：
 
 ```bash
-pvisor spawn --safe -- codex
-pvisor status --review last
+pvisor run --config host.toml --safe -- codex
+pvisor review --details last
 pvisor apply last --path src
 ```
 
@@ -442,7 +429,7 @@ pvisor apply last --path src
 | 运行方式或目录 | 写入去向 | 退出后的处理 |
 | --- | --- | --- |
 | 普通 host，未启用暂存 | 原工作区 | 已写入宿主；不能用 `drop` 撤销 |
-| `--safe` 的工作区 | 任务存储中的写时复制 stage | 默认保留，供 `status --review`、`apply`、`drop` 使用 |
+| `--safe` 的工作区 | 任务存储中的写时复制 stage | 默认保留，供 `review --details`、`apply`、`drop` 使用 |
 | 显式 `--stage PATH` 的工作区 | 指定 stage | 默认保留；该选项也启用暂存 |
 | VM 工作区 | 指定 stage 或默认任务存储 | 默认保留 |
 | VM 根目录的其他写入 | 私有临时 upper | VM 退出后丢弃 |
@@ -459,14 +446,14 @@ macOS 拒绝 Host 的 `--safe` 和 `--stage` 请求。Seatbelt 只限制访问�
 请改用 [VM 暂存](../guides/executors/vm.md)。
 
 普通 host 任务默认将工作区写入直接透传到 lower。`--safe` 默认将工作区
-改动保留在任务存储中，退出后用 `status --review`、`apply` 或 `drop` 手动处理。
+改动保留在任务存储中，退出后用 `review --details`、`apply` 或 `drop` 手动处理。
 `--stage PATH` 仅用于指定存储位置，不是保留改动的前提。
 
 ```bash
-pvisor spawn --stage ../run-stage -- codex
-pvisor spawn --safe --mount /opt/zcode:read --mount /var/lib/zcode:write -- zcode
-pvisor spawn --access '**/.ssh:deny' -- zcode
-pvisor spawn --access '.env:deny' -- codex
+pvisor run --config host.toml --stage ../run-stage -- codex
+pvisor run --config host.toml --safe --mount /opt/zcode:read --mount /var/lib/zcode:write -- zcode
+pvisor run --config host.toml --access '**/.ssh:deny' -- zcode
+pvisor run --config host.toml --access '.env:deny' -- codex
 ```
 
 `--mount SOURCE:read` 向 host executor 授予原绝对路径的只读访问，要求 `--safe`；
@@ -484,28 +471,28 @@ Linux 的私有 `/tmp` 内不能使用只读共享。不要共享含秘密的目
 ## 安全的第一次运行 {#安全的第一次运行}
 
 ```bash
-pvisor spawn --safe -- codex
-pvisor status --review last
+pvisor run --config host.toml --safe -- codex
+pvisor review --details last
 ```
 
 默认 host 执行保留宿主机文件系统视图；`--filesystem sandbox` 才启用 pVisor 的 synthetic-root/Landlock 或 Seatbelt 文件系统访问策略。`--safe` 默认暂存工作区，并给 HOME（包括在 shell 内启动的 Codex）提供独立的写时复制视图。没有 `--stage` 时，changeset 和 Run Bundle 默认保留在任务存储中，退出后可 review/apply/drop。显式 `--stage <PATH>` 会保留任务和可写 stage，改动可供人工审查，并以 `0600` 写入 `run-bundle.json`。
 
-`--strict` 要求每个被请求的 capability 维度都有不可绕过的 enforcement 证据，否则在 Agent 启动前失败关闭。当前 host / container / VM 都会请求 Network 与 Subprocess，且无一 claim Subprocess，因此 `--strict` 在这些路径上会以 `UnsupportedPolicy` 退出。该旗标用于验证 fail-closed，不表示「更强沙箱已就绪」。
+`--strict` 要求每个被请求的能力维度都有不可绕过的强制证据，否则在 Agent 启动前失败关闭。当前 Host 和 VM 都会请求 Network 与 Subprocess，且均不声称完全强制 Subprocess，因此 `--strict` 在这些路径上会以 `UnsupportedPolicy` 退出。此参数用于验证失败关闭，不表示「更强沙箱已就绪」。
 
-在 Linux 上，`--filesystem sandbox` 会使用 pVisor 的 rootless launcher，启用 User/mount/PID namespace、最小 bind-projected root、`chroot` 和按内核协商的 Landlock 策略。`--overlaynet-deny-all` 独立增加私有 network namespace；public/allowlist 代理模式仍是协作式。在 macOS 上，host executor 只在请求文件系统 sandbox 或网络隔离时安装生成的 Seatbelt 策略；文件系统策略与网络策略相互独立。对 deny-all Run，它拦截 IP 和 ambient host Unix socket，同时保留Session 本地 IPC。读取和选择性网络策略仍是 ambient/协作式，并在 Bundle 中单独标注。原生 OCI 和 libkrun executor 保留同样的Session 和 OverlayFS 观测信息。
+在 Linux 上，`--filesystem sandbox` 会使用 pVisor 的 rootless launcher，启用 User/mount/PID namespace、最小 bind-projected root、`chroot` 和按内核协商的 Landlock 策略。`--overlaynet-deny-all` 独立增加私有 network namespace；public/allowlist 代理模式仍是协作式。在 macOS 上，host executor 只在请求文件系统 sandbox 或网络隔离时安装生成的 Seatbelt 策略；文件系统策略与网络策略相互独立。对 deny-all Run，它拦截 IP 和 ambient host Unix socket，同时保留 Session 本地 IPC。读取和选择性网络策略仍是 ambient/协作式，并在 Bundle 中单独标注。VM 执行器也报告 Session 和 OverlayFS 状态。
 
 完成后：
 
 ```bash
-pvisor status --review last
+pvisor review --details last
 pvisor fork last -- codex
-pvisor apply last --all # or: pvisor drop last
+pvisor apply last --all # or: pvisor drop -i last
 ```
 
 `fork` 会先为已停止任务的暂存文件系统创建快照，再启动子任务。
 传入 `--checkpoint ID` 可复用已有逻辑检查点。检查点保留暂存文件和冲突基线，不保存进程内存。
 
-要结束正在运行的任务，使用 `pvisor kill --session SESSION_ID`。它向任务的监督进程请求正常
+要结束正在运行的任务，使用 `pvisor kill ./stage`。它向任务的监督进程请求正常
 终止；用 `pvisor status SESSION_ID` 查看最终状态。已停止的任务仍可审查并选择应用或丢弃。
 
 ## 审查待处理的改动 {#review}
@@ -515,7 +502,7 @@ pvisor apply last --all # or: pvisor drop last
 `pvisor review edit --files` 按范围查看全部路径，不显示文件内容、执行日志或操作建议。
 需要执行证据和带校验的操作命令时用 `--details`。
 `--details --diff` 同时显示项目差异。
-`status edit --review` 保留详细视图。`--json` 和 `--history` 不与 `--details` 混用。
+脚本用 `review edit --json`。`--json` 和 `--history` 不与 `--details` 混用。
 
 工作负载停止后运行 `pvisor review edit --diff`。执行结果描述原始任务，
 当前暂存区显示仍待处理的改动。任务失败也可能留下有用但不完整的结果。
@@ -569,10 +556,9 @@ Apply 要求任务已停止、完成证据有效，且 stage 支持 apply。默�
 | `--all` | 选择当前范围内的全部改动。允许配合 `--exclude`；与 `--path`、`--include` 冲突。 |
 | `-i`、`--interactive` | 打开终端选择器；已有显式正向选择会预选匹配路径。与 `--dry-run`、`--json` 冲突。 |
 | `--dry-run` | 只读预检：展示所选改动、必要依赖、阻塞原因和剩余数量；不消费暂存改动。 |
-| `--diff` | 展示有大小限制的文本 diff，跳过二进制内容。要求 `--dry-run`；与 `--json` 冲突。 |
-| `--json-diff` | 在预览持锁期间收集所选文件的文本差异。`diff_summary` 返回 `complete`、`skipped_files` 和 `truncated`。另行核对 `required`。 |
+| `--diff` | 要求 `--dry-run`。预览持锁期间收集所选文件的限长文本差异。加 `--json` 返回 `diff` 和 `diff_summary`（`complete`、`skipped_files`、`truncated`）。另行核对 `required`。 |
 | `--json` | stdout 只输出一个 schema 版本 1 的结果对象；要求 `--path`、`--include` 或 `--all`，绝不打开选择器。诊断写入 stderr。 |
-| `--store DIR` | 任务查找存储，默认 `.pvisor/capture`。 |
+| `--store DIR` | 按任务 ID 查找时额外查询的目录。默认任务目录为 `PVISOR_RUN_HOME` 或 `~/.pvisor/runs`。 |
 | `--mount GUEST` | 使用容器名称/ID 时，选择精确的暂存 bind guest 目标；一个暂存 bind 时可省略，多个时必填。 |
 | `--rootfs` | 高级操作：以特权写回记录中的 `/` 目标；容器暂存 bind 拒绝此选项。 |
 
@@ -690,7 +676,7 @@ Apply 成功不会自动运行测试，项目结果须单独验证。
   读取 `review_context.review_id`。
 
 标准输入为终端时，`drop edit` 默认询问，并要求输出也连接终端。
-需要强制交互时保留 `-i`。不带 `--reviewed` 或 `-i` 时，重定向输入或指定 `--json` 会直接丢弃。
+需要强制交互时保留 `-i`。输入或输出被重定向，或指定 `--json` 时，必须提供 `--reviewed ID`，否则拒绝丢弃。
 `--json` 成功时返回 `dropped` 或 `already_dropped`。计划变化时重新审查；若写回未完成，先核对并处理。
 参见[分批处置](../guides/review-apply.md)。有多个暂存 bind 时，按[挂载示例](#container-staged-binds)
 用 `--mount` 选择其中一个。丢弃不能撤销已接受的主机写入或外部副作用，也不会删除容器。
@@ -732,7 +718,7 @@ pvisor checkpoint gc ./stage/task --json
 对于支持原生保存的 VM，以下命令封存 CPU、RAM、设备和文件系统状态：
 
 ```bash
-pvisor spawn --executor vm --rootfs /path/to/rootfs --overlaynet off --stage ./stage/task -- /bin/agent
+pvisor run --config vm.toml --rootfs /path/to/rootfs --overlaynet off --stage ./stage/task -- /bin/agent
 pvisor checkpoint create ./stage/task --kind execution --ram-storage compressed --request-id save-1 --json
 pvisor suspend ./stage/task --ram-storage raw --request-id pause-1 --timeout 2m --json
 pvisor resume ./stage/task --request-id resume-1
@@ -749,9 +735,9 @@ execution fork 不接受替换命令。指定历史检查点时可以保持父�
 
 当 stage 位于工作区内，检查点存储自动放在 guest backing 之外，并记录任务归属。必要时恢复副本也使用独立目录，Execution 记录保留路径供审查和 apply 使用。捕获保存 guest 可见文件，排除 guest 已隐藏的 stage 管理目录；可见文件的内容、元数据及硬链接校验仍然完整。
 
-暂停期间拒绝 `apply/drop` 和工作区捕获；先 `kill --session SESSION` 可撤销恢复权，保留历史检查点，再处理文件变化。execution 检查点的 `list/show/delete` 与工作区检查点共用入口；删除会检查 suspended head、分支引用及存储租约。分支引用保守保留，尚无任务删除/归档接口来释放它们。GC 回收本任务存储中的未发布事务、删除残留和未引用 RAM 内容，不删除已发布检查点，也不是跨任务的全库清理，不清理 daemon 沙箱状态。
+暂停期间拒绝 `apply/drop` 和工作区捕获；先 `kill ./stage` 可撤销恢复权，保留历史检查点，再处理文件变化。execution 检查点的 `list/show/delete` 与工作区检查点共用入口；删除会检查 suspended head、分支引用及存储租约。分支引用保守保留，尚无任务删除/归档接口来释放它们。GC 回收本任务存储中的未发布事务、删除残留和未引用 RAM 内容，不删除已发布检查点，也不是跨任务的全库清理，不清理 daemon 沙箱状态。
 
-不可变基底管理可通过 `checkpoint import-base SESSION ROOTFS --json`、`checkpoint verify-base SESSION BASE_ID --json` 使用；导入结果给出独立 rootfs 路径，后续普通 `spawn --vm --rootfs` 可以使用该路径。实现与验收见[任务检查点设计](../design/session-checkpoint-cli.md#10-当前实现与验收边界)。
+不可变基底管理可通过 `checkpoint import-base SESSION ROOTFS --json`、`checkpoint verify-base SESSION BASE_ID --json` 使用；导入结果给出独立 rootfs 路径，后续 `run --config vm.toml --rootfs PATH` 可以使用该路径。实现与验收见[任务检查点设计](../design/session-checkpoint-cli.md#10-当前实现与验收边界)。
 
 ## `--safe` 控制什么 {#safe-参数预设}
 
@@ -760,14 +746,14 @@ execution fork 不接受替换命令。指定历史检查点时可以保持父�
 已有 `spawn` 实验可用 `--safe` 或 TOML `[run] profile = "safe"` 请求同一预设。两者都不会选择 VM。已准备好的 JSON `--spec` 不接受 `--safe`。
 
 ```bash
-pvisor spawn --safe -- claude
-pvisor spawn --safe --vm --rootfs image=my-agent-image:latest -- codex
-pvisor spawn --safe --overlaynet-allow inference.example.com:443 -- zcode
+pvisor run --config host.toml --safe -- claude
+pvisor run --config vm.toml --safe --rootfs image=my-agent-image:latest -- codex
+pvisor run --config host.toml --safe --overlaynet-allow inference.example.com:443 -- zcode
 ```
 
 | 控制项 | 默认行为或强制要求 |
 | --- | --- |
-| 必需隔离 | 无法安装所需沙箱控制时拒绝启动。与 `--filesystem host`、`--overlaynet off` 和原生 OCI 不兼容。 |
+| 必需隔离 | 无法安装所需沙箱控制时拒绝启动。与 `--filesystem host`、`--overlaynet off` 不兼容。 |
 | 工作区与文件访问 | 请求暂存并应用[文件规则](policy.md#presets)。对 `.env` 等路径发出警告不会阻止读取。 |
 | 环境变量 | 清空配置中的 `run.pass_env`，可用 `--pass-env NAME` 显式传入单个变量。 |
 | 网络 | 根据程序名设置默认放行目标。`--no-agent-defaults` 取消这些授权，仍保留隔离要求。 |
@@ -796,7 +782,7 @@ pvisor spawn --safe --overlaynet-allow inference.example.com:443 -- zcode
 | `gemini` | `generativelanguage.googleapis.com` |
 
 未知命令默认拒绝出站。通过 `--overlaynet-allow HOST:PORT` 显式设置授权（覆盖预设列表）；
-已有拒绝规则和限速继续生效，Gateway capture 使用显式配置的路由。
+已有拒绝规则和限速继续生效，Gateway 使用显式配置的路由。
 
 Linux Host `--safe` 将工作区改动暂存供审查，退出时丢弃 HOME 和 XDG 私有视图中的状态改动。
 `--pass-env CODEX_HOME` 只传入变量，不为它指向的路径额外挂载或创建私有暂存区。
@@ -817,7 +803,7 @@ Linux 沙箱不会自动共享可执行文件同目录下的其他文件。工�
 
 启动提示描述请求的配置。请在[执行证据](../security/executor-boundaries.md)中核对实际安装的控制，并注意以下限制：
 
-- 不使用 `--safe` 时，host/container 选择性代理仍可绕过。
+- 不使用 `--safe` 时，host 选择性代理仍可绕过。
 - 域名规则无法区分同域名下的推理、遥测与上传 API，也无法阻止内容被夹带在模型请求中。
 - 通配符规则覆盖 OverlayFS 视图；Linux 上投影的 HOME 可能仍暴露原路径上的敏感文件，显式授权的额外路径也需单独保护。
   文件名规则不能识别改名副本、源码中的密钥或 Git 历史中的内容，也没有批量读取或 tool-call 关联监控。
@@ -826,7 +812,7 @@ Linux 沙箱不会自动共享可执行文件同目录下的其他文件。工�
 ## 文件访问规则
 
 ```bash
-pvisor spawn --safe --mount /opt/tool:read --access '**/.ssh:deny' --access '**/.env*:warn' -- my-agent
+pvisor run --config host.toml --safe --mount /opt/tool:read --access '**/.ssh:deny' --access '**/.env*:warn' -- my-agent
 ```
 
 `--mount SOURCE:read|write` 是 host executor 的显式共享，分别授予只读或持久写入权限；
@@ -979,8 +965,8 @@ native format 为 `claude-code/native-jsonl-2.1.220`，profile 标识为
 
 `disable_thinking` 属于 `[replay]`，也暴露为 `--disable-thinking`。Claude Code
 由协议 bridge 将其应用到上游请求；OpenCode 设置后会省略 `--thinking`。该选项
-不会打开 Gateway capture。可选的 `[run]`、`[overlayfs]` 和 `[overlaynet]` 段会
-创建外层受管 `pvisor spawn`；它们不改变内部 replay 模型路径。replay 的文件系统
+不会打开 Gateway 路由。可选的 `[run]`、`[overlayfs]` 和 `[overlaynet]` 段会
+创建外层受管 `pvisor run --config FILE`；它们不改变内部 replay 模型路径。replay 的文件系统
 参数以 `pvisor replay --help` 为准，不能照搬 `spawn` 的 `--stage/--mount` 写法。
 
 默认情况下，replay 的内部状态、WAL、manifest、新鲜 observation 比较和原生
@@ -991,39 +977,21 @@ pVisor Gateway、模型流量 capture store 或 Claude Resume Transport 审计�
 
 ## 一套配置模型
 
-`pvisor spawn` 只有一份规范 `SessionConfig`。CLI 新启动统一将 `run.inherit_env` 设为 false，
+`pvisor run --config FILE` 只有一份规范 `SessionConfig`。CLI 新启动统一将 `run.inherit_env` 设为 false，
 不受程序名或 TOML 配置值影响。额外变量请用 `--pass-env NAME` 逐项指定。
 `--config` 读取显式声明的 TOML `SessionConfig`。pVisor 不会自动发现隐藏的项目配置文件。
 
 `--spec` 在宿主机上执行已准备好的 JSON `SessionSpec`，必须指定 `--result-file`，
-另可指定 `--stage` 和 `--executor host`。与普通 `spawn` 一样，结果文件必须使用任务存储目录之外的新路径。
+另可指定 `--stage`。与 `run --config FILE` 一样，结果文件必须使用任务存储目录之外的新路径。
 输出 JSON 的 `result` 字段包含 `ExecutionResult`。超时、资源限制和策略请写入 JSON。
 其他选项和替换命令会在执行前被拒绝。
 
-```bash
-pvisor spawn \
-  --name my-agent \
-  --stage ../stage-001 \
-  --mount /opt/tool:stage \
-  --access '**/.ssh:deny' \
-  --overlaynet-allow api.openai.com:443 \
-  --overlaynet-deny 169.254.0.0/16 \
-  --overlaynet-limit 10mbps \
-  --gateway-mode capture \
-  --gateway-level dialogue \
-  --gateway-route \
-    'name="openai", provider="openai", upstream="https://api.openai.com/v1", api_key_env="OPENAI_API_KEY"' \
-  -- my-agent
-```
-
-Gateway 捕获写入 Run 目录下的 `.capture/events.trace.jsonl`。执行结果见 Run Bundle。
-设置 `RUST_LOG=pvisor::execution=info` 可在标准错误流查看启动和结束诊断。
-
-等价 TOML 是：
+结构化网络规则、模型路由和 VM 调优请写入 TOML。
+下面的配置需要启用 Gateway 的构建，保存为 `run.toml`。
+由宿主提供 `OPENAI_API_KEY`，不要把密钥值写入文件。
 
 ```toml
-# host（默认）或 sandbox；与 OverlayNet 和 OverlayFS 暂存相互独立
-filesystem = "host"
+filesystem = "sandbox"
 
 [run]
 agent = "my-agent"
@@ -1050,8 +1018,7 @@ host = "169.254.0.0/16"
 bytes_per_second = 1250000
 
 [gateway]
-mode = "capture"
-level = "dialogue"
+mode = "route"
 
 [[gateway.routes]]
 name = "openai"
@@ -1061,8 +1028,9 @@ api_key_env = "OPENAI_API_KEY"
 
 ```
 
-用 `pvisor spawn --config run.toml` 运行。显式 CLI 标量替换 TOML 标量。网络和 Gateway
-列表选项替换配置中的完整列表；文件系统的 `--mount` 和 `--access` 追加到配置条目。
+用 `pvisor run --config run.toml` 运行。Gateway 转发已授权的模型请求，不保存对话。
+执行结果见 Run Bundle。显式 CLI 标量替换 TOML 标量。
+`--overlaynet-allow` 替换配置中的授权列表，`--mount` 替换挂载列表，`--access` 追加规则。
 `[overlayfs]` 的序列化字段 `stage`、`mount`、`access`、`max_size`
 分别对应 `--stage`、`--mount`、`--access`、
 `--overlayfs-max-size`。`--` 之后的命令替换 `run.command`。
@@ -1070,51 +1038,29 @@ api_key_env = "OPENAI_API_KEY"
 不计任务日志和元数据，也不限制运行期间的磁盘峰值。超限时任务失败，
 CLI 返回非零状态，保留暂存改动和子进程原始退出码。带此限制的暂存区不支持工作区 fork。
 
-`spawn` 优先使用 `--executor`（`--vm` 是 `--executor vm` 的简写），
-其次使用 `run.executor`，否则使用 `host`。执行器专用参数不会切换执行器。
-`--rootfs` 要求 VM 或 container；`--cpu` 和 `--image-store` 要求 VM。
+用 `--vm` 选择 VM，或在 TOML 中将 `run.executor` 设为
+`host` 或 `vm`。未指定 `--vm` 时由所选配置
+决定执行器，默认是 `host`。若要跳过个人文件和预设并在宿主运行，可用
+`run --config host.toml --no-agent-defaults`。此入口可能直接写入宿主，不等价于 `run @host`。
+`--rootfs`、`--cpu` 和 `vm.image_store` 要求 VM。
 任务代理和 Gateway 管理地址默认均为 `127.0.0.1:0`，端口 `0` 由操作系统分配；
 指定固定端口时原样绑定，绑定失败则报错。
 
-用 `--executor container` 选择原生 OCI 执行器，`--container-image IMAGE`
-指定镜像。pVisor 准备 OCI bundle，任务由 `process.args`
-直接启动。宿主任务管理执行结果，并提供 OverlayFS 工作区与 Gateway 配置；
-容器内不运行 pVisor。
-`--container-rootfs PATH` 可直接指定已有 rootfs；否则 pVisor 使用自带 OCI
-image store 准备 `--container-image`。运行时默认 `runc`，可用
-`--container-runtime` 选择 `crun`。用户 mount 是可重复的 TOML inline table，例如：
+[原生 OCI 执行器已退役](../guides/executors/container.md)。
+使用 `pvisor run IMAGE` 在 VM 中运行镜像。VM 任务可用 `--rootfs PATH` 或
+`--rootfs image=IMAGE` 替换配置中的来源，清除另一种来源。
 
-```bash
-pvisor spawn --executor container \
-  --container-image example/codex-agent:latest \
-  --container-platform linux/amd64 \
-  --container-network none \
-  --container-mount \
-    'source="/host/cache", target="/cache", read_only=false' \
-  -- codex
-```
-
-上方示例假设 Linux x86_64。`--container-platform linux/amd64` 或 `linux/arm64`
-断言原生宿主架构；匹配时接受，跨架构值会被拒绝，即使提供了预制
-`--container-rootfs`。host 和 VM 配置会拒绝此选项。它不启用模拟执行。
-请从旧脚本删除 `--container-pvisor-binary`。参见[容器准备](../guides/executors/container.md)与
-[配置取值](config.md#settings)。
-
-进程内 Gateway 和显式 OverlayNet 代理当前要求 `container.network = "host"`，
-因为它们注入的地址是 host loopback 端点。关闭这些 driver 时，`none` 模式有效；
-`bridge` 需要外部 CNI 配置，当前会被拒绝。executor 记录 container 隔离，但不声称完整 capability
-enforcement。
-
-`--executor vm` 使用静态链接的 `pvisor-vm` 及其嵌入 init 启动最小 Linux guest。
-`--vm-ram-backing FILE`（配置 `[vm].ram_backing`）指定尚不存在的私有 RAM
+`--vm` 使用静态链接的 `pvisor-vm` 及其嵌入 init 启动最小 Linux guest。
+`vm.ram_backing` 指定尚不存在的私有 RAM
 backing 文件。普通文件 backing 模式省略时，在用户缓存下创建并在正常退出时
 删除临时文件；下方冷 pager 则使用匿名 RAM，没有 live backing 文件。
-`--vm-ram-compression`（`[vm].ram_compression = true`）启用 PVZRAM v2 manifest
+在 `[vm]` 下设置 `ram_compression = true` 启用 PVZRAM v2 manifest
 与不可变 Zstd Seekable base/delta sidecar 文件，
 需要 Linux FUSE；压缩在启动时选择。macOS 本地 VM 快照恢复会先校验 RAM，
 将其完整写入私有临时文件后再映射，需要预留完整逻辑大小的磁盘空间；不支持外部 FUSE pager。
-使用下方 live VM 选项或 Rust `ExecutionHandle::pause/resume/offload` 控制
-live VM。offload 的新目标路径限于当前 backing 的同一文件系统。
+使用下方 live VM 选项，或在 Rust 中对 `ExecutionHandle::execution()` 返回的
+`Execution` 调用 `pause`、`resume` 或 `offload`。
+offload 的新目标路径限于当前 backing 的同一文件系统。
 回收结果是驻留页采样，不保证 RAM 全部消失。文件不是完整 VM 快照。
 已有[存储/控制测试与压缩产物](../design/offload/index.md#experiments)
 提供有限的实现证据，不证明 guest 端到端正确性或生产内存节约。
@@ -1123,33 +1069,25 @@ live VM。offload 的新目标路径限于当前 backing 的同一文件系统�
 
 ### VM 内存与控制选项 {#vm-memory-options}
 
-| Run 选项 | `[vm]` 下的 TOML 字段 | 默认值 / 用途 |
-| --- | --- | --- |
-| `--vm-control-socket PATH` | `control_socket` | 未设置：owner 使用 `/tmp/pvisor-host-<有效 UID>/sessions/<session-id>/<execution-id>/control.sock`（规范化 `/tmp`） |
-| `--vm-ram-backing FILE` | `ram_backing` | 未设置：普通文件 backing 模式使用 execution 本地文件；只允许新文件 |
-| `--vm-ram-compression[=BOOL]` | `ram_compression` | `false`；Linux FUSE Seekable backing |
-| `--vm-cold-ram-compression[=BOOL]` | `cold_ram_compression` | `false`；Linux x86_64 本地 live 冷 pager |
-| `--vm-ram-dedup[=BOOL]` | `ram_dedup` | `false`；尽力而为的宿主去重建议 |
-| `--vm-memory-pool SOCKET` | `memory_pool` | 未设置：外部池；Linux 物理共享或 sealed 压缩，后者要求 userfaultfd |
-| `--vm-node-socket SOCKET` | `node_socket` | 未设置：同宿主 node 资源服务，提供不可变镜像/恢复 RAM |
-| `--vm-snapshot-filesystem-pool DIR` | `snapshot_filesystem_pool` | 未设置：独立副本；可选的宿主管理不可变 lower 池，用于 Linux x86_64 无网络原生 checkpoint |
+选择 `run.executor = "vm"`，高级选项放在 `[vm]` 下。
+用 `pvisor run --config vm.toml --cpu 2 --memory 1GiB` 覆盖资源设置。
+`-M` 自动选择内存池。参见[配置示例](config.md#vm-control-memory)。
 
-三个布尔选项接受裸标志（表示 `true`）、`=true` 或 `=false`；
-单独的 `false` 参数不是布尔语法。省略时保留配置值，包括 `true`。
-例如只覆盖去重，不清空其他设置：
-
-```bash
-pvisor spawn --config run.toml --executor vm --vm-ram-dedup=false -- /bin/sleep 600
-```
-
-VM 专用选项（包括显式 `=false`）要求 `--vm`、`--executor vm` 或
-`run.executor = "vm"`。其他执行器拒绝配置 VM 控制 socket。
-路径选项只替换对应字段，省略的路径保持不变。
+| `[vm]` 下的 TOML 字段 | 默认值 / 用途 |
+| --- | --- |
+| `control_socket` | 自动创建私有端点，仅调试时覆盖 |
+| `ram_backing` | 普通文件 backing 模式使用执行本地文件；只允许新文件 |
+| `ram_compression` | `false`；Linux FUSE Seekable backing |
+| `cold_ram_compression` | `false`；Linux x86_64 本地 live 冷 pager |
+| `ram_dedup` | `false`；尽力而为的宿主去重建议 |
+| `memory_pool` | 未设置；可设为 `auto` 或外部池 socket |
+| `node_socket` | 未设置；同宿主资源服务，提供不可变镜像或恢复 RAM |
+| `snapshot_filesystem_pool` | 未设置；Linux x86_64 无网络原生检查点使用的不可变 lower 池 |
 
 本地冷 pager 用一个选项同时启用回收与实例本地压缩；没有分离的冷回收和
 本地压缩开关。它与 backing/FUSE 压缩、去重、外部池、快照捕获/恢复、
 快照文件系统池及整 VM offload 互斥。去重与任一种压缩模式及外部池互斥。
-冲突在合并配置/CLI 后检查，因此按需使用显式 `=false` 覆盖。
+冲突在合并配置和 CLI 后检查。请在 TOML 中关闭冲突的设置。
 文件系统池必须由宿主管理，处于 VM 可写根及快照 store 之外，并与任务
 位于同一卷；设置 node socket 不代表服务故障后可透明恢复。
 
@@ -1172,9 +1110,13 @@ pause 与 offload 冲突，`--vm-ram-file` 要求 offload。活 `resume`（包�
 停止 Execution；已停止任务的 resume 恢复封存检查点。活状态转换返回包含
 `status` 与 `value` 的 JSON。
 
+活 VM 暂停和卸载拒绝 `--request-id`、`--ram-storage` 和显式 `--timeout`。
+`resume --vm-load` 拒绝 `--request-id` 和 `--eager-ram`。
+调试 socket 不可与任务查找目录、状态审查或生命周期投影混用。
+
 `--vm-socket PATH` 是调试覆盖，要求同时提供 `--vm-session-id ID` 和
 `--vm-execution-id ID`；位置 selector 必须匹配显式任务 ID。这些参数只在
-status/suspend/resume 内有效。`--vm-control-socket` 在创建 VM 时选择路径。
+status/suspend/resume 内有效，不在普通帮助中展示。`vm.control_socket` 在创建 VM 时选择路径。
 CLI 与嵌入式自定义端点都必须位于规范的 `/tmp/pvisor-host-<UID>` 内
 （macOS 通常为 `/private/tmp`），各级目录属于同 UID、不是符号链接、权限
 `0700`，socket 为 `0600`。不覆盖已有 socket。默认路径为
@@ -1186,11 +1128,10 @@ Guest 发现文件。调试覆盖的取消限制见
 
 ### VM 本地 live 冷压缩 {#vm-cold-ram-compression}
 
-`--vm-cold-ram-compression` 设置 `[vm].cold_ram_compression = true`，
-适用于 Linux x86_64 VM。默认值为 `false`；省略参数保留配置值。
+在 Linux x86_64 的 `[vm]` 表中设置 `cold_ram_compression = true`，默认值为 `false`。
 runner 自动在私有匿名 RAM 上启动实验性 userfaultfd pager，使用有界
 实例本地 `LocalColdRamStore`。它不需要 FUSE 或池，也不是
-`--vm-ram-compression`。
+`vm.ram_compression`。
 
 必须具备 userfaultfd syscall 或 `/dev/userfaultfd` 的内核缺页权限；
 编译支持不代表授权。缺少权限时启动失败，不回退，pVisor 不修改全局
@@ -1206,7 +1147,7 @@ guest 在短暂捕获/复核窗口之间持续运行，无需应用参与；这�
 
 ### VM RAM 去重建议 {#vm-ram-dedup}
 
-`--vm-ram-dedup` 为已选择的 VM 设置 `[vm].ram_dedup = true`。默认值为 `false`；省略该参数会保留配置值。这是对跨工作负载内容共享风险的显式启用，不承诺节省。它不能与 `--vm-memory-pool` / `vm.memory_pool`、`--vm-ram-compression` / `vm.ram_compression`、`--vm-cold-ram-compression` / `vm.cold_ram_compression` 或 `PVISOR_EXPERIMENTAL_MEMORY_POOL` 组合。
+在 `[vm]` 下设置 `ram_dedup = true` 表示显式接受跨工作负载内容共享风险。默认值为 `false`，不承诺节省。它与 `vm.memory_pool`、`vm.ram_compression`、`vm.cold_ram_compression` 和 `PVISOR_EXPERIMENTAL_MEMORY_POOL` 互斥。
 
 Linux 新 VM 在启用去重且未指定 `vm.ram_backing` 时使用私有匿名 RAM，能够接受 KSM 建议；此路径不支持整 VM offload。显式指定的可写 RAM backing 仍使用共享映射，会跳过去重建议。
 
@@ -1243,8 +1184,7 @@ pvisor doctor --json
 pvisor doctor --json
 ```
 
-请读取报告中的 `vm` 对象，不再调用已退役的 `pvisor vm-check`。
-该对象使用 schema version 1，包含 `operation: "vm-check"`、
+报告中的 `vm` 对象使用 schema version 1，包含 `operation: "vm-check"`、
 `platform`、`architecture`、`backend`、`can_create_vm`、`reason`、
 `firmware`、`boot_verified` 和 `scope`。Linux 打开 `/dev/kvm`、要求
 KVM API 12，并创建和关闭空 VM。Apple Silicon 尝试创建和销毁 HVF VM。
@@ -1265,7 +1205,7 @@ OverlayFS 使用宿主 `/`，保留宿主运行环境、PATH 和 HOME，不拉�
 macOS 上需要显式提供 Linux rootfs 或镜像。
 manifest 和 layer digest 会被校验，host 架构选择 `linux/arm64` 或
 `linux/amd64`，解包后的 rootfs 成为 pVisor OverlayFS 的共享 lower。
-`--image-store` 覆盖平台缓存目录。OCI 缓存目标被标为不可变，且该保护在逻辑
+`vm.image_store` 覆盖平台缓存目录。OCI 缓存目标被标为不可变，且该保护在逻辑
 checkpoint/fork 后仍然有效，因此 `pvisor apply` 不能改写被其他 Run 共享的
 rootfs。
 
@@ -1286,19 +1226,19 @@ HVF。Linux 静态 musl 和 macOS ARM64 产品构建都内嵌压缩 guest 内核
 macOS 产品构建始终使用内嵌内核，不受该目录设置影响。源码构建通过 `mise run build` 或 `mise run fw -- build` 准备仓库维护的固件；
 运行时只解析本地固件，缺失时报错，不下载或编译。
 未指定构建时内核输入的独立 macOS Cargo 构建仍可用 `--vm-library-dir` 选择已有固件目录。OverlayNet `auto` 使用不可绕过的 VM smoltcp IPv4 TCP/DNS driver，而
-Gateway capture 使用经 guest virtual router 的内部路由。Linux 另外用
+Gateway 使用经 guest virtual router 的内部路由。Linux 另外用
 namespace 和 Landlock 约束 VMM。macOS VMM 仍拥有调用用户的 host 权限，因此
 尽管有 guest-kernel 隔离，第一版 OCI-image 也不应被当成敌对多租户边界。
 
-在 host/container 执行上，四个可见 OverlayNet 策略标志和 Gateway capture
+在 host 执行上，四个可见 OverlayNet 策略标志和 Gateway 路由
 会自动启用代理 driver。`--safe` 默认暂存工作区，`--mount` 添加显式底层；
 工作区写入去向见 [暂存与存储](#暂存与存储)。当 stage 嵌在 base 或 compose 层内时，pVisor 从合并视图
 隐藏该子树，并拒绝 guest 重建它。VM Run 不创建 live host mountpoint，
 防止 host indexer 递归进入 `<stage>/merged`。若 stage 包含 lower
 层，则会被拒绝。在 pVisor 能安全物化完整 merged-vs-base diff 之前，组合 Run
 拒绝随后的 `pvisor apply` 命令。
-host/container 的选择性网络规则作用于经过显式代理的流量。host deny-all 使用
-namespace 或 Seatbelt 阻止直接出口；容器离线使用 `--container-network none`。
+host 的选择性网络规则作用于经过显式代理的流量。host deny-all 使用
+namespace 或 Seatbelt 阻止直接出口。
 在 pVisor VM 上，`auto` 使用 smoltcp IPv4 TCP/DNS，`off` 让 guest 离线；
 deny-all 仍允许已配置的内部 Gateway 路由。各路径的范围见 [网络边界](../guides/policies/network.md)。
 
@@ -1309,7 +1249,7 @@ deny-all 仍允许已配置的内部 Gateway 路由。各路径的范围见 [网
 workspace、stage、所有 guest 暴露路径及 VM 可写 backing/control 路径之外。
 
 ```bash
-pvisor spawn --vm --rootfs-base-store /srv/pvisor-bases --rootfs-base BASE_ID -- /bin/sh
+pvisor run --config vm.toml --rootfs-base-store /srv/pvisor-bases --rootfs-base BASE_ID -- /bin/sh
 ```
 
 首次准备包含复制、完整内容与元数据校验和持久 pin。
@@ -1318,7 +1258,7 @@ pvisor spawn --vm --rootfs-base-store /srv/pvisor-bases --rootfs-base BASE_ID --
 默认工作区保持 live；可显式选择[封存工作区](#prepared-workspace)。
 
 `--rootfs-base-store` 与 `--rootfs-base` 必须成对，与 `--rootfs` 和 OCI image
-来源冲突；显式 host/container executor 和 JSON `--spec` 会拒绝。
+来源冲突；显式 host executor 和 JSON `--spec` 会拒绝。
 TOML 对应 `vm.prepared_rootfs.store`、`vm.prepared_rootfs.base.id`，并需显式
 选择 `[run] executor = "vm"`；已记录的 `vm.rootfs` 必须与认证结果一致。
 store 的 pin 跨进程和 GC 保留，当前没有删除 prepared entry 的接口；外部
@@ -1341,7 +1281,7 @@ rootfs 的 SDK 调用（包括仅以 `with_rootfs_base` 提供 owner），以及
 
 ```bash
 cd /srv/project
-pvisor spawn --vm --rootfs-base-store /srv/pvisor-bases --rootfs-base ROOTFS_ID \
+pvisor run --config vm.toml --rootfs-base-store /srv/pvisor-bases --rootfs-base ROOTFS_ID \
   --workspace-base-store /srv/pvisor-workspace-bases --workspace-base WORKSPACE_ID \
   --stage /srv/pvisor-stages/review-1 -- /bin/sh
 ```
@@ -1357,7 +1297,7 @@ pvisor spawn --vm --rootfs-base-store /srv/pvisor-bases --rootfs-base ROOTFS_ID 
 
 两个工作区参数必须成对，且要求 prepared rootfs、native VM、新 stage 和单个
 工作区 lower。TOML 使用 `overlayfs.prepared_workspace.store` 与
-`overlayfs.prepared_workspace.base.id`。显式 host/container、JSON `--spec`、
+`overlayfs.prepared_workspace.base.id`。显式 host、JSON `--spec`、
 compose、工作区逻辑 checkpoint fork/恢复与 execution checkpoint 捕获/恢复会被
 拒绝；工作区 checkpoint 的创建和只读查看仍独立可用。两个 store 须彼此独立，并处于
 项目、stage、guest 暴露路径和 VM 可写 backing/control 路径之外；不要外部改写
@@ -1385,9 +1325,7 @@ project/                         # reusable workspace / default base
     ├── merged/
     ├── checkpoints/
     ├── lease.lock
-    ├── control.sock             # while a live OverlayFS Run is available
-    └── .capture/                # Gateway capture
-        └── events.trace.jsonl
+    └── control.sock             # while a live OverlayFS Run is available
 ```
 
 `status`、`inspect --files` 使用的共享生命周期选择器接受 Run id、Run 目录、项目工作区、
@@ -1403,7 +1341,7 @@ pvisor apply /path/to/project --all
 pvisor apply /path/to/project --path src --path tests/unit
 pvisor apply /path/to/project --include 'docs/**' --exclude 'docs/generated/**'
 pvisor apply /path/to/project --store /path/to/run-store --all --exclude 'build/**'
-pvisor drop /path/to/project
+pvisor drop -i /path/to/project
 ```
 
 `inspect --files` 创建单独的内核只读视图。`apply` 和 `drop` 拒绝改写 live Run。
@@ -1433,10 +1371,10 @@ controller 可带生命周期 API key 请求
 VM 镜像启动会自动探测默认 socket；服务可用时，将远程镜像作为只读 lower 直接接入 virtio-fs 文件服务，不创建中间宿主 FUSE 挂载，
 以 1 MiB 数据块按需读取并持久缓存。默认 socket 不存在或已失效时走本地 OCI 准备。
 显式指定服务端后连接失败会报错；`PVISOR_CACHE_SERVER=off` 强制本地准备。
-显式 rootfs 目录和原生 container executor 保持原有行为。
+显式 rootfs 目录保持原有行为。
 完整协议、限制和 SSH 远程访问方式见 [共享镜像缓存协议](shared-image-cache.md)。
 
 
-本地运行用 `pvisor daemon start --memory-pool`，沙箱部署时可附加 `--memory-pool`。独立内存池进程由 daemon 管理。原生 `pvisor spawn --vm --vm-memory-pool SOCKET` 仍是带有平台／协议限制的显式运行时选项，不是服务启动器。
+本地运行用 `pvisor daemon start --memory-pool`，沙箱部署时可附加 `--memory-pool`。独立内存池进程由 daemon 管理。原生 `pvisor run --config vm.toml --vm-memory-pool SOCKET` 仍是带有平台／协议限制的显式运行时选项，不是服务启动器。
 
 物理/legacy 池丢失会使依赖 VM 失败；Linux sealed 压缩客户端保留本地恢复，停止新发布，通过 daemon `--memory-pool-mode compressed` 选择。启用与预算见 [daemon 池](../guides/daemon/index.md#memory-pool)；历史 macOS 压缩池结果保留其[版本范围](../design/memory-optimization/proof-of-concept.md#v1-integration)。

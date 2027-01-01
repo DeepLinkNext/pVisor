@@ -498,11 +498,14 @@ fn main() {
     record("compile-guest-oracle", compiled.returncode, compiled.stdout)
     if compiled.returncode:
         raise RuntimeError(f"acceptance needs the pinned musl target; see {log}")
+    host_config = directory / "host.toml"
+    host_config.write_text('[run]\nexecutor = "host"\n')
     run(
         [
-            "spawn",
-            "--executor",
-            "host",
+            "run",
+            "--config",
+            host_config,
+            "--no-agent-defaults",
             "--filesystem",
             "host",
             "--overlaynet",
@@ -517,10 +520,11 @@ fn main() {
     rejected = subprocess.run(
         [
             str(executable),
-            "spawn",
+            "run",
+            "--config",
+            str(host_config),
             "--strict",
-            "--executor",
-            "host",
+            "--no-agent-defaults",
             "--",
             "/bin/sh",
             "-c",
@@ -536,22 +540,20 @@ fn main() {
     record("strict-refusal", rejected.returncode, rejected.stdout)
     if rejected.returncode == 0 or (workspace / "forbidden").exists():
         raise RuntimeError("strict admission failed to refuse before workload execution")
+    vm_config = directory / "vm.toml"
+    vm_config.write_text('[run]\nexecutor = "vm"\nstdio = "capture"\n[overlaynet]\nmode = "off"\n')
     vm = [
-        "spawn",
-        "--executor",
-        "vm",
-        "--overlaynet",
-        "off",
+        "run",
+        "--config",
+        vm_config,
         "--memory",
         "256MiB",
-        "--stdio",
-        "capture",
         "--rootfs",
         rootfs,
     ]
     apply_stage = directory / "apply-stage"
     run([*vm, "--stage", apply_stage, "--", "/bin/probe", "--once"])
-    review = json.loads(run(["status", apply_stage, "--review", "--json"]))
+    review = json.loads(run(["review", apply_stage, "--json"]))
     if (
         review.get("schema_version") != RUN_BUNDLE_SCHEMA_VERSION
         or (workspace / "applied").exists()
@@ -638,9 +640,9 @@ fn main() {
                 raise RuntimeError(
                     "cold restore did not preserve Session and replace Execution identity"
                 )
-            run(["kill", "--session", stage, "--json"])
+            run(["kill", stage, "--json"])
             resumed.wait(timeout=60)
-            review = json.loads(run(["status", stage, "--review", "--json"]))
+            review = json.loads(run(["review", stage, "--json"]))
             if review.get("schema_version") != RUN_BUNDLE_SCHEMA_VERSION:
                 raise RuntimeError("final review did not validate the protocol-aware Bundle")
             if (workspace / "counter").exists():
@@ -657,7 +659,7 @@ fn main() {
             if any(process.poll() is None for process in processes):
                 try:
                     deadline = time.monotonic() + 15
-                    while run(["kill", "--session", stage, "--json"], busy_ok=True) is None:
+                    while run(["kill", stage, "--json"], busy_ok=True) is None:
                         if time.monotonic() >= deadline:
                             raise RuntimeError("Session stayed busy during acceptance cleanup")
                         time.sleep(0.1)
@@ -752,10 +754,10 @@ def install_smoke(
                 cli("--help", name=name)
 
         cli("daemon", "start", "--help")
-        for command in ("publish", "build", "pull", "push", "inspect"):
+        for command in ("publish", "build", "pull", "inspect"):
             cli("image", command, "--help")
-        for command in ("spawn", "replay"):
-            cli(command, "--help")
+        cli("run", "--help")
+        cli("replay", "--help")
         for command, required in {
             "doctor": ("--json",),
             "run": ("--name", "--network", "--result-file", "@host"),

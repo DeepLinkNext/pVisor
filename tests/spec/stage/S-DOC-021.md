@@ -17,7 +17,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-021 --timeout 180 <<'CASE'
 > case_run nonzero <<'CASE_COMMAND'
 > mkdir -p private
 > printf secret > private/token
-> pvisor --stage "$CASE_ROOT/access-stage" --access 'private/**:deny' -- \
+> pvisor run --config ./pvisor.toml --stage "$CASE_ROOT/access-stage" --access 'private/**:deny' -- \
 >   /bin/cat private/token
 > CASE_COMMAND
 >

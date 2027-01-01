@@ -1,7 +1,5 @@
 //! Local Image Pack pool usage, mark-and-sweep reclamation and verification.
-use super::{
-    Handle, PortableCache, Storage, format::Format, format::Version, is_legacy_format_marker,
-};
+use super::{Handle, PortableCache, Storage, validate_marker};
 use anyhow::{Context, ensure};
 use serde::Serialize;
 use std::{
@@ -129,19 +127,18 @@ pub(crate) fn contains_handle(pool: &Path, handle: &str) -> anyhow::Result<bool>
     Ok(pool.join(handle.prefix()).is_dir())
 }
 
-fn pool_format(pool: &Path) -> anyhow::Result<Option<(Format, Version)>> {
+fn initialized(pool: &Path) -> anyhow::Result<bool> {
+    ensure!(
+        !pool.join("pool-format.json").try_exists()?,
+        "unsupported prerelease local pool"
+    );
     let path = pool.join("format.json");
     if !path.try_exists()? {
-        return Ok(None);
+        return Ok(false);
     }
     let marker = fs::read(path).context("read image pool format")?;
-    let format = Format::decode(&marker)?;
-    let version = if is_legacy_format_marker(&marker)? {
-        Version::LegacyV2
-    } else {
-        Version::ImagePackV1
-    };
-    Ok(Some((format, version)))
+    validate_marker(&marker)?;
+    Ok(true)
 }
 
 fn check_component(value: &str, label: &str) -> anyhow::Result<()> {
@@ -191,7 +188,7 @@ fn tree_bytes(path: &Path) -> anyhow::Result<u64> {
     Ok(bytes)
 }
 
-fn revisions(pool: &Path, version: Version) -> anyhow::Result<Vec<Revision>> {
+fn revisions(pool: &Path) -> anyhow::Result<Vec<Revision>> {
     let mut output = Vec::new();
     for image in entries(&pool.join("meta"))? {
         let image_key = image
@@ -233,7 +230,6 @@ fn revisions(pool: &Path, version: Version) -> anyhow::Result<Vec<Revision>> {
                 output.push(Revision {
                     bytes: tree_bytes(&revision)?,
                     handle: Handle {
-                        version,
                         image_key: image_key.clone(),
                         platform: platform_name.clone(),
                         revision: revision_name,
@@ -249,18 +245,11 @@ fn revisions(pool: &Path, version: Version) -> anyhow::Result<Vec<Revision>> {
 
 fn closure(cache: &PortableCache, handle: &Handle) -> anyhow::Result<Closure> {
     let image = cache.load(handle)?;
-    let data = match Format::from_commit(&image.commit)? {
-        Format::V1(_) => image
-            .reachable_blobs()?
-            .inventory()
-            .map(|(key, length)| (key.to_owned(), length))
-            .collect(),
-        Format::LegacyV2 => image
-            .legacy_dependencies(cache)?
-            .into_keys()
-            .map(|key| (key, 0))
-            .collect(),
-    };
+    let data = image
+        .reachable_blobs()?
+        .inventory()
+        .map(|(key, length)| (key.to_owned(), length))
+        .collect();
     Ok(Closure { data })
 }
 
@@ -302,18 +291,11 @@ pub(crate) fn usage(pool: &Path, roots: usize) -> anyhow::Result<PoolUsage> {
     if !pool.try_exists()? {
         return Ok(usage);
     }
-    let Some((_, version)) = pool_format(pool)? else {
+    if !initialized(pool)? {
         return Ok(usage);
-    };
-    usage.format = Some(
-        if version.record() == Version::ImagePackV1.record() {
-            "image-pack-v1"
-        } else {
-            "pvisor-v2"
-        }
-        .into(),
-    );
-    usage.revisions = revisions(pool, version)?.len();
+    }
+    usage.format = Some("image-pack-v1".into());
+    usage.revisions = revisions(pool)?.len();
     walk_files(&pool.join("meta"), |path, _, metadata| {
         if path.file_name().and_then(|name| name.to_str()) == Some("HEAD.json") {
             usage.heads += 1;
@@ -332,7 +314,6 @@ pub(crate) fn usage(pool: &Path, roots: usize) -> anyhow::Result<PoolUsage> {
 
 fn referenced(
     roots: &[String],
-    version: Version,
     revisions: &[Revision],
 ) -> anyhow::Result<BTreeSet<(String, String, String)>> {
     let available: BTreeSet<_> = revisions
@@ -348,9 +329,6 @@ fn referenced(
     let mut marked = BTreeSet::new();
     for root in roots {
         let handle = Handle::parse(root)?;
-        if handle.version.record() != version.record() {
-            continue;
-        }
         ensure!(
             available.contains(&(
                 handle.image_key.clone(),
@@ -397,15 +375,15 @@ pub(crate) fn prune(
     if !pool.try_exists()? {
         return Ok(report);
     }
-    let Some((_, version)) = pool_format(pool)? else {
+    if !initialized(pool)? {
         return Ok(report);
-    };
+    }
     let before = usage(pool, roots.len())?;
     report.bytes_before = before.total_bytes;
     report.scanned_objects = before.objects;
-    let revisions = revisions(pool, version)?;
+    let revisions = revisions(pool)?;
     report.scanned_revisions = revisions.len();
-    let marked = referenced(roots, version, &revisions)?;
+    let marked = referenced(roots, &revisions)?;
     let grace = options.until.unwrap_or(DEFAULT_GRACE);
     let cutoff = SystemTime::now()
         .checked_sub(grace)
@@ -555,12 +533,12 @@ pub(crate) fn verify(pool: &Path, roots: &[String]) -> anyhow::Result<PoolVerify
         ensure!(roots.is_empty(), "image pool is missing");
         return Ok(report);
     }
-    let Some((_, version)) = pool_format(pool)? else {
+    if !initialized(pool)? {
         ensure!(roots.is_empty(), "image pool is not initialized");
         return Ok(report);
-    };
-    let revisions = revisions(pool, version)?;
-    let marked = referenced(roots, version, &revisions)?;
+    }
+    let revisions = revisions(pool)?;
+    let marked = referenced(roots, &revisions)?;
     let cache = cache(pool)?;
     for revision in revisions {
         let key = (
@@ -572,34 +550,19 @@ pub(crate) fn verify(pool: &Path, roots: &[String]) -> anyhow::Result<PoolVerify
             continue;
         }
         let image = cache.load(&revision.handle)?;
-        match Format::from_commit(&image.commit)? {
-            Format::V1(_) => {
-                let reachable = image.reachable_blobs()?;
-                for (object, length) in reachable.inventory() {
-                    let bytes = cache
-                        .storage
-                        .get(object)?
-                        .with_context(|| format!("missing pool object {object}"))?;
-                    ensure!(
-                        bytes.len() as u64 == length,
-                        "pool object length mismatch: {object}"
-                    );
-                    reachable.verify(object, &bytes)?;
-                    report.objects += 1;
-                    report.bytes = report.bytes.saturating_add(bytes.len() as u64);
-                }
-            }
-            Format::LegacyV2 => {
-                for (object, dependency) in image.legacy_dependencies(&cache)? {
-                    let bytes = cache
-                        .storage
-                        .get(&object)?
-                        .with_context(|| format!("missing pool object {object}"))?;
-                    dependency.verify(&bytes)?;
-                    report.objects += 1;
-                    report.bytes = report.bytes.saturating_add(bytes.len() as u64);
-                }
-            }
+        let reachable = image.reachable_blobs()?;
+        for (object, length) in reachable.inventory() {
+            let bytes = cache
+                .storage
+                .get(object)?
+                .with_context(|| format!("missing pool object {object}"))?;
+            ensure!(
+                bytes.len() as u64 == length,
+                "pool object length mismatch: {object}"
+            );
+            reachable.verify(object, &bytes)?;
+            report.objects += 1;
+            report.bytes = report.bytes.saturating_add(bytes.len() as u64);
         }
         report.revisions += 1;
     }

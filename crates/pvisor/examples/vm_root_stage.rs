@@ -1,10 +1,9 @@
 //! Hardware driver for the RNGK root stage checkpoint and fresh-session remount.
 use anyhow::{Context, ensure};
 use pvisor::{
-    NetworkDriverConfig, OverlayHint, OverlayNetMode, PVisor, PreparedRootfs, VmExecutor,
-    VmSettings,
+    NetworkDriverConfig, OverlayHint, OverlayNetMode, PVisor, PreparedBase, VmExecutor, VmSettings,
 };
-use pvisor_core::{Invocation, SessionSpec, StdioMode};
+use pvisor_core::{SessionSpec, StdioMode};
 use serde_json::json;
 use std::{env, fs, path::PathBuf, sync::Arc};
 
@@ -42,7 +41,7 @@ async fn run() -> anyhow::Result<()> {
     let base = pvisor::environment_snapshot::SnapshotStore::new(&store)?
         .prepare_rootfs(&dir.join("context/tree"))?;
     let settings = VmSettings {
-        prepared_rootfs: Some(PreparedRootfs {
+        prepared_rootfs: Some(PreparedBase {
             store,
             base: base.reference().clone(),
         }),
@@ -70,7 +69,7 @@ async fn run() -> anyhow::Result<()> {
         .build();
     let mut spec = SessionSpec::process(generation, "root-stage", "/probe");
     spec.runtime.timeout_ms = Some(60000);
-    let Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     process.cwd = Some("/".into());
     process.inherit_env = false;
     process.stdout = StdioMode::Inherit;

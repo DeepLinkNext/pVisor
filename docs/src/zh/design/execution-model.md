@@ -16,7 +16,7 @@ Run Bundle 记录生效计划和观察结果。参见[操作与结果](operation
 
 ## 任务身份与存储
 
-进程退出和重启后，Session ID 仍标识同一项任务。`status`、`apply` 和 `drop` 通过该标识选择任务。使用 `status --review` 查看 Run Bundle 与暂存改动。
+进程退出和重启后，Session ID 仍标识同一项任务。`status`、`apply` 和 `drop` 通过该标识选择任务。使用 `review --details` 查看 Run Bundle 与暂存改动。
 
 Unix 镜像容器使用 `Session<ContainerProfile>`。profile 保存镜像、命令和资源配置，Docker 命令读取由 Session 生成的视图。同一所有者自动重试时会创建新的 Execution，所有者代次（owner epoch）不变。更换所有者时会更新代次，防止旧所有者为后续执行发布结果。
 

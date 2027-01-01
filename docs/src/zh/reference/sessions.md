@@ -18,10 +18,12 @@
 
 ## 查找原生任务 {#selectors}
 
-[原生任务](cli.md#run-task) 的 `run --session --name` 和 `spawn --name` 都设置任务标签，标签不保证唯一。普通宿主任务不一定出现在 `ps` 里。请用任务 ID 或暂存目录定位。例如，在已配置 Codex 且支持 `--safe` 暂存的环境中，选择项目外的新目录：
+[原生任务](cli.md#run-task) 的 `run --config FILE --name` 和 `spawn --name` 都设置任务标签，标签不保证唯一。普通宿主任务不一定出现在 `ps` 里。请用任务 ID 或暂存目录定位。例如，在已配置 Codex 且支持安全暂存的环境中，选择项目外的新目录：
 
 ```bash
-pvisor run --session --safe --stage ../stage-001 -- codex
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" --stage ../stage-001 -- codex
 pvisor status ../stage-001
 pvisor review ../stage-001 --diff
 ```
@@ -33,8 +35,8 @@ pvisor review ../stage-001 --diff
 每条命令都会重新查找 `last`。如果你审查了 A，随后在同一工作区启动了 B，`apply last` 就可能选中 B。要继续处理 A，请沿用 A 的暂存目录或完整 ID：
 
 ```bash
-pvisor status --review ../stage-001      # stage path
-pvisor status --review run-20260102-abc  # or the task ID
+pvisor review --details ../stage-001      # stage path
+pvisor review --details run-20260102-abc  # or the task ID
 ```
 
 找不到匹配的任务时，`last` 会报错。查看文件时能用的内部路径不一定能用于写回；可接受的来源见 [`apply` 参考](cli.md#apply)。

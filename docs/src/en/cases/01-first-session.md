@@ -6,7 +6,7 @@ Start with familiar shell commands. Ordinary host execution writes directly to t
 
 ### S-USE-001: Run and write directly
 
-Use `pvisor spawn -- COMMAND` for a trusted script that should write directly to the workspace. The bare `pvisor -- COMMAND` form runs in an offline VM and stages writes instead.
+Use `pvisor run --config host.toml -- COMMAND` with `run.executor = "host"` for a trusted script that should write directly to the workspace. The bare `pvisor -- COMMAND` form runs in an offline VM and stages writes instead.
 
 **Contract**: The command writes hello.txt in the workspace; the task completes without a staged changeset.
 

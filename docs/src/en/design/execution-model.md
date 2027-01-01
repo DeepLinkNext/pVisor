@@ -16,7 +16,7 @@ The Run Bundle records the effective plan and observed result. See [Operations a
 
 ## Task identity and storage
 
-The Session ID identifies the task across process exits and restarts. `status`, `apply` and `drop` use it to select the same work. Use `status --review` to inspect the Run Bundle and staged changes.
+The Session ID identifies the task across process exits and restarts. `status`, `apply` and `drop` use it to select the same work. Use `review --details` to inspect the Run Bundle and staged changes.
 
 On Unix, image containers use `Session<ContainerProfile>`. The profile holds image, command and resource settings. Docker commands read a view of the Session. A retry starts a new Execution under the same owner epoch. A new owner changes the epoch, so an earlier owner cannot publish a result for its successor.
 

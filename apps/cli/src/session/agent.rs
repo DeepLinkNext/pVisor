@@ -5,7 +5,7 @@ use pvisor_core::network::NetworkAccessRule;
 
 pub(super) fn network_grants(config: &SessionConfig) -> Vec<NetworkAccessRule> {
     // Routed clients reach the model through Gateway, not a direct grant.
-    if config.gateway.mode == GatewayMode::Capture && !config.gateway.routes.is_empty() {
+    if config.gateway.mode == GatewayMode::Route && !config.gateway.routes.is_empty() {
         return Vec::new();
     }
     let hosts: &[&str] = match command_name(&config.task.command) {

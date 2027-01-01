@@ -6,14 +6,11 @@ container and image commands; multi-service project behavior belongs to
 
 ## Regression tests
 
-The [regression directory](regression/README.md) contains Rust integration
-targets, Bats `system/`, Go `e2e/` and mocked adapter tests. Vendored upstream
-references under `tests/podman/upstream/` are not executed.
-
-See [the runner instructions](../../podman/README.md) for Bats and Go
-commands, private-store ownership, image preparation, firmware and Linux/KVM or
-Apple Silicon/HVF prerequisites. These tests need a real runtime; parser or
-mock tests do not establish container execution.
+The [Podman gate](../../podman/README.md) runs selected upstream Bats tests
+unchanged against `pvisor`. The [local regressions](regression/README.md)
+include Rust integration targets, Bats `system/`, Go `e2e/` and upstream
+inventory checks. Runtime tests need Linux/KVM or Apple Silicon/HVF with
+matching firmware; parser tests do not establish container execution.
 
 ## Native Scrut contracts
 

@@ -2,7 +2,7 @@
 
 要复现一次失败或从历史步骤重试，先准备新沙箱和 Agent 的原生轨迹，再运行 `pvisor replay`。默认会重新执行选定边界之前的工具调用，用新沙箱的结果重建上下文，然后让 Agent 继续。工具调用可能再次产生文件或远程副作用，运行前应按任务需要设置沙箱权限。
 
-回放输入来自 Agent 保存的原生轨迹。[Gateway 捕获](capture.md)记录模型流量，Replay 将工具调用和续跑边界写入 `replay-events.jsonl`。只有[托管回放](../design/replay.md)会通过同目录下的 `pvisor` 启动任务。
+回放输入来自 Agent 保存的原生轨迹。[Gateway 路由](capture.md)不保存对话。Replay 将工具调用和续跑边界写入 `replay-events.jsonl`。只有[托管回放](../design/replay.md)会通过同目录下的 `pvisor` 启动任务。
 
 <span id="3"></span>
 

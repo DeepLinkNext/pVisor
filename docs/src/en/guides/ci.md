@@ -54,7 +54,7 @@ umask 077
 dir=${EVIDENCE_DIR:?}
 pvisor review "${STAGE:?}" --json > "$dir/review.json" 2> "$dir/review.stderr"
 id=$(jq -er '.review_context.review_id | strings | select(length > 0)' "$dir/review.json")
-pvisor apply "$STAGE" --reviewed "$id" --path result.txt --require-changes --dry-run --json --json-diff \
+pvisor apply "$STAGE" --reviewed "$id" --path result.txt --require-changes --dry-run --diff --json \
   > "$dir/preview.json" 2> "$dir/preview.stderr"
 jq '{status,source,scope,selected,required,remaining,diff_summary,diff}' "$dir/preview.json"
 jq -e '.status == "ready" and .blockers == [] and .diff_summary.complete == true and
@@ -93,7 +93,7 @@ artifact is not the original workspace: use a separately reviewed patch instead.
 
 Let an agent complete a CI task and hand its changes to a reviewer as an artifact. Upload the Stage and execution evidence after the task; the review step decides whether to apply the changes.
 
-Prepare a Linux self-hosted runner that can run `pvisor spawn --safe`, with pVisor installed. First verify the workflow with a script that needs no model credentials, then replace it with your agent. See [Platform support](../reference/platforms.md) for host prerequisites.
+Prepare a Linux self-hosted runner with pVisor and Host staging support. First verify the workflow with a script that needs no model credentials, then replace it with your agent. See [Platform support](../reference/platforms.md) for host prerequisites.
 
 ```bash
 cat > ci-agent.sh <<'SH'
@@ -122,8 +122,10 @@ jobs:
         id: task
         shell: bash
         run: |
+          task=$(mktemp "$RUNNER_TEMP/pvisor.XXXXXX")
+          printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
           set +e
-          pvisor spawn --safe --overlaynet-deny-all \
+          pvisor run --config "$task" --overlaynet-deny-all \
             --stage "$RUNNER_TEMP/pvisor-stage-${GITHUB_RUN_ID}" \
             --timeout 5m --stdio capture -- ./ci-agent.sh
           code=$?
@@ -153,16 +155,18 @@ When replacing the script with a networked agent, configure destinations using [
 Run the following from a disposable workspace on the prepared runner. Use fresh Stage paths on each invocation. The first command should return 7; the second should return 1 for a deadline, not success. Both keep their candidates for review.
 
 ```bash
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\nstdio = "capture"\n' > "$task"
 set +e
-pvisor spawn --safe --overlaynet-deny-all --stdio capture \
+pvisor run --config "$task" --overlaynet-deny-all \
   --stage ../ci-failure-001 -- /bin/sh -c 'printf "candidate\n" > failed.txt; exit 7'
 failure_code=$?
-pvisor status --review --json ../ci-failure-001 > ../ci-failure-001.json
+pvisor review --json ../ci-failure-001 > ../ci-failure-001.json
 failure_review_code=$?
-pvisor spawn --safe --overlaynet-deny-all --stdio capture --timeout 2s \
+pvisor run --config "$task" --overlaynet-deny-all --timeout 2s \
   --stage ../ci-timeout-001 -- /bin/sh -c 'printf "candidate\n" > timed.txt; sleep 30'
 timeout_code=$?
-pvisor status --review --json ../ci-timeout-001 > ../ci-timeout-001.json
+pvisor review --json ../ci-timeout-001 > ../ci-timeout-001.json
 timeout_review_code=$?
 printf 'failure=%s review=%s timeout=%s review=%s\n' \
   "$failure_code" "$failure_review_code" "$timeout_code" "$timeout_review_code"

@@ -1,19 +1,12 @@
-"""Imported source integrity and command-adapter policy; processes are mocked."""
+"""Verify the Podman snapshot and the exact native Bats selection."""
 
 import hashlib
-import importlib.util
 import json
-import subprocess
-import sys
 import unittest
-from unittest import mock
 
 from tests.fixtures import ROOT as PROJECT_ROOT
 
 ROOT = PROJECT_ROOT / "tests/podman"
-spec = importlib.util.spec_from_file_location("podman_command", ROOT / "command.py")
-adapter = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(adapter)
 
 
 class PodmanContractsTests(unittest.TestCase):
@@ -30,30 +23,14 @@ class PodmanContractsTests(unittest.TestCase):
         for suite in ("system", "e2e"):
             self.assertTrue(any(name.startswith(f"test/{suite}/") for name in expected))
 
-    def test_pvisor_default_and_literal_binary_path(self):
-        self.assertEqual(adapter.command_prefix({}), ["pvisor"])
-        self.assertEqual(
-            adapter.command_prefix({"PVISOR_BINARY": "/a path/pvisor"}),
-            ["/a path/pvisor"],
-        )
-        # Only PVISOR_BINARY may select the executable.
-        self.assertEqual(
-            adapter.command_prefix(
-                {"PVISOR_TEST_ENGINE": "docker", "DOCKER_BINARY": "/unused/docker"}
-            ),
-            ["pvisor"],
-        )
-
-    def test_timeout_kills_process_group_and_returns_failure(self):
-        process = mock.MagicMock()
-        process.pid = 12345
-        process.wait.side_effect = [subprocess.TimeoutExpired("engine", 120), 0]
-        process.__enter__.return_value = process
-        with (
-            mock.patch.object(sys, "argv", ["command.py", "run"]),
-            mock.patch.object(adapter.subprocess, "Popen", return_value=process),
-            mock.patch.object(adapter.os, "killpg") as kill,
-            mock.patch.object(sys, "stderr"),
-        ):
-            self.assertEqual(adapter.main(), 124)
-        kill.assert_called_once_with(12345, adapter.signal.SIGKILL)
+    def test_profile_names_unique_upstream_cases(self):
+        selected = (ROOT / "system.list").read_text().splitlines()
+        self.assertTrue(selected)
+        titles = set()
+        for entry in selected:
+            self.assertRegex(entry, r'^\d{3}-[\w-]+\.bats "[^"]+"$')
+            file, title = entry.split(" ", 1)
+            self.assertNotIn(title, titles)
+            titles.add(title)
+            source = ROOT / "upstream/test/system" / file
+            self.assertEqual(source.read_text().splitlines().count(f"@test {title} {{"), 1, entry)

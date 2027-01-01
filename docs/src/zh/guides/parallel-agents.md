@@ -19,12 +19,16 @@ git worktree add --detach ../pvisor-task-b HEAD
 
 ```bash
 # Terminal A / workspace A
-pvisor spawn --safe --stage ../stage-a -- codex
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" --stage ../stage-a -- codex
 # Terminal B / workspace B
-pvisor spawn --safe --stage ../stage-b -- claude
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" --stage ../stage-b -- claude
 
-pvisor status --review ../stage-a
-pvisor status --review ../stage-b
+pvisor review --details ../stage-a
+pvisor review --details ../stage-b
 ```
 
 这不是批量调度接口。选择一个结果后，按各自 workspace 合入并用现有 Git 流程集成；不要将多个任务的 upper 目录拷贝合并，也不要并发 apply 到同一目标树。
@@ -42,15 +46,17 @@ pvisor status --review ../stage-b
 先用 shell 任务验证两个工作区和两份记录能独立运行。从原仓库目录启动下面的脚本；它使用前面创建的两个 worktree，两个任务分别创建自己的文件。此示例需要 Bash，宿主执行器需要支持 `--safe`。
 
 ```bash
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\nstdio = "capture"\n' > "$task"
 (
   cd ../pvisor-task-a
-  pvisor spawn --safe --overlaynet-deny-all --stdio capture \
+  pvisor run --config "$task" --overlaynet-deny-all \
     --stage ../stage-batch-a -- /bin/sh -c 'printf "A\n" > result-a.txt'
 ) &
 pid_a=$!
 (
   cd ../pvisor-task-b
-  pvisor spawn --safe --overlaynet-deny-all --stdio capture \
+  pvisor run --config "$task" --overlaynet-deny-all \
     --stage ../stage-batch-b -- /bin/sh -c 'printf "B\n" > result-b.txt'
 ) &
 pid_b=$!
@@ -60,8 +66,8 @@ wait "$pid_a" || code_a=$?
 wait "$pid_b" || code_b=$?
 printf 'A=%s B=%s\n' "$code_a" "$code_b"
 
-pvisor status --review ../stage-batch-a
-pvisor status --review ../stage-batch-b
+pvisor review --details ../stage-batch-a
+pvisor review --details ../stage-batch-b
 pvisor inspect --files ../stage-batch-a -- cat result-a.txt
 pvisor inspect --files ../stage-batch-b -- cat result-b.txt
 ```
@@ -70,7 +76,7 @@ pvisor inspect --files ../stage-batch-b -- cat result-b.txt
 
 ```bash
 pvisor apply ../stage-batch-a --path result-a.txt
-pvisor drop ../stage-batch-b
+pvisor drop -i ../stage-batch-b
 git -C ../pvisor-task-a diff --stat
 git -C ../pvisor-task-a status --short
 ```

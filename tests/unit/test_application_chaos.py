@@ -1,20 +1,14 @@
 """Safety and failure handling for the opt-in real-VM application runner."""
 
 import errno
-import importlib.util
 import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from tests.fixtures import ROOT, workspace
-
-spec = importlib.util.spec_from_file_location(
-    "application_chaos", ROOT / "tests/podman/application_chaos.py"
-)
-chaos = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(chaos)
+from tests.fixtures import workspace
+from tests.hardware.container import application_chaos as chaos
 
 
 class ApplicationChaosTests(unittest.TestCase):

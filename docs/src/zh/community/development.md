@@ -33,7 +33,7 @@ wheel 将原生可执行脚本直接安装到环境的 bin 目录；旧 Python �
 | `crates/pvisor-vm/` | 原生 VM 运行时、跨平台 API、私有 VMM／平台实现、内嵌 guest 和内核／固件接入 |
 | `apps/cli/src/daemon/` | Linux x86_64 sandbox API、原生 guest 协议适配，以及跨平台缓存/池组件 |
 | `crates/pvisor-core/` | Operation、Placement、策略、对外交互、文件发布和轨迹格式 |
-| `crates/pvisor-gateway/` | Agent 协议转发、转换、采集与投影 |
+| `crates/pvisor-gateway/` | 模型请求授权、转发、协议转换与交付协调 |
 | `crates/pvisor-overlay-core/` | 不依赖 FUSE 的 OverlayFS 操作和文件访问控制 |
 | `crates/pvisor-overlayfs/` | FUSE 适配及挂载 |
 | `crates/pvisor-overlaynet/` | 出站策略、HTTP 代理和 VM virtio-net 数据通路 |

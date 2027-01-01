@@ -19,17 +19,17 @@ pvisor inspect worker
 ```bash
 pvisor status last
 pvisor inspect --files last -- git status --short
-pvisor status --review last
+pvisor review --details last
 ```
 
-`status` 显示任务是否还在运行。`inspect --files` 在任务的只读文件视图里运行命令。把输出和原项目里的 Git 状态对照，就能看出哪些改动还在暂存区。写回或丢弃之前，用 `status --review` 查看 Run Bundle 里的执行记录和证据。
+`status` 显示任务是否还在运行。`inspect --files` 在任务的只读文件视图里运行命令。把输出和原项目里的 Git 状态对照，就能看出哪些改动还在暂存区。写回或丢弃之前，用 `review --details` 查看 Run Bundle 里的执行记录和证据。
 
 ## Agent 直接修改了项目
 
 先检查启动命令是否使用 stage：
 
 ```bash
-pvisor spawn --stage ../stage-task-001 -- AGENT_COMMAND
+pvisor run --config host.toml --stage ../stage-task-001 -- AGENT_COMMAND
 ```
 
 宿主执行器默认能看到宿主文件系统。没加 `--stage` 时，改动直接写进项目，事后无法再挑选哪些文件写回。要限制可访问的文件，用 `--filesystem sandbox`；要在写回前审查改动，加上 `--stage`。如果已经启用暂存，先核对记录里的暂存路径和执行器警告，再重新运行。
@@ -49,12 +49,12 @@ pvisor inspect --files last -- git status --short
 
 Agent 看到的文件树可能和项目目录不同。写到这棵文件树之外的改动可能被记为外部操作，也可能超出执行器的支持范围。把暂存区放在项目目录外，按完整的暂存路径查找任务。只比对文件名容易选错目录。
 
-## capture 输出缺失
+## 没有 Gateway 对话记录
 
-有执行记录，不代表录下了模型请求。先核对 Run Bundle，再确认已启用 Gateway 捕获，查看 Run 目录下的 `.capture/events.trace.jsonl`。
+Gateway 不保存对话。执行证据和汇总网络计数见 Run Bundle。需要回放时保留 Agent 的原生会话文件。
 
-缺少模型调用时，按[模型流量捕获步骤](capture.md)检查代理或 base URL 配置，再启动新任务。
+模型调用失败时，按 [Gateway 路由指南](capture.md)检查代理或 base URL。
 
 ## 提交 issue 前
 
-请说明你希望限制什么、Run Bundle 记录了哪些机制，以及实际发生了什么。附上 pVisor 版本、操作系统、执行器、完整命令和相关的 `status`、`status --review` 输出。提交前，删掉命令和输出里的凭据及私有工作区内容。
+请说明你希望限制什么、Run Bundle 记录了哪些机制，以及实际发生了什么。附上 pVisor 版本、操作系统、执行器、完整命令和相关的 `status`、`review --details` 输出。提交前，删掉命令和输出里的凭据及私有工作区内容。

@@ -59,22 +59,12 @@ impl Fixture {
     #[cfg(target_os = "linux")]
     fn spawn_failed_stage(&self, cwd: &Path, stage: &Path) {
         let mut command = self.command(cwd);
+        let config = self.root.path().join("run.toml");
+        std::fs::write(&config, "filesystem = 'sandbox'\n[run]\nexecutor = 'host'\nstdio = 'capture'\n[overlaynet]\nmode = 'off'\n").unwrap();
         command
-            .args([
-                "spawn",
-                "--executor",
-                "host",
-                "--filesystem",
-                "sandbox",
-                "--overlaynet",
-                "off",
-                "--no-agent-defaults",
-                "--stdio",
-                "capture",
-                "--timeout",
-                "5s",
-                "--stage",
-            ])
+            .args(["run", "--config"])
+            .arg(config)
+            .args(["--no-agent-defaults", "--timeout", "5s", "--stage"])
             .arg(stage)
             .args(["--", "/bin/sh", "-c", "echo staged > candidate; exit 42"]);
         let output = finish(command);
@@ -222,7 +212,7 @@ fn check_batch_kill(selectors: &[&str], error: Option<&str>, expected: &[&str]) 
     let mut command = fixture.command(&fixture.workspace);
     command
         .env("PVISOR_DOCKER_HOME", fixture.root.path().join("docker"))
-        .args(["kill", "--session", "--json"])
+        .args(["kill", "--json"])
         .args(selectors.iter().map(|name| fixture.root.path().join(name)));
     let output = finish(command);
     drop(busy);
@@ -410,9 +400,9 @@ fn custom_live_session_is_discoverable_and_cancellable_through_last() {
         std::thread::sleep(Duration::from_millis(10));
     };
     let cancelled = if selected.status.success() {
-        fixture.run(&["kill", "--session", "-s", "TERM", "last"])
+        fixture.run(&["kill", "-s", "TERM", "last"])
     } else {
-        fixture.run(&["kill", "--session", "-s", "TERM", stage.to_str().unwrap()])
+        fixture.run(&["kill", "-s", "TERM", stage.to_str().unwrap()])
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     while owner.try_wait().unwrap().is_none() {

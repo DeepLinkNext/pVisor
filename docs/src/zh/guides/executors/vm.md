@@ -5,7 +5,9 @@
 下面的原生 VM 执行器用于显式配置 rootfs 和暂存存储的既有 `spawn` 工作流。它的挂载语法与[镜像容器的绑定挂载](../../reference/cli.md#container-staged-binds)不同。
 
 ```bash
-pvisor spawn --executor vm --rootfs image=ubuntu:24.04 \
+task=$(mktemp)
+printf '[run]\nexecutor = "vm"\n[vm]\nimage = "ubuntu:24.04"\n' > "$task"
+pvisor run --config "$task" \
   --stage ../stage-vm --mount "${PWD}:stage" -- /bin/sh
 ```
 
@@ -50,4 +52,4 @@ pvisor spawn --executor vm --rootfs image=ubuntu:24.04 \
 
 ## 内存选项
 
-`--memory` 设置 guest RAM 上限，不能直接视为实际物理占用。macOS / Apple Silicon 可显式使用 `--vm-memory-pool SOCKET` 共享不可变的压缩冷块，默认关闭；共享池退出会使关联 VM 失败。`--vm-ram-backing FILE` 指定独立的新 RAM 文件，本身不保证节约内存。`--vm-ram-compression` 使用 FUSE 的 Seekable 压缩路径，与共享池互斥。开启前查看[实验与使用决策](../../benchmarks/vm-memory/index.md)。
+`--memory` 设置 guest RAM 上限，不能直接视为实际物理占用。macOS / Apple Silicon 可将 `vm.memory_pool` 设为 socket 路径来共享不可变的压缩冷块，默认关闭；共享池退出会使关联 VM 失败。`vm.ram_backing` 指定独立的新 RAM 文件，本身不保证节约内存。`vm.ram_compression` 使用 Linux FUSE 的 Seekable 压缩路径，与共享池互斥。开启前查看[实验与使用决策](../../benchmarks/vm-memory/index.md)。

@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-035 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --overlaynet-listen "$CASE_PROXY_LISTEN" -- "$CASE_TRUE"
+> pvisor run --config ./pvisor.toml --overlaynet-listen "$CASE_PROXY_LISTEN" -- "$CASE_TRUE"
 > CASE_COMMAND
 >
 > record_expect overlaynet_listen "$CASE_PROXY_LISTEN"

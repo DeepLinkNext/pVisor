@@ -18,7 +18,7 @@ mod probe {
         CooperativeModelWait, GatewayDriverConfig, ModelStreamBuffer, ModelWaitRounds, OverlayHint,
         PVisor, VmExecutor, VmSettings,
     };
-    use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
+    use pvisor_core::{ExecutionState, SessionSpec, StdioMode};
     use serde_json::{Value, json};
     use std::{
         path::PathBuf,
@@ -531,7 +531,7 @@ api_key="local-fixture"
             (1..=60_000).contains(&buffer_wait_ms),
             "buffer wait 1..60000 ms"
         );
-        let mut gateway = GatewayDriverConfig::new(proxy).output_dir(root.join("run"));
+        let mut gateway = GatewayDriverConfig::new(proxy);
         if policy != "baseline" {
             gateway = gateway.cooperative_model_wait(CooperativeModelWait {
                 require_guest_idle: true,
@@ -607,6 +607,8 @@ api_key="local-fixture"
         if let Some(lazy) = &lazy {
             lowers.push(lazy.rootfs().to_owned());
         }
+        let (events, mut gateway_events) = mpsc::channel(32);
+        gateway.model_events = Some(events);
         let runtime = PVisor::builder()
             .executor(Arc::new(vm))
             .storage(root.join("run"))
@@ -632,7 +634,7 @@ api_key="local-fixture"
         );
         spec.runtime.timeout_ms = Some((seconds * 1000.0) as u64 + 90_000);
         spec.runtime.max_output_bytes = 16 * 1024 * 1024;
-        let Invocation::Process(p) = &mut spec.invocation;
+        let p = &mut spec.invocation;
         p.args = vec![
             "-B".into(),
             "-u".into(),
@@ -790,21 +792,19 @@ api_key="local-fixture"
         );
         ensure!(pauses == resumes, "unbalanced pause/resume");
         if matches!(scenario.as_str(), "stream" | "race") {
-            let capture =
-                pvisor_core::trace::TraceFile::read(&root.join("run/.capture/events.trace.jsonl"))?;
+            let mut completed = 0;
+            while let Ok(event) = gateway_events.try_recv() {
+                match event.kind {
+                    pvisor::ModelEventKind::StreamComplete => completed += 1,
+                    pvisor::ModelEventKind::Cancelled { .. } => {
+                        anyhow::bail!("guest completion disagrees with Gateway cancellation")
+                    }
+                    _ => {}
+                }
+            }
             ensure!(
-                capture
-                    .iter()
-                    .filter(|e| e.event.name() == "llm.response.stream")
-                    .count()
-                    == 1,
+                completed == 1,
                 "stream must have exactly one successful Gateway completion"
-            );
-            ensure!(
-                !capture
-                    .iter()
-                    .any(|e| e.event.name() == "llm.call.cancelled"),
-                "guest completion disagrees with Gateway cancellation"
             );
         }
         if matches!(scenario.as_str(), "network" | "race" | "offload-race") {

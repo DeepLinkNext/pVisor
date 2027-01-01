@@ -40,7 +40,7 @@ impl OverlaySink for Sink {
         _peer: SocketAddr,
         _context: &OverlayRequestContext<()>,
     ) -> anyhow::Result<Response> {
-        Ok((StatusCode::NOT_FOUND, "Gateway capture is disabled").into_response())
+        Ok((StatusCode::NOT_FOUND, "Model routing is disabled").into_response())
     }
 
     fn download_wait(

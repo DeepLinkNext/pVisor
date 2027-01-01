@@ -1,6 +1,5 @@
 //! Gateway state and composition with OverlayNet.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -14,12 +13,7 @@ use super::admin::{AdminState, admin_router};
 use super::dispatch::build_router;
 use super::reasoning::ReasoningCacheHandle;
 use crate::config::ProxyConfig;
-use crate::engine::CaptureEngine;
-use crate::runtime::debug::{self, is_debug_enabled};
 use crate::runtime::in_process::InProcessRuntime;
-use crate::session::client::SessionClientRegistry;
-use crate::session::index::SessionIndexStore;
-use crate::sink::CaptureEventObserver;
 
 #[derive(Clone)]
 pub(crate) struct GatewayState {
@@ -29,10 +23,8 @@ pub(crate) struct GatewayState {
     pub(crate) gateway_enabled: bool,
     pub(crate) config: Arc<ProxyConfig>,
     pub(crate) network_policy: pvisor_core::NetworkPolicy,
-    pub(crate) storage: Arc<std::path::PathBuf>,
     pub(crate) client: reqwest::Client,
-    pub(crate) capture_engine: CaptureEngine,
-    pub(crate) session_clients: Arc<SessionClientRegistry>,
+    pub(crate) model_events: Option<tokio::sync::mpsc::Sender<crate::ModelEvent>>,
     pub(crate) reasoning_cache: Arc<ReasoningCacheHandle>,
     pub(crate) control_controller: Arc<dyn ControlController>,
     pub(crate) active_requests: Arc<AtomicUsize>,
@@ -43,40 +35,26 @@ pub(crate) struct GatewayState {
     pub(crate) model_wait: Option<Arc<dyn crate::model_wait::ModelWaitLifecycle>>,
 }
 
-pub async fn serve(
-    config: ProxyConfig,
-    storage: impl AsRef<Path>,
-    sink: Arc<dyn CaptureEventObserver>,
-) -> anyhow::Result<()> {
-    serve_with_shutdown(config, storage, sink, std::future::pending()).await
+/// Serve model and proxy traffic until a listener fails or the future is dropped.
+pub async fn serve(config: ProxyConfig) -> anyhow::Result<()> {
+    serve_with_shutdown(config, std::future::pending()).await
 }
 
-/// Run proxy until `shutdown` completes. Optionally signal bind readiness via `ready`.
+/// Serve until `shutdown` completes.
 pub async fn serve_with_shutdown(
     config: ProxyConfig,
-    storage: impl AsRef<Path>,
-    sink: Arc<dyn CaptureEventObserver>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    serve_with_shutdown_and_ready(config, storage, sink, None, shutdown).await
+    serve_with_shutdown_and_ready(config, None, shutdown).await
 }
 
+/// Signal readiness after both listeners bind and policy validation succeeds.
 pub async fn serve_with_shutdown_and_ready(
     config: ProxyConfig,
-    storage: impl AsRef<Path>,
-    sink: Arc<dyn CaptureEventObserver>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    serve_with_runtime_control(
-        config,
-        storage,
-        sink,
-        Arc::new(PolicyControlController),
-        ready,
-        shutdown,
-    )
-    .await
+    serve_with_runtime_control(config, Arc::new(PolicyControlController), ready, shutdown).await
 }
 
 /// Run the Gateway with already-bound proxy and admin listeners.
@@ -86,16 +64,12 @@ pub async fn serve_with_shutdown_and_ready(
 /// coordinate one shutdown signal across multiple servers.
 pub async fn serve_with_listeners_and_shutdown(
     config: ProxyConfig,
-    storage: impl AsRef<Path>,
-    sink: Arc<dyn CaptureEventObserver>,
     listener: tokio::net::TcpListener,
     admin_listener: tokio::net::TcpListener,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     serve_with_bound_listeners(
         config,
-        storage,
-        sink,
         InProcessRuntime::default(),
         GatewayListeners {
             proxy: listener,
@@ -112,19 +86,15 @@ pub async fn serve_with_listeners_and_shutdown(
 /// Gateway sink with an injected runtime control state controller.
 ///
 /// pVisor injects the controller; Gateway and OverlayNet apply model/network
-/// transitions while retaining HTTP adaptation and trajectory extraction.
+/// transitions while retaining HTTP adaptation.
 pub async fn serve_with_runtime_control(
     config: ProxyConfig,
-    storage: impl AsRef<Path>,
-    sink: Arc<dyn CaptureEventObserver>,
     control_controller: Arc<dyn ControlController>,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     serve_with_runtime(
         config,
-        storage,
-        sink,
         InProcessRuntime::with_controller(control_controller),
         ready.map(|tx| {
             Box::new(move |_, _| {
@@ -138,15 +108,13 @@ pub async fn serve_with_runtime_control(
 
 pub(crate) async fn serve_with_runtime(
     config: ProxyConfig,
-    storage: impl AsRef<Path>,
-    sink: Arc<dyn CaptureEventObserver>,
     runtime: InProcessRuntime,
     ready: Option<Box<dyn FnOnce(std::net::SocketAddr, std::net::SocketAddr) + Send>>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let admin_listen: std::net::SocketAddr = config.admin_listen.parse().with_context(|| {
         format!(
-            "invalid capture admin listen address `{}`",
+            "invalid Gateway admin listen address `{}`",
             config.admin_listen
         )
     })?;
@@ -156,14 +124,12 @@ pub(crate) async fn serve_with_runtime(
         .with_context(|| format!("invalid overlaynet listen address `{}`", config.listen))?;
     let admin_listener = tokio::net::TcpListener::bind(admin_listen)
         .await
-        .with_context(|| format!("bind capture admin API on {admin_listen}"))?;
+        .with_context(|| format!("bind Gateway admin API on {admin_listen}"))?;
     let listener = tokio::net::TcpListener::bind(listen)
         .await
         .with_context(|| format!("bind overlaynet gateway on {listen}"))?;
     serve_with_bound_listeners(
         config,
-        storage,
-        sink,
         runtime,
         GatewayListeners {
             proxy: listener,
@@ -186,8 +152,6 @@ struct GatewaySignals<F> {
 
 async fn serve_with_bound_listeners(
     mut config: ProxyConfig,
-    storage: impl AsRef<Path>,
-    sink: Arc<dyn CaptureEventObserver>,
     runtime: InProcessRuntime,
     listeners: GatewayListeners,
     signals: GatewaySignals<impl std::future::Future<Output = ()> + Send + 'static>,
@@ -212,25 +176,9 @@ async fn serve_with_bound_listeners(
         .context("read Gateway admin listen address")?;
     config.listen = listen.to_string();
     config.admin_listen = admin_listen.to_string();
-    let storage = Arc::new(storage.as_ref().to_path_buf());
-    let index_store = SessionIndexStore::open(storage.as_path())?;
-    let index = index_store.clone_handle();
     let started_at = chrono::Utc::now().to_rfc3339();
-
-    if is_debug_enabled(&config, storage.as_path()) {
-        tracing::debug!(
-            target: "pvisor_gateway",
-            "capture debug → {}",
-            debug::debug_log_path(storage.as_path()).display()
-        );
-        debug::log_daemon_start(storage.as_path(), &config.listen, env!("CARGO_PKG_VERSION"));
-    }
-
     let active_requests = Arc::new(AtomicUsize::new(0));
     let interception_metrics = runtime.interception_metrics;
-    let capture_engine =
-        CaptureEngine::new(Arc::clone(&sink), index.clone(), Arc::clone(&storage)).await?;
-    let capture_for_shutdown = capture_engine.clone();
     let mut client_builder = reqwest::Client::builder()
         // Return redirects to the client so OverlayNet authorizes each destination.
         .redirect(reqwest::redirect::Policy::none())
@@ -251,17 +199,13 @@ async fn serve_with_bound_listeners(
         client_builder = client_builder.proxy(reqwest::Proxy::all(proxy)?);
     }
     let state = GatewayState {
-        root_session: runtime
-            .root_session_id
-            .or_else(|| crate::runtime::session_env::read_root_session(storage.as_path())),
+        root_session: runtime.root_session_id,
         client_token: runtime.client_token,
         stop: stop_rx.clone(),
         config: Arc::new(config),
         network_policy,
-        storage,
         client: client_builder.build()?,
-        capture_engine,
-        session_clients: Arc::new(SessionClientRegistry::default()),
+        model_events: runtime.model_events,
         reasoning_cache: Arc::new(ReasoningCacheHandle::new()),
         control_controller: runtime.controller,
         active_requests: Arc::clone(&active_requests),
@@ -274,7 +218,6 @@ async fn serve_with_bound_listeners(
     };
 
     let admin_state = AdminState {
-        index,
         listen: state.config.listen.clone(),
         admin_listen: state.config.admin_listen.clone(),
         started_at,
@@ -288,19 +231,19 @@ async fn serve_with_bound_listeners(
     let admin_listener = super::shutdown::StopListener::new(admin_listener, stop_rx.clone());
     let listener = super::shutdown::StopListener::new(listener, stop_rx.clone());
     let admin_handle: JoinHandle<()> = tokio::spawn(async move {
-        tracing::debug!(target: "pvisor_gateway", "capture admin API on http://{admin_listen}");
+        tracing::debug!(target: "pvisor_gateway", "Gateway admin API on http://{admin_listen}");
         if let Err(error) = axum::serve(admin_listener, admin_app)
             .with_graceful_shutdown(admin_shutdown)
             .await
         {
-            tracing::warn!(target: "pvisor_gateway", %error, "capture admin API stopped");
+            tracing::warn!(target: "pvisor_gateway", %error, "Gateway admin API stopped");
         }
     });
 
     if let Some(tx) = ready {
         tx(listen, admin_listen);
     }
-    tracing::debug!(target: "pvisor_gateway", "capture LLM proxy on http://{listen}");
+    tracing::debug!(target: "pvisor_gateway", "Gateway on http://{listen}");
     let serve_result = axum::serve(
         // Axum's TapIo supplies SocketAddr connect-info for custom listeners.
         listener.tap_io(|_| {}),
@@ -309,9 +252,7 @@ async fn serve_with_bound_listeners(
     .with_graceful_shutdown(wait_shutdown(stop_rx))
     .await;
     admin_handle.abort();
-    let shutdown_result = capture_for_shutdown.shutdown().await;
-    serve_result.context("serve overlaynet gateway")?;
-    shutdown_result
+    serve_result.context("serve overlaynet gateway")
 }
 
 async fn wait_shutdown(mut rx: tokio::sync::watch::Receiver<()>) {

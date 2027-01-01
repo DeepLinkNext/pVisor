@@ -262,13 +262,14 @@ pub struct OperationDecision {
     pub enforcement_plan: EnforcementPlan,
 }
 
+// Empty struct variants enforce unknown-field rejection on parameterless operations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", deny_unknown_fields, from = "OperationKindWire")]
+#[serde(tag = "op", deny_unknown_fields)]
 pub enum OperationKind {
     #[serde(rename = "session.pause")]
-    Pause,
+    Pause {},
     #[serde(rename = "session.resume")]
-    Resume,
+    Resume {},
     #[serde(rename = "session.offload")]
     Offload { file: Option<std::path::PathBuf> },
     #[serde(rename = "session.checkpoint")]
@@ -290,67 +291,13 @@ pub enum OperationKind {
         cwd: Option<String>,
     },
 }
-// Empty struct variants enforce unknown-field rejection; serde's internally
-// tagged unit variants otherwise ignore fields even with deny_unknown_fields.
-#[derive(Deserialize)]
-#[serde(tag = "op", deny_unknown_fields)]
-enum OperationKindWire {
-    #[serde(rename = "session.pause")]
-    Pause {},
-    #[serde(rename = "session.resume")]
-    Resume {},
-    #[serde(rename = "session.offload")]
-    Offload { file: Option<std::path::PathBuf> },
-    #[serde(rename = "session.checkpoint")]
-    Checkpoint {
-        request_id: String,
-        ram_storage: SnapshotRamStorage,
-    },
-    #[serde(rename = "session.suspend")]
-    Suspend {
-        request_id: String,
-        ram_storage: SnapshotRamStorage,
-    },
-    #[serde(rename = "session.execute")]
-    Execute {
-        program: String,
-        args: Vec<String>,
-        cwd: Option<String>,
-    },
-}
-impl From<OperationKindWire> for OperationKind {
-    fn from(wire: OperationKindWire) -> Self {
-        match wire {
-            OperationKindWire::Pause {} => Self::Pause,
-            OperationKindWire::Resume {} => Self::Resume,
-            OperationKindWire::Offload { file } => Self::Offload { file },
-            OperationKindWire::Checkpoint {
-                request_id,
-                ram_storage,
-            } => Self::Checkpoint {
-                request_id,
-                ram_storage,
-            },
-            OperationKindWire::Suspend {
-                request_id,
-                ram_storage,
-            } => Self::Suspend {
-                request_id,
-                ram_storage,
-            },
-            OperationKindWire::Execute { program, args, cwd } => {
-                Self::Execute { program, args, cwd }
-            }
-        }
-    }
-}
 
 impl OperationKind {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Execute { .. } => "session.execute",
-            Self::Pause => "session.pause",
-            Self::Resume => "session.resume",
+            Self::Pause {} => "session.pause",
+            Self::Resume {} => "session.resume",
             Self::Offload { .. } => "session.offload",
             Self::Checkpoint { .. } => "session.checkpoint",
             Self::Suspend { .. } => "session.suspend",
@@ -486,14 +433,14 @@ impl OperationObservation {
                             Value::ExecutionCheckpoint { .. }
                         )
                         | (
-                            OperationKind::Pause,
+                            OperationKind::Pause {},
                             Value::Vm {
                                 state: VmState::Paused,
                                 ..
                             }
                         )
                         | (
-                            OperationKind::Resume,
+                            OperationKind::Resume {},
                             Value::Vm {
                                 state: VmState::Running,
                                 ..

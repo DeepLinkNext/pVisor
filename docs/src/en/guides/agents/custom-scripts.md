@@ -26,9 +26,9 @@ Run an offline script, inspect its report, then accept the report and discard te
 1. ### Run and inspect the report {#inspect-script}
 
     ```bash title="Shell"
-    pvisor spawn --safe --overlaynet-deny-all -- ./agent.sh
-    pvisor status --review last
-    pvisor inspect --files last -- cat output/report.txt
+    pvisor run --name report @host ./agent.sh
+    pvisor review --details report
+    pvisor inspect --files report -- cat output/report.txt
     ```
 
     The last command should print `Report generated`. Review should list `output/report.txt` and `scratch.txt`; neither report nor notes should exist in the original directory yet. Failed commands can also leave candidates, so inspect records before deciding.
@@ -36,8 +36,8 @@ Run an offline script, inspect its report, then accept the report and discard te
 1. ### Accept the report and clean up {#accept-report}
 
     ```bash title="Shell"
-    pvisor apply last --path output
-    pvisor drop last
+    pvisor apply report --path output
+    pvisor rm -i report
     cat output/report.txt
     test ! -e scratch.txt && echo 'scratch.txt: absent'
     ```
@@ -49,7 +49,7 @@ Run an offline script, inspect its report, then accept the report and discard te
 ## Behavior
 
 - The command runs in the staged view, which contains the project's current files; writes go to the stage.
-- `pvisor spawn` returns the command's exit code unchanged, so scripts and CI can judge success or failure.
+- `pvisor run @host` returns the command's exit code, so scripts and CI can judge success or failure.
 - If the command exits nonzero, its file changes stay staged for you to review and apply or drop.
 - Everything after `--` is passed through unchanged as the command and arguments.
 

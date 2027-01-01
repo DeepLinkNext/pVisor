@@ -191,10 +191,15 @@ impl Store {
         id: &str,
         generation: &str,
     ) -> anyhow::Result<Option<Completion>> {
-        let path = self
-            .root
-            .join("results")
-            .join(format!("{id}-{generation}.json"));
+        Self::completion_at(&self.root, id, generation)
+    }
+
+    pub(super) fn completion_at(
+        root: &Path,
+        id: &str,
+        generation: &str,
+    ) -> anyhow::Result<Option<Completion>> {
+        let path = root.join("results").join(format!("{id}-{generation}.json"));
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),

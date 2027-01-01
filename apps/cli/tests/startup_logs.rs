@@ -11,6 +11,9 @@ fn informational_commands_do_not_emit_execution_diagnostics() {
         vec!["help", "status"],
         vec!["spawn", "--help"],
         vec!["--version"],
+        vec!["-v"],
+        vec!["version", "--format", "json"],
+        vec!["--capabilities"],
         vec!["doctor", "--json"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
@@ -72,7 +75,7 @@ fn startup_logs_are_opt_in_correlated_and_route_to_frontend() {
         "boundary:",
         "Run Bundle:",
         "run-",
-        "Review: pvisor status --review",
+        "Review: pvisor review",
     ] {
         assert!(log.contains(message), "missing {message}: {log}");
     }

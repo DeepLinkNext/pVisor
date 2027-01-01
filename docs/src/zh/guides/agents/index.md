@@ -10,7 +10,7 @@ Agent 可以继续在 IDE 里工作，把测试放进独立 VM 执行。传递�
 
 - **严格离线的本地脚本**：用 [Linux `run @host`](../../start/first-run.md#agent-style)，或保留[原生脚本示例](custom-scripts.md)中的 `--overlaynet-deny-all`。单用 `--safe` 连 Shell 都可能获得联网权限。
 - **已有 IDE 或 Agent 会话**：把个别命令交给 pVisor，或使用 [Pi、DSH 和 Codex 任务插件](plugins.md)。只有交给 pVisor 的任务受其控制，IDE 和内置工具仍使用原有权限。
-- **需要远程模型 API 的 CLI Agent 整进程**：`@host` 无法访问远程模型。[Claude Code 示例](claude-code.md#repair-task)和下方步骤在 Linux 上使用原生 `spawn --safe`，其选择性代理无法阻止直连套接字。若必须强制限制目标，请用[预装工具的 VM](../executors/vm.md) 配合 [OverlayNet](../policies/network.md)。
+- **需要远程模型 API 的 CLI Agent 整进程**：`@host` 无法访问远程模型。[Claude Code 示例](claude-code.md#repair-task)和下方步骤在 Linux 上使用 `run --config` 和安全预设，其选择性代理无法阻止直连套接字。若必须强制限制目标，请用[预装工具的 VM](../executors/vm.md) 配合 [OverlayNet](../policies/network.md)。
 
 <div class="pv-guide-steps" markdown="1">
 
@@ -31,7 +31,9 @@ Agent 可以继续在 IDE 里工作，把测试放进独立 VM 执行。传递�
     在要修改的项目根目录执行。例如使用已设置的 `ANTHROPIC_API_KEY`：
 
     ```bash title="Shell"
-    pvisor spawn --safe --pass-env ANTHROPIC_API_KEY -- claude
+    task=$(mktemp)
+    printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+    pvisor run --config "$task" --pass-env ANTHROPIC_API_KEY -- claude
     ```
 
     给出明确目标、允许修改的文件范围和测试要求。等待 Agent 完成任务并退出，回到启动时的终端。若模型连接或依赖下载失败，按下方网络表检查目标与凭据；保留错误和任务记录，再调整配置重试。
@@ -53,11 +55,11 @@ Agent 可以继续在 IDE 里工作，把测试放进独立 VM 执行。传递�
 
 ## 文件、凭据与网络 {#controls}
 
-- **写入**：普通宿主 `spawn` 默认直写。Linux 宿主上的 `spawn --safe` 暂存工作区改动。丢弃改动无法撤销推送、API 请求或费用。
+- **写入**：普通宿主任务默认直写。Linux 宿主上的安全预设暂存工作区改动。丢弃改动无法撤销推送、API 请求或费用。
 - **读取**：在暂存视图内，`--safe` 拒绝访问 `.ssh`、`.gnupg` 和 `id_rsa` 等指定文件名。`.env`、`*.pem`、`*.key` 默认是 `warn`，只报告路径，仍允许访问。启动前移走敏感文件或设置 [deny 规则](../policies/files.md)。`--no-agent-defaults` 跳过个人 Agent 配置和预设，不会隐藏文件，即使在默认启用该选项的 [`@root`](../../reference/cli.md#run-host-tools) 上也是如此。
 - **凭据**：Linux 宿主上的 `--safe` 在退出时丢弃私有 HOME 的改动。用 `--pass-env NAME` 只传入必要变量，或由 Gateway 持有密钥。见[凭据与环境变量](../policies/credentials.md)。
 
-**网络**：没有 Gateway 路由或显式覆盖时，`spawn --safe` 按**直接启动的可执行文件名**请求放行下列 HTTPS 目标（443 端口）。包装器匹配自身名称，不匹配内部 Agent。放行某个主机也会允许向它发送非推理请求。
+**网络**：没有 Gateway 路由或显式覆盖时，`run.profile = "safe"` 按**直接启动的可执行文件名**请求放行下列 HTTPS 目标（443 端口）。包装器匹配自身名称，不匹配内部 Agent。放行某个主机也会允许向它发送非推理请求。
 
 | Agent | 命令名 | `--safe` 默认放行 | 指南 |
 | --- | --- | --- | --- |
@@ -76,9 +78,11 @@ Agent 可以继续在 IDE 里工作，把测试放进独立 VM 执行。传递�
 以 aider 为例：先在所选 executor 内安装 aider，并在 Agent 自身配置里选好 provider，然后显式放行它的 API 目标并传入凭据变量（变量名由 Agent 自身文档定义，如 `OPENAI_API_KEY`、`GEMINI_API_KEY`）：
 
 ```bash title="Shell"
-pvisor spawn --safe --overlaynet-allow api.openai.com:443 \
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" --overlaynet-allow api.openai.com:443 \
   --pass-env OPENAI_API_KEY -- aider
-pvisor status --review last
+pvisor review --details last
 pvisor apply last --path src
 ```
 

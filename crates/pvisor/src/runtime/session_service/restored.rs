@@ -1,7 +1,7 @@
 use super::{RestoredExecution, RunningSession};
 use crate::{OverlayHint, PVisor, SessionConfig, VmExecutor};
 use anyhow::Context;
-use pvisor_core::{Invocation, SessionSpec};
+use pvisor_core::SessionSpec;
 use std::{collections::BTreeMap, path::Path};
 
 impl RestoredExecution {
@@ -35,7 +35,7 @@ fn project_spec(
 ) {
     spec.metadata
         .remove(crate::runtime::session_execution::STORE_KEY);
-    let Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     process.inherit_env = false;
     process.env = environment;
     spec.metadata
@@ -55,7 +55,7 @@ mod tests {
         );
         spec.metadata
             .insert("lineage-kept".into(), serde_json::json!(true));
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.inherit_env = true;
         process.env.insert("HOST_ONLY".into(), "discard".into());
         let checkpoint = serde_json::json!({"snapshot_id":"captured"});
@@ -64,7 +64,7 @@ mod tests {
             [("CAPTURED".into(), "saved".into())].into(),
             checkpoint.clone(),
         );
-        let Invocation::Process(process) = &spec.invocation;
+        let process = &spec.invocation;
         assert!(!process.inherit_env);
         assert_eq!(process.env, [("CAPTURED".into(), "saved".into())].into());
         assert!(

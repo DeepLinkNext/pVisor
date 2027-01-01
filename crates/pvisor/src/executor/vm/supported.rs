@@ -11,14 +11,14 @@ use crate::env::{
     },
 };
 use crate::executor::{ExecutionContext, Executor, ExecutorOutput, SessionEnd as End};
-use crate::executor::{drain_output, join_capture, stdio};
+use crate::executor::{join_capture, start_capture, stdio};
 use anyhow::Context as _;
 use async_trait::async_trait;
 use pvisor_core::persistence::Persistence;
 use pvisor_core::{
     CapabilityDimension, CapabilityEnforcementEvidence, CapabilityEnforcementPlan,
     ExecutionFailure, ExecutionFailureKind, ExecutionState, ExecutorKind, ExecutorObservations,
-    ExecutorPlan, Invocation, IsolationKind, ProcessOutput, ResourceLimits,
+    ExecutorPlan, IsolationKind, ProcessOutput, ResourceLimits,
 };
 use pvisor_init::api::GuestValidation;
 use pvisor_vm::api::RuntimeSupport;
@@ -98,6 +98,45 @@ pub(super) fn runner_fd(fd: RawFd) -> std::io::Result<OwnedFd> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
+}
+
+// Only the host end joins Tokio. The native reader expects a blocking peer.
+fn runner_channel() -> std::io::Result<(tokio::net::UnixStream, OwnedFd)> {
+    let (host, runner) = std::os::unix::net::UnixStream::pair()?;
+    host.set_nonblocking(true)?;
+    Ok((
+        tokio::net::UnixStream::from_std(host)?,
+        runner_fd(runner.as_raw_fd())?,
+    ))
+}
+
+fn prepare_workspace_mount(
+    workspace: &OverlayDeviceSpec,
+    root: &Path,
+    upper: &Path,
+    target: &Path,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !workspace.lowers.is_empty()
+            && workspace.lowers.iter().all(|lower| lower.is_dir())
+            && workspace.upper.is_dir()
+            && workspace.work.as_ref().is_none_or(|work| work.is_dir()),
+        "libkrun workspace overlay contains a missing backing directory"
+    );
+    let mountpoint = guest_path_in_root(root, target)?;
+    match std::fs::symlink_metadata(mountpoint) {
+        Ok(metadata) => anyhow::ensure!(
+            metadata.is_dir(),
+            "guest overlay target must be a directory: {}",
+            target.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(guest_path_in_root(upper, target)?)
+                .context("create guest overlay target")?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -278,6 +317,19 @@ pub(super) struct RunnerSpec {
 }
 
 impl RunnerSpec {
+    #[cfg(target_os = "linux")]
+    fn observed_qos(&self, receipt: &[u8]) -> Option<pvisor_core::CpuQosObservation> {
+        let class = self.cpu_qos?;
+        serde_json::from_slice(receipt).ok().filter(|observation| {
+            super::cpu_qos::valid(observation, class, self.cpu_group.as_ref())
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn observed_qos(&self, _: &[u8]) -> Option<pvisor_core::CpuQosObservation> {
+        None
+    }
+
     fn validate_warm_root(&self) -> anyhow::Result<()> {
         if self.warm_root {
             anyhow::ensure!(
@@ -620,18 +672,13 @@ impl VmExecutor {
         }
     }
 
-    /// CLI continuations keep the sealed guest environment rather than inherit
-    /// variables from the shell issuing resume/fork. Admission still verifies
-    /// the projected configuration against the captured guest contract.
-    pub(crate) fn restored_guest_environment(&self) -> Option<BTreeMap<String, String>> {
+    fn restored_guest(&self) -> Option<&pvisor_init::api::GuestConfig> {
         #[cfg(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         ))]
         {
-            self.restore
-                .as_ref()
-                .map(|restore| restore.guest.env.clone())
+            self.restore.as_ref().map(|restore| &restore.guest)
         }
         #[cfg(not(any(
             all(target_os = "linux", target_arch = "x86_64"),
@@ -641,6 +688,12 @@ impl VmExecutor {
             None
         }
     }
+
+    /// CLI continuations keep the sealed environment, not the resuming shell's.
+    pub(crate) fn restored_guest_environment(&self) -> Option<BTreeMap<String, String>> {
+        self.restored_guest().map(|guest| guest.env.clone())
+    }
+
     /// Derive the actual host/build/firmware restore binding without starting a VM.
     ///
     /// Reads the complete executable and selected firmware (or immutable embedded
@@ -1021,6 +1074,22 @@ impl VmExecutor {
         self
     }
 
+    async fn wait_for_runner(
+        &self,
+        context: &ExecutionContext,
+        child: &mut tokio::process::Child,
+    ) -> (End, Option<pvisor_core::cpu::TerminalCpuUsage>) {
+        let spec = context.spec();
+        #[cfg(target_os = "linux")]
+        if self.observe_cpu {
+            let (end, usage) = super::exit_cpu::wait(context, child).await;
+            return (end, Some(usage));
+        }
+        let end = context.wait_child(child, spec.runtime.timeout_ms).await;
+        crate::util::startup_mark_session("vm.wait_done", spec.session_id.as_str());
+        (end, None)
+    }
+
     fn ram_backing(&self) -> anyhow::Result<Option<super::control::RamBacking>> {
         #[cfg(any(
             all(target_os = "linux", target_arch = "x86_64"),
@@ -1124,6 +1193,18 @@ fn configure_prepared_rootfs_flush_environment(
 // Reserved runner status, accepted only alongside a verified suspend receipt.
 const SUSPEND_EXIT_CODE: i32 = 123;
 
+// These owners must outlive the child. Only the runner spec crosses the process boundary.
+struct PreparedRunner {
+    runner: RunnerSpec,
+    executable: PathBuf,
+    root_gate: Option<OwnedFd>,
+    ram_backing: Option<super::control::RamBacking>,
+    #[cfg(target_os = "linux")]
+    _cpu_group: Option<std::sync::Arc<super::cpu_qos::CpuQosGroup>>,
+    attestation: tempfile::NamedTempFile,
+    temporary: tempfile::TempDir,
+}
+
 #[async_trait]
 impl Executor for VmExecutor {
     fn continuation_settings(&self) -> Option<VmSettings> {
@@ -1162,38 +1243,39 @@ impl Executor for VmExecutor {
     }
 
     async fn execute(&self, context: &ExecutionContext) -> ExecutorOutput {
-        crate::util::startup_mark_session("vm.prepare_begin", context.spec().session_id.as_str());
-        let root_gate = match self
-            .root_gate
-            .as_ref()
-            .map(|gate| {
-                let gate = gate
-                    .lock()
-                    .map_err(|_| std::io::Error::other("deferred root gate poisoned"))?
-                    .take()
-                    .ok_or_else(|| std::io::Error::other("deferred root gate already consumed"))?;
-                runner_fd(gate.as_raw_fd())
-            })
-            .transpose()
-        {
-            Ok(gate) => gate,
-            Err(error) => return failed_to_start(error.to_string()),
+        async {
+            let launch = self.prepare_runner(context).await?;
+            self.run_prepared(context, launch).await
+        }
+        .await
+        .unwrap_or_else(|error| {
+            ExecutorOutput::startup_failure(ExecutionFailureKind::Spawn, format!("{error:#}"))
+        })
+    }
+}
+
+impl VmExecutor {
+    fn take_root_gate(&self) -> anyhow::Result<Option<OwnedFd>> {
+        let Some(gate) = &self.root_gate else {
+            return Ok(None);
         };
-        let mut spec = context.spec().clone();
-        let mut vm_inputs = context.vm_inputs().clone();
-        if self.guest_idle && (!self.vsock_ports.is_empty() || self.settings.cold_pager_requested())
-        {
-            return failed_to_start("guest idle M1 has incompatible devices/pager".into());
-        }
-        #[cfg(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
-        ))]
-        if let Some(restore) = &self.restore
-            && let Some(target) = &restore.workspace_target
-        {
-            vm_inputs.overlay_target = Some(target.clone());
-        }
+        let gate = gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("deferred root gate poisoned"))?
+            .take()
+            .context("deferred root gate already consumed")?;
+        Ok(Some(runner_fd(gate.as_raw_fd())?))
+    }
+
+    async fn prepare_runner(&self, context: &ExecutionContext) -> anyhow::Result<PreparedRunner> {
+        let spec = context.spec();
+        crate::util::startup_mark_session("vm.prepare_begin", spec.session_id.as_str());
+        let root_gate = self.take_root_gate()?;
+        anyhow::ensure!(
+            !self.guest_idle
+                || (self.vsock_ports.is_empty() && !self.settings.cold_pager_requested()),
+            "guest idle M1 has incompatible devices/pager"
+        );
         context
             .execution()
             .starting(Some(
@@ -1204,453 +1286,135 @@ impl Executor for VmExecutor {
             target_os = "linux",
             all(target_os = "macos", target_arch = "aarch64")
         )) {
-            return failed_to_start(
-                "libkrun execution requires Linux/KVM or Apple Silicon macOS/HVF".into(),
-            );
+            anyhow::bail!("libkrun execution requires Linux/KVM or Apple Silicon macOS/HVF");
         }
         #[cfg(target_os = "linux")]
-        if let Err(error) = std::fs::OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open("/dev/kvm")
-        {
-            return failed_to_start(format!(
-                "libkrun VM requires an accessible /dev/kvm: {error}"
-            ));
-        }
+            .context("libkrun VM requires an accessible /dev/kvm")?;
 
-        let Invocation::Process(invocation) = &mut spec.invocation;
-        let overlay_target = vm_inputs.overlay_target.clone();
+        let overlay_target = context.vm_inputs().overlay_target.as_deref();
+        #[cfg(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
+        let overlay_target = self
+            .restore
+            .as_ref()
+            .and_then(|restore| restore.workspace_target.as_deref())
+            .or(overlay_target);
         let root = self
             .settings
             .rootfs
-            .clone()
-            .expect("validated by VmExecutor::new");
-        if !root.is_dir() {
-            return failed_to_start(format!(
-                "prepared root OverlayFS is not mounted: {}",
-                root.display()
-            ));
-        }
-        let guest_cwd = vm_inputs
-            .guest_cwd
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let configured_overlay = context.workspace_overlay().cloned();
-        let access_policy = configured_overlay
-            .as_ref()
-            .map(|overlay| overlay.access_policy.clone())
-            .unwrap_or_default();
-        let root_mutability = if self.rootfs_base.is_some() {
-            vec![pvisor_overlay_core::LayerMutability::Immutable]
-        } else {
-            vec![pvisor_overlay_core::LayerMutability::Mutable]
-        };
-        let root_is_image = configured_overlay.is_none() || overlay_target.is_some();
-        let (root_overlay, mut workspace) = if overlay_target.is_none() {
-            (
-                configured_overlay.unwrap_or_else(|| OverlayDeviceSpec {
-                    lower_mutability: root_mutability.clone(),
-                    lowers: vec![root.clone()],
-                    apply_target: None,
-                    baseline_lower: None,
-                    upper: PathBuf::new(),
-                    work: None,
-                    preimages: None,
-                    excluded: Vec::new(),
-                    access_policy: access_policy.clone(),
-                }),
-                None,
-            )
-        } else {
-            (
-                OverlayDeviceSpec {
-                    lower_mutability: root_mutability,
-                    lowers: vec![root.clone()],
-                    apply_target: None,
-                    baseline_lower: None,
-                    upper: PathBuf::new(),
-                    work: None,
-                    preimages: None,
-                    excluded: Vec::new(),
-                    access_policy: access_policy.clone(),
-                },
-                configured_overlay,
-            )
-        };
-        let workspace_target = workspace.as_ref().and(overlay_target.clone());
-        let env_unset = vm_inputs.env_unset.clone();
-        let stage_stdio = vm_inputs.stage_stdio.clone();
-        let mut env = if invocation.inherit_env {
-            std::env::vars().collect::<BTreeMap<_, _>>()
-        } else {
-            BTreeMap::new()
-        };
-        let image_lower = root_gate.is_some()
-            || root_overlay
-                .lowers
-                .iter()
-                .chain(workspace.iter().flat_map(|overlay| &overlay.lowers))
-                .chain(std::iter::once(&root))
-                .any(|lower| {
-                    crate::image::cache::direct_image_owner(lower).is_some()
-                        || lower.canonicalize().is_ok_and(|root| {
-                            crate::image::cache::direct_image_owner(&root).is_some()
-                        })
-                });
-        prepare_guest_environment(
-            &mut env,
-            root.as_path(),
-            &invocation.env,
-            &env_unset,
-            image_lower,
+            .as_deref()
+            .context("missing VM rootfs")?;
+        anyhow::ensure!(
+            root.is_dir(),
+            "prepared root OverlayFS is not mounted: {}",
+            root.display()
         );
-        let mut authority_paths = match host_authority_paths(&spec.metadata, &env) {
-            Ok(paths) => paths,
-            Err(error) => {
-                return failed_to_start(format!("prepare host authority exclusions: {error:#}"));
-            }
-        };
+        // Without a mount target the supplied overlay *is* the root, not a second device.
+        let configured = context.workspace_overlay();
+        let root_is_image = configured.is_none() || overlay_target.is_some();
+        let (mut root_overlay, mut workspace) =
+            if let (None, Some(overlay)) = (overlay_target, configured) {
+                (overlay.clone(), None)
+            } else {
+                (self.image_overlay(root, configured), configured.cloned())
+            };
+        let workspace_target = workspace.as_ref().and(overlay_target);
+        let mut env = launch_environment(spec, root, configured, root_gate.is_some());
+        let mut authority_paths = host_authority_paths(&spec.metadata, &env)
+            .context("prepare host authority exclusions")?;
         remove_retired_secrets(&mut env);
 
-        let temporary = match tempfile::Builder::new().prefix("pvisor-krun-").tempdir() {
-            Ok(value) => value,
-            Err(error) => {
-                return failed_to_start(error.to_string());
-            }
-        };
-        let executable = match std::env::current_exe() {
-            Ok(path) if path.is_absolute() => path,
-            Ok(path) => {
-                return failed_to_start(format!(
-                    "pVisor executable is not absolute: {}",
-                    path.display()
-                ));
-            }
-            Err(error) => {
-                return failed_to_start(error.to_string());
-            }
-        };
-        let runner_root = root.clone();
-        let stage_directory = temporary.path().join("root-stage");
-        let root_upper = stage_directory.join("upper");
-        let root_work = stage_directory.join("work");
-        if let Err(error) =
-            std::fs::create_dir_all(&root_upper).and_then(|()| std::fs::create_dir_all(&root_work))
-        {
-            return failed_to_start(format!("prepare libkrun root overlay: {error}"));
-        }
-        let mut root_overlay = if root_overlay.upper.as_os_str().is_empty() {
-            OverlayDeviceSpec {
-                lowers: root_overlay.lowers,
-                lower_mutability: root_overlay.lower_mutability,
-                apply_target: root_overlay.apply_target,
-                baseline_lower: root_overlay.baseline_lower,
-                upper: root_upper.clone(),
-                work: Some(root_work.clone()),
-                preimages: root_overlay.preimages,
-                excluded: root_overlay.excluded,
-                access_policy: root_overlay.access_policy,
-            }
-        } else {
-            root_overlay
-        };
-        if let Some(selected) = &self.settings.prepared_rootfs {
-            let checked =
-                validate_prepared_rootfs_device(&selected.store, &root, &root_overlay, true)
-                    .and_then(|()| {
-                        workspace.as_ref().map_or(Ok(()), |view| {
-                            validate_prepared_rootfs_device(&selected.store, &root, view, false)
-                        })
-                    });
-            if let Err(error) = checked {
-                return failed_to_start(format!("validate prepared rootfs ownership: {error:#}"));
-            }
-        }
-        if let Err(error) = protect_overlay_backing(&mut root_overlay, workspace.as_ref()) {
-            return failed_to_start(error.to_string());
-        }
-        let direct_owners = root_overlay
-            .lowers
-            .iter()
-            .chain(workspace.iter().flat_map(|view| view.lowers.iter()))
-            .filter_map(|lower| crate::image::cache::direct_image_owner(lower).map(Path::to_owned))
-            .collect::<Vec<_>>();
-        for owner in direct_owners {
-            if let Err(error) = hide_backing(&mut root_overlay, workspace.as_mut(), &owner) {
-                return failed_to_start(format!("hide private image backend: {error:#}"));
-            }
-        }
-        let network_config = match context.vm_network_config() {
-            Ok(config) => config,
-            Err(error) => {
-                return failed_to_start(format!("read VM network configuration: {error:#}"));
-            }
-        };
-        let vm_network_enabled = network_config.is_some();
-        let router = network_config
-            .as_ref()
-            .map_or(pvisor_overlaynet::api::ROUTER_IPV4, |network| {
-                std::net::Ipv4Addr::from(network.gateway)
-            });
-        if let Err(error) = prepare_network_resolver(
-            &mut root_overlay,
-            temporary.path(),
-            vm_network_enabled,
-            router,
-        ) {
-            return failed_to_start(format!("prepare VM synthetic resolver: {error}"));
-        }
-        if let Some(workspace) = &workspace {
-            if workspace.lowers.is_empty()
-                || workspace.lowers.iter().any(|lower| !lower.is_dir())
-                || !workspace.upper.is_dir()
-                || workspace.work.as_ref().is_some_and(|work| !work.is_dir())
-            {
-                return failed_to_start(
-                    "libkrun workspace overlay contains a missing backing directory".into(),
-                );
-            }
-            let target = workspace_target
-                .as_deref()
-                .expect("workspace is only configured with an overlay target");
-            let mountpoint = match guest_path_in_root(&runner_root, target) {
-                Ok(path) => path,
-                Err(error) => {
-                    return failed_to_start(error.to_string());
-                }
-            };
-            match std::fs::symlink_metadata(&mountpoint) {
-                Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                    return failed_to_start(format!(
-                        "guest overlay target must be a directory: {}",
-                        target.display()
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    let upper_mountpoint =
-                        guest_path_in_root(&root_upper, target).expect("validated guest target");
-                    if let Err(error) = std::fs::create_dir_all(&upper_mountpoint) {
-                        return failed_to_start(format!("create guest overlay target: {error}"));
-                    }
-                }
-                Err(error) => {
-                    return failed_to_start(error.to_string());
-                }
-            }
-        }
-        let mut guest = guest_config(
-            &invocation.program,
-            &invocation.args,
-            env,
-            guest_cwd,
-            workspace_target.clone(),
-            &spec.runtime.resource_limits,
-            vm_network_enabled,
+        let temporary = tempfile::Builder::new().prefix("pvisor-krun-").tempdir()?;
+        let executable = std::env::current_exe()?;
+        anyhow::ensure!(
+            executable.is_absolute(),
+            "pVisor executable is not absolute: {}",
+            executable.display()
         );
-        // Publishing the reserved host-only control port explicitly selects the
-        // shared guest process/file engine. Ordinary Sessions retain omission.
-        guest.control = self
-            .vsock_ports
-            .contains_key(&pvisor_init::api::CONTROL_PORT);
-        guest.control_ready = self.control_ready.is_some();
-        if guest.control {
-            guest.process = Some(pvisor_init::api::ProcessConfig {
-                new_session: true,
-                ..Default::default()
-            });
-        }
-        if let Some(options) = stage_stdio {
-            configure_stage_stdio(options, &mut guest, &root);
-        } else if env_unset.iter().any(|name| name == "HOME") {
-            // An explicit process contract preserves an absent HOME even when
-            // callers request environment removal without stage attachment.
-            guest.process.get_or_insert_with(Default::default);
-        }
-        if let Some(network) = guest.network.as_mut()
-            && let Some(config) = &network_config
-        {
-            *network = config.clone();
-        }
-        let requested_memory_mib = spec
-            .runtime
-            .resource_limits
-            .memory_bytes
-            .map(|bytes| bytes.div_ceil(1024 * 1024).max(1))
-            .and_then(|mib| u32::try_from(mib).ok());
-        let memory_mib = requested_memory_mib
-            .map(|requested| requested.min(self.settings.memory_mib))
-            .unwrap_or(self.settings.memory_mib);
-        let scratch = pvisor_init::api::TemporaryFilesystem {
-            path: PathBuf::from(format!("/.pvisor-tmp-{}", spec.session_id)),
-            size_bytes: (u64::from(memory_mib) * 1024 * 1024 / 4).min(64 * 1024 * 1024),
-        };
-        #[cfg(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
-        ))]
-        let scratch = match &self.restore {
-            // The restored process and mount still use their captured path,
-            // including after a fork is captured again under a new Run ID.
-            Some(restore) => restore.guest.temporary_filesystem.clone(),
-            None => Some(scratch),
-        };
-        #[cfg(not(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
-        )))]
-        let scratch = Some(scratch);
-        if scratch_environment_allowed(&invocation.env, &env_unset)
-            && let Some(scratch) = scratch
-            && guest.workspace.as_ref().is_none_or(|workspace| {
-                !scratch.path.starts_with(workspace) && !workspace.starts_with(&scratch.path)
-            })
-        {
-            guest
-                .env
-                .insert("TMPDIR".into(), scratch.path.to_string_lossy().into_owned());
-            guest.temporary_filesystem = Some(scratch);
-        }
-        #[cfg(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
-        ))]
-        if let Some(restore) = &self.restore {
-            // The captured environment already contains TMPDIR. That suppresses
-            // fresh scratch injection above, but must not erase a captured mount.
-            guest.temporary_filesystem = restore.guest.temporary_filesystem.clone();
-        }
-        if let Err(error) = guest.validate() {
-            return failed_to_start(error.to_string());
-        }
-        let attestation = match tempfile::NamedTempFile::new_in(temporary.path()) {
-            Ok(file) => file,
-            Err(error) => {
-                return failed_to_start(error.to_string());
-            }
-        };
+        let network_config = self.prepare_mounts(
+            context,
+            temporary.path(),
+            root,
+            &mut root_overlay,
+            &mut workspace,
+            workspace_target,
+        )?;
+        let vm_network_enabled = network_config.is_some();
+        let (guest, memory_mib) =
+            self.prepare_guest(context, root, env, workspace_target, network_config)?;
+        let attestation = tempfile::NamedTempFile::new_in(temporary.path())?;
         crate::util::startup_mark_session("vm.ram_backing_begin", spec.session_id.as_str());
-        let ram_backing = match self.ram_backing() {
-            Ok(backing) => backing,
-            Err(error) => return failed_to_start(format!("create VM RAM backing: {error:#}")),
-        };
-        let mut hidden = Vec::new();
-        if let Some(backing) = &ram_backing {
-            hidden.push(backing.path.clone());
-            hidden.extend(backing.layer_directory().map(Path::to_owned));
-        }
-        if let Some(cache) = dirs::cache_dir()
+        let ram_backing = self.ram_backing().context("create VM RAM backing")?;
+        let cache = dirs::cache_dir()
             .map(|path| path.join("pvisor/ram"))
-            .filter(|path| path.exists())
+            .filter(|path| path.exists());
+        for path in ram_backing
+            .iter()
+            .flat_map(|ram| std::iter::once(ram.path.as_path()).chain(ram.layer_directory()))
+            .chain(cache.as_deref())
         {
-            hidden.push(cache);
-        }
-        for path in hidden {
-            if let Err(error) = hide_backing(&mut root_overlay, workspace.as_mut(), &path) {
-                return failed_to_start(format!("hide VM RAM backing: {error}"));
-            }
+            hide_backing(&mut root_overlay, workspace.as_mut(), path)
+                .context("hide VM RAM backing")?;
         }
         crate::util::startup_mark_session("vm.ram_backing_ready", spec.session_id.as_str());
         crate::util::startup_mark_session("vm.checkpoint_binding_begin", spec.session_id.as_str());
-        let checkpoint = if cfg!(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
-        )) && !vm_network_enabled
-            && self.vsock_ports.is_empty()
-            && !self.settings.cold_pager_requested()
-            && self.settings.prepared_rootfs.is_none()
-        {
-            let prepared = if let Some(drivers) = &context.drivers {
-                let store = match drivers.execution_snapshot_store() {
-                    Ok(store) => store,
-                    Err(error) => {
-                        return failed_to_start(format!("bind VM checkpoint store: {error:#}"));
-                    }
-                };
-                let session_id = spec.session_id.to_string();
-                let execution_id = context.execution_id().to_string();
-                let firmware = self.firmware_path.clone();
-                let filesystem_pool = self.settings.snapshot_filesystem_pool.clone();
-                tokio::task::spawn_blocking(move || {
-                    super::checkpoint::binding(
-                        store,
-                        session_id,
-                        execution_id,
-                        firmware.as_deref(),
-                        filesystem_pool.as_deref(),
-                    )
-                })
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|binding| binding.map(Some))
-            } else {
-                Ok(None)
-            };
-            match prepared {
-                Ok(binding) => binding,
-                Err(error) => {
-                    return failed_to_start(format!("bind VM checkpoint store: {error:#}"));
-                }
-            }
-        } else {
-            None
-        };
+        let checkpoint = self
+            .checkpoint_binding(context, vm_network_enabled)
+            .await
+            .context("bind VM checkpoint store")?;
         #[cfg(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         ))]
-        if let Some(binding) = &checkpoint
-            && let Err(error) = super::checkpoint::native::validate_pool_binding(
+        if let Some(binding) = &checkpoint {
+            super::checkpoint::native::validate_pool_binding(
                 binding,
                 &root_overlay,
                 workspace.as_ref(),
             )
-        {
-            return failed_to_start(format!("bind immutable snapshot pool: {error:#}"));
+            .context("bind immutable snapshot pool")?;
         }
-        if self.settings.snapshot_filesystem_pool.is_some() && checkpoint.is_none() {
-            return failed_to_start(
-                "immutable snapshot pool requires the durable no-network native capture profile"
-                    .into(),
-            );
-        }
+        anyhow::ensure!(
+            self.settings.snapshot_filesystem_pool.is_none() || checkpoint.is_some(),
+            "immutable snapshot pool requires the durable no-network native capture profile"
+        );
         crate::util::startup_mark_session("vm.checkpoint_binding_ready", spec.session_id.as_str());
-        if let Some(binding) = &checkpoint
-            && let Err(error) = hide_backing(&mut root_overlay, workspace.as_mut(), &binding.store)
-        {
-            return failed_to_start(format!("hide execution checkpoint store: {error}"));
+        if let Some(binding) = &checkpoint {
+            hide_backing(&mut root_overlay, workspace.as_mut(), &binding.store)
+                .context("hide execution checkpoint store")?;
         }
         #[cfg(target_os = "linux")]
         let cpu_group = if spec.runtime.cpu_qos == Some(pvisor_core::CpuQosClass::LatencySensitive)
         {
             Some(match self.cpu_group.clone() {
                 Some(group) => group,
-                None => {
-                    match tokio::task::spawn_blocking(super::cpu_qos::CpuQosGroup::shared).await {
-                        Ok(Ok(group)) => group,
-                        other => {
-                            return failed_to_start(format!("CPU QoS group creation: {other:?}"));
-                        }
-                    }
-                }
+                None => tokio::task::spawn_blocking(super::cpu_qos::CpuQosGroup::shared)
+                    .await
+                    .context("join CPU QoS group creation")?
+                    .context("CPU QoS group creation")?,
             })
         } else {
             None
         };
         if let Some(owner) = &context.attachments.workspace_base {
-            let Some(device) = &workspace else {
-                return failed_to_start("owned workspace has no native workspace device".into());
-            };
-            if let Err(error) = owner.check_handoff(
-                &root_overlay.lowers,
-                &device.lowers,
-                device.baseline_lower.as_deref(),
-                device.apply_target.as_deref(),
-                &device.lower_mutability,
-            ) {
-                return failed_to_start(format!("validate owned workspace handoff: {error:#}"));
-            }
+            let device = workspace
+                .as_ref()
+                .context("owned workspace has no native workspace device")?;
+            owner
+                .check_handoff(
+                    &root_overlay.lowers,
+                    &device.lowers,
+                    device.baseline_lower.as_deref(),
+                    device.apply_target.as_deref(),
+                    &device.lower_mutability,
+                )
+                .context("validate owned workspace handoff")?;
         }
         let mut runner = RunnerSpec {
             guest_idle: self.guest_idle,
@@ -1666,7 +1430,7 @@ impl Executor for VmExecutor {
             setup_attestation: attestation.path().to_path_buf(),
             root: root_overlay,
             workspace,
-            workspace_target: workspace_target.clone(),
+            workspace_target: workspace_target.map(Path::to_owned),
             guest,
             warm_root: root_gate.is_some(),
             immutable_root_stage: (self.settings.image.is_some() || self.rootfs_base.is_some())
@@ -1680,39 +1444,190 @@ impl Executor for VmExecutor {
             checkpoint,
             restore: None,
         };
+        self.finalize_devices(context, &mut runner, &mut authority_paths, root)?;
+        Ok(PreparedRunner {
+            runner,
+            executable,
+            root_gate,
+            ram_backing,
+            #[cfg(target_os = "linux")]
+            _cpu_group: cpu_group,
+            attestation,
+            temporary,
+        })
+    }
+
+    fn image_overlay(
+        &self,
+        root: &Path,
+        configured: Option<&OverlayDeviceSpec>,
+    ) -> OverlayDeviceSpec {
+        OverlayDeviceSpec {
+            lower_mutability: vec![if self.rootfs_base.is_some() {
+                pvisor_overlay_core::LayerMutability::Immutable
+            } else {
+                pvisor_overlay_core::LayerMutability::Mutable
+            }],
+            lowers: vec![root.to_owned()],
+            apply_target: None,
+            baseline_lower: None,
+            upper: PathBuf::new(),
+            work: None,
+            preimages: None,
+            excluded: Vec::new(),
+            access_policy: configured
+                .map(|view| view.access_policy.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    fn prepare_mounts(
+        &self,
+        context: &ExecutionContext,
+        temporary: &Path,
+        root: &Path,
+        root_overlay: &mut OverlayDeviceSpec,
+        workspace: &mut Option<OverlayDeviceSpec>,
+        workspace_target: Option<&Path>,
+    ) -> anyhow::Result<Option<pvisor_init::api::NetworkConfig>> {
+        let stage_directory = temporary.join("root-stage");
+        let root_upper = stage_directory.join("upper");
+        let root_work = stage_directory.join("work");
+        std::fs::create_dir_all(&root_upper)
+            .and_then(|()| std::fs::create_dir_all(&root_work))
+            .context("prepare libkrun root overlay")?;
+        if root_overlay.upper.as_os_str().is_empty() {
+            root_overlay.upper = root_upper.clone();
+            root_overlay.work = Some(root_work);
+        }
+        if let Some(selected) = &self.settings.prepared_rootfs {
+            validate_prepared_rootfs_device(&selected.store, root, root_overlay, true)
+                .context("validate prepared rootfs ownership")?;
+            if let Some(view) = workspace.as_ref() {
+                validate_prepared_rootfs_device(&selected.store, root, view, false)
+                    .context("validate prepared rootfs ownership")?;
+            }
+        }
+        protect_overlay_backing(root_overlay, workspace.as_ref())?;
+        let direct_owners = root_overlay
+            .lowers
+            .iter()
+            .chain(workspace.iter().flat_map(|view| view.lowers.iter()))
+            .filter_map(|lower| crate::image::cache::direct_image_owner(lower).map(Path::to_owned))
+            .collect::<Vec<_>>();
+        for owner in direct_owners {
+            hide_backing(root_overlay, workspace.as_mut(), &owner)
+                .context("hide private image backend")?;
+        }
+        let network_config = context
+            .vm_network_config()
+            .context("read VM network configuration")?;
+        let vm_network_enabled = network_config.is_some();
+        let router = network_config
+            .as_ref()
+            .map_or(pvisor_overlaynet::api::ROUTER_IPV4, |network| {
+                std::net::Ipv4Addr::from(network.gateway)
+            });
+        prepare_network_resolver(root_overlay, temporary, vm_network_enabled, router)
+            .context("prepare VM synthetic resolver")?;
+        if let (Some(view), Some(target)) = (workspace.as_ref(), workspace_target) {
+            prepare_workspace_mount(view, root, &root_upper, target)?;
+        }
+        Ok(network_config)
+    }
+
+    fn prepare_guest(
+        &self,
+        context: &ExecutionContext,
+        root: &Path,
+        env: BTreeMap<String, String>,
+        workspace_target: Option<&Path>,
+        network_config: Option<pvisor_init::api::NetworkConfig>,
+    ) -> anyhow::Result<(pvisor_init::api::GuestConfig, u32)> {
+        let spec = context.spec();
+        let invocation = &spec.invocation;
+        let vm_inputs = context.vm_inputs();
+        let mut guest = guest_config(
+            &invocation.program,
+            &invocation.args,
+            env,
+            vm_inputs
+                .guest_cwd
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("/")),
+            workspace_target.map(Path::to_owned),
+            &spec.runtime.resource_limits,
+            network_config,
+        );
+        // Publishing the reserved host-only control port explicitly selects the
+        // shared guest process/file engine. Ordinary Sessions retain omission.
+        guest.control = self
+            .vsock_ports
+            .contains_key(&pvisor_init::api::CONTROL_PORT);
+        guest.control_ready = self.control_ready.is_some();
+        if guest.control {
+            guest.process = Some(pvisor_init::api::ProcessConfig {
+                new_session: true,
+                ..Default::default()
+            });
+        }
+        if let Some(options) = &vm_inputs.stage_stdio {
+            configure_stage_stdio(options.clone(), &mut guest, root);
+        } else if vm_inputs.env_unset.iter().any(|name| name == "HOME") {
+            // An explicit process contract preserves an absent HOME even when
+            // callers request environment removal without stage attachment.
+            guest.process.get_or_insert_with(Default::default);
+        }
+        let requested_memory_mib = spec
+            .runtime
+            .resource_limits
+            .memory_bytes
+            .map(|bytes| bytes.div_ceil(1024 * 1024).max(1))
+            .and_then(|mib| u32::try_from(mib).ok());
+        let memory_mib = requested_memory_mib
+            .map(|requested| requested.min(self.settings.memory_mib))
+            .unwrap_or(self.settings.memory_mib);
+        configure_scratch(
+            &mut guest,
+            self.restored_guest(),
+            spec.session_id.as_str(),
+            memory_mib,
+            scratch_environment_allowed(&invocation.env, &vm_inputs.env_unset),
+        );
+        guest.validate()?;
+        Ok((guest, memory_mib))
+    }
+
+    fn finalize_devices(
+        &self,
+        context: &ExecutionContext,
+        runner: &mut RunnerSpec,
+        authority_paths: &mut Vec<PathBuf>,
+        root: &Path,
+    ) -> anyhow::Result<()> {
         #[cfg(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         ))]
         if let Some(restore) = &self.restore {
-            match host_authority_paths(&spec.metadata, &restore.guest.env) {
-                Ok(paths) => authority_paths.extend(paths),
-                Err(error) => {
-                    return failed_to_start(format!(
-                        "restore host authority exclusions: {error:#}"
-                    ));
-                }
-            }
-            if let Err(error) = apply_restore(&mut runner, restore, context) {
-                return failed_to_start(format!("restore launch contract: {error:#}"));
-            }
+            authority_paths.extend(
+                host_authority_paths(&context.spec().metadata, &restore.guest.env)
+                    .context("restore host authority exclusions")?,
+            );
+            apply_restore(runner, restore, context).context("restore launch contract")?;
         }
-        if let Err(error) = hide_host_authority(
+        hide_host_authority(
             &mut runner.root,
             runner.workspace.as_mut(),
             runner.workspace_target.as_deref(),
-            &authority_paths,
-        ) {
-            return failed_to_start(format!("hide host authority: {error:#}"));
-        }
-        if let Err(error) = runner.validate_warm_root() {
-            return failed_to_start(error.to_string());
-        }
-        if runner.warm_root && runner.root.lowers.last() != Some(&root) {
-            return failed_to_start(
-                "warm root must use the executor's private projection store".into(),
-            );
-        }
+            authority_paths,
+        )
+        .context("hide host authority")?;
+        runner.validate_warm_root()?;
+        anyhow::ensure!(
+            !runner.warm_root || runner.root.lowers.last().map(PathBuf::as_path) == Some(root),
+            "warm root must use the executor's private projection store"
+        );
         #[cfg(any(
             all(target_os = "linux", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
@@ -1720,143 +1635,140 @@ impl Executor for VmExecutor {
         if let Some(binding) = &mut runner.checkpoint
             && binding.filesystem_pool.is_some()
         {
-            binding.readonly_lowers = match super::checkpoint::native::capture_lower_bindings(
+            binding.readonly_lowers = super::checkpoint::native::capture_lower_bindings(
                 &runner.root,
                 runner.workspace.as_ref(),
-            ) {
-                Ok(bindings) => bindings,
-                Err(error) => {
-                    return failed_to_start(format!("bind native lower slots: {error:#}"));
-                }
-            };
-            binding.private_roots = match super::checkpoint::native::capture_private_bindings(
+            )
+            .context("bind native lower slots")?;
+            binding.private_roots = super::checkpoint::native::capture_private_bindings(
                 &runner.root,
                 runner.workspace.as_ref(),
-            ) {
-                Ok(bindings) => bindings,
-                Err(error) => {
-                    return failed_to_start(format!("bind native private slots: {error:#}"));
-                }
-            };
+            )
+            .context("bind native private slots")?;
         }
+        Ok(())
+    }
+
+    async fn checkpoint_binding(
+        &self,
+        context: &ExecutionContext,
+        network: bool,
+    ) -> anyhow::Result<Option<super::checkpoint::LaunchBinding>> {
+        let Some(drivers) = &context.drivers else {
+            return Ok(None);
+        };
+        if !cfg!(any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )) || network
+            || !self.vsock_ports.is_empty()
+            || self.settings.cold_pager_requested()
+            || self.settings.prepared_rootfs.is_some()
+        {
+            return Ok(None);
+        }
+        let store = drivers.execution_snapshot_store()?;
+        let session_id = context.spec().session_id.to_string();
+        let execution_id = context.execution_id().to_string();
+        let firmware = self.firmware_path.clone();
+        let filesystem_pool = self.settings.snapshot_filesystem_pool.clone();
+        tokio::task::spawn_blocking(move || {
+            super::checkpoint::binding(
+                store,
+                session_id,
+                execution_id,
+                firmware.as_deref(),
+                filesystem_pool.as_deref(),
+            )
+        })
+        .await?
+        .map(Some)
+    }
+
+    async fn run_prepared(
+        &self,
+        context: &ExecutionContext,
+        launch: PreparedRunner,
+    ) -> anyhow::Result<ExecutorOutput> {
+        use std::io::Write;
+        let PreparedRunner {
+            runner,
+            executable,
+            root_gate,
+            ram_backing,
+            attestation,
+            temporary,
+            #[cfg(target_os = "linux")]
+            _cpu_group,
+        } = launch;
+        let spec = context.spec();
+        let invocation = &spec.invocation;
+        let vm_network_enabled = runner.guest.network.is_some();
         crate::util::startup_mark_session("vm.spec_write_begin", spec.session_id.as_str());
         // This private launch message is consumed only by the child spawned below.
         // It is not recovery metadata: complete the write, without disk sync.
-        let runner_file = (|| -> anyhow::Result<_> {
-            use std::io::Write;
-            let contents = serde_json::to_vec(&runner)?;
-            let mut file = tempfile::NamedTempFile::new_in(temporary.path())?;
-            file.write_all(&contents)?;
-            Ok(file)
-        })();
-        let runner_file = match runner_file {
-            Ok(file) => file,
-            Err(error) => return failed_to_start(error.to_string()),
-        };
+        let mut runner_file = tempfile::NamedTempFile::new_in(temporary.path())?;
+        runner_file.write_all(&serde_json::to_vec(&runner)?)?;
         let runner_path = runner_file.path();
         crate::util::startup_mark_session("vm.spec_write_ready", spec.session_id.as_str());
         let mut ipc_span = crate::startup_profile::Span::start("vm.runner_ipc");
         let mut ipc_phase = crate::startup_profile::Span::start("vm.ipc.network_take");
-        let mut vm_network = match context.take_vm_network() {
-            Ok(network) => network,
-            Err(error) => {
-                return failed_to_start(error.to_string());
-            }
-        };
-        if vm_network_enabled && vm_network.is_none() {
-            return failed_to_start("pVisor VM network attachment is missing".into());
-        }
+        let vm_network = context.take_vm_network()?;
+        anyhow::ensure!(
+            !vm_network_enabled || vm_network.is_some(),
+            "pVisor VM network attachment is missing"
+        );
         ipc_phase.success(None);
         drop(ipc_phase);
         let mut ipc_phase = crate::startup_profile::Span::start("vm.ipc.ram_fd");
-        let ram_runner = match ram_backing
+        let ram_runner = ram_backing
             .as_ref()
             .map(|ram| runner_fd(ram.file.as_raw_fd()))
             .transpose()
-        {
-            Ok(fd) => fd,
-            Err(error) => {
-                return failed_to_start(format!("duplicate RAM backing descriptor: {error}"));
-            }
-        };
+            .context("duplicate RAM backing descriptor")?;
         ipc_phase.success(None);
         drop(ipc_phase);
         let mut ipc_phase = crate::startup_profile::Span::start("vm.ipc.control_socket");
-        let control_pair = (|| {
-            let (host, runner) = std::os::unix::net::UnixStream::pair()?;
-            host.set_nonblocking(true)?;
-            let runner = runner_fd(runner.as_raw_fd())?;
-            Ok::<_, std::io::Error>((tokio::net::UnixStream::from_std(host)?, runner))
-        })();
-        let (control_host, control_runner) = match control_pair {
-            Ok(pair) => pair,
-            Err(error) => return failed_to_start(format!("create VM control socket: {error}")),
-        };
+        let (control_host, control_runner) =
+            runner_channel().context("create VM control socket")?;
         // A restore uses the captured port layout but never a previous host endpoint.
-        let signal_pair = if runner.guest.workload_signals {
-            match tokio::net::UnixStream::pair()
-                .and_then(|(host, guest)| Ok((host, runner_fd(guest.as_raw_fd())?)))
-            {
-                Ok(pair) => Some(pair),
-                Err(error) => {
-                    return failed_to_start(format!("create workload signal channel: {error}"));
-                }
-            }
-        } else {
-            None
-        };
-        let signal_source_fd = signal_pair.as_ref().map(|(_, fd)| fd.as_raw_fd());
+        let signal_pair = runner
+            .guest
+            .workload_signals
+            .then(|| {
+                let (host, guest) = tokio::net::UnixStream::pair()?;
+                Ok::<_, std::io::Error>((host, runner_fd(guest.as_raw_fd())?))
+            })
+            .transpose()
+            .context("create workload signal channel")?;
         ipc_phase.success(None);
         drop(ipc_phase);
         let mut ipc_phase = crate::startup_profile::Span::start("vm.ipc.idle_network_fds");
-        let idle_pair = if self.guest_idle {
-            match std::os::unix::net::UnixStream::pair().and_then(|(host, runner)| {
-                host.set_nonblocking(true)?;
-                Ok((
-                    tokio::net::UnixStream::from_std(host)?,
-                    runner_fd(runner.as_raw_fd())?,
-                ))
-            }) {
-                Ok(pair) => Some(pair),
-                Err(error) => return failed_to_start(format!("create idle channel: {error}")),
-            }
-        } else {
-            None
-        };
-        let idle_source_fd = idle_pair.as_ref().map(|(_, fd)| fd.as_raw_fd());
+        let idle_pair = self
+            .guest_idle
+            .then(runner_channel)
+            .transpose()
+            .context("create idle channel")?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let raw_ready_pair = self
             .restore
             .as_ref()
             .filter(|restore| restore._ram_owner.has_preparation_cache())
-            .and_then(|_| {
-                let pair = std::os::unix::net::UnixStream::pair().and_then(|(host, runner)| {
-                    host.set_nonblocking(true)?;
-                    Ok((
-                        tokio::net::UnixStream::from_std(host)?,
-                        runner_fd(runner.as_raw_fd())?,
-                    ))
-                });
-                match pair {
-                    Ok(pair) => Some(pair),
-                    Err(error) => {
-                        tracing::warn!(%error, "skip raw RAM ready notification");
-                        None
-                    }
+            .and_then(|_| match runner_channel() {
+                Ok(pair) => Some(pair),
+                Err(error) => {
+                    tracing::warn!(%error, "skip raw RAM ready notification");
+                    None
                 }
             });
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let raw_ready_pair: Option<(tokio::net::UnixStream, OwnedFd)> = None;
-        let raw_ready_source_fd = raw_ready_pair.as_ref().map(|(_, fd)| fd.as_raw_fd());
 
-        let network_runner = match vm_network
+        let network_runner = vm_network
             .as_ref()
             .map(|network| runner_fd(network.guest_stream().as_raw_fd()))
             .transpose()
-        {
-            Ok(fd) => fd,
-            Err(error) => return failed_to_start(format!("duplicate VM network socket: {error}")),
-        };
+            .context("duplicate VM network socket")?;
         ipc_phase.success(None);
         drop(ipc_phase);
         ipc_span.success(None);
@@ -1865,7 +1777,6 @@ impl Executor for VmExecutor {
         let mut command = Command::new(executable);
         command
             .env(RUNNER_SPEC_ENV, runner_path)
-            .env(CONTROL_FD_ENV, CONTROL_CHILD_FD.to_string())
             .stdin(stdio(invocation.stdin))
             .stdout(stdio(invocation.stdout))
             .stderr(stdio(invocation.stderr))
@@ -1878,89 +1789,29 @@ impl Executor for VmExecutor {
             env::os(READONLY_FLUSH_ENV).as_deref(),
         );
         // Policy is carried in RunnerSpec, never inherited as an alias.
-        command.env_remove(POOL_ENV).env_remove(NETWORK_FD_ENV);
+        command.env_remove(POOL_ENV);
         let diagnostic_runner =
             crate::diagnostics::runner_output().and_then(|file| runner_fd(file.as_raw_fd()).ok());
-        let diagnostic_source_fd = diagnostic_runner.as_ref().map(AsRawFd::as_raw_fd);
-        if diagnostic_source_fd.is_some() {
-            command.env(crate::diagnostics::INHERITED_LOG_ENV, "201");
-        } else {
-            command.env_remove(crate::diagnostics::INHERITED_LOG_ENV);
-        }
-        if idle_source_fd.is_some() {
-            command.env(IDLE_FD_ENV, IDLE_CHILD_FD.to_string());
-        } else {
-            command.env_remove(IDLE_FD_ENV);
-        }
-        command.env_remove(RAW_READY_FD_ENV);
-        if raw_ready_source_fd.is_some() {
-            command.env(RAW_READY_FD_ENV, RAW_READY_CHILD_FD.to_string());
-        }
-        let control_source_fd = control_runner.as_raw_fd();
-        let ram_source_fd = ram_runner.as_ref().map(AsRawFd::as_raw_fd);
-        if ram_source_fd.is_some() {
-            command.env(RAM_FD_ENV, RAM_CHILD_FD.to_string());
-        } else {
-            command.env_remove(RAM_FD_ENV);
-        }
-        let root_gate_source_fd = root_gate.as_ref().map(AsRawFd::as_raw_fd);
-        unsafe {
-            command.pre_exec(move || {
-                if let Some(fd) = diagnostic_source_fd
-                    && libc::dup2(fd, crate::diagnostics::INHERITED_LOG_FD) < 0
-                {
-                    // Logging cannot prevent execution. Ensure the child cannot
-                    // mistake an unrelated descriptor for diagnostic output.
-                    libc::close(crate::diagnostics::INHERITED_LOG_FD);
-                }
-                if let Some(fd) = idle_source_fd
-                    && libc::dup2(fd, IDLE_CHILD_FD) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if let Some(fd) = raw_ready_source_fd
-                    && libc::dup2(fd, RAW_READY_CHILD_FD) < 0
-                {
-                    // Never leave the advertised descriptor unbound: the
-                    // runner could otherwise reuse that number for another FD.
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::dup2(control_source_fd, CONTROL_CHILD_FD) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if let Some(fd) = signal_source_fd
-                    && libc::dup2(fd, SIGNAL_CHILD_FD) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if let Some(fd) = ram_source_fd
-                    && libc::dup2(fd, RAM_CHILD_FD) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if let Some(fd) = root_gate_source_fd
-                    && libc::dup2(fd, ROOT_GATE_CHILD_FD) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        if let Some(network) = &network_runner {
-            let source_fd = network.as_raw_fd();
-            command.env(NETWORK_FD_ENV, NETWORK_CHILD_FD.to_string());
-            // The socketpair has CLOEXEC. Duplicate it to one fixed inherited
-            // descriptor after fork and before exec; the JSON runner spec never
-            // contains a process-local FD number.
-            unsafe {
-                command.pre_exec(move || {
-                    if libc::dup2(source_fd, NETWORK_CHILD_FD) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-        }
+        let (signal_host, signal_runner) = signal_pair.unzip();
+        let (idle_host, idle_runner) = idle_pair.unzip();
+        let (_raw_ready_host, raw_ready_runner) = raw_ready_pair.unzip();
+        configure_runner_fds(
+            &mut command,
+            [
+                (
+                    diagnostic_runner,
+                    crate::diagnostics::INHERITED_LOG_FD,
+                    Some(crate::diagnostics::INHERITED_LOG_ENV),
+                ),
+                (idle_runner, IDLE_CHILD_FD, Some(IDLE_FD_ENV)),
+                (raw_ready_runner, RAW_READY_CHILD_FD, Some(RAW_READY_FD_ENV)),
+                (Some(control_runner), CONTROL_CHILD_FD, Some(CONTROL_FD_ENV)),
+                (signal_runner, SIGNAL_CHILD_FD, None),
+                (ram_runner, RAM_CHILD_FD, Some(RAM_FD_ENV)),
+                (root_gate, ROOT_GATE_CHILD_FD, None),
+                (network_runner, NETWORK_CHILD_FD, Some(NETWORK_FD_ENV)),
+            ],
+        );
         // The vendored workaround sleeps before every KVM_RUN. Retain protection
         // where the upstream fix is not known from the release, or release
         // detection fails. Vendor backports/reverts can differ: the explicit
@@ -1976,59 +1827,30 @@ impl Executor for VmExecutor {
         command_span.success(None);
         drop(command_span);
         crate::util::startup_mark_session("vm.spawn_begin", spec.session_id.as_str());
-        let [out_log, err_log] = match crate::executor::logs::prepare(context) {
-            Ok(logs) => logs,
-            Err(error) => return failed_to_start(format!("prepare container logs: {error}")),
-        };
-        let _stdio = match InheritedStdio::capture([
+        let logs = crate::executor::logs::prepare(context).context("prepare container logs")?;
+        let streams = [
             (invocation.stdin, libc::STDIN_FILENO),
             (invocation.stdout, libc::STDOUT_FILENO),
             (invocation.stderr, libc::STDERR_FILENO),
-        ]) {
-            Ok(guard) => guard,
-            Err(error) => return failed_to_start(format!("save VM stdio flags: {error}")),
-        };
+        ];
+        let _stdio = InheritedStdio::capture(streams).context("save VM stdio flags")?;
         // A staged VM can configure an inherited output terminal even when
         // guest stdin is closed. Use an fd the runner actually inherits.
-        let terminal = [
-            (invocation.stdin, libc::STDIN_FILENO),
-            (invocation.stdout, libc::STDOUT_FILENO),
-            (invocation.stderr, libc::STDERR_FILENO),
-        ]
-        .into_iter()
-        .find_map(|(mode, fd)| {
+        let terminal = streams.into_iter().find_map(|(mode, fd)| {
             (mode == pvisor_core::StdioMode::Inherit
                 && (fd == libc::STDIN_FILENO || context.vm_inputs().stage_stdio.is_some())
                 && unsafe { libc::isatty(fd) } == 1)
                 .then_some(fd)
         });
         let _foreground =
-            match crate::executor::process::ForegroundProcessGroup::prepare(&mut command, terminal)
-            {
-                Ok(foreground) => foreground,
-                Err(error) => {
-                    return failed_to_start(format!(
-                        "failed to give terminal to VM runner: {error}"
-                    ));
-                }
-            };
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                return failed_to_start(error.to_string());
-            }
-        };
+            crate::executor::process::ForegroundProcessGroup::prepare(&mut command, terminal)
+                .context("failed to give terminal to VM runner")?;
+        let mut child = command.spawn()?;
         crate::util::startup_mark_session("vm.spawn_returned", spec.session_id.as_str());
-        drop(diagnostic_runner);
-        drop(control_runner);
-        let signal_host = signal_pair.map(|(host, _)| host);
-        drop(ram_runner);
-        drop(network_runner);
-        drop(root_gate);
+        drop(command); // Release the parent's copies of all child descriptors.
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Some((mut host, runner_fd)) = raw_ready_pair {
-            drop(runner_fd);
-            let owner = std::sync::Arc::downgrade(&self.restore.as_ref().unwrap()._ram_owner);
+        if let (Some(mut host), Some(restore)) = (_raw_ready_host, self.restore.as_ref()) {
+            let owner = std::sync::Arc::downgrade(&restore._ram_owner);
             tokio::spawn(async move {
                 use tokio::io::AsyncReadExt;
                 let mut byte = [0u8; 1];
@@ -2048,14 +1870,7 @@ impl Executor for VmExecutor {
         }
 
         let process_group = child.id();
-        let stdout_task = child.stdout.take().map(|stdout| {
-            let limit = spec.runtime.max_output_bytes;
-            tokio::spawn(drain_output(stdout, limit, None, out_log))
-        });
-        let stderr_task = child.stderr.take().map(|stderr| {
-            let limit = spec.runtime.max_output_bytes;
-            tokio::spawn(drain_output(stderr, limit, None, err_log))
-        });
+        let capture = start_capture(&mut child, spec.runtime.max_output_bytes, None, logs);
         #[cfg(target_os = "linux")]
         if let Some(pid) = child.id() {
             context
@@ -2075,7 +1890,7 @@ impl Executor for VmExecutor {
                 signal_host,
             )
             .await;
-        if let Some((host, _)) = idle_pair {
+        if let Some(host) = idle_host {
             context
                 .vm_control
                 .idle
@@ -2085,81 +1900,8 @@ impl Executor for VmExecutor {
         context.execution().ready().await;
 
         crate::util::startup_mark_session("vm.wait_begin", spec.session_id.as_str());
-        #[cfg(target_os = "linux")]
-        let mut final_cpu = None;
-        #[cfg(not(target_os = "linux"))]
-        let final_cpu = None;
-        #[cfg(target_os = "linux")]
-        let cpu_exit = if self.observe_cpu {
-            match context.vm_control.cpu_exit_observer() {
-                Ok(observer) => Some(observer),
-                Err(error) => {
-                    final_cpu = Some(pvisor_core::cpu::TerminalCpuUsage::unavailable(format!(
-                        "{error:#}"
-                    )));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        #[cfg(target_os = "linux")]
-        let mut unreaped = false;
-        #[cfg(target_os = "linux")]
-        let mut end = if let Some(observer) = &cpu_exit {
-            context
-                .wait_exit(
-                    async {
-                        match observer.ready().await {
-                            Ok(status) => {
-                                unreaped = true;
-                                Ok(status)
-                            }
-                            Err(error) => {
-                                final_cpu = Some(pvisor_core::cpu::TerminalCpuUsage::unavailable(
-                                    format!("{error:#}"),
-                                ));
-                                child.wait().await
-                            }
-                        }
-                    },
-                    spec.runtime.timeout_ms,
-                )
-                .await
-        } else {
-            context
-                .wait_child(&mut child, spec.runtime.timeout_ms)
-                .await
-        };
-        #[cfg(target_os = "linux")]
-        if unreaped {
-            // Exit wins before the blocking probe. A deadline during final
-            // observation cannot reclassify an already exited VM.
-            final_cpu = Some(cpu_exit.as_ref().unwrap().sample().await);
-            let waited = child.wait().await;
-            end = match (&end, waited) {
-                (End::Exited(Ok(observed)), Ok(reaped)) if observed != &reaped => {
-                    End::Exited(Err(std::io::Error::other(
-                        "native exit observation differs from authoritative reap",
-                    )))
-                }
-                (_, waited) => End::Exited(waited),
-            };
-        }
-        #[cfg(not(target_os = "linux"))]
-        let end = context
-            .wait_child(&mut child, spec.runtime.timeout_ms)
-            .await;
-        crate::util::startup_mark_session("vm.wait_done", spec.session_id.as_str());
+        let (end, final_cpu) = self.wait_for_runner(context, &mut child).await;
         if matches!(end, End::Cancelled | End::Deadline) {
-            #[cfg(target_os = "linux")]
-            if let Some(observer) = &cpu_exit {
-                final_cpu = Some(
-                    observer
-                        .terminate(process_group, spec.runtime.termination_grace_ms)
-                        .await,
-                );
-            }
             crate::execution_context::lifecycle::terminate_process_tree(
                 &mut child,
                 process_group,
@@ -2168,72 +1910,50 @@ impl Executor for VmExecutor {
             .await;
         }
         let suspension = context.vm_control.detach().await;
-        let transport_stdout = join_capture(stdout_task).await;
-        let transport_stderr = join_capture(stderr_task).await;
+        let output = join_capture(capture).await;
         crate::util::startup_mark_session("vm.transport_drained", spec.session_id.as_str());
-        let mut output = ProcessOutput::default();
-        if let Some(captured) = transport_stdout {
-            output.stdout = Some(captured.text);
-            output.stdout_truncated = captured.truncated;
-        }
-        if let Some(captured) = transport_stderr {
-            output.stderr = Some(captured.text);
-            output.stderr_truncated = captured.truncated;
-        }
+        let receipt = std::fs::read(attestation.path()).unwrap_or_default();
+        let result = runner.finish(end, final_cpu, suspension, output, vm_network, &receipt);
+        crate::util::startup_mark_session("vm.output_ready", spec.session_id.as_str());
+        Ok(result)
+    }
+}
+
+impl RunnerSpec {
+    fn finish(
+        &self,
+        end: End,
+        final_cpu: Option<pvisor_core::cpu::TerminalCpuUsage>,
+        suspension: Option<pvisor_core::operation::ExecutionSuspension>,
+        output: ProcessOutput,
+        vm_network: Option<crate::VmNetworkAttachment>,
+        receipt: &[u8],
+    ) -> ExecutorOutput {
         // Signals/cancellation can interrupt between configuring the VMM and
         // entering it. Without a normal runner exit we leave enforcement unknown.
         let runner_exited = matches!(&end, End::Exited(Ok(status)) if status.code().is_some_and(|code| code != 125));
-        let (mut state, mut exit_code, mut failure) = match end {
-            End::Cancelled => (ExecutionState::Cancelled, None, None),
-            End::Deadline => (
-                ExecutionState::Failed,
-                None,
-                Some(ExecutionFailure {
-                    kind: ExecutionFailureKind::DeadlineExceeded,
-                    message: "libkrun guest exceeded the transport watchdog".into(),
-                    retryable: false,
-                }),
-            ),
-            End::Exited(Ok(status))
-                if status.code() == Some(SUSPEND_EXIT_CODE) && suspension.is_some() =>
-            {
-                (ExecutionState::Hibernated, None, None)
-            }
-            End::Exited(Ok(status)) => guest_exit_outcome(status),
-            End::Exited(Err(error)) => (
-                ExecutionState::Failed,
-                None,
-                Some(ExecutionFailure {
-                    kind: ExecutionFailureKind::Infrastructure,
-                    message: error.to_string(),
-                    retryable: true,
-                }),
-            ),
-        };
+        let (mut state, mut exit_code, mut failure) =
+            end.outcome("libkrun guest exceeded the transport watchdog", |status| {
+                if status.code() == Some(SUSPEND_EXIT_CODE) && suspension.is_some() {
+                    (ExecutionState::Hibernated, None, None)
+                } else {
+                    guest_exit_outcome(status)
+                }
+            });
         // The trusted runner writes only after all VMM devices and confinement
         // controls install successfully. Failed entry clears the receipt.
         let mut executor_observations = ExecutorObservations {
             cpu_usage: final_cpu,
             ..Default::default()
         };
-        let receipt = std::fs::read(attestation.path()).unwrap_or_default();
-        #[cfg(target_os = "linux")]
-        let qos = runner.cpu_qos.and_then(|class| {
-            serde_json::from_slice::<pvisor_core::CpuQosObservation>(&receipt)
-                .ok()
-                .filter(|observation| {
-                    super::cpu_qos::valid(observation, class, runner.cpu_group.as_ref())
-                })
-        });
-        #[cfg(not(target_os = "linux"))]
-        let qos: Option<pvisor_core::CpuQosObservation> = None;
-        let receipt_valid = if runner.cpu_qos.is_some() {
+        let qos = self.observed_qos(receipt);
+        let receipt_valid = if self.cpu_qos.is_some() {
             qos.is_some()
         } else {
             receipt == b"pvisor-vmm-installed-v1\n"
         };
         if runner_exited
-            && runner.cpu_qos.is_some()
+            && self.cpu_qos.is_some()
             && !receipt_valid
             && matches!(
                 state,
@@ -2268,7 +1988,7 @@ impl Executor for VmExecutor {
                     CapabilityDimension::Network,
                     "vm-smoltcp-installed-net-device",
                 );
-            } else if !vm_network_enabled && vm_network.is_none() {
+            } else if self.guest.network.is_none() && vm_network.is_none() {
                 // Device configuration is evidence, not an enforcement claim.
                 executor_observations.enforcement.record(
                     CapabilityDimension::Network,
@@ -2278,18 +1998,15 @@ impl Executor for VmExecutor {
             }
         }
         let mut warnings = Vec::new();
-        if let Some(network) = vm_network.take()
+        if let Some(network) = vm_network
             && let Err(error) = network.shutdown()
         {
             tracing::warn!(%error, "failed to stop VM smoltcp backend");
             warnings.push(format!("failed to stop VM smoltcp backend: {error:#}"));
         }
-        crate::util::startup_mark_session("vm.output_ready", spec.session_id.as_str());
         ExecutorOutput {
             executor_observations,
-
             state,
-
             exit_code,
             failure,
             output,
@@ -2302,11 +2019,43 @@ impl Executor for VmExecutor {
             },
             metrics: BTreeMap::from([(
                 "resource.vm_memory_bytes".into(),
-                f64::from(runner.memory_mib) * 1024.0 * 1024.0,
+                f64::from(self.memory_mib) * 1024.0 * 1024.0,
             )]),
             artifacts: Vec::new(),
             warnings,
         }
+    }
+}
+
+// Source descriptors are CLOEXEC duplicates above the reserved child range.
+// The command owns them through spawn, even if preparation fails.
+fn configure_runner_fds<const N: usize>(
+    command: &mut Command,
+    mappings: [(Option<OwnedFd>, RawFd, Option<&'static str>); N],
+) {
+    for (source, target, key) in &mappings {
+        if let Some(key) = key {
+            match source {
+                Some(_) => command.env(key, target.to_string()),
+                None => command.env_remove(key),
+            };
+        }
+    }
+    // SAFETY: all allocation and environment setup precede fork. The child
+    // only duplicates descriptors and closes a failed optional logging target.
+    unsafe {
+        command.pre_exec(move || {
+            for (source, target, _) in &mappings {
+                let Some(source) = source else { continue };
+                if libc::dup2(source.as_raw_fd(), *target) < 0 {
+                    if *target != crate::diagnostics::INHERITED_LOG_FD {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::close(*target);
+                }
+            }
+            Ok(())
+        });
     }
 }
 
@@ -2341,19 +2090,8 @@ fn apply_restore(
                 == Some(restore.checkpoint.source_session_id.as_str()),
         "restore parent Run must match the captured source"
     );
-    let mut expected_guest = runner.guest.clone();
-    let mut saved_guest = restore.guest.clone();
-    for key in [
-        "PVISOR_RUN_ID",
-        "PVISOR_STORAGE",
-        "PVISOR_OVERLAY_STAGE",
-        "PVISOR_OVERLAY_UPPER",
-        "PVISOR_OVERLAY_TARGET",
-        "PVISOR_OVERLAY_ID",
-    ] {
-        expected_guest.env.remove(key);
-        saved_guest.env.remove(key);
-    }
+    let expected_guest = &runner.guest;
+    let saved_guest = &restore.guest;
     anyhow::ensure!(
         expected_guest.argv == saved_guest.argv,
         "restore command differs from captured command"
@@ -2379,8 +2117,19 @@ fn apply_restore(
         .env
         .keys()
         .chain(saved_guest.env.keys())
+        // These bindings are regenerated for the new owner.
+        .filter(|key| {
+            !matches!(
+                key.as_str(),
+                "PVISOR_RUN_ID"
+                    | "PVISOR_STORAGE"
+                    | "PVISOR_OVERLAY_STAGE"
+                    | "PVISOR_OVERLAY_UPPER"
+                    | "PVISOR_OVERLAY_TARGET"
+                    | "PVISOR_OVERLAY_ID"
+            )
+        })
         .filter(|key| expected_guest.env.get(*key) != saved_guest.env.get(*key))
-        .cloned()
         .collect::<std::collections::BTreeSet<_>>();
     anyhow::ensure!(
         changed_keys.is_empty(),
@@ -3057,10 +2806,10 @@ fn run_linked_krun(
                     }
                     let mut rejection_state = None;
                     let result = match serde_json::from_slice::<OperationKind>(&request) {
-                        Ok(OperationKind::Pause) => {
+                        Ok(OperationKind::Pause {}) => {
                             handle.pause().map(|()| (VmState::Paused, None))
                         }
-                        Ok(OperationKind::Resume) => {
+                        Ok(OperationKind::Resume {}) => {
                             handle.resume().map(|()| (VmState::Running, None))
                         }
                         Ok(OperationKind::Offload { .. }) => {
@@ -3417,6 +3166,39 @@ fn configure_stage_stdio(
     });
 }
 
+fn launch_environment(
+    spec: &pvisor_core::SessionSpec,
+    root: &Path,
+    overlay: Option<&OverlayDeviceSpec>,
+    warm_root: bool,
+) -> BTreeMap<String, String> {
+    let mut env = if spec.invocation.inherit_env {
+        std::env::vars().collect()
+    } else {
+        BTreeMap::new()
+    };
+    let image_lower = warm_root
+        || overlay
+            .into_iter()
+            .flat_map(|view| &view.lowers)
+            .map(PathBuf::as_path)
+            .chain(std::iter::once(root))
+            .any(|lower| {
+                crate::image::cache::direct_image_owner(lower).is_some()
+                    || lower
+                        .canonicalize()
+                        .is_ok_and(|root| crate::image::cache::direct_image_owner(&root).is_some())
+            });
+    prepare_guest_environment(
+        &mut env,
+        root,
+        &spec.invocation.env,
+        &spec.vm_inputs.env_unset,
+        image_lower,
+    );
+    env
+}
+
 fn prepare_guest_environment(
     env: &mut BTreeMap<String, String>,
     root: &Path,
@@ -3469,6 +3251,36 @@ fn remove_retired_secrets(env: &mut BTreeMap<String, String>) {
     env.retain(|key, _| !key.starts_with("PVISOR_AGENTCTL_"));
 }
 
+fn configure_scratch(
+    guest: &mut pvisor_init::api::GuestConfig,
+    restored: Option<&pvisor_init::api::GuestConfig>,
+    session: &str,
+    memory_mib: u32,
+    inject_tmpdir: bool,
+) {
+    let scratch = match restored {
+        Some(saved) => saved.temporary_filesystem.clone(),
+        None => Some(pvisor_init::api::TemporaryFilesystem {
+            path: PathBuf::from(format!("/.pvisor-tmp-{session}")),
+            size_bytes: (u64::from(memory_mib) * 1024 * 1024 / 4).min(64 * 1024 * 1024),
+        }),
+    };
+    if let Some(scratch) = &scratch
+        && inject_tmpdir
+        && guest.workspace.as_ref().is_none_or(|workspace| {
+            !scratch.path.starts_with(workspace) && !workspace.starts_with(&scratch.path)
+        })
+    {
+        guest
+            .env
+            .insert("TMPDIR".into(), scratch.path.to_string_lossy().into_owned());
+    } else if restored.is_none() {
+        return;
+    }
+    // A captured mount survives even if the sealed environment already has TMPDIR.
+    guest.temporary_filesystem = scratch;
+}
+
 fn scratch_environment_allowed(explicit: &BTreeMap<String, String>, unset: &[String]) -> bool {
     !explicit.contains_key("TMPDIR") && !unset.iter().any(|name| name == "TMPDIR")
 }
@@ -3480,7 +3292,7 @@ fn guest_config(
     cwd: PathBuf,
     workspace: Option<PathBuf>,
     limits: &ResourceLimits,
-    network: bool,
+    network: Option<pvisor_init::api::NetworkConfig>,
 ) -> pvisor_init::api::GuestConfig {
     let mut rlimits = BTreeMap::new();
     // The memory budget sizes guest RAM in the runner specification. It is an
@@ -3508,44 +3320,8 @@ fn guest_config(
         cwd,
         workspace,
         limits: rlimits,
-        network: network.then(|| pvisor_init::api::NetworkConfig {
-            address: pvisor_overlaynet::api::GUEST_IPV4.octets(),
-            gateway: pvisor_overlaynet::api::ROUTER_IPV4.octets(),
-        }),
-        agent: None,
-        sidecars: Vec::new(),
-        bridges: Vec::new(),
-        payloads_dir: None,
-        shares: Vec::new(),
-        stdio_ports: None,
-        temporary_filesystem: None,
-        process: None,
-        mounts: Vec::new(),
-        control: false,
-        control_ready: false,
-        serial_control: false,
-        workload_signals: false,
-        root_disk: None,
-    }
-}
-
-fn failed_to_start(message: String) -> ExecutorOutput {
-    ExecutorOutput {
-        executor_observations: Default::default(),
-
-        state: ExecutionState::Failed,
-
-        exit_code: None,
-        failure: Some(ExecutionFailure {
-            kind: ExecutionFailureKind::Spawn,
-            message,
-            retryable: false,
-        }),
-        output: ProcessOutput::default(),
-        value: None,
-        metrics: Default::default(),
-        artifacts: Vec::new(),
-        warnings: Vec::new(),
+        network,
+        ..Default::default()
     }
 }
 
@@ -3701,6 +3477,48 @@ mod tests {
             &[]
         ));
         assert!(scratch_environment_allowed(&BTreeMap::new(), &[]));
+    }
+
+    #[rstest::rstest]
+    #[case::fresh(true, None, true, Some("/.pvisor-tmp-new"))]
+    #[case::explicit_tmpdir(true, None, false, None)]
+    #[case::restored_mount(false, Some("/old"), true, Some("/old"))]
+    #[case::sealed_tmpdir(false, Some("/old"), false, Some("/old"))]
+    #[case::restored_without_mount(false, None, true, None)]
+    fn scratch_mount_follows_the_captured_guest(
+        #[case] fresh: bool,
+        #[case] captured: Option<&str>,
+        #[case] inject: bool,
+        #[case] expected: Option<&str>,
+    ) {
+        use pvisor_init::api::{GuestConfig, TemporaryFilesystem};
+        let saved = GuestConfig {
+            temporary_filesystem: captured.map(|path| TemporaryFilesystem {
+                path: path.into(),
+                size_bytes: 4096,
+            }),
+            ..Default::default()
+        };
+        let mut guest = GuestConfig::default();
+        guest.env.insert("TMPDIR".into(), "/explicit".into());
+        super::configure_scratch(&mut guest, (!fresh).then_some(&saved), "new", 512, inject);
+        assert_eq!(
+            guest.env["TMPDIR"],
+            expected.filter(|_| inject).unwrap_or("/explicit")
+        );
+        assert_eq!(
+            guest
+                .temporary_filesystem
+                .as_ref()
+                .map(|mount| mount.path.as_path()),
+            expected.map(std::path::Path::new)
+        );
+        if let Some(mount) = guest.temporary_filesystem {
+            assert_eq!(
+                mount.size_bytes,
+                if fresh { 64 * 1024 * 1024 } else { 4096 }
+            );
+        }
     }
 
     #[test]
@@ -3863,6 +3681,57 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn runner_handoff_binds_advertised_fds_and_removes_absent_ones() -> anyhow::Result<()> {
+        use super::*;
+        use std::io::{Read, Seek, Write};
+        const CHILD: &str = "PVISOR_TEST_RUNNER_HANDOFF";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(std::env::var_os(NETWORK_FD_ENV).is_none());
+            let fd = std::env::var(CONTROL_FD_ENV)?.parse::<RawFd>()?;
+            assert_eq!(fd, CONTROL_CHILD_FD);
+            let mut body = String::new();
+            std::fs::File::from(runner_fd(fd)?).read_to_string(&mut body)?;
+            assert_eq!(body, "private runner input");
+            println!("runner handoff verified");
+            return Ok(());
+        }
+        let mut file = tempfile::tempfile()?;
+        file.write_all(b"private runner input")?;
+        file.rewind()?;
+        let name = format!(
+            "{}::runner_handoff_binds_advertised_fds_and_removes_absent_ones",
+            module_path!()
+        );
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .kill_on_drop(true)
+            .env(CHILD, "1")
+            .env(NETWORK_FD_ENV, "stale")
+            .args([
+                "--exact",
+                name.strip_prefix("pvisor::").unwrap(),
+                "--nocapture",
+            ]);
+        configure_runner_fds(
+            &mut command,
+            [
+                (
+                    Some(runner_fd(file.as_raw_fd())?),
+                    CONTROL_CHILD_FD,
+                    Some(CONTROL_FD_ENV),
+                ),
+                (None, NETWORK_CHILD_FD, Some(NETWORK_FD_ENV)),
+            ],
+        );
+        drop(file);
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await??;
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8(output.stdout)?.contains("runner handoff verified"));
+        Ok(())
+    }
+
     #[test]
     fn runner_sources_do_not_overlap_idle_or_other_child_descriptors() {
         use std::os::fd::AsRawFd;
@@ -3917,7 +3786,7 @@ mod tests {
         let store = SnapshotStore::new(&store_path).unwrap();
         let base = store.prepare_rootfs(&source).unwrap();
         settings.rootfs = Some(base.root());
-        settings.prepared_rootfs = Some(crate::PreparedRootfs {
+        settings.prepared_rootfs = Some(crate::PreparedBase {
             store: store_path,
             base: base.reference().clone(),
         });
@@ -4852,11 +4721,14 @@ mod tests {
                 cpu_time_ms: Some(1001),
                 ..ResourceLimits::default()
             },
-            true,
+            Some(pvisor_init::api::NetworkConfig {
+                address: [192, 0, 2, 10],
+                gateway: [192, 0, 2, 1],
+            }),
         );
         assert_eq!(config.limits["RLIMIT_NOFILE"], (32, 32));
         assert!(!config.limits.contains_key("RLIMIT_AS"));
         assert_eq!(config.limits["RLIMIT_CPU"], (2, 2));
-        assert!(config.network.is_some());
+        assert_eq!(config.network.unwrap().address, [192, 0, 2, 10]);
     }
 }

@@ -5,26 +5,6 @@ use pvisor::{ExecutionBundle, SessionConfig};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-#[cfg(unix)]
-const FAKE_OCI_RUNTIME: &str = r#"#!/usr/bin/env python3
-import json
-import os
-from pathlib import Path
-import sys
-
-args = sys.argv[1:]
-if "--bundle" not in args:
-    sys.exit(0)
-bundle = Path(args[args.index("--bundle") + 1])
-pid_file = Path(args[args.index("--pid-file") + 1])
-config = json.loads((bundle / "config.json").read_text())
-process = config["process"]
-assert not any(m["destination"] in {"/opt/pvisor", "/run/pvisor/run-spec.json", "/run/pvisor/output"} for m in config["mounts"])
-pid_file.write_text(str(os.getpid()))
-os.chdir(process["cwd"])
-os.execvpe(process["args"][0], process["args"], dict(entry.split("=", 1) for entry in process["env"]))
-"#;
-
 fn only_run_dir(run_home: &std::path::Path) -> std::path::PathBuf {
     let runs = std::fs::read_dir(run_home)
         .expect("list Run Home")
@@ -169,14 +149,11 @@ fn result_file_write_failure_preserves_completed_workload() {
 fn prepared_spec_rejects_execution_overrides_before_reading_inputs() {
     let cases: &[(&[&str], &str)] = &[
         (&["--mem", "256MiB"], "cannot override --memory"),
-        (
-            &["--gateway-debug", "false"],
-            "cannot override --gateway-debug",
-        ),
+        (&["--gateway-mode", "off"], "cannot override --gateway-mode"),
         (&["--config", "run.toml"], "mutually exclusive"),
         (&["--", "true"], "a command cannot be combined"),
     ];
-    for prefix in [&["spawn"][..], &[]] {
+    for prefix in [&["spawn"][..], &["run"]] {
         for (options, expected) in cases {
             let temporary = tempfile::tempdir().unwrap();
             let root = temporary.path();
@@ -572,330 +549,37 @@ fn removed_record_table_cannot_be_silently_ignored() {
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn container_executor_runs_workload_without_delegation() {
-    let temporary = tempfile::tempdir().expect("create CLI fixture");
-    let workspace = temporary.path().join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    let run_home = temporary.path().join("runs");
-    let result = temporary.path().join("result.json");
-    let runtime = temporary.path().join("fake-oci");
-    std::fs::write(&runtime, FAKE_OCI_RUNTIME).unwrap();
-    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args(["spawn", "--executor", "container", "--container-runtime"])
-        .arg(&runtime)
-        .args(["--stdio", "capture", "--result-file"])
-        .arg(&result)
-        .args(["--rootfs"])
-        .arg(&workspace)
-        .args([
-            "--container-network",
-            "none",
-            "--",
-            "/bin/sh",
-            "-c",
-            "test \"$PVISOR_RUNTIME\" = 1 || exit 1; printf '%s' \"$1\"; printf diagnostic >&2; exit 125",
-            "workload",
-            "container-ok ;$",
-        ])
-        .current_dir(&workspace)
-        .env("PVISOR_RUN_HOME", &run_home)
-        .output()
-        .expect("execute pvisor with fake OCI runtime");
-    assert_eq!(
-        output.status.code(),
-        Some(125),
-        "pvisor failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let result: pvisor_core::ExecutionResult =
-        serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
-    assert_eq!(result.output.stdout.as_deref(), Some("container-ok ;$"));
-    assert_eq!(result.output.stderr.as_deref(), Some("diagnostic"));
-    assert_eq!(
-        result.failure.unwrap().kind,
-        pvisor_core::ExecutionFailureKind::ProcessExit
-    );
-
-    let run_dir = only_run_dir(&run_home);
-    let record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("run.json")).unwrap()).unwrap();
-    assert_eq!(record["executor"]["kind"], "container");
-    assert_eq!(record["executor"]["isolation"], "container");
-    let bundle = ExecutionBundle::read(&run_dir).unwrap();
-    assert!(!bundle.safety.host_process);
-    assert_eq!(
-        bundle
-            .execution
-            .executor
-            .as_ref()
-            .map(|executor| executor.name.as_str()),
-        Some("oci-pvisor")
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn container_executor_rejects_runtime_success_without_init() {
-    let temporary = tempfile::tempdir().unwrap();
-    let workspace = temporary.path().join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    let run_home = temporary.path().join("runs");
-    let runtime = temporary.path().join("noop-oci");
-    std::fs::write(&runtime, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args(["spawn", "--executor", "container", "--container-runtime"])
-        .arg(runtime)
-        .arg("--container-rootfs")
-        .arg(&workspace)
-        .args(["--", "/bin/true"])
-        .current_dir(&workspace)
-        .env("PVISOR_RUN_HOME", &run_home)
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{:?}", output);
-    let bundle = ExecutionBundle::read(&only_run_dir(&run_home)).unwrap();
-    assert_eq!(bundle.execution.exit_code, None);
-    assert_eq!(
-        bundle.execution.failure.unwrap().kind,
-        pvisor_core::ExecutionFailureKind::Infrastructure
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires runc, rootless namespaces, FUSE, and a static C compiler"]
-fn runc_direct_workload_uses_host_overlay_and_proxy() {
-    let temporary = tempfile::tempdir().unwrap();
-    let root = temporary.path();
-    let workspace = root.join("workspace");
-    let rootfs = root.join("rootfs");
-    let stage = root.join("stage");
-    let result = root.join("result.json");
-    std::fs::create_dir(&workspace).unwrap();
-    std::fs::create_dir(&rootfs).unwrap();
-    let source = root.join("workload.c");
-    std::fs::write(
-        &source,
-        r#"
-#include <arpa/inet.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-int main(void) {
-    if (getpid() != 1 || access("/opt/pvisor", F_OK) == 0 ||
-        access("/run/pvisor", F_OK) == 0 || getenv("PVISOR_AGENTCTL_TOKEN")) return 10;
-    const char *proxy = getenv("HTTP_PROXY");
-    int port;
-    if (!proxy || sscanf(proxy, "http://127.0.0.1:%d", &port) != 1) return 11;
-    struct sockaddr_in address = {
-        .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)
-    };
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0 || connect(fd, (void *)&address, sizeof(address))) return 12;
-    FILE *connection = fdopen(fd, "r+");
-    char response[128];
-    if (!connection || fputs("GET http://example.invalid/ HTTP/1.1\r\nHost: example.invalid\r\n"
-        "Connection: close\r\n\r\n", connection) < 0 || fflush(connection) ||
-        !fgets(response, sizeof(response), connection) || !strstr(response, " 403 ")) return 13;
-    fclose(connection);
-    FILE *candidate = fopen("candidate", "w");
-    if (!candidate || fputs("from OCI\n", candidate) < 0 || fclose(candidate)) return 14;
-    puts("direct workload");
-    return 125;
-}
-"#,
-    )
-    .unwrap();
-    let compile = Command::new("cc")
-        .arg("-static")
-        .arg(&source)
-        .arg("-o")
-        .arg(rootfs.join("workload"))
-        .output()
-        .unwrap();
-    assert!(compile.status.success(), "{:?}", compile);
-
-    let cli = || {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pvisor"));
-        command
-            .current_dir(&workspace)
-            .env("PVISOR_RUN_HOME", root.join("runs"));
-        command
-    };
-    let output = cli()
-        .args([
-            "spawn",
-            "--no-agent-defaults",
-            "--executor",
-            "container",
-            "--container-runtime",
-            "runc",
-            "--container-rootfs",
-        ])
-        .arg(&rootfs)
-        .args([
-            "--container-network",
-            "host",
-            "--overlaynet",
-            "proxy",
-            "--overlaynet-deny-all",
-        ])
-        .args(["--stage"])
-        .arg(&stage)
-        .args(["--stdio", "capture", "--timeout", "10s", "--result-file"])
-        .arg(&result)
-        .args(["--", "/workload"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(125), "{:?}", output);
-    let result: pvisor_core::ExecutionResult =
-        serde_json::from_slice(&std::fs::read(result).unwrap()).unwrap();
-    assert_eq!(result.output.stdout.as_deref(), Some("direct workload\n"));
-    assert!(!workspace.join("candidate").exists());
-    let review = cli()
-        .arg("review")
-        .arg(&stage)
-        .arg("--diff")
-        .output()
-        .unwrap();
-    assert!(review.status.success(), "{:?}", review);
-    assert!(String::from_utf8_lossy(&review.stdout).contains("+from OCI"));
-    let apply = cli()
-        .arg("apply")
-        .arg(&stage)
-        .args(["--path", "candidate"])
-        .output()
-        .unwrap();
-    assert!(apply.status.success(), "{:?}", apply);
-    assert_eq!(
-        std::fs::read(workspace.join("candidate")).unwrap(),
-        b"from OCI\n"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn container_executor_deadline_stops_the_runtime_client() {
-    let temporary = tempfile::tempdir().expect("create CLI fixture");
-    let workspace = temporary.path().join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    let run_home = temporary.path().join("runs");
-    let runtime = temporary.path().join("fake-oci");
-    std::fs::write(&runtime, FAKE_OCI_RUNTIME).unwrap();
-    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let started = std::time::Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args([
-            "spawn",
-            "--executor",
-            "container",
-            "--timeout",
-            "20ms",
-            "--container-runtime",
-        ])
-        .arg(&runtime)
-        .arg("--container-rootfs")
-        .arg(&workspace)
-        .args(["--container-network", "none", "--", "/bin/sleep", "30"])
-        .current_dir(&workspace)
-        .env("PVISOR_RUN_HOME", &run_home)
-        .output()
-        .expect("execute deadline-bound container Run");
-    assert!(!output.status.success());
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(20),
-        "container deadline cleanup took {:?}",
-        started.elapsed()
-    );
-
-    let run_dir = only_run_dir(&run_home);
-    let bundle = ExecutionBundle::read(&run_dir).unwrap();
-    assert_eq!(bundle.execution.state, pvisor_core::ExecutionState::Failed);
-    let failure_kind = bundle
-        .execution
-        .failure
-        .as_ref()
-        .map(|failure| failure.kind);
-    assert_eq!(
-        failure_kind,
-        Some(pvisor_core::ExecutionFailureKind::DeadlineExceeded),
-        "the outer owner must classify the timeout: {:?}",
-        bundle.execution.failure
-    );
-    assert!(!bundle.safety.host_process);
-}
-
-#[test]
-#[cfg(target_os = "linux")]
-fn container_executor_watchdog_stops_an_unresponsive_runtime() {
-    let temporary = tempfile::tempdir().unwrap();
-    let workspace = temporary.path().join("workspace");
-    std::fs::create_dir(&workspace).unwrap();
-    let runtime = temporary.path().join("unresponsive-oci");
-    std::fs::write(
-        &runtime,
-        "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = --bundle ]; then\n    printf '%s' \"$$\" > \"$PVISOR_TEST_RUNTIME_PID\"\n    exec /bin/sleep 30\n  fi\ndone\nexit 0\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let run_home = temporary.path().join("runs");
-    let runtime_pid = temporary.path().join("runtime.pid");
-    let started = std::time::Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args([
-            "spawn",
-            "--executor",
-            "container",
-            "--timeout",
-            "250ms",
-            "--container-runtime",
-        ])
-        .arg(&runtime)
-        .arg("--container-rootfs")
-        .arg(&workspace)
-        .args(["--container-network", "none", "--", "/usr/bin/true"])
-        .current_dir(&workspace)
-        .env("PVISOR_RUN_HOME", &run_home)
-        .env("PVISOR_TEST_RUNTIME_PID", &runtime_pid)
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
-    let bundle = ExecutionBundle::read(&only_run_dir(&run_home)).unwrap();
-    assert_eq!(bundle.execution.state, pvisor_core::ExecutionState::Failed);
-    assert_eq!(
-        bundle.execution.failure.unwrap().kind,
-        pvisor_core::ExecutionFailureKind::DeadlineExceeded
-    );
-    assert!(!bundle.safety.host_process);
-    let pid: i32 = std::fs::read_to_string(runtime_pid)
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(
-        unsafe { libc::kill(pid, 0) },
-        -1,
-        "runtime survived watchdog"
-    );
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
+#[rstest::rstest]
+#[case::executor("[run]\nexecutor = 'container'")]
+#[case::settings("[container]\nruntime = 'runc'")]
+#[case::mounts("[[container.mounts]]\nsource = '/tmp'\ntarget = '/work'")]
+fn retired_native_oci_never_selects_a_fallback(#[case] source: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("task.toml");
+    std::fs::write(&path, source).unwrap();
+    assert!(SessionConfig::from_file(&path).is_err());
+    for entry in ["run", "spawn"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("PVISOR_RUN_HOME", root.path().join("runs"))
+            .env("PVISOR_DOCKER_HOME", root.path().join("docker"))
+            .args([entry, "--config", "task.toml", "--", "touch", "launched"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{entry}: {output:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 }
 
 #[test]
 fn spawn_help_accepts_aliases_and_optional_values_but_rejects_invalid_input() {
     for (options, code) in [
         (&["--mem", "256MiB"][..], 0),
-        (&["--gateway-debug", "--overlaynet"], 0),
-        (&["--executor", "not-an-executor"], 2),
+        (&["--gateway-mode", "route", "--overlaynet"], 0),
+        (&["--gateway-mode", "capture"], 2),
+        (&["--executor", "host"], 125),
         (&["--no-such-option"], 125),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
@@ -917,9 +601,9 @@ fn spawn_help_accepts_aliases_and_optional_values_but_rejects_invalid_input() {
 
 fn advertised_run_options() -> std::collections::BTreeSet<String> {
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args(["spawn", "--help"])
+        .args(["run", "--help"])
         .output()
-        .expect("render pvisor spawn --help");
+        .expect("render pvisor run --help");
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
     let options = help
@@ -927,7 +611,7 @@ fn advertised_run_options() -> std::collections::BTreeSet<String> {
         .filter(|token| token.starts_with("--") && token.len() > 2)
         .map(str::to_owned)
         .collect::<std::collections::BTreeSet<_>>();
-    for anchor in ["--executor", "--stage", "--strict", "--safe"] {
+    for anchor in ["--config", "--spec", "--stage", "--workspace-stage"] {
         assert!(
             options.contains(anchor),
             "help scraping is broken: {anchor} is missing from {options:?}"
@@ -944,6 +628,7 @@ fn removed_run_options_stay_off_the_cli_surface() {
     // the rendered option list can.
     let advertised = advertised_run_options();
     for option in [
+        "--session",
         "--workspace",
         "--record-format",
         "--record-destination",
@@ -965,8 +650,109 @@ fn removed_run_options_stay_off_the_cli_surface() {
     ] {
         assert!(
             !advertised.contains(option),
-            "`pvisor spawn --help` advertises the removed option {option} again"
+            "`pvisor run --help` advertises the removed option {option} again"
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn retired_task_options_fail_before_loading_config_or_launching() {
+    let root = tempfile::tempdir().unwrap();
+    let binary = env!("CARGO_BIN_EXE_pvisor");
+    let output = Command::new(binary)
+        .arg("--capabilities")
+        .current_dir(root.path())
+        .env("HOME", root.path())
+        .env("PVISOR_RUN_HOME", root.path().join("runs"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(root.path().read_dir().unwrap().next().is_none());
+    let capabilities: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(capabilities["operation"], "capabilities");
+    assert_eq!(capabilities["schema_version"], 1);
+    let task = capabilities["task"].as_array().unwrap();
+    for flag in [
+        "--executor=vm",
+        "--executor=host",
+        "--executor=container",
+        "--gateway-debug",
+        "--gateway-level",
+        "--gateway-route",
+        "--vm-ram-compression",
+        "--vm-cold-ram-compression",
+        "--vm-ram-dedup=false",
+        "--vm-node-socket",
+        "--vm-snapshot-filesystem-pool",
+        "--container-image",
+        "--container-rootfs",
+        "--container-runtime",
+        "--container-network",
+        "--container-user",
+        "--container-platform",
+        "--container-mount",
+        "--container-read-only-rootfs",
+        "--container-workdir",
+        "--overlaynet-policy",
+        "--overlaynet-rule",
+    ] {
+        let name = flag.split('=').next().unwrap();
+        assert!(!task.iter().any(|item| item == name), "{name}");
+        for entry in [
+            &["run"][..],
+            &["spawn"],
+            &["run", "--config", "absent.toml"],
+        ] {
+            let output = Command::new(binary)
+                .current_dir(root.path())
+                .env("PVISOR_RUN_HOME", root.path().join("runs"))
+                .args(entry)
+                .args([flag, "--", "touch", "unexpected"])
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(125), "{entry:?} {flag}: {error}");
+            assert!(
+                error.contains(name) && error.contains("run --config FILE"),
+                "{error}"
+            );
+            assert!(root.path().read_dir().unwrap().next().is_none());
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn run_refuses_mixed_inputs_before_reading_a_config_or_preparing_a_target() {
+    for args in [
+        "run --config absent.toml @host touch effect",
+        "run --config absent.toml alpine echo",
+        "run --network none --config=absent.toml",
+        "run --config absent.toml --restart no",
+        "run --workspace-stage stage --config absent.toml",
+        "run --safe alpine",
+        "run --stage stage @root true",
+        "run --vm @host echo",
+        "container run --config absent.toml",
+        "container run --spec absent.json --result-file result",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .current_dir(root.path())
+            .env("HOME", root.path())
+            .env("PVISOR_RUN_HOME", root.path().join("runs"))
+            .env("PVISOR_DOCKER_HOME", root.path().join("docker"))
+            .env("PVISOR_IMAGE_STORE", root.path().join("images"))
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains("--config") && !error.contains("absent."),
+            "{args}: {error}"
+        );
+        assert!(root.path().read_dir().unwrap().next().is_none(), "{args}");
     }
 }
 
@@ -975,7 +761,7 @@ fn retired_record_destination_is_rejected_before_launch() {
     let dir = tempfile::tempdir().unwrap();
     let recording = dir.path().join("recording");
     let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
-        .args(["run", "--session", "--record-destination"])
+        .args(["run", "--record-destination"])
         .arg(&recording)
         .args(["--", "/bin/sh", "-c", "touch invoked"])
         .current_dir(dir.path())

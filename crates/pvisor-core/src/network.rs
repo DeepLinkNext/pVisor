@@ -56,11 +56,6 @@ pub enum NetworkMode {
     Allowlist,
 }
 
-/// Minimal configuration view needed to compile an overlaynet policy.
-pub trait PolicyConfig {
-    fn network(&self) -> &NetworkConfig;
-}
-
 /// Clones share immutable compiled rules, never request or authorization state.
 #[derive(Debug, Clone)]
 pub struct NetworkPolicy {
@@ -139,18 +134,6 @@ impl NetworkPolicy {
                 source: network.clone(),
             }),
         })
-    }
-
-    pub fn from_config(config: &impl PolicyConfig) -> anyhow::Result<Self> {
-        Self::compile(config.network())
-    }
-
-    pub fn mode_str(&self) -> &'static str {
-        match self.compiled.source.mode {
-            NetworkMode::Public => "public",
-            NetworkMode::NoNetwork => "no-network",
-            NetworkMode::Allowlist => "allowlist",
-        }
     }
 
     /// Whether this policy permits an unrestricted packet network.
@@ -407,30 +390,6 @@ pub fn network_capability(network: &NetworkConfig) -> NetworkCapability {
         deny: network.deny_rules.clone(),
         limits: network.limits.clone(),
     }
-}
-
-pub fn network_capability_from_config(config: &impl PolicyConfig) -> NetworkCapability {
-    network_capability(config.network())
-}
-
-pub fn validate_network_config(network: &NetworkConfig) -> anyhow::Result<()> {
-    NetworkPolicy::compile(network).map(|_| ())
-}
-
-pub fn host_from_authority(authority: &str) -> String {
-    let authority = authority.trim();
-    if let Some(rest) = authority.strip_prefix('[')
-        && let Some(end) = rest.find(']')
-    {
-        return normalize_host(&rest[..end]);
-    }
-    if let Some((host, port)) = authority.rsplit_once(':')
-        && !host.is_empty()
-        && port.chars().all(|character| character.is_ascii_digit())
-    {
-        return normalize_host(host);
-    }
-    normalize_host(authority)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -963,7 +922,7 @@ mod tests {
     #[test]
     fn public_validation_rejects_invalid_bandwidth_limits() {
         assert!(
-            validate_network_config(&NetworkConfig {
+            NetworkPolicy::compile(&NetworkConfig {
                 limits: vec![NetworkBandwidthLimit {
                     host: None,
                     port: None,

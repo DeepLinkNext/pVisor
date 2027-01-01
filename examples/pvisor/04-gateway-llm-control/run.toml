@@ -7,9 +7,8 @@ listen = "127.0.0.1:19081"
 policy = "public"
 
 [gateway]
-mode = "capture"
+mode = "route"
 admin_listen = "127.0.0.1:19082"
-level = "full"
 
 [[gateway.routes]]
 name = "*"

@@ -5,8 +5,7 @@ use pvisor::{
     ExecutionBundle, NetworkDriverConfig, OverlayHint, OverlayNetMode, PVisor, ProcessExecutor,
 };
 use pvisor_core::{
-    ExecutionFailureKind, ExecutionProfile, ExecutionState, Invocation, NetworkConfig, NetworkMode,
-    SessionSpec,
+    ExecutionFailureKind, ExecutionProfile, ExecutionState, NetworkConfig, NetworkMode, SessionSpec,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -41,7 +40,7 @@ async fn safe_overlay_without_workspace_binding_never_launches_write_through() {
     let mut spec = SessionSpec::process("unbound-stage", "test", "/bin/sh");
     spec.runtime.profile = ExecutionProfile::Safe;
     spec.runtime.timeout_ms = Some(4500);
-    let Invocation::Process(process) = &mut spec.invocation;
+    let process = &mut spec.invocation;
     process.cwd = Some(project.display().to_string());
     process.args = vec!["-ec".into(), "printf modified > state".into()];
     let handle = tokio::time::timeout(Duration::from_secs(5), runtime.start_session(spec))

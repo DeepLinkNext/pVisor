@@ -1,4 +1,4 @@
-# Gateway route configuration used by the pVisor capture driver.
+# Standalone Gateway routes for DeepSeek.
 listen = "127.0.0.1:19081"
 admin_listen = "127.0.0.1:9876"
 agent_id = "deepseek-proxy"

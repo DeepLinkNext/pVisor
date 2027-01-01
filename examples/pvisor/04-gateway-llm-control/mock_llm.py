@@ -3,19 +3,20 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from dialogue_fixture import REPLY_BY_USER
+from dialogue_fixture import REPLIES, TURNS
 
 
 class Handler(BaseHTTPRequestHandler):
+    messages = []
+
     def do_POST(self) -> None:
         size = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(size))
-        user_text = next(
-            message["content"]
-            for message in reversed(request["messages"])
-            if message["role"] == "user"
-        )
-        content = REPLY_BY_USER[user_text]
+        turn = len(self.messages) // 2
+        self.messages.append({"role": "user", "content": TURNS[turn]})
+        assert request["messages"] == self.messages
+        content = REPLIES[turn]
+        self.messages.append({"role": "assistant", "content": content})
         body = json.dumps(
             {
                 "id": "mock-call",

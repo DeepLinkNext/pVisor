@@ -4,7 +4,7 @@
 
 Start with a simple task, add limits, staging, VM, container and networking, then complete review, branching and trajectory replay. Each case explains purpose, preparation and expected results before executable commands. IDs allow individual regressions.
 
-`spawn` creates a task; `status`, `inspect --files`, `apply`, `drop`, `fork` and `kill --session` operate on it directly. `replay` creates a task from a trajectory. Labels such as A01 identify regressions and reports.
+Use `run --config` or `run --spec` for [native tasks](cli.md#run-task). The OCI executor and Gateway recording cases now check that unsupported settings fail before launch. VM-backed image containers and [Gateway routing](../guides/capture.md) remain available.
 
 ## Choose by need
 
@@ -16,9 +16,9 @@ Start with a simple task, add limits, staging, VM, container and networking, the
 | Compose OverlayFS layers or grant path permissions | D01, D04–D05 |
 | Understand default host isolation | D02–D03 |
 | VM, host rootfs or OCI images | E01–E06 |
-| Native OCI containers | F01–F04 |
+| Detect retired native OCI options | F01–F04 |
 | Proxy configuration or network denial | G01–G07 |
-| Gateway or trajectory recording | H01–H02 |
+| Model routing | [Gateway configuration](../guides/capture.md) |
 | Configuration files or SessionSpec | I01–I03 |
 | Combine capabilities | J01–J03 |
 | Review, selective apply, fork or terminate | K01–K04 |
@@ -47,7 +47,7 @@ SUBJECT_BIN="$PWD/target/release/pvisor" mise run scrut -- test tests/spec/sessi
 
 `mise run cases` builds release pVisor, discovers the 52 active DOC specifications described here and [six VM control and RAM backing cases](cases-vm.md) and writes native Scrut JSON to `target/pvisor-case-report.json`. Select by S-DOC ID: A01 is S-DOC-001, C01 is S-DOC-012. Headings retain each original label. Use an existing binary with `mise run cases -- --subject-bin PATH`. L01/L02 and S-DOC-053/S-DOC-054 were removed with `env`; their IDs are retired and never reused.
 
-Each native specification retains the original commands, expected exits and all assertions. Expected nonzero exits must actually occur and satisfy the original assertions; they are not XFAIL. Shared functions in `tests/spec/fixtures/` read this case's Run Bundle, run record and command logs. Configuration, tasks and fixtures live in independent temporary CASE_ROOT directories. Failures retain their resources; `--keep` also retains successes. Missing prerequisites are still labelled SKIP but return failure, so CI cannot count them as passing coverage.
+Expected nonzero exits must satisfy the case's assertions; they are not XFAIL. Shared functions in `tests/spec/fixtures/` read the case's Run Bundle, run record and command logs. Each case uses a separate temporary `CASE_ROOT`. Failures retain their resources; `--keep` also retains successes. Missing prerequisites are labelled SKIP but fail the gate.
 
 These specifications and fixtures still await human review; passing checks are not approval. Historical ledgers remain unchanged. Maintainers have not yet decided the digest-review policy for Scrut. `--require-reviewed` explicitly refuses execution rather than bypassing the review requirement.
 
@@ -55,41 +55,39 @@ These specifications and fixtures still await human review; passing checks are n
 | --- | --- |
 | Linux rootfs | `PVISOR_CASE_ROOTFS`; Linux defaults to host `/` if unset, testing the path rather than an independent guest rootfs |
 | VM image | `PVISOR_CASE_IMAGE`; default `ubuntu:latest` |
-| Container image | `PVISOR_CASE_CONTAINER_IMAGE`; default `ubuntu:latest`, compatible with dynamic pVisor ABI |
-| Automatically selected OCI runtime | `PVISOR_CASE_CONTAINER_RUNTIME`; otherwise crun then runc; F04 explicitly requires runc |
 | VM agent | `PVISOR_CASE_AGENT`; must execute inside the guest |
 
-Host staging requires Linux, user/mount namespaces and FUSE. These VM cases require Linux and `/dev/kvm`. An OCI executable alone does not prove permission to run containers. Actual execution/assertions still verify these requirements rather than treating them as passes.
+Host staging requires Linux, user/mount namespaces and FUSE. These VM cases require Linux and `/dev/kvm`. The OCI refusal checks require neither a runtime nor an image.
 
 ## Executable cases
 
 ## A. Basic invocation and identity
 
-**Migration note:** A01, A02 and A07 below describe the previous host behavior and still await specification review. For current commands, `pvisor -- COMMAND` uses the [offline `@root` VM](cli.md#run-host-tools) with staged writes. Use `pvisor spawn -- COMMAND` for a native task with direct host writes by default.
+`pvisor -- COMMAND` uses the [offline `@root` VM](cli.md#run-host-tools) with staged writes. Native tasks with `pvisor run --config FILE -- COMMAND` default to direct Host writes. Scripts must pass `drop --reviewed ID`.
 
-### S-DOC-001: A01 Minimal invocation without run
+### S-DOC-001: A01 Start a task from a configuration file
 
 
 Suggested use: First use: verify commands and task ID.
 
-**Previous contract**: Print the absolute current workspace path and exit successfully on the host, without staging; networking is ambient when no policy is configured.
+**Semantics**: Print the absolute current workspace path and exit successfully on the host, without staging; networking is ambient when no policy is configured.
 
-**Rationale**: Run in the current directory without explicitly writing `run`. Everything after `--` is the agent command and arguments.
+**Rationale**: `run --config ./pvisor.toml -- /bin/pwd` replaces the configured command without changing the working directory.
 
 **Violation example**: Exit 0 while printing the parent directory, or start staging by default.
 
 Execution and assertions: [Scrut S-DOC-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-001.md).
 
-### S-DOC-002: A02 Explicit run equals the short form
+### S-DOC-002: A02 Require an explicit task entry point
 
 
 Suggested use: First use: verify commands and task ID.
 
-**Previous contract**: Both output files contain the same current working directory. Each execution has a separate record; task IDs and times may differ.
+**Semantics**: Top-level task flags cannot start a Host workload. `run --config` and explicit `spawn` both print the current working directory and produce separate records.
 
-**Rationale**: Compare explicit/implicit `run`, saving agent stdout separately.
+**Rationale**: A misplaced option must not authorize a direct Host write.
 
-**Violation example**: Working directory output differs between the two forms.
+**Violation example**: An implicit invocation runs the command, or the two explicit invocations report different directories.
 
 Execution and assertions: [Scrut S-DOC-002](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-002.md).
 
@@ -128,7 +126,7 @@ Suggested use: First use: verify commands and task ID.
 
 Preparation: Linux user/mount namespaces or macOS Seatbelt available.
 
-**Semantics**: Current host/container/VM paths reject the request before launching the agent because Subprocess enforcement evidence is missing (`UnsupportedPolicy`). This verifies fail-closed behavior; it does not mean a stronger sandbox is currently ready under `--strict` on any executor.
+**Semantics**: Host and VM tasks reject the request before launching the agent because Subprocess enforcement evidence is missing (`UnsupportedPolicy`). This verifies fail-closed behavior; it does not mean a stronger sandbox is currently ready under `--strict` on any executor.
 
 **Rationale**: Require strict capability checks and deny networking. `--strict` rejects requested capabilities without enforcement evidence.
 
@@ -152,7 +150,7 @@ Execution and assertions: [Scrut S-DOC-006](https://github.com/DeepLinkNext/pVis
 ### S-DOC-007: A07 Default writes reach the workspace
 
 
-**Previous contract**: After exit, `direct.txt` exists in the original workspace and records contain no OverlayFS stage.
+**Semantics**: After exit, `direct.txt` exists in the original workspace and records contain no OverlayFS stage.
 
 **Rationale**: Verify the ordinary host task default writable lower without selecting another executor/stage.
 
@@ -472,79 +470,39 @@ Execution and assertions: [Scrut S-DOC-028](https://github.com/DeepLinkNext/pVis
 
 Suggested use: Use a guest kernel, separate rootfs or stronger isolation.
 
-**Semantics**: Normalization fails and explains that --vm conflicts with a non-VM executor.
+**Semantics**: Reject `--vm` combined with the retired `--executor host` option. Without `--vm`, a Host task must reject `--rootfs` and explain that it requires a VM.
 
-**Rationale**: Combine --vm with --executor host to verify rejection.
+**Rationale**: Check both the old flag and the current `run.executor` setting.
 
 **Violation example**: Ignore the conflict and launch the workload.
 
 Execution and assertions: [Scrut S-DOC-029](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-029.md).
 
-## F. Native OCI containers
+## F. Retired native OCI executor
 
-Use these when an OCI runtime should launch directly. F01 is minimal; F02 changes networking; F03 selects host rootfs; F04 combines advanced settings.
+Use [VM-backed image containers](../guides/executors/container.md) instead. F01–F04 check diagnostics and verify that rejection leaves the workspace intact, with no new stage, result file, task or image store.
 
-These examples use native OCI bundles and runc/crun without a Docker/Podman daemon. F01–F03 use the fixture-selected runtime; F04 explicitly chooses runc. Provision an image or rootfs compatible with the native architecture. The runtime starts the workload directly.
+### S-DOC-030: F01 Reject native OCI execution
 
-F04's explicit `--container-platform linux/amd64` assumes Linux x86_64. This option accepts a matching native assertion and rejects cross-architecture values, including with prepared rootfs; host/VM configurations reject it. It is not an emulation, executable auto-discovery or download selector. The existing case checks combined launch, not a platform-rejection matrix. See [container setup](../guides/executors/container.md) and [configuration](config.md#settings).
-
-### S-DOC-030: F01 Minimal image container
-
-
-Suggested use: Launch native OCI containers directly with runc/crun.
-
-Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script.
-
-**Semantics**: Container executes /bin/true, succeeds and records isolation type container.
-
-**Rationale**: `--executor container` selects native OCI execution; `--container-image` supplies the image.
-
-**Violation example**: Minimal container exits nonzero or records a different executor.
+Neither `run.executor = "container"` nor `--executor container` may fall back to Host execution.
 
 Execution and assertions: [Scrut S-DOC-030](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-030.md).
 
-### S-DOC-031: F02 Container rootfs and isolated network
+### S-DOC-031: F02 Reject legacy container network settings
 
-
-Suggested use: Launch native OCI containers directly with runc/crun.
-
-Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script.
-
-**Semantics**: /bin/true succeeds. It sends no network requests, so assertions check launch rather than resistance to network bypass.
-
-**Rationale**: Add --container-network none to F01: a separate namespace without external connectivity.
-
-**Violation example**: Network isolation prevents simple container startup/completion.
+Even without an explicit executor, pVisor must not ignore `[container]` or `--container-network none` and launch with host networking.
 
 Execution and assertions: [Scrut S-DOC-031](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-031.md).
 
-### S-DOC-032: F03 OCI bundle with host rootfs
+### S-DOC-032: F03 Reject legacy runtime, rootfs and image flags
 
-
-Suggested use: Launch native OCI containers directly with runc/crun.
-
-Preparation: Linux with a working OCI runtime and rootless-container user namespaces.
-
-**Semantics**: Execute with a selected directory as rootfs without registry configuration. Use a dedicated test rootfs, not host /, as the test directory.
-
-**Rationale**: Without an image, use host / as read-only lower. pVisor constructs a separate synthetic rootfs and maps standard host directories read-only.
-
-**Violation example**: Host-rootfs OCI bundle fails to complete as container.
+Reject each flag without invoking the test runtime, sharing a host root or fetching an image.
 
 Execution and assertions: [Scrut S-DOC-032](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-032.md).
 
-### S-DOC-033: F04 Explicit runtime and advanced container options
+### S-DOC-033: F04 Reject legacy identity and mount settings
 
-
-Suggested use: Launch native OCI containers directly with runc/crun.
-
-Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script.
-
-**Semantics**: Container succeeds. read_only=false makes the bind writable despite read-only rootfs; --container-workdir is fallback only when Run lacks cwd. This case checks combined launch, not user identity/read-write behavior separately.
-
-**Rationale**: Select runc, platform, uid/gid, workdir, read-only rootfs and a host bind at /workspace. The host launches the workload without injecting a pVisor binary.
-
-**Violation example**: Accepted advanced options fail container execution or record another executor.
+Test the old platform, workdir, user, read-only root and mount flags independently. A `[[container.mounts]]` table must also fail.
 
 Execution and assertions: [Scrut S-DOC-033](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-033.md).
 
@@ -563,7 +521,7 @@ Suggested use: Configure egress, proxy access or network denial.
 
 **Rationale**: --overlaynet without a value enables default proxy mode.
 
-**Violation example**: Omit explicit-proxy/cooperative records or capture artifacts.
+**Violation example**: Omit explicit-proxy/cooperative records or the `network-capture` counters.
 
 Execution and assertions: [Scrut S-DOC-034](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-034.md).
 
@@ -641,7 +599,7 @@ Execution and assertions: [Scrut S-DOC-039](https://github.com/DeepLinkNext/pVis
 
 Preparation: curl installed.
 
-**Semantics**: curl fails; Network access observations in status --review identify denied blocked.example:80. Host proxy is cooperative; this proves interception only for the proxied request.
+**Semantics**: curl fails and the Run Bundle identifies `blocked.example:80` as denied. Host proxy is cooperative; this proves interception only for the proxied request.
 
 **Rationale**: Request an explicitly denied domain through the injected proxy and verify target/count rather than generic network failures. Policy rejects before requiring a real reachable domain.
 
@@ -649,37 +607,12 @@ Preparation: curl installed.
 
 Execution and assertions: [Scrut S-DOC-040](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-040.md).
 
-## H. Gateway and recording
+## H. Gateway
 
-Use these for audit, model routing or replay. H01 configures Gateway; H02 records JSONL Events.
+For model routing, configure [Gateway routes](../guides/capture.md). Check the proxy listener and aggregate counters in the Run Bundle. Gateway does not write model conversations or task lifecycle events to a trace.
 
-### S-DOC-041: H01 Combined Gateway capture
-
-
-Suggested use: Connect Gateway, route models or record trajectories.
-
-Preparation: Linux user/mount namespaces or macOS Seatbelt available.
-
-**Semantics**: Gateway/stage are created. The upstream is a placeholder and /bin/true makes no model calls, so conversation contents are not tested. Management listen and run-record gateway_listen are different service addresses.
-
-**Rationale**: Configure routes, management port, full capture, session headers, diagnostics and Markdown projection with retained stage.
-
-**Violation example**: Fail Gateway/stage creation or record an invalid loopback gateway_listen.
-
-Execution and assertions: [Scrut S-DOC-041](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-041.md).
-
-### S-DOC-042: H02 JSON recording
-
-
-Suggested use: Connect Gateway, route models or record trajectories.
-
-**Semantics**: With Gateway capture enabled, `.capture/events.trace.jsonl` in the task directory is nonempty. A JSON header precedes ordered start and end events for the task. The retired `--record-destination` option must be rejected before launch.
-
-**Rationale**: Gateway records capture boundaries even when the command makes no model requests. No general execution journal is needed.
-
-**Violation example**: Produce an empty file, a non-object header, missing events or events from another task, or launch the command with the retired option.
-
-Execution and assertions: [Scrut S-DOC-042](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md).
+- S-DOC-041: [H01](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-041.md) checks routing startup, proxy counters and a retained stage without a transcript.
+- S-DOC-042: [H02](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md) rejects recording options in TOML and on the command line before execution.
 
 ## I. Specs and control plane
 
@@ -692,7 +625,7 @@ Suggested use: Execute TOML/JSON configuration or SessionSpec through a control 
 
 **Semantics**: Command comes from the file without repeating it on CLI; Run completes normally.
 
-**Rationale**: Create pvisor.toml with command = ["/bin/true"] under [run], then use --config; the script supplies it.
+**Rationale**: Create `pvisor.toml` with `command = ["/bin/true"]` under `[run]`, then use `pvisor run --config ./pvisor.toml`.
 
 **Violation example**: Ignore file command or return wrong name/terminal state.
 
@@ -728,20 +661,16 @@ Execution and assertions: [Scrut S-DOC-045](https://github.com/DeepLinkNext/pVis
 
 ## J. Combined configurations
 
-These regress multiple capabilities: J01 host, J02 VM, J03 container. Short test commands cannot replace real agent workload acceptance. Diagnose failures by returning to A–I cases.
+J01 checks Host staging, J02 checks VM routing and J03 checks refusal of a legacy configuration. Short test commands cannot replace real agent workload acceptance.
 
-### S-DOC-046: J01 Host + persistent stage + deny-all + capture + limits
+### S-DOC-046: J01 Host staging, network denial, stdout and resource limits
 
 
 Suggested use: Validate combined capabilities before deployment.
 
 Preparation: Linux user/mount namespaces and FUSE available.
 
-**Semantics**: The original workspace is unchanged. The stage includes `result.txt`, and the result retains stdout and resource requests. Gateway writes start and end events to `.capture/events.trace.jsonl` under the selected stage. Networking is denied.
-
-**Rationale**: Combine host stage, deny-all, output capture, JSON Events and limits while writing a result in the isolated view.
-
-**Violation example**: Leak result.txt into the workspace or omit trajectory/resource/network evidence.
+**Scope**: `result.txt` stays in the stage. The Run Bundle reports stdout, resource requests and network denial without creating a Gateway transcript.
 
 Execution and assertions: [Scrut S-DOC-046](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-046.md).
 
@@ -752,26 +681,13 @@ Suggested use: Validate combined capabilities before deployment.
 
 Preparation: Linux with access to /dev/kvm. Set PVISOR_CASE_IMAGE for the script. PVISOR_CASE_AGENT must execute inside the guest.
 
-**Semantics**: The VM uses the requested memory and retains the stage and its `.capture` directory with Gateway start and end events. Conversation output depends on actual Gateway calls; the assertions do not inspect conversation contents.
-
-**Rationale**: Check image startup, staging, smoltcp and Gateway recording together. CI uses `/usr/bin/true` to check startup and recording without contacting the placeholder upstream.
-
-**Violation example**: Lose the stage, `.capture` directory, start or end event, or the 4 GiB memory request.
+**Scope**: Verify the stage, 4 GiB memory request, network controls, Gateway listener and absence of `.capture`. `/usr/bin/true` does not send a model request.
 
 Execution and assertions: [Scrut S-DOC-047](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-047.md).
 
-### S-DOC-048: J03 Container + stage + read-only root + no network
+### S-DOC-048: J03 Reject a VM override of a native OCI task
 
-
-Suggested use: Validate combined capabilities before deployment.
-
-Preparation: Working OCI runtime; set PVISOR_CASE_CONTAINER_IMAGE for the script.
-
-**Semantics**: Container succeeds and leaves a stage. /bin/true generates no changes or meaningful stdout; this does not test stage writes or network blocking.
-
-**Rationale**: Combine persistent stage, read-only rootfs, isolated network and stdout capture. Rootfs read-only and writable stage are different settings.
-
-**Violation example**: Fail container completion/stage retention.
+`--vm` must not turn an old OCI configuration with a read-only root and isolated network into a VM task. No workload, stage or result file may be created.
 
 Execution and assertions: [Scrut S-DOC-048](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-048.md).
 
@@ -788,7 +704,7 @@ Preparation: Linux user/mount namespaces available.
 
 **Semantics**: Review lists one file; the read-only view reads staged, rejects writes and leaves the original workspace unchanged.
 
-**Rationale**: Use `status --review` then `inspect --files` to read staged content and verify the view refuses writes.
+**Rationale**: Use `review --json` then `inspect --files` to read staged content and verify the view refuses writes.
 
 **Violation example**: Allow inspect writes or put note.txt in the original workspace.
 

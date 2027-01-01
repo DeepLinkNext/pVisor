@@ -109,7 +109,9 @@ pub struct SessionSpec {
     #[serde(rename = "parent_run_id")]
     pub parent_session_id: Option<SessionId>,
     pub agent: AgentRef,
-    pub invocation: Invocation,
+    /// Process to run. The JSON request requires `invocation.kind = "process"`.
+    #[serde(with = "process_wire")]
+    pub invocation: ProcessInvocation,
     #[serde(default)]
     pub input: Value,
     #[serde(default)]
@@ -137,7 +139,7 @@ impl SessionSpec {
             task_id: None,
             parent_session_id: None,
             agent: AgentRef::new(agent),
-            invocation: Invocation::Process(ProcessInvocation::new(program)),
+            invocation: ProcessInvocation::new(program),
             input: Value::Null,
             runtime: RuntimeConfig::default(),
             capabilities: CapabilitySet::default(),
@@ -228,10 +230,30 @@ fn runtime_schema_version() -> u32 {
     RUNTIME_SCHEMA_VERSION
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Invocation {
-    Process(ProcessInvocation),
+// Keep the required discriminator at the SessionSpec boundary, not in executor code.
+mod process_wire {
+    use super::ProcessInvocation;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Tagged<T> {
+        Process(T),
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        process: &ProcessInvocation,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        Tagged::Process(process).serialize(s)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<ProcessInvocation, D::Error> {
+        let Tagged::Process(process) = Tagged::deserialize(d)?;
+        Ok(process)
+    }
 }
 
 /// Local or container-hosted process invocation.
@@ -1170,9 +1192,8 @@ mod tests {
     #[test]
     fn process_run_spec_json_roundtrips() {
         let mut spec = SessionSpec::process("run-1", "codex", "codex");
-        let Invocation::Process(process) = &mut spec.invocation;
-        process.args = vec!["exec".into(), "review".into()];
-        process.stdout = StdioMode::Capture;
+        spec.invocation.args = vec!["exec".into(), "review".into()];
+        spec.invocation.stdout = StdioMode::Capture;
         spec.capabilities.network = NetworkCapability::AllowList {
             hosts: vec!["api.openai.com".into()],
             rules: Vec::new(),
@@ -1182,6 +1203,8 @@ mod tests {
         let decoded: SessionSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.session_id.as_str(), "run-1");
         assert_eq!(decoded.schema_version, RUNTIME_SCHEMA_VERSION);
+        assert_eq!(decoded.invocation.args, ["exec", "review"]);
+        assert_eq!(decoded.invocation.stdout, StdioMode::Capture);
         assert!(matches!(
             decoded.capabilities.network,
             NetworkCapability::AllowList { .. }

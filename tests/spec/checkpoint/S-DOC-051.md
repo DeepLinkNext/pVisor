@@ -15,7 +15,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-051 --timeout 180 <<'CASE'
 > require_rootless
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --stage "$CASE_ROOT/source-stage" -- /bin/sh -c 'printf inherited > inherited.txt'
+> pvisor run --config ./pvisor.toml --stage "$CASE_ROOT/source-stage" -- /bin/sh -c 'printf inherited > inherited.txt'
 > pvisor fork "$CASE_ROOT/source-stage" -- /bin/sh -c \
 >   'cat inherited.txt; printf child > child.txt' > child.out
 > CASE_COMMAND

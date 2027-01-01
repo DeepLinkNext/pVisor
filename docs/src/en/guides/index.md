@@ -50,4 +50,4 @@ Give each job a unique name and its own writable workspace. For [CI approval](ci
 
 ## Capture and replay agent interactions {#trajectories}
 
-Use [capture](capture.md) and [replay](replay.md) for supported model conversations. Resuming a live machine needs [execution state](infrastructure/integration.md#capabilities), not just a transcript. See [RL rollouts](rl-rollouts.md) for handing results to a training loop.
+Use [Gateway](capture.md) for routing and agent-native trajectories for [replay](replay.md). Resuming a live machine needs [execution state](infrastructure/integration.md#capabilities), not just a transcript. See [RL rollouts](rl-rollouts.md) for handing results to a training loop.

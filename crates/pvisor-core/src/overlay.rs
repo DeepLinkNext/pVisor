@@ -461,7 +461,7 @@ pub struct OverlayConfig {
     #[serde(default)]
     pub lower_dirs: Vec<String>,
     /// Root for staging (`upper` / `work` / `merged`). Default:
-    /// `{capture_storage}/.overlay/{session_id}/`.
+    /// `{storage}/.overlay/{session_id}/`.
     #[serde(default)]
     pub stage_dir: Option<String>,
     /// Writable upper directory (overrides `{stage_dir}/upper` when set).

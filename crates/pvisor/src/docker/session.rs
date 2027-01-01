@@ -133,7 +133,7 @@ impl Store {
         Self::read_session_at(&self.root, id)
     }
 
-    fn read_session_at<Backing: serde::de::DeserializeOwned>(
+    pub(super) fn read_session_at<Backing: serde::de::DeserializeOwned>(
         store: &Path,
         id: &str,
     ) -> anyhow::Result<Option<Session<ContainerProfile<Backing>>>> {

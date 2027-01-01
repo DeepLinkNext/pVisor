@@ -33,7 +33,7 @@ impl Store {
 
     /// Read Docker-shaped image metadata by local tag, digest or unambiguous ID.
     /// Never pulls. Config contains original OCI defaults (including labels);
-    /// private V2 pool paths are not exposed. Remote bindings include a `Pvisor`
+    /// private pool paths are not exposed. Remote bindings include a `Pvisor`
     /// extension with publication source, handle, manifest digest and platform.
     /// Output can contain secrets
     /// embedded in image environment or labels.

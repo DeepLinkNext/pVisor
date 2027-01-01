@@ -94,8 +94,11 @@ cp "$ARTIFACTS/$file" "$2"
                     f"{' '.join(args)}: expected {name} {version}; got exit {result.returncode}, "
                     f"stdout {result.stdout!r}, stderr {result.stderr!r}"
                 )
+        (root / "hello.toml").write_text(
+            '[run]\nexecutor = "host"\ncommand = ["/bin/echo", "hello"]\n'
+        )
         result = subprocess.run(
-            [bin_dir / "pvisor", "spawn", "--executor", "host", "--", "/bin/echo", "hello"],
+            [bin_dir / "pvisor", "run", "--config", "hello.toml", "--no-agent-defaults"],
             cwd=root,
             env=env,
             capture_output=True,
@@ -104,7 +107,7 @@ cp "$ARTIFACTS/$file" "$2"
         )
         if result.returncode != 0 or result.stdout.strip() != "hello":
             raise RuntimeError(
-                f"spawn: expected 'hello'; got exit {result.returncode}, "
+                f"run --config: expected 'hello'; got exit {result.returncode}, "
                 f"stdout {result.stdout!r}, stderr {result.stderr!r}"
             )
         print(

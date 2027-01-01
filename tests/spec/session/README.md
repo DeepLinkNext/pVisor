@@ -20,3 +20,8 @@ mise run cases -- --feature session
 - [S-USE-002](S-USE-002.md)
 - [S-USE-003](S-USE-003.md)
 - [S-USE-004](S-USE-004.md)
+- [S-SESSION-001](S-SESSION-001.md): explicit task selection and inert local help.
+
+S-DOC-002 rejects implicit Host execution and compares `run --config` with
+the explicit `spawn` compatibility entry. Both must report the same working
+directory and publish independent task records.

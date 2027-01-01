@@ -41,7 +41,6 @@ Linux payload，不需要安装宿主 `pvisor-init.exe`。`whp_smoke.exe` 和 `v
 | --- | --- | --- | --- |
 | VM 后端执行 | KVM、可读写 `/dev/kvm`；Linux x86_64 guest | HVF、Hypervisor 签名；Linux aarch64 guest | WHP；启用功能并重启，嵌套 VM 需虚拟化透传；Linux x86_64 guest |
 | 宿主任务（`spawn`）、[`run @host`](cli.md#run-host-process) | 暂存需要 FUSE；sandbox 需要 user namespace 和 Landlock | 直写，可选 Seatbelt 控制；不支持 Host 暂存和 `@host` | 未移植 |
-| 原生 OCI 任务（`container` / `--executor container`） | `crun`/`runc` 和匹配的静态 Linux 注入程序 | 不支持 | 不支持 |
 | Docker 风格 VM 容器及网络策略 | 有实现和独立契约 | 有实现，各能力需 HVF 验证 | 实验性 WHP profile：镜像/生命周期、bridge/none 和 stdin/PTY |
 | 实验性 Compose | 原生 KVM VM | 原生 HVF VM | 不支持 |
 | 活体容器 CoW 分叉与受管内存 | Linux x86_64/KVM，显式启用 | 不支持 | 不支持 |
@@ -50,7 +49,7 @@ Linux payload，不需要安装宿主 `pvisor-init.exe`。`whp_smoke.exe` 和 `v
 | Gateway | 按所选执行器和配置启用 | 有宿主执行路径 | 此次 CLI 不包含 |
 
 [Docker 风格容器命令](cli.md#container-commands)中的 `pvisor run` 每个容器使用
-独立 Linux VM，与原生 OCI 任务分开，也不实现 Docker Engine API。
+独立 Linux VM，不实现 Docker Engine API。
 Linux arm64 有源码路径，需核对该宿主的构建/KVM 测试及匹配 rootfs；OCI 还需
 `linux/arm64` 注入程序。x86_64 wheel 不覆盖 arm64。Intel macOS 无当前发布支持
 承诺。

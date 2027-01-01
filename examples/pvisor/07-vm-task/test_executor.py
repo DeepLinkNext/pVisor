@@ -29,22 +29,26 @@ class ExecutorTests(unittest.TestCase):
             for step in self.task["steps"]
         ]
         self.bundle = {
+            "review_context": {"review_id": "inventory"},
             "run": {
                 "state": "completed",
                 "exit_code": 0,
                 "run_id": "session-1",
                 "execution_id": "a-1",
-            }
+            },
         }
         self.calls = []
         self.cli = self.stack.enter_context(patch("executor.subprocess.check_output", self.output))
 
     def output(self, args, **kwargs):
         self.calls.append(args[1])
-        if args[1] == "status":
+        if args[1] == "review":
             return json.dumps(self.bundle)
         if args[1] == "inspect":
+            self.assertIn("--files", args)
             return json.dumps({"steps": self.steps})
+        if args[1] == "drop":
+            self.assertEqual(args[-2:], ["--reviewed", "inventory"])
         return ""
 
     def execute(self):

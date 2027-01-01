@@ -99,6 +99,15 @@ impl Fixture {
             .output()
             .unwrap()
     }
+    fn review_id(&self) -> String {
+        object(&self.invoke("review", &["--json"]), 0)["review_context"]["review_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+    fn drop_reviewed(&self) -> Output {
+        self.invoke("drop", &["--reviewed", &self.review_id()])
+    }
     fn write_review_bundle(&self) {
         let record = pvisor::ExecutionRecord::read(&self.stage).unwrap();
         execution_fixture::publish(&record, None);
@@ -231,6 +240,30 @@ fn parser_errors_do_not_treat_literal_sources_as_output_flags() {
     assert!(text.stdout.is_empty());
     let json = invoke(&["--json", "--bad", "--", "--dry-run"]);
     assert_eq!(object(&json, 125)["mode"], "execute");
+}
+
+#[test]
+fn combined_preview_never_authorizes_an_unsealed_selection() {
+    let f = Fixture::stopped();
+    fs::write(f.stage.join("upper/pending"), "unsealed\n").unwrap();
+    let before = tree_snapshot(f.root.path());
+    let blocked = object(
+        &f.run(&["--path", "pending", "--dry-run", "--json", "--diff"]),
+        3,
+    );
+    assert_eq!(blocked["status"], "blocked");
+    assert!(blocked.get("diff").is_none() && blocked.get("diff_summary").is_none());
+    assert!(blocked["approval_id"].is_null());
+    let invalid = object(&f.run(&["--path", "pending", "--json", "--diff"]), 2);
+    assert_eq!(invalid["status"], "error");
+    assert!(invalid["source"].is_null());
+    let removed = object(
+        &f.run(&["--path", "pending", "--dry-run", "--json", "--json-diff"]),
+        125,
+    );
+    assert_eq!(removed["status"], "error");
+    assert!(removed["source"].is_null() && removed["approval_id"].is_null());
+    assert_eq!(tree_snapshot(f.root.path()), before);
 }
 
 #[test]
@@ -432,6 +465,7 @@ fn invalid_apply_evidence_never_confirms_a_batch_or_authorizes_more_writes() {
     let applied = object(&f.run(&["--path", "keep.txt", "--json"]), 0);
     assert_eq!(applied["status"], "applied");
     let ledger = f.stage.join("apply-ledger.json");
+    let reviewed = f.review_id();
     let original = fs::read(&ledger).unwrap();
     let valid: Value = serde_json::from_slice(&original).unwrap();
     assert_eq!(valid["schema_version"], 2);
@@ -460,7 +494,7 @@ fn invalid_apply_evidence_never_confirms_a_batch_or_authorizes_more_writes() {
             f.invoke("review", &["--history", "--json"]),
             f.run(&["--all", "--dry-run", "--json"]),
             f.run(&["--all", "--json"]),
-            f.invoke("drop", &[]),
+            f.invoke("drop", &["--reviewed", &reviewed]),
         ] {
             assert!(!output.status.success(), "{invalid}: {output:?}");
         }
@@ -739,6 +773,7 @@ fn mutation_admission_rejects_competing_cli_requests_and_releases_for_retry() {
     for contender in ["drop", "apply"] {
         let f = Fixture::new();
         f.write_review_bundle();
+        let reviewed = f.review_id();
         // Hold the actual admission inode before either CLI starts. This proves
         // contention without a scheduling delay or a production test hook.
         let admission = fs::File::open(f.stage.join("session.lock")).unwrap();
@@ -765,7 +800,7 @@ fn mutation_admission_rejects_competing_cli_requests_and_releases_for_retry() {
                 let args: &[&str] = if contender == "apply" {
                     &["--path", "skip.txt", "--json"]
                 } else {
-                    &[]
+                    &["--reviewed", &reviewed]
                 };
                 invoke(contender, args)
             });
@@ -814,7 +849,7 @@ fn mutation_admission_rejects_competing_cli_requests_and_releases_for_retry() {
                 .try_lock_exclusive()
                 .unwrap();
         }
-        let dropped = invoke("drop", &[]);
+        let dropped = invoke("drop", &["--reviewed", &f.review_id()]);
         assert!(dropped.status.success(), "{dropped:?}");
         assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
         assert!(!f.target.join("skip.txt").exists());
@@ -847,7 +882,7 @@ fn review_apply_and_drop_never_switch_to_a_newer_indexed_stage() {
     assert_eq!(review["run"]["run_id"], "apply-cli-session");
     let applied = object(&selected.run(&["--path", "keep.txt", "--json"]), 0);
     assert_eq!(applied["status"], "applied");
-    assert!(selected.invoke("drop", &[]).status.success());
+    assert!(selected.drop_reviewed().status.success());
     assert_eq!(
         fs::read(selected.target.join("keep.txt")).unwrap(),
         b"kept\n"
@@ -899,7 +934,7 @@ fn truncated_run_record_refuses_review_apply_and_drop_until_bytes_are_restored()
             object(&f.run(&["--path", "keep.txt", "--json"]), 0)["status"],
             "applied"
         );
-        let dropped = f.invoke("drop", &[]);
+        let dropped = f.drop_reviewed();
         assert!(dropped.status.success(), "{dropped:?}");
         assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
         assert!(!f.target.join("skip.txt").exists());
@@ -977,7 +1012,7 @@ fn truncated_committed_ledger_blocks_mutation_and_preserves_accepted_files() {
             assert_eq!(fs::read(&path).unwrap(), original[..prefix]);
             assert_eq!(fs::read(f.stage.join("run.json")).unwrap(), run_before);
         }
-        let dropped = f.invoke("drop", &[]);
+        let dropped = f.invoke("drop", &["--reviewed", "invalid-ledger"]);
         assert_eq!(dropped.status.code(), Some(1), "{dropped:?}");
         let error = String::from_utf8_lossy(&dropped.stderr);
         assert!(
@@ -994,7 +1029,7 @@ fn truncated_committed_ledger_blocks_mutation_and_preserves_accepted_files() {
             object(&f.run(&["--all", "--dry-run", "--json"]), 0)["status"],
             "ready"
         );
-        let dropped = f.invoke("drop", &[]);
+        let dropped = f.drop_reviewed();
         assert!(dropped.status.success(), "{dropped:?}");
         assert_eq!(tree_snapshot(&f.target), target_before);
         assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
@@ -1069,7 +1104,7 @@ fn require_changes_blocks_empty_previews_and_execution_without_mutating() {
         &["--include", "*.missing"],
         &["--all", "--exclude", "*.txt"],
     ] {
-        for mode in [&["--dry-run", "--json-diff"][..], &["--dry-run"], &[]] {
+        for mode in [&["--dry-run", "--diff"][..], &["--dry-run"], &[]] {
             let flags = [selection, mode, &["--json"]].concat();
             let normal = object(&f.run(&flags), 0);
             assert!(normal["selected"].as_array().unwrap().is_empty());
@@ -1415,7 +1450,7 @@ fn hardlink_dependency_selection_rechecks_host_alias_after_preview_and_preserves
             fs::read(f.stage.join("upper/skip.txt")).unwrap(),
             b"skipped\n"
         );
-        let dropped = f.invoke("drop", &[]);
+        let dropped = f.drop_reviewed();
         assert!(dropped.status.success(), "{dropped:?}");
         assert_eq!(fs::read(f.target.join("keep.txt")).unwrap(), b"kept\n");
         assert!(!f.target.join("skip.txt").exists());
@@ -1486,7 +1521,7 @@ fn selected_symlinks_do_not_accept_referents_or_write_through_host_aliases() {
         fs::read(f.stage.join("upper/skip.txt")).unwrap(),
         b"skipped\n"
     );
-    let dropped = f.invoke("drop", &[]);
+    let dropped = f.drop_reviewed();
     assert!(dropped.status.success(), "{dropped:?}");
     assert!(!f.target.join("skip.txt").exists());
     assert_eq!(
@@ -1569,10 +1604,12 @@ fn target_type_conflicts_block_the_whole_batch_and_allow_selective_retry_then_dr
                 .len(),
             1
         );
+        let reviewed = f.review_id();
         for _ in 0..2 {
             let dropped = Command::new(env!("CARGO_BIN_EXE_pvisor"))
                 .arg("drop")
                 .arg(&f.stage)
+                .args(["--reviewed", &reviewed])
                 .current_dir(f.root.path())
                 .env("HOME", f.root.path())
                 .env("PVISOR_RUN_HOME", f.root.path().join("runs"))

@@ -46,6 +46,7 @@ jobs:
     needs: preflight
     uses: ./.github/workflows/wheel.yml
     with:
+      version: ${{ inputs.version }}
       artifact_prefix: ${{ inputs.artifact_prefix }}-wheel
       local_version: ${{ inputs.local_version }}
 

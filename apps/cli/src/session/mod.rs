@@ -30,8 +30,6 @@ pub(crate) use pvisor::session_service::paths::canonical_candidate;
 use pvisor::session_service::{ServiceContext, SessionSelection, SessionService};
 use std::path::Path;
 
-const DEFAULT_STORAGE: &str = ".pvisor/capture";
-
 fn exit_code(state: pvisor_core::ExecutionState, code: Option<i32>) -> i32 {
     use pvisor_core::ExecutionState;
     match state {
@@ -59,21 +57,11 @@ fn selected(
 #[cfg(test)]
 mod test_support {
     use super::args::TaskArgs;
-    use crate::cli::Cli;
     use clap::Parser;
 
     pub(super) fn preset_args(values: &[&str]) -> TaskArgs {
-        let crate::cli::Command::Spawn(args) = Cli::try_parse_from(
-            ["pvisor", "spawn"]
-                .into_iter()
-                .chain(values.iter().copied()),
-        )
-        .unwrap()
-        .command
-        else {
-            unreachable!("expected spawn command")
-        };
-        *args
+        TaskArgs::try_parse_from(["pvisor spawn"].into_iter().chain(values.iter().copied()))
+            .unwrap()
     }
 
     #[test]

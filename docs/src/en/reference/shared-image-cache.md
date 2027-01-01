@@ -23,7 +23,9 @@ An explicit task/cache image-store option takes precedence, followed by `PVISOR_
 ```
 
 Download and extraction directories under `staging` are normally removed when the import ends.
-After a process crash, `pvisor image prune-staging` removes abandoned staging directories with import leases. Active imports, staging directories from older releases and published images are retained. `pvisor image prune` performs a mark-and-sweep over the local pool: catalog tags and container-pinned revisions are roots, unreferenced revisions and content objects younger than the 24-hour default grace are retained, and `--all`, `--until`, `--keep-storage`, `--dry-run` and `--json` control the sweep. It also reclaims abandoned imports and stale writable projections; active projections hold a lifetime lease and are skipped. `pvisor image df` reports format, pool and projection usage; `pvisor image verify` reads every reachable content object and fails on corruption. A keep target never deletes referenced data, and no background GC is scheduled automatically. `configs` retains digest-checked original OCI configuration. New local images use `image-pack-v1`; pinned prerelease V2 images retain their old locations. Docker pull still resolves the registry, but reuses matching shared-pool digests. Build commits each tag independently. `rmi` removes catalog references without reclaiming shared content; active and stopped tasks retain fixed revisions.
+After a process crash, `pvisor image prune-staging` removes abandoned staging directories with import leases. Active imports, staging directories from older releases and published images are retained. `pvisor image prune` performs a mark-and-sweep over the local pool: catalog tags and container-pinned revisions are roots, unreferenced revisions and content objects younger than the 24-hour default grace are retained, and `--all`, `--until`, `--keep-storage`, `--dry-run` and `--json` control the sweep. It also reclaims abandoned imports and stale writable projections; active projections hold a lifetime lease and are skipped. `pvisor image df` reports format, pool and projection usage; `pvisor image verify` reads every reachable content object and fails on corruption. A keep target never deletes referenced data, and no background GC is scheduled automatically.
+
+`configs` retains digest-checked original OCI configuration. Local images use [Image Pack V1](../design/experimental/image-pack/index.md#validation) only. Unsupported handles are rejected, not migrated. Docker pull still resolves the registry, but reuses matching shared-pool digests. Build commits each tag independently. `rmi` removes catalog references without reclaiming shared content; active and stopped tasks retain fixed revisions.
 
 If a lease cannot be read or is invalid, the command preserves that directory and keeps checking the others. It exits with an error that reports the number removed and the first affected path.
 
@@ -171,9 +173,9 @@ Use `--cache-image-store DIR` or `PVISOR_IMAGE_STORE` to select the server’s l
 
 ## Automatic VM lazy loading
 
-When no filesystem/S3 backend is selected and `pvisor spawn --executor vm --rootfs image=IMAGE -- COMMAND` prepares an OCI image, it probes the default socket with a two-second `ping` handshake. A compatible server enables lazy loading automatically. Missing/refused sockets (including stale sockets) prepare and read through the same local Image Pack pool. Authentication, protocol and timeout errors are reported rather than bypassed silently.
+When no filesystem/S3 backend is selected and `pvisor run --config vm.toml --rootfs image=IMAGE -- COMMAND` prepares an OCI image, it probes the default socket with a two-second `ping` handshake. A compatible server enables lazy loading automatically. Missing/refused sockets (including stale sockets) prepare and read through the same local Image Pack pool. Authentication, protocol and timeout errors are reported rather than bypassed silently.
 
-An explicit `PVISOR_CACHE_SERVER` requires the service. `PVISOR_CACHE_SERVER=off` forces the local Image Pack pool. Explicit directory rootfs and native containers retain their behavior.
+An explicit `PVISOR_CACHE_SERVER` requires the service. `PVISOR_CACHE_SERVER=off` forces the local Image Pack pool. Explicit rootfs directories are unaffected.
 
 VM clients attach an immutable read-only lower directly to the virtio-fs service, retaining their writable upper without an intermediate host FUSE mount. Host tools retain the FUSE adapter over the same backend. Metadata is fetched on demand and cached in memory for the backend lifetime. `metadata_generation` is the revision COMMIT digest. For socket/filesystem/S3 clients, verified attributes and directory pages can persist across runs; rebuilding OCI extraction does not change a published revision.
 
@@ -210,7 +212,7 @@ TCP requires a token of at least 16 bytes and literal loopback IP endpoints. The
 
 ## Wire format
 
-Only protocol 2 is accepted by the server and VM bridge. A client sends one harmless Ping before its actual request; rejection or EOF fails without downgrade. Sequential reuse allows up to four pooled client connections. Disabling reuse still sends V2. Protocol 2 transports both Image Pack V1 and retained prerelease V2 revisions. Frames use a four-byte big-endian length followed by UTF-8 JSON capped at 1 MiB. Successful read and metadata replies carry exactly the declared raw body length. Transport bodies are uncompressed (metadata objects themselves may be compressed), with mandatory length and SHA-256 validation.
+Only protocol 2 is accepted by the server and VM bridge. A client sends one harmless Ping before its actual request; rejection or EOF fails without downgrade. Sequential reuse allows up to four pooled client connections. Disabling reuse still sends protocol 2, which transports Image Pack V1 revisions. Frames use a four-byte big-endian length followed by UTF-8 JSON capped at 1 MiB. Successful read and metadata replies carry exactly the declared raw body length. Transport bodies are uncompressed (metadata objects themselves may be compressed), with mandatory length and SHA-256 validation.
 
 Request envelope:
 

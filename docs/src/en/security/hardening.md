@@ -1,11 +1,13 @@
 # Hardening
 
-Tighten progressively, from low to high risk. Verify the controls actually installed at each level with `pvisor status --review`.
+Tighten progressively, from low to high risk. Verify the controls actually installed at each level with `pvisor review --details`.
 
 ## Level 1: Protect the workspace
 
 ```bash
-pvisor spawn --safe -- codex
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" -- codex
 ```
 
 - Workspace changes go to the staging area and reach the project only after review and apply; conflicts refuse to overwrite your edits.
@@ -18,11 +20,13 @@ A cooperative proxy constrains only clients that respect proxy settings. When yo
 
 ```bash
 # 只允许必要的目标（VM 上不可绕过）
-pvisor spawn --safe --vm --rootfs image=my-agent-image:latest \
+vm=$(mktemp)
+printf '[run]\nexecutor = "vm"\nprofile = "safe"\n[vm]\nimage = "my-agent-image:latest"\n' > "$vm"
+pvisor run --config "$vm" \
   --overlaynet-allow api.openai.com:443 -- codex
 
 # 或者在 host 上拒绝所有普通出口
-pvisor spawn --safe --overlaynet-deny-all -- ./agent.sh
+pvisor run @host ./agent.sh
 ```
 
 macOS host `--safe` already blocks direct external connections; selective rules on Linux host remain cooperative. See [network boundaries](../guides/policies/network.md#网络边界) for how the paths differ.

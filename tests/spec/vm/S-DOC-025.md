@@ -19,7 +19,8 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-025 --timeout 180 <<'CASE'
 > require_rootfs
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --executor vm --rootfs "$CASE_ROOTFS" -- /bin/pwd > guest-cwd.txt
+> printf '[run]\nexecutor = "vm"\n' > vm.toml
+> pvisor run --config vm.toml --rootfs "$CASE_ROOTFS" -- /bin/pwd > guest-cwd.txt
 > CASE_COMMAND
 >
 > test "$(cat guest-cwd.txt)" = "$(cd "$PVISOR_CASE_WORKSPACE" && pwd -P)"

@@ -258,7 +258,7 @@ async fn handle(owner: &Arc<Mutex<Owner>>, envelope: Envelope) -> Result<Snapsho
     let bound = owner.lock().await.bindings[&id].clone();
     // Never retain the node mutex across an execution's IPC. A slow startup
     // identity probe must not prevent unrelated wake-ups or writeback commits.
-    let result = bound.control(HostVmCommand::Status).await;
+    let result = bound.control(HostVmCommand::Status {}).await;
     let mut state = owner.lock().await;
     let entry = state
         .policy
@@ -360,7 +360,7 @@ impl Bound {
             let path = self.binding.socket.clone();
             let (device, inode) = (self.socket_dev, self.socket_ino);
             let expected = match &command {
-                HostVmCommand::Status | HostVmCommand::Resume => {
+                HostVmCommand::Status {} | HostVmCommand::Resume {} => {
                     pvisor_core::operation::VmState::Running
                 }
                 HostVmCommand::Offload { file: None } => pvisor_core::operation::VmState::Offloaded,
@@ -397,10 +397,10 @@ impl Bound {
         let Target::Session(target) = &self.binding.target else {
             unreachable!()
         };
-        let status_only = matches!(command, HostVmCommand::Status);
+        let status_only = matches!(command, HostVmCommand::Status {});
         let expected = match command {
             HostVmCommand::Offload { .. } => Some(pvisor_core::operation::VmState::Offloaded),
-            HostVmCommand::Resume => Some(pvisor_core::operation::VmState::Running),
+            HostVmCommand::Resume {} => Some(pvisor_core::operation::VmState::Running),
             _ => None,
         };
         let response = pvisor::host_vm_exchange(
@@ -659,7 +659,7 @@ pub(in crate::daemon) async fn run(server: &Server) -> Result<()> {
                     let bound = state.bindings[id].clone();
                     let owner = owner.clone();
                     tokio::spawn(async move {
-                        let command = match action { Action::Offload(_) => HostVmCommand::Offload { file: None }, Action::Resume(_) => HostVmCommand::Resume };
+                        let command = match action { Action::Offload(_) => HostVmCommand::Offload { file: None }, Action::Resume(_) => HostVmCommand::Resume {} };
                         // No select/abort on caller disconnect: native writeback
                         // must finish or retain uncertainty before releasing slots.
                         let result = bound.control(command).await;
@@ -1096,7 +1096,7 @@ mod tests {
             .into_iter();
             for (expected, state) in [
                 (
-                    HostVmCommand::Status,
+                    HostVmCommand::Status {},
                     pvisor_core::operation::VmState::Running,
                 ),
                 (
@@ -1112,7 +1112,7 @@ mod tests {
                     pvisor_core::operation::VmState::Offloaded,
                 ),
                 (
-                    HostVmCommand::Resume,
+                    HostVmCommand::Resume {},
                     pvisor_core::operation::VmState::Running,
                 ),
             ] {
@@ -1148,7 +1148,7 @@ mod tests {
                 .unwrap();
             }
         });
-        bound.control(HostVmCommand::Status).await.unwrap();
+        bound.control(HostVmCommand::Status {}).await.unwrap();
         for _ in 0..2 {
             assert_eq!(
                 bound
@@ -1162,7 +1162,7 @@ mod tests {
             .control(HostVmCommand::Offload { file: None })
             .await
             .unwrap();
-        bound.control(HostVmCommand::Resume).await.unwrap();
+        bound.control(HostVmCommand::Resume {}).await.unwrap();
         server.await.unwrap();
         fs::remove_file(path).unwrap();
     }
@@ -1208,7 +1208,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let request: SessionControlRequest<HostVmCommand> =
                 read_host_frame(&mut stream).await.unwrap();
-            assert_eq!(request.command, HostVmCommand::Status);
+            assert_eq!(request.command, HostVmCommand::Status {});
             write_host_frame(&mut stream, &reply(&request, "running"))
                 .await
                 .unwrap();
@@ -1253,7 +1253,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let request: SessionControlRequest<HostVmCommand> =
                 read_host_frame(&mut stream).await.unwrap();
-            assert_eq!(request.command, HostVmCommand::Status);
+            assert_eq!(request.command, HostVmCommand::Status {});
             observed_tx.send(()).unwrap();
             server_gate.notified().await;
             // Exact execution identity mismatch must not release the reservation.
@@ -1316,7 +1316,7 @@ mod tests {
                 assert_eq!(
                     request.command,
                     if index == 3 {
-                        HostVmCommand::Resume
+                        HostVmCommand::Resume {}
                     } else {
                         HostVmCommand::Offload { file: None }
                     }
@@ -1347,7 +1347,7 @@ mod tests {
             .control(HostVmCommand::Offload { file: None })
             .await
             .unwrap();
-        bound.control(HostVmCommand::Resume).await.unwrap();
+        bound.control(HostVmCommand::Resume {}).await.unwrap();
         server.await.unwrap();
     }
 }

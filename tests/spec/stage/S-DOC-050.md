@@ -15,12 +15,16 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-050 --timeout 180 <<'CASE'
 > require_rootless
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --stage "$CASE_ROOT/partial-stage" -- /bin/sh -c \
+> pvisor run --config ./pvisor.toml --stage "$CASE_ROOT/partial-stage" -- /bin/sh -c \
 >   'printf one > one.txt; printf two > two.txt'
 > pvisor apply "$CASE_ROOT/partial-stage" --path one.txt
-> pvisor drop "$CASE_ROOT/partial-stage"
 > CASE_COMMAND
 >
+> assert_changes "$CASE_ROOT/partial-stage" <<'CHANGES'
+> added two.txt
+> CHANGES
+> id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["review_context"]["review_id"])' < "$CASE_ROOT/review.json")
+> pvisor drop "$CASE_ROOT/partial-stage" --reviewed "${id:?}"
 > test "$(cat one.txt)" = one
 > test ! -e two.txt
 > record_expect overlay.state discarded "$PVISOR_CASE_ROOT/partial-stage"

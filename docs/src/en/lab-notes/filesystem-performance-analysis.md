@@ -186,8 +186,7 @@ speedups against historical values. The original pinned Python 3.12 OCI manifest
 and prepared V2 pool are copied into private inventories without downloading,
 modifying historical stores, or copying old instances/projections.
 
-The standard-library checks and two-pass mmap/hash scripts match the
-[V2 user workload](lazy-image-v2-results.md#local-access).
+The workloads check the Python standard library and run two mmap/hash passes.
 Every scan authenticates 1262 files, 25,557,453 bytes and the OCI-derived aggregate
 SHA-256. Each pass includes traversal, mmap and hashing. Host page caches remain;
 the repeated pass reuses same-VM pages, not cold disk or decompression throughput.

@@ -35,11 +35,10 @@ description: 在 Apple Silicon Mac 和 Linux 上运行 Alpine，审查 Agent 提
 mkdir agent-demo && cd agent-demo && pwd
 ```
 
-让 Shell 代替 Agent 写两个文件。`--vm` 让命令在 Linux 虚拟机中执行，`--stage` 把候选改动留在项目外。请保留 `--vm`，普通 `spawn` 默认直接写宿主。
+让 Shell 代替 Agent 写两个文件。`--workspace-stage` 在断网的 Linux 镜像 VM 中执行命令，把候选改动留在项目外。
 
 ```bash
-pvisor spawn --vm --rootfs image=alpine:3.20 \
-  --stage ../stage-vm --overlaynet off -- \
+pvisor run --workspace-stage ../stage-vm --network none alpine:3.20 \
   sh -ec 'echo useful > result.txt; echo temporary > scratch.txt'
 ```
 
@@ -213,7 +212,7 @@ pvisor run --name edit-demo --network none @host sh -c '
 '
 ```
 
-`@host` 自动暂存工作区改动。唯一支持的网络模式 `--network none` 阻断对外 IP 通信并关闭 Gateway 捕获。若名称已占用，请换一个新名字，后续命令也用新名字。
+`@host` 自动暂存工作区改动。唯一支持的网络模式 `--network none` 阻断对外 IP 通信并关闭 Gateway 路由。若名称已占用，请换一个新名字，后续命令也用新名字。
 
 命令将内容写入文件，没有终端输出。两个文件应留在暂存区。检查它们是否都没有出现在原目录：
 
@@ -322,7 +321,7 @@ test ! -e scratch.txt && echo 'scratch.txt: absent'
 | 容器名与本地路径冲突 | 用 `pvisor ps -a --no-trunc` 查找[完整容器 ID](../reference/sessions.md)，用它代替名称。 |
 | `apply` 拒绝执行 | 确认容器已停止，并检查冲突或未完成的记录；见[审查与合入](../guides/review-apply.md)。 |
 
-`@host` 无法落实所需控制时会拒绝启动。不要改用普通 `spawn`：它默认在宿主上直接写入原工作区。
+`@host` 无法落实所需控制时会拒绝启动。`run --config FILE` 中的普通 Host 任务默认在宿主上直接写入原工作区。
 
 ### 可选：分开预览和确认 {#automation}
 

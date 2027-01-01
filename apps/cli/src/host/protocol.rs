@@ -82,7 +82,7 @@ impl SessionCommand {
                 let Some(session) = pvisor::Session::read(&record)? else {
                     return Ok(false);
                 };
-                let pvisor_core::Invocation::Process(process) = &session.spec().invocation;
+                let process = &session.spec().invocation;
                 Ok(process.stdin == pvisor_core::StdioMode::Inherit)
             }
             _ => Ok(false),
@@ -280,11 +280,9 @@ mod tests {
 
     #[test]
     fn nested_run_args_roundtrip_as_typed_data() {
-        let parsed = crate::cli::Cli::try_parse_from([
-            "pvisor",
-            "spawn",
-            "--executor",
-            "vm",
+        let args = args::TaskArgs::try_parse_from([
+            "task",
+            "--vm",
             "--memory",
             "256MiB",
             "--timeout",
@@ -293,16 +291,14 @@ mod tests {
             "/tmp:read",
             "--access",
             "secret:deny",
-            "--vm-ram-dedup=false",
+            "--vm-ram-backing",
+            "guest.ram",
             "--",
             "/bin/echo",
             "literal ; not a shell request",
         ])
         .unwrap();
-        let crate::cli::Command::Spawn(args) = parsed.command else {
-            panic!("expected run");
-        };
-        let request = SessionCommand::Run(args);
+        let request = SessionCommand::Run(Box::new(args));
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(value["operation"], "run");
         assert_eq!(value["args"]["command"][1], "literal ; not a shell request");
@@ -312,9 +308,8 @@ mod tests {
 
     #[test]
     fn workspace_selectors_roundtrip_in_the_existing_typed_run_request() {
-        let parsed = crate::cli::Cli::try_parse_from([
-            "pvisor",
-            "spawn",
+        let args = args::TaskArgs::try_parse_from([
+            "task",
             "--vm",
             "--rootfs-base-store",
             "/private/root-store",
@@ -328,10 +323,7 @@ mod tests {
             "true",
         ])
         .unwrap();
-        let crate::cli::Command::Spawn(args) = parsed.command else {
-            panic!("expected Run");
-        };
-        let value = serde_json::to_value(SessionCommand::Run(args)).unwrap();
+        let value = serde_json::to_value(SessionCommand::Run(Box::new(args))).unwrap();
         assert_eq!(
             value["args"]["overlayfs"]["workspace_base_store"],
             "/private/workspace-store"
@@ -352,23 +344,21 @@ mod tests {
         ] {
             let mut spec =
                 pvisor_core::SessionSpec::process("terminal-classification", "true", "/bin/true");
-            let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.stdin = stdin;
             std::fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
-            let parsed = crate::cli::Cli::try_parse_from([
-                "pvisor",
-                "spawn",
+            let args = args::TaskArgs::try_parse_from([
+                "task",
                 "--spec",
                 path.to_str().unwrap(),
                 "--result-file",
                 "result.json",
             ])
             .unwrap();
-            let crate::cli::Command::Spawn(args) = parsed.command else {
-                panic!("expected run");
-            };
             assert_eq!(
-                SessionCommand::Run(args).inherits_terminal_input().unwrap(),
+                SessionCommand::Run(Box::new(args))
+                    .inherits_terminal_input()
+                    .unwrap(),
                 stdin == pvisor_core::StdioMode::Inherit
             );
         }
@@ -410,8 +400,8 @@ mod tests {
             ("--vm-load", None),
         ];
         for (flag, value) in vm_flags {
+            assert!(args::TaskArgs::try_parse_from(["task", flag]).is_err());
             for command in [
-                "spawn",
                 "kill",
                 "inspect",
                 "apply",
@@ -437,10 +427,7 @@ mod tests {
                 crate::cli::Cli::try_parse_from(args.clone()).is_err(),
                 "{flag}"
             );
-            let mut command = crate::cli::Cli::command();
-            command.build();
-            let args =
-                crate::cli::normalize_command(args.into_iter().map(Into::into).collect(), &command);
+            let args = crate::cli::normalize_command(args.into_iter().map(Into::into).collect());
             assert!(
                 crate::cli::Cli::try_parse_from(args).is_err(),
                 "normalized {flag}"
@@ -562,7 +549,7 @@ mod tests {
         for command in ["status", "suspend", "resume"] {
             let subcommand = root.find_subcommand_mut(command).unwrap();
             let help = subcommand.render_long_help().to_string();
-            assert!(help.contains("Live VM:"), "{help}");
+            assert_eq!(help.contains("Live VM:"), command != "status", "{help}");
             for arg in subcommand
                 .get_arguments()
                 .filter(|arg| arg.get_id().as_str().starts_with("vm_"))
@@ -572,15 +559,15 @@ mod tests {
                 assert_eq!(arg.get_help_heading(), Some("Live VM"));
             }
             for flag in ["--vm-socket", "--vm-session-id", "--vm-execution-id"] {
-                assert!(help.contains(flag), "{help}");
+                assert!(!help.contains(flag), "{help}");
             }
             for flag in ["--vm-pause", "--vm-offload", "--vm-ram-file"] {
                 assert_eq!(help.contains(flag), command == "suspend", "{help}");
             }
             assert_eq!(help.contains("--vm-load"), command == "resume", "{help}");
         }
+        let task_help = args::TaskArgs::command().render_long_help().to_string();
         for command in [
-            "spawn",
             "kill",
             "inspect",
             "apply",
@@ -605,6 +592,7 @@ mod tests {
                 "--vm-load",
             ] {
                 assert!(!help.contains(flag), "{command}: {flag}");
+                assert!(!task_help.contains(flag), "task: {flag}");
             }
         }
     }

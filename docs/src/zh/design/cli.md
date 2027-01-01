@@ -1,6 +1,6 @@
 # pVisor 命令模型
 
-在 Unix 上，`pvisor run IMAGE` 创建使用独立 VM 的容器型 Session。紧跟顶层 `run` 的[任务选项](../reference/cli.md#run-task)可以切换到与 `spawn` 共用的原生任务解析器。Docker 资源查找失败不回退到任务。身份与职责见[执行模型](execution-model.md)。
+`pvisor run [OPTIONS] IMAGE [COMMAND] [ARG...]` 沿用 Docker 的参数顺序。每个镜像容器使用独立 VM。在 Unix 上，同一个解析器也接受 `@host`、`@root` 和[文件输入](../reference/cli.md#run-task)。目标之后不再解析选项。查找容器失败不会触发宿主执行。身份与职责见[执行模型](execution-model.md)。
 
 ## 选择执行路径
 
@@ -13,10 +13,10 @@ pvisor -- /bin/pwd
 pvisor run @root /bin/pwd
 ```
 
-原生任务可用 `pvisor run --session -- COMMAND`。兼容入口中，`--` 前带有原生任务参数时仍选择 `spawn`。
+原生任务可用 `pvisor run --config FILE -- COMMAND`。在根命令的 `--` 前加原生任务参数会被拒绝，不会从 VM 切换到宿主。
 
 `--stage PATH` 将 changeset 保留在指定目录。普通 host Session 省略时直接写入工作区；
-`--safe` 默认保留工作区暂存改动，生命周期见 [暂存与存储](../reference/cli.md#暂存与存储)。选中的 host、container 或 VM Provider 会在
+`--safe` 默认保留工作区暂存改动，生命周期见 [暂存与存储](../reference/cli.md#暂存与存储)。选中的 host 或 VM Provider 会在
 Run Bundle 中分别记录实际 capability 与限制。
 
 常用控制按目的分组：
@@ -24,9 +24,9 @@ Run Bundle 中分别记录实际 capability 与限制。
 | 目的 | 选项 | 结果 |
 | --- | --- | --- |
 | Filesystem | `--safe`、`--stage`、`--mount SOURCE[:TARGET]:read\|stage\|write`、`--access PATH-GLOB:deny\|warn` | 按需暂存改动并声明路径权限 |
-| Runtime | `--executor host\|container\|vm`、`--rootfs`、`--container-image` | 选择执行 Provider 与 rootfs |
+| Runtime | `--vm`、`--rootfs` | 选择 VM 或在 TOML 中设置 `run.executor`；rootfs 不选择执行器 |
 | Network | `--overlaynet-deny-all`、`--overlaynet-allow`、`--overlaynet-limit` | 请求 deny、allowlist 或限速策略 |
-| Gateway | `--gateway-mode`、`--gateway-route`、`--gateway-level` | 配置路由，并按需捕获模型流量 |
+| Gateway | `--gateway-mode` | 用 `[[gateway.routes]]` 配置模型路由，不记录对话 |
 | Limits | `--timeout`、`--memory`、`--max-processes`、`--max-open-files` | 在 Provider 支持时限制 Execution |
 | Configuration | `--config`、`--spec`、`--name`、`--pass-env` | 提供 SessionConfig 或准备好的 SessionSpec、身份和显式环境变量 |
 
@@ -38,15 +38,17 @@ Evidence 会分维度记录。
 在 Linux 上选择尚无 `result.txt` 的项目，并在项目外指定一个新暂存目录。以下命令不会把文件写回项目。
 
 ```bash
-pvisor run --session --stage ../stage-demo -- /bin/sh -c 'printf "ready\n" > result.txt'
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\n' > "$task"
+pvisor run --config "$task" --stage ../stage-demo -- /bin/sh -c 'printf "ready\n" > result.txt'
 pvisor review ../stage-demo --diff
 pvisor inspect --files ../stage-demo -- cat result.txt
 pvisor apply ../stage-demo --path result.txt --dry-run --diff
 ```
 
-`review`（也可用 `status --review`）读取历史 Bundle 并重新检查当前暂存内容。`inspect --files` 在只读视图中执行命令。最后一条命令预览写回结果。
+`review`读取历史 Bundle 并重新检查当前暂存内容。`inspect --files` 在只读视图中执行命令。最后一条命令预览写回结果。
 
-确认接受该文件后，去掉最后一条命令中的 `--dry-run --diff` 再执行。其他暂存改动会保留。要丢弃待处理的改动，可运行 `pvisor drop ../stage-demo`。写回和丢弃都要求任务已确认停止。丢弃改动后仍保留任务记录和检查点。
+确认接受该文件后，去掉最后一条命令中的 `--dry-run --diff` 再执行。其他暂存改动会保留。要丢弃待处理的改动，可运行 `pvisor drop -i ../stage-demo`。写回和丢弃都要求任务已确认停止。丢弃改动后仍保留任务记录和检查点。
 
 ## Checkpoint 与 Fork
 
@@ -65,11 +67,11 @@ pvisor fork last --state workspace --stage ../stage/branch -- codex
 `--config` 加载 TOML `SessionConfig`，替代个人 Agent 默认配置。`--` 后的命令替换
 `run.command`。CLI 先确定实际程序、执行器和 Gateway 路由，再直接向 `SessionConfig`
 应用安全预设。显式 CLI 选项优先于预设和文件默认值。文件规则默认追加，除非显式清空。
-只有 `--executor` 或其 VM 简写 `--vm` 可以覆盖 `run.executor`（默认 `host`）。
+只有 `--vm` 可以覆盖 `run.executor`（默认 `host`）。
 镜像、rootfs 和资源选项只配置已选定的执行器。
 
 `--spec` 接受准备好的 JSON `SessionSpec`，不参与配置合并。必须指定 `--result-file`，
-另可指定 `--stage` 和 `--executor host`。
+另可指定 `--stage`。
 
 公共工作流保持简单：启动 Session，检查 Evidence，然后明确决定 staged effect 的去向。Provider
 行为见[执行环境](../guides/executors/index.md)，完整选项见 [CLI 参考](../reference/cli.md)。
@@ -80,7 +82,7 @@ pvisor fork last --state workspace --stage ../stage/branch -- codex
 
 | 职责 | 入口 |
 |---|---|
-| 任务生命周期与分支 | `run --session`、`spawn`、`status`、`kill --session`、`suspend`、`resume`、`fork` |
+| 任务生命周期与分支 | `run --config`、`status`、`kill`、`suspend`、`resume`、`fork` |
 | 查看、审查与接受文件变化 | `inspect --files`、`review`、`apply`、`drop` |
 | Session 不可变检查点 | `checkpoint` |
 | 轨迹回放 | `replay` |
@@ -88,7 +90,7 @@ pvisor fork last --state workspace --stage ../stage/branch -- codex
 | 不可变镜像缓存 | Rust CacheClient; `pvisor daemon start --cache-server` |
 | 可选 daemon 自有共享页 | 本地运行用 `pvisor daemon start --memory-pool`，沙箱部署用 `pvisor daemon start --sandbox-server --memory-pool` |
 
-`status --review` 是快捷形式；`review` 是详细审查入口。Session 操作直接使用顶层命令，没有 `session` 命令层。
+用 `status` 查询生命周期，用 `review` 审查改动和证据。Session 操作直接使用顶层命令，没有 `session` 命令层。
 
 原生执行状态捕获、恢复和存储管理使用 Session 命令，能力由实际 VM profile 决定。解析器会在创建 Session 或启动工作负载之前拒绝未知命令。
 
@@ -102,8 +104,8 @@ Sandbox 生命周期及可选池所有权直接调用 `pvisor daemon`。缓存�
 
 工具来自静态表，只查可信安装目录，不搜索 PATH 或执行 discovery。安装目录与可执行文件归当前用户或 root 所有，不得 group/world 可写，拒绝符号链接。Unix `exec` 保留参数、stdio、信号和退出码；子命令自己的 `--help`/`--version` 原样转交，工具不能覆盖 Session 命令。Sandbox 部署与原生资源预算见 [daemon 架构](daemon/index.md)与[运维](daemon/operations.md)。
 
-核心默认构建不包含 Gateway。启用捕获使用 `--features gateway`；wheel 构建启用该 feature。
-无捕获时，普通显式代理仍由 OverlayNet 授权与转发。请求未编译的捕获或 Gateway debug 能力会报错。
+默认构建不包含 Gateway。使用 `--features gateway` 启用模型路由；wheel 构建启用该 feature。
+未启用时，普通显式代理仍由 OverlayNet 授权与转发，CLI 拒绝 `--gateway-mode route`。
 
 `spawn` 启动终端前端和一个 Session owner。活控制通过记录中的私有 socket 在 owner
 内执行；已停止 Session 的操作在调用方持有 `session.lock` 时执行。普通命令从 Session
@@ -130,12 +132,12 @@ Live VM flags 仍是子命令局部选项；pause/offload 互斥，`--vm-ram-fil
 `host/executable.rs` 校验可执行文件身份，在 macOS 上由 `host/macho.rs`
 核对已加载与磁盘上的 Mach-O UUID。`runtime/host_transport.rs` 共享私有路径、
 有界换行 JSON 与 peer 校验。实例控制使用 `pvisor-instance-control-4`，
-独立于调用方二进制摘要。`run` 的原生任务选择参数会进入 `spawn` 路径。
-`spawn`、`fork`、`resume` 用同一二进制启动 owner，其他 Session 命令直接执行或通过实例协议向 owner 发送命令。
+独立于调用方二进制摘要。`run` 的文件输入与兼容入口 `spawn` 复用同一份任务请求。
+原生任务启动、`fork`、`resume` 用同一二进制启动 owner，其他 Session 命令直接执行或通过实例协议向 owner 发送命令。
 Core 拥有共享 Host envelope 和 supervisor 定义。
 参见 [owner 生命周期](architecture.md#host-session-service)及
 [owner 控制](architecture.md#owner-internal-control)。
 
 `session/args.rs` 和 `session/config.rs` 负责参数解析与配置合并。`session/spawn.rs` 启动配置好的 Session；`session/spec.rs` 执行已准备的 JSON 请求，不重新应用默认值。`session/layout.rs` 解析工作区与存储路径；`session/execution.rs` 组装驱动、报告执行器结果并等待完成。`session/fork.rs` 负责工作区分支与原生执行状态恢复；`runtime/session_execution.rs` 负责持久化 Session 状态、请求回执和原生终态确认，不会仅凭已保存的文件系统推断暂停成功。
 
-Lazy 镜像所有权分开管理宿主 FUSE 挂载与 VM 直接后端附件。VM 准备路径返回直接附件，宿主卸载逻辑不会作用于该附件。模型路由与捕获见 [Gateway](gateway.md)。
+Lazy 镜像所有权分开管理宿主 FUSE 挂载与 VM 直接后端附件。VM 准备路径返回直接附件，宿主卸载逻辑不会作用于该附件。模型路由见 [Gateway](gateway.md)。

@@ -16,10 +16,11 @@ mise run examples -- 03-network-isolation  # 从仓库根执行并验证
 核心命令就是普通的 pVisor CLI：
 
 ```bash
-pvisor spawn --overlaynet-allow 127.0.0.1:<ephemeral-port> -- \
+printf '[run]\nexecutor = "host"\n' >run.toml
+pvisor run --config run.toml --overlaynet-allow 127.0.0.1:<ephemeral-port> -- \
   agent-command
 
-pvisor spawn --overlaynet-deny 127.0.0.1:<ephemeral-port> -- \
+pvisor run --config run.toml --overlaynet-deny 127.0.0.1:<ephemeral-port> -- \
   agent-command
 ```
 

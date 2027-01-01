@@ -308,19 +308,25 @@ impl RunningRecord {
     }
 }
 
+pub(super) enum ForkEndpoint {
+    Source(Box<Source>),
+    Restored { memory: Option<UnixListener> },
+}
+
 pub(super) struct Source {
     root_wal: bool,
     listener: UnixListener,
     dir: PathBuf,
     control: PathBuf,
     retained: ForkLower,
-    image: Option<ImageRoot>,
+    // Keep the attached backend alive for the lifetime of the fork service.
+    image: ImageRoot,
 }
 impl Source {
     pub(super) fn new<B>(
         store: &Store,
         instance: &Instance<B>,
-        image: &mut ImageRoot,
+        mut image: ImageRoot,
         kernel: GuestKernel,
     ) -> anyhow::Result<Self> {
         let control = socket(instance)?;
@@ -341,11 +347,8 @@ impl Source {
             dir,
             control,
             retained,
-            image: None,
+            image,
         })
-    }
-    pub(super) fn keep_image(&mut self, image: ImageRoot) {
-        self.image = Some(image);
     }
     pub(super) fn serve(self, handle: VmmHandle) -> io::Result<()> {
         std::thread::Builder::new()

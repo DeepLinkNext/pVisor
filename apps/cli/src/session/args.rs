@@ -1,13 +1,8 @@
-//! Spawn arguments and conversions from command-line values.
-use clap::{Args, ValueEnum};
+//! Native task arguments and conversions from command-line values.
+use clap::Args;
 use pvisor::session_service::StageLaunch;
-use pvisor::{
-    ContainerMount, ContainerNetwork, ContainerPlatform, FilesystemMode, GatewayMode,
-    OverlayNetMode, OverlayNetPolicy, TaskExecutorKind, TaskStdio,
-};
-use pvisor_core::gateway::{CaptureLevel, ModelRoute};
+use pvisor::{FilesystemMode, GatewayMode, OverlayNetMode, TaskExecutorKind, TaskStdio};
 use pvisor_core::network::{NetworkAccessRule, NetworkBandwidthLimit};
-use serde::Deserialize;
 use std::{path::PathBuf, str::FromStr};
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -74,23 +69,24 @@ pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = MACOS_RUN_COMMAND_LONG_ABOUT;
 const MACOS_RUN_COMMAND_LONG_ABOUT: &str = "Start a task with explicit execution settings. Host writes are direct. Host staging is unsupported on macOS: use a VM with an image or prepared Linux rootfs for --safe or --stage.\n\nUse --filesystem sandbox for Seatbelt filesystem restrictions. Full-disk reads remain ambient unless filesystem sandboxing is requested; selective network policies remain cooperative. With --overlaynet-deny-all, Seatbelt blocks non-loopback IP traffic and ambient host Unix sockets while permitting loopback proxy access and task-scoped Unix IPC.\n\nUnavailable isolation capabilities are reported as warnings in best-effort mode. With --strict, insufficient isolation guarantees cause the task to fail before Agent execution.";
 
 pub(crate) const RUN_COMMAND_ABOUT: &str =
-    "Legacy task launcher (planned for retirement); prefer run for new workloads";
+    "Start a native task. Host tasks write directly unless staging is requested.";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) const RUN_COMMAND_LONG_ABOUT: &str = RUN_COMMAND_ABOUT;
 
 #[cfg(target_os = "linux")]
-const EXECUTOR_HELP: &str = "Execution provider: host, container, or vm. `vm` uses the linked pvisor-vm runtime with KVM on Linux; host supports optional filesystem and network isolation";
+const VM_HELP: &str = "Run in a VM using pvisor-vm with KVM on Linux. Overrides run.executor.";
 #[cfg(target_os = "macos")]
-const EXECUTOR_HELP: &str = "Execution provider: host, container, or vm. `vm` uses the linked pvisor-vm runtime with HVF on macOS; host supports optional filesystem and network isolation";
+const VM_HELP: &str = "Run in a VM using pvisor-vm with HVF on macOS. Overrides run.executor.";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const EXECUTOR_HELP: &str = "Execution provider for the Agent command";
+const VM_HELP: &str = "Run in a VM. Overrides run.executor.";
 
 #[cfg(target_os = "linux")]
 const DENY_ALL_HELP: &str = "Deny all OverlayNet egress. VM `auto` enforces this on guest TCP; host execution uses a private network namespace when supported";
 #[cfg(target_os = "macos")]
 const DENY_ALL_HELP: &str = "Deny all OverlayNet egress. VM `auto` enforces this on guest TCP; host execution uses Seatbelt when supported";
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const DENY_ALL_HELP: &str = "Deny all OverlayNet egress; direct sockets remain outside the cooperative host/container proxy rule";
+const DENY_ALL_HELP: &str =
+    "Deny all OverlayNet egress; direct sockets remain outside the cooperative host proxy rule";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,13 +97,13 @@ pub(crate) struct ContainerLaunch {
 
 #[derive(Debug, Args)]
 pub(crate) struct ForegroundOptions {
-    /// Workload deadline for --workspace-stage, @host or @root (e.g. 500ms, 30s, 5m; bare numbers are ms).
+    /// Deadline for foreground tasks (e.g. 500ms, 30s, 5m; bare numbers are ms).
     #[arg(long, value_name = "DURATION")]
     timeout: Option<DurationMs>,
-    /// Write ExecutionResult JSON directly to a new host file outside task storage; not staged, never overwritten (--workspace-stage, @host or @root).
+    /// Write result JSON to a new host file outside task storage; not staged, never overwritten.
     #[arg(long, value_name = "FILE")]
     result_file: Option<PathBuf>,
-    /// Skip personal Agent files and presets on @host. Already the default on @root.
+    /// Skip personal Agent files and presets on foreground tasks. Already the default on @root.
     #[arg(long)]
     no_agent_defaults: bool,
 }
@@ -132,7 +128,84 @@ impl ForegroundOptions {
     }
 }
 
-#[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Args)]
+pub(crate) struct FileOptions {
+    /// Run a TOML task. Plain Host tasks write directly unless staged.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) config: Option<PathBuf>,
+    /// Run a prepared Host task from JSON; requires --result-file.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) spec: Option<PathBuf>,
+    /// Task changeset directory for --config or --spec.
+    #[arg(long, value_name = "PATH")]
+    stage: Option<PathBuf>,
+    #[command(flatten)]
+    policy: TaskPolicyOptions,
+    #[command(flatten)]
+    vm: VmOverrides,
+    #[command(flatten)]
+    overlayfs: OverlayFsOverrides,
+    #[command(flatten)]
+    overlaynet: OverlayNetOverrides,
+    #[command(flatten)]
+    gateway: GatewayOverrides,
+}
+
+impl FileOptions {
+    // Clap groups contain the direct fields of each leaf Args type.
+    pub(crate) fn override_ids(command: &clap::Command) -> impl Iterator<Item = &clap::Id> {
+        let groups = [
+            TaskPolicyOptions::group_id(),
+            VmOverrides::group_id(),
+            OverlayFsOverrides::group_id(),
+            OverlayNetOverrides::group_id(),
+            GatewayOverrides::group_id(),
+        ];
+        command
+            .get_groups()
+            .filter(move |group| groups.iter().flatten().any(|id| id == group.get_id()))
+            .flat_map(clap::ArgGroup::get_args)
+            .filter(|id| *id != "vm_shared_memory_pool")
+    }
+
+    pub(crate) fn shared_memory_pool(&self) -> bool {
+        self.vm.vm_shared_memory_pool
+    }
+
+    pub(crate) fn into_task(
+        self,
+        command: Vec<String>,
+        name: Option<String>,
+        cpu: Option<u16>,
+        memory: Option<String>,
+    ) -> anyhow::Result<TaskArgs> {
+        Ok(TaskArgs {
+            command,
+            config: self.config,
+            spec: self.spec,
+            stage: self.stage,
+            run: TaskOverrides {
+                name,
+                cpu,
+                memory: memory
+                    .as_deref()
+                    .map(str::parse)
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?,
+                policy: self.policy,
+                ..Default::default()
+            },
+            vm: self.vm,
+            overlayfs: self.overlayfs,
+            overlaynet: self.overlaynet,
+            gateway: self.gateway,
+            ..Default::default()
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, clap::Parser, serde::Serialize, serde::Deserialize)]
+#[command(about = RUN_COMMAND_ABOUT, long_about = RUN_COMMAND_LONG_ABOUT)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskArgs {
     #[arg(skip)]
@@ -147,7 +220,8 @@ pub(crate) struct TaskArgs {
     /// Prepared JSON task specification for delegated execution. Requires --result-file and the host executor.
     #[arg(long, value_name = "FILE")]
     pub(super) spec: Option<PathBuf>,
-    /// TOML task configuration. Explicit CLI values take precedence over the file, which replaces personal Agent defaults.
+    /// Use `pvisor run --config FILE` for [vm] tuning,
+    /// [[overlaynet.rules]] and [[gateway.routes]]. Replaces personal Agent files.
     #[arg(long, value_name = "FILE")]
     pub(super) config: Option<PathBuf>,
 
@@ -165,9 +239,7 @@ pub(crate) struct TaskArgs {
 
     #[command(flatten, next_help_heading = "Task options")]
     pub(super) run: TaskOverrides,
-    #[command(flatten, next_help_heading = "Container executor options")]
-    pub(super) container: ContainerOverrides,
-    #[command(flatten, next_help_heading = "VM executor options")]
+    #[command(flatten, next_help_heading = "Executor options")]
     pub(super) vm: VmOverrides,
     #[command(flatten, next_help_heading = "OverlayFS options")]
     pub(super) overlayfs: OverlayFsOverrides,
@@ -177,8 +249,8 @@ pub(crate) struct TaskArgs {
     pub(super) gateway: GatewayOverrides,
 
     /// Agent command; replaces `run.command` from the TOML spec.
-    #[arg(trailing_var_arg = true)]
-    pub(super) command: Vec<String>,
+    #[arg(trailing_var_arg = true, help_heading = "Arguments")]
+    pub(crate) command: Vec<String>,
 }
 
 impl TaskArgs {
@@ -218,7 +290,7 @@ impl TaskArgs {
     pub(crate) fn image_workspace(image: String, command: Vec<String>, stage: PathBuf) -> Self {
         let mut args = Self::safe_host(command, None, false);
         args.run.executor = Some(TaskExecutorKind::Vm);
-        args.run.stdio = Some(TaskStdio::Capture);
+        args.run.policy.stdio = Some(TaskStdio::Capture);
         args.no_agent_defaults = true;
         args.stage = Some(stage);
         args.vm.rootfs = Some(format!("image={image}"));
@@ -230,8 +302,11 @@ impl TaskArgs {
             command,
             run: TaskOverrides {
                 executor: Some(TaskExecutorKind::Host),
-                safe: true,
-                stdio: interactive.then_some(TaskStdio::Inherit),
+                policy: TaskPolicyOptions {
+                    safe: true,
+                    stdio: interactive.then_some(TaskStdio::Inherit),
+                    ..Default::default()
+                },
                 name,
                 ..Default::default()
             },
@@ -257,7 +332,7 @@ impl TaskArgs {
     pub(crate) fn noninteractive_host(&self) -> bool {
         self.stage_launch.is_none()
             && self.container_launch.is_some()
-            && self.run.stdio != Some(TaskStdio::Inherit)
+            && self.run.policy.stdio != Some(TaskStdio::Inherit)
     }
 
     pub(crate) fn inherits_terminal_input(&self) -> anyhow::Result<bool> {
@@ -269,24 +344,17 @@ impl TaskArgs {
             }));
         };
         let spec = super::config::load_spec(path)?;
-        let pvisor_core::Invocation::Process(process) = &spec.invocation;
+        let process = &spec.invocation;
         Ok(process.stdin == pvisor_core::StdioMode::Inherit)
     }
 
     pub(crate) fn validate_spec_options(
-        &self,
-        root: &clap::Command,
-        parsed: &clap::ArgMatches,
+        command: &clap::Command,
+        matches: &clap::ArgMatches,
     ) -> anyhow::Result<()> {
-        if self.spec.is_none() {
+        if !matches.contains_id("spec") {
             return Ok(());
         }
-        let (name, matches) = parsed
-            .subcommand()
-            .ok_or_else(|| anyhow::anyhow!("missing spawn arguments"))?;
-        let command = root
-            .find_subcommand(name)
-            .ok_or_else(|| anyhow::anyhow!("missing spawn command"))?;
         // Check the parser's explicit inputs, including aliases and explicit false values.
         // New execution options must not silently become valid for a prepared SessionSpec.
         for arg in command.get_arguments() {
@@ -296,16 +364,17 @@ impl TaskArgs {
             }
             match id {
                 "spec" | "result_file" | "stage" => {}
-                "executor" if self.run.executor == Some(TaskExecutorKind::Host) => {}
                 "config" => anyhow::bail!("--spec and --config are mutually exclusive"),
-                "command" => anyhow::bail!("a command cannot be combined with a JSON --spec"),
+                "command" | "invocation" => {
+                    anyhow::bail!("a command cannot be combined with a JSON --spec")
+                }
                 _ => anyhow::bail!(
-                    "JSON --spec supports only host execution with --result-file, optional --stage and --executor host; cannot override {arg}"
+                    "JSON --spec supports only host execution with --result-file and optional --stage; cannot override {arg}"
                 ),
             }
         }
         anyhow::ensure!(
-            self.result_file.is_some(),
+            matches.contains_id("result_file"),
             "JSON --spec requires --result-file"
         );
         Ok(())
@@ -313,10 +382,7 @@ impl TaskArgs {
 
     pub(super) fn has_explicit_grants(&self) -> bool {
         !self.overlaynet.overlaynet_allow.is_empty()
-            || !self.overlaynet.overlaynet_rule.is_empty()
-            || self.overlaynet.overlaynet_policy.is_some()
-            || !self.run.pass_env.is_empty()
-            || !self.container.container_mount.is_empty()
+            || !self.run.policy.pass_env.is_empty()
             || !self.overlayfs.mounts.is_empty()
     }
 }
@@ -324,32 +390,41 @@ impl TaskArgs {
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TaskOverrides {
-    /// Require sandbox isolation and apply Agent-aware network/file presets; explicit CLI overrides win. Does not select an executor.
-    #[arg(long)]
-    pub(super) safe: bool,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub(super) policy: TaskPolicyOptions,
     /// Human-readable task label, not a unique container name.
     #[arg(long)]
     pub(super) name: Option<String>,
-    #[arg(long, value_parser = super::values::run_executor_kind(), help = EXECUTOR_HELP)]
+    // Docker-style targets pin the backend independently of personal Agent files.
+    #[arg(skip)]
     pub(super) executor: Option<TaskExecutorKind>,
-    /// Filesystem access policy; independent from OverlayNet and OverlayFS staging.
-    #[arg(long, value_parser = super::values::filesystem_mode())]
-    pub(super) filesystem: Option<FilesystemMode>,
     /// Fail the task when it runs longer than DURATION (for example `30s` or `5m`).
     #[arg(long, value_name = "DURATION")]
     pub(super) timeout: Option<DurationMs>,
+    /// Maximum memory for the Agent execution (for example `256MiB` or `4GiB`).
+    #[arg(long, alias = "mem", value_name = "SIZE")]
+    pub(super) memory: Option<ByteSize>,
+    /// VM vCPU count; requires --vm or run.executor = "vm".
+    #[arg(long, value_name = "COUNT")]
+    pub(super) cpu: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TaskPolicyOptions {
+    /// Require sandbox isolation and apply Agent-aware network/file presets; explicit CLI overrides win. Does not select an executor.
+    #[arg(long)]
+    pub(super) safe: bool,
+    /// Filesystem access policy; independent from OverlayNet and OverlayFS staging.
+    #[arg(long, value_parser = super::values::filesystem_mode())]
+    pub(super) filesystem: Option<FilesystemMode>,
     /// Agent stdio: `inherit` keeps the terminal, `capture` saves output in the task record.
-    #[arg(long, value_parser = super::values::run_stdio())]
+    #[arg(long, value_parser = super::values::run_stdio(), hide_possible_values = true)]
     pub(super) stdio: Option<TaskStdio>,
     /// Fail before execution unless every requested capability has a non-bypassable boundary.
     #[arg(long)]
     pub(super) strict: bool,
-    /// Maximum memory for the Agent execution (for example `256MiB` or `4GB`).
-    #[arg(long, visible_alias = "mem", value_name = "SIZE")]
-    pub(super) memory: Option<ByteSize>,
-    /// VM vCPU count; requires --vm or --executor vm.
-    #[arg(long, value_name = "COUNT")]
-    pub(super) cpu: Option<u16>,
     /// Project one host environment variable by name; repeat as needed.
     #[arg(long, value_name = "NAME")]
     pub(super) pass_env: Vec<String>,
@@ -373,105 +448,42 @@ pub(super) struct TaskOverrides {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ContainerOverrides {
-    /// Native OCI runtime executable (defaults to `runc`).
-    #[arg(long, value_name = "PATH")]
-    pub(super) container_runtime: Option<PathBuf>,
-    /// OCI image containing the Agent command; requires the container executor.
-    #[arg(long, value_name = "IMAGE")]
-    pub(super) container_image: Option<String>,
-    /// Existing OCI rootfs directory (otherwise container image is prepared).
-    #[arg(long, value_name = "PATH")]
-    pub(super) container_rootfs: Option<PathBuf>,
-    /// Assert the native OCI platform (`linux/amd64` or `linux/arm64`).
-    /// Must match the host architecture; cross-platform selection is unsupported.
-    #[arg(long, value_name = "PLATFORM")]
-    pub(super) container_platform: Option<ContainerPlatform>,
-    /// Container network mode; host keeps the in-process Gateway reachable.
-    #[arg(long, value_parser = super::values::container_network())]
-    pub(super) container_network: Option<ContainerNetwork>,
-    /// Container-native workdir used when pVisor does not inject an OverlayFS cwd.
-    #[arg(long, value_name = "PATH")]
-    pub(super) container_workdir: Option<PathBuf>,
-    /// Container user (`uid`, `uid:gid`, or name).
-    #[arg(long, value_name = "USER")]
-    pub(super) container_user: Option<String>,
-    /// Mount the image root filesystem read-only.
-    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
-    pub(super) container_read_only_rootfs: Option<bool>,
-    /// TOML inline-table bind mount; repeat to replace configured mounts.
-    #[arg(long, value_name = "MOUNT")]
-    pub(super) container_mount: Vec<ContainerMountArg>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Args, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct VmOverrides {
     /// Host-only VM control socket; requires an existing private (0700) parent and a new path.
-    #[arg(long = "vm-control-socket", value_name = "PATH")]
+    #[arg(long, hide = true, value_name = "PATH")]
     pub(super) vm_control_socket: Option<PathBuf>,
     /// Create a private file backing the VM's live RAM (must not already exist).
-    #[arg(long = "vm-ram-backing", value_name = "FILE")]
+    #[arg(long, hide = true, value_name = "FILE")]
     pub(super) vm_ram_backing: Option<PathBuf>,
-    /// Commit RAM as Seekable base/delta generations (requires Linux FUSE).
-    #[arg(long = "vm-ram-compression", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
-    pub(super) vm_ram_compression: Option<bool>,
-    /// Linux x86_64 live cold RAM compression in an instance-local store (requires kernel-fault userfaultfd access; no FUSE).
-    #[arg(long = "vm-cold-ram-compression", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
-    pub(super) vm_cold_ram_compression: Option<bool>,
-    /// Opt in to host RAM dedup and cross-workload sharing risks; shared live RAM is skipped, private restored COW is eligible. Advice is not merged bytes.
-    #[arg(long = "vm-ram-dedup", value_name = "BOOL", num_args = 0..=1, default_missing_value = "true", require_equals = true)]
-    pub(super) vm_ram_dedup: Option<bool>,
     /// Experimental shared pool: auto finds/starts the same-user daemon; a socket requires an existing pool.
-    #[arg(long = "vm-memory-pool", value_name = "auto|SOCKET")]
+    #[arg(long, hide = true, value_name = "auto|SOCKET")]
     pub(super) vm_memory_pool: Option<PathBuf>,
-    /// Use the same-user shared memory pool, starting its daemon if needed (--vm-memory-pool auto).
+    /// Use the same-user shared memory pool, starting its daemon if needed.
     #[arg(short = 'M', conflicts_with = "vm_memory_pool")]
     #[serde(default)]
     pub(super) vm_shared_memory_pool: bool,
-    /// Caller-provided same-host resource service for restored RAM; no bundled node server.
-    #[arg(long = "vm-node-socket", value_name = "SOCKET")]
-    pub(super) vm_node_socket: Option<PathBuf>,
-    /// Immutable filesystem pool for Linux x86_64 no-network native checkpoints.
-    /// Must be independent of VM-writable roots and on the task's volume.
-    #[arg(long = "vm-snapshot-filesystem-pool", value_name = "DIR")]
-    pub(super) vm_snapshot_filesystem_pool: Option<PathBuf>,
-    /// Shorthand for `--executor vm`.
-    #[arg(long)]
+    #[arg(long, help = VM_HELP)]
     pub(super) vm: bool,
-    /// Rootfs for the selected VM or container: host (Linux), <PATH>, or image=<IMAGE>.
+    /// Rootfs for the selected VM: host (Linux), <PATH>, or image=<IMAGE>.
     #[arg(long)]
     pub(super) rootfs: Option<String>,
     /// Private SnapshotStore containing a durably prepared rootfs.
-    #[arg(long, requires = "rootfs_base", conflicts_with = "rootfs")]
+    #[arg(long, hide = true, requires = "rootfs_base", conflicts_with = "rootfs")]
     pub(super) rootfs_base_store: Option<PathBuf>,
     /// Prepared base id; requires --rootfs-base-store, not an immutability promise.
-    #[arg(long, requires = "rootfs_base_store", conflicts_with = "rootfs")]
+    #[arg(
+        long,
+        hide = true,
+        requires = "rootfs_base_store",
+        conflicts_with = "rootfs"
+    )]
     pub(super) rootfs_base: Option<String>,
     /// Content-addressed OCI image cache directory.
-    #[arg(long = "image-store", value_name = "DIR")]
+    #[arg(long = "image-store", hide = true, value_name = "DIR")]
     pub(super) vm_image_store: Option<PathBuf>,
     /// Directory containing libkrunfw; packaged builds discover it automatically.
-    #[arg(long = "vm-library-dir", value_name = "PATH")]
+    #[arg(long, hide = true, value_name = "PATH")]
     pub(super) vm_library_dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct ContainerMountArg(pub(super) ContainerMount);
-
-impl FromStr for ContainerMountArg {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        #[derive(Deserialize)]
-        struct Wrapper {
-            mount: ContainerMount,
-        }
-        let source = format!("mount = {{ {value} }}");
-        toml::from_str::<Wrapper>(&source)
-            .map(|wrapper| Self(wrapper.mount))
-            .map_err(|error| format!("invalid container mount: {error}"))
-    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -582,10 +594,15 @@ impl FromStr for FilesystemAccessArg {
 #[serde(deny_unknown_fields)]
 pub(super) struct OverlayFsOverrides {
     /// Private SnapshotStore containing a durably prepared workspace generation.
-    #[arg(long, requires = "workspace_base", value_name = "STORE")]
+    #[arg(long, hide = true, requires = "workspace_base", value_name = "STORE")]
     pub(super) workspace_base_store: Option<PathBuf>,
     /// Fixed read generation; the live workspace remains the apply target.
-    #[arg(long, requires = "workspace_base_store", value_name = "ID")]
+    #[arg(
+        long,
+        hide = true,
+        requires = "workspace_base_store",
+        value_name = "ID"
+    )]
     pub(super) workspace_base: Option<String>,
     /// Stage persistence: checkpoint (default), strict, or ephemeral (no durable completion/apply).
     #[arg(long = "stage-durability", value_name = "checkpoint|strict|ephemeral")]
@@ -611,20 +628,19 @@ pub(super) struct OverlayFsOverrides {
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OverlayNetOverrides {
-    /// Network driver: auto selects VM smoltcp, proxy is host/container only, off disables it.
+    /// Network driver: auto selects VM smoltcp, proxy is host only, off disables it.
     #[arg(
         long,
         value_parser = super::values::overlay_net_mode(),
+        hide_possible_values = true,
         value_name = "MODE",
         num_args = 0..=1,
         default_missing_value = "proxy"
     )]
     pub(super) overlaynet: Option<OverlayNetMode>,
     /// Proxy listen address (default 127.0.0.1:0; port 0 lets the OS choose). Enables OverlayNet.
-    #[arg(long, value_name = "ADDR")]
+    #[arg(long, hide = true, value_name = "ADDR")]
     pub(super) overlaynet_listen: Option<String>,
-    #[arg(long, value_parser = super::values::overlay_net_policy(), hide = true)]
-    pub(super) overlaynet_policy: Option<OverlayNetPolicy>,
     /// Allowed HOST[:PORT] or CIDR[:PORT]; enables the executor's OverlayNet driver.
     #[arg(long, value_name = "TARGET")]
     pub(super) overlaynet_allow: Vec<OverlayNetTargetArg>,
@@ -637,18 +653,9 @@ pub(super) struct OverlayNetOverrides {
     #[arg(
         long,
         help = DENY_ALL_HELP,
-        conflicts_with_all = [
-            "overlaynet_allow",
-            "overlaynet_deny",
-            "overlaynet_limit",
-            "overlaynet_rule",
-            "overlaynet_policy"
-        ]
+        conflicts_with_all = ["overlaynet_allow", "overlaynet_deny", "overlaynet_limit"]
     )]
     pub(super) overlaynet_deny_all: bool,
-    /// TOML inline-table fields for one structured rule; repeat to replace configured rules.
-    #[arg(long, value_name = "RULE", hide = true)]
-    pub(super) overlaynet_rule: Vec<OverlayNetRuleArg>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -767,80 +774,18 @@ fn parse_bandwidth(value: &str) -> Result<u64, String> {
     ))
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(super) struct OverlayNetRuleArg(pub(super) NetworkAccessRule);
-
-impl FromStr for OverlayNetRuleArg {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        #[derive(Deserialize)]
-        struct Wrapper {
-            rule: NetworkAccessRule,
-        }
-        let source = format!("rule = {{ {value} }}");
-        toml::from_str::<Wrapper>(&source)
-            .map(|wrapper| Self(wrapper.rule))
-            .map_err(|error| format!("invalid OverlayNet rule: {error}"))
-    }
-}
-
 #[derive(Debug, Clone, Default, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GatewayOverrides {
-    /// Enable the in-process Gateway for LLM traffic capture, or disable it.
+    /// In-process model routing without a transcript. Configure routes in TOML.
     #[arg(long, value_parser = super::values::gateway_mode())]
     pub(super) gateway_mode: Option<GatewayMode>,
     /// Gateway admin API listen address (default 127.0.0.1:0; port 0 lets the OS choose).
-    #[arg(long, value_name = "ADDR")]
+    #[arg(long, hide = true, value_name = "ADDR")]
     pub(super) gateway_admin_listen: Option<String>,
-    /// Gateway capture detail level.
-    #[arg(long, value_enum)]
-    pub(super) gateway_level: Option<GatewayLevel>,
     /// Header name used to group Gateway requests into sessions.
-    #[arg(long, value_name = "HEADER")]
+    #[arg(long, hide = true, value_name = "HEADER")]
     pub(super) gateway_session_header: Option<String>,
-    /// Enable or disable Gateway diagnostics.
-    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
-    pub(super) gateway_debug: Option<bool>,
-    /// TOML inline-table fields for one model route; repeat to replace configured routes.
-    #[arg(long, value_name = "ROUTE")]
-    pub(super) gateway_route: Vec<GatewayRouteArg>,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum, serde::Serialize, serde::Deserialize)]
-pub(super) enum GatewayLevel {
-    Summary,
-    Dialogue,
-    Full,
-}
-
-impl From<GatewayLevel> for CaptureLevel {
-    fn from(level: GatewayLevel) -> Self {
-        match level {
-            GatewayLevel::Summary => Self::Summary,
-            GatewayLevel::Dialogue => Self::Dialogue,
-            GatewayLevel::Full => Self::Full,
-        }
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub(super) struct GatewayRouteArg(pub(super) ModelRoute);
-
-impl FromStr for GatewayRouteArg {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        #[derive(Deserialize)]
-        struct Wrapper {
-            route: ModelRoute,
-        }
-        let source = format!("route = {{ {value} }}");
-        toml::from_str::<Wrapper>(&source)
-            .map(|wrapper| Self(wrapper.route))
-            .map_err(|error| format!("invalid Gateway route: {error}"))
-    }
 }
 
 #[cfg(test)]
@@ -853,12 +798,19 @@ mod tests {
     #[test]
     fn removed_interactive_flags_are_rejected() {
         for flag in ["--tui", "--ask"] {
-            assert!(Cli::try_parse_from(["pvisor", "spawn", flag, "--", "bash"]).is_err());
+            assert!(TaskArgs::try_parse_from(["task", flag, "--", "bash"]).is_err());
         }
         assert!(Cli::try_parse_from(["pvisor", "resume", "last", "--tui"]).is_err());
-        assert!(
-            Cli::try_parse_from(["pvisor", "spawn", "--access", ".env:ask", "--", "bash"]).is_err()
-        );
+        assert!(TaskArgs::try_parse_from(["task", "--access", ".env:ask", "--", "bash"]).is_err());
+    }
+
+    #[test]
+    fn retired_flags_in_the_workload_are_literal() {
+        let command = ["echo", "--executor", "host", "--gateway-mode", "capture"];
+        let args =
+            TaskArgs::try_parse_from(["task", "--vm", "--"].into_iter().chain(command)).unwrap();
+        assert!(args.vm.vm);
+        assert_eq!(args.command, command);
     }
 
     #[test]
@@ -872,9 +824,6 @@ mod tests {
             &["--stage", "drop"],
             &["--stage", "drop:/tmp/task"],
             &["--name", "smoke"],
-            &["--executor", "host"],
-            &["--executor", "container"],
-            &["--executor", "vm"],
             &["--vm"],
             &["--rootfs", "host"],
             &["--rootfs", "/tmp/rootfs"],
@@ -895,15 +844,6 @@ mod tests {
             &["--max-open-files", "32"],
             &["--max-file-size", "1MiB"],
             &["--overlayfs-max-size", "2GiB"],
-            &["--container-runtime", "runc"],
-            &["--container-image", "alpine:latest"],
-            &["--container-rootfs", "/tmp/rootfs"],
-            &["--container-platform", "linux/amd64"],
-            &["--container-network", "none"],
-            &["--container-workdir", "/workspace"],
-            &["--container-user", "1000:1000"],
-            &["--container-read-only-rootfs"],
-            &["--container-mount", "source=\"/tmp\",target=\"/workspace\""],
             &["--mount", "/tmp/lower:read"],
             &["--access", "**/.ssh:deny"],
             &["--overlaynet", "proxy"],
@@ -914,31 +854,20 @@ mod tests {
             &["--overlaynet-deny", "10.0.0.0/8"],
             &["--overlaynet-limit", "example.com=1mbps"],
             &["--overlaynet-deny-all"],
-            &["--gateway-mode", "capture"],
+            &["--gateway-mode", "route"],
             &["--gateway-admin-listen", "127.0.0.1:19090"],
-            &["--gateway-level", "full"],
             &["--gateway-session-header", "X-Session-ID"],
-            &["--gateway-debug"],
-            &[
-                "--gateway-route",
-                "name=\"default\",upstream=\"https://example.com\"",
-            ],
         ];
         for &options in cases {
-            let args = ["pvisor", "spawn"]
-                .into_iter()
-                .chain(options.iter().copied());
-            let help = Cli::try_parse_from(args.clone().chain(["--help"])).unwrap_err();
+            let args = ["task"].into_iter().chain(options.iter().copied());
+            let help = TaskArgs::try_parse_from(args.clone().chain(["--help"])).unwrap_err();
             assert_eq!(
                 help.kind(),
                 clap::error::ErrorKind::DisplayHelp,
                 "{options:?}: {help}"
             );
-            let parsed =
-                Cli::try_parse_from(args).unwrap_or_else(|error| panic!("{options:?}: {error}"));
-            let crate::cli::Command::Spawn(task) = parsed.command else {
-                panic!("expected spawn for {options:?}");
-            };
+            let task = TaskArgs::try_parse_from(args)
+                .unwrap_or_else(|error| panic!("{options:?}: {error}"));
             assert!(
                 task.command.is_empty(),
                 "{options:?} became workload arguments"
@@ -951,27 +880,16 @@ mod tests {
         use clap::{CommandFactory, FromArgMatches};
         for options in [
             vec!["--result-file", "result.json"],
-            vec![
-                "--executor",
-                "host",
-                "--stage",
-                "stage",
-                "--result-file=result.json",
-            ],
+            vec!["--stage", "stage", "--result-file=result.json"],
         ] {
-            let mut command = Cli::command();
+            let mut command = TaskArgs::command();
             let matches = command
                 .try_get_matches_from_mut(
-                    ["pvisor", "spawn", "--spec", "task.json"]
-                        .into_iter()
-                        .chain(options),
+                    ["task", "--spec", "task.json"].into_iter().chain(options),
                 )
                 .unwrap();
-            let crate::cli::Command::Spawn(run) = Cli::from_arg_matches(&matches).unwrap().command
-            else {
-                panic!("expected spawn");
-            };
-            run.validate_spec_options(&command, &matches).unwrap();
+            TaskArgs::from_arg_matches(&matches).unwrap();
+            TaskArgs::validate_spec_options(&command, &matches).unwrap();
         }
     }
 
@@ -979,19 +897,20 @@ mod tests {
     fn spawn_help_describes_the_executor_and_platform_boundary() {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            assert!(EXECUTOR_HELP.contains("pvisor-vm"));
-            assert!(!EXECUTOR_HELP.contains("libkrun"));
-            assert!(EXECUTOR_HELP.contains(if cfg!(target_os = "linux") {
+            assert!(VM_HELP.contains("pvisor-vm"));
+            assert!(!VM_HELP.contains("libkrun"));
+            assert!(VM_HELP.contains(if cfg!(target_os = "linux") {
                 "KVM on Linux"
             } else {
                 "HVF on macOS"
             }));
         }
-        let help = Cli::try_parse_from(["pvisor", "spawn", "--help"])
+        let help = TaskArgs::try_parse_from(["task", "--help"])
             .unwrap_err()
             .to_string();
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(help.contains("cross-platform selection is unsupported"));
+        assert!(help.contains("Rootfs for the selected VM"));
+        assert!(!help.contains("[container]") && !help.contains("native OCI"));
         #[cfg(target_os = "linux")]
         {
             assert!(help.contains("host filesystem view by default"));
@@ -1012,7 +931,7 @@ mod tests {
 
     #[test]
     fn spawn_help_exposes_filesystem_and_network_options() {
-        let error = Cli::try_parse_from(["pvisor", "spawn", "--help"]).unwrap_err();
+        let error = TaskArgs::try_parse_from(["task", "--help"]).unwrap_err();
         let help = error.to_string();
         let words: Vec<_> = help.split_whitespace().collect();
         for option in [
@@ -1025,27 +944,50 @@ mod tests {
             "--stage",
             "--overlayfs-max-size",
             "--rootfs",
-            "--workspace-base-store",
-            "--workspace-base",
+            "-M",
+            "--config",
         ] {
             assert!(words.contains(&option), "missing {option}");
         }
         assert!(help.contains("--overlaynet [<MODE>]"));
-        assert!(!help.contains("--overlaynet-policy"));
-        assert!(!help.contains("--overlaynet-rule"));
+        for hidden in [
+            "--executor",
+            "--gateway-level",
+            "--overlaynet-policy",
+            "--overlaynet-rule",
+            "--container-",
+            "--vm-",
+            "--image-store",
+            "--workspace-base",
+            "--rootfs-base",
+            "--gateway-route",
+            "--gateway-debug",
+            "--overlaynet-listen",
+        ] {
+            assert!(!help.contains(hidden), "{hidden}");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case("1GiB", 1 << 30, 1024)]
+    #[case("512MiB", 512 << 20, 512)]
+    #[case("1GB", 1_000_000_000, 1024)]
+    #[case("512MB", 512_000_000, 512)]
+    fn memory_units_preserve_native_bytes_and_docker_mib(
+        #[case] size: &str,
+        #[case] bytes: u64,
+        #[case] mib: u32,
+    ) {
+        assert_eq!(size.parse::<ByteSize>().unwrap().0, bytes);
+        assert_eq!(pvisor_core::parse_container_memory_mib(size).unwrap(), mib);
     }
 
     #[test]
     fn macos_help_disclosures_are_rendered_on_every_platform() {
         use clap::CommandFactory;
 
-        let mut command = Cli::command()
-            .mut_subcommand("spawn", |run| run.long_about(MACOS_RUN_COMMAND_LONG_ABOUT));
-        let help = command
-            .find_subcommand_mut("spawn")
-            .expect("run subcommand")
-            .render_long_help()
-            .to_string();
+        let mut command = TaskArgs::command().long_about(MACOS_RUN_COMMAND_LONG_ABOUT);
+        let help = command.render_long_help().to_string();
         // Terminal wrapping must not affect checks of the safety description.
         let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
         for disclosure in [

@@ -22,5 +22,4 @@
 ## 测试引用
 
 - `tests/semantic_conversion.rs`（经生产 understanding / bridge 入口）
-- `src/dialogue_extract/completions.rs`、`responses.rs`
-- `tests/ag_fixture_tests.rs`（部分 capture case）
+- `tests/ag_fixture_tests.rs`（流式协议与用量统计）

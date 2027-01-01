@@ -187,7 +187,7 @@ pub(super) async fn execute_config(
         cfg!(target_os = "linux")
             || config.task.executor == TaskExecutorKind::Vm
             || config.overlayfs.is_none(),
-        "Host staging requires Linux FUSE; use --executor vm with a Linux image or prepared rootfs"
+        "Host staging requires Linux FUSE; use --vm with a Linux image or prepared rootfs"
     );
 
     #[cfg(target_os = "linux")]
@@ -215,22 +215,6 @@ pub(super) async fn execute_config(
         );
     }
 
-    if config.task.executor == TaskExecutorKind::Container {
-        let mut sources = vec![workspace.clone()];
-        sources.extend(
-            config
-                .container
-                .mounts
-                .iter()
-                .map(|mount| mount.source.clone()),
-        );
-        if let Some(rootfs) = &config.container.rootfs
-            && rootfs != Path::new("/")
-        {
-            sources.push(rootfs.clone());
-        }
-        crate::host::reject_guest_exposure(sources)?;
-    }
     let (storage, overlay) = resolve_storage_layout(&config, &workspace, &session_id, whole_root)?;
     if let Some(path) = &options.result_file {
         validate_result_file_destination(path, &storage)?;
@@ -260,12 +244,6 @@ pub(super) async fn execute_config(
         overlay.unwrap_or_default(),
         options.agent_defaults,
     )?;
-
-    #[cfg(feature = "gateway")]
-    if config.gateway.debug {
-        pvisor_gateway::runtime::debug::enable_debug_stderr();
-        pvisor_gateway::runtime::debug::enable_debug(&storage)?;
-    }
 
     #[cfg(target_os = "linux")]
     let rootless_available = match rootless_probe {
@@ -309,10 +287,6 @@ pub(super) async fn execute_config(
                     descriptor.isolation == pvisor_core::IsolationKind::SandboxedProcess;
             }
             builder.executor(Arc::new(executor))
-        }
-        ValidatedExecutor::Container(executor) => {
-            policy_source.validate_executor(&executor.descriptor())?;
-            builder.executor(executor)
         }
         ValidatedExecutor::Vm(executor) => {
             pvisor::startup_mark_session("cli.vm_inputs_ready", &session_id);
@@ -397,7 +371,7 @@ fn report_result(
             "To reuse the name: review → optionally export → apply or discard remaining changes → pvisor rm {name}. Export alone keeps changes staged."
         );
     } else if !whole_root && bundle.filesystem.is_none() {
-        run_log!("Review: pvisor status --review {}", stage_argument);
+        run_log!("Review: pvisor review {} --details", stage_argument);
     }
     if let Some(filesystem) = &bundle.filesystem
         && host_selector.is_none()
@@ -411,7 +385,7 @@ fn report_result(
                 "Preview: add --path <project-relative-path> --dry-run --diff. Unselected project and environment changes stay staged; apply does not run tests or restart services."
             );
             run_log!(
-                "Discard: pvisor drop {session_id} — discards pending files, not already applied files or remote effects."
+                "Discard: pvisor drop -i {session_id} — discards pending files, not already applied files or remote effects."
             );
             run_log!("Remove after resolving changes: pvisor rm {session_id}");
             run_log!("Review by storage path: pvisor review {stage_argument} --diff");
@@ -531,9 +505,6 @@ fn report_boundaries(
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             run_log!("boundary: review-only host process");
         }
-        TaskExecutorKind::Container => run_log!(
-            "boundary: OCI container process; direct sockets remain outside proxy enforcement"
-        ),
         TaskExecutorKind::Vm if config.overlaynet.mode == OverlayNetMode::Off => {
             run_log!("boundary: pvisor-vm Linux guest without a network interface")
         }
@@ -725,7 +696,7 @@ mod tests {
         for program in ["claude", "bash", "true"] {
             let mut config = SessionConfig::default();
             config.task.executor = TaskExecutorKind::Vm;
-            config.gateway.mode = pvisor::GatewayMode::Capture;
+            config.gateway.mode = pvisor::GatewayMode::Route;
             let request = TaskArgs::safe_host(vec![program.into()], None, false);
             apply_task_options(&mut config, request).unwrap();
             assert_eq!(config.task.executor, TaskExecutorKind::Host);
@@ -764,10 +735,6 @@ mod tests {
     fn safe_preset_respects_explicit_network_disable_and_gateway_routes() {
         for (options, expected) in [
             (vec!["--overlaynet", "off"], OverlayNetPolicy::Public),
-            (
-                vec!["--overlaynet-policy", "public"],
-                OverlayNetPolicy::Public,
-            ),
             (vec!["--overlaynet-deny-all"], OverlayNetPolicy::Deny),
         ] {
             let mut args = vec!["--safe"];
@@ -781,29 +748,23 @@ mod tests {
                 assert!(validate(&config).is_err());
             }
         }
-        let mut config = SessionConfig::default();
-        apply_task_options(
-            &mut config,
-            preset_args(&[
-                "--safe",
-                "--gateway-mode",
-                "capture",
-                "--gateway-route",
-                r#"name="*", upstream="https://private.example/v1", api_key_env="PRIVATE_KEY""#,
-                "--",
-                "zcode",
-            ]),
+        let mut config: SessionConfig = toml::from_str(
+            r#"
+[gateway]
+mode = "route"
+[[gateway.routes]]
+name = "*"
+upstream = "https://private.example/v1"
+api_key_env = "PRIVATE_KEY"
+"#,
         )
         .unwrap();
+        apply_task_options(&mut config, preset_args(&["--safe", "--", "zcode"])).unwrap();
         assert_eq!(config.overlaynet.policy, OverlayNetPolicy::Deny);
         #[cfg(feature = "gateway")]
         {
-            let drivers = PVisorConfig::from_session_config(
-                &config,
-                Path::new("stage"),
-                OverlayHint::default(),
-            )
-            .unwrap();
+            let drivers =
+                PVisorConfig::from_session_config(&config, OverlayHint::default()).unwrap();
             let proxy = drivers.gateway.unwrap().proxy;
             assert_eq!(proxy.network, drivers.network.network);
             assert_eq!(

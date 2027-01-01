@@ -3,8 +3,8 @@ use std::process::Command;
 
 #[derive(Debug, clap::Args)]
 #[command(
-    about = "Open native Codex in a VM, or give host Codex a staged task.",
-    after_help = "No arguments: same as pvisor agent codex. Direct project writes and separate login.\nWith a task or review options: staged edits via host Codex and Node.js 22.19+."
+    about = "Delegate a staged task to host Codex.",
+    after_help = "Requires host Codex and Node.js 22.19+. Only delegated operations run in the VM.\nFor native Codex in a VM with direct project writes and separate login, use pvisor agent codex."
 )]
 pub(crate) struct Args {
     /// Task for Codex. Only your explicit confirmation writes changes back.
@@ -22,12 +22,6 @@ pub(crate) struct Args {
     /// List retained revisions, including earlier versions of a task.
     #[arg(long, group = "action")]
     history: bool,
-}
-
-impl Args {
-    pub(crate) fn interactive(&self) -> bool {
-        self.task.is_none() && self.review.is_none() && self.resume.is_none() && !self.history
-    }
 }
 
 fn adapter() -> anyhow::Result<(tempfile::TempDir, Command)> {

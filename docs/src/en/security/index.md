@@ -2,7 +2,7 @@
 
 <span id="security-overview"></span>
 
-`pvisor run IMAGE` runs container processes under a dedicated guest kernel. `run @host` and the native `spawn --executor container` path share the host kernel. Check the [executor boundary](executor-boundaries.md) before choosing a mode.
+`pvisor run IMAGE` runs container processes under a dedicated guest kernel. `run @host` shares the host kernel. Check the [executor boundary](executor-boundaries.md) before choosing a mode.
 
 VM isolation does not make a writable bind read-only or keep a mounted secret private. Limit mounts, credentials and network access separately. Staging lets you discard pending edits, not recall a request already sent. Check the records for the controls actually installed.
 
@@ -27,7 +27,7 @@ Check requested policy, planned controls, and installed controls separately usin
 
 ## Review the security of one task
 
-List the files, credentials, networks, and external services available to the task. Establish the trusted side using the [Threat model](threat-model.md), and configure controls using [Hardening](hardening.md). After a native task runs, use `pvisor status --review` to inspect installed controls, warnings, and file changes. Consult [Known limitations](known-limitations.md) before accepting results. Missing observations remain unknown; cooperative controls do not establish mandatory isolation.
+List the files, credentials, networks, and external services available to the task. Establish the trusted side using the [Threat model](threat-model.md), and configure controls using [Hardening](hardening.md). After a native task runs, use `pvisor review --details` to inspect installed controls, warnings, and file changes. Consult [Known limitations](known-limitations.md) before accepting results. Missing observations remain unknown; cooperative controls do not establish mandatory isolation.
 
 ## When you discover a boundary problem
 

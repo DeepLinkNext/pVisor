@@ -8,6 +8,11 @@ fn documented_ci_failure_and_timeout_keep_reviewable_candidates() {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(
+        root.path().join("run.toml"),
+        "[run]\nexecutor = 'host'\nprofile = 'safe'\nstdio = 'capture'\n",
+    )
+    .unwrap();
     for (name, shell, timeout, expected_code, expected_kind) in [
         (
             "failure",
@@ -32,11 +37,10 @@ fn documented_ci_failure_and_timeout_keep_reviewable_candidates() {
             .current_dir(&workspace)
             .env("PVISOR_RUN_HOME", root.path().join("runs"))
             .args([
-                "spawn",
-                "--safe",
+                "run",
+                "--config",
+                "../run.toml",
                 "--overlaynet-deny-all",
-                "--stdio",
-                "capture",
                 "--stage",
             ])
             .arg(&stage);
@@ -55,7 +59,7 @@ fn documented_ci_failure_and_timeout_keep_reviewable_candidates() {
         );
         let review = std::process::Command::new(env!("CARGO_BIN_EXE_pvisor"))
             .current_dir(&workspace)
-            .args(["status", "--review", "--json"])
+            .args(["review", "--json"])
             .arg(&stage)
             .output()
             .unwrap();

@@ -2,7 +2,7 @@
 
 pVisor 镜像包（Image Pack）为本地镜像池和远程分发使用同一种不可变存储格式。读取端根据数据选择版本，只加载目录查询和文件读取所需的索引与内容。
 
-> **EXP-004 · 初版实现。** 新镜像写入 Image Pack V1；[预发布 Lazy Image V2](../../lazy-image-v2.md) 仅保留读取和原样导出。socket 协议仍为 2。
+> **EXP-004 · 初版实现。** 只支持 Image Pack V1。socket 协议仍为 2。
 
 ## 问题提出 {#problem}
 
@@ -28,7 +28,7 @@ V1 固定可辨认的格式家族、reader 边界和打包顺序。一个 pVisor
 
 ### 格式身份与版本分派 {#versions}
 
-- `format.json` 是存储根标记：`{"format":"pvisor-image-pack","format_version":1,"packing":{"blob_target_bytes":33554432}}`。每个根只承载一个格式和一种写入策略；同一进程可连接不同格式的根。新本地池用 `<image-store>/image-pack-v1`，不复用 `pool-v2`，也不写 `pool-format.json`。
+- `format.json` 是存储根标记：`{"format":"pvisor-image-pack","format_version":1,"packing":{"blob_target_bytes":33554432}}`。每个根只承载一种写入策略。本地池用 `<image-store>/image-pack-v1`，不复用 `pool-v2`，也不写 `pool-format.json`。
 - 句柄为 `pvisor-image-pack:v1:<image-key>:<platform>:<revision>`。`image-key` 是规范化源引用字节的 SHA-256，`revision` 是 `COMMIT.json` **原始字节**的 SHA-256，两者都是 64 位小写十六进制。对象路径平台为 `linux-amd64` 或 `linux-arm64-v8`；对外 OCI 平台仍为 `linux/amd64` 或 `linux/arm64`。OCI manifest digest 跟随镜像内容来源，和打包 revision 分开。
 - 按名称准备或读取时先解析存储根标记，再按该版本读 HEAD；没有标记时，只有显式写入者可在未初始化的空根创建它。固定句柄打开时，解析家族和版本，校验可见的根标记、`COMMIT` 摘要、格式与平台一致，再进入该版本的解码器。socket 只暴露准许的 revision 对象时，用句柄和经摘要验证的 `COMMIT` 做同样的绑定；不要求能读全局标记。
 - 未知家族、未知版本、缺失的必需标记或交叉版本记录均明确报错；不探测多个解码器、不回退到 OCI 或别的名字。解码规则不从扩展名或环境变量推断。目录排序由选定格式定义；快照保留和稳定命名空间由已验证的镜像能力准入，不用字符串前缀当作认证。
@@ -116,7 +116,7 @@ JSON 控制对象使用 UTF-8，V1 schema 拒绝未知或重复字段。摘要�
 2. **端到端保持。** 用已有的 [Lazy Image Scrut 场景](https://github.com/DeepLinkNext/pVisor/tree/main/tests/spec/lazy-image) 扩展覆盖新的身份与显式迁移。保留幂等、精确读取、原子刷新、只读、CAS 冲突、丢失 ACK 和未引用 slot 不泄漏的断言。验证文件系统、loopback HTTP、签名 S3 fixture 和 socket；真实 S3、KVM / HVF 另行记录。
 3. **聚合。** 核对 32/64 MiB 制品的对象数、尾表帧数、跨帧与跨对象读取，以及空池与已有 HEAD 时句柄一致。真实 S3 上的读放大、延迟和相邻镜像新增上传量需单独测量。
 
-旧 raw/paged V1 仍拒绝。已固定的 radix V2 镜像和分发引用仍可读取；更新或重发为新格式时，从 OCI 准备到新池，再发布和重绑引用。不原地改名、不删除旧池或改写已存在的实例。
+拒绝旧 raw/paged V1 和预发布 radix V2 镜像及分发引用。更新或重发为新格式时，从 OCI 准备到新池，再发布和重绑引用。不原地改名、不删除旧池或改写已存在的实例。
 
 ## 方案讨论和对比 {#alternatives}
 

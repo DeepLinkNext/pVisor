@@ -55,13 +55,15 @@ Ask the Agent to call `pvisor_spawn`, for example with:
 }
 ```
 
-The plugin in this checkout requires schema 1 `pvisor --session-contract` and `status --lifecycle`. It starts tasks with `pvisor run --session --safe` or image VMs with `pvisor run --workspace-stage`. Both paths deny network access, capture stdio and enforce a deadline. Source builds default to VM-first, with no unauthorized Host downgrade; configure the environment below before running examples. The deadline is 1–600 seconds, defaulting to 120. Each spawn creates an independent task: put dependent edits/tests in one call or explicitly fork a stopped retained candidate. Fresh sibling spawns cannot see unaccepted results.
+The plugin requires a CLI that supports `pvisor --capabilities` (schema 1) and `status --lifecycle`. Upgrade the CLI and plugin together.
+
+The plugin writes a private task configuration with `profile = "safe"` and the selected executor for `pvisor run --config FILE`. Image VMs use `pvisor run --workspace-stage`. Both paths deny network access, capture stdio and enforce a deadline. Source builds default to VM-first, with no unauthorized Host downgrade; configure the environment below before running examples. The deadline is 1–600 seconds, defaulting to 120. Each spawn creates an independent task: put dependent edits/tests in one call or explicitly fork a stopped retained candidate. Fresh sibling spawns cannot see unaccepted results.
 
 Keep the returned absolute stage selector. Plugin tools `pvisor_status`, `pvisor_review` and `pvisor_apply_preview` take the same selector as the native CLI; there is no plugin ID to translate. Never use `last`. Failures, cancellation and unknown completion can leave candidates; do not retry or clean up automatically.
 
 ### Read captured output {#output}
 
-Spawn returns task `stdout`/`stderr` separately from launcher diagnostics in `cli`. `exit_code` remains the CLI exit code; `task_exit_code` and `task_state` describe the completed task. Task streams are limited to 256 KiB each, and `truncated` includes native capture truncation. The adapter collects output through validated native `status --review --json` with an 8 MiB budget, not by reading private completion records.
+Spawn returns task `stdout`/`stderr` separately from launcher diagnostics in `cli`. `exit_code` remains the CLI exit code; `task_exit_code` and `task_state` describe the completed task. Task streams are limited to 256 KiB each, and `truncated` includes native capture truncation. The adapter collects output through validated native `review --json` with an 8 MiB budget, not by reading private completion records.
 
 `output_status: unavailable` means there is no validated terminal output, or the read exceeded its budget. Check `output_error` and `cli`; do not interpret missing output as success. Interrupted owners are not queried automatically. Use `pvisor_output` with the same selector after checking the task, without executing it again.
 
@@ -112,7 +114,9 @@ Use plugin tools instead when a nested host terminal cannot safely launch the na
 
 `pvisor_tasks` lists this project's adapter tasks with native lifecycle/overlay status and selectors. It accepts `limit` (1–50, default 20) and the returned `next_cursor`. Pages are current observations, not a snapshot. Malformed/foreign adapter records are not listed, and inserted tasks may require a new scan.
 
-DSH's `pvisor_drop_batch` accepts `{"selectors":["/exact/stage-a","/exact/stage-b"]}`. Pi offers `/pvisor drop-batch` with the same JSON. Drop runs without additional confirmation: all 1–50 explicit selectors are checked before any mutation, then native drop admits each operation again. Per-task outcomes are `dropped`, `already_applied`, `refused`, `unknown` or `not_attempted`; prior drops are not rolled back. A terminal fully applied task is a successful `already_applied` no-op only after native status and a clean empty dry-run confirm there are no remaining candidates or pending apply. This is not rollback or deletion; the original refusal code is retained as `native_exit_code`. Partial apply, unknown/live/suspended state, pending recovery or invalid evidence never become benign results. Codex MCP exposes no batch mutation tool.
+DSH's `pvisor_drop_batch` accepts `{"selectors":["/exact/stage-a","/exact/stage-b"]}`. Pi offers `/pvisor drop-batch` with the same JSON. The plugin checks all 1–50 explicit selectors before any mutation. For each discard it reads a complete `review --json` inventory and passes its ID to `drop --reviewed` without a second prompt. It never retries a changed inventory with a new ID.
+
+Per-task outcomes are `dropped`, `already_applied`, `refused`, `unknown` or `not_attempted`; prior drops are not rolled back. A terminal fully applied task is a successful `already_applied` no-op only after native status and a clean empty dry-run confirm there are no remaining candidates or pending apply. `native_exit_code` records a native refusal, or is null if no discard was submitted. Partial apply, unknown/live/suspended state, pending recovery or invalid evidence never become benign results. Codex MCP exposes no batch mutation tool.
 
 No idle TTL or recursive directory removal deletes pending work. Native drop handles candidates; adapter task records remain. Failed/uncertain runs can retain a private `scratch_home`, separate from project results. This is not a complete disk-space collector.
 
@@ -268,7 +272,7 @@ pvisor status "$stage" --json
 pvisor review "$stage" --diff
 pvisor apply "$stage" --path accepted.txt --dry-run --diff
 pvisor apply "$stage" --path accepted.txt
-pvisor drop "$stage"
+pvisor drop -i "$stage"
 ```
 
 Check accepted files and rerun the relevant tests. Drop only unwanted remaining candidates; skip it after accepting everything. Native ownership, completion receipts and conflict checks remain authoritative; plugins do not bypass a running owner's stage lock. Drop does not undo applied files or external effects. See [review and apply](../review-apply.md).
@@ -284,7 +288,7 @@ Pi also offers commands; apply requires interactive confirmation, while drop doe
 
 DSH's `pvisor_apply` requires Harness `Allow once` after a native preview. Rejection, cancellation or unavailable approval cannot publish files. Single and batch drop do not request approval, including Pi commands without an interactive UI. They discard explicitly selected candidates directly, while retaining project ownership, selector and native lifecycle checks. No automatic drop is introduced. Codex MCP exposes neither publication nor discard: the user runs the native terminal commands above. Unrelated host permissions remain unchanged; a skill cannot constrain an Agent that already has host shell access.
 
-The adapter requests the plan and selected diff together with `apply --dry-run --json --json-diff`. It never creates internal lock files directly or accepts project files during preview.
+The adapter requests the plan and selected diff together with `apply --dry-run --diff --json`. It checks `apply_diff_json` first and uses the legacy `--json-diff` spelling for older runtimes without retrying. It never creates internal lock files directly or accepts project files during preview.
 
 ### Understand the apply summary {#apply-summary}
 

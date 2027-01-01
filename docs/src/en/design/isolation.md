@@ -22,8 +22,8 @@ Both modes retain staging isolation and content-based conflict detection. Frozen
 Filesystem access, network isolation and staging are independent settings. Host defaults preserve the host filesystem view. Use `--filesystem sandbox` to restrict paths and explicitly enable staging to review changes:
 
 ```bash
-pvisor spawn --stage ../stage-001 -- codex
-pvisor spawn --filesystem sandbox --overlaynet-deny-all -- codex
+pvisor run --config host.toml --stage ../stage-001 -- codex
+pvisor run --config host.toml --filesystem sandbox --overlaynet-deny-all -- codex
 ```
 
 The Linux sandbox projects the executable and standard system runtime paths. Selecting an executable grants no additional access to neighboring files. If a tool needs libraries outside the projected roots, use [read-only shares](../guides/policies/files.md). See [Staging and storage](../reference/cli.md#暂存与存储) for default writes and cleanup and [Capabilities and evidence](../concepts/capabilities-and-evidence.md) for staging coverage.

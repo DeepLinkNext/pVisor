@@ -19,7 +19,7 @@ pub(crate) struct LegacyE2b {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LegacyImage {
-    /// Private Docker image-store directory owning the pinned V2 pool.
+    /// Private Docker image-store directory owning the pinned image pool.
     pub rootfs: PathBuf,
     /// Historical bootstrap argv; native workloads use the request or `cmd`.
     pub entrypoint: Vec<String>,

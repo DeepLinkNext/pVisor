@@ -7,6 +7,32 @@ use std::path::Path;
 
 use pvisor_core::persistence::Persistence;
 
+/// Atomically move a staged directory without replacing even an empty directory.
+/// Callers own the parent directories and their durability barriers.
+pub(crate) fn rename_noreplace(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let old = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())?;
+    let new = std::ffi::CString::new(destination.as_os_str().as_encoded_bytes())?;
+    // SAFETY: both NUL-terminated paths are live for the duration of the syscall.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            old.as_ptr(),
+            libc::AT_FDCWD,
+            new.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Publish owner-only JSON using the same durable replacement as Run records.
 pub fn write_private_json(path: &Path, value: &impl serde::Serialize) -> anyhow::Result<()> {
     write_json_observed(path, value, None)
@@ -273,6 +299,29 @@ mod tests {
     use super::*;
     use rstest::rstest;
     use std::os::unix::fs::PermissionsExt;
+
+    #[rstest]
+    fn exclusive_publication_preserves_both_directories_on_collision() -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("pending");
+        let destination = temp.path().join("published");
+        fs::create_dir(&source)?;
+        fs::create_dir(&destination)?;
+        let staged = fs::metadata(&source)?.ino();
+        let existing = fs::metadata(&destination)?.ino();
+        assert_eq!(
+            rename_noreplace(&source, &destination).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::metadata(&source)?.ino(), staged);
+        assert_eq!(fs::metadata(&destination)?.ino(), existing);
+        fs::remove_dir(&destination)?;
+        rename_noreplace(&source, &destination)?;
+        assert!(!source.try_exists()?);
+        assert_eq!(fs::metadata(&destination)?.ino(), staged);
+        Ok(())
+    }
 
     #[rstest]
     fn observed_json_reports_serialization_and_durable_publication_in_order() {

@@ -16,8 +16,8 @@ use pvisor_gateway::config::{ModelRoute, ProxyConfig};
 use pvisor_gateway::model_wait::{
     INFERENCE_IDLE_HEADER, ModelStreamBuffer, ModelWait, ModelWaitLifecycle,
 };
-use pvisor_gateway::runtime::in_process::{InProcessCapture, InProcessRuntime};
-use pvisor_gateway::sink::CallbackObserver;
+use pvisor_gateway::runtime::in_process::{InProcessGateway, InProcessRuntime};
+use pvisor_gateway::{ModelEvent, ModelEventKind};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -129,62 +129,51 @@ type SupplierReceiver =
     Arc<tokio::sync::Mutex<Option<mpsc::Receiver<Result<Bytes, std::io::Error>>>>>;
 
 struct Fixture {
-    captured: Arc<std::sync::Mutex<Vec<pvisor_core::trace::TraceEntry>>>,
-    capture_changed: Arc<Notify>,
-    proxy: Option<InProcessCapture>,
+    events: mpsc::Receiver<ModelEvent>,
+    observed: Vec<ModelEvent>,
+    proxy: Option<InProcessGateway>,
     upstream: tokio::task::JoinHandle<()>,
     upstream_body: SupplierReceiver,
     body: mpsc::Sender<Result<Bytes, std::io::Error>>,
     received: mpsc::Receiver<(axum::http::HeaderMap, serde_json::Value)>,
-    _storage: tempfile::TempDir,
     admission: Arc<Admission>,
 }
 
-#[derive(Default)]
-struct CaptureGate {
-    entered: Notify,
-    failed: Notify,
-    fail_after_release: bool,
-    held: std::sync::atomic::AtomicBool,
-    committed: std::sync::Mutex<Option<pvisor_core::trace::TraceEntry>>,
-    released: std::sync::Mutex<bool>,
-    wake: std::sync::Condvar,
-}
-
-impl CaptureGate {
-    fn observe(&self, event: &pvisor_core::trace::TraceEntry) -> anyhow::Result<()> {
-        if event.name() == "llm.request" && !self.held.swap(true, Ordering::SeqCst) {
-            *self.committed.lock().unwrap() = Some(event.clone());
-            self.entered.notify_one();
-            let released = self.released.lock().unwrap();
-            let (released, _) = self
-                .wake
-                .wait_timeout_while(released, LIMIT, |released| !*released)
-                .unwrap();
-            anyhow::ensure!(*released, "capture observer gate timed out");
-            if self.fail_after_release {
-                self.failed.notify_one();
-                anyhow::bail!("synthetic post-commit observer failure");
-            }
-        }
-        Ok(())
-    }
-
-    fn release(&self) {
-        *self.released.lock().unwrap() = true;
-        self.wake.notify_all();
-    }
-}
-
-struct ReleaseCaptureOnDrop(Arc<CaptureGate>);
-
-impl Drop for ReleaseCaptureOnDrop {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-
 impl Fixture {
+    fn events(&mut self) -> &[ModelEvent] {
+        while let Ok(event) = self.events.try_recv() {
+            self.observed.push(event);
+        }
+        &self.observed
+    }
+
+    async fn wait_events(&mut self, count: usize) {
+        tokio::time::timeout(LIMIT, async {
+            while self.observed.len() < count {
+                self.observed.push(
+                    self.events
+                        .recv()
+                        .await
+                        .expect("Gateway stopped before terminal notification"),
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn assert_stream_outcome(&mut self, complete: bool) {
+        let events = self.events();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].kind, ModelEventKind::Request);
+        assert_eq!(events[0].call_id, events[1].call_id);
+        assert_eq!(events[1].kind == ModelEventKind::StreamComplete, complete);
+        assert_eq!(
+            matches!(events[1].kind, ModelEventKind::Cancelled { .. }),
+            !complete
+        );
+    }
+
     async fn new(stream: bool, status: StatusCode, admission: Admission, install: bool) -> Self {
         Self::with_controller(
             stream,
@@ -203,16 +192,16 @@ impl Fixture {
         install: bool,
         controller: Arc<dyn pvisor_core::ControlController>,
     ) -> Self {
-        Self::with_capture_gate(stream, status, admission, install, controller, None).await
+        Self::with_event_capacity(stream, status, admission, install, controller, 32).await
     }
 
-    async fn with_capture_gate(
+    async fn with_event_capacity(
         stream: bool,
         status: StatusCode,
         admission: Admission,
         install: bool,
         controller: Arc<dyn pvisor_core::ControlController>,
-        capture_gate: Option<Arc<CaptureGate>>,
+        capacity: usize,
     ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -251,8 +240,6 @@ impl Fixture {
             admin_listen: "127.0.0.1:0".into(),
             agent_id: "wait-test".into(),
             session_header: "x-pvisor-session-id".into(),
-            capture_level: Default::default(),
-            debug: false,
             network: Default::default(),
             overlay: Default::default(),
             models: vec![ModelRoute {
@@ -265,24 +252,12 @@ impl Fixture {
                 forward: None,
             }],
         };
-        let storage = tempfile::tempdir().unwrap();
         let admission = Arc::new(admission);
-        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let observed = captured.clone();
-        let capture_changed = Arc::new(Notify::new());
-        let changed = capture_changed.clone();
-        let proxy = InProcessCapture::start_with_runtime(
+        let (sender, events) = mpsc::channel(capacity);
+        let proxy = InProcessGateway::start_with_runtime(
             config,
-            storage.path().to_owned(),
-            Arc::new(CallbackObserver::new(move |event| {
-                if let Some(gate) = &capture_gate {
-                    gate.observe(event)?;
-                }
-                observed.lock().unwrap().push(event.clone());
-                changed.notify_one();
-                Ok(())
-            })),
             InProcessRuntime {
+                model_events: Some(sender),
                 controller,
                 execution_id: Some("wait-execution".into()),
                 model_wait: install
@@ -292,14 +267,13 @@ impl Fixture {
         )
         .unwrap();
         Self {
-            captured,
-            capture_changed,
+            events,
+            observed: Vec::new(),
             proxy: Some(proxy),
             upstream,
             upstream_body,
             body,
             received,
-            _storage: storage,
             admission,
         }
     }
@@ -369,32 +343,19 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn post_commit_observer_failure_preserves_http_capture_and_later_calls() {
-    use pvisor_core::trace::TraceFile;
-    use pvisor_gateway::dead_letter::{
-        read_dead_letter_entries, read_trajectory_dead_letter_entries, trajectory_dead_letter_path,
-    };
-    use pvisor_gateway::record::CaptureRecord;
-
-    for diagnostic_writable in [true, false] {
-        let gate = Arc::new(CaptureGate {
-            fail_after_release: true,
-            ..Default::default()
-        });
-        let mut fixture = Fixture::with_capture_gate(
+async fn full_or_closed_telemetry_does_not_block_requests_or_shutdown() {
+    for closed in [true, false] {
+        let mut fixture = Fixture::with_event_capacity(
             false,
             StatusCode::OK,
             Admission::default(),
             true,
             Arc::new(pvisor_core::PolicyControlController),
-            Some(gate.clone()),
+            1,
         )
         .await;
-        let _release = ReleaseCaptureOnDrop(gate.clone());
-        let diagnostic = trajectory_dead_letter_path(fixture._storage.path());
-        if !diagnostic_writable {
-            // An owned temporary-directory conflict, not a host filesystem fault.
-            std::fs::create_dir(&diagnostic).unwrap();
+        if closed {
+            fixture.events.close();
         }
         fixture.admission.enter_gate.add_permits(2);
         fixture.admission.resume_gate.add_permits(2);
@@ -420,11 +381,6 @@ async fn post_commit_observer_failure_preserves_http_capture_and_later_calls() {
                     "messages": [{"role": "user", "content": "observer-visible-dialogue"}]
                 }));
             let response = tokio::spawn(async move { request.send().await.unwrap() });
-            if call == 0 {
-                notified(&gate.entered).await;
-                gate.release();
-                notified(&gate.failed).await;
-            }
             fixture.upstream_received().await;
             fixture.chunk(REPLY).await;
             fixture.finish_body();
@@ -452,88 +408,25 @@ async fn post_commit_observer_failure_preserves_http_capture_and_later_calls() {
         assert_eq!(fixture.admission.entries.load(Ordering::SeqCst), 2);
         assert_eq!(fixture.admission.resumes.load(Ordering::SeqCst), 2);
         assert_eq!(fixture.admission.cancellations.load(Ordering::SeqCst), 0);
-        let records =
-            TraceFile::read(&fixture._storage.path().join(".capture/events.trace.jsonl")).unwrap();
-        assert_eq!(
-            records
-                .iter()
-                .map(|record| record.event.name())
-                .collect::<Vec<_>>(),
-            ["llm.request", "llm.response", "llm.request", "llm.response"]
-        );
-        assert_eq!(
-            records[0].event.id,
-            gate.committed.lock().unwrap().as_ref().unwrap().id
-        );
-        for (request, response) in [(0, 1), (2, 3)] {
-            assert_eq!(
-                records[response].event.caused_by,
-                vec![records[request].event.id.clone()]
-            );
-        }
-        let observed = fixture.captured.lock().unwrap();
-        assert_eq!(
-            observed
-                .iter()
-                .map(|event| event.id.clone())
-                .collect::<Vec<_>>(),
-            records
-                .iter()
-                .skip(1)
-                .map(|record| record.event.id.clone())
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            read_dead_letter_entries(fixture._storage.path())
-                .unwrap()
-                .is_empty()
-        );
-        let retained = CaptureRecord::from_event(&records[0].event, 0).unwrap();
-        assert_eq!(
-            retained.payload["user_content"],
-            "observer-visible-dialogue"
-        );
-        assert!(retained.payload.get("body").is_none());
-        assert!(retained.payload.get("llm_request").is_none());
-        assert!(retained.payload["http"].get("request_body").is_none());
-        let journal_json = serde_json::to_string(&records).unwrap();
-        assert!(!journal_json.contains("synthetic-client-key"));
-        assert!(!journal_json.contains("wire-only-observer-marker"));
-        if diagnostic_writable {
-            let entries = read_trajectory_dead_letter_entries(fixture._storage.path()).unwrap();
-            assert_eq!(entries.len(), 1);
-            assert_eq!(entries[0].error, "synthetic post-commit observer failure");
-            assert_eq!(entries[0].session_id, "observer-recovery");
-            assert_eq!(
-                serde_json::to_value(&entries[0].records).unwrap(),
-                serde_json::json!([records[0].event])
-            );
-        } else {
-            assert!(
-                diagnostic.is_dir(),
-                "diagnostic failure must not rewrite its destination"
-            );
+        let events = fixture.events();
+        assert_eq!(events.len(), usize::from(!closed));
+        let observed = format!("{events:?}");
+        for private in [
+            "synthetic-client-key",
+            "wire-only-observer-marker",
+            "observer-visible-dialogue",
+            "observer-recovery",
+        ] {
+            assert!(!observed.contains(private));
         }
     }
 }
 
 #[tokio::test]
-async fn http_disconnect_preserves_accepted_capture_behind_observer_gate() {
-    use pvisor_core::trace::TraceFile;
+async fn http_disconnect_during_wait_does_not_block_the_next_call_or_shutdown() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let gate = Arc::new(CaptureGate::default());
-    let mut fixture = Fixture::with_capture_gate(
-        false,
-        StatusCode::OK,
-        Admission::default(),
-        true,
-        Arc::new(pvisor_core::PolicyControlController),
-        Some(gate.clone()),
-    )
-    .await;
-    // Drop before the fixture so assertion failures cannot strand its observer.
-    let _release = ReleaseCaptureOnDrop(gate.clone());
+    let mut fixture = Fixture::new(false, StatusCode::OK, Admission::default(), true).await;
     let address = fixture.proxy.as_ref().unwrap().listen.clone();
     let body = r#"{"model":"test-model","messages":[{"role":"user","content":"hello"}]}"#;
     let mut socket = tokio::time::timeout(LIMIT, tokio::net::TcpStream::connect(&address))
@@ -541,23 +434,16 @@ async fn http_disconnect_preserves_accepted_capture_behind_observer_gate() {
         .unwrap()
         .unwrap();
     let request = format!(
-        "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nx-pvisor-session-id: accepted-capture\r\nContent-Length: {}\r\n\r\n{body}",
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nx-pvisor-session-id: retry-session\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     tokio::time::timeout(LIMIT, socket.write_all(request.as_bytes()))
         .await
         .unwrap()
         .unwrap();
-    notified(&gate.entered).await;
     notified(&fixture.admission.entered).await;
-    let journal_path = fixture._storage.path().join(".capture/events.trace.jsonl");
-    // Observers run after a Journal receipt; do not reopen the active writer.
-    let committed = gate.committed.lock().unwrap().clone().unwrap();
-    assert_eq!(committed.name(), "llm.request");
-    assert!(fixture.captured.lock().unwrap().is_empty());
+    assert_eq!(fixture.events()[0].kind, ModelEventKind::Request);
     assert!(fixture.received.try_recv().is_err());
-    // The HTTP handler is waiting at lifecycle entry while the accepted capture
-    // owner is blocked after commit. Disconnect must cancel only the HTTP wait.
     drop(socket);
     notified(&fixture.admission.cancelled).await;
     assert_eq!(fixture.admission.cancellations.load(Ordering::SeqCst), 1);
@@ -570,7 +456,7 @@ async fn http_disconnect_preserves_accepted_capture_behind_observer_gate() {
         .build()
         .unwrap()
         .post(format!("http://{address}/v1/chat/completions"))
-        .header("x-pvisor-session-id", "accepted-capture")
+        .header("x-pvisor-session-id", "retry-session")
         .header("content-type", "application/json")
         .body(body);
     let healthy = tokio::spawn(async move { healthy.send().await.unwrap() });
@@ -586,9 +472,6 @@ async fn http_disconnect_preserves_accepted_capture_behind_observer_gate() {
             .unwrap(),
         REPLY
     );
-    // Healthy HTTP completion is not a receipt for capture queued behind the
-    // first observer. No cancellation/response can bypass that story owner.
-    assert!(fixture.captured.lock().unwrap().is_empty());
     // Establish a fourth and final loopback connection. Its closure witnesses
     // shutdown reaching transport teardown, rather than merely spawning a task.
     let mut admin = tokio::time::timeout(
@@ -625,11 +508,6 @@ async fn http_disconnect_preserves_accepted_capture_behind_observer_gate() {
         "must observe closure, not a read cap"
     );
     drop(admin);
-    assert!(
-        !stopping.is_finished(),
-        "shutdown must await accepted capture"
-    );
-    gate.release();
     tokio::time::timeout(LIMIT, stopping)
         .await
         .unwrap()
@@ -640,41 +518,19 @@ async fn http_disconnect_preserves_accepted_capture_behind_observer_gate() {
     assert_eq!(fixture.admission.entries.load(Ordering::SeqCst), 2);
     assert_eq!(fixture.admission.resumes.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.admission.cancellations.load(Ordering::SeqCst), 1);
-    let records = TraceFile::read(&journal_path).unwrap();
-    assert_eq!(
-        records
-            .iter()
-            .map(|record| record.event.name())
-            .collect::<Vec<_>>(),
-        [
-            "llm.request",
-            "llm.call.cancelled",
-            "llm.request",
-            "llm.response"
-        ]
-    );
-    assert_eq!(records[0].event.id, committed.id);
+    let events = fixture.events();
+    assert_eq!(events.len(), 4);
+    assert!(matches!(events[1].kind, ModelEventKind::Cancelled { .. }));
+    assert_eq!(events[3].kind, ModelEventKind::Response);
     for (request, terminal) in [(0, 1), (2, 3)] {
-        assert_eq!(
-            records[terminal].event.caused_by,
-            vec![records[request].event.id.clone()]
-        );
+        assert_eq!(events[request].kind, ModelEventKind::Request);
+        assert_eq!(events[terminal].call_id, events[request].call_id);
     }
-    let observed = fixture.captured.lock().unwrap();
-    assert_eq!(
-        observed
-            .iter()
-            .map(|event| event.id.clone())
-            .collect::<Vec<_>>(),
-        records
-            .iter()
-            .map(|record| record.event.id.clone())
-            .collect::<Vec<_>>()
-    );
+    assert_ne!(events[0].call_id, events[2].call_id);
 }
 
 #[tokio::test]
-async fn malformed_request_upload_is_bad_request_without_capture_and_recovers() {
+async fn malformed_request_upload_is_bad_request_before_admission_and_recovers() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut fixture = Fixture::new(false, StatusCode::OK, Admission::default(), true).await;
@@ -701,7 +557,7 @@ async fn malformed_request_upload_is_bad_request_without_capture_and_recovers() 
     // Finish owned tasks before asserting the failure classification.
     assert!(fixture.received.try_recv().is_err());
     assert_eq!(fixture.admission.entries.load(Ordering::SeqCst), 0);
-    assert!(fixture.captured.lock().unwrap().is_empty());
+    assert!(fixture.events().is_empty());
     fixture.admission.enter_gate.add_permits(1);
     fixture.admission.resume_gate.add_permits(1);
     let healthy = fixture.request(false, &[], "test-model");
@@ -728,18 +584,18 @@ async fn malformed_request_upload_is_bad_request_without_capture_and_recovers() 
     assert_eq!(fixture.admission.entries.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.admission.resumes.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.admission.cancellations.load(Ordering::SeqCst), 0);
-    let events = fixture.captured.lock().unwrap();
+    let events = fixture.events();
     assert_eq!(
         events
             .iter()
-            .filter(|event| event.name() == "llm.response")
+            .filter(|event| event.kind == ModelEventKind::Response)
             .count(),
         1
     );
     assert!(
         !events
             .iter()
-            .any(|event| event.name() == "llm.call.cancelled")
+            .any(|event| matches!(event.kind, ModelEventKind::Cancelled { .. }))
     );
     assert!(
         response.starts_with(b"HTTP/1.1 400 "),
@@ -749,7 +605,79 @@ async fn malformed_request_upload_is_bad_request_without_capture_and_recovers() 
 }
 
 #[tokio::test]
-async fn repeated_stream_capture_requires_protocol_terminal_even_after_done() {
+async fn passthrough_delivers_more_than_64_mib_without_a_transcript() {
+    let mut fixture = Fixture::new(true, StatusCode::OK, Admission::default(), false).await;
+    let frame = Bytes::from(format!(
+        "data: {}\n\n",
+        serde_json::json!({
+            "choices":[{"index":0,"delta":{"content":"x".repeat(128 * 1024)}}]
+        })
+    ));
+    const FRAMES: usize = 512;
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        fixture.proxy.as_ref().unwrap().listen
+    );
+    let mut response = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap()
+        .post(url)
+        .json(&serde_json::json!({"model":"test-model","stream":true,"messages":[]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    fixture.upstream_received().await;
+    let sender = std::mem::replace(&mut fixture.body, mpsc::channel(1).0);
+    let send = async {
+        for _ in 0..FRAMES {
+            sender.send(Ok(frame.clone())).await.unwrap();
+        }
+        sender
+            .send(Ok(Bytes::from_static(LAST.as_bytes())))
+            .await
+            .unwrap();
+        drop(sender);
+    };
+    let receive = async {
+        let mut received = 0;
+        while let Some(chunk) = response.chunk().await.unwrap() {
+            let mut rest = chunk.as_ref();
+            while !rest.is_empty() {
+                let expected = if received < frame.len() * FRAMES {
+                    &frame[received % frame.len()..]
+                } else {
+                    &LAST.as_bytes()[received - frame.len() * FRAMES..]
+                };
+                let n = expected.len().min(rest.len());
+                assert!(
+                    n > 0 && expected[..n] == rest[..n],
+                    "wire mismatch at {received}"
+                );
+                received += n;
+                rest = &rest[n..];
+            }
+        }
+        assert_eq!(received, frame.len() * FRAMES + LAST.len());
+        assert!(received > 64 * 1024 * 1024);
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(send, receive);
+    })
+    .await
+    .unwrap();
+    fixture.wait_events(2).await;
+    fixture.assert_stream_outcome(true);
+    fixture.stop();
+    fixture.upstream.abort();
+    let _ = (&mut fixture.upstream).await;
+}
+
+#[tokio::test]
+async fn repeated_stream_requires_protocol_terminal_even_after_done() {
     for valid in [false, true] {
         let mut fixture = Fixture::new(
             true,
@@ -782,37 +710,8 @@ async fn repeated_stream_capture_requires_protocol_terminal_even_after_done() {
         if valid {
             assert_eq!(body.unwrap(), format!("{FIRST}{LAST}"));
         }
-        tokio::time::timeout(LIMIT, async {
-            loop {
-                let finished = fixture
-                    .captured
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|e| matches!(e.name(), "llm.response.stream" | "llm.call.cancelled"));
-                if finished {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let events = fixture.captured.lock().unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.name() == "llm.response.stream")
-                .count(),
-            usize::from(valid)
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.name() == "llm.call.cancelled")
-                .count(),
-            usize::from(!valid)
-        );
+        fixture.wait_events(2).await;
+        fixture.assert_stream_outcome(valid);
     }
 }
 
@@ -863,34 +762,9 @@ async fn partial_supplier_stream_failure_never_commits_a_completed_response() {
                     .is_err(),
                 "install={install}, repeat={repeat}, transport_error={transport_error}"
             );
-            tokio::time::timeout(LIMIT, async {
-                loop {
-                    if fixture
-                        .captured
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|e| e.name() == "llm.call.cancelled")
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
+            fixture.wait_events(2).await;
             fixture.stop();
-            {
-                let events = fixture.captured.lock().unwrap();
-                assert_eq!(
-                    events
-                        .iter()
-                        .filter(|e| e.name() == "llm.call.cancelled")
-                        .count(),
-                    1
-                );
-                assert!(!events.iter().any(|e| e.name() == "llm.response.stream"));
-            }
+            fixture.assert_stream_outcome(false);
             fixture.upstream.abort();
             assert!((&mut fixture.upstream).await.unwrap_err().is_cancelled());
         }
@@ -947,17 +821,7 @@ async fn disconnect_after_prefix(blocked_resume: bool) {
     fixture.stop();
     assert_eq!(fixture.admission.cancellations.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.admission.resumes.load(Ordering::SeqCst), 0);
-    {
-        let events = fixture.captured.lock().unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.name() == "llm.call.cancelled")
-                .count(),
-            1
-        );
-        assert!(!events.iter().any(|e| e.name() == "llm.response.stream"));
-    }
+    fixture.assert_stream_outcome(false);
     fixture.upstream.abort();
     assert!((&mut fixture.upstream).await.unwrap_err().is_cancelled());
 }
@@ -977,9 +841,7 @@ async fn receive_first(response: &mut reqwest::Response) {
 }
 
 #[tokio::test]
-async fn disconnect_after_protocol_terminal_before_http_eof_allows_same_story_recovery() {
-    use pvisor_gateway::record::CaptureRecord;
-
+async fn disconnect_after_protocol_terminal_before_http_eof_allows_same_session_recovery() {
     for (install, repeat) in [(false, false), (true, false), (true, true)] {
         let mut fixture = Fixture::new(
             true,
@@ -1052,11 +914,9 @@ async fn disconnect_after_protocol_terminal_before_http_eof_allows_same_story_re
         assert!(!fixture.body.is_closed());
         assert!(
             !fixture
-                .captured
-                .lock()
-                .unwrap()
+                .events()
                 .iter()
-                .any(|event| event.name() == "llm.response.stream")
+                .any(|event| event.kind == ModelEventKind::StreamComplete)
         );
         // The supplier remains open after valid finish_reason + [DONE].
         // Only the actual downstream connection drop may release this body.
@@ -1076,7 +936,7 @@ async fn disconnect_after_protocol_terminal_before_http_eof_allows_same_story_re
             usize::from(install && !repeat)
         );
 
-        // Reuse the same Gateway and explicit story before any shutdown/flush.
+        // Reuse the same Gateway and session before shutdown.
         tokio::time::timeout(LIMIT, fixture.next_reply())
             .await
             .unwrap();
@@ -1099,42 +959,26 @@ async fn disconnect_after_protocol_terminal_before_http_eof_allows_same_story_re
                 .unwrap(),
             format!("{FIRST}{LAST}")
         );
-        tokio::time::timeout(LIMIT, async {
-            loop {
-                let changed = fixture.capture_changed.notified();
-                if fixture.captured.lock().unwrap().len() >= 4 {
-                    break;
-                }
-                changed.await;
-            }
-        })
-        .await
-        .unwrap();
-        // Capture also reaches both unique terminals while Gateway is live.
+        fixture.wait_events(4).await;
         {
-            let events = fixture.captured.lock().unwrap();
+            let events = fixture.events();
             assert_eq!(
-                events.iter().map(|event| event.name()).collect::<Vec<_>>(),
+                events.iter().map(|event| event.kind).collect::<Vec<_>>(),
                 [
-                    "llm.request",
-                    "llm.call.cancelled",
-                    "llm.request",
-                    "llm.response.stream"
+                    ModelEventKind::Request,
+                    ModelEventKind::Cancelled {
+                        reason: "client_disconnected",
+                        bytes_received: FIRST.len() + LAST.len()
+                    },
+                    ModelEventKind::Request,
+                    ModelEventKind::StreamComplete,
                 ],
                 "install={install}, repeat={repeat}"
             );
             for (request, terminal) in [(0, 1), (2, 3)] {
-                assert_eq!(events[terminal].caused_by, vec![events[request].id.clone()]);
+                assert_eq!(events[terminal].call_id, events[request].call_id);
             }
-            let cancelled = CaptureRecord::from_event(&events[1], 0).unwrap();
-            assert_eq!(cancelled.session_id.as_deref(), Some("terminal-disconnect"));
-            assert_eq!(cancelled.payload["reason"], "client_disconnected");
-            assert_eq!(
-                cancelled.payload["bytes_received"],
-                FIRST.len() + LAST.len()
-            );
-            let completed = CaptureRecord::from_event(&events[3], 0).unwrap();
-            assert_eq!(completed.session_id, cancelled.session_id);
+            assert_ne!(events[0].call_id, events[2].call_id);
         }
         assert_eq!(
             fixture.admission.entries.load(Ordering::SeqCst),
@@ -1155,7 +999,7 @@ async fn disconnect_after_protocol_terminal_before_http_eof_allows_same_story_re
             .unwrap()
             .unwrap();
         // Draining must not add a second terminal or re-cancel a retired guard.
-        assert_eq!(fixture.captured.lock().unwrap().len(), 4);
+        assert_eq!(fixture.events().len(), 4);
         assert_eq!(
             fixture.admission.cancellations.load(Ordering::SeqCst),
             usize::from(repeat)
@@ -1342,34 +1186,10 @@ async fn messages_bridge_tool_stream_interruptions_never_fabricate_success() {
                     assert_no_message_terminal(&events);
                 }
             }
-            // Shutdown drains accepted capture work before checking exact totals.
-            tokio::time::timeout(LIMIT, async {
-                loop {
-                    if fixture.captured.lock().unwrap().iter().any(|event| {
-                        matches!(event.name(), "llm.call.cancelled" | "llm.response.stream")
-                    }) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
+            fixture.wait_events(2).await;
             fixture.stop();
             let complete = outcome == "complete";
-            {
-                let events = fixture.captured.lock().unwrap();
-                for (kind, expected) in [
-                    ("llm.response.stream", usize::from(complete)),
-                    ("llm.call.cancelled", usize::from(!complete)),
-                ] {
-                    assert_eq!(
-                        events.iter().filter(|event| event.name() == kind).count(),
-                        expected,
-                        "install={install}, repeat={repeat}, outcome={outcome}, kind={kind}"
-                    );
-                }
-            }
+            fixture.assert_stream_outcome(complete);
             let cancelled = install
                 && repeat
                 && matches!(
@@ -1471,22 +1291,7 @@ async fn socket_disconnect_before_headers_cancels_pending_handler_without_shutdo
                     .await
                     .unwrap();
             }
-            tokio::time::timeout(LIMIT, async {
-                loop {
-                    if fixture
-                        .captured
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|event| event.name() == "llm.call.cancelled")
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .unwrap();
+            fixture.wait_events(2).await;
             // Cancellation and supplier release above must happen while Gateway
             // is still running. Only now perform separately bounded teardown.
             let proxy = fixture.proxy.take().unwrap();
@@ -1499,23 +1304,7 @@ async fn socket_disconnect_before_headers_cancels_pending_handler_without_shutdo
             assert_eq!(fixture.admission.cancellations.load(Ordering::SeqCst), 1);
             assert_eq!(fixture.admission.resumes.load(Ordering::SeqCst), 0);
             assert_eq!(fixture.admission.batches.load(Ordering::SeqCst), 0);
-            {
-                let events = fixture.captured.lock().unwrap();
-                assert_eq!(
-                    events
-                        .iter()
-                        .filter(|event| event.name() == "llm.call.cancelled")
-                        .count(),
-                    1,
-                    "repeat={repeat}, phase={phase}"
-                );
-                assert!(
-                    !events.iter().any(|event| matches!(
-                        event.name(),
-                        "llm.response" | "llm.response.stream"
-                    ))
-                );
-            }
+            fixture.assert_stream_outcome(false);
             fixture.upstream.abort();
             assert!((&mut fixture.upstream).await.unwrap_err().is_cancelled());
         }
@@ -1838,19 +1627,15 @@ async fn raw_supplier_eof_boundaries_record_failure_and_allow_the_next_call() {
         }
     }
     let mut upstream = AbortOnDrop(upstream);
-    let storage = tempfile::tempdir().unwrap();
     let admission = Arc::new(Admission::default());
     admission.enter_gate.add_permits(6);
     admission.resume_gate.add_permits(6);
-    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let observed = captured.clone();
+    let (sender, mut receiver) = mpsc::channel(16);
     let config = ProxyConfig {
         listen: "127.0.0.1:0".into(),
         admin_listen: "127.0.0.1:0".into(),
         agent_id: "raw-eof-test".into(),
         session_header: "x-pvisor-session-id".into(),
-        capture_level: Default::default(),
-        debug: false,
         network: Default::default(),
         overlay: Default::default(),
         models: vec![ModelRoute {
@@ -1863,14 +1648,10 @@ async fn raw_supplier_eof_boundaries_record_failure_and_allow_the_next_call() {
             forward: None,
         }],
     };
-    let proxy = InProcessCapture::start_with_runtime(
+    let proxy = InProcessGateway::start_with_runtime(
         config,
-        storage.path().to_owned(),
-        Arc::new(CallbackObserver::new(move |event| {
-            observed.lock().unwrap().push(event.clone());
-            Ok(())
-        })),
         InProcessRuntime {
+            model_events: Some(sender),
             execution_id: Some("wait-execution".into()),
             model_wait: Some(Arc::new(Lifecycle(admission.clone()))),
             ..Default::default()
@@ -1887,7 +1668,7 @@ async fn raw_supplier_eof_boundaries_record_failure_and_allow_the_next_call() {
             tokio::time::timeout(LIMIT, async {
                 let response = client
                     .post(format!("http://{}/v1/chat/completions", proxy.listen))
-                    .header("x-pvisor-session-id", "raw-eof-same-story")
+                    .header("x-pvisor-session-id", "raw-eof-same-session")
                     .json(&serde_json::json!({
                         "model": "test-model",
                         "stream": false,
@@ -1929,34 +1710,32 @@ async fn raw_supplier_eof_boundaries_record_failure_and_allow_the_next_call() {
     assert_eq!(admission.entries.load(Ordering::SeqCst), 6);
     assert_eq!(admission.resumes.load(Ordering::SeqCst), 6);
     assert_eq!(admission.cancellations.load(Ordering::SeqCst), 0);
-    let events = captured.lock().unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
     assert_eq!(events.len(), 12);
     let (pairs, remainder) = events.as_chunks::<2>();
     assert!(remainder.is_empty());
     for (index, pair) in pairs.iter().enumerate() {
-        assert_eq!(pair[0].name(), "llm.request");
-        assert_eq!(
-            pair[1].name(),
-            if index % 2 == 0 {
-                "llm.call.cancelled"
-            } else {
-                "llm.response"
-            }
-        );
-        assert_eq!(pair[1].caused_by, vec![pair[0].id.clone()]);
+        assert_eq!(pair[0].kind, ModelEventKind::Request);
+        assert_eq!(pair[1].call_id, pair[0].call_id);
         if index % 2 == 0 {
-            let event = serde_json::to_value(&pair[1]).unwrap();
+            let reason = if index == 4 {
+                "upstream_read_failed"
+            } else {
+                "upstream_connect_failed"
+            };
             assert_eq!(
-                event["data"]["payload"]["content"]["reason"],
-                if index == 4 {
-                    "upstream_read_failed"
-                } else {
-                    "upstream_connect_failed"
+                pair[1].kind,
+                ModelEventKind::Cancelled {
+                    reason,
+                    bytes_received: 0
                 }
             );
+        } else {
+            assert_eq!(pair[1].kind, ModelEventKind::Response);
         }
     }
-    let request_ids: std::collections::HashSet<_> = pairs.iter().map(|pair| &pair[0].id).collect();
+    let request_ids: std::collections::HashSet<_> =
+        pairs.iter().map(|pair| &pair[0].call_id).collect();
     assert_eq!(request_ids.len(), 6);
 }
 

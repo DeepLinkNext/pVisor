@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn metadata_pages_capability_defaults_false_and_is_optional_on_the_wire() {
         let old = serde_json::json!({
-            "status": "prepared", "image_handle": "pvisor-v2:revision",
+            "status": "prepared", "image_handle": "pvisor-image-pack:v1:revision",
             "metadata_generation": "sha256:revision", "digest": "sha256:manifest",
             "architecture": "amd64", "env": {}, "entrypoint": [], "cmd": []
         });
@@ -214,7 +214,7 @@ mod tests {
                 version: 2,
                 token: Some("secret".into()),
                 request: Request::Metadata {
-                    handle: "pvisor-v2:revision".into(),
+                    handle: "pvisor-image-pack:v1:revision".into(),
                     object_name: "index.bin".into(),
                     offset: 65536,
                     length: 65536,
@@ -260,7 +260,7 @@ mod tests {
     #[test]
     fn prepared_responses_require_an_immutable_handle_and_generation() {
         let complete = serde_json::json!({
-            "status": "prepared", "image_handle": "pvisor-v2:revision",
+            "status": "prepared", "image_handle": "pvisor-image-pack:v1:revision",
             "metadata_generation": "sha256:revision", "digest": "sha256:manifest",
             "architecture": "amd64", "env": {}, "entrypoint": [], "cmd": []
         });

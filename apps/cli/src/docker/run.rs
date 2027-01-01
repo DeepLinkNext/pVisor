@@ -86,6 +86,7 @@ pub(super) fn start(args: ContainerArgs) -> anyhow::Result<i32> {
 
 fn start_image(args: ContainerArgs) -> anyhow::Result<i32> {
     args.foreground.reject_for_image()?;
+    let VmShape { cpus, memory_mib } = args.vm_resources()?;
     let labels = query::labels(&args.labels)?;
     let stop_signal = args
         .stop_signal
@@ -117,7 +118,6 @@ fn start_image(args: ContainerArgs) -> anyhow::Result<i32> {
         "--ip requires a user-defined network"
     );
     let (env, unset_env) = environment(&args.env, &args.env_files)?;
-    let VmShape { cpus, memory_mib } = args.vm_resources();
     let config = docker::Create {
         name: args.name,
         image: args.invocation[0].clone(),
@@ -142,7 +142,11 @@ fn start_image(args: ContainerArgs) -> anyhow::Result<i32> {
         memory_mib,
         memory_pool: args
             .memory_pool
-            .or_else(|| args.shared_memory_pool.then(|| PathBuf::from("auto")))
+            .or_else(|| {
+                args.file
+                    .shared_memory_pool()
+                    .then(|| PathBuf::from("auto"))
+            })
             .map(crate::host::daemon::resolve_pool)
             .transpose()?,
         managed_memory: args.managed_memory,

@@ -36,7 +36,6 @@ pub(crate) use overlay::{
 #[cfg(not(target_os = "linux"))]
 pub(crate) use registry::StageLease;
 pub(crate) use supervisor::RuntimeSupervisor;
-pub(crate) use supervisor::RuntimeSupervisorBuilder;
 
 pub use implant::{ExecutionOverlayHint, ImplantPlan, OverlayHint};
 pub use overlay::{
@@ -56,6 +55,5 @@ pub use registry::{
     SessionLookupError, control_mount_inspect, control_ping, control_unmount_inspect,
     default_session_home, is_live, lookup_session_id, resolve_session,
 };
-pub use supervisor::RuntimeCapabilities;
 
 pub use execution::ExecutionRecordState;

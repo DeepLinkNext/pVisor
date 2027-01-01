@@ -11,10 +11,12 @@ use std::{
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Provider {
     /// Run the native Codex image with direct writes to the current project.
-    #[command(disable_help_flag = true)]
+    #[command(
+        after_help = "The VM mounts this project read-write and uses a separate login. Use -- before native options, including -- --help. For staged edits use pvisor codex TASK."
+    )]
     Codex {
         /// Arguments passed directly to Codex.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(trailing_var_arg = true)]
         args: Vec<OsString>,
     },
 }
@@ -87,8 +89,8 @@ mod tests {
     fn native_codex_receives_literal_arguments() {
         for args in [
             vec![],
-            vec!["--version"],
-            vec!["--help"],
+            vec!["--", "--version"],
+            vec!["--", "--help"],
             vec!["exec", "--json", "a b", "--", "-h"],
             vec!["resume", "--last"],
         ] {
@@ -101,7 +103,7 @@ mod tests {
             let Command::Agent(super::Provider::Codex { args: actual }) = cli.command else {
                 panic!("expected native Codex");
             };
-            assert_eq!(actual, args);
+            assert_eq!(actual, args.strip_prefix(&["--"]).unwrap_or(&args));
         }
     }
 }

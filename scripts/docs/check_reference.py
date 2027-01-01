@@ -15,8 +15,6 @@ CORE = "crates/pvisor-core/src/"
 GROUPS = [
     (CONFIG, "SessionConfig", ""),
     (CONFIG, "TaskSettings", "run."),
-    (CONFIG, "ContainerSettings", "container."),
-    (CONFIG, "ContainerMount", "container.mounts[]."),
     (CONFIG, "VmSettings", "vm."),
     (CONFIG, "PreparedBase", "vm.prepared_rootfs."),
     (CONFIG, "BaseReference", "vm.prepared_rootfs.base."),

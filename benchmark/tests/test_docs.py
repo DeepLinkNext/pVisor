@@ -93,7 +93,7 @@ class DocumentationTests(unittest.TestCase):
 
     def test_all_benchmark_articles_and_bound_data_are_consistent(self):
         pages, tables = DOCS.check_inventory()
-        self.assertEqual(pages, 46)
+        self.assertEqual(pages, 44)
         self.assertEqual(tables, 6)
         manifest = json.loads((ROOT / "docs.json").read_text())
         pairs = {}

@@ -16,7 +16,9 @@ The preset recognizes only common filenames and cannot guarantee it detects ever
 ## Add rules
 
 ```bash
-pvisor spawn --safe \
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" \
   --access 'config/secrets/**:deny' \
   --access '**/.env*:warn' \
   -- agent-command
@@ -41,7 +43,7 @@ When multiple rules match, the strictest wins: deny > warn. `--access` appends a
 To let the agent read a directory outside the workspace, use an explicit share rather than a warn rule:
 
 ```bash
-pvisor spawn --safe --mount /opt/tool:read -- agent-command
+pvisor run --config "$task" --mount /opt/tool:read -- agent-command
 ```
 
 `--mount SOURCE:read` grants read-only access to the original absolute path and requires a host executor plus `--safe`; `SOURCE:write` writes host paths directly, bypassing staging and apply. Do not share directories that contain secrets.

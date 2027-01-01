@@ -6,17 +6,17 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
-use crate::llm::{
-    LlmCandidate, LlmContentPart, LlmMessage, LlmProtocol, LlmResponse, LlmResponseEventPayload,
-    LlmRole, LlmStreamEvent, LlmUsage,
-};
+use crate::llm::{LlmProtocol, LlmStreamEvent, LlmUsage};
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
-use super::{MAX_SSE_FRAME_BYTES, ProtocolBridge};
+use super::{
+    MAX_RESPONSE_BODY_BYTES, MAX_SSE_FRAME_BYTES, MAX_STREAM_ITEMS, ProtocolBridge, sse_frame_data,
+};
+use crate::gateway::{MAX_REASONING_BYTES, MAX_REASONING_TOOLS, MAX_TOOL_ID_BYTES};
 use crate::protocol::ProtocolKind;
-use crate::usage::{StreamMetrics, TokenUsage, extract_usage_from_response};
+use crate::usage::{StreamMetrics, stream_usage};
 
 pub struct TypedStreamTranslator {
     passthrough: bool,
@@ -29,28 +29,32 @@ impl TypedStreamTranslator {
         let upstream = bridge.upstream_protocol(client);
         let upstream = llm_protocol(upstream)?;
         let target = llm_protocol(client)?;
+        let mut decoder = StreamDecoder::new(upstream, client_model);
+        if bridge == ProtocolBridge::ResponsesToCompletions {
+            decoder.reasoning = Some(String::new());
+        }
         Some(Self {
             passthrough: bridge == ProtocolBridge::Passthrough,
-            decoder: StreamDecoder::new(upstream, client_model),
+            decoder,
             renderer: StreamRenderer::new(target, client_model),
         })
     }
 
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Bytes> {
+        self.forward_chunk(Bytes::copy_from_slice(chunk))
+    }
+
+    pub(crate) fn forward_chunk(&mut self, chunk: Bytes) -> Result<Bytes> {
         if self.passthrough {
-            // Semantic capture is best-effort on an otherwise transparent route.
-            // Provider extensions or malformed frames must never alter or block
-            // the exact upstream bytes returned to the client.
-            if let Err(error) = self.decoder.push_chunk(chunk) {
+            // Preserve wire bytes even on malformed input. Latch the error for EOF
+            // and stop growing parser state after a failed frame.
+            if !self.decoder.decode_failed && self.decoder.push_chunk(&chunk).is_err() {
                 self.decoder.decode_failed = true;
-                tracing::warn!(
-                    target: "pvisor_gateway",
-                    "passthrough stream semantic decode: {error:#}"
-                );
+                self.decoder.buffer = Vec::new();
             }
-            return Ok(Bytes::copy_from_slice(chunk));
+            return Ok(chunk);
         }
-        let events = self.decoder.push_chunk(chunk)?;
+        let events = self.decoder.push_chunk(&chunk)?;
         let rendered = self.renderer.push_events(&events)?;
         Ok(Bytes::from(rendered))
     }
@@ -68,21 +72,10 @@ impl TypedStreamTranslator {
         self.decoder.metrics()
     }
 
-    pub fn upstream_snapshot(&self) -> &[u8] {
-        self.decoder.upstream_snapshot()
-    }
-
-    pub fn streaming_capture_snapshot(&self) -> Option<String> {
-        let text = self.decoder.accumulator.visible_text();
-        (!text.trim().is_empty()).then_some(text)
-    }
-
-    pub fn semantic_response(&self) -> LlmResponseEventPayload {
-        self.decoder.semantic_response()
-    }
-
-    pub fn drain_reasoning_snapshot(&mut self) -> (Vec<String>, String) {
-        self.decoder.accumulator.drain_reasoning_snapshot()
+    pub(crate) fn drain_reasoning_snapshot(&mut self) -> (Vec<String>, String) {
+        let reasoning = self.decoder.reasoning.take().unwrap_or_default();
+        let ids = std::mem::take(&mut self.decoder.reasoning_ids);
+        (ids, reasoning)
     }
 }
 
@@ -100,7 +93,6 @@ struct StreamDecoder {
     protocol: LlmProtocol,
     fallback_model: String,
     buffer: Vec<u8>,
-    upstream_raw: Vec<u8>,
     started: Instant,
     emitted_start: bool,
     finished: bool,
@@ -111,16 +103,16 @@ struct StreamDecoder {
     tool_ids: HashMap<(usize, usize), String>,
     response_call_ids: HashMap<String, String>,
     message_usage: Map<String, Value>,
-    accumulator: ResponseAccumulator,
+    reasoning: Option<String>,
+    reasoning_ids: Vec<String>,
 }
 
 impl StreamDecoder {
     fn new(protocol: LlmProtocol, fallback_model: &str) -> Self {
         Self {
-            protocol: protocol.clone(),
+            protocol,
             fallback_model: fallback_model.into(),
             buffer: Vec::new(),
-            upstream_raw: Vec::new(),
             started: Instant::now(),
             emitted_start: false,
             finished: false,
@@ -131,12 +123,13 @@ impl StreamDecoder {
             tool_ids: HashMap::new(),
             response_call_ids: HashMap::new(),
             message_usage: Map::new(),
-            accumulator: ResponseAccumulator::new(protocol),
+            reasoning: None,
+            reasoning_ids: Vec::new(),
         }
     }
 
     fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<LlmStreamEvent>> {
-        // A failed batch emits no events. Keep its partial counters out of capture too.
+        // A failed batch emits no events or partial counters.
         let previous = self.metrics.usage.clone();
         self.decode_chunk(chunk).inspect_err(|_| {
             self.metrics.usage = previous;
@@ -144,13 +137,25 @@ impl StreamDecoder {
     }
 
     fn decode_chunk(&mut self, chunk: &[u8]) -> Result<Vec<LlmStreamEvent>> {
-        self.upstream_raw.extend_from_slice(chunk);
-        self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
-        while let Some(frame) = next_sse_frame(&mut self.buffer) {
+        // Only scan new bytes. A delimiter can straddle any transport boundary.
+        for line in chunk.split_inclusive(|byte| *byte == b'\n') {
+            anyhow::ensure!(
+                self.buffer.len().saturating_add(line.len()) <= MAX_SSE_FRAME_BYTES + 4,
+                "provider SSE frame exceeds {MAX_SSE_FRAME_BYTES} bytes"
+            );
+            self.buffer.extend_from_slice(line);
+            let Some(frame) = self
+                .buffer
+                .strip_suffix(b"\n\n")
+                .or_else(|| self.buffer.strip_suffix(b"\r\n\r\n"))
+            else {
+                continue;
+            };
             check_frame_size(frame.len())?;
-            let frame = std::str::from_utf8(&frame).context("provider SSE frame is not UTF-8")?;
+            let frame = std::str::from_utf8(frame).context("provider SSE frame is not UTF-8")?;
             let data = sse_frame_data(frame);
+            self.buffer.clear();
             if data.is_empty() {
                 continue;
             }
@@ -178,8 +183,16 @@ impl StreamDecoder {
                         ("candidates", "finishReason")
                     };
                     if let Some(candidates) = value.get(candidates).and_then(Value::as_array) {
-                        for candidate in candidates {
-                            let index = candidate.get("index").and_then(Value::as_u64).unwrap_or(0);
+                        for (position, candidate) in candidates.iter().enumerate() {
+                            let index = candidate
+                                .get("index")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(position as u64);
+                            anyhow::ensure!(
+                                self.candidate_terminals.len() < MAX_STREAM_ITEMS
+                                    || self.candidate_terminals.contains_key(&index),
+                                "too many streaming candidates"
+                            );
                             let terminal = self.candidate_terminals.entry(index).or_default();
                             *terminal |= candidate
                                 .get(finish)
@@ -226,18 +239,6 @@ impl StreamDecoder {
             self.terminal_observed && self.candidate_terminals.values().all(|terminal| *terminal),
             "provider stream ended without a protocol terminal event for every candidate"
         );
-        if matches!(
-            self.protocol,
-            LlmProtocol::ChatCompletions | LlmProtocol::Gemini
-        ) {
-            anyhow::ensure!(
-                self.accumulator
-                    .candidates
-                    .values()
-                    .all(|candidate| candidate.finish_reason.is_some()),
-                "provider stream ended with an unfinished candidate"
-            );
-        }
         self.finished = true;
         Ok(Vec::new())
     }
@@ -306,9 +307,12 @@ impl StreamDecoder {
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                check_tool_id(&id)?;
+                let count = self.tool_ids.len();
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     self.tool_ids.entry((candidate, index))
                 {
+                    anyhow::ensure!(count < MAX_STREAM_ITEMS, "too many streaming tools");
                     entry.insert(id.clone());
                     events.push(LlmStreamEvent::ToolCallStart {
                         candidate,
@@ -448,6 +452,12 @@ impl StreamDecoder {
                         .and_then(Value::as_str)
                         .unwrap_or("call_stream")
                         .to_string();
+                    check_tool_id(&id)?;
+                    anyhow::ensure!(
+                        self.tool_ids.len() < MAX_STREAM_ITEMS
+                            || self.tool_ids.contains_key(&(0, block_index)),
+                        "too many streaming tools"
+                    );
                     self.tool_ids.insert((0, block_index), id.clone());
                     events.push(LlmStreamEvent::ToolCallStart {
                         candidate: 0,
@@ -559,6 +569,13 @@ impl StreamDecoder {
                         .and_then(Value::as_str)
                         .unwrap_or("call_stream");
                     if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+                        check_tool_id(id)?;
+                        check_tool_id(item_id)?;
+                        anyhow::ensure!(
+                            self.response_call_ids.len() < MAX_STREAM_ITEMS
+                                || self.response_call_ids.contains_key(item_id),
+                            "too many streaming tools"
+                        );
                         self.response_call_ids.insert(item_id.into(), id.into());
                     }
                     events.push(LlmStreamEvent::ToolCallStart {
@@ -615,9 +632,6 @@ impl StreamDecoder {
         events: &mut Vec<LlmStreamEvent>,
     ) {
         if self.emitted_start {
-            if self.accumulator.model.is_none() {
-                self.accumulator.model = model.map(str::to_string);
-            }
             return;
         }
         self.emitted_start = true;
@@ -629,26 +643,10 @@ impl StreamDecoder {
     }
 
     fn usage_from(&mut self, value: &Value, events: &mut Vec<LlmStreamEvent>) -> Result<()> {
-        let merged;
-        let mut next_usage = None;
-        let value = if self.protocol == LlmProtocol::Messages {
-            let mut fields = self.message_usage.clone();
-            if let Some(update) = value.get("usage").and_then(Value::as_object) {
-                fields.extend(update.clone());
-            }
-            merged = json!({"usage": &fields});
-            next_usage = Some(fields);
-            &merged
-        } else {
-            value
-        };
-        let (semantic, usage) = extract_usage_from_response(value)
-            .and_then(|raw| Ok((raw.semantic_usage()?, raw)))
-            .inspect_err(|_| self.decode_failed = true)?;
-        if let Some(fields) = next_usage {
-            self.message_usage = fields;
-        }
-        if usage != TokenUsage::default() {
+        let partial = (self.protocol == LlmProtocol::Messages).then_some(&mut self.message_usage);
+        if let Some((usage, semantic)) =
+            stream_usage(value, partial).inspect_err(|_| self.decode_failed = true)?
+        {
             self.metrics.usage = usage;
             events.push(LlmStreamEvent::Usage { usage: semantic });
         }
@@ -669,192 +667,36 @@ impl StreamDecoder {
             self.metrics.ttft_ms = Some(self.started.elapsed().as_millis() as u64);
         }
         for event in events {
-            self.accumulator.apply(event);
+            match event {
+                LlmStreamEvent::ReasoningDelta { text, .. } => {
+                    if let Some(reasoning) = &mut self.reasoning {
+                        if reasoning.len().saturating_add(text.len()) > MAX_REASONING_BYTES {
+                            self.reasoning = None;
+                        } else {
+                            reasoning.push_str(text);
+                        }
+                    }
+                }
+                LlmStreamEvent::ToolCallStart { id, .. }
+                    if self.reasoning.is_some()
+                        && self.reasoning_ids.len() < MAX_REASONING_TOOLS
+                        && id.len() <= MAX_TOOL_ID_BYTES =>
+                {
+                    self.reasoning_ids.push(id.clone());
+                }
+                _ => {}
+            }
         }
     }
 
     fn metrics(&self) -> &StreamMetrics {
         &self.metrics
     }
-    fn upstream_snapshot(&self) -> &[u8] {
-        &self.upstream_raw
-    }
-
-    fn semantic_response(&self) -> LlmResponseEventPayload {
-        self.accumulator.response()
-    }
 }
 
-#[derive(Default)]
-struct CandidateState {
-    text: String,
-    reasoning: String,
-    tools: Vec<ToolState>,
-    finish_reason: Option<String>,
-}
-
-struct ToolState {
-    id: String,
-    name: String,
-    arguments: String,
-    signature: Option<String>,
-}
-
-struct ResponseAccumulator {
-    protocol: LlmProtocol,
-    id: Option<String>,
-    model: Option<String>,
-    usage: Option<LlmUsage>,
-    candidates: BTreeMap<usize, CandidateState>,
-}
-
-impl ResponseAccumulator {
-    fn new(protocol: LlmProtocol) -> Self {
-        Self {
-            protocol,
-            id: None,
-            model: None,
-            usage: None,
-            candidates: BTreeMap::new(),
-        }
-    }
-
-    fn apply(&mut self, event: &LlmStreamEvent) {
-        match event {
-            LlmStreamEvent::Start { id, model } => {
-                self.id = id.clone();
-                self.model = model.clone();
-            }
-            LlmStreamEvent::TextDelta { candidate, text } => self
-                .candidates
-                .entry(*candidate)
-                .or_default()
-                .text
-                .push_str(text),
-            LlmStreamEvent::ReasoningDelta { candidate, text } => self
-                .candidates
-                .entry(*candidate)
-                .or_default()
-                .reasoning
-                .push_str(text),
-            LlmStreamEvent::ToolCallStart {
-                candidate,
-                id,
-                name,
-                signature,
-            } => {
-                let state = self.candidates.entry(*candidate).or_default();
-                if let Some(tool) = state.tools.iter_mut().find(|tool| tool.id == *id) {
-                    tool.name = name.clone();
-                    tool.signature = signature.clone();
-                } else {
-                    state.tools.push(ToolState {
-                        id: id.clone(),
-                        name: name.clone(),
-                        arguments: String::new(),
-                        signature: signature.clone(),
-                    });
-                }
-            }
-            LlmStreamEvent::ToolArgumentsDelta {
-                candidate,
-                id,
-                delta,
-            } => {
-                let state = self.candidates.entry(*candidate).or_default();
-                if let Some(tool) = state.tools.iter_mut().find(|tool| tool.id == *id) {
-                    tool.arguments.push_str(delta);
-                } else {
-                    state.tools.push(ToolState {
-                        id: id.clone(),
-                        name: String::new(),
-                        arguments: delta.clone(),
-                        signature: None,
-                    });
-                }
-            }
-            LlmStreamEvent::Usage { usage } => self.usage = Some(usage.clone()),
-            LlmStreamEvent::Finish { candidate, reason } => {
-                self.candidates.entry(*candidate).or_default().finish_reason = reason.clone()
-            }
-            LlmStreamEvent::Error { .. } => {}
-        }
-    }
-
-    fn visible_text(&self) -> String {
-        let text = self
-            .candidates
-            .values()
-            .map(|candidate| candidate.text.as_str())
-            .collect::<String>();
-        if text.trim().is_empty() {
-            self.candidates
-                .values()
-                .map(|candidate| candidate.reasoning.as_str())
-                .collect()
-        } else {
-            text
-        }
-    }
-
-    fn drain_reasoning_snapshot(&mut self) -> (Vec<String>, String) {
-        let ids = self
-            .candidates
-            .values()
-            .flat_map(|candidate| candidate.tools.iter().map(|tool| tool.id.clone()))
-            .collect();
-        let reasoning = self
-            .candidates
-            .values_mut()
-            .map(|candidate| std::mem::take(&mut candidate.reasoning))
-            .collect();
-        (ids, reasoning)
-    }
-
-    fn response(&self) -> LlmResponseEventPayload {
-        let candidates = self
-            .candidates
-            .iter()
-            .map(|(index, state)| {
-                let mut parts = Vec::new();
-                if !state.reasoning.is_empty() {
-                    parts.push(LlmContentPart::Reasoning {
-                        text: Some(state.reasoning.clone()),
-                        signature: None,
-                    });
-                }
-                if !state.text.is_empty() {
-                    parts.push(LlmContentPart::text(&state.text));
-                }
-                for tool in &state.tools {
-                    let arguments = serde_json::from_str(&tool.arguments)
-                        .unwrap_or_else(|_| Value::String(tool.arguments.clone()));
-                    parts.push(LlmContentPart::ToolCall {
-                        id: tool.id.clone(),
-                        name: tool.name.clone(),
-                        arguments,
-                        signature: tool.signature.clone(),
-                    });
-                }
-                LlmCandidate {
-                    index: *index,
-                    message: LlmMessage::new(LlmRole::Assistant, parts),
-                    finish_reason: state.finish_reason.clone(),
-                    extensions: BTreeMap::new(),
-                }
-            })
-            .collect();
-        LlmResponseEventPayload {
-            output_format: self.protocol.clone(),
-            response: LlmResponse {
-                id: self.id.clone(),
-                model: self.model.clone(),
-                candidates,
-                usage: self.usage.clone(),
-                extensions: BTreeMap::new(),
-            },
-        }
-    }
+fn check_tool_id(id: &str) -> Result<()> {
+    anyhow::ensure!(id.len() <= MAX_TOOL_ID_BYTES, "streaming tool id too long");
+    Ok(())
 }
 
 struct StreamRenderer {
@@ -872,6 +714,7 @@ struct StreamRenderer {
     tool_names: HashMap<String, String>,
     tool_arguments: HashMap<String, String>,
     accumulated_text: String,
+    terminal_bytes: usize,
     text_block: Option<usize>,
     reasoning_block: Option<usize>,
     next_block: usize,
@@ -895,6 +738,7 @@ impl StreamRenderer {
             tool_names: HashMap::new(),
             tool_arguments: HashMap::new(),
             accumulated_text: String::new(),
+            terminal_bytes: 0,
             text_block: None,
             reasoning_block: None,
             next_block: 0,
@@ -904,6 +748,15 @@ impl StreamRenderer {
     fn push_events(&mut self, events: &[LlmStreamEvent]) -> Result<String> {
         let mut output = String::new();
         for event in events {
+            if let LlmStreamEvent::ToolCallStart { id, .. }
+            | LlmStreamEvent::ToolArgumentsDelta { id, .. } = event
+            {
+                check_tool_id(id)?;
+                anyhow::ensure!(
+                    self.blocks.len() < MAX_STREAM_ITEMS || self.blocks.contains_key(id),
+                    "too many streaming tools"
+                );
+            }
             match self.protocol {
                 LlmProtocol::ChatCompletions => self.render_chat(event, &mut output)?,
                 LlmProtocol::Messages => self.render_messages(event, &mut output)?,
@@ -1003,7 +856,6 @@ impl StreamRenderer {
         self.ensure_messages_start(event, output)?;
         match event {
             LlmStreamEvent::TextDelta { text, .. } => {
-                self.accumulated_text.push_str(text);
                 let index = self.ensure_message_block("text", None, output)?;
                 output.push_str(&format_sse(Some("content_block_delta"), &json!({"type":"content_block_delta","index":index,"delta":{"type":"text_delta","text":text}}))?);
             }
@@ -1012,17 +864,12 @@ impl StreamRenderer {
                 output.push_str(&format_sse(Some("content_block_delta"), &json!({"type":"content_block_delta","index":index,"delta":{"type":"thinking_delta","thinking":text}}))?);
             }
             LlmStreamEvent::ToolCallStart { id, name, .. } => {
-                self.tool_names.insert(id.clone(), name.clone());
                 self.ensure_message_block("tool_use", Some((id, name)), output)?;
             }
             LlmStreamEvent::ToolArgumentsDelta { id, delta, .. } => {
                 let empty_name = String::new();
                 let index =
                     self.ensure_message_block("tool_use", Some((id, &empty_name)), output)?;
-                self.tool_arguments
-                    .entry(id.clone())
-                    .or_default()
-                    .push_str(delta);
                 output.push_str(&format_sse(Some("content_block_delta"), &json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":delta}}))?);
             }
             LlmStreamEvent::Usage { usage } => self.usage = usage.clone(),
@@ -1062,8 +909,6 @@ impl StreamRenderer {
         let block = match (kind, tool) {
             ("tool_use", Some((id, name))) => {
                 self.blocks.insert(id.clone(), index);
-                self.tool_names.insert(id.clone(), name.clone());
-                self.tool_arguments.entry(id.clone()).or_default();
                 json!({"type":"tool_use","id":id,"name":name,"input":{}})
             }
             ("thinking", _) => {
@@ -1115,6 +960,18 @@ impl StreamRenderer {
     }
 
     fn render_responses(&mut self, event: &LlmStreamEvent, output: &mut String) -> Result<()> {
+        // The Responses protocol repeats text and function arguments in its terminal event.
+        let added = match event {
+            LlmStreamEvent::TextDelta { text, .. } => text.len(),
+            LlmStreamEvent::ToolCallStart { name, .. } => name.len(),
+            LlmStreamEvent::ToolArgumentsDelta { delta, .. } => delta.len(),
+            _ => 0,
+        };
+        self.terminal_bytes = self.terminal_bytes.saturating_add(added);
+        anyhow::ensure!(
+            self.terminal_bytes <= MAX_RESPONSE_BODY_BYTES,
+            "Responses terminal content exceeds {MAX_RESPONSE_BODY_BYTES} bytes"
+        );
         if let LlmStreamEvent::Start { id: Some(id), .. } = event {
             self.id = format!("resp_{}", super::semantic::safe_id_suffix(id));
         }
@@ -1288,34 +1145,6 @@ fn check_frame_size(len: usize) -> Result<()> {
     Ok(())
 }
 
-fn next_sse_frame(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let lf = buffer
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|position| (position, 2));
-    let crlf = buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|position| (position, 4));
-    let (position, delimiter) = match (lf, crlf) {
-        (Some(left), Some(right)) => std::cmp::min(left, right),
-        (Some(found), None) | (None, Some(found)) => found,
-        (None, None) => return None,
-    };
-    let remainder = buffer.split_off(position + delimiter);
-    buffer.truncate(position);
-    let frame = std::mem::replace(buffer, remainder);
-    Some(frame)
-}
-
-fn sse_frame_data(frame: &str) -> String {
-    frame
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("data:").map(str::trim))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn format_sse(event: Option<&str>, value: &Value) -> Result<String> {
     let data = serde_json::to_string(value)?;
     Ok(match event {
@@ -1445,16 +1274,89 @@ mod tests {
     #[test]
     fn responses_tool_identity_and_messages_usage_survive_deltas() {
         let mut response = StreamDecoder::new(LlmProtocol::Responses, "m");
-        response.push_chunk(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"shell\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{}\"}\n\n").unwrap();
-        let candidate = response.accumulator.candidates.get(&0).unwrap();
-        assert_eq!(candidate.tools.len(), 1);
-        assert_eq!(candidate.tools[0].id, "call_1");
-        assert_eq!(candidate.tools[0].arguments, "{}");
+        let events = response.push_chunk(b"data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"shell\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{}\"}\n\n").unwrap();
+        assert!(matches!(events.as_slice(), [
+            LlmStreamEvent::Start { .. },
+            LlmStreamEvent::ToolCallStart { id, name, .. },
+            LlmStreamEvent::ToolArgumentsDelta { id: next, delta, .. }
+        ] if id == "call_1" && next == id && name == "shell" && delta == "{}"));
         let mut messages = StreamDecoder::new(LlmProtocol::Messages, "m");
         messages.push_chunk(b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":0,\"cache_read_input_tokens\":20}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":5}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n").unwrap();
         assert_eq!(messages.metrics.usage.input_tokens, 100);
         assert_eq!(messages.metrics.usage.output_tokens, 7);
         assert_eq!(messages.metrics.usage.cache_read_tokens, 20);
+    }
+
+    #[test]
+    fn repeated_text_does_not_accumulate_outside_responses_terminal_rendering() {
+        let frame = format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":{"content":"x".repeat(4096)}}]})
+        );
+        for (bridge, protocol) in [
+            (
+                ProtocolBridge::MessagesToCompletions,
+                ProtocolKind::Messages,
+            ),
+            (ProtocolBridge::Passthrough, ProtocolKind::ChatCompletions),
+        ] {
+            let mut stream = TypedStreamTranslator::new(bridge, protocol, "m").unwrap();
+            for _ in 0..128 {
+                let output = stream.push_chunk(frame.as_bytes()).unwrap();
+                assert!(!output.is_empty());
+                assert!(stream.decoder.buffer.is_empty());
+                assert!(stream.renderer.accumulated_text.is_empty());
+                assert!(stream.renderer.tool_arguments.is_empty());
+                assert!(stream.decoder.reasoning.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn responses_terminal_budget_tracks_content_not_sse_framing() {
+        let mut renderer = StreamRenderer::new(LlmProtocol::Responses, "m");
+        renderer.terminal_bytes = MAX_RESPONSE_BODY_BYTES - 1;
+        let mut output = String::new();
+        let delta = LlmStreamEvent::TextDelta {
+            candidate: 0,
+            text: "x".into(),
+        };
+        renderer.render_responses(&delta, &mut output).unwrap();
+        assert_eq!(renderer.accumulated_text, "x");
+        let error = renderer.render_responses(&delta, &mut output).unwrap_err();
+        assert!(error.to_string().contains("terminal content exceeds"));
+        assert_eq!(renderer.accumulated_text, "x");
+    }
+
+    #[test]
+    fn oversized_reasoning_is_not_cached_as_a_truncated_tool_prefix() {
+        let mut decoder = TypedStreamTranslator::new(
+            ProtocolBridge::ResponsesToCompletions,
+            ProtocolKind::Responses,
+            "m",
+        )
+        .unwrap()
+        .decoder;
+        let frame = |text| {
+            format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"reasoning_content":text}}]})
+            )
+        };
+        decoder
+            .push_chunk(frame("x".repeat(MAX_REASONING_BYTES)).as_bytes())
+            .unwrap();
+        assert_eq!(
+            decoder.reasoning.as_ref().unwrap().len(),
+            MAX_REASONING_BYTES
+        );
+        decoder
+            .push_chunk(frame("overflow".into()).as_bytes())
+            .unwrap();
+        decoder
+            .push_chunk(frame("suffix".into()).as_bytes())
+            .unwrap();
+        assert!(decoder.reasoning.is_none());
     }
 
     #[test]
@@ -1467,13 +1369,15 @@ mod tests {
                 wire.extend_from_slice(delimiter);
                 for cut in size..=wire.len() {
                     let mut decoder = StreamDecoder::new(LlmProtocol::ChatCompletions, "client");
-                    let result = decoder
-                        .push_chunk(&wire[..cut])
-                        .and_then(|_| decoder.push_chunk(&wire[cut..]))
-                        .and_then(|_| decoder.finish());
+                    let result = decoder.push_chunk(&wire[..cut]).and_then(|mut events| {
+                        events.extend(decoder.push_chunk(&wire[cut..])?);
+                        events.extend(decoder.finish()?);
+                        Ok(events)
+                    });
                     if size <= n {
-                        result.unwrap();
-                        assert_eq!(decoder.accumulator.visible_text(), "ok");
+                        assert!(result.unwrap().iter().any(|event| matches!(event,
+                            LlmStreamEvent::TextDelta { text, .. } if text == "ok"
+                        )));
                     } else {
                         assert!(result.unwrap_err().to_string().contains("frame exceeds"));
                     }
@@ -1578,13 +1482,6 @@ mod tests {
                 }
                 rendered.extend_from_slice(&translator.push_chunk(b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n").unwrap());
                 rendered.extend_from_slice(&translator.finish_stream().unwrap());
-                let response = translator.semantic_response();
-                assert!(
-                    matches!(&response.response.candidates[0].message.parts[0],
-                    LlmContentPart::ToolCall { arguments: actual, .. }
-                        if actual == &serde_json::from_str::<Value>(arguments).unwrap()),
-                    "split at {first}, {second}"
-                );
                 let emitted: String = std::str::from_utf8(&rendered)
                     .unwrap()
                     .lines()
@@ -1593,6 +1490,10 @@ mod tests {
                     .filter_map(|value| value["delta"]["partial_json"].as_str().map(str::to_owned))
                     .collect();
                 assert_eq!(emitted, arguments, "split at {first}, {second}");
+                assert_eq!(
+                    serde_json::from_str::<Value>(&emitted).unwrap(),
+                    serde_json::from_str::<Value>(arguments).unwrap()
+                );
             }
         }
     }
@@ -1613,12 +1514,12 @@ mod tests {
                 .contains("content_block_delta")
         );
         assert!(std::str::from_utf8(&tail).unwrap().contains("message_stop"));
-        assert_eq!(
-            translator.semantic_response().response.candidates[0]
-                .message
-                .parts[0],
-            LlmContentPart::text("hi")
+        assert!(
+            std::str::from_utf8(&output)
+                .unwrap()
+                .contains(r#""text":"hi""#)
         );
+        assert!(translator.renderer.accumulated_text.is_empty());
         assert_eq!(translator.metrics().usage.total_tokens, 2);
     }
 
@@ -1637,7 +1538,7 @@ mod tests {
             output.extend_from_slice(&translator.push_chunk(&input[split..]).unwrap());
             output.extend_from_slice(&translator.finish_stream().unwrap());
             assert_eq!(output, input, "split at byte {split}");
-            assert_eq!(translator.upstream_snapshot(), input);
+            assert!(translator.decoder.buffer.is_empty());
         }
     }
 
@@ -1659,7 +1560,7 @@ mod tests {
         );
         let output = translator.push_chunk(&input.as_bytes()[split..]).unwrap();
         assert!(std::str::from_utf8(&output).unwrap().contains("你好🌍"));
-        assert_eq!(translator.upstream_snapshot(), input.as_bytes());
+        assert!(translator.decoder.buffer.is_empty());
     }
 
     #[test]
@@ -1673,7 +1574,8 @@ mod tests {
         .unwrap();
         let output = translator.push_chunk(input).unwrap();
         assert_eq!(output.as_ref(), input);
-        assert_eq!(translator.upstream_snapshot(), input);
+        assert!(translator.decoder.buffer.is_empty());
+        assert!(translator.finish_stream().is_err());
     }
 
     #[test]

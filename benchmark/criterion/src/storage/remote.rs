@@ -794,13 +794,16 @@ pub(super) fn worker(root: &Path) -> Result<()> {
                 ("XDG_CONFIG_HOME".into(), s(&directory.join("config"))),
                 ("PVISOR_STARTUP_TIMING".into(), "0".into()),
             ]);
+            let config = directory.join("run.toml");
+            fs::write(&config, "[run]\nexecutor = 'vm'\n")?;
             let mut argv = args(&[
                 "taskset",
                 "-c",
                 "0,1",
                 "/tmp/lazy-binaries/pvisor",
-                "spawn",
-                "--vm",
+                "run",
+                "--config",
+                &s(&config),
                 "--rootfs",
                 &format!("image={}", request["image"].as_str().context("image")?),
                 "--no-agent-defaults",

@@ -6,7 +6,7 @@
 | --- | --- |
 | 本地生命周期与暂存可靠性 | macOS/Linux 的完成、取消、超时、fork 和分批 apply 路径有回归；失败后可检查记录及剩余改动 |
 | 边界与证据一致 | 按执行器验证文件和网络控制，Bundle 区分计划、安装回执、未观测与零计数；缺失控制不被标签掩盖 |
-| Gateway 捕获可靠性 | 有界队列、提交失败、关闭和恢复有回归；明确入队与持久提交的差别 |
+| Gateway 转发可靠性 | 验证长流、背压、断连、模型等待和关闭，不保存模型对话 |
 | Replay 验证 | 每个适配器固定受支持版本，验证完整工具批次和第一次续跑请求边界；实验报告记录样本及局限 |
 | 文档与分发一致 | 入口示例可运行，默认行为只有一处权威定义 |
 
@@ -23,7 +23,7 @@ Linux host 的选择性出口目前仍使用协作式代理，不能因 `--safe`
 
 ## 惰性镜像的小文件供给优化 {#lazy-image-small-files}
 
-已实现：[Image Pack V1](../design/experimental/image-pack/index.md) 支持发布镜像并按需读取压缩数据。见[容器启动实测](../benchmarks/lazy-image-startup.md)。旧版 [Lazy Image V2](../design/lazy-image-v2.md) 的库存、读取与内存数据保留在[实验记录](../lab-notes/lazy-image-v2-results.md)中。
+已实现：[Image Pack V1](../design/experimental/image-pack/index.md) 支持发布镜像并按需读取压缩数据。见[容器启动实测](../benchmarks/lazy-image-startup.md)。
 
 下一步验收：
 

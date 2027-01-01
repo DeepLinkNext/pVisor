@@ -188,7 +188,7 @@ N=3 中位数 [最小–最大]，单位 s；未将三轮当成九个独立样�
 <details markdown="1">
 <summary>查看存储路径、计时细节与有效样本数</summary>
 
-此对照使用共同的目录 rootfs，不经过 lazy cache；旧版压缩镜像的文件访问成本见[V2 读取实验](../lab-notes/lazy-image-v2-results.md#local-access)。
+此对照使用共同的目录 rootfs，不测量按需读取镜像的成本。
 
 Native/host 输出在 Btrfs；staged 使用 FUSE 暂存；两种 pVisor VM 使用 virtio-fs、OverlayFS 与暂存输出。普通 CLI Session 入口为 `spawn`，host writeback 关闭，产品关闭 DAX，guest writeback 分别请求关闭/开启。Docker 使用新私有 rootless overlay2，可写层承载输出、输入只读 bind，退出后复制输出供独立校验。
 

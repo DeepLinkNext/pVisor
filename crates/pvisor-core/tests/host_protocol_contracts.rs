@@ -9,10 +9,10 @@ fn supervisor_envelopes_reject_unexpected_command_fields() {
     for _ in 0..16 {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         for (operation, expected) in [
-            ("inspect", HostSupervisorCommand::Inspect),
-            ("pause", HostSupervisorCommand::Pause),
-            ("resume", HostSupervisorCommand::Resume),
-            ("terminate", HostSupervisorCommand::Terminate),
+            ("inspect", HostSupervisorCommand::Inspect {}),
+            ("pause", HostSupervisorCommand::Pause {}),
+            ("resume", HostSupervisorCommand::Resume {}),
+            ("terminate", HostSupervisorCommand::Terminate {}),
         ] {
             let wire = json!({
                 "version": SESSION_CONTROL_VERSION,

@@ -15,7 +15,7 @@
 | 内部 host sandbox 安装失败 | 启动器使用 125；外层错误也可能以 1 返回，需结合诊断 |
 | 未知 CLI 选项 | 返回 125，包括 `daemon` 和 `replay` 的未知选项 |
 | 其他参数解析错误 | 通常返回 2。Unix 上的 `run` 和 `container run` 返回 125 |
-| `status` / `apply` / `drop` / `kill --session` 成功 | 返回 0 |
+| `status` / `apply` / `drop` / `kill` 成功 | 返回 0 |
 | apply 在预检或计划校验中返回 `blocked` | 返回 3；重试前检查阻断原因 |
 | `apply --require-changes` 没有匹配改动 | 返回 3，包括 `--dry-run`；不写回 |
 | 退出交互式 apply 选择器 | 返回 130 |
@@ -41,10 +41,12 @@ apply 区分计划被阻断（3）与执行或服务错误（1）。任务未找
 
 ```bash
 set +e
-pvisor spawn --safe --overlaynet-deny-all --stdio capture \
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\nstdio = "capture"\n' > "$task"
+pvisor run --config "$task" --overlaynet-deny-all \
   --stage ../stage-exit-001 -- /bin/sh -c 'printf "candidate\n" > result.txt; exit 7'
 run_code=$?
-pvisor status --review --json ../stage-exit-001 > ../stage-exit-001.review.json
+pvisor review --json ../stage-exit-001 > ../stage-exit-001.review.json
 review_code=$?
 printf 'run=%s review=%s\n' "$run_code" "$review_code"
 ```

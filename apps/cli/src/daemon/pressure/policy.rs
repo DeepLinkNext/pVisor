@@ -12,6 +12,26 @@ pub(super) enum Action {
     Resume(String),
 }
 
+// Grants spend sampled capacity only. Offload estimates never change this budget.
+struct Budget {
+    committed: u64,
+    startup: u64,
+}
+
+struct Shortage {
+    physical: u64,
+    committed: u64,
+}
+
+impl Shortage {
+    fn account_offload(&mut self, charge: u64, reservation: u64) {
+        self.physical = self.physical.saturating_sub(charge);
+        self.committed = self
+            .committed
+            .saturating_sub(charge.saturating_add(reservation));
+    }
+}
+
 pub(super) struct Policy {
     pub(super) snapshot: Snapshot,
     pub(super) config: Config,
@@ -169,8 +189,18 @@ impl Policy {
             .ok_or_else(|| anyhow::anyhow!("unknown VM"))
     }
 
-    fn top_up(&self, e: &Entry, charge: u64) -> u64 {
-        reservation_top_up(e, charge, &self.config)
+    fn measured(&self) -> bool {
+        self.config.resident_memory_accounting == ResidentMemoryAccounting::Measured
+    }
+
+    // Queued residents may already hold a margin. Restores start with no reservation.
+    fn request_extra(&self, e: &Entry, charge: u64) -> u64 {
+        if e.state == State::Queued && self.measured() {
+            return 0;
+        }
+        e.memory_bytes
+            .saturating_sub(charge)
+            .saturating_sub(reservation_top_up(e, charge, &self.config))
     }
 
     /// Capacity for one quiescent VM to regain its full execution allowance.
@@ -180,7 +210,7 @@ impl Policy {
             .entries
             .iter()
             .filter_map(|(id, e)| {
-                if self.config.resident_memory_accounting == ResidentMemoryAccounting::Measured {
+                if self.measured() {
                     // Resident tools do not need a second full reservation.
                     // Preserve one recovery allowance before admitting new VMs,
                     // including offloads whose acknowledgement is still pending.
@@ -198,11 +228,7 @@ impl Policy {
                             | State::Offloaded
                             | State::RestoreQueued
                     )
-                    .then(|| {
-                        e.memory_bytes
-                            .saturating_sub(charges[id])
-                            .saturating_sub(self.top_up(e, charges[id]))
-                    })
+                    .then(|| self.request_extra(e, charges[id]))
                 } else {
                     matches!(e.state, State::Offloaded | State::RestoreQueued)
                         .then_some(e.memory_bytes)
@@ -221,6 +247,39 @@ impl Policy {
         charges: &BTreeMap<String, u64>,
     ) -> Result<Vec<Action>> {
         self.snapshot.recovery_blocked = None;
+        let mut budget = self.sample_budget(parent, charges)?;
+        self.snapshot.measured_bytes = Some(parent);
+        self.snapshot.error = None;
+        if self
+            .snapshot
+            .entries
+            .values()
+            .any(|e| e.state == State::Failed)
+        {
+            return Ok(Vec::new());
+        }
+        if parent >= self.config.high_bytes {
+            self.pressure = true;
+        } else if parent <= self.config.low_bytes {
+            self.pressure = false;
+        }
+
+        let mut actions = Vec::new();
+        let blocked_request = self.grant_requests(&mut budget, charges, &mut actions)?;
+        let blocked_create = self.admit(&mut budget, charges)?;
+        if self.pressure || blocked_request.is_some() || blocked_create.is_some() {
+            // A queued request always takes precedence over new admission.
+            let extra = blocked_request.or(blocked_create).unwrap_or(0);
+            let shortage = self.shortage(parent, &budget, extra);
+            self.select_offloads(shortage, charges, blocked_create.is_some(), &mut actions);
+            if let Some(extra) = blocked_request {
+                self.report_blocked_restore(budget.committed, extra, &actions)?;
+            }
+        }
+        Ok(actions)
+    }
+
+    fn sample_budget(&self, parent: u64, charges: &BTreeMap<String, u64>) -> Result<Budget> {
         let mut committed = parent;
         let mut startup_top_up = 0u64;
         for (id, e) in &self.snapshot.entries {
@@ -234,7 +293,7 @@ impl Policy {
                     .get(id)
                     .ok_or_else(|| anyhow::anyhow!("missing charge for {id}"))?
             };
-            let top_up = self.top_up(e, charge);
+            let top_up = reservation_top_up(e, charge, &self.config);
             committed = committed
                 .checked_add(top_up)
                 .ok_or_else(|| anyhow::anyhow!("memory accounting overflow"))?;
@@ -242,69 +301,48 @@ impl Policy {
                 startup_top_up += top_up; // Bounded by checked committed above.
             }
         }
-        self.snapshot.measured_bytes = Some(parent);
-        self.snapshot.error = None;
-        if self
-            .snapshot
-            .entries
-            .values()
-            .any(|e| e.state == State::Failed)
-        {
-            return Ok(Vec::new());
-        }
-        if parent >= self.config.high_bytes {
-            self.pressure = true;
-        }
-        if parent <= self.config.low_bytes {
-            self.pressure = false;
-        }
-        let mut actions = Vec::new();
-        // Native controls remain FIFO. Ready entries leave the queue immediately;
-        // the measured resident-only bypass below does not dispatch a control.
-        // Only Reserved mode retains Ready entries' full allowance.
+        Ok(Budget {
+            committed,
+            startup: startup_top_up,
+        })
+    }
+
+    /// Return the unmet head's demand, including zero if already over budget.
+    fn grant_requests(
+        &mut self,
+        budget: &mut Budget,
+        charges: &BTreeMap<String, u64>,
+        actions: &mut Vec<Action>,
+    ) -> Result<Option<u64>> {
         while let Some(id) = self.requests.front().cloned() {
             let e = &self.snapshot.entries[&id];
             match e.state {
-                State::Queued => {
-                    let extra = if self.config.resident_memory_accounting
-                        == ResidentMemoryAccounting::Measured
-                    {
-                        0
-                    } else {
-                        e.memory_bytes
-                            .saturating_sub(charges[&id])
-                            .saturating_sub(self.top_up(e, charges[&id]))
-                    };
-                    if !fits(committed, extra, self.config.memory_bytes) {
-                        break;
-                    }
-                    committed += extra;
-                    self.entry(&id)?.state = State::Ready;
-                    self.requests.pop_front();
-                }
-                State::RestoreQueued => {
-                    let extra = e.memory_bytes.saturating_sub(charges[&id]);
-                    if !fits(committed, extra, self.config.memory_bytes) {
-                        break;
-                    }
-                    committed += extra;
-                    self.entry(&id)?.state = State::Restoring;
-                    actions.push(Action::Resume(id));
-                    break;
-                }
+                State::Queued | State::RestoreQueued => {}
                 State::Offloading | State::Restoring | State::Failed => break,
                 _ => anyhow::bail!("invalid request queue state"),
             }
+            let extra = self.request_extra(e, charges[&id]);
+            if !fits(budget.committed, extra, self.config.memory_bytes) {
+                return Ok(Some(extra));
+            }
+            budget.committed += extra;
+            if e.state == State::RestoreQueued {
+                self.entry(&id)?.state = State::Restoring;
+                actions.push(Action::Resume(id));
+                break;
+            }
+            self.entry(&id)?.state = State::Ready;
+            self.requests.pop_front();
         }
         // A resident measured-mode request needs no native control or full
         // execution top-up. Let it pass a still-offloading head only when that
         // head's recovery allowance also fits. Recovery order and the head's
         // token are unchanged; native Restoring still fences followers.
-        if self.config.resident_memory_accounting == ResidentMemoryAccounting::Measured
+        if self.measured()
             && let Some(head) = self.requests.front()
             && self.snapshot.entries[head].state == State::Offloading
             && fits(
-                committed,
+                budget.committed,
                 self.snapshot.entries[head]
                     .memory_bytes
                     .saturating_sub(charges[head]),
@@ -323,229 +361,177 @@ impl Policy {
                 }
             });
         }
-        // Keep capacity for at least one full restore before admitting another
-        // VM. Restores take priority; this headroom is not counted twice on resume.
-        if self.requests.is_empty()
-            && self.snapshot.writebacks == 0
-            && !(self.pressure
-                && self.config.resident_memory_accounting == ResidentMemoryAccounting::Measured)
-        {
-            let headroom = self.wake_headroom(charges);
+        Ok(None)
+    }
+
+    fn admit(
+        &mut self,
+        budget: &mut Budget,
+        charges: &BTreeMap<String, u64>,
+    ) -> Result<Option<u64>> {
+        if !self.requests.is_empty() || self.admission.is_empty() {
+            return Ok(None);
+        }
+        // Reserve one wake for admission only. A restore spends its own allowance.
+        let headroom = self.wake_headroom(charges);
+        if self.snapshot.writebacks == 0 && !(self.pressure && self.measured()) {
             while let Some(id) = self.admission.front().cloned() {
                 let bytes = self.snapshot.entries[&id].memory_bytes;
-                if !committed
+                if !budget
+                    .committed
                     .checked_add(bytes)
                     .is_some_and(|next| fits(next, headroom, self.config.memory_bytes))
                 {
                     break;
                 }
-                committed += bytes;
-                startup_top_up += bytes;
+                budget.committed += bytes;
+                budget.startup += bytes;
                 self.entry(&id)?.state = State::Admitted;
                 self.admission.pop_front();
             }
         }
-        let blocked_request = self.requests.front().is_some_and(|id| {
-            matches!(
-                self.snapshot.entries[id].state,
-                State::Queued | State::RestoreQueued
-            )
-        });
-        let blocked_create = !self.admission.is_empty() && self.requests.is_empty();
-        if self.pressure || blocked_request || blocked_create {
-            let restore_extra = self
-                .requests
-                .front()
-                .filter(|_| blocked_request)
-                .map(|id| {
-                    let e = &self.snapshot.entries[id];
-                    if e.state == State::Queued
-                        && self.config.resident_memory_accounting
-                            == ResidentMemoryAccounting::Measured
-                    {
-                        0
-                    } else {
-                        e.memory_bytes
-                            .saturating_sub(charges[id])
-                            .saturating_sub(self.top_up(e, charges[id]))
-                    }
-                })
-                .unwrap_or(0);
-            let create_extra = self
-                .admission
-                .front()
-                .filter(|_| blocked_create)
-                .map(|id| {
-                    self.snapshot.entries[id]
-                        .memory_bytes
-                        .saturating_add(self.wake_headroom(charges))
-                })
-                .unwrap_or(0);
-            // Estimates select victims only; grants still require a fresh sample.
-            // Physical relief cannot include unused reservation. Commitment
-            // relief includes charge plus its state-specific reservation top-up.
-            // Use both estimates for new victims and writes already in flight.
-            let mut physical_relief = 0u64;
-            let mut commitment_relief = 0u64;
-            for (id, e) in &self.snapshot.entries {
-                if e.state == State::Offloading {
-                    let charge = charges[id];
-                    physical_relief = physical_relief.saturating_add(charge);
-                    commitment_relief = commitment_relief
-                        .saturating_add(charge.saturating_add(self.top_up(e, charge)));
-                }
-            }
-            let physical_need = if self.pressure {
+        Ok(self.admission.front().map(|id| {
+            self.snapshot.entries[id]
+                .memory_bytes
+                .saturating_add(headroom)
+        }))
+    }
+
+    fn shortage(&self, parent: u64, budget: &Budget, extra: u64) -> Shortage {
+        // If Bind alone will close the gap, wait instead of offloading resident peers.
+        let awaiting_startup = self.measured()
+            && !self.pressure
+            && budget.startup > 0
+            && fits(
+                budget.committed - budget.startup,
+                extra,
+                self.config.memory_bytes,
+            );
+        Shortage {
+            physical: if self.pressure {
                 parent.saturating_sub(self.config.low_bytes)
             } else {
                 0
-            };
-            // A burst of startup reservations is temporary. If successful Bind
-            // alone would remove the deficit, wait for it instead of offloading
-            // bound peers to fund another startup. This is only victim selection:
-            // grants still count every startup byte until Bind succeeds. Actual
-            // pressure, retained failures and deficits beyond startup remain fenced.
-            let awaiting_startup = self.config.resident_memory_accounting
-                == ResidentMemoryAccounting::Measured
-                && !self.pressure
-                && startup_top_up > 0
-                && (committed - startup_top_up)
-                    .checked_add(restore_extra)
-                    .and_then(|bytes| bytes.checked_add(create_extra))
-                    .is_some_and(|bytes| bytes <= self.config.memory_bytes);
-            let commitment_need = if awaiting_startup {
+            },
+            committed: if awaiting_startup {
                 0
             } else {
-                committed
-                    .saturating_add(restore_extra)
-                    .saturating_add(create_extra)
-                    .saturating_sub(self.config.memory_bytes)
-            };
-            // In measured mode, an admission-driven offload creates a recovery
-            // allowance that was absent while the victim was resident. Parent
-            // charge plus that top-up is at least the VM's full allowance,
-            // regardless of how much of its memory the offload actually frees.
-            // If creation + recovery alone exceed the budget, unloading this
-            // peer cannot fund creation. Preserve resident progress instead.
-            // This is only a necessary feasibility test, never a grant/credit.
-            let mut admission_recovery_floor = self
-                .admission
-                .front()
-                .filter(|_| {
-                    blocked_create
-                        && self.config.resident_memory_accounting
-                            == ResidentMemoryAccounting::Measured
-                })
-                .map(|id| {
-                    let creation = self.snapshot.entries[id].memory_bytes;
-                    let recovery = self
-                        .snapshot
-                        .entries
-                        .values()
-                        .filter(|e| {
-                            matches!(
-                                e.state,
-                                State::Offloading | State::Offloaded | State::RestoreQueued
-                            )
-                        })
-                        .map(|e| e.memory_bytes)
-                        .max()
-                        .unwrap_or(0);
-                    (creation, recovery)
-                });
-            // Reserve slots before yielding to I/O. Never reclaim Active/Ready,
-            // even when measurements show pressure. Queued resident followers
-            // are eligible, avoiding the FIFO head-of-line deadlock.
-            for (id, e) in &mut self.snapshot.entries {
-                if self.snapshot.writebacks >= self.config.max_writebacks {
-                    break;
-                }
-                if physical_relief >= physical_need && commitment_relief >= commitment_need {
-                    break;
-                }
-                if self.refused_this_wait.contains(id) {
-                    continue;
-                }
-                if matches!(e.state, State::Waiting | State::Queued) {
-                    // Offloading a blocked resident head cannot create capacity
-                    // for that same VM's full execution allowance. Reclaim safe
-                    // followers instead; the head keeps its place and token.
-                    if blocked_request && self.requests.front() == Some(id) {
-                        continue;
-                    }
-                    // Genuine high-water pressure must still reclaim safe
-                    // peers. Blocked native restores use their own deficit and
-                    // FIFO path above, independently of new-admission feasibility.
-                    if physical_relief >= physical_need
-                        && admission_recovery_floor.is_some_and(|(creation, recovery)| {
-                            !fits(
-                                creation,
-                                recovery.max(e.memory_bytes),
-                                self.config.memory_bytes,
-                            )
-                        })
-                    {
-                        continue;
-                    }
-                    let charge = charges.get(id).copied().unwrap_or(0);
-                    let top_up = reservation_top_up(e, charge, &self.config);
-                    // A fully shared VM may have zero private charge but still
-                    // hold a waiting margin. Its acknowledged offload can
-                    // relinquish that margin for a blocked request, never count
-                    // it as physical relief. Keep legacy zero-charge selection.
-                    if charge == 0
-                        && (self.config.waiting_memory_margin_bytes.is_none()
-                            || top_up == 0
-                            || commitment_relief >= commitment_need)
-                    {
-                        continue;
-                    }
-                    e.state = State::Offloading;
-                    if let Some((_, recovery)) = &mut admission_recovery_floor {
-                        *recovery = (*recovery).max(e.memory_bytes);
-                    }
-                    self.snapshot.writebacks += 1;
-                    physical_relief = physical_relief.saturating_add(charge);
-                    commitment_relief =
-                        commitment_relief.saturating_add(charge.saturating_add(top_up));
-                    actions.push(Action::Offload(id.clone()));
-                }
-            }
-        }
-        if let Some(id) = self.requests.front() {
-            let e = &self.snapshot.entries[id];
-            if e.state == State::RestoreQueued {
-                let extra = e.memory_bytes.saturating_sub(charges[id]);
-                let deficit = committed
+                budget
+                    .committed
                     .saturating_add(extra)
-                    .saturating_sub(self.config.memory_bytes);
-                if deficit > 0 {
-                    self.snapshot.recovery_blocked = Some(RecoveryBlocked {
-                        id: id.clone(),
-                        token: e
-                            .token
-                            .clone()
-                            .ok_or_else(|| anyhow::anyhow!("missing queued restore token"))?,
-                        deficit_bytes: deficit,
-                        reclaim_eligible: actions.is_empty()
-                            && self.snapshot.writebacks == 0
-                            && !self.snapshot.entries.values().any(|e| {
-                                matches!(
-                                    e.state,
-                                    State::Admitted
-                                        | State::Binding
-                                        | State::Restoring
-                                        | State::Failed
-                                        | State::Waiting
-                                        | State::Queued
-                                        | State::Offloading
-                                )
-                            }),
-                    });
-                }
+                    .saturating_sub(self.config.memory_bytes)
+            },
+        }
+    }
+
+    fn select_offloads(
+        &mut self,
+        mut need: Shortage,
+        charges: &BTreeMap<String, u64>,
+        blocked_create: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let mut recovery = 0;
+        for (id, e) in &self.snapshot.entries {
+            if e.state == State::Offloading {
+                let charge = charges[id];
+                need.account_offload(charge, reservation_top_up(e, charge, &self.config));
+            }
+            if matches!(
+                e.state,
+                State::Offloading | State::Offloaded | State::RestoreQueued
+            ) {
+                recovery = recovery.max(e.memory_bytes);
             }
         }
-        Ok(actions)
+        let creation = self
+            .admission
+            .front()
+            .filter(|_| blocked_create && self.measured())
+            .map(|id| self.snapshot.entries[id].memory_bytes);
+        for (id, e) in &mut self.snapshot.entries {
+            if self.snapshot.writebacks >= self.config.max_writebacks
+                || (need.physical == 0 && need.committed == 0)
+            {
+                break;
+            }
+            // Reclaiming the blocked head cannot fund its own wake. Followers can help.
+            if !matches!(e.state, State::Waiting | State::Queued)
+                || self.requests.front() == Some(id)
+                || self.refused_this_wait.contains(id)
+            {
+                continue;
+            }
+            // A measured admission must fit alongside one full recovery, including
+            // the prospective victim. Physical pressure overrides that constraint.
+            if need.physical == 0
+                && creation.is_some_and(|bytes| {
+                    !fits(
+                        bytes,
+                        recovery.max(e.memory_bytes),
+                        self.config.memory_bytes,
+                    )
+                })
+            {
+                continue;
+            }
+            let charge = charges[id];
+            let top_up = reservation_top_up(e, charge, &self.config);
+            // An uncharged VM can relinquish a waiting margin, not physical bytes.
+            if charge == 0
+                && (self.config.waiting_memory_margin_bytes.is_none()
+                    || top_up == 0
+                    || need.committed == 0)
+            {
+                continue;
+            }
+            e.state = State::Offloading;
+            recovery = recovery.max(e.memory_bytes);
+            self.snapshot.writebacks += 1;
+            need.account_offload(charge, top_up);
+            actions.push(Action::Offload(id.clone()));
+        }
+    }
+
+    fn report_blocked_restore(
+        &mut self,
+        committed: u64,
+        extra: u64,
+        actions: &[Action],
+    ) -> Result<()> {
+        let Some(id) = self.requests.front() else {
+            return Ok(());
+        };
+        let e = &self.snapshot.entries[id];
+        let deficit = committed
+            .saturating_add(extra)
+            .saturating_sub(self.config.memory_bytes);
+        if e.state != State::RestoreQueued || deficit == 0 {
+            return Ok(());
+        }
+        self.snapshot.recovery_blocked = Some(RecoveryBlocked {
+            id: id.clone(),
+            token: e
+                .token
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing queued restore token"))?,
+            deficit_bytes: deficit,
+            reclaim_eligible: actions.is_empty()
+                && self.snapshot.writebacks == 0
+                && !self.snapshot.entries.values().any(|e| {
+                    matches!(
+                        e.state,
+                        State::Admitted
+                            | State::Binding
+                            | State::Restoring
+                            | State::Failed
+                            | State::Waiting
+                            | State::Queued
+                            | State::Offloading
+                    )
+                }),
+        });
+        Ok(())
     }
 
     pub(super) fn refuse_offload(&mut self, id: String) {

@@ -6,7 +6,7 @@
 
 ### S-USE-001：最小运行与直接写入
 
-要让可信脚本直接写入工作区，使用 `pvisor spawn -- COMMAND`。无目标简写 `pvisor -- COMMAND` 使用默认断网的 VM，写入会暂存。
+要让可信脚本直接写入工作区，在 `host.toml` 中设置 `run.executor = "host"`，使用 `pvisor run --config host.toml -- COMMAND`。无目标简写 `pvisor -- COMMAND` 使用默认断网的 VM，写入会暂存。
 
 **语义**：命令在当前工作区写入 hello.txt，任务成功完成且没有 staged changeset。
 

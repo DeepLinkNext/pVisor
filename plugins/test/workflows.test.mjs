@@ -9,7 +9,7 @@ import { fanout } from "../fanout.mjs";
 import { registerDsh } from "../dsh.mjs";
 import registerPi from "../pi.mjs";
 import { callTool, failed } from "../tools.mjs";
-import { contract } from "./session-contract.mjs";
+import { contract } from "./capabilities.mjs";
 
 async function fixture(t) {
   t.mock.method(os, "platform", () => "linux");
@@ -26,9 +26,11 @@ async function fixture(t) {
 import {readFileSync,writeFileSync,mkdirSync,appendFileSync,existsSync} from "node:fs";
 const args=process.argv.slice(2);
 const config=JSON.parse(readFileSync(${JSON.stringify(config)},"utf8"));
-if(args[0]==="--session-contract"){
+if(args[0]==="--capabilities"){
  if(config.no_contract)process.exit(125);
  const contract=${JSON.stringify(contract)};
+ if(config.missing_combined_diff)delete contract.apply_diff_json;
+ if(config.legacy_exec)delete contract.exec_stage_path;
  for(const key of ["task","run","apply","status","exec"])
   contract[key]=contract[key].filter(flag=>flag!==config.omit);
  console.log(JSON.stringify(contract));
@@ -46,9 +48,9 @@ if(args[0]==="doctor"){
 }
 let stage=args[1];
 if(args[0]==="run"||args[0]==="fork"){
- if(config.vm_launch_failure&&args.includes("vm")){console.error("VM boot failed");process.exit(1);}
+ if(config.vm_launch_failure&&args.includes("--rootfs")){console.error("VM boot failed");process.exit(1);}
  if(args[0]==="fork"&&config.fork_refuse){console.error("workspace fork refused");process.exit(1);}
- stage=args[args.indexOf(args[0]==="run"&&args[1]!=="--session"?"--workspace-stage":"--stage")+1];mkdirSync(stage,{recursive:true});
+ stage=args[args.indexOf(args[1]==="--workspace-stage"?"--workspace-stage":"--stage")+1];mkdirSync(stage,{recursive:true});
  writeFileSync(stage+"/result",args.includes("false")?"7":"0");
  console.log("native launch diagnostic");
  process.exit(args.includes("false")?7:0);
@@ -60,14 +62,18 @@ const approval="selection-v1:"+(candidate==="new"?"a":"b").repeat(64);
 if(args.includes("--approved")&&args[args.indexOf("--approved")+1]!==approval){
  console.error("apply plan changed; review again");process.exit(3);
 }
-if(args[0]==="status"&&!args.includes("--review")&&config.slow_status===stage){
+if(args[0]==="status"&&config.slow_status===stage){
  await new Promise(resolve=>setTimeout(resolve,3000));
 }
-if(args[0]==="status"&&args.includes("--review")){
+if(args[0]==="review"&&args.includes("--json")){
  if(config.fault==="review-error"){console.error("invalid completion");process.exit(1);}
  const out={stdout:"hello task\\n",stderr:"task warning\\n",stdout_truncated:false,stderr_truncated:false,...config.output};
  console.log(JSON.stringify({schema_version:config.fault==="old-schema"?5:6,
- filesystem:{target:config.fault==="foreign"?"/foreign":process.cwd()},
+ filesystem:{target:config.fault==="foreign"?"/foreign":process.cwd(),state:"staged",changes:[]},
+ review_context:{session_id:"session",execution_id:"execution",review_id:config.missing_review?null:plan},
+ handoff:{schema_version:1,project_root:process.cwd(),classification_available:true,
+  project_changes:[],environment_changes:[],unclassified_changes:[],unsupported_project_changes:[],
+  counts:{project:0,environment:0,unclassified:0,unsupported_project:0}},
  safety:{filesystem_non_bypassable:!config.unsafe_source,network_non_bypassable:true},
  network:{policy:{capability:{mode:"deny"}}},
  run:{run_id:"session",execution_id:"execution",state:config.fault==="live"?"running":code?"failed":"completed",
@@ -83,6 +89,7 @@ if(args[0]==="status"&&args.includes("--review")){
  state:config.applied?"applied":existsSync(stage+"/dropped")?"dropped":"staged"}},
  filesystem:lifecycle?undefined:{changed_files:config.changed_files??1}}));
 }else if(args[0]==="drop"){
+ if(args[2]!=="--reviewed"||args[3]!==plan)process.exit(125);
  if(config.refuse===stage||config.drop_refuse){console.error("native drop refused");process.exit(1);}
  writeFileSync(stage+"/dropped","yes");console.log("dropped");
 }else if(args[0]==="export"){
@@ -109,7 +116,7 @@ if(args[0]==="status"&&args.includes("--review")){
    selected:[{path:args.find(arg=>arg.startsWith("--path=")).slice(7),kind:"modified",size_bytes:14}],required:[],
    candidates:[],blockers:[],remaining:{in_scope:0,outside_scope:0},
    approval_id:approval,
-   diff:args.includes("--json-diff")&&!config.omit_diff?"+inline "+candidate:undefined,...config.preview,
+   diff:args.includes("--diff")&&!config.omit_diff?"+inline "+candidate:undefined,...config.preview,
    plan:config.missing_plan?undefined:plan}));
  }else process.exit(125);
 }else if(args[0]==="apply"){
@@ -126,14 +133,15 @@ if(args[0]==="status"&&args.includes("--review")){
   };
 }
 
-test("native Session discovery selects the task grammar and keeps the validated execution identity", async (t) => {
+test("native tasks use an explicit Host config and keep the validated execution identity", async (t) => {
   const f = await fixture(t);
   const result = await f.backend.run({ argv: ["true", "--config", "guest.toml"] });
   assert.equal(result.session_id, "session");
   assert.equal(result.execution_id, "execution");
   await f.backend.lifecycle({ selector: result.selector });
   const calls = (await f.calls()).map(({ args }) => args);
-  assert.deepEqual(calls[0].slice(0, 6), ["run", "--session", "--no-agent-defaults", "--safe", "--executor", "host"]);
+  assert.deepEqual(calls[0].slice(0, 4), ["run", "--config", path.join(path.dirname(result.stage), "run.toml"), "--no-agent-defaults"]);
+  assert.ok(!calls[0].includes("--vm") && !calls[0].includes("--executor"));
   assert.ok(calls[0].includes("--overlaynet-deny-all"));
   assert.deepEqual(calls[0].slice(-4), ["--", "true", "--config", "guest.toml"]);
   assert.deepEqual(calls.at(-1), ["status", result.stage, "--json", "--lifecycle"]);
@@ -145,12 +153,12 @@ test("terminal preparation requires live native exec capability and never launch
   const run = await f.backend.run({ argv: ["true"] });
   await assert.rejects(f.backend.terminal({ selector: run.selector }), /CAPABILITY_UNSUPPORTED/);
   const running = { state: "running", live: true, exec_supported: true };
-  await f.configure({ ...running, omit: "--session" });
-  await assert.rejects(f.backend.terminal({ selector: run.selector }), /exec lacks --session/);
+  await f.configure({ ...running, legacy_exec: true });
+  await assert.rejects(f.backend.terminal({ selector: run.selector }), /exec lacks stage path support/);
   await f.configure(running);
   const prepared = await f.backend.terminal({ selector: run.selector });
   assert.equal(prepared.terminal_status, "ready");
-  assert.deepEqual(prepared.argv.slice(1), ["exec", "--session", "-it", run.selector, "/bin/sh"]);
+  assert.deepEqual(prepared.argv.slice(1), ["exec", "-it", run.selector, "/bin/sh"]);
   assert.equal(prepared.session_id, "session");
   assert.ok((await f.calls()).some(({ args }) => args.includes("--lifecycle")));
   assert.ok(!(await f.calls()).some(({ args }) => args[0] === "exec"));
@@ -175,10 +183,11 @@ test("VM-first run selects once, preserves safe staging and never retries boot f
   const launches = (await f.calls()).filter(({ args }) => args[0] === "run");
   assert.equal(launches.length, 1);
   const args = launches[0].args;
-  assert.equal(args[1], "--session");
-  assert.equal(args[args.indexOf("--executor") + 1], "vm");
+  assert.equal(args[1], "--config");
+  assert.equal(await readFile(args[2], "utf8"), '[run]\nexecutor = "vm"\nprofile = "safe"\nstdio = "capture"\n');
+  assert.ok(!args.includes("--executor"));
   assert.equal(args[args.indexOf("--rootfs") + 1], rootfs);
-  for (const flag of ["--safe", "--no-agent-defaults", "--overlaynet-deny-all", "--stage"]) assert.ok(args.includes(flag));
+  for (const flag of ["--no-agent-defaults", "--overlaynet-deny-all", "--stage"]) assert.ok(args.includes(flag));
   assert.equal(args[args.indexOf("--timeout") + 1], "9s");
 });
 
@@ -439,7 +448,19 @@ test("apply preview collects the scoped diff and selection in one call without a
   assert.equal(broken.diff, "");
   const calls = (await f.calls()).filter(({ args }) => args[0] === "apply");
   assert.equal(calls.length, 2);
-  assert.ok(calls.every(({ args }) => args.includes("--json-diff")));
+  assert.ok(calls.every(({ args }) => args.includes("--diff") && !args.includes("--json-diff")));
+});
+
+test("selection requires combined JSON diff support before issuing any apply command", async (t) => {
+  const f = await fixture(t);
+  const { selector } = await f.backend.run({ argv: ["true"] });
+  const input = { selector, paths: ["chosen.txt"] };
+  await f.configure({ missing_combined_diff: true });
+  await assert.rejects(f.backend.operate("preview", input), /requires apply_diff_json: true/);
+  await f.configure({ omit: "--diff" });
+  await assert.rejects(f.backend.operate("preview", input), /lacks --diff/);
+  const calls = (await f.calls()).filter(({ args }) => args[0] === "apply");
+  assert.deepEqual(calls, []);
 });
 
 test("preview, diff and apply pass leading hyphens as literal path values", async (t) => {
@@ -531,7 +552,7 @@ for (const kind of ["pi", "dsh"]) {
       const calls = (await f.calls()).map(({ args }) => args).filter(([command]) => command === "apply");
       const paths = ["--path=chosen.txt", "--path=-a b"];
       assert.deepEqual(calls, [
-        ["apply", selector, "--json", "--dry-run", "--json-diff", ...paths],
+        ["apply", selector, "--json", "--dry-run", "--diff", ...paths],
         ["apply", selector, "--json", "--approved", `selection-v1:${"a".repeat(64)}`, ...paths],
       ]);
     });
@@ -559,7 +580,7 @@ for (const kind of ["pi", "dsh"]) {
     assert.equal(prompts, 0);
     const calls = (await f.calls()).filter(({ args }) => args[0] === "apply");
     assert.equal(calls.length, faults.length + 1);
-    assert.ok(calls.every(({ args }) => args.includes("--json-diff") && args.includes("--dry-run")));
+    assert.ok(calls.every(({ args }) => args.includes("--diff") && args.includes("--dry-run")));
   });
 
   test(`${kind} refuses injected authority, missing identity and unsupported apply without prompting`, async (t) => {
@@ -573,7 +594,7 @@ for (const kind of ["pi", "dsh"]) {
     }
     await f.configure({ missing_plan: true });
     await assert.rejects(hostApply(kind, f, input, approve), /plan identity is missing/);
-    for (const omit of ["--approved", "--json-diff"]) {
+    for (const omit of ["--approved", "--diff"]) {
       await f.configure({ omit });
       await assert.rejects(hostApply(kind, f, input, approve), new RegExp(`lacks ${omit}`));
     }
@@ -691,6 +712,16 @@ test("malformed task records are not listed or accepted as selectors", async (t)
   await assert.rejects(f.backend.prepareDrop({ selectors: [run.selector] }), /unsupported schema/);
 });
 
+test("drop refuses missing or foreign inventory before submitting a mutation", async (t) => {
+  const f = await fixture(t);
+  const run = await f.backend.run({ argv: ["true"] });
+  for (const fault of [{ missing_review: true }, { fault: "foreign" }]) {
+    await f.configure(fault);
+    assert.notEqual((await f.backend.operate("drop", { selector: run.selector })).exit_code, 0);
+  }
+  assert.ok(!(await f.calls()).some(({ args }) => args[0] === "drop"));
+});
+
 test("batch drop validates all selections before any mutation and reports partial outcomes", async (t) => {
   const f = await fixture(t);
   const a = await f.backend.run({ argv: ["true"] });
@@ -718,6 +749,11 @@ test("already-applied drop is a benign no-op only with terminal empty native evi
   assert.equal(result.native_exit_code, 1);
   assert.equal(result.status, "already_applied");
   assert.equal(result.noop, true);
+  await f.configure({ ...applied, missing_review: true });
+  const noToken = await f.backend.operate("drop", { selector: run.selector });
+  assert.equal(noToken.status, "already_applied");
+  assert.equal(noToken.native_exit_code, null);
+  assert.equal((await f.calls()).filter(({ args }) => args[0] === "drop").length, 1);
   const batch = await f.backend.dropBatch({ selectors: [run.selector] });
   assert.equal(batch.exit_code, 0);
   assert.equal(batch.results[0].outcome, "already_applied");

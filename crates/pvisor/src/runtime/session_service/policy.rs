@@ -7,7 +7,7 @@ use crate::config::{
 use crate::runtime::{ExecutionRecord, admission::AdmittedExecution};
 use anyhow::Context;
 use pvisor_core::{
-    ExecutorKind, Invocation, NetworkCapability, NetworkDefaultAction, PolicyMode, RuntimeConfig,
+    ExecutorKind, NetworkCapability, NetworkDefaultAction, PolicyMode, RuntimeConfig,
     SessionPolicies, StdioMode,
 };
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,7 @@ pub(super) fn prepare(
     pass_env: &[String],
 ) -> anyhow::Result<LaunchPolicy> {
     let spec = &resolved.spec;
-    let Invocation::Process(process) = &spec.invocation;
+    let process = &spec.invocation;
     let filesystem = spec
         .metadata
         .get("pvisor.filesystem.mode")
@@ -330,7 +330,7 @@ mod tests {
         let mut spec = SessionSpec::process("parent", "probe", "/bin/true");
         spec.metadata
             .insert("pvisor.filesystem.mode".into(), "host".into());
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.stdin = StdioMode::Inherit;
         process.stdout = StdioMode::Capture;
         process.stderr = StdioMode::Capture;
@@ -369,7 +369,7 @@ mod tests {
                 path: "/opt/tools".into(),
                 access: pvisor_core::FilesystemAccess::Read,
             });
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.inherit_env = false;
         process
             .env
@@ -753,7 +753,7 @@ mod tests {
                 PolicyMode::Audit
             };
             spec.capabilities.filesystem = config.task.filesystem.clone();
-            let Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.inherit_env = config.task.inherit_env;
             visor.resolve_session(spec).unwrap()
         };

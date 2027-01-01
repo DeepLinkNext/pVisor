@@ -4,7 +4,7 @@
 
 从最简单的任务开始，逐步加入资源限制、stage、VM、容器和网络功能，最后走完审查、分支与轨迹回放流程。
 每个 case 先说明用途、准备和预期结果，再给出可执行命令；编号便于单独回归。
-`spawn` 创建任务；`status`、`inspect --files`、`apply`、`drop`、`fork`、`kill --session` 直接操作任务。`replay` 从轨迹启动任务。编号（如 A01）只用于回归报告和问题定位。
+用 `run --config` 或 `run --spec` 启动[原生任务](cli.md#run-task)。原生 OCI 执行器和 Gateway 录制的用例现检查不支持的设置能否在启动前被拒绝。VM 镜像容器和 [Gateway 路由](../guides/capture.md)仍可用。
 
 
 
@@ -18,9 +18,9 @@
 | 需要组合 OverlayFS 层或授予路径权限 | D01、D04–D05 |
 | 想了解 host 默认隔离 | D02–D03 |
 | 使用 VM、宿主 rootfs 或 OCI 镜像 | E01–E06 |
-| 使用原生 OCI 容器 | F01–F04 |
+| 识别已退役的原生 OCI 选项 | F01–F04 |
 | 配置网络代理或禁止网络 | G01–G07 |
-| 接入 Gateway 或记录轨迹 | H01–H02 |
+| 模型路由 | [Gateway 配置](../guides/capture.md) |
 | 从配置文件或 SessionSpec 执行 | I01–I03 |
 | 参考多能力组合 | J01–J03 |
 | 审查、选择性提交、分支或终止任务 | K01–K04 |
@@ -57,7 +57,7 @@ C01 对应 S-DOC-012。标题保留完整的场景编号。也可以通过
 `mise run cases -- --subject-bin PATH` 使用已有二进制。
 L01、L02 和 S-DOC-053、S-DOC-054 随 `env` 功能移除；这些 ID 不再复用。
 
-每条原生规格保留原来的命令、退出预期和全部断言。预期非零退出必须实际发生并通过原断言，
+预期非零退出必须实际发生并满足用例断言，
 不作为 XFAIL。共享函数来自 `tests/spec/fixtures/`，读取当前 case 的 `run-bundle.json`、
 `run.json` 和命令日志。配置、任务数据和夹具都在独立临时 CASE_ROOT；失败保留现场，
 `--keep` 也保留成功现场。缺少前提仍标记 SKIP，但返回失败，CI 不会把它算作通过。
@@ -69,43 +69,40 @@ L01、L02 和 S-DOC-053、S-DOC-054 随 `env` 功能移除；这些 ID 不再复
 |---|---|
 | Linux rootfs | `PVISOR_CASE_ROOTFS`；Linux 未设置时使用宿主 `/`，仅验证流程，不代表独立 guest rootfs |
 | VM 镜像 | `PVISOR_CASE_IMAGE`；默认 `ubuntu:latest` |
-| 容器镜像 | `PVISOR_CASE_CONTAINER_IMAGE`；默认 `ubuntu:latest`，与动态 pVisor ABI 兼容 |
-| 自动选择的 OCI runtime | `PVISOR_CASE_CONTAINER_RUNTIME`；未设置时依次查找 crun/runc；F04 显式要求 runc |
 | VM 内 Agent | `PVISOR_CASE_AGENT`；需在 guest 中可执行 |
 
 Host 暂存需要 Linux、user/mount namespace 和 FUSE。
-VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保证具备运行容器的权限。
-这些限制仍会由实际运行和断言检验，不自动当作测试通过。
+VM 示例需要 Linux 和 `/dev/kvm`。检查旧 OCI 设置是否被拒绝不需要运行时或镜像。
 
 ## 可执行 Case
 
 ## A. 基础调用与身份
 
-**迁移说明：** 下方 A01、A02 和 A07 记录旧版宿主行为，对应规范仍待人工审查。当前 `pvisor -- COMMAND` 在[默认断网的 `@root` VM](cli.md#run-host-tools) 中执行并暂存写入。需要默认直写宿主的原生任务时，请用 `pvisor spawn -- COMMAND`。
+`pvisor -- COMMAND` 在[默认断网的 `@root` VM](cli.md#run-host-tools) 中执行并暂存写入。`pvisor run --config FILE -- COMMAND` 的原生任务默认直写宿主。脚本丢弃改动必须使用 `drop --reviewed ID`。
 
-### S-DOC-001：A01 省略 `run` 的最简调用
+### S-DOC-001：A01 用配置文件启动任务
 
 
 建议场景：适合第一次使用 pVisor、确认命令和任务 ID。
 
-**旧版语义**：输出当前 workspace 的绝对路径并成功退出。使用宿主内核，不启用暂存；未配置网络策略时记录为 ambient。
+**语义**：输出当前 workspace 的绝对路径并成功退出。使用宿主内核，不启用暂存；未配置网络策略时记录为 ambient。
 
-**理由**：在当前目录执行一个命令，不需要显式写出 `run`。`--` 后全部是交给 Agent 的命令和参数。
+**理由**：`run --config ./pvisor.toml -- /bin/pwd` 替换配置文件中的默认命令，不改变工作目录。
 
 **违反示例**：命令退出 0，但输出的是父目录，或默认启动了 stage。
 
 运行与断言：[Scrut S-DOC-001](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-001.md)。
 
-### S-DOC-002：A02 显式 `run` 与省略形式等价
+### S-DOC-002：A02 显式启动任务，拒绝隐式 Host 执行
 
 
 建议场景：适合第一次使用 pVisor、确认命令和任务 ID。
 
-**旧版语义**：两个输出文件内容相同，都是当前工作目录。两次运行会各自生成记录，任务 ID 和时间可以不同。
+**语义**：顶层任务选项不能隐式启动 Host 命令。`run --config` 和显式 `spawn` 都输出当前工作目录，两次运行各自生成记录。
 
-**理由**：对比省略和显式写出 `run` 的两种调用。分别保存 Agent 的标准输出，便于比较。
+**理由**：避免把放错位置的选项误解为直接写入宿主的授权。
 
-**违反示例**：显式 run 与省略形式的工作目录输出不同。
+**违反示例**：省略入口仍执行命令，或两个显式入口的工作目录输出不同。
 
 运行与断言：[Scrut S-DOC-002](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/session/S-DOC-002.md)。
 
@@ -144,7 +141,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 
 准备：Linux user/mount namespace 或 macOS Seatbelt 可用。
 
-**语义**：当前 host / container / VM 执行路径在启动 Agent 前均因缺少 Subprocess
+**语义**：当前 Host / VM 任务在启动 Agent 前均因缺少 Subprocess
   enforcement 证据而拒绝请求（`UnsupportedPolicy`）。此例验证 fail-closed，
   不代表 `--strict` 当前在任一 executor 上可达“更强沙箱已就绪”。
 
@@ -170,7 +167,7 @@ VM 示例需要 Linux 和 `/dev/kvm`。OCI runtime 可执行文件存在不保�
 ### S-DOC-007：A07 默认写入直接到 workspace
 
 
-**旧版语义**：命令退出后，`direct.txt` 直接出现在原 workspace，记录中没有 OverlayFS stage。
+**语义**：命令退出后，`direct.txt` 直接出现在原 workspace，记录中没有 OverlayFS stage。
 
 **理由**：验证普通 host 任务的默认可写 lower；无需为日常命令额外选择执行器或 stage。
 
@@ -489,83 +486,41 @@ D01 讲视图层组合，D02/D03 讲 host executor，D04–D05 讲拒绝和显�
 
 建议场景：适合需要 VM guest kernel、独立 rootfs 或更强隔离的任务。
 
-**语义**：参数归一化阶段失败，错误信息明确指出 `--vm` 与非 VM executor 冲突。
+**语义**：`--vm` 不能和旧的 `--executor host` 参数混用。未指定 `--vm` 时，Host 任务必须拒绝 `--rootfs` 并说明它要求 VM。
 
-**理由**：验证互相冲突的 executor 参数不能一起使用：`--vm` 选择虚拟机，`--executor host` 却选择宿主。
+**理由**：既检查旧参数的诊断，也检查当前 `run.executor` 配置与 rootfs 的冲突。
 
 **违反示例**：--vm 与 --executor host 的冲突被忽略并启动了工作负载。
 
 运行与断言：[Scrut S-DOC-029](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-029.md)。
 
-## F. Container
+## F. 已退役的原生 OCI 执行器
 
-需要复用 OCI rootfs、但不想运行 Docker/Podman daemon 时使用原生 OCI container。请按 F01 → F04 逐步增加复杂度；F04 组合高级配置。
-
-这些例子使用原生 OCI bundle，由 pVisor 准备文件系统并调用 runc/crun，
-不依赖 Docker/Podman daemon。F01–F03 使用测试环境选定的 runtime，F04 显式选择 runc。
-镜像或目录需与本机架构兼容。运行时直接启动任务。
-
-F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此选项接受匹配的原生架构断言，拒绝跨架构值，即使提供了预制 rootfs；host/VM 配置会拒绝它。它不是模拟执行、程序自动发现或下载选择器。现有用例检查组合启动，不是平台拒绝矩阵。见[容器准备](../guides/executors/container.md)与[配置](config.md#settings)。
+运行 OCI 镜像请改用 [VM 镜像容器](../guides/executors/container.md)。F01–F04 检查拒绝诊断，并确认工作区不变，不创建暂存目录、结果文件、任务或镜像存储。
 
 <span id="s-doc-030f01-container-session"></span>
 
-### S-DOC-030：F01 最小 OCI 容器
+### S-DOC-030：F01 拒绝原生 OCI 执行器
 
-
-建议场景：适合由 runc/crun 直接启动 OCI 容器的任务。
-
-准备：OCI runtime 可运行，并为脚本设置 PVISOR_CASE_CONTAINER_IMAGE。
-
-**语义**：pVisor 准备 OCI bundle，运行时直接执行 `/bin/true`，运行结果记录为 container 且退出码为 0。
-
-**理由**：用 `--executor container` 选择原生 OCI 执行器，用 `--container-image` 指定镜像来源。
-
-**违反示例**：最小容器命令退出非零，或产物把 container 记为其他 executor。
+`run.executor = "container"` 和 `--executor container` 都不能回退到 Host 执行。
 
 运行与断言：[Scrut S-DOC-030](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-030.md)。
 
-### S-DOC-031：F02 container rootfs 与隔离网络
+### S-DOC-031：F02 拒绝旧的容器网络设置
 
-
-建议场景：适合由 runc/crun 直接启动 OCI 容器的任务。
-
-准备：OCI runtime 可运行，并为脚本设置 PVISOR_CASE_CONTAINER_IMAGE。
-
-**语义**：容器中的 `/bin/true` 成功退出。此命令不发起网络请求，因此断言只检查启动成功，不验证网络是否能被绕过。
-
-**理由**：在 F01 基础上只增加 `--container-network none`，让容器使用独立的网络 namespace，不配置外部连接。
-
-**违反示例**：隔离网络配置使简单容器命令无法正常启动或完成。
+即使没有指定执行器，也不能忽略 `[container]` 或 `--container-network none`，在宿主网络上执行命令。
 
 运行与断言：[Scrut S-DOC-031](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-031.md)。
 
-### S-DOC-032：F03 使用宿主 rootfs 的 OCI bundle
+### S-DOC-032：F03 拒绝旧的运行时、rootfs 和镜像参数
 
-
-建议场景：适合由 runc/crun 直接启动 OCI 容器的任务。
-
-准备：Linux、可运行的 OCI runtime，以及允许 rootless container 的 user namespace。
-
-**语义**：以指定目录作为容器根文件系统执行命令，不需要配置镜像仓库。使用专用测试 rootfs，不要把宿主 `/` 当作此例的测试目录。
-
-**理由**：不提供容器镜像，直接以宿主 `/` 作为只读 lower。pVisor 会先建立独立 synthetic rootfs，再把宿主标准目录以只读方式映射进去。
-
-**违反示例**：宿主 rootfs 的 OCI bundle 没有作为 container 正常完成。
+逐项拒绝旧参数，不调用测试运行时，不共享宿主根目录，不拉取镜像。
 
 运行与断言：[Scrut S-DOC-032](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-032.md)。
 
-### S-DOC-033：F04 显式 OCI runtime 与高级 container 参数
+### S-DOC-033：F04 拒绝旧的身份和挂载设置
 
-
-建议场景：适合由 runc/crun 直接启动 OCI 容器的任务。
-
-准备：OCI runtime 可运行，并为脚本设置 PVISOR_CASE_CONTAINER_IMAGE。
-
-**语义**：容器成功退出。`read_only=false` 使绑定目录可写，即使 rootfs 只读；`--container-workdir` 在 Run 没有 cwd 时才作为回退。此例仅检查组合启动，未分别检查用户身份和读写行为。
-
-**理由**：显式选择 runc，声明平台、uid/gid、工作目录、只读 rootfs，并把宿主目录绑定到 `/workspace`。宿主直接启动工作负载，不向容器注入 pVisor。
-
-**违反示例**：高级 OCI 参数被接受但容器失败，或被错误记为其他 executor。
+分别测试旧的平台、工作目录、用户、只读根和挂载参数。`[[container.mounts]]` 表也必须被拒绝。
 
 运行与断言：[Scrut S-DOC-033](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-033.md)。
 
@@ -583,7 +538,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **理由**：只给出 `--overlaynet`，省略值时启用默认 proxy 模式。
 
-**违反示例**：默认 proxy 请求没有记录 explicit-proxy/cooperative，或 capture 产物缺失。
+**违反示例**：默认 proxy 请求没有记录 explicit-proxy/cooperative，或缺少 `network-capture` 网络计数。
 
 运行与断言：[Scrut S-DOC-034](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-034.md)。
 
@@ -661,7 +616,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 准备：安装 curl。
 
-**语义**：curl 请求失败；`status --review` 的 Network access observations 可指出 `blocked.example:80` 被拒绝。host proxy 是协作式边界，本例只证明经过代理的请求被拦截。
+**语义**：curl 请求失败，Run Bundle 中的网络计数指出 `blocked.example:80` 被拒绝。host proxy 是协作式边界，本例只证明经过代理的请求被拦截。
 
 **理由**：通过 pVisor 注入的代理访问一个明确拒绝的域名，确认任务记录的是具体目标和拒绝次数，而不只是网络失败总数。请求在策略层被拒绝，不依赖该域名真实可访问。
 
@@ -669,37 +624,12 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 运行与断言：[Scrut S-DOC-040](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/network/S-DOC-040.md)。
 
-## H. Gateway 与记录
+## H. Gateway
 
-需要审计、模型路由或轨迹回放时使用这一组。H01 是 Gateway 配置示例，H02 把事件写成 JSONL。
+要转发模型请求，请配置 [Gateway 路由](../guides/capture.md)，在 Run Bundle 中检查代理监听地址和汇总计数。Gateway 不向轨迹文件写入模型对话或任务生命周期事件。
 
-### S-DOC-041：H01 Gateway capture 完整组合
-
-
-建议场景：适合接入 Gateway、模型路由或记录轨迹的任务。
-
-准备：Linux user/mount namespace 或 macOS Seatbelt 可用。
-
-**语义**：Gateway 与 stage 成功建立。示例上游是占位地址，`/bin/true` 不发送模型请求；此例不验证对话内容。管理监听地址与运行记录中的 `gateway_listen` 不是同一个服务地址。
-
-**理由**：为需要模型请求记录的 Agent 配置 Gateway。示例设置路由、管理监听端口、完整记录级别、会话头、诊断输出和 Markdown 投影，并保留 stage。
-
-**违反示例**：Gateway/stage 未建立，或 gateway_listen 不是有效的 loopback 地址。
-
-运行与断言：[Scrut S-DOC-041](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-041.md)。
-
-### S-DOC-042：H02 JSON 记录
-
-
-建议场景：适合接入 Gateway、模型路由或记录轨迹的任务。
-
-**语义**：启用 Gateway 捕获后，任务目录中的 `.capture/events.trace.jsonl` 非空。首行是 JSON 格式头，后续记录按顺序包含本次任务的开始和结束事件。已退役的 `--record-destination` 必须在启动前被拒绝。
-
-**理由**：即使命令没有发送模型请求，也能从 Gateway 轨迹核对捕获的起止边界，不需要通用执行日志。
-
-**违反示例**：事件文件为空、首行不是 JSON 对象、事件缺失或属于其他任务，或旧参数仍可启动命令。
-
-运行与断言：[Scrut S-DOC-042](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md)。
+- S-DOC-041：[H01](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-041.md) 检查路由启动、代理计数和持久暂存区，不产生对话记录。
+- S-DOC-042：[H02](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/gateway/S-DOC-042.md) 检查 CLI 和 TOML 中的录制选项是否在启动前被拒绝。
 
 ## I. Spec 与控制面
 
@@ -712,7 +642,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **语义**：命令来自配置文件，无需在 CLI 重复；运行正常结束。
 
-**理由**：把命令写进 TOML 后通过 `--config` 运行。手工执行前创建 `pvisor.toml`，内容为 `[run]` 下的 `command = ["/bin/true"]`；脚本会预置此文件。
+**理由**：在 `pvisor.toml` 的 `[run]` 下写入 `command = ["/bin/true"]`，再用 `pvisor run --config ./pvisor.toml` 运行。
 
 **违反示例**：配置文件中的命令被忽略，运行名称或终态不符。
 
@@ -748,20 +678,16 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 ## J. 复杂组合
 
-这些是多项能力同时启用的回归示例：J01 偏 host 安全，J02 偏 VM，J03 偏容器。它们使用简短测试命令，不能代替真实 Agent 工作负载的验收；遇到问题时请拆回对应的 A–I 场景定位。
+J01 检查 Host 暂存，J02 检查 VM 路由，J03 检查旧配置是否被拒绝。简短测试命令不能代替真实 Agent 工作负载的验收。
 
-### S-DOC-046：J01 host + persistent stage + deny-all + capture + limits
+### S-DOC-046：J01 Host 暂存、禁止网络、标准输出和资源限制
 
 
 建议场景：适合上线前验证多项能力组合的端到端任务。
 
 准备：Linux user/mount namespace 和 FUSE 可用。
 
-**语义**：原 workspace 不变；stage 记录 `result.txt`，结果保存 stdout 和资源请求，Gateway 将起止事件写入指定 stage 下的 `.capture/events.trace.jsonl`，网络标记为禁止连接。
-
-**理由**：组合使用 host stage、禁止网络、输出采集、JSON 事件和资源限制。命令在隔离视图中写入一个结果文件。
-
-**违反示例**：多能力组合让 result.txt 穿透工作区，或轨迹、资源、网络证据缺失。
+**范围**：`result.txt` 只在暂存区中。Run Bundle 记录 stdout、资源请求和禁止网络连接的结果，不产生 Gateway 对话记录。
 
 运行与断言：[Scrut S-DOC-046](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/stage/S-DOC-046.md)。
 
@@ -772,26 +698,13 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 准备：Linux；可访问 /dev/kvm；为脚本设置 PVISOR_CASE_IMAGE；PVISOR_CASE_AGENT 指向 guest 中也可执行的 Agent。
 
-**语义**：VM 以请求的内存运行，保留 stage 和 `.capture` 轨迹目录，其中包含 Gateway 的起止事件。是否产生模型对话取决于 Agent 是否真的调用 Gateway；当前断言不检查对话内容。
-
-**理由**：组合验证镜像启动、暂存区、smoltcp 网络和 Gateway 轨迹。CI 使用 `/usr/bin/true` 验证启动和轨迹，不访问示例上游。
-
-**违反示例**：VM 未保留 stage、`.capture` 目录或起止事件，或丢失 4GiB 内存请求。
+**范围**：检查暂存区、4 GiB 内存请求、网络控制和 Gateway 监听地址，并确认没有 `.capture` 目录。`/usr/bin/true` 不发送模型请求。
 
 运行与断言：[Scrut S-DOC-047](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/vm/S-DOC-047.md)。
 
-### S-DOC-048：J03 Container + stage + read-only root + no network
+### S-DOC-048：J03 拒绝将旧的 OCI 任务改派到 VM
 
-
-建议场景：适合上线前验证多项能力组合的端到端任务。
-
-准备：OCI runtime 可运行，并为脚本设置 PVISOR_CASE_CONTAINER_IMAGE。
-
-**语义**：容器成功退出并留下 stage。命令为 `/bin/true`，不会生成文件变更或有意义的 stdout；本例不验证 stage 写入和网络阻断行为。
-
-**理由**：在容器中组合持久 stage、只读 rootfs、隔离网络和 stdout 采集。只读 rootfs 与可写 stage 是不同层面的设置。
-
-**违反示例**：组合 container 没有正常结束并保留 stage。
+`--vm` 不能把带只读根和隔离网络的原生 OCI 配置改派到 VM。不启动命令，不创建暂存目录或结果文件。
 
 运行与断言：[Scrut S-DOC-048](https://github.com/DeepLinkNext/pVisor/blob/main/tests/spec/container/S-DOC-048.md)。
 
@@ -808,7 +721,7 @@ F04 显式设置 `--container-platform linux/amd64`，假设 Linux x86_64。此�
 
 **语义**：审查结果列出一个文件；只读视图能读到 `staged`，写入被拒绝，原 workspace 不变。
 
-**理由**：运行后通过 `status --review` 查看变更，再用 `inspect --files` 读取暂存视图，并确认 inspect 无法写入。
+**理由**：运行后通过 `review --json` 查看变更，再用 `inspect --files` 读取暂存视图，并确认 inspect 无法写入。
 
 **违反示例**：inspect 可以写暂存视图，或原工作区出现 note.txt。
 

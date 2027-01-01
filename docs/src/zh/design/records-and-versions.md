@@ -1,6 +1,6 @@
 # 记录与版本矩阵
 
-先确定文件类型，再选择读取器。版本 4 的 Session 可以指向 schema 3 的执行记录，配套的 Bundle 使用 schema 6，完成回执使用版本 2。Gateway 和 Replay 另有轨迹格式。这些版本与软件包版本相互独立。
+先确定文件类型，再选择读取器。版本 4 的 Session 可以指向 schema 3 的执行记录，配套的 Bundle 使用 schema 6，完成回执使用版本 2。Replay 另有轨迹格式。这些版本与软件包版本相互独立。
 
 ## 记录分别回答什么问题 {#ownership}
 
@@ -9,7 +9,7 @@
 | SessionSpec / Operation | 请求执行什么，有效策略与放置是什么？ | 控制已经安装、工作负载已经启动 |
 | `session.json` / `run.json` | 当前 Execution、生命周期、head 与请求归属是什么？ | 所有外部效果都成功，或所有记录共同原子提交 |
 | Bundle / `completion.json` | 哪个执行结果与这份观察记录绑定？ | 文件已接受，或外部请求只发生一次 |
-| Gateway / Replay 轨迹 | 写入方观察到哪些模型交互或回放步骤？ | 工作负载已完成，或记录了所有外部副作用 |
+| Replay 轨迹 | 写入方观察到哪些回放步骤？ | 工作负载已完成，或记录了所有外部副作用 |
 | stage / preimage / apply ledger | 候选文件基于什么，哪些目标更新已执行？ | 多文件更新对外部读者原子可见 |
 | checkpoint / snapshot manifest | 哪些文件或机器状态可以按指定 profile 恢复？ | 可跨任意宿主、binary 或架构恢复 |
 | Session 控制 | 谁可以控制某次执行？ | 仅凭 ID 获取控制权限 |
@@ -24,7 +24,7 @@
 | --- | --- | --- | --- |
 | SessionSpec | `schema_version = 1` | runtime 拒绝不匹配版本；输入校验不等于执行成功 | `pvisor-core/src/execution.rs`、`pvisor/src/runtime/admission.rs` |
 | Operation | `version = 2` | `OPERATION_VERSION` 精确检查，并校验身份、种类、上下文、放置与规则 | `pvisor-core/src/operation.rs` |
-| Gateway / Replay 轨迹 | `pvisor.trace/6` | 文件头、位置和有大小限制的观察记录 | `pvisor-core/src/trace.rs` |
+| Replay 轨迹 | `pvisor.trace/6` | 文件头、位置和有大小限制的观察记录 | `pvisor-core/src/trace.rs` |
 | Run Bundle | `schema_version = 6` | 要求匹配 Session/Execution 的完成回执与 Bundle 摘要 | `pvisor/src/runtime/bundle.rs` |
 | ExecutionRecord（`run.json`） | `schema_version = 3` | 完成协议 2 绑定终态结果与 Bundle；owner 退出且无回执时为 Unknown；终态清除 live control | `pvisor/src/runtime/registry.rs` |
 | Execution 完成回执（`completion.json`） | `version = 2` | 绑定 `ExecutionResult` 与 Bundle BLAKE3；缺失或不一致不能推断成功 | `pvisor/src/runtime/completion.rs` |
@@ -32,13 +32,13 @@
 
 轨迹文件头与领域观察记录独立版本化。文件头有效不能证明载荷可用。
 
-持久记录的公开字段见 [Run Bundle](../reference/run-bundle.md)，轨迹格式见[捕获与回放文件](journal.md#format)。
+持久记录的公开字段见 [Run Bundle](../reference/run-bundle.md)，轨迹格式见[回放文件](journal.md#format)。
 
 ## 文件状态与恢复载荷 {#state-records}
 
 | 对象 | 当前格式 | 读取与发布边界 | 源码所有者（`crates/` 下） |
 | --- | --- | --- | --- |
-| Image Pack | `pvisor-image-pack:v1:` 句柄 | 新池写入 V1，仍可读取已固定的预发布 `pvisor-v2:` 数据。条件更新 HEAD 发布修订版本。 | `pvisor/src/image/cache/portable.rs`、`portable/publish.rs` |
+| Image Pack | `pvisor-image-pack:v1:` 句柄 | 只支持 Image Pack V1。条件更新 HEAD 发布修订版本。 | `pvisor/src/image/cache/portable.rs`、`portable/publish.rs` |
 | workspace checkpoint | `schema_version = 3`，显式 `kind = workspace` | reader 要求 schema 3；不按 execution 机器载荷解释 | `pvisor/src/runtime/checkpoint.rs` |
 | EnvironmentManifest | 写入版本由 profile 选择：2、3、4 或 5 | 校验 RAM 字段、文件布局、摘要与恢复前提 | `pvisor/src/environment_snapshot/store.rs` |
 | 不可变基底 seal | `version = 2` | 必须保留摘要绑定的内容索引 | `pvisor/src/environment_snapshot/base.rs` |

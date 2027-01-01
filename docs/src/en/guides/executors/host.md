@@ -37,4 +37,4 @@ Where to run a staged workload:
 
 ## Verify in the Run Bundle
 
-After a run, use `pvisor status --review` to read the Safety boundary section, or `--json` to read fields such as `safety.network_non_bypassable`. See [Capabilities, evidence, and guarantee boundaries](../../concepts/capabilities-and-evidence.md) for what the evidence means.
+After a run, use `pvisor review --details` to read the Safety boundary section, or `--json` to read fields such as `safety.network_non_bypassable`. See [Capabilities, evidence, and guarantee boundaries](../../concepts/capabilities-and-evidence.md) for what the evidence means.

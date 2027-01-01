@@ -23,7 +23,7 @@ mock_pid=$!
 trap 'kill "$mock_pid" 2>/dev/null || true; wait "$mock_pid" 2>/dev/null || true' EXIT
 pvisor_wait_tcp "$mock_port"
 
-"$pvisor_bin" spawn --config "$work_dir/run.toml" --stdio capture
+"$pvisor_bin" run --config "$work_dir/run.toml" --stdio capture
 run_dir="$(find "$PVISOR_RUN_HOME" -mindepth 1 -maxdepth 1 -type d -name 'run-*' -print -quit)"
 test -n "$run_dir"
 
@@ -33,8 +33,5 @@ cat "$work_dir/mock.log"
 echo 'Gateway counters:'
 jq '.network.intercepted' "$run_dir/run-bundle.json"
 
-echo 'Captured LLM events:'
-jq -c '.event.data | select(.name == "llm.request" or .name == "llm.response") |
-  {kind: .name, call_id: .payload.correlation.call_id,
-   user: .payload.content.user_content, assistant: .payload.content.assistant_content}' \
-  "$run_dir/.capture/events.trace.jsonl"
+test ! -e "$run_dir/.capture"
+echo 'Verified both replies without a Gateway transcript.'

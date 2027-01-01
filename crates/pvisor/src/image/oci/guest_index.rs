@@ -8,7 +8,6 @@ use pvisor_overlay_core::backend::{self, ImageObjects, MappedImage, UnixIdentity
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::{CString, OsStr},
     fs::{self, File, OpenOptions},
@@ -250,7 +249,7 @@ impl Plan {
     }
 }
 
-pub(super) struct Import(RefCell<Option<Plan>>);
+pub(super) struct Import(Option<Plan>);
 
 impl Import {
     pub(super) fn new(eligible: bool) -> Result<Self> {
@@ -259,33 +258,32 @@ impl Import {
                 "PVISOR_OCI_GUEST_INDEX",
                 crate::env::os("PVISOR_OCI_GUEST_INDEX").as_deref(),
             )?;
-        Ok(Self(RefCell::new(enabled.then(Plan::default))))
+        Ok(Self(enabled.then(Plan::default)))
     }
 
     // No partial namespace is ever exposed. Before publication an unsuitable
     // import keeps the entire ordinary virtio-fs path, including all aliases.
-    fn update(&self, f: impl FnOnce(&mut Plan) -> Result<()>) {
-        let mut state = self.0.borrow_mut();
-        if let Some(plan) = state.as_mut()
+    fn update(&mut self, f: impl FnOnce(&mut Plan) -> Result<()>) {
+        if let Some(plan) = self.0.as_mut()
             && let Err(e) = f(plan)
         {
             eprintln!("pvisor-oci-index fallback {e:#}");
-            *state = None;
+            self.0 = None;
         }
     }
 
-    pub(super) fn record(&self, change: Change<'_>) {
+    pub(super) fn record(&mut self, change: Change<'_>) {
         self.update(|plan| plan.record(change));
     }
 
-    pub(super) fn reset_flat(&self) {
+    pub(super) fn reset_flat(&mut self) {
         self.update(|plan| {
             *plan = Plan::default();
             Ok(())
         });
     }
 
-    pub(super) fn save_prefix(&self, root: &Path) {
+    pub(super) fn save_prefix(&mut self, root: &Path) {
         self.update(|plan| {
             let started = Instant::now();
             plan.refresh(root, false)?;
@@ -304,7 +302,7 @@ impl Import {
         });
     }
 
-    pub(super) fn start_suffix(&self, base: &prefix::Prefix) {
+    pub(super) fn start_suffix(&mut self, base: &prefix::Prefix) {
         self.update(|plan| {
             if base.reused {
                 let file =
@@ -342,7 +340,20 @@ impl Import {
         });
     }
 
-    pub(super) fn publish(&self, root: &Path, view: Option<(&prefix::Prefix, &Path)>) {
+    pub(super) fn publish_flat(&mut self, root: &Path) {
+        self.publish(root, None);
+    }
+
+    pub(super) fn publish_view(
+        &mut self,
+        root: &Path,
+        base: &prefix::Prefix,
+        view: &super::PrefixView,
+    ) {
+        self.publish(root, Some((base, view.upper_path())));
+    }
+
+    fn publish(&mut self, root: &Path, view: Option<(&prefix::Prefix, &Path)>) {
         self.update(|plan| {
             let started = Instant::now();
             let touched = plan.touched.len();
@@ -758,7 +769,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn enabled() -> Import {
-        Import(RefCell::new(Some(Plan::default())))
+        Import(Some(Plan::default()))
     }
 
     #[rstest]
@@ -796,16 +807,16 @@ mod tests {
         let store = LocalStore {
             root: dir.path().to_owned(),
         };
-        let plan = enabled();
+        let mut plan = enabled();
         let file = root.join("a");
         fs::write(&file, b"hello").unwrap();
-        super::super::set_image_identity(&file, 42, 61, 0o640).unwrap();
+        super::super::metadata::set_image_identity(&file, 42, 61, 0o640).unwrap();
         fs::hard_link(&file, root.join("b")).unwrap();
         symlink("b", root.join("link")).unwrap();
         for name in ["link", "b", "a"] {
             plan.record(Change::Entry(Path::new(name)));
         }
-        plan.publish(&root, None);
+        plan.publish_flat(&root);
         (dir, root, store, hex)
     }
 
@@ -890,14 +901,14 @@ mod tests {
         ] {
             let path = d.join(name);
             fs::write(&path, name).unwrap();
-            super::super::set_image_identity(&path, 1, 2, 0o644).unwrap();
+            super::super::metadata::set_image_identity(&path, 1, 2, 0o644).unwrap();
         }
-        let p = enabled();
+        let mut p = enabled();
         for name in ["same", "old", "keep"] {
             p.record(Change::Entry(Path::new(name)));
         }
         p.save_prefix(&root);
-        let reuse = enabled();
+        let mut reuse = enabled();
         reuse.start_suffix(&prefix::Prefix {
             root,
             key: "d".repeat(64),
@@ -906,8 +917,7 @@ mod tests {
         });
         reuse.record(Change::Delete(&Whiteout::Remove("old".into())));
         reuse.record(Change::Entry(Path::new("same")));
-        let mut state = reuse.0.borrow_mut();
-        let plan = state.as_mut().unwrap();
+        let plan = reuse.0.as_mut().unwrap();
         plan.refresh(&upper, true).unwrap();
         assert!(!plan.tree.contains_key(Path::new("old")));
         assert!(!plan.tree[Path::new("keep")].upper);
@@ -925,10 +935,10 @@ mod tests {
             .join("a".repeat(64));
         fs::create_dir_all(&root).unwrap();
         symlink("..", root.join("bad")).unwrap();
-        let plan = enabled();
+        let mut plan = enabled();
         plan.record(Change::Entry(Path::new("bad/escape")));
-        plan.publish(&root, None);
+        plan.publish_flat(&root);
         assert!(!tmp.path().join(INDEX).exists());
-        assert!(plan.0.borrow().is_none());
+        assert!(plan.0.is_none());
     }
 }

@@ -15,7 +15,8 @@ $ python3 "$TESTDIR/../fixture.py" use S-USE-006 --timeout 180 <<'CASE'
 > assert_absent scratch.txt
 > pvisor review "$CASE_ROOT/draft" --json > "$CASE_ROOT/review.json"
 > json_paths "$CASE_ROOT/review.json" scratch.txt
-> pvisor drop "$CASE_ROOT/draft"
+> id=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["review_context"]["review_id"])' < "$CASE_ROOT/review.json")
+> pvisor drop "$CASE_ROOT/draft" --reviewed "${id:?}"
 > assert_absent scratch.txt
 > pvisor review "$CASE_ROOT/draft" --json > "$CASE_ROOT/review.json"
 > json_paths "$CASE_ROOT/review.json"

@@ -17,7 +17,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-020 --timeout 180 <<'CASE'
 > require_rootless
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --stage "$CASE_ROOT/host-stage" -- /bin/sh -c \
+> pvisor run --config ./pvisor.toml --stage "$CASE_ROOT/host-stage" -- /bin/sh -c \
 >   'pwd; readlink /proc/self/root; readlink /proc/self/cwd' > views.txt
 > CASE_COMMAND
 >

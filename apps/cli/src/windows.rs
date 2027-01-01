@@ -197,8 +197,8 @@ struct ContainerArgs {
     /// Whole vCPUs, not fractional CPU quotas.
     #[arg(long, visible_alias = "cpu", default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=64))]
     cpus: u8,
-    /// Guest RAM; Docker byte/k/m/g or KiB/MiB/GiB syntax, minimum 128 MiB on Windows.
-    #[arg(short = 'm', long, default_value = "512m", value_parser = memory)]
+    /// Guest RAM; use KiB, MiB or GiB. Minimum 128 MiB on Windows.
+    #[arg(short = 'm', long, default_value = "512MiB", value_parser = memory)]
     memory: u32,
     /// Default userspace bridge, or an explicitly offline guest.
     #[arg(long, visible_alias = "net", default_value = "bridge", value_parser = ["bridge", "none"])]

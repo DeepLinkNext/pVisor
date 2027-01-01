@@ -55,13 +55,15 @@ Codex marketplace 安装工作流 skill，原生 `codex mcp add` 用当前项目
 }
 ```
 
-本仓库的插件要求原生 CLI 支持 schema 1 的 `pvisor --session-contract` 和 `status --lifecycle`。普通任务使用 `pvisor run --session --safe`，镜像 VM 使用 `pvisor run --workspace-stage`。两条路径均拒绝网络访问、捕获 stdio 并设置执行期限。源码版默认优先 VM，不会未经授权降级到 Host；运行示例前先完成下方环境配置。期限为 1–600 秒，默认 120 秒。每次 spawn 创建独立任务，相关编辑/测试放在同一次调用中，或显式 fork 已停止且仍保留的候选；全新的兄弟 spawn 看不到未接收成果。
+插件要求原生 CLI 支持 `pvisor --capabilities`（schema 1）和 `status --lifecycle`。请同步升级 CLI 和插件。
+
+插件将 `profile = "safe"` 和选定的执行器写入私有任务配置，交给 `pvisor run --config FILE`。镜像 VM 使用 `pvisor run --workspace-stage`。两条路径均拒绝网络访问、捕获 stdio 并设置执行期限。源码版默认优先 VM，不会未经授权降级到 Host；运行示例前先完成下方环境配置。期限为 1–600 秒，默认 120 秒。每次 spawn 创建独立任务，相关编辑/测试放在同一次调用中，或显式 fork 已停止且仍保留的候选；全新的兄弟 spawn 看不到未接收成果。
 
 保存返回的绝对 stage selector。插件工具 `pvisor_status`、`pvisor_review`、`pvisor_apply_preview` 与原生 CLI 使用同一个 selector，无需转换插件 ID。不要使用 `last`。失败、取消或未知完成状态仍可能留下候选文件，不自动重试或清理。
 
 ### 读取捕获输出 {#output}
 
-Spawn 将任务的 `stdout`/`stderr` 与 `cli` 中的启动器诊断分开返回。`exit_code` 保持 CLI 退出码，`task_exit_code` 和 `task_state` 描述已完成的任务。每个任务输出流上限 256 KiB，`truncated` 同时保留原生捕获截断。适配器通过原生验证过的 `status --review --json` 收集输出，预算 8 MiB，不直接读取私有完成记录。
+Spawn 将任务的 `stdout`/`stderr` 与 `cli` 中的启动器诊断分开返回。`exit_code` 保持 CLI 退出码，`task_exit_code` 和 `task_state` 描述已完成的任务。每个任务输出流上限 256 KiB，`truncated` 同时保留原生捕获截断。适配器通过原生验证过的 `review --json` 收集输出，预算 8 MiB，不直接读取私有完成记录。
 
 `output_status: unavailable` 表示没有经过验证的终态输出，或读取超过预算。检查 `output_error` 和 `cli`，不能把缺少输出当成成功。适配器不会自动查询被中断的 owner；核对任务后，用相同 selector 调用 `pvisor_output`，不要重新执行任务。
 
@@ -112,7 +114,9 @@ npx --yes --package pvisor-agent-plugins@0.1.12 pvisor-agent-fanout \
 
 `pvisor_tasks` 列出当前项目的插件任务、原生生命周期/overlay 状态及 selector。接受 `limit`（1–50，默认 20）和上一页返回的 `next_cursor`。分页是当前观察，不是快照；格式损坏或其他项目的插件记录不列出，新插入任务可能需要重新扫描。
 
-DSH 的 `pvisor_drop_batch` 接受 `{"selectors":["/exact/stage-a","/exact/stage-b"]}`，Pi 的 `/pvisor drop-batch` 使用同样的 JSON。Drop 不再额外询问确认：任何修改前先检查全部 1–50 个显式 selector，执行时再由原生 drop 逐项准入。逐项结果为 `dropped`、`already_applied`、`refused`、`unknown` 或 `not_attempted`，不回滚先前的 drop。对于已结束、全部接收的任务，只有原生 status 和干净的空 dry-run 确认没有剩余候选或 pending apply 时，才返回成功的 `already_applied` 空操作。这不代表回滚或删除，原生拒绝码保留在 `native_exit_code`。部分 apply、未知/运行中/挂起状态、待恢复操作或无效证据都不会被当成正常空操作。Codex MCP 不提供批量修改工具。
+DSH 的 `pvisor_drop_batch` 接受 `{"selectors":["/exact/stage-a","/exact/stage-b"]}`，Pi 的 `/pvisor drop-batch` 使用同样的 JSON。插件在任何修改前先检查全部 1–50 个显式 selector。对每个丢弃请求，插件通过 `review --json` 读取完整清单，用其 ID 调用 `drop --reviewed`，不再额外询问确认。清单变化时不会获取新 ID 自动重试。
+
+逐项结果为 `dropped`、`already_applied`、`refused`、`unknown` 或 `not_attempted`，不回滚先前的 drop。对于已结束、全部接收的任务，只有原生 status 和干净的空 dry-run 确认没有剩余候选或 pending apply 时，才返回成功的 `already_applied` 空操作。`native_exit_code` 记录原生拒绝码，没有提交丢弃请求时为 null。部分 apply、未知/运行中/挂起状态、待恢复操作或无效证据都不会被当成正常空操作。Codex MCP 不提供批量修改工具。
 
 没有空闲 TTL 或递归目录删除来清掉待处理成果。原生 drop 处理候选，插件任务记录仍保留；失败或未知结果可能保留独立的私有 `scratch_home`，不属于项目成果。这不是完整的磁盘空间回收器。
 
@@ -255,7 +259,7 @@ pvisor status "$stage" --json
 pvisor review "$stage" --diff
 pvisor apply "$stage" --path accepted.txt --dry-run --diff
 pvisor apply "$stage" --path accepted.txt
-pvisor drop "$stage"
+pvisor drop -i "$stage"
 ```
 
 检查已接收文件并重新运行相关测试。仅在剩余候选不再需要时 drop；全部接收后跳过。原生所有权、完成凭据和冲突检查保持有效，插件不会绕过运行 owner 的 stage 锁。Drop 不撤销已 apply 文件或外部副作用，详见[成果审查](../review-apply.md)。
@@ -271,7 +275,7 @@ Pi 也提供命令；apply 要求交互确认，drop 不再询问：
 
 DSH 的 `pvisor_apply` 在展示原生预览后要求 Harness 的 `Allow once`，拒绝、取消或审批不可用时不写回。单次和批量 drop 不再请求审批，Pi 命令在没有交互 UI 时也可执行 drop；它们直接丢弃显式选择的候选，但仍保留项目归属、selector 和原生生命周期检查。不引入自动 drop。Codex MCP 不提供发布或丢弃工具，由用户在终端执行上面的原生命令。不改变宿主的其他权限设置，skill 不能限制已有宿主 Shell 权限的 Agent。
 
-插件通过一次 `apply --dry-run --json --json-diff` 同时获取计划和选中范围的差异；预览期间不会直接创建内部锁文件，也不会接受项目文件。
+插件通过一次 `apply --dry-run --diff --json` 同时获取计划和选中范围的差异。插件预先检查 `apply_diff_json`，对旧版运行时使用兼容写法 `--json-diff`，不重试。预览期间不会直接创建内部锁文件，也不会接受项目文件。
 
 ### 理解 apply 摘要 {#apply-summary}
 

@@ -15,7 +15,7 @@ use pvisor_core::ExecutionStatus;
 #[cfg(test)]
 use pvisor_core::host_protocol::SessionTarget;
 use pvisor_core::host_protocol::{
-    HostExecutionCommand, HostVmCommand, HostVmResult, SESSION_CONTROL_VERSION,
+    HostExecutionCommand, HostExecutionResult, HostVmCommand, SESSION_CONTROL_VERSION,
     SessionControlError, SessionControlErrorCode, SessionControlRequest, SessionControlResponse,
 };
 #[cfg(test)]
@@ -631,14 +631,16 @@ async fn dispatch(
         | InstanceCommand::Inspect { .. }
         | InstanceCommand::UnmountInspect { .. }) => return owner.workspace(command),
         InstanceCommand::Terminate {} => {
-            let result = controls.dispatch(HostExecutionCommand::Terminate).await?;
+            let result = controls
+                .dispatch(HostExecutionCommand::Terminate {})
+                .await?;
             serde_json::to_value(result)
         }
         command => {
             let command = match command {
-                InstanceCommand::Status {} => HostVmCommand::Status,
-                InstanceCommand::Pause {} => HostVmCommand::Pause,
-                InstanceCommand::Resume {} => HostVmCommand::Resume,
+                InstanceCommand::Status {} => HostVmCommand::Status {},
+                InstanceCommand::Pause {} => HostVmCommand::Pause {},
+                InstanceCommand::Resume {} => HostVmCommand::Resume {},
                 InstanceCommand::Offload { file } => HostVmCommand::Offload { file },
                 _ => unreachable!(),
             };
@@ -650,7 +652,7 @@ async fn dispatch(
             };
             let command = host_operation(&request, &status)?;
             let result = controls.dispatch(command).await?;
-            serde_json::to_value(HostVmResult::from(result))
+            serde_json::to_value(result)
         }
     };
     value.map_err(|error| {
@@ -892,7 +894,7 @@ async fn respond(
 pub async fn exchange(
     path: &Path,
     request: &SessionControlRequest<HostVmCommand>,
-) -> anyhow::Result<SessionControlResponse<HostVmResult>> {
+) -> anyhow::Result<SessionControlResponse<HostExecutionResult>> {
     request.validate()?;
     let target = request
         .target
@@ -922,7 +924,7 @@ pub async fn exchange(
     tokio::time::timeout(IO_TIMEOUT, write_host_frame(&mut stream, request))
         .await
         .map_err(|_| anyhow::anyhow!("control request write timed out"))??;
-    let reply: SessionControlResponse<HostVmResult> =
+    let reply: SessionControlResponse<HostExecutionResult> =
         tokio::time::timeout(OPERATION_TIMEOUT + IO_TIMEOUT, read_host_frame(&mut stream))
             .await
             .map_err(|_| {
@@ -945,7 +947,7 @@ mod tests {
     use crate::executor::process::ProcessExecutor;
     use crate::host_transport::allocate_host_directory;
     use crate::{ExecutionContext, Executor, PVisor};
-    use pvisor_core::{ExecutorKind, ExecutorPlan, Invocation, IsolationKind, SessionSpec};
+    use pvisor_core::{ExecutorKind, ExecutorPlan, IsolationKind, SessionSpec};
     use std::sync::Arc;
 
     #[cfg(target_os = "linux")]
@@ -1027,7 +1029,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let stage = directory.path().join("stage");
             let mut spec = pvisor_core::SessionSpec::process("local-query", "test", "/bin/sleep");
-            let pvisor_core::Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.args = vec!["60".into()];
             let handle = crate::PVisor::builder()
                 .storage(&stage)
@@ -1099,7 +1101,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let stage = directory.path().join("stage");
             let mut spec = SessionSpec::process("status-teardown", "test", "/bin/sleep");
-            let Invocation::Process(process) = &mut spec.invocation;
+            let process = &mut spec.invocation;
             process.args = vec!["60".into()];
             let handle = PVisor::builder()
                 .storage(&stage)
@@ -1226,7 +1228,7 @@ mod tests {
             "test",
             "/bin/sh",
         );
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["-c".into(), "exit 0".into()];
         let handle = handle.start_session(spec).await.unwrap();
         let path = handle.control_socket().unwrap();
@@ -1297,7 +1299,7 @@ mod tests {
             "test",
             "/bin/sleep",
         );
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["30".into()];
         let handle = runtime.start_session(spec).await.unwrap();
         handle.execution().wait_ready().await.unwrap();
@@ -1428,7 +1430,7 @@ mod tests {
             "test",
             "/bin/sleep",
         );
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["60".into()];
         spec.runtime.timeout_ms = Some(10_000);
         // The process-backed fixture does not consume a VM network transport.
@@ -1468,7 +1470,7 @@ mod tests {
     async fn exchange(
         path: &std::path::Path,
         request: &SessionControlRequest<HostVmCommand>,
-    ) -> HostVmResult {
+    ) -> HostExecutionResult {
         super::exchange(path, request)
             .await
             .unwrap()
@@ -1542,7 +1544,7 @@ mod tests {
         let path = handle.control_socket().unwrap();
         // Exercise cleanup after the server has already entered its accept
         // loop, not just an execution that finished before the server was polled.
-        exchange(&path, &request(&handle, HostVmCommand::Status)).await;
+        exchange(&path, &request(&handle, HostVmCommand::Status {})).await;
         trigger.notify_one();
         assert!(
             matches!(handle.wait().await, Err(super::super::admission::PVisorError::Join(error)) if error.is_panic())
@@ -1678,7 +1680,7 @@ mod tests {
             .join("configured.sock");
         let handle = mock_at(Some(&path)).await;
         assert_eq!(handle.control_socket().unwrap(), path);
-        let req = request(&handle, HostVmCommand::Status);
+        let req = request(&handle, HostVmCommand::Status {});
         super::exchange(&path, &req).await.unwrap().result.unwrap();
         let mut invalid = req;
         invalid.target.as_mut().unwrap().execution_id = Some("other-execution".into());
@@ -1709,7 +1711,7 @@ mod tests {
         let handle = mock_with_sink(None, Some(gate.clone())).await;
         handle.execution().wait_ready().await.unwrap();
         let (mut client, server) = UnixStream::pair().unwrap();
-        let mut bytes = serde_json::to_vec(&request(&handle, HostVmCommand::Resume)).unwrap();
+        let mut bytes = serde_json::to_vec(&request(&handle, HostVmCommand::Resume {})).unwrap();
         bytes.push(b'\n');
         client.write_all(&bytes).await.unwrap();
         let waiter = tokio::spawn(serve(
@@ -1718,7 +1720,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Duration::from_millis(1),
         ));
-        let response: SessionControlResponse<HostVmResult> =
+        let response: SessionControlResponse<HostExecutionResult> =
             tokio::time::timeout(IO_TIMEOUT, read_host_frame(&mut client))
                 .await
                 .unwrap()
@@ -1744,7 +1746,7 @@ mod tests {
         let handle = mock_with_sink(None, Some(gate.clone())).await;
         handle.execution().wait_ready().await.unwrap();
         let path = handle.control_socket().unwrap();
-        let mut bytes = serde_json::to_vec(&request(&handle, HostVmCommand::Pause)).unwrap();
+        let mut bytes = serde_json::to_vec(&request(&handle, HostVmCommand::Pause {})).unwrap();
         bytes.push(b'\n');
         for _ in 0..MAX_CONNECTIONS {
             let mut client = connect(&path).await.unwrap();
@@ -1786,7 +1788,7 @@ mod tests {
         }
         let directory = tempfile::tempdir().unwrap();
         let mut spec = SessionSpec::process("disabled-control", "test", "/bin/sleep");
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec!["60".into()];
         // Caller metadata must not substitute for runtime-owned exclusion state.
         spec.metadata.insert(
@@ -1819,7 +1821,7 @@ mod tests {
         // Wait for execution so the fixture's metadata assertion is exercised.
         handle.execution().wait_ready().await.unwrap();
         service
-            .dispatch(HostExecutionCommand::Terminate)
+            .dispatch(HostExecutionCommand::Terminate {})
             .await
             .unwrap();
         handle.wait().await.unwrap();
@@ -1896,7 +1898,7 @@ mod tests {
         );
         // Binding is create-only, not replacement.
         assert!(UnixListener::bind(&path).is_err());
-        let req = request(&handle, HostVmCommand::Status);
+        let req = request(&handle, HostVmCommand::Status {});
         let reply = exchange(&path, &req).await;
         assert_eq!(reply.status.session_id, *handle.session_id());
         assert_eq!(reply.status.execution.execution_id, *handle.execution_id());
@@ -1921,8 +1923,8 @@ mod tests {
                 .contains("identity")
         );
         for (command, kind) in [
-            (HostVmCommand::Pause, OperationKind::Pause),
-            (HostVmCommand::Resume, OperationKind::Resume),
+            (HostVmCommand::Pause {}, OperationKind::Pause {}),
+            (HostVmCommand::Resume {}, OperationKind::Resume {}),
             (
                 HostVmCommand::Offload { file: None },
                 OperationKind::Offload { file: None },
@@ -1936,7 +1938,7 @@ mod tests {
         handle.execution().wait_ready().await.unwrap();
         // No native endpoint is attached to the mock. Failure is explicit and
         // still follows the existing serialized lifecycle/event path.
-        let error = super::exchange(&path, &request(&handle, HostVmCommand::Pause))
+        let error = super::exchange(&path, &request(&handle, HostVmCommand::Pause {}))
             .await
             .unwrap()
             .result
@@ -1947,7 +1949,7 @@ mod tests {
         assert!(kinds.iter().any(|kind| kind == "vm.control_failed"));
         // Closing the client after submission does not cancel accepted control.
         let mut stream = connect(&path).await.unwrap();
-        let mut bytes = serde_json::to_vec(&request(&handle, HostVmCommand::Resume)).unwrap();
+        let mut bytes = serde_json::to_vec(&request(&handle, HostVmCommand::Resume {})).unwrap();
         bytes.push(b'\n');
         stream.write_all(&bytes).await.unwrap();
         drop(stream);
@@ -2005,7 +2007,7 @@ mod tests {
         let handle = mock().await;
         let path = handle.control_socket().unwrap();
         for variant in 0..5 {
-            let mut request = request(&handle, HostVmCommand::Status);
+            let mut request = request(&handle, HostVmCommand::Status {});
             let expected = if variant == 0 {
                 SessionControlErrorCode::VersionMismatch
             } else if variant == 4 {
@@ -2022,13 +2024,13 @@ mod tests {
             }
             let mut stream = connect(&path).await.unwrap();
             write_host_frame(&mut stream, &request).await.unwrap();
-            let response: SessionControlResponse<HostVmResult> =
+            let response: SessionControlResponse<HostExecutionResult> =
                 read_host_frame(&mut stream).await.unwrap();
             assert_eq!(response.request_id, request.request_id);
             assert_eq!(response.result.unwrap_err().code, expected);
         }
         let mut guest_request =
-            serde_json::to_value(request(&handle, HostVmCommand::Status)).unwrap();
+            serde_json::to_value(request(&handle, HostVmCommand::Status {})).unwrap();
         guest_request["token"] = "cooperative-guest-token".into();
         let mut stream = connect(&path).await.unwrap();
         write_host_frame(&mut stream, &guest_request).await.unwrap();
@@ -2045,7 +2047,7 @@ mod tests {
     async fn host_wire_refuses_legacy_frames_and_load_alias() {
         let handle = mock().await;
         let path = handle.control_socket().unwrap();
-        let envelope = serde_json::to_value(request(&handle, HostVmCommand::Status)).unwrap();
+        let envelope = serde_json::to_value(request(&handle, HostVmCommand::Status {})).unwrap();
         let mut legacy_command = envelope.clone();
         legacy_command["command"] = serde_json::json!({"command": "status", "file": null});
         let mut load = envelope.clone();
@@ -2084,7 +2086,7 @@ mod tests {
         let handle = mock().await;
         let path = handle.control_socket().unwrap();
         for variant in 0..3 {
-            let mut request = request(&handle, HostVmCommand::Status);
+            let mut request = request(&handle, HostVmCommand::Status {});
             match variant {
                 0 => request.target = None,
                 1 => request.target.as_mut().unwrap().execution_id = None,
@@ -2099,7 +2101,7 @@ mod tests {
     #[tokio::test]
     async fn client_rejects_wrong_response_version_correlation_and_target() {
         let handle = mock().await;
-        let request = request(&handle, HostVmCommand::Status);
+        let request = request(&handle, HostVmCommand::Status {});
         for variant in 0..4 {
             let directory = allocate_host_directory("fake-control-").unwrap();
             let path = directory.path().join("fake.sock");
@@ -2126,7 +2128,7 @@ mod tests {
                     } else {
                         request.request_id
                     },
-                    result: Ok(HostVmResult {
+                    result: Ok(HostExecutionResult {
                         status,
                         value: None,
                     }),
@@ -2192,19 +2194,16 @@ mod tests {
         let workspace = directory.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
         let mut command = std::process::Command::new(&binary);
+        let config = directory.path().join("vm.toml");
+        std::fs::write(
+            &config,
+            "[run]\nexecutor = 'vm'\nstdio = 'capture'\n[overlaynet]\nmode = 'off'\n",
+        )
+        .unwrap();
         command
-            .arg("run")
-            .args([
-                "--executor",
-                "vm",
-                "--overlaynet",
-                "off",
-                "--memory",
-                "256MiB",
-                "--stdio",
-                "capture",
-                "--rootfs",
-            ])
+            .args(["run", "--config"])
+            .arg(config)
+            .args(["--memory", "256MiB", "--rootfs"])
             .arg(&rootfs)
             .arg("--stage")
             .arg(&stage)
@@ -2256,7 +2255,7 @@ mod tests {
                             execution_id: Some(execution_id),
                             generation: None,
                         }),
-                        command: HostVmCommand::Status,
+                        command: HostVmCommand::Status {},
                     };
                     if let Some(endpoint) = record.live_control {
                         let response = super::exchange(&endpoint.path, &request)
@@ -2276,11 +2275,11 @@ mod tests {
         .await
         .unwrap();
         for command in [
-            HostVmCommand::Pause,
-            HostVmCommand::Resume,
+            HostVmCommand::Pause {},
+            HostVmCommand::Resume {},
             HostVmCommand::Offload { file: None },
-            HostVmCommand::Resume,
-            HostVmCommand::Status,
+            HostVmCommand::Resume {},
+            HostVmCommand::Status {},
         ] {
             let mut req = base_request.clone();
             req.command = command.clone();
@@ -2304,7 +2303,7 @@ mod tests {
                     })
                 ));
             }
-            if command == HostVmCommand::Resume {
+            if matches!(command, HostVmCommand::Resume {}) {
                 assert_eq!(reply.status.state, pvisor_core::ExecutionState::Running);
             }
         }

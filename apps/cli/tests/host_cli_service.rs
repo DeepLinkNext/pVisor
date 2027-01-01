@@ -290,7 +290,7 @@ fn recorded_owner_routes_live_commands_and_legacy_records_stay_disk_only() {
     );
     assert!(
         !command(root.path())
-            .args(["kill", "--session", "last"])
+            .args(["kill", "last"])
             .output()
             .unwrap()
             .status
@@ -299,7 +299,7 @@ fn recorded_owner_routes_live_commands_and_legacy_records_stay_disk_only() {
     assert!(running.0.try_wait().unwrap().is_none());
     record.write().unwrap();
     let killed = command(root.path())
-        .args(["kill", "--session", "last", "--json"])
+        .args(["kill", "last", "--json"])
         .output()
         .unwrap();
     assert!(

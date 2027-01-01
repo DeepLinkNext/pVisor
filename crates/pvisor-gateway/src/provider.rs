@@ -47,17 +47,6 @@ impl ProviderKind {
             Self::Custom => "custom",
         }
     }
-
-    /// Default API host when `upstream` is not set (agentgateway defaults).
-    pub fn default_host(self) -> Option<&'static str> {
-        match self {
-            Self::OpenAi => Some("api.openai.com"),
-            Self::Anthropic => Some("api.anthropic.com"),
-            Self::Gemini => Some("generativelanguage.googleapis.com"),
-            Self::Copilot => Some("api.githubcopilot.com"),
-            Self::Vertex | Self::Bedrock | Self::Azure | Self::Custom => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -112,18 +101,13 @@ mod tests {
         }
 
         #[test]
-        fn default_hosts_match_only_providers_with_builtin_endpoints(kind in provider_strategy()) {
-            let expected = match kind {
-                ProviderKind::OpenAi => Some("api.openai.com"),
-                ProviderKind::Anthropic => Some("api.anthropic.com"),
-                ProviderKind::Gemini => Some("generativelanguage.googleapis.com"),
-                ProviderKind::Copilot => Some("api.githubcopilot.com"),
-                ProviderKind::Vertex
-                | ProviderKind::Bedrock
-                | ProviderKind::Azure
-                | ProviderKind::Custom => None,
-            };
-            prop_assert_eq!(kind.default_host(), expected);
+        fn provider_names_never_supply_an_implicit_upstream(kind in provider_strategy()) {
+            let source = format!(
+                "listen = '127.0.0.1:0'\n[[models]]\nname = 'm'\nprovider = '{}'",
+                kind.as_str()
+            );
+            let error = crate::config::ProxyConfig::from_toml_str(&source).unwrap_err();
+            prop_assert!(error.to_string().contains("needs `upstream` or `forward`"));
         }
     }
 }

@@ -10,11 +10,21 @@ home=root/'home'; home.mkdir(); stage=root/'stage'
 env={'PATH':os.environ['PATH'],'HOME':str(home),'TERM':'xterm-256color','PVISOR_RUN_HOME':str(root/'runs')}
 def cli(*args, **kw):
     return subprocess.run([binary,*map(str,args)],cwd=project,env=env,capture_output=True,text=True,timeout=10,**kw)
+def review(target):
+    result=cli('review',target,'--json')
+    assert result.returncode==0, result.stderr
+    return json.loads(result.stdout)
+def discard(target, inventory):
+    token=inventory['review_context']['review_id']
+    assert token, inventory['review_context']
+    return cli('drop',target,'--reviewed',token)
 def state():
     r=cli('status',stage,'--lifecycle','--json')
     return json.loads(r.stdout) if r.returncode==0 else {}
 script="for ns in mnt net pid user; do readlink /proc/self/ns/$ns > $ns.txt; done; printf main > main.txt; exec sleep 60"
-run=subprocess.Popen([binary,'spawn','--safe','--no-agent-defaults','--executor','host',
+config=root/'host.toml'
+config.write_text('[run]\nexecutor = "host"\nprofile = "safe"\n')
+run=subprocess.Popen([binary,'run','--config',str(config),'--no-agent-defaults',
     '--overlaynet-deny-all','--stdio','capture','--stage',str(stage),'--','sh','-c',script],
     cwd=project,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
 try:
@@ -24,26 +34,26 @@ try:
         assert time.monotonic()<deadline, 'Session never became running'
         time.sleep(.02)
     if mode=='ordinary':
-        r=cli('exec','--session',stage,'sh','-c',
+        r=cli('exec',stage,'sh','-c',
             'i=0; while ! test "$(cat main.txt 2>/dev/null)" = main; do i=$((i+1)); test "$i" -lt 500 || exit 30; sleep .01; done; '
             'for ns in mnt net pid user; do test "$(readlink /proc/self/ns/$ns)" = "$(cat $ns.txt)" || exit 31; done; '
             'cat main.txt; printf child > child.txt; exit 7')
         assert r.returncode==7 and r.stdout=='main', (r.returncode,r.stdout,r.stderr)
         assert not list(project.iterdir()), list(project.iterdir())
         assert state()['state']=='running', state()
-        r=cli('exec','--session','-i',stage,'sh','-c','read value; printf "GOT:%s" "$value"',input='hello\n')
+        r=cli('exec','-i',stage,'sh','-c','read value; printf "GOT:%s" "$value"',input='hello\n')
         assert r.returncode==0 and r.stdout=='GOT:hello', (r.stdout,r.stderr)
-        r=cli('exec','--session',stage,'sh','-c','sleep 6; printf still-connected')
+        r=cli('exec',stage,'sh','-c','sleep 6; printf still-connected')
         assert r.returncode==0 and r.stdout=='still-connected', (r.stdout,r.stderr)
         outside=root/'outside'; outside.mkdir(); (outside/'secret').write_text('unchanged')
-        r=cli('exec','--session',stage,'sh','-c',
+        r=cli('exec',stage,'sh','-c',
             'test ! -e "$1"; ! (printf bad > "$1")','sh',str(outside/'secret'))
         assert r.returncode==0 and (outside/'secret').read_text()=='unchanged', (r.stdout,r.stderr)
-        r=cli('exec','--session',stage,'python3','-c',
+        r=cli('exec',stage,'python3','-c',
             'import os; links=[]\nfor fd in os.listdir("/proc/self/fd"):\n try: links.append(os.readlink("/proc/self/fd/"+fd))\n except FileNotFoundError: pass\nassert not any(x.startswith("socket:") for x in links), links')
         assert r.returncode==0, (r.stdout,r.stderr)
         daemon='import os,time\nif os.fork()==0:\n os.setsid()\n if os.fork()==0:\n  print(os.getpid(),flush=True);time.sleep(60)\n os._exit(0)\ntime.sleep(60)'
-        execution=subprocess.Popen([binary,'exec','--session',str(stage),'python3','-c',daemon],
+        execution=subprocess.Popen([binary,'exec',str(stage),'python3','-c',daemon],
             cwd=project,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
             ready,_,_=select.select([execution.stdout],[],[],5)
@@ -52,7 +62,7 @@ try:
             execution.terminate(); execution.wait(timeout=5)
             deadline=time.monotonic()+5
             while True:
-                r=cli('exec','--session',stage,'sh','-c','kill -0 "$1" 2>/dev/null','sh',str(child))
+                r=cli('exec',stage,'sh','-c','kill -0 "$1" 2>/dev/null','sh',str(child))
                 if r.returncode!=0: break
                 assert time.monotonic()<deadline, 'disconnected exec leaked an owned daemon'
                 time.sleep(.05)
@@ -67,7 +77,7 @@ try:
         assert light['exec_supported'] is True
         # A growing upper tree must not turn lifecycle polling into inventory
         # output or manufacture counts. These are disposable fixture files.
-        r=cli('exec','--session',stage,'python3','-c',
+        r=cli('exec',stage,'python3','-c',
             'import pathlib; p=pathlib.Path("many"); p.mkdir(); '
             '[(p/str(i)).write_text("x") for i in range(2048)]')
         assert r.returncode==0, (r.stdout,r.stderr)
@@ -79,7 +89,7 @@ try:
         assert not list(project.iterdir())
     elif mode=='overlap':
         peer_project=root/'peer-project'; peer_project.mkdir(); peer_stage=root/'peer-stage'
-        peer=subprocess.Popen([binary,'spawn','--safe','--no-agent-defaults','--executor','host',
+        peer=subprocess.Popen([binary,'run','--config',str(config),'--no-agent-defaults',
             '--overlaynet-deny-all','--stdio','capture','--stage',str(peer_stage),'--','sleep','60'],
             cwd=peer_project,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         try:
@@ -90,23 +100,23 @@ try:
                 assert peer.poll() is None, peer.communicate()
                 assert time.monotonic()<deadline, (r.returncode,r.stdout,r.stderr)
                 time.sleep(.02)
-            assert cli('exec','--session',peer_stage,'true').returncode==0
-            assert cli('kill','--session',stage,'--json').returncode==0
+            assert cli('exec',peer_stage,'true').returncode==0
+            assert cli('kill',stage,'--json').returncode==0
             run.communicate(timeout=60)
-            dropped=cli('drop',stage)
+            dropped=discard(stage,review(stage))
             assert dropped.returncode==0, (dropped.stdout,dropped.stderr)
             peer_status=json.loads(cli('status',peer_stage,'--lifecycle','--json').stdout)
             assert peer_status['state']=='running', peer_status
         finally:
-            cli('kill','--session',peer_stage,'--json')
+            cli('kill',peer_stage,'--json')
             peer.communicate(timeout=60)
-            dropped=cli('drop',peer_stage)
+            dropped=discard(peer_stage,review(peer_stage))
             assert dropped.returncode==0, (dropped.stdout,dropped.stderr)
     elif mode=='pty':
         pid,master=pty.fork()
         if pid==0:
             os.chdir(project); before=termios.tcgetattr(0)
-            args=[binary,'exec','--session','-it',str(stage),'sh','-c',
+            args=[binary,'exec','-it',str(stage),'sh','-c',
                 'test -t 0 && test -t 1 || exit 32; printf "TTY_READY\\n"; read value; stty size; printf "GOT:%s\\n" "$value"; exit 6']
             child=subprocess.Popen(args,env=env)
             try:
@@ -142,17 +152,15 @@ try:
         assert state()['state']=='running'
 finally:
     # Owner allows 2s cancellation plus 45s receipt finalization; wait for it.
-    killed=cli('kill','--session',stage,'--json')
+    killed=cli('kill',stage,'--json')
     out,err=run.communicate(timeout=60)
-assert cli('exec','--session',stage,'true').returncode!=0, 'stopped Session was implicitly restarted'
-review=cli('review',stage,'--json')
-assert review.returncode==0, review.stderr
+assert cli('exec',stage,'true').returncode!=0, 'stopped Session was implicitly restarted'
+reviewed=review(stage)
 if mode=='ordinary':
-    reviewed=json.loads(review.stdout)
     assert 'filesystem' in reviewed, {'review':reviewed, 'kill':(killed.returncode,killed.stdout,killed.stderr), 'owner':(run.returncode,out,err)}
     assert any(x['path']=='child.txt' for x in reviewed['filesystem']['changes']), reviewed
 if mode!='overlap':
-    dropped=cli('drop',stage)
+    dropped=discard(stage,reviewed)
     assert dropped.returncode==0, (dropped.stdout,dropped.stderr,killed.stdout,killed.stderr,out,err,state())
 "#;
 
@@ -274,7 +282,10 @@ try:
     assert f"pvisor review {row['Id']} --diff" in refused and 'pvisor drop -i coding' not in refused, refused
     assert (work/'coding').read_text() == 'unrelated'
     (work/'coding').unlink()
-    assert 'pvisor rm coding' in cli('drop','coding')
+    assert 'drop --reviewed' in cli('drop','coding',ok=False)
+    reviewed = json.loads(cli('review','coding','--json'))
+    assert reviewed['run']['run_id'] == row['Id']
+    assert 'pvisor rm coding' in cli('drop','coding','--reviewed',reviewed['review_context']['review_id'])
     assert 'dropped' in terminal('ps','-a')
     cli('rm','coding')
     assert not cli('ps','-aq')

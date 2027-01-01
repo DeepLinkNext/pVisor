@@ -38,7 +38,7 @@ A native pvisor-vm Execution uses `vm-smoltcp` when `[overlaynet].mode = "auto"`
 
 Some host DNS/TUN connectors return opaque fake IPs in `198.18.0.0/15` for authorized hostnames. The VM connector accepts these only after logical hostname/port pass policy and core authorization; guest literal IPs in that range remain blocked. Because the connector hides the final address, IP/CIDR policy cannot inspect the endpoint behind an alias. Deployments requiring final-address policy should use a resolver exposing concrete addresses.
 
-The MVP fails closed for general UDP, IPv6, ICMP, QUIC, inbound connections, virtual/link-local/multicast/broadcast destinations and exhausted flow/DNS capacity. Explicit Gateway capture is an internal virtual-router route. All ordinary egress shares policy/bandwidth registries. Transparent host/container interception remains future work.
+The MVP fails closed for general UDP, IPv6, ICMP, QUIC, inbound connections, virtual/link-local/multicast/broadcast destinations and exhausted flow/DNS capacity. Gateway uses an internal virtual-router route. All ordinary egress shares policy/bandwidth registries. Transparent host/container interception remains future work.
 
 > Status: the native pvisor-vm driver is implemented on Linux and Apple Silicon macOS. Transparent host-process interception remains an accepted design. Selective host/container policy uses explicit proxies; host deny-all retains platform sandbox behavior.
 
@@ -48,7 +48,7 @@ The MVP fails closed for general UDP, IPv6, ICMP, QUIC, inbound connections, vir
 
 `connect` receives an IP address, while hostname policy needs the application's original query name. Synthetic DNS retains an Execution-local name/address mapping. On SYN, OverlayNet recovers the logical destination before shared egress authorization and host-resolution checks. Opaque connector aliases retain the final-address visibility limitation described above.
 
-smoltcp terminates guest TCP while the host opens another upstream TCP connection. Each connection has its own buffers, handshake and closure. The guest handshake proceeds only after authorization and upstream success. Byte bridging and counters follow; TLS encryption remains at application endpoints. Plaintext Gateway capture requires its own explicit protocol route.
+smoltcp terminates guest TCP while the host opens another upstream TCP connection. Each connection has its own buffers, handshake and closure. The guest handshake proceeds only after authorization and upstream success. Byte bridging and counters follow; TLS encryption remains at application endpoints. Gateway requires its own explicit protocol route.
 
 ## Loopback, RFC1918 and host reachability {#local-network-boundaries}
 
@@ -103,12 +103,12 @@ transports = ["tcp_tunnel"]
 
 For native pvisor-vm, `auto` selects `vm-smoltcp`, `off` makes it offline and `proxy` is rejected because it is host/container-only and cooperative. Explicit network flags select `proxy` for host/container Runs. Accepted `netns`/`seccomp` designs remain future internal candidates, not exposed configuration values. `run.json` records the attached driver so `pvisor status` reports actual enforcement.
 
-## Enforcement and capture are separate layers
+## Enforcement and routing are separate layers
 
 Transparent interception provides **enforcement** (deny/allowlist) and traffic accounting without deliberate decryption:
 
 - Enforcement requires no MITM CA: mediated DNS names and authorized addresses suffice for VM MVP. A future host netns driver can add passive SNI parsing.
-- LLM payload **capture** uses the existing explicit proxy path: Gateway injects configuration into known CLIs and sees plaintext. With a non-bypassable driver, noncooperative traffic cannot leave the allowlist but is not decrypted.
+- Model routing uses the explicit proxy path: Gateway injects configuration into known CLIs and sees plaintext without saving a transcript. With a non-bypassable driver, noncooperative traffic cannot leave the allowlist but is not decrypted.
 
 Encrypted ClientHello will hide SNI. Deployments needing that visibility must choose between an opt-in MITM CA for capture and DNS/IP-level enforcement. This is an industry constraint, not specific to one driver.
 

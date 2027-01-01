@@ -117,35 +117,18 @@ impl<R> SessionControlResponse<R> {
 
 /// Host-authority commands for an already selected Execution.
 /// Endpoint authentication and exact Session/Execution/generation binding are external.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Empty struct variants reject extra fields that internally tagged unit variants ignore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostExecutionCommand {
-    Status,
-    Terminate,
+    Status {},
+    Terminate {},
     Operation {
         kind: crate::operation::OperationKind,
     },
 }
 
-impl<'de> Deserialize<'de> for HostExecutionCommand {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-        enum WireCommand {
-            Status {},
-            Terminate {},
-            Operation {
-                kind: crate::operation::OperationKind,
-            },
-        }
-        Ok(match WireCommand::deserialize(deserializer)? {
-            WireCommand::Status {} => Self::Status,
-            WireCommand::Terminate {} => Self::Terminate,
-            WireCommand::Operation { kind } => Self::Operation { kind },
-        })
-    }
-}
-
+/// Status and optional operation value returned by both Execution and VM controls.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostExecutionResult {
@@ -154,46 +137,25 @@ pub struct HostExecutionResult {
 }
 
 /// Host-only live VM controls for an explicitly addressed Execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostVmCommand {
-    Pause,
-    Resume,
+    Pause {},
+    Resume {},
     Offload { file: Option<std::path::PathBuf> },
-    Status,
-}
-
-impl<'de> Deserialize<'de> for HostVmCommand {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Serde's internally tagged unit variants ignore extra fields, even with
-        // deny_unknown_fields. Empty struct variants enforce the wire contract.
-        #[derive(Deserialize)]
-        #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-        enum WireCommand {
-            Pause {},
-            Resume {},
-            Offload { file: Option<std::path::PathBuf> },
-            Status {},
-        }
-        Ok(match WireCommand::deserialize(deserializer)? {
-            WireCommand::Pause {} => Self::Pause,
-            WireCommand::Resume {} => Self::Resume,
-            WireCommand::Offload { file } => Self::Offload { file },
-            WireCommand::Status {} => Self::Status,
-        })
-    }
+    Status {},
 }
 
 impl From<HostVmCommand> for HostExecutionCommand {
     fn from(command: HostVmCommand) -> Self {
         use crate::operation::OperationKind;
         match command {
-            HostVmCommand::Status => Self::Status,
-            HostVmCommand::Pause => Self::Operation {
-                kind: OperationKind::Pause,
+            HostVmCommand::Status {} => Self::Status {},
+            HostVmCommand::Pause {} => Self::Operation {
+                kind: OperationKind::Pause {},
             },
-            HostVmCommand::Resume => Self::Operation {
-                kind: OperationKind::Resume,
+            HostVmCommand::Resume {} => Self::Operation {
+                kind: OperationKind::Resume {},
             },
             HostVmCommand::Offload { file } => Self::Operation {
                 kind: OperationKind::Offload { file },
@@ -202,54 +164,16 @@ impl From<HostVmCommand> for HostExecutionCommand {
     }
 }
 
-impl From<HostExecutionResult> for HostVmResult {
-    fn from(result: HostExecutionResult) -> Self {
-        Self {
-            status: result.status,
-            value: result.value,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostVmResult {
-    pub status: crate::ExecutionStatus,
-    pub value: Option<crate::operation::Value>,
-}
-
 /// Private supervisor operations. Unknown fields are rejected for every variant,
 /// including operations without parameters; endpoint authorization is separate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HostSupervisorCommand {
-    Inspect,
-    Pause,
-    Resume,
-    Terminate,
+    Inspect {},
+    Pause {},
+    Resume {},
+    Terminate {},
     Endpoint { port: u16 },
-}
-
-impl<'de> Deserialize<'de> for HostSupervisorCommand {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Empty struct variants enforce unknown-field rejection.
-        #[derive(Deserialize)]
-        #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-        enum WireCommand {
-            Inspect {},
-            Pause {},
-            Resume {},
-            Terminate {},
-            Endpoint { port: u16 },
-        }
-        Ok(match WireCommand::deserialize(deserializer)? {
-            WireCommand::Inspect {} => Self::Inspect,
-            WireCommand::Pause {} => Self::Pause,
-            WireCommand::Resume {} => Self::Resume,
-            WireCommand::Terminate {} => Self::Terminate,
-            WireCommand::Endpoint { port } => Self::Endpoint { port },
-        })
-    }
 }
 
 /// Private supervisor namespace credentials, never a guest or public host API token.
@@ -364,15 +288,15 @@ mod tests {
     fn vm_commands_use_strict_operation_tagged_wire() {
         for (command, wire) in [
             (
-                HostVmCommand::Pause,
+                HostVmCommand::Pause {},
                 serde_json::json!({"operation": "pause"}),
             ),
             (
-                HostVmCommand::Resume,
+                HostVmCommand::Resume {},
                 serde_json::json!({"operation": "resume"}),
             ),
             (
-                HostVmCommand::Status,
+                HostVmCommand::Status {},
                 serde_json::json!({"operation": "status"}),
             ),
             (
@@ -412,8 +336,8 @@ mod tests {
     fn execution_commands_use_strict_operation_tagged_wire() {
         use crate::operation::{OperationKind, SnapshotRamStorage};
         for kind in [
-            OperationKind::Pause,
-            OperationKind::Resume,
+            OperationKind::Pause {},
+            OperationKind::Resume {},
             OperationKind::Offload {
                 file: Some("/private/ram".into()),
             },
@@ -441,16 +365,16 @@ mod tests {
         }
         for (command, wire) in [
             (
-                HostExecutionCommand::Status,
+                HostExecutionCommand::Status {},
                 serde_json::json!({"operation": "status"}),
             ),
             (
-                HostExecutionCommand::Terminate,
+                HostExecutionCommand::Terminate {},
                 serde_json::json!({"operation": "terminate"}),
             ),
             (
                 HostExecutionCommand::Operation {
-                    kind: OperationKind::Pause,
+                    kind: OperationKind::Pause {},
                 },
                 serde_json::json!({"operation": "operation", "kind": {"op": "session.pause"}}),
             ),

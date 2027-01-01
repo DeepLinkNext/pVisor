@@ -429,6 +429,17 @@ impl Cohort {
 
     fn prepare_trial(&mut self, backend: Backend, directory: &Path) -> Result<()> {
         fs::create_dir(directory.join("workspace"))?;
+        if backend.pvisor() {
+            let executor = if backend == Backend::PvisorVm {
+                "vm"
+            } else {
+                "host"
+            };
+            fs::write(
+                directory.join("run.toml"),
+                format!("[run]\nexecutor = '{executor}'\n"),
+            )?;
+        }
         fs::create_dir(directory.join("runs"))?;
         if let Some(assets) = &self.input.assets {
             let source = format!("{}/rootfs/work/.", assets.display());

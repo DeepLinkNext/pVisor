@@ -33,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
     };
     if let Ok(parsed) = understand_request(protocol, &body) {
         if let Ok(wire) =
-            translate_request_for_bridge(bridge, &parsed.semantic, "upstream-model", None)
+            translate_request_for_bridge(bridge, &parsed, "upstream-model", None)
         {
             let wire: serde_json::Value = serde_json::from_slice(&wire).unwrap();
             assert!(wire.is_object());

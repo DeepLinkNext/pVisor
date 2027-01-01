@@ -28,20 +28,20 @@ fuzz_target!(|data: &[u8]| {
             continue;
         };
         let mut output = Vec::new();
-        let mut succeeded = true;
         for chunk in data.chunks(chunk_size) {
             match translator.push_chunk(chunk) {
                 Ok(rendered) => output.extend_from_slice(&rendered),
-                Err(_) => succeeded = false,
+                Err(_) => {
+                    assert_ne!(bridge, ProtocolBridge::Passthrough);
+                    break;
+                }
             }
         }
-        match translator.finish_stream() {
-            Ok(rendered) => output.extend_from_slice(&rendered),
-            Err(_) => succeeded = false,
+        if let Ok(rendered) = translator.finish_stream() {
+            output.extend_from_slice(&rendered);
         }
-        let _ = translator.semantic_response();
+        let _ = translator.metrics();
         if bridge == ProtocolBridge::Passthrough {
-            assert!(succeeded);
             assert_eq!(output, data);
         }
     }

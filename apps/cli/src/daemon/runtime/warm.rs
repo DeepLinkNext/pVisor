@@ -447,7 +447,7 @@ pub(super) async fn supervise_slot(
         "warm-pool",
         "/.unassigned",
     );
-    let pvisor_core::Invocation::Process(process) = &mut preboot.invocation;
+    let process = &mut preboot.invocation;
     process.inherit_env = false;
     process.cwd = Some("/".into());
     process.stdin = pvisor_core::StdioMode::Null;
@@ -479,8 +479,7 @@ pub(super) async fn supervise_slot(
         );
         let image = images.open_image_for_warm_runner(identity.image.image())?;
         startup.insert("image_opened_us", clock.elapsed().as_micros());
-        let run = make_session_spec(&identity)?;
-        let pvisor_core::Invocation::Process(process) = run.invocation;
+        let process = make_session_spec(&identity)?.invocation;
         send_frame(
             &mut host,
             &pvisor::WarmRootAssignment {

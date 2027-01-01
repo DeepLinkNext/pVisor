@@ -10,25 +10,18 @@ use std::{
     sync::Arc,
 };
 
-const LEGACY_MARKER: &[u8] =
-    b"{\"version\":2,\"content_encoding\":\"zstd-seekable\",\"index\":\"pvisor-radix-v2\"}";
-
 pub(crate) struct PoolStorage {
     files: Storage,
 }
 impl PoolStorage {
     pub(super) fn open(root: PathBuf, create: bool) -> anyhow::Result<Self> {
         let files = Storage::filesystem(root, create)?;
-        let legacy = files
-            .read("format.json", None, super::portable::MAX_CONTROL)?
-            .map(|object| super::portable::is_legacy_format_marker(&object.bytes))
-            .transpose()?
-            .unwrap_or(false);
-        if let Some(marker) = files.get("pool-format.json")? {
-            ensure!(
-                marker == LEGACY_MARKER && legacy,
-                "unsupported prerelease local pool; republish into an Image Pack pool"
-            );
+        ensure!(
+            files.get("pool-format.json")?.is_none(),
+            "unsupported prerelease local pool; republish into an Image Pack V1 pool"
+        );
+        if let Some(marker) = files.read("format.json", None, super::portable::MAX_CONTROL)? {
+            super::portable::validate_marker(&marker.bytes)?;
         }
         Ok(Self { files })
     }
@@ -99,6 +92,7 @@ pub(crate) fn open_local_image(
     guest_index: Option<String>,
 ) -> anyhow::Result<DirectImage> {
     let handle = cached.handle.as_str();
+    super::portable::validate_handle(handle)?;
     let mirrors = &cached.mirrors;
     let client = match cached.repository.as_deref() {
         Some(address) => {

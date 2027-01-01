@@ -5,7 +5,7 @@ For everyday container commands, start with [an OCI image in a VM](../start/firs
 | Order | Your question | Commands | Executable cases |
 |---|---|---|---|
 | [1. First task](01-first-session.md) | How do I record scripts, failures, and deadlines? | `spawn`, `status`, `--config` | S-USE-001–004 |
-| [2. Review and decide](02-review-and-decide.md) | What did the Agent change, and what should I accept? | `review`, `inspect --files`, `apply`, `drop`, `kill --session` | S-USE-005–008 |
+| [2. Review and decide](02-review-and-decide.md) | What did the Agent change, and what should I accept? | `review`, `inspect --files`, `apply`, `drop`, `kill` | S-USE-005–008 |
 | [3. Save and branch](03-checkpoint-and-fork.md) | How do I retain a proposal and compare independent executions? | `checkpoint create/list/show`, `fork` | S-USE-009–011 |
 | [4. Set boundaries](04-boundaries.md) | How do I restrict file access and network connections? | `--safe`, `--access`, `--overlaynet-deny-all` | S-USE-012–014 |
 | [5. History and restoration](05-tools-and-restoration.md) | Should I restore files, Agent history, or the whole VM? | `replay`, capability inspection | S-USE-015–016 |
@@ -20,7 +20,8 @@ After installation, run these commands in a test directory. Use an absolute stag
 sandbox=$(mktemp -d)
 mkdir "$sandbox/workspace"
 cd "$sandbox/workspace"
-pvisor spawn --stage "$sandbox/draft" -- /bin/sh -c 'printf proposal > report.txt'
+printf '[run]\nexecutor = "host"\n' > "$sandbox/host.toml"
+pvisor run --config "$sandbox/host.toml" --stage "$sandbox/draft" -- /bin/sh -c 'printf proposal > report.txt'
 pvisor review "$sandbox/draft" --diff
 pvisor inspect --files "$sandbox/draft" -- /bin/cat report.txt
 pvisor apply "$sandbox/draft" --path report.txt
@@ -33,13 +34,13 @@ This stages workspace files while host file access remains ambient. Before runni
 
 | Need | Tool and entry point | Next step |
 |---|---|---|
-| Route real model requests and capture trajectories | `pvisor spawn --gateway-mode capture --gateway-route ...` | [Capture guide](../guides/capture.md) and the local mock-request test in `mise run examples -- 04-gateway-llm-control` |
+| Route model requests without recording | `pvisor run --config gateway.toml` | [Gateway guide](../guides/capture.md) and the local mock-request test in `mise run examples -- 04-gateway-llm-control` |
 | Prepare restoration from native Agent history | `pvisor replay`, dispatched to adjacent `pvisor-replay` | [Chapter 5](05-tools-and-restoration.md), [replay guide](../guides/replay.md) |
-| Select an OCI container or VM executor | `pvisor spawn --executor container` / `--executor vm` | [Containers](../guides/executors/container.md), [VMs](../guides/executors/vm.md); requires a runtime/rootfs |
+| Select an OCI container or VM executor | `pvisor run --config container.toml` / `pvisor run --config vm.toml` | [Containers](../guides/executors/container.md), [VMs](../guides/executors/vm.md); requires a runtime/rootfs |
 | Save CPU, RAM, devices, and the complete file tree | Native VM execution checkpoints / snapshot storage SDK | [Execution-checkpoint contract](../reference/cli.md#full-vm-execution-checkpoints); requires a compatible owned-rootfs, no-network task; not a daemon capability |
 | Manage OCI file caching or a shared cold-page pool | `pvisor daemon start --cache-server` / `pvisor daemon start --sandbox-server --memory-pool` | [Shared image cache](../reference/shared-image-cache.md), [daemon pool](../guides/daemon/index.md#memory-pool) |
 
-Gateway capture requires a build with the gateway feature; wheels and `mise run build -- release` include it. Core task commands work without companion binaries; `pvisor --help` lists installed optional commands in their object group. Full VM snapshots require KVM or Apple Silicon Hypervisor and a working FUSE backend. Ordinary VM tasks support execution checkpoints with a compatible owned-rootfs, no-network profile; `status --json` reports capability and blockers.
+Gateway routing requires a build with the gateway feature; wheels and `mise run build -- release` include it. Core task commands work without companion binaries; `pvisor --help` lists installed optional commands in their object group. Full VM snapshots require KVM or Apple Silicon Hypervisor and a working FUSE backend. Ordinary VM tasks support execution checkpoints with a compatible owned-rootfs, no-network profile; `status --json` reports capability and blockers.
 
 ## Execute the documentation
 

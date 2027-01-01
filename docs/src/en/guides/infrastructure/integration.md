@@ -7,12 +7,12 @@ Choose the CLI for containers and file review, the Runtime for direct lifecycle 
 | Entry point | Intended caller | Identity and lifecycle managed | Prerequisites |
 | --- | --- | --- | --- |
 | `pvisor run IMAGE`, `@host`, `@root` | Container users and multi-service tool workloads | Container names and IDs; experimental Compose manages project resources | [Image containers](../../reference/cli.md#container-commands) need VM support and a compatible image. Linux `@host` uses local tools without a VM. |
-| `pvisor run --session` / `pvisor spawn` | Developers, scripts, CI, and evaluators integrating through subprocesses | Task IDs and stage directories for execution, review and checkpoints | Prepare the selected host, OCI, or VM executor; associate tasks through machine-readable output |
+| `pvisor run --config FILE` | Developers, scripts, CI, and evaluators integrating through subprocesses | Task IDs and stage directories for execution, review and checkpoints | Prepare the selected host or VM executor; associate tasks through machine-readable output |
 | Rust `pvisor` Runtime | Rust applications requiring direct execution and cleanup control | `PVisor`, `ExecutionHandle`, and Session service; the application owns the runtime and completes waiting and cleanup | Pin crate versions, configure executors/drivers, and follow lifecycle and persistence contracts |
 | `pvisor daemon start --sandbox-server` | Platform services using an HTTP lifecycle API | Daemon sandbox ID; local admission, TTL, supervisors, and persistent state | Linux x86_64, KVM, delegated cgroup v2, trusted prepared images, and a supported guest execution engine |
 | `containerd-shim-pvisor-v2` | containerd / CRI call chains | containerd task / exec identity and the corresponding task lifecycle | Linux and containerd configuration; VM execution also needs the `vm` build feature and KVM |
 
-The CLI column below covers native tasks started with `pvisor run --session` or `pvisor spawn`. For container operations, see the [CLI reference](../../reference/cli.md). Daemon sandbox IDs and containerd task IDs cannot substitute for local container or task IDs.
+The CLI column below covers native tasks started with `pvisor run --config FILE` or `pvisor spawn`. For container operations, see the [CLI reference](../../reference/cli.md). Daemon sandbox IDs and containerd task IDs cannot substitute for local container or task IDs.
 
 ## Current capability matrix {#capabilities}
 
@@ -39,7 +39,7 @@ Rust applications directly manage executors, drivers, waiting, and cleanup. Canc
 
 ## containerd integration {#containerd}
 
-The shim connects containerd task/exec operations to host execution or an explicitly selected VM path. It is a separate entry point from the native CLI's OCI executor, which invokes `runc`/`crun` through `pvisor spawn --executor container` and retains the native task workflow.
+The shim connects containerd task/exec operations to host execution or an explicitly selected VM path. It is independent of the retired native OCI task executor.
 
 VM shim CPU/RAM annotations configure VM shape. Some host OCI constraints are accepted as no-ops, so their presence does not establish enforcement inside the guest. See the [shim README](https://github.com/DeepLinkNext/pVisor/blob/main/apps/shim/README.md) for registration, guest exec, mounts, and support scope. After registration, validate the controls and data paths required by the workload before deployment.
 

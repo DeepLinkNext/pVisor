@@ -50,11 +50,11 @@ Run Bundle 的 `executor_observations` 是当前执行的强制力证据，安�
 Requested permissions → admission plan → installed controls → execution and observations → terminal result and Run Bundle
 ```
 
-`status --review` 展示 Run Bundle 的控制、警告和暂存改动。文件观察只覆盖到达
+`review --details` 展示 Run Bundle 的控制、警告和暂存改动。文件观察只覆盖到达
 OverlayFS 的操作，网络观察只覆盖到达 OverlayNet 的流量。`null` 表示未观测，
 零表示已观测且没有命中；操作次数不能替代最终文件 diff。
 
-可选的 Gateway 捕获记录模型流量，不包含 Bundle 的文件改动、输出、产物或控制清单。
+Gateway 路由不生成对话记录。文件改动、输出、产物和控制清单见 Bundle。
 参见[操作与结果](../design/operations-events.md)。
 
 ## 保证范围

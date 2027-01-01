@@ -39,7 +39,7 @@ digest=$(sha256sum "$PVISOR_PACK_OCI/manifest.json" | cut -d' ' -f1)
 ref="docker.io/library/${image%:*}@sha256:$digest"
 export PVISOR_DOCKER_HOME="$PVISOR_PACK_LAB/publisher"
 "$PVISOR_BENCH_BINARY" image pull "$ref"
-"$PVISOR_BENCH_BINARY" image push "$ref" --to "file://$PVISOR_PACK_LAB/pub"
+"$PVISOR_BENCH_BINARY" image publish "$ref" --to "file://$PVISOR_PACK_LAB/pub"
 export PVISOR_PACK_SOURCE=$(realpath "$PVISOR_PACK_LAB"/pub/*)
 ```
 

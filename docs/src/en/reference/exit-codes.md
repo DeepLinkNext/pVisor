@@ -15,7 +15,7 @@ A workload can return `1`, `2`, or `125` itself, so a number alone is insufficie
 | Internal host sandbox setup fails | Launcher uses 125; outer errors may return 1, so inspect diagnostics |
 | Unknown CLI option | 125, including options on `daemon` and `replay` |
 | Other argument parsing errors | Usually 2. On Unix, `run` and `container run` return 125 |
-| Successful `status`/`apply`/`drop`/`kill --session` | 0 |
+| Successful `status`/`apply`/`drop`/`kill` | 0 |
 | Apply returns `blocked` during preflight or plan validation | 3; inspect blockers before retrying |
 | `apply --require-changes` matches no changes | 3, including with `--dry-run`; no writeback |
 | Quit the interactive apply picker | 130 |
@@ -41,10 +41,12 @@ Do not apply automatically just because the agent returned 0. Apply has independ
 
 ```bash
 set +e
-pvisor spawn --safe --overlaynet-deny-all --stdio capture \
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\nstdio = "capture"\n' > "$task"
+pvisor run --config "$task" --overlaynet-deny-all \
   --stage ../stage-exit-001 -- /bin/sh -c 'printf "candidate\n" > result.txt; exit 7'
 run_code=$?
-pvisor status --review --json ../stage-exit-001 > ../stage-exit-001.review.json
+pvisor review --json ../stage-exit-001 > ../stage-exit-001.review.json
 review_code=$?
 printf 'run=%s review=%s\n' "$run_code" "$review_code"
 ```

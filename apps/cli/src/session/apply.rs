@@ -1,5 +1,4 @@
 //! Apply presentation and terminal ownership. Runtime owns planning and mutation.
-use super::DEFAULT_STORAGE;
 use anyhow::Context;
 use clap::Args;
 use pvisor::session_service::{
@@ -76,25 +75,16 @@ pub(crate) struct ApplyArgs {
     #[arg(long, help_heading = "Preview")]
     #[serde(default)]
     pub dry_run: bool,
-    /// Show bounded text diffs for the preview; binary content is skipped.
-    #[arg(
-        long,
-        requires = "dry_run",
-        conflicts_with = "json",
-        help_heading = "Preview"
-    )]
+    /// Include bounded selected-file diffs in the same locked preview (text or --json).
+    #[arg(long, requires = "dry_run", help_heading = "Preview")]
     #[serde(default)]
     pub diff: bool,
-    /// Include bounded selected-file diff text in the same locked JSON preview.
-    #[arg(long, requires_all = ["dry_run", "json"], help_heading = "Preview")]
-    #[serde(default)]
-    pub json_diff: bool,
     /// Emit one JSON object; requires --all, --path or --include.
     #[arg(long, conflicts_with = "interactive", help_heading = "Output")]
     #[serde(default)]
     pub json: bool,
     /// Task lookup storage.
-    #[arg(long, value_name = "DIR", default_value = DEFAULT_STORAGE, help_heading = "Storage")]
+    #[arg(long, value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true, help_heading = "Storage")]
     pub store: PathBuf,
 }
 
@@ -160,7 +150,7 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
             args.interactive = true;
             interactive(&mut args)
         } else {
-            let response = if args.diff || args.json_diff {
+            let response = if args.diff {
                 preview_diff(&args, None)?
             } else {
                 let response = check_selection(&args, request(&args, args.dry_run, None)?);
@@ -273,7 +263,7 @@ fn preview_diff(
         |record, preview| collect_diff(record, preview, &mut text, &mut summary),
     )?;
     let response = check_selection(args, response);
-    if args.json_diff && matches!(response.status.as_str(), "ready" | "no_changes") {
+    if args.json && matches!(response.status.as_str(), "ready" | "no_changes") {
         #[derive(serde::Serialize)]
         struct Preview<'a> {
             #[serde(flatten)]
@@ -299,7 +289,7 @@ fn preview_diff(
         if !summary.truncated && summary.skipped_files == 0 {
             print_approved_command(&response, args);
         }
-        if !args.json_diff && exit_code(&response) == 0 {
+        if !args.json && exit_code(&response) == 0 {
             print!("{text}");
         }
     }
@@ -445,7 +435,7 @@ fn render(response: &ApplyCommandResponse, args: &ApplyArgs) -> anyhow::Result<(
         }
     }
     println!("{}", outcome(response));
-    if !args.diff && !args.json_diff {
+    if !args.diff {
         print_approved_command(response, args);
     }
     Ok(())

@@ -31,7 +31,7 @@ This comparison uses a source review on 2026-10-25: SRT [`c66fb77`](https://gith
 | --- | --- | --- |
 | Selective Linux host egress | A network namespace isolates direct networking; Unix sockets bridge to host proxies. Clients ignoring proxies usually fail to connect | Selective proxying remains cooperative; enforced paths require a VM or host deny-all mode |
 | File changes | Direct writes to allowed paths | With staging enabled: review, selective apply, conflict checks and drop |
-| HTTPS and credentials | Configurable TLS termination, request filtering, credential sentinels and egress injection | Gateway focuses on LLM protocols, provider credential routing and trajectory capture |
+| HTTPS and credentials | Configurable TLS termination, request filtering, credential sentinels and egress injection | Gateway focuses on LLM protocol conversion, provider credential routing and delivery coordination |
 | State and recovery | In-process proxy/configuration management and violation records; the embedder supplies persistence | Durable tasks, Run Bundles and conditional checkpoint/restore support |
 | Integration | npm CLI and TypeScript library, plus a standalone proxy interface | Native CLI, Rust runtime and single-node daemon; running an Agent CLI needs no language SDK |
 

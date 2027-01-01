@@ -32,24 +32,16 @@ fn execution_with(state: ExecutionState, kind: ExecutorKind) -> Execution {
     Execution::new(
         status,
         crate::executor::vm::control::VmControl::new(cancellation.clone()),
-        crate::PVisor::new()
-            .resolve_operation(pvisor_core::SessionSpec::process(
-                "execution-test",
-                "test",
-                "/bin/true",
-            ))
-            .unwrap(),
         None,
         cancellation,
     )
-    .unwrap()
 }
 
 fn native_controls() -> [OperationKind; 5] {
     use pvisor_core::operation::SnapshotRamStorage;
     [
-        OperationKind::Pause,
-        OperationKind::Resume,
+        OperationKind::Pause {},
+        OperationKind::Resume {},
         OperationKind::Offload { file: None },
         OperationKind::Checkpoint {
             request_id: "checkpoint".into(),
@@ -131,7 +123,7 @@ async fn requested_event_failure_or_cancellation_never_dispatches_an_admitted_co
             if reject {
                 // Failure before native dispatch does not poison later admission.
                 let id = execution
-                    .enqueue(OperationKind::Pause, ControlOrigin::Manual)
+                    .enqueue(OperationKind::Pause {}, ControlOrigin::Manual)
                     .await
                     .unwrap();
                 execution
@@ -150,7 +142,7 @@ async fn execution_dispatch_status_and_terminate_work_without_vm_authority() {
     let controls = execution_with(ExecutionState::Created, ExecutorKind::Process);
     controls.ready().await;
     let reply = controls
-        .dispatch(HostExecutionCommand::Status)
+        .dispatch(HostExecutionCommand::Status {})
         .await
         .unwrap();
     assert_eq!(reply.status.session_id, controls.status().session_id);
@@ -175,7 +167,7 @@ async fn execution_dispatch_status_and_terminate_work_without_vm_authority() {
     }
     assert!(!controls.cancellation.is_cancelled());
     let reply = controls
-        .dispatch(HostExecutionCommand::Terminate)
+        .dispatch(HostExecutionCommand::Terminate {})
         .await
         .unwrap();
     assert!(controls.cancellation.is_cancelled());
@@ -185,7 +177,7 @@ async fn execution_dispatch_status_and_terminate_work_without_vm_authority() {
     controls.finish(ExecutionState::Completed, None, 10).await;
     assert_eq!(
         controls
-            .dispatch(HostExecutionCommand::Status)
+            .dispatch(HostExecutionCommand::Status {})
             .await
             .unwrap()
             .status
@@ -235,7 +227,7 @@ async fn execution_dispatch_routes_all_native_primitives_through_control_checks(
     controls.cancel();
     let error = controls
         .dispatch(HostExecutionCommand::Operation {
-            kind: OperationKind::Pause,
+            kind: OperationKind::Pause {},
         })
         .await
         .unwrap_err();
@@ -255,7 +247,7 @@ async fn execution_readiness_waits_for_start_and_is_fenced_by_cancellation() {
     controls.ready().await;
     pending.wait_ready().await.unwrap();
     let id = controls
-        .enqueue(OperationKind::Pause, ControlOrigin::Manual)
+        .enqueue(OperationKind::Pause {}, ControlOrigin::Manual)
         .await
         .unwrap();
     controls.mark_dispatched(&id).await.unwrap();
@@ -318,8 +310,8 @@ async fn execution_history_replays_the_same_pause_resume_state() {
     let execution = execution();
     execution.transition(ExecutionState::Running, None).await;
     for (kind, state) in [
-        (OperationKind::Pause, VmState::Paused),
-        (OperationKind::Resume, VmState::Running),
+        (OperationKind::Pause {}, VmState::Paused),
+        (OperationKind::Resume {}, VmState::Running),
     ] {
         let id = execution
             .enqueue(kind, ControlOrigin::Manual)
@@ -349,13 +341,55 @@ async fn execution_history_replays_the_same_pause_resume_state() {
     assert_eq!(execution.snapshot().progress.in_flight, 0);
 }
 
+#[rstest::rstest]
+#[case::same_owner("execution-test", "execution-test", true)]
+#[case::wrong_session("another", "execution-test", false)]
+#[case::wrong_execution("execution-test", "another", false)]
+#[tokio::test]
+async fn checkpoint_commit_requires_both_owner_identities(
+    #[case] session: &str,
+    #[case] execution_id: &str,
+    #[case] accepted: bool,
+) {
+    use pvisor_core::operation::{ExecutionCheckpoint, SnapshotRamStorage};
+    let execution = execution();
+    execution.ready().await;
+    let id = execution
+        .enqueue(
+            OperationKind::Checkpoint {
+                request_id: "capture".into(),
+                ram_storage: SnapshotRamStorage::Raw,
+            },
+            ControlOrigin::Manual,
+        )
+        .await
+        .unwrap();
+    execution.mark_dispatched(&id).await.unwrap();
+    let checkpoint = ExecutionCheckpoint {
+        snapshot_id: "a".repeat(64),
+        store: "/snapshots".into(),
+        source_session_id: session.into(),
+        source_execution_id: execution_id.into(),
+        created_at_unix_ms: 1,
+        ram_storage: SnapshotRamStorage::Raw,
+    };
+    let result = execution
+        .succeeded(&id, Value::ExecutionCheckpoint { checkpoint })
+        .await;
+    assert_eq!(result.is_ok(), accepted);
+    assert_eq!(execution.snapshot().progress.outcome_unknown, !accepted);
+    if let Err(error) = result {
+        assert!(format!("{error:#}").contains("checkpoint belongs to another execution"));
+    }
+}
+
 #[tokio::test]
 async fn execution_rejection_does_not_change_progress_or_launch_work() {
     let execution = execution();
     let before = records(&execution).await.len();
     assert!(
         execution
-            .enqueue(OperationKind::Pause, ControlOrigin::Manual)
+            .enqueue(OperationKind::Pause {}, ControlOrigin::Manual)
             .await
             .is_err()
     );
@@ -406,7 +440,7 @@ async fn oversized_status_keeps_observations_and_allows_completion() {
     assert!(execution.status().message.is_none());
     assert!(
         execution
-            .enqueue(OperationKind::Pause, ControlOrigin::Manual)
+            .enqueue(OperationKind::Pause {}, ControlOrigin::Manual)
             .await
             .is_err()
     );
@@ -424,7 +458,7 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
     for _ in 0..MAX_PENDING {
         ids.push(
             execution
-                .enqueue(OperationKind::Pause, ControlOrigin::Manual)
+                .enqueue(OperationKind::Pause {}, ControlOrigin::Manual)
                 .await
                 .unwrap(),
         );
@@ -432,7 +466,7 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
     let before = records(&execution).await.len();
     assert!(
         execution
-            .enqueue(OperationKind::Pause, ControlOrigin::Manual)
+            .enqueue(OperationKind::Pause {}, ControlOrigin::Manual)
             .await
             .is_err()
     );
@@ -442,7 +476,7 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
         .await;
     assert!(!execution.snapshot().progress.outcome_unknown);
     execution
-        .enqueue(OperationKind::Resume, ControlOrigin::Manual)
+        .enqueue(OperationKind::Resume {}, ControlOrigin::Manual)
         .await
         .unwrap();
     execution.mark_dispatched(&ids[1]).await.unwrap();
@@ -488,7 +522,7 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
         ExecutionState::Suspended
     );
     execution
-        .enqueue(OperationKind::Resume, ControlOrigin::Manual)
+        .enqueue(OperationKind::Resume {}, ControlOrigin::Manual)
         .await
         .unwrap();
     execution.mark_dispatched(&ids[2]).await.unwrap();
@@ -498,7 +532,7 @@ async fn execution_pending_is_bounded_and_cancelled_admission_does_not_poison_co
     assert!(execution.snapshot().progress.outcome_unknown);
     assert!(
         execution
-            .enqueue(OperationKind::Resume, ControlOrigin::Manual)
+            .enqueue(OperationKind::Resume {}, ControlOrigin::Manual)
             .await
             .is_err()
     );
@@ -510,7 +544,7 @@ async fn execution_termination_remains_available_during_a_native_wait() {
     let execution = execution();
     execution.transition(ExecutionState::Running, None).await;
     let id = execution
-        .enqueue(OperationKind::Pause, ControlOrigin::Manual)
+        .enqueue(OperationKind::Pause {}, ControlOrigin::Manual)
         .await
         .unwrap();
     execution.mark_dispatched(&id).await.unwrap();
@@ -543,7 +577,7 @@ async fn confirmed_control_result_is_not_replaced_by_late_failure() {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let execution = execution_with(ExecutionState::Running, ExecutorKind::VirtualMachine);
         let id = execution
-            .enqueue(OperationKind::Pause, ControlOrigin::Manual)
+            .enqueue(OperationKind::Pause {}, ControlOrigin::Manual)
             .await
             .unwrap();
         execution.mark_dispatched(&id).await.unwrap();
@@ -583,7 +617,7 @@ async fn confirmed_control_result_is_not_replaced_by_late_failure() {
         assert_eq!(replayed.status.state, ExecutionState::Suspended);
         assert_eq!(replayed.snapshot().progress.in_flight, 0);
         let next = execution
-            .enqueue(OperationKind::Resume, ControlOrigin::Manual)
+            .enqueue(OperationKind::Resume {}, ControlOrigin::Manual)
             .await;
         execution
             .failed(&next.unwrap(), &anyhow::anyhow!("not dispatched"))
@@ -666,7 +700,7 @@ async fn new_owner_never_reuses_pending_work() {
     let execution = execution();
     execution.transition(ExecutionState::Running, None).await;
     let id = execution
-        .enqueue(OperationKind::Pause, ControlOrigin::Manual)
+        .enqueue(OperationKind::Pause {}, ControlOrigin::Manual)
         .await
         .unwrap();
     execution.mark_dispatched(&id).await.unwrap();
@@ -687,8 +721,8 @@ async fn snapshots_match_a_single_history_prefix_during_native_results() {
     let writes = tokio::spawn(async move {
         for _ in 0..24 {
             for (kind, state) in [
-                (OperationKind::Pause, VmState::Paused),
-                (OperationKind::Resume, VmState::Running),
+                (OperationKind::Pause {}, VmState::Paused),
+                (OperationKind::Resume {}, VmState::Running),
             ] {
                 let id = writer.enqueue(kind, ControlOrigin::Manual).await.unwrap();
                 writer.mark_dispatched(&id).await.unwrap();
@@ -772,7 +806,7 @@ async fn only_unknown_controls_or_unreleased_automatic_pauses_cancel_execution()
             let execution = execution();
             execution.ready().await;
             let id = execution
-                .enqueue(OperationKind::Pause, origin)
+                .enqueue(OperationKind::Pause {}, origin)
                 .await
                 .unwrap();
             execution.mark_dispatched(&id).await.unwrap();

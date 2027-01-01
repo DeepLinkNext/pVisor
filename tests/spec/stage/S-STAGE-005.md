@@ -10,7 +10,12 @@ $ python3 "$TESTDIR/../fixture.py" stage S-STAGE-005 --timeout 180 <<'CASE'
 > printf original > edit
 > snapshot before "$WS"
 > stage "$CASE_ROOT/stage" 'printf changed > edit; printf new > added'
-> pvisor drop "$CASE_ROOT/stage"
+> assert_changes "$CASE_ROOT/stage" <<'CHANGES'
+> added added
+> modified edit
+> CHANGES
+> id=$(journey_json "$CASE_ROOT/review.json" /review_context/review_id)
+> pvisor drop "$CASE_ROOT/stage" --reviewed "${id:?}"
 > assert_unchanged before "$WS"
 > expect_refused pvisor apply --all "$CASE_ROOT/stage"
 > assert_unchanged before "$WS"

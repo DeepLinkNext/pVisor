@@ -311,16 +311,6 @@ impl ExecutionBundle {
                 path: record_path,
             });
         }
-        for (kind, relative) in [("capture", ".capture"), ("live-markdown", "live.md")] {
-            let path = record.storage.join(relative);
-            if path.exists() {
-                artifacts.push(BundleArtifact {
-                    kind: kind.into(),
-                    path,
-                });
-            }
-        }
-
         Ok(Self {
             schema_version: EXECUTION_BUNDLE_SCHEMA_VERSION,
             generated_at_unix_ms: unix_now_ms(),
@@ -674,6 +664,39 @@ mod tests {
         )
         .unwrap();
         assert!(ExecutionBundle::read(temp.path()).is_err());
+    }
+
+    #[test]
+    fn unrelated_markdown_is_never_an_execution_artifact() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut record = crate::execution_fixture::record(temp.path(), "run", "execution", None);
+        let result = crate::execution_fixture::result(&record);
+        let path = temp.path().join("live.md");
+        fs::write(&path, b"not produced by this execution").unwrap();
+        let bundle = ExecutionBundle::capture(&record, &result, false).unwrap();
+        assert_eq!(bundle.artifacts.len(), 1);
+        assert_eq!(bundle.artifacts[0].kind, "run-record");
+        assert_eq!(fs::read(&path).unwrap(), b"not produced by this execution");
+
+        fs::rename(&path, temp.path().join("saved.md")).unwrap();
+        fs::create_dir(&path).unwrap();
+        record.network_interception_metrics = Some(Default::default());
+        let bundle = ExecutionBundle::capture(&record, &result, false).unwrap();
+        assert_eq!(
+            bundle
+                .artifacts
+                .iter()
+                .map(|a| a.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["run-record", "network-capture"]
+        );
+        assert!(
+            bundle
+                .artifacts
+                .iter()
+                .all(|a| a.path == temp.path().join("run.json"))
+        );
+        assert!(path.is_dir());
     }
 
     #[test]

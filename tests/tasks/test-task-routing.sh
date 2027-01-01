@@ -43,6 +43,7 @@ cp "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt" "$work/scripts/pa
 cp "$MISE_PROJECT_ROOT"/scripts/tasks/*.sh "$work/scripts/tasks/"
 cp "$MISE_PROJECT_ROOT"/tests/tasks/*.sh "$work/tests/tasks/"
 cp -R "$MISE_PROJECT_ROOT/tests/spec" "$work/tests/spec"
+ln -s "$MISE_PROJECT_ROOT/tests/podman" "$work/tests/podman"
 # Put the fixture tools first even when mise resolves an inherited Python.
 sed '/^\[tools\]/,/^\[task_config\]/{ /^\[task_config\]/!d; }; /^UV_PYTHON =/d; /^\[env\]/a\
 _.path = ["./bin"]
@@ -69,6 +70,20 @@ if [[ "$name" == go && "${2:-}" == -list ]]; then
   printf '%s\n' TestAlpha TestBeta TestNewCase Test4
 fi
 if [[ ( "$name" == go || "$name" == bats ) && "${PVISOR_TASK_TEST_BAD_RUN:-0}" == 1 ]]; then exit 1; fi
+if [[ "$name" == bats && "${3:-}" == --filter ]]; then
+  test "$PODMAN" -ef "$PVISOR_BINARY"
+  test ! -e "$5/setup_suite.bash"
+  cmp tests/podman/helpers.bash "$5/helpers.bash"
+  i=0
+  while read -r file title; do
+    cmp "$PODMAN_SYSTEM/$file" "$5/$file"
+    title=${title:1:${#title}-2}
+    [[ "$title" =~ $4 ]]
+    i=$((i + 1))
+    if [[ "$i" == 1 && "${PVISOR_TASK_TEST_SKIP:-0}" == 1 ]]; then title+=" # skip"; fi
+    printf 'ok %s %s %s\n' "$i" "$file" "$title"
+  done < tests/podman/system.list
+fi
 if [[ "$name" == cargo && "$1" == install && "$2" == scrut ]]; then
   mkdir -p "$CARGO_TARGET_DIR/scrut/bin"
   cp "${PVISOR_TASK_TEST_LOG%/*}/bin/tool" "$CARGO_TARGET_DIR/scrut/bin/scrut"
@@ -417,6 +432,11 @@ PVISOR_TASK_TEST_BAD_NATIVE=1 expect_failure test-feature-native docker-cli
 PVISOR_TASK_TEST_BAD_NATIVE=1 expect_failure test-feature-native docker-compose
 
 export PVISOR_BINARY="$CARGO_TARGET_DIR/release/pvisor"
+export CONTRACT_LOGS="$work/podman logs"
+run test-feature-contracts docker-cli podman
+cmp "$work/tests/podman/system.list" "$CONTRACT_LOGS/passed.txt"
+PVISOR_TASK_TEST_SKIP=1 expect_failure test-feature-contracts docker-cli podman
+PVISOR_TASK_TEST_BAD_RUN=1 expect_failure test-feature-contracts docker-cli podman
 export CONTRACT_LOGS="$work/bats logs"
 run test-feature-contracts docker-cli bats
 check_line bats --tap --print-output-on-failure tests/spec/docker-cli/regression/system

@@ -12,13 +12,14 @@ printf 'original\n' >"$work_dir/base/existing.txt"
 base="$work_dir/base"
 apply_stage="$PVISOR_RUN_HOME/run-apply"
 drop_stage="$PVISOR_RUN_HOME/run-drop"
+printf '[run]\nexecutor = "host"\nstdio = "capture"\n' >"$work_dir/run.toml"
 
 (
   cd "$base"
-  "$pvisor_bin" spawn --stage "$apply_stage" --stdio capture -- \
+  "$pvisor_bin" run --config "$work_dir/run.toml" --stage "$apply_stage" -- \
     /bin/sh -c 'printf "accepted\n" > existing.txt; printf "accepted\n" > accepted.txt'
 )
-"$pvisor_bin" status --review --json "$apply_stage" >"$work_dir/apply-review.json"
+"$pvisor_bin" review --json "$apply_stage" >"$work_dir/apply-review.json"
 jq '{run, filesystem}' "$work_dir/apply-review.json"
 "$pvisor_bin" apply "$apply_stage" --all >/dev/null
 
@@ -28,12 +29,13 @@ cat "$base/accepted.txt"
 
 (
   cd "$base"
-  "$pvisor_bin" spawn --stage "$drop_stage" --stdio capture -- \
+  "$pvisor_bin" run --config "$work_dir/run.toml" --stage "$drop_stage" -- \
     /bin/sh -c 'printf "rejected\n" > rejected.txt'
 )
-"$pvisor_bin" status --review --json "$drop_stage" >"$work_dir/drop-review.json"
+"$pvisor_bin" review --json "$drop_stage" >"$work_dir/drop-review.json"
 jq '{run, filesystem}' "$work_dir/drop-review.json"
-"$pvisor_bin" drop "$drop_stage" >/dev/null
+review_id=$(jq -er '.review_context.review_id' "$work_dir/drop-review.json")
+"$pvisor_bin" drop "$drop_stage" --reviewed "${review_id:?}" >/dev/null
 
 echo 'Base directory after drop:'
 cat "$base/existing.txt"

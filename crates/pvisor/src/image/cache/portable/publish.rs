@@ -164,8 +164,7 @@ impl PortableCache {
         observed: Option<ObservedHead>,
     ) -> anyhow::Result<(Response, Vec<u8>)> {
         ensure!(!self.read_only, "cannot publish to a read-only cache");
-        let packing = Format::for_write(&self.storage)?;
-        let version = Version::ImagePackV1;
+        let packing = Packing::for_write(&self.storage)?;
         let worker_limit =
             publication_workers(std::env::var_os("PVISOR_IMAGE_PUBLISH_WORKERS").as_deref())?;
         let platform = platform(architecture)?;
@@ -173,7 +172,7 @@ impl PortableCache {
         let key = image_key(canonical);
         let generation = observed.as_ref().map(|o| &o.head).map_or(Ok(1), |h| {
             ensure!(
-                h.format_version == version.record(),
+                h.format_version == VERSION,
                 "cannot write a prerelease HEAD"
             );
             h.generation
@@ -349,7 +348,7 @@ impl PortableCache {
         metadata.insert(
             "manifest.json".into(),
             serde_json::to_vec(&Manifest {
-                format_version: version.record(),
+                format_version: VERSION,
                 reference: canonical.into(),
                 platform: platform.into(),
                 manifest_digest: image.digest.clone(),
@@ -358,7 +357,7 @@ impl PortableCache {
             })?,
         );
         let configuration = Configuration {
-            format_version: version.record(),
+            format_version: VERSION,
             architecture: architecture.into(),
             env: image.env.clone(),
             entrypoint: image.entrypoint.clone(),
@@ -385,12 +384,12 @@ impl PortableCache {
             })
             .collect();
         let commit = Commit {
-            format: Some(format::family()),
-            format_version: version.record(),
+            format: format::family(),
+            format_version: VERSION,
             image_key: key.clone(),
             platform: platform.into(),
             manifest_digest: image.digest.clone(),
-            packing: Some(packing),
+            packing,
             metadata: descriptors,
         };
         let commit_bytes = serde_json::to_vec(&commit)?;
@@ -400,24 +399,23 @@ impl PortableCache {
         );
         let revision = hash(&commit_bytes);
         let handle = Handle {
-            version,
             image_key: key.clone(),
             platform: platform.into(),
             revision: revision[7..].into(),
         };
         let upload = uuid::Uuid::new_v4().to_string();
         let upload_prefix = format!("meta/{key}/platforms/{platform}/uploads/{upload}");
-        self.put_verified("format.json", Format::V1(packing).encode()?)?;
+        self.put_verified("format.json", packing.encode()?)?;
         self.put_verified(
             &format!("meta/{key}/identity.json"),
             serde_json::to_vec(&Identity {
-                format_version: version.record(),
+                format_version: VERSION,
                 image_key: key,
                 reference: canonical.into(),
             })?,
         )?;
         self.put_verified(&format!("{upload_prefix}/plan.json"),serde_json::to_vec(&serde_json::json!({
-            "format_version":version.record(),"platform":platform,"revision":revision,"manifest_digest":image.digest,
+            "format_version":VERSION,"platform":platform,"revision":revision,"manifest_digest":image.digest,
             "expected_head":observed.as_ref().map(|o|&o.version.e_tag)
         }))?)?;
         // Bound concurrent uploads of verified immutable objects.
@@ -482,7 +480,7 @@ impl PortableCache {
         self.put_verified(&format!("{}/COMMIT.json", handle.prefix()), commit_bytes)?;
         let loaded = self.load(&handle)?;
         let head = Head {
-            format_version: version.record(),
+            format_version: VERSION,
             oci_identity: cfg!(target_os = "linux") && matches!(self.storage, Storage::Pool(_)),
             image_key: handle.image_key.clone(),
             platform: platform.into(),

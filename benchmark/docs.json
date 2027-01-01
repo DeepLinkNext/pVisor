@@ -559,27 +559,11 @@
     },
     {
       "locale": "zh",
-      "page": "lab-notes/lazy-image-v2-results.md",
-      "benchmark_ids": ["B-LAZY-STARTUP"],
-      "role": "engineering evidence",
-      "tables": [],
-      "source_csv": []
-    },
-    {
-      "locale": "zh",
       "page": "lab-notes/image-format-performance-analysis.md",
       "benchmark_ids": [
         "B-IMAGE-STORAGE-ENG",
         "B-NATIVE-DOCKER-ENG"
       ],
-      "role": "engineering evidence",
-      "tables": [],
-      "source_csv": []
-    },
-    {
-      "locale": "en",
-      "page": "lab-notes/lazy-image-v2-results.md",
-      "benchmark_ids": ["B-LAZY-STARTUP"],
       "role": "engineering evidence",
       "tables": [],
       "source_csv": []

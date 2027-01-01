@@ -34,7 +34,7 @@ class FeatureMatrixTests(unittest.TestCase):
         )
 
     def test_cli_features_have_no_hardware_prerequisites(self):
-        for feature in ("config", "docker-cli", "docker-compose", "replay", "session"):
+        for feature in ("config", "container", "docker-cli", "docker-compose", "replay", "session"):
             self.add(feature)
         for row in DISCOVER(self.root):
             self.assertFalse(any(value for key, value in row.items() if key != "feature"))
@@ -50,7 +50,6 @@ class FeatureMatrixTests(unittest.TestCase):
     def test_hardware_features_keep_their_required_capabilities(self):
         expected = {
             "checkpoint": {"userns", "fuse"},
-            "container": {"userns", "oci"},
             "gateway": {"userns", "fuse"},
             "isolation": {"userns", "fuse"},
             "network": {"userns", "kvm"},

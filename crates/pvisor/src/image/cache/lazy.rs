@@ -44,7 +44,7 @@ impl Drop for FuseMount {
 
 /// Resolve an image and retain its lazy lower for the caller's VM lifetime.
 /// Explicit storage overrides shared environment/default paths. Without a selected
-/// remote backend or available implicit server, preparation uses the local V2 pool.
+/// remote backend or available implicit server, preparation uses the local Image Pack pool.
 /// The returned owner must outlive every filesystem/VM consumer. Failed imports
 /// remove temporary OCI trees, retain previously committed revisions and return errors.
 pub fn prepare_vm_image(
@@ -115,6 +115,7 @@ pub fn open_image_handle_for_host(
     config: super::CacheConfig,
     handle: &str,
 ) -> anyhow::Result<LazyImage> {
+    super::portable::validate_handle(handle)?;
     let store = crate::image::store::LocalStore::discover(config.image_store.clone())?;
     let client = CacheClient::from_config(config)?;
     let (response, _) = client.request(CacheRequest::Open {
@@ -165,6 +166,7 @@ pub fn open_image_handle_for_vm(
     config: super::CacheConfig,
     handle: &str,
 ) -> anyhow::Result<LazyImage> {
+    super::portable::validate_handle(handle)?;
     let store = crate::image::store::LocalStore::discover(config.image_store.clone())?;
     let client = CacheClient::from_config(config)?;
     let (response, _) = client.request(CacheRequest::Open {
@@ -215,6 +217,7 @@ fn prepare_remote(
             "cache changed the requested immutable revision"
         );
     }
+    super::portable::validate_handle(&image_handle)?;
     let read_handle = image_handle;
     let pooled = client.is_local_pool();
     let cache = dirs::cache_dir()

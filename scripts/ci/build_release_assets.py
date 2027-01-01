@@ -190,8 +190,11 @@ def smoke_archive(wheel: Path, version: str) -> None:
                 or canonical_version(printed[1]) != canonical_version(version)
             ):
                 raise RuntimeError(f"{name}: archive version does not match {version}")
+        (root / "hello.toml").write_text(
+            '[run]\nexecutor = "host"\ncommand = ["/bin/echo", "hello"]\n'
+        )
         subprocess.run(
-            [str(links / "pvisor"), "spawn", "--executor", "host", "--", "/bin/echo", "hello"],
+            [str(links / "pvisor"), "run", "--config", "hello.toml", "--no-agent-defaults"],
             cwd=root,
             env=env,
             check=True,

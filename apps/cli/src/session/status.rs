@@ -4,7 +4,7 @@ use std::process::Command;
 use anyhow::Context;
 use clap::Args;
 
-use super::{DEFAULT_STORAGE, selected};
+use super::selected;
 use pvisor::session_service::{ServiceContext, lock_selected_session};
 use pvisor::{ReadOnlyOverlayMount, mount_overlay_record_read_only};
 
@@ -21,23 +21,23 @@ pub(crate) struct StatusCommandArgs {
 pub(crate) struct StatusArgs {
     /// Container name/ID, task ID, stage directory, upper directory or workspace path.
     pub selector: Option<PathBuf>,
-    #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
+    #[arg(long = "store", short = 'o', value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true)]
     pub output_dir: PathBuf,
     #[arg(long)]
     pub json: bool,
     /// Execution only. Completed does not confirm writeback; use full status or review --history.
-    #[arg(long, requires = "json", conflicts_with_all = ["review", "diff"])]
+    #[arg(long, requires = "json", conflicts_with_all = ["review", "diff", "vm_socket"])]
     #[serde(default)]
     pub lifecycle: bool,
     /// Show the Run Bundle, safety evidence and staged changes.
-    #[arg(long)]
+    #[arg(long, hide = true, conflicts_with = "vm_socket")]
     pub review: bool,
     /// Include bounded unified diffs in the review view.
-    #[arg(long, conflicts_with = "json")]
+    #[arg(long, hide = true, conflicts_with_all = ["json", "vm_socket"])]
     pub diff: bool,
-    #[arg(long, default_value_t = 256 * 1024, requires = "diff")]
+    #[arg(long, hide = true, default_value_t = 256 * 1024, requires = "diff")]
     pub max_diff_bytes: usize,
-    #[arg(long, default_value_t = 1024 * 1024, requires = "diff")]
+    #[arg(long, hide = true, default_value_t = 1024 * 1024, requires = "diff")]
     pub max_diff_file_bytes: u64,
 }
 
@@ -46,7 +46,7 @@ pub(crate) struct StatusArgs {
 pub(crate) struct KillArgs {
     /// Live task ID, stage directory or workspace path.
     pub selector: PathBuf,
-    #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
+    #[arg(long = "store", short = 'o', value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true)]
     pub output_dir: PathBuf,
     #[arg(long)]
     pub json: bool,
@@ -57,7 +57,7 @@ pub(crate) struct KillArgs {
 pub(crate) struct InspectArgs {
     /// Task ID, stage directory, upper directory or workspace path.
     pub selector: Option<PathBuf>,
-    #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
+    #[arg(long = "store", short = 'o', value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true)]
     pub output_dir: PathBuf,
     /// Inspect the saved workspace of an immutable checkpoint.
     #[arg(long)]
@@ -94,10 +94,10 @@ pub(crate) struct SelectArgs {
     #[serde(default)]
     pub interactive: bool,
     /// Print a JSON receipt after a successful discard.
-    #[arg(long)]
+    #[arg(long, requires = "reviewed")]
     #[serde(default)]
     pub json: bool,
-    #[arg(long, short = 'o', default_value = DEFAULT_STORAGE)]
+    #[arg(long = "store", short = 'o', value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true)]
     pub output_dir: PathBuf,
 }
 pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::Result<()> {
@@ -121,28 +121,18 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
             },
         );
     }
+    let request = pvisor::session_service::StatusRequest {
+        session: pvisor::session_service::SessionSelection {
+            selector: args.selector,
+            storage: args.output_dir,
+        },
+    };
     if args.lifecycle {
-        let response = pvisor::session_service::SessionService::lifecycle_status(
-            context,
-            pvisor::session_service::StatusRequest {
-                session: pvisor::session_service::SessionSelection {
-                    selector: args.selector,
-                    storage: args.output_dir,
-                },
-            },
-        )?;
+        let response = pvisor::session_service::SessionService::lifecycle_status(context, request)?;
         println!("{}", serde_json::to_string_pretty(&response)?);
         return Ok(());
     }
-    let response = pvisor::session_service::SessionService::status(
-        context,
-        pvisor::session_service::StatusRequest {
-            session: pvisor::session_service::SessionSelection {
-                selector: args.selector,
-                storage: args.output_dir,
-            },
-        },
-    )?;
+    let response = pvisor::session_service::SessionService::status(context, request)?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&status_json(&response))?);
         return Ok(());
@@ -582,11 +572,10 @@ pub(crate) fn drop_overlay(context: &ServiceContext<'_>, args: SelectArgs) -> an
             storage: args.output_dir,
         },
     };
-    let response = match args.reviewed {
-        Some(id) => SessionService::drop_reviewed(context, request, &id)?,
-        None if args.interactive => anyhow::bail!("interactive discard requires confirmation"),
-        None => SessionService::drop(context, request)?,
-    };
+    let id = args
+        .reviewed
+        .context("discard requires confirmation or --reviewed ID")?;
+    let response = SessionService::drop_reviewed(context, request, &id)?;
     if args.json {
         use pvisor::session_service::MutationOutcome;
         println!(

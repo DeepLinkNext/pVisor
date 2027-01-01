@@ -7,8 +7,6 @@ case_setup() {
   export XDG_CONFIG_HOME="$CASE_ROOT/config" XDG_DATA_HOME="$CASE_ROOT/data"
   export CASE_TRUE="$(type -P true)"
   export CASE_ROOTFS="${PVISOR_CASE_ROOTFS:-/}" CASE_IMAGE="${PVISOR_CASE_IMAGE:-ubuntu:latest}"
-  export CASE_CONTAINER_IMAGE="${PVISOR_CASE_CONTAINER_IMAGE:-ubuntu:latest}"
-  export CASE_CONTAINER_RUNTIME="${PVISOR_CASE_CONTAINER_RUNTIME:-$(command -v crun || command -v runc || :)}"
   export CASE_AGENT="${PVISOR_CASE_AGENT:-$CASE_TRUE}" CASE_TMP_PATH="/tmp/pvisor-root-change-${CASE_ROOT##*/}"
   mkdir -p "$CASE_ROOT/bin" "$PVISOR_CASE_RECORDS" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
   # Python/PTY examples must resolve the same subject as direct Bash invocations.
@@ -34,6 +32,26 @@ PYTHON
   read -r CASE_PROXY_LISTEN CASE_GATEWAY_LISTEN < "$CASE_ROOT/ports"
   export CASE_PROXY_LISTEN CASE_GATEWAY_LISTEN
 }
+
+# Check the diagnostic as well as the exit: unrelated launch failures are not refusals.
+assert_task_refused() {
+  local code=$1 diagnostic=$2
+  shift 2
+  snapshot before-refusal "$WS"
+  expect_exit "$code" pvisor run "$@" --stage "$CASE_ROOT/refused-stage" \
+    --result-file "$CASE_ROOT/refused-result" -- /bin/sh -c 'touch launched' \
+    >"$CASE_ROOT/refused.stdout" 2>"$CASE_ROOT/refused.stderr"
+  cat "$CASE_ROOT/refused.stderr"
+  grep -Fq -- "$diagnostic" "$CASE_ROOT/refused.stderr"
+  test ! -s "$CASE_ROOT/refused.stdout"
+  assert_unchanged before-refusal "$WS"
+  assert_absent "$CASE_ROOT/refused-stage"
+  assert_absent "$CASE_ROOT/refused-result"
+  assert_absent "$PVISOR_IMAGE_STORE"
+  assert_absent "$PVISOR_DOCKER_HOME"
+  test -z "$(find "$PVISOR_RUN_HOME" -mindepth 1 -print)"
+}
+
 case_run() {
   local expectation=$1 status=0
   cat > "$CASE_ROOT/command.bash"
@@ -195,9 +213,12 @@ assert_absent() { if [ -e "$1" ] || [ -L "$1" ]; then fail "path exists: $1"; fi
 
 # Public CLI only; all personal settings and Session records stay in CASE_ROOT.
 pvisor() { XDG_DATA_HOME="$CASE_ROOT/data" XDG_CONFIG_HOME="$CASE_ROOT/config" "$SUBJECT_BIN" "$@"; }
-stage() { pvisor spawn --no-agent-defaults --executor host --gateway-mode off --stage "$1" -- /bin/sh -eu -c "$2"; }
+stage() {
+  printf '[run]\nexecutor = "host"\n[gateway]\nmode = "off"\n' > "$CASE_ROOT/stage.toml"
+  pvisor run --config "$CASE_ROOT/stage.toml" --no-agent-defaults --stage "$1" -- /bin/sh -eu -c "$2"
+}
 review_changes() {
-  pvisor status --review --json "$1" > "$CASE_ROOT/review.json"
+  pvisor review --json "$1" > "$CASE_ROOT/review.json"
   python3 - "$CASE_ROOT/review.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
@@ -229,14 +250,4 @@ require_kvm() { require_linux; [ -e /dev/kvm ] || skip '/dev/kvm unavailable'; }
 require_rootfs() { require_linux; [ -d "${PVISOR_CASE_ROOTFS:-/}" ] || skip 'rootfs unavailable'; }
 require_image() { require_linux; [ -n "${PVISOR_CASE_IMAGE:-ubuntu:latest}" ] || skip 'image unavailable'; }
 require_agent() { require_linux; [ -n "${PVISOR_CASE_AGENT:-}" ] || skip 'agent unavailable'; }
-require_container() {
-  require_linux
-  if [ -n "${PVISOR_CASE_CONTAINER_RUNTIME:-}" ]; then
-    command -v "$PVISOR_CASE_CONTAINER_RUNTIME" || skip 'container runtime unavailable'
-  else
-    command -v crun || command -v runc || skip 'container runtime unavailable'
-  fi
-}
-require_container_runtime() { require_container; }
-require_runc() { require_linux; command -v runc || skip 'runc unavailable'; }
 require_curl() { curl --version >/dev/null 2>&1 || skip 'curl unavailable'; }

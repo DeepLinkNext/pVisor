@@ -52,4 +52,4 @@ Docker 执行两条命令都要下载 41.31 MiB。按需加载时，只有执行
 
 ### 来源与复现 {#preparation}
 
-[完整实验数据](../assets/benchmarks/image-pack.provenance.json) · [实验手册](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/storage/image-pack.md) · [镜像已在本地时的启动延迟](startup.md) · [V2 历史数据](../lab-notes/lazy-image-v2-results.md)
+[完整实验数据](../assets/benchmarks/image-pack.provenance.json) · [实验手册](https://github.com/DeepLinkNext/pVisor/blob/main/benchmark/storage/image-pack.md) · [镜像已在本地时的启动延迟](startup.md)

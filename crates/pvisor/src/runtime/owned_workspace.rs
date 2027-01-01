@@ -46,7 +46,7 @@ impl OwnedWorkspace {
     pub(crate) fn check_selector(
         &self,
         workspace: &crate::PreparedBase,
-        rootfs: Option<&crate::PreparedRootfs>,
+        rootfs: Option<&crate::PreparedBase>,
     ) -> anyhow::Result<()> {
         ensure!(
             workspace.store.canonicalize()? == self.workspace_store

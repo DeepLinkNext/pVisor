@@ -15,7 +15,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-052 --timeout 180 <<'CASE'
 > require_rootless
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --stage "$CASE_ROOT/live-stage" -- /bin/sh -c 'printf ready > ready.txt; exec /bin/sleep 30' > live.log 2>&1 &
+> pvisor run --config ./pvisor.toml --stage "$CASE_ROOT/live-stage" -- /bin/sh -c 'printf ready > ready.txt; exec /bin/sleep 30' > live.log 2>&1 &
 > session_pid=$!
 > trap 'kill "$session_pid" 2>/dev/null || true; wait "$session_pid" 2>/dev/null || true' EXIT
 > for ((execution=0; execution<100; execution++)); do
@@ -24,7 +24,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-052 --timeout 180 <<'CASE'
 >   sleep 0.05
 > done
 > test -f "$CASE_ROOT/live-stage/upper/ready.txt" || exit 1
-> pvisor kill --session "$CASE_ROOT/live-stage"
+> pvisor kill "$CASE_ROOT/live-stage"
 > if wait "$session_pid"; then exit 1; fi
 > trap - EXIT
 > pvisor status --json "$CASE_ROOT/live-stage" > stopped.json

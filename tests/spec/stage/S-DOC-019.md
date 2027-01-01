@@ -16,7 +16,8 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-019 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --executor host -- "$CASE_TRUE"
+> printf '[run]\nexecutor = "host"\n' > host.toml
+> pvisor run --config host.toml -- "$CASE_TRUE"
 > CASE_COMMAND
 >
 > bundle_expect run.executor.kind process

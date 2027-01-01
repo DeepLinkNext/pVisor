@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 #[command(next_help_heading = "Live VM")]
 pub(crate) struct VmOptions {
     /// Host-only live VM endpoint (requires explicit task and execution IDs).
-    #[arg(long, requires_all = ["vm_session_id", "vm_execution_id"])]
+    #[arg(long, hide = true, requires_all = ["vm_session_id", "vm_execution_id"], conflicts_with = "output_dir")]
     pub vm_socket: Option<PathBuf>,
     /// Explicit task ID served by the live VM endpoint.
-    #[arg(long, requires = "vm_socket")]
+    #[arg(long, hide = true, requires = "vm_socket")]
     pub vm_session_id: Option<String>,
     /// Explicit Execution identity for the debug socket override.
-    #[arg(long, requires = "vm_socket")]
+    #[arg(long, hide = true, requires = "vm_socket")]
     pub vm_execution_id: Option<String>,
 }
 
@@ -94,9 +94,9 @@ impl VmRequest {
                         .as_deref()
                         .context("VM target has no Execution")?,
                     match &self.command {
-                        HostVmCommand::Status => InstanceCommand::Status {},
-                        HostVmCommand::Pause => InstanceCommand::Pause {},
-                        HostVmCommand::Resume => InstanceCommand::Resume {},
+                        HostVmCommand::Status {} => InstanceCommand::Status {},
+                        HostVmCommand::Pause {} => InstanceCommand::Pause {},
+                        HostVmCommand::Resume {} => InstanceCommand::Resume {},
                         HostVmCommand::Offload { file } => {
                             InstanceCommand::Offload { file: file.clone() }
                         }
@@ -130,7 +130,7 @@ pub(crate) fn resume_record(
     record: &pvisor::ExecutionRecord,
     check_cancelled: &(dyn Fn() -> anyhow::Result<()> + Send + Sync),
 ) -> anyhow::Result<i32> {
-    request_for_record(HostVmCommand::Resume, record)?.execute(rt, check_cancelled)
+    request_for_record(HostVmCommand::Resume {}, record)?.execute(rt, check_cancelled)
 }
 
 impl VmOptions {
@@ -208,13 +208,13 @@ pub(crate) fn vm_request(command: &crate::cli::Command) -> anyhow::Result<Option
     match command {
         crate::cli::Command::Status(args) => args
             .vm
-            .request(HostVmCommand::Status, args.args.selector.as_deref()),
+            .request(HostVmCommand::Status {}, args.args.selector.as_deref()),
         crate::cli::Command::Suspend(args) => {
             if args.vm.identity.vm_socket.is_none() && !args.vm.vm_pause && !args.vm.vm_offload {
                 return Ok(None);
             }
             let command = if args.vm.vm_pause {
-                HostVmCommand::Pause
+                HostVmCommand::Pause {}
             } else if args.vm.vm_offload {
                 HostVmCommand::Offload {
                     file: args.vm.vm_ram_file.clone(),
@@ -237,7 +237,7 @@ pub(crate) fn vm_request(command: &crate::cli::Command) -> anyhow::Result<Option
             if args.vm.identity.vm_socket.is_none() {
                 if args.vm.vm_load {
                     return recorded_vm(
-                        HostVmCommand::Resume,
+                        HostVmCommand::Resume {},
                         args.args.session_selector(),
                         &args.args.selection().output_dir,
                     );
@@ -247,7 +247,7 @@ pub(crate) fn vm_request(command: &crate::cli::Command) -> anyhow::Result<Option
             anyhow::ensure!(args.vm.vm_load, "live VM resume requires --vm-load");
             args.vm
                 .identity
-                .request(HostVmCommand::Resume, Some(args.args.session_selector()))
+                .request(HostVmCommand::Resume {}, Some(args.args.session_selector()))
         }
         _ => Ok(None),
     }
@@ -325,15 +325,15 @@ mod tests {
             .unwrap();
         for (command, expected) in [
             (
-                HostVmCommand::Status,
+                HostVmCommand::Status {},
                 serde_json::json!({"operation": "status"}),
             ),
             (
-                HostVmCommand::Pause,
+                HostVmCommand::Pause {},
                 serde_json::json!({"operation": "pause"}),
             ),
             (
-                HostVmCommand::Resume,
+                HostVmCommand::Resume {},
                 serde_json::json!({"operation": "resume"}),
             ),
             (
@@ -384,7 +384,7 @@ mod tests {
                 read_host_frame_sync(&mut stream).unwrap();
             request.validate().unwrap();
             assert_eq!(request.target, Some(target()));
-            assert!(matches!(request.command, HostVmCommand::Pause));
+            assert!(matches!(request.command, HostVmCommand::Pause {}));
             write_host_frame_sync(
                 &mut stream,
                 &SessionControlResponse::<serde_json::Value> {
@@ -401,7 +401,7 @@ mod tests {
         let request = VmRequest {
             endpoint: Endpoint::Debug(endpoint.path),
             target: target(),
-            command: HostVmCommand::Pause,
+            command: HostVmCommand::Pause {},
         };
         let error = request.execute(&rt, &|| Ok(())).unwrap_err();
         assert_eq!(

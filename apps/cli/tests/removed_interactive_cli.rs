@@ -22,16 +22,23 @@ fn removed_flags_and_ask_access_fail_before_workload_launch() {
     ] {
         let temp = tempfile::tempdir().unwrap();
         let output = command(temp.path())
-            .args(args)
+            .args(&args)
             .args(["--", "/bin/sh", "-c", "touch launched"])
             .output()
             .unwrap();
         assert!(!output.status.success());
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            error.contains("unexpected argument") || error.contains("ask file rules"),
-            "{error}"
-        );
+        if args[0] == "spawn" {
+            assert!(
+                error.contains("unexpected argument") || error.contains("ask file rules"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                error.contains(&format!("unknown flag: {}", args[0])),
+                "{error}"
+            );
+        }
         assert!(!temp.path().join("launched").exists());
         assert!(!temp.path().join("runs").exists());
     }
@@ -76,8 +83,7 @@ fn user_and_workspace_ask_defaults_are_rejected_before_vm_preparation() {
             .args([
                 "spawn",
                 "--no-agent-defaults",
-                "--executor",
-                "vm",
+                "--vm",
                 "--",
                 "/bin/sh",
                 "-c",

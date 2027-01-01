@@ -49,15 +49,13 @@ pub use image::cache;
 mod util;
 
 pub use config::{
-    BaseReference, ContainerMount, ContainerNetwork, ContainerPlatform, ContainerSettings,
-    FilesystemMode, GatewayMode, GatewaySettings, NetworkDriverConfig, OverlayFsCommit,
-    OverlayFsSettings, OverlayNetMode, OverlayNetPolicy, OverlayNetSettings, PVisorConfig,
-    PeerNetworkSettings, PreparedBase, PreparedRootfs, SessionConfig, TaskExecutorKind, TaskPolicy,
+    BaseReference, FilesystemMode, GatewayMode, GatewaySettings, NetworkDriverConfig,
+    OverlayFsCommit, OverlayFsSettings, OverlayNetMode, OverlayNetPolicy, OverlayNetSettings,
+    PVisorConfig, PeerNetworkSettings, PreparedBase, SessionConfig, TaskExecutorKind, TaskPolicy,
     TaskSettings, TaskStdio, VmSettings,
 };
 #[cfg(feature = "gateway")]
 pub use config::{CooperativeModelWait, GatewayDriverConfig, ModelWaitRounds};
-pub use executor::container::ContainerExecutor;
 pub use executor::process::ProcessExecutor;
 #[cfg(target_os = "linux")]
 pub use executor::vm::CpuQosGroup;
@@ -74,7 +72,7 @@ pub use executor::vm::sample_supervisor_memory;
 pub use executor::vm::{VmExecutor, WarmRootAssignment};
 pub use executor::{Executor, ExecutorOutput};
 pub use pvisor_core::host_protocol::{
-    HostVmCommand, HostVmResult, SESSION_CONTROL_MAX_FRAME_BYTES, SESSION_CONTROL_VERSION,
+    HostExecutionResult, HostVmCommand, SESSION_CONTROL_MAX_FRAME_BYTES, SESSION_CONTROL_VERSION,
     SessionControlError, SessionControlErrorCode, SessionControlRequest, SessionControlResponse,
     SessionTarget,
 };
@@ -90,7 +88,7 @@ pub use pvisor_core::{
 #[cfg(feature = "gateway")]
 pub use pvisor_gateway::model_wait::ModelStreamBuffer;
 #[cfg(feature = "gateway")]
-pub use pvisor_gateway::sink::CaptureEventObserver as TrajectoryEventSink;
+pub use pvisor_gateway::{ModelEvent, ModelEventKind};
 pub use runtime::admission::{ExecutionHandle, PVisor, PVisorBuilder, PVisorError};
 pub use runtime::bundle::{
     BundleArtifact, BundleExecution, EXECUTION_BUNDLE_FILENAME, EXECUTION_BUNDLE_SCHEMA_VERSION,
@@ -107,7 +105,7 @@ pub use runtime::instance_control::exchange as host_vm_exchange;
 pub use runtime::session_service;
 pub use runtime::{
     ChangeEntry, ChangeEntryType, ChangeKind, ExecutionOverlayHint, ImplantPlan, OverlayHint,
-    RuntimeCapabilities, SessionLineage,
+    SessionLineage,
 };
 pub use util::unix_now_ms;
 

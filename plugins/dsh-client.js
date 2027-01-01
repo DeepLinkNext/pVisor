@@ -108,9 +108,9 @@ window.__ModuleLoader__.load({
         if (!response.ok) throw new Error(prepared.error || `HTTP ${response.status}`);
         const argv = prepared.argv;
         if (prepared.schema_version !== 1 || prepared.selector !== selector || prepared.terminal_status !== "ready" ||
-            !Array.isArray(argv) || argv.length !== 6 || !argv.every((arg) => typeof arg === "string" && !arg.includes("\0")) ||
-            !argv[0].startsWith("/") || argv[1] !== "exec" || argv[2] !== "--session" ||
-            argv[3] !== "-it" || argv[4] !== selector || argv[5] !== "/bin/sh") throw new Error("实例终端参数无效");
+            !Array.isArray(argv) || argv.length !== 5 || !argv.every((arg) => typeof arg === "string" && !arg.includes("\0")) ||
+            !argv[0].startsWith("/") || argv[1] !== "exec" || argv[2] !== "-it" ||
+            !selector.startsWith("/") || argv[3] !== selector || argv[4] !== "/bin/sh") throw new Error("实例终端参数无效");
         const choices = await terminals.launchShells(sessionId, operation.signal);
         // A verified Bash bootstrap gives one known quoting/exec contract,
         // independently of the user's remembered/default shell.

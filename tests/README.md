@@ -47,7 +47,7 @@ Rust modules. Keep separate binaries where process-global state needs isolation.
 
 Python uses standard unittest discovery through package `__init__.py` files.
 `test-py` discovers `unit/`, `regression/` and packaged feature regressions;
-`test-py-unit` includes the Docker feature's mocked command-adapter tests.
+`test-py-unit` checks the Podman snapshot and exact case selection.
 Native Scrut resource contracts run through `test-spec-fixtures`, included in
 `test-scripts`, rather than silently requiring Scrut in the Python-only suite.
 CI runs the unit and process subsets separately.
@@ -100,7 +100,8 @@ example tests run through nextest; changed API doctests also require
 | `mise run test-feature-native docker-cli` | Cargo Docker targets, excluding Compose tests embedded in `docker_cli` |
 | `mise run test-feature-native docker-compose` | Cargo `compose_cli` and Compose tests embedded in `docker_cli` |
 | `mise run test-feature-native FEATURE --hardware` | Explicit ignored native VM contracts; Linux/KVM or Apple Silicon/HVF with firmware and prepared fixtures |
-| `mise run test-feature-contracts docker-cli bats` | Real runtime Bats contracts with `PVISOR_BINARY` and private `CONTRACT_LOGS` |
+| `mise run test-feature-contracts docker-cli podman` | Pinned upstream Podman Bats tests against `PVISOR_BINARY`, with private `CONTRACT_LOGS` |
+| `mise run test-feature-contracts docker-cli bats` | Local pVisor Bats regressions with the same runtime prerequisites |
 | `mise run test-feature-contracts docker-cli go-0` / `go-1` | Discover all Go tests, assign each once by stable hash, fail on an empty shard |
 
 Pass selections to the native runner:
@@ -170,11 +171,11 @@ These workflows and `mise.toml` define the executed selections.
 | `config`, `docker-cli`, `docker-compose`, `replay`, `session` | `Feature <feature> / Scrut / Linux / normal`, `cases-feature <feature>` | Ubuntu; no KVM/FUSE/userns prerequisite, replay also requires its companion binary |
 | `checkpoint`, `gateway`, `isolation`, `resources`, `stage` | Same independently named Scrut jobs | Linux with read/write FUSE and verified rootless namespaces |
 | `network` | Same independently named Scrut job | Linux with namespaces, KVM and host rootfs; no FUSE prerequisite |
-| `container` | Same independently named Scrut job | Linux with namespaces, crun/runc and the declared image; no KVM/FUSE prerequisite |
+| `container` | Same independently named Scrut job | Rejection of retired native OCI options and configurations before launch; no runtime, image, namespaces, KVM or FUSE required |
 | `vm` | Same independently named Scrut job | Linux with namespaces, FUSE, KVM, matching firmware, host rootfs and guest Python/SDK driver |
 | `docker-cli` | `Feature docker-cli / Cargo / <os>`, `test-feature-native docker-cli` | Ubuntu and hosted macOS; conventional non-ignored native tests only |
 | `docker-compose` | `Feature docker-compose / Cargo / <os>`, `test-feature-native docker-compose` | Ubuntu and hosted macOS; Compose owns embedded `docker_cli` Compose tests as well as `compose_cli` |
-| `docker-cli` | `Feature docker-cli / bats`, `/ go-0`, `/ go-1`, `test-feature-contracts` | Independent Linux/KVM black-box runtime shards using the frozen CLI artifact |
+| `docker-cli` | `Feature docker-cli / podman`, `/ bats`, `/ go-0`, `/ go-1`, `test-feature-contracts` | Upstream Podman and separate local regressions against the frozen CLI on Linux/KVM, for both guest kernels |
 | Windows VM/container boundary | `Windows` reusable workflow: `WHP / smoke`, `/ vm-api`, `/ containers` | Native Windows 2025/WHP with its repository-built firmware, guest and root-disk artifacts; VM API probe and product container coverage are qualified separately; not Unix Scrut/Bats acceptance |
 
 The planner discovers feature directories containing `S-*.md`, and Scrut
@@ -184,7 +185,7 @@ feature is discovered automatically without hardware assumptions; if its cases
 need hardware, add its prerequisite declaration rather than accepting skips.
 Feature Scrut concurrency is capped at three runners, with the longer `vm`
 shard placed first in the matrix. Native Cargo concurrency is capped at two;
-Bats and the two Go shards retain their independent 30-minute budgets.
+Each upstream, local Bats and Go shard has an independent 30-minute budget.
 The `linux-product` job publishes the frozen static artifact independently of
 the Linux CLI tests. The plugin scenarios, Scrut jobs, VM,
 Gateway, native features and Bats/Go shards reuse it. Fixture preflight
@@ -197,10 +198,9 @@ log and case resources.
 The artifact includes `pvisor-replay`, the matching repository-built firmware
 library and its source receipt, as well as the static CLI with built-in daemon commands.
 Linux VM/SDK cases explicitly use host rootfs `/` and `/usr/bin/python3`;
-image cases use `mirror.gcr.io/library/ubuntu:24.04`. The `container` feature
-installs both crun and runc and selects crun. J02 explicitly supplies
-`/usr/bin/true` as its guest command: it checks launch/trajectory metadata,
-not model conversations or an external SDK service.
+image cases use `docker.io/library/ubuntu:24.04`. J02 explicitly supplies
+`/usr/bin/true` as its guest command: it checks launch metadata, Gateway
+startup and absence of local traces, not model requests or an external SDK service.
 The VM-control driver remains built by `cases` only when the selection needs
 it, and receives the frozen artifact's firmware directory explicitly.
 The required `CI` aggregate includes inventory, feature execution and native
@@ -291,7 +291,8 @@ python3 tests/hardware/rngk_nightly.py --bin /path/to/bin \
 
 Keep resource budgets, fault oracles and cleanup instructions beside each driver:
 
-- [Docker CLI contracts and container chaos](podman/README.md)
+- [Podman CLI compatibility](podman/README.md)
+- [Container chaos and soak](hardware/container/README.md)
 - [Stage/apply chaos](STAGE_CHAOS.md)
 - [Daemon/SDK chaos](DAEMON_CHAOS.md)
 - [Compose chaos](COMPOSE_CHAOS.md)

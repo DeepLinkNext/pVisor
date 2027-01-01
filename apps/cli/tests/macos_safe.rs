@@ -88,13 +88,14 @@ print('state-write-ok')
 fn host_staging_refuses_before_execution_instead_of_writing_through() {
     for options in [vec!["--safe"], vec!["--stage", "../stage"]] {
         let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("host.toml"), "[run]\nexecutor = 'host'\n").unwrap();
         let workspace = temp.path().join("project");
         fs::create_dir(&workspace).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
             .current_dir(&workspace)
             .env("HOME", temp.path())
             .env("PVISOR_RUN_HOME", temp.path().join("runs"))
-            .args(["spawn", "--executor", "host", "--no-agent-defaults"])
+            .args(["run", "--config", "../host.toml", "--no-agent-defaults"])
             .args(options)
             .args(["--", "/usr/bin/touch", "unexpected"])
             .output()

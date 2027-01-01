@@ -92,7 +92,7 @@ fn docker_commands_never_reinterpret_an_existing_session_as_their_target() {
         assert!(!root.path().join("marker").exists());
     }
     assert_eq!(std::fs::read(stage.join("run.json")).unwrap(), before);
-    let result = parsed(cli(&["kill", "--session", "stage", "--json"]));
+    let result = parsed(cli(&["kill", "./stage", "--json"]));
     assert_eq!(result["session_id"], "session-test");
     assert_eq!(result["already_stopped"], true);
 }
@@ -558,7 +558,7 @@ fn unsupported_execution_operations_cannot_change_the_session_or_capture_files()
     assert_eq!(status["checkpoint_capability"]["execution"], false);
     assert_eq!(status["workspace_generation"], 7);
     assert!(
-        parsed(invoke(&["kill", "--session", "--json"], Some(&stage)))["already_stopped"]
+        parsed(invoke(&["kill", "--json"], Some(&stage)))["already_stopped"]
             .as_bool()
             .unwrap()
     );
@@ -741,7 +741,13 @@ fn workspace_fork_copies_files_and_preimages_and_retains_source_checkpoint() {
     let delete = invoke(&["checkpoint", "delete", id], Some(&stage));
     assert_eq!(delete.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&delete.stderr).contains("CHECKPOINT_REFERENCED"));
-    assert!(invoke(&["drop"], Some(&child)).status.success());
+    let review = parsed(invoke(&["review", "--json"], Some(&child)));
+    let reviewed = review["review_context"]["review_id"].as_str().unwrap();
+    assert!(
+        invoke(&["drop", "--reviewed", reviewed], Some(&child))
+            .status
+            .success()
+    );
     assert!(child.join("source-checkpoint.json").is_file());
     assert!(stage.join("checkpoints").join(id).exists());
 }

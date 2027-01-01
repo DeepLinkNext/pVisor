@@ -53,7 +53,7 @@ fn fork_pressure_controls_require_delegation_and_exclude_manual_control() {
 fn export_help_is_listed_and_inert_and_root_explains_both_network_choices() {
     let root = tempfile::tempdir().unwrap();
     let text = help(root.path(), &["--help"]);
-    let (_, commands) = text.split_once("Docker-compatible Commands:\n").unwrap();
+    let (_, commands) = text.split_once("\nCommands:\n").unwrap();
     let (docker, rest) = commands.split_once("Core changes:\n").unwrap();
     assert!(docker.contains("\n  export "));
     assert!(!rest.contains("\n  export "));
@@ -64,7 +64,7 @@ fn export_help_is_listed_and_inert_and_root_explains_both_network_choices() {
     for text in [
         "[SOURCE]",
         "--output",
-        "--storage",
+        "--store",
         "--path",
         "--all",
         "--json",
@@ -123,11 +123,11 @@ fn clap_requires_destination_and_exclusive_explicit_selection_before_io() {
 fn spawn_help_describes_static_policies_and_plain_stdio() {
     let root = tempfile::tempdir().unwrap();
     let text = help(root.path(), &["spawn", "--help"]);
-    assert!(help(root.path(), &["--help"]).contains("planned for retirement"));
+    assert!(!help(root.path(), &["--help"]).contains("spawn"));
     assert_eq!(text, help(root.path(), &["help", "spawn"]));
     for option in [
-        "Planned for retirement",
-        "Prefer pvisor run",
+        "Usage: pvisor spawn",
+        "--config",
         "--safe",
         "--stdio",
         "PATH-GLOB:deny|warn",
@@ -135,7 +135,13 @@ fn spawn_help_describes_static_policies_and_plain_stdio() {
     ] {
         assert!(text.contains(option), "missing {option}: {text}");
     }
-    for option in ["--tui", "--ask", "deny|ask|warn", "--gateway-profile"] {
+    for option in [
+        "Planned for retirement",
+        "--tui",
+        "--ask",
+        "deny|ask|warn",
+        "--gateway-profile",
+    ] {
         assert!(!text.contains(option), "unexpected {option}: {text}");
     }
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
@@ -145,8 +151,8 @@ fn spawn_help_describes_static_policies_and_plain_stdio() {
 #[test]
 fn session_help_does_not_advertise_a_retired_entry_point() {
     let root = tempfile::tempdir().unwrap();
-    let text = help(root.path(), &["run", "--session", "--help"]);
-    assert!(text.contains("pvisor run --session"));
+    let text = help(root.path(), &["run", "--help"]);
+    assert!(text.contains("pvisor run --config") && !text.contains("--session"));
     assert!(text.contains("--spec") && text.contains("--stage"));
     assert!(!text.contains("Planned for retirement"));
 }
@@ -159,12 +165,11 @@ fn run_and_spawn_help_match_their_pinned_baselines() {
     for (command, digest) in [
         (
             "run",
-            "e79f5ad39bfa723a1f866c02d718e8e804d5df969fa0314765ae24a1584f013b",
+            "8e5bfccae39ff04b4953332baf8325dde6977621829834e42abfa5eb4c6f130b",
         ),
         (
             "spawn",
-            // Per-file stage recording remains; the execution journal destination is gone.
-            "afd4d592594b7986b18f0c963a1adc930906ae8e15d08ed73e27b40a54f3282e",
+            "2d8bbc4e0f4ebddb89eb293939208933cb6216e58a1b8fa1020aa3ec17366cdc",
         ),
     ] {
         let text = help(root.path(), &[command, "--help"]);
@@ -251,7 +256,7 @@ mod linux {
                     "src",
                     "--path",
                     "old",
-                    "--storage",
+                    "--store",
                     "unused",
                     "--json",
                 ],

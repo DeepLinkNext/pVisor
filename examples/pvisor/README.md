@@ -5,7 +5,7 @@
 这组示例依次展示 pVisor 的事务工作区、changeset、显式网络代理和 Gateway。每个
 `run.sh` 只保留场景准备、pVisor 命令和产物展示；`mise run examples` 中的场景配方
 调用同一个 `run.sh`，再核对 lower/upper、Run Bundle 和日志。Gateway 示例还会检查
-`.capture/events.trace.jsonl` 中的请求与响应。
+两轮请求与回复，并确认没有生成 `.capture/`。
 这里不拥有隔离后端或 Gateway 实现。
 
 | 示例 | 可复现结论 |
@@ -13,7 +13,7 @@
 | [01-filesystem-isolation](01-filesystem-isolation) | Agent 写入 upper，lower 在 apply 前保持不变 |
 | [02-changeset-management](02-changeset-management) | changeset 可 review，并可分别 apply 或 drop |
 | [03-network-isolation](03-network-isolation) | 选择性拒绝规则会拦截经过代理的请求，但不会阻止直连同一目标 |
-| [04-gateway-llm-control](04-gateway-llm-control) | Gateway 路由并捕获两次 OpenAI-compatible 调用 |
+| [04-gateway-llm-control](04-gateway-llm-control) | Gateway 路由两次 OpenAI-compatible 调用，不保留对话 |
 
 Host 暂存示例仅支持 Linux，需要 FUSE3。这里的“轻量级隔离”特指
 事务工作区和示例中 cooperative public proxy 所覆盖的数据面；直接 socket 可绕过

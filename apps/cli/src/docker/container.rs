@@ -1,6 +1,7 @@
 use super::*;
 use crate::host::{SessionCommand, frontend::Frontend};
 use crate::session::exec as session_exec;
+use crate::session::stage_source::control_target;
 use std::path::Path;
 
 fn exec_staged(
@@ -18,10 +19,10 @@ fn exec_staged(
     session_exec::run(select, &args.invocation[1..], args.interactive, args.tty)
 }
 
-pub(super) fn exec(args: Exec) -> anyhow::Result<i32> {
+pub(super) fn exec(args: Exec, grouped: bool) -> anyhow::Result<i32> {
     let selector = &args.invocation[0];
-    if args.session {
-        return exec_staged(&args, || session_exec::select(Path::new(selector)));
+    if !grouped && let Some(record) = control_target(selector, &pvisor::default_session_home())? {
+        return exec_staged(&args, || Ok(record));
     }
     let store = Store::discover()?;
     let instance = match store.resolve_container(selector)? {
@@ -135,38 +136,60 @@ pub(super) fn start(args: Start) -> anyhow::Result<i32> {
     })
 }
 
-pub(super) fn kill(args: Kill) -> anyhow::Result<i32> {
+pub(super) fn kill(args: Kill, grouped: bool) -> anyhow::Result<i32> {
     let signal = pvisor_init::api::GuestSignal::parse_signal(args.signal.as_str())?;
-    if !args.session {
-        let store = Store::discover()?;
-        return batch(&args.selectors, |selector| {
+    ensure!(
+        !grouped || args.output_dir.is_none(),
+        "--store requires top-level kill"
+    );
+    let home = pvisor::default_session_home();
+    let storage = args.output_dir.as_deref().unwrap_or(&home);
+    let mut frontend = None;
+    let mut store = None;
+    let status = batch(&args.selectors, |selector| {
+        if frontend.as_ref().and_then(Frontend::interruption).is_some() {
+            return Ok(());
+        }
+        let source = if grouped {
+            None
+        } else if args.output_dir.is_some() {
+            Some(pvisor::resolve_session(Some(Path::new(selector)), storage)?)
+        } else {
+            control_target(selector, storage)?
+        };
+        let Some(record) = source else {
+            let store = match &store {
+                Some(store) => store,
+                None => store.insert(Store::discover()?),
+            };
             let id = store.signal_container(selector, &args.signal)?;
             if args.json {
                 println!("{}", serde_json::json!({"Id":id,"Signal":signal}));
             } else {
                 println!("{selector}");
             }
-            Ok(())
-        });
-    }
-    ensure!(
-        [9, 15].contains(&signal),
-        "native task profile does not support arbitrary process signals"
-    );
-    let frontend = Frontend::new()?;
-    let status = batch(&args.selectors, |selector| {
-        if frontend.interruption().is_some() {
             return Ok(());
-        }
+        };
+        ensure!(
+            [9, 15].contains(&signal),
+            "native task profile does not support arbitrary process signals"
+        );
+        let frontend = match &frontend {
+            Some(frontend) => frontend,
+            None => frontend.insert(Frontend::new()?),
+        };
         let code = frontend.call(SessionCommand::Kill(crate::session::status::KillArgs {
-            selector: selector.into(),
-            output_dir: args.output_dir.clone(),
+            selector: record.stage_dir(),
+            output_dir: storage.to_owned(),
             json: args.json,
         }))?;
         ensure!(code == 0, "Session cancellation failed with code {code}");
         Ok(())
     })?;
-    Ok(frontend.interruption().unwrap_or(status))
+    Ok(frontend
+        .as_ref()
+        .and_then(Frontend::interruption)
+        .unwrap_or(status))
 }
 
 pub(super) fn stop(store: Store, args: Stop) -> anyhow::Result<i32> {

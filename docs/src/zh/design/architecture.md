@@ -28,7 +28,7 @@ Core 定义合同。运行时负责准入，并提供查询状态、控制执行
 
 [Daemon](daemon/index.md) 的 VM-only `NativeRuntime` 在独立 supervisor 中通过 `PVisor::start_session` 启动执行，并复用进程内 `Execution` 控制同一 live Execution。它保留 ExecutionHandle，可跨 API 重启继续持有 VM；daemon 自行负责 SDK 鉴权、准入和确认清理。原生 Session 的 stage/apply、checkpoint/fork 和 Gateway 接口仍有独立归属，不因复用 runtime 自动暴露给 SDK。
 
-Core 定义 Session 生命周期和控制消息。运行时负责准入和宿主控制端点。驱动执行文件、网络和隔离策略。捕获功能由 `gateway` feature 启用。
+Core 定义 Session 生命周期和控制消息。运行时负责准入和宿主控制端点。驱动执行文件、网络和隔离策略。模型路由由 `gateway` feature 启用。
 
 ## 技术分层与资源归属 {#technical-layers}
 
@@ -40,9 +40,9 @@ CLI 和嵌入式调用方直接向运行时提交任务。Daemon 为每台 VM �
 
 文件路径在 `FilesystemService` 汇合。Linux Host 的 FUSE 适配器与 VM 的 virtio-fs 入口共享 OverlayCore 的授权、分层查找、copy-up 和 preimage 语义；inode、handle、协议权限与队列仍由各入口持有。VM 直接调用文件服务，不建立中间宿主 FUSE 挂载。暂存的候选文件与目标工作区分别发布，具体写入和恢复顺序见[文件系统设计](overlayfs.md#filesystem-service)。
 
-OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame 交给宿主用户态数据面。显式代理与 VM 网卡接入具有不同的覆盖范围。可选 Gateway 消费模型协议请求，负责路由、转换、凭据委托和捕获；普通网络转发不会自动产生模型语义。接入关系见[网络设计](overlaynet.md)和[Gateway](gateway.md)。
+OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame 交给宿主用户态数据面。显式代理与 VM 网卡接入具有不同的覆盖范围。Gateway 负责模型请求路由、协议转换和凭据委托。普通网络转发不解析模型消息。接入关系见[网络设计](overlaynet.md)和[Gateway](gateway.md)。
 
-镜像缓存为文件服务提供固定 revision 的元数据和校验后的内容读取。VM 持有运行中的映射与设备状态，宿主存储层持有镜像对象、RAM backing、快照目录和发布事务。缓存命中、文件内容共享与 RAM 物理页共享发生在不同层次，各自的引用和回收规则见[共享镜像缓存](lazy-image-v2.md)与[内存机制](memory-optimization/index.md)。
+镜像缓存为文件服务提供固定 revision 的元数据和校验后的内容读取。VM 持有运行中的映射与设备状态，宿主存储层持有镜像对象、RAM backing、快照目录和发布事务。缓存命中、文件内容共享与 RAM 物理页共享发生在不同层次，各自的引用和回收规则见[共享镜像缓存](../reference/shared-image-cache.md#local-image-store)与[内存机制](memory-optimization/index.md)。
 
 ### VM 内部状态 {#vm-ownership}
 
@@ -75,7 +75,7 @@ OverlayNet 拥有连接授权与转发，VM 的 virtio-net 将 Ethernet frame �
 | `pvisor-shim` | `pvisor_shim::api`；`Shim` 与 `ShimRuntime` | containerd 注册、任务与 VM 适配器私有 |
 | `pvisor-cli` | `pvisor_cli::api`；`Application` 与 `CommandLine` | 解析、分派、终端处理与伴随程序定位私有 |
 | `pvisor` | crate 根与领域模块 | 执行、Session 生命周期与驱动协调 |
-| `pvisor-gateway` | crate 根的 `serve` 与领域模块 | 协议转换、转发与轨迹捕获 |
+| `pvisor-gateway` | crate 根的 `serve` 与领域模块 | 协议转换、转发与交付协调 |
 
 从所属 crate 导入契约。`api` 模块声明公开数据和 trait 方法，也可以重新导出不透明 owner。状态、方法体、校验、平台分派和资源管理留在私有实现中。不同平台和 feature 使用统一声明，实际能力通过能力查询和明确的不支持错误表达。
 
@@ -87,7 +87,7 @@ CLI 把在线请求交给 Session 的持有进程。该进程验证调用方身�
 
 ### Session owner 与请求所有权 {#host-session-service}
 
-在 Unix 上，`pvisor run --session` 和 `pvisor spawn` 都保留终端前端和一个 self-exec owner。两者直接继承 stdio，
+在 Unix 上，`pvisor run --config FILE` 保留终端前端和一个 self-exec owner。两者直接继承 stdio，
 通过私有 socketpair 传递取消与退出信息。owner 留在原 session，使用独立
 进程组。交互执行沿用原控制终端，退出后恢复前台进程组；终端 Ctrl-C 可以
 直接到达工作负载。Linux 将 owner 设为 subreaper，保留 pidfd 后代回收。
@@ -188,7 +188,7 @@ core 共享文件／网络策略求值。user、workspace、session 和执行器
 | `run.json` | 这次执行使用哪个执行器、哪些资源和在线控制端点？ |
 | `completion.json` | 当前 Execution 的哪个结果与哪一份 Bundle 字节已经绑定提交？ |
 | Run Bundle | 结果、控制观察、产物及文件／网络摘要是什么？ |
-| Gateway 轨迹 | 哪些模型请求和响应经过了 Gateway？ |
+| Gateway 状态 | 当前有多少活跃请求，代理观察到哪些流量？ |
 | Overlay diff／preimage | 哪些文件仍待审查，应用时应检查什么原始状态？ |
 
 持久 Execution 的完成回执绑定结果与 Bundle。提交顺序与缺失回执时的核对见[Execution 完成协议](execution-model.md#execution-completion)。Agent 原生轨迹的恢复范围见 [Replay 设计](replay.md)。

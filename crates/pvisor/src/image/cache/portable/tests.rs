@@ -372,6 +372,49 @@ fn metadata_service_serves_only_immutable_objects_with_bounded_data_bodies() {
 }
 
 #[test]
+fn retired_v2_cannot_be_opened_exported_overwritten_or_swept() {
+    let root = tempfile::tempdir().unwrap();
+    let pool = root.path().join("pool");
+    fs::create_dir(&pool).unwrap();
+    let marker = br#"{"format_version":2,"hash_algorithm":"sha256","encoding":"zstd-seekable","chunk_bytes":1048576,"metadata_encoding":"pvisor-radix-v2","metadata_frame_bytes":65536,"route_hash":"xxh3-64","route_seed":"707669736f727632","route_radix_bits":4}"#;
+    fs::write(pool.join("format.json"), marker).unwrap();
+    fs::create_dir(pool.join("data")).unwrap();
+    fs::write(pool.join("data/keep"), b"preserve").unwrap();
+    let handle = format!(
+        "pvisor-v2:{}:linux-amd64:{}",
+        "a".repeat(64),
+        "b".repeat(64)
+    );
+    assert!(!immutable_handle(&handle));
+    assert!(metadata_prefix(&handle).is_err());
+    let storage = Storage::filesystem(pool.clone(), false).unwrap();
+    assert!(Packing::for_write(&storage).is_err());
+    let cache = PortableCache::new(storage, None, true);
+    assert!(cache.request(Request::Ping).is_err());
+    assert!(
+        cache
+            .request(Request::Open {
+                handle: handle.clone(),
+                architecture: "amd64".into()
+            })
+            .is_err()
+    );
+    let destination = root.path().join("export");
+    assert!(export_pool(&pool, &handle, &destination).is_err());
+    assert!(!destination.exists());
+    let all = PoolPruneOptions {
+        all: true,
+        ..Default::default()
+    };
+    assert!(gc::verify(&pool, &[]).is_err());
+    assert!(gc::prune(&pool, &[], &all).is_err());
+    assert_eq!(fs::read(pool.join("format.json")).unwrap(), marker);
+    fs::write(pool.join("format.json"), Packing::DEFAULT.encode().unwrap()).unwrap();
+    assert!(gc::prune(&pool, &[handle], &all).is_err());
+    assert_eq!(fs::read(pool.join("data/keep")).unwrap(), b"preserve");
+}
+
+#[test]
 fn metadata_reader_and_storage_validate_without_io_and_reject_unbound_operations() {
     let tmp = tempfile::tempdir().unwrap();
     let client = Arc::new(
@@ -382,12 +425,12 @@ fn metadata_reader_and_storage_validate_without_io_and_reject_unbound_operations
         .unwrap(),
     );
     let handle = format!(
-        "pvisor-v2:{}:linux-amd64:{}",
+        "pvisor-image-pack:v1:{}:linux-amd64:{}",
         "a".repeat(64),
         "b".repeat(64)
     );
     let other = format!(
-        "pvisor-v2:{}:linux-amd64:{}",
+        "pvisor-image-pack:v1:{}:linux-amd64:{}",
         "a".repeat(64),
         "c".repeat(64)
     );
@@ -1172,7 +1215,7 @@ fn independent_images_share_file_chunks_and_old_revisions_remain_readable() {
             path: b"small".into()
         })
         .is_err(),
-        "V2 must not introduce a global digest-only index"
+        "Image Pack must not introduce a global digest-only index"
     );
 }
 
@@ -1541,15 +1584,17 @@ fn publication_uses_image_pack_v1_and_rejects_old_raw_v1_without_mutation() {
         &fs::read(root.join(head_key(&canonical, &parsed.platform))).unwrap(),
     )
     .unwrap();
-    head["format_version"] = 9.into();
-    assert!(
-        decode_head(
-            &serde_json::to_vec(&head).unwrap(),
-            &parsed.image_key,
-            &parsed.platform
-        )
-        .is_err()
-    );
+    for version in [2, 9] {
+        head["format_version"] = version.into();
+        assert!(
+            decode_head(
+                &serde_json::to_vec(&head).unwrap(),
+                &parsed.image_key,
+                &parsed.platform
+            )
+            .is_err()
+        );
+    }
     let old_format = br#"{"format_version":1}"#;
     fs::write(root.join("format.json"), old_format).unwrap();
     assert!(
@@ -1838,11 +1883,7 @@ fn sealed_sibling_blob_does_not_change_when_parent_tail_changes() {
     let (_tmp, cache, store, mut image) = fixture();
     cache
         .storage
-        .put(
-            "format.json",
-            Format::V1(Packing::DEFAULT).encode().unwrap(),
-            true,
-        )
+        .put("format.json", Packing::DEFAULT.encode().unwrap(), true)
         .unwrap();
     let mut bytes = vec![0; 64 * 1024];
     for index in 0u32..512 {
@@ -1886,12 +1927,10 @@ fn large_file_blobs_keep_independent_frames(
     #[case] expected_frame_counts: &[usize],
 ) {
     let (tmp, cache, store, image) = fixture();
-    let format = Format::V1(
-        serde_json::from_value(serde_json::json!({
-            "blob_target_bytes": target_mib * 1024 * 1024,
-        }))
-        .unwrap(),
-    );
+    let format: Packing = serde_json::from_value(serde_json::json!({
+        "blob_target_bytes": target_mib * 1024 * 1024,
+    }))
+    .unwrap();
     cache
         .storage
         .put("format.json", format.encode().unwrap(), true)
@@ -1913,7 +1952,7 @@ fn large_file_blobs_keep_independent_frames(
     cache.publish(&store, &image, "amd64", &canonical).unwrap();
     let handle = read_handle(&cache);
     let image = cache.load(&Handle::parse(&handle).unwrap()).unwrap();
-    assert_eq!(Format::from_commit(&image.commit).unwrap(), format);
+    assert_eq!(Packing::from_commit(&image.commit).unwrap(), format);
     let mut counts = image
         .reachable_blobs()
         .unwrap()

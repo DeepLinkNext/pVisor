@@ -13,9 +13,8 @@ use pvisor_core::{
     ControlController, ControlDecision, ControlReason, ControlRequest, PolicyControlController,
 };
 use pvisor_gateway::config::ProxyConfig;
-use pvisor_gateway::runtime::in_process::{InProcessCapture, InProcessRuntime};
+use pvisor_gateway::runtime::in_process::{InProcessGateway, InProcessRuntime};
 use pvisor_gateway::serve_with_listeners_and_shutdown;
-use pvisor_gateway::sink::NoopCaptureObserver;
 use tokio::sync::oneshot;
 
 struct DenyModelController;
@@ -71,7 +70,7 @@ name = "*"
 upstream = "http://127.0.0.1:{port}/v1"
 "#
     );
-    let (proxy, _storage) = spawn_proxy_with_controller(&toml, Arc::new(InvalidModelController));
+    let proxy = spawn_proxy_with_controller(&toml, Arc::new(InvalidModelController));
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -312,7 +311,7 @@ async fn spawn_capturing_gemini_http() -> (
     (port, captured, stop_tx)
 }
 
-async fn spawn_proxy(toml: &str) -> (String, tempfile::TempDir, oneshot::Sender<()>) {
+async fn spawn_proxy(toml: &str) -> (String, String, oneshot::Sender<()>) {
     // Keep both ports reserved until the Gateway takes ownership.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let admin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -321,41 +320,34 @@ async fn spawn_proxy(toml: &str) -> (String, tempfile::TempDir, oneshot::Sender<
         .replace("{{LISTEN}}", &listen.to_string())
         .replace("{{ADMIN}}", &admin.local_addr().unwrap().to_string());
     let cfg = ProxyConfig::from_toml_str(&toml).expect("proxy toml");
-    let tmp = tempfile::tempdir().unwrap();
+    let admin_url = format!("http://{}", admin.local_addr().unwrap());
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    let storage = tmp.path().to_path_buf();
-    let sink: Arc<dyn pvisor_gateway::sink::CaptureEventObserver> =
-        Arc::new(NoopCaptureObserver::new());
     tokio::spawn(async move {
-        serve_with_listeners_and_shutdown(cfg, storage, sink, listener, admin, async move {
+        serve_with_listeners_and_shutdown(cfg, listener, admin, async move {
             let _ = stop_rx.await;
         })
         .await
         .expect("test Gateway failed");
     });
-    (format!("http://{listen}"), tmp, stop_tx)
+    (format!("http://{listen}"), admin_url, stop_tx)
 }
 
 fn spawn_proxy_with_controller(
     toml: &str,
     controller: Arc<dyn ControlController>,
-) -> (InProcessCapture, tempfile::TempDir) {
+) -> InProcessGateway {
     let toml = toml
         .replace("{{LISTEN}}", "127.0.0.1:0")
         .replace("{{ADMIN}}", "127.0.0.1:0");
     let cfg = ProxyConfig::from_toml_str(&toml).expect("proxy toml");
-    let tmp = tempfile::tempdir().unwrap();
-    let proxy = InProcessCapture::start_with_runtime(
+    InProcessGateway::start_with_runtime(
         cfg,
-        tmp.path().to_path_buf(),
-        Arc::new(NoopCaptureObserver::new()),
         InProcessRuntime {
             controller,
             ..InProcessRuntime::default()
         },
     )
-    .expect("test Gateway failed to start");
-    (proxy, tmp)
+    .expect("test Gateway failed to start")
 }
 
 #[tokio::test]
@@ -373,7 +365,7 @@ async fn same_destination_rechecks_controller_on_every_connect() {
     }
 
     let controller = Arc::new(Restriction(AtomicBool::new(true)));
-    let (proxy, _storage) = spawn_proxy_with_controller(
+    let proxy = spawn_proxy_with_controller(
         r#"
 listen = "{{LISTEN}}"
 admin_listen = "{{ADMIN}}"
@@ -412,26 +404,17 @@ fn invalid_programmatic_network_policy_fails_before_readiness() {
     )
     .unwrap();
     config.network.allowed_hosts.push("example.org".into());
-    let dir = tempfile::tempdir().unwrap();
-    let error = InProcessCapture::start(
-        config,
-        dir.path().to_owned(),
-        Arc::new(NoopCaptureObserver::new()),
-    )
-    .err()
-    .expect("public mode with allow entries must fail startup");
+    let error = InProcessGateway::start(config)
+        .err()
+        .expect("public mode with allow entries must fail startup");
     assert!(
         error.to_string().contains("network allow entries"),
         "{error:#}"
     );
-    assert!(!dir.path().join(".capture").exists());
 }
 
 #[tokio::test]
-async fn session_snapshot_cannot_replace_the_running_network_or_model_policy() {
-    use pvisor_gateway::runtime::session_config::snapshot_proxy_config;
-    use pvisor_gateway::runtime::session_env::write_root_session;
-
+async fn running_gateway_exposes_status_without_sessions_and_keeps_its_policy() {
     let original = r#"
 listen = "{{LISTEN}}"
 admin_listen = "{{ADMIN}}"
@@ -442,28 +425,42 @@ mode = "no-network"
 name = "original-model"
 upstream = "http://127.0.0.1:9/v1"
 "#;
-    let (proxy, storage, stop) = spawn_proxy(original).await;
-    write_root_session(storage.path(), "tamper-test").unwrap();
+    let (proxy, admin, stop) = spawn_proxy(original).await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let status = client
+        .get(format!("{admin}/admin/status"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(status.get("sessions").is_none());
+    assert!(status.get("interception_metrics").is_some());
+    assert_eq!(
+        client
+            .get(format!("{admin}/admin/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     let (upstream, upstream_stop) = spawn_mock_http().await;
     let target = format!("127.0.0.1:{upstream}");
     assert_eq!(raw_connect(&proxy, &target).await.0, StatusCode::FORBIDDEN);
 
-    let replacement = ProxyConfig::from_toml_str(&format!(
-        r#"
-listen = "127.0.0.1:0"
-[network]
-mode = "allowlist"
-allowed_hosts = ["127.0.0.1"]
-[[models]]
-name = "injected-model"
-upstream = "http://127.0.0.1:{upstream}/v1"
-api_key = "injected-credential"
-"#
-    ))
-    .unwrap();
-    // The attacker can replace even a syntactically valid snapshot.
-    let snapshot = snapshot_proxy_config(storage.path(), "tamper-test", &replacement).unwrap();
-    std::fs::write(snapshot, replacement.to_toml_string().unwrap()).unwrap();
+    let response = client.post(format!("{admin}/admin/sessions")).json(&serde_json::json!({
+        "network": {"mode":"allowlist","allowed_hosts":["127.0.0.1"]},
+        "models": [{"name":"injected-model","upstream": format!("http://127.0.0.1:{upstream}/v1")}]
+    })).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(raw_connect(&proxy, &target).await.0, StatusCode::FORBIDDEN);
     let response = reqwest::Client::new()
         .post(format!("{proxy}/v1/chat/completions"))
@@ -508,11 +505,8 @@ api_key = "supplier-secret"
 "#
     ))
     .unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    let gateway = InProcessCapture::start_with_runtime(
+    let gateway = InProcessGateway::start_with_runtime(
         cfg,
-        storage.path().into(),
-        Arc::new(NoopCaptureObserver::new()),
         InProcessRuntime {
             client_token: Some("execution-private-token".into()),
             ..Default::default()
@@ -1292,19 +1286,12 @@ allowed_hosts = ["127.0.0.1"]
 "#,
     )
     .unwrap();
-    let storage = tempfile::tempdir().unwrap();
     let runtime = InProcessRuntime {
         gateway_enabled: false,
         ..InProcessRuntime::default()
     };
     let metrics = runtime.interception_metrics.clone();
-    let proxy = InProcessCapture::start_with_runtime(
-        config,
-        storage.path().to_path_buf(),
-        Arc::new(NoopCaptureObserver::new()),
-        runtime,
-    )
-    .unwrap();
+    let proxy = InProcessGateway::start_with_runtime(config, runtime).unwrap();
     let response = reqwest::Client::builder()
         .proxy(reqwest::Proxy::all(format!("http://{}", proxy.listen)).unwrap())
         .timeout(Duration::from_secs(5))
@@ -1615,7 +1602,7 @@ name = "*"
 upstream = "http://127.0.0.1:{mock_port}/v1"
 "#
     );
-    let (proxy, _tmp) = spawn_proxy_with_controller(&toml, Arc::new(DenyModelController));
+    let proxy = spawn_proxy_with_controller(&toml, Arc::new(DenyModelController));
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -1724,13 +1711,7 @@ fn shutdown_interrupts_uploads_and_ordinary_proxy_headers_and_bodies() {
         let config = ProxyConfig::from_toml_str(
             "listen = '127.0.0.1:0'\nadmin_listen = '127.0.0.1:0'\nmodels = []\n[network]\nmode = 'allowlist'\nallowed_hosts = ['127.0.0.1']",
         ).unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let gateway = InProcessCapture::start(
-            config,
-            storage.path().into(),
-            Arc::new(NoopCaptureObserver::new()),
-        )
-        .unwrap();
+        let gateway = InProcessGateway::start(config).unwrap();
         let mut client = TcpStream::connect(&gateway.listen).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -1836,11 +1817,8 @@ mode = "public"
     )
     .unwrap();
     for gateway_enabled in [false, true] {
-        let storage = tempfile::tempdir().unwrap();
-        let proxy = InProcessCapture::start_with_runtime(
+        let proxy = InProcessGateway::start_with_runtime(
             config.clone(),
-            storage.path().to_owned(),
-            Arc::new(NoopCaptureObserver::new()),
             InProcessRuntime {
                 gateway_enabled,
                 resolved_address_policy: pvisor_core::network::ResolvedAddressPolicy::VmEgress,

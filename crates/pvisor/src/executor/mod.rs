@@ -1,6 +1,5 @@
 //! Executor contract, concrete backends, and their isolation helpers.
 
-pub(crate) mod container;
 #[cfg(target_os = "linux")]
 pub(crate) mod host_exec;
 pub(crate) mod logs;
@@ -11,8 +10,7 @@ pub mod sandbox;
 pub(crate) mod vm;
 
 use async_trait::async_trait;
-use pvisor_core::ExecutorPlan;
-use pvisor_core::StdioMode;
+use pvisor_core::{ExecutorPlan, ProcessOutput, StdioMode};
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -85,9 +83,9 @@ pub trait Executor: Send + Sync {
 }
 
 #[derive(Debug)]
-pub(crate) struct Captured {
-    pub text: String,
-    pub truncated: bool,
+struct Captured {
+    text: String,
+    truncated: bool,
 }
 
 pub(crate) fn stdio(mode: StdioMode) -> Stdio {
@@ -98,11 +96,23 @@ pub(crate) fn stdio(mode: StdioMode) -> Stdio {
     }
 }
 
-pub(crate) async fn read_limited<R: AsyncRead + Unpin>(
-    reader: R,
+type CaptureTask = tokio::task::JoinHandle<std::io::Result<Captured>>;
+
+fn start_capture(
+    child: &mut tokio::process::Child,
     limit: usize,
-) -> std::io::Result<Captured> {
-    drain_output(reader, limit, None, None).await
+    stop: Option<tokio_util::sync::CancellationToken>,
+    [out_log, err_log]: [Option<logs::Stream>; 2],
+) -> [Option<CaptureTask>; 2] {
+    let stdout = child
+        .stdout
+        .take()
+        .map(|pipe| tokio::spawn(drain_output(pipe, limit, stop.clone(), out_log)));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|pipe| tokio::spawn(drain_output(pipe, limit, stop, err_log)));
+    [stdout, stderr]
 }
 
 async fn drain_output<R: AsyncRead + Unpin>(
@@ -145,12 +155,19 @@ async fn drain_output<R: AsyncRead + Unpin>(
     Ok(Captured { text, truncated })
 }
 
-pub(crate) async fn join_capture(
-    task: Option<tokio::task::JoinHandle<std::io::Result<Captured>>>,
-) -> Option<Captured> {
-    match task {
-        Some(task) => task.await.ok().and_then(Result::ok),
-        None => None,
+async fn join_capture([stdout, stderr]: [Option<CaptureTask>; 2]) -> ProcessOutput {
+    async fn join(task: Option<CaptureTask>) -> Option<Captured> {
+        task?.await.ok()?.ok()
+    }
+    captured_output(join(stdout).await, join(stderr).await)
+}
+
+fn captured_output(stdout: Option<Captured>, stderr: Option<Captured>) -> ProcessOutput {
+    ProcessOutput {
+        stdout_truncated: stdout.as_ref().is_some_and(|c| c.truncated),
+        stderr_truncated: stderr.as_ref().is_some_and(|c| c.truncated),
+        stdout: stdout.map(|c| c.text),
+        stderr: stderr.map(|c| c.text),
     }
 }
 
@@ -159,19 +176,54 @@ mod output_tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::both(StdioMode::Capture, StdioMode::Capture, Some("out"), Some("err"))]
+    #[case::stdout_only(StdioMode::Capture, StdioMode::Null, Some("out"), None)]
+    #[case::stderr_only(StdioMode::Null, StdioMode::Capture, None, Some("err"))]
+    #[case::neither(StdioMode::Null, StdioMode::Null, None, None)]
+    #[tokio::test]
+    async fn child_pipes_have_independent_capture_limits(
+        #[case] stdout: StdioMode,
+        #[case] stderr: StdioMode,
+        #[case] expected_out: Option<&str>,
+        #[case] expected_err: Option<&str>,
+    ) {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "printf out; printf error >&2"])
+            .stdout(stdio(stdout))
+            .stderr(stdio(stderr))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let tasks = start_capture(&mut child, 3, None, [None, None]);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            assert!(child.wait().await.unwrap().success());
+            join_capture(tasks).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(output.stdout.as_deref(), expected_out);
+        assert_eq!(output.stderr.as_deref(), expected_err);
+        assert!(!output.stdout_truncated);
+        assert_eq!(output.stderr_truncated, expected_err.is_some());
+    }
+
     #[tokio::test]
     async fn bounded_capture_drains_output_after_the_limit() {
         let (reader, mut writer) = tokio::io::duplex(16);
         let writer = tokio::spawn(async move { writer.write_all(&[b'x'; 32768]).await.unwrap() });
-        let captured =
-            tokio::time::timeout(std::time::Duration::from_secs(2), read_limited(reader, 8))
-                .await
-                .unwrap()
-                .unwrap();
+        let captured = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drain_output(reader, 8, None, None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         writer.await.unwrap();
         assert_eq!(captured.text, "xxxxxxxx");
         assert!(captured.truncated);
-        let captured = read_limited(&b"ok"[..], 8).await.unwrap();
+        let captured = drain_output(&b"ok"[..], 8, None, None).await.unwrap();
         assert_eq!(captured.text, "ok");
         assert!(!captured.truncated);
     }

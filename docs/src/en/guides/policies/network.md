@@ -1,17 +1,16 @@
 # Control network access with OverlayNet
 
-OverlayNet implements allow, deny, and bandwidth policies. Host/container runs use an in-process HTTP proxy; libkrun VM runs use an in-process smoltcp IPv4 TCP/DNS data plane. Read this with [capabilities and evidence](../../concepts/capabilities-and-evidence.md).
+OverlayNet implements allow, deny, and bandwidth policies. Host runs use an in-process HTTP proxy; VM runs use an in-process smoltcp IPv4 TCP/DNS data plane. Read this with [capabilities and evidence](../../concepts/capabilities-and-evidence.md).
 
 ## Network boundaries {#网络边界}
 
 | Path | Coverage | Direct egress |
 | --- | --- | --- |
-| Ordinary host/container explicit proxy | Proxied HTTP/HTTPS | Ignoring proxy, NO_PROXY, and direct sockets bypass it |
+| Ordinary host explicit proxy | Proxied HTTP/HTTPS | Ignoring proxy, NO_PROXY, and direct sockets bypass it |
 | Linux host deny-all | Private network namespace | Blocks direct IP egress; retains needed Run communication |
 | macOS host deny-all | Seatbelt sockets | Blocks external IP/ambient Unix sockets; retains declared local communication |
 | macOS host `--safe` | Seatbelt plus assigned loopback proxy | Blocks direct external connections; proxy enforces selective rules |
 | Linux safe selective proxy | Supervisor loopback proxy | Cooperative; use VM or deny-all for mandatory networking |
-| Container network none | OCI networking | Offline; incompatible with local proxy/Gateway requiring host networking |
 | VM `--overlaynet auto` | smoltcp IPv4 TCP/DNS | No guest bypass; unsupported UDP/IPv6/ICMP/QUIC/inbound fails closed |
 | VM off | No guest networking | Offline |
 
@@ -22,7 +21,9 @@ Check observations for the specific Run. File staging does not change networking
 Pass one or more allow flags before the agent command:
 
 ```bash
-pvisor spawn \
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\n' > "$task"
+pvisor run --config "$task" \
   --overlaynet-allow api.openai.com:443 \
   --overlaynet-allow pypi.org:443 \
   -- agent-command
@@ -37,10 +38,10 @@ Use `--overlaynet off|auto|proxy` as the main OverlayNet switch:
 | Mode | Executor | Boundary |
 | --- | --- | --- |
 | `off` | Any | OverlayNet disabled |
-| `proxy` | Host/container | Cooperative host proxy |
+| `proxy` | Host | Cooperative host proxy |
 | `auto` | VM (recommended) | Mandatory smoltcp data plane |
 
-Without an explicit mode, policy flags and Gateway capture infer the mode from the executor.
+Without an explicit mode, policy flags and `--gateway-mode route` infer the mode from the executor.
 
 ## Choose a policy
 
@@ -58,7 +59,7 @@ Allow, deny, and limit flags are all repeatable. An explicit deny takes preceden
 Targets accept exact hostnames, wildcard suffixes, IP/CIDR, and optional ports:
 
 ```bash
-pvisor spawn \
+pvisor run --config "$task" \
   --overlaynet-allow '*.example.com:443' \
   --overlaynet-allow 203.0.113.10:443 \
   --overlaynet-deny 169.254.0.0/16 \
@@ -68,10 +69,10 @@ pvisor spawn \
 ### Reject ordinary egress
 
 ```bash
-pvisor spawn --overlaynet-deny-all -- agent-command
+pvisor run --config "$task" --overlaynet-deny-all -- agent-command
 ```
 
-Host Runs install the namespace/Seatbelt network boundary from the table above; containers should use `--container-network none` to block connections outside the proxy. VM `auto` rejects ordinary guest TCP egress. Deny-all does not block a configured internal Gateway route; for complete offline execution, disable the Gateway and use `off` on the VM.
+Host Runs install the namespace/Seatbelt network boundary from the table above. VM `auto` rejects ordinary guest TCP egress. Deny-all does not block a configured internal Gateway route; for complete offline execution, disable the Gateway and use `off` on the VM.
 
 `--overlaynet-deny-all` does not support stacking allow exceptions. To default to deny-all while allowing a few addresses, declare the allowed targets directly instead of starting from deny-all: as soon as `--overlaynet-allow` appears, pVisor adopts an allowlist policy, allowing matching targets and denying other proxied targets by default.
 
@@ -80,7 +81,7 @@ Host Runs install the namespace/Seatbelt network boundary from the table above; 
 Set a global limit and a stricter per-target limit:
 
 ```bash
-pvisor spawn \
+pvisor run --config "$task" \
   --overlaynet-limit 10mbps \
   --overlaynet-limit api.openai.com:443=2mbps \
   -- agent-command
@@ -97,7 +98,7 @@ Use TOML for multiple ports, transports, or intentional private-address resoluti
 command = ["agent-command"]
 
 [overlaynet]
-mode = "auto" # VM 使用 smoltcp；host/container 使用 "proxy"
+mode = "auto" # VM: smoltcp; host: "proxy"
 policy = "allowlist"
 
 [[overlaynet.rules]]
@@ -118,7 +119,7 @@ bytes_per_second = 250000
 Run:
 
 ```bash
-pvisor spawn --config run.toml
+pvisor run --config run.toml
 ```
 
 Transports: http, https, tcp_tunnel. Empty ports/transports mean unrestricted in that dimension.
@@ -129,16 +130,16 @@ For host DNS/TUN fake-IP connectors, VM accepts 198.18/15 aliases only after log
 
 ## Understanding which clients are controlled
 
-For host/container Runs, pVisor injects `HTTP_PROXY`, `HTTPS_PROXY`, their lowercase forms, and `ALL_PROXY` into the agent process. HTTP clients that honor these settings go through OverlayNet; the proxy supports ordinary HTTP forwarding and HTTPS `CONNECT` tunnels.
+For host Runs, pVisor injects `HTTP_PROXY`, `HTTPS_PROXY`, their lowercase forms, and `ALL_PROXY` into the agent process. HTTP clients that honor these settings go through OverlayNet; the proxy supports ordinary HTTP forwarding and HTTPS `CONNECT` tunnels.
 
-The following paths are outside the boundary of an ordinary cooperative host/container proxy policy:
+The following paths are outside the boundary of an ordinary cooperative host proxy policy:
 
 - A client that ignores or deletes the proxy environment variables.
 - A destination added to `NO_PROXY`.
 - A program that creates sockets directly.
 - DNS and UDP traffic that does not go through the HTTP proxy.
 
-A host/container cooperative-proxy Run therefore reports `safety.network_non_bypassable = false`. When you must block direct egress, use `pvisor spawn --overlaynet-deny-all -- COMMAND`. Linux creates a private network namespace. macOS uses Seatbelt to block non-loopback IPs and host ambient Unix sockets, while keeping the loopback proxy and IPC inside private Session directories. Container Runs can also use `--container-network none`. The VM executor defaults to `[overlaynet] mode = "auto"`, where the guest uses a static IPv4 address and smoltcp provides synthetic DNS and policy-controlled IPv4 TCP; `mode = "off"` takes the VM offline. Gateway capture is exposed through the guest's virtual router; the container executor still requires `--container-network host` when it uses the in-process proxy.
+A host cooperative-proxy Run therefore reports `safety.network_non_bypassable = false`. When you must block direct egress, use `pvisor run --config "$task" --overlaynet-deny-all -- COMMAND`. Linux creates a private network namespace. macOS uses Seatbelt to block non-loopback IPs and host ambient Unix sockets, while keeping the loopback proxy and IPC inside private Session directories. The VM executor defaults to `[overlaynet] mode = "auto"`, where the guest uses a static IPv4 address and smoltcp provides synthetic DNS and policy-controlled IPv4 TCP; `mode = "off"` takes the VM offline. Gateway is exposed through the guest's virtual router.
 
 ## Session, workspace, and user policy
 
@@ -168,7 +169,7 @@ deny = ["generated/private/**"]
 
 Every declared network layer and base network policy must allow the request. An omitted `default_action` denies unmatched targets; a deny-only or bandwidth-limiting policy must set `default_action = "allow"` explicitly. Any explicit deny in a layer, a port/transport restriction, or a failed resolved-address safety check rejects the request, and matching bandwidth limits from every layer all stack. File policies combine across layers as deny > warn > allow; allow cannot override another layer's restrictions. File globs are relative to the staged workspace view. Policy is fixed for the Execution; changing the file only affects later Sessions.
 
-Network layers enable an explicit cooperative proxy for host/container auto. File layers create staging if absent. VM auto stays mandatory; off stays offline.
+Network layers enable an explicit cooperative proxy for host auto. File layers create staging if absent. VM auto stays mandatory; off stays offline.
 
 Embedding uses SessionSpec.policies and must configure corresponding file/network drivers through PVisorBuilder; missing drivers reject execution.
 
@@ -177,26 +178,25 @@ Embedding uses SessionSpec.policies and must configure corresponding file/networ
 The current directory is a reusable workspace by default; each invocation preserves a separate Run under pVisor's default record root:
 
 ```bash
-pvisor spawn \
+pvisor run --config "$task" \
   --overlaynet-deny 169.254.0.0/16 \
   -- agent-command
 
-pvisor status --review --json last | jq '{policy: .network.policy,
+pvisor review --json last | jq '{policy: .network.policy,
      interception: .network.interception,
      counters: .network.intercepted,
      non_bypassable: .safety.network_non_bypassable}'
 ```
 
-These counters describe traffic handled by the current OverlayNet driver. They cannot count traffic that bypasses a cooperative host/container proxy; the VM smoltcp profile has no guest network bypass beyond its supported TCP/DNS data plane.
+These counters describe traffic handled by the current OverlayNet driver. They cannot count traffic that bypasses a cooperative host proxy; the VM smoltcp profile has no guest network bypass beyond its supported TCP/DNS data plane.
 
 ## Troubleshooting
 
 | Symptom | Check |
 | --- | --- |
 | An allowed hostname resolves to loopback or a private address and is still rejected | Use an explicit IP/CIDR rule, or set `allow_private_ips = true` only on a narrowly scoped structured rule |
-| Requests still succeed under `--overlaynet-deny-all` | Check the executor, the controls actually installed, and internal Gateway routes; use `--container-network none` for an offline container |
-| pVisor cannot bind the proxy port | Choose a free nonzero port with `--overlaynet-listen 127.0.0.1:19082` |
-| A container cannot reach the proxy | Use `--container-network host` |
+| Requests still succeed under `--overlaynet-deny-all` | Check the executor, the controls actually installed, and internal Gateway routes |
+| pVisor cannot bind the proxy port | Choose a free nonzero port with `overlaynet.listen = "127.0.0.1:19082"` |
 | VM `proxy` mode is rejected | Use `auto` to select smoltcp, or `off` to take the guest offline |
 
 Run [`examples/pvisor/03-network-isolation`](https://github.com/DeepLinkNext/pVisor/tree/main/examples/pvisor/03-network-isolation) to compare selective allow and deny rules with a direct connection to the same local server. This tests the cooperative proxy, not `--overlaynet-deny-all`.

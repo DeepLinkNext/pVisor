@@ -1,4 +1,4 @@
-# 捕获与回放文件
+# 回放文件
 
 ## 该看哪个文件 {#ownership}
 
@@ -6,7 +6,6 @@
 
 | 文件 | 所有者与用途 |
 | --- | --- |
-| `.capture/events.trace.jsonl` | [Gateway](gateway.md) 记录经过它的模型流量，重建对话与调用关联 |
 | `replay-events.jsonl` | [Replay](replay.md) 在运行锁保护下记录工具和续跑的起止边界 |
 
 ## JSONL 格式 {#format}
@@ -21,7 +20,7 @@
 
 一个写入方持有独占文件锁。每次调用追加一条已校验的记录并同步数据。重复调用可能追加另一条记录。写入方不维护 ID 索引或依赖图。读取已关闭的轨迹时获取共享锁。
 
-Gateway 在 story worker 中检查已提交的 ID。Replay 持有 `run.lock`，检查工具调用和续跑边界。两项检查都由应用执行。用同一 ID 再次调用 `TraceFile::append` 仍可能产生新位置。
+Replay 持有 `run.lock`，检查工具调用和续跑边界。用同一 ID 再次调用 `TraceFile::append` 仍可能产生新位置。
 
 ## 恢复 {#recovery}
 

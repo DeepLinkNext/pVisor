@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-008 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor \
+> pvisor run --config ./pvisor.toml \
 >   --memory 256MiB \
 >   --max-processes 32 \
 >   --max-cpu-time 5s \

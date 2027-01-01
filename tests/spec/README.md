@@ -51,8 +51,8 @@ into every feature.
 | Staging | [stage/README.md](stage/README.md) | Review, selective apply, conflicts, drop and staged binds |
 | Checkpoints | [checkpoint/README.md](checkpoint/README.md) | Checkpoint, restore and fork |
 | Configuration | [config/README.md](config/README.md) | TOML/RunSpec input, result publication and parse refusal |
-| Containers | [container/README.md](container/README.md) | Native OCI Session executor, distinct from Docker commands |
-| Gateway | [gateway/README.md](gateway/README.md) | Gateway routing and capture |
+| Containers | [container/README.md](container/README.md) | Refusal of retired native OCI task settings, distinct from VM-backed Docker commands |
+| Gateway | [gateway/README.md](gateway/README.md) | Routing without recording and refusal of capture settings |
 | Isolation | [isolation/README.md](isolation/README.md) | Host boundary and denied effects |
 | Network | [network/README.md](network/README.md) | Network configuration and policy |
 | Replay | [replay/README.md](replay/README.md) | Recorded execution and replay |
@@ -81,6 +81,13 @@ mise run test-spec-fixtures
 `--require-reviewed` refuses execution until maintainers authorize a review
 policy for Scrut. Existing ledgers are not approvals for Scrut and are not
 rewritten by tests.
+
+The [pre-migration cases and digests](https://github.com/DeepLinkNext/pVisor/tree/e4143c44a5af4e0e0e0ff7a438afd9c5c952f388/tests/spec)
+retain the old CLI contracts. The current DOC and STAGE cases keep their IDs:
+supported tasks use `run --config` or `run --spec`, and scripted discard
+binds the remaining inventory with `--reviewed`. Native OCI execution and
+Gateway recording now have refusal checks. `fixtures/regression/migration_contracts.json`
+pins the current 72 claims, scripts and XFAIL settings; it is not an approval ledger.
 
 Preserve existing assertions, exception reasons and approval records. Passing
 tests are execution evidence, not human approval. Missing prerequisites in an

@@ -1,37 +1,24 @@
-# S-DOC-033：F04 显式 OCI runtime 与高级 container 参数
+# S-DOC-033：F04 逐项拒绝旧的 OCI 挂载和身份参数
 
 
-建议场景：适合由 runc/crun 直接启动 OCI 容器的任务。
+**语义**：原生 OCI 的平台、工作目录、用户、只读根文件系统和挂载参数都不能被其他执行器接受。
 
-准备：OCI runtime 可运行，并为脚本设置 PVISOR_CASE_CONTAINER_IMAGE。
+**理由**：逐项传入旧参数，避免第一个解析错误掩盖其他参数被意外接受的问题。
 
-**语义**：容器成功退出。`read_only=false` 使绑定目录可写，即使 rootfs 只读；`--container-workdir` 在 Run 没有 cwd 时才作为回退。此例仅检查组合启动，未分别检查用户身份和读写行为。
-
-**理由**：由指定的 pVisor 构建直接调用 runc，声明平台、uid/gid、工作目录、只读 rootfs，并把宿主目录绑定到 `/workspace`。不向容器注入 pVisor。
-
-**违反示例**：高级 OCI 参数被接受但容器失败，或被错误记为其他 executor。
+**违反示例**：任何一个旧参数被忽略，或允许了意外的共享写入。
 
 ```scrut {output_stream: combined, timeout: 190s}
 $ python3 "$TESTDIR/../fixture.py" doc S-DOC-033 --timeout 180 <<'CASE'
 > require_python3
-> require_container
-> require_runc
 > case_setup
-> case_run success <<'CASE_COMMAND'
-> pvisor --executor container \
->   --container-runtime runc \
->   --rootfs "image=$CASE_CONTAINER_IMAGE" \
->   --container-platform linux/amd64 \
->   --container-network none \
->   --container-workdir /workspace \
->   --container-user 1000:1000 \
->   --container-read-only-rootfs \
->   --container-mount "source=\"$WS\",target=\"/workspace\",read_only=false" \
->   -- "$CASE_TRUE"
-> CASE_COMMAND
->
-> bundle_expect run.executor.kind container
-> bundle_expect run.state completed
+> assert_task_refused 125 'unknown flag: --container-platform' --config ./pvisor.toml --container-platform linux/amd64
+> assert_task_refused 125 'unknown flag: --container-workdir' --config ./pvisor.toml --container-workdir /workspace
+> assert_task_refused 125 'unknown flag: --container-user' --config ./pvisor.toml --container-user 1000:1000
+> assert_task_refused 125 'unknown flag: --container-read-only-rootfs' --config ./pvisor.toml --container-read-only-rootfs
+> assert_task_refused 125 'unknown flag: --container-mount' --config ./pvisor.toml \
+>   --container-mount "source=\"$WS\",target=\"/workspace\",read_only=false"
+> printf '[[container.mounts]]\nsource = "."\ntarget = "/workspace"\n' > mounts.toml
+> assert_task_refused 1 'unknown field `container`' --config mounts.toml
 > CASE
 PASS S-DOC-033
 ```

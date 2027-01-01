@@ -5,6 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+pub(crate) const MAX_REASONING_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_REASONING_TOOLS: usize = 64;
+pub(crate) const MAX_TOOL_ID_BYTES: usize = 4096;
+
 /// Per-session cache: tool_call_id → reasoning_content to echo on follow-up requests.
 #[derive(Debug, Default)]
 pub struct ReasoningCache {
@@ -16,14 +20,14 @@ impl ReasoningCache {
         if reasoning.is_empty() {
             return;
         }
-        if reasoning.len() > 16 * 1024 {
+        if reasoning.len() > MAX_REASONING_BYTES {
             return;
         }
         for id in tool_call_ids {
-            if id.is_empty() || id.len() > 4096 {
+            if id.is_empty() || id.len() > MAX_TOOL_ID_BYTES {
                 continue;
             }
-            if self.by_tool_call.len() >= 64 {
+            if self.by_tool_call.len() >= MAX_REASONING_TOOLS {
                 self.by_tool_call.clear();
             }
             self.by_tool_call.insert(id.clone(), reasoning.to_string());
@@ -44,7 +48,7 @@ pub struct ReasoningCacheHandle {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 struct ReasoningScope {
     agent: String,
-    story: String,
+    session: String,
     provider: String,
     upstream: Option<String>,
 }
@@ -63,7 +67,7 @@ impl ReasoningScope {
         // Four JSON fields require two brackets and three commas.
         5usize
             .saturating_add(quoted_len(&self.agent))
-            .saturating_add(quoted_len(&self.story))
+            .saturating_add(quoted_len(&self.session))
             .saturating_add(quoted_len(&self.provider))
             .saturating_add(self.upstream.as_deref().map_or(4, quoted_len))
     }
@@ -74,14 +78,20 @@ impl ReasoningCacheHandle {
         Self::default()
     }
 
-    pub(crate) fn scoped(&self, ctx: &crate::engine::CallContext) -> Self {
+    pub(crate) fn scoped(
+        &self,
+        agent: &str,
+        session: &str,
+        provider: &str,
+        upstream: &str,
+    ) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
             scope: ReasoningScope {
-                agent: ctx.agent_id().to_string(),
-                story: ctx.story.story_id().as_str().to_string(),
-                provider: ctx.provider.as_str().to_string(),
-                upstream: ctx.upstream_url.clone(),
+                agent: agent.to_owned(),
+                session: session.to_owned(),
+                provider: provider.to_owned(),
+                upstream: Some(upstream.to_owned()),
             },
         }
     }
@@ -159,66 +169,63 @@ mod tests {
     fn typed_scope_counts_escaped_controls(#[case] upstream: Option<&str>) {
         let scope = ReasoningScope {
             agent: "\u{0000}\u{0008}\u{000c}\r\n\t\"\\".into(),
-            story: "你好😀".into(),
+            session: "你好😀".into(),
             provider: "test".into(),
             upstream: upstream.map(str::to_owned),
         };
         assert_eq!(
             scope.bytes(),
-            serde_json::to_string(&(&scope.agent, &scope.story, &scope.provider, &scope.upstream))
-                .unwrap()
-                .len()
+            serde_json::to_string(&(
+                &scope.agent,
+                &scope.session,
+                &scope.provider,
+                &scope.upstream
+            ))
+            .unwrap()
+            .len()
         );
     }
 
     proptest::proptest! {
         #[test]
         fn typed_scope_retains_json_byte_limit(
-            agent in ".{0,32}", story in ".{0,32}", provider in ".{0,32}",
+            agent in ".{0,32}", session in ".{0,32}", provider in ".{0,32}",
             upstream in proptest::option::of(".{0,32}"),
         ) {
-            let scope = ReasoningScope { agent, story, provider, upstream };
+            let scope = ReasoningScope { agent, session, provider, upstream };
             let encoded = serde_json::to_string(&(
-                &scope.agent, &scope.story, &scope.provider, &scope.upstream,
+                &scope.agent, &scope.session, &scope.provider, &scope.upstream,
             )).unwrap();
             proptest::prop_assert_eq!(scope.bytes(), encoded.len());
         }
     }
 
     #[test]
-    fn scoped_reasoning_does_not_cross_story_or_provider() {
+    fn scoped_reasoning_does_not_cross_session_agent_or_provider() {
         let handle = ReasoningCacheHandle::new();
-        let mut ctx = crate::engine::CallContext::new(
-            crate::engine::StoryContext::from_route(
-                crate::session::storage::CaptureRoute {
-                    root_session: Some("run".into()),
-                    session_id: "s1".into(),
-                    storage_session_id: "s1".into(),
-                    subagent_id: None,
-                },
-                "agent",
-            ),
-            crate::Call::from_headers(&axum::http::HeaderMap::new()),
-            Vec::new(),
-            crate::engine::CallCaptureConfig {
-                level: crate::config::CaptureLevel::Full,
-                client_model: "m".into(),
-                upstream_model: "m".into(),
-                provider: crate::provider::ProviderKind::OpenAi,
-                protocol: crate::protocol::ProtocolKind::Responses,
-                debug_on: false,
-            },
-        );
-        ctx.attach_upstream_url("https://one.invalid/v1/chat/completions");
-        handle.scoped(&ctx).remember(&["same".into()], "one");
+        let scoped =
+            |session, provider, upstream| handle.scoped("agent", session, provider, upstream);
+        let first = scoped("s1", "openai", "https://one.invalid/v1/chat/completions");
+        first.remember(&["same".into()], "one");
         let message = json!({"role":"assistant", "tool_calls":[{"id":"same"}]});
         let mut own = vec![message.clone()];
-        handle.scoped(&ctx).apply_to_messages(&mut own);
+        first.apply_to_messages(&mut own);
         assert_eq!(own[0]["reasoning_content"], "one");
-        ctx.attach_upstream_url("https://other.invalid/v1/chat/completions");
-        let mut other = vec![message];
-        handle.scoped(&ctx).apply_to_messages(&mut other);
-        assert_eq!(other[0]["reasoning_content"], "");
+        for scope in [
+            handle.scoped(
+                "other",
+                "s1",
+                "openai",
+                "https://one.invalid/v1/chat/completions",
+            ),
+            scoped("s1", "openai", "https://other.invalid/v1/chat/completions"),
+            scoped("s1", "other", "https://one.invalid/v1/chat/completions"),
+            scoped("s2", "openai", "https://one.invalid/v1/chat/completions"),
+        ] {
+            let mut other = vec![message.clone()];
+            scope.apply_to_messages(&mut other);
+            assert_eq!(other[0]["reasoning_content"], "");
+        }
         let mut cache = ReasoningCache::default();
         for i in 0..1000 {
             cache.remember(&[i.to_string()], "reason");

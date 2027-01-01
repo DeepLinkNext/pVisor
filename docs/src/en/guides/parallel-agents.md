@@ -19,12 +19,16 @@ Run one task in each of two independent checkouts/worktrees, with a separate sta
 
 ```bash
 # Terminal A / workspace A
-pvisor spawn --safe --stage ../stage-a -- codex
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" --stage ../stage-a -- codex
 # Terminal B / workspace B
-pvisor spawn --safe --stage ../stage-b -- claude
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
+pvisor run --config "$task" --stage ../stage-b -- claude
 
-pvisor status --review ../stage-a
-pvisor status --review ../stage-b
+pvisor review --details ../stage-a
+pvisor review --details ../stage-b
 ```
 
 This is not a batch scheduling interface. Once you pick a result, merge it per workspace and integrate through your existing Git flow; do not copy and merge the upper directories of several tasks, and do not apply concurrently into the same target tree.
@@ -42,15 +46,17 @@ Validate with two tasks first, then record processes, FUSE mounts, VM memory, di
 Start with shell tasks to verify independent workspaces and records. Run this Bash script from the original repository directory using the two worktrees created above. Each task creates its own file. The host executor must support `--safe` runs.
 
 ```bash
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\nstdio = "capture"\n' > "$task"
 (
   cd ../pvisor-task-a
-  pvisor spawn --safe --overlaynet-deny-all --stdio capture \
+  pvisor run --config "$task" --overlaynet-deny-all \
     --stage ../stage-batch-a -- /bin/sh -c 'printf "A\n" > result-a.txt'
 ) &
 pid_a=$!
 (
   cd ../pvisor-task-b
-  pvisor spawn --safe --overlaynet-deny-all --stdio capture \
+  pvisor run --config "$task" --overlaynet-deny-all \
     --stage ../stage-batch-b -- /bin/sh -c 'printf "B\n" > result-b.txt'
 ) &
 pid_b=$!
@@ -60,8 +66,8 @@ wait "$pid_a" || code_a=$?
 wait "$pid_b" || code_b=$?
 printf 'A=%s B=%s\n' "$code_a" "$code_b"
 
-pvisor status --review ../stage-batch-a
-pvisor status --review ../stage-batch-b
+pvisor review --details ../stage-batch-a
+pvisor review --details ../stage-batch-b
 pvisor inspect --files ../stage-batch-a -- cat result-a.txt
 pvisor inspect --files ../stage-batch-b -- cat result-b.txt
 ```
@@ -70,7 +76,7 @@ Expect two zero exit codes, staged files containing A and B, and no new files in
 
 ```bash
 pvisor apply ../stage-batch-a --path result-a.txt
-pvisor drop ../stage-batch-b
+pvisor drop -i ../stage-batch-b
 git -C ../pvisor-task-a diff --stat
 git -C ../pvisor-task-a status --short
 ```

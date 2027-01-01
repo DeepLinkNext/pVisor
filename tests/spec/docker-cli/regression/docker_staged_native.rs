@@ -109,6 +109,12 @@ impl Fixture {
         output
     }
 
+    fn discard(&self, options: &[&str]) {
+        let review = json(self.ok(&[&["review", "native-test", "--json"][..], options].concat()));
+        let id = review["review_context"]["review_id"].as_str().unwrap();
+        self.ok(&[&["drop", "native-test", "--reviewed", id][..], options].concat());
+    }
+
     fn refused(&self, args: &[&str], diagnostic: &str) -> Output {
         let output = self.call(args);
         assert!(
@@ -256,7 +262,7 @@ fn native_staged_partial_apply_drop_and_restart_generation() {
     assert!(!f.sources[0].join("added").exists());
     assert!(f.sources[0].join("delete").exists());
     f.refused(&["start", "native-test"], "unaccepted staged changes");
-    f.ok(&["drop", "native-test"]);
+    f.discard(&[]);
     assert_eq!(fs::read(f.sources[0].join("edit")).unwrap(), b"changed\n");
     assert!(!f.sources[0].join("added").exists());
     assert!(f.sources[0].join("delete").exists());
@@ -269,7 +275,7 @@ fn native_staged_partial_apply_drop_and_restart_generation() {
         &["apply", stage.to_str().unwrap(), "--all", "--json"],
         "stale container generation",
     );
-    f.ok(&["drop", "native-test"]);
+    f.discard(&[]);
 }
 
 fn preview_is_readonly(format: &str) {
@@ -356,7 +362,7 @@ fn native_staged_multiple_mounts_require_exact_selection() {
     assert_eq!(snapshot(&f.stage(0)), left);
     assert!(!f.sources[0].join("result").exists());
     assert_eq!(fs::read(f.sources[1].join("result")).unwrap(), b"right\n");
-    f.ok(&["drop", "native-test", "--mount", "/workspace-0"]);
+    f.discard(&["--mount", "/workspace-0"]);
     assert!(!f.sources[0].join("result").exists());
     assert_eq!(fs::read(f.sources[1].join("result")).unwrap(), b"right\n");
 }
@@ -400,7 +406,7 @@ fn native_staged_live_operations_are_refused() {
     assert!(!f.sources[0].join("result").exists());
     f.ok(&["stop", "-t", "1", "native-test"]);
     f.ok(&["review", "native-test", "--json"]);
-    f.ok(&["drop", "native-test"]);
+    f.discard(&[]);
     assert!(!f.sources[0].join("result").exists());
 }
 
@@ -422,7 +428,7 @@ fn native_staged_source_content_conflict_is_rejected() {
         "{response}"
     );
     assert_eq!(snapshot(&f.sources[0]), before);
-    f.ok(&["drop", "native-test"]);
+    f.discard(&[]);
     assert_eq!(snapshot(&f.sources[0]), before);
 }
 

@@ -3,7 +3,7 @@
 use anyhow::{Context, ensure};
 use clap::{Parser, ValueEnum};
 use pvisor::{OverlayHint, PVisor, VmExecutor, VmSettings};
-use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
+use pvisor_core::{ExecutionState, SessionSpec, StdioMode};
 use serde_json::{Value, json};
 use std::{os::unix::fs::MetadataExt, path::PathBuf, sync::Arc, time::Instant};
 use tokio::time::{Duration, sleep};
@@ -200,7 +200,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         .build();
     let mut spec = SessionSpec::process("lifecycle-benchmark", "integrity", "/usr/bin/python3");
     spec.runtime.timeout_ms = Some(900_000);
-    let Invocation::Process(p) = &mut spec.invocation;
+    let p = &mut spec.invocation;
     p.args = vec![
         "-c".into(),
         GUEST.into(),

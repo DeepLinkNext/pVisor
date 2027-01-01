@@ -129,7 +129,6 @@ unshare --user --map-root-user true
 command -v pvisor
 pvisor --version
 pvisor run --help
-pvisor spawn --help
 pvisor review --help
 pvisor apply --help
 pvisor drop --help
@@ -140,7 +139,7 @@ pvisor rm --help
 若指向其他 CLI，请重新激活虚拟环境，或将目标 `bin` 目录放到 `PATH` 最前面再检查。
 发行版和开发版可能显示相同的版本号。
 
-交互审查需要 `review --diff`、`review --files`、`apply --interactive --path` 和 `drop --interactive`。Mac 示例还要有 `spawn --vm` 和 `--stage`。Linux 镜像示例需要 `-v HOST:GUEST:stage`。只有本机工具示例需要 `run @host`。
+交互审查需要 `review --diff`、`review --files`、`apply --interactive --path` 和 `drop --interactive`。Mac 示例还要有 `run --workspace-stage`。Linux 镜像示例需要 `-v HOST:GUEST:stage`。只有本机工具示例需要 `run @host`。
 
 [分步审批](first-run.md#automation)还需要 `apply --reviewed`、`apply --approved` 和 `drop --reviewed`。CI 指南使用 `apply --require-changes`。一步清理前台任务需要 `rm --interactive`。
 

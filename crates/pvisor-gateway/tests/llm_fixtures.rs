@@ -48,7 +48,7 @@ fn messages_to_completions_fixture() {
         pvisor_gateway::understanding::understand_request(ProtocolKind::Messages, &body).unwrap();
     let out = translate_request_for_bridge(
         ProtocolBridge::MessagesToCompletions,
-        &parsed.semantic,
+        &parsed,
         "upstream-model",
         None,
     )

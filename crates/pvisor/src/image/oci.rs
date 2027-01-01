@@ -6,6 +6,8 @@
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod guest_index;
+mod import;
+mod metadata;
 #[cfg(target_os = "linux")]
 mod prefix;
 #[cfg(target_os = "linux")]
@@ -481,18 +483,6 @@ impl ImageStore {
         self
     }
 
-    pub fn prepare(&self, image: &str) -> anyhow::Result<PreparedImage> {
-        self.prepare_for_architecture(image, host_architecture()?)
-    }
-
-    pub(crate) fn prepare_for_architecture(
-        &self,
-        image: &str,
-        architecture: &str,
-    ) -> anyhow::Result<PreparedImage> {
-        self.prepare_with_refresh(image, architecture, false)
-    }
-
     pub(crate) fn prepare_with_refresh(
         &self,
         image: &str,
@@ -689,16 +679,8 @@ impl ImageStore {
         retire_downloads: bool,
         prefix_store: Option<&super::store::LocalStore>,
     ) -> anyhow::Result<Option<PrefixView>> {
-        #[cfg(not(target_os = "linux"))]
-        let _ = prefix_store;
         let manifest_digest = &resolved.prepared.digest;
         let image = resolved.reference.as_str();
-        let mut registry = RegistryClient::new(
-            &self.client,
-            &self.blob_client,
-            resolved.image_ref.clone(),
-            self.credentials.as_ref(),
-        );
         let manifest_hex = digest_hex(manifest_digest)?;
         let rootfs = self.root.join("rootfs-v3/sha256").join(manifest_hex);
         let lock_path = self.root.join("locks").join(format!("{manifest_hex}.lock"));
@@ -714,148 +696,14 @@ impl ImageStore {
             resolved.report_cached(progress);
             return Ok(None);
         }
-        let disposable = retire_downloads && self.seeded_blobs.is_none();
-        let mut last_use = BTreeMap::new();
-        if disposable {
-            for (index, layer) in resolved.layers.iter().enumerate() {
-                if layer.digest != resolved.config_digest {
-                    last_use.insert(layer.digest.as_str(), index);
-                }
-            }
-        }
-        let release_input = |index: usize| -> anyhow::Result<()> {
-            let digest = &resolved.layers[index].digest;
-            if last_use.get(digest.as_str()) == Some(&index) {
-                let path = self.root.join("blobs/sha256").join(digest_hex(digest)?);
-                fs::remove_file(&path)
-                    .with_context(|| format!("release private OCI layer {}", path.display()))?;
-            }
-            Ok(())
-        };
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let guest_index = guest_index::Import::new(disposable && prefix_store.is_some())?;
-        let mut apply = |indices: std::ops::Range<usize>,
-                         destination: &Path,
-                         final_pass: bool,
-                         progress: &mut dyn FnMut(PullProgress)|
-         -> anyhow::Result<()> {
-            for index in indices {
-                let layer = &resolved.layers[index];
-                let blob = self.fetch_blob(&mut registry, layer, progress)?;
-                progress(PullProgress::Extracting {
-                    digest: layer.digest.clone(),
-                });
-                let archive = open_layer(&blob, &layer.media_type, disposable)?;
-                if disposable && final_pass {
-                    release_input(index)?;
-                }
-                unpack_observed(archive, destination, |change| {
-                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                    guest_index.record(change);
-                    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-                    let _ = change;
-                })?;
-                progress(PullProgress::LayerReady {
-                    digest: layer.digest.clone(),
-                    cached: false,
-                });
-            }
-            Ok(())
-        };
-        #[cfg(target_os = "linux")]
-        let prefix_started = std::time::Instant::now();
-        #[cfg(target_os = "linux")]
-        let mut reported_prefix = 0;
-        #[cfg(not(target_os = "linux"))]
-        let reported_prefix = 0;
-        #[cfg(target_os = "linux")]
-        let view = if let Some(store) = prefix_store
-            && crate::env::cache::experiment_setting(
-                "PVISOR_OCI_PREFIX_REUSE",
-                crate::env::os("PVISOR_OCI_PREFIX_REUSE").as_deref(),
-            )?
-            && prefix_view::available()?
-            && let Some(base) = prefix::acquire(
-                store,
-                &resolved.platform,
-                &resolved.layers,
-                |destination, layers| {
-                    set_image_identity(destination, 0, 0, 0o755)?;
-                    apply(0..layers.len(), destination, false, progress)?;
-                    reported_prefix = layers.len();
-                    prefix_view::index_hardlinks(destination)?;
-                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                    guest_index.save_prefix(destination);
-                    Ok(())
-                },
-            )?
-            && let Some(view) = prefix_view::mount(&base.root, &self.root, &rootfs)?
-        {
-            let suffix_started = std::time::Instant::now();
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            guest_index.start_suffix(&base);
-            if base.reused {
-                for layer in &resolved.layers[..base.len] {
-                    progress(PullProgress::LayerReady {
-                        digest: layer.digest.clone(),
-                        cached: true,
-                    });
-                }
-            } else if disposable {
-                // The mounted prefix commits this import to the suffix path.
-                for index in 0..reported_prefix {
-                    release_input(index)?;
-                }
-            }
-            apply(base.len..resolved.layers.len(), &rootfs, true, progress)?;
-            crate::util::write_private_json(
-                &self.root.join("prefix-import.json"),
-                &serde_json::json!({
-                    "key": base.key,
-                    "layers": base.len,
-                    "reused": base.reused,
-                    "acquire_and_mount_ms": (suffix_started - prefix_started).as_millis(),
-                    "suffix_apply_ms": suffix_started.elapsed().as_millis(),
-                }),
-            )?;
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            guest_index.publish(&rootfs, Some((&base, view.upper_path())));
-            Some(view)
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        let view = None;
-        if view.is_none() {
-            let partial = self
-                .root
-                .join("rootfs-v3/sha256")
-                .join(format!(".{manifest_hex}.partial-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&partial)?;
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            guest_index.reset_flat();
-            // OCI layers need not contain a root directory header.
-            #[cfg(target_os = "linux")]
-            set_image_identity(&partial, 0, 0, 0o755)?;
-            // A freshly built prefix may prove ineligible for a shared mount.
-            // Repeat its extraction into the flat root without reporting its layers twice.
-            if let Err(error) = apply(0..reported_prefix, &partial, true, &mut |_| {})
-                .and_then(|()| {
-                    apply(
-                        reported_prefix..resolved.layers.len(),
-                        &partial,
-                        true,
-                        progress,
-                    )
-                })
-                .and_then(|()| fs::rename(&partial, &rootfs).map_err(Into::into))
-            {
-                let _ = super::store::remove_import(&partial);
-                return Err(error);
-            }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            guest_index.publish(&rootfs, None);
-        }
+        let view = import::extract(
+            self,
+            resolved,
+            &rootfs,
+            progress,
+            retire_downloads,
+            prefix_store,
+        )?;
         let metadata = RootfsMetadata {
             image,
             manifest_digest,
@@ -1248,14 +1096,6 @@ fn default_store_dir() -> anyhow::Result<PathBuf> {
     Ok(crate::image::store::LocalStore::discover(None)?.root)
 }
 
-fn host_architecture() -> anyhow::Result<&'static str> {
-    Ok(match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "amd64",
-        other => bail!("libkrun OCI images are unsupported on host architecture {other}"),
-    })
-}
-
 fn select_platform<'a>(
     manifests: &'a [Descriptor],
     architecture: &str,
@@ -1412,38 +1252,6 @@ fn audit_oci_entry<R: Read>(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn set_image_identity(path: &Path, uid: u32, gid: u32, mode: u32) -> anyhow::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let metadata = fs::symlink_metadata(path)?;
-    anyhow::ensure!(metadata.is_dir() || metadata.is_file(), "invalid OCI inode");
-    let logical = (metadata.mode() & libc::S_IFMT) | (mode & 0o7777);
-    // The private backing must be traversable/readable for publication. Never
-    // install image set-ID bits on an inode owned by the extracting account.
-    let backing = (mode & 0o1777) | if metadata.is_dir() { 0o700 } else { 0o400 };
-    fs::set_permissions(path, fs::Permissions::from_mode(backing | 0o200))?;
-    pvisor_overlay_core::sys::set_xattr(
-        path,
-        std::ffi::OsStr::new(pvisor_overlay_core::OVERRIDE_STAT_XATTR),
-        format!("{uid}:{gid}:0{logical:o}").as_bytes(),
-        0,
-    )?;
-    if backing & 0o200 == 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(backing))?;
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn image_id(field: &[u8], value: std::io::Result<u64>) -> anyhow::Result<u32> {
-    // Some tar producers leave numeric owner fields empty.
-    if field.iter().all(|&b| b == 0 || b == b' ') {
-        return Ok(0);
-    }
-    Ok(u32::try_from(value?)?)
-}
-
 fn unpack_layer(file: File, rootfs: &Path) -> anyhow::Result<()> {
     unpack_observed(file, rootfs, |_| {})
 }
@@ -1492,8 +1300,7 @@ fn unpack_observed(
 
     file.rewind()?;
     let mut archive = tar::Archive::new(file);
-    archive.set_preserve_permissions(!cfg!(target_os = "linux"));
-    #[cfg(unix)]
+    archive.set_preserve_permissions(metadata::PRESERVE_PERMISSIONS);
     let mut deferred_directory_modes = BTreeMap::new();
     let mut directory_mtimes = BTreeMap::new();
     for entry in archive.entries()? {
@@ -1502,28 +1309,12 @@ fn unpack_observed(
         if whiteout(&relative)?.is_some() {
             continue;
         }
-        #[cfg(unix)]
         make_ancestor_directories_writable(rootfs, &relative, &mut deferred_directory_modes)?;
-        #[cfg(unix)]
         let directory_mode = if entry.header().entry_type().is_dir() {
-            Some({
-                #[cfg(target_os = "linux")]
-                {
-                    (entry.header().mode()? & 0o1777) | 0o500
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    entry.header().mode()?
-                }
-            })
+            Some(metadata::directory_mode(entry.header().mode()?))
         } else {
             None
         };
-        #[cfg(target_os = "macos")]
-        let linux_owner = (
-            entry.header().uid().unwrap_or(0),
-            entry.header().gid().unwrap_or(0),
-        );
         if entry.header().entry_type().is_hard_link() {
             let source = entry.link_name()?.context("OCI hard link has no source")?;
             prepare_hard_link(rootfs, &relative, &source)?;
@@ -1536,63 +1327,20 @@ fn unpack_observed(
             "OCI layer entry escaped rootfs: {}",
             relative.display()
         );
-        #[cfg(target_os = "linux")]
-        if !entry.header().entry_type().is_hard_link() && !entry.header().entry_type().is_symlink()
-        {
-            let header = entry.header();
-            set_image_identity(
-                &rootfs.join(&relative),
-                image_id(&header.as_old().uid, header.uid())?,
-                image_id(&header.as_old().gid, header.gid())?,
-                header.mode()?,
-            )?;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let path = rootfs.join(&relative);
-            let metadata = fs::symlink_metadata(&path)?;
-            let mode = metadata.mode();
-            let temporarily_writable = !metadata.file_type().is_symlink() && mode & 0o200 == 0;
-            if temporarily_writable {
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode | 0o200))?;
-            }
-            let override_stat = format!("{}:{}:0{:o}", linux_owner.0, linux_owner.1, mode);
-            let xattr_result = pvisor_overlay_core::sys::set_xattr(
-                &path,
-                std::ffi::OsStr::new("user.containers.override_stat"),
-                override_stat.as_bytes(),
-                0,
-            );
-            if temporarily_writable {
-                fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
-            }
-            xattr_result?;
-        }
-        #[cfg(unix)]
+        metadata::apply(&rootfs.join(&relative), entry.header())?;
         if let Some(mode) = directory_mode {
-            #[cfg(not(target_os = "linux"))]
-            use std::os::unix::fs::PermissionsExt;
             directory_mtimes.insert(
                 relative.clone(),
                 UNIX_EPOCH
                     .checked_add(Duration::from_secs(entry.header().mtime()?))
                     .context("OCI directory mtime overflow")?,
             );
-            deferred_directory_modes.insert(relative.clone(), mode);
-            #[cfg(not(target_os = "linux"))]
-            fs::set_permissions(
-                rootfs.join(&relative),
-                fs::Permissions::from_mode(mode | 0o700),
-            )?;
+            deferred_directory_modes.insert(relative, mode);
         }
     }
-    #[cfg(unix)]
-    restore_directory_modes(rootfs, deferred_directory_modes, directory_mtimes)?;
-    Ok(())
+    restore_directory_modes(rootfs, deferred_directory_modes, directory_mtimes)
 }
 
-#[cfg(unix)]
 fn make_ancestor_directories_writable(
     rootfs: &Path,
     relative: &Path,
@@ -1610,14 +1358,12 @@ fn make_ancestor_directories_writable(
         let directory = rootfs.join(&relative_directory);
         let metadata = match fs::symlink_metadata(&directory) {
             Ok(metadata) => metadata,
-            #[cfg(target_os = "linux")]
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir(&directory)?;
-                set_image_identity(&directory, 0, 0, 0o755)?;
+                if !metadata::create_ancestor(&directory)? {
+                    break;
+                }
                 continue;
             }
-            #[cfg(not(target_os = "linux"))]
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
             Err(error) => return Err(error.into()),
         };
         anyhow::ensure!(
@@ -1636,7 +1382,6 @@ fn make_ancestor_directories_writable(
     Ok(())
 }
 
-#[cfg(unix)]
 fn restore_directory_modes(
     rootfs: &Path,
     deferred_modes: BTreeMap<PathBuf, u32>,
@@ -2430,7 +2175,7 @@ mod tests {
         let reopened = ImageStore::new(Some(temp.path().into())).unwrap();
         assert_eq!(
             reopened
-                .prepare_for_architecture("docker.io/library/ubuntu:latest", "arm64")
+                .prepare_with_refresh("docker.io/library/ubuntu:latest", "arm64", false)
                 .unwrap()
                 .cmd,
             ["bash"]

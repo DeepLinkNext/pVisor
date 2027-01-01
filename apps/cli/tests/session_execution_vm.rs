@@ -69,7 +69,7 @@ impl Drop for Running {
         if self.child.try_wait().ok().flatten().is_some() {
             return;
         }
-        let _ = invoke(&self.stage, &["kill", "--session"]);
+        let _ = invoke(&self.stage, &["kill"]);
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
@@ -281,34 +281,20 @@ int main(void) {
     };
     let log = temp.path().join("source.log");
     let mut cmd = command();
+    let config = temp.path().join("vm.toml");
+    let mut settings =
+        String::from("[run]\nexecutor = 'vm'\nstdio = 'capture'\n[overlaynet]\nmode = 'off'\n");
     if pooled {
-        let config = temp.path().join("pool.toml");
-        fs::write(
-            &config,
-            format!(
-                "[vm]\nsnapshot_filesystem_pool = {:?}\n",
-                temp.path().join("pool")
-            ),
-        )
-        .unwrap();
-        cmd.arg("spawn").arg("--config").arg(config);
+        settings.push_str(&format!(
+            "[vm]\nsnapshot_filesystem_pool = {:?}\n",
+            temp.path().join("pool")
+        ));
     }
-    if !pooled {
-        cmd.arg("spawn");
-    }
+    fs::write(&config, settings).unwrap();
+    cmd.args(["run", "--config"]).arg(config);
     cmd.current_dir(&workspace)
         .env("SESSION_CAPTURE_ENV", "original")
-        .args([
-            "--executor",
-            "vm",
-            "--overlaynet",
-            "off",
-            "--memory",
-            "128MiB",
-            "--stdio",
-            "capture",
-            "--rootfs",
-        ])
+        .args(["--memory", "128MiB", "--rootfs"])
         .arg(&rootfs)
         .arg("--stage")
         .arg(&stage);
@@ -573,11 +559,7 @@ int main(void) {
     let source_before = counter(&stage).unwrap();
     wait_for(|| counter(&stage).filter(|current| *current > source_before));
     assert_eq!(counter(&child_stage), Some(branch_frozen));
-    assert!(
-        invoke(&child_stage, &["kill", "--session"])
-            .status
-            .success()
-    );
+    assert!(invoke(&child_stage, &["kill"]).status.success());
     assert!(!invoke(&child_stage, &["resume"]).status.success());
     assert!(!workspace.join("counter").exists());
     fs::write(workspace.join("counter"), b"external change").unwrap();
@@ -586,5 +568,11 @@ int main(void) {
         fs::read(workspace.join("counter")).unwrap(),
         b"external change"
     );
-    assert!(invoke(&child_stage, &["drop"]).status.success());
+    let review = json(invoke(&child_stage, &["review", "--json"]));
+    let reviewed = review["review_context"]["review_id"].as_str().unwrap();
+    assert!(
+        invoke(&child_stage, &["drop", "--reviewed", reviewed])
+            .status
+            .success()
+    );
 }

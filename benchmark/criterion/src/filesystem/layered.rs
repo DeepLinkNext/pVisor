@@ -379,10 +379,21 @@ impl Experiment {
         if backend == "native" {
             argv = payload;
         } else {
+            let executor = if backend.starts_with("vm") {
+                "vm"
+            } else {
+                "host"
+            };
+            fs::write(
+                folder.join("run.toml"),
+                format!("[run]\nexecutor = '{executor}'\n"),
+            )?;
             argv.extend(
                 [
                     "/bench-artifacts/pvisor",
-                    "spawn",
+                    "run",
+                    "--config",
+                    "/bench-trial/run.toml",
                     "--no-agent-defaults",
                     "--pass-env",
                     "PYTHONDONTWRITEBYTECODE",
@@ -403,7 +414,7 @@ impl Experiment {
             }
             if backend.starts_with("vm") {
                 argv.extend(
-                    ["--vm", "--rootfs", "/", "--cpu", "2", "--memory", "512MiB"]
+                    ["--rootfs", "/", "--cpu", "2", "--memory", "512MiB"]
                         .into_iter()
                         .map(str::to_owned),
                 );
@@ -1176,7 +1187,16 @@ mod tests {
                 .iter()
                 .map(|value| value.as_str().unwrap())
                 .collect();
-            assert_eq!(&argv[..2], ["/bench-artifacts/pvisor", "spawn"]);
+            assert_eq!(
+                &argv[..4],
+                [
+                    "/bench-artifacts/pvisor",
+                    "run",
+                    "--config",
+                    "/bench-trial/run.toml"
+                ]
+            );
+            let config = fs::read_to_string(folder.join("run.toml")).unwrap();
             assert_eq!(
                 &argv[argv.len() - 6..],
                 [
@@ -1189,8 +1209,10 @@ mod tests {
                 ]
             );
             if backend.starts_with("vm") {
-                assert!(argv.contains(&"--vm"));
+                assert!(config.contains("executor = 'vm'"));
                 assert!(!argv.contains(&"--vm-library-dir"));
+            } else {
+                assert!(config.contains("executor = 'host'"));
             }
         }
     }

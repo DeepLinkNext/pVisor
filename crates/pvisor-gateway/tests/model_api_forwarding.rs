@@ -11,7 +11,6 @@ use axum::response::Response;
 use axum::routing::post;
 use pvisor_gateway::config::ProxyConfig;
 use pvisor_gateway::serve_with_listeners_and_shutdown;
-use pvisor_gateway::sink::NoopCaptureObserver;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
@@ -441,7 +440,7 @@ async fn spawn_gateway(
     mock_base: &str,
 ) -> (
     String,
-    tempfile::TempDir,
+    String,
     oneshot::Sender<()>,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
@@ -476,7 +475,6 @@ async fn spawn_gateway(
 listen = "{gateway_address}"
 admin_listen = "{admin_address}"
 agent_id = "model-api-forwarding-test"
-capture_level = "summary"
 
 [[models]]
 name = "*"
@@ -486,27 +484,21 @@ upstream = {upstream:?}
 "#
     ))
     .expect("Gateway config");
-    let storage = tempfile::tempdir().expect("Gateway state directory");
-    let storage_path = storage.path().to_path_buf();
-    let sink: Arc<dyn pvisor_gateway::sink::CaptureEventObserver> =
-        Arc::new(NoopCaptureObserver::new());
     let (stop_tx, stop_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
-        serve_with_listeners_and_shutdown(
-            config,
-            storage_path,
-            sink,
-            gateway_listener,
-            admin_listener,
-            async {
-                let _ = stop_rx.await;
-            },
-        )
+        serve_with_listeners_and_shutdown(config, gateway_listener, admin_listener, async {
+            let _ = stop_rx.await;
+        })
         .await
     });
     tokio::task::yield_now().await;
 
-    (format!("http://{gateway_address}"), storage, stop_tx, task)
+    (
+        format!("http://{gateway_address}"),
+        format!("http://{admin_address}"),
+        stop_tx,
+        task,
+    )
 }
 
 async fn assert_round_trip(api: Api, stream: bool, tool_call: bool) {
@@ -533,7 +525,7 @@ async fn assert_round_trip(api: Api, stream: bool, tool_call: bool) {
     };
     let (mock_base, captured, mock_stop, mock_task) =
         spawn_mock_model(response_content_type, expected_response.clone()).await;
-    let (gateway_base, _storage, gateway_stop, gateway_task) = spawn_gateway(api, &mock_base).await;
+    let (gateway_base, admin, gateway_stop, gateway_task) = spawn_gateway(api, &mock_base).await;
 
     let mut request = reqwest::Client::builder()
         .no_proxy()
@@ -562,6 +554,22 @@ async fn assert_round_trip(api: Api, stream: bool, tool_call: bool) {
         .clone()
         .unwrap_or_else(|| panic!("{} mock received no request", api.name()));
 
+    let status_report = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .get(format!("{admin}/admin/status"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(status_report.get("sessions").is_none());
+    assert!(!status_report.to_string().contains(UPSTREAM_KEY));
     let _ = gateway_stop.send(());
     gateway_task
         .await

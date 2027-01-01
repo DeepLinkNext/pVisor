@@ -74,24 +74,27 @@ fn write_attestation(
 }
 
 #[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_FS_EXECUTE: u64 = 1 << 0;
-#[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_FS_WRITE_FILE: u64 = 1 << 1;
-#[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_FS_READ_FILE: u64 = 1 << 2;
-#[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_FS_READ_DIR: u64 = 1 << 3;
-#[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
-#[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_FS_V1: u64 = (1 << 13) - 1;
-#[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_FS_V2: u64 = (1 << 14) - 1;
-#[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_FS_V3: u64 = (1 << 15) - 1;
-#[cfg(target_os = "linux")]
-const LANDLOCK_ACCESS_FS_READ: u64 =
-    LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+mod landlock_access {
+    const EXECUTE: u64 = 1 << 0;
+    const WRITE_FILE: u64 = 1 << 1;
+    const READ_FILE: u64 = 1 << 2;
+    const READ_DIR: u64 = 1 << 3;
+    pub(super) const TRUNCATE: u64 = 1 << 14;
+    pub(super) const V1: u64 = (1 << 13) - 1;
+    pub(super) const V2: u64 = (1 << 14) - 1;
+    pub(super) const V3: u64 = (1 << 15) - 1;
+    pub(super) const READ: u64 = EXECUTE | READ_FILE | READ_DIR;
+    pub(super) const IO: u64 = WRITE_FILE | READ_FILE;
+    pub(super) const REGULAR_FILE: u64 = EXECUTE | IO | TRUNCATE;
+
+    pub(super) const fn for_abi(abi: u32) -> u64 {
+        match abi {
+            1 => V1,
+            2 => V2,
+            _ => V3,
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,7 +564,7 @@ fn install_landlock(plan: &SandboxPlan) -> std::io::Result<u32> {
         ));
     }
 
-    let handled_access_fs = landlock_access_fs_for_abi(abi as u32);
+    let handled_access_fs = landlock_access::for_abi(abi as u32);
 
     let attr = RulesetAttr { handled_access_fs };
     let ruleset_fd = unsafe {
@@ -578,13 +581,14 @@ fn install_landlock(plan: &SandboxPlan) -> std::io::Result<u32> {
     let ruleset = OwnedFd(ruleset_fd);
 
     for path in &plan.read_only {
-        add_landlock_path_rule(ruleset.0, path, LANDLOCK_ACCESS_FS_READ, RULE_PATH_BENEATH)
-            .map_err(|error| {
+        add_landlock_path_rule(ruleset.0, path, landlock_access::READ, RULE_PATH_BENEATH).map_err(
+            |error| {
                 Error::new(
                     error.kind(),
                     format!("add read-only rule for {}: {error}", path.display()),
                 )
-            })?;
+            },
+        )?;
     }
     for path in &plan.read_write {
         add_landlock_path_rule(ruleset.0, path, handled_access_fs, RULE_PATH_BENEATH).map_err(
@@ -604,15 +608,6 @@ fn install_landlock(plan: &SandboxPlan) -> std::io::Result<u32> {
         return Err(Error::last_os_error());
     }
     Ok(abi as u32)
-}
-
-#[cfg(target_os = "linux")]
-const fn landlock_access_fs_for_abi(abi: u32) -> u64 {
-    match abi {
-        1 => LANDLOCK_ACCESS_FS_V1,
-        2 => LANDLOCK_ACCESS_FS_V2,
-        _ => LANDLOCK_ACCESS_FS_V3,
-    }
 }
 
 /// Confine the libkrun VMM process while leaving the pVisor FUSE server in the
@@ -695,15 +690,11 @@ fn add_landlock_path_rule(
     let allowed_access = if file_type.is_dir() {
         allowed_access
     } else if file_type.is_file() {
-        allowed_access
-            & (LANDLOCK_ACCESS_FS_EXECUTE
-                | LANDLOCK_ACCESS_FS_WRITE_FILE
-                | LANDLOCK_ACCESS_FS_READ_FILE
-                | LANDLOCK_ACCESS_FS_TRUNCATE)
+        allowed_access & landlock_access::REGULAR_FILE
     } else if file_type.is_socket() {
         return Ok(());
     } else {
-        allowed_access & (LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE)
+        allowed_access & landlock_access::IO
     };
     if allowed_access == 0 {
         return Ok(());
@@ -858,15 +849,16 @@ mod linux_tests {
 
     #[test]
     fn landlock_access_mask_matches_negotiated_abi() {
-        assert_eq!(landlock_access_fs_for_abi(1), LANDLOCK_ACCESS_FS_V1);
-        assert_eq!(landlock_access_fs_for_abi(2), LANDLOCK_ACCESS_FS_V2);
-        assert_eq!(landlock_access_fs_for_abi(3), LANDLOCK_ACCESS_FS_V3);
-        assert_eq!(landlock_access_fs_for_abi(99), LANDLOCK_ACCESS_FS_V3);
-        assert_eq!(LANDLOCK_ACCESS_FS_V2, LANDLOCK_ACCESS_FS_V1 | (1 << 13));
-        assert_eq!(
-            LANDLOCK_ACCESS_FS_V3,
-            LANDLOCK_ACCESS_FS_V2 | LANDLOCK_ACCESS_FS_TRUNCATE
-        );
+        use landlock_access::*;
+        assert_eq!(for_abi(1), V1);
+        assert_eq!(for_abi(2), V2);
+        assert_eq!(for_abi(3), V3);
+        assert_eq!(for_abi(99), V3);
+        assert_eq!(V2, V1 | (1 << 13));
+        assert_eq!(V3, V2 | TRUNCATE);
+        assert_eq!(READ, 0b1101);
+        assert_eq!(IO, 0b0110);
+        assert_eq!(REGULAR_FILE, (1 << 14) | 0b0111);
     }
 
     #[test]

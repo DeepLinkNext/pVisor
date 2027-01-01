@@ -5,7 +5,9 @@ For a standard OCI image, start with [`pvisor run IMAGE`](../../start/first-run.
 The native VM executor below is for existing `spawn` workflows with explicit rootfs and stage storage. Its mount syntax differs from [container binds](../../reference/cli.md#container-staged-binds).
 
 ```bash
-pvisor spawn --executor vm --rootfs image=ubuntu:24.04 \
+task=$(mktemp)
+printf '[run]\nexecutor = "vm"\n[vm]\nimage = "ubuntu:24.04"\n' > "$task"
+pvisor run --config "$task" \
   --stage ../stage-vm --mount "${PWD}:stage" -- /bin/sh
 ```
 
@@ -50,4 +52,4 @@ Unsupported UDP, IPv6, ICMP, QUIC, and inbound forwarding fail closed. `deny-all
 
 ## Memory options
 
-`--memory` sets guest RAM capacity, not actual physical occupancy. On macOS / Apple Silicon, explicitly select `--vm-memory-pool SOCKET` to share immutable compressed cold blocks; it defaults off, and pool loss fails attached VMs. `--vm-ram-backing FILE` selects a separate new RAM file and does not itself guarantee savings. `--vm-ram-compression` uses the FUSE Seekable compression path and is mutually exclusive with the pool. Read the [experiments and usage decisions](../../benchmarks/vm-memory/index.md) before enabling it.
+`--memory` sets guest RAM capacity, not actual physical occupancy. On macOS / Apple Silicon, set `vm.memory_pool` to the socket path to share immutable compressed cold blocks; it defaults off, and pool loss fails attached VMs. `vm.ram_backing` selects a separate new RAM file and does not itself guarantee savings. `vm.ram_compression` uses the Linux FUSE Seekable compression path and is mutually exclusive with the pool. Read the [experiments and usage decisions](../../benchmarks/vm-memory/index.md) before enabling it.

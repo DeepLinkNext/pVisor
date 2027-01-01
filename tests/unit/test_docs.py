@@ -193,7 +193,11 @@ class DocsTests(unittest.TestCase):
             reference["fields"](source.replace("pub budget", "budget"), "Example")
 
     def test_config_reference_covers_serialized_fields(self):
-        assert reference["check"]() >= 98
+        fields = reference["inventory"]()
+        self.assertEqual(reference["check"](), 95)
+        self.assertEqual(fields["run.executor"], "TaskExecutorKind")
+        self.assertEqual(fields["vm.image"], "Option<String>")
+        self.assertFalse(any(key.split(".")[0] == "container" for key in fields))
 
     def test_reference_check_rejects_incomplete_or_stale_tables(self):
         for mutation in ["missing", "type"]:

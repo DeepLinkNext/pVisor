@@ -14,7 +14,7 @@
 
 Choose an image to limit which host directories are visible. `@root` reads the live host filesystem, including accessible credentials, even though guest networking is off by default. Use `pvisor run -it @root /bin/sh` for an interactive shell. To use local tools without a VM and deny egress, use `pvisor run --network none @host COMMAND`.
 
-For advanced native tasks, `spawn` defaults to direct host writes. Use `spawn --vm` for [custom VM settings](vm.md), or `spawn --executor container` for [native OCI](container.md) via `runc` or `crun` on the host kernel. Native OCI does not support `--safe`. Where supported, `--safe` refuses to start if required file or network controls cannot be installed.
+Native tasks default to direct host writes. Use `run --config vm.toml` for [custom VM settings](vm.md). Where supported, `--safe` refuses to start if required file or network controls cannot be installed. See [migrating native OCI tasks](container.md) for retired configurations.
 
 <a id="options-shared-by-every-executor"></a>
 
@@ -22,4 +22,4 @@ For advanced native tasks, `spawn` defaults to direct host writes. Use `spawn --
 
 See [CLI filesystem parameters](../../reference/cli.md#文件系统参数) for mounts, path access, and staging; configure [file policies](../policies/files.md) to restrict specific files.
 
-After execution, use `pvisor status --review` to check the controls actually installed and warnings in the Run Bundle. See [Executor boundaries](../../security/executor-boundaries.md) for isolation scope and platform limits.
+After execution, use `pvisor review --details` to check the controls actually installed and warnings in the Run Bundle. See [Executor boundaries](../../security/executor-boundaries.md) for isolation scope and platform limits.

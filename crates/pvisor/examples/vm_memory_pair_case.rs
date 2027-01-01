@@ -1,7 +1,7 @@
 //! Two full Linux VMs: baseline, whole-file offload and opt-in cold pager cases.
 use anyhow::{Context, ensure};
 use pvisor::{ExecutionHandle, OverlayHint, PVisor, VmExecutor, VmSettings};
-use pvisor_core::{ExecutionState, Invocation, SessionSpec, StdioMode};
+use pvisor_core::{ExecutionState, SessionSpec, StdioMode};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -138,7 +138,7 @@ async fn run() -> anyhow::Result<()> {
             SessionSpec::process(format!("memory-{identity}"), "baseline", "/memory-case");
         spec.runtime.timeout_ms = Some((stress_rounds * 12 + 120) * 1000);
         spec.runtime.max_output_bytes = 8 * 1024 * 1024;
-        let Invocation::Process(process) = &mut spec.invocation;
+        let process = &mut spec.invocation;
         process.args = vec![
             identity.to_string(),
             if mode.starts_with("cold-stress") {

@@ -1,5 +1,6 @@
-//! One event-driven pidfd per observed VM. It never reaps the child; Tokio
-//! retains exit status and process ownership until final counters are captured.
+//! One event-driven pidfd per observed VM. Tokio retains process ownership
+//! until final counters are captured.
+use crate::executor::{ExecutionContext, SessionEnd as End};
 use anyhow::{Context, ensure};
 use pvisor_core::cpu::TerminalCpuUsage;
 use std::{
@@ -9,6 +10,60 @@ use std::{
     sync::Arc,
 };
 use tokio::io::unix::AsyncFd;
+
+/// Sample before Tokio reaps the leader. The caller still owns process-tree cleanup.
+pub(super) async fn wait(
+    context: &ExecutionContext,
+    child: &mut tokio::process::Child,
+) -> (End, TerminalCpuUsage) {
+    let spec = context.spec();
+    let group = child.id();
+    let observer = match context.vm_control.cpu_exit_observer() {
+        Ok(observer) => observer,
+        Err(error) => {
+            let end = context.wait_child(child, spec.runtime.timeout_ms).await;
+            crate::util::startup_mark_session("vm.wait_done", spec.session_id.as_str());
+            return (end, TerminalCpuUsage::unavailable(format!("{error:#}")));
+        }
+    };
+    let mut probe_error = None;
+    let end = context
+        .wait_exit(
+            async {
+                match observer.ready().await {
+                    Ok(status) => Ok(status),
+                    Err(error) => {
+                        probe_error = Some(error);
+                        child.wait().await
+                    }
+                }
+            },
+            spec.runtime.timeout_ms,
+        )
+        .await;
+    if matches!(end, End::Cancelled | End::Deadline) {
+        crate::util::startup_mark_session("vm.wait_done", spec.session_id.as_str());
+        let usage = observer
+            .terminate(group, spec.runtime.termination_grace_ms)
+            .await;
+        return (end, usage);
+    }
+    let result = if let Some(error) = probe_error {
+        (end, TerminalCpuUsage::unavailable(format!("{error:#}")))
+    } else {
+        // Once exit wins, sampling cannot let a later deadline reclassify the VM.
+        let usage = observer.sample().await;
+        let status = match (end, child.wait().await) {
+            (End::Exited(Ok(observed)), Ok(reaped)) if observed != reaped => Err(
+                std::io::Error::other("native exit observation differs from authoritative reap"),
+            ),
+            (_, waited) => waited,
+        };
+        (End::Exited(status), usage)
+    };
+    crate::util::startup_mark_session("vm.wait_done", spec.session_id.as_str());
+    result
+}
 
 pub(super) struct Observer {
     pidfd: AsyncFd<File>,

@@ -56,9 +56,14 @@ PY
 Start the VM and keep the first terminal running:
 
 ```bash
-pvisor spawn --executor vm --rootfs "$ROOTFS" \
+cat > ../vm.toml <<'TOML'
+[run]
+executor = "vm"
+[vm]
+ram_backing = "../guest.ram"
+TOML
+pvisor run --config ../vm.toml --rootfs "$ROOTFS" \
   --overlaynet off --memory 256MiB --cpu 1 --timeout 5m \
-  --vm-ram-backing "$PWD/../guest.ram" \
   --stage ../stage --mount "${PWD}:stage" \
   -- /usr/local/bin/python3 -u task.py
 ```
@@ -104,7 +109,7 @@ These operations continue the **same VM Execution**, requiring the original owne
 Run in the second terminal:
 
 ```bash
-pvisor status --review --json ../stage > ../result.bundle.json
+pvisor review --json ../stage > ../result.bundle.json
 pvisor inspect --files ../stage -- cat result.json > ../result.json
 python3 - <<'PY'
 import json
@@ -127,10 +132,10 @@ PY
 The VM exits when the task finishes. Retain the records and results you need, then discard unapplied candidates:
 
 ```bash
-pvisor drop ../stage
+pvisor drop -i ../stage
 ```
 
-The explicitly selected `guest.ram` is a caller-owned backing file; remove it once the VM has exited and it is no longer needed. To stop early, use `pvisor kill --session ../stage`. The five-minute task timeout continues during pauses.
+The explicitly selected `guest.ram` is a caller-owned backing file; remove it once the VM has exited and it is no longer needed. To stop early, use `pvisor kill ../stage`. The five-minute task timeout continues during pauses.
 
 This workflow was verified on 2026-10-24 with Linux x86_64/KVM and CLI `0.3.0+g35.b318715`: the counter stopped after pause/offload, continued after resume, retained its Execution identity, passed memory checks, and exited with code 0. This verifies single-VM functionality, not concurrency density or automatic model-wait management.
 

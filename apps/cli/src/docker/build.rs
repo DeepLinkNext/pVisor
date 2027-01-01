@@ -42,7 +42,7 @@ pub(crate) struct Build {
     #[arg(long, default_value_t = 1)]
     cpus: u8,
     /// Total RAM per RUN VM, not a container cgroup limit.
-    #[arg(short='m',long,default_value="512m",value_parser=memory)]
+    #[arg(short='m',long,default_value="512MiB",value_parser=memory)]
     memory: u32,
     /// Maximum seconds per RUN including VM startup.
     #[arg(long, default_value_t = 600)]

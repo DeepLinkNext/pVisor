@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Agent protocol gateway for forwarding and trajectory capture"
+description = "Agent protocol gateway for model routing and protocol translation"
 
 [dependencies]
 anyhow.workspace = true
@@ -17,16 +17,10 @@ reqwest = { workspace = true, features = ["json", "rustls-tls", "stream", "gzip"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 toml.workspace = true
-serde_yaml.workspace = true
-dirs.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "net", "macros"] }
 tokio-stream.workspace = true
 tracing.workspace = true
 url.workspace = true
-regex.workspace = true
-blake3.workspace = true
-hostname.workspace = true
-tempfile.workspace = true
 pvisor-core.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 pvisor-overlaynet.workspace = true
@@ -43,12 +37,6 @@ path = "tests/llm_fixtures.rs"
 [[test]]
 name = "ag_fixture_tests"
 path = "tests/ag_fixture_tests.rs"
-
-[[test]]
-name = "capture_apps_claude"
-path = "tests/capture_apps_claude.rs"
-
-
 
 [[test]]
 name = "network_policy_http"

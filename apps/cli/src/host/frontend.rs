@@ -398,16 +398,9 @@ impl Frontend {
         }
         if let SessionCommand::Drop(args) = &mut command
             && args.reviewed.is_none()
-            && !args.json
-            && std::io::stdin().is_terminal()
-        {
-            args.interactive = true;
-        }
-        if let SessionCommand::Drop(args) = &mut command
-            && args.interactive
         {
             ensure!(
-                std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+                !args.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
                 "interactive discard needs terminal input and output; scripts must review and use drop --reviewed ID"
             );
             TerminalOwner::check_interactive()?;

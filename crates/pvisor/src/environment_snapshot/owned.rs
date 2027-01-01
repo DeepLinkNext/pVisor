@@ -1,7 +1,7 @@
 //! Transfer a trusted native capture's private forest without copying it again.
 //! Legacy captures contain copied backing; direct captures contain only the
 //! empty forest root. The supervisor keeps all devices frozen during sealing.
-use super::{TreeInventory, TreeObject, inventory, native_path, store, verify_tree};
+use super::{TreeInventory, TreeObject, inventory, store, verify_tree};
 use anyhow::{Context, ensure};
 use std::{fs, os::unix::fs::MetadataExt, path::Path};
 
@@ -38,26 +38,8 @@ pub(super) fn take_native_tree(
                 .sync_all()?;
         }
     }
-    let old = native_path(source)?;
-    let new = native_path(destination)?;
-    #[cfg(target_os = "linux")]
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            old.as_ptr(),
-            libc::AT_FDCWD,
-            new.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let rc = unsafe { libc::renamex_np(old.as_ptr(), new.as_ptr(), libc::RENAME_EXCL) };
-    ensure!(
-        rc == 0,
-        "native capture ownership transfer: {}",
-        std::io::Error::last_os_error()
-    );
+    crate::util::rename_noreplace(source, destination)
+        .context("native capture ownership transfer")?;
     fs::File::open(source_parent)?.sync_all()?;
     fs::File::open(destination_parent)?.sync_all()?;
     verify_tree(destination, &expected)
@@ -156,7 +138,7 @@ mod tests {
         fs::set_permissions(source.join("data"), fs::Permissions::from_mode(0o640)).unwrap();
         #[cfg(target_os = "linux")]
         {
-            let file = native_path(&source.join("data")).unwrap();
+            let file = super::super::native_path(&source.join("data")).unwrap();
             assert_eq!(
                 unsafe {
                     libc::lsetxattr(
@@ -362,7 +344,7 @@ mod tests {
             std::io::Error::last_os_error()
         );
         let mut events = unsafe { fs::File::from_raw_fd(raw) };
-        let pending = native_path(&pool.join("pending")).unwrap();
+        let pending = super::super::native_path(&pool.join("pending")).unwrap();
         assert!(
             unsafe { libc::inotify_add_watch(raw, pending.as_ptr(), libc::IN_CREATE) } >= 0,
             "inotify watch {}: {}",

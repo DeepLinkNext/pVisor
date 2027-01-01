@@ -1,6 +1,6 @@
 # pVisor application frontends
 
-The CLI keeps `run`, `spawn` and the `[run]` configuration table. Rust callers use `SessionConfig.task`. Launch and restore use Session admission. Live commands use Session control v3.
+The CLI uses `run` and the `[run]` configuration table. Rust callers use `SessionConfig.task`. Launch and restore use Session admission. Live commands use Session control v3.
 
 Start with [`pvisor run IMAGE`](../../docs/src/en/start/container-quickstart.md)
 for an OCI container in its own VM. The [Docker-style CLI](#docker-command-profile-experimental)
@@ -10,24 +10,36 @@ evaluation workers, see the [integration matrix](../../docs/src/en/guides/infras
 
 ## Frontend implementation
 
-On Unix, top-level `run --config FILE`, `run --spec FILE --result-file FILE`
-and `run --session [TASK OPTIONS]` select the existing Session task grammar.
-Put the selector first. `spawn` remains compatible. Plain Host tasks write
-directly unless staging is requested. After an image or target these flags
-are workload arguments, not a switch to Host execution.
-`pvisor --session-contract` prints the schema-1 Unix task, run, apply, status
-and exec option sets for adapters without probing host resources. This is CLI
-syntax support only; use `doctor --json` for actual host prerequisites.
+On Unix, `run` parses its options once. Supply an image, `@host`, `@root`,
+`--config FILE` or `--spec FILE --result-file FILE`. File inputs can follow
+other options but cannot mix with container settings. Use `-- COMMAND` to
+replace the TOML command. Plain Host tasks write directly unless staged.
+After a target all arguments belong to the workload.
+`exec` and `kill` accept a task ID, `last` or an explicit stage path.
+On Unix, `pvisor --capabilities` returns one JSON object with `schema_version: 1`
+and `operation: "capabilities"`. The `task`, `run`, `apply`, `status` and `exec`
+arrays list long options and visible aliases. `run_config_only` identifies
+the subset of `run` that requires `--config`, not an image or `--spec`. This
+query reports CLI syntax support only; use `doctor --json` for host prerequisites.
+
+Use `pvisor run --config FILE` for [advanced settings](../../docs/src/en/reference/config.md#settings).
+Select `run.executor = "host"` or `"vm"`. Native OCI execution and the
+`[container]` table are retired. Non-default settings for a different executor
+are rejected. `--rootfs PATH` and `--rootfs image=IMAGE` replace the configured
+source, not the executor. Keep structured rules in `[[overlaynet.rules]]`
+with `overlaynet.policy = "allowlist"`; a new `--overlaynet-allow` list
+replaces those rules. `--safe` replaces positive grants with its preset first.
 
 On Unix, `pvisor agent` requires an explicit provider. `pvisor agent codex`
-starts the native CLI in a Linux image. Bare `pvisor codex` opens the same session UI. The first launch builds a versioned
+starts the native CLI in a Linux image. `pvisor agent codex --help` shows local help;
+`pvisor agent codex -- --help` runs the image's help. The first launch builds a versioned
 local image from an isolated Dockerfile context. The runtime passes arguments
 to the image entrypoint, attaches a TTY for terminal sessions, mounts the current
 project read-write and persists guest login and history in `pvisor-codex-home`.
-Use `pvisor agent codex login --device-auth` to sign in. Only run in trusted
+Use `pvisor agent codex -- login --device-auth` to sign in. Only run in trusted
 projects. The VM has bridge networking and edits the host bind directly.
 
-Separately, `pvisor codex "Fix the failing tests"` launches the embedded Node.js
+Bare `pvisor codex` prints usage. `pvisor codex "Fix the failing tests"` launches the embedded Node.js
 adapter with the same executable and the current project. It requires Node.js
 22.19+ and an authenticated Codex CLI. Only delegated operations run in the VM.
 Interactive turns persist in a private per-task Codex app-server directory.
@@ -72,8 +84,8 @@ and create an empty VM. It does not change installation or device permissions.
 
 After `hello`, try [keeping one file on Apple Silicon](../../docs/src/en/start/first-run.md#macos-stage)
 or [staging a Linux bind](../../docs/src/en/start/first-run.md#docker-stage).
-On Apple Silicon, `pvisor help spawn` shows the VM example offline. Keep
-`--vm`, review the stage by path and choose files with `apply -i`. An explicit
+On Apple Silicon, `pvisor run --help` shows the VM example offline. Keep
+`--workspace-stage`, review the stage by path and choose files with `apply -i`. An explicit
 `--path` without `-i` or `--dry-run` executes immediately.
 
 `pvisor doctor --json` writes one schema-1 object (`operation: "doctor"`,
@@ -114,13 +126,12 @@ capability; callers must inspect `can_create_vm` and `firmware`.
 ## Open a shell in a running Host Session
 
 ```sh
-pvisor exec --session -it /absolute/path/to/stage /bin/sh
-pvisor exec --session /absolute/path/to/stage sh -c 'pwd'
+pvisor exec -it /absolute/path/to/stage /bin/sh
+pvisor exec /absolute/path/to/stage sh -c 'pwd'
 pvisor status /absolute/path/to/stage --lifecycle --json
 ```
 
-`--session` distinguishes Session selectors from the existing container exec
-interface. This requires a newly started Linux filesystem-isolated Host
+Use `./stage` for a relative path. This requires a newly started Linux filesystem-isolated Host
 Session with a live owner. Paused/stopped Sessions are rejected, not resumed.
 The process inherits the existing sandbox and cannot override cwd, environment
 or user. Interactive use needs `-it` and a terminal; terminal sizes and exit
@@ -195,7 +206,7 @@ same ownership and write-permission requirements. Lookup does not search `PATH`.
 The CLI selects command presets and optional Gateway argument injection.
 `--no-agent-defaults` skips personal files and command-specific defaults.
 The former ZCode Gateway profile has been removed. Set routes explicitly
-with `--gateway-route` and configure the client endpoint separately.
+in `[[gateway.routes]]` and configure the client endpoint separately.
 Fresh CLI commands, including Codex and ZCode, receive a baseline environment
 and named `--pass-env` values. The executable name no longer adds persistent
 write grants or disables a client's own sandbox.
@@ -214,7 +225,7 @@ or a running daemon. These features serve different purposes:
 
 - **Policy** controls the current execution. The safe profile replaces positive
   network grants with the Agent preset or denies by default. Legacy
-  `spawn --safe` grants port 443 on `api.openai.com`, `chatgpt.com` and `ab.chatgpt.com`
+  `run --config host.toml --safe` grants port 443 on `api.openai.com`, `chatgpt.com` and `ab.chatgpt.com`
   for `codex`, `bash`, `sh`, `zsh` and `fish`; `claude` gets `api.anthropic.com`
   and `gemini` gets `generativelanguage.googleapis.com`. Selection uses the
   executable basename, not `--name`. Other commands get no preset hosts.
@@ -223,40 +234,56 @@ or a running daemon. These features serve different purposes:
   proxy is cooperative: direct sockets can bypass it. `run @host` stays offline.
   `--strict` on `spawn` requires enforcement evidence for requested capabilities;
   recording traffic does not satisfy that requirement.
-- **Gateway** optionally captures model traffic in builds with `gateway`.
-  `--gateway-mode capture` with configured routes suppresses direct Agent
-  grants. A route selects an upstream, not a general workload allowlist.
-  Capture writes `.capture/events.trace.jsonl` in the Run directory. Ordinary
-  tasks and network-only proxies do not create an execution trace.
+- **Gateway** routes model traffic in builds with `gateway`. With configured
+  routes, `gateway.mode = "route"` suppresses direct Agent grants. A route
+  selects an upstream, not a general workload allowlist. Gateway never stores
+  model conversations. Captured stdio is independent.
 - **Evidence** describes what happened. `status` and `review` summarize execution
   and staged changes. The Run Bundle and completion receipt support completion
   checks; a trace is not a substitute for them or approval to apply files.
-- **Replay** consumes a supported agent-native trajectory, not a Run Bundle
-  or an arbitrary Gateway trace. Managed replay launches a new outer Run via
-  `spawn --config` with its own policy and safe settings. It does not restore
+- **Replay** consumes a supported agent-native trajectory, not a Run Bundle.
+  Managed replay launches a new outer Run via
+  `run --config` with its own policy and safe settings. It does not restore
   a checkpoint or undo earlier network calls.
 
 ## Command help and live VM controls
 
-On Unix, `pvisor`, `pvisor --help`, `pvisor -h` and `pvisor help` list commands
-alphabetically within each group:
+On Unix, `pvisor`, `pvisor --help`, `pvisor -h` and `pvisor help` show the same
+command list. Common commands follow Docker's order; other groups are alphabetical.
 
 | Group | Commands |
 | --- | --- |
-| Docker-compatible Commands | Container and image operations, including `run`, `inspect`, `kill` and `export`, plus `help` |
+| Common Commands | `run`, `exec`, `ps`, `build`, `pull`, `images`, `version`, `info` |
+| Management Commands | `builder`, `compose`, `container`, `image`, `network`, `system`, `volume` |
+| Commands | Other container and image operations, including `inspect`, `kill`, `export` and `help` |
+| Coding agents | `agent`, `codex`, `onboard` |
 | Core changes | `apply`, `drop`, `review` |
 | State management | `checkpoint`, `fork`, `resume`, `status`, `suspend` |
 | Optional integrations | `replay` when the trusted companion is installed; otherwise this group is omitted |
 | Infrastructure | Built-in `daemon`, `doctor` |
-| Legacy entry points | `spawn` |
 
-Use `pvisor container --help` to list commands and aliases. Both
-`pvisor help container run` and `pvisor container run --help` show the
+Use `pvisor container --help` to list commands and aliases. A bare management
+group prints help to stderr and exits successfully. `pvisor help container run`,
+`pvisor --help container run` and `pvisor container run --help` show the
 same options and examples. The same applies to nested built-in commands
 such as `pvisor help image pull`. Each option section is sorted by
 long name. Unknown CLI options exit with 125. Missing arguments and invalid
 values retain their command-specific exit codes. Options following the
 workload boundary are passed to the workload.
+
+`pvisor -v` and `pvisor --version` print `pvisor VERSION`. `pvisor version`
+reports the local client version and platform. `pvisor info` and `pvisor system info`
+report the local inventory without initializing stores. A missing catalog is
+empty; an invalid catalog is an error. Images are counted by ID, not tag.
+Unknown states are reported separately from stopped containers. None of these
+commands requires Docker or contacts a Docker daemon. `version` and `info` accept
+`-f`/`--format` with `json` or the same field templates as `inspect`.
+
+```bash
+pvisor version --format '{{.Client.Version}}'
+pvisor system info --format json
+pvisor info -f '{{.ContainersRunning}}'
+```
 
 ```bash
 pvisor run --name coding --network none @host sh -c 'echo hello > hello.txt'
@@ -296,8 +323,8 @@ command. Running without `--approved` starts a new decision.
 
 After partial acceptance, review the remaining inventory again. With terminal
 input, plain `drop SOURCE` prompts by default and requires terminal output.
-Use `drop -i SOURCE` to require both terminals explicitly. Without `--reviewed`,
-redirected input or `--json` retains immediate discard unless `-i` is required.
+Use `drop -i SOURCE` to require both terminals explicitly. Redirected input or
+output and `--json` require `--reviewed ID`; output format never authorizes discard.
 The prompt shows every remaining path. Enter cancels (130); `y` then
 Enter discards only if the inventory still matches the prompt. No stage locks
 are held while waiting for input. In scripts, use the new
@@ -311,14 +338,13 @@ already committed discard can finish cleanup; it never undoes accepted writes.
 release fails after discard, check `ps -a --no-trunc` before retrying plain `rm`.
 Image containers, multiple names, force and volume removal are not supported by `-i`.
 
-`spawn` is planned for retirement, with no removal date set. Keep it available
-for experiments and replay. The notice appears in
-help only, not in workload output. Prefer `run` for new workloads; see the
-[migration table](../../docs/src/en/reference/cli.md#spawn-migration).
+Use `--store DIR` for task lookup and `export -o` for the output.
+Use `review --details` for evidence, `review --details --diff` to include
+the project diff and `review --json` for scripts.
 
-`spawn` selects the executor once: `--executor` (`--vm` means `--executor vm`),
-then `run.executor`, otherwise Host. Executor-specific flags never select a
-backend. Use `--rootfs` only with VM or native OCI. Session proxy and Gateway
+Native tasks use `--vm`, then `run.executor` from
+the selected configuration, otherwise Host. Other options never select a
+backend. Use `--rootfs` only with a VM. Session proxy and Gateway
 admin listeners default to `127.0.0.1:0`; fixed ports are used as supplied.
 
 `--overlayfs-max-size` checks the sum of regular-file sizes in the final
@@ -330,7 +356,7 @@ This host output is not staged; `drop` cannot remove it. Existing files,
 directories and symlinks are refused before launch. A destination created
 during execution is never replaced; inspect the task before retrying.
 
-`spawn --result-file FILE` publishes the finalized Core `ExecutionResult`
+`run --config task.toml --result-file FILE` publishes the finalized Core `ExecutionResult`
 as plain JSON, including failed workloads and nonzero exit codes. Relative paths
 use the launch directory; missing parent directories are created, and the result
 file is owner-only (`0600`). Publication follows Execution completion and preserves
@@ -349,8 +375,8 @@ Choose an external directory instead. External files named `run-bundle.json` or
 Existing path ancestors are resolved for admission, not reserved against later
 concurrent path rebinding.
 
-Prepared JSON `--spec` requires `--result-file` and accepts only `--stage` and
-`--executor host` alongside it. Set timeouts, resource limits, environment and
+Prepared Host JSON `--spec` requires `--result-file` and accepts only `--stage`
+alongside it. Set timeouts, resource limits, environment and
 policy in the SessionSpec. Other overrides are rejected before opening the spec or
 launching an owner. The result uses the same outside-Session-storage rule and
 uses the `DelegatedSessionOutput` envelope with one `result` field.
@@ -368,9 +394,10 @@ executes without prompting unless
 combine with `--path` or `--include`. Exclusions alone require `--interactive`.
 Paths start at the project root, not the shell directory. If both spellings
 match, preview and use `--approved` or choose interactively. A zero-match
-`--path` preview returns `no_changes` without an approval ID. With `--json-diff`,
+`--path` preview returns `no_changes` without an approval ID. With `--dry-run --diff --json`,
 check `diff_summary.complete` before relying on the selected text diff;
 skipped entries and truncation make it false. Inspect dependencies separately.
+`apply_diff_json: true` in `pvisor --capabilities` advertises this combination.
 See the [apply reference](../../docs/src/en/reference/cli.md#apply) for the complete
 argument, JSON and exit-code contracts.
 
@@ -389,12 +416,12 @@ result.
 TOML `[run] profile = "safe"` selects the same preset as `--safe`. Explicit
 `--filesystem host` conflicts with the safe profile and fails before workload
 execution. Ordinary runs report `safe_profile_requested = false`. Managed replay
-uses `spawn --config`, preserves the safe request and returns the outer exit status.
+uses `run --config`, preserves the safe request and returns the outer exit status.
 After an interrupted new Execution, `status` reconciles a committed completion or
 reports `unknown` while preserving its stage; missing completion is never success.
-`status --review` and `review` display `UNKNOWN` for an uncommitted completion,
+`review` displays `UNKNOWN` for an uncommitted completion,
 with the retained stage and an existing `status` reconciliation entry point.
-Their `--json` form returns `state: "unknown"`, `COMPLETION_UNCOMMITTED`, reason,
+Its `--json` form returns `state: "unknown"`, `COMPLETION_UNCOMMITTED`, reason,
 identities and recovery selector instead of a fabricated Bundle or safety summary.
 This read-only diagnostic exits successfully; it does not authorize apply/drop.
 `status <selector> --json` reconciles available receipts under the existing locks;
@@ -427,7 +454,7 @@ drain old Sessions through their owning executable before replacing an installat
 `review` counts project, environment and unclassified paths and prioritizes
 deletions, type changes and opaque directories in its eight-path project summary.
 `review --files` lists the complete path inventory without contents or logs.
-Use `review --details` or `status --review` for the execution evidence and
+Use `review --details` for the execution evidence and
 guarded discard command. `review --json`
 retains the full manifest. `--details` can accompany `--diff`, not `--history` or `--json`.
 
@@ -448,7 +475,7 @@ body budget. Clipping retains a valid UTF-8 prefix without adding replacement
 characters; a partial character is omitted, so up to three budget bytes may
 remain unused.
 
-The seven live VM flags are command-local, under **Live VM** in command help:
+Live VM flags are command-local. Help lists actions, not debug endpoints:
 
 | Command | Accepted live VM flags |
 | --- | --- |
@@ -518,12 +545,12 @@ pvisor apply last --path hello.txt
 ```
 
 `run @host COMMAND ...` and `container run @host COMMAND ...` select a foreground
-Host process, not a VM. Both reuse `spawn --safe
---executor host` for Linux FUSE staging and required sandbox controls.
+Host process, not a VM. Both pin the Host backend and use the safe preset
+for Linux FUSE staging and required sandbox controls.
 The default and only network is `none`: a private network namespace, no
-command-derived grants and no Gateway capture. Scoped network policies and
+command-derived grants and no Gateway routing. Scoped network policies and
 configured Gateway routes conflict with this mode. Existing experiments needing
-the cooperative proxy can still use `spawn --safe --executor host`.
+the cooperative proxy can use `run --config host.toml --safe` with `run.executor = "host"`.
 `--name` names the container; `-i` and
 `-t` request inherited stdio (`-t` requires an existing terminal). Otherwise
 `@host` detaches terminal stdin without changing redirected files or pipes. Other container
@@ -540,7 +567,7 @@ for a staged workspace. `@host` and Host staging requests fail before execution.
 
 On Linux x86_64 with KVM, put `@root` in the image position to run host-installed
 tools without pulling an image. This creates a foreground container in a VM with
-host `/` as a live, read-only lower. Unlike `spawn --vm --rootfs host`, it retains
+host `/` as a live, read-only lower. Unlike `run --config vm.toml --rootfs host`, it retains
 **whole-rootfs changes** after exit, not just workspace edits. Concurrent host
 changes remain visible.
 
@@ -550,7 +577,7 @@ pvisor run -it --name experiment @root /bin/sh
 pvisor review experiment --diff
 pvisor apply experiment --path example.txt --dry-run --diff
 pvisor apply experiment --path example.txt
-# If other changes remain, review them before discarding them with pvisor drop experiment.
+# If other changes remain, review them before discarding them with pvisor drop -i experiment.
 pvisor rm experiment
 ```
 
@@ -587,14 +614,7 @@ credentials and implicit loader paths retain the VM's existing environment scrub
 explicit `-e` values have Docker precedence. Unset entries remain absent, including
 HOME, PATH and TMPDIR.
 
-To migrate from `pvisor stage`, use `pvisor run @root`.
-Move launch options before `@root`, replace `--stage PATH` with `-v PATH:/:stage`,
-and put the command directly after `@root` without a separating `--`.
-Use `--network bridge` explicitly to retain the old network default. `--name`
-now reserves a unique container name. `spawn --stage PATH` and image `:stage` binds
-are unchanged.
-
-Accepted `spawn`, `run @host` and `run @root` launches register discovery in the
+Accepted native, `run @host` and `run @root` launches register discovery in the
 selected default Run home even when storage points elsewhere. `last` selects
 the enclosing stage when invoked inside it. Elsewhere it selects the latest
 Session in the nearest registered workspace. Both apply while running and
@@ -694,7 +714,7 @@ or terminal interaction. Paths are relative to `/`:
 sudo -H pvisor run -it -v /root/pvisor-stages/config-edit:/:stage @root /bin/sh
 sudo -H pvisor review /root/pvisor-stages/config-edit --diff
 sudo -H pvisor apply /root/pvisor-stages/config-edit --rootfs --path etc/example.conf
-sudo -H pvisor drop /root/pvisor-stages/config-edit
+sudo -H pvisor drop -i /root/pvisor-stages/config-edit
 ```
 
 This preview **does not elevate or import an ordinary user's stage**. Same-UID
@@ -763,7 +783,7 @@ broker. `kill` and `stop` target the main Host workload through the Linux
 PID-namespace broker, or the main guest process group through PID 1 on
 `@root`. The guest signal channel does not provide `exec` or take over stdin.
 Check `Pvisor.SignalSupported` separately from `Pvisor.ExecSupported`.
-`kill --session ID` explicitly requests cooperative cancellation.
+`kill ./stage` explicitly requests cooperative cancellation.
 Non-interactive `run @host` and `run @root` commands mirror both output streams
 and retain their bounded prefixes (default 1 MiB each) for `logs [-f]`.
 Captured output may contain secrets. Interactive terminals are not recorded.
@@ -773,12 +793,8 @@ pending changes, preserving the stage and evidence by Session ID. `rm -f`
 cannot bypass review. Neither foreground profile supports `start` or `restart`.
 
 An unknown top-level command exits with code 2 without launching a host program.
-A bare `--` requires a command. Native tasks use
-explicit `spawn` or the legacy `pvisor SESSION_OPTIONS -- COMMAND` form
-with at least one task option; options-only file-backed `--config` /
-`--spec` invocations remain supported. Leading options are parsed using spawn's
-declarations, but never reinterpret positional commands such as
-`pvisor --config ./docker images` as host workloads.
+A bare `--` requires a command. Task options at the root, including `--config`
+and `--spec`, are rejected. Choose `run --config` or `run --spec`.
 This makes a literal `alias docker=pvisor` safe from accidental host-command fallback.
 Each image container is a `Session<ContainerProfile>` with its own Linux VM and supervisor,
 started as the current host user. No
@@ -807,7 +823,7 @@ Opt in to the shared daemon memory pool on Apple Silicon macOS or Linux:
 # Optional: start explicitly; auto also starts it when absent.
 pvisor daemon start --memory-pool
 pvisor run -d -M --name redis redis:7
-pvisor spawn --vm -M --rootfs image=alpine:3.20 -- /bin/echo hello
+pvisor run --config vm.toml -M --rootfs image=alpine:3.20 -- /bin/echo hello
 pvisor daemon status
 pvisor daemon stop # Retains the pool and live VMs.
 
@@ -817,7 +833,7 @@ pvisor daemon start --memory-pool --state /tmp/pvisor-pool
 pvisor run -d --memory-pool /tmp/pvisor-pool/memory-pool/pool.sock --name redis redis:7
 ```
 
-`-M` is shorthand for `run --memory-pool auto` or `spawn --vm --vm-memory-pool auto` on a VM.
+`-M` selects `run --memory-pool auto` or, for a native VM, `vm.memory_pool = "auto"`.
 It takes no argument, so `pvisor run -M alpine` keeps `alpine` as the image.
 It conflicts with an explicit pool option. The long forms remain supported.
 `auto` discovers a same-user daemon independent of the current directory, or
@@ -831,7 +847,7 @@ command). Start/status JSON advertises the protocol, manager identity and pool
 configuration. Capabilities are fixed at manager startup; absent capabilities,
 incompatible protocols/modes, failed readiness and lost pool owners are errors,
 with no silent fallback. Logs are in the instance's `manager.log`.
-`--vm-memory-pool auto` also works through frontend TOML `[vm] memory_pool = "auto"`;
+For native tasks, set `memory_pool = "auto"` under `[vm]`;
 the runtime receives a resolved socket. Embedding callers still pass explicit paths.
 Session owners ask the launching frontend to resolve `auto` over their private
 bootstrap channel. Shared services therefore survive Session completion and
@@ -884,13 +900,12 @@ the native platform, including for cached images. Each local reference holds one
 platform; pulling the same tag for another platform replaces that reference,
 while existing containers keep their pinned images.
 
-The registered commands are `run`, `build`, `pull`, `push`, `images`, `rmi`, `exec`,
-`ps`, `start`, `stop`, `restart`, `wait`, `cp`, `rm`, `logs`, `network`, `volume`,
-`builder` and `compose`. Docker's grouped
-spellings are also accepted: `container run/exec/ls/start/stop/restart/wait/cp/rm/logs/inspect` and
-`image build/pull/push/ls/rm/inspect`; `ls` accepts `list` (`container ls` also accepts `ps`)
+Docker's grouped spellings include
+`container run/exec/ls/start/stop/restart/wait/cp/rm/logs/inspect/kill/export`,
+`image build/pull/ls/rm/inspect` and `system info`.
+`ls` accepts `list` (`container ls` also accepts `ps`)
 and `rm` accepts `remove`. These dispatch to the same implementations and retain
-the same options and exit codes. Unsupported grouped commands fail during parsing,
+the corresponding container or image semantics. Unsupported grouped commands fail during parsing,
 without falling back to Session execution.
 
 `run --help` (or `help run`) displays help. `run -h` is not a help alias:
@@ -899,15 +914,17 @@ queries containers and images only; `--type container|image` restricts lookup.
 `--` ends options, even when an operand matches an existing stage. Use `status`
 for Session metadata and `inspect --files [SESSION] [--checkpoint ID] [-- COMMAND]`
 for a native task's read-only view. Only `--files` enables a shell or command.
-`kill [-s SIGNAL]` and `container kill` signal containers only. Native task
-cancellation requires `kill --session` and supports KILL/TERM only.
+`container kill` always signals containers. Top-level `kill` accepts both
+container and native task selectors. Native cancellation supports KILL/TERM only.
+Use `./stage` or an absolute path for a local task; a bare name never selects
+a local directory. A registered container ID retains its signal behavior.
 Grouped `container inspect/kill/exec` reject task options. Multiple selectors
 are processed in order. Each Session gets its own identity check and lock lifetime.
 An ordinary lookup or admission failure does not skip later selectors; the batch
 exits with status 1 if any selector failed. `--json` emits one object per success.
-Root `export [-o FILE] CONTAINER` produces a stopped merged-rootfs tar, excluding
+`export [-o FILE] CONTAINER` and `container export [-o FILE] CONTAINER` produce a stopped merged-rootfs tar, excluding
 attached volume contents. Live/staged exports and unsupported special files fail
-explicitly; existing output files are not replaced. `export --path/--all --output`
+explicitly; existing output files are not replaced. Only top-level `export --path/--all --output`
 selects the separate native project-results manifest capability.
 
 Compatibility is limited to the options
@@ -925,8 +942,8 @@ escalation. Values below `-1` are rejected before contacting a container.
 | --- | --- |
 | `run` | `--platform`, `--name`, `--rm`, `-d`, `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, `--entrypoint`, `-v`, `-p`, `--cpus`, `-m/--memory`, `-M`, `--memory-pool`, `--managed-memory`, `--shared-kernel-base`, `--branchable`, `--network`/`--net bridge/none/NAME`, `--ip`, `-l/--label`, `--restart`, `--stop-signal`, `--stop-timeout`, `--no-healthcheck` |
 | `build` | Local context, `-f`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
-| `pull` | `--platform` and `--username` with `--password-stdin` or `--password` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh` |
-| `image publish` | Publish an ordinary image with `--to` and `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`. Ordinary OCI push is unsupported. |
+| `pull` | `--platform` and `--username` with `--password-stdin` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh` |
+| `push`, `image push`, `image publish` | Publish an ordinary image with `--to` and `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`. Ordinary OCI push is unsupported. |
 | `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format` |
 | `rmi` | Multiple references/IDs, `-f` |
 | `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |
@@ -1103,7 +1120,8 @@ mounts. Read-only live shares still enforce write rejection.
 `run --memory`, `build --memory` and Compose `mem_limit` accept integer bytes
 or binary units such as `512m`, `512MB` and `512MiB` (case-insensitive).
 Sizes round up to whole MiB. The minimum is 16 MiB before backend-specific
-limits. The separate `spawn` size syntax distinguishes MB from MiB.
+limits. Prefer `MiB` or `GiB`: native tasks (`spawn` and `run --config`)
+interpret MB and GB as decimal units, unlike Docker-style memory options.
 
 ### Compose command profile (experimental)
 
@@ -1446,7 +1464,7 @@ pvisor review edits --mount /workspace --diff
 pvisor apply edits --mount /workspace --all --dry-run --diff
 pvisor apply edits --mount /workspace --all
 pvisor review edits --mount /notes --diff
-pvisor drop edits --mount /notes
+pvisor drop -i edits --mount /notes
 pvisor rm edits
 ```
 
@@ -1539,8 +1557,8 @@ directory is retained. `SSL_CERT_FILE` can supply a host registry CA bundle.
 Socket clients and the VM bridge require protocol V2; unsupported peers fail
 without automatic downgrade, even when connection reuse is disabled.
 
-Storage writes Image Pack V1 and still reads pinned prerelease V2 handles. To
-replace unsupported raw/paged handles, re-pull the image and recreate pinned
+Storage accepts Image Pack V1 only. To replace unsupported raw/paged or
+prerelease Lazy Image V2 handles, re-pull the image and recreate pinned
 containers. Source data is never automatically deleted.
 Arbitrary xattrs are rejected because the current pool format cannot preserve
 them. Cold random reads may decode up to a 1 MiB chunk; mmap uses ordinary guest
@@ -1556,10 +1574,10 @@ quiescent source and commit its persistent pin. Keep the store independent of
 the source, outside guest-visible or writable paths and private Host authority.
 Use the returned base's `reference().id` for `ID`.
 
-`pvisor spawn --vm --rootfs-base-store STORE --rootfs-base ID -- COMMAND` opens that
+`pvisor run --config vm.toml --rootfs-base-store STORE --rootfs-base ID -- COMMAND` opens that
 catalog entry in the ordinary Session owner, before default host rootfs or
 OCI preparation. Both options are required together and conflict with `--rootfs`,
-configured image sources, host/container execution and JSON `--spec`. TOML can
+configured image sources, host execution and JSON `--spec`. TOML can
 use `[vm.prepared_rootfs]` with `store` and `base = { id = "..." }`; omission
 keeps prepared-rootfs selection disabled. Sessions persist the canonical selector and exact root path;
 future owners must authenticate both rather than trust the path alone.
@@ -1592,7 +1610,7 @@ before the Run using the Rust SDK's `SnapshotStore::prepare_workspace`. Use the
 returned base's `reference().id` for `WORKSPACE_ID`.
 
 ```bash
-pvisor spawn --vm --rootfs-base-store /opt/rootfs-bases --rootfs-base ROOTFS_ID \
+pvisor run --config vm.toml --rootfs-base-store /opt/rootfs-bases --rootfs-base ROOTFS_ID \
   --workspace-base-store /opt/workspace-bases --workspace-base WORKSPACE_ID -- /bin/sh
 ```
 
@@ -1603,14 +1621,14 @@ whole tree. The private store and generation must remain externally unmodified.
 
 Run options require the workspace pair together. TOML uses
 `[overlayfs.prepared_workspace]` with `store` and `base = { id = "..." }`.
-`PreparedBase` is the common selector DTO; the existing `PreparedRootfs` Rust name
-and `vm.prepared_rootfs` JSON/TOML representation remain compatible. A conflicting
+`PreparedBase` selects both workspace and rootfs generations. The
+`vm.prepared_rootfs` JSON/TOML representation is unchanged. A conflicting
 CLI/config workspace selector fails. Sessions persist its canonical store/id for
 independent later owners; serialized fields do not carry leases or ownership.
 
 The first supported path requires a native VM, an authenticated prepared rootfs,
 independent rootfs/workspace stores, one lower and fresh stage backing. It rejects
-JSON `--spec`, host/container execution, staged compose layers, additional shares,
+JSON `--spec`, host execution, staged compose layers, additional shares,
 custom guest workspace positions, workspace checkpoint fork, and native execution
 restore. The default live
 workspace path is preserved inside the guest. Stores must be disjoint from that
@@ -1646,7 +1664,7 @@ semantics. These interface changes do not establish a performance result.
   - `layout.rs` resolves workspace, lower layers, storage and result destinations.
   - `execution.rs` connects runtime drivers, Owner notifications and cancellation.
     `exec.rs` attaches to the selected live Host sandbox for both `exec`
-    and explicit `exec --session`. It does not retry a failed lookup.
+    and `exec ./stage COMMAND`. It does not retry a failed lookup.
 - `src/docker/`: Docker-compatible commands, image transfers, Compose and
   table formatting. `run.rs` selects the launch target, `container.rs` handles
   container operations, and `query.rs` handles listing, inspection and filters.
@@ -1736,21 +1754,6 @@ within the test.
 Use nextest (including `mise run test`) for this scheduling guarantee; direct
 libtest execution must be serialized with `--test-threads=1`, with no concurrent
 test binaries or independent test runners sharing the host mount namespace.
-
-Native OCI Sessions use `spawn --executor container`. `runc` launches the
-workload directly; the host Session owns the staged workspace, cooperative
-network proxy and completion. Remove the retired `--container-pvisor-binary`
-option from scripts. This does not change Docker-style `run`, which
-continues to launch a VM. CLI regressions cover direct argv and captured
-streams, nonzero workload exits, and host deadline cleanup of the runtime.
-The native regression uses real `runc`, rootless namespaces, FUSE and a static
-C compiler; it checks PID 1, the local OverlayNet proxy and stage/review/apply
-without obtaining an image or reaching an external service:
-
-```bash
-mise run test -- pvisor-cli -- \
-  -E 'test(=runc_direct_workload_uses_host_overlay_and_proxy)' --run-ignored only
-```
 
 The ignored `minimal_guest_without_dev_repeatedly_reaches_ready_with_captured_stdio`
 Session test needs KVM, a static C compiler and (for GNU builds)
@@ -1941,7 +1944,7 @@ egress. MTU is 1500. IPv6, non-/24 subnets, host/container modes, multiple netwo
 attachments, `network connect/disconnect`, DNS aliases, general broadcast/multicast
 and IPv4 fragments are unsupported and rejected/dropped explicitly.
 
-Native Session `spawn --config` and embedded callers retain explicit
+Native Session `run --config` and embedded callers retain explicit
 `[overlaynet.peers]`/`PeerNetworkSettings` for low-level user-private groups,
 independently of the container store catalog. See the
 [runtime contract](../../crates/pvisor/README.md#explicit-same-host-vm-peer-networks).
@@ -1958,7 +1961,7 @@ FD duplication retains its normal error. Other platforms keep their existing pat
 For disposable sessions that do not need apply or checkpoint/restart recovery:
 
 ```bash
-pvisor spawn --stage /path/to/fresh-stage --stage-durability ephemeral -- COMMAND
+pvisor run --config host.toml --stage /path/to/fresh-stage --stage-durability ephemeral -- COMMAND
 ```
 
 The equivalent configuration is `[overlayfs] durability = "ephemeral"`.
@@ -1978,7 +1981,7 @@ performance or cross-runtime fairness claim follows from enabling it.
 To also omit execution-time observations used for apply/recovery:
 
 ```bash
-pvisor spawn --stage /path/to/fresh-stage --stage-durability ephemeral \
+pvisor run --config host.toml --stage /path/to/fresh-stage --stage-durability ephemeral \
   --stage-recording off -- COMMAND
 ```
 
@@ -1997,7 +2000,7 @@ before its output fails; inspect the catalog before retrying a mutation.
 
 ## VM-backed product workflows
 
-Use Docker-compatible `pvisor run` for containers and `pvisor spawn --executor vm`
+Use Docker-compatible `pvisor run` for containers and `pvisor run --config vm.toml`
 for Agent Sessions on supported platforms. Virtualization is an execution backend,
 not a separate public execution command. These workflows retain their existing
 ownership, resource, output and lifecycle contracts.
@@ -2028,7 +2031,7 @@ Linux VM. Enable Windows Hypervisor Platform and hardware virtualization, then
 place matching `libkrunfw.dll` and `pvisor-rootfs.bin.gz` beside `pvisor.exe`.
 
 ```powershell
-pvisor run -d --name box --cpus 2 -m 512m -w /work alpine sleep 300
+pvisor run -d --name box --cpus 2 -m 512MiB -w /work alpine sleep 300
 pvisor exec -e MESSAGE=hello -w /work box sh -c 'echo "$MESSAGE" > /work/result'
 pvisor stop box
 pvisor start box

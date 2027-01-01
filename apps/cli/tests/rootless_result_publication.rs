@@ -203,7 +203,27 @@ fn safe_result_export_collision_retains_committed_stage_and_allows_successor() {
         assert_eq!(read(&upper.join("effects")), b"once");
         assert_eq!(read(&upper.join("scratch")), b"scratch");
         assert_eq!(read(&upper.join("renamed")), b"changed");
-        checked(command().arg("drop").arg(&stage).output().unwrap());
+        let discard = |path: &Path| {
+            let review = json(
+                command()
+                    .args(["review", "--json"])
+                    .arg(path)
+                    .output()
+                    .unwrap(),
+            );
+            checked(
+                command()
+                    .arg("drop")
+                    .arg(path)
+                    .args([
+                        "--reviewed",
+                        review["review_context"]["review_id"].as_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap(),
+            );
+        };
+        discard(&stage);
         let status = json(
             command()
                 .arg("status")
@@ -255,7 +275,7 @@ fn safe_result_export_collision_retains_committed_stage_and_allows_successor() {
             ),
             b"healthy"
         );
-        checked(command().arg("drop").arg(&successor).output().unwrap());
+        discard(&successor);
         let next_status = json(
             command()
                 .arg("status")

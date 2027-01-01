@@ -424,7 +424,16 @@ printf private > "$HOME/state"
             .unwrap();
         assert!(review.status.success(), "{name}: {review:?}");
         assert!(String::from_utf8_lossy(&review.stdout).contains("result.txt"));
-        let dropped = command().arg("drop").arg(&stage).output().unwrap();
+        let review: serde_json::Value = serde_json::from_slice(&review.stdout).unwrap();
+        let dropped = command()
+            .arg("drop")
+            .arg(&stage)
+            .args([
+                "--reviewed",
+                review["review_context"]["review_id"].as_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
         assert!(dropped.status.success(), "{name}: {dropped:?}");
         assert!(!upper.join("result.txt").exists(), "{name}");
         assert!(!upper.join("alias-result.txt").exists(), "{name}");
@@ -545,7 +554,16 @@ fn safe_abnormal_exits_retain_reviewable_stages_and_release_owners_before_retry(
             .unwrap();
         assert!(review.status.success(), "{review:?}");
         assert!(String::from_utf8_lossy(&review.stdout).contains("result.txt"));
-        let drop = command().arg("drop").arg(&stage).output().unwrap();
+        let review: serde_json::Value = serde_json::from_slice(&review.stdout).unwrap();
+        let drop = command()
+            .arg("drop")
+            .arg(&stage)
+            .args([
+                "--reviewed",
+                review["review_context"]["review_id"].as_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
         assert!(drop.status.success(), "{drop:?}");
         assert!(!upper.join("result.txt").exists());
         assert!(!workspace.join("result.txt").exists());
@@ -834,10 +852,22 @@ fn safe_run_selectively_applies_then_drops_remaining_changes() {
             .any(|path| path.as_str().is_some_and(|path| path.contains("defer.txt")))
     );
 
+    let review = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+        .env("PVISOR_RUN_HOME", &run_home)
+        .args(["review", "--json"])
+        .arg(&run)
+        .output()
+        .unwrap();
+    assert!(review.status.success(), "{review:?}");
+    let review: serde_json::Value = serde_json::from_slice(&review.stdout).unwrap();
     let drop = Command::new(env!("CARGO_BIN_EXE_pvisor"))
         .env("PVISOR_RUN_HOME", &run_home)
         .arg("drop")
         .arg(&run)
+        .args([
+            "--reviewed",
+            review["review_context"]["review_id"].as_str().unwrap(),
+        ])
         .output()
         .unwrap();
     assert!(

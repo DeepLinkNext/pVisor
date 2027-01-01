@@ -22,8 +22,8 @@
 文件系统访问、网络隔离和改动暂存是独立设置。Host 默认保留宿主文件系统视图。需要限制路径访问时使用 `--filesystem sandbox`，需要审查改动时显式启用暂存：
 
 ```bash
-pvisor spawn --stage ../stage-001 -- codex
-pvisor spawn --filesystem sandbox --overlaynet-deny-all -- codex
+pvisor run --config host.toml --stage ../stage-001 -- codex
+pvisor run --config host.toml --filesystem sandbox --overlaynet-deny-all -- codex
 ```
 
 Linux 沙箱投影可执行文件和标准系统运行库路径。选择可执行文件不会额外授权同目录的其他文件。工具需要投影范围外的库时，请显式配置[只读共享](../guides/policies/files.md)。默认写入和清理规则见[暂存与存储](../reference/cli.md#暂存与存储)，暂存范围见[能力与证据](../concepts/capabilities-and-evidence.md)。

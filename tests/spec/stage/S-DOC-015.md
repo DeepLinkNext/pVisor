@@ -17,7 +17,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-015 --timeout 180 <<'CASE'
 > case_run success <<'CASE_COMMAND'
 > mkdir -p "$CASE_ROOT/existing-stage"
 > touch "$CASE_ROOT/existing-stage/user-file"
-> pvisor --stage "$CASE_ROOT/existing-stage" -- "$CASE_TRUE"
+> pvisor run --config ./pvisor.toml --stage "$CASE_ROOT/existing-stage" -- "$CASE_TRUE"
 > CASE_COMMAND
 >
 > test -f "$PVISOR_CASE_ROOT/existing-stage/user-file"

@@ -37,4 +37,4 @@ pvisor run --network none @host /bin/sh
 
 ## 在 Run Bundle 中核对
 
-运行后用 `pvisor status --review` 查看 Safety boundary 一节，或用 `--json` 读取 `safety.network_non_bypassable` 等字段。证据的含义见[能力、证据与保证边界](../../concepts/capabilities-and-evidence.md)。
+运行后用 `pvisor review --details` 查看 Safety boundary 一节，或用 `--json` 读取 `safety.network_non_bypassable` 等字段。证据的含义见[能力、证据与保证边界](../../concepts/capabilities-and-evidence.md)。

@@ -5,22 +5,24 @@
 先用离线任务验证结果收集：
 
 ```bash
-pvisor spawn --safe --overlaynet-deny-all --stdio capture \
+task=$(mktemp)
+printf '[run]\nexecutor = "host"\nprofile = "safe"\nstdio = "capture"\n' > "$task"
+pvisor run --config "$task" --overlaynet-deny-all \
   --stage ../rollout-001 -- /bin/sh -c 'printf "candidate\n" > answer.txt'
-pvisor status --review --json ../rollout-001 > rollout-001.bundle.json
+pvisor review --json ../rollout-001 > rollout-001.bundle.json
 pvisor inspect --files ../rollout-001 -- cat answer.txt
 ```
 
-结果应当是任务完成、退出码为零，并留下 `answer.txt`。让 evaluator 读取 Stage 中的候选文件，评分完成后执行 `pvisor drop ../rollout-001`；不需要把每个训练候选写回基线。
+结果应当是任务完成、退出码为零，并留下 `answer.txt`。让 evaluator 读取 Stage 中的候选文件，评分完成后执行 `review_id=$(jq -er '.review_context.review_id' rollout-001.bundle.json)
+pvisor drop ../rollout-001 --reviewed "${review_id:?}"`；不需要把每个训练候选写回基线。
 
 ## 单次 rollout 的现有拼装方式
 
-当前可以将一次命令执行、模型流量记录和原生 Agent 轨迹作为一个评测样本。先为样本准备干净 workspace，再运行命令并保留任务 ID、Run Bundle、可选的 Gateway 轨迹 与 Agent 原生轨迹。reward 的计算、任务队列、模型训练和跨节点调度由现有框架负责。
+为每个样本准备干净的工作区，运行命令并保留任务 ID、Run Bundle 和 Agent 原生轨迹。reward 的计算、任务队列、模型训练和跨节点调度由现有框架负责。
 
 | 产物 | 用途 | 不能替代 |
 | --- | --- | --- |
 | Run Bundle | 结果、控制与文件变化 | 训练框架的 reward 与数据集元数据 |
-| Gateway 轨迹 | 经过网关的模型调用 | 未捕获流量与 Agent 原生 session |
 | Agent 原生轨迹 | 对应适配器的工具前缀回放 | 进程内存快照 |
 | 逻辑检查点 | 分叉暂存文件状态 | 完整环境和外部服务状态 |
 
@@ -46,9 +48,10 @@ fi
 jq -n --arg task_id sample-001 --argjson reward "$reward" \
   '{task_id: $task_id, reward: $reward, bundle: "rollout-001.bundle.json"}' \
   > rollout-001.score.json
-pvisor drop ../rollout-001
+review_id=$(jq -er '.review_context.review_id' rollout-001.bundle.json)
+pvisor drop ../rollout-001 --reviewed "${review_id:?}"
 ```
 
 这只是内容匹配奖励，真实任务替换为单元测试、环境得分或人工标注。若执行检查或文件读取失败，记录为失败样本并保留诊断，停止后面的正常评分步骤。CI 中使用 `set -e` 或显式检查每一步返回值。
 
-收集原生 Agent 轨迹时按[接入指南](agents/index.md)配置 Agent 自身的输出位置；启用 Gateway 捕获的步骤见[模型通信记录](capture.md)。把轨迹位置、Bundle 与评分用同一个 task/execution ID 关联。批量任务复用[并行工作区流程](parallel-agents.md#batch)，每个样本使用新的 Stage。
+收集原生 Agent 轨迹时按[接入指南](agents/index.md)配置 Agent 自身的输出位置；[Gateway 路由](capture.md)不保存对话。把轨迹位置、Bundle 与评分用同一个 task/execution ID 关联。批量任务复用[并行工作区流程](parallel-agents.md#batch)，每个样本使用新的 Stage。

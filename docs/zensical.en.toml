@@ -33,7 +33,7 @@ nav = [
     { "Execution environments" = [
       { "Choose where to run" = "guides/executors/index.md" },
       { "Local tools on the host" = "guides/executors/host.md" },
-      { "Native OCI containers" = "guides/executors/container.md" },
+      { "Migrating native OCI tasks" = "guides/executors/container.md" },
       { "pVisor VM" = "guides/executors/vm.md" },
     ] },
     { "Policies" = [
@@ -65,7 +65,7 @@ nav = [
       { "Load images on demand" = "reference/shared-image-cache.md" },
     ] },
     { "Trajectories and RL rollouts" = [
-      { "Capture agent trajectories" = "guides/capture.md" },
+      { "Route model requests through Gateway" = "guides/capture.md" },
       { "Replay recorded trajectories" = "guides/replay.md" },
       { "RL rollouts" = "guides/rl-rollouts.md" },
     ] },
@@ -142,7 +142,6 @@ nav = [
     ] },
     { "Filesystem subsystem" = [
       { "File architecture, requests and staging" = "design/overlayfs.md" },
-      { "Reading prerelease Lazy Image V2" = "design/lazy-image-v2.md" },
     ] },
     { "Network subsystem" = [
       { "Network architecture, egress and protocols" = "design/overlaynet.md" },
@@ -163,7 +162,7 @@ nav = [
     ] },
     { "Records, versions and failure semantics" = [
       { "Operations and outcomes" = "design/operations-events.md" },
-      { "Capture and replay files" = "design/journal.md" },
+      { "Replay files" = "design/journal.md" },
       { "Records and version matrix" = "design/records-and-versions.md" },
       { "Failure semantics and retries" = "design/failure-semantics.md" },
     ] },
@@ -188,7 +187,6 @@ nav = [
       { "Memory offload during Agent waits" = "lab-notes/agent-offload-performance-analysis.md" },
       { "OpenSandbox: startup, disk and memory" = "lab-notes/opensandbox-performance-analysis.md" },
       { "V2 versus native Docker: storage, startup and memory" = "lab-notes/image-format-performance-analysis.md" },
-      { "Lazy Image V2: image delivery and reads" = "lab-notes/lazy-image-v2-results.md" },
       { "Filesystem performance analysis" = "lab-notes/filesystem-performance-analysis.md" },
       { "Cache and asynchronous-write performance curves" = "lab-notes/filesystem-io-performance-analysis.md" },
       { "Benchmark methodology and evidence" = "lab-notes/benchmark-methodology-evidence.md" },
@@ -201,7 +199,7 @@ nav = [
     ] },
     { "Development and debugging" = [
       { "Engineering guide" = "community/development.md" },
-      { "Test file changes, network access and capture" = "community/examples.md" },
+      { "Test file changes, network access and model routing" = "community/examples.md" },
     ] },
     { "Testing and semantic specifications" = [
       { "Testing and Scrut" = "community/testing.md" },

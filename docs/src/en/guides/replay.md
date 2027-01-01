@@ -2,7 +2,7 @@
 
 To reproduce a failure or retry from a historical step, prepare a fresh sandbox and the agent's native trajectory, then run `pvisor replay`. By default it reruns tool calls before the selected boundary, rebuilds context from the new results and lets the agent continue. Tool calls may repeat file or remote side effects; set sandbox permissions for the task before running.
 
-Use the agent's own trajectory as input. [Gateway capture](capture.md) records model traffic, while Replay writes tool and continuation boundaries to `replay-events.jsonl`. Only [managed replay](../design/replay.md) launches a task through the adjacent `pvisor` executable.
+Use the agent's own trajectory as input. [Gateway routing](capture.md) does not save a transcript. Replay writes tool and continuation boundaries to `replay-events.jsonl`. Only [managed replay](../design/replay.md) launches a task through the adjacent `pvisor` executable.
 
 <span id="3-install-and-run-location"></span>
 

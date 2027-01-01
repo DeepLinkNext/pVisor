@@ -21,7 +21,8 @@ impl Store {
                 continue;
             }
             let handle = &image.cache.handle;
-            if !handle.starts_with("pvisor-image-pack:v1:") && !handle.starts_with("pvisor-v2:") {
+            crate::image::cache::reject_retired_handle(handle)?;
+            if !handle.starts_with("pvisor-image-pack:v1:") {
                 continue;
             }
             let local = crate::image::cache::pool_contains_handle(&pool, handle)?;

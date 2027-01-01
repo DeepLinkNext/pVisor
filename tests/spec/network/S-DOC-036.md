@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-036 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --overlaynet-allow api.example.com:443 \
+> pvisor run --config ./pvisor.toml --overlaynet-allow api.example.com:443 \
 >   --overlaynet-deny 10.0.0.0/8 \
 >   --overlaynet-limit api.example.com=1mbps \
 >   -- "$CASE_TRUE"

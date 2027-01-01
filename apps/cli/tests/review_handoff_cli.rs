@@ -448,11 +448,15 @@ fn apply_json_diff_is_opt_in_scoped_bounded_and_revalidated() {
     assert_eq!(plain["status"], "ready");
     assert_eq!(plain["plan"], review["review_context"]["review_id"]);
     let plan = plain["plan"].as_str().unwrap();
-    let mut combined: Value = serde_json::from_str(&fixture.query(
-        "apply",
-        &["--path=chosen", "--dry-run", "--json", "--json-diff"],
-    ))
+    let mut combined: Value = serde_json::from_str(
+        &fixture.query("apply", &["--path=chosen", "--dry-run", "--diff", "--json"]),
+    )
     .unwrap();
+    let reordered: Value = serde_json::from_str(
+        &fixture.query("apply", &["--path=chosen", "--dry-run", "--json", "--diff"]),
+    )
+    .unwrap();
+    assert_eq!(combined, reordered);
     let diff = combined.as_object_mut().unwrap().remove("diff").unwrap();
     assert_eq!(
         combined
@@ -473,19 +477,34 @@ fn apply_json_diff_is_opt_in_scoped_bounded_and_revalidated() {
     assert!(!text.contains("UNSELECTED"));
 
     let help = fixture.invoke("apply", &["--help"]);
-    assert!(String::from_utf8_lossy(&help.stdout).contains("--json-diff"));
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--diff") && !help.contains("--json-diff"));
+    assert_eq!(
+        fixture
+            .invoke("apply", &["--path=chosen", "--json", "--diff"])
+            .status
+            .code(),
+        Some(2)
+    );
     for flags in [
         vec!["--path=chosen", "--json", "--json-diff"],
         vec!["--path=chosen", "--dry-run", "--json-diff"],
-        vec!["--path=chosen", "--dry-run", "--json", "--diff"],
+        vec!["--path=chosen", "--dry-run", "--json", "--json-diff"],
+        vec![
+            "--path=chosen",
+            "--dry-run",
+            "--json",
+            "--diff",
+            "--json-diff",
+        ],
     ] {
-        assert_eq!(fixture.invoke("apply", &flags).status.code(), Some(2));
+        assert_eq!(fixture.invoke("apply", &flags).status.code(), Some(125));
     }
     fs::write(upper.join("another"), "CHANGED\n").unwrap();
     for preview in [true, false] {
         let mut flags = vec!["--path=chosen", "--json", "--reviewed", plan];
         if preview {
-            flags.extend(["--dry-run", "--json-diff"]);
+            flags.extend(["--dry-run", "--diff"]);
         }
         let stale = fixture.invoke("apply", &flags);
         assert_eq!(stale.status.code(), Some(3), "{stale:?}");
@@ -519,12 +538,14 @@ fn compact_review_prioritizes_decisions_and_keeps_evidence_available() {
     }
     let manual = fixture.query("apply", &["--path", "report", "--dry-run"]);
     assert!(manual.contains("Selection ID: selection-v1:"));
-    let conflict = fixture.invoke(
+    let preview = fixture.query(
         "apply",
         &["--path", "report", "--dry-run", "--diff", "--json"],
     );
-    assert_eq!(conflict.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&conflict.stderr).contains("--dry-run --json --json-diff"));
+    let preview: Value = serde_json::from_str(&preview).unwrap();
+    assert_eq!(preview["diff_summary"]["complete"], true);
+    assert!(preview["diff"].as_str().unwrap().contains("+ready"));
+    assert!(manual.contains(preview["approval_id"].as_str().unwrap()));
     for i in 0..9 {
         fs::write(
             fixture.record.stage_dir().join(format!("upper/file-{i}")),
@@ -569,11 +590,20 @@ fn interactive_discard_rejects_pipes_and_mixed_authority() {
     fs::write(&candidate, "keep").unwrap();
     let report = fixture.json();
     let id = report["review_context"]["review_id"].as_str().unwrap();
-    for flags in [&["-i"][..], &["-i", "--json"], &["-i", "--reviewed", id]] {
+    for flags in [
+        &["-i"][..],
+        &[],
+        &["--json"],
+        &["-i", "--json"],
+        &["-i", "--reviewed", id],
+    ] {
         let output = fixture.invoke("drop", flags);
         assert!(!output.status.success(), "{output:?}");
-        if flags.len() == 1 {
+        if flags.is_empty() || flags == ["-i"] {
             assert!(String::from_utf8_lossy(&output.stderr).contains("terminal"));
+        }
+        if flags == ["--json"] {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("--reviewed"));
         }
         assert_eq!(fs::read(&candidate).unwrap(), b"keep");
     }
@@ -583,6 +613,26 @@ fn interactive_discard_rejects_pipes_and_mixed_authority() {
                 .invoke("review", &["--files", flag])
                 .status
                 .success()
+        );
+    }
+}
+
+#[test]
+fn legacy_status_review_matches_explicit_review_for_a_pinned_stage() {
+    let (fixture, _) = Fixture::workspace();
+    fs::write(fixture.record.stage_dir().join("upper/note"), "pending").unwrap();
+    fixture.save();
+    for (old, new) in [
+        (&["--review"][..], &["--details"][..]),
+        (&["--review", "--json"], &["--json"]),
+        (&["--diff"], &["--diff", "--details"]),
+    ] {
+        let review = fixture.invoke("review", new);
+        let status = fixture.invoke("status", old);
+        assert!(review.status.success() && status.status.success());
+        assert_eq!(
+            String::from_utf8(status.stdout).unwrap(),
+            String::from_utf8(review.stdout).unwrap()
         );
     }
 }
@@ -907,7 +957,7 @@ fn selected_diff_distinguishes_text_from_skipped_content() {
     fixture.seal_changes();
     fixture.json();
     for (path, skipped) in [("small", 0), ("binary", 1), ("large", 1)] {
-        let result = fixture.result("apply", &["--path", path, "--dry-run", "--json-diff"]);
+        let result = fixture.result("apply", &["--path", path, "--dry-run", "--diff"]);
         assert_eq!(
             result["diff_summary"],
             json!({"complete":skipped == 0, "skipped_files":skipped, "truncated":false})
@@ -994,14 +1044,7 @@ fn reviewed_batch(delete: bool) {
     let id = review["review_context"]["review_id"].as_str().unwrap();
     let preview = fixture.result(
         "apply",
-        &[
-            "--reviewed",
-            id,
-            "--path",
-            "keep",
-            "--dry-run",
-            "--json-diff",
-        ],
+        &["--reviewed", id, "--path", "keep", "--dry-run", "--diff"],
     );
     assert_eq!(preview["plan"], id);
     assert_eq!(preview["selected"][0]["path"], "keep");

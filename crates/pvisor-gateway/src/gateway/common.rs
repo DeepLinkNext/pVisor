@@ -1,15 +1,12 @@
-//! Shared helpers for LLM gateway capture handlers.
+//! Shared helpers for model forwarding.
 
-use axum::http::HeaderMap;
-use bytes::Bytes;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use pvisor_core::ModelAccessPolicy;
-use serde_json::Value;
+use pvisor_overlaynet::api::ForwardingHeaders;
 
-use crate::Call;
+use super::identity::Call;
 use crate::config::ProxyConfig;
-use crate::engine::CallContext;
-use crate::engine::headers_to_vec;
-use crate::session::storage::CaptureRoute;
 
 pub(crate) fn model_access_policy(config: &ProxyConfig) -> ModelAccessPolicy {
     let allowed_models = config
@@ -35,30 +32,26 @@ pub(crate) fn model_access_policy(config: &ProxyConfig) -> ModelAccessPolicy {
     }
 }
 
-pub(crate) fn call_context(
-    route: &CaptureRoute,
-    agent_id: &str,
-    call: &Call,
+/// Reframing invalidates the upstream length. Translation also replaces encoding and media type.
+pub(super) fn response_builder(
+    status: StatusCode,
     headers: &HeaderMap,
-    capture: crate::engine::CallCaptureConfig,
-) -> CallContext {
-    CallContext::new(
-        crate::engine::StoryContext::from_route(route.clone(), agent_id),
-        call.clone(),
-        headers_to_vec(headers),
-        capture,
-    )
-}
-
-pub(crate) fn extract_model(body: &Bytes) -> Option<String> {
-    let v: Value = serde_json::from_slice(body).ok()?;
-    v.get("model")?.as_str().map(str::to_string)
-}
-
-pub(crate) fn attach_capture_headers(
-    builder: axum::http::response::Builder,
+    replacement_type: Option<&'static str>,
     call: &Call,
 ) -> axum::http::response::Builder {
+    let mut builder = Response::builder().status(status);
+    for (name, value) in headers {
+        if !ForwardingHeaders::skip_response_header_after_reframing(
+            headers,
+            name.as_str(),
+            replacement_type.is_some(),
+        ) {
+            builder = builder.header(name, value);
+        }
+    }
+    if let Some(content_type) = replacement_type {
+        builder = builder.header("content-type", content_type);
+    }
     builder
         .header("x-pvisor-call-id", call.call_id.as_str())
         .header("x-pvisor-trace-id", call.trace_id.as_str())

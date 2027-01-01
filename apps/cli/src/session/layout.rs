@@ -54,7 +54,7 @@ pub(super) fn resolve_layout(
         {
             config.task.workspace = Some(workspace.to_owned());
         }
-        // On host/container runs the path is a real host mount point visible
+        // On host runs the path is a real host mount point visible
         // to the Agent. VM runs keep `target` as the guest-visible path.
         if let Some(overlay) = &mut config.overlayfs
             && overlay.merged_dir.is_none()
@@ -380,16 +380,14 @@ mod tests {
     fn workspace_selector_rejects_unsupported_and_conflicting_requests() {
         let root = tempfile::tempdir().unwrap();
         let config = prepared_workspace_config(root.path(), root.path());
-        for executor in [TaskExecutorKind::Host, TaskExecutorKind::Container] {
-            let mut invalid = config.clone();
-            invalid.task.executor = executor;
-            assert!(
-                validate_prepared_workspace_request(&invalid)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("native VM")
-            );
-        }
+        let mut invalid = config.clone();
+        invalid.task.executor = TaskExecutorKind::Host;
+        assert!(
+            validate_prepared_workspace_request(&invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("native VM")
+        );
         let mut invalid = config.clone();
         invalid.vm.prepared_rootfs = None;
         assert!(
