@@ -61,6 +61,27 @@ pub struct BuildOptions {
 /// RUN mounts/heredocs and foreign execution are rejected. The calling binary
 /// must dispatch [`super::internal_if_requested`] before ordinary startup.
 pub fn build(store: &Store, options: &BuildOptions) -> anyhow::Result<Image> {
+    build_with_format(store, options, ImageFormat::Oci, None)
+}
+
+/// Manifest and descriptor media types for the published image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    /// OCI image manifest, config and uncompressed layer.
+    Oci,
+    /// Docker schema 2 manifest, config and uncompressed layer.
+    Docker,
+}
+
+/// Like [`build()`], with explicit publication format and optional ignore file.
+/// An explicit ignore file replaces all defaults and must be readable, even
+/// when outside the context. Errors before publication leave tags unchanged.
+pub fn build_with_format(
+    store: &Store,
+    options: &BuildOptions,
+    format: ImageFormat,
+    ignore_file: Option<&Path>,
+) -> anyhow::Result<Image> {
     ensure!(
         options.cpus > 0 && options.memory_mib >= 16 && !options.timeout.is_zero(),
         "invalid build resource/time budget"
@@ -119,18 +140,15 @@ pub fn build(store: &Store, options: &BuildOptions) -> anyhow::Result<Image> {
         .prefix("build-")
         .tempdir_in(&builds)?;
     let snapshot = work.path().join("context");
-    let specific = PathBuf::from(format!("{}.dockerignore", options.file.display()));
-    let ignore_file = if specific.is_file() {
-        specific
-    } else {
-        context.join(".dockerignore")
-    };
-    let ignore = match read_text(&ignore_file) {
-        Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
-    filesystem::snapshot(&context, &snapshot, &filesystem::Ignore::new(&ignore)?)?;
+    let ignore = filesystem::Ignore::new(&ignore_rules(&context, &options.file, ignore_file)?)?;
+    // Without COPY no instruction reads context files. Concurrent builds may
+    // legitimately be writing their logs there.
+    if instructions
+        .iter()
+        .any(|instruction| instruction.name == "COPY")
+    {
+        filesystem::snapshot(&context, &snapshot, &ignore)?;
+    }
     let private = Store::open(work.path().join("store"))?;
     // Hold a shared lease until publication: prune cannot remove a live build's
     // checkpoints. Per-key locks serialize identical RUNs across builders.
@@ -397,7 +415,10 @@ pub fn build(store: &Store, options: &BuildOptions) -> anyhow::Result<Image> {
     } else {
         stages.len() - 1
     };
-    let result = &stages[index].1;
+    let result = &mut stages[index].1;
+    if format == ImageFormat::Docker {
+        result.docker_manifest()?;
+    }
     if let Some(output) = &options.output {
         export_layout(&result.layout, output)?;
     }
@@ -468,6 +489,32 @@ fn health_declaration(text: &str) -> anyhow::Result<Value> {
     Ok(Value::Object(declaration))
 }
 
+fn ignore_rules(context: &Path, file: &Path, explicit: Option<&Path>) -> anyhow::Result<String> {
+    let read = |path: &Path| {
+        read_text(path).with_context(|| format!("cannot read ignore file {}", path.display()))
+    };
+    if let Some(path) = explicit {
+        return read(path);
+    }
+    let mut specific = file.as_os_str().to_owned();
+    specific.push(".dockerignore");
+    let mut defaults = [
+        context.join(".dockerignore"),
+        context.join(".containerignore"),
+    ];
+    if file.ends_with("Containerfile") {
+        defaults.reverse();
+    }
+    for path in std::iter::once(PathBuf::from(specific)).chain(defaults) {
+        match path.symlink_metadata() {
+            Ok(_) => return read(&path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(String::new())
+}
+
 fn read_text(path: &Path) -> io::Result<String> {
     const LIMIT: u64 = 16 * 1024 * 1024;
     let input = OpenOptions::new()
@@ -502,7 +549,7 @@ fn stage_index(stages: &[(String, Built)], name: &str) -> Option<usize> {
                 .position(|(n, _)| n.eq_ignore_ascii_case(name))
         })
 }
-fn validate_tag(tag: &str) -> anyhow::Result<()> {
+pub(super) fn validate_tag(tag: &str) -> anyhow::Result<()> {
     let (name, suffix) = tag
         .rsplit_once(':')
         .filter(|(_, t)| !t.contains('/'))
@@ -1147,6 +1194,32 @@ fn import_layer(layer: &Path, root: &Path) -> anyhow::Result<()> {
     }
     Ok(())
 }
+impl Built {
+    // RUN checkpoints stay OCI. Only the selected stage gets a new manifest.
+    fn docker_manifest(&mut self) -> anyhow::Result<()> {
+        const MEDIA: &str = "application/vnd.docker.distribution.manifest.v2+json";
+        let old = self
+            .layout
+            .join("blobs/sha256")
+            .join(&self.image.digest[7..]);
+        let mut manifest: Value = serde_json::from_reader(File::open(&old)?)?;
+        manifest["mediaType"] = MEDIA.into();
+        manifest["config"]["mediaType"] = "application/vnd.docker.container.image.v1+json".into();
+        manifest["layers"][0]["mediaType"] = "application/vnd.docker.image.rootfs.diff.tar".into();
+        let descriptor = blob(&self.layout, &manifest, MEDIA)?;
+        self.image.digest = descriptor["digest"]
+            .as_str()
+            .context("missing manifest digest")?
+            .into();
+        fs::write(
+            self.layout.join("index.json"),
+            serde_json::to_vec(&json!({"schemaVersion":2,"manifests":[descriptor]}))?,
+        )?;
+        fs::remove_file(old)?;
+        Ok(())
+    }
+}
+
 fn export_layout(layout: &Path, output: &Path) -> anyhow::Result<()> {
     let parent = output
         .parent()
