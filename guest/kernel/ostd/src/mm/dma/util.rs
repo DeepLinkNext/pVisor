@@ -110,12 +110,12 @@ pub(super) fn alloc_kva(
             .alloc_segment_with(nframes, |_| DmaBufferMeta)?,
     );
 
-    #[cfg_attr(not(target_arch = "x86_64"), expect(unused_labels))]
-    let priv_flags = 'priv_flags: {
-        #[cfg(target_arch = "x86_64")]
-        crate::if_tdx_enabled!({ break 'priv_flags PrivilegedPageFlags::SHARED });
-
-        PrivilegedPageFlags::empty()
+    let priv_flags = PrivilegedPageFlags::empty();
+    #[cfg(all(target_arch = "x86_64", feature = "cvm_guest"))]
+    let priv_flags = if cvm_need_private_protection() {
+        PrivilegedPageFlags::SHARED
+    } else {
+        priv_flags
     };
 
     let cache = if is_cache_coherent {

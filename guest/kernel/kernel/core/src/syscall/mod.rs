@@ -351,7 +351,7 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {
             }
             let result = match syscall_number {
                 $(
-                    $num => {
+                    $name => {
                         let _args = user_ctx.syscall_args();
                         $crate::syscall::dispatch_fn_inner!(_args, ctx, user_ctx, $handler $args)
                     },
@@ -363,7 +363,7 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {
 
         pub(super) fn syscall_name(number: u64) -> Option<&'static str> {
             match number {
-                $($num => Some(stringify!($name)),)*
+                $($name => Some(stringify!($name)),)*
                 _ => None,
             }
         }

@@ -279,19 +279,6 @@ impl<E: Ext> SocketTable<E> {
         self.udp_sockets.push(udp_socket);
     }
 
-    pub(crate) fn lookup_listener(&self, key: &ListenerKey) -> Option<&Arc<TcpListenerBg<E>>> {
-        let bucket = {
-            let hash = key.hash();
-            let bucket_index = hash & LISTENER_BUCKET_MASK;
-            &self.listener_buckets[bucket_index as usize]
-        };
-
-        bucket
-            .listeners
-            .iter()
-            .find(|listener| listener_key_overlaps(listener.listener_key(), key))
-    }
-
     pub(crate) fn listeners_conflict(&self, key: &ListenerKey, allow_reuse_port: bool) -> bool {
         let bucket = {
             let hash = key.hash();

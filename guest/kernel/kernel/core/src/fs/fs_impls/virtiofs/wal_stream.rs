@@ -3,7 +3,6 @@
 //! The published cursor and the staged end are independent. File extents
 //! refer to immutable payload bytes on either side of the in-memory tail.
 
-use alloc::collections::{BTreeMap, VecDeque};
 use core::{
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},

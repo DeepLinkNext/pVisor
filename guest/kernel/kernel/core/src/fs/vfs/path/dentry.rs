@@ -21,7 +21,7 @@ use crate::{
     prelude::*,
     process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread},
     security::lsm::hooks as lsm_hooks,
-    time::{Clock, clocks::MonotonicCoarseClock},
+    time::clocks::MonotonicCoarseClock,
 };
 
 /// A `Dentry` represents a cached filesystem node in the VFS tree.

@@ -9,17 +9,17 @@ const MAGIC: &[u8; 4] = b"GWN3";
 const SEAL: &[u8; 8] = b"COMMIT01";
 const HEADER: usize = 32;
 const FOOTER: usize = 16;
-pub const PRIVATE_DATA_PAYLOAD_OFFSET: usize = HEADER + 1;
-pub const WRITE_PAYLOAD_OFFSET: usize = PRIVATE_DATA_PAYLOAD_OFFSET + 8 + 8;
+pub(in super::super) const PRIVATE_DATA_PAYLOAD_OFFSET: usize = HEADER + 1;
+pub(in super::super) const WRITE_PAYLOAD_OFFSET: usize = PRIVATE_DATA_PAYLOAD_OFFSET + 8 + 8;
 const DATA_OVERHEAD: usize = WRITE_PAYLOAD_OFFSET + FOOTER;
 const WRITE: u8 = 4;
 const SOCKET: u8 = 20;
 const FIFO: u8 = 21;
 const FILE_XATTR: u8 = 22;
-pub const MAX_FRAME: usize = DATA_OVERHEAD + CHUNK_BYTES;
+pub(in super::super) const MAX_FRAME: usize = DATA_OVERHEAD + CHUNK_BYTES;
 
 #[derive(Debug, Eq, PartialEq)]
-pub enum WireError {
+pub(in super::super) enum WireError {
     State(Error),
     Truncated,
     Invalid,
@@ -33,14 +33,14 @@ impl From<Error> for WireError {
 }
 
 /// Guest admission and append. Its byte limit includes framing, not just names.
-pub struct Writer {
+pub(in super::super) struct Writer {
     view: Namespace,
     bytes: Vec<u8>,
     capacity: usize,
 }
 
 impl Writer {
-    pub fn new(view: Namespace, capacity: usize) -> Self {
+    pub(in super::super) fn new(view: Namespace, capacity: usize) -> Self {
         Self {
             view,
             bytes: Vec::new(),
@@ -56,13 +56,13 @@ impl Writer {
         self.view.file_xattrs.remove(&object)
     }
 
-    pub fn view(&self) -> &Namespace {
+    pub(in super::super) fn view(&self) -> &Namespace {
         &self.view
     }
 
     /// Streamed frames are already owned by the journal. Reuse the last
     /// payload only after its page-cache update has consumed it.
-    pub fn recycle_stream_payload(&mut self) -> Vec<u8> {
+    pub(in super::super) fn recycle_stream_payload(&mut self) -> Vec<u8> {
         match self.view.drain_records().next_back().map(|r| r.operation) {
             Some(Operation::Write { data, .. } | Operation::PrivateData { data }) => data,
             _ => Vec::new(),
@@ -70,17 +70,17 @@ impl Writer {
     }
 
     #[cfg(test)]
-    pub fn bytes(&self) -> &[u8] {
+    pub(in super::super) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
     #[cfg(test)]
-    pub fn commit(&mut self, operation: Operation) -> Result<Outcome, WireError> {
+    pub(in super::super) fn commit(&mut self, operation: Operation) -> Result<Outcome, WireError> {
         self.append(operation, |_| Ok(()))
     }
 
     /// Transfer one complete frame to an append-only owner before applying it.
-    pub fn commit_stream<E: From<WireError>>(
+    pub(in super::super) fn commit_stream<E: From<WireError>>(
         &mut self,
         operation: Operation,
         stage: impl FnOnce(&[u8]) -> Result<(), E>,
@@ -123,7 +123,7 @@ impl Writer {
 /// Consumer of the producer's published prefix, not of an in-progress tail.
 /// Each frame is atomic. If a later frame is invalid, the preceding validated
 /// frames remain in the view and `cursor` stays at the rejected frame.
-pub fn replay_prefix(
+pub(in super::super) fn replay_prefix(
     view: &mut Namespace,
     prefix: &[u8],
     cursor: &mut usize,

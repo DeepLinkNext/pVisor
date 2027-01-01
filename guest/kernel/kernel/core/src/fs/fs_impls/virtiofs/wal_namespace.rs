@@ -4,10 +4,10 @@
 extern crate alloc;
 
 #[path = "wal_namespace_wire.rs"]
-pub mod wire;
+pub(super) mod wire;
 
 #[path = "wal_handoff.rs"]
-pub mod handoff;
+pub(super) mod handoff;
 
 use alloc::{
     collections::{BTreeMap, BTreeSet},
@@ -19,24 +19,24 @@ type Object = u64;
 type Name = Vec<u8>;
 type Entries<T> = BTreeMap<Directory, BTreeMap<Name, T>>;
 
-pub const FORK_SEED_OFFSET: usize = 16;
-pub const FORK_SEED_BYTES: usize = 32;
-pub const ROOT_MASK_OFFSET: usize = FORK_SEED_OFFSET + FORK_SEED_BYTES;
-pub const ROOT_MASK_CAPACITY: usize = 4096 - ROOT_MASK_OFFSET - 8;
-pub const WAL_BLOCK: usize = 64 * 1024;
+pub(crate) const FORK_SEED_OFFSET: usize = 16;
+pub(super) const FORK_SEED_BYTES: usize = 32;
+pub(crate) const ROOT_MASK_OFFSET: usize = FORK_SEED_OFFSET + FORK_SEED_BYTES;
+pub(super) const ROOT_MASK_CAPACITY: usize = 4096 - ROOT_MASK_OFFSET - 8;
+pub(super) const WAL_BLOCK: usize = 64 * 1024;
 // WAL_APPEND at this otherwise invalid offset carries little-endian dead block IDs.
-pub const WAL_RELEASE: u64 = u64::MAX;
+pub(crate) const WAL_RELEASE: u64 = u64::MAX;
 // The budget counts the suffix after the last successful host barrier.
-pub const ROOT_WAL_MAX_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const ROOT_WAL_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-pub const CHUNK_BYTES: usize = 16 * 1024;
+pub(super) const CHUNK_BYTES: usize = 16 * 1024;
 // Leave room for a full-length name in one bounded WAL frame.
 pub(super) const FILE_XATTR_MAX: usize = CHUNK_BYTES - 255;
 pub(super) type FileXattrs = BTreeMap<Vec<u8>, Vec<u8>>;
-pub const MAX_FILE_BYTES: u64 = i64::MAX as u64;
+pub(super) const MAX_FILE_BYTES: u64 = i64::MAX as u64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Operation {
+pub(super) enum Operation {
     FileXattr {
         object: Object,
         name: Name,
@@ -139,7 +139,7 @@ pub enum Operation {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
+pub(super) enum Error {
     InvalidName,
     UnknownDirectory,
     Exists,
@@ -157,7 +157,7 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Outcome {
+pub(super) enum Outcome {
     Created(Object),
     Unlinked(Object),
     Renamed {
@@ -169,7 +169,7 @@ pub enum Outcome {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Record {
+pub(super) struct Record {
     baseline: u64,
     generation: u64,
     sequence: usize,
@@ -178,11 +178,11 @@ pub struct Record {
 }
 
 impl Record {
-    pub fn operation(&self) -> &Operation {
+    pub(super) fn operation(&self) -> &Operation {
         &self.operation
     }
 
-    pub fn result(&self) -> Outcome {
+    pub(super) fn result(&self) -> Outcome {
         self.outcome
     }
 }
@@ -196,7 +196,7 @@ struct ObjectLinks {
 
 #[derive(Clone)]
 #[cfg_attr(not(target_os = "none"), derive(serde::Serialize, serde::Deserialize))]
-pub struct Namespace {
+pub(super) struct Namespace {
     baseline: u64,
     generation: u64,
     // Only enrolled directories have a complete baseline name set.
@@ -221,11 +221,11 @@ pub struct Namespace {
 }
 
 impl Namespace {
-    pub fn next_object(&self) -> Object {
+    pub(super) fn next_object(&self) -> Object {
         self.next_object
     }
 
-    pub fn new(
+    pub(super) fn new(
         baseline: u64,
         generation: u64,
         directories: Vec<Directory>,
@@ -290,7 +290,7 @@ impl Namespace {
     }
 
     /// Register baseline regular objects admitted by the frozen manifest.
-    pub fn admit_baseline_writes(&mut self, objects: impl IntoIterator<Item = Object>) {
+    pub(super) fn admit_baseline_writes(&mut self, objects: impl IntoIterator<Item = Object>) {
         for id in objects {
             if let Some(links) = self
                 .links
@@ -334,7 +334,11 @@ impl Namespace {
         Ok(())
     }
 
-    pub fn lookup(&self, directory: Directory, name: &[u8]) -> Result<Option<Object>, Error> {
+    pub(super) fn lookup(
+        &self,
+        directory: Directory,
+        name: &[u8],
+    ) -> Result<Option<Object>, Error> {
         self.check_key(directory, name)?;
         Ok(
             match self
@@ -352,7 +356,7 @@ impl Namespace {
         )
     }
 
-    pub fn entries(&self, directory: Directory) -> impl Iterator<Item = (&[u8], Object)> {
+    pub(super) fn entries(&self, directory: Directory) -> impl Iterator<Item = (&[u8], Object)> {
         self.entries_from(directory, None)
     }
 
@@ -392,7 +396,7 @@ impl Namespace {
         self.xattrs.get(&dir)
     }
 
-    pub fn directory_xattrs(&self, dir: u64) -> impl Iterator<Item = (&[u8], &[u8])> {
+    pub(super) fn directory_xattrs(&self, dir: u64) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.xattrs
             .get(&dir)
             .into_iter()
@@ -415,7 +419,7 @@ impl Namespace {
             && name != b"user.containers.override_stat"
     }
 
-    pub fn supported_directory_xattr(name: &[u8]) -> bool {
+    pub(super) fn supported_directory_xattr(name: &[u8]) -> bool {
         matches!(
             name,
             b"user.overlay.opaque"
@@ -426,7 +430,7 @@ impl Namespace {
     }
 
     /// Apply the same host exclusion paths to mutations in the private upper.
-    pub fn set_root_masks(&mut self, spec: &str) -> Result<(), Error> {
+    pub(super) fn set_root_masks(&mut self, spec: &str) -> Result<(), Error> {
         let (mode, paths) = spec.split_once(':').ok_or(Error::InvalidData)?;
         self.fold_masks = match mode {
             "fold" => true,
@@ -450,7 +454,7 @@ impl Namespace {
         left == right || self.fold_masks && left.eq_ignore_ascii_case(right)
     }
 
-    pub fn reserved_name(&self, name: &[u8]) -> bool {
+    pub(super) fn reserved_name(&self, name: &[u8]) -> bool {
         name.get(..4)
             .is_some_and(|prefix| self.same_component(prefix, b".wh."))
     }
@@ -819,17 +823,17 @@ impl Namespace {
         }
     }
 
-    pub fn record_count(&self) -> usize {
+    pub(super) fn record_count(&self) -> usize {
         self.discarded + self.commits.len()
     }
 
     /// Transfer retained records without resetting the sequence or namespace.
-    pub fn drain_records(&mut self) -> alloc::vec::Drain<'_, Record> {
+    pub(super) fn drain_records(&mut self) -> alloc::vec::Drain<'_, Record> {
         self.discarded = self.record_count();
         self.commits.drain(..)
     }
 
-    pub fn records(&self) -> &[Record] {
+    pub(super) fn records(&self) -> &[Record] {
         &self.commits
     }
 

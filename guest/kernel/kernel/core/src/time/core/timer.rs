@@ -295,6 +295,7 @@ impl TimerManager {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn next_delay(&self) -> Option<Duration> {
         self.next_expiration()
             .map(|expiry| expiry.saturating_sub(self.clock.read_time()))
