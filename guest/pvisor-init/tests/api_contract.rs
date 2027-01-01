@@ -257,6 +257,7 @@ fn frame_errors_preserve_bound_and_stream_position_without_authorizing_a_request
         assert_eq!(reader.position() as usize, 4 + json.len());
     }
     roundtrip(Request::Stop { signal: 0 });
+    roundtrip(Request::SignalMain { signal: 15 });
 }
 
 #[test]

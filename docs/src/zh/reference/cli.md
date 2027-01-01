@@ -107,6 +107,21 @@ pvisor rm redis
 `ps` 和 `images` 默认在终端对齐显示，`ps` 还显示创建至今和持续运行的时长。重定向输出时保留
 原有的制表符分隔列；脚本可用 `--format` 或 `-q` 明确选择输出。
 
+`container exists NAME` 和 `image exists REF` 只查本地记录，不启动容器也不拉取镜像。
+存在返回 0，不存在返回 1，查询出错返回 125。`ps --noheading` 隐藏表头。
+用 `ps --format '{{.Label "role"}}'` 读取标签，用
+`inspect --format '{{len .Args}} {{join .Args " "}}' NAME` 查看参数个数和内容。
+
+对于镜像容器，`stop -t N`（也可用 `--timeout` 或 `--time`）先通知主进程。
+`rm -f` 立即强制终止，`rm -f -t N` 则先等待 0–86400 秒，超时后再强制终止。
+两者都不能绕过审查。停机期间 `inspect` 显示 `stopping`。手动发送 TERM、KILL
+或配置的停止信号会抑制自动重启，并为本次执行设置 `State.StoppedByUser`。
+`run --memory=0 IMAGE` 选择默认 VM 内存大小，不代表内存无限制。
+
+`tag IMAGE NAME...` 增加本地名称。新增的短名称使用 `localhost/` 前缀。
+`untag IMAGE [NAME...]` 移除指定名称，省略名称时移除全部名称，仍可通过 ID 使用镜像。
+`images --sort repository` 先按仓库名，再按标签排序。
+
 `pull --platform linux/amd64` 或 `linux/arm64` 选择镜像架构，`linux/arm64/v8` 是别名。
 省略时使用原生架构。可以下载异构镜像，但尚未实现 CPU 模拟，`run` 和 `start` 只能运行原生镜像。
 私有 registry 返回 Bearer challenge 时，可用 `--username` 搭配
@@ -320,6 +335,10 @@ pvisor build -f Dockerfile --build-arg VERSION=1 \
 `--platform`（仅原生架构）、`--pull`、`--no-cache`、`-q`、`--iidfile`、
 `-o type=oci,dest=PATH`、`--network default/none`、`--cpus`、`-m/--memory`、
 `--timeout`（每条 RUN 的秒数，默认 600）和 `--progress auto/plain`。
+未指定 `-f` 时，`build` 先查找 `Dockerfile`，再查找 `Containerfile`。
+`--format docker` 将清单和描述符的媒体类型从默认的 OCI 改为 Docker schema 2。
+`--output type=oci` 仍导出镜像布局，不是 Docker archive。
+
 每条 RUN 使用新 VM，只能写入私有 rootfs overlay。上下文先捕获为私有副本，
 仅由 COPY 复制，RUN 不挂载上下文。超时或失败会回收 VMM；前端死亡会关闭
 生命周期管道并终止 VMM。后台进程不能跨 RUN 存活。默认网络沿用公开 IPv4
@@ -327,8 +346,10 @@ TCP/DNS 策略；`none` 不创建网卡。CPU/内存参数设置整个 VM 的资
 
 支持的 Dockerfile 指令包括 FROM/AS、RUN、本地 COPY、已完成阶段的 COPY --from、
 ARG、ENV、WORKDIR、USER、CMD、ENTRYPOINT、SHELL、LABEL、EXPOSE、VOLUME 元数据和
-STOPSIGNAL。COPY 支持 JSON/glob、数字 --chown 和八进制 --chmod；支持
-`.dockerignore` 及 Dockerfile 专用 ignore。变量支持简单 `$NAME`/`${NAME}` 展开。
+STOPSIGNAL。COPY 支持 JSON/glob、数字 --chown 和八进制 --chmod。
+`--ignorefile PATH` 替换默认忽略规则。未指定时优先读取 `<定义文件>.dockerignore`。
+`Containerfile` 优先读取 `.containerignore`，其次是 `.dockerignore`；其他定义文件顺序相反。
+变量支持简单 `$NAME`/`${NAME}` 展开。
 `--build-arg NAME` 仅转发指定变量，构建参数不用于存放秘密。
 产物是单个扁平 OCI layer，保留合并后的删除、guest 属主/权限、符号链接和硬链接。
 成功后登记本地标签，可直接 run；普通失败清理私有暂存并保留旧标签。

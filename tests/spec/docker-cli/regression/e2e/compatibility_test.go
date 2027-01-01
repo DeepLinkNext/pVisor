@@ -119,6 +119,22 @@ func TestStopStoppedContainerIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestForcedRemovalHonorsGraceAndReleasesName(t *testing.T) {
+	e := newEngine(t)
+	dir := t.TempDir()
+	e.want(0, "", "run", "-d", "--name", e.name, "--stop-signal", "USR1",
+		"-v", dir+":/output", e.image, "sh", "-c",
+		`trap 'echo complete >/output/result; exit 0' USR1; touch /ready; while :; do sleep 0.1; done`)
+	e.want(0, "", "exec", e.name, "sh", "-c", `for i in $(seq 1 80); do test -f /ready && exit 0; sleep 0.05; done; exit 1`)
+	e.want(0, "", "container", "rm", "--force", "--time=3", e.name)
+	data, err := os.ReadFile(filepath.Join(dir, "result"))
+	if err != nil || string(data) != "complete\n" {
+		t.Fatalf("graceful stop did not finish: %q, %v", data, err)
+	}
+	e.want(1, "", "container", "exists", e.name)
+	e.want(0, "", "run", "--rm", "--name", e.name, e.image, "true")
+}
+
 // Source: e2e/run_signal_test.go and stop_test.go (signal/timeout semantics).
 func TestStopCustomSignal(t *testing.T) {
 	e := newEngine(t)

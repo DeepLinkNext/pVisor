@@ -10,6 +10,7 @@ use std::{
 fn call(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pvisor"))
         .env("PVISOR_DOCKER_HOME", home)
+        .env("PVISOR_RUN_HOME", home.with_file_name("sessions"))
         .env_remove("PVISOR_IMAGE_STORE")
         .args(args)
         .output()
@@ -61,6 +62,10 @@ fn p0_help_and_invalid_arguments_do_not_create_storage() {
     }
     for args in [
         vec!["ps", "--filter", "unknown=x"],
+        vec!["rm", "-t0", "fixture"],
+        vec!["rm", "-f", "--time=-1", "fixture"],
+        vec!["rm", "-f", "--time=86401", "fixture"],
+        vec!["build", "--format=invalid", "."],
         vec!["container", "kill", "--session", "last"],
         vec!["container", "exec", "--session", "last", "true"],
         vec!["container", "inspect", "--files", "last"],
@@ -89,10 +94,91 @@ fn p0_help_and_invalid_arguments_do_not_create_storage() {
 }
 
 #[test]
+fn existence_checks_are_quiet_and_do_not_create_stores() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("store");
+    for group in ["container", "image"] {
+        let missing = call(&home, &[group, "exists", "missing"]);
+        assert_eq!(missing.status.code(), Some(1));
+        assert!(missing.stdout.is_empty() && missing.stderr.is_empty());
+    }
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    fs::write(&home, "not a catalog").unwrap();
+    for group in ["container", "image"] {
+        let invalid = call(&home, &[group, "exists", "missing"]);
+        assert_eq!(invalid.status.code(), Some(125));
+        assert!(!invalid.stderr.is_empty());
+    }
+}
+
+#[test]
+fn tag_changes_are_atomic_and_untagged_images_remain_addressable() {
+    let (directory, store, _) = fixture();
+    let home = directory.path().join("store");
+    let id = store.image_id("fixture:test").unwrap().unwrap();
+    success(&home, &["image", "tag", &id, "demo", "example.org/test:v2"]);
+    for name in ["demo", "localhost/demo:latest", "example.org/test:v2"] {
+        assert_eq!(store.image_id(name).unwrap().as_ref(), Some(&id));
+    }
+    assert!(
+        !call(&home, &["tag", &id, "partial", "bad tag"])
+            .status
+            .success()
+    );
+    assert!(store.image_id("partial").unwrap().is_none());
+    assert_eq!(
+        call(&home, &["untag", &id, "demo", "unknown"])
+            .status
+            .code(),
+        Some(125)
+    );
+    success(&home, &["image", "exists", "demo"]);
+    success(&home, &["image", "untag", &id]);
+    assert!(store.image_id("fixture:test").unwrap().is_none());
+    assert_eq!(store.inspect_image(&id).unwrap()["RepoTags"], json!([]));
+    assert_eq!(store.inspect_image(&id).unwrap()["RepoDigests"], json!([]));
+    assert_eq!(
+        success(
+            &home,
+            &["images", "-q", "--no-trunc", "-f", "dangling=true"]
+        )
+        .stdout,
+        format!("{id}\n").as_bytes()
+    );
+    success(&home, &["tag", &id, "fixture:test"]);
+    assert_eq!(store.images().unwrap().len(), 1);
+    assert_eq!(store.image_id("fixture:test").unwrap(), Some(id));
+}
+
+#[test]
 fn inspect_labels_filters_formats_and_grouped_commands_use_effective_records() {
     let (directory, store, request) = fixture();
     let home = directory.path().join("store");
     let instance = store.create(request).unwrap();
+    assert_eq!(
+        success(
+            &home,
+            &[
+                "ps",
+                "-a",
+                "--noheading",
+                "--format",
+                "table {{.Label \"role\"}}:{{.Names}}"
+            ]
+        )
+        .stdout,
+        b"worker:fixture\n"
+    );
+    let table = String::from_utf8(success(&home, &["ps", "-a"]).stdout).unwrap();
+    assert_eq!(
+        success(&home, &["ps", "-a", "--noheading"]).stdout,
+        table.split_once('\n').unwrap().1.as_bytes()
+    );
+    assert!(
+        success(&home, &["container", "exists", &instance.id])
+            .stdout
+            .is_empty()
+    );
     let output = success(&home, &["container", "inspect", "fixture"]);
     for args in [
         &["container", "inspect", "--", "fixture"][..],

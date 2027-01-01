@@ -16,7 +16,10 @@ fn split_tag(reference: &str) -> (&str, &str) {
 pub(super) fn images(args: ListImages) -> anyhow::Result<i32> {
     let filters = Filters::parse(&args.filters, true)?;
     let format = args.format.as_deref().map(Format::parse).transpose()?;
-    let images = Store::discover()?.images()?;
+    let mut images = Store::discover()?.images()?;
+    if args.sort.is_some() {
+        images.sort_by(|a, b| split_tag(&a.reference).cmp(&split_tag(&b.reference)));
+    }
     let mut table = (!args.quiet && format.is_none() && io::stdout().is_terminal())
         .then(|| vec![["REPOSITORY", "TAG", "IMAGE ID"].map(str::to_owned)]);
     if !args.quiet {
@@ -31,7 +34,12 @@ pub(super) fn images(args: ListImages) -> anyhow::Result<i32> {
     let mut ids = std::collections::BTreeSet::new();
     for image in images {
         let reference = &image.reference;
-        let (repository, tag) = split_tag(reference);
+        let dangling = reference == &image.id;
+        let (repository, tag) = if dangling {
+            ("<none>", "<none>")
+        } else {
+            split_tag(reference)
+        };
         if args
             .repository
             .as_ref()
@@ -39,15 +47,11 @@ pub(super) fn images(args: ListImages) -> anyhow::Result<i32> {
         {
             continue;
         }
-        let mut metadata = if args.format.is_some() || !args.filters.is_empty() {
+        let metadata = if args.format.is_some() || !args.filters.is_empty() {
             image.inspect()?
         } else {
             Value::Null
         };
-        if !metadata.is_null() {
-            // Reference filters select individual catalog tags, not every alias of an ID.
-            metadata["RepoTags"] = json!([reference]);
-        }
         if !filters.matches(&metadata, true)? {
             continue;
         }
@@ -65,6 +69,7 @@ pub(super) fn images(args: ListImages) -> anyhow::Result<i32> {
                 "{}",
                 format.render(&json!({
                     "ID": id,"Repository": repository,"Tag": tag,"Digest": image.digest,
+                    "Names": reference,
                     "CreatedAt": metadata["Created"]
                 }))?
             );

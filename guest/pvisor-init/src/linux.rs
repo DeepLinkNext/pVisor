@@ -580,7 +580,13 @@ fn workload(config: &GuestConfig, signals: Option<File>) -> io::Result<i32> {
         outputs,
     } = match processes.spawn(config, false) {
         Ok(spawned) => spawned,
-        Err(error) => return process::spawn_error(&error).ok_or(error),
+        Err(error) => {
+            let Some(code) = process::spawn_error(&error) else {
+                return Err(error);
+            };
+            let _ = writeln!(io::stderr(), "{}", process::exec_diagnostic(config, &error));
+            return Ok(code);
+        }
     };
     startup.complete();
     drop(startup);

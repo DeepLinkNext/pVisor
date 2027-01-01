@@ -905,11 +905,11 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "container",
-            "branch cp exec export help inspect kill logs ls offload restart resume rm run start stop wait",
+            "branch cp exec exists export help inspect kill logs ls offload restart resume rm run start stop wait",
         ),
         (
             "image",
-            "build df help inspect ls prune prune-staging pull push rm stats verify",
+            "build df exists help inspect ls prune prune-staging pull push rm stats tag untag verify",
         ),
         ("network", "create help inspect ls rm"),
         ("system", "help info"),
@@ -978,7 +978,7 @@ fn kernel_help_discovers_commands() {
     );
     assert_eq!(
         command_names(&help, "Commands").join(" "),
-        "cp export help inspect kill logs push restart rm rmi start stop wait"
+        "cp export help inspect kill logs push restart rm rmi start stop tag untag wait"
     );
     assert_eq!(
         command_names(&help, "Coding agents"),

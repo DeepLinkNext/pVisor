@@ -71,6 +71,72 @@ impl Image {
 }
 
 impl Store {
+    /// Check an existing default catalog without creating storage or pulling.
+    /// Ambiguous IDs and unreadable or malformed catalogs return an error.
+    pub fn image_exists(selector: &str) -> anyhow::Result<bool> {
+        let root = Self::default_root()?;
+        if !existing_private_directory(&root)? {
+            return Ok(false);
+        }
+        Ok(Self::select_image(&Self::catalog_at(&root)?, selector)?.is_some())
+    }
+
+    /// Atomically add local tags to an existing image without a pull or copy.
+    /// Unqualified new names use localhost; an existing short reference is
+    /// replaced in place. Invalid names leave the entire catalog unchanged.
+    pub fn tag(&self, selector: &str, tags: &[String]) -> anyhow::Result<()> {
+        ensure!(!tags.is_empty(), "tag requires a target name");
+        let _guard = self.lock()?;
+        let mut images = self.catalog()?;
+        let image = Self::select_image(&images, selector)?.context("No such image")?;
+        for tag in tags {
+            build::validate_tag(tag)?;
+            let mut reference = normalize_reference(tag);
+            if !tag.contains('/') && !images.contains_key(&image_reference_key(tag)?) {
+                reference = format!("localhost/{reference}");
+            }
+            images.insert(
+                image_reference_key(&reference)?,
+                Image {
+                    reference,
+                    ..image.clone()
+                },
+            );
+        }
+        if image.reference == image.id {
+            images.remove(&image_reference_key(&image.id)?);
+        }
+        self.save_catalog(&images)
+    }
+
+    /// Remove the specified tags (or all tags) from one local image. The last
+    /// tag becomes an ID-only binding, so untag never retires image contents.
+    /// A tag pointing at another image fails the entire operation.
+    pub fn untag(&self, selector: &str, tags: &[String]) -> anyhow::Result<()> {
+        let _guard = self.lock()?;
+        let mut images = self.catalog()?;
+        let mut image = Self::select_image(&images, selector)?.context("No such image")?;
+        if tags.is_empty() {
+            images.retain(|_, entry| entry.id != image.id);
+        } else {
+            for tag in tags {
+                let key = Self::selected_reference(&images, tag)?;
+                ensure!(
+                    images
+                        .get(&key)
+                        .is_some_and(|entry| entry.id == image.id && entry.reference != entry.id),
+                    "{tag}: tag not known"
+                );
+                images.remove(&key);
+            }
+        }
+        if !images.values().any(|entry| entry.id == image.id) {
+            image.reference = image.id.clone();
+            images.insert(image_reference_key(&image.id)?, image);
+        }
+        self.save_catalog(&images)
+    }
+
     /// Resolve a local tag or ID without pulling or opening a projection. Use
     /// `open_image` to verify launch metadata. Keep the returned guard alive
     /// until every consumer has stopped or persisted a generation pin. Lazy

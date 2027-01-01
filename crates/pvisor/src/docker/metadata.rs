@@ -50,7 +50,7 @@ impl Store {
         let tags: Vec<_> = self
             .images()?
             .into_iter()
-            .filter(|i| i.id == image.id)
+            .filter(|i| i.id == image.id && i.reference != i.id)
             .map(|i| i.reference)
             .collect();
         let mut metadata = image.inspect()?;
@@ -75,8 +75,17 @@ impl Store {
             Container::Staged(staged) => return Ok(staged.observe()?.inspect()),
         };
         let health = self.instance_health(instance)?;
+        let requested =
+            lifecycle::stop_requested(&self.directory(&instance.id), &instance.generation)?;
+        let stopping = requested
+            && matches!(
+                instance.state.as_str(),
+                "running" | "restarting" | "starting"
+            );
         let mut state = json!({
-            "Status": instance.state, "Running": matches!(instance.state.as_str(),"running"|"restarting"),
+            "Status": if stopping { "stopping" } else { &instance.state },
+            "StoppedByUser": requested,
+            "Running": matches!(instance.state.as_str(),"running"|"restarting"),
             "Restarting": instance.state == "restarting",
             "ExitCode": instance.exit_code.unwrap_or(0),
             "StartedAt": if instance.started_ms == 0 { String::new() } else { timestamp(instance.started_ms) }
@@ -178,13 +187,21 @@ impl Image {
             .platform
             .split_once('/')
             .context("invalid image platform")?;
-        let canonical = image_reference_key(&self.reference)?;
-        let repository = canonical
-            .split_once('@')
-            .context("invalid canonical image reference")?
-            .0;
+        let (tags, digests) = if self.reference == self.id {
+            (json!([]), json!([]))
+        } else {
+            let canonical = image_reference_key(&self.reference)?;
+            let repository = canonical
+                .split_once('@')
+                .context("invalid canonical image reference")?
+                .0;
+            (
+                json!([self.reference]),
+                json!([format!("{repository}@{}", self.digest)]),
+            )
+        };
         let mut metadata = json!({
-            "Id": self.id, "RepoTags": [self.reference], "RepoDigests": [format!("{repository}@{}", self.digest)],
+            "Id": self.id, "RepoTags": tags, "RepoDigests": digests,
             "Created": original.get("created").cloned().unwrap_or(json!(timestamp(self.created_ms))),
             "Architecture": arch, "Os": os, "Config": original["config"], "RootFS": original["rootfs"]
         });

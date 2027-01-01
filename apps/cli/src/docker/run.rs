@@ -84,8 +84,11 @@ pub(super) fn start(args: ContainerArgs) -> anyhow::Result<i32> {
     }
 }
 
-fn start_image(args: ContainerArgs) -> anyhow::Result<i32> {
+fn start_image(mut args: ContainerArgs) -> anyhow::Result<i32> {
     args.foreground.reject_for_image()?;
+    if args.memory.as_deref() == Some("0") {
+        args.memory = None;
+    }
     let VmShape { cpus, memory_mib } = args.vm_resources()?;
     let labels = query::labels(&args.labels)?;
     let stop_signal = args

@@ -109,12 +109,21 @@ impl Processes {
         }
     }
     pub(super) fn signal(&self, pid: u32, signal: i32) -> io::Result<()> {
-        self.signal_exact(pid, None, signal)
+        self.signal_exact(pid, None, signal, true)
+    }
+    pub(super) fn signal_main(&self, pid: u32, signal: i32) -> io::Result<()> {
+        self.signal_exact(pid, None, signal, false)
     }
     pub(super) fn signal_tracked(&self, pid: u32, generation: u64, signal: i32) -> io::Result<()> {
-        self.signal_exact(pid, Some(generation), signal)
+        self.signal_exact(pid, Some(generation), signal, true)
     }
-    fn signal_exact(&self, pid: u32, generation: Option<u64>, signal: i32) -> io::Result<()> {
+    fn signal_exact(
+        &self,
+        pid: u32,
+        generation: Option<u64>,
+        signal: i32,
+        group: bool,
+    ) -> io::Result<()> {
         if !(1..=64).contains(&signal) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -134,7 +143,7 @@ impl Processes {
         }
         check(unsafe {
             libc::kill(
-                if child.group {
+                if group && child.group {
                     -(pid as i32)
                 } else {
                     pid as i32
@@ -266,6 +275,14 @@ pub(super) fn spawn_error(error: &io::Error) -> Option<i32> {
         Some(libc::EACCES | libc::ENOEXEC) => Some(126),
         _ => None,
     }
+}
+
+pub(super) fn exec_diagnostic(config: &GuestConfig, error: &io::Error) -> String {
+    let program = config.argv.first().map_or("", String::as_str);
+    format!(
+        "Error: exec {program:?}: {}",
+        error.to_string().to_ascii_lowercase()
+    )
 }
 
 pub(super) fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {

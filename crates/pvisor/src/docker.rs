@@ -765,8 +765,28 @@ impl Store {
     }
     fn local_image(&self, selector: &str) -> anyhow::Result<Option<Image>> {
         let _guard = self.lock()?;
-        let images = self.catalog()?;
-        if let Some(image) = images.get(&image_reference_key(selector)?) {
+        Self::select_image(&self.catalog()?, selector)
+    }
+
+    fn selected_reference(
+        images: &BTreeMap<String, Image>,
+        selector: &str,
+    ) -> anyhow::Result<String> {
+        let key = image_reference_key(selector)?;
+        if !images.contains_key(&key) && !selector.contains(['/', '@']) {
+            let local = image_reference_key(&format!("localhost/{selector}"))?;
+            if images.contains_key(&local) {
+                return Ok(local);
+            }
+        }
+        Ok(key)
+    }
+
+    fn select_image(
+        images: &BTreeMap<String, Image>,
+        selector: &str,
+    ) -> anyhow::Result<Option<Image>> {
+        if let Some(image) = images.get(&Self::selected_reference(images, selector)?) {
             return Ok(Some(image.clone()));
         }
         let mut candidates = images
@@ -1043,7 +1063,7 @@ impl Store {
     pub fn rmi(&self, selector: &str, force: bool) -> anyhow::Result<Vec<String>> {
         let _guard = self.lock()?;
         let mut images = self.catalog()?;
-        let key = image_reference_key(selector)?;
+        let key = Self::selected_reference(&images, selector)?;
         let by_reference = images.contains_key(&key);
         let selected: Vec<_> = images
             .iter()
@@ -1798,10 +1818,13 @@ impl Store {
             return Ok(Some(instance));
         }
         if !discard {
-            let request = Request::Stop {
-                signal: parsed_signal
-                    .or(instance.config.stop_signal)
-                    .unwrap_or(instance.image.stop_signal),
+            let signal = parsed_signal
+                .or(instance.config.stop_signal)
+                .unwrap_or(instance.image.stop_signal);
+            let request = if signal == libc::SIGKILL {
+                Request::Stop { signal }
+            } else {
+                Request::SignalMain { signal }
             };
             let _ = self.request(&instance, &request);
             while self.generation_active(&instance)? {
@@ -1895,8 +1918,9 @@ impl Store {
     }
 
     /// Deliver a Linux signal to the selected main execution without a grace
-    /// timer or later escalation. SIGKILL uses confirmed forced teardown and
-    /// suppresses automatic restart; other signals may leave it running.
+    /// timer or later escalation. SIGKILL uses confirmed forced teardown.
+    /// TERM and the configured stop signal also suppress automatic restart
+    /// for this generation, even if a handler delays termination.
     /// Signals are routed through the owned guest generation, never a host PID.
     pub fn signal(&self, selector: &str, requested: &str) -> anyhow::Result<()> {
         self.signal_container(selector, requested).map(|_| ())
@@ -1923,9 +1947,26 @@ impl Store {
             return Ok(instance.id);
         }
         ensure!(instance.state == "running", "Session is not running");
+        if number == libc::SIGTERM
+            || number
+                == instance
+                    .config
+                    .stop_signal
+                    .unwrap_or(instance.image.stop_signal)
+        {
+            let _guard = self.lock()?;
+            ensure!(
+                self.selected_generation(&instance)?.is_some() && self.active(&instance)?,
+                "Session is not running"
+            );
+            crate::util::write_private_json(
+                &self.directory(&instance.id).join("stop-request.json"),
+                &instance.generation,
+            )?;
+        }
         ensure!(
             matches!(
-                self.request(&instance, &Request::Stop { signal: number })?,
+                self.request(&instance, &Request::SignalMain { signal: number })?,
                 Reply::Ready
             ),
             "guest did not acknowledge signal"
@@ -1980,11 +2021,23 @@ impl Store {
     /// A running isolated WAL fork child is terminated directly through its owner.
     /// This discards uncommitted private changes even if later cleanup fails.
     pub fn force_remove(&self, selector: &str, volumes: bool) -> anyhow::Result<()> {
+        self.force_remove_with_timeout(selector, volumes, Duration::ZERO)
+    }
+
+    /// Stop and remove the selected generation. Zero grace forces immediate
+    /// termination; otherwise honor its stop signal before escalating. A failed
+    /// stop, a replacement generation or pending edits prevent deletion.
+    pub fn force_remove_with_timeout(
+        &self,
+        selector: &str,
+        volumes: bool,
+        grace: Duration,
+    ) -> anyhow::Result<()> {
         let instance = match self.mutation_target(selector)? {
             Container::Image(instance) => instance,
             Container::Staged(staged) => {
                 ensure!(!volumes, "staged containers have no anonymous volumes");
-                let selected = staged.stop(Duration::ZERO, Some("KILL"))?;
+                let selected = staged.stop(grace, grace.is_zero().then_some("KILL"))?;
                 let _guard = self.lock()?;
                 return staged.remove(self, volumes, &selected);
             }
@@ -1992,8 +2045,12 @@ impl Store {
         let admitted = self
             .stop_selected(
                 || self.selected_generation(&instance),
-                Duration::ZERO,
-                StopIntent::Remove,
+                grace,
+                if grace.is_zero() {
+                    StopIntent::Remove
+                } else {
+                    StopIntent::Stop(None)
+                },
             )?
             .context("forced removal did not admit a container")?;
         self.remove_after_stop(&admitted, volumes)

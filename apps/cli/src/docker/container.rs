@@ -360,7 +360,11 @@ pub(super) fn rm(store: Store, args: Remove) -> anyhow::Result<i32> {
         let result = if args.retired {
             store.remove_retired(selector)
         } else if args.force {
-            store.force_remove(selector, args.volumes)
+            store.force_remove_with_timeout(
+                selector,
+                args.volumes,
+                Duration::from_secs(args.timeout.unwrap_or(0)),
+            )
         } else {
             store.remove(selector, args.volumes)
         };

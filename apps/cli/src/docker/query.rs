@@ -130,7 +130,9 @@ impl Filters {
                                 .any(|tag| tag.as_str().is_some_and(|tag| pattern.is_match(tag)))
                         })
                     }
-                    "dangling" if image => value == "false",
+                    "dangling" if image => metadata["RepoTags"]
+                        .as_array()
+                        .is_some_and(|tags| tags.is_empty() == (value == "true")),
                     _ => false,
                 })
             };
@@ -280,7 +282,7 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
     });
     let now_ms = pvisor::unix_now_ms();
     let mut changes = Vec::new();
-    if !args.quiet {
+    if !args.quiet && !args.noheading {
         if let Some(format) = &format {
             if let Some(header) = format.header() {
                 println!("{header}");
@@ -354,7 +356,7 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
                         name,
                         image: &i.image.reference,
                         command: &i.argv,
-                        state: &i.state,
+                        state: metadata["State"]["Status"].as_str().unwrap_or(&i.state),
                         exit_code: i.exit_code,
                         ports: &ports,
                     },
@@ -380,7 +382,10 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
             println!("{}", row.display_id(args.no_trunc));
         } else if let Some(format) = &format {
             let data = formatted_row(&row, args.no_trunc, config, &metadata);
-            println!("{}", format.render(&data)?);
+            println!(
+                "{}",
+                format.render_with_labels(&data, Some(&metadata["Config"]["Labels"]))?
+            );
         } else if let Some(table) = &mut table {
             if args.all {
                 changes.push(if staged {
@@ -404,8 +409,9 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
         }
     }
     if let Some(table) = table {
+        let first = usize::from(args.noheading);
         if !changes.iter().any(|state| state != "-") {
-            write_table(&mut io::stdout().lock(), &table)?;
+            write_table(&mut io::stdout().lock(), &table[first..])?;
             return Ok(0);
         }
         let states = std::iter::once("CHANGES".to_owned()).chain(changes);
@@ -416,7 +422,7 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
                 [id, image, command, age, status, state, ports, name]
             })
             .collect();
-        write_table(&mut io::stdout().lock(), &rows)?;
+        write_table(&mut io::stdout().lock(), &rows[first..])?;
     }
     Ok(0)
 }

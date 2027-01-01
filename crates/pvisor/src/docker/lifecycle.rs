@@ -126,8 +126,19 @@ fn retry(policy: RestartPolicy, code: i32, attempts: u32) -> bool {
 }
 
 fn stopped(session: &ContainerSession) -> anyhow::Result<bool> {
-    match File::open(session.root().join("stop-request.json")) {
-        Ok(file) => Ok(serde_json::from_reader::<_, String>(file)? == session.active_execution()),
+    stop_requested(session.root(), session.active_execution())
+}
+
+pub(super) fn stop_requested(root: &Path, generation: &str) -> anyhow::Result<bool> {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join("stop-request.json"))
+    {
+        Ok(file) => {
+            ensure!(file.metadata()?.is_file(), "invalid stop request");
+            Ok(serde_json::from_reader::<_, String>(file)? == generation)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
@@ -434,6 +445,13 @@ mod tests {
         let first = instance.clone();
         let output = store.output(&instance).unwrap();
         let directory = store.directory(&instance.id);
+        crate::util::write_private_json(&directory.join("stop-request.json"), &first.generation)
+            .unwrap();
+        let state = &store
+            .container_metadata(&Container::Image(Box::new(first.clone())))
+            .unwrap()["State"];
+        assert_eq!(state["Status"], "stopping");
+        assert_eq!(state["StoppedByUser"], true);
         fs::write(directory.join("stdout.log"), b"first stdout").unwrap();
         fs::write(directory.join("stderr.log"), b"first stderr").unwrap();
         finish_instance(&store, &mut instance, 7, None).unwrap();
@@ -442,6 +460,9 @@ mod tests {
         let lease = acquire_lease(&store.directory(&instance.id).join("owner.lock")).unwrap();
         assert!(!store.generation_active(&first).unwrap());
         assert!(store.generation_active(&instance).unwrap());
+        let state = &store.inspect_container(&instance.id).unwrap()["State"];
+        assert_eq!(state["Status"], "running");
+        assert_eq!(state["StoppedByUser"], false);
         fs::write(
             directory.join("stdout.log"),
             b"first stdoutsucceeding stdout",
