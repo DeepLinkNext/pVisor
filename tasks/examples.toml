@@ -92,6 +92,7 @@ test "$(tr -d '\r\n' <"$work_dir/direct.stdout")" = allowed
 
 bundle_count=0
 completed_count=0
+failed_count=0
 while IFS= read -r bundle; do
   bundle_count=$((bundle_count + 1))
   case "$(jq -r '.run.state' "$bundle")" in

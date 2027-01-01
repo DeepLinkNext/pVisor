@@ -464,6 +464,27 @@ expect_failure examples unknown
 test ! -s "$PVISOR_TASK_TEST_LOG"
 PVISOR_TASK_TEST_BAD_BUILD=1 expect_failure examples 01-filesystem-isolation
 check_build release
+
+# The denied request must produce the only failed bundle.
+unset failed_count
+example="$work/examples/pvisor/03-network-isolation"
+network="$work/example results/network-isolation"
+mkdir -p "$example" "$network/runs/denied"
+: > "$example/run.sh"
+for request in allowed direct; do
+  mkdir -p "$network/runs/$request"
+  echo 0 > "$network/$request.status"
+  echo allowed > "$network/$request.stdout"
+  echo '{"run":{"state":"completed"}}' > "$network/runs/$request/run-bundle.json"
+done
+echo 22 > "$network/denied.status"
+echo 'denied (explicit-deny)' > "$network/denied.stdout"
+echo '{"run":{"state":"failed"}}' > "$network/runs/denied/run-bundle.json"
+WORK_ROOT="$work/example results" run example-03-network-isolation
+grep -Fq 'RESULT example=network-isolation' "$work/stdout"
+echo '{"run":{"state":"completed"}}' > "$network/runs/denied/run-bundle.json"
+WORK_ROOT="$work/example results" expect_failure example-03-network-isolation
+
 expect_failure smoke unexpected
 test ! -s "$PVISOR_TASK_TEST_LOG"
 PVISOR_TASK_TEST_BAD_BUILD=1 expect_failure build debug shim-vm
