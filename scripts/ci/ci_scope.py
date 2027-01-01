@@ -56,6 +56,7 @@ PRODUCT = {
 }
 FULL = PREFLIGHT | PRODUCT | JOBS.keys() | {"scripts", "benchmark-tools", "docs"}
 RUNTIME = FULL - {"docs", "agent-plugins", "benchmark-tools", "scripts", "firmware"}
+RUST_TEST_PACKAGES = {"pvisor", "pvisor-vm"}
 RUNTIME_USERS = {
     "cli-test",
     "feature-native",
@@ -127,7 +128,7 @@ def select(path):
                 "pvisor-isolation-regression",
                 "root-stage",
             }
-        if owner in {"pvisor", "pvisor-vm"}:
+        if owner in RUST_TEST_PACKAGES:
             return common | {
                 "runtime",
                 "rust-test",
@@ -210,7 +211,7 @@ def execution_plan(paths=None, reuse=None):
                 rust = {"checks", "linux-compat", "python"}
             if "pvisor-shim" not in affected_packages:
                 rust.discard("native-components")
-            if "pvisor-vm" not in affected_packages:
+            if affected_packages.isdisjoint(RUST_TEST_PACKAGES):
                 rust.discard("rust-test")
             if not affected_packages & {
                 "pvisor-cli",

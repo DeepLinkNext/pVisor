@@ -130,7 +130,9 @@ mise run ci-clippy               # workspace Clippy and strict API docs
    [product checks](.github/workflows/ci-product.yml),
    [macOS](.github/workflows/macos.yml) and performance checks run in parallel.
    For source-only workspace changes Clippy follows Cargo's reverse dependencies,
-   including optional, target and test edges. Runtime contracts also cover non-Cargo consumers.
+   including optional, target and test edges. If either `pvisor` or `pvisor-vm`
+   is affected, Linux `rust-test` runs both with default features, separately
+   from `gateway-features`. Runtime contracts also cover non-Cargo consumers.
 3. Linux builds share the kernel and firmware. The product build supplies
    frozen binaries and matching firmware to the selected runtime tests.
    Only the Scrut feature jobs also wait for the tested `scrut-linux` executable.

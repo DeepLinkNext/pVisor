@@ -1,10 +1,14 @@
 """Regression checks for selective PR verification."""
 
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 from scripts.ci import ci_scope
+from tests.fixtures import ROOT
 
 
 class ScopeTests(unittest.TestCase):
@@ -162,6 +166,14 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(self.api.call_count, 1)
 
 
+def package(name, *deps):
+    return {
+        "name": name,
+        "manifest_path": str(Path.cwd() / "crates" / name / "Cargo.toml"),
+        "dependencies": [{"name": d, "rename": "alias", "optional": True} for d in deps],
+    }
+
+
 class ExecutionPlanTests(unittest.TestCase):
     @patch.object(ci_scope, "api")
     def test_baseline_requires_the_exact_trusted_push_and_unchanged_toolchain(self, api):
@@ -226,13 +238,6 @@ class ExecutionPlanTests(unittest.TestCase):
         self.assertEqual(ci_scope.execution_plan({"tests/fixtures.py"})["product"], full["product"])
 
     def test_workspace_reverse_dependencies_include_optional_and_renamed_consumers(self):
-        def package(name, *deps):
-            return {
-                "name": name,
-                "manifest_path": str(Path.cwd() / "crates" / name / "Cargo.toml"),
-                "dependencies": [{"name": d, "rename": "alias", "optional": True} for d in deps],
-            }
-
         packages = [
             package("base"),
             package("client", "base"),
@@ -243,6 +248,25 @@ class ExecutionPlanTests(unittest.TestCase):
             ci_scope.consumers({"crates/base/src/lib.rs"}, packages), {"base", "client", "app"}
         )
 
+    def test_rust_test_packages_match_default_linux_workflow(self):
+        jobs = yaml.safe_load((ROOT / ".github/workflows/ci-product.yml").read_text())["jobs"]
+        commands = [step.get("run", "") for step in jobs["rust-test"]["steps"]]
+        prefix = "mise run test-rust -- "
+        runs = [cmd.removeprefix(prefix).split() for cmd in commands if cmd.startswith(prefix)]
+        self.assertEqual(len(runs), 1)
+        self.assertCountEqual(runs[0], ci_scope.RUST_TEST_PACKAGES)
+
+    @patch.object(ci_scope.subprocess, "check_output")
+    def test_each_runtime_package_keeps_default_tests_without_a_dev_edge(self, metadata):
+        owners = ("pvisor", "pvisor-vm")
+        metadata.return_value = json.dumps({"packages": [package(name) for name in owners]})
+        for name in owners:
+            with self.subTest(package=name):
+                plan = ci_scope.execution_plan({f"crates/{name}/src/lib.rs"})
+                self.assertEqual(plan["packages"], [name])
+                self.assertIn("rust-test", plan["product"])
+                self.assertIn("gateway-features", plan["product"])
+
     @patch.object(ci_scope.subprocess, "check_output", side_effect=OSError)
     def test_metadata_unavailable_keeps_full_plan(self, _):
         self.assertEqual(
@@ -252,11 +276,19 @@ class ExecutionPlanTests(unittest.TestCase):
     @patch.object(ci_scope.subprocess, "check_output", return_value=b'{"packages":[]}')
     @patch.object(ci_scope, "consumers", return_value={"pvisor-cli"})
     def test_mixed_diff_never_subtracts_another_paths_checks(self, _consumers, _metadata):
-        paths = {"apps/cli/src/main.rs", "docs/index.md"}
+        cli = {"apps/cli/src/main.rs"}
+        plan = ci_scope.execution_plan(cli)
+        self.assertIn("cli-test", plan["product"])
+        self.assertIn("gateway-features", plan["product"])
+        self.assertNotIn("rust-test", plan["product"])
+        paths = cli | {"docs/index.md"}
         plan = ci_scope.execution_plan(paths)
         self.assertTrue(plan["docs"])
         self.assertEqual(plan["packages"], ["pvisor-cli"])
         self.assertNotIn("rust-gateway", plan["preflight"])
+        mixed = ci_scope.execution_plan(paths | {"crates/pvisor/tests/store.rs"})
+        self.assertIn("rust-test", mixed["product"])
+        self.assertEqual(mixed["packages"], [])
         mixed = ci_scope.execution_plan(paths | {"crates/pvisor-gateway/tests/headers.rs"})
         self.assertIn("rust-gateway", mixed["preflight"])
         self.assertEqual(mixed["packages"], [])
