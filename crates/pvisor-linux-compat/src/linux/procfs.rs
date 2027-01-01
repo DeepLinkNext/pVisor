@@ -152,13 +152,12 @@ pub(super) fn register(s: &mut Suite) {
         );
         Ok(())
     });
-    for name in ["self", "thread-self"] {
-        s.contract(
-            format!("procfs/{name}/cpu-and-vmsize"),
-            Scope::Portable,
-            move || task_stats(name),
-        );
-    }
+    s.contract("procfs/self/cpu-and-vmsize", Scope::Portable, || {
+        task_stats("self", libc::CLOCK_PROCESS_CPUTIME_ID, process_ticks)
+    });
+    s.contract("procfs/thread-self/cpu-and-vmsize", Scope::Portable, || {
+        task_stats("thread-self", libc::CLOCK_THREAD_CPUTIME_ID, thread_ticks)
+    });
 }
 
 fn maps() -> Result<()> {
@@ -218,34 +217,61 @@ fn uptime(index: usize) -> Result<u64> {
     Ok(sec.parse::<u64>()? * 100 + frac.parse::<u64>()?)
 }
 
-fn times() -> Result<libc::tms> {
+fn process_ticks() -> Result<[u64; 2]> {
     // SAFETY: the syscall initializes the four integer counters on success.
     unsafe {
         let mut t = std::mem::zeroed();
         ensure!(libc::times(&mut t) != -1);
-        Ok(t)
+        Ok([t.tms_utime.try_into()?, t.tms_stime.try_into()?])
     }
 }
 
-fn task_stats(name: &str) -> Result<()> {
+const USER_HZ: u64 = 100;
+
+fn user_ticks(time: libc::timeval) -> Result<u64> {
+    ensure!((0..1_000_000).contains(&time.tv_usec));
+    let seconds = u64::try_from(time.tv_sec)?;
+    let micros = u64::try_from(time.tv_usec)?;
+    Ok(seconds * USER_HZ + micros / (1_000_000 / USER_HZ))
+}
+
+fn thread_ticks() -> Result<[u64; 2]> {
+    // Linux adjusts thread and thread-group CPU times independently, even for a lone thread.
+    // SAFETY: getrusage writes to a live, writable rusage buffer.
+    let usage = unsafe {
+        let mut usage = std::mem::zeroed();
+        ok(libc::getrusage(libc::RUSAGE_THREAD, &mut usage))?;
+        usage
+    };
+    Ok([user_ticks(usage.ru_utime)?, user_ticks(usage.ru_stime)?])
+}
+
+fn task_stats(name: &str, clock: libc::clockid_t, ticks: fn() -> Result<[u64; 2]>) -> Result<()> {
     // SAFETY: querying the local ELF aux vector and clock does not mutate process state.
     unsafe {
-        ensure!(libc::getauxval(libc::AT_CLKTCK) == 100 && libc::sysconf(libc::_SC_CLK_TCK) == 100);
+        ensure!(
+            libc::getauxval(libc::AT_CLKTCK) == USER_HZ as libc::c_ulong
+                && libc::sysconf(libc::_SC_CLK_TCK) == USER_HZ as libc::c_long
+        );
         let mut t: libc::timespec = std::mem::zeroed();
         loop {
-            ok(libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t))?;
+            ok(libc::clock_gettime(clock, &mut t))?;
             if Duration::new(t.tv_sec as u64, t.tv_nsec as u32) >= Duration::from_millis(100) {
                 break;
             }
         }
     }
-    let before = times()?;
+    let before = ticks()?;
     let stat = fs::read_to_string(format!("/proc/{name}/stat"))?;
-    let after = times()?;
+    let after = ticks()?;
     let (_, fields) = stat.rsplit_once(')').context("comm")?;
     let get = |n: usize| field(fields, n - 3);
-    ensure!((before.tms_utime..=after.tms_utime).contains(&(get(14)? as _)));
-    ensure!((before.tms_stime..=after.tms_stime).contains(&(get(15)? as _)));
+    let observed = [get(14)?, get(15)?];
+    ensure!(
+        (before[0]..=after[0]).contains(&observed[0])
+            && (before[1]..=after[1]).contains(&observed[1]),
+        "/proc/{name}/stat [user, system] ticks: before={before:?}, observed={observed:?}, after={after:?}"
+    );
     ensure!(get(21)? == 0 && get(22)? <= uptime(0)? + 1);
     let status = fs::read_to_string("/proc/self/status")?;
     let kb = field(
@@ -257,4 +283,26 @@ fn task_stats(name: &str) -> Result<()> {
     )?;
     ensure!(kb * 1024 == get(23)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case::below_tick(0, 9_999, 0)]
+    #[case::exact_tick(0, 10_000, 1)]
+    #[case::before_second(0, 999_999, 99)]
+    #[case::whole_second(1, 0, 100)]
+    #[case::fractional_second(2, 129_999, 212)]
+    fn thread_cpu_time_truncates_to_procfs_ticks(
+        #[case] tv_sec: libc::time_t,
+        #[case] tv_usec: libc::suseconds_t,
+        #[case] expected: u64,
+    ) {
+        assert_eq!(
+            user_ticks(libc::timeval { tv_sec, tv_usec }).unwrap(),
+            expected
+        );
+    }
 }

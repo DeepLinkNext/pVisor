@@ -37,6 +37,12 @@ cannot establish either pVisor guest's behavior.
 
 ## Concurrent outcomes
 
+The procfs CPU checks bracket each `stat` read with counters of the same scope.
+`/proc/self/stat` uses process-wide `times()`. `/proc/thread-self/stat` uses
+`getrusage(RUSAGE_THREAD)`, truncating microseconds to 100 Hz ticks. Linux
+adjusts the two sets of counters independently even for a single-threaded
+process. Both user and system ticks must lie within their own inclusive bounds.
+
 Compare related observations together. For the private futex race
 (FUTEX-005), the allowed `(wake count, wait result)` pairs depend on
 whether the waker changed the word:
