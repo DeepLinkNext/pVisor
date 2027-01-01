@@ -49,6 +49,7 @@ mod vmm;
 
 #[path = "api.rs"]
 pub mod api;
+mod control_handles;
 mod env;
 mod experimental_kernel;
 mod platform;
@@ -85,6 +86,7 @@ mod root_stage;
 #[cfg(unix)]
 #[path = "shared_kernel.rs"]
 mod shared_kernel;
+#[cfg(any(unix, test, pvisor_embedded_kernel))]
 #[path = "startup_profile.rs"]
 mod startup_profile;
 #[cfg(unix)]
@@ -123,10 +125,6 @@ mod transport;
 #[cfg(windows)]
 #[path = "windows/builder.rs"]
 mod builder;
-
-#[cfg(windows)]
-#[path = "windows/guest_idle.rs"]
-mod guest_idle;
 
 #[cfg(windows)]
 #[path = "windows/memory.rs"]

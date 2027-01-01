@@ -94,10 +94,6 @@
 //!    A [`VmWriter`] (or [`VmReader`]) can be obtained from [`Ioctl::with_writer`] (or
 //!    [`Ioctl::with_reader`]), which allows for the writing (or reading) of variable-length data.
 //!    `EVIOCGNAME` is such an example.
-//!
-//!  - For a group of ioctls that serve similar purposes, the [`IoctlEnum`] type allows to
-//!    represent them all with a single type (just like an enum). `EVIOCGBIT` is such an example.
-//!
 
 use core::marker::PhantomData;
 
@@ -537,11 +533,13 @@ macro_rules! dispatch_ioctl {
 ///
 /// The enum variant of the ioctl can be obtained by calling [`IoctlEnum::discriminant`],
 /// whose value is equal to `nr & ENUM_MASK`.
+#[cfg(ktest)]
 pub(crate) struct IoctlEnum<const MAGIC: u8, const BASE_NR: u8, const ENUM_MASK: u8, D> {
     base_ioctl: Ioctl<MAGIC, BASE_NR, /* IS_MODERN = */ true, D>,
     discriminant: u8,
 }
 
+#[cfg(ktest)]
 impl<const MAGIC: u8, const BASE_NR: u8, const ENUM_MASK: u8, D: DataSpec>
     IoctlEnum<MAGIC, BASE_NR, ENUM_MASK, D>
 {
@@ -575,6 +573,7 @@ impl<const MAGIC: u8, const BASE_NR: u8, const ENUM_MASK: u8, D: DataSpec>
     }
 }
 
+#[cfg(ktest)]
 impl<const MAGIC: u8, const BASE_NR: u8, const ENUM_MASK: u8, D>
     IoctlEnum<MAGIC, BASE_NR, ENUM_MASK, D>
 {

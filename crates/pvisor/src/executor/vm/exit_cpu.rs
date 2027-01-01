@@ -79,9 +79,12 @@ impl Observer {
             "open native CPU exit pidfd: {}",
             std::io::Error::last_os_error()
         );
+        // SAFETY: A successful pidfd_open returns a fresh descriptor.
         let pidfd = unsafe { File::from_raw_fd(i32::try_from(fd)?) };
+        // SAFETY: The observer keeps the same owned File until deregistration.
+        let pidfd = unsafe { AsyncFd::register(pidfd) }.map_err(std::io::Error::from)?;
         Ok(Self {
-            pidfd: AsyncFd::new(pidfd)?,
+            pidfd,
             proc,
             pid,
             start,

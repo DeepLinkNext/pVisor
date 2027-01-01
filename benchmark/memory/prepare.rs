@@ -1,6 +1,7 @@
 //! Native input preparation for active MEMORY experiments. Never samples.
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+use pvisor_benchmarks::memory::{OwnedChild as Process, fixture};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,11 +15,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-#[path = "../criterion/src/memory/fixture.rs"]
-mod fixture;
-#[path = "../criterion/src/memory/process.rs"]
-mod process;
-use process::OwnedChild as Process;
 
 #[derive(Parser)]
 #[command(about = "Freeze native MEMORY inputs; no sampling or benchmark statistics")]
@@ -244,9 +240,15 @@ fn source_inputs(repository: &Path, names: &[u8]) -> Result<Value> {
             ".cargo/config.toml",
         ]
         .contains(&name.as_str())
-            || ["apps/", "crates/", "vendor/", "guest/", "benchmark/criterion/"]
-                .iter()
-                .any(|p| name.starts_with(p))
+            || [
+                "apps/",
+                "crates/",
+                "vendor/",
+                "guest/",
+                "benchmark/criterion/",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p))
             || (name.starts_with("benchmark/memory/")
                 && (name.ends_with(".rs") || name.ends_with(".c")));
         if !selected {

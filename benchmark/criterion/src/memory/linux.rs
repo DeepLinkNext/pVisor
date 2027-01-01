@@ -836,7 +836,7 @@ fn internal(cfg: &Value) -> Result<()> {
                 "max_bytes":536870912,"max_objects":32768,"max_connections":32,"max_references":32768}),
             )?;
             let log = File::create(root.join("pool.log"))?;
-            let mut child = OwnedChild::spawn(
+            let child = OwnedChild::spawn(
                 Command::new(input.join("daemon"))
                     .arg("daemon")
                     .arg("memory-pool")

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI64, Ordering};
 
-use atomic_integer_wrapper::define_atomic_version_of_integer_like_type;
 use device_id::DeviceId;
 
 use super::inode::Inode;
@@ -170,12 +169,6 @@ impl From<FsFlags> for u32 {
         value.bits()
     }
 }
-
-define_atomic_version_of_integer_like_type!(FsFlags, {
-    /// An atomic version of `FsFlags`.
-    #[derive(Debug)]
-    pub(crate) struct AtomicFsFlags(AtomicU32);
-});
 
 #[derive(Debug)]
 pub(crate) struct FsEventSubscriberStats {

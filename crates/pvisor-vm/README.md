@@ -639,6 +639,10 @@ observer 之后、runner 以 workload 退出码结束进程之前，在 VMM 事�
 在 CI 中对 `pvisor-vm` 等 crate 运行 rustdoc，任何警告都会导致检查失败。
 完整包列表见 [mise.toml](../../mise.toml)。
 
+`api` 统一导出 `VmmHandle` 和 `FrozenMachine`，平台相关的私有字段由
+`src/control_handles.rs` 定义。Windows 不分配 Unix 的空闲交接和冷页管理状态，
+也不会对不支持的快照请求调用冻结回调。
+
 API 中的 `PermissionSemantics`、`RamReclaim`、`RamMappingSnapshot` 和内存回调类型也是内部运行时使用的唯一类型定义；内部不复制等价记录。快照恢复验证和 COW 映射共用 RAM 清单及文件大小校验，映射过程另外检查拓扑和宿主页对齐。
 
 统一的 Rust API 不表示不同架构之间可以互相恢复快照，也不表示机器已具备虚拟化权限。能力描述、运行时安装证据和持久化兼容性校验是不同契约。

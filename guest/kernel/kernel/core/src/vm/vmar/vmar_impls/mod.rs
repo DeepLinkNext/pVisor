@@ -351,11 +351,11 @@ impl VmarInner {
     }
 
     /// Removes a `VmMapping` based on the provided key from the `Vmar`.
-    fn remove(&mut self, vmar: &Vmar, key: &Vaddr) -> Option<(VmMapping, RmapToRemove)> {
+    fn remove(&mut self, _vmar: &Vmar, key: &Vaddr) -> Option<(VmMapping, RmapToRemove)> {
         let vm_mapping = self.vm_mappings.remove(key)?;
         // Revoke before unmap, MAP_FIXED replacement, remap or protection changes.
         #[cfg(target_arch = "x86_64")]
-        self.revoke_redirect(vmar, vm_mapping.range());
+        self.revoke_redirect(_vmar, vm_mapping.range());
         self.total_vm -= vm_mapping.map_size();
 
         let rmap_to_remove = RmapToRemove::new(vm_mapping.vmo_for_rmap().cloned());

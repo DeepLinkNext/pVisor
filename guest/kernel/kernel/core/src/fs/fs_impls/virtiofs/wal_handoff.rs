@@ -10,12 +10,12 @@ use self::alloc::{
 };
 use super::WAL_BLOCK;
 
-pub const INSTALL: u64 = u64::MAX - 1;
-pub const READ: u64 = 1 << 63;
-pub const MAX_BLOCKS: usize = 16;
-pub const HEADER: usize = 24;
-pub const ENTRY: usize = 32;
-pub const MAX_REQUEST: usize = 16 << 10;
+pub(crate) const INSTALL: u64 = u64::MAX - 1;
+pub(crate) const READ: u64 = 1 << 63;
+pub(in super::super) const MAX_BLOCKS: usize = 16;
+pub(in super::super) const HEADER: usize = 24;
+pub(in super::super) const ENTRY: usize = 32;
+pub(in super::super) const MAX_REQUEST: usize = 16 << 10;
 const MAX_ENTRIES: usize = 96;
 
 struct Slice {
@@ -33,13 +33,19 @@ struct Block {
 }
 
 #[derive(Default)]
-pub struct Tracker {
+pub(in super::super) struct Tracker {
     pending: BTreeMap<usize, Block>,
     switched: BTreeSet<usize>,
 }
 
 impl Tracker {
-    pub fn track(&mut self, start: usize, len: usize, object: Option<u64>, offset: u64) -> Arc<()> {
+    pub(in super::super) fn track(
+        &mut self,
+        start: usize,
+        len: usize,
+        object: Option<u64>,
+        offset: u64,
+    ) -> Arc<()> {
         let live = Arc::new(());
         let mut pos = start;
         while pos < start + len {
@@ -67,7 +73,7 @@ impl Tracker {
 
     /// Transfer the right fragment to a distinct lifetime. Already offered
     /// blocks retain the immutable version that covered both fragments.
-    pub fn split(&mut self, live: &Arc<()>, at: usize, end: usize) -> Arc<()> {
+    pub(in super::super) fn split(&mut self, live: &Arc<()>, at: usize, end: usize) -> Arc<()> {
         let right = Arc::new(());
         let old = Arc::downgrade(live);
         for (_, block) in self
@@ -103,7 +109,7 @@ impl Tracker {
 
     /// Only the publisher drains sealed blocks. A private or untracked byte
     /// keeps its whole block in the WAL. Later appends cannot reuse offsets.
-    pub fn next(
+    pub(in super::super) fn next(
         &mut self,
         through: usize,
         prefix: usize,
@@ -164,13 +170,13 @@ impl Tracker {
         Some(range)
     }
 
-    pub fn confirm(&mut self, range: core::ops::Range<usize>) {
+    pub(in super::super) fn confirm(&mut self, range: core::ops::Range<usize>) {
         self.switched.extend(range);
     }
-    pub fn forget(&mut self, id: usize) {
+    pub(in super::super) fn forget(&mut self, id: usize) {
         self.switched.remove(&id);
     }
-    pub fn address(&self, offset: usize) -> u64 {
+    pub(in super::super) fn address(&self, offset: usize) -> u64 {
         if self.switched.contains(&(offset / WAL_BLOCK)) {
             READ | offset as u64
         } else {
@@ -181,7 +187,7 @@ impl Tracker {
 
 /// Retry a locally encoded stale batch one block at a time. Reuse the
 /// previous entry's space for the next header after the caller has returned.
-pub fn retry_blocks(
+pub(in super::super) fn retry_blocks(
     through: usize,
     request: &mut [u8],
     mut submit: impl FnMut(usize, &[u8]) -> bool,

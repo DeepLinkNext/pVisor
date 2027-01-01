@@ -63,7 +63,8 @@ impl SessionChanges {
         if unsafe { libc::inotify_add_watch(fd, root.as_ptr(), mask) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(Self(tokio::io::unix::AsyncFd::new(owned)?))
+        // SAFETY: The watch owns this inotify descriptor and never replaces or closes it early.
+        Ok(Self(unsafe { tokio::io::unix::AsyncFd::register(owned) }?))
     }
 
     async fn changed(&self) -> std::io::Result<()> {
