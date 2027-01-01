@@ -292,6 +292,7 @@ fn run_owner(mut channel: UnixStream, request: Request) -> anyhow::Result<()> {
     })();
     owner.release_source_lock();
     finished.store(true, Ordering::SeqCst);
+    watchdog.thread().unpark();
     let cleanup = watchdog
         .join()
         .map_err(|_| anyhow::anyhow!("owner cleanup panicked"))?;
@@ -345,7 +346,8 @@ fn watch_owner(owner: &Owner, parent: i32, finished: Arc<AtomicBool>) -> anyhow:
             let signal = owner.signal.load(Ordering::SeqCst);
             std::process::exit(128 + if signal == 0 { libc::SIGTERM } else { signal });
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // Poll for cancellation and descendants, but wake immediately on completion.
+        std::thread::park_timeout(Duration::from_millis(10));
     }
 }
 
