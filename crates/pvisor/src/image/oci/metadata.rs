@@ -10,6 +10,7 @@ pub(super) use portable::*;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use anyhow::Context;
     use std::os::unix::fs::MetadataExt;
 
     pub(crate) const PRESERVE_PERMISSIONS: bool = false;
@@ -55,15 +56,23 @@ mod linux {
         let logical = (metadata.mode() & libc::S_IFMT) | (mode & 0o7777);
         // Keep backing readable for publication without installing image set-ID bits.
         let backing = (mode & 0o1777) | if metadata.is_dir() { 0o700 } else { 0o400 };
-        fs::set_permissions(path, fs::Permissions::from_mode(backing | 0o200))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(backing | 0o200))
+            .with_context(|| format!("make OCI import writable at {path:?}"))?;
         pvisor_overlay_core::sys::set_xattr(
             path,
             std::ffi::OsStr::new(pvisor_overlay_core::OVERRIDE_STAT_XATTR),
             format!("{uid}:{gid}:0{logical:o}").as_bytes(),
             0,
-        )?;
+        )
+        .with_context(|| {
+            format!(
+                "set OCI ownership xattr {} on {path:?}; check that the import filesystem and sandbox allow user xattr writes",
+                pvisor_overlay_core::OVERRIDE_STAT_XATTR
+            )
+        })?;
         if backing & 0o200 == 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(backing))?;
+            fs::set_permissions(path, fs::Permissions::from_mode(backing))
+                .with_context(|| format!("restore OCI import permissions at {path:?}"))?;
         }
         Ok(())
     }

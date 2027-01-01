@@ -3,6 +3,42 @@ use super::*;
 use pvisor::docker::PoolPruneOptions;
 
 #[derive(Debug, Args)]
+pub(crate) struct ImageOwners {
+    /// Declare every legacy owner, including this home. Repeat for each absolute path.
+    #[arg(long, value_name = "HOME", conflicts_with = "retire")]
+    migrate: Vec<PathBuf>,
+    /// Unregister an empty home using its listed device:inode identity.
+    #[arg(long, value_name = "DEVICE:INODE")]
+    retire: Option<String>,
+    /// Attest the missing identity is permanently retired. Future GC can delete its data.
+    #[arg(long, requires = "retire")]
+    confirm_lost: bool,
+    /// Apply the exact preview after stopping writers and checking all owners.
+    #[arg(long, value_name = "TOKEN")]
+    approve: Option<String>,
+}
+
+pub(super) fn owners(args: ImageOwners) -> anyhow::Result<i32> {
+    let action = if let Some(identity) = args.retire {
+        docker::PoolOwners::Retire {
+            identity,
+            confirm_lost: args.confirm_lost,
+        }
+    } else if !args.migrate.is_empty() {
+        docker::PoolOwners::Migrate(args.migrate)
+    } else {
+        docker::PoolOwners::List
+    };
+    let plan = Store::discover()?.image_owners(action, args.approve.as_deref())?;
+    writeln!(
+        io::stdout().lock(),
+        "{}",
+        serde_json::to_string_pretty(&plan)?
+    )?;
+    Ok(0)
+}
+
+#[derive(Debug, Args)]
 pub(crate) struct PruneImages {
     /// Delete all unreferenced revisions regardless of age. Requires quiescence.
     #[arg(long)]
@@ -80,8 +116,11 @@ pub(super) fn prune(args: PruneImages) -> anyhow::Result<i32> {
         println!("{}", serde_json::to_string(&report)?);
     } else if args.dry_run {
         println!(
-            "Would reclaim: {}B\nCandidate revisions: {}\nInterrupted imports: {}",
-            report.bytes_removed, report.candidate_revisions, report.removed_staging
+            "Would reclaim from image pool: {}B\nSelected revisions: {}\nSelected objects: {}\nSelected heads: {}\nInterrupted imports and stale projections are not estimated.",
+            report.bytes_removed,
+            report.removed_revisions,
+            report.removed_objects,
+            report.removed_heads
         );
     } else {
         println!(
@@ -93,9 +132,9 @@ pub(super) fn prune(args: PruneImages) -> anyhow::Result<i32> {
             report.removed_staging,
             report.removed_projections
         );
-        if report.over_quota {
-            println!("Referenced image data exceeds --keep-storage; no further data is removable.");
-        }
+    }
+    if !args.json && report.over_quota {
+        println!("Image pool exceeds --keep-storage after accounting for protected data.");
     }
     Ok(0)
 }
@@ -118,6 +157,9 @@ pub(super) fn df(args: DfImages) -> anyhow::Result<i32> {
             usage.projection_bytes,
             usage.roots
         );
+        if let Some(reason) = usage.roots_warning {
+            eprintln!("Warning: incomplete image root count: {reason}");
+        }
     }
     Ok(0)
 }

@@ -641,7 +641,7 @@ fn legacy_pool_head_is_readable_offline_but_not_reused_for_pull() -> anyhow::Res
     let pool = tmp.path().join("pool");
     let reference = "example:test";
     let (canonical, _) = crate::image::oci::cache_reference(reference)?;
-    let lookup = || published_local_image(&pool, reference, "amd64");
+    let lookup = || published_local_image(&pool, reference, "amd64", Some(&image.digest));
     let old = publish_local_image(&pool, &store, &image, reference, "amd64")?;
     assert!(lookup()?.is_some());
     let path = pool.join(head_key(&canonical, "linux-amd64"));

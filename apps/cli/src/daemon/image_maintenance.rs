@@ -331,6 +331,10 @@ mod image_tests {
             let image = image.unwrap().path();
             for platform in std::fs::read_dir(image.join("platforms")).unwrap() {
                 let platform = platform.unwrap().path();
+                std::fs::File::open(platform.join("HEAD.json"))
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
                 for revision in std::fs::read_dir(platform.join("revisions")).unwrap() {
                     let revision = revision.unwrap().path();
                     std::fs::File::open(&revision)

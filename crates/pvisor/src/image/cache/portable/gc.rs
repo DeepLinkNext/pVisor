@@ -47,6 +47,9 @@ pub struct PoolUsage {
     pub total_bytes: u64,
     /// Catalog and container references supplied to the sweep.
     pub roots: usize,
+    /// When present, `roots` is a lower bound, not a complete shared-pool count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roots_warning: Option<String>,
     /// Files in obsolete writable projections.
     pub projection_files: usize,
     /// Bytes in obsolete writable projections.
@@ -60,7 +63,7 @@ pub struct PoolPruneReport {
     pub dry_run: bool,
     /// Revision directories inspected.
     pub scanned_revisions: usize,
-    /// Revisions kept because a catalog/container root or age protected them.
+    /// Revisions retained by references, age or the storage target.
     pub retained_revisions: usize,
     /// Revision directories eligible for deletion.
     pub candidate_revisions: usize,
@@ -78,11 +81,11 @@ pub struct PoolPruneReport {
     pub removed_objects: usize,
     /// Pool bytes before the sweep.
     pub bytes_before: u64,
-    /// Pool bytes after the sweep.
+    /// Pool bytes after the sweep, projected for a dry run.
     pub bytes_after: u64,
     /// Bytes reclaimed by this sweep, or reclaimable bytes in a dry run.
     pub bytes_removed: u64,
-    /// True when referenced data alone exceeds `keep_storage`.
+    /// True when the remaining pool exceeds `keep_storage`.
     pub over_quota: bool,
 }
 
@@ -106,7 +109,15 @@ struct Revision {
 
 struct Candidate {
     revision: Revision,
-    key: (String, String, String),
+    head: Option<(PathBuf, String)>,
+    reclaimable: u64,
+}
+
+struct PoolObject {
+    bytes: u64,
+    // None protects the object. Zero means orphaned; otherwise the count of
+    // oldest candidates that must be removed before this object is unreferenced.
+    after: Option<usize>,
 }
 
 struct Closure {
@@ -134,6 +145,11 @@ fn initialized(pool: &Path) -> anyhow::Result<bool> {
     );
     let path = pool.join("format.json");
     if !path.try_exists()? {
+        ensure!(
+            fs::read_dir(pool)?.next().is_none(),
+            "missing format.json in nonempty image pool: {}",
+            pool.display()
+        );
         return Ok(false);
     }
     let marker = fs::read(path).context("read image pool format")?;
@@ -245,8 +261,8 @@ fn revisions(pool: &Path) -> anyhow::Result<Vec<Revision>> {
 
 fn closure(cache: &PortableCache, handle: &Handle) -> anyhow::Result<Closure> {
     let image = cache.load(handle)?;
-    let data = image
-        .reachable_blobs()?
+    let data = cache
+        .verified_inventory(&image, None)?
         .inventory()
         .map(|(key, length)| (key.to_owned(), length))
         .collect();
@@ -342,17 +358,28 @@ fn referenced(
     Ok(marked)
 }
 
-fn remove_file_tracking(path: &Path, report: &mut PoolPruneReport) -> anyhow::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    fs::remove_file(path)?;
-    report.bytes_removed = report.bytes_removed.saturating_add(metadata.len());
-    Ok(())
-}
-
-fn remove_revision_tracking(path: &Path, report: &mut PoolPruneReport) -> anyhow::Result<()> {
-    let bytes = tree_bytes(path)?;
-    fs::remove_dir_all(path)?;
-    report.bytes_removed = report.bytes_removed.saturating_add(bytes);
+fn mark_objects(
+    cache: &PortableCache,
+    objects: &mut BTreeMap<String, PoolObject>,
+    revision: &Revision,
+    after: Option<usize>,
+) -> anyhow::Result<()> {
+    let reachable = closure(cache, &revision.handle)
+        .with_context(|| format!("validate pool revision {}", revision.handle.encode()))?;
+    for (key, length) in reachable.data {
+        let Some(object) = objects.get_mut(&key) else {
+            // An absent blob frees no bytes. Protected revisions must still be complete.
+            ensure!(after.is_some(), "retained pool object is missing: {key}");
+            continue;
+        };
+        ensure!(
+            object.bytes == length,
+            "retained pool object is invalid: {key}"
+        );
+        if object.after.is_some() {
+            object.after = after;
+        }
+    }
     Ok(())
 }
 
@@ -373,9 +400,11 @@ pub(crate) fn prune(
         ..PoolPruneReport::default()
     };
     if !pool.try_exists()? {
+        ensure!(roots.is_empty(), "image pool is missing");
         return Ok(report);
     }
     if !initialized(pool)? {
+        ensure!(roots.is_empty(), "image pool is not initialized");
         return Ok(report);
     }
     let before = usage(pool, roots.len())?;
@@ -390,7 +419,51 @@ pub(crate) fn prune(
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let old_enough = |time: SystemTime| options.all || time <= cutoff;
 
-    let mut retained = Vec::new();
+    let mut heads = BTreeMap::new();
+    walk_files(&pool.join("meta"), |path, _, metadata| {
+        if path.file_name().and_then(|name| name.to_str()) == Some("HEAD.json") {
+            let platform = path.parent().context("HEAD has no platform")?;
+            let image = platform
+                .parent()
+                .and_then(Path::parent)
+                .context("HEAD has no image directory")?;
+            let image_key = image
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("invalid HEAD image")?;
+            let platform_name = platform
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("invalid HEAD platform")?;
+            let head = super::decode_head(&fs::read(path)?, image_key, platform_name)?;
+            heads.insert(
+                (head.image_key, head.platform, head.revision[7..].to_owned()),
+                (
+                    path.to_owned(),
+                    metadata.len(),
+                    metadata.modified()?,
+                    head.publication_id,
+                ),
+            );
+        }
+        Ok(())
+    })?;
+    let mut objects = BTreeMap::new();
+    walk_files(&pool.join("data"), |_, relative, metadata| {
+        let key = format!(
+            "data/{}",
+            relative.to_str().context("non-UTF-8 pool object path")?
+        );
+        objects.insert(
+            key,
+            PoolObject {
+                bytes: metadata.len(),
+                after: old_enough(metadata.modified()?).then_some(0),
+            },
+        );
+        Ok(())
+    })?;
+    let cache = cache(pool)?;
     let mut candidates = Vec::new();
     for revision in revisions {
         let key = (
@@ -398,129 +471,86 @@ pub(crate) fn prune(
             revision.handle.platform.clone(),
             revision.handle.revision.clone(),
         );
-        if marked.contains(&key) || !old_enough(revision.modified) {
-            retained.push(revision);
+        let head = heads.remove(&key);
+        if marked.contains(&key)
+            || !old_enough(revision.modified)
+            || head
+                .as_ref()
+                .is_some_and(|(_, _, time, _)| !old_enough(*time))
+        {
+            mark_objects(&cache, &mut objects, &revision, None)?;
         } else {
-            candidates.push(Candidate { revision, key });
+            candidates.push(Candidate {
+                reclaimable: revision.bytes + head.as_ref().map_or(0, |(_, bytes, _, _)| *bytes),
+                revision,
+                head: head.map(|(path, _, _, publication)| (path, publication)),
+            });
         }
     }
-    report.retained_revisions = retained.len();
     report.candidate_revisions = candidates.len();
 
-    let mut selected = Vec::new();
-    if let Some(keep) = options.keep_storage {
-        let mut remaining = report.bytes_before;
-        if remaining <= keep {
-            candidates.clear();
-        } else {
-            candidates.sort_by_key(|candidate| candidate.revision.modified);
-            for candidate in candidates.drain(..) {
-                if remaining <= keep {
-                    break;
+    // With a target, a shared blob is reclaimed only with its last candidate.
+    // Without a target every candidate goes, even an unreadable stale revision.
+    if options.keep_storage.is_some() {
+        candidates.sort_by_key(|c| c.revision.modified);
+        for (index, candidate) in candidates.iter().enumerate() {
+            mark_objects(&cache, &mut objects, &candidate.revision, Some(index + 1))?;
+        }
+    }
+    let mut remove_objects = Vec::new();
+    let mut remaining = report.bytes_before;
+    for (key, object) in &objects {
+        match object.after {
+            None => {}
+            Some(0) => {
+                if options.keep_storage.is_none_or(|keep| remaining > keep) {
+                    remove_objects.push(key);
+                    remaining = remaining.saturating_sub(object.bytes);
                 }
-                remaining = remaining.saturating_sub(candidate.revision.bytes);
-                selected.push(candidate);
             }
+            Some(count) => candidates[count - 1].reclaimable += object.bytes,
         }
-    } else {
-        selected = candidates;
     }
-    if options.dry_run {
-        selected.sort_by_key(|candidate| candidate.revision.modified);
-        for candidate in &selected {
-            report.bytes_removed = report
-                .bytes_removed
-                .saturating_add(candidate.revision.bytes);
+    for candidate in &candidates {
+        if options.keep_storage.is_some_and(|keep| remaining <= keep) {
+            break;
         }
-        report.removed_revisions = selected.len();
-        report.bytes_after = report.bytes_before;
-        return Ok(report);
-    }
-
-    // Parse every revision that will remain before mutating the pool.
-    let cache = cache(pool)?;
-    let mut data = BTreeMap::new();
-    for revision in &retained {
-        let closure = closure(&cache, &revision.handle)
-            .with_context(|| format!("validate pool revision {}", revision.handle.encode()))?;
-        data.extend(closure.data);
-    }
-    for (key, length) in &data {
-        let path = pool.join(key);
-        let metadata = fs::symlink_metadata(&path)
-            .with_context(|| format!("retained pool object is missing: {key}"))?;
-        ensure!(
-            metadata.is_file() && (*length == 0 || metadata.len() == *length),
-            "retained pool object is invalid: {key}"
-        );
-    }
-
-    let mut removed = BTreeSet::new();
-    for Candidate { revision, key } in selected {
-        remove_revision_tracking(&revision.path, &mut report)?;
+        remaining = remaining.saturating_sub(candidate.reclaimable);
         report.removed_revisions += 1;
-        removed.insert(key);
+        report.removed_heads += usize::from(candidate.head.is_some());
     }
-
-    let mut pending = vec![pool.join("meta")];
-    while let Some(directory) = pending.pop() {
-        for entry in entries(&directory)? {
-            let metadata = fs::symlink_metadata(&entry)?;
-            if metadata.is_dir() {
-                pending.push(entry);
-                continue;
+    report.retained_revisions = report.scanned_revisions - report.removed_revisions;
+    remove_objects.extend(objects.iter().filter_map(|(key, object)| {
+        object
+            .after
+            .filter(|&n| n > 0 && n <= report.removed_revisions)
+            .map(|_| key)
+    }));
+    report.removed_objects = remove_objects.len();
+    report.bytes_removed = report.bytes_before.saturating_sub(remaining);
+    report.bytes_after = remaining;
+    if !options.dry_run {
+        for candidate in candidates.into_iter().take(report.removed_revisions) {
+            if let Some((head, publication)) = candidate.head {
+                // HEAD is mutable. Do not unlink a replacement published after planning.
+                let _lock = super::super::storage::lock_mutable_object(&head)?;
+                let handle = &candidate.revision.handle;
+                let current =
+                    super::decode_head(&fs::read(&head)?, &handle.image_key, &handle.platform)?;
+                ensure!(
+                    current.revision[7..] == handle.revision
+                        && current.publication_id == publication,
+                    "image HEAD changed while pruning; retry"
+                );
+                fs::remove_file(head)?;
             }
-            if entry.file_name().and_then(|name| name.to_str()) != Some("HEAD.json") {
-                continue;
-            }
-            let platform = entry.parent().context("HEAD has no platform")?;
-            let platform_name = platform
-                .file_name()
-                .and_then(|name| name.to_str())
-                .context("invalid HEAD platform")?;
-            let image = platform
-                .parent()
-                .and_then(Path::parent)
-                .context("HEAD has no image directory")?;
-            let image_key = image
-                .file_name()
-                .and_then(|name| name.to_str())
-                .context("invalid HEAD image")?;
-            let bytes = fs::read(&entry)?;
-            let head = super::decode_head(&bytes, image_key, platform_name)?;
-            let revision = head
-                .revision
-                .strip_prefix("sha256:")
-                .unwrap_or(&head.revision);
-            let key = (
-                image_key.to_owned(),
-                platform_name.to_owned(),
-                revision.to_owned(),
-            );
-            if removed.contains(&key) && old_enough(metadata.modified()?) {
-                remove_file_tracking(&entry, &mut report)?;
-                report.removed_heads += 1;
-            }
+            fs::remove_dir_all(candidate.revision.path)?;
         }
-    }
-
-    let mut objects = Vec::new();
-    walk_files(&pool.join("data"), |path, relative, metadata| {
-        objects.push((path.to_owned(), relative.to_owned(), metadata));
-        Ok(())
-    })?;
-    for (path, relative, metadata) in objects {
-        let key = format!(
-            "data/{}",
-            relative.to_str().context("non-UTF-8 pool object path")?
-        );
-        if data.contains_key(&key) || !old_enough(metadata.modified()?) {
-            continue;
+        for key in remove_objects {
+            fs::remove_file(pool.join(key))?;
         }
-        remove_file_tracking(&path, &mut report)?;
-        report.removed_objects += 1;
+        report.bytes_after = usage(pool, roots.len())?.total_bytes;
     }
-    report.bytes_after = usage(pool, roots.len())?.total_bytes;
     report.over_quota = options
         .keep_storage
         .is_some_and(|keep| report.bytes_after > keep);
@@ -550,7 +580,7 @@ pub(crate) fn verify(pool: &Path, roots: &[String]) -> anyhow::Result<PoolVerify
             continue;
         }
         let image = cache.load(&revision.handle)?;
-        let reachable = image.reachable_blobs()?;
+        let reachable = cache.verified_inventory(&image, None)?;
         for (object, length) in reachable.inventory() {
             let bytes = cache
                 .storage
@@ -580,7 +610,11 @@ mod tests {
         let digest = format!("sha256:{}", (byte as char).to_string().repeat(64));
         let rootfs = source.root.join("rootfs-v3/sha256").join(&digest[7..]);
         fs::create_dir_all(&rootfs).unwrap();
-        fs::write(rootfs.join("file"), body).unwrap();
+        if rootfs.join("file").exists() {
+            assert_eq!(fs::read(rootfs.join("file")).unwrap(), body);
+        } else {
+            fs::write(rootfs.join("file"), body).unwrap();
+        }
         publish_local_image(
             pool,
             source,
@@ -671,6 +705,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(kept.removed_revisions, 0);
+        assert_eq!(kept.retained_revisions, 2);
+        assert_eq!(kept.removed_objects, 0);
+        assert_eq!(kept.bytes_removed, 0);
+        verify(&pool, &[keep.clone(), stale.clone()]).unwrap();
         assert_eq!(usage(&pool, 1).unwrap().revisions, 2);
 
         let tiny = prune(
@@ -686,6 +724,194 @@ mod tests {
         assert!(tiny.over_quota);
         assert_eq!(tiny.removed_revisions, 1);
         assert!(!contains_handle(&pool, &stale).unwrap());
+    }
+
+    #[rstest::rstest]
+    #[case::no_limit(None)]
+    #[case::below_target(Some(u64::MAX))]
+    #[case::unreachable_target(Some(0))]
+    fn preview_matches_sweep_including_objects_and_heads(#[case] keep_storage: Option<u64>) {
+        let (_tmp, pool, _source, keep, _) = fixture();
+        let roots = [keep];
+        let mut options = PoolPruneOptions {
+            all: true,
+            keep_storage,
+            dry_run: true,
+            ..Default::default()
+        };
+        let mut preview = prune(&pool, &roots, &options).unwrap();
+        assert_eq!(usage(&pool, 1).unwrap().total_bytes, preview.bytes_before);
+        options.dry_run = false;
+        let actual = prune(&pool, &roots, &options).unwrap();
+        preview.dry_run = false;
+        assert_eq!(
+            serde_json::to_value(preview).unwrap(),
+            serde_json::to_value(&actual).unwrap()
+        );
+        assert_eq!(
+            actual.bytes_removed,
+            actual.bytes_before - actual.bytes_after
+        );
+        assert_eq!(actual.over_quota, keep_storage == Some(0));
+        verify(&pool, &roots).unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::shared(b"keep")]
+    #[case::distinct(b"other")]
+    fn quota_stops_after_first_revision_and_preserves_remaining_blobs(#[case] body: &[u8]) {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = ImageStore::new(Some(tmp.path().join("source"))).unwrap();
+        let pool = tmp.path().join("pool");
+        let old = publish(&pool, &source, "example:old", b'a', b"keep");
+        let new = publish(&pool, &source, "example:new", b'b', body);
+        let path = pool.join(Handle::parse(&old).unwrap().prefix());
+        fs::File::open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let before = usage(&pool, 0).unwrap();
+        let report = prune(
+            &pool,
+            &[],
+            &PoolPruneOptions {
+                all: true,
+                keep_storage: Some(before.total_bytes - 1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.removed_revisions, 1);
+        assert_eq!(report.retained_revisions, 1);
+        assert_eq!(report.removed_objects, usize::from(body != b"keep"));
+        assert!(!contains_handle(&pool, &old).unwrap());
+        verify(&pool, &[new]).unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::missing_inventory("objects.bin", None)]
+    #[case::corrupt_inventory("objects.bin", Some(false))]
+    #[case::extended_index("index.bin", Some(true))]
+    fn full_checks_reject_incomplete_metadata(#[case] name: &str, #[case] append: Option<bool>) {
+        use crate::image::cache::published_local_image;
+        let (tmp, pool, _, keep, stale) = fixture();
+        let path = pool.join(Handle::parse(&keep).unwrap().prefix()).join(name);
+        if let Some(append) = append {
+            let mut bytes = fs::read(&path).unwrap();
+            if append {
+                bytes.push(0);
+            } else {
+                bytes[0] ^= 1;
+            }
+            fs::write(path, bytes).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+        let roots = std::slice::from_ref(&keep);
+        let error = verify(&pool, roots).unwrap_err();
+        assert!(format!("{error:#}").contains(name), "{error:#}");
+        assert!(published_local_image(&pool, "example:keep", "amd64", None).is_err());
+        assert!(super::super::export_pool(&pool, &keep, &tmp.path().join("out")).is_err());
+        assert!(
+            prune(
+                &pool,
+                roots,
+                &PoolPruneOptions {
+                    all: true,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(contains_handle(&pool, &stale).unwrap());
+    }
+
+    #[rstest::rstest]
+    fn inventory_must_match_reachable_blobs_even_with_a_valid_descriptor() {
+        use super::super::{Commit, frames, hash};
+        let (_tmp, pool, _, keep, _) = fixture();
+        let mut handle = Handle::parse(&keep).unwrap();
+        let dir = pool.join(handle.prefix());
+        let mut commit: Commit =
+            serde_json::from_slice(&fs::read(dir.join("COMMIT.json")).unwrap()).unwrap();
+        let bytes = frames::encode(&Vec::<(String, u64)>::new()).unwrap();
+        let descriptor = commit.metadata.get_mut("objects.bin").unwrap();
+        descriptor.bytes = bytes.len() as u64;
+        descriptor.sha256 = hash(&bytes);
+        fs::write(dir.join("objects.bin"), bytes).unwrap();
+        let encoded = serde_json::to_vec(&commit).unwrap();
+        handle.revision = hash(&encoded)[7..].to_owned();
+        fs::write(dir.join("COMMIT.json"), encoded).unwrap();
+        fs::rename(dir, pool.join(handle.prefix())).unwrap();
+        let error = verify(&pool, &[handle.encode()]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("inventory disagrees"),
+            "{error:#}"
+        );
+    }
+
+    #[rstest::rstest]
+    fn nonempty_pool_without_format_is_not_an_empty_store() {
+        let (_tmp, pool, _, keep, _) = fixture();
+        fs::remove_file(pool.join("format.json")).unwrap();
+        assert!(usage(&pool, 0).is_err());
+        assert!(verify(&pool, &[]).is_err());
+        assert!(prune(&pool, &[], &PoolPruneOptions::default()).is_err());
+        assert!(contains_handle(&pool, &keep).unwrap());
+    }
+
+    #[rstest::rstest]
+    fn quota_can_reclaim_an_unreferenced_revision_with_a_missing_blob() {
+        let (_tmp, pool, _, keep, stale) = fixture();
+        let orphan = closure(&cache(&pool).unwrap(), &Handle::parse(&stale).unwrap()).unwrap();
+        fs::remove_file(pool.join(orphan.data.keys().next().unwrap())).unwrap();
+        let options = PoolPruneOptions {
+            all: true,
+            keep_storage: Some(0),
+            ..Default::default()
+        };
+        assert!(prune(&pool, std::slice::from_ref(&stale), &options).is_err());
+        let report = prune(&pool, std::slice::from_ref(&keep), &options).unwrap();
+        assert_eq!(report.removed_revisions, 1);
+        assert_eq!(report.removed_objects, 0);
+        assert_eq!(
+            report.bytes_before - report.bytes_after,
+            report.bytes_removed
+        );
+        verify(&pool, &[keep]).unwrap();
+    }
+
+    #[rstest::rstest]
+    fn explicit_pull_cannot_reuse_a_head_with_missing_payload() {
+        use crate::image::cache::published_local_image;
+        let (_tmp, pool, source, keep, _) = fixture();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let lookup = || published_local_image(&pool, "example:keep", "amd64", Some(&digest));
+        assert!(lookup().unwrap().is_some());
+        let image = closure(&cache(&pool).unwrap(), &Handle::parse(&keep).unwrap()).unwrap();
+        let path = pool.join(image.data.keys().next().unwrap());
+        fs::remove_file(&path).unwrap();
+        assert!(lookup().unwrap().is_none());
+        publish(&pool, &source, "example:keep", b'a', b"keep");
+        assert!(lookup().unwrap().is_some());
+        verify(&pool, &[keep]).unwrap();
+        let mut damaged = fs::read(&path).unwrap();
+        damaged[0] ^= 1;
+        fs::write(&path, damaged).unwrap();
+        let changed = format!("sha256:{}", "b".repeat(64));
+        assert!(
+            published_local_image(&pool, "example:keep", "amd64", Some(&changed))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            lookup()
+                .unwrap_err()
+                .to_string()
+                .contains("digest mismatch")
+        );
+        fs::write(path, b"").unwrap();
+        assert!(lookup().is_err());
     }
 
     #[test]

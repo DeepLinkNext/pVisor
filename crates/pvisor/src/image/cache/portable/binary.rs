@@ -270,7 +270,7 @@ impl NodeCache {
 pub(super) struct LoadedImage {
     pub commit: Commit,
     config: Configuration,
-    handle: Handle,
+    pub(super) handle: Handle,
     storage: Storage,
     local: Option<PathBuf>,
     root: Record,

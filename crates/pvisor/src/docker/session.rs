@@ -133,15 +133,21 @@ impl Store {
         Self::read_session_at(&self.root, id)
     }
 
+    pub(super) fn reject_legacy_record(root: &Path) -> anyhow::Result<()> {
+        let record = root.join("instance.json");
+        ensure!(
+            !record.try_exists()?,
+            "legacy container record requires its owning binary: {record:?}; inspect it with the original CLI before recreating it as a Session, or use a new empty PVISOR_DOCKER_HOME for separate containers"
+        );
+        Ok(())
+    }
+
     pub(super) fn read_session_at<Backing: serde::de::DeserializeOwned>(
         store: &Path,
         id: &str,
     ) -> anyhow::Result<Option<Session<ContainerProfile<Backing>>>> {
         let root = Self::directory_at(store, id);
-        ensure!(
-            !root.join("instance.json").try_exists()?,
-            "legacy container record requires its owning binary; recreate it as a Session"
-        );
+        Self::reject_legacy_record(&root)?;
         let session = Session::<ContainerProfile<Backing>>::read_profile(&root)?;
         if let Some(session) = &session {
             ensure!(

@@ -5,6 +5,43 @@ use crate::image::{
     oci::{ImageStore, PreparedImage},
 };
 
+pub(super) fn matches_reference(
+    catalog: &BTreeMap<String, Image>,
+    image: &Image,
+    patterns: &globset::GlobSet,
+) -> bool {
+    if patterns.is_match(&image.reference) {
+        return true;
+    }
+    // Catalog keys use '@' for both tags and digests; globs use OCI spelling.
+    let Ok((key, pinned)) = crate::image::oci::cache_reference(&image.reference) else {
+        return false;
+    };
+    let Some((repository, version)) = key.rsplit_once('@') else {
+        return false;
+    };
+    let separator = if pinned { '@' } else { ':' };
+    let matches = |name: &str| patterns.is_match(format!("{name}{separator}{version}"));
+    if let Some(local) = repository.strip_prefix("localhost/") {
+        return !local.contains('/')
+            && !catalog.contains_key(&format!("registry-1.docker.io/library/{local}@{version}"))
+            && matches(local);
+    }
+    let Some(path) = repository.strip_prefix("registry-1.docker.io/") else {
+        return false;
+    };
+    let hub = |name: &str| {
+        matches(name)
+            || ["docker.io", "index.docker.io", "registry-1.docker.io"]
+                .iter()
+                .any(|registry| matches(&format!("{registry}/{name}")))
+    };
+    hub(path)
+        || path
+            .strip_prefix("library/")
+            .is_some_and(|name| !name.contains('/') && hub(name))
+}
+
 impl Image {
     /// Persist a local GC root before launching a detached execution. The caller
     /// must hold its image lease and have durably recorded the generation first.
@@ -146,10 +183,7 @@ impl Store {
             .local_image(selector)?
             .context("no such local image; pull or build it first")?;
         require_native_platform(&image.platform)?;
-        ensure!(
-            image.cache.location == self.images.pool(),
-            "image belongs to a different pool"
-        );
+        self.check_image_pool(&image)?;
         let lease = image
             .cache
             .repository
@@ -228,8 +262,9 @@ impl Store {
         let _pull = self.image_pull_lock(reference, "repository")?;
         {
             let _guard = self.lock()?;
+            let catalog = self.catalog()?;
             ensure!(
-                refresh || !self.catalog()?.contains_key(&key),
+                refresh || !catalog.contains_key(&key),
                 "image already exists; use --refresh"
             );
         }
@@ -457,6 +492,11 @@ impl Store {
         source: &ImageStore,
         config: &[u8],
     ) -> anyhow::Result<Image> {
+        {
+            let _guard = self.lock()?;
+            self.catalog()?;
+            self.register_pool_catalog()?;
+        }
         self.images.retain_config(&image.id, config)?;
         let location = self.images.writable_pool()?;
         let prepared = PreparedImage {

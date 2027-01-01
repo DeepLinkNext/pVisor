@@ -18,10 +18,13 @@ pub(super) fn labels(entries: &[String]) -> anyhow::Result<BTreeMap<String, Stri
     Ok(result)
 }
 
-pub(super) struct Filters(BTreeMap<String, Vec<String>>);
+pub(super) struct Filters {
+    fields: BTreeMap<String, Vec<String>>,
+    pub(super) references: globset::GlobSet,
+}
 impl Filters {
     fn resolve_ancestors(&mut self, store: &Store) -> anyhow::Result<()> {
-        if let Some(values) = self.0.get_mut("ancestor") {
+        if let Some(values) = self.fields.get_mut("ancestor") {
             let mut resolved = Vec::new();
             for selector in values.iter() {
                 if matches!(
@@ -47,6 +50,7 @@ impl Filters {
 
     pub(super) fn parse(values: &[String], image: bool) -> anyhow::Result<Self> {
         let mut result = BTreeMap::<String, Vec<String>>::new();
+        let mut references = globset::GlobSetBuilder::new();
         for value in values {
             let (key, value) = value.split_once('=').context("filter requires KEY=VALUE")?;
             let supported = if image {
@@ -74,7 +78,8 @@ impl Filters {
                     "invalid health filter"
                 ),
                 "reference" => {
-                    globset::Glob::new(value)?;
+                    references.add(globset::Glob::new(value)?);
+                    continue;
                 }
                 "label" => {
                     labels(&[value.into()])?;
@@ -83,11 +88,14 @@ impl Filters {
             }
             result.entry(key.into()).or_default().push(value.into());
         }
-        Ok(Self(result))
+        Ok(Self {
+            fields: result,
+            references: references.build()?,
+        })
     }
 
     pub(super) fn matches(&self, metadata: &Value, image: bool) -> anyhow::Result<bool> {
-        for (key, values) in &self.0 {
+        for (key, values) in &self.fields {
             let matches = |value: &String| -> anyhow::Result<bool> {
                 Ok(match key.as_str() {
                     "label" => {
@@ -123,13 +131,6 @@ impl Filters {
                                 .strip_prefix("sha256:")
                                 .is_some_and(|id| id.starts_with(value))
                     }),
-                    "reference" => {
-                        let pattern = globset::Glob::new(value)?.compile_matcher();
-                        metadata["RepoTags"].as_array().is_some_and(|tags| {
-                            tags.iter()
-                                .any(|tag| tag.as_str().is_some_and(|tag| pattern.is_match(tag)))
-                        })
-                    }
                     "dangling" if image => metadata["RepoTags"]
                         .as_array()
                         .is_some_and(|tags| tags.is_empty() == (value == "true")),
@@ -183,8 +184,12 @@ pub(super) fn inspect(mut args: Inspect, forced: Option<&str>) -> anyhow::Result
     let mut rows = vec![];
     let status = batch(&args.selectors, |selector| {
         let row = match kind {
-            Some("image") => store.inspect_image(selector)?,
-            Some("container") => store.inspect_container(selector)?,
+            Some("image") => store
+                .inspect_image(selector)
+                .with_context(|| format!("inspect image {selector:?}"))?,
+            Some("container") => store
+                .inspect_container(selector)
+                .with_context(|| format!("inspect container {selector:?}"))?,
             _ => match store.find_container(selector)? {
                 Some(container) => store.container_metadata(&container)?,
                 None => store

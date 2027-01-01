@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 pub use crate::image::cache::{PoolPruneOptions, PoolPruneReport, PoolUsage, PoolVerifyReport};
 pub use crate::image::oci::PullProgress;
 pub use crate::image::oci::RegistryCredentials;
+pub use images_gc::PoolOwners;
 
 /// VM-isolated Dockerfile builds and OCI image publication.
 pub mod build;
@@ -109,11 +110,17 @@ pub fn parse_port_mapping(value: &str) -> anyhow::Result<Port> {
         [address, host, guest] => (*address, if host.is_empty() { "0" } else { host }, *guest),
         _ => bail!("invalid port mapping"),
     };
-    let guest = guest.parse()?;
-    ensure!(guest != 0, "guest port must be nonzero");
+    let guest = guest
+        .parse()
+        .with_context(|| format!("invalid guest port in {value:?}: expected 1–65535"))?;
+    ensure!(guest != 0, "guest port must be nonzero in {value:?}");
     Ok(Port {
-        address: address.parse()?,
-        host: host.parse()?,
+        address: address
+            .parse()
+            .with_context(|| format!("invalid host IPv4 address in {value:?}"))?,
+        host: host
+            .parse()
+            .with_context(|| format!("invalid host port in {value:?}: expected 0–65535"))?,
         guest,
     })
 }
@@ -168,6 +175,7 @@ struct PreparedPull {
     #[cfg(target_os = "linux")]
     prefix_view: Option<crate::image::oci::PrefixView>,
     _staging: Option<crate::image::store::ImportDirectory>,
+    _cached_lease: Option<File>,
     _pull: File,
 }
 
@@ -256,7 +264,8 @@ impl ImageRoot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Mount {
     /// Existing canonical host directory, managed volume directory, or ordinary
-    /// bind file. File binds require link permission on the store's filesystem;
+    /// bind file. Empty for a new anonymous volume until admission.
+    /// File binds require link permission on the store's filesystem;
     /// each launch pins the current file inode without exposing its parent.
     pub source: PathBuf,
     /// Absolute guest destination, excluding guest system/control directories.
@@ -267,7 +276,8 @@ pub struct Mount {
     /// Linux only; incompatible with read-only, managed volumes and auto-remove.
     #[serde(default)]
     pub staged: bool,
-    /// Named or anonymous managed volume; bind mounts use `None`.
+    /// Named or anonymous managed volume; bind mounts use `None`. The unbound
+    /// `anonymous:` request receives a unique name before publication.
     pub volume: Option<String>,
 }
 
@@ -715,29 +725,51 @@ impl Store {
     }
 
     fn lock_for_start(&self, deadline: StartupDeadline) -> anyhow::Result<File> {
+        let file = Self::catalog_lock_file(&self.root)?;
+        deadline.lock_exclusive(&file)?;
+        Ok(file)
+    }
+
+    fn catalog_lock_file(home: &Path) -> anyhow::Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(self.root.join("catalog.lock"))?;
-        deadline.lock_exclusive(&file)?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(home.join("catalog.lock"))?;
+        ensure!(file.metadata()?.is_file(), "invalid catalog lock");
         Ok(file)
     }
     fn catalog(&self) -> anyhow::Result<BTreeMap<String, Image>> {
-        Self::catalog_at(&self.root)
+        let Some(images) = Self::read_catalog_at(&self.root)? else {
+            ensure!(
+                !self.is_registered_owner()?,
+                "registered Docker home {:?} is missing images.json; restore the catalog before continuing",
+                self.root
+            );
+            return Ok(BTreeMap::new());
+        };
+        // Check the original bindings before removal or replacement can hide them.
+        for image in images.values() {
+            self.check_image_pool(image)?;
+        }
+        Ok(images)
     }
 
     fn catalog_at(root: &Path) -> anyhow::Result<BTreeMap<String, Image>> {
+        Ok(Self::read_catalog_at(root)?.unwrap_or_default())
+    }
+
+    fn read_catalog_at(root: &Path) -> anyhow::Result<Option<BTreeMap<String, Image>>> {
         let file = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(root.join("images.json"))
         {
             Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         ensure!(file.metadata()?.is_file(), "invalid image catalog");
@@ -755,9 +787,13 @@ impl Store {
                 "duplicate canonical image reference: {key}"
             );
         }
-        Ok(images)
+        Ok(Some(images))
     }
     fn save_catalog(&self, images: &BTreeMap<String, Image>) -> anyhow::Result<()> {
+        for image in images.values() {
+            self.check_image_pool(image)?;
+        }
+        self.register_pool_catalog()?;
         crate::util::write_private_json(
             &self.root.join("images.json"),
             &images.values().collect::<Vec<_>>(),
@@ -786,8 +822,24 @@ impl Store {
         images: &BTreeMap<String, Image>,
         selector: &str,
     ) -> anyhow::Result<Option<Image>> {
-        if let Some(image) = images.get(&Self::selected_reference(images, selector)?) {
+        let key = Self::selected_reference(images, selector)?;
+        if let Some(image) = images.get(&key) {
             return Ok(Some(image.clone()));
+        }
+        if selector.contains('@') {
+            let (repository, digest) = key.rsplit_once('@').context("invalid image reference")?;
+            crate::image::oci::digest_hex(digest)?;
+            let matches = Self::repository_images(images, selector, repository, Some(digest));
+            let Some(first) = matches.first() else {
+                return Ok(None);
+            };
+            ensure!(
+                matches
+                    .iter()
+                    .all(|image| image.id == first.id && image.platform == first.platform),
+                "ambiguous repository digest: {selector}"
+            );
+            return Ok(Some((*first).clone()));
         }
         let mut candidates = images
             .values()
@@ -798,6 +850,30 @@ impl Store {
             "ambiguous image ID: {selector}"
         );
         Ok(selected.cloned())
+    }
+
+    fn repository_images<'a>(
+        images: &'a BTreeMap<String, Image>,
+        selector: &str,
+        repository: &str,
+        digest: Option<&str>,
+    ) -> Vec<&'a Image> {
+        let collect = |prefix: String| {
+            images
+                .range(prefix.clone()..)
+                .take_while(|(key, _)| key.starts_with(&prefix))
+                .map(|(_, image)| image)
+                .filter(|image| {
+                    image.reference != image.id && digest.is_none_or(|d| image.digest == d)
+                })
+                .collect::<Vec<_>>()
+        };
+        let matches = collect(format!("{repository}@"));
+        if matches.is_empty() && !selector.contains('/') {
+            let name = selector.split('@').next().unwrap_or(selector);
+            return collect(format!("localhost/{name}@"));
+        }
+        matches
     }
     fn directory(&self, id: &str) -> PathBuf {
         Self::directory_at(&self.root, id)
@@ -828,11 +904,7 @@ impl Store {
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("invalid Session name"))?;
-            if entry.path().join("instance.json").try_exists()? {
-                bail!(
-                    "legacy container record requires its owning binary; recreate it as a Session"
-                );
-            }
+            Self::reject_legacy_record(&entry.path())?;
             let state = entry.path().join(crate::runtime::session_execution::STATE);
             match fs::symlink_metadata(&state) {
                 Ok(meta) => ensure!(
@@ -891,6 +963,52 @@ impl Store {
         let _guard = self.lock()?;
         Ok(self.catalog()?.into_values().collect())
     }
+
+    /// List local tags for a repository, or resolve a tag or repository digest
+    /// using the same catalog snapshot as `image_id`. Bare repository names
+    /// include every tag, preferring Docker Hub over a localhost fallback.
+    /// Missing names return an empty list; invalid or ambiguous selectors fail.
+    pub fn images_matching(&self, selector: &str) -> anyhow::Result<Vec<Image>> {
+        self.images_filtered(Some(selector), &globset::GlobSet::empty())
+    }
+
+    /// List local images using an optional repository selector and reference globs.
+    /// An empty glob set imposes no filter. Otherwise at least one spelling of
+    /// the tag must match. ID-only records have no tags. No registry is contacted.
+    pub fn images_filtered(
+        &self,
+        selector: Option<&str>,
+        references: &globset::GlobSet,
+    ) -> anyhow::Result<Vec<Image>> {
+        let _guard = self.lock()?;
+        let images = self.catalog()?;
+        let mut selected = match selector {
+            Some(selector) => Self::matching_tags(&images, selector)?,
+            None if references.is_empty() => return Ok(images.into_values().collect()),
+            None => images.values().cloned().collect(),
+        };
+        if !references.is_empty() {
+            selected.retain(|image| {
+                image.reference != image.id && images::matches_reference(&images, image, references)
+            });
+        }
+        Ok(selected)
+    }
+
+    fn matching_tags(
+        images: &BTreeMap<String, Image>,
+        selector: &str,
+    ) -> anyhow::Result<Vec<Image>> {
+        if selector.contains('@') || selector.rsplit('/').next().is_some_and(|s| s.contains(':')) {
+            return Ok(Self::select_image(images, selector)?.into_iter().collect());
+        }
+        let key = image_reference_key(selector)?;
+        let (repository, _) = key.rsplit_once('@').context("invalid image reference")?;
+        Ok(Self::repository_images(images, selector, repository, None)
+            .into_iter()
+            .cloned()
+            .collect())
+    }
     /// Resolve a native OCI image and refresh its reference. Publication is atomic.
     pub fn pull(&self, reference: &str) -> anyhow::Result<Image> {
         self.pull_with_progress(reference, &mut |_| {})
@@ -935,6 +1053,10 @@ impl Store {
         let reference = reference.as_str();
         progress(PullProgress::Waiting);
         let _pull = self.image_pull_lock(reference, arch)?;
+        {
+            let _guard = self.lock()?;
+            self.catalog()?;
+        }
         let staging = if cold_import.is_none() {
             Some(self.images.staging()?)
         } else {
@@ -949,21 +1071,27 @@ impl Store {
             store.set_registry_credentials(credentials.clone());
         }
         let resolved = store.resolve_with_progress(reference, arch, progress)?;
-        let cached =
-            match crate::image::cache::published_local_image(&self.images.pool(), reference, arch)?
-            {
-                Some(crate::image::cache::Response::Prepared {
-                    digest,
-                    image_handle,
-                    ..
-                }) if digest == resolved.prepared.digest => Some(CachedImage {
+        let cached = match crate::image::cache::published_local_image(
+            &self.images.pool(),
+            reference,
+            arch,
+            Some(&resolved.prepared.digest),
+        )? {
+            Some(crate::image::cache::Response::Prepared { image_handle, .. }) => {
+                Some(CachedImage {
                     location: self.images.pool(),
                     handle: image_handle,
                     repository: None,
                     mirrors: vec![],
-                }),
-                _ => None,
-            };
+                })
+            }
+            _ => None,
+        };
+        // A different catalog can sweep an untagged hit before save_catalog.
+        let cached_lease = cached
+            .as_ref()
+            .map(|hit| self.images.lease_revision(&hit.handle))
+            .transpose()?;
         let prefix_view = if cached.is_some() {
             resolved.report_cached(progress);
             None
@@ -1026,6 +1154,7 @@ impl Store {
             #[cfg(target_os = "linux")]
             prefix_view,
             _staging: staging,
+            _cached_lease: cached_lease,
             _pull,
         })
     }
@@ -1191,6 +1320,14 @@ impl Store {
         lifecycle::validate(&config)?;
         managed::validate_config(&config)?;
         staging::validate_mounts(&mut config)?;
+        let mut targets = std::collections::BTreeSet::new();
+        for mount in &config.mounts {
+            validate_target(&mount.target)?;
+            ensure!(
+                targets.insert(mount.target.clone()),
+                "duplicate mount destination"
+            );
+        }
         if let Some(platform) = &config.platform {
             require_native_platform(platform)?;
         }
@@ -1256,6 +1393,7 @@ impl Store {
         }
         let image = resolve(&config.image)?;
         require_native_platform(&image.platform)?;
+        self.check_image_pool(&image)?;
         if membership.is_none() {
             if config.no_healthcheck {
                 config.healthcheck = None;
@@ -1287,6 +1425,17 @@ impl Store {
         );
         let cwd = config.cwd.clone().unwrap_or_else(|| image.cwd.clone());
         ensure!(cwd.is_absolute(), "working directory must be absolute");
+        for target in &image.volumes {
+            if targets.insert(target.clone()) {
+                validate_target(target)?;
+                config.mounts.push(Mount::anonymous(target.clone()));
+            }
+        }
+        let _guard = self.lock()?;
+        let mut new_volumes = volumes::NewVolumes::default();
+        for mount in &mut config.mounts {
+            new_volumes.allocate(self, mount)?;
+        }
         for mount in &config.mounts {
             ensure!(
                 mount.source.is_absolute()
@@ -1299,7 +1448,6 @@ impl Store {
                 // publishing a candidate or stopping an old Compose service.
                 let _pin = file_bind::Share::new(&self.root, &mount.source)?;
             }
-            validate_target(&mount.target)?;
             ensure!(
                 !(mount.volume.is_some()
                     && mount.read_only
@@ -1354,7 +1502,6 @@ impl Store {
                 "peer networking conflicts with --network none"
             );
         }
-        let _guard = self.lock()?;
         // Volume removal uses this same lock. A mount resolved before admission
         // must not publish a stale reference after a concurrent down -v.
         for mount in &config.mounts {
@@ -1391,20 +1538,6 @@ impl Store {
         for path in ["upper", "work"] {
             private_directory(&directory.join(path))?;
         }
-        for target in &image.volumes {
-            if !config.mounts.iter().any(|m| &m.target == target) {
-                validate_target(target)?;
-                let name = uuid();
-                let source = self.volume(&name)?;
-                config.mounts.push(Mount {
-                    source,
-                    target: target.clone(),
-                    read_only: false,
-                    volume: Some(format!("anonymous:{name}")),
-                    staged: false,
-                });
-            }
-        }
         if config.branchable {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             live_fork::validate(&config)?;
@@ -1415,11 +1548,6 @@ impl Store {
         config
             .mounts
             .sort_by_key(|mount| mount.target.components().count());
-        let mut targets = std::collections::BTreeSet::new();
-        ensure!(
-            config.mounts.iter().all(|m| targets.insert(&m.target)),
-            "duplicate mount destination"
-        );
         let mut env = image.env.clone();
         if config.tty.is_some() {
             env.entry("TERM".into()).or_insert_with(|| "xterm".into());
@@ -1449,7 +1577,19 @@ impl Store {
             compose: membership,
             restart_count: 0,
         };
-        ContainerSession::created(self, id, profile)?.publish()
+        let session = ContainerSession::created(self, id, profile)?;
+        self.register_pool_catalog()?;
+        let result = session.publish();
+        // Publication can fail after rename, e.g. on directory sync.
+        if result.is_ok()
+            || directory
+                .join(crate::runtime::session_execution::STATE)
+                .try_exists()
+                .unwrap_or(true)
+        {
+            new_volumes.commit();
+        }
+        result
     }
     /// Open/create an owned managed volume beneath the private store.
     /// Guest-controlled modes are retained; volumes survive container removal.
@@ -4181,7 +4321,30 @@ mod tests {
                 assert!(staging::lock_previous(&store, &instance).is_err());
                 assert!(store.remove(&instance.id, false).is_err());
                 fs::remove_file(stage.join("upper/unknown")).unwrap();
+                let journal = stage.join("preimages");
+                pvisor_overlay_core::stage::begin(
+                    &journal,
+                    pvisor_core::overlay::StageDurability::Checkpoint,
+                )
+                .unwrap();
+                fs::create_dir(journal.join("entries")).unwrap();
+                fs::write(
+                    journal.join("complete-v1"),
+                    b"pvisor-overlay-preimage-journal-v1\n",
+                )
+                .unwrap();
+                assert!(staging::lock_previous(&store, &instance).is_ok());
+                let observation = journal.join("entries/unknown");
+                fs::write(&observation, b"retain").unwrap();
+                assert!(store.remove(&instance.id, true).is_err());
+                assert_eq!(fs::read(&observation).unwrap(), b"retain");
+                fs::remove_file(observation).unwrap();
             }
+            let state = &store.inspect_container(&instance.id).unwrap()["State"];
+            assert_eq!(
+                state["Error"],
+                "Container admission failed before VM launch"
+            );
             store.remove(&instance.id, false).unwrap();
         }
     }
@@ -5381,6 +5544,28 @@ mod tests {
         assert_eq!(completed.exit_code, Some(17));
         assert!(!store.directory(&instance.id).join("owner.lock").exists());
     }
+    #[rstest::rstest]
+    fn legacy_record_identifies_blocked_store_without_modifying_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path().join("old")).unwrap();
+        let id = "a".repeat(64);
+        let directory = store.directory(&id);
+        fs::create_dir(&directory).unwrap();
+        let record = directory.join("instance.json");
+        fs::write(&record, b"legacy").unwrap();
+        for error in [
+            store.all().unwrap_err(),
+            store.observe_instance_by_id(&id).unwrap_err(),
+        ] {
+            let message = format!("{error:#}");
+            assert!(message.contains(&format!("{record:?}")), "{message}");
+            assert!(message.contains("PVISOR_DOCKER_HOME"), "{message}");
+        }
+        let separate = Store::open(temp.path().join("new")).unwrap();
+        assert!(separate.all().unwrap().is_empty());
+        assert_eq!(fs::read(record).unwrap(), b"legacy");
+    }
+
     #[test]
     fn docker_startup_observes_only_its_instance() {
         let (_temporary, store, _) = fixture();
