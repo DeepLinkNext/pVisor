@@ -41,6 +41,8 @@ jobs:
           else
             git show --format= --check HEAD
           fi
+      - name: Report Scrut specification changes
+        run: python3 -I scripts/ci/scrut_spec_diff.py --github
       - name: Select checks / base ${{ github.event.pull_request.base.sha || github.sha }}
         id: scope
         env:
