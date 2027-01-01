@@ -18,12 +18,16 @@ from tests.packaging_fixtures import release_version, wheel_stage
 
 class ReleasePackagingTests(unittest.TestCase):
     def test_sdist_contains_embedded_codex_adapter_and_guest_build_inputs(self):
-        adapter = (ROOT / "apps/cli/src/codex.rs").read_text(encoding="utf-8")
+        adapter = (ROOT / "apps/agent/src/delegate.rs").read_text(encoding="utf-8")
         unpack = adapter.split("unpack!(", 1)[1].split(");", 1)[0]
         inputs = {f"plugins/{name}" for name in re.findall(r'"([^"]+)"', unpack)}
         self.assertIn("plugins/paths.mjs", inputs)
         inputs.update(
             {
+                "apps/agent/Cargo.toml",
+                "apps/agent/images/codex/Dockerfile",
+                "apps/agent/src/delegate.rs",
+                "apps/agent/src/main.rs",
                 "guest/pvisor-init/Cargo.toml",
                 "guest/pvisor-init/src/main.rs",
                 "guest/pvisor-init/allocator-reclaim/Cargo.toml",
@@ -41,7 +45,6 @@ class ReleasePackagingTests(unittest.TestCase):
                 "README.md",
                 "LICENSE",
                 "NOTICE",
-                "apps/cli/src/codex.rs",
                 *inputs,
             ):
                 (root / name).parent.mkdir(exist_ok=True, parents=True)

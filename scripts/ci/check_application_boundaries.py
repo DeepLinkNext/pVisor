@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 RUNTIME_FORBIDDEN = {
+    "pvisor-agent",
     "pvisor-cli",
     "pvisor-gateway",
     "pvisor-replay",
@@ -23,8 +24,9 @@ RUNTIME_FORBIDDEN = {
     "vt100",
     "unicode-width",
 }
-# Replay is an adjacent executable. Gateway remains opt-in.
+# Agent and replay are adjacent executables. Gateway remains opt-in.
 APP_FORBIDDEN = {
+    "pvisor-agent",
     "pvisor-gateway",
     "pvisor-replay",
     "pvisor-tui",

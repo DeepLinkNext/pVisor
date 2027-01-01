@@ -217,6 +217,7 @@ jobs:
             cd "$build/release"
             shopt -s nullglob
             binaries=(pvisor pvisor-replay)
+            if [[ -x pvisor-agent ]]; then binaries+=(pvisor-agent); fi
             if [[ "$COHORT" == main && -x pvisor-daemon ]]; then binaries+=(pvisor-daemon); fi
             tar -chzf "$artifact/runtime.tgz" "${binaries[@]}" libkrunfw*
           )

@@ -101,7 +101,7 @@ if [[ "$name" == python3 && "$1" == scripts/packaging/stage_wheel_binaries.py ]]
     if [[ "${args[$i]}" == --profile ]]; then profile=${args[$((i+1))]}; fi
   done
   if [[ "$profile" == dev ]]; then profile=debug; fi
-  names=(pvisor pvisor-replay)
+  names=(pvisor pvisor-agent pvisor-replay)
   for arg in "$@"; do
     case "$arg" in
       --all) names+=(pvisor-init containerd-shim-pvisor-v2) ;;
@@ -330,7 +330,7 @@ if [[ "$(uname -s)" == Linux ]]; then
   mkdir -p "$CARGO_TARGET_DIR/release"
   printf retained > "$CARGO_TARGET_DIR/release/pvisor-memory-pool"
   run install-cli
-  installed_binaries=(pvisor pvisor-replay)
+  installed_binaries=(pvisor pvisor-agent pvisor-replay)
   for binary in "${installed_binaries[@]}"; do test -x "$CARGO_INSTALL_ROOT/bin/$binary"; done
   test "$(find "$CARGO_INSTALL_ROOT/bin" -type f | wc -l)" -eq "${#installed_binaries[@]}"
   test ! -e "$CARGO_INSTALL_ROOT/bin/pvisor-memory-pool"

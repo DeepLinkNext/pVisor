@@ -242,6 +242,17 @@ printf '%s\\n' {version}
         self.assertNotEqual(self.install("--version", "0.4.1").returncode, 0)
         self.assert_installed(self.install_dir, "0.4.0", files)
 
+    def test_agent_inventory_requires_the_agent_binary(self):
+        files = (*FILES, "bin/pvisor-agent", "product-binaries.txt")
+        inventory = "cli pvisor\ncli pvisor-agent\ncli pvisor-replay\n"
+        self.release("0.5.0", files=files, inventory=inventory, latest=True)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_installed(self.install_dir, "0.5.0", files)
+        self.release("0.5.1", files=files, inventory=inventory, missing="bin/pvisor-agent")
+        self.assertNotEqual(self.install("--version", "0.5.1").returncode, 0)
+        self.assert_installed(self.install_dir, "0.5.0", files)
+
     def test_legacy_layouts_keep_every_executable(self):
         for version, files in (("0.3.0", TUI_FILES), ("0.3.1", TUI_FILES), ("0.3.2", LEGACY_FILES)):
             with self.subTest(version=version):

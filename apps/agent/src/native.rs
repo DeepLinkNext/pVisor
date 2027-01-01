@@ -8,25 +8,8 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Debug, clap::Subcommand)]
-pub(crate) enum Provider {
-    /// Run the native Codex image with direct writes to the current project.
-    #[command(
-        after_help = "The VM mounts this project read-write and uses a separate login. Use -- before native options, including -- --help. For staged edits use pvisor codex TASK."
-    )]
-    Codex {
-        /// Arguments passed directly to Codex.
-        #[arg(trailing_var_arg = true)]
-        args: Vec<OsString>,
-    },
-}
-
 const IMAGE: &str = "pvisor-codex:0.164.0-1";
-const DOCKERFILE: &str = r#"FROM node:22-alpine
-RUN npm install -g --no-audit --no-fund @openai/codex@0.164.0 && codex --version
-RUN apk add --no-cache git python3 bash ripgrep
-ENTRYPOINT ["codex"]
-"#;
+const DOCKERFILE: &str = include_str!("../images/codex/Dockerfile");
 
 fn prepare(exe: &Path) -> anyhow::Result<()> {
     if Command::new(exe)
@@ -50,8 +33,7 @@ fn prepare(exe: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn launch(provider: Provider) -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
+pub(crate) fn launch(exe: &Path, args: Vec<OsString>) -> anyhow::Result<i32> {
     let cwd = std::env::current_dir()?;
     ensure!(
         std::env::home_dir().as_ref() != Some(&cwd),
@@ -62,21 +44,17 @@ pub(crate) fn launch(provider: Provider) -> anyhow::Result<()> {
         project != "/" && !project.contains(':'),
         "Use a project directory without ':'"
     );
-    let mut run = Command::new(&exe);
+    let mut run = Command::new(exe);
     run.args(["run", "--rm", "-i", "-m", "1g"]);
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         run.args(["-t", "-e", "TERM"]);
     }
     let workspace = format!("/workspace{project}");
     run.args(["-v", &format!("{project}:{workspace}:rw"), "-w", &workspace]);
-    match provider {
-        Provider::Codex { args } => {
-            prepare(&exe)?;
-            eprintln!("{IMAGE} · current directory mounted read-write · separate Codex login");
-            run.args(["-v", "pvisor-codex-home:/root/.codex", IMAGE])
-                .args(args);
-        }
-    }
+    prepare(exe)?;
+    eprintln!("{IMAGE} · current directory mounted read-write · separate Codex login");
+    run.args(["-v", "pvisor-codex-home:/root/.codex", IMAGE])
+        .args(args);
     Err(run.exec()).context("Cannot launch the agent container")
 }
 
@@ -95,12 +73,12 @@ mod tests {
             vec!["resume", "--last"],
         ] {
             let cli = Cli::try_parse_from(
-                ["pvisor", "agent", "codex"]
+                ["pvisor-agent", "codex"]
                     .into_iter()
                     .chain(args.iter().copied()),
             )
             .unwrap();
-            let Command::Agent(super::Provider::Codex { args: actual }) = cli.command else {
+            let Command::Codex { args: actual } = cli.command else {
                 panic!("expected native Codex");
             };
             assert_eq!(actual, args.strip_prefix(&["--"]).unwrap_or(&args));

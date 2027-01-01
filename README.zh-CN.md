@@ -46,12 +46,12 @@ pvisor run --rm --network none alpine:3.20 echo hello
 
 你应该能看到 `hello`。`--network none` 只关闭客户机的网络，首次运行时宿主仍要下载 Alpine。命令退出后，`--rm` 删除容器，保留镜像缓存。
 
-**需要 VM 内的原生 Codex？** 在可信项目中使用 `pvisor agent codex`。它会直接写入当前目录，使用独立的登录卷。首次使用可运行 `pvisor agent codex -- login --device-auth`。
+**需要 VM 内的原生 Codex？** 先用 `pvisor agent --help` 检查安装。两种工作流都需要与 `pvisor` 同目录的 `pvisor-agent`。在可信项目中使用 `pvisor agent codex`，它会直接写入当前目录，使用独立的登录卷。首次使用可运行 `pvisor agent codex -- login --device-auth`。
 
 **已登录宿主 Codex，想先审查再写回？** 用当前源码[让 Codex 委派 VM 任务来修复失败测试](docs/src/zh/guides/agents/codex.md#codex-vm)。审查代码和更新说明，只把代码写回。
 
 ```bash
-pvisor codex "修复失败的测试"
+pvisor agent delegate codex "修复失败的测试"
 ```
 
 **没有模型账号？** 用 Alpine 里的 Shell 生成一份结果和一份临时文件，预览后只接收结果。

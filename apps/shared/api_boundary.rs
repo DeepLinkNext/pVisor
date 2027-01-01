@@ -1,4 +1,4 @@
-//! Structural guards run on every source, including inactive platform code.
+//! Structural guards for the CLI and agent applications, including inactive platforms.
 use std::{fs, path::Path};
 use syn::{
     Visibility,

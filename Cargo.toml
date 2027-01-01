@@ -8,6 +8,7 @@ description = "Run a coding agent in a staged workspace, review its file changes
 [workspace]
 resolver = "3"
 members = [
+    "apps/agent",
     "apps/cli",
     "apps/replay",
     "apps/shim",

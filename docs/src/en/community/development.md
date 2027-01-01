@@ -27,7 +27,8 @@ The Cargo workspace is organized by product responsibility. Its default member i
 | Directory | Responsibility |
 | --- | --- |
 | `crates/pvisor/` | Embeddable runtime, Session/Execution orchestration, executors, durable Session service, image preparation and cache mechanisms |
-| `apps/cli/` | `pvisor` commands, terminal adapters and replay companion dispatch |
+| `apps/cli/` | `pvisor` commands, terminal adapters and companion dispatch |
+| `apps/agent/` | `pvisor-agent` command, native agent images and staged delegation |
 | `apps/replay/` | `pvisor-replay` command, managed launch, replay engine, native agent adapters and continuation bridges |
 | `crates/pvisor-vm/` | Native VM runtime, portable API, private VMM/platform implementations, embedded guest and kernel/firmware integration |
 | `apps/cli/src/daemon/` | Linux x86_64 sandbox API, native guest protocol adapters and cross-platform cache/pool components |
@@ -68,7 +69,7 @@ overlay-core ──> core
 core, init, linux-compat ──> no other workspace crates
 ```
 
-The daemon is part of `apps/cli`. Replay is a separate application whose default `cli` feature enables managed launch. `pvisor` has no CLI or Clap normal dependency; Clap is a development dependency for examples only. Build both Unix programs with `cargo build --locked -p pvisor-cli -p pvisor-replay`. Build the replay library without `pvisor` or Clap with `cargo build --locked -p pvisor-replay --lib --no-default-features`.
+The daemon is part of `apps/cli`. Replay is a separate application whose default `cli` feature enables managed launch. `pvisor` has no CLI or Clap normal dependency; Clap is a development dependency for examples only. Build all three Unix programs with `cargo build --locked -p pvisor-cli -p pvisor-agent -p pvisor-replay`. Build the replay library without `pvisor` or Clap with `cargo build --locked -p pvisor-replay --lib --no-default-features`.
 
 ### pVisor source modules
 

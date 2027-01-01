@@ -24,6 +24,7 @@ For the overall diagram and an end-to-end task walkthrough see [Design and inter
 | `pvisor-cli` | Main CLI, cache frontend, Host Session adapters and companion dispatch |
 | `pvisor-shim` | containerd Runtime v2 shim (`io.containerd.pvisor.v2`); lifecycle, exec and FIFO/PTY IO for OCI container and optional VM execution tiers |
 | `pvisor-vm` | VMs, devices, freezing, snapshots and RAM mappings; uniform api and private platform implementations |
+| `pvisor-agent` | Native agent launch and staged host delegation using the adjacent `pvisor` |
 | `pvisor-replay` | Independent CLI and replay engine; checks tool receipts and launches managed Sessions through the adjacent `pvisor` |
 
 The [daemon](daemon/index.md) VM-only `NativeRuntime` starts execution through `PVisor::start_session` in independent supervisors and reuses in-process `Execution` for controls on the same live Execution. It retains Execution handles and VMs across API restart; the daemon separately owns SDK authentication, admission and confirmed cleanup. Native Session stage/apply, checkpoint/fork and Gateway interfaces keep separate ownership and are not automatically exposed through runtime reuse.
@@ -70,6 +71,7 @@ Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `pvisor-overla
 | `pvisor-core` | Domain modules and root re-exports | Shared identities, protocols, pure validation and policy definitions; no execution resources |
 | `pvisor-overlay-core` | Public modules and root interfaces | File semantics and dual-entry file service |
 | `pvisor-overlaynet` | `pvisor_overlaynet::api`; proxy, egress, VM transport and observation traits | Private connectors, peer membership, counters and worker lifecycle; Core owns policy records |
+| `pvisor-agent` | `pvisor_agent::api`; `Application` and `CommandLine` | Private native image launch and host adapter |
 | `pvisor-replay` | `pvisor_replay::api`; owned requests, one loading/execution trait and result/error records | Private adapters, validation, process supervision and replay trace |
 | `pvisor-containers` | `pvisor_containers::api`; catalog and lifecycle traits | Private store, image and native transport implementations |
 | `pvisor-shim` | `pvisor_shim::api`; `Shim` and `ShimRuntime` | Private containerd registration, task and VM adapters |
