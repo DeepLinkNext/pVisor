@@ -34,6 +34,7 @@ WORKSPACE_DEPENDENCIES = {
     "pvisor-containers": {"pvisor-core", "pvisor-init", "pvisor-overlaynet", "pvisor-vm"},
     "pvisor": EXECUTION_COMPONENTS | {"pvisor-overlayfs", "pvisor-gateway"},
     # Applications consume libraries, not one another.
+    "pvisor-agent": set(),
     "pvisor-cli": EXECUTION_COMPONENTS | {"pvisor", "pvisor-containers", "pvisor-gateway"},
     "pvisor-replay": {"pvisor-core", "pvisor"},
     "pvisor-shim": EXECUTION_COMPONENTS,

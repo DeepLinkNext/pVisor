@@ -102,6 +102,21 @@ class ApplicationBoundaryTests(unittest.TestCase):
             ):
                 budget.main()
 
+    def test_agent_companion_has_no_workspace_dependencies_in_either_direction(self):
+        budget = _make_budget()
+        agent = "pvisor-agent"
+        budget.check_workspace_boundaries([_member(agent, {"name": "clap"})])
+        for other in sorted(budget.WORKSPACE_DEPENDENCIES.keys() - {agent}):
+            for owner, provider in ((agent, other), (other, agent)):
+                for kind in (None, "build", "dev"):
+                    with (
+                        self.subTest(owner=owner, provider=provider, kind=kind),
+                        self.assertRaisesRegex(AssertionError, f"{owner} -> {provider}"),
+                    ):
+                        budget.check_workspace_boundaries(
+                            [_member(owner, {"name": provider, "kind": kind}), _member(provider)]
+                        )
+
     def test_workspace_rejects_upward_sideways_and_test_tool_dependencies(self):
         budget = _make_budget()
         for owner, provider in (
