@@ -41,6 +41,26 @@ writes `passed.txt` only after validation. Reusing a directory replaces the
 previous attempt's evidence. `mise run test-task-routing` checks the gate
 with fixtures, not a VM.
 
+## Staged billing repair on Linux/KVM
+
+Use a dedicated local x86_64 rootfs with `/bin/sh`, `cat` and `sleep`, not
+the host `/`. The host needs `python3`, `timeout`, `diff`, KVM access and
+a temporary directory that supports the CLI's owner and filesystem checks.
+For dynamic builds, point `PVISOR_TEST_LIBRARY_DIR` at matching firmware.
+
+```sh
+unset PVISOR_DOCKER_TEST_IMAGE
+export PVISOR_DOCKER_TEST_ROOTFS=/absolute/path/to/rootfs
+mise run test -- pvisor-cli -- --test docker_staged_native \
+  --run-ignored only -E 'test(=native_staged_billing_repair)' --no-tests fail
+```
+
+The host reproduces a negative invoice. An offline VM edits `invoice.py`
+and creates `debug.log` through a staged bind. The test reviews both paths,
+previews and approves only the fix, discards the log with a fresh review ID,
+removes the container and reruns the unchanged Python checks on the host.
+The guest needs no Python interpreter or model account.
+
 ## Coverage limits
 
 Ignored hardware cases are not passing coverage.

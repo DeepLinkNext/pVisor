@@ -231,6 +231,102 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (Vec<u64>, Vec<u8>)> {
 }
 
 #[test]
+#[ignore = "real Linux KVM; local rootfs, firmware, host python3 and diff required"]
+fn native_staged_billing_repair() {
+    const BROKEN: &str = "def due(cents, credit):\n    return cents - credit\n";
+    const FIXED: &str = "def due(cents, credit):\n    return max(0, cents - credit)\n";
+    const TEST: &str = r#"from invoice import due
+assert due(1000, 1200) == 0, "negative charge"
+assert due(1000, 200) == 800
+assert due(100, 100) == 0
+for amount in range(101):
+    for credit in range(101):
+        charge = due(amount, credit)
+        assert charge >= 0 and charge + min(amount, credit) == amount
+print("10201 pairs passed")
+"#;
+    let f = Fixture::new(1);
+    let project = &f.sources[0];
+    let invoice = project.join("invoice.py");
+    let tests = project.join("test_invoice.py");
+    fs::write(&invoice, BROKEN).unwrap();
+    fs::write(&tests, TEST).unwrap();
+    let retest = || {
+        Command::new("timeout")
+            .args(["10s", "python3", "-E", "-B", "-S", "test_invoice.py"])
+            .current_dir(project)
+            .output()
+            .unwrap()
+    };
+    let failure = retest();
+    assert_eq!(failure.status.code(), Some(1), "{failure:?}");
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("AssertionError: negative charge"));
+
+    let before = snapshot(project);
+    f.run(&format!("set -eu; cd /workspace-0; printf '%s' '{FIXED}' > invoice.py; echo temporary > debug.log"), false);
+    assert_eq!(snapshot(project), before, "guest writes escaped staging");
+    let review = json(f.ok(&["review", "native-test", "--json"]));
+    let paths = |report: &Value| {
+        report["filesystem"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|change| change["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&review), ["debug.log", "invoice.py"]);
+    let preview = json(f.ok(&[
+        "apply",
+        "native-test",
+        "--reviewed",
+        review["review_context"]["review_id"].as_str().unwrap(),
+        "--path",
+        "invoice.py",
+        "--dry-run",
+        "--diff",
+        "--json",
+    ]));
+    assert_eq!(preview["status"], "ready", "{preview}");
+    assert_eq!(preview["selected"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["selected"][0]["path"], "invoice.py");
+    let diff = preview["diff"].as_str().unwrap();
+    assert!(diff.contains("return max(0, cents - credit)") && !diff.contains("debug.log"));
+    assert_eq!(snapshot(project), before, "preview changed the project");
+
+    let receipt = json(f.ok(&[
+        "apply",
+        "native-test",
+        "--approved",
+        preview["approval_id"].as_str().unwrap(),
+        "--path",
+        "invoice.py",
+        "--json",
+    ]));
+    assert_eq!(receipt["status"], "applied", "{receipt}");
+    assert_eq!(receipt["execution"]["ledger_confirmed"], true);
+    assert_eq!(receipt["remaining"]["in_scope"], 1);
+    assert_eq!(fs::read_to_string(&invoice).unwrap(), FIXED);
+    assert!(!project.join("debug.log").exists());
+    let remaining = json(f.ok(&["review", "native-test", "--json"]));
+    assert_eq!(paths(&remaining), ["debug.log"]);
+    f.ok(&[
+        "drop",
+        "native-test",
+        "--reviewed",
+        remaining["review_context"]["review_id"].as_str().unwrap(),
+    ]);
+    f.ok(&["rm", "native-test"]);
+    assert!(f.ok(&["ps", "-aq"]).stdout.is_empty());
+    assert_eq!(fs::read_to_string(&invoice).unwrap(), FIXED);
+    assert_eq!(fs::read_to_string(&tests).unwrap(), TEST);
+    assert!(!project.join("debug.log").exists());
+    assert_eq!(fs::read_dir(project).unwrap().count(), before.len() - 1);
+    let result = retest();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"10201 pairs passed\n");
+}
+
+#[test]
 #[ignore = "real Linux KVM; local PVISOR_DOCKER_TEST_ROOTFS and firmware required"]
 fn native_staged_partial_apply_drop_and_restart_generation() {
     let f = Fixture::new(1);
