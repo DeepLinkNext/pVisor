@@ -30,7 +30,8 @@ pub struct Network {
 /// Request to create one private IPv4 /24 network.
 #[derive(Clone, Debug)]
 pub struct NetworkCreate {
-    /// Unique Docker-style network name. bridge, host and none are reserved.
+    /// Unique Docker-style name. bridge, host, none, 64-hex IDs and existing
+    /// network ID prefixes are reserved.
     pub name: String,
     /// Optional RFC1918 or 192.0.2.0/24 subnet. Omission chooses a free /24
     /// from 172.18.0.0–172.31.255.0, avoiding existing networks in this store.
@@ -85,6 +86,10 @@ pub(super) fn key(network: &Network) -> &str {
     &network.id[..24]
 }
 
+fn full_id(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 impl Store {
     fn network_catalog(&self) -> anyhow::Result<Vec<Network>> {
         let path = self.root.join("networks.json");
@@ -109,8 +114,7 @@ impl Store {
         for network in &catalog.networks {
             ensure!(
                 valid_name(&network.name)
-                    && network.id.len() == 64
-                    && network.id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && full_id(&network.id)
                     && names.insert(&network.name)
                     && ids.insert(&network.id),
                 "invalid network identity"
@@ -192,14 +196,21 @@ impl Store {
 
     fn resolve_network(&self, selector: &str) -> anyhow::Result<Network> {
         let networks = self.network_catalog()?;
-        if let Some(network) = networks.iter().find(|n| n.name == selector) {
-            return Ok(network.clone());
+        // Never fall back to a legacy name on a retry after the original ID was removed.
+        if full_id(selector) {
+            return networks
+                .into_iter()
+                .find(|n| n.id == selector)
+                .context("network not found");
         }
         let mut matches = networks
             .into_iter()
-            .filter(|n| !selector.is_empty() && n.id.starts_with(selector));
+            .filter(|n| n.name == selector || (!selector.is_empty() && n.id.starts_with(selector)));
         let network = matches.next().context("network not found")?;
-        ensure!(matches.next().is_none(), "ambiguous network ID");
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous network selector; use a full network ID"
+        );
         Ok(network)
     }
 
@@ -210,7 +221,8 @@ impl Store {
         self.network_catalog()
     }
 
-    /// Resolve a network by exact name or unique nonempty ID prefix.
+    /// A 64-hex selector is an ID only. Other selectors must uniquely match
+    /// a name or nonempty ID prefix.
     /// Unknown or ambiguous selectors fail without changing network state.
     pub fn inspect_network(&self, selector: &str) -> anyhow::Result<Network> {
         let _guard = self.lock()?;
@@ -218,7 +230,8 @@ impl Store {
     }
 
     /// Create one network atomically. Duplicate names, overlapping subnets,
-    /// reserved names and unsupported IPAM fail without publishing a definition.
+    /// reserved names, names shadowing ID prefixes and unsupported IPAM fail
+    /// without publishing a definition.
     /// Socket transport starts only when an attached container starts.
     pub fn create_network(&self, request: NetworkCreate) -> anyhow::Result<Network> {
         self.create_project_network(request, None)
@@ -240,6 +253,10 @@ impl Store {
         ensure!(
             !networks.iter().any(|n| n.name == request.name),
             "network name already exists"
+        );
+        ensure!(
+            !full_id(&request.name) && !networks.iter().any(|n| n.id.starts_with(&request.name)),
+            "network name conflicts with a network ID; choose a non-ID name"
         );
         let cidr = if let Some(cidr) = request.subnet {
             subnet(&cidr)?;
@@ -430,7 +447,12 @@ impl Store {
 
     pub(super) fn validate_network_attachment(&self, instance: &Instance) -> anyhow::Result<()> {
         if let Some(selector) = &instance.config.network_name {
-            let network = self.resolve_network(selector)?;
+            // Admission persists the resolved name, not a user-supplied selector.
+            let network = self
+                .network_catalog()?
+                .into_iter()
+                .find(|network| network.name == *selector)
+                .context("network not found")?;
             if instance.config.network {
                 let peers = instance
                     .config
@@ -473,6 +495,41 @@ mod tests {
             subnet: cidr.map(str::to_owned),
             gateway: None,
         }
+    }
+
+    #[rstest::rstest]
+    #[case::custom_prefix(8)]
+    #[case::short(12)]
+    #[case::long_prefix(24)]
+    #[case::full(64)]
+    fn network_id_cannot_be_shadowed_by_a_name(#[case] length: usize) {
+        let (_directory, store) = store();
+        let original = store.create_network(create("original", None)).unwrap();
+        let selector = &original.id[..length];
+        assert!(store.create_network(create(selector, None)).is_err());
+        assert_eq!(store.inspect_network(selector).unwrap().id, original.id);
+
+        // Reproduce a catalog written before conflicting names were rejected.
+        let other = store.create_network(create("other", None)).unwrap();
+        let mut networks = store.networks().unwrap();
+        networks.iter_mut().find(|n| n.id == other.id).unwrap().name = selector.into();
+        store.save_networks(networks).unwrap();
+        if length == 64 {
+            assert_eq!(store.inspect_network(selector).unwrap().id, original.id);
+            store.remove_network(selector, false).unwrap();
+            store.remove_network(selector, true).unwrap();
+            assert!(store.inspect_network(selector).is_err());
+            assert!(store.create_network(create(selector, None)).is_err());
+        } else {
+            assert!(store.inspect_network(selector).is_err());
+            assert!(store.network_instances(selector).is_err());
+            assert!(store.remove_network(selector, true).is_err());
+            assert_eq!(
+                store.inspect_network(&original.id).unwrap().name,
+                "original"
+            );
+        }
+        assert_eq!(store.inspect_network(&other.id).unwrap().name, selector);
     }
 
     #[test]
