@@ -30,7 +30,7 @@ source, not the executor. Keep structured rules in `[[overlaynet.rules]]`
 with `overlaynet.policy = "allowlist"`; a new `--overlaynet-allow` list
 replaces those rules. `--safe` replaces positive grants with its preset first.
 
-On Unix, `pvisor agent` requires an explicit provider. `pvisor agent codex`
+On Unix, the [agent companion](../agent/README.md) requires an explicit provider. `pvisor agent codex`
 starts the native CLI in a Linux image. `pvisor agent codex --help` shows local help;
 `pvisor agent codex -- --help` runs the image's help. The first launch builds a versioned
 local image from an isolated Dockerfile context. The runtime passes arguments
@@ -39,15 +39,15 @@ project read-write and persists guest login and history in `pvisor-codex-home`.
 Use `pvisor agent codex -- login --device-auth` to sign in. Only run in trusted
 projects. The VM has bridge networking and edits the host bind directly.
 
-Bare `pvisor codex` prints usage. `pvisor codex "Fix the failing tests"` launches the embedded Node.js
+`pvisor agent delegate codex "Fix the failing tests"` launches the companion's embedded Node.js
 adapter with the same executable and the current project. It requires Node.js
 22.19+ and an authenticated Codex CLI. Only delegated operations run in the VM.
 Interactive turns persist in a private per-task Codex app-server directory.
-`pvisor codex --resume` restores the thread for this project. Use
-`pvisor codex --history` to list retained revisions. If verification fails,
+`pvisor agent delegate codex --resume` restores the thread for this project. Use
+`pvisor agent delegate codex --history` to list retained revisions. If verification fails,
 press c then Enter to repair from the written project in an independent VM.
 Review combines file navigation, diff, selection and confirmation. Use
-`pvisor codex --review` to revisit files from that directory in a new session.
+`pvisor agent delegate codex --review` to revisit files from that directory in a new session.
 `run --workspace-stage DIR IMAGE COMMAND` selects a foreground VM workspace
 with captured output, private HOME, no Agent defaults and denied guest network.
 It stages the current project for native review by path. With
@@ -72,8 +72,8 @@ Network data-plane callers use `pvisor_overlaynet::api` and its declared traits;
 policy records remain owned by `pvisor_core::network`.
 
 `pvisor-cli` builds only `pvisor`. On Unix it discovers the separately built
-[`pvisor-replay`](../replay/README.md) beside the installed executable and
-forwards arguments without linking the replay engine or parsing its options.
+`pvisor-agent` and [`pvisor-replay`](../replay/README.md) beside the installed executable and
+forwards arguments without linking either application or parsing its options.
 
 ## Check local prerequisites
 
@@ -192,8 +192,8 @@ Use `pvisor pull` or `pvisor build`, then authorize local images with repeatable
 `daemon start --sandbox-server --sandbox-image NAME=IMAGE --cgroup-root DIR`.
 Both SDKs share the native guest engine. No separate image preparation is needed.
 Use `pvisor image publish IMAGE --to URI` for lazy images and the Rust cache client to query files.
-`pvisor daemon start --cache-server` serves image data, not VM memory. Replay is the only
-companion. `pvisor -- COMMAND` selects `run @root COMMAND` on Linux x86_64/KVM:
+`pvisor daemon start --cache-server` serves image data, not VM memory.
+`pvisor -- COMMAND` selects `run @root COMMAND` on Linux x86_64/KVM:
 guest networking is off, writes stay staged and readable host files remain visible.
 There is no fallback to a host process. Use an explicit image on other platforms.
 
@@ -256,7 +256,7 @@ command list. Common commands follow Docker's order; other groups are alphabetic
 | Common Commands | `run`, `exec`, `ps`, `build`, `pull`, `images`, `version`, `info` |
 | Management Commands | `builder`, `compose`, `container`, `image`, `network`, `system`, `volume` |
 | Commands | Other container and image operations, including `inspect`, `kill`, `export` and `help` |
-| Coding agents | `agent`, `codex`, `onboard` |
+| Coding agents | `onboard`, plus `agent` when the trusted companion is installed |
 | Core changes | `apply`, `drop`, `review` |
 | State management | `checkpoint`, `fork`, `resume`, `status`, `suspend` |
 | Optional integrations | `replay` when the trusted companion is installed; otherwise this group is omitted |
@@ -2036,7 +2036,7 @@ builds use `cargo build --locked -p pvisor-cli --bin pvisor`; parser tests use
 `mise run test -- pvisor-cli -- --lib --bin pvisor`. Unix runtime dependencies
 are excluded; Windows container commands use the native profile below.
 
-Full Unix installations include `pvisor-replay` for replay. Automatic pools
+Full Unix installations include `pvisor-agent` and `pvisor-replay`. Automatic pools
 and shared services use `pvisor daemon`.
 Companion dispatch checks trusted adjacent executables. These components,
 Session workflows and Windows packaging remain unported. `whp_smoke.exe`
@@ -2125,7 +2125,8 @@ use `pvisor container resume a` before sending the next guest command.
 
 `pvisor doctor` prints the next step on a terminal. Use `--verbose` for
 platform details. Redirected text and `--json` retain the full diagnostic.
-`pvisor onboard` prepares the inferred project image in the agent cache when possible
+`pvisor onboard` asks the adjacent agent companion for a project image when installed.
+It uses Alpine if the companion or Node.js is absent or no image is inferred
 (use `--demo` for standalone Alpine) and uses a temporary project to verify a staged
 write, reviewed preview and approved writeback. The demo removes its project
 and stage. The demo warms the staged adapter cache. Native agent images use the container image catalog.

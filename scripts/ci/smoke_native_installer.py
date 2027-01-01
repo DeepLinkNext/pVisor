@@ -72,6 +72,7 @@ cp "$ARTIFACTS/$file" "$2"
         bin_dir = home / ".local/share/pvisor" / slot / "current/bin"
         for args, name in (
             (("--version",), "pvisor"),
+            (("agent", "--version"), "pvisor-agent"),
             (("replay", "--version"), "pvisor-replay"),
             (("daemon", "--version"), "pvisor-daemon"),
         ):

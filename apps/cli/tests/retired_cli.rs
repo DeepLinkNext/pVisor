@@ -38,15 +38,21 @@ fn retired_options_refuse_before_io(#[case] args: &[&str], #[case] hint: &str) {
 }
 
 #[test]
-fn codex_help_never_builds_or_runs_an_agent() {
+fn retired_codex_never_launches_an_agent() {
     let root = tempfile::tempdir().unwrap();
+    let kernel = root.path().join("pvisor");
+    std::fs::copy(env!("CARGO_BIN_EXE_pvisor"), &kernel).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let agent = root.path().join("pvisor-agent");
+    std::fs::write(&agent, "#!/bin/sh\n: > launched\nexit 42\n").unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
     for args in [
-        &["agent", "codex", "--help"][..],
-        &["agent", "codex", "-h"],
-        &["help", "agent", "codex"],
-        &["codex"],
+        &["codex"][..],
+        &["codex", "task"],
+        &["codex", "--history"],
+        &["help", "codex"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+        let output = Command::new(&kernel)
             .current_dir(root.path())
             .env("HOME", root.path())
             .env("PVISOR_DOCKER_HOME", root.path().join("docker"))
@@ -54,18 +60,9 @@ fn codex_help_never_builds_or_runs_an_agent() {
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(if args == ["codex"] { 2 } else { 0 }),
-            "{output:?}"
-        );
-        let help = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
-        assert!(
-            help.contains("Usage:") && help.contains("agent codex"),
-            "{help}"
-        );
-        assert!(!help.contains("Building "));
-        assert!(root.path().read_dir().unwrap().next().is_none());
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("codex"));
+        assert!(!root.path().join("launched").exists());
     }
 }
 

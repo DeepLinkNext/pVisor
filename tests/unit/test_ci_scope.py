@@ -14,6 +14,7 @@ class ScopeTests(unittest.TestCase):
             "tests/unit/test_ci_scope.py": set(),
             "plugins/test/hosts/package-lock.json": {"core"},
             "apps/cli/tests/export_cli.rs": {"runtime", "windows"},
+            "apps/agent/tests/command.rs": {"core", "windows"},
             "apps/replay/tests/managed_replay.rs": {"core", "windows"},
             "crates/pvisor/tests/store.rs": {"runtime", "windows"},
             "crates/pvisor-core/tests/contract.rs": {"core", "windows"},

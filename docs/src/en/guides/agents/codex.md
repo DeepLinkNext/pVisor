@@ -8,7 +8,7 @@ description: "Ask a signed-in Codex CLI to fix a test in a pVisor VM, review two
 
 Run these commands in a trusted project. The first launch builds a local image over the network. No host Node.js or Codex installation is required.
 
-Use `pvisor agent codex` for native Codex in a VM. `pvisor codex` is reserved for staged tasks and review; without arguments it prints usage and does not launch an agent.
+Check `pvisor agent --help` first. Both modes require `pvisor-agent` beside `pvisor`. Use `pvisor agent codex` for native Codex in a VM. For staged tasks, replace the former top-level `codex` command with `pvisor agent delegate codex`, not the native command.
 
 ```bash
 pvisor agent codex -- login --device-auth
@@ -20,13 +20,13 @@ pvisor agent codex -- resume --last
 
 ## Review edits with host Codex and an offline VM {#codex-vm}
 
-From a trusted Git project, give Codex a task. Use a pVisor build with the `codex` command, a working Linux VM, Node.js 22.19+ and a signed-in Codex CLI. This uses your model allowance.
+From a trusted Git project, give Codex a task. Check `pvisor agent delegate codex --help`. You need a working Linux VM, Node.js 22.19+ and a signed-in host Codex CLI. This uses your model allowance.
 
 ```bash
-pvisor codex "Fix the failing tests"
+pvisor agent delegate codex "Fix the failing tests"
 ```
 
-The staged `pvisor codex` workflow has its own login and conversation state. Run `pvisor onboard` in a single-toolchain project to share the image between the temporary demo and the first task. Use `pvisor onboard --demo` for Alpine only. The demo needs no model login.
+Delegation uses the host login and keeps conversations separate from native Codex. Run `pvisor onboard` in a single-toolchain project to share the image between the temporary demo and the first task. Use `pvisor onboard --demo` for Alpine only. The demo needs no model login.
 
 The launcher checks for `Cargo.toml`, `go.mod` and `package.json` in that order and picks a Rust, Go or Node image. Other projects default to `python:3.12-alpine`. Use `--image` to supply a toolchain with dependencies already installed. The VM is offline. Initial image preparation can take minutes. The terminal shows the phase and elapsed time during preparation.
 
@@ -52,7 +52,7 @@ demo=$(mktemp -d /tmp/pvisor-codex.XXXXXXXX) && cd "$demo" && git init -q &&
 
 ```bash
 pvisor onboard
-pvisor codex "Fix duration.py, leave checks.py unchanged, add CHANGELOG.md and run python3 -B -m unittest checks."
+pvisor agent delegate codex "Fix duration.py, leave checks.py unchanged, add CHANGELOG.md and run python3 -B -m unittest checks."
 ```
 
 More than 12 changes spanning multiple directories open in a directory overview. Right opens a directory, Left returns, and Space toggles a group or file. Groups contain direct children. Press `r` on a complete text diff to mark it reviewed independently of selection. Large receipts group paths by directory. Check new files with `git status --short -uall` and tracked edits with `git diff`.
@@ -65,14 +65,14 @@ After a follow-up or resume, selections survive only if the full text diff and f
 - Select only `duration.py` with Space. Press Enter to preview the target, selection, required files and diff. Press `b` to go back or `y` to write. After partial acceptance you can handle the remaining edits.
 - Type `y` and press Enter to run `python3 -B -m unittest checks` in a fresh offline VM. Only the updated project is tested. A failed test leaves applied files in place. Back in review, press `x` to check the remaining list and `y` to discard the unwanted `CHANGELOG.md`.
 
-Run `python3 -B -m unittest checks` on the host. It should pass. To decide later press `q` and run the following command from the same project. Choose by number when several proposals exist. Review defaults to the latest proposal per task. Use `pvisor codex --history` to list retained versions and `pvisor codex --review ID` to open one. Run `pvisor codex --resume` to continue the original thread. Interactive conversations and tool output persist in private plugin state outside the project. Legacy proposals retain files only.
+Run `python3 -B -m unittest checks` on the host. It should pass. To decide later press `q` and run the following command from the same project. Choose by number when several proposals exist. Review defaults to the latest proposal per task. Use `pvisor agent delegate codex --history` to list retained versions and `pvisor agent delegate codex --review ID` to open one. Run `pvisor agent delegate codex --resume` to continue the original thread. Interactive conversations and tool output persist in private plugin state outside the project. Legacy proposals retain files only.
 
 After writeback, the checklist separates written Node tests from the project default. It recognizes `*.test.js`, `*.test.mjs` and `*.test.cjs` in npm projects and explicit files successfully run via `node --test` in this conversation. Type `y` for all, numbers for a subset, or Enter to skip. Each command runs in a fresh offline VM. Check the individual results because the default suite may omit new tests.
 
-If verification fails, type `c` and press Enter to ask Codex for a repair from the written project in a new VM. Unaccepted files stay separate. Press Enter alone to revisit the failure later with `pvisor codex --resume`. Non-interactive runs only report results.
+If verification fails, type `c` and press Enter to ask Codex for a repair from the written project in a new VM. Unaccepted files stay separate. Press Enter alone to revisit the failure later with `pvisor agent delegate codex --resume`. Non-interactive runs only report results.
 
 ```bash
-pvisor codex --review
+pvisor agent delegate codex --review
 ```
 
 Host Codex runs read-only with existing credentials and ignores the personal configuration file. Only commands delegated to `pvisor_run` run in the offline VM. The host can pull images and contact the model. Project contents and task output may reach the model. For custom providers see [manual MCP setup](plugins.md#install).

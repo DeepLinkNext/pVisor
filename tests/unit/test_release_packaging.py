@@ -842,6 +842,7 @@ class ReleasePackagingTests(unittest.TestCase):
             command = wheel_stage._cargo_command(wheel_stage.BuildOptions())
             assert [command[index + 1] for index, arg in enumerate(command) if arg == "-p"] == [
                 "pvisor-cli",
+                "pvisor-agent",
                 "pvisor-replay",
             ]
             assert [

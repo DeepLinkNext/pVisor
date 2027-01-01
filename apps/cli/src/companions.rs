@@ -9,10 +9,16 @@ pub(crate) struct Companion {
     pub description: &'static str,
 }
 
-const ROOT_COMMANDS: &[Companion] = &[Companion {
-    name: "replay",
-    description: "Replay an agent-native trajectory",
-}];
+const ROOT_COMMANDS: &[Companion] = &[
+    Companion {
+        name: "agent",
+        description: "Run a native coding agent or delegate staged tasks",
+    },
+    Companion {
+        name: "replay",
+        description: "Replay an agent-native trajectory",
+    },
+];
 
 fn companion(name: &str) -> Option<&'static Companion> {
     ROOT_COMMANDS.iter().find(|command| command.name == name)
@@ -43,7 +49,7 @@ pub(crate) fn discover() -> anyhow::Result<Vec<(PathBuf, Companion)>> {
         .collect()
 }
 
-// An installed companion replaces this process. Otherwise leave parsing to clap.
+// Nested help must remain a help request, never a provider invocation.
 pub(crate) fn dispatch_if_installed(args: &[OsString]) -> anyhow::Result<()> {
     let Some((first, rest)) = args.split_first() else {
         return Ok(());
@@ -59,11 +65,19 @@ pub(crate) fn dispatch_if_installed(args: &[OsString]) -> anyhow::Result<()> {
         if rest.len() == 1 {
             return dispatch(target.name, &["--help".into()]);
         }
+        if target.name == "agent" {
+            let mut help = vec!["help".into()];
+            help.extend_from_slice(&rest[1..]);
+            return dispatch(target.name, &help);
+        }
         return Ok(());
     }
     let Some(target) = first.to_str().and_then(companion) else {
         return Ok(());
     };
+    if target.name == "agent" {
+        return dispatch(target.name, rest);
+    }
     if let Some((path, _)) = find(target.name)? {
         return execute(path, rest);
     }

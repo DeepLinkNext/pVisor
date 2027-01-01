@@ -244,7 +244,7 @@ tar -xzf "$RUNNER_TEMP/podman-runtime.tgz" -C "$dest"
 cd "$dest"
 sha256sum -c SHA256SUMS
 test "$(cat source.sha)" = "$GITHUB_SHA"
-test -x pvisor && test -x pvisor-replay && test -s libkrunfw.so.5
+test -x pvisor && test -x pvisor-agent && test -x pvisor-replay && test -s libkrunfw.so.5
 '''
 
 [tasks.clean]
@@ -615,7 +615,7 @@ mise run lint-workflows --
 
 [tasks.lint-api-docs]
 description = "严格验证以 api 模块为公开入口的 crate 文档"
-run = "RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps -p pvisor-vm -p pvisor-overlayfs -p pvisor-core -p pvisor-containers -p pvisor-replay -p pvisor-overlaynet -p pvisor-init -p pvisor-shim -p pvisor-cli"
+run = "RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps -p pvisor-vm -p pvisor-overlayfs -p pvisor-core -p pvisor-containers -p pvisor-agent -p pvisor-replay -p pvisor-overlaynet -p pvisor-init -p pvisor-shim -p pvisor-cli"
 
 [tasks.lint-py]
 description = "Python 静态检查"
@@ -722,7 +722,7 @@ description = "公开接口 doctest；可传 Cargo 包名选择范围"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ $# -eq 0 ]]; then set -- pvisor-vm pvisor-overlay-core pvisor-overlayfs pvisor-core pvisor-containers pvisor-replay pvisor-overlaynet pvisor-init pvisor-shim pvisor-cli; fi
+if [[ $# -eq 0 ]]; then set -- pvisor-vm pvisor-overlay-core pvisor-overlayfs pvisor-core pvisor-containers pvisor-agent pvisor-replay pvisor-overlaynet pvisor-init pvisor-shim pvisor-cli; fi
 args=()
 for package in "$@"; do args+=(-p "$package"); done
 cargo test --locked --doc "${args[@]}"

@@ -8,7 +8,7 @@ from unittest import mock
 
 from tests.fixtures import ROOT
 
-APPLICATION_BINARIES = ("pvisor", "pvisor-replay")
+APPLICATION_BINARIES = ("pvisor", "pvisor-agent", "pvisor-replay")
 
 
 def _load_script(name: str):

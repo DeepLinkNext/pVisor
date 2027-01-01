@@ -1,2 +1,3 @@
 cli pvisor
+cli pvisor-agent
 cli pvisor-replay

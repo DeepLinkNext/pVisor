@@ -36,12 +36,6 @@ pub(crate) enum Command {
         #[arg(long)]
         demo: bool,
     },
-    /// Choose a coding agent.
-    #[command(subcommand)]
-    Agent(crate::agent::Provider),
-    /// Delegate a staged task to host Codex. For direct writes use agent codex.
-    #[command(arg_required_else_help = true)]
-    Codex(crate::codex::Args),
     #[command(flatten)]
     Container(docker::DockerCommand),
     #[command(name = "spawn", hide = true)]
@@ -90,7 +84,6 @@ const ROOT_EXAMPLES: &str = "Examples:
   pvisor run --rm alpine:3.20 echo hello
   pvisor doctor
   pvisor onboard
-  pvisor agent codex
   pvisor run --network none --name edit @host sh -c 'echo hello > hello.txt'
   pvisor review edit --diff
   pvisor apply edit --path hello.txt --dry-run
@@ -105,7 +98,6 @@ const ROOT_EXAMPLES: &str = "Examples:
   pvisor run --rm alpine:3.20 echo hello
   pvisor doctor
   pvisor onboard
-  pvisor agent codex
   pvisor run -it --rm alpine:3.20 sh
 
 Run 'pvisor COMMAND --help' for more information on a command.";
@@ -127,7 +119,7 @@ fn root_command_groups(command: &clap::Command) -> String {
             "apply" | "drop" | "review" => &mut changes,
             "checkpoint" | "fork" | "resume" | "status" | "suspend" => &mut state,
             "daemon" | "doctor" => &mut infrastructure,
-            "codex" | "onboard" | "agent" => &mut agents,
+            "onboard" | "agent" => &mut agents,
             "help" => &mut docker,
             name if docker::DockerCommand::has_subcommand(name) => {
                 if sub.has_subcommands() {
@@ -498,19 +490,7 @@ fn dispatch(command: Command, startup_entry: Option<std::time::Instant>) -> anyh
         return Ok(());
     }
     let request = match command {
-        Command::Agent(provider) => return crate::agent::launch(provider),
-        Command::Codex(args) => {
-            finish(crate::codex::run(args)?);
-            return Ok(());
-        }
-        Command::Onboard { demo } => {
-            let profile = if demo {
-                None
-            } else {
-                crate::codex::project_image()?
-            };
-            return crate::doctor::onboard(profile);
-        }
+        Command::Onboard { demo } => return crate::doctor::onboard(demo),
         Command::Doctor(args) => return crate::doctor::print(args),
         Command::Daemon(args) => return crate::daemon::dispatch(*args),
         Command::Task(task) => SessionCommand::Run(task),
@@ -775,57 +755,12 @@ mod parser_tests {
     }
 
     #[test]
-    fn host_codex_requires_a_staged_action() {
-        for input in [
-            "task",
-            "--review",
-            "--resume",
-            "--history",
-            "--image alpine task",
-        ] {
-            let cli = Cli::try_parse_from(
-                ["pvisor", "codex"]
-                    .into_iter()
-                    .chain(input.split_whitespace()),
-            )
-            .unwrap();
-            assert!(matches!(cli.command, Command::Codex(_)));
-        }
-        for input in ["", "--image alpine", "task --review", "--history --resume"] {
-            assert!(
-                Cli::try_parse_from(
-                    ["pvisor", "codex"]
-                        .into_iter()
-                        .chain(input.split_whitespace())
-                )
-                .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn onboarding_and_agent_entry_points() {
+    fn onboarding_is_builtin_but_agent_commands_are_not() {
         assert!(Cli::try_parse_from(["pvisor", "hello"]).is_err());
-        for args in [
-            "onboard",
-            "onboard --demo",
-            "agent codex task",
-            "agent codex",
-            "agent codex login --device-auth",
-            "agent codex resume --last",
-            "codex --history",
-        ] {
+        for args in ["onboard", "onboard --demo"] {
             Cli::try_parse_from(std::iter::once("pvisor").chain(args.split_whitespace())).unwrap();
         }
-        for args in [
-            "agent",
-            "agent task",
-            "agent unknown task",
-            "agent --review",
-            "agent --resume",
-            "agent --history",
-            "agent --image alpine codex task",
-        ] {
+        for args in ["agent codex", "codex --history"] {
             assert!(
                 Cli::try_parse_from(std::iter::once("pvisor").chain(args.split_whitespace()))
                     .is_err(),

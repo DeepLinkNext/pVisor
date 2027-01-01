@@ -51,6 +51,7 @@ You should see `hello`. On the first run, the host downloads Alpine even though 
 With a current source build, run `pvisor doctor` and then `pvisor onboard` in a trusted project to verify isolation and a single writeback in a disposable project. This can download and cache a toolchain image. Use `pvisor onboard --demo` for Alpine only. Use `pvisor doctor --verbose` for platform details.
 
 **Start native Codex in a VM** from a trusted project with `pvisor agent codex`.
+Check `pvisor agent --help` first. Both workflows need `pvisor-agent` beside `pvisor`.
 The first launch builds the image. Codex gets direct write access to the current
 directory and a separate login in a named volume. Use `pvisor agent codex -- login --device-auth`
 to sign in. No host Codex or Node.js installation is needed.
@@ -58,7 +59,7 @@ to sign in. No host Codex or Node.js installation is needed.
 **Prefer staged edits with a signed-in host Codex?** [Have Codex fix a failing test in a VM](docs/src/en/guides/agents/codex.md#codex-vm) with this source checkout. Review two edits and keep just the code.
 
 ```bash
-pvisor codex "Fix the failing tests"
+pvisor agent delegate codex "Fix the failing tests"
 ```
 
 **Trying it without a model account?** Use a shell in Alpine to create a result and a scratch file, preview both and keep only the result.

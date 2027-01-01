@@ -1,0 +1,27 @@
+[package]
+name = "pvisor-agent"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native and delegated coding agents for pVisor"
+
+[dependencies]
+anyhow.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+clap = { workspace = true, features = ["derive"] }
+libc.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+tempfile.workspace = true
+
+[[bin]]
+name = "pvisor-agent"
+path = "src/main.rs"
+
+[[test]]
+name = "api_boundary"
+path = "../shared/api_boundary.rs"

@@ -249,9 +249,38 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn onboard(profile: Option<crate::codex::DemoImage>) -> anyhow::Result<()> {
+#[derive(serde::Deserialize)]
+struct DemoImage {
+    image: String,
+    store: Option<std::path::PathBuf>,
+}
+
+#[cfg(unix)]
+fn project_image(agent: Option<&std::path::Path>) -> anyhow::Result<Option<DemoImage>> {
+    let Some(agent) = agent else {
+        return Ok(None);
+    };
+    let output = std::process::Command::new(agent)
+        .arg("project-image")
+        .stderr(std::process::Stdio::inherit())
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Project setup failed. Try pvisor onboard --demo for the standalone demo."
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[cfg(unix)]
+pub(crate) fn onboard(demo: bool) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{fs, process::Command};
+    let agent = if demo {
+        None
+    } else {
+        crate::companions::find("agent")?.map(|(path, _)| path)
+    };
+    let profile = project_image(agent.as_deref())?;
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let project = root.join("demo");
@@ -394,8 +423,40 @@ pub(crate) fn onboard(profile: Option<crate::codex::DemoImage>) -> anyhow::Resul
     );
     temp.close()?;
     println!("3/3 Verified hello.txt contains 'hello'. Demo removed. Your project is unchanged.");
-    println!(
-        "Next, in a trusted project:\n  pvisor agent codex   (native Codex image, direct project writes)\nOr use signed-in host Codex with Node.js 22.19+ and staged edits:\n  pvisor codex \"Fix the failing tests\"\nReview changes and confirm before writing."
-    );
+    if agent.is_some() {
+        println!("Next, choose a native agent or staged delegation: pvisor agent --help");
+    }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::project_image;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[rstest::rstest]
+    #[case::minimal(None, None)]
+    #[case::no_profile(Some("null"), None)]
+    #[case::detected(
+        Some(r#"{"image":"rust:slim","store":"/tmp/cache"}"#),
+        Some("rust:slim")
+    )]
+    fn onboard_agent_profile(#[case] reply: Option<&str>, #[case] expected: Option<&str>) {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("pvisor-agent");
+        let path = reply.map(|json| {
+            std::fs::write(
+                &agent,
+                format!("#!/bin/sh\n[ \"$1\" = project-image ] && echo '{json}'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            agent.as_path()
+        });
+        let profile = project_image(path).unwrap();
+        assert_eq!(profile.as_ref().map(|p| p.image.as_str()), expected);
+        if let Some(profile) = profile {
+            assert_eq!(profile.store.unwrap(), std::path::Path::new("/tmp/cache"));
+        }
+    }
 }
