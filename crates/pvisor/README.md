@@ -1481,7 +1481,10 @@ deletion; successful removal also reconciles Compose ownership.
 detached owner. Its continuously held lease spans backoff and successor
 generations; no new global daemon or host PID signalling is introduced.
 Manual stop publishes generation-bound restart suppression under the same lock
-as successor admission. Admission/transport failures and health state are not
+as successor admission. TERM and the configured stop signal also record that
+intent; `inspect` exposes it as `State.StoppedByUser` for the selected generation.
+`force_remove_with_timeout` honors a positive grace before escalation and
+rechecks identity before removal. Admission/transport failures and health state are not
 restart events; owner/host death requires explicit start. Policies conflict with
 auto-removal and staged binds. Effective stop signal/grace are recorded in Create,
 so changed Compose source cannot silently change an old member's shutdown.
@@ -1490,6 +1493,11 @@ A signal that kills the host VM runner records an infrastructure failure
 Explicit `restart` retains the pinned image, upper and volumes. `wait` observes
 one exact generation; private per-generation completion receipts avoid losing a
 fast exit to a later retry. These receipts currently have no automatic GC.
+
+`Store::tag` and `Store::untag` update local references in one catalog transaction.
+Untagging the last name retains the image ID and its pool binding. The default
+`docker::build::build` publishes OCI. `build_with_format` also accepts an explicit
+ignore file and Docker schema 2 descriptors. RUN checkpoints stay OCI in both modes.
 
 `copy_from`/`copy_to` stream regular files and directory trees through guest file
 control while live, or through the stopped merged OverlayCore while holding

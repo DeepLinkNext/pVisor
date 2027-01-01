@@ -252,6 +252,10 @@ fn serve(
             drop(input);
             GuestFrameWrite::write_frame(&mut stream, &Reply::Ready)
         }
+        Request::SignalMain { signal } => {
+            processes.signal_main(pid, signal)?;
+            GuestFrameWrite::write_frame(&mut stream, &Reply::Ready)
+        }
         Request::Stop { signal } => {
             if signal == libc::SIGKILL && processes.reaped() {
                 return GuestFrameWrite::write_frame(
@@ -328,7 +332,7 @@ fn serve(
                     GuestFrameWrite::write_frame(
                         &mut stream,
                         &Reply::Error {
-                            message: error.to_string(),
+                            message: super::process::exec_diagnostic(&config, &error),
                         },
                     )?;
                     return GuestFrameWrite::write_frame(&mut stream, &Reply::Exit { code });

@@ -37,7 +37,10 @@ impl DockerCommand {
         match self {
             Self::Run(run) if !run.has_file_input() => 125,
             Self::Container {
-                command: ContainerCommand::Run(_),
+                command: ContainerCommand::Run(_) | ContainerCommand::Exists { .. },
+            }
+            | Self::Image {
+                command: ImageCommand::Exists { .. },
             } => 125,
             _ => 1,
         }
@@ -87,6 +90,8 @@ pub(super) enum DockerCommand {
     Push(transfer::Publish),
     Images(ListImages),
     Rmi(RemoveImages),
+    Tag(Tag),
+    Untag(Untag),
     Exec(Exec),
     Ps(List),
     Start(Start),
@@ -109,6 +114,10 @@ pub(super) enum DockerCommand {
     help_template = crate::cli::COMMAND_HELP
 )]
 pub(super) enum ContainerCommand {
+    /// Check a container name or ID (0 present, 1 absent).
+    Exists {
+        container: String,
+    },
     /// Fork an idle VM into containers sharing an immutable RAM image.
     Branch {
         source: String,
@@ -170,12 +179,18 @@ pub(super) enum ContainerCommand {
     help_template = crate::cli::COMMAND_HELP
 )]
 pub(super) enum ImageCommand {
+    /// Check a local image (0 present, 1 absent).
+    Exists {
+        image: String,
+    },
     Build(Box<build::Build>),
     Pull(transfer::Pull),
     #[command(visible_alias = "publish")]
     Push(transfer::Publish),
     #[command(visible_alias = "list")]
     Ls(ListImages),
+    Tag(Tag),
+    Untag(Untag),
     #[command(visible_alias = "remove")]
     Rm(RemoveImages),
     /// Clean up interrupted imports.
@@ -197,6 +212,7 @@ impl DockerCommand {
         match self {
             Self::Container { command } => match command {
                 command @ (ContainerCommand::Branch { .. }
+                | ContainerCommand::Exists { .. }
                 | ContainerCommand::Export { .. }
                 | ContainerCommand::Offload { .. }
                 | ContainerCommand::Inspect(_)
@@ -219,7 +235,10 @@ impl DockerCommand {
                 ImageCommand::Push(args) => Self::Push(args),
                 ImageCommand::Ls(args) => Self::Images(args),
                 ImageCommand::Rm(args) => Self::Rmi(args),
+                ImageCommand::Tag(args) => Self::Tag(args),
+                ImageCommand::Untag(args) => Self::Untag(args),
                 command @ (ImageCommand::Inspect(_)
+                | ImageCommand::Exists { .. }
                 | ImageCommand::PruneStaging
                 | ImageCommand::Prune(_)
                 | ImageCommand::Df(_)
@@ -302,7 +321,7 @@ pub(super) struct ContainerArgs {
     /// Native vCPU count (default 2); fractional Docker CPU quotas are unsupported.
     #[arg(long, visible_alias = "cpu")]
     cpus: Option<u16>,
-    /// Set total guest RAM (default 512MiB); use KiB, MiB or GiB.
+    /// Set total guest RAM in KiB, MiB or GiB (0 selects the 512MiB default).
     #[arg(short = 'm', long, alias = "mem")]
     memory: Option<String>,
     /// Experimental shared pool: auto finds/starts the same-user daemon; a socket requires an existing pool.
@@ -581,7 +600,7 @@ pub(super) struct Start {
 #[derive(Debug, Args)]
 pub(super) struct Stop {
     /// Seconds before force-stop; -1 waits indefinitely for graceful exit.
-    #[arg(short = 't', long, allow_hyphen_values = true, value_parser = clap::value_parser!(i64).range(-1..))]
+    #[arg(short = 't', long, visible_alias = "time", allow_hyphen_values = true, value_parser = clap::value_parser!(i64).range(-1..))]
     timeout: Option<i64>,
     /// Override the stop signal.
     #[arg(short = 's', long)]
@@ -602,11 +621,29 @@ pub(super) struct Remove {
     /// Force removal of a running container.
     #[arg(short, long)]
     force: bool,
+    /// With --force, allow this many seconds for graceful shutdown (default: kill immediately).
+    #[arg(short = 't', long, visible_alias = "time", requires = "force", value_parser = clap::value_parser!(u64).range(..=86400))]
+    timeout: Option<u64>,
     /// Remove associated anonymous volumes.
     #[arg(short, long)]
     volumes: bool,
     #[arg(required = true, num_args = 1..)]
     containers: Vec<String>,
+}
+
+/// Add names to a local image without pulling or copying it.
+#[derive(Debug, Args)]
+pub(super) struct Tag {
+    image: String,
+    #[arg(required = true, num_args = 1..)]
+    tags: Vec<String>,
+}
+
+/// Drop names but keep the local image by ID.
+#[derive(Debug, Args)]
+pub(super) struct Untag {
+    image: String,
+    tags: Vec<String>,
 }
 
 /// Remove image references.
@@ -631,6 +668,9 @@ pub(super) struct List {
     /// Print full container IDs.
     #[arg(long)]
     no_trunc: bool,
+    /// Omit column names from table output.
+    #[arg(long)]
+    noheading: bool,
     /// Filter results by KEY=VALUE.
     #[arg(short = 'f', long = "filter")]
     filters: Vec<String>,
@@ -648,6 +688,9 @@ pub(super) struct ListImages {
     /// Print full image IDs.
     #[arg(long)]
     no_trunc: bool,
+    /// Sort by repository, then tag.
+    #[arg(long, value_parser = ["repository"])]
+    sort: Option<String>,
     /// Filter results by KEY=VALUE.
     #[arg(short = 'f', long = "filter")]
     filters: Vec<String>,
@@ -776,6 +819,20 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
         DockerCommand::Push(args) => transfer::publish(args),
         DockerCommand::Pull(args) => transfer::pull(args),
         DockerCommand::Images(args) => image::images(args),
+        DockerCommand::Tag(args) => {
+            Store::discover()?.tag(&args.image, &args.tags)?;
+            Ok(0)
+        }
+        DockerCommand::Untag(args) => {
+            let store = Store::discover()?;
+            match store.untag(&args.image, &args.tags) {
+                Ok(()) => Ok(0),
+                Err(error) => {
+                    eprintln!("Error: {error:#}");
+                    Ok(125)
+                }
+            }
+        }
         DockerCommand::Export(args) => crate::session::export::export(args).map(|()| 0),
         DockerCommand::Container {
             command: ContainerCommand::Export { container, output },
@@ -825,6 +882,14 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
             println!("Removed {removed} interrupted image import directories.");
             Ok(0)
         }
+        DockerCommand::Container {
+            command: ContainerCommand::Exists { container },
+        } => Ok(i32::from(
+            Store::find_existing_container(&container)?.is_none(),
+        )),
+        DockerCommand::Image {
+            command: ImageCommand::Exists { image },
+        } => Ok(i32::from(!Store::image_exists(&image)?)),
         DockerCommand::Container {
             command: ContainerCommand::Inspect(args),
         } => query::inspect(args, Some("container")),

@@ -12,7 +12,11 @@ basic_setup() {
 }
 
 basic_teardown() {
-    local ids id
+    # A foreground workload can exit before its background rm publishes removal.
+    local ids id job failed=0
+    for job in $(jobs -p); do
+        wait "$job" || failed=1
+    done
     ids=$(timeout -k 10 120 "$PODMAN" ps -aq --no-trunc) || return 1
     if [[ -n "$ids" ]]; then
         printf 'Leaked containers in %s:\n%s\n' "$PVISOR_DOCKER_HOME" "$ids" >&2
@@ -21,5 +25,6 @@ basic_teardown() {
         done <<< "$ids"
         return 1
     fi
-    immediate-assertion-failures
+    immediate-assertion-failures || return 1
+    return "$failed"
 }

@@ -90,7 +90,9 @@ The [public CLI reference](../../docs/src/en/reference/cli.md) defines support.
   such as `test/e2e/push_test.go`'s "podman push to docker daemon".
 - Podman-specific service, pod, Kubernetes, Quadlet, registry, OCI runtime,
   host namespace, SELinux and cgroup assertions are outside this VM profile.
-- Cases mixing shared operations with Podman-only flags, diagnostics or
-  output formats are not partially executed. For example, `075-exec.bats`
-  uses `rm -t0`, and the basic `070-build.bats` case requires `--format=docker`
-  and a `COMMIT` log line. Local tests cover the corresponding pVisor contracts.
+- Cases mixing shared operations with incompatible flags, diagnostics or
+  output formats are not partially executed. The basic `ps` case assumes
+  human-readable output under redirection, where pVisor preserves TSV.
+  The `--ignorefile overrides .dockerignore` case expects a repeated RUN
+  to print its prior output. Cache hits do not replay logs. The active
+  `COPY with ignore` case checks actual files instead.

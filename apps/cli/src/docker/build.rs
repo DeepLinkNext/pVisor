@@ -1,13 +1,20 @@
 use super::*;
+use pvisor::docker::build::{self, ImageFormat};
 
 /// Build from a Dockerfile with VM-isolated RUN steps.
 #[derive(Debug, Args)]
 pub(crate) struct Build {
     /// Local directory used as the build context.
     context: PathBuf,
-    /// Dockerfile (default: PATH/Dockerfile).
+    /// Build definition (default: PATH/Dockerfile, then PATH/Containerfile).
     #[arg(short = 'f', long = "file")]
     file: Option<PathBuf>,
+    /// Replace the context's default ignore rules with this file.
+    #[arg(long)]
+    ignorefile: Option<PathBuf>,
+    /// Media types for the published image manifest.
+    #[arg(long, default_value = "oci", value_parser = ["oci", "docker"])]
+    format: String,
     /// Name and optionally tag the resulting image; repeatable.
     #[arg(short = 't', long = "tag")]
     tags: Vec<String>,
@@ -75,8 +82,20 @@ pub(super) fn run(args: Build) -> anyhow::Result<i32> {
                 .into())
         })
         .transpose()?;
-    let options = pvisor::docker::build::BuildOptions {
-        file: args.file.unwrap_or_else(|| args.context.join("Dockerfile")),
+    let file = match args.file {
+        Some(file) => file,
+        None => {
+            let dockerfile = args.context.join("Dockerfile");
+            match dockerfile.symlink_metadata() {
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    args.context.join("Containerfile")
+                }
+                _ => dockerfile,
+            }
+        }
+    };
+    let options = build::BuildOptions {
+        file,
         context: args.context,
         tags: args.tags,
         build_args,
@@ -91,13 +110,25 @@ pub(super) fn run(args: Build) -> anyhow::Result<i32> {
         quiet: args.quiet,
         output,
     };
-    let image = pvisor::docker::build::build(&Store::discover()?, &options)?;
+    let format = match args.format.as_str() {
+        "docker" => ImageFormat::Docker,
+        _ => ImageFormat::Oci,
+    };
+    let image = build::build_with_format(
+        &Store::discover()?,
+        &options,
+        format,
+        args.ignorefile.as_deref(),
+    )?;
     if let Some(path) = args.iidfile {
         std::fs::write(path, format!("{}\n", image.id))?;
     }
     if args.quiet {
         println!("{}", image.id);
     } else {
+        if format == ImageFormat::Docker {
+            eprintln!("COMMIT {}", image.reference);
+        }
         println!("Successfully built {}", image.id);
         for tag in options.tags {
             println!("Successfully tagged {tag}");

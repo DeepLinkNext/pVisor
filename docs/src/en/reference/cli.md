@@ -115,6 +115,23 @@ and `images` output is aligned in a terminal; `ps` also shows creation age and
 running time. Redirected output keeps the original tab-separated columns. Use
 `--format` or `-q` to select script output explicitly.
 
+`container exists NAME` and `image exists REF` check local records without
+launching or pulling. They return 0 for present, 1 for absent and 125 on a
+lookup error. `ps --noheading` omits the header. Read a label with
+`ps --format '{{.Label "role"}}'`, or inspect arguments with
+`inspect --format '{{len .Args}} {{join .Args " "}}' NAME`.
+
+For image containers, `stop -t N` (`--timeout` or `--time`) signals the main
+process first. `rm -f` kills immediately; `rm -f -t N` allows 0–86400 seconds
+before escalation. Neither bypasses review. `inspect` reports `stopping`
+during shutdown. Manual TERM, KILL or the configured stop signal suppresses
+automatic restart and sets `State.StoppedByUser` for that execution.
+`run --memory=0 IMAGE` selects the default VM size, not unlimited RAM.
+
+`tag IMAGE NAME...` adds local names. New short names use `localhost/`.
+`untag IMAGE [NAME...]` drops the specified names or all names, retaining the
+image by ID. `images --sort repository` sorts by repository and then tag.
+
 `pull --platform linux/amd64` or `linux/arm64` selects the image architecture;
 `linux/arm64/v8` is an alias. Omission uses the native platform. Foreign-image
 downloads are supported, but `run` and `start` require native images because CPU
@@ -366,6 +383,11 @@ pvisor build -f Dockerfile --build-arg VERSION=1 \
 `--platform` (native only), `--pull`, `--no-cache`, `-q`, `--iidfile`,
 `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m/--memory`,
 `--timeout` (seconds per RUN, default 600) and `--progress auto/plain`.
+Without `-f`, `build` looks for `Dockerfile`, then `Containerfile`.
+`--format docker` selects Docker schema 2 manifest and descriptor media
+types instead of OCI. `--output type=oci` still exports an image layout,
+not a Docker archive.
+
 Every RUN uses a fresh VM with a private rootfs overlay. Context files are
 captured privately and copied only by COPY; they are never mounted into RUN.
 Timeout/failure reaps the VMM; frontend death closes its lifetime pipe. Guest
@@ -375,7 +397,9 @@ IPv4 TCP/DNS policy; `none` omits the NIC. CPU/RAM flags size the VM.
 Supported Dockerfile instructions are FROM/AS, RUN, local COPY, completed-stage
 COPY --from, ARG, ENV, WORKDIR, USER, CMD, ENTRYPOINT, SHELL, LABEL, EXPOSE,
 VOLUME metadata and STOPSIGNAL. COPY supports JSON/globs, numeric --chown and
-octal --chmod; `.dockerignore` and Dockerfile-specific ignores are applied.
+octal --chmod. `--ignorefile PATH` replaces default ignore rules. Otherwise
+`<definition>.dockerignore` takes priority. `Containerfile` prefers
+`.containerignore` over `.dockerignore`; other definitions reverse that order.
 Simple `$NAME`/`${NAME}` substitutions are supported. `--build-arg NAME` forwards
 only that variable; arguments are not secret storage. Images use a single flat
 OCI layer, preserving merged deletes, guest ownership/mode, symlinks and hardlinks.

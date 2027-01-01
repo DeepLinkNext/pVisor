@@ -401,6 +401,12 @@ all descendants. An output pump that fails before EOF is reported as a
 `Failure` frame ahead of the exit code, so lost output never reads as a
 clean exit on the host.
 
+On the command adapter, `SignalMain` signals only the registered main process.
+This lets a shell wait for its child and handle TERM without the child also
+receiving TERM. `Stop` retains group delivery, including KILL escalation.
+Failed main launches report the executable and OS error on stderr with
+126/127. A workload that exits with either value produces only its own output.
+
 File streams use bounded data frames and explicit EOF, preserve binary bytes and
 run as guest root. Read/write reject special files; write may leave partial
 content after a disconnect/error. Listing is limited to 1,024 immediate entries.

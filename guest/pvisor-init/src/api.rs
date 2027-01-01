@@ -347,6 +347,12 @@ pub enum Request {
     ReseedLinux {},
     /// Attach framed input to the main process; explicit EOF closes its stdin.
     Input {},
+    /// Signal the main process only. The command adapter resolves its PID;
+    /// the process can finish waiting for a child before running its handler.
+    SignalMain {
+        /// Linux signal number, from 1 through 64.
+        signal: i32,
+    },
     /// Signal the main workload's process group; does not signal host processes.
     /// After PID 1 has reaped all children, SIGKILL may return a `Value` of
     /// `"workload_reaped"`. This is not an exit or writeback receipt.

@@ -254,7 +254,7 @@ func TestBuildIIDFile(t *testing.T) {
 }
 
 // Source: build_test.go, missing Containerfile/Dockerfile. Docker-profile errors
-// use exit 1 rather than Podman's 125; Containerfile auto-discovery is not claimed.
+// use exit 1 rather than Podman's 125.
 func TestBuildMissingDockerfile(t *testing.T) {
 	e := newEngine(t)
 	dir := t.TempDir()

@@ -933,7 +933,7 @@ rather than being silently ignored. This is not complete Docker CLI or
 Docker Engine API compatibility. Compose has the bounded profile below; there is no Docker socket,
 Docker credential-helper integration or cross-architecture emulation.
 
-`stop -t/--timeout` and `restart -t/--timeout` accept nonnegative seconds; omission
+`stop -t/--timeout` (also `--time`) and `restart -t/--timeout` accept nonnegative seconds; omission
 uses the container's recorded grace (default 10). `-1` waits
 indefinitely after delivering the requested stop signal, without force-stop
 escalation. Values below `-1` are rejected before contacting a container.
@@ -941,20 +941,22 @@ escalation. Values below `-1` are rejected before contacting a container.
 | Command | Implemented options |
 | --- | --- |
 | `run` | `--platform`, `--name`, `--rm`, `-d`, `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, `--entrypoint`, `-v`, `-p`, `--cpus`, `-m/--memory`, `-M`, `--memory-pool`, `--managed-memory`, `--shared-kernel-base`, `--branchable`, `--network`/`--net bridge/none/NAME`, `--ip`, `-l/--label`, `--restart`, `--stop-signal`, `--stop-timeout`, `--no-healthcheck` |
-| `build` | Local context, `-f`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
+| `build` | Local context, `-f`, `--ignorefile`, `--format oci/docker`, repeated `-t`/`--build-arg`, `--target`, `--platform`, `--pull`, `--no-cache`, `-q`, `--iidfile`, `-o type=oci,dest=PATH`, `--network default/none`, `--cpus`, `-m`, `--timeout`, `--progress auto/plain` |
 | `pull` | `--platform` and `--username` with `--password-stdin` for OCI, falling back to static Docker config `auths`; `--from` for a fixed file, S3, GCS or HTTP(S) publication, `--refresh` |
 | `push`, `image push`, `image publish` | Publish an ordinary image with `--to` and `s3://BUCKET/PREFIX`, `gs://BUCKET/PREFIX` or `file:///ABSOLUTE/PATH`. Ordinary OCI push is unsupported. |
-| `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format` |
+| `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format`, `--sort repository` |
+| `tag`, `untag` | `IMAGE NAME...` to add tags, `IMAGE [NAME...]` to drop some or all; also under `image` |
+| `container exists`, `image exists` | One local selector; exit 0 if present, 1 if absent, 125 on lookup error |
 | `rmi` | Multiple references/IDs, `-f` |
 | `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |
 | `image df` | `--json`; format, revisions, objects, pool/projection bytes and roots |
 | `image verify` | `--json`; reads and verifies every reachable content object |
 | `image stats` | `--endpoint ENDPOINT`, `--json`; server counters or local usage |
 | `exec` | `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, command and arguments |
-| `ps` | `-a`, `-q`, `--no-trunc`, `-f/--filter`, `--format` |
+| `ps` | `-a`, `-q`, `--no-trunc`, `--noheading`, `-f/--filter`, `--format` |
 | `start` | Multiple container names/IDs, or `-a/--attach` with exactly one inactive container |
-| `stop` | Multiple names/IDs, `-t/--timeout`, `-s/--signal` |
-| `rm` | Multiple names/IDs, `-f`, `-v` |
+| `stop` | Multiple names/IDs, `-t/--timeout/--time`, `-s/--signal` |
+| `rm` | Multiple names/IDs, `-f`, `-v`; `-t/--time/--timeout` with `-f` sets graceful seconds (0–86400, default 0) |
 | `logs` | One container, `-f` |
 | `network` | `create --driver bridge --subnet --gateway`, `ls -q --no-trunc`, `inspect`, `rm -f` |
 | `volume` | `create [-d local] [NAME]`, `ls [-q] [--format]`, `inspect [-f/--format] NAME...`, `rm NAME...` |
@@ -993,7 +995,8 @@ The first profile supports Apple Silicon macOS/HVF and Linux x86_64/KVM;
 Linux runtime acceptance must be validated separately. macOS binaries require
 the existing Hypervisor entitlement and firmware. Each `--cpus` unit is a
 whole vCPU, not a fractional Docker CPU quota. `--memory` sizes total guest
-RAM. Public IPv4 TCP/DNS egress uses existing OverlayNet policy; general UDP,
+RAM. `run --memory=0 IMAGE` selects the default VM size, not unlimited memory.
+Public IPv4 TCP/DNS egress uses existing OverlayNet policy; general UDP,
 IPv6 and host networking are not implemented. Cross-container networking is
 available on the default shared `bridge` and user-defined networks below.
 Default bridge has no container-name DNS; user-defined networks do. `-p` publishes TCP through the owning VM's guest control
@@ -1060,6 +1063,12 @@ daemon-restart recovery semantics. Restart policies conflict with `--rm` and
 staged binds. `--stop-timeout` is bounded to one day; explicit stop/restart
 timeouts override it.
 
+For image containers, graceful stop signals target the main process, leaving
+children available to its signal handler. Forced termination targets the group.
+`State.StoppedByUser` records stop intent for this generation only. A manual
+TERM, KILL or configured stop signal suppresses automatic restart. During a
+pending stop `inspect` reports `State.Status=stopping`, not an exit receipt.
+
 `wait` prints the selected generation's exit code and exits zero when observation
 succeeds, even when that workload failed. It does not wait for all automatic retries.
 For several selectors, `wait` selects all generations before waiting and
@@ -1085,12 +1094,15 @@ Compose-generated labels remain metadata, not ownership authority.
 Container filters: `id` prefix, literal `name` substring, `status`, `label=KEY`
 or `label=KEY=VALUE`, `exited=CODE`, `health`, and `ancestor` (local aliases resolve
 to an immutable image ID; no parent-image graph). Image filters: `label`,
-glob `reference`, and `dangling=true|false` (this catalog retains tagged entries,
-so true selects none). Different filter keys are ANDed; values of one key are ORed,
+glob `reference`, and `dangling=true|false` for ID-only entries. `untag` keeps
+the image by ID even when the last tag is dropped. New short tag targets use
+`localhost/`; existing catalog names take precedence on lookup.
+Different filter keys are ANDed; values of one key are ORed,
 except all label predicates must match. Unsupported filters fail before storage.
 
 Formatting supports `json`, `{{.Field}}`/nested paths, `{{json .Field}}`,
-`{{index .Config.Labels "key"}}`, literal text/`\t`/`\n`, and the `table ` prefix.
+`{{index .Config.Labels "key"}}`, `{{len .Args}}`, `{{join .Args " "}}`,
+`{{.Label "key"}}` in `ps`, literal text/`\t`/`\n`, and the `table ` prefix.
 List JSON is one object per row. Common container row fields are ID, Image, Command,
 State, Status, Names, Ports, Labels, Mounts, Networks, Changes and CreatedAt; image rows
 provide ID, Repository, Tag, Digest and CreatedAt. `-q` takes precedence over format.
@@ -1592,9 +1604,10 @@ that limit before capture, and no capture binding is installed. Workspace logica
 checkpoints retain their independent behavior. See the runtime README for the
 ownership and platform limits.
 
-Successful owner process-tree cleanup is idempotent. On Linux the Session owner
-is a subreaper before the workload starts. Its watchdog discovers descendants at
-cleanup rather than scanning `/proc` while the workload runs. It uses pidfds,
+Successful owner process-tree cleanup is idempotent. Completion wakes the
+watchdog for cleanup without waiting for the next cancellation poll. On Linux
+the Session owner is a subreaper before the workload starts. Its watchdog discovers
+descendants at cleanup rather than scanning `/proc` while the workload runs. It uses pidfds,
 observes stopped forkers before rescanning, and reaps adopted descendants.
 The frontend reaps its own owner child. After
 Execution terminal publication, the owner allows the existing bounded RAM and storage
@@ -1815,6 +1828,12 @@ pvisor build --no-cache -t app:local .
 pvisor builder prune
 pvisor builder prune --all --force --filter until=24h --keep-storage 2GB
 ```
+
+`build` looks for `Dockerfile`, then `Containerfile`, unless `-f` is explicit.
+`--ignorefile PATH` replaces default rules. Otherwise a definition-specific
+`.dockerignore` wins, then `.dockerignore` or `.containerignore` (the latter
+first for `Containerfile`). `--format docker` selects Docker schema 2 media
+types instead of OCI. The export is still an image layout, not a Docker archive.
 
 `build` reuses the image catalog, OverlayCore and the container VM launch path.
 Every `RUN` executes in a fresh native VM as the host's ordinary user, with only

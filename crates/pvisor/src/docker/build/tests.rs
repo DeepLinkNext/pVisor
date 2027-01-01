@@ -581,6 +581,78 @@ fn target_stops_before_unneeded_bases_and_invalid_requests_do_not_execute() {
 }
 
 #[test]
+fn docker_manifest_describes_the_exported_blobs_and_not_the_oci_checkpoint() {
+    let work = tempfile::tempdir().unwrap();
+    let context = work.path().join("context");
+    fs::create_dir(&context).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM scratch\nCOPY file /data\n",
+    )
+    .unwrap();
+    fs::write(context.join("file"), b"contents").unwrap();
+    let store = Store::open(work.path().join("store")).unwrap();
+    let mut opts = options(&context);
+    let archive = work.path().join("docker.tar");
+    opts.output = Some(archive.clone());
+    let image = build_with_format(&store, &opts, ImageFormat::Docker, None).unwrap();
+    let layout = work.path().join("layout");
+    tar::Archive::new(File::open(archive).unwrap())
+        .unpack(&layout)
+        .unwrap();
+    let index: Value =
+        serde_json::from_slice(&fs::read(layout.join("index.json")).unwrap()).unwrap();
+    let descriptor = &index["manifests"][0];
+    let verify = |desc: &Value, media: &str| {
+        assert_eq!(desc["mediaType"], media);
+        let hash = desc["digest"].as_str().unwrap();
+        let bytes = fs::read(
+            layout
+                .join("blobs/sha256")
+                .join(hash.strip_prefix("sha256:").unwrap()),
+        )
+        .unwrap();
+        assert_eq!(digest(&bytes), hash);
+        assert_eq!(desc["size"], bytes.len());
+        bytes
+    };
+    assert_eq!(descriptor["digest"], image.digest);
+    let media = "application/vnd.docker.distribution.manifest.v2+json";
+    let manifest: Value = serde_json::from_slice(&verify(descriptor, media)).unwrap();
+    assert_eq!(manifest["mediaType"], media);
+    assert_eq!(manifest["config"]["digest"], image.id);
+    verify(
+        &manifest["config"],
+        "application/vnd.docker.container.image.v1+json",
+    );
+    verify(
+        &manifest["layers"][0],
+        "application/vnd.docker.image.rootfs.diff.tar",
+    );
+}
+
+#[test]
+fn explicit_ignore_is_required_and_replaces_defaults_inside_or_outside_the_context() {
+    let work = tempfile::tempdir().unwrap();
+    let context = work.path().join("context");
+    fs::create_dir(&context).unwrap();
+    let store = Store::open(work.path().join("store")).unwrap();
+    let opts = options(&context);
+    fs::write(&opts.file, "FROM scratch\nCOPY required /data\n").unwrap();
+    fs::write(context.join("required"), "present").unwrap();
+    fs::write(context.join(".dockerignore"), "required\n").unwrap();
+    assert!(build(&store, &opts).is_err());
+    for path in [context.join("rules"), work.path().join("rules")] {
+        assert!(build_with_format(&store, &opts, ImageFormat::Oci, Some(&path)).is_err());
+        fs::write(&path, "").unwrap();
+        let image = build_with_format(&store, &opts, ImageFormat::Oci, Some(&path)).unwrap();
+        fs::write(&path, "required\n").unwrap();
+        assert!(build_with_format(&store, &opts, ImageFormat::Oci, Some(&path)).is_err());
+        assert_eq!(store.image_id(&opts.tags[0]).unwrap(), Some(image.id));
+    }
+}
+
+#[test]
 fn context_ignore_negation_and_specific_ignore_keep_only_selected_files() {
     let work = tempfile::tempdir().unwrap();
     let context = work.path().join("context");

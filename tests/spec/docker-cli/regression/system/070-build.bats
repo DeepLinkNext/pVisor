@@ -26,8 +26,7 @@ load helpers
     [[ "$output" == relative-file ]]
 }
 
-# Source: build with ignore '*'. Pod create and Containerfile auto-discovery are
-# excluded; keep Dockerfile discovery, missing-file rejection and explicit -f.
+# Source: build with ignore '*'. Check discovery, missing-file rejection and explicit -f.
 @test "build ignore all still reads Dockerfile and explicit renamed definition" {
     mkdir "$BATS_TEST_TMPDIR/context"
     printf 'FROM scratch\n' > "$BATS_TEST_TMPDIR/context/Dockerfile"

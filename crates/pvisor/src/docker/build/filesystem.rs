@@ -50,6 +50,15 @@ impl Ignore {
         }
         excluded
     }
+
+    fn skip_directory(&self, path: &Path) -> bool {
+        // Only an exception rooted under this directory reopens traversal.
+        // Wildcard exceptions still apply to files in a reopened directory.
+        self.excluded(path)
+            && !self.0.iter().any(|(include, pattern)| {
+                *include && Path::new(pattern.glob().glob()).starts_with(path)
+            })
+    }
 }
 
 fn names(directory: &File) -> anyhow::Result<Vec<OsString>> {
@@ -148,7 +157,7 @@ pub(super) fn snapshot(source: &Path, destination: &Path, ignore: &Ignore) -> an
             );
             let kind = st.st_mode & libc::S_IFMT;
             if kind == libc::S_IFDIR {
-                if ignore.excluded(&child) && !ignore.0.iter().any(|(include, _)| *include) {
+                if ignore.skip_directory(&child) {
                     continue;
                 }
                 let dir = open_at(source, &name, true)?;
