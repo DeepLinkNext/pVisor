@@ -7,99 +7,28 @@ use pvisor_overlayfs::api::{
 use std::path::{Path, PathBuf};
 use syn::visit::{self, Visit};
 
+#[path = "../../../tests/api_boundary.rs"]
+mod boundary;
+
 #[test]
 fn api_is_unconditional_and_declarations_only() {
-    struct Guard;
-    impl<'ast> Visit<'ast> for Guard {
-        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-            assert!(!attr.path().is_ident("cfg") && !attr.path().is_ident("cfg_attr"));
-            visit::visit_attribute(self, attr);
-        }
-        fn visit_item_impl(&mut self, _: &'ast syn::ItemImpl) {
-            panic!("API implementations belong in private adapters");
-        }
-        fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {
-            panic!("API function bodies belong in private adapters");
-        }
-        fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
-            assert!(item.default.is_none(), "no default trait implementations");
-            visit::visit_trait_item_fn(self, item);
-        }
-        fn visit_item_mod(&mut self, _: &'ast syn::ItemMod) {
-            panic!("API must not expose nested implementation modules");
-        }
-        fn visit_item_macro(&mut self, _: &'ast syn::ItemMacro) {
-            panic!("API declarations must not hide implementations in macros");
-        }
-    }
-    Guard.visit_file(&syn::parse_file(include_str!("../src/api.rs")).unwrap());
-    let root = syn::parse_file(include_str!("../src/lib.rs")).unwrap();
-    let mut public_modules = Vec::new();
-    for item in root.items {
-        match item {
-            syn::Item::Mod(module) => {
-                if matches!(module.vis, syn::Visibility::Public(_)) {
-                    public_modules.push(module.ident.to_string());
-                }
-            }
-            _ => panic!("lib.rs must contain only module declarations"),
-        }
-    }
-    assert_eq!(public_modules, ["api"]);
+    boundary::check_root(None);
+    boundary::check_api(&[
+        "crate::mount::OverlaySession",
+        "crate::observation::FsMetrics",
+    ]);
 }
 
 #[test]
 fn private_adapters_do_not_add_public_inherent_methods_or_modules() {
     struct Guard;
     impl<'ast> Visit<'ast> for Guard {
-        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-            if item.trait_.is_none() {
-                for member in &item.items {
-                    if let syn::ImplItem::Fn(method) = member {
-                        assert!(
-                            !matches!(method.vis, syn::Visibility::Public(_)),
-                            "public method must be declared in an API trait: {}",
-                            method.sig.ident
-                        );
-                    }
-                }
-            }
-            visit::visit_item_impl(self, item);
-        }
         fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
             assert!(!matches!(item.vis, syn::Visibility::Public(_)));
             visit::visit_item_mod(self, item);
         }
     }
-    fn scan(directory: &Path, root: &Path) {
-        for entry in std::fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                scan(&path, root);
-            } else if path.extension().is_some_and(|extension| extension == "rs")
-                && path != root.join("api.rs")
-                && path != root.join("lib.rs")
-            {
-                Guard
-                    .visit_file(&syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap());
-            }
-        }
-    }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    scan(&root, &root);
-    let fixture = tempfile::tempdir().unwrap();
-    let nested = fixture.path().join("nested");
-    std::fs::create_dir(&nested).unwrap();
-    for name in ["api.rs", "lib.rs", "new_adapter.rs"] {
-        let path = nested.join(name);
-        std::fs::write(&path, "impl Owner { pub fn bypass() {} }").unwrap();
-        assert!(
-            std::panic::catch_unwind(|| scan(fixture.path(), fixture.path())).is_err(),
-            "guard missed {}",
-            path.display()
-        );
-        std::fs::remove_file(path).unwrap();
-    }
+    boundary::check_adapters(None, |_, file| Guard.visit_file(file));
 }
 
 #[test]
