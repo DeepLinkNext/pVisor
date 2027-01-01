@@ -162,3 +162,48 @@ the default branch, never from the PR.
 
 By contributing you agree that your contributions are licensed under the
 [Apache License 2.0](LICENSE).
+
+### Incremental Rust review
+
+Run the same [standalone checker](scripts/ci/rust-review/) against committed
+changes from the repository root. It builds only the checker, not pVisor:
+
+```sh
+cargo +stable run --locked --manifest-path scripts/ci/rust-review/Cargo.toml -- "$(git merge-base origin/main HEAD)"
+RUSTUP_TOOLCHAIN=stable python3 -I scripts/ci/rust-review/test_review.py
+```
+
+On PRs, Repository cleanliness compares the PR base SHA to the checked-out
+merge commit. See the job summary and full step log. **A pass is not safety
+or API approval.** Reviewers must verify the invariants and public exposure.
+
+- **Required:** place `// SAFETY: ...` directly above the line containing each
+  new `unsafe` block, `impl`, function, trait or `extern` block (or above a
+  `let` split just after `=`). Explain *why* the operation is sound, e.g.
+  `// SAFETY: The owning file keeps this descriptor live until poll returns.`
+  For `Send` explain ownership transfer; for `Sync` explain how concurrent
+  access is synchronized. Give each impl its own rationale. For unsafe functions
+  and traits, an adjacent `/// # Safety` section also counts. Contiguous line
+  comments may continue the explanation. The check rejects fewer than 12
+  alphanumeric characters and common placeholders such as `TODO`.
+- **Advisory:** consider splitting new files over 1,000 implementation lines,
+  files crossing that threshold, and files growing by at least 100 lines to
+  over 2,000. Lines with Rust tokens count, excluding docs and test items.
+  Check new unrestricted `pub` declarations (including re-exports, named
+  fields and methods) and public trait methods. These are syntax hints, not
+  effective visibility or signature compatibility analysis.
+
+The checker reads changed `.rs` files in `src/` and at the root of each
+explicit `workspace.members` entry. It skips test paths (`tests`, `*_tests`,
+`tests_*`, `test_support`), test functions and common `cfg(test)` or
+`cfg(all(test, ...))` items. A leading `// @generated` or rust-bindgen header
+within ten lines gets an exclusion notice. Examples, integration tests,
+vendor trees and the separate native kernel are outside this scope.
+
+Git renames retain their baseline. Within each file, matching declarations
+and token-equivalent unsafe sites count once per occurrence, independent of
+line numbers. Changed block bodies and removed rationales are checked; unchanged
+legacy debt is not. The parser also looks for literal unsafe blocks and impls
+in macro input. It does not expand macros, resolve names, evaluate arbitrary
+`cfg` expressions or infer unsafe calls. Review those manually. Missing Git
+history or unparseable in-scope Rust fails the check.
