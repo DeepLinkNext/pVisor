@@ -16,12 +16,13 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-044 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --spec ./run-spec.json --result-file ./run-result.json --stage ./delegated-stage
+> pvisor run --spec ./run-spec.json --result-file ./run-result.json --stage ./delegated-stage
 > CASE_COMMAND
 >
-> bundle_expect run.agent case-i02
-> bundle_expect run.executor.isolation host_process
+> bundle_expect run.agent case-i02 ./delegated-stage
+> bundle_expect run.executor.isolation host_process ./delegated-stage
 > test -s run-result.json
+> python3 -c 'import json; r=json.load(open("run-result.json"))["result"]; assert r["run_id"] == "case-i02" and r["exit_code"] == 0'
 > CASE
 PASS S-DOC-044
 ```

@@ -1,28 +1,19 @@
-# S-DOC-030：F01 最小 container Session
+# S-DOC-030：F01 拒绝原生 OCI 执行器
 
 
-建议场景：适合由 runc/crun 直接启动 OCI 容器的任务。
+**语义**：`run.executor = "container"` 和旧的 `--executor container` 都必须在启动前被拒绝。
 
-准备：OCI runtime 可运行，并为脚本设置 PVISOR_CASE_CONTAINER_IMAGE。
+**理由**：不能把退役的原生 OCI 任务默认为 Host 任务。用 `pvisor run IMAGE` 在 VM 中运行镜像。
 
-**语义**：pVisor 准备 OCI bundle、注入自身并执行 `/bin/true`，运行结果记录为 container 且退出码为 0。
-
-**理由**：用 `--executor container` 选择原生 OCI 执行器，用 `--container-image` 指定镜像来源。
-
-**违反示例**：最小容器命令退出非零，或产物把 container 记为其他 executor。
+**违反示例**：执行了命令、修改了输入、创建了任务或镜像存储，或未明确指出不支持的执行器。
 
 ```scrut {output_stream: combined, timeout: 190s}
 $ python3 "$TESTDIR/../fixture.py" doc S-DOC-030 --timeout 180 <<'CASE'
 > require_python3
-> require_container
 > case_setup
-> case_run success <<'CASE_COMMAND'
-> pvisor --executor container --container-runtime "$CASE_CONTAINER_RUNTIME" --container-image "$CASE_CONTAINER_IMAGE" -- "$CASE_TRUE"
-> CASE_COMMAND
->
-> bundle_expect run.executor.kind container
-> bundle_expect run.state completed
-> bundle_expect run.exit_code 0
+> assert_task_refused 125 'unknown flag: --executor' --config ./pvisor.toml --executor container
+> printf '[run]\nexecutor = "container"\n' > legacy.toml
+> assert_task_refused 1 'unknown variant `container`' --config legacy.toml
 > CASE
 PASS S-DOC-030
 ```

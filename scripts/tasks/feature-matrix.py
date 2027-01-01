@@ -19,7 +19,6 @@ def discover(root):
             "userns": feature
             in {
                 "checkpoint",
-                "container",
                 "gateway",
                 "isolation",
                 "network",
@@ -29,7 +28,6 @@ def discover(root):
             },
             "fuse": feature in {"checkpoint", "gateway", "isolation", "resources", "stage", "vm"},
             "kvm": feature in {"network", "vm"},
-            "oci": feature == "container",
             "vm_sdk": feature == "vm",
         }
         for feature in features

@@ -19,7 +19,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-027 --timeout 180 <<'CASE'
 > require_rootfs
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --vm \
+> pvisor run --config ./pvisor.toml --vm \
 >   --rootfs "$CASE_ROOTFS" \
 >   --memory 2GiB \
 >   --cpu 2 \

@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-045 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --config ./config-without-extension
+> pvisor run --config ./config-without-extension
 > CASE_COMMAND
 >
 > bundle_expect run.state completed

@@ -170,7 +170,7 @@ These workflows and `mise.toml` define the executed selections.
 | `config`, `docker-cli`, `docker-compose`, `replay`, `session` | `Feature <feature> / Scrut / Linux / normal`, `cases-feature <feature>` | Ubuntu; no KVM/FUSE/userns prerequisite, replay also requires its companion binary |
 | `checkpoint`, `gateway`, `isolation`, `resources`, `stage` | Same independently named Scrut jobs | Linux with read/write FUSE and verified rootless namespaces |
 | `network` | Same independently named Scrut job | Linux with namespaces, KVM and host rootfs; no FUSE prerequisite |
-| `container` | Same independently named Scrut job | Linux with namespaces, crun/runc and the declared image; no KVM/FUSE prerequisite |
+| `container` | Same independently named Scrut job | Rejection of retired native OCI options and configurations before launch; no runtime, image, namespaces, KVM or FUSE required |
 | `vm` | Same independently named Scrut job | Linux with namespaces, FUSE, KVM, matching firmware, host rootfs and guest Python/SDK driver |
 | `docker-cli` | `Feature docker-cli / Cargo / <os>`, `test-feature-native docker-cli` | Ubuntu and hosted macOS; conventional non-ignored native tests only |
 | `docker-compose` | `Feature docker-compose / Cargo / <os>`, `test-feature-native docker-compose` | Ubuntu and hosted macOS; Compose owns embedded `docker_cli` Compose tests as well as `compose_cli` |
@@ -197,10 +197,9 @@ log and case resources.
 The artifact includes `pvisor-replay`, the matching repository-built firmware
 library and its source receipt, as well as the static CLI with built-in daemon commands.
 Linux VM/SDK cases explicitly use host rootfs `/` and `/usr/bin/python3`;
-image cases use `mirror.gcr.io/library/ubuntu:24.04`. The `container` feature
-installs both crun and runc and selects crun. J02 explicitly supplies
-`/usr/bin/true` as its guest command: it checks launch/trajectory metadata,
-not model conversations or an external SDK service.
+image cases use `docker.io/library/ubuntu:24.04`. J02 explicitly supplies
+`/usr/bin/true` as its guest command: it checks launch metadata, Gateway
+startup and absence of local traces, not model requests or an external SDK service.
 The VM-control driver remains built by `cases` only when the selection needs
 it, and receives the frozen artifact's firmware directory explicitly.
 The required `CI` aggregate includes inventory, feature execution and native

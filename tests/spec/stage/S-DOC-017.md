@@ -16,7 +16,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-017 --timeout 180 <<'CASE'
 > case_setup
 > case_run success <<'CASE_COMMAND'
 > mkdir -p "$CASE_ROOT/home"
-> HOME="$CASE_ROOT/home" pvisor --safe --stage "$CASE_ROOT/safe-home" -- \
+> HOME="$CASE_ROOT/home" pvisor run --config ./pvisor.toml --safe --stage "$CASE_ROOT/safe-home" -- \
 >   /bin/sh -c 'printf private > "$HOME/state"; cat "$HOME/state"'
 > CASE_COMMAND
 >

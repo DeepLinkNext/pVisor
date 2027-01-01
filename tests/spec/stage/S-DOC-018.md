@@ -18,7 +18,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-018 --timeout 180 <<'CASE'
 > case_setup
 > case_run success <<'CASE_COMMAND'
 > mkdir -p "$CASE_ROOT/base" "$CASE_ROOT/layer" "$PWD/view"
-> pvisor \
+> pvisor run --config ./pvisor.toml \
 >   --stage "$CASE_ROOT/composed-stage" \
 >   --mount "$CASE_ROOT/base:$PWD/view:stage" \
 >   --mount "$CASE_ROOT/layer:$PWD/view:stage" \

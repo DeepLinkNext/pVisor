@@ -16,7 +16,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-022 --timeout 180 <<'CASE'
 > case_setup
 > case_run success <<'CASE_COMMAND'
 > mkdir -p "$CASE_ROOT/shared"
-> pvisor --mount "$CASE_ROOT/shared":write -- \
+> pvisor run --config ./pvisor.toml --mount "$CASE_ROOT/shared":write -- \
 >   /bin/sh -c 'printf mounted > "$1"' sh "$CASE_ROOT/shared/out"
 > CASE_COMMAND
 >

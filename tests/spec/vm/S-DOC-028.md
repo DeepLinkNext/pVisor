@@ -19,7 +19,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-028 --timeout 180 <<'CASE'
 > require_image
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --vm \
+> pvisor run --config ./pvisor.toml --vm \
 >   --rootfs "image=$CASE_IMAGE" \
 >   --stage "$CASE_ROOT/vm-stage" \
 >   -- /bin/pwd > guest-cwd.txt

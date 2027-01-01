@@ -9,5 +9,5 @@ mise run cases -- --feature gateway --list
 mise run cases -- --feature gateway
 ```
 
-- [S-DOC-041](S-DOC-041.md)
-- [S-DOC-042](S-DOC-042.md)
+- [S-DOC-041](S-DOC-041.md): routing, proxy counters and a retained stage without a transcript. Requires a Gateway-enabled binary, Linux namespaces and FUSE.
+- [S-DOC-042](S-DOC-042.md): reject CLI and TOML recording requests before any workload or store creation.

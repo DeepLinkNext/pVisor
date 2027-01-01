@@ -1,13 +1,13 @@
-# S-DOC-042：H02 JSON 记录
+# S-DOC-042：H02 拒绝已移除的 Gateway 录制选项
 
 
-建议场景：适合接入 Gateway、模型路由或记录轨迹的任务。
+建议场景：迁移旧配置，确认录制请求不会被静默忽略。
 
-**语义**：启用 Gateway 捕获后，任务目录中的 `.capture/events.trace.jsonl` 非空。首行是 JSON 格式头，后续记录按顺序包含本次任务的开始和结束事件。已退役的 `--record-destination` 必须在启动前被拒绝。
+**语义**：CLI 或 TOML 请求 Gateway 录制时必须在任务启动前报错。不执行命令，不写轨迹或结果。`--record-destination` 仍须拒绝。
 
-**理由**：即使命令没有发送模型请求，也能从 Gateway 轨迹核对捕获的起止边界，不需要通用执行日志。
+**理由**：检查每个退役选项，避免将不支持的录制请求当作普通路由或直接执行。
 
-**违反示例**：事件文件为空、首行不是 JSON 对象、事件缺失或属于其他任务，或旧参数仍可启动命令。
+**违反示例**：旧参数被接受、配置被改写，或拒绝后出现任务、结果文件或 `.capture`。
 
 ```scrut {output_stream: combined, timeout: 190s}
 $ python3 "$TESTDIR/../fixture.py" doc S-DOC-042 --timeout 180 <<'CASE'
@@ -19,24 +19,14 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-042 --timeout 180 <<'CASE'
 > grep -q -- '--record-destination' "$CASE_ROOT/retired.log"
 > test ! -e launched
 > test ! -e "$CASE_ROOT/events.jsonl"
-> case_run success <<'CASE_COMMAND'
-> pvisor run --session --gateway-mode capture --gateway-level summary -- "$CASE_TRUE"
-> CASE_COMMAND
->
-> trace="$(record_get storage)/.capture/events.trace.jsonl"
-> test -s "$trace"
-> python3 - "$trace" "$(record_get run_id)" <<'PY'
-> import json, sys
-> with open(sys.argv[1], encoding="utf-8") as stream:
->     header = json.loads(next(stream))
->     assert header["format"] == "pvisor.trace/6" and header["journal"]
->     names = []
->     for offset, row in enumerate(map(json.loads, stream)):
->         assert row["position"] == {"journal": header["journal"], "offset": offset}
->         assert row["event"]["trace_id"] == sys.argv[2]
->         names.append(row["event"]["data"]["name"])
->     assert names == ["session.started", "session.ended"], names
-> PY
+> assert_task_refused 125 "invalid value 'capture' for '--gateway-mode" --config ./pvisor.toml --gateway-mode capture
+> assert_task_refused 125 'unknown flag: --gateway-level' --config ./pvisor.toml --gateway-level summary
+> assert_task_refused 125 'unknown flag: --gateway-debug' --config ./pvisor.toml --gateway-debug
+> printf '[gateway]\nmode = "capture"\n' > capture.toml
+> assert_task_refused 1 'unknown variant `capture`' --config capture.toml
+> printf '[gateway]\nmode = "route"\nlevel = "dialogue"\n' > level.toml
+> assert_task_refused 1 'unknown field `level`' --config level.toml
+> test -z "$(find "$CASE_ROOT" -name .capture -print)"
 > CASE
 PASS S-DOC-042
 ```

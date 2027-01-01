@@ -17,7 +17,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-013 --timeout 180 <<'CASE'
 > require_stage
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --safe -- /bin/sh -c 'printf changed > result.txt'
+> pvisor run --config ./pvisor.toml --safe -- /bin/sh -c 'printf changed > result.txt'
 > CASE_COMMAND
 >
 > storage=$(dirname "$(grep -m1 '^Run Bundle: ' "$PVISOR_CASE_STDOUT" | cut -d' ' -f3-)")

@@ -17,7 +17,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-016 --timeout 180 <<'CASE'
 > require_rootless
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --stage "$CASE_ROOT/root-stage" -- /bin/sh -c \
+> pvisor run --config ./pvisor.toml --stage "$CASE_ROOT/root-stage" -- /bin/sh -c \
 >   'printf workspace > ./workspace-change; printf tmp > "$1"' sh "$CASE_TMP_PATH"
 > CASE_COMMAND
 >

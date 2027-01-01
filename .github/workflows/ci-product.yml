@@ -168,7 +168,7 @@ jobs:
       - name: Prepare VM SDK inputs
         if: matrix.vm_sdk
         run: |
-          # J02 uses a local agent to check launch metadata and trajectories.
+          # J02 verifies Gateway startup without sending a model request.
           test -x /usr/bin/python3
           {
             echo 'PVISOR_CASE_VM_PYTHON=/usr/bin/python3'
@@ -179,19 +179,6 @@ jobs:
       - name: Require replay companion
         if: matrix.feature == 'replay'
         run: test -x "$RUNNER_TEMP/feature-runtime/pvisor-replay"
-      - name: Prepare OCI runtime prerequisites
-        if: matrix.oci
-        shell: bash
-        run: |
-          set -euo pipefail
-          exec > >(tee "$RUNNER_TEMP/feature-evidence/oci-prerequisites.log") 2>&1
-          bash scripts/ci/ubuntu-apt-get.sh install -y -qq --no-install-recommends crun runc
-          crun --version
-          runc --version
-          {
-            echo 'PVISOR_CASE_CONTAINER_RUNTIME=crun'
-            echo 'PVISOR_CASE_CONTAINER_IMAGE=mirror.gcr.io/library/ubuntu:24.04'
-          } >> "$GITHUB_ENV"
       - name: Run every discovered case of this feature
         shell: bash
         env:

@@ -22,6 +22,6 @@ mise run cases -- --feature session
 - [S-USE-004](S-USE-004.md)
 - [S-SESSION-001](S-SESSION-001.md): explicit task selection and inert local help.
 
-Historical S-DOC-002 specifies implicit Host execution. Current builds reject
-that spelling. The frozen migration scripts that depend on it or on an
-unguarded non-interactive `drop` require separate human contract review.
+S-DOC-002 rejects implicit Host execution and compares `run --config` with
+the explicit `spawn` compatibility entry. Both must report the same working
+directory and publish independent task records.

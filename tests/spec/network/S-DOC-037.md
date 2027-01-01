@@ -17,7 +17,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-037 --timeout 180 <<'CASE'
 > require_curl
 > case_setup
 > case_run nonzero <<'CASE_COMMAND'
-> pvisor --overlaynet-deny-all -- /bin/sh -c \
+> pvisor run --config ./pvisor.toml --overlaynet-deny-all -- /bin/sh -c \
 >   'unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy; curl --max-time 2 https://example.com'
 > CASE_COMMAND
 >

@@ -38,14 +38,4 @@ require_kvm() { require_linux; [ -e /dev/kvm ] || skip '/dev/kvm unavailable'; }
 require_rootfs() { require_linux; [ -d "${PVISOR_CASE_ROOTFS:-/}" ] || skip 'rootfs unavailable'; }
 require_image() { require_linux; [ -n "${PVISOR_CASE_IMAGE:-ubuntu:latest}" ] || skip 'image unavailable'; }
 require_agent() { require_linux; [ -n "${PVISOR_CASE_AGENT:-}" ] || skip 'agent unavailable'; }
-require_container() {
-  require_linux
-  if [ -n "${PVISOR_CASE_CONTAINER_RUNTIME:-}" ]; then
-    command -v "$PVISOR_CASE_CONTAINER_RUNTIME" || skip 'container runtime unavailable'
-  else
-    command -v crun || command -v runc || skip 'container runtime unavailable'
-  fi
-}
-require_container_runtime() { require_container; }
-require_runc() { require_linux; command -v runc || skip 'runc unavailable'; }
 require_curl() { curl --version >/dev/null 2>&1 || skip 'curl unavailable'; }

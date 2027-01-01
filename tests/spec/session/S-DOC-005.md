@@ -5,7 +5,7 @@
 
 准备：Linux user/mount namespace 或 macOS Seatbelt 可用。
 
-**语义**：当前 host / container / VM 执行路径在启动 Agent 前均因缺少 Subprocess
+**语义**：当前 Host / VM 任务在启动 Agent 前均因缺少 Subprocess
   enforcement 证据而拒绝请求（`UnsupportedPolicy`）。此例验证 fail-closed，
   不代表 `--strict` 当前在任一 executor 上可达“更强沙箱已就绪”。
 
@@ -18,10 +18,11 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-005 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run nonzero <<'CASE_COMMAND'
-> pvisor --strict --overlaynet-deny-all -- "$CASE_TRUE"
+> pvisor run --config ./pvisor.toml --strict --overlaynet-deny-all -- /bin/sh -c 'touch launched'
 > CASE_COMMAND
 >
 > stdout_has "lacks enforced evidence for requested capability dimensions"
+> assert_absent launched
 > CASE
 PASS S-DOC-005
 ```

@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-003 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --name smoke --stdio capture -- /bin/sh -c 'printf hello'
+> pvisor run --config ./pvisor.toml --name smoke --stdio capture -- /bin/sh -c 'printf hello'
 > CASE_COMMAND
 >
 > bundle_expect run.agent smoke

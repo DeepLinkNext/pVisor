@@ -14,7 +14,7 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-010 --timeout 180 <<'CASE'
 > require_python3
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor --mem 256MiB -- "$CASE_TRUE"
+> pvisor run --config ./pvisor.toml --mem 256MiB -- "$CASE_TRUE"
 > CASE_COMMAND
 >
 > bundle_expect resources.requested.memory_bytes 268435456

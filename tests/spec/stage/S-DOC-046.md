@@ -1,15 +1,15 @@
-# S-DOC-046：J01 host + persistent stage + deny-all + capture + limits
+# S-DOC-046：J01 Host 暂存、禁止网络、标准输出和资源限制
 
 
 建议场景：适合上线前验证多项能力组合的端到端任务。
 
 准备：Linux user/mount namespace 和 FUSE 可用。
 
-**语义**：原 workspace 不变；stage 记录 `result.txt`，结果保存 stdout 和资源请求，Gateway 将起止事件写入指定 stage 下的 `.capture/events.trace.jsonl`，网络标记为禁止连接。
+**语义**：原 workspace 不变；stage 记录 `result.txt`，结果保存 stdout 和资源请求，网络标记为禁止连接。不创建 Gateway 轨迹。
 
-**理由**：组合使用 host stage、禁止网络、输出采集、JSON 事件和资源限制。命令在隔离视图中写入一个结果文件。
+**理由**：组合使用 Host stage、禁止网络、输出采集和资源限制。标准输出采集不需要录制模型对话。
 
-**违反示例**：多能力组合让 result.txt 穿透工作区，或轨迹、资源、网络证据缺失。
+**违反示例**：result.txt 穿透工作区，输出、资源或网络证据缺失，或产生本地轨迹。
 
 ```scrut {output_stream: combined, timeout: 190s}
 $ python3 "$TESTDIR/../fixture.py" doc S-DOC-046 --timeout 180 <<'CASE'
@@ -17,11 +17,10 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-046 --timeout 180 <<'CASE'
 > require_stage
 > case_setup
 > case_run success <<'CASE_COMMAND'
-> pvisor run --session --name host-full \
+> pvisor run --config ./pvisor.toml --name host-full \
 >   --stage "$CASE_ROOT/host-full" \
 >   --overlaynet-deny-all \
 >   --stdio capture \
->   --gateway-mode capture --gateway-level summary \
 >   --memory 512MiB \
 >   --max-processes 64 \
 >   --overlayfs-max-size 2GiB \
@@ -39,10 +38,9 @@ $ python3 "$TESTDIR/../fixture.py" doc S-DOC-046 --timeout 180 <<'CASE'
 > bundle_expect resources.requested.processes 64
 > bundle_expect resources.requested.cpu_time_ms 30000
 > test ! -e result.txt
-> trace="$PVISOR_CASE_ROOT/host-full/.capture/events.trace.jsonl"
-> test -s "$trace"
-> grep -Fq '"name":"session.started"' "$trace"
-> grep -Fq '"name":"session.ended"' "$trace"
+> bundle_expect run.state completed
+> bundle_expect run.exit_code 0
+> assert_absent "$PVISOR_CASE_ROOT/host-full/.capture"
 > CASE
 PASS S-DOC-046
 ```
