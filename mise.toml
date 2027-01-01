@@ -823,17 +823,12 @@ uv run --locked --only-group dev python -m unittest "$@"
 [tasks.test-py-unit]
 description = "Python 逻辑、格式与 mock 边界单元测试；不启动真实子进程"
 raw_args = true
-run = '''
-#!/usr/bin/env bash
-set -euo pipefail
-mise run test-py -- discover -s tests/unit -t . "$@"
-mise run test-py -- discover -s tests/spec/docker-cli/regression -p 'test_*.py' "$@"
-'''
+run = 'PVISOR_PY_TEST_GROUP=unit mise run test-py -- discover -s tests -t . "$@"'
 
 [tasks.test-py-regression]
 description = "Python 真实进程、工具链与集成回归；可选环境前提见 tests/README.md"
 raw_args = true
-run = 'mise run test-py -- discover -s tests/regression -t . "$@"'
+run = 'PVISOR_PY_TEST_GROUP=regression mise run test-py -- discover -s tests -t . "$@"'
 
 [tasks.test-benchmark-tools]
 description = "Criterion Rust 契约与 Python 归档/展示工具回归；不执行产品性能测量"

@@ -45,12 +45,22 @@ Rust's `--lib` selects a Cargo target, whose private-state tests may use
 processes or mounts. Related contracts can share a test binary through ordinary
 Rust modules. Keep separate binaries where process-global state needs isolation.
 
-Python uses standard unittest discovery through package `__init__.py` files.
-`test-py` discovers `unit/`, `regression/` and packaged feature regressions;
-`test-py-unit` checks the Podman snapshot and exact case selection.
-Native Scrut resource contracts run through `test-spec-fixtures`, included in
-`test-scripts`, rather than silently requiring Scrut in the Python-only suite.
-CI runs the unit and process subsets separately.
+Python uses unittest's [`load_tests` hook](__init__.py). `test-py` runs the
+union of the two CI partitions. Both accept unittest filters such as `-k`.
+
+- `test-py-unit` discovers `unit/` and checks the Podman snapshot and exact
+  case selection. Declare feature-local unit exceptions by file in `FEATURE_UNITS`.
+- `test-py-regression` discovers `regression/` and, by default, every
+  `spec/<feature>/regression/test_*.py`, including the Lazy Image loopback
+  repository. New features need neither package markers nor mise edits.
+- `spec/fixtures/regression/` requires Scrut and runs in `test-spec-fixtures`.
+  `tasks/test_feature_matrix.py` runs in `test-feature-matrix`. Both are
+  included in `test-scripts`, not in the Python-only suite.
+
+`mise run test-py-unit -- -k PythonInventoryTests` checks the collected suites
+against `test*.py` files under `tests/`, excluding `hardware/` and vendored
+`podman/upstream/`. Each file must contribute unittest cases to exactly one
+CI partition or dedicated task. Uncollected files and duplicate cases fail.
 `fixtures.py` and `packaging_fixtures.py` contain shared resource/input helpers.
 Import helpers rather than another module's TestCase.
 
