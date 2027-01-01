@@ -485,6 +485,11 @@ fn examples(path: &str) -> &'static [&'static str] {
         "container export" => &["-o web.tar web"],
         "onboard" => &["", "--demo"],
         "doctor" | "image df" | "image verify" => &["", "--json"],
+        "image owners" => &[
+            "",
+            "--migrate /srv/home-a --migrate /srv/home-b",
+            "--retire 8:12345",
+        ],
         "image stats" => &["--json", "--endpoint tcp://127.0.0.1:8081"],
         "image exists" => &["alpine:3.20"],
         "tag" | "image tag" => &["myapp:dev myapp:stable"],
