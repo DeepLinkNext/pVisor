@@ -24,6 +24,15 @@ the repository root in the active Python 3.10+ environment:
 bash examples/pvisor/07-vm-task/run.sh
 ```
 
+The adapter checks `pvisor --capabilities` before creating a task. Use a matching
+CLI build that advertises `run --config`, `review --json`, `inspect --files`
+and `drop --reviewed`. The 0.4.0 wheel lacks this workflow. If needed, set
+`PVISOR_BIN` to the absolute path of a current build.
+
+适配器在创建任务前检查 `pvisor --capabilities`。请使用声明支持 `run --config`、
+`review --json`、`inspect --files` 和 `drop --reviewed` 的配套 CLI。
+0.4.0 wheel 不支持此工作流；可将 `PVISOR_BIN` 指向当前构建的绝对路径。
+
 pVisor prepares and caches the pinned SWE task image; it supplies Python, pytest,
 Qt and the repository. Initial download requires registry access and sufficient
 disk space. The example uses 1 vCPU and 1 GiB guest RAM, disables guest networking,
@@ -67,12 +76,25 @@ feedback = execute(task, EXAMPLE / "candidate.patch")
 and patch path, then returns a JSON-serializable dictionary with `task_id`,
 `sample_id`, `session_id`, `execution_id`, `records_dir` and `steps`. Each step preserves
 its command and tool-call ID alongside stdout, stderr, exit code and timeout status.
-It saves the same feedback in `sample.json` before discarding successful stages.
+`requested_image`, `base_commit` and `candidate_patch_sha256` describe the submitted
+inputs, not proof of the contents of an offline `ROOTFS`. The adapter saves the
+collected text as `feedback.json`, checks step order, unique identities, commands,
+outputs and status, then atomically publishes `sample.json`. Invalid feedback
+never authorizes cleanup. Only a validated, saved, all-success batch requests drop.
+The guest returns the launch argument `request_id` and the `task_sha256` of the
+exact task file it read. The adapter checks the reviewed command and matches
+the Session and Execution IDs against `review_context`. These detect mixed-up
+results, not a malicious guest. Only documented tool fields enter the sample.
 
 `execute` 是示例适配函数，不是官方 SDK。输入为任务字典和补丁路径，返回可序列化为
 JSON 的字典，包含任务、样本、Session／Execution 身份、记录目录及 `steps`。每一步保留
-命令与工具调用 ID，以及输出、退出码和超时状态；清理成功任务的 stage 前，先将
-同样的反馈保存为 `sample.json`。
+命令与工具调用 ID，以及输出、退出码和超时状态。`requested_image`、`base_commit`
+和 `candidate_patch_sha256` 记录提交的输入，不证明离线 `ROOTFS` 的内容。
+适配器把收集到的文本保存为 `feedback.json`，核对步骤顺序、标识唯一性、命令、输出
+和状态后才原子发布 `sample.json`。仅当反馈有效、保存成功且全部工具成功才请求清理。
+来宾回传启动参数 `request_id` 与实际读取的任务文件摘要 `task_sha256`。适配器核对
+启动命令和 `review_context` 中的 Session、Execution 身份，仅发布约定的工具字段。
+这些检查用于发现反馈错配，不用于证明来宾可信。
 
 The caller receives all observations after the fixed command batch finishes.
 A future framework example should connect an actual tool-execution interface,
@@ -88,23 +110,56 @@ Worker 属于框架；跨节点调度和评分不由此适配函数负责。
 
 Expected feedback: step 42 exits 0 with `7 passed`; step 43 exits 0 with `Syntax OK`.
 The printed `Records` directory under `.work/` contains `sample.json` (task,
-Session/Execution IDs and each call's stdout/stderr/exit code/timeout status) and
-`bundle.json` (VM execution record). No fixed elapsed time is promised.
+Session/Execution IDs and each call's stdout/stderr/exit code/timeout status),
+`cleanup.json` (mutable cleanup state) and `bundle.json` (VM execution record).
+`sample.json` is published once. `execute` returns the sample plus cleanup
+status. Consumers should deduplicate by `request_id`, not by file events.
 
 预期反馈：第 42 步退出码为 0、显示 `7 passed`；第 43 步退出码为 0、显示 `Syntax OK`。
 `.work/` 下的 `Records` 目录保存 `sample.json`（任务与执行身份、每条命令的输出、
-退出码和超时状态）及 `bundle.json`（VM 执行记录）。不以原轨迹耗时作为性能承诺。
+退出码和超时状态）、`cleanup.json`（可更新的清理状态）及 `bundle.json`（VM 执行记录）。
+`sample.json` 只发布一次，`execute` 的返回值另含清理状态。按 `request_id` 去重，不按文件事件计数。
 
 A nonzero tool exit or tool timeout remains a returned observation; the adapter
 retains feedback and stage. The example caller chooses to exit unsuccessfully
 when these observations contain failures; a framework can instead use them for
 its next decision. VM/runner/collection errors raise `ExecutionError`, preserving
-available artifacts. Cleanup errors also raise it after saving feedback.
-Successful calls release the stage after collection.
+available artifacts. Each tool runs under a separate Linux child subreaper.
+After exit or timeout it kills and reaps adopted descendants, including jobs
+that create another session. Do not rely on background services across steps.
+Missing supervision support or unconfirmed cleanup aborts the batch.
+`cleanup_status` is `retained` for tool failures and `pending` during drop,
+then `completed` or `failed`. Check the stage on failed or pending cleanup;
+do not resubmit a published sample. Cleanup errors do not raise `ExecutionError`.
+Tool output is decoded as UTF-8 with replacement for invalid bytes, including
+on timeout. The feedback is text, not a byte-exact archive.
 
 工具返回非零退出码或超时时，适配器仍返回反馈并保留 stage。示例调用方选择返回失败；
 实际框架可消费这些反馈并决定下一步。VM、任务准备或反馈收集失败抛出 `ExecutionError`
-并保留已有产物；清理失败在保存反馈后单独报错。全部工具成功时，收集反馈后释放 stage。
+并保留已有产物。每个工具使用独立的 Linux 子进程监管器；成功、失败或超时后都会终止
+并回收被接管的后代进程，包括另建会话的后台任务。不要依赖跨步骤后台服务。
+不支持监管或无法确认回收时中止批次。工具失败时 `cleanup_status` 为 `retained`；
+全部成功后先保存为 `pending`，再更新为 `completed` 或 `failed`。清理异常不抛出
+`ExecutionError`，请检查 stage，不要重跑已发布的任务。
+工具输出（包括超时前的输出）按 UTF-8 解码，无效字节会替换为 `�`，不保留原始字节。
+
+### Recover interrupted cleanup / 恢复中断的清理
+
+For a published, all-success sample with missing, pending or failed cleanup,
+use the original trusted records directory. Recovery checks the patch digest,
+rebuilds the expected sample from the task, bundle and feedback, checks its
+JSON types and matches any cleanup record to the attempt. It only retries `drop` with the
+original unchanged review ID, or records an already discarded stage. It never
+reruns tools or rewrites `sample.json`. Inspect changed or applied stages manually.
+
+仅对已发布、工具全部成功但清理记录缺失、未完成或失败的样本，传入原始可信记录目录。
+恢复会检查补丁摘要，从任务、执行记录和反馈重建样本，核对字段类型及清理记录身份。
+仅在原审查 ID 未变化时重试清理；已丢弃则只补写状态。
+不会重跑工具或改写样本。若 stage 已改变或已应用，需人工检查。
+
+```bash
+bash examples/pvisor/07-vm-task/run.sh --recover-cleanup /absolute/path/to/task-xxxx
+```
 
 ## Provenance and scope / 来源与范围
 
