@@ -100,7 +100,6 @@ pub(crate) fn export_pool(
     let handle = Handle::parse(handle)?;
     let loaded = cache.load(&handle)?;
     let format = Packing::from_commit(&loaded.commit)?;
-    let reachable = loaded.reachable_blobs()?;
     let prefix = handle.prefix();
     let commit_bytes = cache.immutable(
         &format!("{prefix}/COMMIT.json"),
@@ -108,44 +107,19 @@ pub(crate) fn export_pool(
         None,
         MAX_CONTROL,
     )?;
-    let commit: Commit = serde_json::from_slice(&commit_bytes)?;
     ensure!(!destination.exists(), "export destination already exists");
     let target = Storage::filesystem(destination.into(), true)?;
     target.put("format.json", format.encode()?, true)?;
     target.put(&format!("{prefix}/COMMIT.json"), commit_bytes, true)?;
-    for (name, descriptor) in &commit.metadata {
-        let key = format!("{prefix}/{name}");
-        let bytes =
-            cache.immutable(&key, &descriptor.sha256, Some(descriptor.bytes), MAX_OBJECT)?;
-        if name == "objects.bin" {
-            let (objects, used): (Vec<(String, u64)>, usize) = bincode::decode_from_slice(
-                &bytes,
-                bincode::config::standard().with_limit::<MAX_OBJECT>(),
-            )?;
-            ensure!(
-                used == bytes.len() && objects.len() <= MAX_SPANS,
-                "invalid object inventory"
-            );
-            ensure!(
-                objects
-                    .iter()
-                    .map(|(key, length)| (key.as_str(), *length))
-                    .eq(reachable.inventory()),
-                "export inventory disagrees with reachable blobs"
-            );
-            for (object, length) in objects {
-                let data = storage
-                    .get(&object)?
-                    .context("missing content dependency")?;
-                ensure!(
-                    data.len() as u64 == length,
-                    "content dependency length mismatch"
-                );
-                reachable.verify(&object, &data)?;
-                target.put(&object, data, true)?;
-            }
-        }
-        target.put(&key, bytes, true)?;
+    let reachable = cache.verified_inventory(&loaded, Some(&target))?;
+    for (object, length) in reachable.inventory() {
+        let data = storage.get(object)?.context("missing content dependency")?;
+        ensure!(
+            data.len() as u64 == length,
+            "content dependency length mismatch"
+        );
+        reachable.verify(object, &data)?;
+        target.put(object, data, true)?;
     }
     Ok(())
 }
@@ -351,6 +325,52 @@ impl LocalImage {
 }
 
 impl PortableCache {
+    // load() authenticates the control files. Lazy readers only check the
+    // index pages they use; offline checks must cover both binary files in full.
+    fn verified_inventory(
+        &self,
+        image: &LoadedImage,
+        export: Option<&Storage>,
+    ) -> anyhow::Result<aggregate::Reachable> {
+        let prefix = image.handle.prefix();
+        let reachable = image.reachable_blobs()?;
+        for (name, descriptor) in &image.commit.metadata {
+            if export.is_none() && !BINARY_NAMES.contains(&name.as_str()) {
+                continue;
+            }
+            let key = format!("{prefix}/{name}");
+            let bytes = self
+                .immutable(
+                    &key,
+                    &descriptor.sha256,
+                    Some(descriptor.bytes),
+                    metadata_limit(name),
+                )
+                .with_context(|| format!("verify image metadata {key}"))?;
+            if name == "objects.bin" {
+                let (objects, used): (Vec<(String, u64)>, usize) = bincode::decode_from_slice(
+                    &bytes,
+                    bincode::config::standard().with_limit::<MAX_OBJECT>(),
+                )?;
+                ensure!(
+                    used == bytes.len() && objects.len() <= MAX_SPANS,
+                    "invalid object inventory"
+                );
+                ensure!(
+                    objects
+                        .iter()
+                        .map(|(key, length)| (key.as_str(), *length))
+                        .eq(reachable.inventory()),
+                    "objects.bin inventory disagrees with reachable blobs"
+                );
+            }
+            if let Some(target) = export {
+                target.put(&key, bytes, true)?;
+            }
+        }
+        Ok(reachable)
+    }
+
     pub(super) fn local_image(&self, digest: &str) -> anyhow::Result<LocalImage> {
         Ok(LocalImage(self.load(&Handle::parse(digest)?)?))
     }
@@ -359,6 +379,7 @@ impl PortableCache {
         &self,
         image: &str,
         architecture: &str,
+        expected_digest: Option<&str>,
     ) -> anyhow::Result<Option<Response>> {
         let (canonical, _) = crate::image::oci::cache_reference(image)?;
         let platform = platform(architecture)?;
@@ -367,12 +388,34 @@ impl PortableCache {
         };
         // Explicit pulls must re-extract legacy Linux roots even when the OCI
         // digest matches. Offline opens keep their pinned, immutable revision.
-        let reusable = !cfg!(target_os = "linux") || head.oci_identity;
-        let prepared = self.prepared_head(head)?;
-        Ok(reusable.then_some(prepared))
+        if (cfg!(target_os = "linux") && !head.oci_identity)
+            || expected_digest.is_some_and(|digest| head.manifest_digest != digest)
+        {
+            return Ok(None);
+        }
+        let loaded = self.load_head(head)?;
+        // Local version tokens are SHA-256 of the encoded bytes. Only explicit
+        // pulls check every blob; lazy opens still verify individual frames.
+        for (key, length) in self.verified_inventory(&loaded, None)?.inventory() {
+            let Some(object) = self.storage.get_versioned(key)? else {
+                return Ok(None);
+            };
+            let digest = key.rsplit('/').next().context("missing blob digest")?;
+            ensure!(
+                object.bytes.len() as u64 == length
+                    && object
+                        .version
+                        .e_tag
+                        .as_deref()
+                        .and_then(|tag| tag.strip_prefix("sha256:"))
+                        == Some(digest),
+                "pool object digest mismatch: {key}; refusing to reuse corrupt content"
+            );
+        }
+        Ok(Some(loaded.prepared()))
     }
 
-    fn prepared_head(&self, head: Head) -> anyhow::Result<Response> {
+    fn load_head(&self, head: Head) -> anyhow::Result<Arc<LoadedImage>> {
         let handle = Handle {
             image_key: head.image_key,
             platform: head.platform,
@@ -383,7 +426,7 @@ impl PortableCache {
             loaded.commit.manifest_digest == head.manifest_digest,
             "HEAD manifest mismatch"
         );
-        Ok(loaded.prepared())
+        Ok(loaded)
     }
     pub(super) fn publish_prepared(
         &self,
@@ -657,7 +700,7 @@ impl PortableCache {
                 || pinned
                 || now().saturating_sub(head.published_at) < 300
             {
-                return Ok((self.prepared_head(head.clone())?, Vec::new()));
+                return Ok((self.load_head(head.clone())?.prepared(), Vec::new()));
             }
         }
         ensure!(

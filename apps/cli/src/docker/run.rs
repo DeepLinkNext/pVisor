@@ -113,6 +113,11 @@ fn start_image(mut args: ContainerArgs) -> anyhow::Result<i32> {
         !network.starts_with("container:") && network != "host",
         "network mode is unsupported: {network}"
     );
+    let ports = args
+        .ports
+        .iter()
+        .map(|p| docker::parse_port_mapping(p))
+        .collect::<anyhow::Result<_>>()?;
     check_name(args.name.as_deref())?;
     let store = Store::discover()?;
     let selected_network = store.inspect_network(network)?;
@@ -136,11 +141,7 @@ fn start_image(mut args: ContainerArgs) -> anyhow::Result<i32> {
             .iter()
             .map(|v| store.resolve_mount(v))
             .collect::<anyhow::Result<_>>()?,
-        ports: args
-            .ports
-            .iter()
-            .map(|p| docker::parse_port_mapping(p))
-            .collect::<anyhow::Result<_>>()?,
+        ports,
         cpus,
         memory_mib,
         memory_pool: args

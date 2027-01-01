@@ -450,23 +450,7 @@ impl Storage {
                     return write_immutable(root, &target, &bytes, None);
                 }
 
-                // Keep the lock file permanently: unlinking it would allow two
-                // processes to lock different inodes for the same HEAD.
-                let lock = OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(parent.join(format!(
-                        ".{}.lock",
-                        target.file_name().unwrap().to_string_lossy()
-                    )))?;
-                ensure!(
-                    lock.metadata()?.is_file(),
-                    "cache lock is not a regular file"
-                );
-                fs2::FileExt::lock_exclusive(&lock)?;
+                let _lock = lock_mutable_object(&target)?;
                 match &mode {
                     PutMode::Create => {
                         if fs::symlink_metadata(&target).is_ok() {
@@ -491,6 +475,25 @@ impl Storage {
         }
         Ok(())
     }
+}
+
+// Keep the lock file permanently: unlinking it would allow two processes to
+// lock different inodes for the same HEAD.
+pub(super) fn lock_mutable_object(target: &Path) -> anyhow::Result<fs::File> {
+    let name = target.file_name().context("missing object name")?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target.with_file_name(format!(".{}.lock", name.to_string_lossy())))?;
+    ensure!(
+        lock.metadata()?.is_file(),
+        "cache lock is not a regular file"
+    );
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
 }
 
 // The batch owns this set until all writers have joined. No drop-time commit:

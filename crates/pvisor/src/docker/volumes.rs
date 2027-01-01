@@ -40,9 +40,58 @@ pub(super) fn split_mount(text: &str) -> anyhow::Result<(Option<MountSource>, &P
     Ok((source, target, mode))
 }
 
+impl Mount {
+    pub(super) fn anonymous(target: PathBuf) -> Self {
+        Self {
+            source: PathBuf::new(),
+            target,
+            read_only: false,
+            staged: false,
+            volume: Some("anonymous:".into()),
+        }
+    }
+}
+
+// Held inside the catalog lock. Only unpublished, empty directories created
+// by this admission may be rolled back.
+#[derive(Default)]
+pub(super) struct NewVolumes(Vec<PathBuf>);
+
+impl NewVolumes {
+    pub(super) fn allocate(&mut self, store: &Store, mount: &mut Mount) -> anyhow::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        if mount.volume.as_deref() != Some("anonymous:") {
+            return Ok(());
+        }
+        ensure!(
+            mount.source.as_os_str().is_empty() && !mount.read_only && !mount.staged,
+            "invalid anonymous volume request"
+        );
+        let name = uuid();
+        let path = store.root.join("volumes").join(&name);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        self.0.push(path.clone());
+        mount.source = path;
+        mount.volume = Some(format!("anonymous:{name}"));
+        Ok(())
+    }
+
+    pub(super) fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for NewVolumes {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_dir(path);
+        }
+    }
+}
+
 impl Store {
-    /// Resolve one run mount. Bind sources must exist. Named and anonymous
-    /// volumes may be created after syntax validation and survive later failures.
+    /// Resolve one run mount. Bind sources must exist. Named volumes may be
+    /// created immediately. Anonymous storage is allocated during admission.
     /// Only explicit binds support staged writes.
     pub fn resolve_mount(&self, text: &str) -> anyhow::Result<Mount> {
         let (source, target, mode) = split_mount(text)?;
@@ -53,15 +102,13 @@ impl Store {
         );
         let (source, volume) = match source {
             Some(MountSource::Bind(path)) => (
-                path.canonicalize()
-                    .context("bind source must be an existing directory or ordinary file")?,
+                path.canonicalize().with_context(|| {
+                    format!("bind source must be an existing directory or ordinary file: {path:?}")
+                })?,
                 None,
             ),
             Some(MountSource::Named(name)) => (self.volume(&name)?, Some(name)),
-            None => {
-                let name = uuid();
-                (self.volume(&name)?, Some(format!("anonymous:{name}")))
-            }
+            None => return Ok(Mount::anonymous(target.into())),
         };
         Ok(Mount {
             source,
@@ -134,5 +181,41 @@ impl Store {
         let _guard = self.lock()?;
         ensure!(valid_name(name), "invalid volume name");
         compose::volumes::remove(self, name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case::rollback(false)]
+    #[case::published(true)]
+    fn anonymous_admission_owns_only_new_volumes(#[case] publish: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("store")).unwrap();
+        let named = store.resolve_mount("existing:/data").unwrap();
+        let data = named.source.join("data");
+        fs::write(&data, b"keep").unwrap();
+        let mut mounts = [
+            named,
+            store.resolve_mount("/a").unwrap(),
+            store.resolve_mount("/b").unwrap(),
+        ];
+        assert_eq!(store.volumes().unwrap().len(), 1);
+        {
+            let _lock = store.lock().unwrap();
+            let mut new = NewVolumes::default();
+            for mount in &mut mounts {
+                new.allocate(&store, mount).unwrap();
+            }
+            assert_ne!(mounts[1].source, mounts[2].source);
+            assert!(mounts.iter().all(|mount| mount.source.is_dir()));
+            if publish {
+                new.commit();
+            }
+        }
+        assert_eq!(store.volumes().unwrap().len(), if publish { 3 } else { 1 });
+        assert_eq!(fs::read(data).unwrap(), b"keep");
     }
 }

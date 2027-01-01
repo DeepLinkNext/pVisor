@@ -24,6 +24,38 @@ fn invoke(root: &Path, args: &[&str], code: i32) -> String {
     }
 }
 
+#[rstest::rstest]
+#[case::guest_port("-p", "invalid", "invalid guest port")]
+#[case::host_port("-p", "99999:80", "invalid host port")]
+#[case::bind("-v", "./missing:/other", "./missing")]
+#[case::duplicate("-v", "/work", "duplicate mount destination")]
+fn invalid_run_does_not_leave_anonymous_volumes(
+    #[case] flag: &str,
+    #[case] value: &str,
+    #[case] reason: &str,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    invoke(root, &["volume", "create", "keep"], 0);
+    let error = invoke(
+        root,
+        &[
+            "run",
+            "--rm",
+            "-v",
+            "/work",
+            flag,
+            value,
+            "unused.invalid/test",
+            "true",
+        ],
+        125,
+    );
+    assert!(error.contains(reason), "{error}");
+    assert_eq!(invoke(root, &["volume", "ls", "-q"], 0), "keep\n");
+    assert!(invoke(root, &["ps", "-aq"], 0).is_empty());
+}
+
 #[test]
 fn version_is_local_and_does_not_claim_a_docker_engine() {
     let temp = tempfile::tempdir().unwrap();
@@ -45,6 +77,202 @@ fn version_is_local_and_does_not_claim_a_docker_engine() {
         invoke(root, &["version", "-f", "{{.Server.Version}}"], 1).contains("unknown format field")
     );
     assert!(fs::read_dir(root).unwrap().next().is_none());
+}
+
+#[rstest::rstest]
+#[case::partial(&["bridge", "absent", "none"], &["bridge", "none"])]
+#[case::all_missing(&["absent"], &[])]
+fn network_inspect_keeps_successful_rows(#[case] selectors: &[&str], #[case] expected: &[&str]) {
+    let temp = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+        .env("HOME", temp.path())
+        .env("PVISOR_DOCKER_HOME", temp.path().join("store"))
+        .env("PVISOR_RUN_HOME", temp.path().join("runs"))
+        .env_remove("PVISOR_IMAGE_STORE")
+        .args(["network", "inspect"])
+        .args(selectors)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("absent"));
+    let rows: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let names: Vec<_> = rows
+        .iter()
+        .map(|row| row["Name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, expected);
+}
+
+#[test]
+fn compose_project_name_suggests_override_and_identifies_volume_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("实验一");
+    fs::create_dir(&project).unwrap();
+    fs::write(
+        project.join("compose.yaml"),
+        "services: {api: {image: alpine}}",
+    )
+    .unwrap();
+    let call = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .current_dir(&project)
+            .env_clear()
+            .env("HOME", temp.path())
+            .env("PVISOR_DOCKER_HOME", temp.path().join("store"))
+            .arg("compose")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let invalid = call(&["config", "-q"]);
+    let message = String::from_utf8_lossy(&invalid.stderr);
+    assert!(!invalid.status.success());
+    assert!(
+        message.contains("实验一") && message.contains("-p"),
+        "{message}"
+    );
+    let explicit = call(&["-p", "experiment", "down", "-v"]);
+    assert!(
+        explicit.status.success() && explicit.stderr.is_empty(),
+        "{explicit:?}"
+    );
+    fs::write(
+        project.join("compose.yaml"),
+        "name: lab\nservices: {api: {image: alpine}}",
+    )
+    .unwrap();
+    let implicit = call(&["down", "-v"]);
+    assert!(implicit.status.success(), "{implicit:?}");
+    assert!(String::from_utf8_lossy(&implicit.stderr).contains("project \"lab\""));
+}
+
+#[test]
+fn local_image_selectors_round_trip_without_pull() {
+    use sha2::{Digest, Sha256};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let home = root.join("store");
+    let store = pvisor::docker::Store::open(home.clone()).unwrap();
+    let config = br#"{"config":{}}"#;
+    let hex: String = Sha256::digest(config)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let id = format!("sha256:{hex}");
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let pool = store.image_pool_location();
+    let configs = pool.parent().unwrap().join("configs");
+    fs::create_dir_all(&configs).unwrap();
+    fs::write(configs.join(format!("{hex}.json")), config).unwrap();
+    let image = json!({
+        "reference":"alpine:3.20", "id":id, "digest":digest, "platform":"linux/amd64",
+        "cache":{"location":pool, "handle":"metadata-only"},
+        "env":{}, "entrypoint":[], "cmd":["true"], "cwd":"/", "user":"",
+        "stop_signal":15, "volumes":[], "created_ms":0
+    });
+    fs::write(home.join("images.json"), json!([image]).to_string()).unwrap();
+    let metadata: Value =
+        serde_json::from_str(&invoke(root, &["image", "inspect", "alpine:3.20"], 0)).unwrap();
+    let pinned = metadata[0]["RepoDigests"][0].as_str().unwrap();
+    assert_eq!(
+        pinned,
+        format!("registry-1.docker.io/library/alpine@{digest}")
+    );
+    invoke(
+        root,
+        &[
+            "tag",
+            pinned,
+            "trial:alpha",
+            "trial:beta",
+            "model.v1:latest",
+        ],
+        0,
+    );
+    for selector in [
+        "docker.io/library/alpine:3.20",
+        "index.docker.io/alpine:3.20",
+        "library/alpine:3.20",
+        "trial:alpha",
+        "localhost/trial:beta",
+        "model.v1:latest",
+        pinned,
+        &format!("alpine@{digest}"),
+        &format!("trial@{digest}"),
+    ] {
+        invoke(root, &["image", "exists", selector], 0);
+        assert_eq!(
+            invoke(root, &["image", "inspect", "-f", "{{.Id}}", selector], 0).trim(),
+            id
+        );
+        assert_eq!(
+            invoke(root, &["images", "-q", "--no-trunc", selector], 0).trim(),
+            id
+        );
+    }
+    assert_eq!(
+        invoke(root, &["images", "-q", "--no-trunc", "library/alpine"], 0).trim(),
+        id
+    );
+    assert_eq!(
+        invoke(
+            root,
+            &[
+                "images",
+                "--sort",
+                "repository",
+                "--format",
+                "{{.Tag}}",
+                "trial"
+            ],
+            0
+        ),
+        "alpha\nbeta\n"
+    );
+    for missing in [
+        format!("other@{digest}"),
+        format!("alpine@{id}"),
+        format!("docker.io/trial@{digest}"),
+    ] {
+        invoke(root, &["image", "exists", &missing], 1);
+        assert!(invoke(root, &["images", "-q", &missing], 0).is_empty());
+    }
+    for (pattern, names) in [
+        ("trial:*", "localhost/trial:alpha\nlocalhost/trial:beta\n"),
+        ("model.v1:*", "localhost/model.v1:latest\n"),
+        ("docker.io/library/alpine:3.20", "alpine:3.20\n"),
+        ("index.docker.io/alpine:*", "alpine:3.20\n"),
+        ("docker.io/library/trial:*", ""),
+        ("localhost/alpine:*", ""),
+    ] {
+        assert_eq!(
+            invoke(
+                root,
+                &[
+                    "images",
+                    "--sort",
+                    "repository",
+                    "--format",
+                    "{{.Names}}",
+                    "-f",
+                    &format!("reference={pattern}")
+                ],
+                0
+            ),
+            names,
+            "{pattern}"
+        );
+    }
+    let mut conflicting = image.clone();
+    conflicting["reference"] = json!("alpine:other");
+    conflicting["id"] = json!(format!("sha256:{}", "c".repeat(64)));
+    fs::write(
+        home.join("images.json"),
+        json!([image, conflicting]).to_string(),
+    )
+    .unwrap();
+    assert!(invoke(root, &["image", "exists", pinned], 125).contains("ambiguous"));
+    assert!(invoke(root, &["images", "-q", pinned], 1).contains("ambiguous"));
 }
 
 #[test]

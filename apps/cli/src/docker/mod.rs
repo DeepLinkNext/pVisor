@@ -197,6 +197,8 @@ pub(super) enum ImageCommand {
     PruneStaging,
     /// Reclaim unreferenced image data.
     Prune(maintenance::PruneImages),
+    /// List pool owners or preview ownership changes as JSON.
+    Owners(maintenance::ImageOwners),
     /// Show image pool disk usage.
     Df(maintenance::DfImages),
     /// Verify image metadata and content.
@@ -241,6 +243,7 @@ impl DockerCommand {
                 | ImageCommand::Exists { .. }
                 | ImageCommand::PruneStaging
                 | ImageCommand::Prune(_)
+                | ImageCommand::Owners(_)
                 | ImageCommand::Df(_)
                 | ImageCommand::Verify(_)
                 | ImageCommand::Stats(_)) => Self::Image { command },
@@ -866,6 +869,9 @@ pub(super) fn run(command: DockerCommand) -> anyhow::Result<i32> {
         DockerCommand::Image {
             command: ImageCommand::Prune(args),
         } => maintenance::prune(args),
+        DockerCommand::Image {
+            command: ImageCommand::Owners(args),
+        } => maintenance::owners(args),
         DockerCommand::Image {
             command: ImageCommand::Df(args),
         } => maintenance::df(args),

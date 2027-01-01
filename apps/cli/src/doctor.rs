@@ -47,7 +47,8 @@ fn owner() -> Check {
                 "unavailable"
             },
             format!(
-                "{error:#}. Reinstall under a trusted user- or root-owned path; check UID mapping and parent permissions."
+                "{}. Reinstall under a trusted user- or root-owned path; check UID mapping and parent permissions.",
+                format!("{error:#}").trim_end_matches('.')
             ),
         ),
     }
@@ -109,6 +110,19 @@ fn host_checks(_: bool) -> [Check; 3] {
     std::array::from_fn(|_| check("unsupported", "Linux Host staging only"))
 }
 
+// The VM workspace needs a trusted Session owner but not Host staging or FUSE.
+fn onboarding_blocker(owner: &Check, vm: &vm_check::Report) -> Option<String> {
+    if owner.status != "available" {
+        Some(format!("Session owner unavailable: {}", owner.reason))
+    } else if !vm.can_create_vm {
+        Some(vm.reason.clone())
+    } else if vm.firmware == "missing" {
+        Some("Missing VM firmware; check the selected guest kernel and installation.".into())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn print(args: Args) -> anyhow::Result<()> {
     let owner = owner();
     #[cfg(target_os = "linux")]
@@ -164,6 +178,7 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
             "Use Linux x86_64/KVM for image :stage binds.",
         )
     };
+    let blocker = onboarding_blocker(&owner, &vm);
     let checks = [
         ("owner_executable", owner),
         ("sandbox_scratch", scratch),
@@ -176,6 +191,10 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
         ("root", root),
         ("image", image),
         ("staged_bind", staged_bind),
+        (
+            "onboard",
+            blocker.as_deref().unwrap_or("Try pvisor onboard --demo."),
+        ),
     ];
     let scope = "Local prerequisites only; no workload, guest boot, staged writes, connectivity or apply verified.";
     let mut out = std::io::stdout().lock();
@@ -196,18 +215,18 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
             consts::OS,
             consts::ARCH
         )?;
-        let ready = vm.can_create_vm && vm.firmware != "missing";
         if !args.verbose && out.is_terminal() {
-            if ready {
+            if let Some(reason) = &blocker {
+                writeln!(out, "Workspace demo blocked: {reason}")?;
+                writeln!(out, "Run IMAGE: {image}")?;
+                if host_checks_passed {
+                    writeln!(out, "{host}")?;
+                }
+            } else {
                 writeln!(
                     out,
                     "VM prerequisites passed. Try isolation and writeback in a temporary project (may pull a toolchain image):\n  pvisor onboard"
                 )?;
-            } else {
-                writeln!(out, "VM: {}. {image}", vm.reason)?;
-                if host_checks_passed {
-                    writeln!(out, "{host}")?;
-                }
             }
             writeln!(
                 out,
@@ -224,7 +243,9 @@ pub(crate) fn print(args: Args) -> anyhow::Result<()> {
             vm.backend, vm.reason, vm.firmware
         )?;
         writeln!(out, "Run IMAGE: {image}")?;
-        if ready {
+        if let Some(reason) = &blocker {
+            writeln!(out, "Workspace demo blocked: {reason}")?;
+        } else {
             writeln!(out, "Try isolation and writeback: pvisor onboard")?;
         }
         writeln!(
@@ -275,6 +296,9 @@ fn project_image(agent: Option<&std::path::Path>) -> anyhow::Result<Option<DemoI
 pub(crate) fn onboard(demo: bool) -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
     use std::{fs, process::Command};
+    if let Some(reason) = onboarding_blocker(&owner(), &vm_check::report()) {
+        anyhow::bail!("Workspace demo blocked: {reason}");
+    }
     let agent = if demo {
         None
     } else {
@@ -431,7 +455,7 @@ pub(crate) fn onboard(demo: bool) -> anyhow::Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::project_image;
+    use super::{check, onboarding_blocker, project_image, vm_check};
     use std::os::unix::fs::PermissionsExt;
 
     #[rstest::rstest]
@@ -458,5 +482,30 @@ mod tests {
         if let Some(profile) = profile {
             assert_eq!(profile.store.unwrap(), std::path::Path::new("/tmp/cache"));
         }
+    }
+
+    #[rstest::rstest]
+    fn workspace_demo_prerequisites() {
+        let mut vm = vm_check::report();
+        vm.can_create_vm = true;
+        vm.firmware = "embedded";
+        let trusted = check("available", "verified");
+        assert!(onboarding_blocker(&trusted, &vm).is_none());
+        for status in ["unavailable", "unknown"] {
+            let reason = onboarding_blocker(&check(status, "owner check"), &vm).unwrap();
+            assert!(reason.contains("owner check"));
+        }
+        vm.firmware = "missing";
+        assert!(
+            onboarding_blocker(&trusted, &vm)
+                .unwrap()
+                .contains("firmware")
+        );
+        vm.can_create_vm = false;
+        vm.reason = "VM denied".into();
+        assert_eq!(
+            onboarding_blocker(&trusted, &vm).as_deref(),
+            Some("VM denied")
+        );
     }
 }

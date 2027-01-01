@@ -623,17 +623,8 @@ impl Runtime for NativeRuntime {
         let cleanup = fs::remove_dir(&path);
         result?;
         cleanup?;
-        // KVM is a character device, not a regular executable/record.
-        let kvm = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/kvm")
-            .context("native VM requires usable /dev/kvm")?;
-        let version = unsafe { libc::ioctl(kvm.as_raw_fd(), 0xAE00, 0) };
-        if version < 0 {
-            return Err(std::io::Error::last_os_error()).context("query KVM API version");
-        }
-        ensure!(version == 12, "unsupported KVM API version {version}");
+        #[cfg(target_os = "linux")]
+        crate::vm_check::open_kvm()?;
         warm::reclaim_unclaimed(self).await?;
         Ok(())
     }

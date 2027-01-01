@@ -340,6 +340,13 @@ impl Store {
             "container has no staged generation; start it first"
         );
         stopped(self, &instance)?;
+        if failed_before_launch(self, &instance)? {
+            anyhow::bail!(
+                "container failed before VM launch; no workload to review. Retry with pvisor start {} or request cleanup with pvisor rm {}",
+                instance.id,
+                instance.id
+            );
+        }
         let stage = path(self, &instance.id, &instance.generation, index);
         let selected_record = ExecutionRecord::read(&stage)?;
         observe_stage(
@@ -503,6 +510,19 @@ pub(super) fn failed_admission(store: &Store, instance: &Instance) -> anyhow::Re
     )
 }
 
+pub(super) fn failed_before_launch(store: &Store, instance: &Instance) -> anyhow::Result<bool> {
+    let path = store.directory(&instance.id).join("failed-admission.json");
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => Ok(serde_json::from_reader::<_, String>(file)? == instance.generation),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) struct PreviousStages {
     _stages: Vec<Stage>,
     _partial: Vec<StageLease>,
@@ -558,6 +578,31 @@ pub(super) fn require_resolved(
     Ok(())
 }
 
+// Overlay setup writes the checkpoint policy and journal marker before run.json.
+// No other files, observations, links or seals belong to this initialization.
+fn empty_initial_journal(path: &Path) -> anyhow::Result<bool> {
+    use pvisor_overlay_core::stage::{StageDurability, policy};
+    let mut entries = false;
+    let mut complete = false;
+    for item in fs::read_dir(path)? {
+        let item = item?;
+        let kind = item.file_type()?;
+        match item.file_name().to_str() {
+            Some("durability-v1") if kind.is_file() => {}
+            Some("entries") if kind.is_dir() => {
+                if fs::read_dir(item.path())?.next().is_some() {
+                    return Ok(false);
+                }
+                entries = true;
+            }
+            Some("complete-v1") if kind.is_file() => complete = true,
+            _ => return Ok(false),
+        }
+    }
+    Ok(policy(path)? == StageDurability::Checkpoint
+        && (!complete || entries && pvisor_overlay_core::preimage_journal_is_complete(path)))
+}
+
 // Both catalog mutations hold these nonblocking leases through publication or
 // deletion. Operations holding a stage may briefly acquire the catalog safely.
 pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Result<PreviousStages> {
@@ -568,11 +613,7 @@ pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Resul
     if instance.generation.is_empty() {
         return Ok(previous);
     }
-    let failed = match File::open(store.directory(&instance.id).join("failed-admission.json")) {
-        Ok(file) => serde_json::from_reader::<_, String>(file)? == instance.generation,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error.into()),
-    };
+    let failed = failed_before_launch(store, instance)?;
     if failed {
         stopped(store, instance)?;
     }
@@ -614,7 +655,8 @@ pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Resul
                     let directory = stage.join(name);
                     if directory.try_exists()? {
                         ensure!(
-                            fs::read_dir(directory)?.next().is_none(),
+                            fs::read_dir(&directory)?.next().is_none()
+                                || name == "preimages" && empty_initial_journal(&directory)?,
                             "partial admission has unknown workload evidence; reconcile before start/remove"
                         );
                     }
@@ -689,6 +731,45 @@ mod tests {
         ApplyCommandRequest, DropRequest, SessionSelection, SessionService,
     };
     use serde_json::json;
+
+    #[rstest::rstest]
+    #[case::policy_only("policy", true)]
+    #[case::initialized("initialized", true)]
+    #[case::observations("entry", false)]
+    #[case::other_metadata("other", false)]
+    #[case::invalid_marker("marker", false)]
+    #[case::wrong_policy("strict", false)]
+    #[case::redirected_entries("link", false)]
+    fn partial_checkpoint_is_initialization_only(#[case] state: &str, #[case] allowed: bool) {
+        use pvisor_overlay_core::stage::{StageDurability, begin};
+        let root = tempfile::tempdir().unwrap();
+        let journal = root.path().join("preimages");
+        let policy = if state == "strict" {
+            StageDurability::Strict
+        } else {
+            StageDurability::Checkpoint
+        };
+        begin(&journal, policy).unwrap();
+        if state != "policy" {
+            let entries = journal.join("entries");
+            if state == "link" {
+                let other = root.path().join("empty");
+                fs::create_dir(&other).unwrap();
+                std::os::unix::fs::symlink(other, &entries).unwrap();
+            } else {
+                fs::create_dir(&entries).unwrap();
+            }
+            let marker = journal.join("complete-v1");
+            fs::write(&marker, b"pvisor-overlay-preimage-journal-v1\n").unwrap();
+            match state {
+                "entry" => fs::write(entries.join("file"), b"retain").unwrap(),
+                "other" => fs::write(journal.join("log-v2"), b"retain").unwrap(),
+                "marker" => fs::write(marker, b"unknown").unwrap(),
+                _ => {}
+            }
+        }
+        assert_eq!(empty_initial_journal(&journal).unwrap(), allowed);
+    }
 
     #[rstest::rstest]
     #[case::same(ChangeState::Dropped, ChangeState::Dropped, "dropped")]

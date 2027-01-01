@@ -704,7 +704,7 @@ fn failed_content_directory_barrier_never_advances_pool_head() {
         let result = publish_local_image(&pool, &source, &image, "example:barrier", "amd64");
         super::super::storage::FAIL_BATCH_DIRECTORY_SYNC.with(|fail| fail.set(false));
         assert!(result.is_err());
-        let current = published_local_image(&pool, "example:barrier", "amd64").unwrap();
+        let current = published_local_image(&pool, "example:barrier", "amd64", None).unwrap();
         match (&old, current) {
             (None, None) => {}
             (Some(expected), Some(Response::Prepared { image_handle, .. })) => {

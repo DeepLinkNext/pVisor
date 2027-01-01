@@ -106,10 +106,13 @@ pub(super) fn run(args: NetworkArgs) -> anyhow::Result<i32> {
         }
         NetworkCommand::Inspect { networks } => {
             let mut inspected = vec![];
-            for selector in networks {
-                let network = store.inspect_network(&selector)?;
+            let status = batch(&networks, |selector| {
+                let network = store
+                    .inspect_network(selector)
+                    .with_context(|| format!("inspect network {selector:?}"))?;
                 let containers: serde_json::Map<String, serde_json::Value> = store
-                    .network_instances(&network.id)?
+                    .network_instances(&network.id)
+                    .with_context(|| format!("list attachments for network {selector:?}"))?
                     .into_iter()
                     .map(|instance| {
                         let address = instance
@@ -144,8 +147,10 @@ pub(super) fn run(args: NetworkArgs) -> anyhow::Result<i32> {
                     "Scope":"local","Driver":if network.subnet.is_some() {"bridge"} else {"null"},
                     "EnableIPv4":network.subnet.is_some(),"EnableIPv6":false,"Internal":false,
                     "IPAM":{"Driver":"default","Config":ipam},"Containers":containers,"Options":{},"Labels":{}}));
-            }
+                Ok(())
+            })?;
             writeln!(output, "{}", serde_json::to_string_pretty(&inspected)?)?;
+            return Ok(status);
         }
         NetworkCommand::Rm { force, networks } => {
             return batch(&networks, |selector| {

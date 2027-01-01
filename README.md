@@ -38,9 +38,13 @@ With Python 3.10+ you can install the released CLI in a virtual environment:
 python3 -m venv ~/.venvs/pvisor
 source ~/.venvs/pvisor/bin/activate
 python -m pip install pvisor-sandbox
+pvisor --version
+pvisor --help
 ```
 
-To check the installation, run Alpine:
+Pip installs the released CLI, not this checkout. If help lists `doctor`, run
+`pvisor doctor --json` and check `vm.can_create_vm` and `vm.firmware`.
+This checks prerequisites, not guest boot. Test the installed CLI with Alpine:
 
 ```bash
 pvisor run --rm --network none alpine:3.20 echo hello
@@ -48,7 +52,12 @@ pvisor run --rm --network none alpine:3.20 echo hello
 
 You should see `hello`. On the first run, the host downloads Alpine even though `--network none` keeps the guest offline. When the command exits, `--rm` removes the container but keeps the cached image.
 
-With a current source build, run `pvisor doctor` and then `pvisor onboard` in a trusted project to verify isolation and a single writeback in a disposable project. This can download and cache a toolchain image. Use `pvisor onboard --demo` for Alpine only. Use `pvisor doctor --verbose` for platform details.
+### Try the current source build
+
+If `onboard` is missing from help, [build from source](docs/src/en/start/installation.md#nightly-source) and check `pvisor --help` again in the same terminal.
+Run `pvisor doctor --verbose` for platform details, then `pvisor onboard --demo`
+to verify isolation and a single writeback in a disposable Alpine project.
+In a trusted project, `pvisor onboard` can also download and cache a toolchain image.
 
 **Start native Codex in a VM** from a trusted project with `pvisor agent codex`.
 Check `pvisor agent --help` first. Both workflows need `pvisor-agent` beside `pvisor`.

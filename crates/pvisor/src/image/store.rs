@@ -162,12 +162,12 @@ impl LocalStore {
     ) -> anyhow::Result<crate::image::cache::PoolUsage> {
         crate::image::cache::pool_usage(&self.pool(), roots)
     }
-    pub(crate) fn prune_pool(
+    /// Caller holds pool-gc-v1.lock across catalog discovery and sweep.
+    pub(crate) fn prune_locked_pool(
         &self,
         roots: &[String],
         options: &crate::image::cache::PoolPruneOptions,
     ) -> anyhow::Result<crate::image::cache::PoolPruneReport> {
-        let _lock = self.lock_file("pool-gc-v1.lock")?;
         let mut selected = roots.to_vec();
         self.add_pins(&mut selected, !options.dry_run)?;
         selected.sort_unstable();
@@ -203,8 +203,16 @@ impl LocalStore {
         Ok(file)
     }
 
-    pub(crate) fn pinned_roots(&self, mut roots: Vec<String>) -> anyhow::Result<Vec<String>> {
+    pub(crate) fn pinned_roots(&self, roots: Vec<String>) -> anyhow::Result<Vec<String>> {
         let _gc = self.lock_file("pool-gc-v1.lock")?;
+        self.locked_pinned_roots(roots)
+    }
+
+    /// Caller holds pool-gc-v1.lock.
+    pub(crate) fn locked_pinned_roots(
+        &self,
+        mut roots: Vec<String>,
+    ) -> anyhow::Result<Vec<String>> {
         self.add_pins(&mut roots, false)?;
         roots.sort_unstable();
         roots.dedup();

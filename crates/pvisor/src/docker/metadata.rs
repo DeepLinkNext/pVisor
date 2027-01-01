@@ -82,8 +82,24 @@ impl Store {
                 instance.state.as_str(),
                 "running" | "restarting" | "starting"
             );
+        // Receipts can contain private host paths and guest stderr. Only expose
+        // the failure category for the selected generation.
+        let error = if instance.state == "exited"
+            && self
+                .completion(instance)?
+                .is_some_and(|c| c.error.is_some())
+        {
+            if staging::failed_before_launch(self, instance)? {
+                "Container admission failed before VM launch"
+            } else {
+                "Container runtime failure"
+            }
+        } else {
+            ""
+        };
         let mut state = json!({
             "Status": if stopping { "stopping" } else { &instance.state },
+            "Error": error,
             "StoppedByUser": requested,
             "Running": matches!(instance.state.as_str(),"running"|"restarting"),
             "Restarting": instance.state == "restarting",
@@ -174,15 +190,32 @@ impl Store {
 }
 
 impl Image {
+    pub(super) fn verified_config(&self) -> anyhow::Result<Value> {
+        let path = super::images::image_config_path(self)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .with_context(|| format!("open OCI config {path:?}"))?;
+        ensure!(
+            file.metadata()?.is_file(),
+            "invalid OCI config file {path:?}"
+        );
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        crate::image::oci::verify_digest(&self.id, &bytes)?;
+        let config: Value = serde_json::from_slice(&bytes).context("invalid OCI config JSON")?;
+        ensure!(config.is_object(), "OCI config must be a JSON object");
+        Ok(config)
+    }
+
     /// Read this pinned image's original OCI metadata from its local config.
     /// Does not resolve names, access a network, create directories or open image
     /// data. Remote bindings expose `Pvisor` source/handle/digest/platform; private
     /// pool paths are omitted. Image environment and labels may contain secrets.
     /// Older publications without an OCI config return an error.
     pub fn inspect(&self) -> anyhow::Result<Value> {
-        let bytes = fs::read(super::images::image_config_path(self)?)?;
-        crate::image::oci::verify_digest(&self.id, &bytes)?;
-        let original: Value = serde_json::from_slice(&bytes)?;
+        let original = self.verified_config()?;
         let (os, arch) = self
             .platform
             .split_once('/')

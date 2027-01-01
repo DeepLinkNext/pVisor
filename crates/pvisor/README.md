@@ -1546,9 +1546,12 @@ references and never deletes undeclared historical or external volumes.
 configuration escapes literal dollars on export to avoid repeated interpolation
 when loaded again. YAML mapping fragments resolve before interpolation and strict
 field validation, retaining explicit-key and merge-sequence precedence.
+`x-` extension fields are ignored on configuration objects, not in dictionaries
+of service names, dependencies, labels or named volumes.
 The loader parses mounts, published ports, memory, stop signals and timeouts
 once. Admission resolves current filesystem identities from the typed mounts.
-Service hashes and config export retain the original scalar spellings.
+Service hashes and config export retain the spelling of these scalars. Interpolated
+CPU counts, retries and boolean fields use the same typed values as YAML literals.
 Compose resolves command/entrypoint null, empty and argument-list overrides
 against the pinned image at admission, then passes the complete argv through the
 existing Create override path; ordinary `run` semantics are unchanged. Empty
@@ -1619,6 +1622,14 @@ not rewritten. Rebuild derived images and refresh separately published caches
 from their original OCI layers.
 Short and fully qualified Docker Hub aliases use the OCI parser's canonical
 registry/repository/tag identity for catalog lookup, replacement and removal.
+Local lookup can also resolve a `RepoDigests` value from `image inspect` against
+tagged manifests in that repository. An explicit pinned catalog entry takes
+precedence. Conflicting config IDs or platforms fail rather than selecting an
+arbitrary tag. This does not publish a new cache key or change which tags `rmi`
+removes. `Store::images_matching` lists all tags for a repository without a tag.
+`Store::images_filtered` applies reference globs to stored names and equivalent
+Docker Hub and unshadowed local spellings. A dot identifies a registry only
+when the name includes a repository path after the registry.
 Equivalent build tags publish once; distinct tags remain independent. Catalogs
 with duplicate canonical identities fail rather than selecting an arbitrary
 revision. Existing containers retain their pinned image. Each distinct tag commits
@@ -2000,6 +2011,29 @@ other attributes, including other `com.apple.*` names, remain rejected.
 File ownership, modes, timestamps, symlinks and hardlinks
 retain the cache contracts.
 
+Explicit OCI pulls hash all encoded blobs of a matching cache hit before reuse;
+ordinary lazy opens still verify frames on demand. New image pools register
+writers by Docker home path, device and inode before publication. Opening a
+store, inspecting resources or previewing a sweep does not claim ownership.
+Prune locks peer catalogs without waiting and includes their tags and container
+roots even in exact-roots mode. Verification and usage include registered peers
+too; `roots_warning` marks incomplete usage counts. A mismatched local pool path
+is an error, even when the selected pool contains the same revision handle.
+An unavailable peer or an unregistered pre-existing pool blocks deletion.
+Keep registered homes stable and do not mix old and new writers.
+Registered homes require an explicit `images.json`, even when empty. Missing
+catalogs cannot authorize deletion. Catalog reads validate existing pool bindings
+before tag replacement or removal. Explicit verification, export and pull reuse
+authenticate the complete binary index and cross-check `objects.bin` against
+the reachable blob inventory. Lazy opens still check pages on demand.
+`Store::image_owners` lists identities and previews registry changes. With all
+writers stopped, explicitly provide the complete set of legacy homes, or retire
+an empty home by device and inode. Repeating the request with the preview token
+rechecks the plan under the pool and catalog locks before atomic replacement.
+An unavailable home can only be retired with an explicit permanent-loss
+attestation; omitted or retired owners lose protection against future sweeps.
+These operations change ownership records, not image locations or contents.
+
 Import extraction and intermediate build stages are temporary and are removed
 on ordinary success/failure. Abrupt process death can leave temporary directories.
 Pool data/revisions remain after `rmi` because stopped containers may reference
@@ -2007,9 +2041,15 @@ them. `pvisor image prune` reclaims unreferenced revisions, HEAD records and
 content objects, abandoned import staging and stale writable projections; it
 protects catalog tags, container-pinned revisions, lease-held active projections and
 the default 24-hour grace window. `--dry-run`, `--all`, `--until` and `--keep-storage` are explicit; a
-keep target never deletes referenced data. `pvisor image df` reports format,
-pool and projection usage, and `pvisor image verify` reads every reachable
-content object and fails on a missing or corrupt root. Background GC is not
+keep target never deletes referenced data. The sweep counts old orphan objects
+first, then oldest eligible revisions, charging shared blobs only to the last
+revision that releases them. Missing blobs of eligible unreferenced versions
+contribute zero reclaimable bytes; missing protected blobs still abort the sweep.
+Dry runs project the same pool changes without
+estimating staging or projection cleanup. `pvisor image df` reports format,
+pool and projection usage, and `pvisor image verify` checks the saved OCI config
+digest and JSON for each catalog or container image, then reads every reachable
+local content object and fails on a missing or corrupt root. Background GC is not
 scheduled automatically, and the persistent encoded block cache retains its
 separate lifetime. Failed publication does not replace existing catalog tags,
 but can leave unreferenced pool objects for the next sweep.
@@ -2056,6 +2096,12 @@ client liveness probes through the public stopped-container removal path.
 Liveness probes open existing lease files without creating them, so observation
 cannot recreate a lock while the owner is deleting its directory. Anonymous
 volume retention considers other containers, excluding the instance being removed.
+
+`Store::resolve_mount` returns a request with an empty source and `anonymous:`
+for a target-only mount. Admission allocates the directory under the catalog
+lock after image resolution, including for implicit image volumes. On failure
+before publication it removes only newly allocated empty directories. Existing
+bindings and named volumes are not rollback candidates.
 
 On Linux x86-64, explicit removal by full ID reads the selected Session directly.
 For an isolated one-shot WAL fork child, forced removal records the exact
@@ -2164,6 +2210,10 @@ An unresolved inventory blocks removal or restart with `docker::PendingStage`,
 which identifies the container and blocking guest mount for follow-up review.
 Foreground removal returns the same error without a mount. Pending writeback
 and unreadable evidence remain separate failures, not prompts to discard.
+Before VM launch, failed admission may leave only checkpoint initialization
+metadata without a Run record. Restart and removal require a matching failure
+marker, a stopped generation with its receipt, an exclusive stage lease and
+no observations or unknown files. This does not authorize review or writeback.
 After a reviewed foreground discard, `Store::release_discarded` rechecks the
 original ID, name, stage and execution before releasing the binding. Failure
 does not roll back discard or authorize removing a replacement by name.

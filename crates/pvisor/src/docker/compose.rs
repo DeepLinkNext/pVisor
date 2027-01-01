@@ -112,6 +112,10 @@ struct Service {
     entrypoint: Option<Vec<String>>,
     #[serde(deserialize_with = "pairs")]
     environment: Environment,
+    #[serde(rename = "x-pvisor-resolved-environment", skip_serializing)]
+    resolved_environment: bool,
+    #[serde(rename = "x-pvisor-unset-environment", skip_serializing)]
+    unset_environment: BTreeSet<String>,
     #[serde(skip_serializing)]
     env_file: Option<Files>,
     volumes: Vec<Volume>,
@@ -123,11 +127,16 @@ struct Service {
     working_dir: Option<PathBuf>,
     user: Option<String>,
     container_name: Option<String>,
+    #[serde(skip)]
+    generated_container_name: bool,
     platform: Option<String>,
+    #[serde(deserialize_with = "values::cpus")]
     cpus: Option<u8>,
     #[serde(deserialize_with = "values::memory")]
     mem_limit: Option<Parsed<u32>>,
+    #[serde(deserialize_with = "values::boolean")]
     stdin_open: bool,
+    #[serde(deserialize_with = "values::boolean")]
     tty: bool,
     restart: RestartPolicy,
     #[serde(
@@ -286,6 +295,7 @@ impl Project {
         variables.extend(shell.clone());
         let mut value: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&file)?)?;
         value.apply_merge().context("invalid Compose YAML merge")?;
+        strip_extensions(&mut value);
         expand_value(&mut value, &variables)?;
         if let Some(services) = value
             .get("services")
@@ -301,20 +311,28 @@ impl Project {
         }
         let mut document: Document = serde_yaml::from_value(value)
             .context("unsupported or invalid Compose configuration")?;
-        let name = name
+        let explicit = name
             .map(str::to_owned)
             .or_else(|| variables.get("COMPOSE_PROJECT_NAME").cloned())
-            .or_else(|| document.name.clone())
-            .unwrap_or_else(|| {
-                base.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .chars()
-                    .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(*c))
-                    .collect()
-            });
-        Self::validate_name(&name)?;
+            .or_else(|| document.name.clone());
+        let name = if let Some(name) = explicit {
+            Self::validate_name(&name)?;
+            name
+        } else {
+            let derived: String = base
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(*c))
+                .collect();
+            ensure!(
+                project_name(&derived),
+                "cannot derive a valid Compose project name from {base:?}; choose a unique name with pvisor compose -p my-project or set top-level name"
+            );
+            derived
+        };
         ensure!(
             !document.services.is_empty(),
             "Compose services must not be empty"
@@ -346,6 +364,7 @@ impl Project {
             if let Some(build) = &mut service.build {
                 build.resolve(base, &variables)?;
             }
+            service.generated_container_name = service.container_name.is_none();
             let container = service
                 .container_name
                 .get_or_insert_with(|| format!("{name}-{key}-1"));
@@ -380,26 +399,40 @@ impl Project {
             if let Some(cwd) = &service.working_dir {
                 ensure!(cwd.is_absolute(), "working_dir must be absolute");
             }
-            let mut environment = BTreeMap::new();
+            let mut values = BTreeMap::new();
             let files = match service.env_file.take() {
                 Some(Files::One(file)) => vec![file],
                 Some(Files::Many(files)) => files,
                 None => vec![],
             };
             for file in files.into_iter().filter(|_| for_admission) {
-                let mut values = BTreeMap::new();
-                read_environment(
-                    &fs::read_to_string(base.join(file))?,
-                    &mut values,
-                    &variables,
-                )?;
-                environment.extend(values.into_iter().map(|(key, value)| (key, Some(value))));
+                let path = base.join(file);
+                let text = fs::read_to_string(&path)
+                    .with_context(|| format!("service {key}: read env_file {path:?}"))?;
+                read_environment(&text, &mut values, &variables)?;
+            }
+            let mut environment: Environment = values
+                .into_iter()
+                .map(|(key, value)| (key, Some(value)))
+                .collect();
+            for variable in &service.unset_environment {
+                ensure!(
+                    variable_name(variable),
+                    "invalid unset environment name: {variable}"
+                );
             }
             for (key, value) in std::mem::take(&mut service.environment) {
                 ensure!(variable_name(&key), "invalid environment name: {key}");
-                let value = value.or_else(|| variables.get(&key).cloned());
+                let value =
+                    if service.resolved_environment || service.unset_environment.contains(&key) {
+                        value
+                    } else {
+                        value.or_else(|| variables.get(&key).cloned())
+                    };
                 environment.insert(key, value);
             }
+            service.resolved_environment = false;
+            service.unset_environment.clear();
             ensure!(
                 environment
                     .values()
@@ -438,7 +471,9 @@ impl Project {
         &self.name
     }
 
-    /// Render resolved configuration as YAML, including resolved environment.
+    /// Render YAML with resolved environment, retaining implicit container and
+    /// volume naming so a new project name generates independent resources.
+    /// `x-pvisor-unset-environment` freezes only the exported null entries.
     /// Literal dollars in string values are escaped as `$$`, so loading this
     /// output does not interpret already-resolved values as new substitutions.
     /// No Docker storage or VM is touched; callers must protect secret output.
@@ -448,6 +483,31 @@ impl Project {
             "Compose config requires resolved service env files"
         );
         let mut value = serde_yaml::to_value(&self.document)?;
+        for (name, service) in &self.document.services {
+            let output = &mut value["services"][name.as_str()];
+            if service.generated_container_name {
+                output
+                    .as_mapping_mut()
+                    .context("invalid service")?
+                    .remove("container_name");
+            }
+            let unset: Vec<_> = service
+                .environment
+                .iter()
+                .filter_map(|(key, value)| value.is_none().then_some(key))
+                .collect();
+            if !unset.is_empty() {
+                output["x-pvisor-unset-environment"] = serde_yaml::to_value(unset)?;
+            }
+        }
+        for (name, volume) in &self.document.volumes {
+            if volume.as_ref().is_some_and(|v| v.generated_name) {
+                value["volumes"][name.as_str()]
+                    .as_mapping_mut()
+                    .context("invalid volume")?
+                    .remove("name");
+            }
+        }
         escape_config_dollars(&mut value);
         Ok(serde_yaml::to_string(&value)?)
     }
@@ -765,8 +825,9 @@ impl Project {
         for volume in &service.volumes {
             let (source, named) = match &volume.source {
                 Source::Bind(path) => (
-                    path.canonicalize()
-                        .context("bind source must be an existing directory or ordinary file")?,
+                    path.canonicalize().with_context(|| {
+                        format!("service {name}: bind source must be an existing directory or ordinary file: {path:?}")
+                    })?,
                     None,
                 ),
                 Source::Named(key) => {
@@ -905,6 +966,51 @@ fn variable_name(name: &str) -> bool {
         && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
+// Only schema fields are extensions. Names in dictionaries (services, labels,
+// dependencies, volumes, etc.) remain data even when they start with `x-`.
+fn strip_extensions(document: &mut serde_yaml::Value) {
+    use serde_yaml::Value;
+    fn fields(value: &mut Value, service: bool) {
+        if let Some(map) = value.as_mapping_mut() {
+            map.retain(|key, _| {
+                key.as_str().is_none_or(|key| {
+                    !key.starts_with("x-")
+                        || (service
+                            && matches!(
+                                key,
+                                "x-pvisor-resolved-environment" | "x-pvisor-unset-environment"
+                            ))
+                })
+            });
+        }
+    }
+
+    fields(document, false);
+    if let Some(volumes) = document.get_mut("volumes").and_then(Value::as_mapping_mut) {
+        for volume in volumes.values_mut() {
+            fields(volume, false);
+        }
+    }
+    if let Some(services) = document.get_mut("services").and_then(Value::as_mapping_mut) {
+        for service in services.values_mut() {
+            fields(service, true);
+            for name in ["build", "healthcheck"] {
+                if let Some(definition) = service.get_mut(name) {
+                    fields(definition, false);
+                }
+            }
+            if let Some(dependencies) = service
+                .get_mut("depends_on")
+                .and_then(Value::as_mapping_mut)
+            {
+                for dependency in dependencies.values_mut() {
+                    fields(dependency, false);
+                }
+            }
+        }
+    }
+}
+
 fn expand_value(
     value: &mut serde_yaml::Value,
     variables: &BTreeMap<String, String>,
@@ -917,7 +1023,6 @@ fn expand_value(
             }
         }
         serde_yaml::Value::Mapping(map) => {
-            map.retain(|key, _| !key.as_str().is_some_and(|key| key.starts_with("x-")));
             for (_, value) in map {
                 expand_value(value, variables)?;
             }
@@ -1069,6 +1174,100 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn interpolated_service_scalars_round_trip_as_typed_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = load(
+            dir.path(),
+            r#"
+services:
+  fit:
+    image: alpine
+    cpus: ${PV_TEST_CORES:-2}
+    tty: ${PV_TEST_TTY:-false}
+    stdin_open: ${PV_TEST_INPUT:-true}
+    environment: {SEED: "002", FLAG: "false"}
+    healthcheck:
+      test: ["CMD", "true"]
+      disable: ${PV_TEST_DISABLE:-false}
+      retries: ${PV_TEST_RETRIES:-3}
+volumes:
+  data:
+    external: ${PV_TEST_EXTERNAL:-true}
+"#,
+        )
+        .unwrap();
+        let output = project.config().unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&output).unwrap();
+        let fit = &parsed["services"]["fit"];
+        assert_eq!(fit["cpus"].as_u64(), Some(2));
+        assert_eq!(fit["tty"].as_bool(), Some(false));
+        assert_eq!(fit["stdin_open"].as_bool(), Some(true));
+        assert_eq!(fit["healthcheck"]["retries"].as_u64(), Some(3));
+        assert_eq!(fit["healthcheck"]["disable"].as_bool(), Some(false));
+        assert_eq!(parsed["volumes"]["data"]["external"].as_bool(), Some(true));
+        assert_eq!(fit["environment"]["SEED"].as_str(), Some("002"));
+        assert_eq!(fit["environment"]["FLAG"].as_str(), Some("false"));
+        assert_eq!(load(dir.path(), &output).unwrap().config().unwrap(), output);
+    }
+
+    #[rstest::rstest]
+    #[case::fraction("cpus: '0.5'")]
+    #[case::negative("cpus: '-1'")]
+    #[case::zero("cpus: '0'")]
+    #[case::overflow("cpus: '256'")]
+    #[case::boolean("tty: 'yes'")]
+    #[case::numeric_bool("stdin_open: 1")]
+    #[case::zero_retries("healthcheck: {retries: '0'}")]
+    #[case::overflow_retries("healthcheck: {retries: '4294967296'}")]
+    fn invalid_service_scalar_is_rejected(#[case] field: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!("services: {{app: {{image: alpine, {field}}}}}");
+        assert!(load(dir.path(), &text).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::short("[x-worker]", "[x-team=eval]")]
+    #[case::long(
+        "{x-worker: {condition: service_completed_successfully, x-note: ignored}}",
+        "{x-team: eval}"
+    )]
+    fn extensions_do_not_consume_user_names(#[case] dependencies: &str, #[case] labels: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            r#"
+x-base: &base
+  image: alpine
+  x-note: ${{IGNORED:?unused}}
+services:
+  x-worker:
+    <<: *base
+  web:
+    <<: *base
+    depends_on: {dependencies}
+    labels: {labels}
+    volumes: [x-data:/data]
+    healthcheck: {{disable: true, x-note: ignored}}
+    build: {{context: ., x-note: ignored}}
+volumes:
+  x-data: {{x-note: ignored}}
+"#
+        );
+        let project = load(dir.path(), &text).unwrap();
+        assert_eq!(
+            project.order(&["web".into()], true).unwrap(),
+            ["x-worker", "web"]
+        );
+        assert_eq!(project.document.services["web"].labels["x-team"], "eval");
+        let rendered = project.config().unwrap();
+        assert!(!rendered.contains("x-note"));
+        assert!(rendered.contains("x-data:/data"));
+        assert_eq!(
+            load(dir.path(), &rendered).unwrap().config().unwrap(),
+            rendered
+        );
+    }
+
+    #[rstest::rstest]
     #[case::anonymous("/data")]
     #[case::reserved("cache:/proc/secret")]
     #[case::relative("cache:relative")]
@@ -1138,6 +1337,112 @@ mod tests {
         ] {
             assert!(interpolate(input, &variables).is_err(), "{input}");
         }
+    }
+
+    #[rstest::rstest]
+    fn split_env_files_share_prior_values_only_within_one_service() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("base.env"), "PV_DATA=/data\nPV_SEED=007\n").unwrap();
+        fs::write(
+            dir.path().join("next.env"),
+            "FILE=${PV_DATA}/train\nS=${PV_SEED:-42}\nPV_SEED=009\n",
+        )
+        .unwrap();
+        let project = load(
+            dir.path(),
+            r#"
+services:
+  train:
+    image: alpine
+    env_file: [base.env, next.env]
+    environment: {PV_DATA: /override}
+  other:
+    image: alpine
+    env_file: next.env
+"#,
+        )
+        .unwrap();
+        let train = &project.document.services["train"].environment;
+        assert_eq!(train["FILE"].as_deref(), Some("/data/train"));
+        assert_eq!(train["S"].as_deref(), Some("007"));
+        assert_eq!(train["PV_SEED"].as_deref(), Some("009"));
+        assert_eq!(train["PV_DATA"].as_deref(), Some("/override"));
+        assert_eq!(
+            project.document.services["other"].environment["S"].as_deref(),
+            Some("42")
+        );
+    }
+
+    #[rstest::rstest]
+    fn exported_unsets_do_not_freeze_later_additions() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = load(dir.path(), "services:\n  fit:\n    image: alpine\n    environment: {OLD: null, KEEP: null}\n    x-pvisor-resolved-environment: true\n").unwrap();
+        let mut export: serde_yaml::Value =
+            serde_yaml::from_str(&original.config().unwrap()).unwrap();
+        let fit = &mut export["services"]["fit"];
+        assert!(fit.get("x-pvisor-resolved-environment").is_none());
+        fit["environment"]["NEW_SEED"] = serde_yaml::Value::Null;
+        fit["environment"]["KEEP"] = "manual".into();
+        fs::write(dir.path().join(".env"), "OLD=unexpected\nNEW_SEED=19\n").unwrap();
+        let edited = load(dir.path(), &serde_yaml::to_string(&export).unwrap()).unwrap();
+        let env = &edited.document.services["fit"].environment;
+        assert_eq!(env["OLD"], None);
+        assert_eq!(env["NEW_SEED"].as_deref(), Some("19"));
+        assert_eq!(env["KEEP"].as_deref(), Some("manual"));
+        let rendered = edited.config().unwrap();
+        assert_eq!(
+            load(dir.path(), &rendered).unwrap().config().unwrap(),
+            rendered
+        );
+    }
+
+    #[rstest::rstest]
+    fn exported_config_rebinds_implicit_names_and_freezes_unset_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = load(
+            dir.path(),
+            r#"
+services:
+  fit:
+    image: alpine
+    environment: {PV_HANDOFF_MISSING: null, EMPTY: ""}
+  db:
+    image: alpine
+    container_name: test-db-1
+volumes:
+  data: {}
+  fixed: {name: test_fixed}
+"#,
+        )
+        .unwrap();
+        let file = dir.path().join("resolved.yaml");
+        fs::write(&file, project.config().unwrap()).unwrap();
+        fs::write(dir.path().join(".env"), "PV_HANDOFF_MISSING=other\n").unwrap();
+        let other = Project::load(Some(&file), Some("other")).unwrap();
+        let fit = &other.document.services["fit"];
+        assert_eq!(fit.container_name.as_deref(), Some("other-fit-1"));
+        assert_eq!(fit.environment["PV_HANDOFF_MISSING"], None);
+        assert_eq!(fit.environment["EMPTY"].as_deref(), Some(""));
+        assert_eq!(
+            other.document.services["db"].container_name.as_deref(),
+            Some("test-db-1")
+        );
+        assert_eq!(
+            other.document.volumes["data"]
+                .as_ref()
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("other_data")
+        );
+        assert_eq!(
+            other.document.volumes["fixed"]
+                .as_ref()
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("test_fixed")
+        );
     }
 
     #[test]

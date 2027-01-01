@@ -17,7 +17,7 @@ replace the TOML command. Plain Host tasks write directly unless staged.
 After a target all arguments belong to the workload.
 `exec` and `kill` accept a task ID, `last` or an explicit stage path.
 On Unix, `pvisor --capabilities` returns one JSON object with `schema_version: 1`
-and `operation: "capabilities"`. The `task`, `run`, `apply`, `status` and `exec`
+and `operation: "capabilities"`. The `task`, `run`, `review`, `inspect`, `drop`, `apply`, `status` and `exec`
 arrays list long options and visible aliases. `run_config_only` identifies
 the subset of `run` that requires `--config`, not an image or `--spec`. This
 query reports CLI syntax support only; use `doctor --json` for host prerequisites.
@@ -109,7 +109,9 @@ return `1`, invalid operands `2` and unknown options `125`.
   unsupported; this leaves WHP access unknown. Firmware discovery does not
   verify guest boot.
 - `next_steps` gives guidance for `host` (`@host`), `root` (`@root`),
-  `image` (`run IMAGE`) and `staged_bind` (`:stage`). No check authorizes
+  `image` (`run IMAGE`), `staged_bind` (`:stage`) and `onboard` (VM workspace).
+  The demo checks Session owner trust, VM creation and firmware discovery before
+  project detection or image preparation. It does not require Host staging. No check authorizes
   bypassing launch-time controls.
 
 ## Inspect VM availability
@@ -950,7 +952,8 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `rmi` | Multiple references/IDs, `-f` |
 | `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |
 | `image df` | `--json`; format, revisions, objects, pool/projection bytes and roots |
-| `image verify` | `--json`; reads and verifies every reachable content object |
+| `image verify` | `--json`; verifies local OCI configs and every reachable local Image Pack content object |
+| `image owners` | List Docker homes or preview a legacy registration or retirement; `--approve TOKEN` applies the reviewed plan |
 | `image stats` | `--endpoint ENDPOINT`, `--json`; server counters or local usage |
 | `exec` | `-i`, `-t`, `-e`, `--env-file`, `-w`, `-u`, command and arguments |
 | `ps` | `-a`, `-q`, `--no-trunc`, `--noheading`, `-f/--filter`, `--format` |
@@ -963,6 +966,28 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `container inspect`, `image inspect` | Multiple selectors, `-f/--format`; default JSON array |
 | `restart`, `wait` | Multiple container selectors; restart has `-t/--timeout` |
 | `cp` | `HOST_PATH CONTAINER:PATH` or the reverse; files/directories in live or stopped containers, bounded below |
+
+`images REPOSITORY` lists all tags, including Docker Hub aliases and the local
+short-name fallback. A tag or a `RepoDigests` entry from `image inspect` selects
+one image. `images -f 'reference=trial:*'` also matches `localhost/trial:TAG`
+unless a Docker Hub tag shadows that short name. Dotted names such as `model.v1`
+are repositories, not registry hosts without a repository path.
+A digest lookup stays within its repository; it does not create a tag.
+Use `image exists` to check catalog presence, not integrity. `image verify` checks
+the current home and registered peers, including images retained only by stopped
+containers. It verifies saved OCI configs but counts only local pool content.
+It fails if a recorded image belongs to a different pool: changing
+`PVISOR_IMAGE_STORE` does not migrate a catalog. On older pools without a registry
+only the current home and pool pins are known. `image df` reports `roots_warning`
+when the shared root count is incomplete.
+Explicit OCI cache hits, verification and export check the full `index.bin`
+and `objects.bin` descriptors and compare the inventory to the reachable blobs.
+An explicit OCI pull also hashes each compressed blob before reusing a
+matching published image. Missing blobs trigger re-import; a digest mismatch
+fails the pull without replacing the catalog entry. Use `image verify` for full
+content verification. `image prune --keep-storage SIZE` targets total pool
+bytes, not a minimum amount to reclaim. `--dry-run` projects pool changes
+including shared objects and HEAD records, not staging or projection cleanup.
 
 Publish a local build or pulled image directly. This example uses `jq` to read the receipt.
 
@@ -1011,6 +1036,9 @@ writable mount before it can be mounted read-only. Read-only shares reject
 mutation requests in the host adapter as well as in the guest mount. `stop`/`start` retains the instance upper and volumes; `rm` drops
 the upper, `rm -v` also drops anonymous volumes, and named volumes survive.
 A retry of `rm -v` skips anonymous volumes already removed.
+Target-only mounts (`-v /data`) allocate anonymous storage during container
+admission, not argument parsing. Invalid ports or a later missing bind source
+do not leave anonymous volumes behind.
 If container cleanup reports a retry command, use `rm --retired FULL_ID`
 to finish deletion. This also resumes pending cleanup of retained image
 projections and cold imports. The command addresses retired data by exact
@@ -1190,6 +1218,9 @@ in each directory. Project naming uses `-p`, `COMPOSE_PROJECT_NAME`, top-level
 `name`, then the normalized file-directory basename. Names in the same Docker
 store identify the same project, even from different directories. Project names
 are at most 48 lowercase ASCII letters/digits/`-_`, starting with a letter/digit.
+Use distinct `-p NAME` values for separate checkouts and CI jobs, including
+cleanup. Without `-p`, `down -v` prints the resolved project name before
+proceeding. This is a warning, not a confirmation prompt.
 Service and container names must be single DNS-style labels of at most 63 bytes
 (underscores accepted); service names must be lowercase.
 
@@ -1215,7 +1246,9 @@ Supported service fields:
 - `environment` as a map or `NAME=VALUE` list; bare names/null forward project
   environment values or explicitly unset the image variable when absent.
   Empty strings remain empty. `environment` overrides service `env_file`
-  entries; `env_file` accepts one path or a list.
+  entries; `env_file` accepts one path or a list. Each service reads files
+  in order. Later entries can interpolate previous files' values, with shell
+  and project variables taking precedence during interpolation.
   Operations on existing containers use their saved environment and can
   run after a service `env_file` is removed. `up` resolves the service
   environment from the deployment definition.
@@ -1305,6 +1338,10 @@ cache, context admission and Dockerfile limits. Each build RUN uses 2 vCPUs,
 Build arguments are persisted in local cache records and must not contain secrets.
 
 Shell variables override the file directory's `.env` for interpolation.
+`cpus` and `healthcheck.retries` accept decimal integer strings after expansion,
+such as `cpus: ${CORES:-2}`. `tty`, `stdin_open`, `healthcheck.disable` and volume
+`external` accept `true` or `false` strings. `config` emits native numbers and
+booleans for these fields. Environment and command strings keep their spelling.
 Supported expressions are `$NAME`, `${NAME}`, `${NAME:-default}`,
 `${NAME-default}`, `${NAME:?required}`, `${NAME?required}`, and `$$` for a
 literal dollar sign. Missing plain variables become empty. Nested/alternative
@@ -1314,7 +1351,13 @@ values with optional ` # comment`; multiline values and quoted trailing comments
 are unsupported. Dollars not beginning a variable, such as `$5`, `$!` or a
 trailing `$`, remain literal. Resolved `config` output escapes literal dollars
 as `$$` in all string values, including commands, environment, build arguments
-and paths, so exporting and reloading does not expand them again. Output can
+and paths, so exporting and reloading does not expand them again. Generated
+container and volume names are omitted so `-p` can rebind them. Explicit names
+stay fixed. `x-pvisor-unset-environment: [OLD]` keeps the exported null entry
+`OLD` unset. New null entries still inherit host values; explicit values win.
+Old `x-pvisor-resolved-environment: true` exports retain their service-wide
+behavior until re-exported. Other Compose implementations may ignore these
+extensions. Output can
 contain secrets; `config -q`
 validates without printing values, and `config --services` lists service keys.
 Configuration validation never opens the Docker store or launches a Session.
@@ -1508,6 +1551,10 @@ or discarding them. Before `start` can create a new generation, resolve all
 remaining changes on every staged bind by apply/drop. Removal is explicit;
 unaccepted changes, pending apply ledgers or unknown completion/recovery evidence block cleanup,
 including force removal. Preserve evidence and reconcile failures first.
+If `inspect` reports `State.Error` as `Container admission failed before VM launch`,
+there is no guest workload to review. `start` and `rm` check the failed generation
+before allowing retry or cleanup. `State.Error` reports runtime failure categories,
+not raw diagnostic logs; a nonzero workload exit alone does not set it.
 Partial apply leaves the unselected changes staged; drop never undoes accepted
 host writes. There is no automatic test run, atomic multi-file writeback or
 external-side-effect rollback. The full command contract is in the
@@ -1549,6 +1596,42 @@ tests. It must be private to the current user and cannot be a bind-mount source
 or ancestor. Images share the [local image store](../../docs/src/en/reference/shared-image-cache.md#local-image-store)
 with spawn and the cache server; `PVISOR_IMAGE_STORE` selects it. Without that
 override, an explicit Docker home keeps images in its own `images` directory.
+Writers register Docker homes in `docker-catalogs-v1.json` before publishing
+images or containers in new pools. Queries and prune previews do not register
+the caller. Keep registered homes available and upgrade all clients together.
+Writers initialize `images.json` before registration. An explicit `[]` means
+no tags. A missing registered catalog blocks verification, pruning and ordinary
+retirement. Restore the original file; do not replace a lost catalog with `[]`.
+Use the original image store for tag changes and pulls, including last-tag removal.
+After a same-filesystem home rename, a successful catalog write by the same
+directory identity updates the registered path. Do not mark a moved home lost.
+Prune checks each registered home's
+catalog and containers, including stopped ones. Retry if a catalog is busy.
+A missing or replaced home, or an existing pool without a registry, blocks
+prune including previews. Stop writers and scheduled maintenance before changing
+ownership. List owners with `pvisor image owners`. To register an old pool,
+repeat `--migrate` for **every** existing Docker home including the selected
+one. Each must have a valid `images.json`. This verifies their references and
+pins; it does not copy image data or
+discover offline owners. If the inventory is uncertain, do not approve it.
+
+```sh
+pvisor image owners --migrate /srv/home-a --migrate /srv/home-b
+# Inspect the pool, before/after lists and roots before supplying the printed token.
+pvisor image owners --migrate /srv/home-a --migrate /srv/home-b --approve TOKEN
+pvisor image owners
+pvisor image owners --retire DEVICE:INODE
+pvisor image owners --retire DEVICE:INODE --approve TOKEN
+```
+
+Use the identity from the listing and the token from that specific preview.
+An available home must have no images, containers or unfinished retirements.
+Restore temporarily unavailable homes. Only if the original identity has been
+permanently decommissioned, add `--confirm-lost` to **both** retirement calls.
+This removes protection for the missing home; future GC can delete its data.
+No ownership command deletes image content. Recheck `image owners` after any
+interrupted update, then preview `image prune --dry-run --json`.
+
 New pulls and builds use that image store's `image-pack-v1`: compressed directory
 indexes and shared seekable-Zstd blobs. Small-file frames aggregate bottom-up;
 large files group independent 1 MiB frames in blobs. VM reads go through the direct lazy

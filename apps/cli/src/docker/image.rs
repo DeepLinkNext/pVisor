@@ -16,7 +16,8 @@ fn split_tag(reference: &str) -> (&str, &str) {
 pub(super) fn images(args: ListImages) -> anyhow::Result<i32> {
     let filters = Filters::parse(&args.filters, true)?;
     let format = args.format.as_deref().map(Format::parse).transpose()?;
-    let mut images = Store::discover()?.images()?;
+    let store = Store::discover()?;
+    let mut images = store.images_filtered(args.repository.as_deref(), &filters.references)?;
     if args.sort.is_some() {
         images.sort_by(|a, b| split_tag(&a.reference).cmp(&split_tag(&b.reference)));
     }
@@ -40,13 +41,6 @@ pub(super) fn images(args: ListImages) -> anyhow::Result<i32> {
         } else {
             split_tag(reference)
         };
-        if args
-            .repository
-            .as_ref()
-            .is_some_and(|filter| filter != reference && filter != repository)
-        {
-            continue;
-        }
         let metadata = if args.format.is_some() || !args.filters.is_empty() {
             image.inspect()?
         } else {

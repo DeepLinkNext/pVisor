@@ -43,23 +43,41 @@ pub(super) fn report() -> Report {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn open_kvm() -> anyhow::Result<std::fs::File> {
+    use anyhow::Context;
+    let device = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .context("open /dev/kvm for reading and writing")?;
+    check_api_version(&device)?;
+    Ok(device)
+}
+
+#[cfg(target_os = "linux")]
+fn check_api_version(device: &std::fs::File) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::os::fd::AsRawFd;
+    // SAFETY: The borrowed File keeps the fd open. KVM_GET_API_VERSION takes
+    // a zero argument and does not access any userspace buffer.
+    let version = unsafe { libc::ioctl(device.as_raw_fd(), 0xAE00, 0 as libc::c_ulong) };
+    if version < 0 {
+        return Err(std::io::Error::last_os_error()).context("query KVM API version on /dev/kvm");
+    }
+    anyhow::ensure!(version == 12, "KVM API version {version}, expected 12");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn platform() -> (&'static str, bool, String) {
+    use anyhow::Context;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    let probe = (|| -> std::io::Result<()> {
-        let device = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/kvm")?;
-        // Linux KVM UAPI: GET_API_VERSION and CREATE_VM, machine type zero.
-        let version = unsafe { libc::ioctl(device.as_raw_fd(), 0xAE00) };
-        if version != 12 {
-            return Err(std::io::Error::other(format!(
-                "KVM API version {version}, expected 12"
-            )));
-        }
+    let probe = (|| -> anyhow::Result<()> {
+        let device = open_kvm()?;
+        // KVM_CREATE_VM returns an owned descriptor for machine type zero.
         let vm = unsafe { libc::ioctl(device.as_raw_fd(), 0xAE01, 0 as libc::c_ulong) };
         if vm < 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(std::io::Error::last_os_error()).context("create empty VM on /dev/kvm");
         }
         drop(unsafe { OwnedFd::from_raw_fd(vm) });
         Ok(())
@@ -74,7 +92,7 @@ fn platform() -> (&'static str, bool, String) {
             "kvm",
             false,
             format!(
-                "KVM unavailable to this process: {error}; check virtualization and /dev/kvm access, then restart the Agent host"
+                "KVM unavailable to this process: {error:#}; check virtualization and /dev/kvm access, then restart the Agent host"
             ),
         ),
     }
@@ -118,6 +136,21 @@ fn platform() -> (&'static str, bool, String) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    fn failed_version_query_preserves_errno() {
+        let file = tempfile::tempfile().unwrap();
+        let error = super::check_api_version(&file).unwrap_err();
+        assert_eq!(error.to_string(), "query KVM API version on /dev/kvm");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::ENOTTY)
+        );
+    }
+
     #[test]
     fn report_never_claims_a_booted_or_workflow_verified_guest() {
         let value = serde_json::to_value(super::report()).unwrap();

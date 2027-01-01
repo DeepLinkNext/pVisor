@@ -1051,7 +1051,8 @@ impl ImageReference {
         );
         let mut parts = name.split('/');
         let first = parts.next().expect("non-empty above");
-        let explicit_registry = first.contains('.') || first.contains(':') || first == "localhost";
+        let explicit_registry = name.contains('/')
+            && (first.contains('.') || first.contains(':') || first == "localhost");
         let (registry, mut repository) = if explicit_registry {
             (first.to_owned(), parts.collect::<Vec<_>>().join("/"))
         } else {
@@ -2248,6 +2249,21 @@ mod tests {
                 .registry,
             "registry-1.docker.io"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::dotted_name("model.v1:latest", "registry-1.docker.io", "library/model.v1")]
+    #[case::registry("models.example.com/model.v1:latest", "models.example.com", "model.v1")]
+    #[case::port("localhost:5000/model.v1:latest", "localhost:5000", "model.v1")]
+    fn dotted_repository_requires_a_path_after_a_registry(
+        #[case] input: &str,
+        #[case] registry: &str,
+        #[case] repository: &str,
+    ) {
+        let image = ImageReference::parse(input).unwrap();
+        assert_eq!(image.registry, registry);
+        assert_eq!(image.repository, repository);
+        assert_eq!(image.reference, "latest");
     }
 
     #[test]

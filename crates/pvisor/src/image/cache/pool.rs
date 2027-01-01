@@ -72,6 +72,7 @@ pub(crate) fn published_local_image(
     location: &Path,
     reference: &str,
     architecture: &str,
+    expected_digest: Option<&str>,
 ) -> anyhow::Result<Option<Response>> {
     if !location.try_exists()? {
         return Ok(None);
@@ -81,7 +82,7 @@ pub(crate) fn published_local_image(
         None,
         true,
     )
-    .published(reference, architecture)
+    .published(reference, architecture, expected_digest)
 }
 
 pub(crate) fn open_local_image(
