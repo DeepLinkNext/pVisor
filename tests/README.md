@@ -197,7 +197,7 @@ Compatibility consumes both directly; root stage and WAL scan use the kernel
 without waiting for the CLI. Product builds revalidate the staged cache inputs.
 Each Scrut job prepares real Host/KVM prerequisites and uploads its own report,
 log and case resources.
-The artifact includes `pvisor-replay`, the matching repository-built firmware
+The artifact includes `pvisor-agent`, `pvisor-replay`, the matching repository-built firmware
 library and its source receipt, as well as the static CLI with built-in daemon commands.
 Linux VM/SDK cases explicitly use host rootfs `/` and `/usr/bin/python3`;
 image cases use `docker.io/library/ubuntu:24.04`. J02 explicitly supplies

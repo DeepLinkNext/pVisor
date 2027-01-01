@@ -30,11 +30,12 @@ class ApplicationBoundaryTests(unittest.TestCase):
         workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
         self.assertEqual(workspace["default-members"], ["apps/cli"])
         self.assertNotIn("apps/daemon", workspace["members"])
-        for name in ("cli", "replay", "shim"):
+        for name in ("agent", "cli", "replay", "shim"):
             self.assertIn(f"apps/{name}", workspace["members"])
             manifest = tomllib.loads((ROOT / f"apps/{name}/Cargo.toml").read_text())
             self.assertEqual(manifest["package"]["name"], f"pvisor-{name}")
         runtime = tomllib.loads((ROOT / "crates/pvisor/Cargo.toml").read_text())
+        agent = tomllib.loads((ROOT / "apps/agent/Cargo.toml").read_text())
         replay = tomllib.loads((ROOT / "apps/replay/Cargo.toml").read_text())
         app = tomllib.loads((ROOT / "apps/cli/Cargo.toml").read_text())
         self.assertNotIn("clap", runtime["dependencies"])
@@ -44,10 +45,12 @@ class ApplicationBoundaryTests(unittest.TestCase):
         for name in ("pvisor", "clap"):
             self.assertTrue(replay["target"]["cfg(unix)"]["dependencies"][name]["optional"])
             self.assertIn(f"dep:{name}", replay["features"]["cli"])
-        for manifest, other in [(app, "pvisor-replay"), (replay, "pvisor-cli")]:
-            self.assertNotIn(other, manifest["dependencies"])
-            for target in manifest["target"].values():
-                self.assertNotIn(other, target.get("dependencies", {}))
+        for manifest in (app, agent, replay):
+            for other in ("pvisor-agent", "pvisor-cli", "pvisor-replay"):
+                self.assertNotIn(other, manifest["dependencies"])
+                for target in manifest["target"].values():
+                    self.assertNotIn(other, target.get("dependencies", {}))
+        self.assertEqual({binary["name"] for binary in agent["bin"]}, {"pvisor-agent"})
         self.assertEqual({binary["name"] for binary in app["bin"]}, {"pvisor"})
         self.assertEqual({binary["name"] for binary in replay["bin"]}, {"pvisor-replay"})
         overlay = tomllib.loads((ROOT / "crates/pvisor-overlayfs/Cargo.toml").read_text())

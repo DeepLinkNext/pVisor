@@ -142,6 +142,7 @@ def select(path):
         if owner == "pvisor-gateway":
             return common | {"core", "rust-gateway"}
         if owner in {
+            "agent",
             "pvisor-init",
             "pvisor-containers",
             "pvisor-core",

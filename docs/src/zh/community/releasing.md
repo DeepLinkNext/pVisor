@@ -9,7 +9,7 @@ wheel 不包含 PyO3 扩展，也不使用 Maturin。
 每个平台 wheel 标记为 `py3-none-<platform>`，并包含：
 
 - Python `pvisor` 版本标记，不是启动器；
-- 两个原生脚本 `pvisor`、`pvisor-replay`，直接安装到环境的 bin 目录；
+- 三个原生程序 `pvisor`、`pvisor-agent`、`pvisor-replay`，直接安装到环境的 bin 目录；
 - 内置的 `pvisor daemon`，Linux x86_64 和 macOS ARM64 wheel 均包含；
 - `libkrunfw.SOURCE` 来源记录；两个平台都内嵌压缩 guest 内核，不交付固件共享库。
 
@@ -153,7 +153,7 @@ profile，目前没有稳定版 Windows 安装包。
 
 两个渠道发布前均在 Linux x86_64 和 macOS arm64 验收 Shell 安装脚本。
 验收使用 CI 的候选归档和 `SHA256SUMS`，而不是 GitHub Releases 上的旧版本；
-通过 `sh` 标准输入安装，再检查已安装的版本、两个配套命令，以及输出 `hello` 的 Host 任务。
+通过 `sh` 标准输入安装，再检查已安装的版本、两个伴随程序、内置 daemon 命令，以及输出 `hello` 的 Host 任务。
 
 构建 runner 还通过 Homebrew 式软链接布局测试原生归档，包括 host 执行和 companion
 定位。归档原样复制已签名的 macOS 程序；guest 内核已内嵌，来源记录保留在可执行文件旁。稳定发布的

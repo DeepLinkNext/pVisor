@@ -14,13 +14,14 @@ Apple Silicon Mac with working HVF.
 
 ## Installed components {#binaries}
 
-Complete Linux/macOS wheels and native archives contain two host programs from
+Complete Linux/macOS wheels and native archives contain three host programs from
 the same version, installed together. Ordinary noninteractive tasks need no
 resident Daemon. Other components are invoked by the features that use them.
 
 | Program and owner | Used for | Windows status |
 | --- | --- | --- |
-| `pvisor` / `pvisor-cli` | Docker-compatible and Agent commands; self-launches ordinary task owners | `pvisor.exe`: native container command subset; no tasks |
+| `pvisor` / `pvisor-cli` | Docker-compatible commands and companion dispatch; self-launches ordinary task owners | `pvisor.exe`: native container command subset; no tasks |
+| `pvisor-agent` / `pvisor-agent` | `pvisor agent` runs native Codex or delegates staged tasks through the adjacent `pvisor` | Not ported |
 | `pvisor-replay` / `pvisor-replay` | `pvisor replay`; managed replay calls adjacent `pvisor` using task/trajectory contracts | Not ported |
 | `pvisor daemon` / built-in subcommand | `pvisor daemon`, cache/sandbox services; `--vm-memory-pool auto` discovers or starts the shared pool through it | Not ported |
 

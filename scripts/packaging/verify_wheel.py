@@ -23,6 +23,7 @@ from pathlib import Path
 
 EXPECTED_BINARIES = (
     "pvisor",
+    "pvisor-agent",
     "pvisor-replay",
 )
 COMPANION_BINARIES = EXPECTED_BINARIES[1:]
@@ -757,6 +758,8 @@ def install_smoke(
         for command in ("publish", "build", "pull", "inspect"):
             cli("image", command, "--help")
         cli("run", "--help")
+        cli("agent", "codex", "--help")
+        cli("agent", "delegate", "codex", "--help")
         cli("replay", "--help")
         for command, required in {
             "doctor": ("--json",),

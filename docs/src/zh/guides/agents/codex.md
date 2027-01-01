@@ -8,7 +8,7 @@ description: "用已登录的 Codex CLI 在 pVisor VM 里修复测试，审查�
 
 在可信项目目录中运行以下命令。首次启动会联网构建本地镜像，无需宿主安装 Node.js 或 Codex。
 
-用 `pvisor agent codex` 在 VM 内运行原生 Codex。`pvisor codex` 只用于暂存任务和审查；不带参数时显示用法，不会启动 Agent。
+先用 `pvisor agent --help` 检查安装。两种模式都需要与 `pvisor` 同目录的 `pvisor-agent`。用 `pvisor agent codex` 在 VM 内运行原生 Codex。原先使用顶层 `codex` 命令的暂存任务请改用 `pvisor agent delegate codex`，不要改用原生命令。
 
 ```bash
 pvisor agent codex -- login --device-auth
@@ -20,15 +20,15 @@ pvisor agent codex -- resume --last
 
 ## 用宿主 Codex 和离线 VM 审查改动 {#codex-vm}
 
-在已信任的 Git 项目里，用一句话交给 Codex。以下命令需要带 `codex` 子命令的 pVisor、可用的 Linux VM、Node.js 22.19+ 和已登录的 Codex CLI。调用会使用模型额度。
+在可信 Git 项目中先检查 `pvisor agent delegate codex --help`。以下命令需要可用的 Linux VM、Node.js 22.19+ 和已登录的宿主 Codex CLI。调用会使用模型额度。
 
 ```bash
-pvisor codex "Fix the failing tests"
+pvisor agent delegate codex "Fix the failing tests"
 ```
 
-此流程单独使用 `pvisor codex`，与原生镜像的登录及会话分开。首次在单工具链项目中运行 `pvisor onboard`，可让临时演示和首个任务共享镜像。仅体验隔离和写回可运行 `pvisor onboard --demo`。不需要登录即可演示。
+委托模式复用宿主登录，会话与原生镜像分开。首次在单工具链项目中运行 `pvisor onboard`，可让临时演示和首个任务共享镜像。仅体验隔离和写回可运行 `pvisor onboard --demo`。不需要登录即可演示。
 
-任务描述可以用中文，例如 `pvisor codex "修复失败的测试，保留原测试文件"`。启动器按项目根目录的 `Cargo.toml`、`go.mod`、`package.json` 依次选择 Rust、Go、Node 镜像，其余默认使用 `python:3.12-alpine`。多工具链项目可用 `--image` 指定已备好依赖的镜像。VM 禁止联网，无法在线补装依赖。首次准备镜像可能需要几分钟，等待时显示当前阶段和总耗时。
+任务描述可以用中文，例如 `pvisor agent delegate codex "修复失败的测试，保留原测试文件"`。启动器按项目根目录的 `Cargo.toml`、`go.mod`、`package.json` 依次选择 Rust、Go、Node 镜像，其余默认使用 `python:3.12-alpine`。多工具链项目可用 `--image` 指定已备好依赖的镜像。VM 禁止联网，无法在线补装依赖。首次准备镜像可能需要几分钟，等待时显示当前阶段和总耗时。
 
 **先在临时副本试一遍。** 从 pVisor 源码根目录开始。已构建 debug 产品可跳过第一行。宿主需要 Git 和 Python 3。
 
@@ -52,7 +52,7 @@ demo=$(mktemp -d /tmp/pvisor-codex.XXXXXXXX) && cd "$demo" && git init -q &&
 
 ```bash
 pvisor onboard
-pvisor codex "Fix duration.py, leave checks.py unchanged, add CHANGELOG.md and run python3 -B -m unittest checks."
+pvisor agent delegate codex "Fix duration.py, leave checks.py unchanged, add CHANGELOG.md and run python3 -B -m unittest checks."
 ```
 
 跨目录改动超过 12 项时，先显示目录概览。右键进入目录，左键返回，空格选择当前组或文件。每组只包含该目录的直接子项。按 `r` 将完整文本差异标记为已审阅，不会自动勾选。结果页按目录汇总大批改动。用 `git status --short -uall` 核对新增文件，`git diff` 查看已跟踪内容。
@@ -65,14 +65,14 @@ pvisor codex "Fix duration.py, leave checks.py unchanged, add CHANGELOG.md and r
 - 用空格只勾选 `duration.py`，回车预览目标、所选文件、必需文件和差异。按 `b` 返回，按 `y` 写回。部分写回后只处理剩余改动。
 - 输入 `y` 并回车，在新的离线 VM 运行 `python3 -B -m unittest checks`。复测只包含已写回的项目，失败也会保留写回。回到审查页后，按 `x` 核对剩余清单，按 `y` 丢弃不需要的 `CHANGELOG.md`。
 
-在宿主运行 `python3 -B -m unittest checks` 应能通过。按 `q` 可留待稍后处理。从同一个项目运行下方命令，按编号选择提案。默认显示每个任务的最新提案。用 `pvisor codex --history` 查看保留的旧版本，用 `pvisor codex --review ID` 打开具体版本。用 `pvisor codex --resume` 在原线程继续追问。交互会话在项目外的私有插件状态目录保存对话和工具输出。旧版提案只保留文件。
+在宿主运行 `python3 -B -m unittest checks` 应能通过。按 `q` 可留待稍后处理。从同一个项目运行下方命令，按编号选择提案。默认显示每个任务的最新提案。用 `pvisor agent delegate codex --history` 查看保留的旧版本，用 `pvisor agent delegate codex --review ID` 打开具体版本。用 `pvisor agent delegate codex --resume` 在原线程继续追问。交互会话在项目外的私有插件状态目录保存对话和工具输出。旧版提案只保留文件。
 
 写回后，清单会单列已写回的 Node 测试文件和项目默认命令。在 npm 项目中会识别 `*.test.js`、`*.test.mjs`、`*.test.cjs`，也会识别本次对话用 `node --test` 直接运行成功的文件。输入 `y` 全跑，输入编号可选跑，回车跳过。每条命令都在新的离线 VM 中运行。请核对逐条结果，默认命令成功不能证明它运行了新增测试。
 
-如果写回后复测失败，输入 `c` 并回车，请 Codex 在新 VM 中基于已写回的项目修复。未接受的文件仍单独保留。直接回车可稍后用 `pvisor codex --resume` 重新打开失败结果。非交互模式仅显示结果。
+如果写回后复测失败，输入 `c` 并回车，请 Codex 在新 VM 中基于已写回的项目修复。未接受的文件仍单独保留。直接回车可稍后用 `pvisor agent delegate codex --resume` 重新打开失败结果。非交互模式仅显示结果。
 
 ```bash
-pvisor codex --review
+pvisor agent delegate codex --review
 ```
 
 宿主 Codex 以只读模式运行，复用登录并忽略个人配置文件。仅委派给 `pvisor_run` 的命令在禁止联网的 VM 中运行。宿主可拉取镜像并访问模型。项目内容和工具输出可能发给模型。使用自定义模型服务时请参阅[手动 MCP 接入](plugins.md#install)。

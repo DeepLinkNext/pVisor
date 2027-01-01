@@ -7,7 +7,7 @@ The current stable-release workflow builds native components from version tags i
 Each platform wheel is tagged `py3-none-<platform>` and contains:
 
 - The Python `pvisor` version marker, not a launcher;
-- Two native scripts `pvisor` and `pvisor-replay`, installed directly into the environment's bin directory;
+- Three native executables `pvisor`, `pvisor-agent` and `pvisor-replay`, installed directly into the environment's bin directory;
 - Built-in `pvisor daemon` in Linux x86_64 and macOS ARM64 wheels;
 - A `libkrunfw.SOURCE` provenance receipt; both platforms embed the compressed guest kernel and ship no firmware shared library.
 
@@ -148,7 +148,7 @@ stable Windows package.
 The shell installer runs on Linux x86_64 and macOS arm64 before either
 channel can publish. It reads the candidate archive and `SHA256SUMS` from CI
 instead of GitHub Releases, installs via `sh` on standard input, and checks
-the installed version, the replay companion and built-in daemon command, and a Host task that prints `hello`.
+the installed version, both companions, the built-in daemon command and a Host task that prints `hello`.
 
 Native archives are also tested on the build runners through a Homebrew-style symlink layout, including host execution and companion discovery. Archives copy signed macOS binaries unchanged; their guest kernel is embedded and the provenance receipt remains beside the executables. The stable Homebrew session downloads the published archive, installs it, removes group/other write permission from the runner's Cellar, and runs `brew test`. Formula tests check versions, protocol and companion help inside Homebrew's sandbox. The session then executes a real host Session outside that sandbox, checks its exit status and `hello` output, and uninstalls the formula before updating the tap. Homebrew's Seatbelt sandbox cannot nest pVisor's; installation permissions are covered in the [installation guide](../start/installation.md). Linux Homebrew installation and upgrade/rollback acceptance still need native coverage.
 

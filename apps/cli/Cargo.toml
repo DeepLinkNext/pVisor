@@ -76,6 +76,10 @@ name = "pvisor"
 path = "src/bin/pvisor.rs"
 
 [[test]]
+name = "api_boundary"
+path = "../shared/api_boundary.rs"
+
+[[test]]
 name = "docker_cli"
 path = "../../tests/spec/docker-cli/regression/docker_cli.rs"
 

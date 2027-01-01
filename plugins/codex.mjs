@@ -148,7 +148,7 @@ export function changeCount(total) {
 async function decide(backend, binary, image, review, chat) {
   const { selector, project } = review;
   const id = selector.split("/").at(-2).slice(0, 8);
-  const revisit = `pvisor codex --review ${id}`;
+  const revisit = `pvisor agent delegate codex --review ${id}`;
   if (interactive) return work(backend, binary, image, undefined, review, chat);
   console.log(clean(`\n${project} · ${changeCount(review.counts.total)} · isolated, pending writeback`));
   for (const file of review.changes.slice(0, 30)) console.log(clean(`  ${file.kind}  ${JSON.stringify(file.path)}`));
@@ -269,8 +269,8 @@ async function work(backend, binary, image, task, current, chat, resumeChat = fa
     console.log(taskSummary(conversation.chat?.title ?? path.basename(process.cwd()), outcomes, verification));
     return status;
   };
-  const reviewCommand = () => selector && `pvisor codex --review ${path.basename(path.dirname(selector)).slice(0, 8)}`;
-  const resume = () => conversation.chat ? `pvisor codex --resume ${shortChat(conversation.chat)}` :
+  const reviewCommand = () => selector && `pvisor agent delegate codex --review ${path.basename(path.dirname(selector)).slice(0, 8)}`;
+  const resume = () => conversation.chat ? `pvisor agent delegate codex --resume ${shortChat(conversation.chat)}` :
     reviewCommand();
   const savedNotice = (remaining = true) => {
     console.log(`Saved. Resume with ${resume()}`);
@@ -286,7 +286,7 @@ async function work(backend, binary, image, task, current, chat, resumeChat = fa
       const pending = [...new Set([...conversation.chat.pending, selector])];
       await conversation.save({ pending });
     }
-    if (remaining) console.log(`Unaccepted files kept separately: pvisor codex --review ${path.basename(path.dirname(selector)).slice(0, 8)}`);
+    if (remaining) console.log(`Unaccepted files kept separately: pvisor agent delegate codex --review ${path.basename(path.dirname(selector)).slice(0, 8)}`);
     const excluded = [];
     const sources = conversation.chat?.pending ?? (remaining ? [selector] : []);
     for (const source of sources) {
@@ -532,7 +532,7 @@ async function revisit(image, id, explicit, history = false) {
       const label = r.chat ? `${r.chat.title} · v${version || "?"}/${r.chat.revisions.length} · ${short}` :
         interactive ? new Date(r.created).toLocaleString() : short;
       const outcome = r.chat?.outcomes?.[r.selector];
-      const details = [history && r.chat && `pvisor codex --resume ${shortChat(r.chat)}`,
+      const details = [history && r.chat && `pvisor agent delegate codex --resume ${shortChat(r.chat)}`,
         outcome && writeCount(outcome.written?.length, outcome.directories?.length),
         ...(outcome?.checks ?? []).map(c => `${commandText(c.argv)}: ${c.result}`),
         outcome?.discarded?.length && `${outcome.discarded.length} discarded`,
@@ -541,7 +541,7 @@ async function revisit(image, id, explicit, history = false) {
     });
     if (history) {
       if (pending.some(r => r.filesystem_state === "staged" && r.counts.total)) {
-        console.log("Inspect a staged revision with pvisor codex --review ID");
+        console.log("Inspect a staged revision with pvisor agent delegate codex --review ID");
       }
       return;
     }

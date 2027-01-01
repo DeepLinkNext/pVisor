@@ -158,12 +158,12 @@ managed PTY, not `cd` into private stage directories or an ordinary Host shell.
 
 ### Codex CLI
 
-For a first task from this checkout, put the locally built `pvisor` on PATH.
+For a first task from this checkout, put the directory containing `pvisor` and `pvisor-agent` on PATH.
 Run from a trusted Git
 project after signing in to Codex:
 
 ```sh
-pvisor codex "Fix the failing tests"
+pvisor agent delegate codex "Fix the failing tests"
 ```
 
 The [disposable example](../docs/src/en/guides/agents/codex.md#codex-vm)
@@ -194,8 +194,8 @@ are always required. History distinguishes partial writes from a full discard.
 The task summary separates written files, discarded edits and post-write tests. Press c to continue the live thread,
 Space to select, / to filter paths, a to toggle matches (up to 200 per batch),
 n/p to jump between hunks, Esc to clear the filter, Enter to preview all selections and y to confirm. Press x then y to discard
-remaining edits. Press q to leave. Use `pvisor codex --resume` for the original
-thread, `pvisor codex --review` for pending edits and `pvisor codex --history`
+remaining edits. Press q to leave. Use `pvisor agent delegate codex --resume` for the original
+thread, `pvisor agent delegate codex --review` for pending edits and `pvisor agent delegate codex --history`
 for earlier retained revisions. Interactive threads persist locally under the
 private Codex adapter state directory, including prompts and tool outputs.
 The authentication link is removed on normal exit. Only projects with the

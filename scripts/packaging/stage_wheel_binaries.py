@@ -30,7 +30,7 @@ EXPECTED_BINARIES = CLI_BINARIES
 if not CLI_BINARIES or len(set(CLI_BINARIES)) != len(PRODUCT):
     raise ValueError("expected unique CLI binaries")
 BUILD_COMPONENTS = {
-    "cli": (("pvisor-cli", "pvisor-replay"), CLI_BINARIES),
+    "cli": (("pvisor-cli", "pvisor-agent", "pvisor-replay"), CLI_BINARIES),
     "shim": (("pvisor-shim",), ("containerd-shim-pvisor-v2",)),
     "shim-vm": (("pvisor-shim",), ("containerd-shim-pvisor-v2",)),
     "guest": (("pvisor-init",), ("pvisor-init",)),

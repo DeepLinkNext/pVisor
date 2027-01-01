@@ -491,6 +491,7 @@ Use the same absolute `--state DIR` with all three commands for a custom instanc
 
 ## Find the command you need
 
+- **Run Codex:** `pvisor agent codex` writes directly to a trusted project from a VM. Use `pvisor agent delegate codex "Fix the tests"` for staged edits with host Codex. Both need the [agent companion](../guides/agents/codex.md).
 - **Review staged changes:** use `review` to see the diff, `apply` to accept selected changes, or `drop` to discard the rest.
 - **Understand the execution boundary:** use `status` and `inspect --files`, then read the
   [executor guides](../guides/executors/index.md).

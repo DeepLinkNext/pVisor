@@ -3127,6 +3127,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pvisor-agent"
+version = "0.5.0-alpha.3"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "syn 2.0.117",
+ "tempfile",
+]
+
+[[package]]
 name = "pvisor-cli"
 version = "0.5.0-alpha.3"
 dependencies = [

@@ -121,6 +121,10 @@ EOF
         # The version alone does not identify the archive's binary inventory.
         tar -xOzf "$work/$asset" product-binaries.txt > "$work/inventory" ||
             fail "cannot read binary inventory"
+        # Earlier archives with inventories shipped only the replay companion.
+        if grep -qxF 'cli pvisor-agent' "$work/inventory"; then
+            binaries='pvisor pvisor-agent pvisor-replay'
+        fi
         printf 'cli %s\n' $binaries > "$work/expected-inventory"
         cmp -s "$work/inventory" "$work/expected-inventory" ||
             fail "unsupported binary inventory in $asset"
