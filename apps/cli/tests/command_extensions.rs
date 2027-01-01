@@ -925,7 +925,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "image",
-            "build df exists help inspect ls prune prune-staging pull push rm stats tag untag verify",
+            "build df exists help inspect ls owners prune prune-staging pull push rm stats tag untag verify",
         ),
         ("network", "create help inspect ls rm"),
         ("system", "help info"),
