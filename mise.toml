@@ -615,7 +615,8 @@ mise run lint-workflows --
 
 [tasks.lint-api-docs]
 description = "严格验证以 api 模块为公开入口的 crate 文档"
-run = "RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps -p pvisor-vm -p pvisor-overlayfs -p pvisor-core -p pvisor-containers -p pvisor-replay -p pvisor-overlaynet -p pvisor-init -p pvisor-shim -p pvisor-cli"
+env = { RUSTDOCFLAGS = "-D warnings" }
+run = "cargo doc --locked --no-deps -p pvisor-vm -p pvisor-overlayfs -p pvisor-core -p pvisor-containers -p pvisor-replay -p pvisor-overlaynet -p pvisor-init -p pvisor-shim -p pvisor-cli"
 
 [tasks.lint-py]
 description = "Python 静态检查"
