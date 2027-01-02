@@ -118,6 +118,21 @@ pub struct GuestConfig {
     #[serde(default)]
     /// Optional static guest IPv4 configuration; absent does not install a network.
     pub network: Option<NetworkConfig>,
+    /// Permit non-root processes to bind low ports in this Linux guest only.
+    /// Requires a network. Omission preserves the kernel's privileged port range.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unprivileged_ports: bool,
+    /// Set `net.ipv4.conf.all.src_valid_mark` in the Linux VM before workload
+    /// startup. Requires networking and an explicit NET_ADMIN bound. None leaves
+    /// the kernel default intact. Failure to apply the requested setting aborts boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4_src_valid_mark: Option<bool>,
+    /// Run the workload as PID 1 in a nested Linux PID namespace. Execs join
+    /// that namespace; helpers and the supervisor remain outside. Requires
+    /// PID namespace and procfs support. Incompatible with allocator reclaim,
+    /// which authenticates outer PIDs. Failure to isolate aborts launch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_pid: bool,
     #[serde(default)]
     /// Optional agent helper argv; when present it needs a nonempty, NUL-free program.
     pub agent: Option<Vec<String>>,

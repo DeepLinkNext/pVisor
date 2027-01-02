@@ -171,6 +171,7 @@ fn start_image(mut args: ContainerArgs) -> anyhow::Result<i32> {
         interactive: args.interactive,
         tty: args.tty.then(terminal_size),
         network: selected_network.name != "none",
+        linux: Default::default(),
         network_name: Some(selected_network.id),
         ipv4_address: args.ip,
         peers: None,

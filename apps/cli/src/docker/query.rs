@@ -20,15 +20,17 @@ pub(super) fn labels(entries: &[String]) -> anyhow::Result<BTreeMap<String, Stri
 
 pub(super) struct Filters {
     fields: BTreeMap<String, Vec<String>>,
-    published: Option<Vec<std::ops::RangeInclusive<u16>>>,
+    published: Option<Vec<(docker::PortProtocol, std::ops::RangeInclusive<u16>)>>,
     pub(super) references: globset::GlobSet,
 }
 impl Filters {
     fn matches_ports(&self, ports: &[docker::Port]) -> bool {
         self.published.as_ref().is_none_or(|ranges| {
-            ports
-                .iter()
-                .any(|port| ranges.iter().any(|range| range.contains(&port.host)))
+            ports.iter().any(|port| {
+                ranges.iter().any(|(protocol, range)| {
+                    *protocol == port.protocol && range.contains(&port.host)
+                })
+            })
         })
     }
 
@@ -89,10 +91,11 @@ impl Filters {
                         .context("invalid publish filter port")?;
                     let end = end.parse::<u16>().context("invalid publish filter port")?;
                     ensure!(start <= end, "invalid publish filter range: {range}");
-                    // A non-TCP selector is valid but cannot match a TCP publication.
                     let ports = published.get_or_insert_with(Vec::new);
                     if protocol.eq_ignore_ascii_case("tcp") {
-                        ports.push(start..=end);
+                        ports.push((docker::PortProtocol::Tcp, start..=end));
+                    } else if protocol.eq_ignore_ascii_case("udp") {
+                        ports.push((docker::PortProtocol::Udp, start..=end));
                     }
                     continue;
                 }
@@ -542,6 +545,14 @@ mod tests {
         }
         let filters = Filters::parse(&["publish=1".into(), "publish=41002".into()], false).unwrap();
         assert!(filters.matches_ports(&ports));
+        let mut udp = ports.clone();
+        udp[0].protocol = docker::PortProtocol::Udp;
+        assert!(!filters.matches_ports(&udp));
+        assert!(
+            Filters::parse(&["publish=41002/udp".into()], false)
+                .unwrap()
+                .matches_ports(&udp)
+        );
         for bad in ["8000:80", "65536", "12-2", "abc", "12-"] {
             assert!(Filters::parse(&[format!("publish={bad}")], false).is_err());
         }

@@ -493,9 +493,13 @@ This reduces guest protection against speculative-execution and related attacks;
 host mitigations are unchanged and do not replace guest protections. These guest
 mitigations cannot be re-enabled with kernel command-line parameters.
 
-The generic x86-64 guest is IPv4-only (`CONFIG_IPV6` is disabled). IPv6 sockets,
-`::1` loopback and dual-stack listeners are unavailable; workloads must support
-IPv4. IPv4, virtio-net, vsock and TSI remain enabled.
+The generic x86-64 guest enables `CONFIG_IPV6` for local `::1` sockets and
+dual-stack listeners. An application binding `[::]` can receive IPv4 connections
+when `IPV6_V6ONLY` is off. OverlayNet still rejects IPv6 network traffic;
+host port publishing and the guest NIC's static configuration remain IPv4.
+WireGuard is built into the generic x86-64 kernel; no host kernel headers,
+module directories or module-loading privileges are needed. Link creation
+still requires `CAP_NET_ADMIN` within that VM.
 
 The netfilter family is enabled for Docker-in-VM workloads: NAT, nftables
 (including `NFT_COMPAT`/`NFT_NAT`/`NFT_MASQ` for the `iptables-nft` backend the

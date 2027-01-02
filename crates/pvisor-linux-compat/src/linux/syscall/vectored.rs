@@ -22,6 +22,19 @@ pub(super) fn register(s: &mut Suite) {
     s.contract("syscall/writev/pipe-resize-atomic", Scope::Portable, pipes);
     s.contract("syscall/readv/eventfd-split", Scope::Portable, counter);
     s.contract("syscall/fallocate/memfd-punch", Scope::Portable, holes);
+    s.contract("syscall/fallocate/direct", Scope::Portable, || {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir_in("/dev/shm")?;
+        let file = File::options()
+            .create_new(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(dir.path().join("data"))?;
+        // SAFETY: the owned writable file remains open for the syscall.
+        ok(unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, 8192) })?;
+        ensure!(file.metadata()?.len() == 8192);
+        Ok(())
+    });
     s.contract("syscall/lseek/truncate-extents", Scope::Portable, extents);
     for (name, path) in [("shm", "/dev/shm"), ("tmp", "/tmp")] {
         s.contract(

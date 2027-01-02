@@ -1,36 +1,38 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
+
+use smoltcp::socket::{
+    tcp::SocketBuffer,
+    udp::{PacketBuffer, PacketMetadata},
+};
 
 pub(super) type RawTcpSocket = smoltcp::socket::tcp::Socket<'static>;
 pub type RawUdpSocket = smoltcp::socket::udp::Socket<'static>;
 
+fn buffer<T: Copy>(len: usize, initial: T) -> Option<Vec<T>> {
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(len).ok()?;
+    slots.resize(len, initial);
+    Some(slots)
+}
+
 pub(super) fn new_tcp_socket() -> Option<Box<RawTcpSocket>> {
-    fn buffer(len: usize) -> Option<smoltcp::socket::tcp::SocketBuffer<'static>> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).ok()?;
-        bytes.resize(len, 0);
-        Some(smoltcp::socket::tcp::SocketBuffer::new(bytes))
-    }
-    let rx = buffer(TCP_RECV_BUF_LEN)?;
-    let tx = buffer(TCP_SEND_BUF_LEN)?;
+    let rx = SocketBuffer::new(buffer(TCP_RECV_BUF_LEN, 0)?);
+    let tx = SocketBuffer::new(buffer(TCP_SEND_BUF_LEN, 0)?);
     Some(Box::new(RawTcpSocket::new(rx, tx)))
 }
 
-pub(super) fn new_udp_socket() -> Box<RawUdpSocket> {
-    let raw_udp_socket = {
-        let metadata = smoltcp::socket::udp::PacketMetadata::EMPTY;
-        let rx_buffer = smoltcp::socket::udp::PacketBuffer::new(
-            vec![metadata; UDP_METADATA_LEN],
-            vec![0u8; UDP_RECV_PAYLOAD_LEN],
-        );
-        let tx_buffer = smoltcp::socket::udp::PacketBuffer::new(
-            vec![metadata; UDP_METADATA_LEN],
-            vec![0u8; UDP_SEND_PAYLOAD_LEN],
-        );
-        RawUdpSocket::new(rx_buffer, tx_buffer)
-    };
-    Box::new(raw_udp_socket)
+pub(super) fn new_udp_socket() -> Option<Box<RawUdpSocket>> {
+    fn packets(len: usize) -> Option<PacketBuffer<'static>> {
+        Some(PacketBuffer::new(
+            buffer(UDP_METADATA_LEN, PacketMetadata::EMPTY)?,
+            buffer(len, 0)?,
+        ))
+    }
+    let rx = packets(UDP_RECV_PAYLOAD_LEN)?;
+    let tx = packets(UDP_SEND_PAYLOAD_LEN)?;
+    Some(Box::new(RawUdpSocket::new(rx, tx)))
 }
 
 // TCP socket buffer sizes:

@@ -47,9 +47,7 @@ enum Scope {
 impl Scope {
     fn includes(self, target: Target) -> bool {
         match self {
-            Self::Portable => true,
-            // The x86 Linux FW profile disables CONFIG_IPV6.
-            Self::Ipv6 => target != Target::LinuxFw || cfg!(target_arch = "aarch64"),
+            Self::Portable | Self::Ipv6 => true,
             Self::GuestPair | Self::Staged => target != Target::Linux,
             Self::Rngk => target == Target::Rngk,
         }

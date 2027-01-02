@@ -136,7 +136,9 @@ impl<'a> Layers<'a> {
             if final_pass {
                 self.release_input(index)?;
             }
-            unpack_observed(archive, destination, |change| self.index.record(change))?;
+            unpack_observed(archive, destination, self.store.guest_image, |change| {
+                self.index.record(change)
+            })?;
             progress(PullProgress::LayerReady {
                 digest: layer.digest.clone(),
                 cached: false,

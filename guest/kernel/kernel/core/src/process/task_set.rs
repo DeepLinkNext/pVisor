@@ -113,7 +113,7 @@ impl TaskSet {
     }
 
     /// Returns whether an `execve` has been initiated.
-    pub(super) fn in_execve(&self) -> bool {
+    pub(crate) fn in_execve(&self) -> bool {
         self.in_execve
     }
 

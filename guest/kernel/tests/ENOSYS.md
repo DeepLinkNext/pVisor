@@ -50,8 +50,8 @@ corresponding effects can be guaranteed.
 | P1 | `splice`, `tee`, `vmsplice` | Pipe transfer and duplication need short I/O, backpressure, offsets, nonblocking behavior and `SIGPIPE`. |
 | P1 | `timer_getoverrun` | Count expirations while notification is pending and latch the result at delivery. |
 | P1 | `mlock`, `mlock2`, `munlock`, `mlockall`, `munlockall` | Enforce residency, limits, lazy locking, unmap and fork semantics. |
-| P1 | `membarrier` | Implement registration and barriers across scheduling transitions before advertising command bits. |
-| P1 | `shmget`, `shmctl`, `shmat`, `shmdt` | Database workloads need shared mappings, permissions and removal on final detach. |
+| ARM verification pending | `membarrier` | Private expedited barriers and registration are implemented. The original ARM comparison predates this change. |
+| ARM verification pending | `shmget`, `shmctl`, `shmat`, `shmdt` | Basic [shared memory operations](../README.md#tests-and-hardware-acceptance) are implemented. The original ARM comparison above predates this change. |
 | P2 | `msgget`, `msgctl`, `msgrcv`, `msgsnd` | System V message selection, limits and wakeup on removal. |
 | P2 | `mq_open`, `mq_unlink`, `mq_timedsend`, `mq_timedreceive`, `mq_notify`, `mq_getsetattr` | POSIX queue names, priorities, deadlines and notification. |
 | P2 | `io_setup`, `io_destroy`, `io_submit`, `io_cancel`, `io_getevents`, `io_pgetevents` | Native AIO submission, cancellation, completion and teardown. |
@@ -71,6 +71,6 @@ corresponding effects can be guaranteed.
 | P3 | `memfd_secret`, `mseal` | Enforce secret memory or immutable mapping constraints. |
 | P3 | `remap_file_pages` | Legacy nonlinear file mappings. |
 | P3 | `process_madvise`, `process_mrelease` | Remote memory authority and exit-time reclamation. |
-| P3 | `seccomp` | Filtering and inheritance must be enforced before success can be reported. |
+| ARM verification pending | `seccomp` | [Filter mode subset and TSYNC](../README.md#tests-and-hardware-acceptance) implemented after the original comparison. |
 | P3 | `restart_syscall` | Save interrupted operations and restore the remaining timeout. |
 | Fallback | `rseq` | Existing dispatch intentionally returns `ENOSYS`. Keep the libc fallback until preemption, migration and signal delivery can abort critical sections. |

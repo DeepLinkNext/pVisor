@@ -17,21 +17,32 @@ def unpack(archive, root):
         if hashlib.sha256(stream.read()).hexdigest() != ARCHIVE_SHA256:
             raise ValueError(f"expected the pinned awesome-compose archive at {REVISION}")
         stream.seek(0)
+        root.mkdir(mode=0o700)
         with tarfile.open(fileobj=stream, mode="r:gz") as source:
             for entry in source:
-                if entry.isdir():
-                    continue
                 relative = Path(entry.name).relative_to(f"awesome-compose-{REVISION}")
-                if not entry.isfile() or ".." in relative.parts:
+                if ".." in relative.parts or not (entry.isfile() or entry.isdir()):
                     raise ValueError(f"unexpected archive entry: {entry.name}")
                 target = root / relative
+                if entry.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(source.extractfile(entry).read())
                 target.chmod(0o755 if entry.mode & 0o111 else 0o644)
+        # Non-root services traverse bind directories even under a private host umask.
+        for directory in root.rglob("*"):
+            if directory.is_dir():
+                directory.chmod(0o755)
 
 
-def measure(root, binary, reference):
+def measure(root, binary, reference, publish_udp=False, guest_caps=()):
     samples = root / "samples"
+    compose = [binary, "compose"]
+    if publish_udp:
+        compose.append("--publish-udp")
+    for cap in guest_caps:
+        compose.extend(["--allow-guest-cap", cap])
     env = {
         "HOME": str(root),
         "PATH": "/usr/bin:/bin",
@@ -62,7 +73,7 @@ def measure(root, binary, reference):
         upstream = run(cwd, reference, *config)
         upstream.check_returncode()
         services = json.loads(upstream.stdout)["services"]
-        local = run(cwd, binary, "compose", *config)
+        local = run(cwd, *compose, *config)
         error = local.stderr.decode(errors="replace").strip().replace(str(root), "<root>")
         projects[name] = {
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
@@ -70,7 +81,7 @@ def measure(root, binary, reference):
             "requires_build": any(s.get("build") for s in services.values()),
             "config": (error[:400] or f"exit {local.returncode}") if local.returncode else None,
             "runtime_config": check(
-                cwd, binary, "compose", "-f", path.name, "config", "-q", "--check-runtime"
+                cwd, *compose, "-f", path.name, "config", "-q", "--check-runtime"
             ),
         }
         if not local.returncode:
@@ -81,7 +92,7 @@ def measure(root, binary, reference):
             output.write_bytes(local.stdout)
             exports[name] = check(cwd, reference, "-f", output, "config", "-q")
             output.write_bytes(upstream.stdout)
-            imports[name] = check(cwd, binary, "compose", "-f", output, "config", "-q")
+            imports[name] = check(cwd, *compose, "-f", output, "config", "-q")
         for key, service in services.items():
             build = service.get("build")
             if not build:
@@ -98,9 +109,7 @@ def measure(root, binary, reference):
                     args.extend(["--build-arg", f"{arg}={value}"])
             builds[f"{name}/{key}"] = check(cwd, *args, context)
         if projects[name]["requires_build"] and not local.returncode:
-            projects[name]["build"] = check(
-                cwd, binary, "compose", "-f", path.name, "build", "--check"
-            )
+            projects[name]["build"] = check(cwd, *compose, "-f", path.name, "build", "--check")
 
     if (
         len(projects) != 39
@@ -113,6 +122,8 @@ def measure(root, binary, reference):
         raise ValueError("read-only check initialized storage")
     return {
         "revision": REVISION,
+        "publish_udp": publish_udp,
+        "allowed_guest_caps": list(guest_caps),
         "reference": run(root, reference, "version").stdout.decode().strip(),
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "projects": projects,
@@ -127,11 +138,24 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--docker-compose", required=True, type=Path)
     parser.add_argument("--archive", required=True, type=Path)
+    parser.add_argument("--publish-udp", action="store_true")
+    parser.add_argument(
+        "--allow-guest-cap",
+        action="append",
+        default=[],
+        choices=["NET_ADMIN", "SYS_NICE", "SYS_TIME"],
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         unpack(args.archive, root / "samples")
-        report = measure(root, args.binary.resolve(), args.docker_compose.resolve())
+        report = measure(
+            root,
+            args.binary.resolve(),
+            args.docker_compose.resolve(),
+            args.publish_udp,
+            args.allow_guest_cap,
+        )
     groups = {
         "config": [item["config"] for item in report["projects"].values()],
         "runtime_config": [item["runtime_config"] for item in report["projects"].values()],

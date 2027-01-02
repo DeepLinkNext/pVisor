@@ -251,6 +251,12 @@ impl ReadOnlyBackend for Projection {
     fn attributes(&self, relative: &Path) -> io::Result<FileAttr> {
         self.node(relative).map(|node| node.attr)
     }
+    fn file_capability(
+        &self,
+        relative: &Path,
+    ) -> io::Result<Option<pvisor_overlay_core::backend::FileCapability>> {
+        self.node(relative).map(|node| node.capability)
+    }
     fn directory_entries(
         &self,
         relative: &Path,
@@ -316,6 +322,9 @@ impl ReadOnlyBackend for Projection {
     }
     fn materialize_file(&self, relative: &Path) -> io::Result<()> {
         let node = self.project(relative)?;
+        if node.capability.is_some() {
+            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
         if node.attr.kind != FileType::RegularFile {
             return Ok(());
         }
@@ -385,6 +394,9 @@ impl ReadOnlyBackend for Projection {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
         let node = self.node(relative)?;
+        if node.capability.is_some() {
+            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
         if node.attr.kind != FileType::RegularFile {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }

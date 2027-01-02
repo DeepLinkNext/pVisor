@@ -96,6 +96,7 @@ mod listmount;
 mod listxattr;
 mod lseek;
 mod madvise;
+mod membarrier;
 mod memfd_create;
 mod mincore;
 mod mkdir;
@@ -152,6 +153,7 @@ mod sched_setattr;
 mod sched_setparam;
 mod sched_setscheduler;
 mod sched_yield;
+pub(crate) mod seccomp;
 mod select;
 mod semctl;
 mod semget;
@@ -181,6 +183,7 @@ mod setsid;
 mod setsockopt;
 mod setuid;
 mod setxattr;
+mod shm;
 mod shutdown;
 mod sigaltstack;
 mod signalfd;
@@ -340,6 +343,9 @@ macro_rules! impl_syscall_nums_and_dispatch_fn {
 
             let syscall_number = user_ctx.syscall_num() as u64;
             $crate::syscall::profile::record(syscall_number);
+            if let Some(result) = $crate::syscall::seccomp::enforce(ctx, user_ctx) {
+                return result;
+            }
             if ostd::log_enabled!(ostd::log::Level::Info) {
                 log_syscall_entry(syscall_number, ctx);
             }

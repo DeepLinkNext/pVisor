@@ -8,6 +8,22 @@ use std::{
 };
 
 pub(super) fn register(s: &mut Suite) {
+    s.contract("sysfs/cpu/masks", Scope::Portable, || {
+        let count = fs::read_to_string("/proc/cpuinfo")?
+            .lines()
+            .filter(|line| line.starts_with("processor"))
+            .count();
+        ensure!(count > 0);
+        let mask = if count == 1 {
+            "0\n".into()
+        } else {
+            format!("0-{}\n", count - 1)
+        };
+        for name in ["possible", "online", "present"] {
+            ensure!(fs::read_to_string(format!("/sys/devices/system/cpu/{name}"))? == mask);
+        }
+        Ok(())
+    });
     const PATH: &str = "/sys/class/mem/null/dev";
     s.case("sysfs/mem.null.dev/stat", [page(), page(), 0], || {
         let m = File::open(PATH)?.metadata()?;

@@ -125,6 +125,10 @@ impl MMIODeviceManager {
         type_id: u32,
         device_id: String,
     ) -> Result<(u64, u32)> {
+        #[cfg(target_arch = "x86_64")]
+        if self.irq == crate::vmm::direct_ring_bells::BELL_IRQ {
+            self.irq += 1;
+        }
         if self.irq > self.last_irq {
             return Err(Error::IrqsExhausted);
         }
@@ -479,6 +483,47 @@ mod tests {
             ),
             "no more IRQs are available".to_string()
         );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn native_mmio_skips_ring_and_stops_at_last_ioapic_pin() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x2000)]).unwrap();
+        let vm = builder::setup_vm(&mem, false).unwrap();
+        let _ioapic = KvmIoapic::new(vm.fd()).unwrap();
+        let mut manager = MMIODeviceManager::new(
+            &mut 0xd000_0000,
+            (arch::IRQ_BASE, kvm_bindings::KVM_IOAPIC_NUM_PINS - 1),
+        );
+        let mut cmdline = kernel_cmdline::Cmdline::new(4096);
+        for irq in (5..=15).chain(17..=23) {
+            let id = format!("dummy-{irq}");
+            manager
+                .register_virtio_device(
+                    vm.fd(),
+                    mem.clone(),
+                    Arc::new(Mutex::new(DummyDevice::new())),
+                    &mut cmdline,
+                    0,
+                    &id,
+                )
+                .unwrap();
+            assert_eq!(
+                manager.id_to_dev_info[&(DeviceType::Virtio(0), id)]._irq,
+                irq
+            );
+        }
+        assert!(matches!(
+            manager.register_virtio_device(
+                vm.fd(),
+                mem,
+                Arc::new(Mutex::new(DummyDevice::new())),
+                &mut cmdline,
+                0,
+                "extra",
+            ),
+            Err(Error::IrqsExhausted)
+        ));
     }
 
     #[test]

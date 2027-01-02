@@ -6,6 +6,7 @@ mod linger_option;
 mod message_flags;
 mod message_header;
 pub(super) mod options;
+pub(crate) use options::check_current_privileged as check_net_admin;
 mod port_privilege;
 mod recv_output;
 mod shutdown_cmd;

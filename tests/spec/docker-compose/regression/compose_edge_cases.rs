@@ -133,6 +133,74 @@ fn compose_native_secret_is_read_only_and_scoped_to_granted_service() {
 }
 
 #[test]
+#[ignore = "requires native Linux guest virtualization, firmware and a fixture image with sh"]
+fn compose_native_nonroot_service_reopens_private_output_pipes_and_can_bind_low_ports() {
+    let case = Case::new();
+    case.write(serde_json::json!({
+        "services": {"web": {"image": "fixture:latest", "user": "1000:1000"}}
+    }));
+    let output = case.call(
+        &[
+            "run",
+            "--rm",
+            "web",
+            "sh",
+            "-ec",
+            "read low </proc/sys/net/ipv4/ip_unprivileged_port_start; test \"$low\" = 0; \
+           echo access >>/dev/stdout; echo error >>/dev/stderr",
+        ],
+        0,
+    );
+    assert_eq!(output.stdout, b"access\n");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("error\n"));
+    case.call(&["down", "-v"], 0);
+}
+
+#[test]
+#[ignore = "requires Linux guest virtualization, matching firmware, sh and sleep"]
+fn compose_native_private_pid_exec_and_guest_admin_are_service_scoped() {
+    let case = Case::new();
+    case.write(serde_json::json!({
+        "services": {
+            "gateway": {
+                "image": "fixture:latest", "command": ["sleep", "120"],
+                "pid": "private", "cap_add": ["NET_ADMIN"],
+                "sysctls": ["net.ipv4.conf.all.src_valid_mark=1"]
+            },
+            "plain": {
+                "image": "fixture:latest", "command": ["sleep", "120"], "pid": "private"
+            }
+        }
+    }));
+    case.call(&["--allow-guest-cap", "NET_ADMIN", "up", "--wait"], 0);
+    let check = |name, expected: &[u8]| {
+        let output = case.exec(
+            name,
+            r#"
+            read init </proc/1/comm
+            read mark </proc/sys/net/ipv4/conf/all/src_valid_mark
+            while read field mask rest; do
+                if test "$field" = CapBnd:; then
+                    echo "$init $mark $((0x$mask & 0x02811000))"
+                    exit 0
+                fi
+            done </proc/self/status
+            exit 1
+            "#,
+            0,
+        );
+        assert_eq!(output.stdout, expected);
+    };
+    // NET_ADMIN is bit 12; SYS_MODULE, SYS_NICE and SYS_TIME must remain absent.
+    check("gateway", b"sleep 1 4096\n");
+    check("plain", b"sleep 0 0\n");
+    case.call(&["stop", "-t", "1", "gateway"], 0);
+    case.call(&["start", "gateway"], 0);
+    check("gateway", b"sleep 1 4096\n");
+    case.call(&["down", "-v", "-t", "1"], 0);
+}
+
+#[test]
 #[ignore = "requires native virtualization, firmware and a fixture image with sh, cat and sleep"]
 fn compose_native_ports_hostname_and_anonymous_volume_survive_recreation() {
     let case = Case::new();

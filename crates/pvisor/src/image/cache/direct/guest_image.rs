@@ -254,7 +254,8 @@ fn build(
             } in children
             {
                 let name = name.as_bytes();
-                if name.len() > 255
+                if child.capability.is_some()
+                    || name.len() > 255
                     || std::str::from_utf8(name).is_err()
                     || !matches!(
                         child.attr.kind,

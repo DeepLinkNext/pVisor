@@ -34,6 +34,32 @@ use protocol::hash;
 pub use protocol::{MAX_READ, Request, Response};
 pub use transport::default_endpoint;
 
+use pvisor_overlay_core::backend::FileCapability;
+
+// Append-only Image Pack kind tags and their matching RPC spellings. A reader
+// that doesn't know the kind must not treat the entry as an ordinary file.
+const CAPABILITY_KINDS: &[(u8, &str, FileCapability)] = &[
+    (
+        4,
+        "file-cap-net-bind-service-ep",
+        FileCapability::BindService,
+    ),
+    (
+        5,
+        "file-cap-net-bind-service-eip",
+        FileCapability::BindServiceInheritable,
+    ),
+    (6, "file-cap-setgid-ep", FileCapability::SetGid),
+    (7, "file-cap-setuid-ep", FileCapability::SetUid),
+];
+
+fn file_capability(kind: &str) -> Option<FileCapability> {
+    CAPABILITY_KINDS
+        .iter()
+        .find(|(_, name, _)| *name == kind)
+        .map(|&(_, _, cap)| cap)
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod lazy;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

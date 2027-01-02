@@ -17,6 +17,15 @@ pub(crate) struct ComposeArgs {
     /// Override the project name.
     #[arg(short = 'p', long)]
     project_name: Option<String>,
+    /// Guest RAM for services without a memory limit (config, up and run only).
+    #[arg(long, value_name = "SIZE")]
+    default_memory: Option<String>,
+    /// Allow explicitly declared IPv4 UDP publications (not UDP egress).
+    #[arg(long)]
+    publish_udp: bool,
+    /// Permit requested Linux guest capabilities (NET_ADMIN, SYS_NICE, SYS_TIME). Repeatable.
+    #[arg(long, value_name = "NAME")]
+    allow_guest_cap: Vec<docker::GuestCapability>,
     #[command(subcommand)]
     command: ComposeCommand,
 }
@@ -123,11 +132,11 @@ enum ComposeCommand {
         #[arg(value_name = "SERVICE")]
         services: Vec<String>,
     },
-    /// Print the active host endpoint for a service's private TCP port.
+    /// Print the active host endpoint for a service's private TCP or UDP port.
     Port {
         service: String,
-        #[arg(value_parser = super::port::guest_port, value_name = "PRIVATE_PORT")]
-        port: std::num::NonZeroU16,
+        #[arg(value_parser = super::port::guest_port, value_name = "PRIVATE_PORT[/tcp|/udp]")]
+        port: super::port::GuestPort,
     },
     /// List project containers.
     Ps {
@@ -236,6 +245,16 @@ fn tail(value: &str) -> Result<docker::LogStart, String> {
 }
 
 pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
+    ensure!(
+        args.default_memory.is_none()
+            || matches!(
+                args.command,
+                ComposeCommand::Config { .. }
+                    | ComposeCommand::Up { .. }
+                    | ComposeCommand::Run { .. }
+            ),
+        "--default-memory requires config, up or run"
+    );
     if let ComposeCommand::Down {
         project_only: true,
         timeout,
@@ -283,12 +302,32 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         | ComposeCommand::Stop { .. }
         | ComposeCommand::Down { .. } => LoadMode::Existing,
     };
-    let project = Project::load_with_env_files(
+    let explicit_admission = (args.publish_udp || !args.allow_guest_cap.is_empty())
+        && matches!(mode, LoadMode::Admission);
+    let mut project = Project::load_with_env_files(
         args.file.as_deref(),
         args.project_name.as_deref(),
         &args.env_files,
-        mode,
+        if explicit_admission {
+            LoadMode::Plan
+        } else {
+            mode
+        },
     )?;
+    if args.publish_udp {
+        project.enable_udp_publication();
+    }
+    for cap in args.allow_guest_cap {
+        project.allow_guest_capability(cap);
+    }
+    if explicit_admission {
+        project.check_runtime()?;
+    }
+    if let Some(size) = args.default_memory {
+        project
+            .set_default_memory(&size)
+            .context("--default-memory")?;
+    }
     if let ComposeCommand::Config {
         quiet,
         check_runtime,

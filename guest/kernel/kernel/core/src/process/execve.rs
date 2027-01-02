@@ -72,19 +72,25 @@ pub(crate) fn do_execve(
         envp
     );
 
-    let executable_path = executable.path().clone();
     let program_to_load = ProgramToLoad::from_executable(executable, &path_resolver, argv, envp)?;
     program_to_load.check_string_limit(string_limit)?;
+    let no_new_privs = ctx.posix_thread.credentials().no_new_privs();
     let exec_cred = prepare_exec_cred(program_to_load.elf_path(), ctx)?;
 
-    let process_vm = ProcessVm::new(executable_path.clone());
+    // /proc/self/exe identifies the interpreter, while AT_EXECFN retains the script path.
+    let process_vm = ProcessVm::new(program_to_load.elf_path().clone());
     process_vm.set_dumpable(exec_cred.dumpable);
+    process_vm.set_coredump_filter(ctx.user_space().vmar().process_vm().coredump_filter());
     let new_vmar = VmarHandle::new(process_vm);
     let elf_load_info = program_to_load.load_to_vmar(&new_vmar, &path_resolver)?;
 
     // Ensure no other thread is concurrently performing exit_group or execve.
     // If such an operation is in progress, return EAGAIN.
     let mut task_set = ctx.process.tasks().lock();
+    // A concurrent seccomp TSYNC may have forbidden the prepared privilege gain.
+    if no_new_privs != ctx.posix_thread.credentials().no_new_privs() {
+        return_errno!(Errno::EAGAIN);
+    }
     if task_set.has_exited_group() || task_set.in_execve() {
         return_errno_with_message!(
             Errno::EAGAIN,

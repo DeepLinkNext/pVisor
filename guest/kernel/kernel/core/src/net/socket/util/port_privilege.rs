@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 
-use core::ops::Range;
-
 use crate::{
     prelude::*,
     process::{UserNamespace, credentials::capabilities::CapSet, posix_thread::AsPosixThread},
     security::lsm::hooks as lsm_hooks,
 };
 
-const PRIVILEGED_PORTS: Range<u16> = 0..1024;
-
-/// Checks if the port is privileged and, if so, whether the thread is allowed to bind to it.
-pub(crate) fn check_port_privilege(port: u16) -> Result<()> {
-    if !PRIVILEGED_PORTS.contains(&port) {
+/// Check the caller against the transport's privileged port range.
+pub(crate) fn check_port_privilege(port: u16, unprivileged_start: u16) -> Result<()> {
+    if port >= unprivileged_start {
         return Ok(());
     }
 

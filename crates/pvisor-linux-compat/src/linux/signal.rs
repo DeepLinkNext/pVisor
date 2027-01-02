@@ -17,6 +17,30 @@ pub(super) use lifecycle::after_exec;
 
 pub(super) fn register(s: &mut Suite) {
     lifecycle::register(s);
+    s.contract("procfs/status/signal-masks", Scope::Portable, || {
+        install(libc::SIGQUIT, 0)?;
+        change(SIG_BLOCK, &[SIGUSR1])?;
+        // SAFETY: change only this case process's disposition.
+        ensure!(unsafe { libc::signal(libc::SIGUSR2, libc::SIG_IGN) } != libc::SIG_ERR);
+        for path in ["/proc/self/status", "/proc/thread-self/status"] {
+            let status = fs::read_to_string(path)?;
+            for (field, sig) in [
+                ("SigCgt:", libc::SIGQUIT),
+                ("SigIgn:", libc::SIGUSR2),
+                ("SigBlk:", SIGUSR1),
+            ] {
+                let value = status
+                    .lines()
+                    .find_map(|s| s.strip_prefix(field))
+                    .context("signal mask")?
+                    .trim();
+                ensure!(
+                    value.len() == 16 && u64::from_str_radix(value, 16)? & (1 << (sig - 1)) != 0
+                );
+            }
+        }
+        Ok(())
+    });
     for (name, code, status) in [
         ("exit", libc::CLD_EXITED, 7),
         ("kill", libc::CLD_KILLED, SIGKILL),

@@ -431,7 +431,6 @@ fn usage(command: Command, name: &str) -> Command {
         }
         "wait" | "container wait" => "CONTAINER [CONTAINER...]",
         "attach" | "container attach" | "logs" | "container logs" => "[OPTIONS] CONTAINER",
-        "port" | "container port" => "CONTAINER [PRIVATE_PORT[/tcp]]",
         "container export" => "[OPTIONS] CONTAINER",
         "images" | "image ls" => "[OPTIONS] [REPOSITORY[:TAG]]",
         "rmi" | "image rm" => "[OPTIONS] IMAGE [IMAGE...]",
@@ -540,7 +539,7 @@ fn examples(path: &str) -> &'static [&'static str] {
             "--since 10m -t web",
             "--latest-run web",
         ],
-        "port" | "container port" => &["web", "web 8080/tcp"],
+        "port" | "container port" => &["web", "web 8080/tcp", "dns 53/udp"],
         "network" => &["ls", "inspect dev"],
         "network create" => &["dev", "--subnet 192.168.50.0/24 dev"],
         "network inspect" | "network rm" => &["dev"],

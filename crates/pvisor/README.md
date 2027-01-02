@@ -1372,6 +1372,11 @@ selection takes precedence. Branchable, managed memory, memory pool and shared
 kernel profiles retain their previous selection. The owner opens the image and
 starts the VMM with the same kernel choice. Low-level VM defaults are unchanged.
 
+For named networks, including Compose bridges, PID 1 sets the guest's
+`net.ipv4.ip_unprivileged_port_start` to 0 on Linux FW and RNGK. Non-root
+services can bind low IP ports inside the VM. Host publication still uses
+the host caller's permissions.
+
 `docker::Create::versioned` requires a single staged bind and rejects a native
 storage decision before starting the workload. `WorkspaceStorage::check_source`
 checks only the source tree. `Store::change_live_pin` requires quiescent writers
@@ -1624,6 +1629,21 @@ declares internal TCP ports without publishing them. Local file secrets use
 read-only, single-file shares at `/run/secrets/KEY`. The file-only constraint
 persists in reserved `io.pvisor.compose.file-secret.*` labels so that a
 directory substituted on restart cannot turn a file grant into a tree grant.
+UDP publication is opt-in. Load with `LoadMode::Plan`, call
+`Project::enable_udp_publication`, then `check_runtime` before admission.
+The owner binds TCP and UDP independently, including dynamic host ports,
+and transfers them to the VM network worker. Only replies to recent UDP
+clients can leave the VM through those sockets.
+For a service declaring `cap_add`, use the same planning flow and call
+`Project::allow_guest_capability` for each approved `GuestCapability`.
+Only the requested subset of `NET_ADMIN`, `SYS_NICE` and `SYS_TIME` is
+added to that service's Linux bounding set. Missing grants and other
+capabilities fail before admission. The only accepted sysctl,
+`net.ipv4.conf.all.src_valid_mark` (0 or 1), requires the service's own
+`NET_ADMIN`. `pid: private` requests a nested workload PID namespace.
+All three settings select Linux firmware and are persisted in `Create`,
+not derived from image labels. Existing containers keep their settings on
+restart. None of these options adds a host capability or changes egress.
 `Project::restart` operates on
 recorded containers. `Project::run_once` attaches a disposable, non-member
 job to the project network without claiming the service alias or ports.
@@ -1720,6 +1740,11 @@ success/failure. Docker pull still resolves manifest/config, then reuses a
 matching shared pool revision without downloading layers. Local pool tags remain
 available offline until an explicit pull/refresh or another publication replaces
 them. Build tags also publish Image Pack references usable by Sessions without a registry.
+For Linux Docker imports, guest devtmpfs supplies `/dev/console`, `/dev/null`,
+`/dev/zero`, `/dev/random` and `/dev/urandom`. Only zero-length character
+device entries with the matching Linux major and minor numbers at these
+exact paths may be omitted. They replace any prior layer entry and never
+create a host device. Other device nodes still fail layer admission.
 On Linux, OCI imports keep numeric owners and full modes for directories and
 regular files in `user.containers.override_stat`, not host ownership or set-ID
 bits. The import filesystem must support user xattrs. For images pulled before
@@ -2105,9 +2130,17 @@ Guest mmap uses the existing ordinary virtio-fs/page-cache path; this change doe
 not enable DAX or make the mutable physical projection Immutable. A cold small
 read can decode an entire content chunk; warm-cache latency and mmap performance
 need separate workload measurements. Pool compression/deduplication tests are
-not Docker disk-use comparisons. Local pool imports explicitly reject arbitrary
-xattrs other than the existing ownership/mode override rather than dropping
-required attributes. On macOS, the exact host-only `com.apple.provenance`
+not Docker disk-use comparisons. Linux Docker pulls preserve a bounded subset
+of `SCHILY.xattr.security.capability` on regular files: single-bit Linux v2
+`cap_net_bind_service=ep` or `=eip`, `cap_setgid=ep` and `cap_setuid=ep`.
+Private extraction stages the record in a user xattr. Image Pack file kinds
+4–7 respectively carry these cases; old readers reject the unknown kinds.
+The VM projection returns the original bytes only through virtio-fs. Native
+files do not acquire these privileges. These images require packing before
+launch and cannot use a mapped index without capability metadata. Copy-up
+and flattened export of a capability-bearing file are unsupported.
+Other extended attributes beyond the existing ownership/mode override fail
+closed. On macOS, the exact host-only `com.apple.provenance`
 attribute is ignored during import without removing or changing it on the source;
 other attributes, including other `com.apple.*` names, remain rejected.
 File ownership, modes, timestamps, symlinks and hardlinks
@@ -2267,8 +2300,12 @@ linking the private snapshot back to host source inodes.
 Rootless Linux exports private host-user-owned symlinks as guest root in OCI
 output, without chowning host files. Non-root symlink ownership is rejected on
 hosts that cannot represent it; this is not full guest symlink-owner support.
-Failure never publishes a partial stage. Unsupported special files
-and file capabilities fail explicitly. See the CLI README for the Dockerfile
+Failure never publishes a partial stage. A RUN leaving Unix sockets or FIFOs
+keeps its private overlay for subsequent steps and disables caching for the
+rest of that stage. `COPY --from` can still select unrelated artifacts.
+Selecting an IPC entry (including through a directory or glob), using that
+tree as a `FROM` base, or publishing it fails. Other unsupported special
+files and file capabilities fail explicitly. See the CLI README for the Dockerfile
 subset, RUN checkpoint behavior and platform validation limits.
 
 ### Generation-scoped staged binds (Linux only)
@@ -3054,6 +3091,12 @@ Compose promotion retains the candidate's address for DNS assignment without
 turning it into a static request. Before starting an inactive member, Compose
 clears an older accidental pin only if the recorded service hash matches the
 resolved definition and that definition requests no static address.
+On named Docker networks, Linux FW and RNGK allow non-root listeners on low
+guest ports. Host publication permissions, offline guests and builder RUN VMs
+retain their existing policies.
+`compose::Project::set_default_memory` fills only missing service limits.
+The resolved `mem_limit` participates in config export and reconciliation;
+it never changes the separate build VM budget.
 User-defined networks publish live container names in DNS with zero TTL; missing
 bare member names return NXDOMAIN and never become host egress grants. Default
 bridge permits IP connectivity without member-name DNS. Different stores have

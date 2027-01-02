@@ -26,6 +26,8 @@ use crate::utils::eventfd::{EventFd, EFD_CLOEXEC, EFD_NONBLOCK};
 
 const VERSION: u8 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Reserved even without a direct ring so the MMIO device layout stays stable.
+pub(crate) const BELL_IRQ: u32 = 16;
 
 pub(crate) struct DirectRingBells {
     tx: EventFd,
@@ -197,9 +199,7 @@ impl DirectRingBells {
     }
 
     pub(crate) fn register(&self, vm: &kvm_ioctls::VmFd) -> Result<(), kvm_ioctls::Error> {
-        // Outside the ring mapping and standard MMIO GSI allocation (5–15).
         const BELL_MMIO: u64 = 0x1_0040_0000;
-        const BELL_IRQ: u32 = 16;
         vm.register_irqfd(&self.rx, BELL_IRQ)?;
         vm.register_ioevent(&self.tx, &kvm_ioctls::IoEventAddress::Mmio(BELL_MMIO), 1u32)
     }

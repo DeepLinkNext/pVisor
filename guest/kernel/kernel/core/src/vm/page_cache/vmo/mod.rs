@@ -172,6 +172,8 @@ bitflags! {
         /// Set this flag if a VMO is backed by memory pages that supports
         /// Direct Memory Access (DMA) by devices.
         const DMA        = 1 << 2;
+        /// Anonymous shared segment created by shmget, detachable with shmdt.
+        const SYSV_SHM   = 1 << 3;
     }
 }
 
@@ -642,6 +644,10 @@ impl Vmo {
     /// locks need to be acquired.
     pub(crate) fn rmap(&self) -> &Mutex<Rmap> {
         &self.rmap
+    }
+
+    pub(crate) fn is_sysv_shm(&self) -> bool {
+        self.flags.contains(VmoFlags::SYSV_SHM)
     }
 
     /// Decommits anonymous pages in the specified byte range.

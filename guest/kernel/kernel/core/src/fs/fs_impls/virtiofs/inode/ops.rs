@@ -11,6 +11,7 @@ use aster_fuse::{
     GetattrFlags, ReadReq, ReleaseFlags, ReleaseKind, SetattrReq, SetattrValid, WriteFlags,
     WriteReq,
     ops::{
+        fallocate::FallocateOperation,
         getattr::{GetattrOperation, GetattrReq},
         init::{FuseInitFlags, FuseInitFlags2},
         open::{OpenOperation, OpenReq, OpendirOperation},
@@ -282,6 +283,43 @@ impl VirtioFsInode {
         inner.commit_local_write(new_size, attr_version);
 
         Ok(write_len)
+    }
+
+    pub(in virtiofs) fn allocate(
+        &self,
+        fh: FuseFileHandle,
+        offset: usize,
+        len: usize,
+        keep_size: bool,
+    ) -> Result<()> {
+        let fs = self.fs_ref();
+        if fs.wal_stage().is_some() {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let end = offset.checked_add(len).ok_or(Errno::EFBIG)?;
+        let mut inner = self.inner.write();
+        let op = FallocateOperation::new(fh, offset as u64, len as u64, keep_size);
+        if let Err(error) = fs.session().do_fuse_op(self.nodeid(), op) {
+            let error = Error::from(error);
+            if error.error() == Errno::ENOSYS {
+                return_errno!(Errno::EOPNOTSUPP);
+            }
+            return Err(error);
+        }
+        let old_size = self.size();
+        let size = if keep_size {
+            old_size
+        } else {
+            old_size.max(end)
+        };
+        if size > old_size
+            && let Some(cache) = inner.page_cache_mut()
+        {
+            cache.resize_from_backing(size, old_size)?;
+        }
+        inner.commit_local_write(size, fs.session().bump_attr_version());
+        self.set_size(size);
+        Ok(())
     }
 
     /// Writes file data directly to the server.

@@ -9,6 +9,84 @@ fn reconcile(project: &Project, store: &Store) -> Vec<Instance> {
 }
 
 #[test]
+fn guest_permissions_are_recorded_only_for_requesting_services() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let store = store(root.path());
+    let file = root.path().join("compose.yaml");
+    fs::write(
+        &file,
+        "services:
+  gateway:
+    image: fixture:latest
+    cap_add: [NET_ADMIN, CAP_NET_ADMIN]
+    pid: private
+    sysctls: {net.ipv4.conf.all.src_valid_mark: '0'}
+  plain: {image: 'fixture:latest'}",
+    )?;
+    let mut project = Project::load_with_env_files(Some(&file), Some("test"), &[], LoadMode::Plan)?;
+    assert!(project.check_runtime().is_err());
+    project.allow_guest_capability(GuestCapability::NetAdmin);
+    project.allow_guest_capability(GuestCapability::SysTime);
+    project.check_runtime()?;
+    let instances = reconcile(&project, &store);
+    assert_eq!(instances.len(), 2);
+    for instance in instances {
+        let host = &store.inspect_container(&instance.id)?["HostConfig"];
+        if instance.compose.as_ref().unwrap().service == "gateway" {
+            assert_eq!(host["CapAdd"], serde_json::json!(["NET_ADMIN"]));
+            assert_eq!(host["Sysctls"]["net.ipv4.conf.all.src_valid_mark"], "0");
+            assert_eq!(host["PidMode"], "private");
+            assert_eq!(
+                select_image_kernel(&instance.config, None, true)?,
+                GuestKernel::Linux
+            );
+            assert!(
+                select_image_kernel(&instance.config, Some("rust-native".as_ref()), true).is_err()
+            );
+        } else {
+            assert_eq!(host["CapAdd"], serde_json::json!([]));
+            assert!(host["Sysctls"].is_null());
+            assert_eq!(host["PidMode"], "");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_fallback_updates_only_unbounded_service_identity() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let mut project = load(
+        root.path(),
+        "services:
+  web: {image: 'fixture:latest'}
+  db: {image: 'fixture:latest', mem_limit: 256m}",
+    )
+    .unwrap();
+    let old = reconcile(&project, &store);
+    let before = project.config().unwrap();
+    assert!(project.set_default_memory("1m").is_err());
+    assert_eq!(project.config().unwrap(), before);
+    project.set_default_memory("1536MiB").unwrap();
+    let new = reconcile(&project, &store);
+    assert_eq!(new.len(), 2);
+    for instance in new {
+        let previous = old.iter().find(|p| p.name == instance.name).unwrap();
+        match instance.compose.as_ref().unwrap().service.as_str() {
+            "web" => {
+                assert_ne!(instance.id, previous.id);
+                assert_eq!(instance.config.memory_mib, 1536);
+            }
+            "db" => {
+                assert_eq!(instance.id, previous.id);
+                assert_eq!(instance.config.memory_mib, 256);
+            }
+            other => panic!("unexpected service {other}"),
+        }
+    }
+}
+
+#[test]
 fn compose_file_secrets_grant_a_read_only_file_not_its_parent_or_contents_in_config() {
     let root = tempfile::tempdir().unwrap();
     let store = store(root.path());

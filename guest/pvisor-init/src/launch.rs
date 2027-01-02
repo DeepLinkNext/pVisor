@@ -32,6 +32,21 @@ fn guest_path_starts_with(path: &Path, prefix: &Path) -> bool {
 impl GuestValidation for GuestConfig {
     fn validate(&self) -> io::Result<()> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+        if self.unprivileged_ports && self.network.is_none() {
+            return Err(invalid("unprivileged ports require guest networking"));
+        }
+        if self.ipv4_src_valid_mark.is_some()
+            && (self.network.is_none()
+                || !self
+                    .process
+                    .as_ref()
+                    .and_then(|p| p.capabilities.as_ref())
+                    .is_some_and(|caps| caps.contains(&12)))
+        {
+            return Err(invalid(
+                "src_valid_mark requires guest networking and NET_ADMIN",
+            ));
+        }
         if let Some(name) = &self.hostname
             && (!(1..=63).contains(&name.len())
                 || name.starts_with('-')
@@ -61,6 +76,11 @@ impl GuestValidation for GuestConfig {
             .as_ref()
             .and_then(|options| options.allocator_reclaim.as_ref())
         {
+            if self.private_pid {
+                return Err(invalid(
+                    "allocator reclaim requires the supervisor PID namespace",
+                ));
+            }
             let path = path
                 .to_str()
                 .ok_or_else(|| invalid("invalid reclaim SO path"))?;

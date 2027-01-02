@@ -29,6 +29,54 @@ fn call_env(directory: &Path, args: &[&str], environment: &[(&str, &str)]) -> Ou
 }
 
 #[test]
+fn compose_default_memory_respects_service_limits_and_is_not_a_build_setting() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::write(
+        dir.join("compose.yaml"),
+        r#"
+name: budgets
+services:
+  web: {image: web}
+  db: {image: db, mem_limit: 256m}
+  api: {image: api, deploy: {resources: {limits: {memory: 1G}}}}
+"#,
+    )
+    .unwrap();
+    let result = call(
+        dir,
+        &[
+            "compose",
+            "--default-memory",
+            "1536MiB",
+            "config",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(result.status.success(), "{result:?}");
+    let model: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let services = &model["services"];
+    assert_eq!(services["web"]["mem_limit"], "1536MiB");
+    assert_eq!(services["db"]["mem_limit"], "256m");
+    assert_eq!(services["api"]["mem_limit"], "1G");
+    assert!(
+        !call(dir, &["compose", "--default-memory", "1m", "config"])
+            .status
+            .success()
+    );
+    assert!(
+        !call(
+            dir,
+            &["compose", "--default-memory", "1g", "build", "--check"]
+        )
+        .status
+        .success()
+    );
+    assert!(!dir.join("store").exists());
+}
+
+#[test]
 fn compose_file_and_environment_select_one_project_before_accessing_storage() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -113,6 +161,103 @@ fn compose_file_and_environment_select_one_project_before_accessing_storage() {
         .stdout,
         b"main\n"
     );
+}
+
+#[test]
+fn compose_udp_publication_is_opt_in_and_does_not_enable_other_privileges() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("compose.yaml");
+    let args = [
+        "compose",
+        "--publish-udp",
+        "config",
+        "--check-runtime",
+        "-q",
+    ];
+    for ports in [
+        "['5000:5000/tcp', '5000:5000/udp']",
+        "[{target: 5000, published: 5000, protocol: udp}]",
+    ] {
+        fs::write(
+            &file,
+            format!("name: udp\nservices: {{app: {{image: sample, ports: {ports}}}}}"),
+        )
+        .unwrap();
+        let output = call(temp.path(), &args);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            !call(temp.path(), &["compose", "config", "--check-runtime", "-q"])
+                .status
+                .success()
+        );
+    }
+    for field in [
+        "ports: ['5000:0/udp']",
+        "ports: ['5000:53/tcp/udp']",
+        "cap_add: [NET_ADMIN]",
+        "network_mode: host",
+    ] {
+        fs::write(
+            &file,
+            format!("name: udp\nservices: {{app: {{image: sample, {field}}}}}"),
+        )
+        .unwrap();
+        assert!(!call(temp.path(), &args).status.success(), "{field}");
+    }
+    assert!(!temp.path().join("store").exists());
+}
+
+#[test]
+fn guest_capability_opt_in_is_per_name_and_never_permits_host_administration() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("compose.yaml");
+    let args = [
+        "compose",
+        "--allow-guest-cap",
+        "NET_ADMIN",
+        "--allow-guest-cap",
+        "SYS_NICE",
+        "config",
+        "--check-runtime",
+        "-q",
+    ];
+    for (field, allowed) in [
+        (
+            "cap_add: [CAP_NET_ADMIN, SYS_NICE], pid: private, sysctls: [net.ipv4.conf.all.src_valid_mark=1]",
+            true,
+        ),
+        ("cap_add: [SYS_TIME]", false),
+        ("cap_add: [NET_ADMIN, SYS_MODULE]", false),
+        ("cap_add: [ALL]", false),
+        ("pid: host", false),
+        ("pid: 'service:app'", false),
+        ("sysctls: [net.ipv4.conf.all.src_valid_mark=0]", false),
+        (
+            "cap_add: [NET_ADMIN], sysctls: [net.ipv4.conf.all.src_valid_mark=2]",
+            false,
+        ),
+        (
+            "cap_add: [NET_ADMIN], sysctls: [kernel.hostname=host]",
+            false,
+        ),
+        ("cap_add: [NET_ADMIN], ports: ['51820:51820/udp']", false),
+    ] {
+        fs::write(
+            &file,
+            format!("name: caps\nservices: {{app: {{image: sample, {field}}}}}"),
+        )
+        .unwrap();
+        let result = call_env(temp.path(), &args, &[("PVISOR_GUEST_KERNEL", "linux")]);
+        assert_eq!(result.status.success(), allowed, "{field}: {result:?}");
+        let native = call_env(
+            temp.path(),
+            &args,
+            &[("PVISOR_GUEST_KERNEL", "rust-native")],
+        );
+        assert!(!native.status.success(), "{field}");
+    }
+    assert!(!temp.path().join("store").exists());
+    assert!(!temp.path().join("sessions").exists());
 }
 
 #[test]

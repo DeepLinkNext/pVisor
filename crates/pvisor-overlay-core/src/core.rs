@@ -2839,6 +2839,13 @@ impl OverlayCore {
         metadata: &Metadata,
     ) -> io::Result<()> {
         let remote = crate::backend::attributes(source)?;
+        if metadata.is_file()
+            && remote.is_some()
+            && crate::backend::file_capability(source)?.is_some()
+        {
+            // A mutable copy would need capability revocation on every write path.
+            return Err(error(libc::EOPNOTSUPP));
+        }
         let uid = remote.as_ref().map_or(metadata.uid(), |a| a.uid);
         let gid = remote.as_ref().map_or(metadata.gid(), |a| a.gid);
         let mode = remote

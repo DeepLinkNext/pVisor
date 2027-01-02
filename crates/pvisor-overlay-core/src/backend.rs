@@ -26,6 +26,51 @@ pub enum FileType {
     CharDevice,
 }
 
+/// Linux VFS v2 file capabilities supported on immutable image files.
+/// Each supported record grants exactly one bit within Docker's guest bounding set.
+/// These are guest metadata, never a host `security.capability` attribute.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileCapability {
+    /// CAP_NET_BIND_SERVICE=ep.
+    BindService,
+    /// CAP_NET_BIND_SERVICE=eip.
+    BindServiceInheritable,
+    /// CAP_SETGID=ep.
+    SetGid,
+    /// CAP_SETUID=ep.
+    SetUid,
+}
+
+impl FileCapability {
+    /// Encode the complete Linux little-endian `vfs_cap_data` record.
+    pub fn linux_bytes(self) -> [u8; 20] {
+        let mut bytes = [0; 20];
+        bytes[..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+        let bit = match self {
+            Self::SetGid => 6,
+            Self::SetUid => 7,
+            Self::BindService | Self::BindServiceInheritable => 10,
+        };
+        bytes[4..8].copy_from_slice(&(1u32 << bit).to_le_bytes());
+        if self == Self::BindServiceInheritable {
+            bytes[8..12].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        }
+        bytes
+    }
+
+    /// Reject unknown revisions, flags, extra capabilities and malformed records.
+    pub fn from_linux_bytes(bytes: &[u8]) -> Option<Self> {
+        [
+            Self::BindService,
+            Self::BindServiceInheritable,
+            Self::SetGid,
+            Self::SetUid,
+        ]
+        .into_iter()
+        .find(|cap| cap.linux_bytes() == bytes)
+    }
+}
+
 /// Unix object metadata, independent of fuser replies and virtqueue buffers.
 #[derive(Clone, Debug)]
 pub struct FileAttr {
@@ -178,6 +223,11 @@ pub trait ReadOnlyBackend: Send + Sync {
         Ok(None)
     }
     fn attributes(&self, relative: &Path) -> io::Result<FileAttr>;
+    /// Guest-only privilege metadata for a regular file in the pinned revision.
+    /// Native paths and backends without typed image metadata provide none.
+    fn file_capability(&self, _relative: &Path) -> io::Result<Option<FileCapability>> {
+        Ok(None)
+    }
     fn read_at(&self, relative: &Path, offset: u64, size: u32) -> io::Result<Vec<u8>>;
     /// Deliver at most `size` verified bytes to this call's borrowed sink.
     /// EOF is a successful short result. On error a verified prefix may already
@@ -499,6 +549,14 @@ pub fn attributes(path: &Path) -> io::Result<Option<FileAttr>> {
     find(path)?
         .map(|(entry, relative)| entry.backend.attributes(&relative))
         .transpose()
+}
+
+/// Query only registered producers, never host xattrs or guest-writable files.
+pub fn file_capability(path: &Path) -> io::Result<Option<FileCapability>> {
+    match find(path)? {
+        Some((entry, relative)) => entry.backend.file_capability(&relative),
+        None => Ok(None),
+    }
 }
 
 pub fn read_at(path: &Path, offset: u64, size: u32) -> io::Result<Option<Vec<u8>>> {

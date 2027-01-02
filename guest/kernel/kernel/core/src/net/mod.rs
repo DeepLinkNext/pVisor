@@ -6,8 +6,15 @@ pub(crate) mod socket;
 pub(crate) mod uts_ns;
 
 pub(crate) fn tcp_listener_endpoints() -> alloc::vec::Vec<aster_bigtcp::wire::IpEndpoint> {
+    // A wildcard listener is registered on every interface but has one procfs row.
     iface::iter_all_ifaces()
-        .flat_map(|iface| iface.tcp_listener_endpoints())
+        .enumerate()
+        .flat_map(|(index, iface)| {
+            iface
+                .tcp_listener_endpoints()
+                .into_iter()
+                .filter(move |endpoint| index == 0 || !endpoint.addr.is_unspecified())
+        })
         .collect()
 }
 

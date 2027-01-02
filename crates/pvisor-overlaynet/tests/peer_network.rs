@@ -19,7 +19,7 @@ use pvisor_core::network::{NetworkConfig, NetworkMode, NetworkPolicy};
 use pvisor_overlaynet::api::{
     BandwidthRegistry, EgressContext, EgressRuntime, InterceptionMetrics, PeerNetworkConfig,
 };
-use pvisor_overlaynet::api::{VmNetwork, VmNetworkConfig};
+use pvisor_overlaynet::api::{VmNetwork, VmNetworkConfig, VmPublications};
 use smoltcp::wire::{EthernetAddress, EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet};
 
 #[rstest::fixture]
@@ -122,6 +122,83 @@ fn wait_until(mut check: impl FnMut() -> bool) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[rstest::rstest]
+fn published_udp_replies_are_scoped_to_client_listener_and_guest_port(
+    #[from(directory)] root: tempfile::TempDir,
+) {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{UdpPacket, UdpRepr};
+    use std::net::UdpSocket;
+
+    let (transport, mut guest) = UnixStream::pair().unwrap();
+    transport.set_nonblocking(true).unwrap();
+    guest
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let endpoint = host.local_addr().unwrap();
+    let network = VmNetwork::start_with_ports(
+        config(root.path(), 11),
+        VmPublications {
+            tcp: vec![],
+            udp: vec![(host, 5000)],
+        },
+        move || tokio::net::UnixStream::from_std(transport),
+    )
+    .unwrap();
+    let clients = [0, 1].map(|_| {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s
+    });
+    clients[0].send_to(&[0; 1473], endpoint).unwrap();
+    let mut routes = Vec::new();
+    for (idx, client) in clients.iter().enumerate() {
+        client.send_to(&[idx as u8], endpoint).unwrap();
+        let frame = receive(&mut guest);
+        let ethernet = EthernetFrame::new_checked(&frame[..]).unwrap();
+        let ip = Ipv4Packet::new_checked(ethernet.payload()).unwrap();
+        assert!(ip.verify_checksum());
+        assert_eq!((ip.src_addr(), ip.dst_addr()), (address(1), address(11)));
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.dst_port(), 5000);
+        assert!(udp.verify_checksum(&address(1).into(), &address(11).into()));
+        assert_eq!(udp.payload(), &[idx as u8]);
+        routes.push(udp.src_port());
+    }
+    assert_ne!(routes[0], routes[1]);
+    for (idx, port) in routes.into_iter().enumerate().rev() {
+        let mut frame = ip_frame(11, 1, IpProtocol::Udp);
+        let mut ethernet = EthernetFrame::new_unchecked(frame.as_mut_slice());
+        ethernet.set_dst_addr(EthernetAddress([2, 0x50, 0x56, 0, 0, 1]));
+        for (src_port, byte) in [(5001, 99), (5000, 98), (5000, idx as u8)] {
+            let mut ip = Ipv4Packet::new_unchecked(&mut frame[14..]);
+            UdpRepr {
+                src_port,
+                dst_port: port,
+            }
+            .emit(
+                &mut UdpPacket::new_unchecked(ip.payload_mut()),
+                &address(11).into(),
+                &address(1).into(),
+                24,
+                |payload| payload.fill(byte),
+                &ChecksumCapabilities::default(),
+            );
+            if byte == 98 {
+                // Corrupt just the UDP payload after computing its checksum.
+                frame[42] ^= 1;
+            }
+            send(&mut guest, &frame);
+        }
+        let mut reply = [0; 25];
+        assert_eq!(clients[idx].recv_from(&mut reply).unwrap(), (24, endpoint));
+        assert_eq!(reply[..24], [idx as u8; 24]);
+    }
+    network.shutdown().unwrap();
+    UdpSocket::bind(endpoint).unwrap();
 }
 
 #[rstest::rstest]

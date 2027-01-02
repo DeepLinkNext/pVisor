@@ -59,7 +59,7 @@ impl InitStream {
         }
 
         if let Ok(port) = u16::try_from(addr.port) {
-            check_port_privilege(port)?;
+            check_port_privilege(port, 1024)?;
         }
 
         // Linux does not support `SO_REUSEADDR`/`SO_REUSEPORT` for `AF_VSOCK`. Therefore, port

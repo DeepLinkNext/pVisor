@@ -158,7 +158,7 @@ struct Service {
     secrets: Vec<String>,
     volumes: Vec<Volume>,
     #[serde(deserialize_with = "values::ports")]
-    ports: Vec<Parsed<values::Publication>>,
+    ports: Vec<Parsed<Port>>,
     #[serde(
         default,
         deserialize_with = "networks::endpoints",
@@ -173,6 +173,8 @@ struct Service {
     runtime: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cap_add: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pid: Option<String>,
     #[serde(deserialize_with = "pairs", skip_serializing_if = "BTreeMap::is_empty")]
     sysctls: Environment,
     #[serde(skip_serializing)]
@@ -328,6 +330,8 @@ fn pairs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Environment, D::Error
 pub struct Project {
     name: String,
     document: Document,
+    publish_udp: bool,
+    allowed_caps: BTreeSet<GuestCapability>,
     service_env_files_resolved: bool,
 }
 
@@ -586,6 +590,8 @@ impl Project {
         let project = Self {
             name,
             document,
+            publish_udp: false,
+            allowed_caps: BTreeSet::new(),
             service_env_files_resolved: for_admission,
         };
         project.order(&[], true)?;
@@ -595,9 +601,65 @@ impl Project {
         Ok(project)
     }
 
+    /// Fill absent service memory limits using the same units and validation as
+    /// `mem_limit`. Explicit service and deploy limits win. The resolved values
+    /// appear in config output and service identities, not build RUN budgets.
+    /// Invalid input leaves the project unchanged.
+    pub fn set_default_memory(&mut self, size: &str) -> anyhow::Result<()> {
+        let limit = Parsed::parse(size.to_owned(), parse_memory_limit)?;
+        for service in self.document.services.values_mut() {
+            service.mem_limit.get_or_insert_with(|| limit.clone());
+        }
+        Ok(())
+    }
+
+    /// Allow explicit IPv4 UDP mappings in this project. Load using
+    /// [`LoadMode::Plan`] and validate with [`Self::check_runtime`] before
+    /// admission. This does not open a socket or enable guest UDP egress.
+    pub fn enable_udp_publication(&mut self) {
+        self.publish_udp = true;
+    }
+
+    /// Permit services that explicitly request this Linux guest capability.
+    /// Load with [`LoadMode::Plan`] before opting in. Does not grant it to
+    /// other services, change an existing VM, or grant host privileges.
+    pub fn allow_guest_capability(&mut self, capability: GuestCapability) {
+        self.allowed_caps.insert(capability);
+    }
+
+    fn linux_options(&self, service: &Service) -> anyhow::Result<LinuxGuestOptions> {
+        let mut linux = LinuxGuestOptions::default();
+        for name in &service.cap_add {
+            let cap = name.parse()?;
+            ensure!(
+                self.allowed_caps.contains(&cap),
+                "cap_add requires compose --allow-guest-cap {name}"
+            );
+            linux.cap_add.insert(cap);
+        }
+        ensure!(
+            service.pid.as_deref().is_none_or(|pid| pid == "private"),
+            "only pid: private is supported"
+        );
+        linux.private_pid = service.pid.is_some();
+        for (key, value) in &service.sysctls {
+            ensure!(
+                key == "net.ipv4.conf.all.src_valid_mark",
+                "unsupported guest sysctl: {key}"
+            );
+            linux.ipv4_src_valid_mark = Some(match value.as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => bail!("{key} requires 0 or 1"),
+            });
+        }
+        linux.validate(true, crate::env::os(GuestKernel::SELECTOR).as_deref())?;
+        Ok(linux)
+    }
+
     /// Check whether the resolved service declarations have VM launch semantics.
     /// Performs no I/O or image lookup. Fails before admission for host networking,
-    /// non-native runtimes, extra privileges, unsupported IPAM or UDP publishing.
+    /// non-native runtimes, unapproved privileges, unsupported IPAM or unapproved UDP publishing.
     pub fn check_runtime(&self) -> anyhow::Result<()> {
         self.check_networks()?;
         for (name, service) in &self.document.services {
@@ -605,14 +667,8 @@ impl Project {
                 service.network_mode.is_none(),
                 "service {name}: network_mode: host is not available in an isolated VM"
             );
-            ensure!(
-                service.cap_add.is_empty(),
-                "service {name}: cap_add is not supported by the VM runtime"
-            );
-            ensure!(
-                service.sysctls.is_empty(),
-                "service {name}: sysctls are not supported by the VM runtime"
-            );
+            self.linux_options(service)
+                .with_context(|| format!("service {name}"))?;
             if let Some(runtime) = &service.runtime {
                 bail!("service {name}: unsupported runtime {runtime:?}");
             }
@@ -620,7 +676,8 @@ impl Project {
                 require_native_platform(platform).with_context(|| format!("service {name}"))?;
             }
             for port in &service.ports {
-                port.tcp().with_context(|| format!("service {name}"))?;
+                port.publication(self.publish_udp)
+                    .with_context(|| format!("service {name}"))?;
             }
         }
         Ok(())
@@ -1079,6 +1136,7 @@ impl Project {
         image: &Image,
     ) -> anyhow::Result<Create> {
         let environment = &service.environment;
+        let linux = self.linux_options(service)?;
         let defaults = VmShape::default();
         let mut mounts = vec![];
         for volume in &service.volumes {
@@ -1134,7 +1192,7 @@ impl Project {
             ports: service
                 .ports
                 .iter()
-                .map(Parsed::tcp)
+                .map(|port| port.publication(self.publish_udp))
                 .collect::<anyhow::Result<_>>()?,
             cpus: service.cpus.unwrap_or(defaults.cpus),
             memory_mib: service
@@ -1148,6 +1206,7 @@ impl Project {
             interactive: service.stdin_open,
             tty: service.tty.then_some([24, 80]),
             network: true,
+            linux,
             network_name: None,
             ipv4_address: None,
             peers: None,

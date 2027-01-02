@@ -4,11 +4,13 @@ pub(super) use super::frames::PAGE_BYTES;
 use super::frames::{self, Digest, FrameRef};
 use super::*;
 use bincode::{Decode, Encode};
+use pvisor_overlay_core::backend::FileCapability;
 
 pub(super) struct SourceEntry {
     pub path: Vec<u8>,
     pub metadata: Response,
     pub content: Option<String>,
+    pub capability: Option<FileCapability>,
 }
 pub(super) struct SourceContent {
     pub size: u64,
@@ -37,7 +39,7 @@ struct Attributes {
     target: Option<Vec<u8>>,
 }
 impl Attributes {
-    fn from_response(value: &Response) -> anyhow::Result<Self> {
+    fn from_response(value: &Response, capability: Option<FileCapability>) -> anyhow::Result<Self> {
         let Response::Metadata {
             kind,
             size,
@@ -53,9 +55,22 @@ impl Attributes {
         else {
             bail!("invalid source metadata")
         };
+        ensure!(
+            capability.is_none() || kind == "file",
+            "capability on non-file"
+        );
         let kind = match kind.as_str() {
             "directory" => 0,
-            "file" => 1,
+            "file" => match capability {
+                None => 1,
+                Some(cap) => {
+                    super::super::CAPABILITY_KINDS
+                        .iter()
+                        .find(|&&(_, _, value)| value == cap)
+                        .context("unsupported image capability")?
+                        .0
+                }
+            },
             "symlink" => 2,
             "special" => 3,
             _ => bail!("unknown source file kind"),
@@ -73,9 +88,19 @@ impl Attributes {
             target: target.clone(),
         })
     }
+    fn capability_kind(&self) -> Option<&'static str> {
+        super::super::CAPABILITY_KINDS
+            .iter()
+            .find(|&&(tag, _, _)| tag == self.kind)
+            .map(|&(_, name, _)| name)
+    }
+
     fn response(&self) -> Response {
         Response::Metadata {
-            kind: ["directory", "file", "symlink", "special"][self.kind as usize].into(),
+            kind: self
+                .capability_kind()
+                .unwrap_or_else(|| ["directory", "file", "symlink", "special"][self.kind as usize])
+                .into(),
             size: self.size,
             mode: self.mode,
             uid: self.uid,
@@ -98,8 +123,9 @@ pub(super) struct Record {
 }
 impl Record {
     fn validate(&self, root: bool) -> anyhow::Result<()> {
+        let capable = self.attrs.capability_kind().is_some();
         ensure!(
-            self.attrs.kind <= 3
+            (self.attrs.kind <= 3 || capable)
                 && self.attrs.inode > 0
                 && self.attrs.nlink > 0
                 && self.attrs.inode <= MAX_ENTRIES as u64
@@ -127,7 +153,8 @@ impl Record {
             "non-directory child index"
         );
         ensure!(
-            (self.attrs.kind == 1) == self.content.is_some()
+            (self.attrs.kind == 1 || capable) == self.content.is_some()
+                && (!capable || self.attrs.mode & 0o170000 == 0o100000)
                 && self.content.is_some() == self.digest.is_some(),
             "invalid content ID"
         );
@@ -1081,7 +1108,7 @@ pub(super) fn encode(
         }
     }
     for entry in entries.iter().rev() {
-        let attrs = Attributes::from_response(&entry.metadata)?;
+        let attrs = Attributes::from_response(&entry.metadata, entry.capability)?;
         let directory = if attrs.kind == 0 {
             let children = directories
                 .remove(&entry.path)

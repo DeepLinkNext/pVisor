@@ -8,7 +8,8 @@ use aster_bigtcp::{
 use crate::{
     events::IoEvents,
     net::{
-        iface::{BoundUdpPort, Iface, UdpSocket},
+        iface::{Iface, UdpSocket},
+        route,
         socket::util::{RecvFlags, RecvOutput, SendFlags, datagram_common},
     },
     prelude::*,
@@ -16,29 +17,35 @@ use crate::{
 };
 
 pub(super) struct BoundDatagram {
-    bound_socket: UdpSocket,
+    // smoltcp queues are drained by their owning interface. All queues notify
+    // the same pollee and share one logical port.
+    sockets: Vec<UdpSocket>,
     remote_endpoint: Option<IpEndpoint>,
 }
 
 impl BoundDatagram {
-    pub(super) fn new(bound_socket: UdpSocket) -> Self {
+    pub(super) fn new(sockets: Vec<UdpSocket>) -> Self {
+        debug_assert!(!sockets.is_empty());
         Self {
-            bound_socket,
+            sockets,
             remote_endpoint: None,
         }
     }
 
-    pub(super) fn iface(&self) -> &Arc<Iface> {
-        self.bound_socket.iface()
+    pub(super) fn single_iface(&self) -> Option<&Arc<Iface>> {
+        (self.sockets.len() == 1).then(|| self.sockets[0].iface())
     }
 
-    pub(super) fn bound_port(&self) -> &BoundUdpPort {
-        self.bound_socket.bound_port()
+    pub(super) fn set_can_reuse(&self, reuse: bool) {
+        for socket in &self.sockets {
+            socket.bound_port().set_can_reuse(reuse);
+        }
     }
 
     pub(super) fn take_error(&self) -> Option<Error> {
-        self.bound_socket
-            .take_port_unreachable()
+        self.sockets
+            .iter()
+            .any(UdpSocket::take_port_unreachable)
             .then(|| Error::new(Errno::ECONNREFUSED))
     }
 }
@@ -47,7 +54,7 @@ impl datagram_common::Bound for BoundDatagram {
     type Endpoint = IpEndpoint;
 
     fn local_endpoint(&self) -> Self::Endpoint {
-        self.bound_socket.local_endpoint()
+        self.sockets[0].local_endpoint()
     }
 
     fn remote_endpoint(&self) -> Option<&Self::Endpoint> {
@@ -55,7 +62,9 @@ impl datagram_common::Bound for BoundDatagram {
     }
 
     fn set_remote_endpoint(&mut self, endpoint: &Self::Endpoint) {
-        self.bound_socket.set_peer(*endpoint);
+        for socket in &self.sockets {
+            socket.set_peer(*endpoint);
+        }
         self.remote_endpoint = Some(*endpoint);
     }
 
@@ -68,9 +77,8 @@ impl datagram_common::Bound for BoundDatagram {
         // requested prefix and fault in the destination after dropping it.
         let limit = writer.sum_lens();
         let mut data = Vec::new();
-        let result = self
-            .bound_socket
-            .recv(flags.receive_behavior(), |packet, meta| {
+        for socket in &self.sockets {
+            let result = socket.recv(flags.receive_behavior(), |packet, meta| {
                 let len = limit.min(packet.len());
                 data.try_reserve_exact(len)
                     .map_err(|_| Error::new(Errno::ENOMEM))?;
@@ -78,19 +86,15 @@ impl datagram_common::Bound for BoundDatagram {
                 Ok::<_, Error>((meta.endpoint, packet.len()))
             });
 
-        match result {
-            Ok(result) => {
-                let (endpoint, len) = result?;
-                let copied = writer.write(&mut VmReader::from(data.as_slice()))?;
-                Ok((RecvOutput::new_for_packet(flags, copied, len), endpoint))
-            }
-            Err(RecvError::Exhausted) => {
-                return_errno_with_message!(Errno::EAGAIN, "the receive buffer is empty")
-            }
-            Err(RecvError::Truncated) => {
-                unreachable!("`recv` should never fail with `RecvError::Truncated`")
-            }
+            let (endpoint, len) = match result {
+                Ok(result) => result?,
+                Err(RecvError::Exhausted) => continue,
+                Err(RecvError::Truncated) => unreachable!("`recv` cannot truncate packets"),
+            };
+            let copied = writer.write(&mut VmReader::from(data.as_slice()))?;
+            return Ok((RecvOutput::new_for_packet(flags, copied, len), endpoint));
         }
+        return_errno_with_message!(Errno::EAGAIN, "the receive buffer is empty")
     }
 
     fn try_send(
@@ -99,13 +103,18 @@ impl datagram_common::Bound for BoundDatagram {
         remote: &Self::Endpoint,
         _flags: SendFlags,
     ) -> Result<usize> {
+        let socket = if self.sockets.len() == 1 {
+            &self.sockets[0]
+        } else {
+            let iface = route::lookup_iface(remote.addr)?;
+            self.sockets
+                .iter()
+                .find(|s| Arc::ptr_eq(s.iface(), &iface))
+                .ok_or(Errno::ENETUNREACH)?
+        };
         // Finish the fallible copy before reserving a packet in the socket.
         let len = reader.sum_lens();
-        if len
-            > self
-                .bound_socket
-                .raw_with(|socket| socket.payload_send_capacity())
-        {
+        if len > socket.raw_with(|socket| socket.payload_send_capacity()) {
             return_errno!(Errno::EMSGSIZE);
         }
         let mut data = Vec::new();
@@ -113,9 +122,7 @@ impl datagram_common::Bound for BoundDatagram {
             .map_err(|_| Error::new(Errno::ENOMEM))?;
         data.resize(len, 0);
         reader.read(&mut VmWriter::from(data.as_mut_slice()))?;
-        let result = self
-            .bound_socket
-            .send(len, *remote, |buf| buf.copy_from_slice(&data));
+        let result = socket.send(len, *remote, |buf| buf.copy_from_slice(&data));
         match result {
             Ok(()) => Ok(len),
             Err(SendError::TooLarge) => {
@@ -131,22 +138,20 @@ impl datagram_common::Bound for BoundDatagram {
     }
 
     fn check_io_events(&self) -> IoEvents {
-        self.bound_socket.raw_with(|socket| {
-            let mut events = IoEvents::empty();
-
-            if socket.can_recv() {
-                events |= IoEvents::IN;
-            }
-
-            if socket.can_send() {
-                events |= IoEvents::OUT;
-            }
-
-            if self.bound_socket.has_port_unreachable() {
+        let mut events = IoEvents::empty();
+        for bound in &self.sockets {
+            bound.raw_with(|socket| {
+                if socket.can_recv() {
+                    events |= IoEvents::IN;
+                }
+                if socket.can_send() {
+                    events |= IoEvents::OUT;
+                }
+            });
+            if bound.has_port_unreachable() {
                 events |= IoEvents::ERR;
             }
-
-            events
-        })
+        }
+        events
     }
 }

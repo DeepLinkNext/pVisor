@@ -257,6 +257,16 @@ fn initialize_filesystems(config: &GuestConfig) -> io::Result<()> {
 
 fn initialize(config: &GuestConfig) -> io::Result<()> {
     initialize_filesystems(config)?;
+    if config.unprivileged_ports {
+        // Only guest PID 1 reaches here, before any workload shares are installed.
+        fs::write("/proc/sys/net/ipv4/ip_unprivileged_port_start", b"0\n")?;
+    }
+    if let Some(enabled) = config.ipv4_src_valid_mark {
+        fs::write(
+            "/proc/sys/net/ipv4/conf/all/src_valid_mark",
+            if enabled { b"1\n" } else { b"0\n" },
+        )?;
+    }
     // PID 1 can already be a session leader, in which case setsid returns EPERM.
     if unsafe { libc::setsid() } < 0
         && io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)

@@ -70,6 +70,7 @@ pub struct PosixThread {
 
     /// Process credentials. At the kernel level, credentials are a per-thread attribute.
     credentials: Credentials,
+    pub(crate) seccomp: crate::syscall::seccomp::FilterState,
 
     /// The file system information of the thread.
     fs: RwMutex<Arc<ThreadFsInfo>>,
@@ -120,6 +121,14 @@ pub struct PosixThread {
 }
 
 impl PosixThread {
+    /// Called with the thread group locked during TSYNC or child publication.
+    pub(crate) fn inherit_seccomp(&self, parent: &PosixThread) {
+        if parent.credentials.no_new_privs() {
+            self.credentials.set_no_new_privs();
+        }
+        self.seccomp.inherit(&parent.seccomp);
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn has_tracee_status(&self) -> bool {
         self.tracee_status.get().is_some()

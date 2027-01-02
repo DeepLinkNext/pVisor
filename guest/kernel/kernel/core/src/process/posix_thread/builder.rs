@@ -219,6 +219,7 @@ impl PosixThreadBuilder {
                     robust_head: AtomicUsize::new(0),
                     name: Mutex::new(thread_name),
                     credentials,
+                    seccomp: Default::default(),
                     fs: RwMutex::new(fs.clone()),
                     file_table: Mutex::new(Some(file_table.clone_ro())),
                     sig_mask,

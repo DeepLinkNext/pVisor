@@ -54,7 +54,10 @@
 use ip::new_ip_option;
 use netlink::new_netlink_option;
 
-use crate::{net::socket::options::SocketOption, prelude::*};
+use crate::{
+    net::socket::{ip::options::V6Only, options::SocketOption},
+    prelude::*,
+};
 
 mod ip;
 mod netlink;
@@ -162,13 +165,17 @@ use impl_raw_sock_option_get_only;
 use impl_raw_sock_option_set_only;
 use impl_raw_socket_option;
 
+impl_raw_socket_option!(V6Only);
+
 pub(crate) fn new_raw_socket_option(
     level: CSocketOptionLevel,
     name: i32,
 ) -> Result<Box<dyn RawSocketOption>> {
+    const IPV6_V6ONLY: i32 = 26;
     match level {
         CSocketOptionLevel::SOL_SOCKET => new_socket_option(name),
         CSocketOptionLevel::SOL_IP => new_ip_option(name),
+        CSocketOptionLevel::SOL_IPV6 if name == IPV6_V6ONLY => Ok(Box::new(V6Only::new())),
         CSocketOptionLevel::SOL_TCP => new_tcp_option(name),
         CSocketOptionLevel::SOL_NETLINK => new_netlink_option(name),
         _ => return_errno_with_message!(Errno::EOPNOTSUPP, "unsupported option level"),

@@ -5,7 +5,7 @@ use super::{
 };
 use anyhow::{Context, ensure};
 use fs2::FileExt;
-use pvisor_overlay_core::backend::{FileAttr, FileType};
+use pvisor_overlay_core::backend::{FileAttr, FileCapability, FileType};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -22,6 +22,7 @@ pub(super) struct Node {
     pub(super) object_id: u64,
     pub(super) attr: FileAttr,
     pub(super) target: Option<Vec<u8>>,
+    pub(super) capability: Option<FileCapability>,
     pub(super) override_stat: Vec<u8>,
     pub(super) cache: PathBuf,
 }
@@ -320,8 +321,17 @@ impl RemoteFs {
         else {
             anyhow::bail!("expected cache metadata response");
         };
+        let capability = super::file_capability(&kind);
+        ensure!(
+            capability.is_none() || (mode & 0o170000 == 0o100000 && target.is_none()),
+            "invalid capability-bearing image file"
+        );
         let ino = if let Some(ino) = self.objects.get(&inode).copied() {
             if let Some(node) = self.nodes.get(&ino) {
+                ensure!(
+                    node.capability == capability,
+                    "inconsistent hard-link capabilities"
+                );
                 let node = node.clone();
                 if retain {
                     self.paths.insert(path, ino);
@@ -342,6 +352,7 @@ impl RemoteFs {
         let kind = match kind.as_str() {
             "directory" => FileType::Directory,
             "file" => FileType::RegularFile,
+            _ if capability.is_some() => FileType::RegularFile,
             "symlink" => FileType::Symlink,
             _ => match mode & libc::S_IFMT as u32 {
                 x if x == libc::S_IFIFO as u32 => FileType::NamedPipe,
@@ -366,6 +377,7 @@ impl RemoteFs {
             cache: self.cache.join(&hash(&path)[7..]),
             path: path.clone(),
             target,
+            capability,
             override_stat: format!("{uid}:{gid}:0{mode:o}").into_bytes(),
             attr: FileAttr {
                 ino,

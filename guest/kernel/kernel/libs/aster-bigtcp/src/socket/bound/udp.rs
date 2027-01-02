@@ -16,7 +16,7 @@ use super::{
     common::{Inner, Socket, SocketBg},
 };
 use crate::{
-    errors::udp::SendError,
+    errors::udp::{BindError, SendError},
     ext::Ext,
     iface::{BoundUdpPort, PacketSlice},
     socket::{RawUdpSocket, event::SocketEvents, unbound::new_udp_socket},
@@ -130,11 +130,12 @@ impl<E: Ext> UdpSocketBg<E> {
 impl<E: Ext> UdpSocket<E> {
     /// Binds to a specified endpoint.
     ///
+    /// Returns the reserved port on failure, without registering the socket.
     /// Polling the iface is _not_ required after this method succeeds.
     pub fn new_bind(
         bound: BoundUdpPort<E>,
         observer: E::UdpEventObserver,
-    ) -> Result<Self, (BoundUdpPort<E>, smoltcp::socket::udp::BindError)> {
+    ) -> Result<Self, (BoundUdpPort<E>, BindError)> {
         let local_endpoint = {
             let mut endpoint = bound.endpoint();
 
@@ -147,14 +148,16 @@ impl<E: Ext> UdpSocket<E> {
         };
 
         let socket = {
-            let mut socket = new_udp_socket();
+            let Some(mut socket) = new_udp_socket() else {
+                return Err((bound, BindError::NoBuffers));
+            };
 
             let listen = IpListenEndpoint {
                 addr: (!local_endpoint.addr.is_unspecified()).then_some(local_endpoint.addr),
                 port: local_endpoint.port,
             };
-            if let Err(err) = socket.bind(listen) {
-                return Err((bound, err));
+            if socket.bind(listen).is_err() {
+                return Err((bound, BindError::InvalidEndpoint));
             }
 
             socket

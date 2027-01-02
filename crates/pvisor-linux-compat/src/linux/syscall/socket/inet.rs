@@ -95,6 +95,25 @@ pub(super) fn register(s: &mut Suite) {
                 .raw_os_error()
         ))
     });
+    s.contract(
+        "syscall/bind/unprivileged-threshold",
+        Scope::Portable,
+        || {
+            let path = "/proc/sys/net/ipv4/ip_unprivileged_port_start";
+            ensure!(fs::read_to_string(path)?.trim() == "1024");
+            nobody()?;
+            ensure!(fs::write(path, b"0\n").unwrap_err().raw_os_error() == Some(libc::EACCES));
+            for kind in [Type::STREAM, Type::DGRAM] {
+                let socket = Socket::new(Domain::IPV4, kind, None)?;
+                ensure!(
+                    socket.bind(&address(ANY, 1023)).unwrap_err().raw_os_error()
+                        == Some(libc::EACCES)
+                );
+                socket.bind(&address(ANY, 1024))?;
+            }
+            Ok(())
+        },
+    );
     for (name, kind) in [("tcp", Type::STREAM), ("udp", Type::DGRAM)] {
         s.contract(
             format!("syscall/bind/nonroot-{name}"),
@@ -123,6 +142,56 @@ pub(super) fn register(s: &mut Suite) {
                     && Some(local(&client)?) == source.as_socket()
             );
             exchange(&client, &peer, b"request", b"ok")?;
+        }
+        Ok(())
+    });
+    for (family, domain, ip, scope) in [
+        ("v4", Domain::IPV4, IpAddr::V4(LOCAL), Scope::Portable),
+        (
+            "mapped",
+            Domain::IPV6,
+            IpAddr::V6(LOCAL.to_ipv6_mapped()),
+            Scope::Ipv6,
+        ),
+    ] {
+        s.contract(
+            format!("syscall/ioctl/tcp-fionread-{family}"),
+            scope,
+            move || {
+                let server = tcp(LOCAL, 0, false)?;
+                server.listen(1)?;
+                ensure!(available(&server).unwrap_err().raw_os_error() == Some(libc::EINVAL));
+                let mut client = Socket::new(domain, Type::STREAM, None)?;
+                ensure!(available(&client)? == 0);
+                client.connect(&address(ip, local(&server)?.port()))?;
+                let (mut peer, _) = server.accept()?;
+                peer.write_all(b"hello")?;
+                let mut first = [0; 1];
+                client.read_exact(&mut first)?;
+                ensure!(&first == b"h" && available(&client)? == 4);
+                expect_bytes(&client, b"ello")?;
+                ensure!(available(&client)? == 0);
+                Ok(())
+            },
+        );
+    }
+    s.contract("syscall/listen/v6-only", Scope::Ipv6, || {
+        let v4 = tcp(ANY, 0, false)?;
+        let port = local(&v4)?.port();
+        v4.listen(2)?;
+        let v6 = Socket::new(Domain::IPV6, Type::STREAM, None)?;
+        v6.set_only_v6(true)?;
+        v6.bind(&address(Ipv6Addr::UNSPECIFIED, port))?;
+        v6.listen(2)?;
+        ensure!(v6.only_v6()? && local(&v6)?.ip() == Ipv6Addr::UNSPECIFIED);
+        ensure!(v6.set_only_v6(false).unwrap_err().raw_os_error() == Some(libc::EINVAL));
+        for (ip, server) in [
+            (IpAddr::V4(LOCAL), &v4),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), &v6),
+        ] {
+            let client = TcpStream::connect((ip, port))?;
+            ensure!(poll(server, libc::POLLIN, 2000)? & libc::POLLIN != 0);
+            ensure!(server.accept()?.1.as_socket() == Some(client.local_addr()?));
         }
         Ok(())
     });

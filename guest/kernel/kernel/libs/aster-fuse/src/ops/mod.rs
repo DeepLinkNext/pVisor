@@ -15,6 +15,7 @@
 mod util;
 
 pub mod create;
+pub mod fallocate;
 pub mod forget;
 pub mod fsync;
 pub mod getattr;

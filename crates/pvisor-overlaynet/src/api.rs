@@ -4,7 +4,7 @@
 //! Proxy interception is cooperative; VM IPv4 TCP/DNS egress
 //! is non-bypassable only when installed as the workload's network path. General
 //! UDP/IPv6/ICMP egress, QUIC and unsolicited inbound traffic fail closed.
-//! Only explicitly transferred TCP listeners publish a guest service.
+//! Only explicitly transferred TCP listeners and UDP sockets publish guest services.
 //! Explicit private peer links separately support IPv4 TCP/UDP/ICMP and targeted ARP.
 //! Owners retain private state. Cloneable handles share accounting or policy;
 //! owned snapshots/configurations are values, not installation or completion proofs.
@@ -204,6 +204,17 @@ pub struct VmNetworkConfig {
     /// communicate only with other unsegmented members. At most 16 names,
     /// each 1–63 ASCII letters, digits, dots, underscores or hyphens.
     pub peer_segments: Vec<String>,
+}
+
+/// Pre-bound IPv4 sockets transferred exclusively to one VM network worker.
+/// Each pair names the nonzero destination port on the configured guest NIC.
+/// Do not retain socket clones. Empty lists grant no host ingress.
+#[derive(Default)]
+pub struct VmPublications {
+    /// Listening TCP sockets.
+    pub tcp: Vec<(std::net::TcpListener, u16)>,
+    /// Unconnected UDP sockets. Only replies to recent clients are forwarded.
+    pub udp: Vec<(std::net::UdpSocket, u16)>,
 }
 
 /// Explicit same-host IPv4 packet membership. The caller allocates the address and must
@@ -415,6 +426,20 @@ pub trait VmNetworkRuntime: Sized {
     fn start_with_tcp<T, F>(
         config: VmNetworkConfig,
         listeners: Vec<(std::net::TcpListener, u16)>,
+        make_stream: F,
+    ) -> anyhow::Result<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static;
+    /// Like `start_with_tcp`, also accepting explicitly published UDP ports.
+    /// The guest sees the router as source. At most `min(max_flows, 1024)`
+    /// UDP clients are remembered for 30 seconds from their last datagram.
+    /// Oversize (>1472 bytes), fragmented, unsolicited and excess packets
+    /// are dropped. No general UDP egress is enabled. All sockets are released
+    /// on failure, shutdown or drop.
+    fn start_with_ports<T, F>(
+        config: VmNetworkConfig,
+        ports: VmPublications,
         make_stream: F,
     ) -> anyhow::Result<Self>
     where

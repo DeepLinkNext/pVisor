@@ -130,7 +130,8 @@ impl MessageQueue {
 pub(super) struct MessageReceiver {
     // `addr` should be dropped as soon as the socket file is closed,
     // so it must not belong to `MessageQueue`.
-    addr: SpinLock<Option<UnixSocketAddrBound>>,
+    // Pathname binding may sleep while resolving or creating the socket inode.
+    addr: Mutex<Option<UnixSocketAddrBound>>,
     queue: Arc<MessageQueue>,
 }
 
@@ -151,7 +152,7 @@ impl MessageReceiver {
         };
 
         Self {
-            addr: SpinLock::new(None),
+            addr: Mutex::new(None),
             queue: Arc::new(queue),
         }
     }

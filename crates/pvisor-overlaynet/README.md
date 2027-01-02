@@ -73,6 +73,16 @@ client address. Listener adoption precedes startup acknowledgement; `check`
 surfaces worker failures. Shutdown joins the driver and releases the listeners.
 No listener is created by `start_with_io` or by a guest request.
 
+`VmNetworkRuntime::start_with_ports` consumes `VmPublications` with TCP
+listeners and unconnected IPv4 UDP sockets. An inbound datagram authorizes
+one return path, keyed by listener and client. The guest sees a router port,
+not the client. Replies must come from the published service on this guest
+NIC and target that router port. Only host traffic renews the 30-second
+route. At most `min(max_flows, 1024)` UDP clients are tracked separately
+from TCP. Fragmented packets, payloads over 1472 bytes and excess traffic
+are dropped. Stopping the worker drops the routes and sockets. The `udp`
+coverage flag still describes general egress and remains false.
+
 The driver tracks at most `max_flows` concurrent TCP flows (default 1024;
 each flow owns two 64 KiB socket buffers, bounding that socket-buffer
 sub-budget to 128 MiB at the default limit). Flow data credits, reader buffers,

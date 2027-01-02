@@ -11,7 +11,7 @@ fn port_map(ports: &[Port]) -> BTreeMap<String, Vec<Value>> {
             port.host.to_string()
         };
         bindings
-            .entry(format!("{}/tcp", port.guest))
+            .entry(format!("{}/{}", port.guest, port.protocol))
             .or_default()
             .push(json!({
                 "HostIp": port.address.to_string(), "HostPort": host
@@ -194,6 +194,11 @@ impl Store {
             },
             "HostConfig": {
                 "PortBindings": port_map(instance.port_bindings()),
+                "CapAdd": instance.config.linux.cap_add,
+                "PidMode": if instance.config.linux.private_pid { "private" } else { "" },
+                "Sysctls": instance.config.linux.ipv4_src_valid_mark.map(|mark| json!({
+                    "net.ipv4.conf.all.src_valid_mark": if mark { "1" } else { "0" }
+                })),
                 "Memory": u64::from(instance.config.memory_mib) * 1024 * 1024,
                 "AutoRemove": instance.config.auto_remove,
                 "RestartPolicy": {"Name": policy, "MaximumRetryCount": retries}

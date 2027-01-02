@@ -11,6 +11,14 @@ const PROBE: &CStr = c"/probe";
 
 pub(in crate::linux) fn exec_child() -> Result<Option<u8>> {
     let mode = env::args_os().next().unwrap_or_default();
+    if mode == "compat-seccomp" {
+        super::seccomp::check_inherited()?;
+        return Ok(Some(0));
+    }
+    if mode == "compat-coredump-filter" {
+        ensure!(fs::read_to_string("/proc/self/coredump_filter")? == "00000013\n");
+        return Ok(Some(0));
+    }
     if mode == "compat-stack" {
         ensure!(env::args().skip(1).eq(["argument"]) && env::var("STACK_TEST")? == "environment");
         let random = unsafe { libc::getauxval(libc::AT_RANDOM) };
@@ -81,6 +89,8 @@ pub(in crate::linux) fn exec_child() -> Result<Option<u8>> {
         let path = unsafe { CStr::from_ptr(path) }.to_str()?;
         if let Ok(expected) = env::var("COMPAT_EXECFN") {
             ensure!(path == expected && mode != expected.as_str());
+            // Even for a script, /proc/self/exe points at the loaded ELF.
+            ensure!(fs::read_link("/proc/self/exe")? == Path::new("/probe"));
             return Ok(Some(0));
         }
         ensure!(path == "/probe");

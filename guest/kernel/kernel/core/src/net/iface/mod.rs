@@ -7,6 +7,7 @@ mod sched;
 mod sysfs;
 
 pub(super) use init::{init, iter_all_ifaces};
+pub(super) use poll::poll_ifaces;
 pub(super) fn init_in_first_kthread() {
     sysfs::register_interfaces().expect("failed to publish network interfaces");
     poll::init_in_first_kthread();
