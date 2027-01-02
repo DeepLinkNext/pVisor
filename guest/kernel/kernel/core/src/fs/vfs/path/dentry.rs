@@ -428,6 +428,9 @@ impl DirDentry<'_> {
         create_inode_fn: impl FnOnce() -> Option<Result<(Arc<dyn Inode>, T)>>,
     ) -> Result<Option<(Arc<Dentry>, T)>> {
         let children = self.children.upread();
+        if self.is_unlinked() {
+            return_errno!(Errno::ENOENT);
+        }
         // A positive entry, including a mount point, may have appeared since the walk.
         if matches!(children.find(name), Some(CachedDentry::Positive { .. })) {
             return Ok(None);
@@ -460,6 +463,9 @@ impl DirDentry<'_> {
         name: &str,
     ) -> Result<RwMutexUpgradeableGuard<'a, DentryChildren>> {
         let mut children = self.children.upread();
+        if self.is_unlinked() {
+            return_errno!(Errno::ENOENT);
+        }
 
         if let Some(cached_entry) = children.find(name) {
             if self.revalidate_cached_entry(name, &cached_entry) {
@@ -902,6 +908,9 @@ impl DirDentry<'_> {
             let (mut old_children, mut new_children) =
                 write_lock_children_on_two_dentries(self, new_dir);
 
+            if new_dir.is_unlinked() {
+                return_errno!(Errno::ENOENT);
+            }
             let old_dentry = self.resolve_child_for_rename(&mut old_children, old_name)?;
             let old_inode = old_dentry.inode();
             let new_dentry = match new_dir.resolve_child_for_rename(&mut new_children, new_name) {
