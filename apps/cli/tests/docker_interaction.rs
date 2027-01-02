@@ -56,19 +56,36 @@ fn invalid_run_does_not_leave_anonymous_volumes(
     assert!(invoke(root, &["ps", "-aq"], 0).is_empty());
 }
 
-#[test]
-fn port_rejects_invalid_selectors_before_storage() {
+#[rstest::rstest]
+#[case::zero("0", "expected a guest port 1–65535")]
+#[case::overflow("65536", "expected a guest port 1–65535")]
+#[case::udp_zero("0/udp", "expected a guest port 1–65535")]
+#[case::protocol("80/sctp", "expected /tcp or /udp")]
+#[case::repeated("80/tcp/tcp", "expected /tcp or /udp")]
+#[case::host_mapping("1234:80", "expected a guest port 1–65535")]
+#[case::signed("+80", "expected a guest port 1–65535")]
+fn port_rejects_invalid_selectors_before_storage(#[case] port: &str, #[case] reason: &str) {
     let temp = tempfile::tempdir().unwrap();
-    for port in ["0", "65536", "80/udp", "80/tcp/tcp", "1234:80", "+80"] {
-        for args in [
-            vec!["port", "web", port],
-            vec!["container", "port", "web", port],
-        ] {
-            let error = invoke(temp.path(), &args, 2);
-            assert!(error.contains("TCP guest port"), "{error}");
-        }
+    for args in [
+        &["port", "web", port][..],
+        &["container", "port", "web", port],
+    ] {
+        let error = invoke(temp.path(), args, 2);
+        assert!(error.contains(reason), "{error}");
     }
     assert!(!temp.path().join("store").exists());
+}
+
+#[rstest::rstest]
+#[case::default_tcp("80")]
+#[case::tcp("80/tcp")]
+#[case::udp("80/udp")]
+fn port_accepts_supported_selectors_before_container_lookup(#[case] port: &str) {
+    let temp = tempfile::tempdir().unwrap();
+    let short = invoke(temp.path(), &["port", "web", port], 1);
+    let grouped = invoke(temp.path(), &["container", "port", "web", port], 1);
+    assert_eq!(short, grouped);
+    assert!(short.contains("No such container: web"), "{short}");
 }
 
 #[test]

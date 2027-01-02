@@ -961,7 +961,7 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `images` | Optional repository, `-q`, `--no-trunc`, `-f/--filter`, `--format`, `--sort repository` |
 | `tag`, `untag` | `IMAGE NAME...` to add tags, `IMAGE [NAME...]` to drop some or all; also under `image` |
 | `container exists`, `image exists` | One local selector; exit 0 if present, 1 if absent, 125 on lookup error |
-| `port`, `container port` | `CONTAINER [PRIVATE_PORT[/tcp]]` lists active TCP mappings, or just the host addresses for one guest port |
+| `port`, `container port` | `CONTAINER [PRIVATE_PORT]` lists active TCP and UDP mappings. A selector such as `80`, `80/tcp` or `53/udp` shows only matching host addresses. Bare ports select TCP. |
 | `rmi` | Multiple references/IDs, `-f` |
 | `image prune` | `--all`, `--until DURATION`, `--keep-storage SIZE`, `--dry-run`, `--json`, `-f/--force`; protects catalog/container revisions, staging and projection cleanup |
 | `image df` | `--json`; format, revisions, objects, pool/projection bytes and roots |
