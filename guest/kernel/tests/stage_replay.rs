@@ -120,6 +120,13 @@ fn main() -> io::Result<()> {
     }
     assert_eq!(fs::metadata(&path)?.ino(), fs::metadata(&alias)?.ino());
     assert_eq!(fs::read(&alias)?, expected);
+    let times = [&path, &dir].map(|name| fs::metadata(name).map(|m| (m.mtime(), m.mtime_nsec())));
+    let [file_time, dir_time] = times;
+    let stamp = format!("{:?} {:?}", file_time?, dir_time?);
+    if writer.is_some() {
+        fs::write(root.join("build-stamp"), &stamp)?;
+    }
+    assert_eq!(fs::read_to_string(root.join("build-stamp"))?, stamp);
     assert!(!root.join("cache/new").try_exists()?);
     for i in 0..count {
         assert_eq!(fs::read(dir.join(i.to_string()))?, i.to_le_bytes());
