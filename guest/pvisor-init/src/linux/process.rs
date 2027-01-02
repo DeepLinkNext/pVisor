@@ -378,8 +378,10 @@ fn spawn_child(
             .spawn_scoped(scope, || {
                 if let Some(pid) = main_pid {
                     let namespace = File::open(format!("/proc/{pid}/ns/pid"))?;
+                    // SAFETY: the File owns the PID namespace descriptor through setns.
                     check(unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWPID) })?;
                 } else {
+                    // SAFETY: only this scoped launcher's future children change PID namespace.
                     check(unsafe { libc::unshare(libc::CLONE_NEWPID) })?;
                 }
                 command.spawn()
@@ -421,6 +423,8 @@ fn command(config: &GuestConfig, piped_output: bool) -> io::Result<Command> {
     } else {
         None
     };
+    // SAFETY: the child uses only precomputed, owned data and syscall wrappers.
+    // All pointers borrow live captures or static C strings for the call.
     unsafe {
         command.pre_exec(move || {
             if private_pid {

@@ -110,6 +110,7 @@ fn conflict() -> Result<()> {
     let tid = started.recv_timeout(Duration::from_secs(3))?;
     let proposed = deny(libc::SYS_getppid, SECCOMP_RET_ERRNO | libc::EACCES as u32);
     ensure!(install(&proposed, 1, false) == i64::from(tid));
+    // SAFETY: getppid takes no arguments and only returns a process ID.
     ensure!(unsafe { libc::syscall(libc::SYS_getppid) } >= 0);
     go.send(())?;
     sibling.join().unwrap()?;

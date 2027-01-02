@@ -18,6 +18,7 @@ pub(super) fn register(s: &mut Suite) {
 
             nobody()?;
             // Restore the normal post-exec dumpable state after the UID change.
+            // SAFETY: PR_SET_DUMPABLE takes a scalar flag and no pointers.
             ok(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) })?;
             for (value, mask) in [
                 ("010", "00000008\n"),
