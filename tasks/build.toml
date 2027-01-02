@@ -1,0 +1,149 @@
+[dev]
+description = "宿主 Cargo 快速构建 CLI 和伴随程序，不准备产品内核"
+usage = 'arg "[args]..." var_max=0'
+depends = [{ task = "guest:init", args = ["{{vars.host_arch}}"] }]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+unset CARGO_BUILD_TARGET PVISOR_LIBKRUNFW_PATH PVISOR_KRUNFW_PATH PVISOR_KRUNFW_KERNEL_BUNDLE PVISOR_BUILD_NATIVE_KERNEL_BUNDLE
+export PVISOR_BUILD_GUEST_INIT="$CARGO_TARGET_DIR/{{vars.init_cache}}/{{vars.host_arch}}-unknown-linux-musl/release/pvisor-init"
+cargo build --locked -p pvisor-cli -p pvisor-agent -p pvisor-replay
+echo "Host debug build: no product kernels or Gateway. For VM use: mise run build:product"
+'''
+
+[build]
+description = "构建指定组件；默认 debug all"
+usage = '''
+arg "[profile]" default="debug" { choices "debug" "release" "performance" }
+arg "[component]" default="all" { choices "all" "product" "shim" "shim-vm" }
+'''
+run = 'mise run "build:$usage_component" -- "$usage_profile"'
+
+["build:product"]
+description = "CLI、Agent 和 Replay，包含产品 Guest 输入"
+usage = 'arg "[profile]" default="debug" { choices "debug" "release" "performance" }'
+depends = ["guest:inputs"]
+run = [
+    { task = "build:cargo", args = ["{{usage.profile}}", "product", "-p", "pvisor-cli", "-p", "pvisor-agent", "-p", "pvisor-replay", "--features", "pvisor-cli/gateway"] },
+]
+depends_post = ["guest:cleanup"]
+
+["build:shim"]
+description = "Linux x86_64 containerd shim，不含 VM"
+usage = 'arg "[profile]" default="debug" { choices "debug" "release" "performance" }'
+run = [
+    { task = "build:cargo", args = ["{{usage.profile}}", "shim", "-p", "pvisor-shim", "--bin", "containerd-shim-pvisor-v2", "--no-default-features"] },
+]
+
+["build:shim-vm"]
+description = "Linux x86_64 containerd shim，包含 VM"
+usage = 'arg "[profile]" default="debug" { choices "debug" "release" "performance" }'
+depends = ['{% if vars.native_target == "x86_64-unknown-linux-musl" %}guest:inputs{% endif %}']
+wait_for = [{ task = "build:product", args = ["{{usage.profile}}"] }]
+run = [
+    { task = "build:cargo", args = ["{{usage.profile}}", "shim-vm", "-p", "pvisor-shim", "--bin", "containerd-shim-pvisor-v2", "--features", "vm"] },
+]
+depends_post = ["guest:cleanup"]
+
+["build:all"]
+description = "全部受支持组件，共用一次 Guest 输入解析"
+usage = 'arg "[profile]" default="debug" { choices "debug" "release" "performance" }'
+depends = [
+    { task = "build:product", args = ["{{usage.profile}}"] },
+    { task = '{% if vars.native_target == "x86_64-unknown-linux-musl" %}build:shim-vm{% endif %}', args = ["{{usage.profile}}"], optional = true },
+]
+run = [
+    { task = "build:cargo", args = ["{{usage.profile}}", "init", "-p", "pvisor-init", "--bin", "pvisor-init"] },
+]
+
+["build:cargo"]
+hide = true
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+profile=$1 component=$2
+shift 2
+case "$component:$PVISOR_TARGET" in
+  shim*:x86_64-unknown-linux-musl) ;;
+  shim*:*) echo "shim builds require x86_64-unknown-linux-musl" >&2; exit 2 ;;
+  init:aarch64-apple-darwin) exit 0 ;;
+  product:*) while read -r _ name; do set -- "$@" --bin "$name"; done < scripts/packaging/product-binaries.txt ;;
+esac
+
+driver=build
+if [[ "$PVISOR_TARGET" == x86_64-unknown-linux-musl ]]; then
+  driver=zigbuild
+  # Thin-LTO opens thousands of objects in a single linker process.
+  soft=$(ulimit -Sn)
+  hard=$(ulimit -Hn)
+  limit=16384
+  if [[ "$hard" != unlimited && "$hard" -lt "$limit" ]]; then limit=$hard; fi
+  if [[ "$soft" != unlimited && "$soft" -lt "$limit" ]]; then ulimit -Sn "$limit"; fi
+fi
+if [[ "$PVISOR_TARGET" != aarch64-apple-darwin || -n "${CARGO_BUILD_TARGET:-}" ]]; then
+  set -- "$@" --target "$PVISOR_TARGET"
+fi
+
+inputs=
+bundle="${PVISOR_KRUNFW_KERNEL_BUNDLE:-}"
+unset CARGO_BUILD_TARGET PVISOR_LIBKRUNFW_PATH PVISOR_KRUNFW_PATH PVISOR_KRUNFW_KERNEL_BUNDLE PVISOR_BUILD_NATIVE_KERNEL_BUNDLE PVISOR_BUILD_GUEST_INIT
+if [[ "$component" == product || "$component" == shim-vm ]]; then
+  inputs="$CARGO_TARGET_DIR/.guest-inputs/{{mise_pid}}"
+  linux=$(cat "$inputs/linux.path")
+  native=$(cat "$inputs/rngk.path")
+  test -n "$linux"
+  test -d "$native"
+  if [[ -n "$bundle" ]]; then
+    export PVISOR_KRUNFW_KERNEL_BUNDLE="$linux"
+  else
+    export PVISOR_KRUNFW_PATH="$linux"
+  fi
+  export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native"
+  export PVISOR_BUILD_GUEST_INIT="$CARGO_TARGET_DIR/{{vars.init_cache}}/${PVISOR_TARGET%%-*}-unknown-linux-musl/release/pvisor-init"
+fi
+
+# Cargo can report binaries before exiting with an error.
+messages=$(mktemp)
+trap 'rm -f "$messages"' EXIT
+cargo "$driver" --locked --profile "${profile/debug/dev}" --message-format=json-render-diagnostics "$@" > "$messages"
+python3 scripts/packaging/artifacts.py "$profile" "$component" "$inputs" < "$messages"
+'''
+
+[smoke]
+alias = "verify:product"
+description = "构建并检查主要 CLI 命令入口"
+usage = 'arg "[args]..." var_max=0'
+depends = ["build:product"]
+shell = "bash -eo pipefail -c"
+run = [
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" --version',
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" agent --version',
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" replay --version',
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" daemon start --help >/dev/null',
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" run --help | grep -F -- "--config" >/dev/null',
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" review --help | grep -F -- "--diff" >/dev/null',
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" status --help >/dev/null',
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" inspect --help >/dev/null',
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" apply --help >/dev/null',
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" drop --help >/dev/null',
+    '"$CARGO_TARGET_DIR/product/debug/pvisor" replay --help >/dev/null',
+]
+
+[install-cli]
+description = "安装 release 产品命令到 Cargo bin 目录"
+hide = true
+usage = 'arg "[args]..." var_max=0'
+depends = [{ task = "build:product", args = ["release"] }]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+install_root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
+mkdir -p "$install_root/bin"
+while read -r _ binary; do
+  install -m 755 "$CARGO_TARGET_DIR/product/release/$binary" "$install_root/bin/$binary"
+done < "$MISE_PROJECT_ROOT/scripts/packaging/product-binaries.txt"
+if [[ "$(uname -s)" == Darwin ]]; then
+  install -m 644 "$CARGO_TARGET_DIR/product/release/libkrunfw.SOURCE" "$install_root/bin/libkrunfw.SOURCE"
+fi
+'''

@@ -9,6 +9,140 @@ fn reconcile(project: &Project, store: &Store) -> Vec<Instance> {
 }
 
 #[test]
+fn compose_file_secrets_grant_a_read_only_file_not_its_parent_or_contents_in_config() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let input = r#"
+services:
+  app: {image: 'fixture:latest', secrets: [{source: key, target: /run/secrets/key}]}
+  db: {image: 'fixture:latest'}
+secrets:
+  key: {file: ./first}
+  extra: {file: ./unused}
+"#;
+    let file = root.path().join("first");
+    fs::write(&file, b"test payload").unwrap();
+    let project = load(root.path(), input).unwrap();
+    let export = |service: &str| {
+        project
+            .config_for(&[service.into()], ConfigFormat::Json)
+            .unwrap()
+    };
+    let app = export("app");
+    assert!(!app.contains("test payload") && !app.contains("unused"));
+    assert!(!export("db").contains("secrets"));
+    let members = reconcile(&project, &store);
+    let member = |name: &str| {
+        members
+            .iter()
+            .find(|i| i.compose.as_ref().unwrap().service == name)
+            .unwrap()
+    };
+    let config = &member("app").config;
+    let [mount] = &config.mounts[..] else {
+        panic!("expected one file grant")
+    };
+    assert!(mount.read_only && secrets::requires_file(config, mount));
+    assert_eq!(mount.target, Path::new("/run/secrets/key"));
+    assert_eq!(mount.source, file.canonicalize().unwrap());
+    assert!(member("db").config.mounts.is_empty());
+    let changed = load(root.path(), &input.replace("./first", "./other")).unwrap();
+    assert_ne!(
+        project.config_hash("app").unwrap(),
+        changed.config_hash("app").unwrap()
+    );
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(
+        project
+            .create_request("app", &store, &member("app").image)
+            .is_err()
+    );
+    assert!(super::super::file_bind::Share::new(root.path(), &file).is_err());
+}
+
+#[rstest::rstest]
+#[case::missing("unknown", "{file: key}")]
+#[case::duplicate("key, key", "{file: key}")]
+#[case::external("key", "{external: true}")]
+#[case::env("key", "{environment: KEY}")]
+#[case::mode("{source: key, mode: 420}", "{file: key}")]
+#[case::outside("{source: key, target: /outside}", "{file: key}")]
+fn unsupported_secret_sources_and_grants_fail_at_load(
+    #[case] grant: &str,
+    #[case] definition: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let input = format!(
+        "services: {{app: {{image: a, secrets: [{grant}]}}}}\nsecrets: {{key: {definition}}}"
+    );
+    assert!(load(dir.path(), &input).is_err());
+}
+
+#[test]
+fn compose_expose_is_internal_and_default_networks_round_trip() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = store(directory.path());
+    let project = load(
+        directory.path(),
+        r#"
+services:
+  app:
+    image: fixture:latest
+    expose: [3306, "8080/tcp"]
+    networks: [default]
+    depends_on: {db: {condition: service_started, required: true}}
+    environment: {PVISOR_COMPOSE_NOT_SET: null}
+  db:
+    image: fixture:latest
+    networks: {default: null}
+    volumes: [{type: volume, source: data, target: /data, volume: {}}]
+volumes: {data: {}}
+networks: {default: {name: test_default, ipam: {}}}
+"#,
+    )
+    .unwrap();
+    let members = reconcile(&project, &store);
+    assert_eq!(members.len(), 2);
+    for member in members {
+        assert!(member.config.ports.is_empty());
+        assert_eq!(member.config.network_name.as_deref(), Some("test_default"));
+    }
+    let json = project.config_for(&[], ConfigFormat::Json).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let app = &config["services"]["app"];
+    assert_eq!(app["expose"], serde_json::json!(["3306", "8080/tcp"]));
+    assert!(app.get("platform").is_none());
+    assert_eq!(
+        app["environment"].get("PVISOR_COMPOSE_NOT_SET"),
+        Some(&serde_json::Value::Null)
+    );
+    let reloaded = load(directory.path(), &json).unwrap();
+    assert_eq!(reloaded.config().unwrap(), project.config().unwrap());
+    assert_eq!(
+        reloaded.config_hash("app").unwrap(),
+        project.config_hash("app").unwrap()
+    );
+}
+
+#[rstest::rstest]
+#[case::host("expose: ['80:8080']")]
+#[case::udp("expose: ['80/udp']")]
+#[case::zero("expose: [0]")]
+#[case::too_large("expose: [65536]")]
+#[case::alias("networks: {default: {aliases: [app2]}}")]
+#[case::multiple("networks: [default, other]")]
+#[case::optional("depends_on: {db: {required: false}}")]
+#[case::driver("volumes: [{type: volume, source: data, target: /data, volume: {nocopy: true}}]")]
+fn unsupported_compose_options_are_not_erased_by_normalization(#[case] field: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let input = format!(
+        "services: {{app: {{image: a, {field}}}, db: {{image: b}}}}\nvolumes: {{data: {{}}}}"
+    );
+    assert!(load(dir.path(), &input).is_err());
+}
+
+#[test]
 fn project_only_down_retries_after_a_failed_stop_request_under_concurrent_invocations() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(directory.path());
@@ -1420,6 +1554,91 @@ fn equal_launch_values_keep_distinct_config_identity(
                 10_000
             }
         );
+    }
+}
+
+#[test]
+fn compose_long_ports_and_mounts_use_the_same_admission_as_short_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    let project = load(dir.path(), r#"
+services:
+  api:
+    image: fixture:latest
+    ports: [8080, {target: "${APP_PORT:-8000}", published: 18000, host_ip: 127.0.0.1, protocol: tcp}]
+    volumes:
+      - {type: bind, source: ./src, target: /app, read_only: true, bind: {create_host_path: false}}
+      - {type: volume, source: db, target: /var/data}
+volumes: {db: {}}
+"#).unwrap();
+    let compact = load(
+        dir.path(),
+        r#"
+services:
+  api:
+    image: fixture:latest
+    ports: ["8080", "127.0.0.1:18000:8000"]
+    volumes: ["./src:/app:ro", "db:/var/data"]
+volumes: {db: {}}
+"#,
+    )
+    .unwrap();
+    assert_eq!(project.config().unwrap(), compact.config().unwrap());
+    assert_eq!(
+        project.config_hash("api").unwrap(),
+        compact.config_hash("api").unwrap()
+    );
+    let store = store(dir.path());
+    let instance = reconcile(&project, &store).remove(0);
+    assert_eq!(instance.config.ports[0].guest, 8080);
+    let forwarded = &instance.config.ports[1];
+    assert_eq!((forwarded.host, forwarded.guest), (18000, 8000));
+    assert!(forwarded.address.is_loopback());
+    assert!(
+        instance
+            .config
+            .mounts
+            .iter()
+            .any(|m| m.target == Path::new("/app") && m.read_only)
+    );
+    assert!(
+        instance
+            .config
+            .mounts
+            .iter()
+            .any(|m| m.volume.as_deref() == Some("test_db"))
+    );
+}
+
+#[rstest::rstest]
+#[case::udp("ports: [{target: 80, protocol: udp}]")]
+#[case::port_range("ports: [{target: 80, published: '8000-9000'}]")]
+#[case::invalid_port("ports: [65536]")]
+#[case::port_injection("ports: [{target: '80:90'}]")]
+#[case::unsupported_option("ports: [{target: 80, typo: true}]")]
+#[case::reserved("volumes: [{type: bind, source: ./data, target: /proc/x}]")]
+#[case::create(
+    "volumes: [{type: bind, source: ./data, target: /data, bind: {create_host_path: true}}]"
+)]
+#[case::bad_driver("volumes: [{type: tmpfs, source: ./data, target: /data}]")]
+fn compose_long_syntax_rejects_unsupported_values(#[case] field: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = format!("services: {{api: {{image: alpine, {field}}}}}");
+    assert!(load(dir.path(), &yaml).is_err(), "{field}");
+    assert!(!dir.path().join("data").exists());
+}
+
+#[test]
+fn compose_pairs_reject_non_scalar_values_and_non_string_list_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    for field in [
+        "environment: {PORT: [8000]}",
+        "labels: {version: {major: 1}}",
+        "build: {args: {VERSION: .nan}}",
+        "environment: [false]",
+    ] {
+        let yaml = format!("services: {{api: {{image: app, {field}}}}}");
+        assert!(load(dir.path(), &yaml).is_err(), "{field}");
     }
 }
 

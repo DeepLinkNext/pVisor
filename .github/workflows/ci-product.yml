@@ -822,10 +822,10 @@ jobs:
 
       - name: Report core metrics and check dependency boundaries
         run: |
-          mise run build -- release
+          mise run build:product -- release
           # Size/count metrics are informational; forbidden dependency edges
           # remain enforced independently of source growth.
-          mise run check-application-boundaries -- target/release/pvisor > target/pvisor-application-boundaries.json
+          mise run check-application-boundaries -- target/product/release/pvisor > target/pvisor-application-boundaries.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -860,7 +860,7 @@ jobs:
       - name: Run filesystem, network and Gateway examples against the checked release
         env:
           WORK_ROOT: ${{ runner.temp }}/pvisor-examples
-          PVISOR_BIN: ${{ github.workspace }}/target/release/pvisor
+          PVISOR_BIN: ${{ github.workspace }}/target/product/release/pvisor
         run: |
           mise run example-01-filesystem-isolation
           mise run example-02-changeset-management

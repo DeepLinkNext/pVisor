@@ -38,6 +38,18 @@ fn copy_volume(source: &std::path::Path, target: &std::path::Path, depth: usize)
 }
 
 fn prepare_file_mountpoint(path: &std::path::Path) -> io::Result<()> {
+    // Scratch images need not contain /run. Do not follow an image symlink
+    // when preparing the internal staging directory.
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing file share parent"))?;
+    match fs::create_dir(parent) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(parent)?.is_dir() => {}
+        Err(e) => return Err(e),
+    }
     match fs::create_dir(path) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -132,6 +144,18 @@ pub(super) fn install(config: &GuestConfig) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_mountpoint_creates_missing_run_but_refuses_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        prepare_file_mountpoint(&run.join("share")).unwrap();
+        assert!(run.join("share").is_dir());
+        let link = root.path().join("redirect");
+        std::os::unix::fs::symlink(&run, &link).unwrap();
+        assert!(prepare_file_mountpoint(&link.join("second")).is_err());
+        assert!(!run.join("second").exists());
+    }
 
     #[test]
     fn file_mountpoint_reuses_only_an_empty_nonsymlink_directory() {

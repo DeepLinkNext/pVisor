@@ -1,4 +1,4 @@
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 use pvisor_overlay_core::{OverlayCore, sys};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -126,21 +126,43 @@ fn open_at(directory: &File, name: &OsStr, directory_only: bool) -> anyhow::Resu
 
 /// Copy through directory descriptors. A swapped source symlink cannot read host secrets.
 pub(super) fn snapshot(source: &Path, destination: &Path, ignore: &Ignore) -> anyhow::Result<()> {
+    walk_context(source, Some(destination), ignore, &mut |_| {})
+}
+
+/// Inspect the same visible entries as snapshotting without reading file contents.
+pub(super) fn inspect_context(
+    source: &Path,
+    ignore: &Ignore,
+    visit: &mut dyn FnMut(&Path),
+) -> anyhow::Result<()> {
+    walk_context(source, None, ignore, visit)
+}
+
+fn walk_context(
+    source: &Path,
+    destination: Option<&Path>,
+    ignore: &Ignore,
+    visit: &mut dyn FnMut(&Path),
+) -> anyhow::Result<()> {
     let root = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(source)?;
-    fs::create_dir(destination)?;
+    if let Some(destination) = destination {
+        fs::create_dir(destination)?;
+    }
     fn walk(
         source: &File,
-        dest: &Path,
+        dest: Option<&Path>,
         rel: &Path,
         ignore: &Ignore,
         links: &mut BTreeMap<(u64, u64), PathBuf>,
-    ) -> anyhow::Result<()> {
+        visit: &mut dyn FnMut(&Path),
+    ) -> anyhow::Result<bool> {
+        let mut nonempty = false;
         for name in names(source)? {
             let child = rel.join(&name);
-            let target = dest.join(&name);
+            let target = dest.map(|dir| dir.join(&name));
             let cname = CString::new(name.as_bytes())?;
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             ensure!(
@@ -161,12 +183,27 @@ pub(super) fn snapshot(source: &Path, destination: &Path, ignore: &Ignore) -> an
                     continue;
                 }
                 let dir = open_at(source, &name, true)?;
-                fs::create_dir(&target)?;
-                walk(&dir, &target, &child, ignore, links)?;
-                if ignore.excluded(&child) && fs::read_dir(&target)?.next().is_none() {
-                    fs::remove_dir(&target)?;
+                if let Some(target) = &target {
+                    fs::create_dir(target)?;
                 }
+                let kept = walk(&dir, target.as_deref(), &child, ignore, links, visit)?;
+                if !kept && ignore.excluded(&child) {
+                    if let Some(target) = target {
+                        fs::remove_dir(target)?;
+                    }
+                    continue;
+                }
+                nonempty = true;
+                visit(&child);
             } else if !ignore.excluded(&child) {
+                ensure!(
+                    kind == libc::S_IFREG || kind == libc::S_IFLNK,
+                    "unsupported context special file: {}",
+                    child.display()
+                );
+                nonempty = true;
+                visit(&child);
+                let Some(target) = target else { continue };
                 if kind == libc::S_IFREG {
                     let mut input = open_at(source, &name, false)?;
                     let before = input.metadata()?;
@@ -205,7 +242,7 @@ pub(super) fn snapshot(source: &Path, destination: &Path, ignore: &Ignore) -> an
                     if before.nlink() > 1 {
                         links.insert(key, target);
                     }
-                } else if kind == libc::S_IFLNK {
+                } else {
                     let mut bytes = vec![0; 65536];
                     let n = unsafe {
                         libc::readlinkat(
@@ -221,13 +258,13 @@ pub(super) fn snapshot(source: &Path, destination: &Path, ignore: &Ignore) -> an
                     );
                     bytes.truncate(n as usize);
                     std::os::unix::fs::symlink(OsString::from_vec(bytes), &target)?;
-                } else {
-                    bail!("unsupported context special file: {}", child.display());
                 }
             }
         }
-        set_identity(dest, 0, 0, source.metadata()?.mode() & 0o7777)?;
-        Ok(())
+        if let Some(dest) = dest {
+            set_identity(dest, 0, 0, source.metadata()?.mode() & 0o7777)?;
+        }
+        Ok(nonempty)
     }
     walk(
         &root,
@@ -235,7 +272,9 @@ pub(super) fn snapshot(source: &Path, destination: &Path, ignore: &Ignore) -> an
         Path::new(""),
         ignore,
         &mut BTreeMap::new(),
-    )
+        visit,
+    )?;
+    Ok(())
 }
 
 pub(super) fn path(value: &str, cwd: &Path) -> anyhow::Result<PathBuf> {
@@ -500,6 +539,57 @@ struct ImageReader {
     file: File,
     offset: u64,
 }
+
+impl ImageReader {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            file,
+            offset: 0,
+        })
+    }
+}
+
+// COPY ownership is resolved against the destination stage, never host NSS.
+pub(super) fn account_id(core: &OverlayCore, file: &str, name: &str) -> anyhow::Result<u32> {
+    use std::io::Read;
+    if let Ok(id) = name.parse() {
+        return Ok(id);
+    }
+    let path = resolve(core, Path::new(file), true)?;
+    let entry = core
+        .resolve_checked(&path)?
+        .with_context(|| format!("COPY --chown: missing image /{file}"))?;
+    let metadata = fs::symlink_metadata(&entry.path)?;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    ensure!(
+        metadata.is_file() && metadata.len() <= LIMIT,
+        "COPY --chown: invalid image /{file}"
+    );
+    let mut body = Vec::new();
+    ImageReader::open(entry.path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut body)?;
+    ensure!(
+        body.len() as u64 <= LIMIT,
+        "COPY --chown: oversized image /{file}"
+    );
+    for line in body.split(|&byte| byte == b'\n') {
+        let mut fields = line.split(|&byte| byte == b':');
+        if fields.next() == Some(name.as_bytes()) {
+            let id = fields.nth(1).context("missing account ID")?;
+            return std::str::from_utf8(id)?
+                .parse()
+                .context("invalid image account ID");
+        }
+    }
+    bail!("COPY --chown: {name:?} not found in image /{file}")
+}
+
 impl io::Read for ImageReader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() {
@@ -593,18 +683,7 @@ pub(super) fn export(core: &OverlayCore, output: &Path) -> anyhow::Result<()> {
                 header.set_size(m.len());
                 header.set_entry_type(tar::EntryType::Regular);
                 header.set_cksum();
-                archive.append_data(
-                    &mut header,
-                    name,
-                    ImageReader {
-                        path: backing.clone(),
-                        offset: 0,
-                        file: OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                            .open(&backing)?,
-                    },
-                )?;
+                archive.append_data(&mut header, name, ImageReader::open(backing.clone())?)?;
             }
         } else {
             bail!("cannot export special image file: {}", rel.display());

@@ -185,13 +185,16 @@ jobs:
             git worktree add --detach "$repo" "$baseline_sha"
           fi
           git -C "$repo" rev-parse HEAD > "$artifact/source.sha"
-          if [[ ! -f "$repo/scripts/packaging/stage_wheel_binaries.py" ]]; then
-            [[ "$COHORT" == main ]]
+          if [[ "$COHORT" == main && ! -f "$repo/scripts/packaging/artifacts.py" && ! -f "$repo/scripts/packaging/stage_wheel_binaries.py" ]]; then
             echo false > "$artifact/supported"
             exit 0
           fi
           echo true > "$artifact/supported"
           build="$GITHUB_WORKSPACE/target/pvisor-benchmark-build"
+          product="$build/product/release"
+          if [[ "$COHORT" == main && ! -f "$repo/scripts/packaging/artifacts.py" ]]; then
+            product="$build/release"
+          fi
           (
             cd "$repo"
             export CARGO_TARGET_DIR="$build"
@@ -199,14 +202,23 @@ jobs:
               sccache --start-server
               export RUSTC_WRAPPER=sccache CARGO_INCREMENTAL=0
             fi
-            python3 scripts/packaging/stage_wheel_binaries.py --profile release --target-dir "$build" --all
-            # Reuse this revision's content-addressed firmware builds.
-            fw="$(python3 scripts/packaging/firmware.py --target x86_64-unknown-linux-musl --target-dir "$build")"
-            kernel_source=guest/kernel
-            if [[ "$COHORT" == main && ! -f "$kernel_source/build.py" ]]; then
-              kernel_source=pvisor-kernel
+            if [[ "$product" == "$build/release" ]]; then
+              # Historical revisions predate the named tasks. Their default is the product.
+              python3 scripts/packaging/stage_wheel_binaries.py --profile release --target-dir "$build"
+              fw="$(python3 scripts/packaging/firmware.py --target x86_64-unknown-linux-musl --target-dir "$build")"
+              kernel_source=guest/kernel
+              if [[ ! -f "$kernel_source/build.py" ]]; then kernel_source=pvisor-kernel; fi
+              native="$(uv run --locked --only-group dev python "$kernel_source/build.py" --architecture x86_64 --build-dir "$build/pvisor-kernel")"
+            else
+              # The detached base worktree is outside the action's checkout.
+              if [[ "$COHORT" == main ]]; then export MISE_TRUSTED_CONFIG_PATHS="$repo"; fi
+              mise run setup:kernel
+              mise run build:product -- release
+              fw="$(jq -er '.guest.linux' "$product/manifest.json")"
+              native="$(jq -er '.guest.rngk' "$product/manifest.json")"
+              init="$(jq -er '.guest.init' "$product/manifest.json")"
+              export PVISOR_BUILD_GUEST_INIT="$init"
             fi
-            native="$(uv run --locked --only-group dev python "$kernel_source/build.py" --architecture x86_64 --build-dir "$build/pvisor-kernel")"
             if [[ "$COHORT" == candidate ]]; then
               wal_abi="$(cat guest/kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version)"
               jq -e --argjson abi "$wal_abi" \
@@ -218,18 +230,24 @@ jobs:
             PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --locked --release -p pvisor-vm --example vm_api_case
             mkdir "$artifact/vm"
             cp "$fw" "$artifact/vm/libkrunfw.so.5"
-            cp "$build/release/examples/vm_api_case" "$build/release/libkrunfw.SOURCE" "$artifact/vm/"
+            cp "$build/release/examples/vm_api_case" "$product/libkrunfw.SOURCE" "$artifact/vm/"
             cp crates/pvisor-vm/src/probes/vm_api_case.rs "$artifact/vm/"
             (cd "$artifact/vm" && sha256sum vm_api_case libkrunfw.so.5 libkrunfw.SOURCE vm_api_case.rs > SHA256SUMS)
           )
-          # Preserve executable modes and any historical adjacent firmware.
           (
-            cd "$build/release"
-            shopt -s nullglob
-            binaries=(pvisor pvisor-replay)
-            if [[ -x pvisor-agent ]]; then binaries+=(pvisor-agent); fi
-            if [[ "$COHORT" == main && -x pvisor-daemon ]]; then binaries+=(pvisor-daemon); fi
-            tar -chzf "$artifact/runtime.tgz" "${binaries[@]}" libkrunfw*
+            cd "$product"
+            if [[ "$product" == "$build/release" ]]; then
+              # Preserve any historical companion binaries and adjacent firmware.
+              shopt -s nullglob
+              binaries=(pvisor pvisor-replay libkrunfw*)
+              if [[ -x pvisor-agent ]]; then binaries+=(pvisor-agent); fi
+              if [[ -x pvisor-daemon ]]; then binaries+=(pvisor-daemon); fi
+            else
+              jq -er '.sha256 | to_entries[] | "\(.value)  \(.key)"' manifest.json | sha256sum -c -
+              binaries=(libkrunfw.SOURCE)
+              while read -r _ name; do binaries+=("$name"); done < "$repo/scripts/packaging/product-binaries.txt"
+            fi
+            tar -chzf "$artifact/runtime.tgz" "${binaries[@]}"
           )
           (cd "$artifact" && sha256sum runtime.tgz > runtime.sha256)
       - name: Report sccache statistics

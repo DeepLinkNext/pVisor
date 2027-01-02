@@ -1,19 +1,20 @@
 //! Index raw stdout/stderr by owner observation order. A generation starts
 //! with a zero-length boundary carrying both previous raw file lengths.
+use super::ContainerLogOptions as LogOptions;
 use super::*;
 use std::os::fd::AsRawFd;
 use uuid::Uuid;
 
 pub(super) const INDEX: &str = "log-index-v1";
 const BLOCK: usize = 16 * 1024;
-const SIZE: u64 = 48;
+pub(super) const SIZE: u64 = 48;
 
 #[derive(Clone, Copy)]
-struct Frame {
-    ends: [u64; 2],
-    nanos: i64,
+pub(super) struct Frame {
+    pub(super) ends: [u64; 2],
+    pub(super) nanos: i64,
     generation: Uuid,
-    len: u32,
+    pub(super) len: u32,
     stream: usize,
     continuation: bool,
     lines: u16,
@@ -33,7 +34,7 @@ impl Frame {
         index.write_all(&bytes)
     }
 
-    fn read(index: &File, pos: u64) -> anyhow::Result<Self> {
+    pub(super) fn read(index: &File, pos: u64) -> anyhow::Result<Self> {
         let mut bytes = [0; SIZE as usize];
         index.read_exact_at(&mut bytes, pos)?;
         let frame = Self {

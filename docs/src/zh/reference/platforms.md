@@ -32,7 +32,7 @@ Linux payload，不需要安装宿主 `pvisor-init.exe`。`whp_smoke.exe` 和 `v
 `containerd-shim-pvisor-v2` 用于 Linux containerd 集成，单独交付。guest 工作负载
 须为 Linux 程序。
 
-参见[产品程序清单](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/product-binaries.txt)和[构建目标](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/stage_wheel_binaries.py)。
+参见[产品程序清单](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/packaging/product-binaries.txt)和[构建目标](https://github.com/DeepLinkNext/pVisor/blob/main/tasks/build.toml)。
 同目录程序的[权限检查](https://github.com/DeepLinkNext/pVisor/blob/main/apps/shared/installation.rs)和[伴随程序分派](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/companions.rs)由两个模块负责，
 内存池调用见[自动池发现](https://github.com/DeepLinkNext/pVisor/blob/main/apps/cli/src/host/daemon.rs)。
 

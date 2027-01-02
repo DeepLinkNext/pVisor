@@ -162,6 +162,375 @@ fn compose_project_name_suggests_override_and_identifies_volume_scope() {
 }
 
 #[test]
+fn build_check_shares_definition_and_ignore_precedence_without_opening_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let context = root.join("src");
+    fs::create_dir(&context).unwrap();
+    fs::write(
+        context.join("Containerfile"),
+        "ARG BASE\nFROM $BASE AS compile\nRUN false\nFROM compile AS release\n",
+    )
+    .unwrap();
+    fs::write(context.join(".dockerignore"), "!\n").unwrap();
+    fs::write(context.join(".containerignore"), "target\n").unwrap();
+    fs::write(
+        root.join("compose.yaml"),
+        "services: {api: {build: {context: src, args: {BASE: scratch}, target: release}}}",
+    )
+    .unwrap();
+    let standalone = ["build", "--check", "--build-arg", "BASE=scratch", "src"];
+    let compose = ["compose", "-p", "demo", "build", "--check"];
+    assert!(invoke(root, &standalone, 0).contains("src/Containerfile"));
+    assert_eq!(invoke(root, &compose, 0), "api: build check passed\n");
+    assert!(
+        invoke(
+            root,
+            &[
+                "image",
+                "build",
+                "--check",
+                "-q",
+                "--build-arg",
+                "BASE=scratch",
+                "src"
+            ],
+            0
+        )
+        .is_empty()
+    );
+    let missing = invoke(root, &["build", "--check", "-f", "missing", "src"], 1);
+    assert!(missing.contains("missing"), "{missing}");
+
+    fs::write(context.join("Dockerfile"), "FROM scratch AS release\n").unwrap();
+    for cmd in [&standalone[..], &compose[..]] {
+        let error = invoke(root, cmd, 1);
+        assert!(error.contains(".dockerignore"), "{error}");
+    }
+    fs::write(context.join("Dockerfile.dockerignore"), "ok\n").unwrap();
+    assert!(invoke(root, &standalone, 0).contains("src/Dockerfile"));
+    invoke(root, &compose, 0);
+    fs::write(context.join("Dockerfile"), "FROM scratch\nCOPY missing\n").unwrap();
+    for cmd in [&standalone[..], &compose[..]] {
+        let error = invoke(root, cmd, 1);
+        assert!(
+            error.contains("Dockerfile") && error.contains("line 2") && error.contains("COPY"),
+            "{error}"
+        );
+    }
+    assert!(!root.join("store").exists());
+    assert!(!root.join("runs").exists());
+}
+
+#[test]
+fn compose_build_selection_and_arguments_are_scoped_to_the_invocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("project")).unwrap();
+    fs::write(
+        root.join("project/Dockerfile"),
+        "ARG BASE\nFROM $BASE AS app\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("project/compose.yaml"),
+        r#"
+services:
+  api:
+    build: {args: {BASE: scratch}}
+    depends_on: [cache]
+  cache:
+    image: redis:7
+    depends_on: [seed]
+  seed:
+    image: local/seed:dev
+    build: .
+  unrelated:
+    build: missing
+"#,
+    )
+    .unwrap();
+    let compose = |args: &[&str], code| {
+        let mut cmd = vec!["compose", "-p", "ci", "-f", "project/compose.yaml"];
+        cmd.extend_from_slice(args);
+        invoke(root, &cmd, code)
+    };
+    assert_eq!(
+        compose(&["config", "--images"], 0),
+        "local/seed:dev\nredis:7\nci-api:latest\nci-unrelated:latest\n"
+    );
+    let before = compose(&["config"], 0);
+    assert_eq!(
+        compose(&["build", "--check", "api"], 0),
+        "api: build check passed\n"
+    );
+    let error = compose(&["build", "--check", "--with-dependencies", "api"], 1);
+    assert!(
+        error.contains("service seed") && error.contains("FROM"),
+        "{error}"
+    );
+    assert_eq!(
+        compose(
+            &[
+                "build",
+                "--check",
+                "--with-dependencies",
+                "--build-arg",
+                "BASE=",
+                "--build-arg",
+                "BASE=scratch",
+                "api",
+                "api"
+            ],
+            0
+        ),
+        "seed: build check passed\napi: build check passed\n"
+    );
+    let empty = compose(&["build", "--check", "--build-arg", "BASE=", "api"], 1);
+    assert!(
+        empty.contains("service api") && empty.contains("FROM"),
+        "{empty}"
+    );
+    assert_eq!(compose(&["config"], 0), before);
+    assert!(!root.join("store").exists());
+    assert!(!root.join("runs").exists());
+}
+
+#[test]
+fn compose_variable_files_replace_dotenv_and_resolve_from_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("project")).unwrap();
+    fs::write(root.join("project/.env"), "QA_DOTENV=default\n").unwrap();
+    fs::write(
+        root.join("base.env"),
+        "QA_REPO=demo\nQA_TAG=v1\nHOME=wrong\n",
+    )
+    .unwrap();
+    fs::write(root.join("override.env"), "QA_TAG=${QA_REPO}-v2\n").unwrap();
+    fs::write(root.join("project/compose.yaml"),
+        "services: {api: {image: '${QA_REPO}:${QA_TAG}', environment: {SEEN: '${QA_DOTENV:-no}', USER_HOME: '$HOME'}}}").unwrap();
+    let args = [
+        "compose",
+        "-f",
+        "project/compose.yaml",
+        "-p",
+        "qa",
+        "--env-file",
+        "base.env",
+        "--env-file",
+        "override.env",
+        "config",
+    ];
+    let text = invoke(root, &args, 0);
+    let config: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+    let api = &config["services"]["api"];
+    assert_eq!(api["image"].as_str(), Some("demo:demo-v2"));
+    assert_eq!(api["environment"]["SEEN"].as_str(), Some("no"));
+    assert_eq!(api["environment"]["USER_HOME"].as_str(), root.to_str());
+    fs::remove_file(root.join("override.env")).unwrap();
+    assert!(invoke(root, &args, 1).contains("override.env"));
+    assert!(!root.join("store").exists());
+}
+
+#[test]
+fn compose_lifecycle_option_errors_leave_the_store_unopened() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("compose.yaml"),
+        "services: {web: {image: example.invalid/web}}",
+    )
+    .unwrap();
+    for (args, code) in [
+        (&["restart", "absent"][..], 1),
+        (&["run", "--rm", "absent", "true"], 1),
+        (&["run", "web", "true"], 2),
+        (&["logs", "--tail", "bad"], 2),
+        (&["up", "--foreground", "--wait"], 2),
+        (&["up", "--foreground", "-d"], 2),
+    ] {
+        let mut cmd = vec!["compose", "-p", "test"];
+        cmd.extend_from_slice(args);
+        invoke(root, &cmd, code);
+    }
+    assert!(!root.join("store").exists());
+    assert!(!root.join("runs").exists());
+}
+
+#[test]
+fn orders_build_rejects_excluded_sources_then_recovers_without_a_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let api = root.join("api");
+    fs::create_dir_all(api.join("src")).unwrap();
+    fs::write(api.join("src/orders"), "fixture").unwrap();
+    fs::write(
+        api.join("Containerfile"),
+        "FROM scratch AS assets\nCOPY src/orders /orders\nFROM scratch AS release\nCOPY --from=assets /orders /orders\n",
+    ).unwrap();
+    fs::write(
+        root.join("compose.yaml"),
+        r#"
+services:
+  api:
+    build:
+      context: ./api
+      args: {PORT: 8000, DEBUG: false, VERSION: "2.00"}
+      target: release
+    environment: {INVENTORY_URL: "http://inventory:8001", READ_ONLY: true}
+    labels: {release: 2}
+    depends_on: [inventory]
+  inventory: {image: inventory:dev}
+"#,
+    )
+    .unwrap();
+    let config = invoke(root, &["compose", "-p", "orders", "config"], 0);
+    let resolved: serde_yaml::Value = serde_yaml::from_str(&config).unwrap();
+    let service = &resolved["services"]["api"];
+    assert_eq!(service["build"]["args"]["PORT"].as_str(), Some("8000"));
+    assert_eq!(service["build"]["args"]["DEBUG"].as_str(), Some("false"));
+    assert_eq!(service["build"]["args"]["VERSION"].as_str(), Some("2.00"));
+    assert_eq!(service["environment"]["READ_ONLY"].as_str(), Some("true"));
+    assert_eq!(service["labels"]["release"].as_str(), Some("2"));
+    fs::write(root.join("resolved.yaml"), &config).unwrap();
+    assert_eq!(
+        invoke(
+            root,
+            &["compose", "-f", "resolved.yaml", "-p", "orders", "config"],
+            0
+        ),
+        config
+    );
+    let build = ["build", "--check", "--target", "release", "api"];
+    let compose = [
+        "compose",
+        "-p",
+        "orders",
+        "build",
+        "--check",
+        "--with-dependencies",
+        "api",
+    ];
+    fs::write(api.join(".containerignore"), "src/*\n").unwrap();
+    for args in [&build[..], &compose[..]] {
+        let error = invoke(root, args, 1);
+        assert!(
+            error.contains("Containerfile")
+                && error.contains("line 2")
+                && error.contains("src/orders"),
+            "{error}"
+        );
+    }
+    fs::write(api.join(".containerignore"), "src/*\n!src/orders\n").unwrap();
+    invoke(root, &build, 0);
+    assert_eq!(invoke(root, &compose, 0), "api: build check passed\n");
+    fs::rename(api.join("src/orders"), api.join("src/other")).unwrap();
+    let error = invoke(root, &compose, 1);
+    assert!(
+        error.contains("service api") && error.contains("src/orders"),
+        "{error}"
+    );
+    assert!(!root.join("store").exists());
+    assert!(!root.join("runs").exists());
+}
+
+#[test]
+fn compose_build_mapping_reports_the_misspelled_field() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("compose.yaml"),
+        "services: {web: {build: {dockerFile: Appfile}}}",
+    )
+    .unwrap();
+    let error = invoke(dir.path(), &["compose", "-p", "ci", "config", "-q"], 1);
+    assert!(
+        error.contains("dockerFile") && error.contains("dockerfile"),
+        "{error}"
+    );
+    assert!(!dir.path().join("store").exists());
+}
+
+#[test]
+fn compose_build_publishes_overrides_to_selected_images_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("src/Containerfile"),
+        "FROM scratch\nARG VERSION=default\nENV RELEASE=$VERSION\nCMD [\"/app\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("compose.yaml"),
+        r#"
+services:
+  api:
+    build: {context: src, args: {VERSION: yaml}}
+    depends_on: [lib]
+  lib: {build: src}
+  unrelated: {build: missing}
+"#,
+    )
+    .unwrap();
+    let names = invoke(
+        root,
+        &[
+            "compose",
+            "-p",
+            "ci",
+            "build",
+            "--with-dependencies",
+            "--build-arg",
+            "VERSION=one=two",
+            "api",
+        ],
+        0,
+    );
+    assert_eq!(names, "ci-lib:latest\nci-api:latest\n");
+    let store = pvisor::docker::Store::open(root.join("store")).unwrap();
+    let images = store.images().unwrap();
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|image| image.env["RELEASE"] == "one=two"));
+    invoke(root, &["compose", "-p", "ci", "build", "api"], 0);
+    let images = store.images().unwrap();
+    let release = |tag| {
+        &images
+            .iter()
+            .find(|image| image.reference == tag)
+            .unwrap()
+            .env["RELEASE"]
+    };
+    assert_eq!(release("ci-api:latest"), "yaml");
+    assert_eq!(release("ci-lib:latest"), "one=two");
+    assert!(store.instances(true).unwrap().is_empty());
+}
+
+#[rstest::rstest]
+#[case::bad_key(&["build", "--build-arg", "BAD-NAME", "."], 1, "BAD-NAME")]
+#[case::bad_override(&["compose", "-p", "ci", "build", "--build-arg", "=private"], 1, "invalid build argument")]
+#[case::unknown_service(&["compose", "-p", "ci", "build", "--check", "absent"], 1, "no such service")]
+#[case::output(&["build", "--check", "-o", "type=oci,dest=result", "."], 2, "--output")]
+#[case::id(&["build", "--check", "--iidfile", "result", "."], 2, "--iidfile")]
+#[case::pull(&["compose", "build", "--check", "--pull"], 2, "--pull")]
+#[case::config(&["compose", "config", "--images", "--services"], 2, "--images")]
+fn invalid_build_options_are_inert(
+    #[case] args: &[&str],
+    #[case] code: i32,
+    #[case] message: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("compose.yaml"), "services: {web: {build: .}}").unwrap();
+    let error = invoke(root, args, code);
+    assert!(
+        error.contains(message) && !error.contains("private"),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
+
+#[test]
 fn local_image_selectors_round_trip_without_pull() {
     use sha2::{Digest, Sha256};
     let tmp = tempfile::tempdir().unwrap();

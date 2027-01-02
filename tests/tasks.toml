@@ -148,6 +148,7 @@ echo 'PASS: nightly wheel selection, checksum rejection before pip, CLI inventor
 '''
 
 [test-scripts]
+alias = "test:scripts"
 description = "Conventional script regressions. Loaded by mise.toml."
 hide = true
 depends = ["test-script-contracts", "test-spec-fixtures"]
@@ -155,18 +156,16 @@ depends = ["test-script-contracts", "test-spec-fixtures"]
 [test-script-contracts]
 description = "Task and installer regressions independent of Scrut"
 hide = true
-run = '''
-#!/usr/bin/env bash
-set -Eeuo pipefail
-if [[ $# -gt 0 ]]; then echo "too many arguments for test-scripts" >&2; exit 2; fi
-mise run test-task-routing --
-mise run test-feature-matrix --
-mise run test-vocabulary --
-mise run test-nightly-installer --
-mise run test-nightly-version --
-mise run test-fw-make --
-mise run test-windows-fw-deps --
-'''
+usage = 'arg "[args]..." var_max=0'
+run = [
+    { task = "test-task-routing" },
+    { task = "test-feature-matrix" },
+    { task = "test-vocabulary" },
+    { task = "test-nightly-installer" },
+    { task = "test-nightly-version" },
+    { task = "test-fw-make" },
+    { task = "test-windows-fw-deps" },
+]
 
 [test-nightly-version]
 description = "Check nightly version and lockfile synchronization with real tools"

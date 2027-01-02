@@ -46,7 +46,7 @@ mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live_fork;
 mod logs;
-pub use logs::LogOptions;
+pub use logs::{ContainerLogOptions, LogOptions, LogStart};
 mod metadata;
 mod session;
 pub use session::ContainerProfile;
@@ -280,6 +280,14 @@ pub struct Mount {
     /// Named or anonymous managed volume; bind mounts use `None`. The unbound
     /// `anonymous:` request receives a unique name before publication.
     pub volume: Option<String>,
+}
+
+impl Mount {
+    fn is_file_bind(&self, config: &Create) -> bool {
+        self.volume.is_none()
+            && !self.staged
+            && (compose::secrets::requires_file(config, self) || self.source.is_file())
+    }
 }
 
 /// A published IPv4 TCP endpoint. Port zero requests an ephemeral host port.
@@ -1486,13 +1494,12 @@ impl Store {
             new_volumes.allocate(self, mount)?;
         }
         for mount in &config.mounts {
+            let file_bind = mount.is_file_bind(&config);
             ensure!(
-                mount.source.is_absolute()
-                    && (mount.source.is_dir()
-                        || mount.volume.is_none() && !mount.staged && mount.source.is_file()),
+                mount.source.is_absolute() && (mount.source.is_dir() || file_bind),
                 "mount source must be an existing absolute directory or ordinary file"
             );
-            if mount.source.is_file() {
+            if file_bind {
                 // Probe the same pinning operation used at VM launch before
                 // publishing a candidate or stopping an old Compose service.
                 let _pin = file_bind::Share::new(&self.root, &mount.source)?;
@@ -3559,7 +3566,7 @@ fn run_vm<Backing>(
     let mut filesystems = Vec::new();
     for (index, mount) in instance.config.mounts.iter().enumerate() {
         let tag = format!("pvisor-volume-{index}");
-        let source_file = mount.volume.is_none() && !mount.staged && mount.source.is_file();
+        let source_file = mount.is_file_bind(&instance.config);
         let source = if source_file {
             file_shares.push(file_bind::Share::new(&directory, &mount.source)?);
             file_shares.last().unwrap().path()

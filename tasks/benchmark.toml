@@ -1,0 +1,36 @@
+[benchmark]
+description = "按 micro / runtime / e2e / capacity --list 找负载；suite 查看三条容器路径"
+raw_args = true
+run = 'cargo run --release --locked --manifest-path "$MISE_PROJECT_ROOT/benchmark/criterion/Cargo.toml" --bin pvisor-benchmarks --'
+
+[microbench]
+hide = true
+description = "benchmark -- vm-micro 的兼容入口（Linux FW / RNGK / Firecracker）"
+usage = '''
+arg "[selector]" default="all"
+flag "--quick"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$usage_selector" == list ]]; then exec mise run benchmark -- vm-micro --list; fi
+mkdir -p benchmark/vm/.data
+batch=$(mktemp -d "$PWD/benchmark/vm/.data/micro.XXXXXX")
+git rev-parse HEAD > "$batch/source-revision"
+unset PVISOR_BENCH_GUEST PVISOR_BENCH_STARTUP_GUEST
+exec mise run benchmark -- vm-micro --case "$usage_selector" ${usage_quick:+--quick} --output "$batch/result"
+'''
+
+[benchmark-compare]
+alias = "benchmark:compare"
+description = "按 --entry 选择进程或 VM 门禁，只读 Criterion 估计值"
+hide = true
+raw_args = true
+run = 'cargo run --release --locked --manifest-path "$MISE_PROJECT_ROOT/benchmark/criterion/Cargo.toml" --bin benchmark-compare --'
+
+[benchmark-prepare-memory]
+alias = "benchmark:prepare-memory"
+hide = true
+description = "Rust 内存实验输入/fixture 准备；不采样、不发布数字"
+raw_args = true
+run = 'cargo run --release --locked --manifest-path "$MISE_PROJECT_ROOT/benchmark/criterion/Cargo.toml" --bin pvisor-memory-prepare --'

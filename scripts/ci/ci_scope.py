@@ -270,7 +270,7 @@ def baseline_run(event, paths):
     """Only a successful main push can supply the PR's exact release baseline."""
     base = event["pull_request"]["base"]
     if base["ref"] != "main" or any(
-        path.startswith((".github/", ".cargo/", "scripts/packaging/"))
+        path.startswith((".github/", ".cargo/", "scripts/packaging/", "tasks/"))
         or path in {"rust-toolchain.toml", "mise.toml", "mise.lock", "uv.lock", "pyproject.toml"}
         for path in paths
     ):

@@ -38,7 +38,8 @@ jobs:
           if [[ "$SHARED" == true ]]; then
             native="$(realpath "$RUNNER_TEMP"/guest/pvisor-kernel/*/bundle)"
           else
-            native="$(mise run kernel -- build --prepare-toolchain)"
+            mise run setup:kernel
+            native="$(mise run guest:rngk)"
           fi
           rustup target add x86_64-unknown-linux-musl
           export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native"

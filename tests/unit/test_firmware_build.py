@@ -607,7 +607,7 @@ class FirmwareBuildTests(unittest.TestCase):
             firmware = _make_firmware(tmp_path, resources)
             captured_stdout = io.StringIO()
             resources.enter_context(redirect_stdout(captured_stdout))
-            resources.enter_context(mock.patch.dict(sys.modules, {"stage_wheel_binaries": None}))
+            resources.enter_context(mock.patch.dict(sys.modules, {"build_backend": None}))
             receipt = tmp_path / "export" / "SOURCE"
             archive_path = tmp_path / "export" / "sources.tar.gz"
             resources.enter_context(

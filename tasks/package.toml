@@ -1,0 +1,92 @@
+[wheel]
+alias = "package:wheel"
+description = "支持 release / debug；验证通过后输出 wheel"
+usage = 'arg "[profile]" default="release" { choices "release" "debug" }'
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "$CARGO_TARGET_DIR"
+staging=$(mktemp -d "$CARGO_TARGET_DIR/wheel.XXXXXX")
+trap 'rm -rf "$staging"' EXIT
+setting="cargo-profile=${usage_profile/debug/dev}"
+if [[ "${PVISOR_WHEEL_PORTABLE:-0}" == 1 ]]; then
+  # Compile inside the selected manylinux/macOS build environment, never on the outer host.
+  export CIBW_BEFORE_BUILD="mise -C {project} run setup:kernel && mise -C {project} run build:product -- $usage_profile"
+  export CIBW_CONFIG_SETTINGS="$setting pvisor-product=true"
+  uv run --locked --only-group dev cibuildwheel --output-dir "$staging"
+else
+  mise run build:product -- "$usage_profile"
+  uv build --wheel --out-dir "$staging" --config-setting "$setting" --config-setting pvisor-product=true
+fi
+for wheel in "$staging"/pvisor_sandbox-*.whl; do
+  python3 scripts/packaging/verify_wheel.py "$wheel" --install-smoke
+done
+uv run --locked --only-group dev twine check "$staging"/pvisor_sandbox-*.whl
+mkdir -p dist
+mv "$staging"/pvisor_sandbox-*.whl dist/
+for source in "$staging"/pvisor-firmware-source-*.tar.gz; do
+  if [[ -f "$source" ]]; then mv "$source" dist/; fi
+done
+'''
+
+[accept-wheel]
+alias = "verify:wheel"
+hide = true
+description = "验收安装后的 wheel：真实 VM 冷恢复、stage/apply 与准入拒绝"
+usage = '''
+arg "<wheel>"
+arg "<log>"
+'''
+run = 'python3 scripts/packaging/verify_wheel.py "$usage_wheel" --install-smoke --acceptance-log "$usage_log"'
+
+[repair-wheel]
+description = "cibuildwheel runs this inside its build environment, sharing the firmware receipt."
+hide = true
+usage = '''
+arg "<wheel>"
+arg "<destination>"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$(uname -s)" == Darwin ]]; then
+  cp "$usage_wheel" "$usage_destination"
+else
+  auditwheel repair -w "$usage_destination" "$usage_wheel"
+fi
+mkdir -p "$(dirname "$PVISOR_FW_SOURCE_ARCHIVE")"
+mise run guest:linux -- --source-output "$CARGO_TARGET_DIR/libkrunfw.SOURCE" --source-archive "$PVISOR_FW_SOURCE_ARCHIVE"
+'''
+
+[set-nightly-version]
+description = "set-nightly-version"
+hide = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+python3 scripts/ci/set_nightly_local_version.py "$@"
+cargo metadata --format-version 1 >/dev/null
+# The root Python package version is also recorded in uv.lock.
+# Refresh it before wheel/setup tasks enforce --locked.
+uv lock
+'''
+
+[check-release-artifacts]
+alias = "verify:release-artifacts"
+hide = true
+description = "检查双平台发行制品的完整性与元数据；其余参数传给校验器"
+raw_args = true
+run = 'python3 scripts/ci/check_release_artifacts.py'
+
+[check-release-version]
+alias = "verify:release-version"
+hide = true
+description = "检查版本、tag、主干关系与 lockfile；其余参数传给校验器"
+raw_args = true
+run = 'python3 scripts/ci/check_release_version.py'
+
+[publish-release]
+description = "按摘要校验已有发布内容，只上传缺失制品"
+hide = true
+raw_args = true
+run = 'python3 scripts/ci/publish_release.py'

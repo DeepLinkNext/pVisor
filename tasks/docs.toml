@@ -1,0 +1,39 @@
+[docs-build]
+alias = "docs:build"
+description = "构建并检查双语文档；支持 --require-recorded"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+python3 benchmark/docs.py check
+python3 scripts/docs/check_reference.py
+python3 scripts/docs/check_site.py --preflight-build
+rm -rf docs/site
+PVISOR_DOCS_LIVE=0 uv run --locked --only-group dev zensical build --clean --strict -f docs/zensical.en.toml
+PVISOR_DOCS_LIVE=0 uv run --locked --only-group dev zensical build --clean --strict -f docs/zensical.zh.toml
+python3 scripts/docs/check_site.py "$@"
+'''
+
+[docs-record-json]
+alias = "docs:record-json"
+hide = true
+description = "使用本地 CLI 采集文档中的 JSON 示例和来源记录"
+run = 'python3 scripts/docs/record_json.py "$@"'
+
+[docs-serve]
+alias = "docs:serve"
+description = "本地 zh/en 预览；其余参数传给 Zensical"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -lt 1 ]]; then set -- "$@" en; fi
+case "$1" in
+  zh|en) config="docs/zensical.$1.toml" ;;
+  *) echo "expected zh or en, got: $1" >&2; exit 2 ;;
+esac
+shift
+if ! python3 scripts/docs/check_site.py --preflight-build; then
+  echo "warning: documentation preflight failed; continuing live preview" >&2
+fi
+export PVISOR_DOCS_LIVE=1
+exec uv run --locked --only-group dev zensical serve -f "$config" "$@"
+'''

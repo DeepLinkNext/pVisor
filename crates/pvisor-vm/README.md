@@ -637,7 +637,7 @@ observer 之后、runner 以 workload 退出码结束进程之前，在 VMM 事�
 
 公开 API 的缺失文档由 `#![deny(missing_docs)]` 强制拒绝；`mise run lint-api-docs`
 在 CI 中对 `pvisor-vm` 等 crate 运行 rustdoc，任何警告都会导致检查失败。
-完整包列表见 [mise.toml](../../mise.toml)。
+完整包列表见 [tasks/quality.toml](../../tasks/quality.toml)。
 
 `api` 统一导出 `VmmHandle` 和 `FrozenMachine`，平台相关的私有字段由
 `src/control_handles.rs` 定义。Windows 不分配 Unix 的空闲交接和冷页管理状态，
@@ -833,9 +833,16 @@ VM staged 和 lazy image 均不建立中间宿主文件系统 FUSE 挂载。lazy
 文件内容通过后端读取；copy-up 和完整快照导出会补齐所需内容。
 协议 inode/handle 表和平台权限仍留在入口适配器中。
 
-Guest supervisor 的内嵌构建使用相对当前 crate 的源码和产物依赖；多个 checkout
-共享 `CARGO_TARGET_DIR` 时也必须重建并嵌入当前 checkout 的 guest，不能复用
-旧目录的启动协议实现。产品构建在 Linux x86_64 musl 和 macOS ARM64 上都将
+开启 `init-blob` 时，`mise run guest:init` 用 `rust-lld` 构建 release Linux musl
+supervisor。`dev`、产品 CLI 和 VM shim 通过 `PVISOR_BUILD_GUEST_INIT` 传入该文件的
+绝对路径。缓存目录位于 `$CARGO_TARGET_DIR/guest-init/`，按 checkout 和 Guest 架构
+隔离。`build.rs` 校验 ELF 架构、静态链接要求和入口点，再将校验过的字节写入
+`OUT_DIR` 供嵌入。只使用可信构建输入；校验不证明文件来源或启动协议兼容性。
+显式输入无效时构建失败。直接使用 Cargo 且未指定输入时，`build.rs` 在单独的
+`target/pvisor-init/` 中编译 supervisor，使用相对当前 crate 的源码和产物依赖。
+关闭 `init-blob` 时不读取或编译 supervisor。
+
+产品构建在 Linux x86_64 musl 和 macOS ARM64 上都将
 选定的 guest 内核压缩后内嵌进可执行文件，首次使用时解压到共享的只读字节所有权，
 再为 VM 分配私有内核映射；macOS 发布包不再携带 `libkrunfw.5.dylib`。
 构建输入可以是宿主可加载的 libkrunfw 库，也可以是含 `kernel.bin` 和

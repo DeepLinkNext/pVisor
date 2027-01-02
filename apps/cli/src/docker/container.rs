@@ -411,7 +411,7 @@ pub(super) fn rm(store: Store, args: Remove) -> anyhow::Result<i32> {
 pub(super) fn logs(store: Store, args: Logs) -> anyhow::Result<i32> {
     store.logs_with_options(
         &args.container,
-        &docker::LogOptions {
+        &docker::ContainerLogOptions {
             follow: args.follow,
             // Docker treats negative and non-integer tail counts as "all".
             tail: args

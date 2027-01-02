@@ -1,0 +1,195 @@
+[test]
+description = "无参数：Rust、脚本、Python 和 API doctest；传包名：仅指定 Rust 包"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -eq 0 ]]; then exec mise run test:all; fi
+exec mise run test-rust -- "$@"
+'''
+
+["test:all"]
+hide = true
+usage = 'arg "[args]..." var_max=0'
+run = [
+    { task = "test-rust" },
+    { task = "test-scripts" },
+    { task = "test-py" },
+    { task = "test-benchmark-tools" },
+    { task = "test-doc" },
+]
+
+[test-rust]
+alias = "test:rust"
+hide = true
+description = "Debug nextest；支持 Cargo 包名和已有简称，-- 后转发 nextest 参数"
+file = "scripts/tasks/test-rust.sh"
+
+[test-doc]
+alias = "test:doc"
+hide = true
+description = "公开接口 doctest；可传 Cargo 包名选择范围"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# -eq 0 ]]; then set -- pvisor-vm pvisor-overlay-core pvisor-overlayfs pvisor-core pvisor-containers pvisor-agent pvisor-replay pvisor-overlaynet pvisor-init pvisor-shim pvisor-cli; fi
+args=()
+for package in "$@"; do args+=(-p "$package"); done
+cargo test --locked --doc "${args[@]}"
+'''
+
+[test-py]
+alias = "test:python"
+description = "Python 单元与进程回归；参数直接交给 unittest，默认发现 tests/"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+export PYTHONPATH="$MISE_PROJECT_ROOT/benchmark/support${PYTHONPATH:+:$PYTHONPATH}"
+uv run --locked --only-group dev python -m unittest "$@"
+'''
+
+[test-py-unit]
+alias = "test:unit"
+hide = true
+description = "Python 逻辑、格式与 mock 边界单元测试；不启动真实子进程"
+raw_args = true
+run = 'PVISOR_PY_TEST_GROUP=unit mise run test-py -- discover -s tests -t . "$@"'
+
+[test-py-regression]
+alias = "test:regression"
+hide = true
+description = "Python 真实进程、工具链与集成回归；可选环境前提见 tests/README.md"
+raw_args = true
+run = 'PVISOR_PY_TEST_GROUP=regression mise run test-py -- discover -s tests -t . "$@"'
+
+[test-benchmark-tools]
+alias = "test:benchmark-tools"
+hide = true
+description = "Criterion Rust 契约与 Python 归档/展示工具回归；不执行产品性能测量"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+mise run test -- pvisor-benchmarks -- --manifest-path "$MISE_PROJECT_ROOT/benchmark/criterion/Cargo.toml"
+export PYTHONPATH="$MISE_PROJECT_ROOT/benchmark/support${PYTHONPATH:+:$PYTHONPATH}"
+status=0
+for suite in support tests network history/filesystem history/memory; do
+  echo "Testing benchmark/$suite"
+  uv run --locked --only-group dev python -m unittest discover -s "benchmark/$suite" "$@" || status=1
+done
+exit "$status"
+'''
+
+[test-agent-plugins]
+alias = "test:agent-plugins"
+hide = true
+description = "Pi、DSH 和 Codex 任务适配器的 Node.js 契约与 stdio 传输测试"
+run = "node --test plugins/test/*.test.mjs"
+
+[test-agent-plugins-smoke]
+alias = "test:agent-plugins:smoke"
+hide = true
+description = "使用真实 pvisor CLI 验证暂存、审查、选择性 apply 和 drop；需要 Host 暂存环境"
+run = "node plugins/smoke.mjs"
+
+[test-agent-plugins-native]
+alias = "test:agent-plugins:native"
+hide = true
+description = "通过 Pi、DSH 和 Codex stdio 路由执行文档场景；需要真实 CLI 和 Host 暂存环境"
+run = "node --test plugins/test/*.native.mjs"
+
+[test-home-demo]
+alias = "test:home-demo"
+hide = true
+description = "使用 Node 原生 runner 验证主页说明模型；不宣称验证真实 pVisor 执行"
+raw_args = true
+run = 'node --test "$@" tests/home_demo.test.mjs'
+
+[test-isolation]
+alias = "test:isolation"
+hide = true
+description = "严格 rootless/FUSE 回归；mise 检查前提，nextest 构建运行并输出 JUnit"
+usage = 'arg "[args]..." var_max=0'
+depends = ["test-isolation-preflight"]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo nextest run --locked -p pvisor-cli \
+  --test rootless_local --test run_config_cli --test prepared_rootfs_cli \
+  --profile rootless --no-tests fail --no-capture
+'''
+
+[test-isolation-preflight]
+description = "清除旧的 rootless 结果，并严格检查运行前提"
+hide = true
+run = [
+    'mkdir -p "$CARGO_TARGET_DIR/nextest/rootless"',
+    'rm -f "$CARGO_TARGET_DIR/nextest/rootless/"{junit.xml,list.json,binaries.json,cargo-metadata.json}',
+    { task = "doctor", args = ["isolation"] },
+]
+shell = "bash -e -c"
+
+[cases]
+description = "Scrut 功能规格；--feature 选择功能，--suite doc/stage/use/vm 选择历史 ID 域"
+file = "scripts/tasks/cases.sh"
+
+[cases-feature]
+alias = "cases:feature"
+hide = true
+description = "单个 feature 的原生 Scrut 规格；保留显式 XFAIL，缺前提仍失败"
+file = "scripts/tasks/cases-feature.sh"
+
+[cases-feature-strict]
+alias = "cases:strict"
+hide = true
+description = "单个 feature 的全 PASS 门禁；XFAIL、SKIP、XPASS 均失败，不代表人工批准"
+run = '''
+#!/usr/bin/env bash
+exec bash scripts/tasks/cases-feature.sh "$@" --strict
+'''
+
+[test-feature-native]
+alias = "test:feature:native"
+hide = true
+description = "Docker/Compose 原生 Cargo 回归；FEATURE [--hardware]，不重复其他 feature"
+file = "scripts/tasks/test-feature-native.sh"
+
+[test-feature-contracts]
+alias = "test:feature:contracts"
+hide = true
+description = "Podman 上游命令行兼容性与本地容器回归；docker-cli podman|bats|go-0|go-1"
+file = "scripts/tasks/test-feature-contracts.sh"
+
+["scrut:prepare"]
+hide = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${PVISOR_CI_SCRUT:-}" ]]; then test -x "$PVISOR_CI_SCRUT"; exit 0; fi
+# Cargo checks its installation metadata and skips an already installed release.
+# Scrut 0.4.3's --version prints a build timestamp, not its Cargo version.
+cargo install scrut --version '=0.4.3' --locked --root "$CARGO_TARGET_DIR/scrut"
+'''
+
+[scrut]
+hide = true
+description = "Run the pinned Scrut release; install only into the project target directory"
+depends = ["scrut:prepare"]
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+exec "${PVISOR_CI_SCRUT:-$CARGO_TARGET_DIR/scrut/bin/scrut}" "$@"
+'''
+
+[test-spec-fixtures]
+alias = "test:spec-fixtures"
+hide = true
+description = "Check feature inventory, native Scrut matching and scenario resource contracts"
+depends = ["scrut:prepare"]
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+export SCRUT_BIN="${PVISOR_CI_SCRUT:-$CARGO_TARGET_DIR/scrut/bin/scrut}"
+python3 -m unittest discover -s tests/spec/fixtures/regression -p 'test_*.py' "$@"
+'''

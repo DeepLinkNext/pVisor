@@ -55,8 +55,9 @@ jobs:
             native="$(realpath "$RUNNER_TEMP"/guest/pvisor-kernel/*/bundle)"
             firmware="$(realpath "$RUNNER_TEMP"/guest/fw/*/libkrunfw.so.*)"
           else
-            native="$(mise run kernel -- build --prepare-toolchain)"
-            firmware="$(mise run fw -- build --target x86_64-unknown-linux-musl)"
+            mise run setup:kernel
+            native="$(mise run guest:rngk)"
+            firmware="$(mise run guest:linux -- --target x86_64-unknown-linux-musl)"
           fi
           export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" PVISOR_CASE_VM_FIRMWARE_PATH="$firmware"
           status=0

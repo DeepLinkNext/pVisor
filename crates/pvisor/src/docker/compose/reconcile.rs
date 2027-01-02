@@ -21,6 +21,30 @@ struct Plan {
 }
 
 impl Project {
+    pub(super) fn ensure_network(&self, store: &Store) -> anyhow::Result<()> {
+        let name = format!("{}_default", self.name);
+        if let Some(network) = store
+            .networks()?
+            .into_iter()
+            .find(|network| network.name == name)
+        {
+            ensure!(
+                network.compose_project.as_deref() == Some(&self.name),
+                "default network belongs to another owner"
+            );
+        } else {
+            store.create_project_network(
+                NetworkCreate {
+                    name,
+                    subnet: None,
+                    gateway: None,
+                },
+                Some(&self.name),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn config_hash(&self, service: &str) -> anyhow::Result<String> {
         let mut definition = self.document.services[service].clone();
         // A build definition is an image producer, not a runtime configuration.
@@ -31,7 +55,14 @@ impl Project {
             .filter_map(Volume::named)
             .map(|key| (key, self.volume_name(key)))
             .collect();
-        let bytes = if volumes.is_empty() {
+        let bytes = if !definition.secrets.is_empty() {
+            let files: Vec<_> = definition
+                .secrets
+                .iter()
+                .map(|key| &self.document.secrets[key].file)
+                .collect();
+            serde_json::to_vec(&(&definition, volumes, files))?
+        } else if volumes.is_empty() {
             serde_json::to_vec(&definition)?
         } else {
             serde_json::to_vec(&(&definition, volumes))?
@@ -164,26 +195,7 @@ impl Project {
                 .collect(),
             options.dependencies,
         )?;
-        let network_name = format!("{}_default", self.name);
-        if let Some(network) = store
-            .networks()?
-            .into_iter()
-            .find(|network| network.name == network_name)
-        {
-            ensure!(
-                network.compose_project.as_deref() == Some(&self.name),
-                "default network belongs to another owner"
-            );
-        } else {
-            store.create_project_network(
-                NetworkCreate {
-                    name: network_name,
-                    subnet: None,
-                    gateway: None,
-                },
-                Some(&self.name),
-            )?;
-        }
+        self.ensure_network(store)?;
         let creating: Vec<_> = resolved
             .iter()
             .filter(|plan| plan.previous.is_none() || plan.replace)

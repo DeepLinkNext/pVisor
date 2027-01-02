@@ -41,7 +41,8 @@ jobs:
           if [[ "$SHARED" == true ]]; then
             native="$(realpath "$RUNNER_TEMP"/guest/pvisor-kernel/*/bundle)"
           else
-            native="$(mise run kernel -- build --prepare-toolchain)"
+            mise run setup:kernel
+            native="$(mise run guest:rngk)"
           fi
           rustup target add x86_64-unknown-linux-musl
           rustc --edition=2024 --target x86_64-unknown-linux-musl -C linker=rust-lld -O tests/root_stage_guest.rs -o "$RUNNER_TEMP/probe"
