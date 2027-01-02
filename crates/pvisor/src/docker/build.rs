@@ -36,8 +36,8 @@ pub struct BuildOptions {
     pub platform: Option<String>,
     /// Refresh registry bases even if a matching local reference exists.
     pub pull: bool,
-    /// Execute RUN instructions without reading cached results; successful results
-    /// still refresh the local cache, matching Docker's no-cache behavior.
+    /// Execute RUN instructions without reading cached results; complete image
+    /// checkpoints still refresh the local cache.
     pub no_cache: bool,
     /// Per-RUN VM vCPU count; must be nonzero.
     pub cpus: u8,
@@ -214,7 +214,8 @@ fn prepare(
 /// All writers exit and the VMM is reaped before COPY, export or publication.
 /// Failure keeps prior tags unchanged; successful registry pulls may be retained.
 /// Scratch and multi-stage builds, common configuration instructions and local
-/// COPY are supported. Successful RUN checkpoints are reused locally and builds
+/// COPY are supported. RUN results containing sockets or FIFOs stay private
+/// and uncached; COPY from that stage must not select those entries. Builds
 /// export one flattened filesystem layer. RUN cache mounts share scratch
 /// directories only within this build. Non-local contexts, ADD, ONBUILD,
 /// other RUN mounts, implicit heredoc interpreters and foreign execution are rejected.
@@ -282,7 +283,8 @@ pub fn build_with_format(
     let mut result = stages
         .pop()
         .and_then(|(_, built)| built)
-        .context("missing target stage")?;
+        .context("missing target stage")?
+        .image()?;
     if format == ImageFormat::Docker {
         result.docker_manifest()?;
     }
@@ -305,8 +307,8 @@ struct Builder<'a> {
 fn build_stage(
     builder: &Builder<'_>,
     input: dockerfile::Stage,
-    stages: &[(String, Option<Built>)],
-) -> anyhow::Result<(String, Built)> {
+    stages: &[(String, Option<Completed>)],
+) -> anyhow::Result<(String, Completed)> {
     let options = builder.options;
     let cache = &builder.cache;
     let private = &builder.private;
@@ -325,7 +327,12 @@ fn build_stage(
         )
     };
     let base = if let Some(index) = stage_index(stages, &input.base) {
-        stages[index].1.clone().context("missing base stage")?
+        stages[index]
+            .1
+            .as_ref()
+            .context("missing base stage")?
+            .image()
+            .with_context(from_line)?
     } else if input.base == "scratch" {
         scratch(builder.work).with_context(from_line)?
     } else {
@@ -345,6 +352,8 @@ fn build_stage(
     let mut stage =
         Stage::new(private.clone(), base, input.name.clone(), options).with_context(from_line)?;
     let total = input.steps.len() + 1;
+    let mut cacheable = true;
+    let mut last_output = None;
     for (index, instruction) in input.steps.into_iter().enumerate() {
         if !options.quiet {
             eprintln!(
@@ -378,8 +387,9 @@ fn build_stage(
             ]))?);
             match instruction.name.as_str() {
                 "RUN" => {
-                    let _key = cache.key_lock(&chain)?;
-                    if !options.no_cache
+                    let _key = cacheable.then(|| cache.key_lock(&chain)).transpose()?;
+                    if cacheable
+                        && !options.no_cache
                         && let Some(built) = cache.load(&chain, builder.work)?
                     {
                         if !options.quiet {
@@ -401,12 +411,24 @@ fn build_stage(
                         a
                     };
                     stage.run(argv, &env, options, targets)?;
+                    if !cacheable {
+                        return Ok(stage);
+                    }
                     let name = stage.name.clone();
                     let cmd_set = stage.cmd_set;
-                    let built = stage.finish(builder.work, args.clone())?;
+                    let output = stage.finish(builder.work, args.clone())?;
+                    let Completed::Image(built) = output else {
+                        // No complete digest for the next cache key. Subsequent
+                        // RUNs must see the original overlay, including IPC nodes.
+                        cacheable = false;
+                        if index + 2 == total {
+                            last_output = Some(output);
+                        }
+                        return Ok(stage);
+                    };
                     cache.save(&chain, &built)?;
                     chain = digest(&serde_json::to_vec(&json!([chain, built.image.digest]))?);
-                    let mut resumed = Stage::new(private.clone(), built, name, options)?;
+                    let mut resumed = Stage::new(private.clone(), *built, name, options)?;
                     resumed.cmd_set = cmd_set;
                     stage = resumed;
                 }
@@ -498,7 +520,11 @@ fn build_stage(
             )
         })?;
     }
-    Ok((input.name, stage.finish(builder.work, args)?))
+    let output = match last_output {
+        Some(output) => output,
+        None => stage.finish(builder.work, args)?,
+    };
+    Ok((input.name, output))
 }
 
 fn health_declaration(text: &str) -> anyhow::Result<Value> {
@@ -622,7 +648,7 @@ fn read_text(path: &Path) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn stage_index(stages: &[(String, Option<Built>)], name: &str) -> Option<usize> {
+fn stage_index(stages: &[(String, Option<Completed>)], name: &str) -> Option<usize> {
     dockerfile::stage_index(stages.iter().map(|(n, _)| n.as_str()), name)
 }
 pub(super) fn validate_tag(tag: &str) -> anyhow::Result<()> {
@@ -733,6 +759,30 @@ struct Built {
     layout: PathBuf,
     args: BTreeMap<String, String>,
 }
+
+enum Completed {
+    Image(Box<Built>),
+    CopyOnly { root: PathBuf, ipc: Vec<PathBuf> },
+}
+
+impl Completed {
+    fn image(&self) -> anyhow::Result<Built> {
+        match self {
+            Self::Image(built) => Ok((**built).clone()),
+            Self::CopyOnly { ipc, .. } => {
+                bail!("unsupported image special file: {}", ipc[0].display())
+            }
+        }
+    }
+
+    fn copy_tree(&self) -> anyhow::Result<(&Path, &[PathBuf])> {
+        match self {
+            Self::Image(built) => Ok((built.image.cache.temporary_root()?, &[])),
+            Self::CopyOnly { root, ipc } => Ok((root, ipc)),
+        }
+    }
+}
+
 fn scratch(work: &Path) -> anyhow::Result<Built> {
     let root = work.join(format!("scratch-{}", uuid()));
     fs::create_dir(&root)?;
@@ -846,6 +896,7 @@ impl Stage {
             interactive: false,
             tty: None,
             network: options.network,
+            linux: LinuxGuestOptions::default(),
             peers: None,
             network_name: None,
             ipv4_address: None,
@@ -970,7 +1021,7 @@ impl Stage {
         let (_network, mut child) = spawn_vm(
             command,
             &self.instance,
-            Vec::new(),
+            Default::default(),
             #[cfg(target_os = "linux")]
             Some(&mut self.lower),
         )?;
@@ -1061,12 +1112,12 @@ impl Stage {
         }
         Ok(())
     }
-    fn finish(mut self, work: &Path, args: BTreeMap<String, String>) -> anyhow::Result<Built> {
+    fn finish(&self, work: &Path, args: BTreeMap<String, String>) -> anyhow::Result<Completed> {
         if let Some(mut built) = self.checkpoint.clone()
             && self.config == built.config
         {
             built.args = args;
-            return Ok(built);
+            return Ok(Completed::Image(Box::new(built)));
         }
         let directory = work.join(format!("image-{}", uuid()));
         fs::create_dir(&directory)?;
@@ -1081,7 +1132,13 @@ impl Stage {
                 .context("missing sealed layer")?;
             fs::hard_link(built.layout.join("blobs/sha256").join(&digest[7..]), &layer)?;
         } else {
-            filesystem::export(&self.core()?, &layer)?;
+            let ipc = filesystem::export_stage(&self.core()?, &layer)?;
+            if !ipc.is_empty() {
+                let root = directory.join("rootfs");
+                fs::create_dir(&root)?;
+                import_layer(&layer, &root)?;
+                return Ok(Completed::CopyOnly { root, ipc });
+            }
         }
         let layer_digest = file_digest(&layer)?;
         let size = fs::metadata(&layer)?.len();
@@ -1122,16 +1179,17 @@ impl Stage {
             )?;
             rootfs
         };
-        self.image.id = config_desc["digest"].as_str().unwrap().into();
-        self.image.digest = manifest_desc["digest"].as_str().unwrap().into();
-        self.image.cache = BuildSource::Temporary { root: rootfs };
-        self.image.created_ms = crate::unix_now_ms();
-        Ok(Built {
-            image: self.image.clone(),
+        let mut image = self.image.clone();
+        image.id = config_desc["digest"].as_str().unwrap().into();
+        image.digest = manifest_desc["digest"].as_str().unwrap().into();
+        image.cache = BuildSource::Temporary { root: rootfs };
+        image.created_ms = crate::unix_now_ms();
+        Ok(Completed::Image(Box::new(Built {
+            image,
             config: self.config.clone(),
             layout: directory,
             args,
-        })
+        })))
     }
 }
 
@@ -1275,7 +1333,7 @@ fn copy_sources(
     value: &str,
     env: &BTreeMap<String, String>,
     context: &Path,
-    stages: &[(String, Option<Built>)],
+    stages: &[(String, Option<Completed>)],
 ) -> anyhow::Result<CopySources> {
     let CopyArguments {
         from,
@@ -1285,17 +1343,16 @@ fn copy_sources(
         mode,
         link,
     } = copy_arguments(value, Some(env))?;
-    let root = if let Some(from) = from {
-        stages[stage_index(stages, &from).context("COPY --from must name a completed stage")?]
+    let (root, ipc): (_, &[PathBuf]) = if let Some(from) = from {
+        let index =
+            stage_index(stages, &from).context("COPY --from must name a completed stage")?;
+        stages[index]
             .1
             .as_ref()
             .context("missing COPY stage")?
-            .image
-            .cache
-            .temporary_root()?
-            .to_owned()
+            .copy_tree()?
     } else {
-        context.to_owned()
+        (context, &[])
     };
     fn scan(
         root: &Path,
@@ -1319,18 +1376,31 @@ fn copy_sources(
     for source in paths {
         let source = source.trim_start_matches('/').trim_end_matches('/');
         if let Some(pattern) = copy_pattern(source)? {
+            ensure!(
+                !ipc.iter().any(|p| pattern.is_match(p)),
+                "COPY special files unsupported"
+            );
             let before = selected.len();
-            scan(&root, Path::new(""), &pattern, &mut selected)?;
+            scan(root, Path::new(""), &pattern, &mut selected)?;
             ensure!(
                 selected.len() > before,
                 "COPY source pattern {source:?} matched no files"
             );
         } else {
-            selected.push(PathBuf::from(source));
+            selected.push(
+                Path::new(source)
+                    .components()
+                    .filter(|c| !matches!(c, std::path::Component::CurDir))
+                    .collect(),
+            );
         }
     }
     for source in &selected {
-        let mut prefix = root.clone();
+        ensure!(
+            !ipc.iter().any(|p| p.starts_with(source)),
+            "COPY special files unsupported"
+        );
+        let mut prefix = root.to_owned();
         for component in source.components() {
             prefix.push(component.as_os_str());
             if prefix != root.join(source) {
@@ -1345,7 +1415,7 @@ fn copy_sources(
         })?;
     }
     Ok(CopySources {
-        root,
+        root: root.to_owned(),
         selected,
         destination,
         owner,

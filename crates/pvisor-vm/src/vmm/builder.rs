@@ -875,12 +875,21 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
     .map_err(Error::CreateLegacyDevice)
     .map_err(StartMicrovmError::Internal)?;
 
+    let last_irq = crate::arch::IRQ_MAX;
+    // RNGK routes virtio-mmio command-line GSIs through the ACPI I/O APIC.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let last_irq = if vm_resources.rust_native_kernel {
+        kvm_bindings::KVM_IOAPIC_NUM_PINS - 1
+    } else {
+        last_irq
+    };
+
     // 'mmio_base' address has to be an address which is protected by the kernel
     // and is architectural specific.
     #[allow(unused_mut)]
     let mut mmio_device_manager = MMIODeviceManager::new(
         &mut (crate::arch::MMIO_MEM_START.clone()),
-        (crate::arch::IRQ_BASE, crate::arch::IRQ_MAX),
+        (crate::arch::IRQ_BASE, last_irq),
     );
 
     #[cfg(target_os = "macos")]

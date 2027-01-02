@@ -297,11 +297,11 @@ pub(super) fn validate_pool_attributes(
     digest: &str,
     path: &[u8],
     kind: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<pvisor_overlay_core::backend::FileCapability>> {
     let (directory, name) = parent(store, digest, path)?;
     #[cfg(target_os = "linux")]
     if kind == "symlink" {
-        return Ok(());
+        return Ok(None);
     }
     #[cfg(target_os = "macos")]
     let file = if kind == "symlink" {
@@ -330,14 +330,41 @@ pub(super) fn validate_pool_attributes(
     if size < 0 {
         let error = std::io::Error::last_os_error();
         if error.raw_os_error() == Some(libc::ENOTSUP) {
-            return Ok(());
+            return Ok(None);
         }
         return Err(error.into());
     }
+    #[cfg(target_os = "linux")]
+    let mut capability = None;
+    #[cfg(not(target_os = "linux"))]
+    let capability = None;
     for name in names[..size as usize]
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
     {
+        #[cfg(target_os = "linux")]
+        if store.guest_image
+            && kind == "file"
+            && name == crate::image::oci::STAGED_CAPABILITY.as_bytes()
+        {
+            let key = CString::new(name)?;
+            let mut bytes = [0u8; 20];
+            // SAFETY: file and key are live and the buffer has exactly the advertised length.
+            let count = unsafe {
+                libc::fgetxattr(
+                    file.as_raw_fd(),
+                    key.as_ptr(),
+                    bytes.as_mut_ptr().cast(),
+                    bytes.len(),
+                )
+            };
+            capability = pvisor_overlay_core::backend::FileCapability::from_linux_bytes(&bytes);
+            ensure!(
+                count == bytes.len() as isize && capability.is_some(),
+                "invalid staged file capability"
+            );
+            continue;
+        }
         // Host provenance is not part of the Linux guest's image metadata.
         #[cfg(target_os = "macos")]
         if name == b"com.apple.provenance" {
@@ -350,7 +377,7 @@ pub(super) fn validate_pool_attributes(
             String::from_utf8_lossy(path)
         );
     }
-    Ok(())
+    Ok(capability)
 }
 
 pub(super) fn directory(

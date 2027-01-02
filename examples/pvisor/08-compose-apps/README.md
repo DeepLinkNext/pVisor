@@ -7,6 +7,7 @@
 | --- | --- | --- |
 | `deploy_awesome.py` | 固定上游归档，原始端口、镜像、Compose 文件和 Dockerfile | 应用响应符合预期，服务仍在运行，项目清理成功 |
 | `check_awesome.py` | 同一归档 | 配置和构建输入预检，不启动 VM |
+| `deploy_network_apps.py` | 同一归档的 WireGuard 和 Pi-hole 隔离改编 | 真实隧道收发或 DNS/DoH 转发，不计入原样部署 |
 | `deploy.py` | 下列十组改编配置 | 业务流程和跨重建持久化，单独计分 |
 
 ## 部署原始 Awesome Compose 项目
@@ -43,13 +44,54 @@ socket（Portainer、Traefik），不代为接受 Minecraft 和 SQL Server 许�
 构建命令另有 `max(1200, 3 × 每步秒数)` 的总上限。增大预算会改变测试条件，
 不代表使用产品默认值也能通过。
 
+要区分默认内存不足与应用不兼容，可在单独一轮加 `--default-memory-mib 1536`。
+它通过 `compose --default-memory 1536MiB` 设置**每个未声明内存限制的服务**的
+Guest RAM，不修改上游文件、显式内存限制或构建预算。报告的
+`default_memory_mib_override` 记录该值，未指定时为 `null`。不同内存预算的
+结果必须分开统计，不可回填默认轮次。
+
+对比 Guest 内核时，显式传 `--guest-kernel linux` 或 `--guest-kernel rust-native`
+（RNGK，需 CLI 已内嵌对应内核）。该选项同时用于 Dockerfile 构建、服务启动
+和探针命令。脚本不继承外部 `PVISOR_GUEST_KERNEL`；未指定时保留 CLI 自动
+选择，报告中 `guest_kernel` 为 `auto`，不能据此断言使用了哪种内核。
+对比运行阶段时应核对两轮的 `compose_sha256` 和 `images` 摘要，区分复用
+镜像与从源码构建。选中子集的通过率与全量 `passed / 39` 分开报告。
+HTTP 重试期间，若无自动重启策略的服务已终止，探针立即失败并记录退出码；
+仍在运行或允许自动重启的服务保留原等待预算。
+
+`spring-postgres` 的上游文件没有声明依赖关系。默认仍然一次启动整个项目。
+可选 `--spring-db-first` 只对这个项目先执行 `up --wait --no-build db`，
+通过 `pg_isready -h 127.0.0.1` 确认数据库可接受 TCP 连接后，再启动整个项目。
+两步共用启动预算，不重启失败的后端。报告记录 `spring_db_first` 和各项目
+的 `startup`；`postgres-first` 不是默认一次启动的成绩。例如：
+
+```bash
+python3 examples/pvisor/08-compose-apps/deploy_awesome.py \
+  --binary target/release/pvisor --archive target/awesome-compose.tar.gz \
+  --all --timeout 600 --build-timeout 900 --default-memory-mib 1536 \
+  --spring-db-first --publish-udp --elk-search-first
+```
+
+`--publish-udp` 允许上游声明的 IPv4 UDP 端口在隔离网络内发布，报告记录
+`publish_udp`。预检脚本也接受同名选项，只检查配置，不绑定端口。
+`--elk-search-first` 只为 ELK 分阶段启动：先以 `up -d` 启动 Elasticsearch，
+允许它在启动预算内从初始 `unhealthy` 恢复；同一实例通过上游健康检查后
+才对全栈执行 `up --wait --no-build`。不修改检查命令、重试次数或间隔。
+报告中标记为 `elasticsearch-first`，不计入默认启动成绩。
+ELK 样例使用文件输入；检查 TCP/UDP 端口映射、Logstash
+输出计数、Elasticsearch 中的 Nginx 日志和 Kibana 就绪状态，不将它视为
+UDP 收发测试。pgAdmin 使用 `[::]:80`，需重新构建启用双栈监听的 Linux
+固件（`mise run fw -- build -j4`），不能沿用旧的 IPv4-only 固件。
+
 只有以下条件**全部**满足才算成功：
 
 1. 所有服务启动，声明的健康条件通过，`compose ps -q` 返回预期数量的运行实例。
 2. 使用 `compose port` 查询实际端点，运行 [应用探针](awesome_probes.py)。
    例如连续两次请求验证 Redis 计数递增、通过反向代理读取数据库样例行、
    安装 WordPress 后读取站点标题。前端检查 HTML、脚本及适用的后端 API，
-   不运行浏览器。Gitea、pgAdmin 的 HTTP 与 PostgreSQL 查询是分开检查的，
+   不运行浏览器。Nginx + Node.js 先直连验证两个上游，再连续请求代理两次；
+   Spring 还需查询到应用初始化的 `greetings` 表中唯一的 `Docker` 记录。
+   Gitea、pgAdmin 的 HTTP 与 PostgreSQL 查询是分开检查的，
    不证明应用已配置连接该数据库。
 3. 探针后仍是同一组运行实例。执行 `down -v` 后没有 Session 记录、卷目录或
    非内置网络。启动或业务失败也尝试清理，清理失败则停止后续项目。
@@ -60,6 +102,40 @@ socket（Portainer、Traefik），不代为接受 Minecraft 和 SQL Server 许�
 失败未执行的项目。任何选中项未通过均返回非零，包括 `blocked`，所以目前 `--all`
 会返回非零。原始日志、容器存储和上游输入可能含凭据，**不要共享整个运行目录**。
 本项不证明跨重建持久化、自动重启、浏览器交互或生产可用性。
+
+## 单独验收网络应用（改编）
+
+使用上面的固定归档、Linux x86-64/KVM 及内建 WireGuard 的新版固件。
+每个命令独立拉取镜像，使用私有存储、动态 `127.0.0.1` 端口和命名卷，
+每台 VM 默认 1024 MiB。只在受信任的测试机运行。报告位于启动时打印的
+`.work/network-*/network-report.json`，以 `profile: adapted` 标明改编，
+分别记录原始文件和实际配置摘要。不要共享运行目录、日志或卷。
+
+```bash
+python3 examples/pvisor/08-compose-apps/deploy_network_apps.py \
+  --archive target/awesome-compose.tar.gz --binary target/release/pvisor --case wireguard
+
+python3 examples/pvisor/08-compose-apps/deploy_network_apps.py \
+  --archive target/awesome-compose.tar.gz --binary target/release/pvisor --case pihole-cloudflared-DoH
+```
+
+- WireGuard：不授予 `SYS_MODULE`，不挂载宿主的配置、模块或头文件目录。
+  仅允许 `NET_ADMIN`，保留上游的 `src_valid_mark=1`，使用 `pid: private`
+  启动镜像的 s6，关闭配置二维码输出。服务端初始化后，第二台测试 VM
+  只读挂载同一临时配置卷，使用自动生成的 `peer1`。测试机在隔离网络
+  命名空间里中继两个已发布 UDP 端口的数据报。必须发生握手，双向流量
+  非零且隧道内三次 ping 均收到回复。不验证公网 VPN、NAT 或任意 UDP 出站。
+- Pi-hole：宿主需安装 `dig`。此项**需要公网访问**，只在宿主回环地址发布
+  端口，并非无外网命名空间验收。允许服务请求的 `NET_ADMIN`、`SYS_NICE`
+  和 `SYS_TIME`，不复用示例密码。由于 virtio-fs 不接受运行时 `setcap`，
+  先把原始 FTL 可执行文件复制到 Guest 的临时 devtmpfs，再运行官方入口，
+  不给宿主文件添加权限。检查 FTL 用户、管理登录页、两个服务的 TCP/UDP
+  DNS A 记录、Pi-hole 的转发日志及 dnscrypt-proxy 的 Cloudflare DoH 就绪日志。
+  不测试 DHCP、NTP、管理登录认证或广告拦截效果。
+
+只检查原始文件的运行时声明时，可给 `check_awesome.py` 加
+`--publish-udp --allow-guest-cap NET_ADMIN --allow-guest-cap SYS_NICE --allow-guest-cap SYS_TIME`。
+该预检不做上述改编，不校验宿主挂载的可用性，仍拒绝 `SYS_MODULE`。
 
 ## 场景与来源
 

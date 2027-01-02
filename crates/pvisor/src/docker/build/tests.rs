@@ -403,6 +403,8 @@ fn checkpoint_fixture() -> (tempfile::TempDir, Store, Built) {
             work.path(),
             BTreeMap::from([("VERSION".into(), "1".into())]),
         )
+        .unwrap()
+        .image()
         .unwrap();
     (work, store, built)
 }
@@ -626,7 +628,11 @@ fn sealed_filesystem_is_reused_for_metadata_only_publication() {
     let store = stage_store(work.path());
     let mut stage = Stage::new(store, built, "next".into(), &options(work.path())).unwrap();
     stage.config["Labels"]["cache"] = "metadata".into();
-    let finished = stage.finish(work.path(), BTreeMap::new()).unwrap();
+    let finished = stage
+        .finish(work.path(), BTreeMap::new())
+        .unwrap()
+        .image()
+        .unwrap();
     assert_ne!(finished.image.id, original);
     assert_eq!(finished.image.cache.temporary_root().unwrap(), root);
 }
@@ -817,6 +823,46 @@ fn guest_absolute_symlinks_cannot_redirect_host_copy_outside_the_overlay() {
         fs::read(core.resolve_checked(&in_guest).unwrap().unwrap().path).unwrap(),
         b"guest only"
     );
+}
+
+#[test]
+fn ipc_stage_is_copy_only_and_never_hides_selected_special_files() {
+    let work = tempfile::tempdir().unwrap();
+    let stage = Stage::new(
+        stage_store(work.path()),
+        scratch(work.path()).unwrap(),
+        "builder".into(),
+        &options(work.path()),
+    )
+    .unwrap();
+    let core = stage.core().unwrap();
+    let tmp = core.upper_path(Path::new("tmp"));
+    fs::create_dir(&tmp).unwrap();
+    fs::write(tmp.join("result"), b"payload").unwrap();
+    let pipe = std::ffi::CString::new(tmp.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    let output = stage.finish(work.path(), BTreeMap::new()).unwrap();
+    assert!(output.image().is_err());
+    assert!(filesystem::export(&core, &work.path().join("strict.tar")).is_err());
+    let stages = [("builder".to_owned(), Some(output))];
+    let select = |source| {
+        copy_sources(
+            &format!("--from=builder {source} /out/"),
+            &BTreeMap::new(),
+            work.path(),
+            &stages,
+        )
+    };
+    for source in ["/tmp/pipe", "/tmp", "./tmp", "/tmp/*", "/*", "/", "."] {
+        assert!(select(source).is_err(), "selected IPC via {source}");
+    }
+    for source in ["/tmp/result", "/tmp/res*"] {
+        let copy = select(source).unwrap();
+        assert_eq!(
+            fs::read(copy.root.join(&copy.selected[0])).unwrap(),
+            b"payload"
+        );
+    }
 }
 
 #[test]

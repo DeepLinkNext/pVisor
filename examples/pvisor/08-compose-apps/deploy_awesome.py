@@ -25,8 +25,8 @@ BLOCKED = {
 }
 
 
-def environment(root):
-    return {
+def environment(root, guest_kernel=None):
+    env = {
         "PATH": "/usr/bin:/bin",
         "HOME": str(root / "home"),
         "DOCKER_HOST": f"unix://{root}/disabled.sock",
@@ -34,6 +34,9 @@ def environment(root):
         "PVISOR_IMAGE_STORE": str(root / "images"),
         "PVISOR_RUN_HOME": str(root / "runs"),
     }
+    if guest_kernel is not None:
+        env["PVISOR_GUEST_KERNEL"] = guest_kernel
+    return env
 
 
 def local_inputs(directory, model):
@@ -83,11 +86,28 @@ def cleaned(root):
 
 
 class Trial:
-    def __init__(self, binary, root, file):
+    def __init__(
+        self,
+        binary,
+        root,
+        file,
+        default_memory_mib=None,
+        spring_db_first=False,
+        publish_udp=False,
+        elk_search_first=False,
+        guest_caps=(),
+        guest_kernel=None,
+    ):
         self.binary = binary
         self.root = root
         self.file = file
+        self.default_memory_mib = default_memory_mib
+        self.publish_udp = publish_udp
+        self.guest_caps = guest_caps
+        self.guest_kernel = guest_kernel
         self.name = file.parent.name
+        self.db_first = spring_db_first and self.name == "spring-postgres"
+        self.search_first = elk_search_first and self.name == "elasticsearch-logstash-kibana"
         self.project = "live-" + self.name.lower()
         self.log = root / "logs" / (self.name + ".log")
         self.result = {
@@ -95,11 +115,23 @@ class Trial:
             "compose_sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
             "outcome": "not_run",
             "cleanup": "not_needed",
+            "startup": "compose-up",
         }
+        if self.db_first:
+            self.result["startup"] = "postgres-first"
+        if self.search_first:
+            self.result["startup"] = "elasticsearch-first"
 
     def compose(self, *args, timeout=120, capture=False, startup_budget=None):
-        command = [self.binary, "compose", "-p", self.project, "-f", self.file, *args]
-        env = environment(self.root)
+        command = [self.binary, "compose", "-p", self.project, "-f", self.file]
+        if self.publish_udp:
+            command.append("--publish-udp")
+        for cap in self.guest_caps:
+            command.extend(["--allow-guest-cap", cap])
+        if self.default_memory_mib is not None and args[0] in {"config", "up"}:
+            command.extend(["--default-memory", f"{self.default_memory_mib}MiB"])
+        command.extend(args)
+        env = environment(self.root, self.guest_kernel)
         if startup_budget is not None:
             # --wait-timeout covers dependencies and health, not the initial VM boot.
             env["PVISOR_OCI_START_DEADLINE_NS"] = str(
@@ -114,7 +146,7 @@ class Trial:
                 env=env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE if capture else log,
-                stderr=log,
+                stderr=subprocess.STDOUT if capture and args[0] == "logs" else log,
                 timeout=timeout,
             )
         if result.returncode:
@@ -129,7 +161,7 @@ class Trial:
             raise RuntimeError("unexpected port binding")
         return int(number)
 
-    def execute(self, service, script, user=None):
+    def execute(self, service, script, user=None, *, timeout=300):
         args = ["-u", user] if user else []
         return self.compose(
             "exec",
@@ -140,32 +172,106 @@ class Trial:
             "sh",
             "-ec",
             script,
-            timeout=300,
+            timeout=timeout,
             capture=True,
         )
 
     def running(self):
         return set(self.compose("ps", "-q", capture=True, timeout=15).splitlines())
 
+    def check_services(self):
+        # A stopped service with no restart policy cannot recover during a probe.
+        for path in (self.root / "store/instances").glob("*/session.json"):
+            session = json.loads(path.read_bytes())
+            profile = session["profile"]
+            if session["state"] == "terminal" and profile["config"]["restart"] == "no":
+                raise RuntimeError(
+                    f"service {profile['compose']['service']} exited with code {profile['exit_code']}"
+                )
+
+    def start_services(self, budget):
+        deadline = time.monotonic() + budget
+
+        def remaining():
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise RuntimeError("startup budget exhausted")
+            return max(1, int(seconds))
+
+        def up(seconds, *services):
+            self.compose(
+                "up",
+                "--wait",
+                "--no-build",
+                "--wait-timeout",
+                str(seconds),
+                *services,
+                timeout=seconds + 45,
+                startup_budget=seconds,
+            )
+
+        if self.search_first:
+            self.compose(
+                "up",
+                "-d",
+                "--no-build",
+                "elasticsearch",
+                timeout=budget + 45,
+                startup_budget=budget,
+            )
+            # Keep the declared health check. Only this explicit staged run
+            # permits its initial unhealthy state to recover on the same VM.
+            search_id = None
+            while True:
+                table = self.compose("ps", "elasticsearch", capture=True, timeout=remaining())
+                rows = [line.split("\t") for line in table.splitlines()[1:]]
+                if len(rows) != 1 or len(rows[0]) < 4 or rows[0][1] != "elasticsearch":
+                    raise RuntimeError("Elasticsearch stopped during startup")
+                status, current = rows[0][2:4]
+                if search_id is not None and current != search_id:
+                    raise RuntimeError("Elasticsearch replaced during startup")
+                search_id = current
+                if status == "running (healthy)":
+                    break
+                time.sleep(1)
+            up(remaining())
+            if search_id not in self.running():
+                raise RuntimeError("Elasticsearch replaced during project start")
+            return
+        if not self.db_first:
+            up(budget)
+            return
+        up(budget, "db")
+        # PostgreSQL also starts a temporary, socket-only server during initdb.
+        while True:
+            ready = self.execute(
+                "db",
+                'if pg_isready -q -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" '
+                '-d "$POSTGRES_DB"; then echo ready; fi',
+                timeout=remaining(),
+            )
+            if ready.strip() == "ready":
+                break
+            time.sleep(1)
+        up(remaining())
+
     def serve(self, previous, expected, budget):
         # Wildcard bindings (including databases) must never appear on a host interface.
         if previous == os.readlink("/proc/self/ns/net") or socket.if_nameindex() != [(1, "lo")]:
             raise RuntimeError("expected a new loopback-only network namespace")
         subprocess.run(["ip", "link", "set", "lo", "up"], check=True, timeout=5)
-        self.compose(
-            "up",
-            "--wait",
-            "--no-build",
-            "--wait-timeout",
-            str(budget),
-            timeout=budget + 45,
-            startup_budget=budget,
-        )
+        self.start_services(budget)
         before = self.running()
         if len(before) != expected:
             raise RuntimeError("not all services are running")
         print("running", flush=True)
-        assertion = probe(self.name, self.port, self.execute, time.monotonic() + budget)
+        assertion = probe(
+            self.name,
+            self.port,
+            self.execute,
+            time.monotonic() + budget,
+            check_services=self.check_services,
+        )
         if before != self.running():
             raise RuntimeError("service membership changed during the probe")
         print(assertion, flush=True)
@@ -229,6 +335,15 @@ class Trial:
                     str(self.file),
                     str(len(services)),
                     str(budget),
+                    json.dumps(
+                        {
+                            "default_memory_mib": self.default_memory_mib,
+                            "spring_db_first": self.db_first,
+                            "publish_udp": self.publish_udp,
+                            "elk_search_first": self.search_first,
+                            "guest_kernel": self.guest_kernel,
+                        }
+                    ),
                 ],
                 cwd=self.root,
                 env=environment(self.root),
@@ -274,7 +389,18 @@ def counts(results, selected, corpus):
     }
 
 
-def run_suite(binary, root, selected, budget, build_timeout):
+def run_suite(
+    binary,
+    root,
+    selected,
+    budget,
+    build_timeout,
+    default_memory_mib=None,
+    spring_db_first=False,
+    publish_udp=False,
+    elk_search_first=False,
+    guest_kernel=None,
+):
     files = {p.parent.name: p for p in sorted((root / "samples").glob("*/compose.y*ml"))}
     if len(files) != 39 or not cleaned(root):
         raise ValueError("expected all 39 samples and an empty deployment store")
@@ -288,15 +414,29 @@ def run_suite(binary, root, selected, budget, build_timeout):
         "revision": REVISION,
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "runtime": "linux-kvm-loopback-netns",
+        "guest_kernel": guest_kernel or "auto",
         "timeout_seconds": budget,
         "build_run_timeout_seconds": build_timeout,
+        "default_memory_mib_override": default_memory_mib,
+        "spring_db_first": spring_db_first,
+        "publish_udp": publish_udp,
+        "elk_search_first": elk_search_first,
         "projects": results,
         "selected": cases,
     }
     output = root / "live-report.json"
     print(f"Report: {output}", flush=True)
     for name in cases:
-        trial = Trial(binary, root, files[name])
+        trial = Trial(
+            binary,
+            root,
+            files[name],
+            default_memory_mib,
+            spring_db_first,
+            publish_udp,
+            elk_search_first,
+            guest_kernel=guest_kernel,
+        )
         result = trial.result
         started = time.monotonic()
         print(f"[{name}] starting", flush=True)
@@ -327,9 +467,32 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument(
+        "--guest-kernel",
+        choices=["linux", "rust-native"],
+        help="force Linux firmware or RNGK for builds and deployment (default: CLI selection)",
+    )
+    parser.add_argument(
         "--timeout", type=int, default=180, help="separate startup and HTTP budgets in seconds"
     )
     parser.add_argument("--build-timeout", type=int, default=300, help="seconds per Dockerfile RUN")
+    parser.add_argument(
+        "--default-memory-mib", type=int, help="override guest RAM for services without a limit"
+    )
+    parser.add_argument(
+        "--spring-db-first",
+        action="store_true",
+        help="for spring-postgres only, wait for the PostgreSQL TCP listener before starting Spring",
+    )
+    parser.add_argument(
+        "--publish-udp",
+        action="store_true",
+        help="allow UDP publications in the private network namespace",
+    )
+    parser.add_argument(
+        "--elk-search-first",
+        action="store_true",
+        help="wait for Elasticsearch health before starting Logstash and Kibana",
+    )
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--case", action="append")
     selection.add_argument("--all", action="store_true")
@@ -338,19 +501,30 @@ def main():
         1 <= t <= 1800 for t in (args.timeout, args.build_timeout)
     ):
         parser.error("requires Linux and a timeout of 1–1800 seconds")
+    if args.default_memory_mib is not None and not 16 <= args.default_memory_mib <= 65536:
+        parser.error("--default-memory-mib must be between 16 and 65536")
     work = HERE / ".work"
     work.mkdir(mode=0o700, exist_ok=True)
     root = Path(tempfile.mkdtemp(dir=work, prefix="awesome-"))
     unpack(args.archive, root / "samples")
     return run_suite(
-        args.binary.resolve(strict=True), root, args.case, args.timeout, args.build_timeout
+        args.binary.resolve(strict=True),
+        root,
+        args.case,
+        args.timeout,
+        args.build_timeout,
+        args.default_memory_mib,
+        args.spring_db_first,
+        args.publish_udp,
+        args.elk_search_first,
+        guest_kernel=args.guest_kernel,
     )
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
-        namespace, executable, directory, compose, count, seconds = sys.argv[2:]
-        Trial(Path(executable), Path(directory), Path(compose)).serve(
+        namespace, executable, directory, compose, count, seconds, settings = sys.argv[2:]
+        Trial(Path(executable), Path(directory), Path(compose), **json.loads(settings)).serve(
             namespace, int(count), int(seconds)
         )
     else:

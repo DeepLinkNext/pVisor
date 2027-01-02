@@ -671,6 +671,7 @@ mod tests {
             interactive: false,
             tty: None,
             network: false,
+            linux: LinuxGuestOptions::default(),
             network_name: None,
             ipv4_address: None,
             peers: None,

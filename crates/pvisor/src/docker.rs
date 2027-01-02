@@ -11,7 +11,7 @@ use pvisor_init::api::{
 };
 use pvisor_overlaynet::api::{EgressControl, VmNetwork, VmNetworkConfiguration, VmNetworkRuntime};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::{
@@ -118,6 +118,7 @@ pub fn parse_port_mapping(value: &str) -> anyhow::Result<Port> {
         .with_context(|| format!("invalid guest port in {value:?}: expected 1–65535"))?;
     ensure!(guest != 0, "guest port must be nonzero in {value:?}");
     Ok(Port {
+        protocol: PortProtocol::Tcp,
         address: address
             .parse()
             .with_context(|| format!("invalid host IPv4 address in {value:?}"))?,
@@ -292,15 +293,112 @@ impl Mount {
     }
 }
 
-/// A published IPv4 TCP endpoint. Port zero requests an ephemeral host port.
+/// Transport for a published IPv4 port. Legacy records are TCP.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PortProtocol {
+    /// TCP listener.
+    #[default]
+    Tcp,
+    /// UDP listener with scoped return routes, not general UDP egress.
+    Udp,
+}
+
+impl std::fmt::Display for PortProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+        })
+    }
+}
+
+/// A published IPv4 endpoint. Port zero requests an ephemeral host port.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Port {
+    /// Transport requested for this binding.
+    #[serde(default)]
+    pub protocol: PortProtocol,
     /// Host bind address. Docker-compatible omission means `0.0.0.0`.
     pub address: std::net::Ipv4Addr,
     /// Host port; resolved before the VM starts.
     pub host: u16,
     /// Guest service port, always nonzero.
     pub guest: u16,
+}
+
+/// Extra capabilities explicitly retained in a Linux guest's bounding set.
+/// These never change the privileges of the owner or the host VMM.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GuestCapability {
+    /// Manage interfaces, routes and filtering inside this VM.
+    NetAdmin,
+    /// Change the scheduling priority of guest processes.
+    SysNice,
+    /// Set the guest clock.
+    SysTime,
+}
+
+impl std::str::FromStr for GuestCapability {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> anyhow::Result<Self> {
+        match name.strip_prefix("CAP_").unwrap_or(name) {
+            "NET_ADMIN" => Ok(Self::NetAdmin),
+            "SYS_NICE" => Ok(Self::SysNice),
+            "SYS_TIME" => Ok(Self::SysTime),
+            _ => bail!("unsupported guest capability: {name}"),
+        }
+    }
+}
+
+impl GuestCapability {
+    fn number(self) -> u32 {
+        match self {
+            Self::NetAdmin => 12,
+            Self::SysNice => 23,
+            Self::SysTime => 25,
+        }
+    }
+}
+
+/// Optional Linux-only workload settings. The default leaves kernel selection,
+/// capability bounds, sysctls and the supervisor's PID namespace unchanged.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinuxGuestOptions {
+    /// Extra bounding-set entries for this service, including subsequent execs.
+    pub cap_add: BTreeSet<GuestCapability>,
+    /// Set `net.ipv4.conf.all.src_valid_mark` before starting the workload.
+    /// Both values require guest networking and an explicit NET_ADMIN grant.
+    pub ipv4_src_valid_mark: Option<bool>,
+    /// Make the workload PID 1 in a nested Linux PID namespace.
+    pub private_pid: bool,
+}
+
+impl LinuxGuestOptions {
+    fn is_empty(&self) -> bool {
+        self.cap_add.is_empty() && self.ipv4_src_valid_mark.is_none() && !self.private_pid
+    }
+
+    fn validate(&self, network: bool, selected: Option<&std::ffi::OsStr>) -> io::Result<()> {
+        if self.ipv4_src_valid_mark.is_some()
+            && !(network && self.cap_add.contains(&GuestCapability::NetAdmin))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "src_valid_mark requires guest networking and NET_ADMIN",
+            ));
+        }
+        if !self.is_empty() && GuestKernel::parse(selected)? != GuestKernel::Linux {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "guest capabilities, sysctls and private PID namespaces require Linux firmware",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Fully resolved launch request; validated before instance publication.
@@ -329,7 +427,7 @@ pub struct Create {
     pub user: Option<String>,
     /// Extra mounts.
     pub mounts: Vec<Mount>,
-    /// Published TCP endpoints.
+    /// Published TCP and UDP endpoints.
     pub ports: Vec<Port>,
     /// Guest vCPU count, not a host CPU quota.
     pub cpus: u8,
@@ -364,6 +462,9 @@ pub struct Create {
     pub tty: Option<[u16; 2]>,
     /// Install the current public IPv4 TCP/DNS egress profile.
     pub network: bool,
+    /// Non-default Linux guest options require Linux firmware at creation and start.
+    #[serde(default, skip_serializing_if = "LinuxGuestOptions::is_empty")]
+    pub linux: LinuxGuestOptions,
     /// Docker network selector. None retains the isolated SDK/build link;
     /// the CLI selects bridge by default. Resolved to an exact name at creation.
     #[serde(default)]
@@ -1122,6 +1223,7 @@ impl Store {
             .or_else(|| staging.as_ref().map(|s| s.path()))
             .context("missing import directory")?;
         let mut store = crate::image::oci::ImageStore::new(Some(root.into()))?;
+        store.guest_image = cfg!(target_os = "linux");
         if let Some(credentials) = &self.registry_credentials {
             store.set_registry_credentials(credentials.clone());
         }
@@ -1401,6 +1503,10 @@ impl Store {
             config.network || config.ports.is_empty(),
             "port publishing with --network none is unsupported"
         );
+        config.linux.validate(
+            config.network,
+            crate::env::os(GuestKernel::SELECTOR).as_deref(),
+        )?;
         if let Some(path) = &config.memory_pool {
             use std::os::unix::fs::FileTypeExt;
             ensure!(
@@ -2913,11 +3019,26 @@ fn run_owner_generation(
     let mut capture = None;
     let result = (|| -> anyhow::Result<i32> {
         stages = staging::prepare(store, &instance)?;
-        let mut listeners = Vec::new();
+        let mut listeners = pvisor_overlaynet::api::VmPublications::default();
         for port in &mut instance.config.ports {
-            let listener = bind_published_port(port)?;
-            port.host = listener.local_addr()?.port();
-            listeners.push((listener, port.guest));
+            match port.protocol {
+                PortProtocol::Tcp => {
+                    let listener = bind_published_port(port)?;
+                    port.host = listener.local_addr()?.port();
+                    listeners.tcp.push((listener, port.guest));
+                }
+                PortProtocol::Udp => {
+                    let socket = std::net::UdpSocket::bind((port.address, port.host))
+                        .with_context(|| {
+                            format!(
+                                "publish UDP {}:{} -> {}",
+                                port.address, port.host, port.guest
+                            )
+                        })?;
+                    port.host = socket.local_addr()?.port();
+                    listeners.udp.push((socket, port.guest));
+                }
+            }
         }
         if !instance.config.ports.is_empty() {
             let _guard = store.lock()?;
@@ -3346,6 +3467,10 @@ fn select_image_kernel(
     selected: Option<&std::ffi::OsStr>,
     available: bool,
 ) -> io::Result<GuestKernel> {
+    if !config.linux.is_empty() {
+        config.linux.validate(config.network, selected)?;
+        return Ok(GuestKernel::Linux);
+    }
     if selected.is_none()
         && available
         && !config.branchable
@@ -3363,7 +3488,7 @@ fn select_image_kernel(
 fn spawn_vm<Backing>(
     mut command: Command,
     instance: &Instance<Backing>,
-    listeners: Vec<(std::net::TcpListener, u16)>,
+    listeners: pvisor_overlaynet::api::VmPublications,
     #[cfg(target_os = "linux")] image: Option<&mut ImageRoot>,
 ) -> anyhow::Result<(Option<VmNetwork>, ChildGuard)> {
     use crate::env::runner::NETWORK_FD_ENV;
@@ -3402,7 +3527,7 @@ fn spawn_vm<Backing>(
         }
         let (transport, stream) = UnixStream::pair()?;
         transport.set_nonblocking(true)?;
-        network = Some(VmNetwork::start_with_tcp(config, listeners, move || {
+        network = Some(VmNetwork::start_with_ports(config, listeners, move || {
             tokio::net::UnixStream::from_std(transport)
         })?);
         command.env(NETWORK_FD_ENV, stream.as_raw_fd().to_string());
@@ -3615,9 +3740,14 @@ fn run_vm<Backing>(
         access_policy: Default::default(),
         semantics: PermissionSemantics::LinuxComplete,
     };
+    // The bounding set is a host-side policy, never sourced from image labels.
+    let mut capabilities = vec![0, 1, 3, 4, 5, 6, 7, 8, 10, 13, 18, 27, 29, 31];
+    capabilities.extend(instance.config.linux.cap_add.iter().map(|cap| cap.number()));
     let mut guest = pvisor_init::api::GuestConfig {
         argv: instance.argv,
         env: instance.env,
+        ipv4_src_valid_mark: instance.config.linux.ipv4_src_valid_mark,
+        private_pid: instance.config.linux.private_pid,
         hostname: instance
             .config
             .labels
@@ -3627,8 +3757,7 @@ fn run_vm<Backing>(
         stdio_ports: Some([false, true, true]),
         process: Some(pvisor_init::api::ProcessConfig {
             user: Some(instance.user),
-            // Docker's default bounding set is a host-side compatibility policy.
-            capabilities: Some(vec![0, 1, 3, 4, 5, 6, 7, 8, 10, 13, 18, 27, 29, 31]),
+            capabilities: Some(capabilities),
             new_session: true,
             stdin: if instance.config.interactive {
                 pvisor_init::api::StdinMode::Pipe
@@ -3686,6 +3815,7 @@ fn run_vm<Backing>(
     }
     if instance.config.network {
         let peers = instance.config.peers.as_ref();
+        guest.unprivileged_ports = instance.config.network_name.is_some();
         guest.network = Some(pvisor_init::api::NetworkConfig {
             address: peers
                 .map_or(pvisor_overlaynet::api::GUEST_IPV4, |p| p.address)
@@ -3939,6 +4069,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let port = Port {
+            protocol: PortProtocol::Tcp,
             address: "127.0.0.1".parse().unwrap(),
             host: address.port(),
             guest: 8080,
@@ -4949,6 +5080,7 @@ mod tests {
             interactive: false,
             tty: None,
             network: false,
+            linux: LinuxGuestOptions::default(),
             network_name: None,
             ipv4_address: None,
             peers: None,

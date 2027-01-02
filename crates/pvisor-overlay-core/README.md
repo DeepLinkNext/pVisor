@@ -440,6 +440,15 @@ before removing its index and preserves the inode number. A failed required
 conversion aborts the requesting operation. An opportunistic conversion after
 an indexed write can be retried without losing the acknowledged prefix.
 
+## Guest file capabilities
+
+`ReadOnlyBackend::file_capability` supplies typed, guest-only metadata for an
+immutable image file. The default and native host paths grant nothing.
+`FileCapability` accepts only exact Linux v2 `cap_net_bind_service=ep` or
+`=eip`, `cap_setgid=ep` and `cap_setuid=ep` records. Copy-up refuses these
+files: a mutable upper would also need to revoke capabilities on writes,
+truncate and ownership changes. No host file receives a native capability.
+
 ## Explicit private VM backing metadata (Linux)
 
 `OverlayLayout::with_private_backing()` opts an exclusively owned fresh upper

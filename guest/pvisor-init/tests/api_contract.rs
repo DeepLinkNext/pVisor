@@ -143,6 +143,7 @@ fn whole_launch_validation_is_read_only_and_checks_every_sidecar_before_effects(
         |c: &mut GuestConfig| c.argv.clear(),
         |c: &mut GuestConfig| c.hostname = Some("bad\nhost".into()),
         |c: &mut GuestConfig| c.hostname = Some("h".repeat(64)),
+        |c: &mut GuestConfig| c.unprivileged_ports = true,
         |c: &mut GuestConfig| c.sidecars[0].argv[0].clear(),
         |c: &mut GuestConfig| {
             c.sidecars[0]
@@ -167,11 +168,56 @@ fn whole_launch_validation_is_read_only_and_checks_every_sidecar_before_effects(
 }
 
 #[test]
+fn private_pid_is_incompatible_with_outer_pid_allocator_receipts() {
+    let mut config = launch();
+    config.process = Some(pvisor_init::api::ProcessConfig {
+        allocator_reclaim: Some("/lib/worker.so".into()),
+        ..Default::default()
+    });
+    config.validate().unwrap();
+    config.private_pid = true;
+    assert!(config.validate().is_err());
+}
+
+#[test]
+fn guest_source_validation_requires_a_network_and_an_explicit_admin_bound() {
+    use pvisor_init::api::{NetworkConfig, ProcessConfig};
+    let mut config = launch();
+    config.private_pid = true;
+    config.ipv4_src_valid_mark = Some(false);
+    assert!(config.validate().is_err());
+    config.network = Some(NetworkConfig {
+        address: [192, 0, 2, 10],
+        gateway: [192, 0, 2, 1],
+    });
+    for capabilities in [None, Some(vec![10, 13]), Some(vec![12])] {
+        config.process = Some(ProcessConfig {
+            capabilities: capabilities.clone(),
+            ..Default::default()
+        });
+        assert_eq!(config.validate().is_ok(), capabilities == Some(vec![12]));
+    }
+    let wire = serde_json::to_value(&config).unwrap();
+    assert_eq!(wire["ipv4_src_valid_mark"], false);
+    assert_eq!(wire["private_pid"], true);
+    config.network = None;
+    assert!(config.validate().is_err());
+}
+
+#[test]
 fn launch_json_rejects_unknown_fields_and_preserves_legacy_defaults() {
     let minimal = serde_json::json!({"argv":["/bin/true"],"env":{},"cwd":"/"});
     let config: GuestConfig = serde_json::from_value(minimal.clone()).unwrap();
     config.validate().unwrap();
     assert!(config.process.is_none() && config.network.is_none() && config.sidecars.is_empty());
+    assert!(!config.unprivileged_ports);
+    assert!(!config.private_pid && config.ipv4_src_valid_mark.is_none());
+    assert!(
+        serde_json::to_value(&config)
+            .unwrap()
+            .get("unprivileged_ports")
+            .is_none()
+    );
     let mut unknown = minimal;
     unknown["unknown"] = serde_json::json!(true);
     assert!(serde_json::from_value::<GuestConfig>(unknown).is_err());

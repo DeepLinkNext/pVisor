@@ -104,7 +104,10 @@ fn supports_merged_run(store: &ImageStore, digest: &str) -> anyhow::Result<bool>
         if !matches!(kind.as_str(), "directory" | "file" | "symlink") {
             return Ok(false);
         }
-        super::super::source::validate_pool_attributes(store, digest, &path, &kind)?;
+        if super::super::source::validate_pool_attributes(store, digest, &path, &kind)?.is_some() {
+            // The unpacked filesystem is not a typed image backend.
+            return Ok(false);
+        }
         if kind == "file" {
             // A conservative bound before publication deduplicates file contents.
             spans = spans.saturating_add(size.div_ceil(MAX_READ as u64));
@@ -188,6 +191,7 @@ impl PortableCache {
                 path,
                 metadata,
                 content: None,
+                capability: None,
             });
             Ok(true)
         })?;
@@ -220,7 +224,7 @@ impl PortableCache {
             );
             let source_inode = *inode;
             if matches!(&self.storage, Storage::Pool(_)) {
-                super::super::source::validate_pool_attributes(
+                entry.capability = super::super::source::validate_pool_attributes(
                     store,
                     &image.digest,
                     &entry.path,
@@ -300,6 +304,7 @@ impl PortableCache {
                         *nlink,
                         *mtime,
                         *mtime_nsec,
+                        entry.capability,
                     ),
                 ) {
                     ensure!(
@@ -311,7 +316,8 @@ impl PortableCache {
                                 *gid,
                                 *nlink,
                                 *mtime,
-                                *mtime_nsec
+                                *mtime_nsec,
+                                entry.capability,
                             ),
                         "inconsistent hard-link attributes"
                     );

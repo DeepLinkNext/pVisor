@@ -5,7 +5,7 @@
 //! smoltcp, serves DHCP and synthetic DNS locally, and opens policy-authorized
 //! host TCP streams only after the guest SYN has been observed.
 
-use crate::api::{GUEST_IPV4, ROUTER_IPV4, VmNetworkConfig};
+use crate::api::{GUEST_IPV4, ROUTER_IPV4, VmNetworkConfig, VmPublications};
 use crate::api::{InterceptionObservation, VmNetworkConfiguration, VmNetworkRuntime};
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -40,6 +40,8 @@ use crate::egress::{
 };
 
 use crate::peer::{BoundPeer, PeerNetwork};
+
+mod published_udp;
 
 const ROUTER_MAC: EthernetAddress = EthernetAddress([0x02, 0x50, 0x56, 0x00, 0x00, 0x01]);
 const FRAME_MTU: usize = 1514;
@@ -178,7 +180,7 @@ enum FlowEvent {
 async fn run_backend<T: AsyncRead + AsyncWrite + Unpin>(
     stream: T,
     config: VmNetworkConfig,
-    listeners: Vec<(std::net::TcpListener, u16)>,
+    ports: VmPublications,
     metrics: InterceptionMetrics,
     mut shutdown: oneshot::Receiver<()>,
     mut peer: Option<PeerNetwork>,
@@ -219,13 +221,20 @@ async fn run_backend<T: AsyncRead + AsyncWrite + Unpin>(
     };
     let (event_tx, mut event_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
     let mut accepts = FuturesUnordered::new();
-    for (listener, port) in listeners {
+    for (listener, port) in ports.tcp {
         listener.set_nonblocking(true)?;
         accepts.push(accept_published(
             tokio::net::TcpListener::from_std(listener)?,
             port,
         ));
     }
+    let mut datagrams = FuturesUnordered::new();
+    for (index, (socket, port)) in ports.udp.into_iter().enumerate() {
+        socket.set_nonblocking(true)?;
+        let socket = Arc::new(tokio::net::UdpSocket::from_std(socket)?);
+        datagrams.push(published_udp::receive(index, port, socket));
+    }
+    let mut udp_ingress = published_udp::Ingress::new(router, guest_address, config.max_flows);
     let mut ingress = TcpIngress {
         guest_address,
         router,
@@ -245,6 +254,13 @@ async fn run_backend<T: AsyncRead + AsyncWrite + Unpin>(
         let mut service_stack = false;
         tokio::select! {
             _ = &mut shutdown => break,
+            Some(datagram) = datagrams.next(), if !datagrams.is_empty() => {
+                let (index, port, socket, packet) = datagram?;
+                if let Some(frame) = udp_ingress.forward(index, port, &socket, packet) {
+                    frame_device.transmit_queue.push_back(frame);
+                }
+                datagrams.push(published_udp::receive(index, port, socket));
+            }
             Some(accepted) = accepts.next(), if !accepts.is_empty() => {
                 let (listener, guest_port, client) = accepted.context("published TCP listener failed")?;
                 accepts.push(accept_published(listener, guest_port));
@@ -291,6 +307,9 @@ async fn run_backend<T: AsyncRead + AsyncWrite + Unpin>(
                                 } else {
                                     metrics.peer_dropped();
                                 }
+                                continue;
+                            }
+                            if udp_ingress.reply(frame) {
                                 continue;
                             }
                             if let Some(key) = initial_tcp_syn(frame, guest_address) {
@@ -1701,7 +1720,7 @@ mod transport_tests {
             run_backend(
                 host,
                 config(),
-                vec![],
+                VmPublications::default(),
                 InterceptionMetrics::default(),
                 shutdown_rx,
                 None,
@@ -1797,7 +1816,35 @@ impl VmNetworkRuntime for VmNetwork {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: FnOnce() -> io::Result<T> + Send + 'static,
     {
-        for (listener, port) in &listeners {
+        Self::start_with_ports(
+            config,
+            VmPublications {
+                tcp: listeners,
+                udp: vec![],
+            },
+            make_stream,
+        )
+    }
+    fn start_with_ports<T, F>(
+        config: VmNetworkConfig,
+        ports: VmPublications,
+        make_stream: F,
+    ) -> anyhow::Result<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static,
+    {
+        for (socket, port) in &ports.udp {
+            anyhow::ensure!(
+                *port != 0
+                    && socket.local_addr()?.is_ipv4()
+                    && socket
+                        .peer_addr()
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotConnected),
+                "expected an unconnected IPv4 UDP socket and nonzero guest port"
+            );
+        }
+        for (listener, port) in &ports.tcp {
             anyhow::ensure!(
                 *port != 0 && listener.local_addr()?.is_ipv4(),
                 "expected an IPv4 listener and nonzero guest port"
@@ -1848,7 +1895,7 @@ impl VmNetworkRuntime for VmNetwork {
                         run_backend(
                             stream,
                             config,
-                            listeners,
+                            ports,
                             thread_metrics,
                             shutdown_rx,
                             peer,

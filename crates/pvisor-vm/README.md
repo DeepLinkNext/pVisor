@@ -61,6 +61,8 @@ Linux aarch64/KVM 和 macOS aarch64/HVF 仍限于单 vCPU、至少 256 MiB。两
 不支持 EFI、TEE 和快照/恢复。idle handoff 仅支持 Linux x86_64/KVM 的单 vCPU Rust guest。继续使用同一
 virtio-MMIO、virtio-fs `/dev/root` 和 guest supervisor；启动时仅补充
 实验 x86 内核需要的 ACPI CPU/IRQ/reset 描述。原有 Linux 启动路径不写入这些表。
+在 x86-64 KVM 上，RNGK 的 virtio-MMIO 设备先分配 GSI 5–15，再分配
+17–23；16 留给直连环的门铃。Linux 固件仍使用 5–15。
 aarch64 沿用既有 FDT、GICv3、timer 和 PSCI；镜像从 `0x80200000`
 的 ARM64 Image 头启动，FDT 仍通过 `x0` 传入，并避免内核覆盖 RAM 尾部的 FDT。
 ARM KVM 不为实验内核回退到 GICv2。Apple Silicon 上已验证 ARM64 Rust guest 在 HVF 下启动、共享目录读写和 supervisor 退出码。ARM KVM 的实际负载仍待验收。
@@ -547,6 +549,12 @@ ACL 既不能执行 guest UID 语义，也不能同步虚拟 mode，可能让 GN
 报告成功却保留 mode 0000。明确的 unsupported 结果让 GNU 工具正常回退到
 chmod，仍保留 guest 所有者和 mode；其他 user xattr 和普通 native host
 backing 的 ACL 行为不变。不将此修复称为完整 POSIX ACL 支持。
+
+对带有类型化文件能力的不可变镜像文件，virtio-fs 的 `GETXATTR` 和
+`LISTXATTR` 向 Guest 提供 `security.capability`。Linux Guest 在执行时
+按自身的权限边界检查能力。该信息来自已注册的只读镜像后端，不会把宿主
+`user.*` 属性当作能力，也不在宿主可执行文件上安装权限。此类文件不支持
+复制到可写 upper。此处不承诺 Rust native Guest 的文件能力执行语义。
 
 ## Windows x86_64 / WHP
 
@@ -2339,7 +2347,9 @@ virtio-fs 挂载，任一失败以125退出。宿主读取 stage 前须经过该
 宿主在所有会话成功 unlink 或 rename-overwrite 后，按原 guest nodeid 保留已退休的
 普通文件身份，直到最后一个 guest FORGET。upper 保留 native lookup 引用，
 macOS 另外固定可读取的文件描述符；尚未完成的 OPEN 仍能读取被覆盖的原对象。
-lower 保留原只读对象和逻辑属性墓碑，时间戳回写不修改物理 lower。关闭所有 fd 后，纯 MTIME/CTIME SETATTR
+lower 保留原只读对象和逻辑属性墓碑，时间戳回写不修改物理 lower。`futimens` 可在
+文件删除后通过已打开的 upper 文件描述符更新访问和修改时间，不影响原路径下的新文件。
+关闭所有 fd 后，纯 ATIME/MTIME/CTIME SETATTR
 仍能绑定原对象，不重新打开旧名字，也不吞未知 ENOENT。guest LOOKUP 引用精确
 跟踪到 FORGET，未发布的 READDIRPLUS/READINDEX 引用须回滚，最后一个引用释放
 退休对象。仍有 detached/orphan 引用时 snapshot 返回 Unsupported，不能序列化为

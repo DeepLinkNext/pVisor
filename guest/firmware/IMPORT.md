@@ -35,6 +35,10 @@ The x86-64 configuration also disables guest CPU mitigations; see `README.md`
 for the security and capability tradeoffs. An import is not new performance or
 end-to-end VM validation.
 
+After import, the generic x86-64 configuration re-enabled `CONFIG_IPV6`
+for dual-stack listeners and built in `CONFIG_WIREGUARD` without enabling
+loadable modules. This does not change the imported fork revision.
+
 ## Import boundary
 
 Included: Makefile, bundle generator, guest configs, all patches, host headers,

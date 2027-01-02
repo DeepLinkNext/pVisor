@@ -210,6 +210,8 @@ impl ResolvedImage {
 #[derive(Debug, Clone)]
 pub struct ImageStore {
     pub(crate) root: PathBuf,
+    /// Private Docker pulls can use typed file capabilities and guest devtmpfs.
+    pub(crate) guest_image: bool,
     client: Client,
     /// Blob downloads only: follows storage-backend redirects, including a
     /// plain-HTTP one to another host or port. Every other request uses the
@@ -464,6 +466,7 @@ impl ImageStore {
         let blob_client = registry_client(true, &insecure_blob_hosts())?;
         Ok(Self {
             root,
+            guest_image: false,
             client,
             blob_client,
             credentials: None,
@@ -1229,19 +1232,54 @@ fn record_unsupported(
     }
 }
 
+pub(crate) const STAGED_CAPABILITY: &str = "user.pvisor.oci_file_capability";
+
+// Guest PID 1 mounts devtmpfs over /dev. Never create device nodes on the host.
+fn devtmpfs_device(header: &tar::Header, path: &Path) -> anyhow::Result<bool> {
+    let expected = match path.to_str() {
+        Some("dev/console") => (5, 1),
+        Some("dev/null") => (1, 3),
+        Some("dev/zero") => (1, 5),
+        Some("dev/random") => (1, 8),
+        Some("dev/urandom") => (1, 9),
+        _ => return Ok(false),
+    };
+    Ok(header.entry_type().is_character_special()
+        && header.size()? == 0
+        && header.device_major()? == Some(expected.0)
+        && header.device_minor()? == Some(expected.1))
+}
+
 fn audit_oci_entry<R: Read>(
     entry: &mut tar::Entry<'_, R>,
     relative: &Path,
     unsupported: &mut BTreeMap<String, Vec<PathBuf>>,
-) -> anyhow::Result<()> {
+    guest_image: bool,
+) -> anyhow::Result<Option<pvisor_overlay_core::backend::FileCapability>> {
+    let mut capability = None;
     let kind = entry.header().entry_type();
-    if kind.is_character_special() || kind.is_block_special() {
+    if (kind.is_character_special() || kind.is_block_special())
+        && !(guest_image && devtmpfs_device(entry.header(), relative)?)
+    {
         record_unsupported(unsupported, "device node", relative);
     }
     if let Some(extensions) = entry.pax_extensions()? {
         for extension in extensions {
             let extension = extension?;
             let key = extension.key()?;
+            if cfg!(target_os = "linux")
+                && guest_image
+                && key == "SCHILY.xattr.security.capability"
+                && kind.is_file()
+                && whiteout(relative)?.is_none()
+                && capability.is_none()
+                && let Some(value) = pvisor_overlay_core::backend::FileCapability::from_linux_bytes(
+                    extension.value_bytes(),
+                )
+            {
+                capability = Some(value);
+                continue;
+            }
             if let Some(name) = key
                 .strip_prefix("SCHILY.xattr.")
                 .or_else(|| key.strip_prefix("LIBARCHIVE.xattr."))
@@ -1250,11 +1288,11 @@ fn audit_oci_entry<R: Read>(
             }
         }
     }
-    Ok(())
+    Ok(capability)
 }
 
 fn unpack_layer(file: File, rootfs: &Path) -> anyhow::Result<()> {
-    unpack_observed(file, rootfs, |_| {})
+    unpack_observed(file, rootfs, false, |_| {})
 }
 
 #[allow(dead_code)]
@@ -1266,15 +1304,21 @@ enum Change<'a> {
 fn unpack_observed(
     mut file: File,
     rootfs: &Path,
+    guest_image: bool,
     mut observe: impl FnMut(Change<'_>),
 ) -> anyhow::Result<()> {
     let mut archive = tar::Archive::new(&mut file);
     let mut unsupported = BTreeMap::new();
     let mut whiteouts = Vec::new();
-    for entry in archive.entries()? {
+    let mut capabilities = BTreeMap::new();
+    for (index, entry) in archive.entries()?.enumerate() {
         let mut entry = entry?;
         let relative = clean_relative(&entry.path()?)?;
-        audit_oci_entry(&mut entry, &relative, &mut unsupported)?;
+        if let Some(capability) =
+            audit_oci_entry(&mut entry, &relative, &mut unsupported, guest_image)?
+        {
+            capabilities.insert(index, capability);
+        }
         if let Some(whiteout) = whiteout(&relative)? {
             whiteouts.push(whiteout);
         }
@@ -1304,13 +1348,18 @@ fn unpack_observed(
     archive.set_preserve_permissions(metadata::PRESERVE_PERMISSIONS);
     let mut deferred_directory_modes = BTreeMap::new();
     let mut directory_mtimes = BTreeMap::new();
-    for entry in archive.entries()? {
+    for (index, entry) in archive.entries()?.enumerate() {
         let mut entry = entry?;
         let relative = clean_relative(&entry.path()?)?;
         if whiteout(&relative)?.is_some() {
             continue;
         }
         make_ancestor_directories_writable(rootfs, &relative, &mut deferred_directory_modes)?;
+        if guest_image && devtmpfs_device(entry.header(), &relative)? {
+            remove_relative(rootfs, &relative)?;
+            observe(Change::Delete(&Whiteout::Remove(relative)));
+            continue;
+        }
         let directory_mode = if entry.header().entry_type().is_dir() {
             Some(metadata::directory_mode(entry.header().mode()?))
         } else {
@@ -1328,7 +1377,21 @@ fn unpack_observed(
             "OCI layer entry escaped rootfs: {}",
             relative.display()
         );
-        metadata::apply(&rootfs.join(&relative), entry.header())?;
+        let path = rootfs.join(&relative);
+        if let Some(capability) = capabilities.remove(&index) {
+            anyhow::ensure!(
+                fs::symlink_metadata(&path)?.is_file(),
+                "capability on non-file"
+            );
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+            pvisor_overlay_core::sys::set_xattr(
+                &path,
+                std::ffi::OsStr::new(STAGED_CAPABILITY),
+                &capability.linux_bytes(),
+                0,
+            )?;
+        }
+        metadata::apply(&path, entry.header())?;
         if let Some(mode) = directory_mode {
             directory_mtimes.insert(
                 relative.clone(),
@@ -2450,6 +2513,201 @@ mod tests {
             );
         }
         assert_eq!(fs::read(outside.path()).unwrap(), b"outside");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::bind_service(0x400, 0)]
+    #[case::bind_service_inheritable(0x400, 0x400)]
+    #[case::setgid(0x40, 0)]
+    #[case::setuid(0x80, 0)]
+    fn image_file_capability_survives_pack_without_host_privileges(
+        #[case] permitted: u32,
+        #[case] inheritable: u32,
+    ) -> anyhow::Result<()> {
+        use crate::image::cache::{open_local_image, publish_local_image};
+        use pvisor_overlay_core::{backend, sys};
+        use std::ffi::OsStr;
+
+        let tmp = tempfile::tempdir()?;
+        let mut store = ImageStore::new(Some(tmp.path().join("source")))?;
+        store.guest_image = true;
+        let digest = format!("sha256:{}", "d".repeat(64));
+        let rootfs = store.root.join("rootfs-v3/sha256").join(&digest[7..]);
+        fs::create_dir(&rootfs)?;
+        let layer = tmp.path().join("layer.tar");
+        let mut tar = tar::Builder::new(File::create(&layer)?);
+        let mut bytes = [0; 20];
+        bytes[..4].copy_from_slice(&[1, 0, 0, 2]);
+        bytes[4..8].copy_from_slice(&permitted.to_le_bytes());
+        bytes[8..12].copy_from_slice(&inheritable.to_le_bytes());
+        tar.append_pax_extensions([("SCHILY.xattr.security.capability", bytes.as_slice())])?;
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(4);
+        header.set_mode(0o555);
+        tar.append_data(&mut header, "server", &b"test"[..])?;
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_size(0);
+        tar.append_link(&mut header, "alias", "server")?;
+        tar.append_link(&mut header, "replaced", "server")?;
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o755);
+        header.set_size(3);
+        tar.append_data(&mut header, "replaced", &b"new"[..])?;
+        tar.finish()?;
+        assert!(unpack_layer(File::open(&layer)?, &rootfs).is_err());
+        unpack_observed(File::open(&layer)?, &rootfs, true, |_| {})?;
+        let image = PreparedImage {
+            rootfs,
+            digest,
+            env: BTreeMap::new(),
+            entrypoint: Vec::new(),
+            cmd: Vec::new(),
+        };
+        let location = tmp.path().join("pool");
+        let handle = publish_local_image(&location, &store, &image, "test:bind", "amd64")?;
+        let cached = crate::docker::CachedImage {
+            location,
+            handle,
+            repository: None,
+            mirrors: vec![],
+        };
+        let scratch = tmp.path().join("scratch");
+        fs::create_dir(&scratch)?;
+        let projection = open_local_image(&cached, "amd64", &image.digest, &scratch, None)?;
+        let replaced = projection.root().join("replaced");
+        assert!(backend::file_capability(&replaced)?.is_none());
+        assert_eq!(backend::read_at(&replaced, 0, 3)?.unwrap(), b"new");
+        for name in ["server", "alias"] {
+            let file = projection.root().join(name);
+            backend::prepare_metadata(&file)?;
+            assert_eq!(
+                backend::file_capability(&file)?.unwrap().linux_bytes(),
+                bytes
+            );
+            assert_eq!(backend::read_at(&file, 0, 4)?.unwrap(), b"test");
+            for path in [&file, &image.rootfs.join(name)] {
+                assert_eq!(
+                    sys::get_xattr(path, OsStr::new("security.capability"))
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(libc::ENODATA)
+                );
+            }
+            assert!(sys::get_xattr(&file, OsStr::new(STAGED_CAPABILITY)).is_err());
+        }
+        let core = pvisor_overlay_core::OverlayCore::new(
+            vec![projection.root().into()],
+            tmp.path().join("upper"),
+            Some(tmp.path().join("work")),
+        )?;
+        assert!(core.copy_up(Path::new("alias")).is_err());
+        assert!(!core.upper_path(Path::new("alias")).exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::other_capability(5, 8)]
+    #[case::extra_inheritable(9, 5)]
+    #[case::upper_bits(12, 1)]
+    #[case::new_revision(3, 3)]
+    fn image_file_capability_rejects_other_privileges(#[case] index: usize, #[case] value: u8) {
+        let mut bytes = pvisor_overlay_core::backend::FileCapability::BindService.linux_bytes();
+        bytes[index] = value;
+        assert!(pvisor_overlay_core::backend::FileCapability::from_linux_bytes(&bytes).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::duplicate("SCHILY.xattr.security.capability", tar::EntryType::Regular, true)]
+    #[case::forged_marker(
+        "SCHILY.xattr.user.pvisor.oci_file_capability",
+        tar::EntryType::Regular,
+        false
+    )]
+    #[case::unsupported_encoding(
+        "LIBARCHIVE.xattr.security.capability",
+        tar::EntryType::Regular,
+        false
+    )]
+    #[case::directory("SCHILY.xattr.security.capability", tar::EntryType::Directory, false)]
+    fn image_file_capability_audit_precedes_extraction(
+        #[case] key: &str,
+        #[case] kind: tar::EntryType,
+        #[case] duplicate: bool,
+    ) -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let layer = tempfile::NamedTempFile::new()?;
+        let mut archive = tar::Builder::new(layer.reopen()?);
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o755);
+        header.set_size(0);
+        archive.append_data(&mut header, "before", std::io::empty())?;
+        let bytes = pvisor_overlay_core::backend::FileCapability::BindService.linux_bytes();
+        let fields = vec![(key, bytes.as_slice()); if duplicate { 2 } else { 1 }];
+        archive.append_pax_extensions(fields)?;
+        header.set_entry_type(kind);
+        archive.append_data(&mut header, "bad", std::io::empty())?;
+        archive.finish()?;
+        let error = unpack_observed(layer.reopen()?, temp.path(), true, |_| {}).unwrap_err();
+        assert!(error.to_string().contains("xattr"), "{error}");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::console("dev/console", 5, 1, true)]
+    #[case::null("dev/null", 1, 3, true)]
+    #[case::random("dev/random", 1, 8, true)]
+    #[case::urandom("dev/urandom", 1, 9, true)]
+    #[case::zero("dev/zero", 1, 5, true)]
+    #[case::wrong_number("dev/null", 1, 1, false)]
+    #[case::wrong_path("other/null", 1, 3, false)]
+    #[case::unlisted("dev/tty", 5, 0, false)]
+    fn guest_devtmpfs_replaces_only_known_character_devices(
+        #[case] name: &str,
+        #[case] major: u32,
+        #[case] minor: u32,
+        #[case] accepted: bool,
+    ) -> anyhow::Result<()> {
+        for (guest, kind) in [
+            (true, tar::EntryType::Char),
+            (true, tar::EntryType::Block),
+            (false, tar::EntryType::Char),
+        ] {
+            let root = tempfile::tempdir()?;
+            let path = root.path().join(name);
+            fs::create_dir(path.parent().unwrap())?;
+            fs::write(&path, "lower")?;
+            let mut tar = tar::Builder::new(tempfile::tempfile()?);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_mode(0o600);
+            header.set_size(0);
+            header.set_device_major(major)?;
+            header.set_device_minor(minor)?;
+            tar.append_data(&mut header, name, std::io::empty())?;
+            let mut file = tar.into_inner()?;
+            file.rewind()?;
+            let mut deleted = Vec::new();
+            let result = unpack_observed(file, root.path(), guest, |change| {
+                if let Change::Delete(Whiteout::Remove(path)) = change {
+                    deleted.push(path.clone());
+                }
+            });
+            if guest && accepted && kind.is_character_special() {
+                result?;
+                assert_eq!(deleted, [PathBuf::from(name)]);
+                assert!(!path.try_exists()?);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("device node"));
+                assert_eq!(fs::read(&path)?, b"lower");
+                assert!(deleted.is_empty());
+            }
+        }
+        Ok(())
     }
 
     #[test]

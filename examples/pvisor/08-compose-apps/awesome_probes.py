@@ -12,6 +12,7 @@ PORTS = {
     "angular": ("web", 4200),
     "apache-php": ("web", 80),
     "django": ("web", 8000),
+    "elasticsearch-logstash-kibana": ("elasticsearch", 9200),
     "fastapi": ("api", 8000),
     "flask": ("web", 8000),
     "flask-redis": ("web", 8000),
@@ -64,7 +65,7 @@ def request(port, path, form=None):
         conn.close()
 
 
-def wait_for(port, path, accept, deadline):
+def wait_for(port, path, accept, deadline, *, check_services=None):
     last = "no response"
     while time.monotonic() < deadline:
         try:
@@ -74,16 +75,21 @@ def wait_for(port, path, accept, deadline):
                 return body
         except (OSError, http.client.HTTPException, ValueError, KeyError) as exc:
             last = type(exc).__name__
+        if check_services:
+            check_services()
         time.sleep(1)
     # A response body may include generated credentials or installation tokens.
     raise RuntimeError(f"{path}: {last}")
 
 
-def probe(case, port_for, execute, deadline):
+def probe(case, port_for, execute, deadline, *, check_services=None):
     port = port_for(*PORTS[case])
 
+    def wait(port, path, accept):
+        return wait_for(port, path, accept, deadline, check_services=check_services)
+
     def get(path, accept):
-        return wait_for(port, path, accept, deadline)
+        return wait(port, path, accept)
 
     def marker(path, value):
         return get(path, lambda body: value in body)
@@ -102,6 +108,17 @@ def probe(case, port_for, execute, deadline):
         marker("/", "<h1>Hello World!</h1>")
         return "Apache executed index.php"
     if case in {"flask-redis", "nginx-nodejs-redis"}:
+        if case == "nginx-nodejs-redis":
+            # One ready upstream can return 200 while the next Nginx worker
+            # still has no live upstreams. Check both before the measured pair.
+            for service in ("web1", "web2"):
+                wait(
+                    port_for(service, 5000),
+                    "/",
+                    lambda body, name=service: re.fullmatch(
+                        rf"{name}: Number of visits is: \d+", body.strip()
+                    ),
+                )
         pattern = (
             r"This webpage has been viewed (\d+) time\(s\)"
             if case == "flask-redis"
@@ -114,7 +131,17 @@ def probe(case, port_for, execute, deadline):
         if status != 200 or not match or int(match[1]) != count + 1:
             raise RuntimeError("second HTTP request did not increment the Redis counter")
         return "two requests incremented the Redis counter"
-    if case in {"nginx-golang", "sparkjava", "spring-postgres"}:
+    if case == "spring-postgres":
+        marker("/", "Hello from Docker!")
+        rows = execute(
+            "db",
+            'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "${POSTGRES_USER:-postgres}" '
+            '-d "$POSTGRES_DB" -Atc "SELECT name FROM greetings ORDER BY id"',
+        )
+        if rows.strip() != "Docker":
+            raise RuntimeError("unexpected Spring PostgreSQL seed rows")
+        return "application greeting and PostgreSQL seed row"
+    if case in {"nginx-golang", "sparkjava"}:
         marker("/", "Hello from Docker!")
         return "application greeting"
     if case in {
@@ -131,16 +158,45 @@ def probe(case, port_for, execute, deadline):
     if case == "nginx-flask-mongo":
         marker("/", "Hello from the MongoDB client!")
         return "Flask confirmed MongoDB through Nginx"
+    if case == "elasticsearch-logstash-kibana":
+        # The sample imports a file, not UDP traffic. Check both published
+        # endpoints, then require actual ingested nginx documents.
+        for protocol in ("tcp", "udp"):
+            if port_for("logstash", f"5000/{protocol}") != 5000:
+                raise RuntimeError(f"missing Logstash 5000/{protocol} publication")
+        get("/_cluster/health", lambda body: json.loads(body)["status"] in {"green", "yellow"})
+
+        def ingested(body):
+            events = json.loads(body)["pipelines"]["main"]["events"]
+            return isinstance(events, dict) and events.get("out", 0) > 0
+
+        wait(
+            port_for("logstash", 9600),
+            "/_node/stats/pipelines",
+            ingested,
+        )
+        get(
+            "/nginx/_search?size=10",
+            lambda body: any(
+                "/downloads/product_" in hit["_source"].get("request", "")
+                for hit in json.loads(body)["hits"]["hits"]
+            ),
+        )
+        wait(
+            port_for("kibana", 5601),
+            "/api/status",
+            lambda body: json.loads(body)["status"]["overall"]["level"] == "available",
+        )
+        return "Logstash pipeline output, indexed nginx requests and Kibana availability"
     if case == "prometheus-grafana":
         get("/api/health", lambda body: json.loads(body)["database"] == "ok")
-        wait_for(
+        wait(
             port_for("prometheus", 9090),
             "/api/v1/query?query=up",
             lambda body: any(
                 item["metric"]["job"] == "prometheus" and item["value"][1] == "1"
                 for item in json.loads(body)["data"]["result"]
             ),
-            deadline,
         )
         return "Grafana database health and Prometheus self-scrape"
     if case in {"postgresql-pgadmin", "gitea-postgres"}:

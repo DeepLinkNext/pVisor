@@ -1034,8 +1034,9 @@ Linux runtime acceptance must be validated separately. macOS binaries require
 the existing Hypervisor entitlement and firmware. Each `--cpus` unit is a
 whole vCPU, not a fractional Docker CPU quota. `--memory` sizes total guest
 RAM. `run --memory=0 IMAGE` selects the default VM size, not unlimited memory.
-Public IPv4 TCP/DNS egress uses existing OverlayNet policy; general UDP,
-IPv6 and host networking are not implemented. Cross-container networking is
+Public IPv4 TCP/DNS egress uses existing OverlayNet policy; general UDP
+and IPv6 egress and host networking are not implemented. Linux firmware
+supports guest-local dual-stack listeners. Cross-container networking is
 available on the default shared `bridge` and user-defined networks below.
 Default bridge has no container-name DNS; user-defined networks do. `-p`
 publishes TCP to the VM's network address through OverlayNet. Bind the service
@@ -1153,7 +1154,7 @@ receipts survive fast successors and auto-removal; missing completion after owne
 death is an error. These receipts have no automatic garbage collector.
 
 Inspect JSON includes effective labels/environment, argv defaults, state/health,
-mount destinations, published TCP ports and network addresses. It can contain
+mount destinations, published TCP/UDP ports and network addresses. It can contain
 secrets. It omits host PID/cgroup quota claims and private VM/control/pool backing.
 Labels inherit image defaults; explicit repeated keys use their last value.
 Compose-generated labels remain metadata, not ownership authority.
@@ -1166,8 +1167,8 @@ publications. After stop, `NetworkSettings.Ports` is `{}` and the per-network
 
 Container filters: `id` prefix, literal `name` substring, `status`, `label=KEY`
 or `label=KEY=VALUE`, `exited=CODE`, `health`, `ancestor` (local aliases resolve
-to an immutable image ID; no parent-image graph), `publish` (active host TCP
-port or inclusive range, e.g. `8080` or `8000-8090/tcp`) and `network` (exact
+to an immutable image ID; no parent-image graph), `publish` (active host
+port or inclusive range, e.g. `8080`, `53/udp` or `8000-8090/tcp`) and `network` (exact
 name or ID prefix, including stopped members with `-a`). Image filters: `label`,
 glob `reference`, and `dangling=true|false` for ID-only entries. `untag` keeps
 the image by ID even when the last tag is dropped. New short tag targets use
@@ -1298,6 +1299,14 @@ proceeding. This is a warning, not a confirmation prompt.
 Service and container names must be single DNS-style labels of at most 63 bytes
 (underscores accepted); service names must be lowercase.
 
+For memory-intensive development servers, use `pvisor compose --default-memory
+1536MiB up --wait` to set guest RAM without editing the Compose file. Only
+services with neither `mem_limit` nor `deploy.resources.limits.memory` inherit
+this budget. The option also works with `run` and `config`; use the latter to
+review the effective limits. Pass it again on subsequent `up` commands: a
+changed limit can recreate a service. Omitting it keeps the usual 512 MiB
+default. This does not change build VM sizes or grant additional host memory.
+
 Supported service fields:
 
 - Declare bridge networks at the top level. Each service joins its list or
@@ -1307,6 +1316,8 @@ Supported service fields:
   bridge with one IP per VM. Peer DNS, ARP and direct IP delivery require a
   shared segment; per-segment IPAM and network aliases are unsupported.
   `expose` declares internal TCP ports; use `ports` to publish to the host.
+  On Linux firmware and RNGK a non-root user can listen on low ports inside a
+  networked Compose VM. Publishing host ports still requires host permission.
 - `hostname` selects a single guest DNS label. `deploy.resources.limits.memory`
   sets guest RAM like `mem_limit`, including fractional sizes such as `1.5G`.
   The two fields must agree when both are present. Dotted service environment
@@ -1354,7 +1365,33 @@ Supported service fields:
   networks subject to the normal attachment check.
 - TCP `ports` as integers, short mappings or long mappings with `target`,
   `published`, `host_ip`, `protocol: tcp` and `mode: ingress`. Host IPs must
-  be IPv4. Long `volumes` support `type: bind` or `type: volume`, explicit
+  be IPv4. `pvisor compose --publish-udp up -d` also accepts explicit
+  `/udp` and `protocol: udp` declarations. Pass the option before `config
+  --check-runtime`, `pull` and `build` for these projects too. Mappings are
+  saved with the container and re-bound on restart. Use `127.0.0.1` for
+  host-local exposure; omission binds all IPv4 interfaces. Only replies to
+  the original client are forwarded for 30 seconds after its last datagram.
+  The maximum UDP payload is 1472 bytes. This does not enable UDP egress.
+- Linux Guest `cap_add` requires two explicit choices: the service requests
+  the capability, and the caller passes `--allow-guest-cap NAME` before the
+  Compose subcommand. Repeat for each allowed name: `NET_ADMIN`, `SYS_NICE`,
+  `SYS_TIME`. For example `pvisor compose --allow-guest-cap NET_ADMIN
+  --publish-udp config --check-runtime -q`. Use the same flags for `up`,
+  `run`, `pull` and `build`. No other services inherit the grant. The
+  saved container keeps its bounds on `exec`, `start` and `restart`.
+  `NET_ADMIN` allows changing guest interfaces and routes; it does not
+  change host privileges, OverlayNet policy or access to host directories.
+  It also permits the sole supported `sysctls` declaration,
+  `net.ipv4.conf.all.src_valid_mark=0` or `=1`, within the guest.
+- `pid: private` runs the service as PID 1 of a nested Linux namespace,
+  for init systems such as s6. Execs join the same PID namespace. The
+  application must reap its children and handle stop signals as PID 1.
+  Omission keeps the normal supervisor as guest PID 1. Both `pid: private`
+  and the extra capabilities select Linux firmware and reject an explicit
+  `PVISOR_GUEST_KERNEL=rust-native`. They do not enable `SYS_MODULE`, sharing
+  host namespaces or loading host modules. The generic Linux x86-64 firmware
+  includes WireGuard; do not mount host kernel headers or `/lib/modules`.
+- Long `volumes` support `type: bind` or `type: volume`, explicit
   `source` and `target`, and `read_only`. A target-only `/data` or a writable
   `type: volume` without `source` requests an anonymous volume. Recreation
   reuses it by target. `~/` bind sources use the invoking user's home.
@@ -1455,6 +1492,10 @@ cache, context admission and Dockerfile limits. Each build RUN uses 2 vCPUs,
 `compose build --timeout SECONDS` sets a positive per-RUN budget for that
 invocation only. It conflicts with `--check` and does not change `up --build`.
 Build arguments are persisted in local cache records and must not contain secrets.
+If a RUN leaves a Unix socket or FIFO, the remaining steps in that stage
+run without checkpoint caching. `COPY --from` may select unrelated artifacts,
+but a copy containing those nodes, a `FROM` based on that tree, or publication
+of the tree fails until the build removes the special files.
 
 Without `-f`, the invoking directory's `.env` can select `COMPOSE_FILE` and
 overrides the selected directory's `.env`. With `-f`, only the latter loads.
@@ -1501,9 +1542,9 @@ Configuration validation never opens the Docker store or launches a Session.
 `config` and `build --check` are planning commands. `config` retains known
 runtime declarations and warns on stderr unless quiet. `config --check-runtime -q`
 also rejects unavailable VM capabilities before automation calls `up`. It
-does not check image availability or guest readiness. Host networking, UDP
-publication, additional capabilities, sysctls and alternate runtimes are
-not executed or silently discarded.
+does not check image availability or guest readiness. Host networking,
+UDP publication or extra capabilities without opt-in, unsupported sysctls
+and alternate runtimes are not executed or silently discarded.
 
 `up` follows service output in a terminal. Use `--foreground` to attach when
 redirecting output, or `-d` to detach. Ctrl+C stops the attached service
@@ -1533,7 +1574,8 @@ It starts dependencies unless disabled. It does not publish service ports,
 claim the service's DNS name, or apply its restart policy. Exit removes the
 job and returns its exit code, leaving dependencies and named volumes intact.
 `ps -a` includes stopped containers and `-q` prints full IDs. `ps` and
-`port SERVICE PRIVATE_PORT` report active TCP publications, including
+`port SERVICE PRIVATE_PORT` report active publications (default TCP,
+use `port SERVICE 5000/udp` for UDP), including
 assigned ephemeral ports. Stopped services have no endpoint. `logs -f` follows
 selected services concurrently, prefixing output by service; streams are not
 timestamp-merged. `--tail N` selects the last N lines per container across both streams;
@@ -1579,7 +1621,7 @@ in merge sequences earlier mappings win over later ones. Merges are shallow
 (use a separate anchor for a nested mapping such as `environment`). This is not
 multiple-file Compose merging, `extends`, or support for custom YAML tags.
 Remote/inline build contexts, build secrets/SSH mounts, nonlocal volume
-drivers/options, external networks, UDP publishing and port ranges,
+drivers/options, external networks, port ranges,
 dependency `restart`/`required: false` options, profiles, scaling, multiple-file merging,
 external or environment secrets, config objects and staged binds are not implemented.
 VM/platform and networking limits are the same as `run`.

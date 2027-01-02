@@ -2728,7 +2728,7 @@ impl OverlayFs {
         &self,
         ctx: Context,
         inode: u64,
-        read: impl FnOnce(&PassthroughFs, u64) -> io::Result<T>,
+        read: impl FnOnce(&PassthroughFs, u64, Option<(Layer, &Path)>) -> io::Result<T>,
     ) -> io::Result<T> {
         let _operation = self.read_operation()?;
         let path = match self.path(inode) {
@@ -2741,14 +2741,15 @@ impl OverlayFs {
                     .get(&inode)
                     .cloned()
                     .ok_or(error)?;
-                let reference = match object.as_ref() {
+                return match object.as_ref() {
                     DetachedWritebackInode::Directory(_) => {
-                        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                        Err(io::Error::from_raw_os_error(libc::ENOENT))
                     }
-                    DetachedWritebackInode::Upper { reference, .. }
-                    | DetachedWritebackInode::Lower { reference, .. } => reference,
+                    DetachedWritebackInode::Upper { reference, .. } => read(&reference.fs, reference.inode, None),
+                    DetachedWritebackInode::Lower { reference, layer, path, .. } => {
+                        read(&reference.fs, reference.inode, Some((*layer, path)))
+                    }
                 };
-                return read(&reference.fs, reference.inode);
             }
         };
         let (layer, inner) = self.observed_inner(ctx, &path)?;
@@ -2756,7 +2757,17 @@ impl OverlayFs {
             fs: self.layers[layer.0].clone(),
             inode: inner,
         };
-        read(&reference.fs, inner)
+        read(&reference.fs, inner, (layer.0 != 0).then_some((layer, &path)))
+    }
+
+    fn image_capability(
+        &self,
+        lower: Option<(Layer, &Path)>,
+    ) -> io::Result<Option<backend::FileCapability>> {
+        let Some((layer, path)) = lower else {
+            return Ok(None);
+        };
+        backend::file_capability(&self.roots[layer.0].join(path)).map_err(linux_error)
     }
 
     fn change_xattr(
@@ -4961,9 +4972,14 @@ impl FileSystem for OverlayFs {
         let path = match self.path(inode) {
             Ok(path) => path,
             Err(error) => {
-                // Writeback ctime/mtime may follow unlink or replacement. Never
-                // resolve its former name, which could now name a different file.
-                if valid.is_empty() || !(SetattrValid::MTIME | SetattrValid::CTIME).contains(valid)
+                // Both futimens and kernel writeback can target a retired inode.
+                // Never resolve its former name, which may now be another file.
+                let times = SetattrValid::ATIME | SetattrValid::MTIME | SetattrValid::CTIME;
+                let now = SetattrValid::ATIME_NOW | SetattrValid::MTIME_NOW;
+                if !valid.intersects(times)
+                    || !(times | now).contains(valid)
+                    || valid.contains(SetattrValid::ATIME_NOW) && !valid.contains(SetattrValid::ATIME)
+                    || valid.contains(SetattrValid::MTIME_NOW) && !valid.contains(SetattrValid::MTIME)
                 {
                     return Err(error);
                 }
@@ -4996,7 +5012,20 @@ impl FileSystem for OverlayFs {
                             DetachedWritebackInode::Lower { attr: view, .. }
                             | DetachedWritebackInode::Directory(view) => {
                                 let mut view = view.lock().unwrap();
-                                if valid.contains(SetattrValid::MTIME) {
+                                let (sec, nsec) = pvisor_overlay_core::sys::unix_timestamp(
+                                    std::time::SystemTime::now(),
+                                );
+                                if valid.contains(SetattrValid::ATIME_NOW) {
+                                    view.st_atime = sec as _;
+                                    view.st_atime_nsec = nsec as _;
+                                } else if valid.contains(SetattrValid::ATIME) {
+                                    view.st_atime = attr.st_atime;
+                                    view.st_atime_nsec = attr.st_atime_nsec;
+                                }
+                                if valid.contains(SetattrValid::MTIME_NOW) {
+                                    view.st_mtime = sec as _;
+                                    view.st_mtime_nsec = nsec as _;
+                                } else if valid.contains(SetattrValid::MTIME) {
                                     view.st_mtime = attr.st_mtime;
                                     view.st_mtime_nsec = attr.st_mtime_nsec;
                                 }
@@ -6004,17 +6033,33 @@ impl FileSystem for OverlayFs {
         if self.rejects_native_acl(effective.to_bytes()) {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
-        self.read_xattr(ctx, inode, |fs, inner| {
+        self.read_xattr(ctx, inode, |fs, inner, lower| {
+            if name != c"security.capability" {
+                return fs.getxattr(ctx, inner, effective, size);
+            }
+            if let Some(cap) = self.image_capability(lower)? {
+                let bytes = cap.linux_bytes();
+                return if size == 0 {
+                    Ok(GetxattrReply::Count(bytes.len() as u32))
+                } else if size < bytes.len() as u32 {
+                    Err(io::Error::from_raw_os_error(libc::ERANGE))
+                } else {
+                    Ok(GetxattrReply::Value(bytes.into()))
+                };
+            }
             fs.getxattr(ctx, inner, effective, size)
         })
     }
 
     fn listxattr(&self, ctx: Context, inode: u64, size: u32) -> io::Result<ListxattrReply> {
-        self.read_xattr(ctx, inode, |fs, inner| {
+        self.read_xattr(ctx, inode, |fs, inner, lower| {
             let ListxattrReply::Count(count) = fs.listxattr(ctx, inner, 0)? else {
                 return Err(io::Error::from_raw_os_error(libc::EIO));
             };
             let mut projected = Vec::new();
+            if self.image_capability(lower)?.is_some() {
+                projected.extend_from_slice(c"security.capability".to_bytes_with_nul());
+            }
             if count != 0 {
                 let ListxattrReply::Names(names) = fs.listxattr(ctx, inner, count)? else {
                     return Err(io::Error::from_raw_os_error(libc::EIO));
@@ -9375,15 +9420,18 @@ mod tests {
             .unwrap();
         attrs.st_mtime = 12345;
         attrs.st_mtime_nsec = 0;
+        attrs.st_atime = 12344;
+        attrs.st_atime_nsec = 0;
         let (updated, _) = fs
             .setattr(
                 ctx,
                 inode,
                 attrs,
                 Some(handle),
-                SetattrValid::MTIME | SetattrValid::CTIME,
+                SetattrValid::ATIME | SetattrValid::MTIME | SetattrValid::CTIME,
             )
             .unwrap();
+        assert_eq!(updated.st_atime, 12344);
         assert_eq!(updated.st_mtime, 12345);
         assert_ne!(
             fs.getattr(ctx, replacement.inode, replacement_handle)
@@ -9521,6 +9569,8 @@ mod tests {
         let inode = fs.lookup(ctx, fuse::ROOT_ID, c"file").unwrap().inode;
         let mut attrs = fs.getattr(ctx, inode, None).unwrap().0;
         fs.unlink(ctx, fuse::ROOT_ID, c"file").unwrap();
+        attrs.st_atime = 12344;
+        attrs.st_atime_nsec = 123;
         attrs.st_mtime = 12345;
         attrs.st_mtime_nsec = 0;
         attrs.st_ctime = 12346;
@@ -9530,15 +9580,22 @@ mod tests {
                 inode,
                 attrs,
                 None,
-                SetattrValid::MTIME | SetattrValid::CTIME,
+                SetattrValid::ATIME | SetattrValid::MTIME | SetattrValid::CTIME,
             )
             .unwrap()
             .0;
+        assert_eq!((updated.st_atime, updated.st_atime_nsec), (12344, 123));
         assert_eq!(
             (updated.st_uid, updated.st_gid, updated.st_mtime),
             (77, 88, 12345)
         );
+        let current = fs
+            .setattr(ctx, inode, attrs, None, SetattrValid::ATIME | SetattrValid::ATIME_NOW)
+            .unwrap().0;
+        assert!(current.st_atime > 12344);
+        assert_eq!(current.st_mtime, 12345);
         let after = std::fs::metadata(&lower).unwrap();
+        assert_eq!(after.atime(), before.atime());
         assert_eq!(
             (
                 after.mtime(),
@@ -13762,6 +13819,9 @@ mod tests {
                 let start = (offset as usize).min(data.len());
                 Ok(data[start..start.saturating_add(size as usize).min(data.len())].to_vec())
             }
+            fn file_capability(&self, relative: &Path) -> io::Result<Option<backend::FileCapability>> {
+                Ok((relative == Path::new("server")).then_some(backend::FileCapability::BindService))
+            }
             fn materialize_file(&self, relative: &Path) -> io::Result<()> {
                 if !relative.as_os_str().is_empty() {
                     std::fs::write(self.root.join(relative), b"real image data")?;
@@ -13777,6 +13837,7 @@ mod tests {
             let lower = temp.path().join("lower");
             std::fs::create_dir(&lower).unwrap();
             std::fs::write(lower.join("file"), [0; 15]).unwrap();
+            std::fs::write(lower.join("server"), [0; 15]).unwrap();
             std::fs::set_permissions(lower.join("file"), std::fs::Permissions::from_mode(0o600))
                 .unwrap();
             let image = Arc::new(Image {
@@ -13865,6 +13926,15 @@ mod tests {
                 data_contract
             );
             let ctx = root_context();
+            let server = fs.lookup(ctx, fuse::ROOT_ID, c"server").unwrap().inode;
+            let key = c"security.capability";
+            assert!(matches!(fs.getxattr(ctx, server, key, 0), Ok(GetxattrReply::Count(20))));
+            assert_eq!(fs.getxattr(ctx, server, key, 19).err().unwrap().raw_os_error(), Some(libc::ERANGE));
+            assert!(matches!(fs.getxattr(ctx, server, key, 20),
+                Ok(GetxattrReply::Value(v)) if v == backend::FileCapability::BindService.linux_bytes()));
+            assert!(matches!(fs.listxattr(ctx, server, 4096),
+                Ok(ListxattrReply::Names(names)) if names.split(|c| *c == 0).any(|n| n == key.to_bytes())));
+            assert!(fs.open(ctx, server, false, libc::O_WRONLY as u32).is_err());
             let page =
                 super::super::guest_index::read_directory_page(&fs, ctx, fuse::ROOT_ID, 0, 4096);
             if stable && !per_layer {

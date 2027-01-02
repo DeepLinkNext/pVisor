@@ -612,18 +612,37 @@ impl io::Read for ImageReader {
 }
 
 pub(super) fn export(core: &OverlayCore, output: &Path) -> anyhow::Result<()> {
+    let ipc = export_stage(core, output)?;
+    if let Some(path) = ipc.first() {
+        bail!("unsupported image special file: {}", path.display());
+    }
+    Ok(())
+}
+
+// A nonempty result makes the archive a private COPY source, never an image.
+pub(super) fn export_stage(core: &OverlayCore, output: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut archive = tar::Builder::new(File::create(output)?);
     let mut links = BTreeMap::new();
+    let mut ipc = Vec::new();
     fn walk(
         core: &OverlayCore,
         archive: &mut tar::Builder<File>,
         rel: &Path,
         links: &mut BTreeMap<(u64, u64), PathBuf>,
+        ipc: &mut Vec<PathBuf>,
     ) -> anyhow::Result<()> {
         let resolved = core.metadata_resolved(rel)?;
         let m = resolved.metadata;
         let backing = resolved.resolved.path;
+        ensure!(
+            !m.is_file() || pvisor_overlay_core::backend::file_capability(&backing)?.is_none(),
+            "file capabilities cannot yet be safely exported"
+        );
         let (uid, gid, mode) = identity(&backing, &m)?;
+        if matches!(mode & 0o170000, 0o010000 | 0o140000) {
+            ipc.push(rel.to_owned());
+            return Ok(());
+        }
         ensure!(
             matches!(mode & 0o170000, 0o100000 | 0o040000 | 0o120000),
             "unsupported image special file: {}",
@@ -666,7 +685,7 @@ pub(super) fn export(core: &OverlayCore, output: &Path) -> anyhow::Result<()> {
             header.set_cksum();
             archive.append_data(&mut header, name, io::empty())?;
             for child in core.list_names(rel)? {
-                walk(core, archive, &rel.join(child), links)?;
+                walk(core, archive, &rel.join(child), links, ipc)?;
             }
         } else if m.file_type().is_symlink() {
             header.set_entry_type(tar::EntryType::Symlink);
@@ -690,8 +709,8 @@ pub(super) fn export(core: &OverlayCore, output: &Path) -> anyhow::Result<()> {
         }
         Ok(())
     }
-    walk(core, &mut archive, Path::new(""), &mut links)?;
+    walk(core, &mut archive, Path::new(""), &mut links, &mut ipc)?;
     archive.finish()?;
     archive.into_inner()?.sync_all()?;
-    Ok(())
+    Ok(ipc)
 }

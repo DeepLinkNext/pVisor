@@ -10,7 +10,7 @@ use pvisor_overlaynet::api::{
     BandwidthRegistry, EgressContext, EgressControl, EgressRuntime, ForwardingHeaders,
     InterceptionCoverage, InterceptionDriver, InterceptionMetrics, InterceptionObservation,
     InterceptionProfile, InterceptionSnapshot, PeerNetworkConfig, ROUTER_IPV4, TargetCounters,
-    VmNetwork, VmNetworkConfig, VmNetworkConfiguration, VmNetworkRuntime,
+    VmNetwork, VmNetworkConfig, VmNetworkConfiguration, VmNetworkRuntime, VmPublications,
 };
 use std::{
     io,
@@ -61,6 +61,36 @@ fn invalid_publication_releases_all_listeners_before_adoption(config: VmNetworkC
     for address in addresses {
         std::net::TcpListener::bind(address).unwrap();
     }
+}
+
+#[rstest::rstest]
+#[case::zero_port(0, false)]
+#[case::connected(1234, true)]
+fn invalid_udp_publication_releases_both_transports(
+    config: VmNetworkConfig,
+    #[case] guest: u16,
+    #[case] connected: bool,
+) {
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = tcp.local_addr().unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_address = udp.local_addr().unwrap();
+    if connected {
+        udp.connect("127.0.0.1:1234").unwrap();
+    }
+    assert!(
+        VmNetwork::start_with_ports::<tokio::io::DuplexStream, _>(
+            config,
+            VmPublications {
+                tcp: vec![(tcp, 1234)],
+                udp: vec![(udp, guest)]
+            },
+            || panic!("invalid publication must not adopt the transport"),
+        )
+        .is_err()
+    );
+    std::net::TcpListener::bind(address).unwrap();
+    std::net::UdpSocket::bind(udp_address).unwrap();
 }
 
 #[rstest::rstest]

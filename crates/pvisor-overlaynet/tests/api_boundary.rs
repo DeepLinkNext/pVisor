@@ -204,7 +204,13 @@ fn public_behavior_has_one_canonical_surface() {
         ("VmNetworkConfiguration", vec!["new", "guest_mac"]),
         (
             "VmNetworkRuntime",
-            vec!["start_with_io", "start_with_tcp", "check", "shutdown"],
+            vec![
+                "start_with_io",
+                "start_with_tcp",
+                "start_with_ports",
+                "check",
+                "shutdown",
+            ],
         ),
         ("DownloadWait", vec!["waiting", "ready", "cancel"]),
         (

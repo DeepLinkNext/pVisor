@@ -56,7 +56,10 @@ impl<T: Clone> Parsed<T> {
         self.value.clone()
     }
 
-    fn parse<E>(spelling: String, parse: impl FnOnce(&str) -> Result<T, E>) -> Result<Self, E> {
+    pub(super) fn parse<E>(
+        spelling: String,
+        parse: impl FnOnce(&str) -> Result<T, E>,
+    ) -> Result<Self, E> {
         let value = parse(&spelling)?;
         Ok(Self { spelling, value })
     }
@@ -84,29 +87,24 @@ pub(super) fn expose<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::
         .collect()
 }
 
-#[derive(Clone, Debug)]
-pub(super) enum Publication {
-    Tcp(Port),
-    Udp,
-}
-
-impl Parsed<Publication> {
-    pub(super) fn tcp(&self) -> anyhow::Result<Port> {
-        match &self.value {
-            Publication::Tcp(port) => Ok(port.clone()),
-            Publication::Udp => bail!("UDP port publishing requires a UDP-capable runtime"),
-        }
+impl Parsed<Port> {
+    pub(super) fn publication(&self, publish_udp: bool) -> anyhow::Result<Port> {
+        ensure!(
+            publish_udp || self.value.protocol == PortProtocol::Tcp,
+            "UDP port publishing requires compose --publish-udp"
+        );
+        Ok(self.value())
     }
 }
 
-pub(super) fn ports<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Parsed<Publication>>, D::Error> {
+pub(super) fn ports<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Parsed<Port>>, D::Error> {
     Vec::<serde_yaml::Value>::deserialize(d)?
         .into_iter()
         .map(|value| port(value).map_err(D::Error::custom))
         .collect()
 }
 
-fn port(value: serde_yaml::Value) -> anyhow::Result<Parsed<Publication>> {
+fn port(value: serde_yaml::Value) -> anyhow::Result<Parsed<Port>> {
     fn number<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
         unsigned(d, "expected a decimal port number")?
             .ok_or_else(|| D::Error::custom("missing port"))
@@ -152,8 +150,11 @@ fn port(value: serde_yaml::Value) -> anyhow::Result<Parsed<Publication>> {
         }
     };
     Parsed::parse(text, |s| match s.strip_suffix("/udp") {
-        Some(raw) if !raw.contains('/') => parse_port_mapping(raw).map(|_| Publication::Udp),
-        _ => parse_port_mapping(s).map(Publication::Tcp),
+        Some(raw) if !raw.contains('/') => parse_port_mapping(raw).map(|mut port| {
+            port.protocol = PortProtocol::Udp;
+            port
+        }),
+        _ => parse_port_mapping(s),
     })
 }
 

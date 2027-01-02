@@ -89,6 +89,15 @@ supervisor-generated hosts template is refreshed on cold reboot; other nonempty
 files and symbolic links remain unchanged. Ordinary host processes cannot call this initializer
 to change the host UTS namespace.
 
+`GuestConfig.unprivileged_ports` requires a network and asks PID 1 to set
+`net.ipv4.ip_unprivileged_port_start=0` inside the Linux FW or RNGK VM. A failed write
+aborts startup. The default leaves the kernel policy unchanged. This does
+not configure host port publication or accept arbitrary sysctls.
+`GuestConfig.ipv4_src_valid_mark` accepts an optional boolean for
+`net.ipv4.conf.all.src_valid_mark`. Validation requires networking and
+an explicit `CAP_NET_ADMIN` bound. PID 1 writes the corresponding `0` or
+`1` before installing shares, or aborts startup on error.
+
 Before reading launch configuration or starting any child, PID 1 disables normal
 dump access and claims a host-generated 128-bit exit token on the root virtio-fs
 device. The kernel-supplied caller must be guest root/PID 1; ordinary workloads
@@ -137,6 +146,15 @@ It does not renumber PIDs or create a PID namespace. Launches without
 capability bounds or retaining `CAP_SYS_PTRACE` keep the default mount.
 The Rust guest kernel currently ignores this procfs option.
 
+`GuestConfig.private_pid` separately requests a Linux child PID namespace.
+The main workload is PID 1 there and must reap its children and install
+signal handlers. Execs enter the same PID namespace. Each launch mounts its
+own procfs with the same visibility policy; the supervisor, sidecars and kernel threads
+remain outside it. The supervisor still tracks outer PIDs for control,
+reaping and exit reporting. Missing namespace or mount support fails closed.
+Allocator reclaim requires matching worker and supervisor PIDs and cannot
+be combined with this option.
+
 After mounting devtmpfs and proc, initialization installs `/dev/fd` and the
 `/dev/stdin`, `/dev/stdout`, `/dev/stderr` aliases to `/proc/self/fd` and descriptors
 0/1/2. devtmpfs does not create these userspace links. Each alias resolves in the
@@ -147,6 +165,9 @@ Consumers must provide reopenable descriptors when applications open these
 paths: direct virtio-console descriptors remain exclusive-open devices.
 Docker-style launches select the existing attached pipe/PTY adapter, keeping
 path opens on the same captured I/O channels as inherited-descriptor writes.
+Before dropping to an explicitly selected non-root UID, the launcher assigns
+the child's private output pipes to that user so applications can reopen
+the log streams. It never changes ownership of inherited descriptors or PTYs.
 
 On an RNGK WAL root, workload `syncfs` queues the current prefix for background
 transfer and replay. PID 1 retains the private WAL mount root across chroot and

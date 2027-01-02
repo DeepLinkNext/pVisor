@@ -16,6 +16,7 @@ use std::{
 #[derive(Default)]
 struct State {
     children: BTreeMap<u32, Child>,
+    main_pid: Option<u32>,
     next_generation: u64,
     stopping: bool,
     reaped: bool,
@@ -88,6 +89,7 @@ impl Processes {
         reclaim: Option<super::reclaim::Channel>,
     ) -> Process {
         let pid = child.id();
+        state.main_pid.get_or_insert(pid);
         let (sender, exit) = mpsc::channel();
         state.next_generation += 1;
         let generation = state.next_generation;
@@ -360,7 +362,34 @@ pub(crate) fn default_home(uid: u32, passwd: &str) -> &str {
         .unwrap_or("/")
 }
 
-fn command(config: &GuestConfig) -> io::Result<Command> {
+// setns/unshare changes the calling thread's namespace for future children.
+// Keep that selection on a short-lived thread, never on the PID 1 reaper or
+// control worker. The caller holds the registry lock through registration.
+fn spawn_child(
+    command: &mut Command,
+    config: &GuestConfig,
+    main_pid: Option<u32>,
+) -> io::Result<std::process::Child> {
+    if !config.private_pid {
+        return command.spawn();
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                if let Some(pid) = main_pid {
+                    let namespace = File::open(format!("/proc/{pid}/ns/pid"))?;
+                    check(unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWPID) })?;
+                } else {
+                    check(unsafe { libc::unshare(libc::CLONE_NEWPID) })?;
+                }
+                command.spawn()
+            })?
+            .join()
+            .map_err(|_| io::Error::other("guest namespace launcher panicked"))?
+    })
+}
+
+fn command(config: &GuestConfig, piped_output: bool) -> io::Result<Command> {
     let mut command = crate::command::workload(config)?;
     let options = config.process.clone().unwrap_or_default();
     let identity = options.user.as_deref().map(identity).transpose()?;
@@ -384,8 +413,36 @@ fn command(config: &GuestConfig) -> io::Result<Command> {
             ))
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let private_pid = config.private_pid;
+    let proc_options = if private_pid {
+        super::proc_options(config)
+            .map(std::ffi::CString::new)
+            .transpose()?
+    } else {
+        None
+    };
     unsafe {
         command.pre_exec(move || {
+            if private_pid {
+                // Only after fork does procfs see the new PID namespace.
+                check(libc::unshare(libc::CLONE_NEWNS))?;
+                check(libc::mount(
+                    std::ptr::null(),
+                    c"/".as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_PRIVATE | libc::MS_REC,
+                    std::ptr::null(),
+                ))?;
+                check(libc::mount(
+                    c"proc".as_ptr(),
+                    c"/proc".as_ptr(),
+                    c"proc".as_ptr(),
+                    libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_NOSUID | libc::MS_RELATIME,
+                    proc_options
+                        .as_ref()
+                        .map_or(std::ptr::null(), |s| s.as_ptr().cast()),
+                ))?;
+            }
             if options.new_session {
                 check(libc::setsid())?;
             }
@@ -411,6 +468,12 @@ fn command(config: &GuestConfig) -> io::Result<Command> {
                 }
             }
             if let Some((uid, gid, groups)) = &identity {
+                // Reopening /dev/stdout or /dev/stderr checks the pipe's owner.
+                // Only change the private pipes installed for this child.
+                if piped_output && *uid != 0 {
+                    check(libc::fchown(libc::STDOUT_FILENO, *uid, *gid))?;
+                    check(libc::fchown(libc::STDERR_FILENO, *uid, *gid))?;
+                }
                 check(libc::setgroups(groups.len(), groups.as_ptr()))?;
                 check(libc::setgid(*gid))?;
                 check(libc::setuid(*uid))?;
@@ -453,9 +516,10 @@ fn nonblocking(fd: &impl AsRawFd) -> io::Result<()> {
 
 impl Processes {
     pub(super) fn spawn(&self, config: &GuestConfig, capture: bool) -> io::Result<Spawned> {
-        let mut command = command(config)?;
-        let reclaim = super::reclaim::configure(config, &mut command)?;
         let options = config.process.clone().unwrap_or_default();
+        let capture = capture || options.attached;
+        let mut command = command(config, capture && options.tty.is_none())?;
+        let reclaim = super::reclaim::configure(config, &mut command)?;
         if options.create_workdir {
             fs::create_dir_all(&config.cwd)?;
         }
@@ -464,7 +528,6 @@ impl Processes {
             return Err(io::Error::other("guest is stopping"));
         }
         let interactive = matches!(options.stdin, StdinMode::Pipe);
-        let capture = capture || options.attached;
         let cancellable_input = options.attached && !config.control;
         if let Some([rows, columns]) = options.tty {
             let mut master = -1;
@@ -509,7 +572,7 @@ impl Processes {
             } else {
                 None
             };
-            let child = command.spawn()?;
+            let child = spawn_child(&mut command, config, state.main_pid)?;
             Ok(Spawned {
                 process: self.register(
                     child,
@@ -541,7 +604,7 @@ impl Processes {
             if capture {
                 command.stdout(Stdio::piped()).stderr(Stdio::piped());
             }
-            let mut child = command.spawn()?;
+            let mut child = spawn_child(&mut command, config, state.main_pid)?;
             let input =
                 attached_input.or_else(|| child.stdin.take().map(OwnedFd::from).map(File::from));
             let output = if capture {
@@ -584,14 +647,14 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            !command(&config)
+            !command(&config, false)
                 .unwrap()
                 .get_envs()
                 .any(|(key, _)| key == "HOME")
         );
         config.process = None;
         assert!(
-            command(&config)
+            command(&config, false)
                 .unwrap()
                 .get_envs()
                 .any(|(key, _)| key == "HOME")

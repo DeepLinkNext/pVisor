@@ -538,7 +538,10 @@ impl PortableCache {
         let Response::Metadata { kind, size, .. } = &entry.metadata else {
             bail!("invalid file record")
         };
-        ensure!(kind == "file", "only regular files can be read");
+        ensure!(
+            kind == "file" || super::file_capability(kind).is_some(),
+            "only regular files can be read"
+        );
         let count = size.saturating_sub(offset).min(u64::from(length));
         let mut body = Vec::with_capacity(count.min(u64::from(MAX_READ)) as usize);
         let content = ObjectContent {
