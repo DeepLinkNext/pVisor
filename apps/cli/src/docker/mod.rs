@@ -38,6 +38,7 @@ mod volume;
 fn image_user(value: &str) -> Result<String, String> {
     if value == "@host" {
         // Resolve only an explicit CLI override, never an image's USER or a Compose file.
+        // SAFETY: Both getters take no arguments and only read the process credentials.
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         Ok(format!("{uid}:{gid}"))
     } else {

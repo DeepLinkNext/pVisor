@@ -2120,9 +2120,6 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        // Safe because this doesn't modify any memory and we check the return value. We don't
-        // really check `flags` because if the kernel can't handle poorly specified flags then we
-        // have much bigger problems.
         let mut created = true;
         let defer_truncate = self.shared_mount()
             && name.to_bytes().ends_with(b"-shm")
@@ -2132,6 +2129,7 @@ impl FileSystem for PassthroughFs {
         } else {
             flags as i32
         };
+        // SAFETY: `data` pins the directory fd, `name` is a live CStr, and O_CREAT gets a mode.
         let mut fd = unsafe {
             libc::openat(
                 data.file.as_raw_fd(),
@@ -2154,6 +2152,7 @@ impl FileSystem for PassthroughFs {
             && io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST)
         {
             created = false;
+            // SAFETY: The fd and CStr remain live. Pass a mode even if O_TMPFILE survives the retry.
             fd = unsafe {
                 libc::openat(
                     data.file.as_raw_fd(),
@@ -2161,6 +2160,7 @@ impl FileSystem for PassthroughFs {
                     (open_flags & !(libc::O_CREAT | libc::O_EXCL))
                         | libc::O_CLOEXEC
                         | libc::O_NOFOLLOW,
+                    0o600 as libc::mode_t,
                 )
             };
         }
