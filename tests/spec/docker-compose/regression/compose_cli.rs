@@ -376,6 +376,55 @@ fn compose_argument_errors_identify_service_and_field(#[case] field: &str, #[cas
 }
 
 #[test]
+fn watch_rules_round_trip_without_touching_sources_or_storage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let file = dir.join("compose.yaml");
+    fs::write(
+        &file,
+        r#"
+name: watch
+services:
+  web:
+    build: .
+    develop:
+      watch:
+        - {action: sync+restart, path: src, target: /app, ignore: ['*.tmp'], initial_sync: true}
+        - {action: rebuild, path: Dockerfile}
+"#,
+    )
+    .unwrap();
+    let out = call(dir, &["compose", "config", "--format", "json"]);
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rule = &doc["services"]["web"]["develop"]["watch"][0];
+    assert_eq!(rule["action"], "sync+restart");
+    assert_eq!(rule["target"], "/app");
+    assert_eq!(rule["initial_sync"], true);
+    fs::write(&file, &out.stdout).unwrap();
+    assert!(call(dir, &["compose", "config", "-q"]).status.success());
+    assert!(!dir.join("src").exists());
+    assert!(!dir.join("store").exists());
+}
+
+#[rstest::rstest]
+#[case::escape("action: sync, path: ../other, target: /app")]
+#[case::root("action: sync, path: src, target: /")]
+#[case::system("action: sync, path: src, target: /proc/1")]
+#[case::missing_target("action: sync, path: src")]
+#[case::missing_build("action: rebuild, path: src")]
+#[case::host_command("action: sync+exec, path: src, target: /web, exec: echo")]
+fn invalid_watch_rules_fail_before_admission(#[case] rule: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("compose.yaml"), format!(
+        "name: demo\nservices:\n  web:\n    image: alpine\n    develop:\n      watch: [{{{rule}}}]\n"
+    )).unwrap();
+    assert!(!call(dir, &["compose", "config", "-q"]).status.success());
+    assert!(!dir.join("store").exists());
+}
+
+#[test]
 fn compose_default_memory_respects_service_limits_and_is_not_a_build_setting() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

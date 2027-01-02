@@ -23,6 +23,8 @@ struct Plan {
 impl Project {
     pub(super) fn config_hash(&self, service: &str) -> anyhow::Result<String> {
         let mut definition = self.document.services[service].clone();
+        // Local development triggers are not part of the running container.
+        definition.develop = None;
         // A build definition is an image producer, not a runtime configuration.
         definition.build = None;
         definition.profiles.clear();

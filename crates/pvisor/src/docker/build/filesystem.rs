@@ -15,7 +15,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(super) struct Ignore {
+pub(in crate::docker) struct Ignore {
     patterns: Vec<(bool, globset::GlobMatcher)>,
     pub(super) secrets: std::collections::BTreeSet<(u64, u64)>,
 }
@@ -47,7 +47,7 @@ impl Ignore {
             secrets: Default::default(),
         })
     }
-    fn excluded(&self, path: &Path) -> bool {
+    pub(in crate::docker) fn excluded(&self, path: &Path) -> bool {
         let mut excluded = false;
         for (include, pattern) in &self.patterns {
             if path.ancestors().any(|p| pattern.is_match(p)) {
@@ -57,7 +57,7 @@ impl Ignore {
         excluded
     }
 
-    fn skip_directory(&self, path: &Path) -> bool {
+    pub(in crate::docker) fn skip_directory(&self, path: &Path) -> bool {
         // Only an exception rooted under this directory reopens traversal.
         // Wildcard exceptions still apply to files in a reopened directory.
         self.excluded(path)

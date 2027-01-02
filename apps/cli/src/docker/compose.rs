@@ -105,8 +105,19 @@ enum ComposeCommand {
         #[arg(value_name = "SERVICE")]
         services: Vec<String>,
     },
+    /// Watch develop.watch rules; stopping the watcher leaves services running.
+    Watch {
+        /// Attach to matching running services without building or starting them.
+        #[arg(long)]
+        no_up: bool,
+        /// Watch only these services (default: all configured rules).
+        services: Vec<String>,
+    },
     /// Start services; follow logs in a terminal unless detached.
     Up {
+        /// Apply develop.watch changes instead of attaching to logs.
+        #[arg(short = 'w', long, conflicts_with_all = ["detach", "wait", "foreground", "no_build", "no_recreate", "timestamps", "no_log_prefix"])]
+        watch: bool,
         /// Run in the background.
         #[arg(short, long)]
         detach: bool,
@@ -262,6 +273,7 @@ impl ComposeCommand {
             Self::Port { service, .. } => std::slice::from_ref(service),
             Self::Pull(args) | Self::Start(args) => &args.services,
             Self::Build { services, .. }
+            | Self::Watch { services, .. }
             | Self::Up { services, .. }
             | Self::Ps { services, .. }
             | Self::Logs { services, .. }
@@ -284,6 +296,23 @@ fn project_store(project: &Project) -> anyhow::Result<Store> {
     Ok(store)
 }
 
+fn watch(
+    project: &Project,
+    store: &Store,
+    services: &[String],
+    startup: Option<&UpOptions>,
+) -> anyhow::Result<i32> {
+    let frontend = Frontend::new()?;
+    project.watch(
+        store,
+        services,
+        startup,
+        &|| frontend.interruption().is_some(),
+        &mut |event| eprintln!("{event}"),
+    )?;
+    Ok(frontend.interruption().unwrap_or(0))
+}
+
 fn tail(value: &str) -> Result<docker::LogStart, String> {
     if value == "all" {
         return Ok(docker::LogStart::All);
@@ -300,10 +329,11 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
             || matches!(
                 args.command,
                 ComposeCommand::Config { .. }
+                    | ComposeCommand::Watch { .. }
                     | ComposeCommand::Up { .. }
                     | ComposeCommand::Run { .. }
             ),
-        "--default-memory requires config, up or run"
+        "--default-memory requires config, up, watch or run"
     );
     if let ComposeCommand::Down {
         project_only: true,
@@ -327,6 +357,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
     }
     if let ComposeCommand::Up {
         detach: false,
+        watch: false,
         wait: false,
         foreground: false,
         ..
@@ -340,6 +371,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
     let mode = match args.command {
         ComposeCommand::Config { .. } | ComposeCommand::Build { check: true, .. } => LoadMode::Plan,
         ComposeCommand::Pull(_)
+        | ComposeCommand::Watch { .. }
         | ComposeCommand::Build { .. }
         | ComposeCommand::Run { .. }
         | ComposeCommand::Up { .. } => LoadMode::Admission,
@@ -500,12 +532,20 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
     let store = project_store(&project)?;
     match args.command {
         ComposeCommand::Config { .. } | ComposeCommand::Build { .. } => unreachable!(),
+        ComposeCommand::Watch { no_up, services } => {
+            let options = UpOptions {
+                build: BuildPolicy::Always,
+                ..Default::default()
+            };
+            return watch(&project, &store, &services, (!no_up).then_some(&options));
+        }
         ComposeCommand::Pull(args) => {
             let mut display = progress::PullDisplay::new(project.name());
             project.pull(&store, &args.services, &mut |event| display.update(event))?;
         }
         ComposeCommand::Up {
             services,
+            watch: watching,
             detach,
             no_log_prefix,
             timestamps,
@@ -540,6 +580,9 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 wait,
                 wait_timeout: Duration::from_secs(wait_timeout),
             };
+            if watching {
+                return watch(&project, &store, &services, Some(&options));
+            }
             let frontend = (!detach && !wait).then(Frontend::new).transpose()?;
             let instances = project.up_until(
                 &store,

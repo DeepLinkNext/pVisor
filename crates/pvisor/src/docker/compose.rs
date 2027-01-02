@@ -8,6 +8,7 @@ mod merge;
 pub(super) mod networks;
 mod operations;
 mod readiness;
+mod watch;
 pub(super) use readiness::milliseconds;
 mod reconcile;
 pub(super) mod secrets;
@@ -139,6 +140,8 @@ struct Service {
     pull_policy: Option<building::PullPolicy>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     profiles: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    develop: Option<watch::Develop>,
     #[serde(
         deserialize_with = "building::definition",
         skip_serializing_if = "Option::is_none"
@@ -606,6 +609,11 @@ impl Project {
                     dns_name(hostname) && !hostname.contains('_'),
                     "invalid service hostname: {hostname}"
                 );
+            }
+            if let Some(develop) = &mut service.develop {
+                develop
+                    .resolve(base, service.build.is_some())
+                    .with_context(|| format!("service {key}: develop.watch"))?;
             }
             ensure!(
                 service.network_mode.as_deref().is_none_or(|v| v == "host"),

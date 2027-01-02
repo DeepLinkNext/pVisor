@@ -1673,6 +1673,13 @@ restart. None of these options adds a host capability or changes egress.
 `Project::restart` operates on
 recorded containers. `Project::run_once` attaches a disposable, non-member
 job to the project network without claiming the service alias or ports.
+`Project::watch` scans selected `develop.watch` sources under the project
+directory using descriptor-relative no-follow access. Watch settings are
+excluded from runtime identity. A change batch checks the selected generation
+under the project lease, then uses guest file requests or existing lifecycle
+operations. Polling does not hold the lease. Stopping watch leaves services
+running. Earlier changes survive errors; rerun with `initial_sync` to refresh
+the source after correcting a failure.
 `Project::up_until` and `stop_attached` fence frontend interruption by owner
 epoch. The owner indexes observed stdout/stderr ends and UTC times beside
 unchanged raw logs. `Store::compose_logs` can start at the latest launch or

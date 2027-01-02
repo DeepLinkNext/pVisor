@@ -53,6 +53,29 @@ fn entry(metadata: fs::Metadata) -> anyhow::Result<Entry> {
 struct Host {
     root: File,
 }
+
+/// Descriptor-relative access for one Compose watch scan. Paths supplied by
+/// the scanner stay relative to the pinned project directory.
+pub(super) struct WatchRoot(Host);
+
+impl WatchRoot {
+    pub(super) fn new(base: &Path) -> io::Result<Self> {
+        let root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(base)?;
+        Ok(Self(Host { root }))
+    }
+
+    pub(super) fn open(&self, path: &Path) -> io::Result<File> {
+        self.0.open(path, libc::O_RDONLY)
+    }
+
+    pub(super) fn names(&self, path: &Path) -> anyhow::Result<Vec<OsString>> {
+        self.0.names(path)
+    }
+}
+
 impl Host {
     fn endpoint(path: &Path) -> anyhow::Result<(Self, PathBuf)> {
         let absolute = if path.is_absolute() {
@@ -343,6 +366,51 @@ impl Tree for Guest<'_> {
         .context("guest chmod failed")?;
         Ok(())
     }
+}
+
+// Watch targets are exact paths, unlike `cp`'s directory destination rules.
+// Never fall back to offline writes if the watched generation goes away.
+pub(super) fn sync_watched_file(
+    store: &Store,
+    instance: &Instance,
+    target: &Path,
+    source: Option<File>,
+) -> anyhow::Result<()> {
+    let guest = Guest { store, instance };
+    let destination = normal(target)?;
+    ensure!(
+        !destination.as_os_str().is_empty(),
+        "cannot sync to guest root"
+    );
+    for parent in destination
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        match guest.stat(parent)? {
+            Some(entry) => ensure!(entry.directory, "watch target traverses a file"),
+            None if source.is_none() => return Ok(()),
+            None => guest.mkdir(parent)?,
+        }
+    }
+    let existing = guest.stat(&destination)?;
+    ensure!(
+        !existing.as_ref().is_some_and(|e| e.directory),
+        "watch refuses to replace or remove a directory"
+    );
+    if let Some(mut file) = source {
+        let metadata = file.metadata()?;
+        ensure!(metadata.is_file(), "watch source is not a regular file");
+        guest.write(&destination, &mut file, metadata.mode() & 0o777)?;
+    } else if existing.is_some() {
+        guest.value(FileRequest::Remove {
+            path: Guest::path(&destination),
+        })?;
+    }
+    Ok(())
 }
 
 struct Offline {
