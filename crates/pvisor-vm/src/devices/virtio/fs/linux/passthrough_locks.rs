@@ -133,7 +133,20 @@ impl PassthroughFs {
             return Ok(None);
         } else {
             // dup would share ownership with other guest processes after fork.
-            fresh.insert(self.open_inode(inode, mode)?)
+            // One owner can convert locks through differently opened handles.
+            // Check each handle above, but keep a single OFD for all ranges.
+            fresh.insert(self.open_inode(inode, libc::O_RDWR).or_else(|error| {
+                if mode != libc::O_RDWR
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(libc::EACCES | libc::EROFS | libc::EPERM)
+                    )
+                {
+                    self.open_inode(inode, mode)
+                } else {
+                    Err(error)
+                }
+            })?)
         };
         let cmd = if query {
             libc::F_OFD_GETLK
@@ -208,6 +221,29 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn owner_can_upgrade_through_another_handle() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a"), []).unwrap();
+        let fs = mount(root.path());
+        let (inode, rw) = open(&fs, c"a");
+        let ro = fs
+            .do_open(inode, false, libc::O_RDONLY as u32)
+            .unwrap()
+            .0
+            .unwrap();
+        let mut read = request(ro, 42);
+        read.lk.type_ = libc::F_RDLCK as u32;
+        fs.apply_lock(inode, read, false).unwrap();
+        assert_eq!(
+            fs.apply_lock(inode, request(ro, 42), false)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EBADF)
+        );
+        fs.apply_lock(inode, request(rw, 42), false).unwrap();
     }
 
     #[test]

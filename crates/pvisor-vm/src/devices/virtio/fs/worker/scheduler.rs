@@ -99,8 +99,35 @@ impl Rescue {
     }
 }
 
+#[derive(Default)]
+struct LockWaits {
+    waiting: std::collections::BTreeSet<u64>,
+    early: std::collections::VecDeque<u64>,
+}
+
+impl LockWaits {
+    fn interrupt(&mut self, id: u64, capacity: usize) {
+        if !self.waiting.remove(&id) {
+            // Hiprio can overtake SETLKW. Unrelated and late interrupts have
+            // no matching waiter, so bound their history by ring capacity.
+            if self.early.len() >= capacity {
+                self.early.pop_front();
+            }
+            self.early.push_back(id);
+        }
+    }
+
+    fn register(&mut self, id: u64) -> bool {
+        if let Some(index) = self.early.iter().position(|&early| early == id) {
+            self.early.remove(index);
+            return false;
+        }
+        self.waiting.insert(id)
+    }
+}
+
 struct Runtime {
-    waiting_locks: Mutex<std::collections::BTreeSet<u64>>,
+    waiting_locks: Mutex<LockWaits>,
     rescue: Option<Rescue>,
     lanes: Vec<Lane>,
     epoch: Instant,
@@ -443,9 +470,9 @@ impl Runtime {
                 while i < waiting.len() {
                     let (request, arg) = &waiting[i];
                     let id = request.header.unique;
-                    let cancelled = !self.waiting_locks.lock().unwrap().contains(&id);
+                    let cancelled = !self.waiting_locks.lock().unwrap().waiting.contains(&id);
                     if let Some(len) = self.lock_reply(request, *arg, cancelled) {
-                        self.waiting_locks.lock().unwrap().remove(&id);
+                        self.waiting_locks.lock().unwrap().waiting.remove(&id);
                         self.publish(waiting.swap_remove(i).0, len);
                     } else {
                         i += 1;
@@ -464,7 +491,10 @@ impl Runtime {
                 );
                 if request.header.opcode == Opcode::Interrupt as u32 {
                     if let Some(arg) = self.body::<InterruptIn>(&request) {
-                        self.waiting_locks.lock().unwrap().remove(&arg.unique);
+                        self.waiting_locks.lock().unwrap().interrupt(
+                            arg.unique,
+                            self.lanes.len() * usize::from(super::super::defs::QUEUE_SIZE),
+                        );
                     }
                 }
                 let lock = (request.header.opcode == Opcode::Setlkw as u32)
@@ -472,13 +502,13 @@ impl Runtime {
                     .flatten();
                 let len = if let Some(arg) = lock {
                     let id = request.header.unique;
-                    self.waiting_locks.lock().unwrap().insert(id);
-                    let Some(len) = self.lock_reply(&request, arg, false) else {
+                    let registered = self.waiting_locks.lock().unwrap().register(id);
+                    let Some(len) = self.lock_reply(&request, arg, !registered) else {
                         waiting.push((request, arg));
                         self.lanes[owner].busy.store(false, Ordering::Release);
                         continue;
                     };
-                    self.waiting_locks.lock().unwrap().remove(&id);
+                    self.waiting_locks.lock().unwrap().waiting.remove(&id);
                     len
                 } else {
                     self.execute(&request, false)
@@ -738,6 +768,20 @@ mod tests {
     use super::*;
     use crate::devices::virtio::queue::tests::VirtQueue;
     use vm_memory::{Bytes, GuestAddress};
+
+    #[rstest::rstest]
+    fn interrupt_before_or_after_lock_registration() {
+        let mut locks = LockWaits::default();
+        locks.interrupt(7, 2);
+        assert!(!locks.register(7));
+        assert!(locks.register(8));
+        locks.interrupt(8, 2);
+        assert!(locks.waiting.is_empty());
+        for id in 9..20 {
+            locks.interrupt(id, 2);
+        }
+        assert_eq!(locks.early.len(), 2);
+    }
 
     fn fill(queue: &VirtQueue<'_>, mem: &GuestMemoryMmap, address: u64, opcodes: &[Opcode]) {
         for (slot, opcode) in opcodes.iter().enumerate() {
