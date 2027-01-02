@@ -61,6 +61,20 @@ previews and approves only the fix, discards the log with a fresh review ID,
 removes the container and reruns the unchanged Python checks on the host.
 The guest needs no Python interpreter or model account.
 
+## Shared database regression on Linux/KVM
+
+Use a dedicated Linux rootfs with `/usr/bin/python3` (3.11 or later), `fcntl`
+and `sqlite3`. Supply matching firmware as above. The fixture exercises both
+named volumes and directory binds, including an idle WAL connection, writer
+contention and reopening the database in a fresh VM to verify committed rows.
+
+```sh
+unset PVISOR_DOCKER_TEST_IMAGE
+export PVISOR_DOCKER_TEST_ROOTFS=/absolute/path/to/python-rootfs
+PVISOR_GUEST_KERNEL=linux mise run test -- pvisor-cli -- --test docker_cli \
+  --run-ignored only -E 'test(docker_native_shared_database)' --no-tests fail
+```
+
 ## Coverage limits
 
 Ignored hardware cases are not passing coverage.

@@ -235,6 +235,7 @@ pub(super) fn restore(fs: &PassthroughFs, state: &FsSnapshot) -> io::Result<()> 
             key,
             Arc::new(InodeData {
                 inode: saved.inode,
+                wal_index: Default::default(),
                 file,
                 dev: identity.dev,
                 mnt_id,
@@ -315,6 +316,8 @@ pub(super) fn restore(fs: &PassthroughFs, state: &FsSnapshot) -> io::Result<()> 
             saved.handle,
             Arc::new(HandleData {
                 inode: saved.inode,
+                wal_lease: None,
+                flocked: AtomicBool::new(false),
                 qualification_fd: file.as_raw_fd(),
                 file: RwLock::new(file),
                 exported: AtomicBool::new(false),

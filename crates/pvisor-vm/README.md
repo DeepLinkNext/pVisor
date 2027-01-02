@@ -1696,7 +1696,7 @@ TEE/Nitro 返回 `Unsupported`。目录必须存在、绝对且可表达为 UTF-
 `user.containers.override_stat` xattr 中。未标注 inode 初始显示 guest 0:0 和
 原生 mode；导入目录须先设置所需 guest 所有权，再交给非 root 任务使用。
 创建或变更受管理元数据后，宿主文件仍由启动账号拥有，物理权限为文件 0600、
-目录 0700；guest VFS 按虚拟属性检查权限。元数据更新通过 inode flock
+目录 0700；guest VFS 按虚拟属性检查权限。元数据更新通过卷根目录 flock
 跨 VM 串行化。guest 的 xattr 操作不能读取、覆盖或删除该内部属性。损坏属性、
 不支持 xattr 的后端和写入失败均返回错误；失败的创建可能保留已创建的宿主 inode。
 普通 `filesystem` 的本机权限和 chown 行为不变。特殊文件仍仅能表示 guest root
@@ -1726,6 +1726,19 @@ socket 记录以 device/inode/birth time 标识，重命名、硬链接和重开
 此接口仅支持 Linux，其他平台及 TEE/Nitro 返回 Unsupported。不能用于 DAX、
 snapshot/restore profile；正反调用顺序均拒绝组合，设备 capture/restore 也拒绝。
 `read_only` 由宿主只读适配器强制执行。无效参数或重复 tag 不改变已有配置。
+
+Linux 零 TTL、非 writeback、保留 FLUSH 的直通挂载可协商 FUSE POSIX_LOCKS 和
+FLOCK_LOCKS。POSIX 字节区间锁按挂载、inode 和客户机 lock owner 隔离，用独立
+宿主 open file description 持有，FLUSH 或设备销毁时回收。GETLK 不返回宿主 PID。
+普通文件的 flock 按打开句柄持有，与元数据协调锁分离。等待冲突的 SETLKW
+不会占住请求队列。若 guest 不转发 FUSE_INTERRUPT，信号处理可能推迟到锁释放；
+有截止时间的调用方应使用非阻塞锁和有界重试。未协商这些能力的客户机不能依赖跨 VM 锁。
+
+不同 VM 的页缓存不共享，锁也不能使已有 mmap 自动失效。为防止 SQLite WAL
+索引发生分歧，直通挂载对以 `-shm` 结尾的普通文件在打开期间持有排他 flock；
+同一挂载可重复打开，其他挂载打开失败；该文件不再接受 guest flock。
+此约束不是通用 mmap 一致性协议，
+不覆盖宿主绕过该约定访问、替换索引文件或自定义 WAL 文件布局。
 
 ## 不可变只读文件的 DAX
 

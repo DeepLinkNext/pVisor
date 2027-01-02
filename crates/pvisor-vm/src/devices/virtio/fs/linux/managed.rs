@@ -55,8 +55,7 @@ pub(super) fn attributes(file: &File, mut st: libc::stat64) -> io::Result<libc::
     Ok(st)
 }
 
-/// A fresh open description makes flock serialize metadata changes across VMs
-/// and hardlink aliases. The caller retains this file until its update finishes.
+/// A fresh open description serializes volume metadata changes across VMs.
 pub(super) fn lock(file: &File) -> io::Result<File> {
     // SAFETY: the pinned inode's proc path and flags are valid; result is owned.
     let fd = unsafe {
@@ -107,8 +106,8 @@ pub(super) fn store(file: &File, st: &libc::stat64) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn kill_priv(file: &File) -> io::Result<()> {
-    let _guard = lock(file)?;
+pub(super) fn kill_priv(file: &File, catalog: &super::inode_metadata::Catalog) -> io::Result<()> {
+    let _guard = catalog.lock_root()?;
     let mut native = std::mem::MaybeUninit::uninit();
     if unsafe { libc::fstat64(file.as_raw_fd(), native.as_mut_ptr()) } < 0 {
         return Err(io::Error::last_os_error());

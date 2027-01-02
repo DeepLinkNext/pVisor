@@ -1373,18 +1373,13 @@ pub trait FileSystem {
         Err(io::Error::from_raw_os_error(super::UNKNOWN_IOCTL))
     }
 
-    /// Querying file locks is not implemented; returns Linux ENOSYS.
-    fn getlk(&self) -> io::Result<()> {
-        Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
-    }
-
-    /// Nonblocking file-lock acquisition is not implemented; returns Linux ENOSYS.
-    fn setlk(&self) -> io::Result<()> {
-        Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
-    }
-
-    /// Blocking file-lock acquisition is not implemented; returns Linux ENOSYS.
-    fn setlkw(&self) -> io::Result<()> {
+    /// Query or change a negotiated lock. Only GETLK returns a payload.
+    fn file_lock(
+        &self,
+        _inode: Self::Inode,
+        _request: fuse::LkIn,
+        _query: bool,
+    ) -> io::Result<Option<fuse::LkOut>> {
         Err(io::Error::from_raw_os_error(bindings::LINUX_ENOSYS))
     }
 

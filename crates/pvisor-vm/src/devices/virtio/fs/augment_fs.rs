@@ -605,6 +605,18 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         )
     }
 
+    fn file_lock(
+        &self,
+        inode: Inode,
+        request: fuse::LkIn,
+        query: bool,
+    ) -> io::Result<Option<fuse::LkOut>> {
+        if self.is_virtual(inode) {
+            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+        }
+        self.inner.file_lock(inode, request, query)
+    }
+
     fn flush(&self, ctx: Context, inode: Inode, handle: Handle, lock_owner: u64) -> io::Result<()> {
         if self.is_virtual(inode) {
             return Ok(());

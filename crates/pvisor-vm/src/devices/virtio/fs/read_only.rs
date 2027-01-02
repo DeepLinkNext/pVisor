@@ -205,6 +205,15 @@ impl FileSystem for PassthroughFsRo {
             .read(ctx, inode, handle, w, size, offset, lock_owner, flags)
     }
 
+    fn file_lock(
+        &self,
+        inode: Inode,
+        request: fuse::LkIn,
+        query: bool,
+    ) -> io::Result<Option<fuse::LkOut>> {
+        self.inner.file_lock(inode, request, query)
+    }
+
     fn flush(&self, ctx: Context, inode: Inode, handle: Handle, lock_owner: u64) -> io::Result<()> {
         self.inner.flush(ctx, inode, handle, lock_owner)
     }

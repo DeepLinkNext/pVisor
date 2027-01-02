@@ -1064,6 +1064,20 @@ ID and refuses active instance directories. An already-absent full ID succeeds.
 Compose-owned directory identity and reconciles its ownership record after deletion.
 It never removes host binds; there is no force bypass, volume prune or nonlocal driver.
 `volume inspect` reports name/driver, not a host Mountpoint for bypassing guest metadata.
+
+**Sharing databases:** use one VM for a SQLite WAL database and access it over
+a service API from other VMs. Linux guests on Linux hosts negotiate host-backed
+POSIX record locks and `flock` on ordinary live directory binds and named volumes.
+This does not make `MAP_SHARED` coherent between guest kernels. A regular file
+whose name ends in `-shm` (SQLite's WAL index) is therefore exclusive to one
+attachment while open, including read-only opens; guest `flock` on that file
+is unsupported. A second attachment may see
+`SQLITE_IOERR_LOCK` or `SQLITE_IOERR_SHMOPEN` (`disk I/O error`); close the original
+connections before handing off the database. Do not delete the index to bypass
+the lock. For concurrent access use a database service, not shared mappings.
+Do not rely on cross-VM locks with a guest that does not negotiate remote locks
+(including Rust-native), a macOS host, or independent host access to the WAL.
+
 There is not yet an image-blob garbage collector;
 `rmi` removes local references while retaining shared pool objects and legacy OCI data.
 
