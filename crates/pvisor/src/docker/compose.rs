@@ -8,9 +8,10 @@ mod operations;
 mod readiness;
 pub(super) use readiness::milliseconds;
 mod reconcile;
+pub(super) mod secrets;
 mod values;
 use super::volumes::MountSource as Source;
-use environment::{Files, read_environment};
+use environment::Files;
 use pvisor_core::guest_kernel::VmShape;
 use values::{Parsed, Volume};
 #[cfg(test)]
@@ -119,6 +120,8 @@ struct Document {
     services: BTreeMap<String, Service>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     volumes: BTreeMap<String, Option<volumes::Definition>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    secrets: BTreeMap<String, secrets::Definition>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -142,9 +145,19 @@ struct Service {
     unset_environment: BTreeSet<String>,
     #[serde(skip_serializing)]
     env_file: Option<Files>,
+    #[serde(
+        deserialize_with = "secrets::grants",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    secrets: Vec<String>,
     volumes: Vec<Volume>,
     #[serde(deserialize_with = "values::ports")]
     ports: Vec<Parsed<Port>>,
+    #[serde(
+        deserialize_with = "values::expose",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    expose: Vec<String>,
     depends_on: readiness::Dependencies,
     #[serde(skip_serializing_if = "Option::is_none")]
     healthcheck: Option<readiness::Definition>,
@@ -295,9 +308,12 @@ pub struct Project {
 }
 
 impl Project {
-    /// Load one YAML/JSON file. With no file, search the current directory and
-    /// its ancestors for compose.yaml, compose.yml, docker-compose.yaml, then
-    /// docker-compose.yml. Relative binds and env_file paths use its directory.
+    /// Load one YAML/JSON file. Explicit paths override `COMPOSE_FILE`, then
+    /// discovery searches the current directory and its ancestors for
+    /// compose.yaml, compose.yml, docker-compose.yaml, then docker-compose.yml.
+    /// Multiple files and discovered override files fail before admission.
+    /// Relative binds, file secrets and service env_file paths use the selected
+    /// file's directory. File secret contents are never read by the loader.
     ///
     /// Project naming precedence is explicit name, COMPOSE_PROJECT_NAME,
     /// top-level name, then normalized directory basename. Shell variables
@@ -323,7 +339,9 @@ impl Project {
     /// Load as in [`Self::load`] or [`Self::load_for_existing`] with explicit
     /// project variable files. Nonempty paths replace the optional project
     /// `.env`; paths are relative to the caller, and every file is required.
-    /// Later entries win, then the shell. No process environment is changed.
+    /// Later entries win, then the shell. Without explicit files,
+    /// `COMPOSE_ENV_FILES` overrides automatic `.env` loading, which can be
+    /// disabled with `COMPOSE_DISABLE_ENV_FILE`. No process environment is changed.
     pub fn load_with_env_files(
         file: Option<&Path>,
         name: Option<&str>,
@@ -331,24 +349,8 @@ impl Project {
         mode: LoadMode,
     ) -> anyhow::Result<Self> {
         let for_admission = matches!(mode, LoadMode::Admission);
-        let file = match file {
-            Some(file) => file.canonicalize().context("read Compose file")?,
-            None => discover_file()?,
-        };
+        let (file, mut variables) = environment::project(file, env_files)?;
         let base = file.parent().context("Compose file has no parent")?;
-        let shell: BTreeMap<String, String> = std::env::vars().collect();
-        let mut variables = BTreeMap::new();
-        let default = [base.join(".env")];
-        let optional = env_files.is_empty();
-        for path in if optional { &default[..] } else { env_files } {
-            let text = match fs::read_to_string(path) {
-                Err(error) if optional && error.kind() == io::ErrorKind::NotFound => continue,
-                result => result.with_context(|| format!("read Compose variable file {path:?}"))?,
-            };
-            read_environment(&text, &mut variables, &shell)
-                .with_context(|| format!("invalid Compose variable file {path:?}"))?;
-        }
-        variables.extend(shell.clone());
         let mut value: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&file)?)?;
         value.apply_merge().context("invalid Compose YAML merge")?;
         strip_extensions(&mut value);
@@ -381,18 +383,7 @@ impl Project {
         };
         variables.insert("COMPOSE_PROJECT_NAME".into(), name.clone());
         expand_value(&mut value, &variables)?;
-        if let Some(services) = value
-            .get("services")
-            .and_then(serde_yaml::Value::as_mapping)
-        {
-            for (name, service) in services {
-                ensure!(
-                    service.get("networks").is_none(),
-                    "service {:?}: service-level 'networks' is not supported by the pVisor Compose subset; use the project default network or keep this configuration on Docker Compose",
-                    name.as_str().unwrap_or_default()
-                );
-            }
-        }
+        values::default_network(&mut value, &name)?;
         let mut document: Document = serde_yaml::from_value(value)
             .context("unsupported or invalid Compose configuration")?;
         ensure!(
@@ -400,6 +391,9 @@ impl Project {
             "Compose services must not be empty"
         );
         document.name = Some(name.clone());
+        for (key, definition) in &mut document.secrets {
+            definition.resolve(&name, key, base)?;
+        }
         let mut volume_names = BTreeSet::new();
         for (key, definition) in &mut document.volumes {
             let definition = definition.get_or_insert_with(Default::default);
@@ -515,6 +509,8 @@ impl Project {
                 }
                 ensure!(targets.insert(&volume.target), "duplicate bind target");
             }
+            secrets::validate(service, &document.secrets)
+                .with_context(|| format!("service {key}"))?;
         }
         // Full-graph validation precedes every operation, including selection.
         let project = Self {
@@ -542,7 +538,7 @@ impl Project {
     }
 
     /// Render the selected services, their transitive dependencies and their
-    /// named volume definitions. An empty selection retains the whole project.
+    /// referenced volumes and file secret definitions. An empty selection retains the whole project.
     /// Unknown services fail. The same disclosure and reload rules as
     /// [`Self::config`] apply in either format.
     pub fn config_for(&self, services: &[String], format: ConfigFormat) -> anyhow::Result<String> {
@@ -552,6 +548,7 @@ impl Project {
         );
         let selected: BTreeSet<_> = self.order(services, true)?.into_iter().collect();
         let mut used = BTreeSet::new();
+        let mut granted = BTreeSet::new();
         let mut value = serde_yaml::to_value(&self.document)?;
         for (name, service) in &self.document.services {
             if !selected.contains(name) {
@@ -562,7 +559,22 @@ impl Project {
                 continue;
             }
             used.extend(service.volumes.iter().filter_map(Volume::named));
+            granted.extend(service.secrets.iter().map(String::as_str));
             let output = &mut value["services"][name.as_str()];
+            // Drop absent schema properties on the wire, not in config_hash.
+            // Environment nulls are meaningful and must not be pruned recursively.
+            for key in ["build", "healthcheck"] {
+                if let Some(map) = output
+                    .get_mut(key)
+                    .and_then(serde_yaml::Value::as_mapping_mut)
+                {
+                    map.retain(|_, value| !value.is_null());
+                }
+            }
+            output
+                .as_mapping_mut()
+                .context("invalid service")?
+                .retain(|_, value| !value.is_null());
             if service.generated_container_name {
                 output
                     .as_mapping_mut()
@@ -578,6 +590,19 @@ impl Project {
                 output["x-pvisor-unset-environment"] = serde_yaml::to_value(unset)?;
             }
         }
+        if !services.is_empty()
+            && let Some(map) = value
+                .get_mut("secrets")
+                .and_then(serde_yaml::Value::as_mapping_mut)
+        {
+            map.retain(|key, _| key.as_str().is_some_and(|key| granted.contains(key)));
+            if map.is_empty() {
+                value
+                    .as_mapping_mut()
+                    .context("invalid project")?
+                    .remove("secrets");
+            }
+        }
         for (name, volume) in &self.document.volumes {
             if !services.is_empty() && !used.contains(name.as_str()) {
                 value["volumes"]
@@ -586,11 +611,12 @@ impl Project {
                     .remove(name.as_str());
                 continue;
             }
+            let definition = value["volumes"][name.as_str()]
+                .as_mapping_mut()
+                .context("invalid volume")?;
+            definition.retain(|_, value| !value.is_null());
             if volume.as_ref().is_some_and(|v| v.generated_name) {
-                value["volumes"][name.as_str()]
-                    .as_mapping_mut()
-                    .context("invalid volume")?
-                    .remove("name");
+                definition.remove("name");
             }
         }
         if value
@@ -1026,6 +1052,9 @@ impl Project {
             no_healthcheck: false,
             branchable: false,
         };
+        for key in &service.secrets {
+            secrets::attach(&mut config, key, &self.document.secrets[key])?;
+        }
         staging::validate_mounts(&mut config)?;
         Ok(config)
     }
@@ -1041,9 +1070,28 @@ fn discover_file() -> anyhow::Result<PathBuf> {
             "docker-compose.yml",
         ] {
             let file = directory.join(name);
-            if file.try_exists()? {
-                return Ok(file.canonicalize()?);
+            match file.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            for override_name in [
+                "compose.override.yaml",
+                "compose.override.yml",
+                "docker-compose.override.yaml",
+                "docker-compose.override.yml",
+            ] {
+                let overlay = directory.join(override_name);
+                match overlay.symlink_metadata() {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                    Ok(_) => bail!(
+                        "found {overlay:?}; Compose file merging is unsupported; use -f FILE to explicitly select one file"
+                    ),
+                }
             }
+            return file
+                .canonicalize()
+                .with_context(|| format!("read Compose file {file:?}"));
         }
     }
     bail!("no Compose file found; use -f FILE")

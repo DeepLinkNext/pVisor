@@ -18,6 +18,23 @@ pub(super) enum Condition {
 pub(super) struct Dependency {
     #[serde(default)]
     condition: Condition,
+    #[serde(
+        default,
+        rename = "required",
+        deserialize_with = "required",
+        skip_serializing
+    )]
+    _required: (),
+}
+
+fn required<'de, D: serde::Deserializer<'de>>(d: D) -> Result<(), D::Error> {
+    if values::boolean(d)? {
+        Ok(())
+    } else {
+        Err(serde::de::Error::custom(
+            "optional dependencies are unsupported",
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

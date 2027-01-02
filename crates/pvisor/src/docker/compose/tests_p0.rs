@@ -9,6 +9,140 @@ fn reconcile(project: &Project, store: &Store) -> Vec<Instance> {
 }
 
 #[test]
+fn compose_file_secrets_grant_a_read_only_file_not_its_parent_or_contents_in_config() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let input = r#"
+services:
+  app: {image: 'fixture:latest', secrets: [{source: key, target: /run/secrets/key}]}
+  db: {image: 'fixture:latest'}
+secrets:
+  key: {file: ./first}
+  extra: {file: ./unused}
+"#;
+    let file = root.path().join("first");
+    fs::write(&file, b"test payload").unwrap();
+    let project = load(root.path(), input).unwrap();
+    let export = |service: &str| {
+        project
+            .config_for(&[service.into()], ConfigFormat::Json)
+            .unwrap()
+    };
+    let app = export("app");
+    assert!(!app.contains("test payload") && !app.contains("unused"));
+    assert!(!export("db").contains("secrets"));
+    let members = reconcile(&project, &store);
+    let member = |name: &str| {
+        members
+            .iter()
+            .find(|i| i.compose.as_ref().unwrap().service == name)
+            .unwrap()
+    };
+    let config = &member("app").config;
+    let [mount] = &config.mounts[..] else {
+        panic!("expected one file grant")
+    };
+    assert!(mount.read_only && secrets::requires_file(config, mount));
+    assert_eq!(mount.target, Path::new("/run/secrets/key"));
+    assert_eq!(mount.source, file.canonicalize().unwrap());
+    assert!(member("db").config.mounts.is_empty());
+    let changed = load(root.path(), &input.replace("./first", "./other")).unwrap();
+    assert_ne!(
+        project.config_hash("app").unwrap(),
+        changed.config_hash("app").unwrap()
+    );
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(
+        project
+            .create_request("app", &store, &member("app").image)
+            .is_err()
+    );
+    assert!(super::super::file_bind::Share::new(root.path(), &file).is_err());
+}
+
+#[rstest::rstest]
+#[case::missing("unknown", "{file: key}")]
+#[case::duplicate("key, key", "{file: key}")]
+#[case::external("key", "{external: true}")]
+#[case::env("key", "{environment: KEY}")]
+#[case::mode("{source: key, mode: 420}", "{file: key}")]
+#[case::outside("{source: key, target: /outside}", "{file: key}")]
+fn unsupported_secret_sources_and_grants_fail_at_load(
+    #[case] grant: &str,
+    #[case] definition: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let input = format!(
+        "services: {{app: {{image: a, secrets: [{grant}]}}}}\nsecrets: {{key: {definition}}}"
+    );
+    assert!(load(dir.path(), &input).is_err());
+}
+
+#[test]
+fn compose_expose_is_internal_and_default_networks_round_trip() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = store(directory.path());
+    let project = load(
+        directory.path(),
+        r#"
+services:
+  app:
+    image: fixture:latest
+    expose: [3306, "8080/tcp"]
+    networks: [default]
+    depends_on: {db: {condition: service_started, required: true}}
+    environment: {PVISOR_COMPOSE_NOT_SET: null}
+  db:
+    image: fixture:latest
+    networks: {default: null}
+    volumes: [{type: volume, source: data, target: /data, volume: {}}]
+volumes: {data: {}}
+networks: {default: {name: test_default, ipam: {}}}
+"#,
+    )
+    .unwrap();
+    let members = reconcile(&project, &store);
+    assert_eq!(members.len(), 2);
+    for member in members {
+        assert!(member.config.ports.is_empty());
+        assert_eq!(member.config.network_name.as_deref(), Some("test_default"));
+    }
+    let json = project.config_for(&[], ConfigFormat::Json).unwrap();
+    let config: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let app = &config["services"]["app"];
+    assert_eq!(app["expose"], serde_json::json!(["3306", "8080/tcp"]));
+    assert!(app.get("platform").is_none());
+    assert_eq!(
+        app["environment"].get("PVISOR_COMPOSE_NOT_SET"),
+        Some(&serde_json::Value::Null)
+    );
+    let reloaded = load(directory.path(), &json).unwrap();
+    assert_eq!(reloaded.config().unwrap(), project.config().unwrap());
+    assert_eq!(
+        reloaded.config_hash("app").unwrap(),
+        project.config_hash("app").unwrap()
+    );
+}
+
+#[rstest::rstest]
+#[case::host("expose: ['80:8080']")]
+#[case::udp("expose: ['80/udp']")]
+#[case::zero("expose: [0]")]
+#[case::too_large("expose: [65536]")]
+#[case::alias("networks: {default: {aliases: [app2]}}")]
+#[case::multiple("networks: [default, other]")]
+#[case::optional("depends_on: {db: {required: false}}")]
+#[case::driver("volumes: [{type: volume, source: data, target: /data, volume: {nocopy: true}}]")]
+fn unsupported_compose_options_are_not_erased_by_normalization(#[case] field: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let input = format!(
+        "services: {{app: {{image: a, {field}}}, db: {{image: b}}}}\nvolumes: {{data: {{}}}}"
+    );
+    assert!(load(dir.path(), &input).is_err());
+}
+
+#[test]
 fn project_only_down_retries_after_a_failed_stop_request_under_concurrent_invocations() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(directory.path());

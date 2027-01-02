@@ -62,6 +62,77 @@ impl<T: Clone> Parsed<T> {
     }
 }
 
+// Normalize only declarations equivalent to the implicit, project-owned network.
+pub(super) fn default_network(
+    document: &mut serde_yaml::Value,
+    project: &str,
+) -> anyhow::Result<()> {
+    use serde_yaml::Value;
+    let empty = |v: &Value| v.is_null() || v.as_mapping().is_some_and(|m| m.is_empty());
+    if let Some(networks) = document.as_mapping_mut().and_then(|m| m.remove("networks")) {
+        let networks = networks
+            .as_mapping()
+            .context("expected project networks mapping")?;
+        for (key, definition) in networks {
+            ensure!(
+                key == "default",
+                "only the project default network is supported"
+            );
+            if !empty(definition) {
+                for (field, value) in definition.as_mapping().context("invalid default network")? {
+                    ensure!(
+                        match field.as_str() {
+                            Some("name") => value.as_str() == Some(&format!("{project}_default")),
+                            Some("ipam") => value.as_mapping().is_some_and(|m| m.is_empty()),
+                            _ => false,
+                        },
+                        "unsupported project default network setting: {field:?}"
+                    );
+                }
+            }
+        }
+    }
+    if let Some(services) = document.get_mut("services").and_then(Value::as_mapping_mut) {
+        for (key, service) in services {
+            if let Some(networks) = service.as_mapping_mut().and_then(|m| m.remove("networks")) {
+                let default_only = match networks {
+                    Value::Sequence(list) => list.len() == 1 && list[0] == "default",
+                    Value::Mapping(map) => map.len() == 1 && map.get("default").is_some_and(empty),
+                    _ => false,
+                };
+                ensure!(
+                    default_only,
+                    "service {:?}: only the project default network without options is supported",
+                    key.as_str().unwrap_or_default()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn expose<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Vec::<serde_yaml::Value>::deserialize(d)?
+        .into_iter()
+        .map(|value| {
+            let text = match value {
+                serde_yaml::Value::String(s) => s,
+                serde_yaml::Value::Number(n) => n.to_string(),
+                _ => return Err(D::Error::custom("expected an internal port number")),
+            };
+            let number = text.strip_suffix("/tcp").unwrap_or(&text);
+            if !number.bytes().all(|b| b.is_ascii_digit())
+                || !number.parse::<u16>().is_ok_and(|n| n != 0)
+            {
+                return Err(D::Error::custom(
+                    "expose expects an internal TCP port (1-65535), not a host binding",
+                ));
+            }
+            Ok(text)
+        })
+        .collect()
+}
+
 pub(super) fn ports<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Parsed<Port>>, D::Error> {
     Vec::<serde_yaml::Value>::deserialize(d)?
         .into_iter()
@@ -152,6 +223,9 @@ impl TryFrom<serde_yaml::Value> for Volume {
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
+        struct VolumeOptions {}
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Mapping {
             #[serde(rename = "type")]
             kind: String,
@@ -160,6 +234,7 @@ impl TryFrom<serde_yaml::Value> for Volume {
             #[serde(default, deserialize_with = "boolean")]
             read_only: bool,
             bind: Option<Bind>,
+            volume: Option<VolumeOptions>,
         }
         let text = match value {
             serde_yaml::Value::String(text) => text,
@@ -175,7 +250,7 @@ impl TryFrom<serde_yaml::Value> for Volume {
                 );
                 validate_target(Path::new(&mount.target))?;
                 let source = match mount.kind.as_str() {
-                    "bind" => {
+                    "bind" if mount.volume.is_none() => {
                         ensure!(
                             !mount.bind.is_some_and(|b| b.create_host_path),
                             "Compose bind mounts require an existing host path; create_host_path is unsupported"

@@ -1502,6 +1502,10 @@ ignore file and Docker schema 2 descriptors. RUN checkpoints stay OCI in both mo
 It resolves global arguments and plans FROM and COPY dependencies backwards
 from the requested target. Stage numbers remain stable across skipped stages.
 Dynamic COPY stage references retain all possible predecessors.
+The parser delimits simple heredocs in skipped stages but does not execute
+heredocs. `RUN --mount=type=cache,target=/path` shares a private directory
+between steps of one build, outside the image and checkpoint. Named COPY
+owners are looked up in the destination stage's passwd/group files at build time.
 Only a local COPY in a reachable stage requires a context snapshot. Checks use the
 same descriptor-relative walk and ignore rules to match literal sources and
 globs. They do not open stores, read COPY payloads, pull bases or execute
@@ -1536,11 +1540,19 @@ same naming rule, without opening storage. `Project::check_build` and
 `Project::build_with_args` apply invocation-only overrides to the selected
 builds without changing the loaded project. `up` uses the project values.
 `Project::load_with_env_files` selects ordered project interpolation files
-separately from the service environment. The effective project name is
+separately from the service environment. Explicit input paths override
+`COMPOSE_FILE` and `COMPOSE_ENV_FILES`; ambiguous multi-file discovery fails
+before lifecycle operations. `COMPOSE_DISABLE_ENV_FILE=1` skips automatic
+`.env` loading. The effective project name is
 available to service interpolation. Optional service env files skip only
 missing paths; raw files preserve literal values. `Project::config_for`
 exports YAML or JSON for a service dependency closure without opening a store.
 Long port and mount declarations use the same admission rules as short forms.
+Explicit default network declarations use the private project network. `expose`
+declares internal TCP ports without publishing them. Local file secrets use
+read-only, single-file shares at `/run/secrets/KEY`. The file-only constraint
+persists in reserved `io.pvisor.compose.file-secret.*` labels so that a
+directory substituted on restart cannot turn a file grant into a tree grant.
 `Project::restart` operates on
 recorded containers. `Project::run_once` attaches a disposable, non-member
 job to the project network without claiming the service alias or ports.

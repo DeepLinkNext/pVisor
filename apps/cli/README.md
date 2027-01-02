@@ -1216,8 +1216,11 @@ Without a health check, `up --wait` waits for a running process. Its HTTP
 listener may not be ready yet. Probe the endpoint in `healthcheck.test` and
 use `condition: service_healthy` for clients that need it during startup.
 
-Place `-f FILE`, `--env-file PATH` and `-p/--project-name NAME` **before the subcommand**. One Compose file
-is supported. Omission searches the current directory and parents, preferring
+Place `-f FILE`, `--env-file PATH` and `-p/--project-name NAME` **before the subcommand**.
+One Compose file is supported. `-f` overrides `COMPOSE_FILE`. A missing or empty
+selection, a list of files (`:` or `COMPOSE_PATH_SEPARATOR`), or an automatically
+discovered override file fails rather than silently operating on a different project.
+Use `-f FILE` to choose just one file. Without a selection, search the current directory and parents, preferring
 `compose.yaml`, `compose.yml`, `docker-compose.yaml`, then `docker-compose.yml`
 in each directory. Project naming uses `-p`, `COMPOSE_PROJECT_NAME`, top-level
 `name`, then the normalized file-directory basename. Names in the same Docker
@@ -1231,6 +1234,16 @@ Service and container names must be single DNS-style labels of at most 63 bytes
 
 Supported service fields:
 
+- `networks: [default]` and the equivalent mapping without options select
+  the private project network. `expose` lists internal TCP ports, not host
+  publications or firewall rules. Use `ports` to publish to the host.
+- `secrets: [key]` grants only this service a read-only file at
+  `/run/secrets/key` from a top-level `secrets: {key: {file: ./input}}`.
+  Only ordinary nonsymlink files with hard-link permission on the container
+  store's filesystem are supported. No UID, GID, mode or target overrides.
+  Config output contains paths, not file contents. A new launch picks up
+  a replaced file; `up` does not watch or hash its contents. Keep the file
+  outside build contexts and unrelated host binds.
 - At least one of `image` or local `build`; optional native `platform`, `container_name`, `working_dir`,
   `user`, whole-number `cpus` and `mem_limit` (same VM budgets as `run`).
 - `stop_signal` selects the Linux guest signal used by `stop`, `down` and
@@ -1364,7 +1377,11 @@ cache, context admission and Dockerfile limits. Each build RUN uses 2 vCPUs,
 512 MiB and a 300-second timeout, independently of service VM budgets.
 Build arguments are persisted in local cache records and must not contain secrets.
 
-Shell variables override the file directory's `.env` for interpolation.
+Without `-f`, the invoking directory's `.env` can select `COMPOSE_FILE` and
+overrides the selected directory's `.env`. With `-f`, only the latter loads.
+Set `COMPOSE_DISABLE_ENV_FILE=1` to skip automatic `.env` loading, or use
+`COMPOSE_ENV_FILES=base.env,dev.env` instead. Explicit `--env-file` takes
+priority over both. Shell variable values win over files.
 `${COMPOSE_PROJECT_NAME}` exposes the effective project name, including
 an explicit `-p` override, in service values.
 `compose --env-file base.env --env-file dev.env config` replaces that optional
@@ -1475,10 +1492,10 @@ in merge sequences earlier mappings win over later ones. Merges are shallow
 (use a separate anchor for a nested mapping such as `environment`). This is not
 multiple-file Compose merging, `extends`, or support for custom YAML tags.
 Explicit anonymous mount syntax,
-remote/inline build contexts, build secrets/SSH/cache mounts, nonlocal volume
+remote/inline build contexts, build secrets/SSH mounts, nonlocal volume
 drivers/options, custom/external/multiple networks, UDP and port ranges,
-dependency `restart`/`required` options, profiles, scaling, multiple-file merging,
-secrets/config objects and staged binds are not implemented.
+dependency `restart`/`required: false` options, profiles, scaling, multiple-file merging,
+external or environment secrets, config objects and staged binds are not implemented.
 VM/platform and networking limits are the same as `run`.
 
 Validation: `mise run test -- pvisor-cli -- -E 'binary(compose_cli)'`
@@ -1994,7 +2011,7 @@ types instead of OCI. The export is still an image layout, not a Docker archive.
 
 `build` reuses the image catalog, OverlayCore and the container VM launch path.
 Every `RUN` executes in a fresh native VM as the host's ordinary user, with only
-its private rootfs overlay writable. The build context is captured without
+its private rootfs overlay and optional build-local caches writable. The build context is captured without
 following symlinks; it is copied by `COPY`, never mounted into a RUN VM. No host
 shell, Docker socket, host bind mount or privileged build mode is exposed.
 The frontend owns each VMM through a private pipe; timeout/error reaps it, and
@@ -2003,12 +2020,17 @@ between RUNs; guest processes do not. `--network=none` omits the NIC. The defaul
 network retains the existing public IPv4 TCP/DNS restrictions.
 
 The Dockerfile subset includes `FROM`/`AS`, completed-stage `COPY --from`,
-`RUN` (shell/JSON), local `COPY` (JSON, globs, numeric `--chown`, octal `--chmod`),
+`RUN` (shell/JSON), local `COPY` (JSON, globs, numeric or named `--chown`, octal `--chmod`),
 `ARG`, `ENV`, `WORKDIR`, `USER`, `CMD`, `ENTRYPOINT`, `SHELL`, `LABEL`, `EXPOSE`,
 `VOLUME` metadata, `STOPSIGNAL` and `HEALTHCHECK`. `.dockerignore`, negation and Dockerfile-specific
 ignore files are supported. ARG values are not persisted as image environment;
 explicit `--build-arg NAME` forwards only that host variable. Build arguments
 are not secret storage. Simple `$NAME`/`${NAME}` expansion is supported.
+`COPY --chown=user:group` resolves names from the destination image's
+`/etc/passwd` and `/etc/group` during execution, never from host accounts.
+Omitting the group uses the UID as the GID. Preflight only checks syntax.
+Simple, terminated heredocs in unselected stages are recognized so their
+bodies do not introduce false instructions. Selected heredocs still fail.
 
 Each finished stage becomes one flattened OCI layer with guest ownership/mode,
 symlinks, hardlinks and merged deletions preserved. Successful `RUN` instructions
@@ -2033,7 +2055,10 @@ lease protects checkpoints through final publication. Sealed layers are reused
 when only image metadata changes, avoiding a second full filesystem export.
 Cache storage still uses flattened layers rather than incremental layers; cold
 builds pay checkpoint export/import and warm builds pay blob verification/import.
-No remote cache, cache mounts or automatic storage quota is implemented.
+`RUN --mount=type=cache,target=/path` provides a private directory shared
+by target path during one build only. It is not included in image layers or
+checkpoints. Treat it as potentially empty, including after cache hits.
+No remote cache, cross-build mount persistence or automatic quota is implemented.
 
 `pvisor builder prune` follows Docker's builder command layout. It prompts unless
 `-f`/`--force` is supplied; noninteractive calls require that flag. By default it
@@ -2058,8 +2083,8 @@ Builds and instances share `PVISOR_DOCKER_HOME`; temporary builds do not appear 
 an unpublished temporary build directory.
 
 This is a bounded Docker build profile, not full BuildKit compatibility. Remote
-or stdin contexts, `ADD`, `ONBUILD`, heredocs, RUN mounts, secrets/SSH/cache mounts,
-external-image `COPY --from`, named COPY owners, extended variable substitutions,
+or stdin contexts, `ADD`, `ONBUILD`, heredoc execution, non-cache RUN mounts,
+external-image `COPY --from`, extended variable substitutions,
 foreign architectures, device nodes and file capabilities are rejected. Source
 paths traversing a symlink are rejected; copied symlinks remain symlinks. There
 are no registry push, Docker archive output, remote cache or multi-platform

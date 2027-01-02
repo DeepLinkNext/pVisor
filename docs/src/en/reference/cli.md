@@ -298,6 +298,15 @@ the command's exit code. Dependencies stay up; use `--no-deps` to skip them.
 `restart` reuses existing containers and their recorded configuration. Use
 `up` to apply a new image or configuration.
 
+`-f FILE` takes precedence over `COMPOSE_FILE`, then automatic discovery.
+An invalid selection, multiple paths or a discovered override file stops
+the operation before it touches the project. Pass `-f` to choose one file.
+Use distinct project names (`-p`) for environments sharing a directory.
+Without `-f`, the invoking directory's `.env` may set `COMPOSE_FILE` and
+takes precedence over the selected project's `.env`.
+`COMPOSE_DISABLE_ENV_FILE=1` disables automatic `.env` loading.
+`COMPOSE_ENV_FILES=base.env,dev.env` replaces it; explicit `--env-file` wins.
+
 `pvisor compose --env-file dev.env config` uses `dev.env` from the invoking
 directory instead of the project's optional `.env`. Repeat `--env-file` to
 layer files in order. Later files override earlier ones, and the shell wins.
@@ -306,6 +315,13 @@ In a service's `env_file` list, `{path: local.env, required: false}` skips
 a missing file, and `{path: literal.env, format: raw}` preserves quotes and
 dollar signs. `${COMPOSE_PROJECT_NAME}` in a service uses the selected project
 name, including a `-p` override.
+
+`networks: [default]` uses the project network. `expose` declares internal
+TCP ports without publishing them on the host. `secrets: [key]` grants a
+service read-only access at `/run/secrets/key` to the ordinary file from
+`secrets: {key: {file: ./input}}` at the top level. Keep it outside build
+contexts. File binds require hard-link permission on the container store's
+filesystem. Custom targets, ownership and modes are not supported.
 
 `pvisor compose config --format json web` exports the resolved service, its
 dependencies and their named volumes. Use `config --volumes` to list declared
@@ -468,6 +484,10 @@ Progress on stderr shows the stage name and step number. Only the target
 (default: final stage) and its `FROM` and `COPY --from` dependencies execute.
 Unrelated stages do not pull images or run commands. A variable in `COPY --from`
 keeps all earlier stages. Skipping stages never renumbers numeric references.
+Simple terminated heredocs in skipped stages are recognized, not executed.
+`RUN --mount=type=cache,target=/path` shares a private directory between
+steps in one build. Its contents are not included in the image or checkpoints.
+Do not rely on the cache being populated.
 
 `--format docker` selects Docker schema 2 manifest and descriptor media
 types instead of OCI. `--output type=oci` still exports an image layout,
@@ -481,8 +501,10 @@ IPv4 TCP/DNS policy; `none` omits the NIC. CPU/RAM flags size the VM.
 
 Supported Dockerfile instructions are FROM/AS, RUN, local COPY, completed-stage
 COPY --from, ARG, ENV, WORKDIR, USER, CMD, ENTRYPOINT, SHELL, LABEL, EXPOSE,
-VOLUME metadata and STOPSIGNAL. COPY supports JSON/globs, numeric --chown and
-octal --chmod. `--ignorefile PATH` replaces default ignore rules. Otherwise
+VOLUME metadata and STOPSIGNAL. COPY supports JSON/globs, numeric or named
+`--chown` and octal `--chmod`. The build resolves names in the destination
+image's `/etc/passwd` and `/etc/group`; preflight only checks syntax.
+`--ignorefile PATH` replaces default ignore rules. Otherwise
 `<definition>.dockerignore` takes priority. `Containerfile` prefers
 `.containerignore` over `.dockerignore`; other definitions reverse that order.
 Simple `$NAME`/`${NAME}` substitutions are supported. `--build-arg NAME` forwards
@@ -495,8 +517,8 @@ filesystem/configuration checkpoints. Cache hits skip VM launch for that RUN.
 `--no-cache` bypasses cache reads and refreshes successful checkpoints. Use
 `pvisor builder prune` to remove eligible checkpoints.
 
-This is a Docker build subset: remote/stdin contexts, ADD, ONBUILD, heredocs,
-RUN mounts, secrets/SSH/cache mounts, named COPY owners, external-image COPY,
+This is a Docker build subset: remote/stdin contexts, ADD, ONBUILD, heredoc
+execution, non-cache RUN mounts, external-image COPY,
 extended substitutions, foreign execution, device nodes and file capabilities
 are rejected. COPY sources cannot traverse symlinks. OCI registry push, Docker archive output
 and multi-platform builds are not implemented. Apple Silicon/HVF has native

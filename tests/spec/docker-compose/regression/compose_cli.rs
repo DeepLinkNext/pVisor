@@ -6,16 +6,113 @@ use std::{
 };
 
 fn call(directory: &Path, args: &[&str]) -> Output {
+    call_env(directory, args, &[])
+}
+
+fn call_env(directory: &Path, args: &[&str], environment: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pvisor"))
         .current_dir(directory)
         .env_remove("COMPOSE_PROJECT_NAME")
+        .env_remove("COMPOSE_FILE")
+        .env_remove("COMPOSE_ENV_FILES")
+        .env_remove("COMPOSE_DISABLE_ENV_FILE")
+        .env_remove("COMPOSE_PATH_SEPARATOR")
         .env_remove("PVISOR_COMPOSE_TEST_TAG")
+        .env_remove("PVISOR_COMPOSE_CHILD_TAG")
         .env_remove("PVISOR_IMAGE_STORE")
+        .envs(environment.iter().copied())
         .env("PVISOR_DOCKER_HOME", directory.join("store"))
         .env("PVISOR_RUN_HOME", directory.join("sessions"))
         .args(args)
         .output()
         .unwrap()
+}
+
+#[test]
+fn compose_file_and_environment_select_one_project_before_accessing_storage() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(
+        dir.join("compose.yaml"),
+        "name: base\nservices: {app: {image: main}}",
+    )
+    .unwrap();
+    fs::write(dir.join("sub/qa.yml"), "name: qa\nservices: {app: {image: 'qa:${PVISOR_COMPOSE_TEST_TAG:-test}-${PVISOR_COMPOSE_CHILD_TAG}'}}").unwrap();
+    fs::write(
+        dir.join("sub/.env"),
+        "PVISOR_COMPOSE_CHILD_TAG=sub\nPVISOR_COMPOSE_TEST_TAG=dir",
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".env"),
+        "COMPOSE_FILE=sub/qa.yml\nPVISOR_COMPOSE_TEST_TAG=caller",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("a.env"),
+        "COMPOSE_FILE=sub/qa.yml\nPVISOR_COMPOSE_TEST_TAG=a",
+    )
+    .unwrap();
+    fs::write(dir.join("b.env"), "PVISOR_COMPOSE_TEST_TAG=b").unwrap();
+    let config = &["compose", "config", "--images"];
+    assert_eq!(call(dir, config).stdout, b"qa:caller-sub\n");
+    assert_eq!(
+        call_env(dir, config, &[("COMPOSE_DISABLE_ENV_FILE", "1")]).stdout,
+        b"main\n"
+    );
+    assert_eq!(
+        call_env(dir, config, &[("COMPOSE_FILE", "compose.yaml")]).stdout,
+        b"main\n"
+    );
+    assert_eq!(
+        call_env(dir, config, &[("COMPOSE_ENV_FILES", "a.env,b.env")]).stdout,
+        b"qa:b-\n"
+    );
+    assert_eq!(
+        call_env(
+            dir,
+            &["compose", "--env-file", "a.env", "config", "--images"],
+            &[("COMPOSE_ENV_FILES", "missing")]
+        )
+        .stdout,
+        b"qa:a-\n"
+    );
+    assert_eq!(
+        call_env(
+            dir,
+            &["compose", "-f", "sub/qa.yml", "config", "--images"],
+            &[("COMPOSE_FILE", "missing")]
+        )
+        .stdout,
+        b"qa:dir-sub\n"
+    );
+    fs::write(dir.join("compose.override.yaml"), "services: {}").unwrap();
+    for args in [&["compose", "down"], &["compose", "ps"]] {
+        for vars in [
+            vec![("COMPOSE_FILE", "missing")],
+            vec![("COMPOSE_FILE", "")],
+            vec![("COMPOSE_FILE", "compose.yaml:sub/qa.yml")],
+            vec![
+                ("COMPOSE_FILE", "compose.yaml;sub/qa.yml"),
+                ("COMPOSE_PATH_SEPARATOR", ";"),
+            ],
+            vec![("COMPOSE_DISABLE_ENV_FILE", "true")],
+            vec![("COMPOSE_ENV_FILES", "absent")],
+        ] {
+            let out = call_env(dir, args, &vars);
+            assert!(!out.status.success(), "{vars:?}: {out:?}");
+            assert!(!dir.join("store").exists());
+        }
+    }
+    assert_eq!(
+        call(
+            dir,
+            &["compose", "-f", "compose.yaml", "config", "--images"]
+        )
+        .stdout,
+        b"main\n"
+    );
 }
 
 #[test]
@@ -367,7 +464,7 @@ volumes: {data: {}, jobs: {}}
         assert!(selected.get("worker").is_none());
         assert_eq!(
             config["volumes"],
-            serde_json::json!({"data":{"external":false,"driver":null}})
+            serde_json::json!({"data":{"external":false}})
         );
         fs::write(project.join("export.json"), &result.stdout).unwrap();
         let reload = call(

@@ -55,7 +55,14 @@ impl Project {
             .filter_map(Volume::named)
             .map(|key| (key, self.volume_name(key)))
             .collect();
-        let bytes = if volumes.is_empty() {
+        let bytes = if !definition.secrets.is_empty() {
+            let files: Vec<_> = definition
+                .secrets
+                .iter()
+                .map(|key| &self.document.secrets[key].file)
+                .collect();
+            serde_json::to_vec(&(&definition, volumes, files))?
+        } else if volumes.is_empty() {
             serde_json::to_vec(&definition)?
         } else {
             serde_json::to_vec(&(&definition, volumes))?

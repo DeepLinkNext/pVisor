@@ -78,12 +78,78 @@ impl Files {
     }
 }
 
-pub(super) fn read_environment(
-    text: &str,
+pub(super) fn project(
+    explicit: Option<&Path>,
+    env_files: &[PathBuf],
+) -> anyhow::Result<(PathBuf, BTreeMap<String, String>)> {
+    let shell: BTreeMap<_, _> = std::env::vars().collect();
+    let mut variables = BTreeMap::new();
+    let automatic = if !env_files.is_empty() {
+        for path in env_files {
+            read_file(path, false, &mut variables, &shell)?;
+        }
+        false
+    } else if let Some(paths) = shell.get("COMPOSE_ENV_FILES") {
+        for path in paths.split(',') {
+            ensure!(!path.is_empty(), "empty path in COMPOSE_ENV_FILES");
+            read_file(Path::new(path), false, &mut variables, &shell)?;
+        }
+        false
+    } else {
+        match shell.get("COMPOSE_DISABLE_ENV_FILE").map(String::as_str) {
+            None | Some("0" | "f" | "F" | "false" | "False" | "FALSE") => true,
+            Some("1" | "t" | "T" | "true" | "True" | "TRUE") => false,
+            _ => bail!("COMPOSE_DISABLE_ENV_FILE must be true, false, 1 or 0"),
+        }
+    };
+    // The caller's .env may redirect discovery to a different project.
+    let caller = if automatic && explicit.is_none() {
+        let cwd = std::env::current_dir()?;
+        read_file(&cwd.join(".env"), true, &mut variables, &shell)?;
+        Some(cwd)
+    } else {
+        None
+    };
+    variables.extend(shell);
+    let file = if let Some(file) = explicit {
+        file.canonicalize()
+            .with_context(|| format!("read Compose file {file:?}"))?
+    } else if let Some(path) = variables.get("COMPOSE_FILE") {
+        let separator = variables
+            .get("COMPOSE_PATH_SEPARATOR")
+            .map_or(":", String::as_str);
+        ensure!(
+            !path.is_empty() && !separator.is_empty() && !path.contains(separator),
+            "COMPOSE_FILE must select exactly one file; Compose file merging is unsupported"
+        );
+        Path::new(path)
+            .canonicalize()
+            .with_context(|| format!("read COMPOSE_FILE {path:?}"))?
+    } else {
+        discover_file()?
+    };
+    let base = file.parent().context("Compose file has no parent")?;
+    if automatic && caller.as_deref() != Some(base) {
+        let mut defaults = BTreeMap::new();
+        read_file(&base.join(".env"), true, &mut defaults, &variables)?;
+        defaults.extend(variables);
+        variables = defaults;
+    }
+    Ok((file, variables))
+}
+
+fn read_file(
+    path: &Path,
+    optional: bool,
     values: &mut BTreeMap<String, String>,
     overrides: &BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
-    parse(text, values, overrides, Format::Compose)
+    let text = match fs::read_to_string(path) {
+        Err(e) if optional && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result.with_context(|| format!("read Compose variable file {path:?}"))?,
+    };
+    parse(&text, values, overrides, Format::Compose)
+        .with_context(|| format!("invalid Compose variable file {path:?}"))
 }
 
 fn parse(
