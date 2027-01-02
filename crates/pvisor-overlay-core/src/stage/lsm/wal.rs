@@ -139,7 +139,7 @@ impl Segments {
         } else {
             open(&path(dir, start), false)?
         };
-        let (records, end) = scan(&file, start, None, last && recover)?;
+        let (records, end) = scan(&file, start, None, last && recover, &mut Vec::new())?;
         if last {
             self.tail = Some(Tail {
                 file,
@@ -164,17 +164,36 @@ impl Segments {
     }
 }
 
-pub(super) fn record(dir: &Path, starts: &[u64], number: u64) -> io::Result<Vec<u8>> {
-    let pos = starts.partition_point(|&n| n <= number);
-    let start = *starts[..pos]
-        .last()
-        .ok_or_else(|| invalid("missing WAL segment"))?;
-    let file = open(&path(dir, start), false)?;
-    let (records, _) = scan(&file, start, Some(number), false)?;
-    records
-        .into_iter()
-        .next()
-        .ok_or_else(|| invalid("missing WAL record"))
+// A pack walk follows strictly decreasing parent receipts. Keep offsets only
+// for the current open segment, never across readers or on-disk generations.
+#[derive(Default)]
+pub(super) struct PackReader {
+    segment: Option<(u64, File)>,
+    frames: Vec<(usize, u64)>,
+}
+
+impl PackReader {
+    pub(super) fn record(
+        &mut self,
+        dir: &Path,
+        starts: &[u64],
+        number: u64,
+    ) -> io::Result<Vec<u8>> {
+        let pos = starts.partition_point(|&n| n <= number);
+        let start = *starts[..pos]
+            .last()
+            .ok_or_else(|| invalid("missing WAL segment"))?;
+        if self.segment.as_ref().is_none_or(|(id, _)| *id != start) {
+            self.segment = Some((start, open(&path(dir, start), false)?));
+            self.frames.clear();
+        }
+        let (_, file) = self.segment.as_ref().unwrap();
+        let (records, _) = scan(file, start, Some(number), false, &mut self.frames)?;
+        records
+            .into_iter()
+            .next()
+            .ok_or_else(|| invalid("missing WAL record"))
+    }
 }
 
 fn scan(
@@ -182,14 +201,18 @@ fn scan(
     start: u64,
     target: Option<u64>,
     recover: bool,
+    frames: &mut Vec<(usize, u64)>,
 ) -> io::Result<(Vec<Vec<u8>>, u64)> {
     check_file(file)?;
     let size = file.metadata()?.len();
     if size == 0 || size > LIMIT {
         return Err(invalid("invalid WAL segment length"));
     }
-    let mut offset = 0;
-    let mut consumed = 0usize;
+    if let Some(number) = target {
+        let keep = frames.partition_point(|&(count, _)| count as u64 <= number - start);
+        frames.truncate(keep);
+    }
+    let (mut consumed, mut offset) = frames.pop().unwrap_or_default();
     let mut records = Vec::new();
     while offset < size {
         let first = start
@@ -224,6 +247,9 @@ fn scan(
                 break;
             }
             return Err(invalid("short WAL frame"));
+        }
+        if target.is_some() {
+            frames.push((consumed, offset));
         }
         consumed += count;
         // A trusted pack receipt needs only the enclosing frame. Do not
@@ -263,4 +289,30 @@ fn scan(
         }
     }
     Ok((records, offset))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    fn pack_walk_reuses_offsets_across_groups_but_not_segments() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path();
+        let mut segments = Segments::default();
+        segments.append(path, 1, &[b"a", b"b"])?;
+        segments.append(path, 3, &[b"c"])?;
+        segments.append(path, 4, &[b"d", b"e"])?;
+        segments.append(path, 6, &[b"next".as_slice(); MAX_GROUP])?;
+        let starts = starts(path, true)?;
+        let mut reader = PackReader::default();
+        assert_eq!(reader.record(path, &starts, 6)?, b"next");
+        assert_eq!(reader.record(path, &starts, 5)?, b"e");
+        assert_eq!(reader.frames.len(), 3);
+        assert_eq!(reader.record(path, &starts, 4)?, b"d");
+        assert_eq!(reader.record(path, &starts, 2)?, b"b");
+        assert_eq!(reader.frames.len(), 1);
+        assert_eq!(reader.record(path, &starts, 1)?, b"a");
+        Ok(())
+    }
 }

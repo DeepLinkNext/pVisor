@@ -367,11 +367,12 @@ impl Storage {
         check_file(&data)?;
         let (identity, segmented) = identity(&format)?;
         let starts = segmented.then(|| wal::starts(&wal, true)).transpose()?;
+        let mut reader = wal::PackReader::default();
         let size = data.metadata()?.len();
         let mut layers = Vec::new();
         loop {
             let record = match &starts {
-                Some(starts) => wal::record(&wal, starts, expected.number)?,
+                Some(starts) => reader.record(&wal, starts, expected.number)?,
                 None => Self::record(&wal, expected.number)?,
             };
             let previous = Revision {
