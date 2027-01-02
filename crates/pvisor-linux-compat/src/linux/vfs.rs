@@ -91,6 +91,7 @@ pub(super) fn register(s: &mut Suite) {
     });
     s.contract("vfs/fifo/unlink-and-reuse", Scope::Portable, fifo);
     s.contract("vfs/rename/open-alias", Scope::Portable, open_alias);
+    s.contract("vfs/rename/shared-mapping", Scope::Portable, shared_mapping);
     s.contract("vfs/rename/moved-dirfd", Scope::Portable, moved_dirfd);
     for (name, src, dst, errno) in [
         ("file-over-dir", "file", "empty", libc::EISDIR),
@@ -152,6 +153,37 @@ fn open_alias() -> Result<()> {
     old.write_all_at(b"!", 3)?;
     ensure!(read_once(&old, 5)? == b"OLD!");
     ensure!(fs::read(&alias)? == b"reuse" && fs::read(&target)? == b"new");
+    Ok(())
+}
+
+fn shared_mapping() -> Result<()> {
+    let dir = tempfile::tempdir_in("/work")?;
+    let target = dir.path().join("target");
+    let incoming = dir.path().join("incoming");
+    let old = File::create_new(&target)?;
+    old.write_all_at(b"old", 0)?;
+    fs::write(&incoming, b"new")?;
+    // SAFETY: the original inode stays open and three bytes long until munmap.
+    unsafe {
+        let map = libc::mmap(
+            ptr::null_mut(),
+            3,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            old.as_raw_fd(),
+            0,
+        );
+        ensure!(map != libc::MAP_FAILED);
+        let first = map.cast::<u8>();
+        ensure!(first.read_volatile() == b'o');
+        fs::rename(&incoming, &target)?;
+        first.write_volatile(b'O');
+        ok(libc::msync(map, 3, libc::MS_SYNC))?;
+        ok(libc::munmap(map, 3))?;
+    }
+    ensure!(old.metadata()?.nlink() == 0);
+    ensure!(read_once(&old, 4)? == b"Old");
+    ensure!(fs::read(target)? == b"new");
     Ok(())
 }
 
