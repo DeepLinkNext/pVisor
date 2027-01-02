@@ -1300,9 +1300,17 @@ Service and container names must be single DNS-style labels of at most 63 bytes
 
 Supported service fields:
 
-- `networks: [default]` and the equivalent mapping without options select
-  the private project network. `expose` lists internal TCP ports, not host
-  publications or firewall rules. Use `ports` to publish to the host.
+- Declare bridge networks at the top level. Each service joins its list or
+  mapping of networks, or `default` when omitted. One bridge supports a
+  private `/24` IPAM subnet, optional gateway and `ipv4_address`. Multiple
+  networks use logical segments on one project-owned `<project>_segments`
+  bridge with one IP per VM. Peer DNS, ARP and direct IP delivery require a
+  shared segment; per-segment IPAM and network aliases are unsupported.
+  `expose` declares internal TCP ports; use `ports` to publish to the host.
+- `hostname` selects a single guest DNS label. `deploy.resources.limits.memory`
+  sets guest RAM like `mem_limit`, including fractional sizes such as `1.5G`.
+  The two fields must agree when both are present. Dotted service environment
+  names such as `discovery.type` are data, not interpolation identifiers.
 - `secrets: [key]` grants only this service a read-only file at
   `/run/secrets/key` from a top-level `secrets: {key: {file: ./input}}`.
   Only ordinary nonsymlink files with hard-link permission on the container
@@ -1342,12 +1350,15 @@ Supported service fields:
 
 - Use `pvisor compose -p PROJECT down --project-only` to remove a recorded
   project after its deployment file is gone. This mode uses the explicit
-  project name and preserves volumes. It removes the project's owned
-  default network subject to the normal attachment check.
+  project name and preserves volumes. It removes only the project's owned
+  networks subject to the normal attachment check.
 - TCP `ports` as integers, short mappings or long mappings with `target`,
   `published`, `host_ip`, `protocol: tcp` and `mode: ingress`. Host IPs must
   be IPv4. Long `volumes` support `type: bind` or `type: volume`, explicit
-  `source` and `target`, and `read_only`. Binds require existing sources;
+  `source` and `target`, and `read_only`. A target-only `/data` or a writable
+  `type: volume` without `source` requests an anonymous volume. Recreation
+  reuses it by target. `~/` bind sources use the invoking user's home.
+  Binds require existing sources;
   `bind.create_host_path: true` is rejected.
 - Existing directory/ordinary-file binds
   `./source:/guest/path[:ro|rw]` or `/absolute/source:/guest/path[:ro|rw]`.
@@ -1482,9 +1493,15 @@ contain secrets; `config -q`
 validates without printing values, and `config --services` lists service keys.
 `config --format json api` exports `api`, its dependencies and their used
 volumes. YAML is the default. `config --volumes` lists declared keys and
-`config --networks` prints `default`. Output uses the reloadable pVisor model,
+`config --networks` lists logical networks. Output uses the reloadable pVisor model,
 including short-form ports and mounts, rather than the Docker Engine schema.
 Configuration validation never opens the Docker store or launches a Session.
+`config` and `build --check` are planning commands. `config` retains known
+runtime declarations and warns on stderr unless quiet. `config --check-runtime -q`
+also rejects unavailable VM capabilities before automation calls `up`. It
+does not check image availability or guest readiness. Host networking, UDP
+publication, additional capabilities, sysctls and alternate runtimes are
+not executed or silently discarded.
 
 `up` follows service output in a terminal. Use `--foreground` to attach when
 redirecting output, or `-d` to detach. Ctrl+C stops the attached service
@@ -1513,9 +1530,11 @@ command, preserving the entrypoint, service environment, mounts and network.
 It starts dependencies unless disabled. It does not publish service ports,
 claim the service's DNS name, or apply its restart policy. Exit removes the
 job and returns its exit code, leaving dependencies and named volumes intact.
-`ps -a` includes stopped containers and `-q` prints full IDs. `logs -f` follows
+`ps -a` includes stopped containers and `-q` prints full IDs. `ps` and
+`port SERVICE PRIVATE_PORT` report active TCP publications, including
+assigned ephemeral ports. Stopped services have no endpoint. `logs -f` follows
 selected services concurrently, prefixing output by service; streams are not
-timestamp-merged. `--tail N` selects the last N lines of each output stream;
+timestamp-merged. `--tail N` selects the last N lines per container across both streams;
 `--tail 0 -f` follows new bytes and `--tail all` selects the full history.
 `logs` and foreground `up` accept `--no-log-prefix` and `--timestamps`.
 `--timestamps` shows the UTC host observation
@@ -1557,9 +1576,8 @@ merges are resolved before interpolation and field validation. Explicit keys win
 in merge sequences earlier mappings win over later ones. Merges are shallow
 (use a separate anchor for a nested mapping such as `environment`). This is not
 multiple-file Compose merging, `extends`, or support for custom YAML tags.
-Explicit anonymous mount syntax,
-remote/inline build contexts, build secrets/SSH mounts, nonlocal volume
-drivers/options, custom/external/multiple networks, UDP and port ranges,
+Remote/inline build contexts, build secrets/SSH mounts, nonlocal volume
+drivers/options, external networks, UDP publishing and port ranges,
 dependency `restart`/`required: false` options, profiles, scaling, multiple-file merging,
 external or environment secrets, config objects and staged binds are not implemented.
 VM/platform and networking limits are the same as `run`.
@@ -2105,8 +2123,12 @@ are not secret storage. Simple `$NAME`/`${NAME}` expansion is supported.
 `COPY --chown=user:group` resolves names from the destination image's
 `/etc/passwd` and `/etc/group` during execution, never from host accounts.
 Omitting the group uses the UID as the GID. Preflight only checks syntax.
-Simple, terminated heredocs in unselected stages are recognized so their
-bodies do not introduce false instructions. Selected heredocs still fail.
+`RUN <<END sh` or `RUN <<END bash` executes a terminated heredoc in the guest,
+including quoted delimiters and `<<-` tab stripping. The full script affects
+the cache key. `COPY --link` accepts one source into a fresh destination
+without following prior symlinks. It does not produce an independent reusable
+layer. `--check` can validate a WASI scratch output without RUN; actual
+publication and execution still require the native platform.
 
 Each finished stage becomes one flattened OCI layer with guest ownership/mode,
 symlinks, hardlinks and merged deletions preserved. Successful `RUN` instructions
@@ -2159,7 +2181,7 @@ Builds and instances share `PVISOR_DOCKER_HOME`; temporary builds do not appear 
 an unpublished temporary build directory.
 
 This is a bounded Docker build profile, not full BuildKit compatibility. Remote
-or stdin contexts, `ADD`, `ONBUILD`, heredoc execution, non-cache RUN mounts,
+or stdin contexts, `ADD`, `ONBUILD`, implicit heredoc interpreters, non-cache RUN mounts,
 external-image `COPY --from`, extended variable substitutions,
 foreign architectures, device nodes and file capabilities are rejected. Source
 paths traversing a symlink are rejected; copied symlinks remain symlinks. There

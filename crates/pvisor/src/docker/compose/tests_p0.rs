@@ -80,6 +80,182 @@ fn unsupported_secret_sources_and_grants_fail_at_load(
 }
 
 #[test]
+fn compose_anonymous_mount_survives_replacement_without_becoming_a_named_volume() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let project = load(
+        root.path(),
+        "services: {app: {image: 'fixture:latest', volumes: ['/data']}}\nvolumes: {cache: {}}",
+    )
+    .unwrap();
+    let first = reconcile(&project, &store).remove(0);
+    let mount = first
+        .config
+        .mounts
+        .iter()
+        .find(|m| m.target == Path::new("/data"))
+        .unwrap();
+    assert!(mount.volume.as_deref().unwrap().starts_with("anonymous:"));
+    fs::write(mount.source.join("state"), "kept").unwrap();
+    let updated = load(root.path(), "services: {app: {image: 'fixture:latest', hostname: other, volumes: [{type: volume, target: /data, volume: {}}]}}").unwrap();
+    let second = reconcile(&updated, &store).remove(0);
+    assert_ne!(first.id, second.id);
+    let reused = second
+        .config
+        .mounts
+        .iter()
+        .find(|m| m.target == mount.target)
+        .unwrap();
+    assert_eq!(reused.source, mount.source);
+    assert_eq!(fs::read(reused.source.join("state")).unwrap(), b"kept");
+    updated.down(&store, Duration::ZERO, false, true).unwrap();
+    assert!(!mount.source.exists());
+}
+
+#[test]
+fn compose_named_bridge_reuses_static_ip_and_removes_only_owned_networks() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let project = load(
+        root.path(),
+        r#"
+services:
+  web:
+    image: fixture:latest
+    hostname: worker-node
+    deploy: {resources: {limits: {memory: 1.5G}}}
+    environment: {discovery.type: single-node}
+    networks: {work: {ipv4_address: 172.24.9.17}}
+networks:
+  work:
+    driver: bridge
+    ipam: {config: [{subnet: 172.24.9.0/24, gateway: 172.24.9.5}]}
+"#,
+    )
+    .unwrap();
+    let first = reconcile(&project, &store).remove(0);
+    assert_eq!(first.config.network_name.as_deref(), Some("test_work"));
+    assert_eq!(first.config.memory_mib, 1536);
+    assert_eq!(first.env["discovery.type"], "single-node");
+    assert_eq!(first.config.labels[networks::HOSTNAME], "worker-node");
+    let opts = UpOptions {
+        recreate: RecreatePolicy::Always,
+        ..Default::default()
+    };
+    let next = project
+        .reconcile(&store, &[], &opts, &mut |_| {})
+        .unwrap()
+        .remove(0);
+    assert_ne!(first.id, next.id);
+    let peer = next.config.peers.unwrap();
+    assert_eq!(peer.address.to_string(), "172.24.9.17");
+    assert_eq!(peer.gateway.to_string(), "172.24.9.5");
+    project.down(&store, Duration::ZERO, false, true).unwrap();
+    assert!(store.inspect_network("test_work").is_err());
+    assert!(store.inspect_network("bridge").is_ok());
+}
+
+#[test]
+fn compose_dynamic_address_does_not_take_a_later_services_static_ip() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let project = load(
+        root.path(),
+        r#"
+services:
+  api: {image: 'fixture:latest', networks: [private]}
+  web:
+    image: fixture:latest
+    depends_on: [api]
+    networks: {private: {ipv4_address: 172.25.1.2}}
+networks:
+  private: {ipam: {config: [{subnet: 172.25.1.0/24}]}}
+"#,
+    )
+    .unwrap();
+    let members = reconcile(&project, &store);
+    assert_eq!(members[0].compose.as_ref().unwrap().service, "api");
+    assert_eq!(
+        members[0]
+            .config
+            .peers
+            .as_ref()
+            .unwrap()
+            .address
+            .to_string(),
+        "172.25.1.3"
+    );
+    assert_eq!(
+        members[1]
+            .config
+            .peers
+            .as_ref()
+            .unwrap()
+            .address
+            .to_string(),
+        "172.25.1.2"
+    );
+}
+
+#[test]
+fn compose_network_memberships_and_selection_survive_export() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let project = load(
+        root.path(),
+        r#"
+services:
+  web: {image: 'fixture:latest', networks: [front]}
+  api: {image: 'fixture:latest', networks: [front, back]}
+  db: {image: 'fixture:latest', networks: [back]}
+networks: {front: {}, back: {}}
+"#,
+    )
+    .unwrap();
+    let subset: serde_json::Value = serde_json::from_str(
+        &project
+            .config_for(&["web".into()], ConfigFormat::Json)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(subset["networks"], serde_json::json!({"front": {}}));
+    let rendered = project.config().unwrap();
+    let reloaded = load(root.path(), &rendered).unwrap();
+    assert_eq!(reloaded.config().unwrap(), rendered);
+    let members = reconcile(&reloaded, &store);
+    for instance in &members {
+        let group = match instance.compose.as_ref().unwrap().service.as_str() {
+            "web" => "front",
+            "api" => "back,front",
+            "db" => "back",
+            _ => unreachable!(),
+        };
+        assert_eq!(instance.config.labels[networks::GROUPS], group);
+    }
+    Project::down_project_only(&store, project.name(), Some(Duration::ZERO)).unwrap();
+    assert!(store.inspect_network("test_segments").is_err());
+}
+
+#[rstest::rstest]
+#[case::invalid_hostname("hostname: 'bad name'")]
+#[case::invalid_segment("networks: [front, missing]")]
+#[case::duplicate_segment("networks: [front, front]")]
+#[case::no_pool("networks: {front: {ipv4_address: 172.22.0.1}}")]
+#[case::forged("labels: {io.pvisor.compose.networks: admin}")]
+#[case::bad_limit("deploy: {resources: {limits: {memory: -1.5G}}}")]
+#[case::conflict("deploy: {resources: {limits: {memory: 1.5G}}}, mem_limit: 64m")]
+fn compose_rejects_invalid_declarations_even_when_planning(#[case] field: &str) {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("compose.yml");
+    fs::write(
+        &file,
+        format!("services: {{app: {{image: app, {field}}}}}\nnetworks: {{front: {{}}}}"),
+    )
+    .unwrap();
+    assert!(Project::load_with_env_files(Some(&file), Some("test"), &[], LoadMode::Plan).is_err());
+}
+
+#[test]
 fn compose_expose_is_internal_and_default_networks_round_trip() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(directory.path());

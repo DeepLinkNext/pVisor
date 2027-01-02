@@ -1511,8 +1511,11 @@ ignore file and Docker schema 2 descriptors. RUN checkpoints stay OCI in both mo
 It resolves global arguments and plans FROM and COPY dependencies backwards
 from the requested target. Stage numbers remain stable across skipped stages.
 Dynamic COPY stage references retain all possible predecessors.
-The parser delimits simple heredocs in skipped stages but does not execute
-heredocs. `RUN --mount=type=cache,target=/path` shares a private directory
+Explicit `sh`/`bash` RUN heredocs execute inside the build VM and their
+contents participate in the cache key. `COPY --link` accepts one source
+and a fresh destination without symlink traversal; the published layer
+remains flat. WASI scratch outputs can be checked, not published or run.
+`RUN --mount=type=cache,target=/path` shares a private directory
 between steps of one build, outside the image and checkpoint. Named COPY
 owners are looked up in the destination stage's passwd/group files at build time.
 Only a local COPY in a reachable stage requires a context snapshot. Checks use the
@@ -1559,7 +1562,13 @@ available to service interpolation. Optional service env files skip only
 missing paths; raw files preserve literal values. `Project::config_for`
 exports YAML or JSON for a service dependency closure without opening a store.
 Long port and mount declarations use the same admission rules as short forms.
-Explicit default network declarations use the private project network. `expose`
+`LoadMode::Plan` validates and retains the Compose model for `config` and
+`build --check`. `Project::check_runtime` also checks launch capabilities
+without storage or image access. `LoadMode::Admission` enforces this before
+resource allocation. A single project bridge can use a private IPv4 /24
+and static endpoints. Multiple logical networks share a project-owned
+packet network with per-endpoint segment membership, not separate NICs.
+DNS, ARP and direct peer IP delivery require a shared segment. `expose`
 declares internal TCP ports without publishing them. Local file secrets use
 read-only, single-file shares at `/run/secrets/KEY`. The file-only constraint
 persists in reserved `io.pvisor.compose.file-secret.*` labels so that a
@@ -1570,14 +1579,14 @@ job to the project network without claiming the service alias or ports.
 `Project::up_until` and `stop_attached` fence frontend interruption by owner
 epoch. The owner indexes observed stdout/stderr ends and UTC times beside
 unchanged raw logs. `Store::compose_logs` can start at the latest launch or
-tail lines in each stream; legacy unindexed output has no inferred timestamp.
+tail lines across both streams; legacy unindexed output has no inferred timestamp.
 The builder stages completed OCI sources on the build workspace's filesystem
 before streaming into the selected pool, allowing an image store on another
 filesystem without cross-device rootfs renames.
 Changed runtime configuration or local image IDs trigger selective replacement. All replacement candidates are
 admitted before stopping old members; pending ownership prevents direct starts
-and lets retry complete interrupted promotion. Named volumes and inherited image
-anonymous mounts survive recreation; container writable uppers do not. Partial
+and lets retry complete interrupted promotion. Named volumes and retained
+anonymous mount targets survive recreation; container writable uppers do not. Partial
 multi-service failure retains resources rather than attempting rollback.
 Before moving a Compose member out of the active catalog, the runtime durably
 records its project, service, exact container ID and directory identity. Both

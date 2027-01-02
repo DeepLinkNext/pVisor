@@ -33,6 +33,9 @@ enum ComposeCommand {
         /// Validate without printing the configuration.
         #[arg(short, long)]
         quiet: bool,
+        /// Also require VM support for the requested runtime, network and privilege settings.
+        #[arg(long)]
+        check_runtime: bool,
         /// Print only service names.
         #[arg(long, group = "config_list")]
         services: bool,
@@ -42,7 +45,7 @@ enum ComposeCommand {
         /// Print declared volume keys.
         #[arg(long, group = "config_list")]
         volumes: bool,
-        /// Print the project's default network key.
+        /// Print logical network keys.
         #[arg(long, group = "config_list")]
         networks: bool,
         /// Serialize the resolved project as YAML or JSON.
@@ -117,6 +120,12 @@ enum ComposeCommand {
         #[arg(value_name = "SERVICE")]
         services: Vec<String>,
     },
+    /// Print the active host endpoint for a service's private TCP port.
+    Port {
+        service: String,
+        #[arg(value_parser = super::port::guest_port, value_name = "PRIVATE_PORT")]
+        port: std::num::NonZeroU16,
+    },
     /// List project containers.
     Ps {
         /// Include stopped containers.
@@ -132,7 +141,7 @@ enum ComposeCommand {
         /// Follow log output.
         #[arg(short, long)]
         follow: bool,
-        /// Show the last N lines per output stream, or all available lines.
+        /// Show the last N lines per container, or all available lines.
         #[arg(short = 'n', long, value_name = "N|all", value_parser = tail, default_value = "all")]
         tail: docker::LogStart,
         /// Omit the service name prefix.
@@ -257,12 +266,13 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         );
     }
     let mode = match args.command {
-        ComposeCommand::Config { .. }
-        | ComposeCommand::Pull(_)
+        ComposeCommand::Config { .. } | ComposeCommand::Build { check: true, .. } => LoadMode::Plan,
+        ComposeCommand::Pull(_)
         | ComposeCommand::Build { .. }
         | ComposeCommand::Run { .. }
         | ComposeCommand::Up { .. } => LoadMode::Admission,
         ComposeCommand::Ps { .. }
+        | ComposeCommand::Port { .. }
         | ComposeCommand::Logs { .. }
         | ComposeCommand::Exec { .. }
         | ComposeCommand::Start(_)
@@ -278,6 +288,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
     )?;
     if let ComposeCommand::Config {
         quiet,
+        check_runtime,
         services,
         images,
         volumes,
@@ -287,6 +298,11 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
     } = args.command
     {
         let order = project.order(&selected, true)?;
+        if check_runtime {
+            project.check_runtime()?;
+        } else if !quiet && let Err(error) = project.check_runtime() {
+            eprintln!("Warning: configuration is valid but cannot be started by pVisor: {error:#}");
+        }
         if !quiet {
             if services {
                 for service in order {
@@ -301,7 +317,9 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                     println!("{key}");
                 }
             } else if networks {
-                println!("default");
+                for key in project.network_keys() {
+                    println!("{key}");
+                }
             } else {
                 let format = if format == "json" {
                     ConfigFormat::Json
@@ -325,6 +343,11 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         let selected = project.order(&services, with_dependencies)?;
         let overrides = build::arguments(&build_args)?;
         if check {
+            if let Err(error) = project.check_runtime() {
+                eprintln!(
+                    "Warning: checking build inputs only; cannot start this project: {error:#}"
+                );
+            }
             for service in project.check_build(&selected, &overrides)? {
                 println!("{service}: build check passed");
             }
@@ -340,6 +363,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
     }
     // Configuration and selection failures must not initialize Docker storage.
     let selection = match &args.command {
+        ComposeCommand::Port { service, .. } => std::slice::from_ref(service),
         ComposeCommand::Pull(args) | ComposeCommand::Start(args) => &args.services[..],
         ComposeCommand::Up { services, .. }
         | ComposeCommand::Ps { services, .. }
@@ -477,13 +501,20 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 volumes,
             )?;
         }
+        ComposeCommand::Port { service, port } => {
+            let members = project.instances(&store, std::slice::from_ref(&service))?;
+            let instance = members
+                .first()
+                .with_context(|| format!("service {service} is not running"))?;
+            super::port::write_ports(io::stdout().lock(), instance.published_ports(), Some(port))?;
+        }
         ComposeCommand::Ps {
             all,
             quiet,
             services,
         } => {
             if !quiet {
-                println!("NAME\tSERVICE\tSTATUS\tCONTAINER ID");
+                println!("NAME\tSERVICE\tSTATUS\tCONTAINER ID\tPORTS");
             }
             for instance in project.instances(&store, &services)? {
                 if !all && instance.state != "running" {
@@ -497,7 +528,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                         .map(|status| format!(" ({})", status.state))
                         .unwrap_or_default();
                     println!(
-                        "{}\t{}\t{}{health}\t{}",
+                        "{}\t{}\t{}{health}\t{}\t{}",
                         instance.name,
                         instance
                             .compose
@@ -505,7 +536,8 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                             .context("container has no Compose metadata")?
                             .service,
                         instance.state,
-                        instance.id
+                        instance.id,
+                        super::port::display(instance.published_ports())
                     );
                 }
             }

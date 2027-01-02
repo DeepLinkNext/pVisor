@@ -208,6 +208,55 @@ COPY --from=2 /data /data
 }
 
 #[test]
+fn build_check_keeps_heredoc_text_and_validates_cross_target_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path());
+    opts.platform = Some("wasi/wasm".into());
+    let source = "FROM --platform=$BUILDPLATFORM linux AS tools\nRUN <<'END' bash\n  echo \"$NAME\"\n# body\nEND\nFROM scratch\nCOPY --link --from=tools /out /app.wasm\n";
+    fs::write(&opts.file, source).unwrap();
+    let recipe = prepare(None, &opts, None).unwrap().recipe;
+    assert_eq!(
+        recipe.stages[0].steps[0].value,
+        "<<'END' bash\n  echo \"$NAME\"\n# body\nEND"
+    );
+    assert_eq!(recipe.stages[1].steps[0].line, 7);
+    check(&opts, None).unwrap();
+    for invalid in [
+        format!("{source}RUN ./app.wasm\n"),
+        source.replace("--from=tools", "--from=missing"),
+        source.replace("--link", "--link=maybe"),
+        source.replace("FROM scratch", "FROM other"),
+        source.replace("END\nFROM", "MISSING\nFROM"),
+    ] {
+        fs::write(&opts.file, &invalid).unwrap();
+        assert!(check(&opts, None).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn linked_copy_never_follows_a_destination_symlink_or_reuses_previous_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("inputs");
+    fs::create_dir(&context).unwrap();
+    fs::write(context.join("payload"), b"safe").unwrap();
+    std::os::unix::fs::symlink("/tmp", context.join("link")).unwrap();
+    let store = Store::open(dir.path().join("store")).unwrap();
+    let opts = options(&context);
+    let input = "FROM scratch AS source\nCOPY payload /payload\nFROM scratch\nCOPY link /link\nCOPY --link --from=source /payload /fresh\n";
+    fs::write(&opts.file, input).unwrap();
+    let image = build(&store, &opts).unwrap();
+    for target in ["/link", "/link/subdir", "/fresh"] {
+        fs::write(&opts.file, format!("{input}COPY --link payload {target}\n")).unwrap();
+        let error = format!("{:#}", build(&store, &opts).unwrap_err());
+        assert!(error.contains("fresh destination"), "{error}");
+        assert_eq!(
+            store.local_image("example:test").unwrap().unwrap().id,
+            image.id
+        );
+    }
+}
+
+#[test]
 fn build_check_delimits_unused_heredocs_without_discovering_fake_stages() {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(dir.path());

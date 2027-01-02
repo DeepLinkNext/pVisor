@@ -100,6 +100,7 @@ impl Project {
             self.service_env_files_resolved,
             "Compose run requires resolved service env files"
         );
+        self.check_runtime()?;
         let mut definition = self
             .document
             .services
@@ -133,6 +134,7 @@ impl Project {
         self.ensure_volumes(store, &[service.to_owned()])?;
         let mut config = self.service_request(service, &definition, store, &image)?;
         config.name = Some(format!("compose-run-{}", uuid()));
+        config.ipv4_address = None;
         config.ports.clear();
         config.interactive = false;
         config.tty = None;

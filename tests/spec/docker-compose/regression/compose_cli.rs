@@ -116,6 +116,64 @@ fn compose_file_and_environment_select_one_project_before_accessing_storage() {
 }
 
 #[test]
+fn compose_planning_preserves_runtime_requests_and_refuses_unsupported_launches() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("compose.yaml");
+    for (field, value) in [
+        ("network_mode", "host"),
+        ("ports", "['127.0.0.1:53:53/udp']"),
+        ("cap_add", "[NET_ADMIN]"),
+        ("sysctls", "{net.ipv4.conf.all.src_valid_mark: '1'}"),
+        ("runtime", "io.containerd.wasmedge.v1"),
+    ] {
+        fs::write(
+            &file,
+            format!("name: checks\nservices: {{app: {{image: example, {field}: {value}}}}}"),
+        )
+        .unwrap();
+        let plan = call(root.path(), &["compose", "config", "--format", "json"]);
+        assert!(plan.status.success(), "{plan:?}");
+        let doc: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+        let expected: serde_json::Value = serde_yaml::from_str(value).unwrap();
+        assert_eq!(doc["services"]["app"][field], expected);
+        assert!(String::from_utf8_lossy(&plan.stderr).contains("cannot be started"));
+        for command in [
+            &["compose", "config", "--check-runtime"][..],
+            &["compose", "up", "-d"],
+            &["compose", "run", "--rm", "app"],
+        ] {
+            let out = call(root.path(), command);
+            assert!(!out.status.success(), "{field}: {out:?}");
+            assert!(!root.path().join("store").exists());
+            assert!(!root.path().join("sessions").exists());
+        }
+    }
+}
+
+#[test]
+fn compose_home_binds_use_the_invoking_home_not_the_project_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    fs::write(
+        root.path().join("compose.yaml"),
+        "name: demo\nservices: {app: {image: local, volumes: ['~/data:/data']}}",
+    )
+    .unwrap();
+    let out = call_env(
+        root.path(),
+        &["compose", "config", "--format", "json"],
+        &[("HOME", home.to_str().unwrap())],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        doc["services"]["app"]["volumes"][0],
+        format!("{}/data:/data:rw", home.display())
+    );
+    assert!(!home.exists());
+}
+
+#[test]
 fn compose_help_and_config_do_not_create_a_store_or_session() {
     let directory = tempfile::tempdir().unwrap();
     for args in [
@@ -124,6 +182,7 @@ fn compose_help_and_config_do_not_create_a_store_or_session() {
         vec!["compose", "exec", "--help"],
         vec!["compose", "logs", "--help"],
         vec!["compose", "ps", "--help"],
+        vec!["compose", "port", "--help"],
         vec!["compose", "down", "--help"],
         vec!["compose", "build", "--help"],
         vec!["help", "compose"],

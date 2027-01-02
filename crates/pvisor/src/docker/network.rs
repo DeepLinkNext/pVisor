@@ -47,7 +47,7 @@ struct Catalog {
     networks: Vec<Network>,
 }
 
-fn subnet(value: &str) -> anyhow::Result<Ipv4Addr> {
+pub(super) fn subnet(value: &str) -> anyhow::Result<Ipv4Addr> {
     let (address, prefix) = value
         .split_once('/')
         .context("network subnet must be IPv4 CIDR")?;
@@ -317,49 +317,42 @@ impl Store {
             Err(e) if force && e.to_string() == "network not found" => return Ok(()),
             Err(e) => return Err(e),
         };
-        self.remove_network_locked(networks, &network)
+        self.remove_networks_locked(networks, |n| n.id == network.id)
     }
 
     pub(super) fn remove_project_network(&self, project: &str) -> anyhow::Result<()> {
         let _guard = self.lock()?;
-        let networks = self.network_catalog()?;
-        let name = format!("{project}_default");
-        if let Some(network) = networks
-            .iter()
-            .find(|network| {
-                network.name == name && network.compose_project.as_deref() == Some(project)
-            })
-            .cloned()
-        {
-            self.remove_network_locked(networks, &network)?;
-        }
-        Ok(())
+        self.remove_networks_locked(self.network_catalog()?, |n| {
+            n.compose_project.as_deref() == Some(project)
+        })
     }
 
-    fn remove_network_locked(
+    fn remove_networks_locked(
         &self,
-        networks: Vec<Network>,
-        network: &Network,
+        mut networks: Vec<Network>,
+        selected: impl Fn(&Network) -> bool,
     ) -> anyhow::Result<()> {
-        ensure!(!network.builtin, "built-in networks cannot be removed");
-        for instance in self.all()? {
-            if attached(&instance, network)
-                && (network.compose_project.is_some() || self.holds_address(&instance)?)
-            {
-                bail!(
-                    "network has attached containers: {} ({}); list them with pvisor ps -a --filter network={}",
-                    instance.name,
-                    instance.state,
-                    network.id
-                );
+        if !networks.iter().any(&selected) {
+            return Ok(());
+        }
+        let instances = self.all()?;
+        for network in networks.iter().filter(|n| selected(n)) {
+            ensure!(!network.builtin, "built-in networks cannot be removed");
+            for instance in &instances {
+                if attached(instance, network)
+                    && (network.compose_project.is_some() || self.holds_address(instance)?)
+                {
+                    bail!(
+                        "network has attached containers: {} ({}); list them with pvisor ps -a --filter network={}",
+                        instance.name,
+                        instance.state,
+                        network.id
+                    );
+                }
             }
         }
-        self.save_networks(
-            networks
-                .into_iter()
-                .filter(|n| n.id != network.id)
-                .collect(),
-        )
+        networks.retain(|n| !selected(n));
+        self.save_networks(networks)
     }
 
     // One owner holds the lease across the terminal -> backoff -> retry gap.

@@ -94,6 +94,8 @@ fn require_native_platform(platform: &str) -> anyhow::Result<()> {
 
 pub use pvisor_core::parse_container_memory_mib as parse_memory_limit;
 
+const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// Parse short TCP publishing syntax: GUEST, HOST:GUEST or IPv4:HOST:GUEST,
 /// optionally suffixed `/tcp`. Omitted address is 0.0.0.0; empty/omitted/zero
 /// host port requests an ephemeral port. Reject non-TCP protocols, ranges,
@@ -1334,6 +1336,13 @@ impl Store {
         config: Create,
         progress: &mut dyn FnMut(PullProgress),
     ) -> anyhow::Result<Instance> {
+        ensure!(
+            !config
+                .labels
+                .keys()
+                .any(|key| key.starts_with("io.pvisor.compose.")),
+            "io.pvisor.compose.* labels are reserved for Compose admission"
+        );
         self.create_member(config, progress, None)
     }
 
@@ -1581,14 +1590,17 @@ impl Store {
             .unwrap_or_else(|| format!("pvisor_{}", &id[..12]));
         let _names = self.check_staged_names(&[&name], StartupDeadline::default())?;
         containers::check_new_identities(&self.all()?, [(id.as_str(), name.as_str())])?;
-        self.assign_network(
-            &mut config,
-            &name,
-            membership
-                .as_ref()
-                .filter(|m| m.replaces.is_none())
-                .map(|m| m.service.as_str()),
-        )?;
+        if let Some(previous) = membership.as_ref().and_then(|m| m.replaces.as_deref()) {
+            // Pending replacements cannot start. They may reserve their own
+            // predecessor's static IP until promotion, never a third party's.
+            self.assign_network_excluding(&mut config, &name, None, &[previous])?;
+        } else {
+            self.assign_network(
+                &mut config,
+                &name,
+                membership.as_ref().map(|m| m.service.as_str()),
+            )?;
+        }
         let directory = self.directory(&id);
         private_directory(&directory)?;
         for path in ["upper", "work"] {
@@ -1612,11 +1624,13 @@ impl Store {
             env.remove(key);
         }
         env.extend(config.env.clone());
-        env.entry("PATH".into()).or_insert_with(|| {
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()
-        });
+        env.entry("PATH".into())
+            .or_insert_with(|| DEFAULT_GUEST_PATH.into());
         let user = config.user.clone().unwrap_or_else(|| image.user.clone());
         let mut labels = self.image_labels(&image)?;
+        // Images must not be able to grant their own peer memberships or
+        // override launch metadata chosen by Compose.
+        labels.retain(|key, _| !key.starts_with("io.pvisor.compose."));
         labels.extend(config.labels);
         config.labels = labels;
         let profile = ContainerProfile {
@@ -3318,6 +3332,9 @@ fn spawn_vm<Backing>(
             .as_ref()
             .map(crate::PeerNetworkSettings::resolve)
             .transpose()?;
+        if let Some(segments) = instance.config.labels.get(compose::networks::GROUPS) {
+            config.peer_segments = segments.split(',').map(str::to_owned).collect();
+        }
         let (transport, stream) = UnixStream::pair()?;
         transport.set_nonblocking(true)?;
         network = Some(VmNetwork::start_with_tcp(config, listeners, move || {
@@ -3536,6 +3553,11 @@ fn run_vm<Backing>(
     let mut guest = pvisor_init::api::GuestConfig {
         argv: instance.argv,
         env: instance.env,
+        hostname: instance
+            .config
+            .labels
+            .get(compose::networks::HOSTNAME)
+            .cloned(),
         cwd: instance.cwd,
         stdio_ports: Some([false, true, true]),
         process: Some(pvisor_init::api::ProcessConfig {
