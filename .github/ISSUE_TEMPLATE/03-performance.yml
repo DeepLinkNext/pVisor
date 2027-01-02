@@ -1,0 +1,30 @@
+name: Performance report / 性能报告
+description: Share a reproducible measurement or regression. / 提交可复现的性能数据或回归。
+title: "[Performance] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Benchmark methodology](https://deeplinknext.github.io/pVisor/benchmarks/). Use public inputs; remove secrets, customer data and private traces. Report vulnerabilities through [SECURITY.md](https://github.com/DeepLinkNext/pVisor/security/policy).
+        请仅提交脱敏后的输入和结果，安全问题请私下报告。
+  - type: textarea
+    id: environment
+    attributes:
+      label: Configuration / 运行配置
+      description: pVisor version or commit, OS, CPU, RAM, filesystem, guest kernel, resource limits, mount mode and concurrency.
+    validations:
+      required: true
+  - type: textarea
+    id: method
+    attributes:
+      label: Workload and baseline / 测量方法与对照组
+      description: Provide commands, comparison version or runtime, cache state, timing boundaries, warmups and a correctness check.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Results and impact / 结果与影响
+      description: Give units, sample count, successful, failed and unknown outcomes. Separate startup from completion, review and retesting when measured.
+    validations:
+      required: true

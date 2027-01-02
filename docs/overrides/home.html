@@ -11,106 +11,229 @@
     {% block content %}
 <div class="pc-home" tabindex="-1">
   <section class="pc-home-hero">
-    <div class="pc-home-hero-grid">
+    <div class="pc-home-masthead">
+      <div class="pc-home-identity">
+        <img src="{{ 'assets/logos/pvisor-logo.png' | url }}" width="1629" height="471" alt="pVisor">
+        <a href="community/changelog/#v050">{{ '0.5.0 待发布' if zh else '0.5.0 preview' }} <span aria-hidden="true">→</span></a>
+      </div>
+      <h1>{{ page.meta.title }}</h1>
+      <p id="beyond-containers-built-for-agents" lang="en">{{ page.meta.tagline }}</p>
+      <p class="pc-home-summary">{{ page.meta.summary }}</p>
+      <div class="pc-home-actions">
+        <a class="pc-home-btn primary" href="start/container-quickstart/">{{ '运行第一个容器' if zh else 'Run your first container' }} <span aria-hidden="true">→</span></a>
+        <a class="pc-home-btn" href="community/media-kit/#v050-film" data-film-link>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3 1.5v13l11-6.5z"/></svg>
+          {{ '观看短片' if zh else 'Watch film' }} <span>0:40</span>
+        </a>
+      </div>
+      <img class="pc-home-field" src="{{ 'assets/logos/pvisor-field.webp' | url }}" width="736" height="630" alt="" fetchpriority="high">
+    </div>
+    <dialog class="pc-home-film" aria-label="{{ 'pVisor 0.5.0 发布短片' if zh else 'pVisor 0.5.0 release film' }}">
+      <form method="dialog">
+        <span>pVisor 0.5.0</span>
+        <button type="submit" aria-label="{{ '关闭' if zh else 'Close' }}" autofocus>×</button>
+      </form>
+      <video controls playsinline preload="none" src="community/assets/pvisor-0.5.0.mp4" aria-label="{{ '计算矩阵，无声短片' if zh else 'The π Field, silent film' }}"></video>
+      <div class="pc-film-error" hidden>
+        <p role="alert">{{ '短片加载失败。请检查网络连接或阅读短片介绍。' if zh else 'The film could not load. Check your connection or read the synopsis.' }}</p>
+        <button type="button" data-film-retry>{{ '重试' if zh else 'Retry' }}</button>
+        <a href="community/media-kit/#v050-film">{{ '阅读短片介绍' if zh else 'Read the synopsis' }}</a>
+      </div>
+    </dialog>
+  </section>
+  <section class="pc-home-section pc-home-intro" aria-labelledby="why-agents">
+    {{ page.content }}
+    <nav class="pc-home-run-links" aria-label="{{ '首页章节' if zh else 'On this page' }}">
+      <a href="#workspace-versions">{{ '工作区版本' if zh else 'Workspace versions' }}</a>
+      <a href="#staged-task-demo">{{ '冲突演示' if zh else 'Conflict demo' }}</a>
+      <a href="#measurements">{{ '性能实测' if zh else 'Benchmarks' }}</a>
+      <a href="#try-container">{{ '试运行容器' if zh else 'First run' }}</a>
+    </nav>
+  </section>
+  <section class="pc-home-section" id="workspace-versions" aria-labelledby="versions-title">
+    <div class="pc-home-pair">
       <div class="pc-home-copy">
-        <h1>pVisor</h1>
-        <div class="pc-home-intro">{{ page.content }}</div>
-        <div class="pc-home-actions">
-          <a class="pc-home-btn primary" href="start/container-quickstart/"><span>{{ '运行第一个容器' if zh else 'Run your first container' }}</span><span aria-hidden="true">→</span></a>
-          <a class="pc-home-btn" href="#measurements">{{ '查看实测数据' if zh else 'See benchmarks' }}<span aria-hidden="true">↓</span></a>
-        </div>
-        <pre class="pc-home-install"><code>python -m pip install pvisor-sandbox</code></pre>
-        <details class="pc-home-brew">
-          <summary>{{ '或通过 Homebrew 安装' if zh else 'Or install with Homebrew' }}</summary>
-          <pre class="pc-home-install"><code>brew tap DeepLink-org/formula https://github.com/DeepLink-org/Formula.git
-brew install DeepLink-org/formula/pvisor</code></pre>
-          <a href="start/installation/#native-downloads">{{ 'Homebrew 与原生安装说明' if zh else 'Homebrew and native installation guide' }}</a>
+        <h2 id="versions-title">{{ 'Agent 继续工作，你复测上一版' if zh else 'Retest a fix while the agent moves on' }}</h2>
+        <p>{{ '改用十进制后，金额测试通过了。Agent 接下来要改运费。等当前工具执行完毕，暂停其他写入，把这次修复固定在工作区版本 v2。' if zh else 'The decimal fix passes the pricing test. Before the agent starts on shipping, let the tool finish, pause other writers and pin the current workspace version, v2.' }}</p>
+        <p>{{ '现在 Agent 可以继续改运费。你可以单独审阅 v2，或在新的离线 VM 里复测 v2 的文件，不会带上 v3 的运费改动。' if zh else 'Let the agent work on shipping. You can review the v2 diff or retest those files in a fresh offline VM without the shipping changes in v3.' }}</p>
+        <p>{{ '固定版本只保留文件，不恢复进程，也不写回项目。确认来源容器退出后，再选择文件、检查冲突并批准写回。' if zh else 'A pin preserves files without restoring a process or updating your project. Once the source container has exited, select files, check for conflicts and approve the writeback.' }}</p>
+        <p>{{ '只接受部分文件？请' if zh else 'Keeping only some files? ' }}<a href="guides/review-apply/#check-selection">{{ '复测写回后的组合' if zh else 'Retest the combination you applied' }}</a>{{ '。' if zh else '.' }}</p>
+      </div>
+      <figure class="pv-branch">
+        <svg viewBox="0 0 360 176" role="img" aria-label="{{ '示例：从 v1 开始，固定含金额修复的 v2。原容器在 v3 调整运费，新离线 VM 从 v2 复测。' if zh else 'Example: pin the pricing fix at v2. The original container advances to v3 for shipping while a new offline VM retests v2.' }}">
+          <path class="pv-wire" d="M50 50H308"/>
+          <path class="pv-wire pv-amber" d="M170 50C261 50 204 132 271 132H308"/>
+          <circle class="pv-node" cx="50" cy="50" r="6"/>
+          <rect class="pv-node pv-amber-node" x="162" y="42" width="16" height="16" rx="3"/>
+          <circle class="pv-node" cx="308" cy="50" r="6"/>
+          <circle class="pv-node pv-amber-node" cx="308" cy="132" r="6"/>
+          <text x="50" y="25">{{ '导入项目' if zh else 'Import' }}</text>
+          <text x="170" y="25">{{ '修复金额' if zh else 'Pricing fix' }}</text>
+          <text x="308" y="25">{{ '调整运费' if zh else 'Shipping' }}</text>
+          <text x="50" y="80">v1</text>
+          <text class="pv-pin" x="164" y="80">{{ 'v2 · 已固定' if zh else 'v2 · pinned' }}</text>
+          <text x="308" y="80">v3</text>
+          <text class="pv-pin" x="303" y="112">{{ '离线 VM' if zh else 'Offline VM' }}</text>
+          <text x="303" y="162">{{ '复测 v2' if zh else 'Retest v2' }}</text>
+        </svg>
+        <figcaption>
+          <strong>{{ '工作区版本 · 主线源码' if zh else 'Workspace versions · main branch' }}</strong>
+          {{ '稳定版 0.4.0 尚未提供。示例使用 Linux x86_64/KVM 和实验性 RNGK 内核。独立 OCI 容器只有一个暂存挂载，存储后端为 WAL + LSM。' if zh else 'Unavailable in stable 0.4.0. This example uses Linux x86_64/KVM and the experimental RNGK kernel. The standalone OCI container has one staged mount backed by WAL + LSM.' }}
+        </figcaption>
+      </figure>
+    </div>
+    <p class="pc-home-run-links">
+      <a href="start/installation/#nightly-source">{{ '从源码构建' if zh else 'Build from source' }}</a>
+      <a href="reference/cli/#workspace-versions">{{ '固定版本并审阅差异' if zh else 'Pin a version and review the diff' }}</a>
+      <a href="reference/cli/#version-exec">{{ '从固定版本启动新 VM' if zh else 'Start a new VM from the pin' }}</a>
+    </p>
+    <details class="pv-demo-disclosure">
+      <summary>{{ '浏览器演示：测试通过了，为什么仍会拒绝写回？' if zh else 'Browser demo: Why can a passing fix still conflict?' }}</summary>
+      {% include "home-demo.html" %}
+    </details>
+  </section>
+  {% include "home-mechanisms.html" %}
+  <section class="pc-home-section" id="measurements" aria-labelledby="measurements-title">
+    <header class="pv-section-heading">
+      <h2 id="measurements-title">{{ '冷启动和内存共享的实测结果' if zh else 'Cold starts and memory trade-offs' }}</h2>
+      <a href="benchmarks/">{{ '查看全部实验' if zh else 'All benchmarks' }}</a>
+    </header>
+    <p class="pc-home-stats-source">{{ '两组独立实验均使用 pVisor 0.4.0、Linux/KVM 和 Linux 客户机。' if zh else 'Two separate experiments with pVisor 0.4.0 on Linux/KVM using Linux guests.' }}</p>
+    <div class="pc-home-pair">
+      <div>
+        <h3 id="cold-start">{{ '新节点：只用 Python 镜像里的 Shell' if zh else 'Cold start: running a shell in a Python image' }}</h3>
+        <table class="pv-comparison" aria-labelledby="cold-start">
+          <thead><tr>
+            <th scope="col">{{ '空缓存' if zh else 'Empty cache' }}</th>
+            <th scope="col"><a href="benchmarks/lazy-image-startup/#transfer">{{ '传输量' if zh else 'Transfer' }}</a></th>
+            <th scope="col"><a href="benchmarks/lazy-image-startup/#application-comparison">{{ '首次输出' if zh else 'First output' }}</a></th>
+          </tr></thead>
+          <tbody>
+            <tr><th scope="row">{{ 'Docker 完整拉取' if zh else 'Docker full pull' }}</th><td>41.31 MiB</td><td>1,437 ms</td></tr>
+            <tr><th scope="row">pVisor Image Pack</th><td>1.26 MiB</td><td>253 ms</td></tr>
+          </tbody>
+        </table>
+        <p>{{ '从本机 HTTPS 源读取 Python 3.12 slim，取 30 轮中位数。Image Pack 已提前发布。传输量统计到退出，计时到首次正确输出。' if zh else 'Medians of 30 runs with Python 3.12 slim over local HTTPS. The Image Pack was published in advance. Transfer includes bytes through exit. Timing ends at the first correct output.' }}</p>
+        <p><a href="benchmarks/lazy-image-startup/#local-access">{{ '另一项热缓存测试' if zh else 'In a separate warm-cache test' }}</a>{{ '中，Docker 用 132 ms 完成 Python SQLite 查询，pVisor 用了 333 ms。' if zh else ', a Python SQLite query took 132 ms with Docker and 333 ms with pVisor.' }}</p>
+      </div>
+      <div>
+        <h3 id="shared-pages">{{ '四台 VM：读取相同的 64 MiB 数据' if zh else 'Four VMs: reading the same 64 MiB dataset' }}</h3>
+        <table class="pv-comparison" aria-labelledby="shared-pages">
+          <thead><tr>
+            <th scope="col">{{ '页共享' if zh else 'Page sharing' }}</th>
+            <th scope="col"><a href="benchmarks/vm-memory/#linux-lifecycle">{{ '整组 PSS' if zh else 'Group PSS' }}</a></th>
+            <th scope="col"><a href="benchmarks/vm-memory/#readback-cost">{{ '完整读回' if zh else 'Full readback' }}</a></th>
+          </tr></thead>
+          <tbody>
+            <tr><th scope="row">{{ '关闭' if zh else 'Off' }}</th><td>475 MiB</td><td>244 ms</td></tr>
+            <tr><th scope="row">{{ '开启' if zh else 'On' }}</th><td>281 MiB</td><td>471 ms</td></tr>
+          </tbody>
+        </table>
+        <p>{{ '每种配置各测一次。空闲 10 秒后，开启共享的整组 PSS 更低，但重新读取并校验全部数据花了更长时间。' if zh else 'One run per configuration. Sharing reduced group PSS after 10 seconds idle, but reading and checking all the data again took longer.' }}</p>
+        <p><a href="benchmarks/density/">{{ '规划并发容量时，比较实际完成的任务数' if zh else 'Compare completed tasks when sizing a worker' }}</a></p>
+      </div>
+    </div>
+  </section>
+  <section class="pc-home-section" id="try-container">
+    <div class="pc-home-pair">
+      <div class="pc-home-copy">
+        <h2>{{ '先用稳定版跑一个容器' if zh else 'Try a container with the stable CLI' }}</h2>
+        <p>{{ '在支持 KVM 的 Linux x86_64 主机或 Apple Silicon Mac 上，让 Alpine 在离线虚拟机中输出' if zh else 'On Linux x86_64 with KVM or a Mac with Apple Silicon, run Alpine in an offline VM and look for' }} <samp>hello</samp>{{ '。无需模型账号。' if zh else '. No model account needed.' }}</p>
+        <p><a href="start/container-quickstart/">{{ '检查环境并用 Shell 安装稳定版 CLI' if zh else 'Check your host and run the stable CLI installer' }}</a></p>
+        <details class="pc-home-path">
+          <summary>{{ '已用 Shell 安装？在新终端设置 PATH' if zh else 'Installed with the script? Set PATH in a new terminal' }}</summary>
+          <div class="pc-home-terminal" id="install-path">
+            <div class="pc-home-terminal-bar">{{ '稳定版 · 默认安装目录' if zh else 'Stable CLI · default installation' }}</div>
+            <pre class="pc-home-install"><code>export PATH="$HOME/.local/share/pvisor/cli/current/bin:$PATH"
+command -v pvisor
+pvisor --version</code></pre>
+          </div>
+          <p class="pc-home-platforms">{{ '路径应以 cli/current/bin/pvisor 结尾。' if zh else 'The path should end in cli/current/bin/pvisor. ' }}<a href="start/installation/#shell-installer">{{ '核对安装路径' if zh else 'Check the installation path' }}</a></p>
         </details>
-        <p class="pc-home-platforms">Linux x86_64 / KVM · Apple Silicon / HVF<br><a href="start/installation/">{{ '安装指南 · pip 请使用 Python 3.10+ 虚拟环境' if zh else 'Installation · use pip in a Python 3.10+ virtual environment' }}</a></p>
+        <details class="pc-home-brew">
+          <summary>{{ '改用 pip 或 Homebrew' if zh else 'Use pip or Homebrew instead' }}</summary>
+          <div class="pc-home-terminal" id="install-pip">
+            <div class="pc-home-terminal-bar">{{ 'pip · Python 3.10+ 虚拟环境' if zh else 'pip · Python 3.10+ virtual environment' }}</div>
+            <pre class="pc-home-install"><code>python -m pip install pvisor-sandbox</code></pre>
+          </div>
+          <div class="pc-home-terminal" id="install-brew">
+            <div class="pc-home-terminal-bar">Homebrew</div>
+            <pre class="pc-home-install"><code>brew tap DeepLink-org/formula https://github.com/DeepLink-org/Formula.git &amp;&amp;
+brew install DeepLink-org/formula/pvisor</code></pre>
+          </div>
+          <a href="start/installation/">{{ '安装指南与故障排查' if zh else 'Installation and troubleshooting' }}</a>
+        </details>
       </div>
       <div class="pc-home-terminal-wrap pc-home-examples" role="group" aria-label="{{ '命令示例' if zh else 'Command examples' }}">
         <input class="pc-home-example-radio" type="radio" name="pc-home-example" id="pc-home-docker" aria-controls="pc-home-docker-example" checked>
-        <label class="pc-home-example-label" for="pc-home-docker">{{ '容器命令' if zh else 'Container commands' }}</label>
+        <label class="pc-home-example-label" for="pc-home-docker">{{ '运行容器' if zh else 'Run a container' }}</label>
         <input class="pc-home-example-radio" type="radio" name="pc-home-example" id="pc-home-session" aria-controls="pc-home-session-example">
-        <label class="pc-home-example-label" for="pc-home-session">{{ '审查 Agent 改动' if zh else 'Review agent edits' }}</label>
+        <label class="pc-home-example-label" for="pc-home-session">{{ '审阅暂存改动' if zh else 'Review edits' }}</label>
         <div class="pc-home-docker-example" id="pc-home-docker-example">
           <div class="pc-home-terminal" data-ui>
-            <div class="pc-home-terminal-bar">{{ '每个镜像容器一台 VM' if zh else 'One VM per image container' }}</div>
-            <pre class="pc-home-terminal-body"><code><span class="pc-home-comment"># {{ '宿主拉取镜像，客户机离线执行' if zh else 'The host pulls the image. The guest runs offline.' }}</span>
-pvisor run --rm --network none alpine:3.20 echo hello
-
-<span class="pc-home-comment"># {{ '在同一容器里继续执行命令' if zh else 'Keep a container running for more commands' }}</span>
-pvisor run -d --name demo --network none \
-  alpine:3.20 sleep 600
-pvisor ps
-pvisor exec demo echo hello
-pvisor stop demo
-pvisor rm demo</code></pre>
+            <div class="pc-home-terminal-bar">{{ 'Shell · 宿主拉取镜像，客户机离线运行' if zh else 'Shell · Host pulls the image, guest runs offline' }}</div>
+            <pre class="pc-home-terminal-body"><code>pvisor run --rm --network none \
+  alpine:3.20 echo hello</code></pre>
+            <p class="pc-home-terminal-note">{{ '预期输出' if zh else 'Expected output' }} <samp>hello</samp></p>
           </div>
-          <p class="pc-home-requirement"><a href="guides/agents/codex/#codex-vm">{{ '用 Codex 修复测试并选择写回' if zh else 'Fix a test with Codex and choose what to keep' }}</a> · {{ '支持部分 Docker CLI 和 Compose 命令，不提供 Docker Engine API。' if zh else 'A subset of Docker CLI and Compose commands, not the Docker Engine API.' }} <a href="reference/cli/#container-commands">{{ '查看支持范围' if zh else 'See supported commands' }}</a></p>
+          <p class="pc-home-requirement">{{ '退出后自动删除容器，保留镜像缓存。pVisor 支持部分 Docker 命令，不提供 Docker Engine API。' if zh else 'The container is removed on exit. The image stays cached. pVisor supports a subset of Docker commands, not the Docker Engine API.' }}</p>
+          <p class="pc-home-run-links">
+            <a href="start/first-run/#docker-exec">{{ '在同一台 VM 运行多条命令' if zh else 'Run more commands in one VM' }}</a>
+            <a href="reference/cli/#container-commands">{{ 'Docker CLI 兼容范围' if zh else 'Supported Docker commands' }}</a>
+          </p>
         </div>
         <div class="pc-home-session-example" id="pc-home-session-example">
+          <p class="pc-home-requirement">{{ 'Linux 上请用新目录和未占用的容器名 edit，不加 --rm。稳定版 0.4.0 可查看差异，交互式清理需要更新的构建。' if zh else 'On Linux, use a fresh directory and an unused name (edit). Omit --rm. Stable 0.4.0 can show the diff, but interactive cleanup needs a newer build. ' }}<a href="start/installation/#verify-installation">{{ '先核对 CLI 选项' if zh else 'Check CLI options first' }}</a></p>
           <div class="pc-home-terminal" data-ui>
-            <div class="pc-home-terminal-bar">{{ '先审查，再写回项目' if zh else 'Review edits before they reach the project' }}</div>
-            <pre class="pc-home-terminal-body"><code><span class="pc-home-comment"># {{ 'Linux：暂存镜像容器对项目的改动' if zh else 'Linux: stage writes from an image container' }}</span>
-mkdir project &amp;&amp; pvisor run --name edit \
-  --network none -v ./project:/work:stage \
-  alpine:3.20 sh -c 'echo hello &gt; /work/hello.txt'
-
-<span class="pc-home-comment"># {{ '对比宿主目录与候选改动' if zh else 'Compare the host directory with the proposal' }}</span>
-ls -A project
-pvisor review edit --diff
-pvisor apply edit -i --path hello.txt</code></pre>
-            <p class="pc-home-terminal-note">{{ '按 d 预览，核对目标与内容后按 y 接收。' if zh else 'Press d to preview. Confirm with y only after checking the target and contents.' }}</p>
+            <div class="pc-home-terminal-bar">{{ 'Linux · 暂存两个文件，只查看差异' if zh else 'Linux · Stage two files and inspect the diff' }}</div>
+            <pre class="pc-home-terminal-body"><code>mkdir stage-demo &amp;&amp;
+pvisor run --name edit --network none \
+  -v ./stage-demo:/work:stage alpine:3.20 \
+  sh -ec 'echo useful &gt; /work/result.txt
+          echo temporary &gt; /work/scratch.txt' &amp;&amp;
+ls -A stage-demo &amp;&amp;
+pvisor review edit --diff</code></pre>
+            <p class="pc-home-terminal-note">{{ '目录应为空，差异中应有 result.txt 和 scratch.txt。结果不符就停止。' if zh else 'Expect an empty directory and two additions: result.txt and scratch.txt. Stop if either check fails.' }}</p>
           </div>
-          <p class="pc-home-requirement"><a href="guides/agents/codex/#codex-vm">{{ '用 Codex 修复测试并选择写回' if zh else 'Fix a test with Codex and choose what to keep' }}</a> · {{ '使用新目录和未占用的名称。暂存挂载不加 --rm。' if zh else 'Use a fresh directory and an unused name. Omit --rm with staged mounts.' }} <a href="start/first-run/#macos-stage">{{ 'Mac 上挑选文件' if zh else 'Keep one file on Mac' }}</a> · <a href="start/first-run/#docker-stage">{{ 'Linux 写回与清理' if zh else 'Verify and clean up on Linux' }}</a> · <a href="#staged-task-demo">{{ '查看并行示例' if zh else 'See parallel agents' }}</a></p>
+          <p class="pc-home-run-links">
+            <a href="start/first-run/#docker-stage-apply">{{ 'Linux：只写回 result.txt 并清理' if zh else 'Linux: keep result.txt and clean up' }}</a>
+            <a href="start/first-run/#macos-stage">{{ 'Mac 暂存工作区' if zh else 'Staging on Mac' }}</a>
+          </p>
         </div>
       </div>
     </div>
   </section>
-  <section class="pc-home-stats" id="measurements">
-    <div class="pc-home-stats-grid">
-      <a href="benchmarks/lazy-image-startup/#transfer">
-        <span class="pc-home-stat-value">1.26<span class="pc-home-stat-unit">MiB</span></span>
-        <span class="pc-home-stat-label">{{ '按需加载：首次运行传输量' if zh else 'On-demand transfer through first exit' }}</span>
-        <span class="pc-home-stat-note">{{ 'Docker 完整拉取：41.31 MiB' if zh else 'Docker full pull: 41.31 MiB' }}</span>
-      </a>
-      <a href="benchmarks/lazy-image-startup/#application-comparison">
-        <span class="pc-home-stat-value">253<span class="pc-home-stat-unit">ms</span></span>
-        <span class="pc-home-stat-label">{{ '从空缓存到首次正确输出' if zh else 'Empty cache to first correct output' }}</span>
-        <span class="pc-home-stat-note">{{ 'Docker 完整拉取并运行：1,437 ms' if zh else 'Docker full pull and run: 1,437 ms' }}</span>
-      </a>
-      <a href="benchmarks/vm-memory/">
-        <span class="pc-home-stat-value">281<span class="pc-home-stat-unit">MiB</span></span>
-        <span class="pc-home-stat-label">{{ '四台 VM 开启页共享后的整组 PSS' if zh else 'Group PSS for four VMs with sharing' }}</span>
-        <span class="pc-home-stat-note">{{ '关闭共享时为 475 MiB，完整读回更快' if zh else 'Without sharing: 475 MiB, faster full readback' }}</span>
-      </a>
-    </div>
-    <p class="pc-home-stats-source">{{ 'Linux/KVM，默认 Linux 客户机。前两项是在 Python 3.12 slim 镜像中执行 Shell 的 30 轮中位数：本机 HTTPS 源，使用预发布 Image Pack，不计发布耗时。内存另测，每种配置一次：每台加载相同的 64 MiB 数据，空闲 10 秒。' if zh else 'Linux/KVM, default Linux guest. First two figures: 30-run medians for a shell in Python 3.12 slim over local HTTPS using a prepublished Image Pack. Separate memory test: one run per configuration, identical 64 MiB datasets, 10 seconds idle.' }} <a href="benchmarks/lazy-image-startup/#local-access">{{ '热缓存对照' if zh else 'Warm-cache results' }}</a></p>
-  </section>
-  {% include "home-mechanisms.html" %}
-  {% include "home-demo.html" %}
-  <section class="pc-home-modes">
-    <h2>{{ '从一条命令到并行任务' if zh else 'From one command to parallel workloads' }}</h2>
+  <section class="pc-home-section pc-home-modes">
+    <h2>{{ '接入编程 Agent 或部署到云端' if zh else 'Connect an agent or deploy a worker' }}</h2>
     <div class="pc-home-mode-grid">
-      <a class="pc-home-mode" href="guides/agents/">
-        <strong>{{ '接入编程 Agent' if zh else 'Connect a coding agent' }}</strong>
-        <span>{{ '给测试工具挂载源码，配置模型访问权限，审查要写回的文件。' if zh else 'Mount source files for tests, configure model access and review the edits you want to keep.' }}</span>
-      </a>
-      <a class="pc-home-mode" href="guides/infrastructure/">
-        <strong>{{ '配置云端执行节点' if zh else 'Set up a cloud worker' }}</strong>
-        <span>{{ '为 CI、评测或训练选择执行接口，决定哪些环境需要复用，实测并发容量。' if zh else 'Choose an interface for CI, evaluation or training. Decide what to reuse and measure how many jobs finish.' }}</span>
-      </a>
+      <div>
+        <a class="pc-home-mode" href="guides/agents/">
+          <strong>{{ '接入编程 Agent' if zh else 'Connect a coding agent' }}</strong>
+          <span>{{ '给测试工具挂载源码，配置模型访问权限，审查要写回的文件。' if zh else 'Mount source files for tests, configure model access and review the edits you want to keep.' }}</span>
+        </a>
+        <p class="pc-home-run-links">
+          <a href="guides/agents/codex/#codex-vm">{{ '委派 Codex 修复测试' if zh else 'Delegate a fix to Codex' }}</a>
+          <a href="start/first-run/#agent-style">{{ 'Linux 本机脚本（无 VM）' if zh else 'Local Linux scripts (no VM)' }}</a>
+        </p>
+      </div>
+      <div>
+        <a class="pc-home-mode" href="guides/infrastructure/">
+          <strong>{{ '配置云端执行节点' if zh else 'Set up a cloud worker' }}</strong>
+          <span>{{ '为 CI、评测或训练选择执行接口，决定哪些环境需要复用，实测并发容量。' if zh else 'Choose an interface for CI, evaluation or training. Decide what to reuse and measure how many jobs finish.' }}</span>
+        </a>
+        <p class="pc-home-run-links">
+          <a href="guides/ci/">{{ 'CI 审批' if zh else 'CI approval' }}</a>
+          <a href="guides/daemon/">OpenSandbox / E2B SDK</a>
+        </p>
+      </div>
     </div>
     <p class="pc-home-lede">{{ '暂存只控制写回，不能撤销 API 调用。pVisor 不会关闭 Agent 或 IDE 自身的审批。' if zh else 'Staging controls writeback. It cannot undo API calls or disable agent or IDE approvals.' }}</p>
     <p class="pc-home-run-links">
-      <a href="start/first-run/#agent-style">{{ 'Linux 本机脚本（无 VM）' if zh else 'Local Linux scripts (no VM)' }}</a>
-      <a href="guides/ci/">{{ 'CI 审批' if zh else 'CI approval' }}</a>
-      <a href="guides/daemon/">OpenSandbox / E2B SDK</a>
+      <a href="guides/">{{ '全部指南' if zh else 'All guides' }}</a>
       <a href="security/">{{ '隔离范围' if zh else 'Isolation boundaries' }}</a>
     </p>
   </section>
-  <footer class="pc-home-footer"><p>{{ '开源' if zh else 'Open source' }} · Apache-2.0 · pVisor</p><p><a href="https://github.com/DeepLinkNext/pVisor">GitHub</a> · <a href="community/">{{ '参与开发' if zh else 'Contribute' }}</a></p></footer>
+  <footer class="pc-home-footer"><p>{{ '开源' if zh else 'Open source' }} · Apache-2.0 · pVisor</p><p><a href="https://github.com/DeepLinkNext/pVisor">GitHub</a> · <a href="community/">{{ '参与开发' if zh else 'Contribute' }}</a> · <a href="community/media-kit/">{{ '宣传素材' if zh else 'Media kit' }}</a></p></footer>
 </div>
     {% endblock %}
   </article>

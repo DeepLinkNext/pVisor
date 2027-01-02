@@ -1,6 +1,6 @@
 # Architecture overview
 
-A tool running in a pVisor container uses the container's guest kernel. The host manages image content and VM memory, so containers can run separately while reusing read-only content. For local tasks, the host can also retain staged edits for review. On an inference, evaluation, or training node, the same mechanisms manage concurrent tasks and branches. The surrounding system decides where to place a task and whether to retry it.
+pVisor separates running a command from deciding which staged changes reach a project. A service can keep writing to a live volume without a review step. A coding tool can instead work on a private file view, exit and leave a proposal for a different process to review. Both can use the same VM infrastructure.
 
 If you are evaluating a deployment, start with the [integration matrix](../guides/infrastructure/integration.md#entry-points) to compare interfaces and host requirements. Check the [executor boundaries](../security/executor-boundaries.md) before choosing an execution environment.
 
@@ -8,17 +8,17 @@ If you are evaluating a deployment, start with the [integration matrix](../guide
 
 ![pVisor technical architecture: runtime and host services, with pvisor-vm expanded into vCPUs, RAM, devices, snapshots and platform backends](assets/pvisor-architecture.svg)
 
-Two sides participate in a VM tool call: the guest runs the command; the host starts the environment, handles virtual device requests, and saves task state.
+Follow a command through five responsibilities. These are logical boundaries, not five processes. A read-only task need not create a new workspace version.
 
-| Components | Responsibilities and relationships |
+| Responsibility | Who makes the decision? |
 | --- | --- |
-| **Runtime and Executor** | The Runtime organizes task execution and resource management; the Executor carries out requests in a specific execution environment. |
-| **OverlayCore and OverlayNet** | Manage file views and candidate changes, and network egress, respectively, enforcing access rules on file and network interactions. |
-| **Image Cache** | Provides reusable image metadata and content for demand reads. |
-| **VMM and guest** | The Host-side VMM manages VM resources and devices; the guest kernel and tool processes execute tasks. |
-| **State storage and execution records** | Preserve recoverable state and execution facts for task restoration, result review and failure reconciliation. |
+| Product interfaces | CLI, SDK, daemon and shim translate the caller's request and expose different operations. The caller chooses the node and decides whether to retry. |
+| Execution control | The runtime admits a request, selects an executor and assigns ownership of completion. The caller can stop waiting without proving execution stopped. |
+| State and changes | OverlayCore tracks private file changes and checks conflicts at writeback. The reviewer selects paths. Checkpoints preserve state within their supported scope. |
+| Execution and resources | Executors and drivers install controls. For VMs, the VMM manages vCPUs, memory and devices; the guest runs the workload. Image Cache supplies content and OverlayNet handles configured network paths. |
+| Platform | Host virtualization, filesystem and kernel capabilities constrain the available combinations. Check [platform support](../reference/platforms.md) before choosing a backend. |
 
-The Runtime starts and manages execution environments through Executors. In the VM path, the VMM runs the guest to execute tools; guest file and network requests pass through virtual devices to OverlayCore and OverlayNet, while Image Cache supplies image content for file reads. OverlayCore retains candidate changes produced during execution. State storage and execution records preserve supported recovery state and execution facts, respectively, for subsequent restoration and review.
+Shared infrastructure does not make identities interchangeable. A daemon sandbox ID cannot select a CLI stage. A file checkpoint cannot restore a running VM. See [record ownership](records-and-versions.md#ownership) for the evidence behind each operation.
 
 ## 2. A task from start to finish {#execution}
 

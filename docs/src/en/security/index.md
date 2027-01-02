@@ -4,7 +4,11 @@
 
 `pvisor run IMAGE` runs container processes under a dedicated guest kernel. `run @host` shares the host kernel. Check the [executor boundary](executor-boundaries.md) before choosing a mode.
 
-VM isolation does not make a writable bind read-only or keep a mounted secret private. Limit mounts, credentials and network access separately. Staging lets you discard pending edits, not recall a request already sent. Check the records for the controls actually installed.
+## Execution and acceptance boundaries {#boundaries}
+
+**Before launch**, decide which files and credentials the tool can read, which paths it can write directly and which services it can reach. A VM with a writable project bind can modify the project immediately. A read-only mount still exposes its contents.
+
+**Before writeback**, check the target, the selected changes and their required paths. Keep approval with the reviewer if the agent should only propose changes. Staging only covers the selected workspace. A database write through a live volume or a request sent with a mounted credential may already have taken effect. [Reconcile an uncertain batch](../guides/review-apply.md#handoff) before any retry.
 
 ## At a glance
 

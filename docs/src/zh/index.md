@@ -1,15 +1,19 @@
 ---
 template: home.html
-title: AI Agent 与云工作负载的容器运行时
-description: 面向 AI Agent 和云工作负载的轻量级容器运行时，兼具 Docker 的易用性与虚拟机的隔离能力。
+title: 面向 Agent 时代的容器运行时
+tagline: Beyond Containers. Built for Agents.
+summary: 用现有的 OCI 镜像在独立虚拟机里运行 Agent 的工具。启用暂存后，Agent 可以反复尝试，你来决定哪些改动写回项目。
+description: 一款对 AI Agent 友好的沙箱与容器运行时，在兼容 Docker 工作流的基础上，提供虚拟机级隔离、可追溯的执行历史、可审阅的变更以及更高效的资源管理。
 hide:
   - navigation
   - toc
 ---
-## 面向 AI Agent 和云工作负载的轻量级容器运行时，兼具 Docker 的易用性与虚拟机的隔离能力。
 
-用 `run` 启动 OCI 镜像，pVisor 会为容器创建一台独立的虚拟机。用 `exec` 在里面跑测试，用 `logs` 查看主进程的输出。无需 Docker 守护进程。
+## 镜像提供工具，Agent 决定下一步 {#why-agents}
 
-- 镜像已发布为 Image Pack？新节点可以[按需下载镜像数据](benchmarks/lazy-image-startup.md)，不用等整个镜像拉完。
-- 多台虚拟机加载同一套库时，可以[共享相同的内存页](benchmarks/vm-memory/index.md)。
-- 在 Linux 上用 `:stage` 挂载项目。等 Agent 跑完测试，再[挑选要写回的改动](start/first-run.md#docker-stage)。
+订单总额差了一分钱。看到测试报错，Agent 可以调整舍入时机，也可以改用十进制计算。怎样让它并行尝试两种修复方案，又不覆盖你手上的代码？
+
+- **兼容** 用项目现有的 Python 镜像跑测试。pVisor 支持[部分 Docker 命令](reference/cli.md#container-commands)，无需 Docker 守护进程。
+- **隔离** 每种方案用一个镜像容器，各有[独立的客户机内核](security/executor-boundaries.md)。你可以分别限制挂载和网络访问。
+- **可控** 为两个容器分别启用暂存。[审阅两份差异](guides/review-apply.md)后再选文件写回。普通可写挂载会直接修改项目。
+- **高效** 两边用的是同一套工具。可以按需读取[已发布的 Image Pack](benchmarks/lazy-image-startup.md)，也可以让虚拟机[共享相同的内存页](benchmarks/vm-memory/index.md)。

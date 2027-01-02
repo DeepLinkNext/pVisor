@@ -1,12 +1,15 @@
 # 镜像与内存优化
 
-镜像加载影响新节点要等多久才能开始工作，内存共享影响多台运行中的 VM 占多少内存。两者可以分别使用。
+先确定隔离要求和文件语义，再比较相同宿主资源预算下正确完成的任务数。分别记录失败和结果未知的尝试。对于编程任务，除了启动耗时，还要计入最终项目的复测时间。
 
 | 观察到的现象 | 可以尝试 | 同时检查 |
 | --- | --- | --- |
 | 一条短命令要等待大型镜像下载 | 用 `pvisor image pull --from` 导入[已发布的 Image Pack](../reference/shared-image-cache.md#publish-a-local-image)。 | 完整扫描仍要读取整个镜像。对比[冷启动和缓存命中](../benchmarks/lazy-image-startup.md)。 |
 | 多台 VM 加载相同的库 | 在受支持的宿主上用 `pvisor run -M` 开启共享池。 | 写入会分离共享页。对比[整组 PSS 和读回耗时](../benchmarks/vm-memory/index.md)，评估跨负载共享风险。 |
 | VM 等待模型返回下一步指令 | 在受支持的配置上尝试[卸载空闲内存](lifecycle.md)。 | 测量恢复到能继续工作的时间。 |
+| 多个分支读取同一份源码 | 比较[工作区检查点](resource-reuse.md)与每次新建工作区。 | 计入创建、[文件访问](../benchmarks/filesystem.md)、审查和清理的时间。共享的基础文件必须保持可用。 |
+
+对单台 VM，尝试[实验性 vCPU 卸载](../design/experimental/vcpu-idle-offload/index.md)前，先同时测量空闲 CPU 占用和恢复时间。对整个节点，在实际负载下[统计完成的任务数](../benchmarks/density.md)。仅凭内存能容纳的空闲 VM 数量无法推算这个结果。
 
 ## Host 管理内容，guest 执行任务 {#resource-layers}
 

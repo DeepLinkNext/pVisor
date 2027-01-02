@@ -639,6 +639,9 @@ impl Store {
         validate_record(record, &bound, Some(&owner))
     }
 }
+
+// An abandoned owner can look exited. Only this generation's receipt lets
+// a reviewer operate on its staged mounts, even for a nonzero exit.
 fn stopped(store: &Store, instance: &Instance) -> anyhow::Result<Completion> {
     ensure!(
         !store.active(instance)? && instance.state == "exited",
@@ -803,6 +806,8 @@ pub(super) fn prepare(store: &Store, instance: &Instance) -> anyhow::Result<Vec<
     Ok(stages)
 }
 
+// Project the guest delta into the private stage before sealing it. The
+// caller must not publish an empty stage if projection fails.
 pub(super) fn finish_storage(
     _stages: &mut [Stage],
     storage: crate::execution_inputs::ImageStorage,

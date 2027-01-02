@@ -4,7 +4,9 @@ description: 在独立 VM 中运行 Agent 工具、委派单条命令，或为�
 
 # 接入你的 Agent
 
-Agent 可以继续在 IDE 里工作，把测试放进独立 VM 执行。传递凭据前，先确定哪些进程需要隔离：
+传递凭据前，先确定哪些进程需要隔离、谁可以改项目。例如，[原生 Codex](codex.md#native-codex) 在 VM 里运行，直接写入项目；用[宿主 Codex 委派](codex.md#codex-vm)时，只有委派的命令在离线 VM 中运行，其改动等待审查。
+
+按任务选择工作流：
 
 - **工具已装在 OCI 镜像内**：[在容器里运行测试命令](../../start/first-run.md#docker-style)，只挂载必要的输入。Linux 上需要工具修改文件但不直接写回项目时，[使用 `:stage`](../../start/first-run.md#docker-stage)。并行任务请[分别准备工作区](../parallel-agents.md)。
 

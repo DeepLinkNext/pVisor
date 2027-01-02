@@ -37,6 +37,38 @@ fn copy_volume(source: &std::path::Path, target: &std::path::Path, depth: usize)
     Ok(())
 }
 
+fn seed_volume(source: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
+    const MARKER: &str = ".pvisor-volume-initializing";
+    let marker = target.join(MARKER);
+    if fs::read_dir(target)?.next().transpose()?.is_some() {
+        return match fs::symlink_metadata(marker) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::other(
+                "incomplete volume initialization; inspect the volume before retrying",
+            )),
+        };
+    }
+    match fs::symlink_metadata(source.join(MARKER)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(_) => {
+            return Err(io::Error::other(
+                "image contains reserved volume initialization marker",
+            ));
+        }
+    }
+    fs::File::create_new(&marker)?;
+    // Another initializer may have completed since the empty-directory check.
+    for entry in fs::read_dir(target)? {
+        if entry?.file_name() != MARKER {
+            return fs::remove_file(marker);
+        }
+    }
+    copy_volume(source, target, 0)?;
+    fs::remove_file(marker)
+}
+
 fn prepare_file_mountpoint(path: &std::path::Path) -> io::Result<()> {
     // Scratch images need not contain /run. Do not follow an image symlink
     // when preparing the internal staging directory.
@@ -152,9 +184,7 @@ pub(super) fn install(config: &GuestConfig, barrier: &mut Option<fs::File>) -> i
         let temporary = std::path::PathBuf::from(format!("/dev/pvisor-volume-{index}"));
         fs::create_dir(&temporary)?;
         super::mount_with_options(&share.tag, &temporary, "virtiofs", 0, None)?;
-        if fs::read_dir(&temporary)?.next().transpose()?.is_none() {
-            copy_volume(&share.target, &temporary, 0)?;
-        }
+        seed_volume(&share.target, &temporary)?;
         let path = std::ffi::CString::new(temporary.as_os_str().as_encoded_bytes())?;
         // SAFETY: path owns the NUL-terminated mountpoint through the call.
         check(unsafe { libc::umount2(path.as_ptr(), 0) })?;
@@ -238,6 +268,20 @@ pub(super) fn install(config: &GuestConfig, barrier: &mut Option<fs::File>) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn interrupted_volume_is_not_reused_or_erased() {
+        let image = tempfile::tempdir().unwrap();
+        let volume = tempfile::tempdir().unwrap();
+        let socket = image.path().join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(seed_volume(image.path(), volume.path()).is_err());
+        fs::remove_file(socket).unwrap();
+        let data = volume.path().join("data");
+        fs::write(&data, b"user").unwrap();
+        assert!(seed_volume(image.path(), volume.path()).is_err());
+        assert_eq!(fs::read(data).unwrap(), b"user");
+    }
 
     #[test]
     fn file_mountpoint_creates_missing_run_but_refuses_a_link() {

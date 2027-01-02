@@ -1,9 +1,15 @@
 # pVisor runtime library
 
-This crate provides the execution layer behind pVisor's container runtime for
-AI agents and cloud workloads. The [CLI](../../apps/cli/README.md) starts each
-`run IMAGE` container in its own VM. Embedded callers can select host and VM
-executors, which have [different isolation boundaries](../../docs/src/en/security/executor-boundaries.md).
+This crate owns execution admission, live control and completion. The
+[CLI](../../apps/cli/README.md) starts each `run IMAGE` container in its own
+VM. Embedded callers can select host and VM executors with
+[different isolation boundaries](../../docs/src/en/security/executor-boundaries.md).
+
+Follow the [execution model](../../docs/src/en/design/execution-model.md) when
+adding a caller. A retained native task confirms completion against its Bundle;
+an image container uses the selected generation's receipt. Both can retain
+staged files after a confirmed nonzero exit. File acceptance has its own
+target checks, approval and recovery records. A direct bind bypasses staging.
 
 ## Image access and execution state
 
@@ -537,6 +543,10 @@ bundle, `VmExecutor` uses the same WAL + LSM selection as image containers
 for fresh, separately mounted workspaces. Kernel selection is independent:
 use `PVISOR_GUEST_KERNEL=rust-native` for a configured VM Session. No stage
 backend selector is required. `PVISOR_STAGE_BACKEND=native` opts out.
+
+Automatic image kernel selection keeps live bind mounts and managed volumes
+on Linux for remote file lock negotiation. Explicit `rust-native` remains an
+opt-in without cross-VM POSIX or flock guarantees. Staged binds are private.
 
 The project must be quiescent during import. The guest sees a pinned lower
 and a private upper, not a live host directory. The [staged bind limits](#generation-scoped-staged-binds-linux-only)

@@ -1178,7 +1178,7 @@ impl Filesystem for DispatchFs {
         &mut self,
         _request: &Request<'_>,
         ino: u64,
-        _fh: u64,
+        fh: u64,
         datasync: bool,
         reply: ReplyEmpty,
     ) {
@@ -1187,7 +1187,7 @@ impl Filesystem for DispatchFs {
             preparation,
             0,
             &[ino],
-            Box::new(reply_callback!(reply, fsyncdir(ino, _fh, datasync))),
+            Box::new(reply_callback!(reply, fsyncdir(ino, fh, datasync))),
         );
     }
 
@@ -1353,39 +1353,105 @@ impl Filesystem for DispatchFs {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    fn request(socket: &mut UnixStream, opcode: u32, inode: u64, body: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in [40 + body.len() as u32, opcode] {
+            bytes.extend(word.to_ne_bytes());
+        }
+        bytes.extend(1u64.to_ne_bytes());
+        bytes.extend(inode.to_ne_bytes());
+        for word in [
+            unsafe { libc::geteuid() },
+            unsafe { libc::getegid() },
+            std::process::id(),
+            0,
+        ] {
+            bytes.extend(word.to_ne_bytes());
+        }
+        bytes.extend(body);
+        socket.write_all(&bytes).unwrap();
+        let mut header = [0; 16];
+        socket.read_exact(&mut header).unwrap();
+        let length = u32::from_ne_bytes(header[..4].try_into().unwrap()) as usize;
+        let error = i32::from_ne_bytes(header[4..8].try_into().unwrap());
+        assert_eq!(error, 0, "opcode={opcode} inode={inode}");
+        assert!((16..65536).contains(&length));
+        let mut reply = vec![0; length - 16];
+        socket.read_exact(&mut reply).unwrap();
+        reply
+    }
+
+    fn protocol_session(overlay: OverlayFs) -> (UnixStream, std::thread::JoinHandle<()>) {
+        let dispatcher = DispatchFs::new(overlay).unwrap();
+        let (mut socket, server) = UnixStream::pair().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let thread = std::thread::spawn(move || {
+            fuser::Session::from_fd(dispatcher, server.into(), fuser::SessionACL::Owner)
+                .run()
+                .unwrap();
+        });
+        let init: Vec<_> = [7u32, 19, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect();
+        request(&mut socket, 26, 0, &init);
+        (socket, thread)
+    }
+
+    #[rstest::rstest]
+    #[case::upper_path(false, false)]
+    #[case::upper_handle(false, true)]
+    #[case::lower_path(true, false)]
+    #[case::lower_handle(true, true)]
+    fn atime_only_setattr_updates_only_upper(#[case] copy_up: bool, #[case] with_handle: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let lower = temp.path().join("lower");
+        let upper = temp.path().join("upper");
+        fs::create_dir(&lower).unwrap();
+        fs::create_dir(&upper).unwrap();
+        let file = if copy_up { &lower } else { &upper }.join("file");
+        fs::write(&file, b"original").unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let core = pvisor_overlay_core::OverlayCore::open_existing(
+            vec![lower.clone()],
+            upper.clone(),
+            None,
+            vec![],
+            None,
+        )
+        .unwrap();
+        let (mut socket, thread) = protocol_session(OverlayFs::from_core(core).unwrap());
+        let entry = request(&mut socket, 1, 1, b"file\0");
+        let ino = u64::from_ne_bytes(entry[..8].try_into().unwrap());
+        let mut attr = [0u8; 88];
+        let mut valid = fuser::consts::FATTR_ATIME;
+        if with_handle {
+            let opened = request(&mut socket, 14, ino, &[0; 8]);
+            valid |= fuser::consts::FATTR_FH;
+            attr[8..16].copy_from_slice(&opened[..8]);
+        }
+        attr[..4].copy_from_slice(&valid.to_ne_bytes());
+        attr[32..40].copy_from_slice(&12345i64.to_ne_bytes());
+        request(&mut socket, 4, ino, &attr);
+        drop(socket);
+        thread.join().unwrap();
+        let after = fs::metadata(upper.join("file")).unwrap();
+        assert_eq!(after.atime(), 12345);
+        assert_eq!(after.modified().unwrap(), modified);
+        if copy_up {
+            let original = fs::metadata(lower.join("file")).unwrap();
+            assert_ne!(original.atime(), 12345);
+            assert_eq!(original.modified().unwrap(), modified);
+        }
+    }
+
     #[test]
     fn same_inode_rename_keeps_aliases_through_protocol_unlink_and_getattr() {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixStream;
-
-        fn request(socket: &mut UnixStream, opcode: u32, inode: u64, body: &[u8]) -> Vec<u8> {
-            let mut bytes = Vec::new();
-            for word in [40 + body.len() as u32, opcode] {
-                bytes.extend(word.to_ne_bytes());
-            }
-            bytes.extend(1u64.to_ne_bytes());
-            bytes.extend(inode.to_ne_bytes());
-            for word in [
-                unsafe { libc::geteuid() },
-                unsafe { libc::getegid() },
-                std::process::id(),
-                0,
-            ] {
-                bytes.extend(word.to_ne_bytes());
-            }
-            bytes.extend(body);
-            socket.write_all(&bytes).unwrap();
-            let mut header = [0; 16];
-            socket.read_exact(&mut header).unwrap();
-            let length = u32::from_ne_bytes(header[..4].try_into().unwrap()) as usize;
-            let error = i32::from_ne_bytes(header[4..8].try_into().unwrap());
-            assert_eq!(error, 0, "opcode={opcode} inode={inode}");
-            assert!((16..65536).contains(&length));
-            let mut reply = vec![0; length - 16];
-            socket.read_exact(&mut reply).unwrap();
-            reply
-        }
-
         for layer in ["lower", "copied", "upper"] {
             let root = tempfile::tempdir().unwrap();
             let lower = root.path().join("lower");
@@ -1402,21 +1468,7 @@ mod tests {
             if layer == "copied" {
                 service(&overlay).copy_up(Path::new("one")).unwrap();
             }
-            let dispatcher = DispatchFs::new(overlay).unwrap();
-            let (mut socket, server) = UnixStream::pair().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let thread = std::thread::spawn(move || {
-                fuser::Session::from_fd(dispatcher, server.into(), fuser::SessionACL::Owner)
-                    .run()
-                    .unwrap();
-            });
-            let init: Vec<_> = [7u32, 19, 0, 0]
-                .into_iter()
-                .flat_map(u32::to_ne_bytes)
-                .collect();
-            request(&mut socket, 26, 0, &init); // INIT
+            let (mut socket, thread) = protocol_session(overlay);
             let entry = request(&mut socket, 1, 1, b"one\0"); // LOOKUP
             let inode = u64::from_ne_bytes(entry[..8].try_into().unwrap());
             let alias = request(&mut socket, 1, 1, b"two\0");

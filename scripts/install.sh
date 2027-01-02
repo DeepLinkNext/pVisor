@@ -13,11 +13,33 @@ download() {
 }
 
 cleanup() {
+    if [ "${legacy_lock_owned:-}" = yes ]; then
+        rmdir "$install_dir/.install-lock" || exit 1
+    fi
     rm -rf "$work"
-    if [ "$locked" = yes ]; then rmdir "$install_dir/.install-lock"; fi
+}
+
+lock_installation() {
+    # The shell and its publication children share the directory descriptor.
+    # The kernel releases the lock even if the installer is killed.
+    exec 9<"$install_dir"
+    if command -v flock >/dev/null 2>&1; then
+        flock -n 9 || fail "could not lock $install_dir; check for an active installer"
+    elif command -v perl >/dev/null 2>&1; then
+        # macOS ships Perl but not the util-linux flock command.
+        perl -MFcntl=:flock -e 'open my $dir, "<&=9" or die $!; flock($dir, LOCK_EX | LOCK_NB) or die $!' ||
+            fail "could not lock $install_dir; check for an active installer"
+    else
+        fail "flock or Perl is required to lock the installation directory"
+    fi
+    if ! mkdir "$install_dir/.install-lock"; then
+        fail "legacy .install-lock in $install_dir; after confirming no older installer is running, run rmdir .install-lock in that directory and retry"
+    fi
+    legacy_lock_owned=yes
 }
 
 main() {
+    legacy_lock_owned=no
     version=
     install_dir=
     channel=stable
@@ -39,6 +61,7 @@ main() {
                 shift 2 ;;
             -h|--help)
                 printf '%s\n' 'Usage: sh install.sh [--nightly | --version VERSION] [--install-dir /absolute/path]' \
+                    'Requires curl, tar, sha256sum or shasum, and flock or Perl.' \
                     'Stable (default): $HOME/.local/share/pvisor/cli.' \
                     'Nightly: $HOME/.local/share/pvisor/cli-nightly.'
                 return ;;
@@ -77,7 +100,6 @@ main() {
     umask 077
     mkdir -p "$install_dir"
     work=$(mktemp -d "$install_dir/.stage.XXXXXXXX")
-    locked=no
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
 
@@ -151,9 +173,7 @@ EOF
     done
     for binary in $binaries; do chmod 755 "$work/payload/bin/$binary"; done
 
-    mkdir "$install_dir/.install-lock" 2>/dev/null ||
-        fail "could not lock $install_dir; check for an active installer"
-    locked=yes
+    lock_installation
     [ -L "$install_dir/current" ] || [ ! -e "$install_dir/current" ] ||
         fail "refusing to replace $install_dir/current: it is not a symlink"
     [ ! -L "$install_dir/versions" ] || fail "refusing a symlinked versions directory"

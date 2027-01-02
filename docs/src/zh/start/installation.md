@@ -4,11 +4,9 @@ description: 在 Linux 或 Apple Silicon macOS 上安装 pVisor CLI，检查镜�
 
 # 安装指南
 
-要在独立 VM 中运行 OCI 镜像，先[安装 CLI](#install-cli)，再[检查虚拟化支持](#docker-prerequisites)。首次运行时由宿主下载镜像。无需 Docker 或模型账号。
-
-在 Linux 上审查 Agent 的改动，可在同一台 VM 里[用 `:stage` 挂载项目](first-run.md#docker-stage)。如果工具已经装在 Linux 本机，且允许共用宿主内核，则改为[核对构建](#verify-installation)并准备 [Host 文件暂存](#local-prerequisites)。
-
-发布包支持 Linux x86_64 和 Apple Silicon macOS。Python 安装需要 3.10+，无需 Rust 工具链或 Docker Daemon。
+首次安装，建议先[用稳定版 CLI 运行 Alpine](container-quickstart.md)。
+如果要更换安装方式、检查宿主环境或切换构建，请按下方步骤操作。
+发布包支持 Linux x86_64 和 Apple Silicon macOS。
 
 Windows x86_64 可从源码构建实验性的 WHP 容器 CLI。固件与宿主机前置条件见 [Windows profile](../reference/platforms.md#windows-startup)。
 
@@ -16,10 +14,17 @@ Windows x86_64 可从源码构建实验性的 WHP 容器 CLI。固件与宿主�
 
 ## 1. 安装 CLI {#install-cli}
 
-镜像示例可以用 pip 安装发行版 CLI。`v0.4.0` 标签对应的源码支持 `spawn --safe`
-和交互式写回，但没有 `run @host`。安装 `pvisor-sandbox` 不会构建你正在阅读的源码。
+以下方式**任选一种**。无论选择哪种方式，安装后的命令都叫 `pvisor`。
 
-在普通用户终端执行。先确认 Python 版本：
+| 需要什么 | 选择哪种方式 |
+| --- | --- |
+| 不依赖 Python 的稳定版 CLI | [Shell 安装脚本](#shell-installer)或 [Homebrew / 原生归档](#native-downloads) |
+| 在独立 Python 环境里安装 | [虚拟环境中的 pip](#pip-install) |
+| 使用发行版缺少的功能 | [Nightly 或源码构建](#nightly-source)，然后[核对所需选项](#verify-installation) |
+
+### 用 pip 安装 {#pip-install}
+
+`pvisor-sandbox` 安装的是发行版 CLI，不会构建本地源码。先检查 Python 版本：
 
 ```bash
 python3 --version
@@ -28,14 +33,14 @@ python3 --version
 应为 3.10 或更新版本。创建专用虚拟环境并安装：
 
 ```bash
-python3 -m venv ~/.venvs/pvisor
-source ~/.venvs/pvisor/bin/activate
+python3 -m venv ~/.venvs/pvisor &&
+source ~/.venvs/pvisor/bin/activate &&
 python -m pip install pvisor-sandbox
 ```
 
-安装后命令名为 `pvisor`，Python 分发包名为 `pvisor-sandbox`。打开新终端后，运行 `source ~/.venvs/pvisor/bin/activate` 再使用 CLI。若 `venv` 不可用，先安装操作系统提供的 Python venv 支持。
-
-已有项目虚拟环境时可以直接在其中安装。希望不依赖 Python 时，使用下方的 [Shell 安装脚本](#shell-installer)、[Homebrew 或原生包](#native-downloads)。
+`command -v pvisor` 应指向 `$HOME/.venvs/pvisor/bin/pvisor`。
+新开终端后，用 `source ~/.venvs/pvisor/bin/activate` 重新激活环境。
+若 `venv` 不可用，先安装操作系统提供的 Python venv 支持。
 
 <a id="2"></a>
 
@@ -116,8 +121,9 @@ unshare --user --map-root-user true
 
 ## 3. 检查安装 {#verify-installation}
 
-发行版看到 `hello` 就完成了镜像验证；缺少 `doctor` 不代表 VM 启动失败。
-当前源码版请在同一终端运行 `pvisor doctor`，只看与你的任务对应的一行。
+稳定版能输出 `hello`，就说明 VM 已启动。稳定版 `0.4.0` 支持 Linux `:stage` 挂载和 `review --diff`，
+但没有 `doctor`、`review --files`、`drop -i` 和 `run --workspace-stage`。要走完暂存演练，需要更新的构建。
+使用当前源码版时，在同一终端运行 `pvisor doctor`，只看与你的任务对应的一行。
 
 | 想做的事 | 下一步 |
 | --- | --- |
@@ -155,7 +161,8 @@ pvisor rm --help
 | 找不到 `pvisor` | 重新激活虚拟环境；原生包用户将包内 `bin` 加入 `PATH`。 |
 | pip 报 Python 环境受系统管理 | 使用上方虚拟环境安装。 |
 | 没有匹配当前平台的安装包 | 核对 Python 版本与系统架构；见[平台矩阵](../reference/platforms.md)。 |
-| CLI 可用，但任务启动失败 | 检查 [Linux FUSE 和 user namespace](#local-prerequisites)。在 macOS 上请使用 VM 暂存改动。 |
+| 镜像已下载，但 VM 启动失败 | 在运行命令的终端检查 [KVM 或 Hypervisor.framework](#docker-prerequisites)。 |
+| Linux `@host` 任务启动失败 | 检查 [FUSE 和用户命名空间](#local-prerequisites)。在 macOS 上改用 [VM 工作区](first-run.md#macos-stage)。 |
 
 ## 4. 完成首次任务 {#next-steps}
 
@@ -169,11 +176,15 @@ pvisor rm --help
 
 ### 升级与卸载 {#upgrade-and-uninstall}
 
-在安装 pVisor 的 Python 环境中运行：
+**升级**时，先激活安装 pVisor 的 Python 环境，再运行：
 
 ```bash
 python -m pip install --upgrade pvisor-sandbox
-# Uninstall when needed:
+```
+
+用 `pvisor --version` 核对升级结果。如果要**卸载**，先用 `python -m pip show pvisor-sandbox` 核对安装位置，再运行：
+
+```bash
 python -m pip uninstall pvisor-sandbox
 ```
 
@@ -182,7 +193,7 @@ python -m pip uninstall pvisor-sandbox
 ### 用 `sh` 安装 {#shell-installer}
 
 在 Linux x86_64 或 Apple Silicon macOS 上，准备 `sh`、`curl`、`tar` 和
-`sha256sum` 或 `shasum`。下面两个命令会执行项目仓库里的安装脚本。脚本从
+`sha256sum` 或 `shasum`，并准备 `flock` 或 Perl 供安装时加锁。以下命令会执行项目仓库里的安装脚本。脚本从
 GitHub Releases 下载所选渠道的原生包，校验 SHA-256 后安装，不需要
 Python、Cargo 或 `sudo`。如需先审阅脚本，可以去掉管道，下载后再执行。
 
@@ -192,21 +203,28 @@ Python、Cargo 或 `sudo`。如需先审阅脚本，可以去掉管道，下载�
 curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh
 ```
 
-安装 `main` 的最新 Nightly 构建：
+看到 `Installed pVisor` 后，在当前终端使用稳定版：
+
+```sh
+export PATH="$HOME/.local/share/pvisor/cli/current/bin:$PATH"
+command -v pvisor
+pvisor --version
+```
+
+路径应以 `cli/current/bin/pvisor` 结尾。如果需要 `main` 的 **Nightly** 构建，改用以下安装命令：
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh -s -- --nightly
 ```
 
-不改 `PATH` 也可以检查安装后的版本：
+检查 Nightly 版本，无需切换当前 CLI：
 
 ```sh
-"$HOME/.local/share/pvisor/cli/current/bin/pvisor" --version
 "$HOME/.local/share/pvisor/cli-nightly/current/bin/pvisor" --version
 ```
 
-只检查已安装的渠道。Nightly 版本号包含 `+g<run-number>.<commit>` 构建后缀。
-两个渠道默认使用独立目录；把要使用的渠道的 `current/bin` 加入 `PATH`。
+Nightly 版本号包含 `+g<run-number>.<commit>` 构建后缀。要在当前终端切换到 Nightly，
+把上方 `export` 命令里的 `cli/current/bin` 改成 `cli-nightly/current/bin`。
 脚本不改 shell 启动文件，也不启动服务。
 
 重新运行对应渠道的命令即可升级。给 `sh -s --` 传入 `--version 0.4.0`
@@ -221,7 +239,7 @@ curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/in
 从[项目 Homebrew tap](https://github.com/DeepLink-org/Formula) 安装：
 
 ```bash
-brew tap DeepLink-org/formula https://github.com/DeepLink-org/Formula.git
+brew tap DeepLink-org/formula https://github.com/DeepLink-org/Formula.git &&
 brew install DeepLink-org/formula/pvisor
 ```
 
@@ -260,7 +278,7 @@ curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/in
 脚本用同一次发布的 `SHA256SUMS` 校验下载的 wheel，通过后才将本地文件交给 pip 安装。
 校验失败时脚本会停止，不会修改 Python 环境。
 
-暂存演示请使用具备所需选项的 `devel` 版本。按[开发环境说明](../community/development.md)
+暂存演示请使用具备所需选项的源码版本。按[开发环境说明](../community/development.md)
 准备工具链。使用默认构建目录时，在仓库根目录执行：
 
 ```bash

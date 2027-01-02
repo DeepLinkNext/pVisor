@@ -3505,6 +3505,8 @@ fn select_image_kernel(
     }
     if selected.is_none()
         && available
+        // Live shares need a guest that negotiates remote POSIX and flock locks.
+        && config.mounts.iter().all(|mount| mount.staged)
         && !config.branchable
         && !config.managed_memory
         && config.memory_pool.is_none()
@@ -3999,6 +4001,28 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::bind(None)]
+    #[case::volume(Some("data".into()))]
+    fn live_share_kernel_policy(#[case] volume: Option<String>) {
+        let mut config = request();
+        config.mounts.push(Mount {
+            source: "/tmp/data".into(),
+            target: "/data".into(),
+            read_only: false,
+            staged: false,
+            volume,
+        });
+        assert_eq!(
+            select_image_kernel(&config, None, true).unwrap(),
+            GuestKernel::Linux
+        );
+        assert_eq!(
+            select_image_kernel(&config, Some("rust-native".as_ref()), true).unwrap(),
+            GuestKernel::RustNative
+        );
+    }
 
     #[rstest::rstest]
     #[case::eligible(None, true, false, GuestKernel::RustNative)]

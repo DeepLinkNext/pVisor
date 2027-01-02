@@ -101,6 +101,7 @@ struct StreamDecoder {
     decode_failed: bool,
     metrics: StreamMetrics,
     tool_ids: HashMap<(usize, usize), String>,
+    gemini_calls: std::collections::HashSet<String>,
     response_call_ids: HashMap<String, String>,
     message_usage: Map<String, Value>,
     reasoning: Option<String>,
@@ -121,6 +122,7 @@ impl StreamDecoder {
             decode_failed: false,
             metrics: StreamMetrics::default(),
             tool_ids: HashMap::new(),
+            gemini_calls: Default::default(),
             response_call_ids: HashMap::new(),
             message_usage: Map::new(),
             reasoning: None,
@@ -361,13 +363,12 @@ impl StreamDecoder {
                 .and_then(Value::as_u64)
                 .and_then(|index| usize::try_from(index).ok())
                 .unwrap_or(position);
-            for (part_index, part) in candidate_value
+            for part in candidate_value
                 .get("content")
                 .and_then(|content| content.get("parts"))
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .enumerate()
             {
                 if let Some(text) = part
                     .get("text")
@@ -396,7 +397,15 @@ impl StreamDecoder {
                         .and_then(Value::as_str)
                         .filter(|id| !id.is_empty())
                         .map(str::to_string)
-                        .unwrap_or_else(|| format!("call_gemini_{candidate}_{part_index}"));
+                        .unwrap_or_else(|| {
+                            format!("call_gemini_{candidate}_{}", self.gemini_calls.len())
+                        });
+                    check_tool_id(&id)?;
+                    anyhow::ensure!(
+                        self.gemini_calls.len() < MAX_STREAM_ITEMS
+                            && self.gemini_calls.insert(id.clone()),
+                        "duplicate or excessive Gemini function calls"
+                    );
                     events.push(LlmStreamEvent::ToolCallStart {
                         candidate,
                         id: id.clone(),
@@ -1156,6 +1165,31 @@ fn format_sse(event: Option<&str>, value: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn gemini_calls_at_same_part_position_have_distinct_ids() {
+        let mut decoder = StreamDecoder::new(LlmProtocol::Gemini, "model");
+        let mut events = Vec::new();
+        for name in ["one", "two"] {
+            decoder
+                .decode_gemini(
+                    &json!({"candidates":[{"content":{"parts":[
+                        {"functionCall":{"name":name,"args":{}}}
+                    ]}}]}),
+                    &mut events,
+                )
+                .unwrap();
+        }
+        let ids: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                LlmStreamEvent::ToolCallStart { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
 
     #[rstest::rstest]
     fn messages_usage_overflow_preserves_state_and_latches_failure() {

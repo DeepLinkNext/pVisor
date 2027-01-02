@@ -11,7 +11,7 @@
 //! are not implemented yet (the generated trait defaults report them as
 //! unsupported).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
@@ -91,11 +91,15 @@ fn delete_event(id: String, exec_id: String, response: &DeleteResponse) -> TaskD
 async fn open_container_io(
     io: crate::plan::IoPlan,
     label: &'static str,
+    reservation: impl Send + 'static,
 ) -> ttrpc::Result<ContainerIo> {
-    tokio::task::spawn_blocking(move || ContainerIo::open(&io))
-        .await
-        .map_err(|error| rpc_error(Code::INTERNAL, format!("{label} join: {error}")))?
-        .map_err(|error| rpc_error(Code::INTERNAL, format!("{label}: {error:#}")))
+    tokio::task::spawn_blocking(move || {
+        let _reservation = reservation;
+        ContainerIo::open(&io)
+    })
+    .await
+    .map_err(|error| rpc_error(Code::INTERNAL, format!("{label} join: {error}")))?
+    .map_err(|error| rpc_error(Code::INTERNAL, format!("{label}: {error:#}")))
 }
 
 async fn collect_metrics_any(dir: PathBuf) -> ttrpc::Result<Any> {
@@ -156,7 +160,6 @@ struct LiveTask {
     internal: Option<InternalChild>,
     io: ContainerIo,
     execs: HashMap<String, LiveExec>,
-    #[cfg(feature = "vm")]
     vm_starts: crate::state::VmStarts,
     /// Host cgroup the task's init process (or VM runner) was attached to.
     cgroup: Option<crate::plan::CgroupPlan>,
@@ -192,9 +195,64 @@ struct SandboxState {
 struct TaskInner {
     namespace: String,
     publisher: containerd_shim::asynchronous::publisher::RemotePublisher,
+    creating: Arc<Mutex<Admission>>,
     tasks: Mutex<HashMap<String, LiveTask>>,
     sandbox: Mutex<Option<SandboxState>>,
     exit: Arc<ExitSignal>,
+}
+
+#[derive(Default)]
+struct Admission {
+    pending: HashSet<String>,
+    closed: bool,
+}
+
+struct CreateReservation {
+    creating: Arc<Mutex<Admission>>,
+    id: String,
+}
+
+impl CreateReservation {
+    fn acquire(creating: &Arc<Mutex<Admission>>, id: &str) -> ttrpc::Result<Arc<Self>> {
+        let mut admission = creating.lock().expect("creating mutex");
+        if admission.closed {
+            return Err(rpc_error(Code::FAILED_PRECONDITION, "shim shutting down"));
+        }
+        if !admission.pending.insert(id.to_owned()) {
+            return Err(rpc_error(
+                Code::ALREADY_EXISTS,
+                format!("task {id} is being created"),
+            ));
+        }
+        Ok(Arc::new(Self {
+            creating: creating.clone(),
+            id: id.to_owned(),
+        }))
+    }
+}
+
+impl Drop for CreateReservation {
+    fn drop(&mut self) {
+        self.creating
+            .lock()
+            .expect("creating mutex")
+            .pending
+            .remove(&self.id);
+    }
+}
+
+impl TaskInner {
+    fn close_if_idle(&self) -> bool {
+        let mut admission = self.creating.lock().expect("creating mutex");
+        if !admission.pending.is_empty()
+            || !self.tasks.lock().expect("tasks mutex").is_empty()
+            || self.sandbox.lock().expect("sandbox mutex").is_some()
+        {
+            return false;
+        }
+        admission.closed = true;
+        true
+    }
 }
 
 pub(crate) struct PvisorTask {
@@ -209,7 +267,10 @@ impl PvisorTask {
             .publish(Context::default(), topic, &self.inner.namespace, event)
             .await
         {
-            warn!("publish {topic} failed: {error}");
+            warn!(
+                "event enqueue failed for {topic} in {}; reconcile via State/Wait: {error}",
+                self.inner.namespace
+            );
         }
     }
 
@@ -393,7 +454,7 @@ impl PvisorTask {
         let plan = build_exec_plan(&process, &req.id, &req.exec_id, 0, io, true)
             .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, error.to_string()))?;
 
-        let mut owned_io = open_container_io(plan.io.clone(), "open exec io").await?;
+        let mut owned_io = open_container_io(plan.io.clone(), "open exec io", ()).await?;
         let Some((stdin, stdout, stderr)) = owned_io.take_child_fds() else {
             return Err(rpc_error(Code::INTERNAL, "exec io without child fds"));
         };
@@ -455,6 +516,24 @@ impl PvisorTask {
             );
         }
 
+        let (published, ordering) = tokio::sync::oneshot::channel();
+        let inner = self.inner.clone();
+        let container_id = req.id.clone();
+        let exec_id = req.exec_id.clone();
+        tokio::spawn(async move {
+            if let Some(status) = events_rx.recv().await {
+                vm_exec_exited(&inner, &container_id, &exec_id, identity, status, ordering).await;
+            }
+        });
+        spawn_vm_exec_relay(
+            &plan.container_id,
+            identity,
+            stream,
+            stdin,
+            stdout,
+            stderr,
+            events_tx,
+        );
         let mut event = TaskExecAdded::new();
         event.set_container_id(req.id.clone());
         event.set_exec_id(req.exec_id.clone());
@@ -466,26 +545,7 @@ impl PvisorTask {
         started.set_pid(pid);
         self.publish(TASK_EXEC_STARTED_EVENT_TOPIC, Box::new(started))
             .await;
-        // Relay the exec IO and bridge the guest exit into the task state.
-        {
-            let inner = self.inner.clone();
-            let container_id = req.id.clone();
-            let exec_id = req.exec_id.clone();
-            tokio::spawn(async move {
-                while let Some(status) = events_rx.recv().await {
-                    vm_exec_exited(&inner, &container_id, &exec_id, identity, status).await;
-                }
-            });
-        }
-        spawn_vm_exec_relay(
-            &plan.container_id,
-            identity,
-            stream,
-            stdin,
-            stdout,
-            stderr,
-            events_tx,
-        );
+        let _ = published.send(());
 
         Ok(Empty::new())
     }
@@ -735,6 +795,7 @@ async fn vm_exec_exited(
     exec_id: &str,
     identity: VmExecIdentity,
     status: u32,
+    ordering: tokio::sync::oneshot::Receiver<()>,
 ) {
     let exit = ExitInfo {
         status,
@@ -753,6 +814,7 @@ async fn vm_exec_exited(
         }
         notify_exit(&exec.exit_tx, exit);
     }
+    let _ = ordering.await;
     let mut event = TaskExit::new();
     event.set_container_id(container_id.to_string());
     event.set_id(exec_id.to_string());
@@ -938,6 +1000,7 @@ impl Task for PvisorTask {
         if req.bundle.is_empty() {
             return Err(rpc_error(Code::INVALID_ARGUMENT, "bundle required"));
         }
+        let reservation = CreateReservation::acquire(&self.inner.creating, &req.id)?;
         if self
             .inner
             .tasks
@@ -987,7 +1050,9 @@ impl Task for PvisorTask {
         // VM pod volumes shadow rootfs staging; Create delivers payloads to the volume's host source.
         // Synthetic installers copy nothing; existing real-installer output is retained.
         if wants_vm {
+            let staging = reservation.clone();
             plan = tokio::task::spawn_blocking(move || {
+                let _reservation = staging;
                 Self::stage_volume_delivered_payloads(&mut plan)?;
                 Ok::<_, anyhow::Error>(plan)
             })
@@ -1079,8 +1144,8 @@ impl Task for PvisorTask {
 
         // The shim owns the task IO; descriptors travel to the init child
         // through fd inheritance.
-        let mut owned_io = open_container_io(plan.io.clone(), "open task io").await?;
-        let stdio = Self::stdio_fds(&owned_io);
+        let owned_io =
+            open_container_io(plan.io.clone(), "open task io", reservation.clone()).await?;
         let plan_path = bundle.join("pvisor-plan.json");
         let plan_bytes = serde_json::to_vec(&plan)
             .map_err(|error| rpc_error(Code::INTERNAL, format!("{error}")))?;
@@ -1163,11 +1228,14 @@ impl Task for PvisorTask {
             None
         };
 
-        let spawned = tokio::task::spawn_blocking({
+        let (spawned, mut owned_io) = tokio::task::spawn_blocking({
             let plan_path = plan_path.clone();
-            let inject_fds = inject_fds.clone();
+            // Keep the ID and descriptor owners alive across RPC cancellation.
+            let spawning = reservation.clone();
             move || {
-                if wants_vm {
+                let _reservation = spawning;
+                let stdio = Self::stdio_fds(&owned_io);
+                let spawned = if wants_vm {
                     // The VM runner lives for the whole task (it hosts the
                     // VMM), so Create must not wait for its exit; waiting is
                     // only correct for init/exec parents that relay and quit.
@@ -1197,23 +1265,20 @@ impl Task for PvisorTask {
                         &plan_bytes,
                         Some(stdio),
                         sandbox_pid,
-                        inject_fds,
+                        inject_fds.clone(),
                     )
+                };
+                if let Some(fds) = inject_fds {
+                    for fd in fds.into_iter().collect::<std::collections::BTreeSet<_>>() {
+                        // SAFETY: open_task_fds transfers ownership; log fallbacks share null.
+                        unsafe { libc::close(fd) };
+                    }
                 }
+                (spawned, owned_io)
             }
         })
         .await
         .map_err(|error| rpc_error(Code::INTERNAL, format!("init join: {error}")))?;
-        // The internal parent holds its own copies (spawn inherited them
-        // without FD_CLOEXEC); drop ours on success and failure alike.
-        if let Some(fds) = &inject_fds {
-            let mut closed = std::collections::BTreeSet::new();
-            for fd in fds {
-                if closed.insert(*fd) {
-                    unsafe { libc::close(*fd) };
-                }
-            }
-        }
         let internal = spawned.map_err(|error| rpc_error(Code::INTERNAL, format!("{error:#}")))?;
         let pid = internal.pid.unwrap_or(0);
         // The child owns its descriptors now; keep only keepalive/master.
@@ -1240,26 +1305,31 @@ impl Task for PvisorTask {
         let vm_exec = wants_vm && crate::plan::vm_exec_enabled(&plan.annotations);
         #[cfg(not(feature = "vm"))]
         let vm_exec = false;
-        self.inner.tasks.lock().expect("tasks mutex").insert(
-            req.id.clone(),
-            LiveTask {
-                entry,
-                exit_tx,
-                internal: Some(internal),
-                io: owned_io,
-                execs: HashMap::new(),
-                #[cfg(feature = "vm")]
-                vm_starts: Default::default(),
-                cgroup: plan.cgroup.clone(),
-                cgroup_dir: plan.cgroup.as_ref().and_then(crate::cgroup::cgroup_dir),
-                cgroup_created_root,
-                vm: wants_vm,
-                vm_exec,
-                #[cfg(feature = "vm")]
-                vm_network,
-            },
-        );
-
+        {
+            let mut tasks = self.inner.tasks.lock().expect("tasks mutex");
+            internal
+                .check_registration()
+                .map_err(|e| rpc_error(Code::INTERNAL, e.to_string()))?;
+            tasks.insert(
+                req.id.clone(),
+                LiveTask {
+                    entry,
+                    exit_tx,
+                    internal: Some(internal),
+                    io: owned_io,
+                    execs: HashMap::new(),
+                    vm_starts: Default::default(),
+                    cgroup: plan.cgroup.clone(),
+                    cgroup_dir: plan.cgroup.as_ref().and_then(crate::cgroup::cgroup_dir),
+                    cgroup_created_root,
+                    vm: wants_vm,
+                    vm_exec,
+                    #[cfg(feature = "vm")]
+                    vm_network,
+                },
+            );
+        }
+        drop(reservation);
         let mut event = TaskCreate::new();
         event.set_container_id(req.id.clone());
         event.set_bundle(plan.bundle.to_string_lossy().to_string());
@@ -1467,7 +1537,7 @@ impl Task for PvisorTask {
             ));
         }
         enum Target {
-            Host(PathBuf, u32),
+            Host(PathBuf, u32, Arc<crate::state::VmStart>),
             #[cfg(feature = "vm")]
             Vm(crate::state::VmStart),
         }
@@ -1509,13 +1579,28 @@ impl Task for PvisorTask {
                     )
                 })?)
             } else {
-                Target::Host(live.entry.bundle.clone(), live.entry.pid.unwrap_or(0))
+                let start = live
+                    .vm_starts
+                    .reserve(&req.exec_id)
+                    .ok_or_else(|| rpc_error(Code::ALREADY_EXISTS, "exec already pending"))?;
+                Target::Host(
+                    live.entry.bundle.clone(),
+                    live.entry.pid.unwrap_or(0),
+                    Arc::new(start),
+                )
             }
         };
-        let (bundle, init_pid) = match target {
-            Target::Host(bundle, pid) => (bundle, pid),
+        let (bundle, init_pid, start) = match target {
+            Target::Host(bundle, pid, start) => (bundle, pid, start),
             #[cfg(feature = "vm")]
-            Target::Vm(start) => return self.exec_in_vm(req, start).await,
+            Target::Vm(start) => {
+                let task = PvisorTask {
+                    inner: self.inner.clone(),
+                };
+                return tokio::spawn(async move { task.exec_in_vm(req, start).await })
+                    .await
+                    .map_err(|e| rpc_error(Code::INTERNAL, e.to_string()))?;
+            }
         };
 
         // The Any payload carries the JSON-encoded OCI process spec.
@@ -1530,15 +1615,17 @@ impl Task for PvisorTask {
         let plan = build_exec_plan(&process, &req.id, &req.exec_id, init_pid, io, false)
             .map_err(|error| rpc_error(Code::INVALID_ARGUMENT, error.to_string()))?;
 
-        let mut owned_io = open_container_io(plan.io.clone(), "open exec io").await?;
-        let stdio = Self::stdio_fds(&owned_io);
+        let owned_io = open_container_io(plan.io.clone(), "open exec io", start.clone()).await?;
         let plan_path = bundle.join(format!("pvisor-exec-{}.json", req.exec_id));
         let plan_bytes = serde_json::to_vec(&plan)
             .map_err(|error| rpc_error(Code::INTERNAL, format!("serialize exec plan: {error}")))?;
 
-        let internal = tokio::task::spawn_blocking({
+        let (internal, mut owned_io) = tokio::task::spawn_blocking({
             let plan_path = plan_path.clone();
+            let reservation = start.clone();
             move || {
+                let _reservation = reservation;
+                let stdio = Self::stdio_fds(&owned_io);
                 child::spawn_internal(
                     child::INTERNAL_EXEC_ARG,
                     &plan_path,
@@ -1549,6 +1636,7 @@ impl Task for PvisorTask {
                     // join the container as-is.
                     None,
                 )
+                .map(|child| (child, owned_io))
             }
         })
         .await
@@ -1569,6 +1657,15 @@ impl Task for PvisorTask {
         {
             let mut tasks = self.inner.tasks.lock().expect("tasks mutex");
             let live = tasks.get_mut(&req.id).ok_or_else(|| not_found(&req.id))?;
+            if !live.vm_starts.owns(&start) || live.entry.session.state != TaskStatus::Running {
+                return Err(rpc_error(
+                    Code::FAILED_PRECONDITION,
+                    "task changed during exec",
+                ));
+            }
+            internal
+                .check_registration()
+                .map_err(|e| rpc_error(Code::INTERNAL, e.to_string()))?;
             if !live.entry.add_exec(exec_entry) {
                 return Err(rpc_error(
                     Code::ALREADY_EXISTS,
@@ -1869,18 +1966,17 @@ impl Task for PvisorTask {
     }
 
     async fn shutdown(&self, _ctx: &TtrpcContext, _req: ShutdownRequest) -> ttrpc::Result<Empty> {
-        let task_count = self.inner.tasks.lock().expect("tasks mutex").len();
-        if task_count == 0 {
+        if self.inner.close_if_idle() {
             info!("shim shutdown requested with no live tasks");
             // Signal asynchronously so this (and any concurrent Delete)
             // response flushes before the server tears connections down.
-            let exit = self.inner.exit.clone();
+            let inner = self.inner.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                exit.signal();
+                inner.exit.signal();
             });
         } else {
-            info!("shim shutdown deferred: {task_count} task(s) still tracked");
+            info!("shim shutdown deferred: tasks still tracked");
         }
         Ok(Empty::new())
     }
@@ -1908,6 +2004,7 @@ impl Sandbox for PvisorSandbox {
                 "sandbox bundle path required",
             ));
         }
+        let reservation = CreateReservation::acquire(&self.inner.creating, "")?;
         if self.inner.sandbox.lock().expect("sandbox mutex").is_some() {
             return Err(rpc_error(
                 Code::ALREADY_EXISTS,
@@ -1958,7 +2055,9 @@ impl Sandbox for PvisorSandbox {
 
         let internal = tokio::task::spawn_blocking({
             let plan_path = plan_path.clone();
+            let spawning = reservation.clone();
             move || {
+                let _reservation = spawning;
                 child::spawn_internal_opts(
                     child::INTERNAL_SANDBOX_ARG,
                     &plan_path,
@@ -1979,7 +2078,11 @@ impl Sandbox for PvisorSandbox {
             req.sandbox_id, internal.pid
         );
         let (exit_tx, _) = watch::channel(None);
-        *self.inner.sandbox.lock().expect("sandbox mutex") = Some(SandboxState {
+        let mut sandbox = self.inner.sandbox.lock().expect("sandbox mutex");
+        internal
+            .check_registration()
+            .map_err(|e| rpc_error(Code::INTERNAL, e.to_string()))?;
+        *sandbox = Some(SandboxState {
             id: req.sandbox_id.clone(),
             bundle: bundle.clone(),
             cgroup_parent,
@@ -2095,13 +2198,12 @@ impl Sandbox for PvisorSandbox {
         // residue behind. Idempotent when no sidecar ever published one.
         #[cfg(feature = "vm")]
         let _ = std::fs::remove_file(crate::network::egress_gate_path(&req.sandbox_id));
-        let task_count = self.inner.tasks.lock().expect("tasks mutex").len();
-        if task_count == 0 {
+        if self.inner.close_if_idle() {
             info!("sandbox {} shut down with no live tasks", req.sandbox_id);
             self.inner.exit.signal();
         } else {
             info!(
-                "sandbox {} holder down; {task_count} task(s) remain until TaskService.Shutdown",
+                "sandbox {} holder down; tasks remain until TaskService.Shutdown",
                 req.sandbox_id
             );
         }
@@ -2280,6 +2382,7 @@ impl PvisorShim {
         Arc::new(TaskInner {
             namespace: self.namespace.clone(),
             publisher,
+            creating: Default::default(),
             tasks: Mutex::new(HashMap::new()),
             sandbox: Mutex::new(None),
             exit: self.exit.clone(),
@@ -2472,6 +2575,103 @@ async fn reap_children_loop() {
 #[cfg(test)]
 mod lifecycle_regression_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn task_exit_retries_the_same_envelope_after_a_failed_forward() {
+        use containerd_shim_protos::api::ForwardRequest;
+        use containerd_shim_protos::shim_async::{Events, create_events};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use ttrpc::asynchronous::{Server, transport::Listener};
+
+        struct Sink {
+            fail_once: AtomicBool,
+            sent: tokio::sync::mpsc::Sender<Vec<u8>>,
+        }
+
+        #[async_trait]
+        impl Events for Sink {
+            async fn forward(&self, _: &TtrpcContext, req: ForwardRequest) -> ttrpc::Result<Empty> {
+                let envelope = req.envelope();
+                assert_eq!(envelope.topic(), TASK_EXIT_EVENT_TOPIC);
+                assert_eq!(envelope.namespace(), "test");
+                self.sent
+                    .try_send(envelope.write_to_bytes().unwrap())
+                    .unwrap();
+                if self.fail_once.swap(false, Ordering::Relaxed) {
+                    return Err(rpc_error(Code::UNAVAILABLE, "temporary failure"));
+                }
+                Ok(Empty::new())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("events.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let mut server = Server::new()
+            .add_listener(Listener::try_from(listener).unwrap())
+            .register_service(create_events(Arc::new(Sink {
+                fail_once: AtomicBool::new(true),
+                sent: tx,
+            })));
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            server.start().await.unwrap();
+            let publisher = containerd_shim::asynchronous::publisher::RemotePublisher::new(
+                socket.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            let shim = PvisorShim {
+                id: "task".into(),
+                namespace: "test".into(),
+                exit: Arc::new(ExitSignal::default()),
+            };
+            let task = PvisorTask {
+                inner: shim.build_inner(publisher),
+            };
+            let pending = CreateReservation::acquire(&task.inner.creating, "pending").unwrap();
+            assert!(!task.inner.close_if_idle());
+            drop(pending);
+            assert!(task.inner.close_if_idle());
+            assert!(CreateReservation::acquire(&task.inner.creating, "late").is_err());
+            let mut exit = TaskExit::new();
+            exit.set_container_id("task".into());
+            task.publish(TASK_EXIT_EVENT_TOPIC, Box::new(exit)).await;
+            let original = rx.recv().await.unwrap();
+            assert_eq!(rx.recv().await.unwrap(), original);
+            server.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn concurrent_creates_hold_one_reservation_until_the_last_worker_exits() {
+        let creating = Arc::new(Mutex::new(Admission::default()));
+        let start = std::sync::Barrier::new(2);
+        let reserve = || {
+            start.wait();
+            CreateReservation::acquire(&creating, "task")
+        };
+        let (first, second) = std::thread::scope(|s| {
+            let peer = s.spawn(reserve);
+            (reserve(), peer.join().unwrap())
+        });
+        let (owner, error) = match (first, second) {
+            (Ok(owner), Err(error)) | (Err(error), Ok(owner)) => (owner, error),
+            _ => panic!("exactly one Create must win"),
+        };
+        assert!(
+            matches!(error, ttrpc::Error::RpcStatus(status) if status.code() == Code::ALREADY_EXISTS)
+        );
+        let worker = owner.clone();
+        drop(owner);
+        assert!(CreateReservation::acquire(&creating, "task").is_err());
+        let _other = CreateReservation::acquire(&creating, "other").unwrap();
+        drop(worker);
+        let _retry = CreateReservation::acquire(&creating, "task").unwrap();
+    }
+
     #[test]
     fn delete_event_matches_rpc_identity_and_exit_on_the_wire() {
         for (exec_id, pid, status) in [("exec-1", 42, 7), ("", 40, 9)] {

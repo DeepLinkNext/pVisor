@@ -5,11 +5,29 @@ Thanks for helping. This page is the short version; the full guide is
 
 ## Before you start
 
-- Bugs and feature requests: open a GitHub issue. Security problems follow
-  [SECURITY.md](SECURITY.md) instead.
+- Ask in [Discussions](https://github.com/DeepLinkNext/pVisor/discussions) or [choose an issue form](https://github.com/DeepLinkNext/pVisor/issues/new/choose) for bugs, Docker compatibility, performance or feature requests. See [SUPPORT.md](SUPPORT.md) for what to include. Security problems follow [SECURITY.md](SECURITY.md) instead.
+- Follow the [code of conduct](CODE_OF_CONDUCT.md). Contributions are licensed under [Apache-2.0](LICENSE).
 - Larger changes: open an issue first so the design can be discussed before code.
 - Documentation fixes should update both languages. Engineering follow-ups and
   acceptance requirements are collected in `docs/README.md`.
+
+## Your first contribution
+
+Start with a confusing instruction, a small regression test or a reproducible
+compatibility report. Check [open starter issues](https://github.com/DeepLinkNext/pVisor/labels/good%20first%20issue)
+and related PRs first. If none fit, describe the gap in a new issue. Comment
+with your approach before starting a larger change. If someone is already
+working on it, ask to collaborate. Leave a handoff note if you need to stop.
+
+You don't need KVM or a model account to work on the homepage demo. With
+Node.js 22.19+ in a checkout, run `node --test tests/home_demo.test.mjs`
+from the repository root. It checks the simulated workspace, including a
+partial apply and a conflict. It doesn't launch a VM.
+
+For documentation, [prepare the development tools](#development-loop), edit
+the matching `docs/src/en/` and `docs/src/zh/` pages, review both versions,
+then run `python3 scripts/docs/check_site.py --record-translations` and
+`mise run ci-docs`. See [docs/README.md](docs/README.md) for the site rules.
 
 ## Development loop
 
@@ -199,9 +217,6 @@ acquisition error. The workflow rechecks the open PR head and attempt after
 jobs only if both runners were unavailable). A cancelled workflow, another
 test failure or attempt four ends automatic retries. The listener runs from
 the default branch, never from the PR.
-
-By contributing you agree that your contributions are licensed under the
-[Apache License 2.0](LICENSE).
 
 ### Incremental Rust review
 

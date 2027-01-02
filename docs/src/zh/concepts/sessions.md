@@ -2,11 +2,18 @@
 
 `pvisor run IMAGE` 启动新的 VM。`pvisor exec` 在同一台运行中的 VM 里继续执行命令。再次 `run` 可以复用镜像缓存，但不会共用第一个容器的进程或写层。
 
-一次性镜像容器可用 `--rm`。若要保留结果供审查，改用 `--name edit` 配合暂存挂载。退出后，`pvisor ps -a` 会列出 `edit`，直到你删除它。后续命令使用同一个名称或完整容器 ID。
+一次性镜像容器可用 `--rm`。在 Linux 上要保留改动供审查，用 `--name edit` 配合暂存挂载，不加 `--rm`。退出后，`pvisor ps -a` 会列出 `edit`，直到你删除它。重启后容器 ID 不变，但会开始新一次执行，请在重启前处理完本次改动。
 
 ## 容器退出后，改动去哪了？ {#session-lifecycle}
 
-从镜像启动的容器使用独立 Linux VM，默认不挂载项目。在 Linux 上，用 [`:stage` 挂载项目](../reference/cli.md#container-staged-binds)可先审查再写回；`:rw` 直接写入宿主目录。要使用本机工具，Linux 上的 `run @host` 使用宿主内核并自动暂存工作区改动，不启动 VM。
+把“命令在哪里运行”和“文件写到哪里”分开选择。镜像容器默认不挂载项目。
+
+| 需要做什么 | 执行位置 | 退出后保留什么 |
+| --- | --- | --- |
+| 运行需要持久数据的服务 | 镜像 VM，挂载可写卷或 `:rw` 目录 | 数据已写入卷或宿主目录，停止服务不会撤销写入。 |
+| 在 Linux 上测试修复 | 镜像 VM，使用[暂存挂载](../reference/cli.md#container-staged-binds) | 按已停止的容器名或 ID 审查；多个暂存挂载还要选择客户机挂载路径。 |
+| 在 Apple Silicon 上测试修复 | 用 `--workspace-stage` 启动[离线镜像 VM](../start/first-run.md#macos-stage) | 按项目外的暂存路径审查原生任务。 |
+| 离线运行已安装的 Linux 工具 | `run @host`，使用宿主内核 | 自动暂存工作区，按容器名或 ID 审查。 |
 
 在[首次运行](../start/first-run.md#agent-style)中，`edit-demo` 创建了两个文件。容器退出后，原目录里还没有它们：
 
@@ -82,7 +89,8 @@ Agent 发起工具调用，Host 侧的 pVisor 与执行后端负责访问监管�
 ## 任务、执行与记录 {#task-records}
 
 - **执行实例（Execution）**：容器或原生任务的一次执行。Agent 在一次执行中可以多次调用工具。
-- **运行记录包（Run Bundle）**：汇集任务与执行身份、退出状态、输出、实际控制生效的证据，以及启用暂存后的文件变化等信息，供审查、诊断和上层系统读取。
+- **运行记录包（Run Bundle）**：原生任务保留的执行记录，包括身份、结果和观察数据。镜像容器则[检查容器和各暂存挂载的状态](../reference/json-output.md#container-changes)。
+- **写回历史**：目标工作区接收改动的批次。一次执行可以分多批写回。中断后请[核对批次 ID 和目标文件](../guides/review-apply.md#handoff)。
 
 从受支持的挂起检查点 `resume` 时，任务 ID 不变；用 `fork` 分叉时，子任务有独立的 ID。运行时如何保存这些身份和执行历史，见[执行模型](../design/execution-model.md)。
 

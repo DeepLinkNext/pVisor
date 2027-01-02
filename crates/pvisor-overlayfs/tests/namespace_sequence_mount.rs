@@ -87,6 +87,48 @@ mod linux {
 
     #[test]
     #[ignore = "requires a working Linux /dev/fuse and fusermount3"]
+    fn explicit_atime_and_detached_directory_sync_match_native() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let temp = tempfile::tempdir().unwrap();
+        let lower = temp.path().join("lower");
+        let native = temp.path().join("native");
+        populate(&lower);
+        populate(&native);
+        let session = OverlayFs::mount(OverlayMountConfig::new(
+            vec![lower.clone()],
+            temp.path().join("upper"),
+            None,
+            temp.path().join("merged"),
+        ))
+        .unwrap();
+        let exercise = |root: &Path| -> io::Result<()> {
+            let dir = root.join("src");
+            let directory = File::open(&dir)?;
+            let file = File::open(dir.join("item"))?;
+            let modified = file.metadata()?.modified()?;
+            let accessed = UNIX_EPOCH + Duration::from_secs(12345);
+            file.set_times(fs::FileTimes::new().set_accessed(accessed))?;
+            let after = fs::metadata(dir.join("item"))?;
+            assert_eq!(after.accessed()?, accessed);
+            assert_eq!(after.modified()?, modified);
+            directory.sync_all()?;
+            fs::remove_file(dir.join("item"))?;
+            fs::remove_dir(&dir)?;
+            fs::create_dir(&dir)?;
+            directory.sync_all()
+        };
+        exercise(&native).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            exercise(session.mountpoint())
+        }));
+        session.unmount().unwrap();
+        result.unwrap().unwrap();
+        assert_eq!(fs::read(lower.join("src/item")).unwrap(), b"original");
+    }
+
+    #[test]
+    #[ignore = "requires a working Linux /dev/fuse and fusermount3"]
     fn namespace_failure_retry_matches_native_trace_007() {
         use Op::*;
         // Fixed trace rather than random fuzzing: trace ID is the reproducer.

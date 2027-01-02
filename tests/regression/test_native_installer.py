@@ -232,6 +232,36 @@ printf '%s\\n' {version}
                 )
         self.assertTrue((self.install_dir / "versions/0.4.1/bin/pvisor").exists())
 
+    def test_interrupted_installer_releases_lock_without_changing_current(self):
+        import fcntl
+
+        self.release("0.4.0")
+        self.release("0.4.1")
+        self.assertEqual(self.install("--version", "0.4.0").returncode, 0)
+        directory = os.open(self.install_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            blocked = self.install("--version", "0.4.1")
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("could not lock", blocked.stderr)
+            self.assert_installed(self.install_dir, "0.4.0")
+        finally:
+            os.close(directory)
+        retry = self.install("--version", "0.4.1")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assert_installed(self.install_dir, "0.4.1")
+
+    def test_legacy_lock_requires_confirmation_before_removal(self):
+        self.release("0.4.0", latest=True)
+        lock = self.install_dir / ".install-lock"
+        lock.mkdir(parents=True)
+        blocked = self.install()
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("rmdir .install-lock", blocked.stderr)
+        lock.rmdir()
+        self.assertEqual(self.install().returncode, 0)
+        self.assert_installed(self.install_dir, "0.4.0")
+
     def test_current_candidate_layout_is_independent_of_historical_version(self):
         files = (*FILES, "product-binaries.txt")
         self.release("0.4.0", latest=True, files=files, inventory="cli pvisor\ncli pvisor-replay\n")

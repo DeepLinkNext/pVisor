@@ -3,7 +3,7 @@ version = "0.5.0-alpha.3"
 edition = "2024"
 authors = ["reiase"]
 license = "Apache-2.0"
-description = "Run a coding agent in a staged workspace, review its file changes, and apply only what you keep."
+description = "An agent-friendly sandbox and container runtime with Docker compatibility, VM isolation, and reviewable execution."
 
 [workspace]
 resolver = "3"

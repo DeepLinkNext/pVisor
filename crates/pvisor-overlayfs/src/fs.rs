@@ -156,6 +156,19 @@ struct ObjectKey {
     inode: u64,
 }
 
+struct OpenDirectory {
+    entries: Vec<DirectoryEntry>,
+    backing: File,
+    is_upper: bool,
+}
+
+fn open_directory_backing(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+}
+
 #[derive(Debug)]
 struct DirectoryEntry {
     ino: u64,
@@ -205,7 +218,7 @@ pub(crate) struct OverlayFs {
     by_object: HashMap<ObjectKey, u64>,
     next_ino: u64,
     open_files: HashMap<u64, OpenFile>,
-    open_directories: HashMap<u64, Vec<DirectoryEntry>>,
+    open_directories: HashMap<u64, OpenDirectory>,
     next_handle: u64,
 }
 
@@ -218,7 +231,7 @@ pub(super) fn setattr_requires_copy_up(
     uid: Option<u32>,
     gid: Option<u32>,
     size: Option<u64>,
-    _atime: Option<TimeOrNow>,
+    atime: Option<TimeOrNow>,
     mtime: Option<TimeOrNow>,
     flags: Option<u32>,
 ) -> bool {
@@ -226,6 +239,7 @@ pub(super) fn setattr_requires_copy_up(
         || uid.is_some()
         || gid.is_some()
         || size.is_some()
+        || atime.is_some()
         || mtime.is_some()
         || flags.is_some()
 }
@@ -822,7 +836,7 @@ impl OverlayFs {
         for file in self.open_files.values() {
             retired.remove(&file.ino);
         }
-        for entry in self.open_directories.values().flatten() {
+        for entry in self.open_directories.values().flat_map(|dir| &dir.entries) {
             retired.remove(&entry.ino);
         }
         if retired.is_empty() {
@@ -1122,7 +1136,7 @@ impl OverlayFs {
         Ok(path)
     }
 
-    fn directory_snapshot(&mut self, ino: u64) -> io::Result<Vec<DirectoryEntry>> {
+    fn directory_snapshot(&mut self, ino: u64) -> io::Result<OpenDirectory> {
         let profile = self.profile.clone();
         let _span = profile.span("directory_snapshot");
         let path = self.node_path(ino)?;
@@ -1162,13 +1176,22 @@ impl OverlayFs {
                 attr: None,
             });
         }
-        Ok(entries)
+        let resolved = self
+            .core
+            .resolve_checked(&path)?
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
+        Ok(OpenDirectory {
+            entries,
+            backing: open_directory_backing(&resolved.path)?,
+            is_upper: resolved.is_upper,
+        })
     }
 
     fn directory_entry_attr(&mut self, fh: u64, index: usize) -> io::Result<FileAttr> {
         let entries = self
             .open_directories
             .get(&fh)
+            .map(|dir| &dir.entries)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
         let owner = entries
             .first()
@@ -1201,7 +1224,7 @@ impl OverlayFs {
         let entry = self
             .open_directories
             .get_mut(&fh)
-            .and_then(|entries| entries.get_mut(index))
+            .and_then(|dir| dir.entries.get_mut(index))
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
         entry.ino = ino;
         entry.kind = attr.kind;
@@ -1230,6 +1253,7 @@ impl OverlayFs {
             .open_directories
             .get(&fh)
             .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
+            .entries
             .len();
         let mut delivered = Vec::new();
         for index in offset as usize..count {
@@ -1240,7 +1264,7 @@ impl OverlayFs {
                 // added earlier. None of them acquired a kernel lookup reference.
                 Err(error) => return Err(error),
             };
-            let entry = &self.open_directories[&fh][index];
+            let entry = &self.open_directories[&fh].entries[index];
             if add(entry, (index + 1) as i64, &attr) {
                 break;
             }
@@ -1430,9 +1454,7 @@ impl OverlayFs {
                 return Err(io::Error::from_raw_os_error(libc::EBADF));
             }
             let path = self.node_path(ino)?;
-            // Overlay views are mounted noatime, and an atime-only request must
-            // not turn every file read into a full lower-to-upper copy-up.
-            if !setattr_requires_copy_up(mode, uid, gid, size, atime, mtime, flags) {
+            if !mutating {
                 return self.attr(ino, &path);
             }
             let upper = self.core.prepare_metadata_change(&path)?;
@@ -1888,11 +1910,11 @@ impl OverlayFs {
             reply.error(libc::EINVAL);
             return;
         }
-        let Some(entries) = self.open_directories.get(&fh) else {
+        let Some(dir) = self.open_directories.get(&fh) else {
             reply.error(libc::EBADF);
             return;
         };
-        for (index, entry) in entries.iter().enumerate().skip(offset as usize) {
+        for (index, entry) in dir.entries.iter().enumerate().skip(offset as usize) {
             if reply.add(
                 entry.dirent_ino(),
                 (index + 1) as i64,
@@ -1927,27 +1949,38 @@ impl OverlayFs {
     pub(super) fn releasedir(&mut self, _ino: u64, fh: u64, _flags: i32, reply: ReplyEmpty) {
         let profile = self.profile.clone();
         let _span = profile.span("releasedir");
-        if let Some(entries) = self.open_directories.remove(&fh) {
-            self.reclaim_inodes(entries.into_iter().map(|entry| entry.ino));
+        if let Some(dir) = self.open_directories.remove(&fh) {
+            self.reclaim_inodes(dir.entries.into_iter().map(|entry| entry.ino));
             reply.ok();
         } else {
             reply.error(libc::EBADF);
         }
     }
 
-    pub(super) fn fsyncdir(&mut self, ino: u64, _fh: u64, datasync: bool, reply: ReplyEmpty) {
+    fn sync_directory(&mut self, ino: u64, fh: u64, datasync: bool) -> io::Result<()> {
+        let dir = self
+            .open_directories
+            .get_mut(&fh)
+            .filter(|dir| dir.entries.first().is_some_and(|entry| entry.ino == ino))
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+        self.core.sync_preimages()?;
+        // A merged directory can gain an upper after opendir. Only promote
+        // a still-attached inode; a reused name belongs to another handle.
+        if !dir.is_upper
+            && let Some(path) = self.nodes.get(&ino).and_then(|node| node.paths.first())
+            && let Some(resolved) = self.core.resolve_checked(path)?
+            && resolved.is_upper
+        {
+            dir.backing = open_directory_backing(&resolved.path)?;
+            dir.is_upper = true;
+        }
+        sys::fsync(&dir.backing, datasync)
+    }
+
+    pub(super) fn fsyncdir(&mut self, ino: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
         let profile = self.profile.clone();
         let _span = profile.span("fsyncdir");
-        let result = self.node_path(ino).and_then(|path| {
-            self.core.sync_preimages()?;
-            let resolved = self
-                .core
-                .resolve_checked(&path)?
-                .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
-            let directory = File::open(resolved.path)?;
-            sys::fsync(&directory, datasync)
-        });
-        match result {
+        match self.sync_directory(ino, fh, datasync) {
             Ok(()) => reply.ok(),
             Err(error) => reply.error(errno(&error)),
         }
@@ -2388,7 +2421,7 @@ mod tests {
         let mut overlay = OverlayFs::new(vec![lower], root.path().join("upper"), None).unwrap();
         if let Some(count) = entries {
             let mut snapshot = overlay.directory_snapshot(FUSE_ROOT_ID).unwrap();
-            snapshot.truncate(count);
+            snapshot.entries.truncate(count);
             overlay.open_directories.insert(7, snapshot);
         }
         let paths = overlay.by_path.clone();
@@ -2403,12 +2436,18 @@ mod tests {
         assert_eq!(overlay.nodes.len(), 1);
         assert_eq!(overlay.by_path, paths);
         assert_eq!(overlay.by_object, objects);
-        assert_eq!(overlay.open_directories.get(&7).map(Vec::len), entries);
+        assert_eq!(
+            overlay
+                .open_directories
+                .get(&7)
+                .map(|dir| dir.entries.len()),
+            entries
+        );
         assert!(
             overlay
                 .open_directories
                 .values()
-                .flatten()
+                .flat_map(|dir| &dir.entries)
                 .all(|entry| entry.attr.is_none())
         );
     }
@@ -2426,7 +2465,7 @@ mod tests {
             .buffer_readdirplus(fh, offset, |_, _, _| panic!("entry beyond snapshot"))
             .unwrap();
         assert_eq!(overlay.nodes.len(), 1);
-        assert_eq!(overlay.open_directories[&fh].len(), 2);
+        assert_eq!(overlay.open_directories[&fh].entries.len(), 2);
     }
 
     #[cfg(target_os = "linux")]
@@ -2727,15 +2766,14 @@ mod tests {
         );
         overlay.retain_lookup(inodes[0]);
         overlay.pending_inodes.insert(inodes[1], 1);
-        overlay.open_directories.insert(
-            1,
-            vec![DirectoryEntry {
-                ino: inodes[2],
-                kind: FileType::RegularFile,
-                name: "f0002".into(),
-                attr: None,
-            }],
-        );
+        let mut dir = overlay.directory_snapshot(FUSE_ROOT_ID).unwrap();
+        dir.entries = vec![DirectoryEntry {
+            ino: inodes[2],
+            kind: FileType::RegularFile,
+            name: "f0002".into(),
+            attr: None,
+        }];
+        overlay.open_directories.insert(1, dir);
         let profile = pvisor_overlay_core::profile::Profile::enabled("batch-reclaim");
         overlay.profile = profile.clone();
         overlay.reclaim_inodes([0, u64::MAX]);
@@ -3484,6 +3522,56 @@ mod tests {
         fh
     }
 
+    #[rstest::rstest]
+    #[case::original_upper(true)]
+    #[case::promoted_lower(false)]
+    fn fsyncdir_pins_the_upper_across_detach_and_name_reuse(#[case] upper_first: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let lower = temp.path().join("lower");
+        let upper = temp.path().join("upper");
+        let path = Path::new("dir");
+        fs::create_dir_all(lower.join(path)).unwrap();
+        fs::create_dir(&upper).unwrap();
+        let backing = upper.join(path);
+        if upper_first {
+            fs::create_dir(&backing).unwrap();
+        }
+        let core = OverlayCore::open_existing(vec![lower], upper, None, vec![], None).unwrap();
+        let mut overlay = OverlayFs::from_core(core).unwrap();
+        let (ino, _) = overlay.inode_for_path_with_metadata(path.into()).unwrap();
+        let fh = snapshot_handle(&mut overlay, ino);
+        assert_eq!(overlay.open_directories[&fh].is_upper, upper_first);
+        if !upper_first {
+            fs::create_dir(&backing).unwrap();
+        }
+        overlay.sync_directory(ino, fh, false).unwrap();
+        let original = fs::metadata(&backing).unwrap().ino();
+        fs::remove_dir(&backing).unwrap();
+        overlay.remove_inode_prefix(path);
+        fs::create_dir(&backing).unwrap();
+        let (replacement, _) = overlay.inode_for_path_with_metadata(path.into()).unwrap();
+        assert_ne!(ino, replacement);
+        overlay.sync_directory(ino, fh, false).unwrap();
+        assert_eq!(
+            overlay.open_directories[&fh]
+                .backing
+                .metadata()
+                .unwrap()
+                .ino(),
+            original
+        );
+        assert_ne!(fs::metadata(&backing).unwrap().ino(), original);
+        assert_eq!(
+            errno(&overlay.sync_directory(replacement, fh, false).unwrap_err()),
+            libc::EBADF
+        );
+        overlay.open_directories.remove(&fh);
+        assert_eq!(
+            errno(&overlay.sync_directory(ino, fh, false).unwrap_err()),
+            libc::EBADF
+        );
+    }
+
     #[test]
     fn deferred_plus_rebinds_recreated_hardlink_alias_and_pins_current_inode() {
         let temp = tempfile::tempdir().unwrap();
@@ -3743,7 +3831,8 @@ mod tests {
         let core = OverlayCore::new(vec![lower.clone()], upper.clone(), None).unwrap();
         core.remove(Path::new("hidden"), false).unwrap();
         let mut overlay = OverlayFs::from_core(core).unwrap();
-        let entries = overlay.directory_snapshot(FUSE_ROOT_ID).unwrap();
+        let dir = overlay.directory_snapshot(FUSE_ROOT_ID).unwrap();
+        let entries = &dir.entries;
         assert_eq!(
             entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>(),
             [".", "..", "a", "b"].map(OsString::from)
@@ -3753,15 +3842,15 @@ mod tests {
         assert!(entries.iter().all(|e| e.dirent_ino() != 0));
         assert!(!overlay.by_path.contains_key(Path::new("a")));
         let fh = overlay.allocate_handle();
-        overlay.open_directories.insert(fh, entries);
+        overlay.open_directories.insert(fh, dir);
         fs::write(lower.join("a"), b"updated before plus").unwrap();
         fs::write(lower.join("new"), b"new").unwrap();
         let a = overlay.directory_entry_attr(fh, 2).unwrap();
         let b = overlay.directory_entry_attr(fh, 3).unwrap();
         assert_eq!(a.size, 19);
         assert_eq!(a.ino, b.ino);
-        assert_eq!(overlay.open_directories[&fh][2].dirent_ino(), a.ino);
-        assert_eq!(overlay.open_directories[&fh].len(), 4);
+        assert_eq!(overlay.open_directories[&fh].entries[2].dirent_ino(), a.ino);
+        assert_eq!(overlay.open_directories[&fh].entries.len(), 4);
         overlay.reclaim_inode(a.ino);
         assert!(overlay.nodes.contains_key(&a.ino));
         fs::remove_file(lower.join("a")).unwrap();
@@ -3792,14 +3881,14 @@ mod tests {
         fs::write(upper.join("dir/.wh..wh..opq"), b"").unwrap();
         fs::write(upper.join("dir/new"), b"new").unwrap();
         let mut overlay = OverlayFs::from_core(core).unwrap();
-        let root = overlay.directory_snapshot(FUSE_ROOT_ID).unwrap();
+        let root = overlay.directory_snapshot(FUSE_ROOT_ID).unwrap().entries;
         assert_eq!(
             root.iter().map(|e| e.name.clone()).collect::<Vec<_>>(),
             [".", "..", "dir"].map(OsString::from)
         );
         let path = PathBuf::from("dir");
         let ino = overlay.allocate_inode(path.clone(), &overlay.core.metadata(&path).unwrap());
-        let dir = overlay.directory_snapshot(ino).unwrap();
+        let dir = overlay.directory_snapshot(ino).unwrap().entries;
         assert_eq!(
             dir.iter().map(|e| e.name.clone()).collect::<Vec<_>>(),
             [".", "..", "new"].map(OsString::from)
@@ -4137,14 +4226,16 @@ mod tests {
         assert_eq!(overlay.cache_open_flags(&metadata), 0);
     }
 
-    #[test]
-    fn atime_only_setattr_does_not_require_copy_up() {
-        assert!(!setattr_requires_copy_up(
+    #[rstest::rstest]
+    #[case::now(TimeOrNow::Now)]
+    #[case::explicit(TimeOrNow::SpecificTime(UNIX_EPOCH))]
+    fn explicit_time_changes_require_copy_up(#[case] time: TimeOrNow) {
+        assert!(setattr_requires_copy_up(
             None,
             None,
             None,
             None,
-            Some(TimeOrNow::Now),
+            Some(time),
             None,
             None
         ));
@@ -4154,8 +4245,11 @@ mod tests {
             None,
             None,
             None,
-            Some(TimeOrNow::Now),
+            Some(time),
             None
+        ));
+        assert!(!setattr_requires_copy_up(
+            None, None, None, None, None, None, None
         ));
     }
 }

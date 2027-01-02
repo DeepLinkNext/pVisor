@@ -1,7 +1,7 @@
 // These assertions validate the explanatory browser model, not pVisor execution.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EVENTS, INITIAL_FILES, counters, createState, reduceEvent, stateAt } from '../docs/overrides/assets/javascripts/home-scenario.js';
+import { CHAPTERS, DURATION, EVENTS, INITIAL_FILES, counters, createState, reduceEvent, stateAt } from '../docs/overrides/assets/javascripts/home-scenario.js';
 import { historySVG } from '../docs/overrides/assets/javascripts/home-history.js';
 
 test('a proposal stays private; apply compares the observed file to the current target', () => {
@@ -55,6 +55,18 @@ test('selective apply leaves notes; drop does not undo accepted files or user ed
   assert.match(final.files['shop/order.py'], /subtotal >= 50/);
   assert.equal(final.sessions.integration.tests.passed, 19);
   assert.equal(final.verification.passed, 20);
+});
+
+test('chapter shortcuts land on the outcome they describe, before cleanup', () => {
+  const [, , conflict, selection, integration, delivery] = CHAPTERS;
+  assert.equal(stateAt(conflict.t).sessions.price.status, 'conflict');
+  assert.equal(stateAt(selection.t).sessions.coupon.status, 'applied');
+  assert.equal(stateAt(integration.t).sessions.integration.status, 'failed');
+  const result = stateAt(delivery.t);
+  assert.deepEqual(result.verification, { passed: 20, total: 20 });
+  assert.equal(result.files['README.md'], INITIAL_FILES['README.md']);
+  assert.ok(counters(result).staged > 0);
+  assert.equal(counters(stateAt(DURATION)).staged, 0);
 });
 
 test('scrubbing reconstructs independent state and history remains readable in both locales', () => {

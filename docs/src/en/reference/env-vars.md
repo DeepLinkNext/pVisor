@@ -13,16 +13,16 @@ The task prints its Session ID through the retained `PVISOR_RUN_ID` variable. Fo
 
 ## Common host settings
 
-`PVISOR_GUEST_KERNEL=linux` selects Linux firmware; `rust-native` selects RNGK.
-Ordinary Linux x86-64 image runs prefer a compatible embedded RNGK; a configured
-VM Session defaults to Linux. `PVISOR_STAGE_BACKEND=auto` (the default) selects
-WAL + LSM for eligible RNGK workspaces. Set `native` for a live host lower.
+Check the backend recorded by `pvisor status` or `pvisor review` before
+relying on [saved workspace versions](cli.md#workspace-versions).
 For prepared rootfs launches, the [per-VM FLUSH setting](config.md#prepared-rootfs)
 replaces the old process-wide override.
 
 | Variable | Current behavior |
 | --- | --- |
 | `PVISOR_RUN_HOME` | Default task storage root; otherwise `~/.pvisor/runs`, or system temporary storage without HOME |
+| `PVISOR_GUEST_KERNEL` | `linux` selects Linux firmware; `rust-native` selects RNGK. By default, Linux x86_64 image runs [prefer compatible bundled RNGK](../design/architecture.md#backend-selection). Configured VM tasks default to Linux. |
+| `PVISOR_STAGE_BACKEND` | Unset or `auto` selects WAL + LSM for eligible RNGK workspaces. `native` reads the live host directory. Neither setting turns a direct bind into a staged one. |
 | `PVISOR_IMAGE_STORE` | Common local image directory; explicit task/cache image-store options win; see [path precedence](shared-image-cache.md#local-image-store) |
 | `PVISOR_IMAGE_BLOB_TARGET_MIB` | Host writer's Image Pack pool target: `32` (default for new pools) or `64`; see [pool policy](../design/experimental/image-pack/index.md#packing) |
 | `PVISOR_GCS_ENDPOINT` | Host-side GCS API endpoint override for OpenDAL; HTTPS required outside loopback. Repositories still use `gs://BUCKET/PREFIX` |

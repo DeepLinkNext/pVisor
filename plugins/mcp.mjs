@@ -19,13 +19,21 @@ const imageWorkspace = backend.vmRootfs?.startsWith("image=");
 const incremental = imageWorkspace && process.env.PVISOR_CODEX_WORKSPACE === "1";
 let previous = process.env.PVISOR_CODEX_FROM;
 let running = false;
+let unconfirmed;
 async function invoke(name, args, signal) {
   if (!incremental || name !== "pvisor_run") return callTool(backend, name, args, signal);
   if (running) throw new Error("Wait for the current workspace command to finish.");
+  if (unconfirmed) throw new Error(`Workspace execution unconfirmed: ${unconfirmed}. Inspect before continuing.`);
   running = true;
+  // A lost reply leaves the previous selector stale. Only a confirmed
+  // result advances the workspace, including a test that exited nonzero.
+  unconfirmed = "no task receipt";
   try {
     const result = previous ? await backend.continueVM(args, previous, signal) : await backend.run(args, signal);
-    if (result.output_status === "complete") previous = result.selector;
+    if (result.output_status === "complete" && result.selector && result.task_exit_code != null) {
+      previous = result.selector;
+      unconfirmed = undefined;
+    } else if (result.selector) unconfirmed = result.selector;
     return result;
   } finally { running = false; }
 }

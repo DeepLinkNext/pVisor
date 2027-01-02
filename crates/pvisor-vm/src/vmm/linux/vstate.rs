@@ -1811,14 +1811,7 @@ impl Vcpu {
                     error!("Received KVM_EXIT_INTERNAL_ERROR signal");
                     Err(Error::VcpuUnhandledKvmExit)
                 }
-                VcpuExit::SystemEvent(event, _reason) => {
-                    match event {
-                        KVM_SYSTEM_EVENT_SHUTDOWN => info!("Received KVM_SYSTEM_EVENT_SHUTDOWN"),
-                        KVM_SYSTEM_EVENT_RESET => info!("Received KVM_SYSTEM_EVENT_RESET"),
-                        _ => error!("Received an unexpected System Event: {event}"),
-                    }
-                    Ok(VcpuEmulation::Stopped(FC_EXIT_CODE_OK))
-                }
+                VcpuExit::SystemEvent(event, _) => system_event(event),
                 r => {
                     // Unhandled exits fail the vCPU even if KVM reports no error;
                     // there is no generic continuation policy for these exits.
@@ -2065,6 +2058,18 @@ impl Vcpu {
     }
 }
 
+fn system_event(event: u32) -> Result<VcpuEmulation> {
+    match event {
+        KVM_SYSTEM_EVENT_SHUTDOWN => info!("Received KVM_SYSTEM_EVENT_SHUTDOWN"),
+        KVM_SYSTEM_EVENT_RESET => info!("Received KVM_SYSTEM_EVENT_RESET"),
+        _ => {
+            error!("Received an unexpected System Event: {event}");
+            return Err(Error::VcpuUnhandledKvmExit);
+        }
+    }
+    Ok(VcpuEmulation::Stopped(FC_EXIT_CODE_OK))
+}
+
 #[cfg(target_arch = "x86_64")]
 fn pvpanic_exit_code(enabled: bool, port: u16, data: &[u8]) -> Option<u8> {
     (enabled && port == PVPANIC_PORT && matches!(data, [event] if event & PVPANIC_PANICKED != 0))
@@ -2254,6 +2259,18 @@ mod tests {
     use crate::vmm::resources::VmResources;
 
     use crate::utils::signal::validate_signal_num;
+
+    #[rstest::rstest]
+    #[case::shutdown(KVM_SYSTEM_EVENT_SHUTDOWN, true)]
+    #[case::reset(KVM_SYSTEM_EVENT_RESET, true)]
+    #[case::unknown(u32::MAX, false)]
+    fn classify_system_event(#[case] event: u32, #[case] normal: bool) {
+        match system_event(event) {
+            Ok(VcpuEmulation::Stopped(FC_EXIT_CODE_OK)) => assert!(normal),
+            Err(Error::VcpuUnhandledKvmExit) => assert!(!normal),
+            _ => panic!("unexpected system event disposition"),
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[rstest::rstest]

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-#[cfg(any(feature = "vm", test))]
 mod starts {
+    #[cfg(any(feature = "vm", test))]
     use pvisor_init::api::{ExecLaunch, GuestFrameWrite, Request};
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
@@ -38,6 +38,7 @@ mod starts {
         }
     }
 
+    #[cfg(any(feature = "vm", test))]
     impl VmStart {
         pub(crate) fn dispatch(
             &mut self,
@@ -62,7 +63,6 @@ mod starts {
         }
     }
 }
-#[cfg(any(feature = "vm", test))]
 pub(crate) use starts::*;
 
 pub(crate) use pvisor_core::SessionProcess as TaskStatus;

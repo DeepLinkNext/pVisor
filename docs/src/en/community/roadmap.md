@@ -1,6 +1,52 @@
 # Roadmap
 
-The current focus is single-machine execution reliability, shared-resource cost and interface consistency. Native Sessions, per-container VMs and daemon SDK profiles have separate entry points; the work below completes their contracts and validation without defining supervision levels by instance count.
+The current focus is reliable single-machine execution. Use the [four pillars](../why/index.md) to evaluate changes. These are acceptance goals, not claims about a released version.
+
+| Pillar | Evidence to collect |
+| --- | --- |
+| Compatibility | Run the same OCI and Compose applications through create, stop, restart and removal. Check data and network behavior. Report unsupported options separately from failed or untested cases. |
+| Isolation | For each executor, check what the workload can read, write and reach. Include denied operations and the effect of explicit shares. |
+| Control | Interrupt a task and a writeback separately. Verify the reported outcome, retained history, selected files and remaining changes before retrying. |
+| Efficiency | Compare cold and warm runs, idle CPU and resume latency, group memory and readback time, and small-file workloads at fixed concurrency. |
+
+Native Sessions, image containers and daemon SDK profiles have separate contracts. Verify each through its own interface.
+
+## Versioned execution and resource management {#versioned-execution}
+
+### On main: review a version while the agent keeps working {#workspace-versions-preview}
+
+[PR #365](https://github.com/DeepLinkNext/pVisor/pull/365) added [workspace versions](../reference/cli.md#workspace-versions) to `main`. Stable `0.4.0` does not include them. The OCI workflow requires Linux x86_64/KVM, the experimental Rust guest (RNGK) and a single eligible WAL + LSM staged bind.
+
+Suppose an agent fixes pricing and moves on to shipping. Pause writers to pin the pricing fix. The agent can then continue while you review the saved diff or [retest it in a fresh offline VM](../reference/cli.md#version-exec). The new VM starts from the saved files and image, not a running process. Writeback still requires confirmed exit, approval and conflict checks.
+
+!!! note "Design proposal · verify selected files before writeback"
+    A passing test on the full version does not verify a subset. Today, [review staged changes and retest after writeback](../guides/review-apply.md#check-selection). Verifying the exact selection **before** writeback is a separate proposal, not a released interface.
+
+### 1. Give callers a consistent execution result
+
+Keep one owner for each fact in the [execution model](../design/execution-model.md#result-boundaries). Expose command outcome, installed controls, workspace readiness, writeback and verification separately where supported. Distinguish “not applicable”, “not observed” and “outcome unknown”. Losing a client response must not grant permission to retry. Test this across restarts, late exits and partial writes.
+
+### 2. Verify the exact candidate
+
+Consider a proposed fix to code and a lockfile. The reviewer chooses only the code. The full proposal passed its tests, but the selected project still has the old dependencies.
+
+| Proposed step | Required behavior |
+| --- | --- |
+| Identify | A **Revision** identifies a workspace file state and its base. A **ChangeSet** describes the difference between states. Neither implies a full VM snapshot. Private WAL revisions and conversation history have narrower scopes. |
+| Select | Combine the target baseline with the approved paths and their required dependencies. Show the resulting candidate before testing. |
+| Verify | Test that candidate in a separate writable view. Bind the result to its inputs, selection, environment and test command. Keep test artifacts out of the selected files. |
+| Apply | Check approval, target identity and relevant preimages again. If the candidate, inputs or baseline changed, stop and request a fresh review and verification. Preserve the existing batch recovery protocol. |
+| Retain | Protect bases referenced by active branches, pending approvals and unresolved writes. Enforce storage budgets without silently deleting evidence needed for recovery. |
+
+Acceptance test: exclude the lockfile, introduce a conflicting host edit, then interrupt a write in a separate trial. A passing test on the full proposal must not authorize the subset. A conflict must preserve the host edit. A lost acknowledgement must lead to reconciliation of the original batch.
+
+### 3. Choose resources within the contract
+
+Extend [backend selection](../design/architecture.md#backend-selection) to explain why a guest, storage mode and memory strategy fit the request. Reject unsupported mandatory capabilities before launch. Preserve live mounts and ordinary volume behavior. Do not switch backends by rerunning a dispatched command.
+
+Compare latency per attempt, shared costs across branches and completed jobs per node at fixed isolation and resource limits. Measure preparation through the final check, including writeback where requested. Report model waits and human review separately. Use the [workload benchmarks](../benchmarks/index.md) to decide which optimizations warrant defaults.
+
+## Reliability work {#reliability}
 
 | Work | Acceptance criteria |
 | --- | --- |

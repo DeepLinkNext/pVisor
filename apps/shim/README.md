@@ -160,6 +160,18 @@ containerd ──ttrpc── PvisorTask (Task service)
   notifications can finish a VM runner but never a guest exec; guest exits
   require the matching exec registration.
 
+Create reserves the task ID before resource preparation. A competing Create
+receives `ALREADY_EXISTS` while the first is preparing or registered.
+Idle shutdown closes admission before signalling exit. Blocking IO preparation
+retains its reservation even after RPC cancellation. Host exec IDs belong to
+one task generation; registration checks the readiness pidfd under the exit
+watcher's lock. VM exec relay and Wait notification do not wait for event
+publication, but Exit enqueue follows the Added and Started attempts.
+Publishing acknowledges enqueue, not delivery. The containerd-shim publisher
+reconnects and retries asynchronously within a bounded queue; events may be
+delayed, reordered or lost. Reconcile with State and Wait before Delete.
+Do not repeat a successful Start because an event was missing.
+
 Task readiness transfers an owned pidfd over a private socket before reporting
 success. Start retains that handle until Delete; init/exec and sandbox signals
 use it instead of reconstructing ownership from a saved PID. Stopped-task kill

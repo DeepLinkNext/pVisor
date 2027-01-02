@@ -2,8 +2,7 @@
 
 ## 如何报告
 
-**不要在公开 issue 中披露漏洞。** 请通过 GitHub 私密漏洞报告提交：
-[Report a vulnerability](https://github.com/DeepLinkNext/pVisor/security/advisories/new)（仓库 Security → Advisories → Report a vulnerability）。
+**不要在公开 issue 中披露漏洞。** 如果可用，请通过 [GitHub 私密漏洞报告](https://github.com/DeepLinkNext/pVisor/security/advisories/new)提交（仓库 Security → Advisories → Report a vulnerability）。若无此入口，请私下保留细节，只在[讨论区](https://github.com/DeepLinkNext/pVisor/discussions)询问私密联系方式，不要在那里描述问题或上传日志。
 
 请附上：
 

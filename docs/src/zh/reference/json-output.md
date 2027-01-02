@@ -1,8 +1,8 @@
 # 机器可读输出
 
-用 JSON 把任务接入脚本：先判断运行状态，再检查实际边界，最后选择接受哪些文件。下面的查询可以作为 CI 判断的起点。
+先读取指定执行的结果，再决定接纳哪些文件。对镜像容器，[检查该代次的退出与挂载状态](#container-changes)。对原生任务，保留任务 ID 或暂存路径，避免误选最近启动的另一个任务。
 
-`status --json` 适合看任务状态；`review --json` 返回用于评审的完整 Run Bundle。做准入判断时使用后者，并核对[证据字段](run-bundle.md)。
+对原生任务，`status --json` 报告任务状态，`review --json` 包含供审查的 Run Bundle。请核对[证据字段](run-bundle.md)。写回中断时，用 `execution.apply_id` 对照[写回历史](../guides/review-apply.md#handoff)。脚本不能将缺失的结果当作成功、将缺失的计数当作零。
 
 下载的 JSON 样例来自历史 Linux 实测，早于 Session 控制协议 v3 与 Operation v2。可以用它们验证下方筛选条件。当前输出已移除访客协作快照，启动操作使用 `session.execute`。
 

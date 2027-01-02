@@ -14,20 +14,27 @@ description: Run Alpine on an Apple Silicon Mac or Linux, review two proposed ed
 
 # Manage containers and review edits {#local-workflow}
 
-Saw `hello` and signed in to Codex? Use the current source checkout to [have Codex fix a test in a VM](../guides/agents/codex.md#codex-vm). Review the code and changelog and keep just the code.
+If you just saw `hello` with the stable CLI, [run a second command in the same VM](#docker-exec).
+To practice review, use a shell instead of a model. It creates `result.txt` and
+`scratch.txt`. The project stays empty until you accept `result.txt`. Discarding
+the other file should leave `result.txt` intact.
 
-To try it without a model account, use a shell in the same Alpine image to create a result and a scratch file. Choose your platform and keep just the result.
+| Environment | Walkthrough | How to identify the staged changes |
+| --- | --- | --- |
+| Linux x86_64 with KVM | [Mount an empty directory with `:stage`](#docker-stage) | Container name `edit` |
+| Apple Silicon Mac | [Stage a VM workspace](#macos-stage) | Directory `../stage-vm` outside the project |
+| Linux with FUSE and user namespaces | [Run a local script without a VM](#agent-style) | Container name `edit-demo` |
 
-- [Keep one file on an Apple Silicon Mac](#macos-stage)
-- [Keep one file on Linux with KVM](#docker-stage)
-- [Run more commands in the same VM](#docker-style)
-- On Linux with FUSE but no VM, [use local tools](#agent-style). You can also [preview approval without launching a workload](../guides/ci.md#approval).
+[Check the CLI options](installation.md#verify-installation) before starting.
+Stable `0.4.0` cannot complete the interactive review and cleanup steps.
+Without a VM or FUSE, you can [preview an approval offline](../guides/ci.md#approval).
 
 ## Keep one file on a Mac {#macos-stage}
 
-Signed in to Codex? [Fix a test and keep one edit with Codex](../guides/agents/codex.md#codex-vm). The steps below use Alpine alone.
-
-Use the same CLI that printed `hello`. You need a [current build](installation.md#verify-installation) with `review --files` and `drop -i`. Image containers on macOS lack `:stage` binds, so use a [VM workspace](../guides/executors/vm.md).
+On macOS, use a [VM workspace](../guides/executors/vm.md) instead of a Linux `:stage` bind.
+Check that your [build](installation.md#verify-installation) supports `run --workspace-stage`,
+`review --files`, `review --history` and `drop -i`. If you changed builds,
+[run Alpine again](#docker-run) with that CLI first.
 
 Start in a fresh empty directory in an interactive terminal. Run each block separately and note the project path printed by `pwd`. Stop on errors or unexpected results.
 
@@ -99,13 +106,14 @@ Expect `hello`. The guest runs offline. `--rm` removes the container after exit 
 
 ### 3. Keep it running and execute tools {#docker-exec}
 
-Choose an unused name. Run these commands within ten minutes, before `sleep` exits:
+Choose an unused name. Use the ID returned by `run -d` to target this container. Stay in the same terminal and run the commands within ten minutes, before `sleep` exits. If startup fails, stop and skip cleanup.
 
 ```bash
-pvisor run -d --name pvisor-demo --network none alpine:3.20 sleep 600
-pvisor ps
-pvisor exec pvisor-demo sh -c 'echo "inside the VM" > /tmp/result.txt'
-pvisor exec pvisor-demo cat /tmp/result.txt
+cid=$(pvisor run -d --name pvisor-demo --network none alpine:3.20 sleep 600) &&
+test -n "$cid" &&
+pvisor ps &&
+pvisor exec "$cid" sh -c 'echo "inside the VM" > /tmp/result.txt' &&
+pvisor exec "$cid" cat /tmp/result.txt
 ```
 
 `ps` should list `pvisor-demo`. The second `exec` prints `inside the VM` because both commands use the same running container. The file lives in the guest, not in your host project.
@@ -113,8 +121,9 @@ pvisor exec pvisor-demo cat /tmp/result.txt
 ### 4. Stop and clean up {#docker-cleanup}
 
 ```bash
-pvisor stop pvisor-demo
-pvisor rm pvisor-demo
+test -n "$cid" &&
+pvisor stop "$cid" &&
+pvisor rm "$cid" &&
 pvisor ps -a
 ```
 
@@ -128,14 +137,17 @@ The final list should no longer contain `pvisor-demo`. If it already stopped, sk
 
 ### Preview a local website {#preview-site}
 
-Use a fresh directory, an unused `preview` name and curl 7.71 or newer.
+This example needs `pvisor port`, which is missing from `0.4.0`. Check
+`pvisor port --help` before starting. Use a fresh directory, an unused
+`preview` name and curl 7.71 or newer.
 Publish only on the host loopback interface. `run -d` returns an ID, not
 proof that HTTP is ready. The first request can get an empty reply.
 
 ```bash
-mkdir site && echo first > site/index.html
-pvisor run -d --name preview -p 127.0.0.1::8000 -v "$PWD/site:/site:ro" \
-  python:3.12-slim python -u -m http.server 8000 --directory /site
+mkdir site && echo first > site/index.html &&
+preview_id=$(pvisor run -d --name preview -p 127.0.0.1::8000 -v "$PWD/site:/site:ro" \
+  python:3.12-slim python -u -m http.server 8000 --directory /site) &&
+test -n "$preview_id" && printf '%s\n' "$preview_id"
 ```
 
 If image preparation fails, check host DNS, proxy and TLS trust and retry
@@ -143,24 +155,29 @@ If image preparation fails, check host DNS, proxy and TLS trust and retry
 at that point. Once you have an ID, check the response:
 
 ```bash
-address=$(pvisor port preview 8000) &&
+address=$(pvisor port "${preview_id:?}" 8000) &&
 curl --noproxy '*' -fsS --retry 5 --retry-all-errors --retry-delay 1 --max-time 3 "http://$address/"
 ```
 
-Expect `first`. If retries run out, inspect `pvisor ps -a` and `pvisor logs preview`
-before trying `exec`. After success, change the host file and check for `second`
-without restarting the service. Then stop and remove it:
+Expect `first`. If retries run out, inspect `pvisor ps -a` and `pvisor logs "$preview_id"`.
+After success, change the host file without restarting the service:
 
 ```bash
-echo second > site/index.html
-curl --noproxy '*' -fsS --max-time 3 "http://$address/"
-pvisor stop -t 2 preview
-pvisor rm preview
+echo second > site/index.html &&
+curl --noproxy '*' -fsS --max-time 3 "http://${address:?}/"
+```
+
+After you see `second`, stop and remove only the container you started:
+
+```bash
+pvisor stop -t 2 "${preview_id:?}" && pvisor rm "$preview_id"
 ```
 
 ### Try `:stage` with Alpine on Linux {#docker-stage}
 
-Use a [current CLI](installation.md#verify-installation) with `:stage`, `review --files` and `drop -i`. Choose a fresh directory and unused name. Run each block separately in an interactive terminal and stop on unexpected results.
+Use a [current CLI](installation.md#verify-installation) with `:stage`, `review --files` and `drop -i`. Already ran the homepage example? [Continue from the diff](#docker-stage-apply).
+Otherwise, start in a fresh directory and confirm `edit` is unused with `pvisor ps -a`.
+Run each block separately in an interactive terminal. Stop on errors or unexpected results.
 
 A `:ro` bind prevents writes and `:rw` writes directly to the project. With `:stage` the tool sees both files immediately, but the project stays unchanged. Omit `--rm` to keep the proposals:
 
@@ -180,7 +197,9 @@ Expect no output from `ls` and two additions in the diff. `CHANGES` shows stage 
 
 For a copy instead of writeback, use `pvisor export edit --path result.txt -o ./artifacts` with a new directory outside `stage-demo`. Check `artifacts/files/result.txt` before cleanup. If export fails, stop. Export leaves the proposals staged.
 
-To accept one file, stop other writers and open the picker:
+#### Apply one file and clean up {#docker-stage-apply}
+
+Check that the `edit` container you just created has stopped, `stage-demo` is empty and the diff adds only `result.txt` and `scratch.txt`. If you ran the homepage example, do not recreate the container. Stop other writers before opening the picker:
 
 ```bash
 pvisor apply edit --interactive --path result.txt
@@ -190,6 +209,12 @@ Press `d`. Press `y` only if the target is `stage-demo` and the only addition is
 
 ```bash
 cat stage-demo/result.txt
+pvisor review edit --files
+```
+
+Check for `useful` and a single pending file, `scratch.txt`. If either differs, stop and [inspect the batch](../guides/review-apply.md#handoff).
+
+```bash
 pvisor drop -i edit
 ```
 

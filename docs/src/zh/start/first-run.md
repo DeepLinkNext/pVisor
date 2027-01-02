@@ -14,20 +14,24 @@ description: 在 Apple Silicon Mac 和 Linux 上运行 Alpine，审查 Agent 提
 
 # 管理容器与审查改动 {#local-workflow}
 
-已经看到 `hello` 并登录了 Codex？用当前源码[让 Codex 在 VM 里修复测试](../guides/agents/codex.md#codex-vm)，审查代码和更新说明，只把代码写回。
+刚用稳定版看到 `hello`，可以继续[在同一台 VM 里执行两条命令](#docker-exec)。
+想体验审阅，用 Shell 代替模型创建 `result.txt` 和 `scratch.txt`。
+写回前项目仍为空；只接纳 `result.txt` 后，即使丢弃另一个文件，`result.txt` 也应保留。
 
-没有模型账号也可以试。下面用同一个 Alpine 镜像，让 Shell 创建结果和临时文件。选择你的平台，只把结果写回项目。
+| 环境 | 练习 | 用什么找到暂存的改动 |
+| --- | --- | --- |
+| Linux x86_64，支持 KVM | [用 `:stage` 挂载空目录](#docker-stage) | 容器名 `edit` |
+| Apple Silicon Mac | [暂存 VM 工作区](#macos-stage) | 项目外的目录 `../stage-vm` |
+| Linux，支持 FUSE 和用户命名空间 | [不启动 VM，运行本机脚本](#agent-style) | 容器名 `edit-demo` |
 
-- [Apple Silicon Mac 上挑选文件](#macos-stage)
-- [Linux KVM 上挑选文件](#docker-stage)
-- [在同一台 VM 里继续运行命令](#docker-style)
-- Linux 有 FUSE 但没有 VM 时，[使用本机工具](#agent-style)。也可以[不启动任务预览审批](../guides/ci.md#approval)。
+开始前请[核对 CLI 选项](installation.md#verify-installation)。稳定版 `0.4.0` 无法完成整套交互式审阅和清理步骤。
+没有 VM 或 FUSE 时，可以[离线预览审批](../guides/ci.md#approval)。
 
 ## 在 Mac 上只保留一个文件 {#macos-stage}
 
-已登录 Codex 的用户可以直接[让 Codex 修复测试并选择写回](../guides/agents/codex.md#codex-vm)。以下步骤只需要 Alpine。
-
-请使用运行 `hello` 的同一个 CLI。需要支持 `review --files` 和 `drop -i` 的[当前构建](installation.md#verify-installation)。Mac 的镜像容器不支持 `:stage`，这里使用 [VM 工作区](../guides/executors/vm.md)。
+在 macOS 上使用 [VM 工作区](../guides/executors/vm.md)，不能使用 Linux 的 `:stage` 挂载。
+请[确认构建](installation.md#verify-installation)支持 `run --workspace-stage`、`review --files`、`review --history` 和 `drop -i`。
+如果刚切换构建，请先用新的 CLI [再运行一次 Alpine](#docker-run)。
 
 在一个新建的空目录里，用交互式终端分段执行。记下 `pwd` 输出的项目路径。遇到错误或结果不符就停止。
 
@@ -99,13 +103,14 @@ pvisor run --rm --network none alpine:3.20 echo hello
 
 ### 3. 保持运行并执行工具 {#docker-exec}
 
-选择未占用的名称，在 `sleep` 退出前的十分钟内执行：
+选择未占用的名称。用 `run -d` 返回的 ID 操作这次创建的容器，在同一终端、`sleep` 退出前的十分钟内执行。启动失败就停止，跳过清理。
 
 ```bash
-pvisor run -d --name pvisor-demo --network none alpine:3.20 sleep 600
-pvisor ps
-pvisor exec pvisor-demo sh -c 'echo "inside the VM" > /tmp/result.txt'
-pvisor exec pvisor-demo cat /tmp/result.txt
+cid=$(pvisor run -d --name pvisor-demo --network none alpine:3.20 sleep 600) &&
+test -n "$cid" &&
+pvisor ps &&
+pvisor exec "$cid" sh -c 'echo "inside the VM" > /tmp/result.txt' &&
+pvisor exec "$cid" cat /tmp/result.txt
 ```
 
 `ps` 应列出 `pvisor-demo`。两次 `exec` 使用同一容器，因此第二次会输出 `inside the VM`。文件在客户机内，不在宿主项目中。
@@ -113,8 +118,9 @@ pvisor exec pvisor-demo cat /tmp/result.txt
 ### 4. 停止并清理 {#docker-cleanup}
 
 ```bash
-pvisor stop pvisor-demo
-pvisor rm pvisor-demo
+test -n "$cid" &&
+pvisor stop "$cid" &&
+pvisor rm "$cid" &&
 pvisor ps -a
 ```
 
@@ -128,36 +134,44 @@ pvisor ps -a
 
 ### 预览本地网站 {#preview-site}
 
+这个示例需要 `pvisor port`，稳定版 `0.4.0` 没有该命令。启动前先检查 `pvisor port --help`。
 使用新目录、未占用的容器名 `preview` 和 curl 7.71 或更新版本。
 只向宿主回环地址发布端口。`run -d` 返回容器 ID 不代表 HTTP 已就绪，首次请求可能收到空响应。
 
 ```bash
-mkdir site && echo first > site/index.html
-pvisor run -d --name preview -p 127.0.0.1::8000 -v "$PWD/site:/site:ro" \
-  python:3.12-slim python -u -m http.server 8000 --directory /site
+mkdir site && echo first > site/index.html &&
+preview_id=$(pvisor run -d --name preview -p 127.0.0.1::8000 -v "$PWD/site:/site:ro" \
+  python:3.12-slim python -u -m http.server 8000 --directory /site) &&
+test -n "$preview_id" && printf '%s\n' "$preview_id"
 ```
 
 若镜像准备失败，此时尚未创建新容器。检查宿主 DNS、代理和 TLS 证书信任配置，
 先重试 `pvisor pull python:3.12-slim`，再重新启动。拿到容器 ID 后，检查 HTTP 响应：
 
 ```bash
-address=$(pvisor port preview 8000) &&
+address=$(pvisor port "${preview_id:?}" 8000) &&
 curl --noproxy '*' -fsS --retry 5 --retry-all-errors --retry-delay 1 --max-time 3 "http://$address/"
 ```
 
-应输出 `first`。若重试后仍失败，在尝试 `exec` 前先查看 `pvisor ps -a` 和 `pvisor logs preview`。
-成功后修改宿主文件，无需重启服务，确认输出变为 `second`，再停止并删除容器：
+应输出 `first`。若重试后仍失败，先查看 `pvisor ps -a` 和 `pvisor logs "$preview_id"`。
+成功后修改宿主文件，无需重启服务：
 
 ```bash
-echo second > site/index.html
-curl --noproxy '*' -fsS --max-time 3 "http://$address/"
-pvisor stop -t 2 preview
-pvisor rm preview
+echo second > site/index.html &&
+curl --noproxy '*' -fsS --max-time 3 "http://${address:?}/"
+```
+
+确认输出变为 `second` 后，只停止并删除刚才启动的容器：
+
+```bash
+pvisor stop -t 2 "${preview_id:?}" && pvisor rm "$preview_id"
 ```
 
 ### 在 Linux 上用 Alpine 试用 `:stage` {#docker-stage}
 
-使用支持 `:stage`、`review --files` 和 `drop -i` 的[当前构建](installation.md#verify-installation)。选择新目录和未占用的名称，在交互终端分段执行，遇到意外结果就停止。
+使用支持 `:stage`、`review --files` 和 `drop -i` 的[当前构建](installation.md#verify-installation)。
+如果已经运行过首页示例，请[从核对差异继续](#docker-stage-apply)。
+否则在新目录里用 `pvisor ps -a` 确认 `edit` 未被占用。在交互式终端分段执行，遇到错误或结果不符就停止。
 
 `:ro` 禁止写入，`:rw` 直接写入项目。使用 `:stage` 时，工具能立即看到两个文件，原项目仍保持不变。不加 `--rm`，让提案保留到审查结束：
 
@@ -177,7 +191,9 @@ pvisor review edit --diff
 
 只想取回副本？用 `pvisor export edit --path result.txt -o ./artifacts` 导出到 `stage-demo` 外的新目录，清理前检查 `artifacts/files/result.txt`。导出失败时停止。导出不会清除暂存提案。
 
-要把一个文件写回项目，先停止其他写入进程，再打开选择器：
+#### 只写回一个文件并清理 {#docker-stage-apply}
+
+确认刚才创建的 `edit` 已停止，`stage-demo` 仍为空，差异中只有 `result.txt` 和 `scratch.txt` 两个新增文件。如果从首页示例进入，无需重新创建容器。先停止其他写入进程，再打开选择器：
 
 ```bash
 pvisor apply edit --interactive --path result.txt
@@ -187,6 +203,12 @@ pvisor apply edit --interactive --path result.txt
 
 ```bash
 cat stage-demo/result.txt
+pvisor review edit --files
+```
+
+检查文件内容是 `useful`，待处理清单里只剩 `scratch.txt`。任一结果不符，请停止操作并[核对写回批次](../guides/review-apply.md#handoff)。
+
+```bash
 pvisor drop -i edit
 ```
 

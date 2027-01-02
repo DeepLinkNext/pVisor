@@ -13,15 +13,15 @@ PVISOR_RUN_HOME="$HOME/.pvisor/runs" pvisor run --config "$task" \
 
 ## 常用宿主设置
 
-`PVISOR_GUEST_KERNEL=linux` 选择 Linux 固件，`rust-native` 选择 RNGK。
-Linux x86-64 的普通镜像运行优先使用兼容的内嵌 RNGK；配置文件启动的 VM Session 默认使用 Linux。
-`PVISOR_STAGE_BACKEND=auto`（默认）为符合条件的 RNGK 工作区选择 WAL + LSM。
-需要实时读取宿主 lower 时设置为 `native`。使用封存 rootfs 时，
+使用[已保存的工作区版本](cli.md#workspace-versions)前，用 `pvisor status` 或 `pvisor review`
+核对实际采用的存储后端。使用封存 rootfs 时，
 [单 VM 的 FLUSH 配置](config.md#prepared-rootfs)替代原来的进程级覆盖。
 
 | 变量 | 当前行为 |
 | --- | --- |
 | `PVISOR_RUN_HOME` | 默认任务存储根目录；未设置用 `~/.pvisor/runs`，无 HOME 时用系统临时目录 |
+| `PVISOR_GUEST_KERNEL` | `linux` 选择 Linux 固件，`rust-native` 选择 RNGK。未设置时，Linux x86_64 上的镜像容器[优先使用兼容的内嵌 RNGK](../design/architecture.md#backend-selection)，配置文件启动的 VM 任务默认使用 Linux。 |
+| `PVISOR_STAGE_BACKEND` | 未设置或使用 `auto` 时，符合条件的 RNGK 工作区采用 WAL + LSM。`native` 实时读取宿主基础目录。两者都不会将直写挂载改为暂存。 |
 | `PVISOR_IMAGE_STORE` | 统一的本地镜像目录；显式任务/cache image-store 参数优先，见[路径优先级](shared-image-cache.md#local-image-store) |
 | `PVISOR_IMAGE_BLOB_TARGET_MIB` | 宿主写入端的镜像包池目标：`32`（新池默认）或 `64`，见[池策略](../design/experimental/image-pack/index.md#packing) |
 | `PVISOR_GCS_ENDPOINT` | OpenDAL 的 GCS API 宿主端点覆盖；非 loopback 必须用 HTTPS。仓库仍通过 `gs://BUCKET/PREFIX` 指定 |

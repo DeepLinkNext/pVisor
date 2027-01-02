@@ -4,52 +4,54 @@ description: Install pVisor on Linux or Apple Silicon macOS and run an Alpine co
 
 # Run your first container {#container-quickstart}
 
-Start Alpine with `run --rm`. The container prints `hello` from its own VM,
-then pVisor removes it on exit. You don't need a Docker daemon, a model account or an API key.
+Run Alpine in its own VM and see `hello` in your terminal. You don't need
+a Docker daemon, a model account or an API key.
 
 ## Before you start {#prerequisites}
 
 - **Linux x86_64:** `uname -sm` prints `Linux x86_64`. Check access with
   `test -r /dev/kvm && test -w /dev/kvm && echo 'KVM accessible'`.
-  On a cloud VM, [check nested virtualization](installation.md#docker-prerequisites) if this prints nothing.
+  If nothing prints, stop and [check KVM access](installation.md#docker-prerequisites).
+  Inside another VM you also need nested virtualization.
 - **Apple Silicon Mac:** `uname -sm` prints `Darwin arm64` and
   `sysctl -n kern.hv_support` prints `1`.
-- **Download tools:** `curl`, `tar` and either `sha256sum` or `shasum`. See
-  [other installation methods](installation.md#installation-options) if one is missing.
+- **Tools:** `sh`, `curl`, `tar`, `sha256sum` or `shasum`, and `flock` or Perl
+  for installation locking. For alternatives, see [installation](installation.md#install-cli).
 - **Network access:** The installer downloads from GitHub, and the first run
   pulls `alpine:3.20` from Docker Hub. Allow room for the image cache.
 
 ## 1. Install the stable CLI {#install-cli}
 
-This command runs the project's shell installer. To review it first, download
-the script without piping it to `sh`.
+Run the following in a terminal as your regular user. It executes the
+[project installer](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/install.sh).
+To inspect the script first, omit `| sh`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh
 ```
 
-Expect an `Installed pVisor` line. The installer uses your home directory and
-doesn't change your shell configuration.
-
-No installation message? Check access to GitHub or see the
-[installation options](installation.md#installation-options).
+Wait for `Installed pVisor` followed by the version and directory. If the
+message is missing, stop and check GitHub access before running another command.
 
 ## 2. Verify the installed CLI {#check-vm}
 
-Use the installed path so an older copy on `PATH` cannot take precedence.
+Select the stable CLI for this terminal. Repeat this step in a new terminal;
+the installer leaves your shell startup files alone.
 
 ```sh
-"$HOME/.local/share/pvisor/cli/current/bin/pvisor" --version
+export PATH="$HOME/.local/share/pvisor/cli/current/bin:$PATH"
+command -v pvisor
+pvisor --version
 ```
 
-Expect a pVisor version. If the executable is missing, check the
-[installation path](installation.md#shell-installer). The stable example
-tests VM startup directly and does not require `doctor`.
+Expect a path ending in `cli/current/bin/pvisor`, then the version you installed.
+If either differs, [check the installation path](installation.md#shell-installer)
+before continuing. This example does not require `doctor`.
 
 ## 3. Run Alpine and see `hello` {#run-container}
 
 ```sh
-"$HOME/.local/share/pvisor/cli/current/bin/pvisor" run --rm --network none alpine:3.20 echo hello
+pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
 After any image download messages, expect:
@@ -62,18 +64,14 @@ That line came from the container. `--rm` removes the container after it exits;
 the downloaded image remains cached. The host pulls the image before the guest
 starts with networking disabled.
 
-If the pull fails, check Docker Hub access and disk space. If the image pulls
-but the VM fails to start, see [VM troubleshooting](../guides/executors/vm.md).
+If the pull fails, check Docker Hub access and disk space. If you see
+`Pull complete` followed by `VM failed to start`, check [virtualization permissions](installation.md#docker-prerequisites)
+in this terminal, then see [VM troubleshooting](../guides/executors/vm.md).
 
 ## Next steps {#next-steps}
 
-Add the [installed CLI to `PATH`](installation.md#shell-installer) before using the shorter commands below.
+`hello` verifies guest boot. It does not test your application's mounts, network or performance.
 
-Signed in to Codex? Use the current source checkout to [have Codex fix a test in a VM](../guides/agents/codex.md#codex-vm). Review the code and changelog and keep just the code.
-
-To practice selecting files without a model account, reuse Alpine with a shell.
-
-- [Apple Silicon Mac: choose files in a VM workspace](first-run.md#macos-stage)
-- [Review agent edits with a staged mount on Linux](first-run.md#docker-stage).
-- [Keep the VM running between commands](first-run.md#docker-exec).
-- [Choose an image and memory strategy for parallel workers](../concepts/resource-optimization.md).
+- **Keep using the stable CLI:** [Run two commands in the same VM](first-run.md#docker-exec).
+- **Bring your own image:** check [supported flags](../reference/cli.md#container-commands) and [what the guest can access](../security/executor-boundaries.md).
+- **Review edits:** try the <a href="../#staged-task-demo">browser simulation</a>. For the full local walkthrough, [check the CLI options](installation.md#verify-installation) first. Stable `0.4.0` lacks `review --files` and `drop -i`.

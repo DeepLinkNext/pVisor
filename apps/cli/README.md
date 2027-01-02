@@ -1729,8 +1729,9 @@ It does not stage the image rootfs. Existing `:ro`, `:rw`, named-volume and
 anonymous-volume behavior remains unchanged; `stage` cannot be used on managed
 volumes or combined with `ro`/`rw`. `spawn` is unchanged.
 
-On Linux x86-64 with a compatible embedded RNGK, ordinary image runs
-default to the Rust guest. A single staged directory at an empty top-level
+On Linux x86-64 with a compatible embedded RNGK, eligible image runs
+prefer the Rust guest. Automatic selection keeps live binds and managed
+volumes on Linux for remote file lock negotiation. A single staged directory at an empty top-level
 guest path such as `/work` uses a pinned LSM view and a private guest WAL
 when eligible. Keep the source quiescent during import. Unlike a live bind,
 the pinned view does not follow later host edits. Apply still checks the
@@ -2462,7 +2463,7 @@ ownership, resource, output and lifecycle contracts.
 `PVISOR_GUEST_KERNEL=rust-native` explicitly selects the embedded Rust kernel.
 The automatic preference for RNGK applies only to ordinary Linux x86-64
 image containers with a compatible bundle, not `--config` VM Sessions,
-Dockerfile builds, live forks or managed/shared memory profiles. Other
+live binds, managed volumes, Dockerfile builds, live forks or managed/shared memory profiles. Other
 platforms keep their existing defaults. See [staged container binds](#staged-container-binds-linux-only).
 
 Direct rootfs execution is confined to the `pvisor-vm` example `vm_api_case` and

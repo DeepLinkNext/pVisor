@@ -2,11 +2,18 @@
 
 `pvisor run IMAGE` starts a new VM. `pvisor exec` runs another command in that same running VM. A second `run` can reuse cached image data without sharing the first container's processes or writable layer.
 
-Use `--rm` for disposable image containers. To keep results for review, use `--name edit` with a staged mount instead. After exit, `pvisor ps -a` lists `edit` until you remove it. The name or full container ID identifies the same result across commands.
+Use `--rm` for disposable image containers. For review on Linux, use `--name edit` with a staged bind and omit `--rm`. After exit, `pvisor ps -a` lists `edit` until you remove it. Its ID identifies the container across restarts. Each start creates a new execution, so finish reviewing the current changes before restarting.
 
 ## Where do changes go when a container exits? {#session-lifecycle}
 
-An image-based container uses its own Linux VM and mounts no project by default. On Linux, [mount the project with `:stage`](../reference/cli.md#container-staged-binds) to review edits before writing them back. A `:rw` mount writes directly to the host directory. For local tools on Linux, `run @host` uses the host kernel and stages workspace edits automatically, without a VM.
+Choose where a command runs and where it writes separately. An image container mounts no project by default.
+
+| What you want | Where the command runs | What survives exit |
+| --- | --- | --- |
+| Run a service with persistent data | Image VM with a writable volume or `:rw` bind | Writes already reached the volume or host directory. Stopping the service does not reverse them. |
+| Test a proposed fix on Linux | Image VM with a [staged bind](../reference/cli.md#container-staged-binds) | Review the stopped container by name or ID and, for multiple stages, by guest mount path. |
+| Test a fix on Apple Silicon | [Offline image VM](../start/first-run.md#macos-stage) with `--workspace-stage` | Review the native task by its stage path outside the project. |
+| Run installed Linux tools offline | `run @host` on the host kernel | The workspace is staged automatically. Review by container name or ID. |
 
 In [First run](../start/first-run.md#agent-style), `edit-demo` creates two files. Neither is in your original directory when the container exits:
 
@@ -82,7 +89,8 @@ Access outside the file view still depends on executor boundaries. See [Security
 ## Tasks, executions, and records {#task-records}
 
 - **Execution**: One run of a container or native task. An Agent can make many tool calls during one Execution.
-- **Run Bundle**: A record package combining task and execution identities, exit status, output, evidence of controls actually in effect, and file changes when staging is enabled, for review, diagnosis, and consumption by higher-level systems.
+- **Run Bundle**: A retained native task's execution record, including identity, result and observations. For an image container, [inspect the container and each stage](../reference/json-output.md#container-changes).
+- **Writeback history**: Batches of changes to a target. Several batches can come from one run. Use the [batch ID and target files](../guides/review-apply.md#handoff) to reconcile an interrupted write.
 
 When `resume` restores a supported suspended checkpoint, the task keeps its ID. With `fork`, the child gets its own ID. See the [execution model](../design/execution-model.md) for how the runtime stores identities and execution history.
 

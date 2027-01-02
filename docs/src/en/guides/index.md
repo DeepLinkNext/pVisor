@@ -4,16 +4,17 @@ description: Choose a container workflow for a coding agent, a CI job or a cloud
 
 # Containers, agents and cloud workers
 
-If a test depends on a service you just started, use `exec` to run the test in the same container. To try two fixes in parallel, start two image containers. Each gets its own VM. If you just installed pVisor, [run Alpine](../start/container-quickstart.md) to check your setup without a model account.
+New to pVisor? [Run Alpine](../start/container-quickstart.md) without a model account.
+If you already have a workload, choose the environment and write policy together.
 
-| I want to… | Start here |
-| --- | --- |
-| Run a tool from an OCI image | [Container commands](../start/first-run.md#docker-style) and the [Docker CLI subset](../reference/cli.md#container-commands) |
-| Keep only the agent's useful edits | [Linux staged mounts](../start/first-run.md#docker-stage) and [review and apply](review-apply.md) |
-| Use a tool already on the host | [Compare `@root` and `@host`](executors/index.md) before exposing host files |
-| Bring up fresh workers from a common image | [Publish once and load on demand](../reference/shared-image-cache.md#publish-a-local-image) |
-| Run many agents on one machine | [Memory sharing](../concepts/resource-optimization.md) and [parallel workspaces](parallel-agents.md) |
-| Connect an evaluator, trainer or service | [Choose an integration](infrastructure/integration.md#entry-points) |
+| Goal | Where to run | What to check |
+| --- | --- | --- |
+| Test a running service | Use [`exec` in the same container](../start/first-run.md#docker-exec). | Check the [Docker CLI subset](../reference/cli.md#container-commands) and [Compose limits](../reference/cli.md#compose). |
+| Compare two fixes | Give each proposal [its own workspace](parallel-agents.md). | Stage edits on [Linux](../start/first-run.md#docker-stage) or [Mac](../start/first-run.md#macos-stage). Retest the files you keep. |
+| Use tools already on Linux | [Choose between `@host` and `@root`](executors/index.md). | `@host` shares the host kernel. `@root` uses a VM that can read host credentials. |
+| Run CI or evaluations | [Choose a worker interface](infrastructure/integration.md#entry-points). | Compare [resource costs](../benchmarks/index.md) per completed job. |
+
+If writeback was interrupted, [check the batch history](review-apply.md#handoff) before retrying or cleaning up.
 
 ## Run a coding task {#prepare}
 
@@ -21,7 +22,10 @@ Suppose an agent needs to fix a failing test. Give it an image with the test run
 
 ### Choose mounts and network access {#boundaries}
 
-No project is mounted by default. Use `:ro` for inputs or `:rw` for direct writes. On Linux, choose `:stage` to inspect edits before writing back. It does not hide credentials in the mounted directory. Use `--network none` for offline tests; configure [network access](policies/network.md) and [credentials](policies/credentials.md) separately for remote calls.
+An [image container](../security/executor-boundaries.md) does not mount your project by default.
+Use `:ro` for inputs or `:rw` for direct writes. On Linux, choose `:stage` to inspect edits before writing back.
+Staging does not hide credentials in the mounted directory. Use `--network none` for offline tests;
+configure [network access](policies/network.md) and [credentials](policies/credentials.md) separately for remote calls.
 
 ### Give the tool a checkable goal {#run-task}
 
@@ -29,10 +33,11 @@ Record existing edits with `git status --short`. Ask the agent to change only th
 
 ### Decide what belongs in the project {#review}
 
-For a stopped container named `edit` with one staged bind:
+For a stopped Linux container named `edit` with one staged bind, [check your CLI](../start/installation.md#verify-installation) first.
+The `--files` option requires a newer build than `0.4.0`.
 
 ```bash
-pvisor review edit --files
+pvisor review edit --files &&
 pvisor review edit --diff
 ```
 
@@ -42,11 +47,14 @@ Check deletions, directory replacements and dependencies between code, tests and
 
 Stop other writers. Use `pvisor apply edit --interactive` to select files. Preview with `d`, then confirm with `y` only if the target, selection and required paths are correct. Run the tests again in the target project. To take a copy instead, [export outside the project](../reference/cli.md#export) and check `files/` and `manifest.json` before discarding anything.
 
-If proposals remain, use `pvisor drop -i edit` only when you no longer need them. Remove the container with `pvisor rm edit` after resolving all mounts. A [workspace fork](fork-checkpoint.md) preserves a file proposal, not a running process.
+If proposals remain, use `pvisor drop -i edit` only when you no longer need them. Remove the container with `pvisor rm edit` after resolving all mounts. To branch from saved file state, start with a [native task that supports workspace forks](fork-checkpoint.md).
 
 ## Scale out to CI and cloud workers {#automation}
 
 Give each job a unique name and its own writable workspace. For [CI approval](ci.md), separate successful execution from approval to write files. For [cloud workers](infrastructure/index.md), measure cold image transfer, warm execution and [completed tasks under a fixed budget](../benchmarks/density.md) separately. Your scheduler chooses nodes and retries.
+
+For fresh workers that read only part of a large image, [publish an Image Pack](../reference/shared-image-cache.md#publish-a-local-image).
+When several VMs load the same data, compare [memory savings and readback costs](../concepts/resource-optimization.md).
 
 ## Capture and replay agent interactions {#trajectories}
 

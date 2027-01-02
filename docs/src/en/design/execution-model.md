@@ -69,13 +69,27 @@ Source entry points: `pvisor/src/execution_context/lifecycle.rs`, `runtime/execu
 
 ## Effect: consequences of execution
 
+### Follow one attempt across records {#result-boundaries}
+
+Suppose a tool changes code and a lockfile, tests both and exits. The reviewer keeps only the code. Use the identity appropriate to each decision:
+
+| Question | Evidence | What changes its scope? |
+| --- | --- | --- |
+| Did this attempt finish? | For a retained native Execution, its receipt and matching Bundle. For an image container, the owner's result for the selected generation. | A restart selects another Execution. The container name alone cannot identify the old attempt. |
+| Which files were reviewed? | The stage inventory and review ID for the chosen workspace or mount. | The inventory changes after a partial apply. Review what remains. |
+| Which paths did the reviewer choose? | The preview with requested and required paths, and its selection ID for separate approval. | Expanding the selection requires a fresh decision. A preview does not reserve the target. |
+| What reached the project? | The apply batch, its phase and the actual target contents. | A lost response can follow a write. An unrelated editor can change the target later. |
+| What passed the tests? | The test command, environment and file view used by that run. | The code-only project lacks the tested lockfile. Run a separate check on the accepted result. |
+
+The [record matrix](records-and-versions.md#ownership) maps these facts to their owners. The [versioned execution proposal](../community/roadmap.md#versioned-execution) would add a reusable identity for a candidate assembled **before** writeback.
+
 For staged files, the current workflow is:
 
 ```text
-run → stop → review → apply selected files → review remaining changes → apply or drop
+run → confirm completion → review → apply selected files → check target → review remaining changes → apply or drop
 ```
 
-Successful process exit and successful file application are separate results. Files from a failed command remain reviewable; later drop does not undo files already applied.
+After a confirmed nonzero exit, staged files can still be useful. The caller runs any target checks separately. [Handle interrupted writeback](../guides/review-apply.md#handoff) before dropping candidates. Drop cannot undo files already applied.
 
 Network requests and external service changes are effects too. File staging neither delays them until approval nor rolls them back.
 

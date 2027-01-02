@@ -1,5 +1,5 @@
-//! Execution completion commits the Bundle before terminal status publication.
-//! The receipt binds the result to immutable Bundle bytes; Run/Session state is a projection.
+//! A retained native Execution commits its result against the saved Bundle.
+//! Terminal fields can precede the receipt. Neither confirms a later file apply.
 
 use super::ExecutionRecord;
 #[cfg(test)]

@@ -157,6 +157,25 @@ impl InternalChild {
         }
     }
 
+    /// Called under the registry lock shared with the exit watcher.
+    pub(crate) fn check_registration(&self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let Some(fd) = &self.pidfd else {
+            return Err(std::io::Error::other("missing readiness pidfd"));
+        };
+        let mut poll = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: the pidfd and the single poll entry stay live for the call.
+        match unsafe { libc::poll(&mut poll, 1, 0) } {
+            0 => Ok(()),
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Err(std::io::Error::other("child exited before registration")),
+        }
+    }
+
     /// Signal only the process identity received before readiness. Group signals
     /// require Linux 6.9 pidfd group support; never fall back to a numeric PID.
     pub(crate) fn signal(&self, signal: i32, all: bool) -> std::io::Result<()> {
@@ -2946,6 +2965,7 @@ mod tests {
             start_fd: -1,
             start_waiters: 1,
         };
+        owner.check_registration().unwrap();
         match owner.signal(libc::SIGTERM, true) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
@@ -2954,6 +2974,7 @@ mod tests {
             Err(error) => panic!("{error}"),
         }
         assert!(!process.wait().unwrap().success());
+        assert!(owner.check_registration().is_err());
         owner.signal(libc::SIGKILL, false).unwrap();
         if let Err(error) = owner.signal(libc::SIGKILL, true) {
             assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);

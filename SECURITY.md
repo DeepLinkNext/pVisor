@@ -7,9 +7,13 @@ isolation boundaries, including file, network and resource access.
 
 **Do not open a public issue for a vulnerability.**
 
-Report privately through GitHub:
+If available, report privately through GitHub:
 [Report a vulnerability](https://github.com/DeepLinkNext/pVisor/security/advisories/new)
 (Security → Advisories → Report a vulnerability).
+
+If the button is missing, retain the details privately. You can ask in
+[Discussions](https://github.com/DeepLinkNext/pVisor/discussions) for a private
+contact **without describing the issue**. Do not attach logs or a reproduction there.
 
 Please include:
 
@@ -52,6 +56,6 @@ Security fixes target the latest release and `main`.
 
 请勿在公开 issue 中披露漏洞。通过 GitHub
 [私密漏洞报告](https://github.com/DeepLinkNext/pVisor/security/advisories/new)提交，
-附上版本、平台、执行器、复现步骤，以及你预期的边界和实际越过的地方。我们的目标是
+若无此入口，请私下保留细节，只在[讨论区](https://github.com/DeepLinkNext/pVisor/discussions)询问私密联系方式，不要在那里描述问题或上传日志。私下报告时附上版本、平台、执行器、复现步骤，以及你预期的边界和实际越过的地方。我们的目标是
 3 个工作日内确认收到，10 个工作日内给出初步评估。范围与流程见
 [漏洞披露政策](https://deeplinknext.github.io/pVisor/zh/security/disclosure/)。

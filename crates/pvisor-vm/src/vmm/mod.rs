@@ -270,6 +270,27 @@ impl VcpuExitStatus {
     fn code(&self) -> Option<u8> {
         self.0.get().copied()
     }
+
+    fn shutdown_status(
+        &self,
+        control: CpuControl,
+        replies: &crossbeam_channel::Receiver<VcpuResponse>,
+        deadline: Instant,
+    ) -> u8 {
+        if let Some(code) = self.code() {
+            return code;
+        }
+        match control {
+            CpuControl::Paused => return FC_EXIT_CODE_OK,
+            CpuControl::Running => match replies.recv_deadline(deadline) {
+                Ok(VcpuResponse::Paused) => return FC_EXIT_CODE_OK,
+                Ok(VcpuResponse::Exited(code)) => return code,
+                other => error!("vCPU did not quiesce at shutdown: {other:?}"),
+            },
+            CpuControl::Failed => error!("vCPU control state unknown at shutdown"),
+        }
+        self.code().unwrap_or(FC_EXIT_CODE_GENERIC_ERROR)
+    }
 }
 
 /// Identity recorded only by the fresh bundled-kernel raw-mapping path, never
@@ -949,19 +970,36 @@ impl Subscriber for Vmm {
 
         if source == self.exit_evt.as_raw_fd() && event_set == EventSet::IN {
             let _ = self.exit_evt.read();
-            // An abnormal vCPU exit overrides even an authenticated guest success.
+            // Exited CPUs can stay alive until process exit. Park only their
+            // running peers and accept either a park or a racing exit.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            if self.control == CpuControl::Running {
+                for handle in &self.vcpus_handles {
+                    if handle.exit_status.code().is_none() {
+                        if let Err(error) = handle.send_event(VcpuEvent::Pause) {
+                            error!("Failed to request shutdown pause: {error:?}");
+                        }
+                    }
+                }
+            }
             let vcpu_exit_code = self
                 .vcpus_handles
                 .iter()
-                .filter_map(|handle| handle.exit_status.code())
-                .max();
+                .map(|handle| {
+                    handle.exit_status.shutdown_status(
+                        self.control,
+                        handle.response_receiver(),
+                        deadline,
+                    )
+                })
+                .max()
+                .unwrap_or(FC_EXIT_CODE_GENERIC_ERROR);
             let vmm_exit_code = self.exit_code.load(Ordering::SeqCst);
             if vmm_exit_code == i32::MAX {
                 error!("VM shutdown without workload status: vcpu_exit={vcpu_exit_code:?}");
             }
-            let vcpu = vcpu_exit_code.unwrap_or(FC_EXIT_CODE_OK);
-            let reported = has_guest_report(vmm_exit_code, vcpu);
-            self.stop(shutdown_exit_code(vmm_exit_code, vcpu), reported);
+            let exit_code = shutdown_exit_code(vmm_exit_code, vcpu_exit_code);
+            self.stop(exit_code, has_guest_report(vmm_exit_code, vcpu_exit_code));
         } else {
             error!("Spurious EventManager event for handler: Vmm");
         }
@@ -1104,6 +1142,36 @@ mod guest_exit_tests {
         assert!(receiver.is_empty());
         assert_eq!(event.read().unwrap(), 1);
         assert_eq!(shutdown_exit_code(0, handle.code().unwrap()), 151);
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_racing_peer_exit() {
+        let event = EventFd::new(crate::utils::eventfd::EFD_NONBLOCK).unwrap();
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        let peer = VcpuExitStatus::default();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let code = std::thread::scope(|scope| {
+            scope.spawn(|| assert!(peer.notify(&sender, &event, 151)));
+            peer.shutdown_status(CpuControl::Running, &receiver, deadline)
+        });
+        assert_eq!(shutdown_exit_code(0, code), 151);
+    }
+
+    #[rstest::rstest]
+    #[case::parked(Some(VcpuResponse::Paused), 0)]
+    #[case::missing(None, FC_EXIT_CODE_GENERIC_ERROR)]
+    #[case::wrong_ack(Some(VcpuResponse::Resumed), FC_EXIT_CODE_GENERIC_ERROR)]
+    #[case::exit(Some(VcpuResponse::Exited(151)), 151)]
+    fn shutdown_requires_quiescence(#[case] reply: Option<VcpuResponse>, #[case] expected: u8) {
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        if let Some(reply) = reply {
+            sender.send(reply).unwrap();
+        }
+        let peer = VcpuExitStatus::default();
+        assert_eq!(
+            peer.shutdown_status(CpuControl::Running, &receiver, Instant::now()),
+            expected
+        );
     }
 
     #[test]

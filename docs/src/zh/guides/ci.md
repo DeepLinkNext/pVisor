@@ -2,6 +2,8 @@
 
 一次性测试可[在独立 VM 中运行 OCI 镜像](../start/first-run.md#docker-run)。若任务还要提出代码修改，在 Linux 上用[暂存挂载](../start/first-run.md#docker-stage)并保留容器供审查。测试通过不等于允许合入。
 
+CI 分别记录命令结果、获批的写回批次和目标项目的测试结果。部分接纳后，[复测实际写回的组合](review-apply.md#check-selection)再交付。若执行节点丢失写回响应，请保留原目标并[核对原批次](review-apply.md#handoff)，不要重新启动 Agent。
+
 下方的回执与审批示例使用 Linux 节点上已有的工具，通过 `@host` 共用宿主内核，不需要 VM。
 
 ## 离线演练审批交接 {#approval}

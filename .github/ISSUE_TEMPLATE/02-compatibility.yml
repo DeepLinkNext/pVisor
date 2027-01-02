@@ -1,0 +1,44 @@
+name: Docker or Compose compatibility / 兼容性
+description: Compare a Docker workflow with pVisor. / 对比 Docker 与 pVisor 的行为。
+title: "[Compatibility] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Check the supported profile](https://deeplinknext.github.io/pVisor/reference/cli/#container-commands). Remove secrets and private registry URLs. Send security issues through [SECURITY.md](https://github.com/DeepLinkNext/pVisor/security/policy).
+        请使用公开镜像和临时数据，移除凭据、私有域名及敏感路径。安全问题请私下报告。
+  - type: input
+    id: versions
+    attributes:
+      label: Host, pVisor build, Docker and Compose versions / 平台与版本
+    validations:
+      required: true
+  - type: dropdown
+    id: phase
+    attributes:
+      label: First difference / 首次出现差异的阶段
+      options:
+        - CLI flags or Compose parsing
+        - Pull or build
+        - Create or start
+        - Files, mounts or volumes
+        - Network or service discovery
+        - Exec, logs or exit
+        - Stop, restart, recreate or cleanup
+        - Docker Engine API or other integration
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: Minimal workload / 最小工作负载
+      description: Include image tag or digest, both command lines, mounts, networks and a minimal Compose file if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: difference
+    attributes:
+      label: Docker result vs pVisor result / 两边的实际结果
+      description: Include exit codes, application checks and any differences after restart. Say if one side was not run.
+    validations:
+      required: true

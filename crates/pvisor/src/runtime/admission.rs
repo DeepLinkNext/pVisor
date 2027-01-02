@@ -702,6 +702,8 @@ fn validate_enforcement(
     Ok(())
 }
 
+// Admission describes what the selected path can enforce. Only driver
+// observations can confirm installation for this Execution.
 fn effective_capability_plan(
     descriptor: &ExecutorPlan,
     mut plan: CapabilityEnforcementPlan,

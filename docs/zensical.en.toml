@@ -1,7 +1,7 @@
 # Native Zensical configuration; no generated configuration or HTML post-processing.
 [project]
 site_name = "pVisor"
-site_description = "A lightweight container runtime for AI agents and cloud workloads, combining Docker simplicity with VM isolation."
+site_description = "An agent-friendly sandbox and container runtime with Docker compatibility, VM isolation, and reviewable execution."
 site_url = "https://deeplinknext.github.io/pVisor/"
 docs_dir = "src/en"
 watch = ["src/en/benchmarks"]
@@ -43,7 +43,7 @@ nav = [
       { "Hardening" = "security/hardening.md" },
     ] },
     { "Tasks" = [
-      { "Review and apply changes" = "guides/review-apply.md" },
+      { "Review, apply and retest" = "guides/review-apply.md" },
       { "Logical checkpoints and forks" = "guides/fork-checkpoint.md" },
       { "Run in CI" = "guides/ci.md" },
       { "Parallel agents" = "guides/parallel-agents.md" },
@@ -84,13 +84,13 @@ nav = [
     ] },
   ] },
   { "Basic concepts" = [
-    { "pVisor overview" = "why/index.md" },
+    { "Why pVisor? Four pillars" = "why/index.md" },
     { "Containers and staged changes" = "concepts/sessions.md" },
     { "Core capabilities" = [
       { "Sandbox lifecycle management" = "concepts/lifecycle.md" },
-      { "On-demand images and memory sharing" = "concepts/resource-optimization.md" },
       { "Stage and review file changes" = "concepts/staging.md" },
-      { "State preservation and branch reuse" = "concepts/resource-reuse.md" },
+      { "History, checkpoints and branches" = "concepts/resource-reuse.md" },
+      { "On-demand images and memory sharing" = "concepts/resource-optimization.md" },
     ] },
     { "Capabilities, evidence, and guarantees" = "concepts/capabilities-and-evidence.md" },
     { "Security" = [
@@ -123,8 +123,8 @@ nav = [
     { "Architecture and execution" = [
       { "Architecture overview" = "design/index.md" },
       { "Core design principles" = "design/principles.md" },
-      { "Core architecture" = "design/architecture.md" },
-      { "Session, Operation and Execution" = "design/execution-model.md" },
+      { "Session, execution and writeback" = "design/execution-model.md" },
+      { "Backend selection and ownership" = "design/architecture.md" },
     ] },
     { "VM and virtual devices" = [
       { "Execution, devices and consistency" = "design/vm-runtime.md" },
@@ -196,6 +196,7 @@ nav = [
     { "Start contributing" = [
       { "Community" = "community/index.md" },
       { "Contributing" = "community/contributing.md" },
+      { "Media kit and demo script" = "community/media-kit.md" },
     ] },
     { "Development and debugging" = [
       { "Engineering guide" = "community/development.md" },

@@ -1,11 +1,35 @@
 # pVisor documentation
 
 Use **pVisor** in product copy and `pvisor` for the CLI. Keep PolicyVisor as
-an alternate name in metadata. The homepage and README share this introduction:
-**A lightweight container runtime for AI agents and cloud workloads, combining Docker simplicity with VM isolation.**
-Chinese: **面向 AI Agent 和云工作负载的轻量级容器运行时，兼具 Docker 的易用性与虚拟机的隔离能力。**
+an alternate name in metadata. The homepage and README share the tagline
+**Beyond Containers. Built for Agents.** and this introduction:
+**An agent-friendly sandbox and container runtime with Docker compatibility, VM isolation, and reviewable execution.**
+Chinese: **一款对 AI Agent 友好的沙箱与容器运行时，在兼容 Docker 工作流的基础上，提供虚拟机级隔离、可追溯的执行历史、可审阅的变更以及更高效的资源管理。**
 
-Start with a familiar OCI command and a verifiable result in a dedicated VM.
+Use Compatibility / 兼容, Isolation / 隔离, Control / 可控 and Efficiency / 高效
+for product evaluation. Link each to a supported workflow and its limits.
+Keep tutorials task-oriented and technical references organized by interface.
+Do not imply global rollback, automatic staging or a performance advantage for every workload.
+
+For a positioning change, check `Cargo.toml`, `pyproject.toml`, the absolute
+links in `python/README.md`, the generated Homebrew description, both site
+descriptions and the [sharing assets](overrides/assets/logos/README.md).
+`community/media-kit.md` owns the public examples and recording cues in each
+language. Keep the repository's [launch checklist](../.github/launch.md)
+separate from the published guides.
+
+Follow a staged change from execution to review, selection, writeback and
+retesting. State which file view a test covered. The first-run example uses
+`result.txt` and `scratch.txt`: both are visible in the stage, one reaches the
+project, and dropping the other leaves the accepted file intact.
+
+Keep [execution and writeback evidence](src/en/design/execution-model.md#result-boundaries)
+separate from [checkpoint scope](src/en/concepts/resource-reuse.md). Use the
+[roadmap](src/en/community/roadmap.md#versioned-execution) for proposed candidate
+verification and resource selection. A storage revision, a saved conversation
+and a proposed workspace Revision have different owners and lifetimes.
+
+Start first-run guides with a familiar OCI command and a verifiable result in a dedicated VM.
 Explain how published Image Packs reduce cold transfers and how opt-in page
 sharing can reduce duplicate memory. Distinguish cold and warm runs, report
 costs alongside benefits, and link to measured configurations. Introduce
@@ -202,10 +226,21 @@ Local asset links must stay within the published output. Put diagrams shared by
 both languages in `overrides/assets/diagrams/`, and link to their locale's
 `assets/diagrams/` copy instead of reaching into the other source tree.
 
-The paired `src/en/index.md` and `src/zh/index.md` own the homepage introduction,
-including the three benefits and their article links. Edit these as ordinary
-Markdown so the rendered page, search index and translation check use the same text.
-`docs/overrides/home.html` places that content beside the command examples.
+The paired `src/en/index.md` and `src/zh/index.md` own the homepage introduction.
+Keep the title, tagline and summary in front matter. Under `#why-agents`, use
+one failing test to explain the agent's choices and link each of the four
+pillars to a supported workflow. The [release renderer](../.github/releases/0.5.0/render.py)
+generates the localized film and poster under `src/<locale>/community/assets/`.
+In raw Markdown video elements Zensical resolves `src` from the source file,
+but leaves `poster` relative to the rendered page.
+`overrides/home.html` keeps the π field and a direct quick-start link in the
+masthead. Follow the [homepage brief](../.impeccable/surfaces/docs-overrides-home-html.md):
+explain the workload, show how to review a pinned version, compare the costs
+of parallel execution, then offer the stable CLI examples and integrations.
+Keep the version link marked as a preview until the release is available.
+Put source-build requirements beside the workspace diagram. Label the branch
+point and both outcomes; pinning files neither resumes processes nor approves
+writeback. Keep the advice to retest a partial selection outside disclosures.
 The header, mobile drawer, sidebars and table of contents remain
 Zensical components. `docs/overrides/assets/stylesheets/extra.css` supplies the shared blue
 gradient, grid, brand contrast and homepage layout. Use native Markdown fences,
@@ -214,8 +249,12 @@ gradient, grid, brand contrast and homepage layout. Use native Markdown fences,
 The homepage includes `home-mechanisms.html` for six illustrated mechanisms and
 four supporting capabilities, and `home-demo.html` for the staged task walkthrough.
 Both templates carry paired locale text. `home-showcase.css` and `home-demo.js`
-load only on the homepage. Lead with the VM boundary, image delivery and
-memory sharing, then show how agents can stage, review and reuse work.
+load only on the homepage. Keep `#staged-task-demo` inside the native disclosure
+so links from the README reveal the walkthrough even without JavaScript.
+Show image loading, shared pages and idle memory first under `#mechanisms`.
+Keep the kernel, staging and host fork diagrams available on demand. Use separate
+comparisons for cold starts and memory in `#measurements`, with version,
+workload, controls and trade-offs visible. Preserve `#try-container`.
 The walkthrough is a deterministic browser simulation, not an executor connection.
 `home-scenario.js` owns the order-service story and the file state model: first
 observations, private proposals, stop/fork, conflict checks, selected apply, and
@@ -569,7 +608,7 @@ state the current public record and keep engineering follow-ups below.
 
 ### Build reports success but produces no articles
 
-Zensical requires available inotify watches even for a one-time build.
+By default, Zensical requires inotify watches even for a one-time Linux build.
 On Linux, `inotify_add_watch` can return `ENOSPC` while Zensical exits
 successfully without reading the article tree. Always run the page checker.
 
@@ -578,6 +617,12 @@ invoking Zensical. The strict build stops on a failed preflight before deleting 
 Live preview warns and continues for local iteration; it does not provide the
 strict build's preservation guarantee. The check cannot reserve capacity against
 concurrent editor activity.
+
+For hosts with limited watches, Zensical 0.0.67 also supports polling. Set
+`ZENSICAL_POLL_WATCHER=1` on the command, for example
+`ZENSICAL_POLL_WATCHER=1 mise run ci-docs` or
+`ZENSICAL_POLL_WATCHER=1 mise run docs-serve -- zh`. Polling skips only the
+inotify probe. Unset the variable to return to native watches.
 
 Check `cat /proc/sys/fs/inotify/max_user_watches`. Free unnecessary editor watches
 or increase the host limit, for example `sudo sysctl -w fs.inotify.max_user_watches=524288`.

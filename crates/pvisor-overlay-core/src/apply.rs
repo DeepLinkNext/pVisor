@@ -274,6 +274,8 @@ impl<'a> ApplyInventory<'a> {
             self.prepare_overlay(baseline, compiled, ApplyTargetKind::resolve(self.record)?)?
                 .0
         };
+        // Required paths belong to the write set even when the user did
+        // not name them. This closure covers filesystem dependencies only.
         let (selected, required) = plan
             .selected
             .into_iter()
@@ -1201,6 +1203,8 @@ fn apply_overlay_selected_locked(
     let _target_lock = TargetApplyLock::acquire(&record.target)?;
     let target_kind = target_kind.map_or_else(|| ApplyTargetKind::resolve(record), Ok)?;
     reconcile_locked(record)?;
+    // Recovery itself can write. Recheck the target binding before replaying
+    // earlier intent, not just before preparing the new selection.
     check_target(&record.target)?;
     recover_pending_applies_for_target(record, lower_dirs, target_kind)?;
     match record.state {
@@ -7307,13 +7311,14 @@ mod tests {
                 Ok(())
             },
         );
+        let error = result.unwrap_err();
         let winner = if operation == "directory" {
             file.join("keep")
         } else {
             file
         };
-        assert_eq!(fs::read(winner).unwrap(), b"host");
-        assert!(result.is_err());
+        let contents = fs::read(winner).unwrap_or_else(|e| panic!("{e}; apply failed: {error}"));
+        assert_eq!(contents, b"host", "apply failed: {error}");
     }
 
     #[rstest::rstest]
@@ -7408,7 +7413,10 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(error.to_string().contains("target changed after staging"));
+        assert!(
+            error.to_string().contains("target changed after staging"),
+            "{error}"
+        );
         assert_eq!(
             fs::read(target.join(injected.unwrap())).unwrap(),
             b"late host edit"
@@ -7492,7 +7500,10 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(error.to_string().contains("target changed after staging"));
+        assert!(
+            error.to_string().contains("target changed after staging"),
+            "{error}"
+        );
         assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o750);
         assert_eq!(fs::read(upper.join("file")).unwrap(), b"staged");
     }

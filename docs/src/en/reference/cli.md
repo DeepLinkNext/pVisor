@@ -344,15 +344,24 @@ name, including a `-p` override.
 
 Use `pvisor compose config -q --check-runtime` before deployment. Plain
 `config` and `build --check` validate inputs, not execution support. The
-runtime check also rejects host networking, UDP publishing, added capabilities,
-sysctls and alternate runtimes such as WasmEdge. It does not pull images,
-start services or verify readiness.
+runtime check rejects host networking and alternate runtimes such as WasmEdge.
+It does not pull images, start services or verify readiness.
+
+The current source build requires explicit opt-in for two kinds of service declarations.
+Put the flags **before** the Compose subcommand. Use the same flags for
+`config --check-runtime`, `pull`, `build`, `up` and `run`.
+
+- `--publish-udp` permits declared IPv4 UDP ports (`/udp` or `protocol: udp`).
+  Bind to `127.0.0.1` for host-only access. Publishing does not grant general UDP egress.
+- `--allow-guest-cap NAME` permits a Linux guest capability requested by the service
+  in `cap_add`. Repeat for each required name: `NET_ADMIN`, `SYS_NICE` or `SYS_TIME`.
+  With `NET_ADMIN`, the only supported `sysctls` setting is `net.ipv4.conf.all.src_valid_mark` (`0` or `1`).
 
 `config --networks` lists logical networks. One named bridge accepts a private
 IPv4 `/24` subnet and static service addresses. Multiple networks share one
 interface and one IP per VM. Only peers with a common segment can resolve
 each other or exchange packets. Per-network IPAM is unavailable in this mode.
-Use `pvisor compose port web 8080` or `compose ps` to see active TCP bindings.
+Use `pvisor compose port web 8080` for TCP or `pvisor compose port web 5000/udp` for UDP.
 `hostname` sets the guest hostname. `deploy.resources.limits.memory` sets
 guest RAM, including fractional sizes such as `1.5G`.
 

@@ -25,9 +25,9 @@ only within the recorded project.
 | **Apply: accept changes** | After checking for conflicts, write all candidates or selected paths into the target workspace. Unselected changes remain available for later batches. |
 | **Drop: discard candidates** | Discard the remaining unaccepted changes. Discarded candidates can no longer be applied; accepted changes are not undone. |
 
-For example, if a run changes `src/` and temporary files, review the result, accept only `src/`, then discard the remaining candidates. See [Review and apply changes](../guides/review-apply.md) for commands.
+The tool tests the **staged view**. A reviewer selects changes from that view. The **written project** contains the accepted batch, including required paths, alongside the host's other files. These views can differ. [Check what you kept](../guides/review-apply.md#check-selection) before discarding the remaining candidates.
 
-To preserve current candidates and try another approach, use [workspace checkpoints and branches](resource-reuse.md#state-scope) before applying everything or dropping the stage.
+For a supported native task, [checkpoint and branch](resource-reuse.md#state-scope) before consuming the candidates if you want to try another approach.
 
 <a id="staging-semantics"></a>
 <a id="promises"></a>

@@ -1,36 +1,59 @@
 ---
-description: 审查暂存任务的文件改动，按路径选择性应用，并通过恢复记录处理 preimage 冲突。
+description: 审阅暂存区的文件差异，只写回选中的文件，并在操作中断后核对哪些改动已进入项目。
 ---
 
 # 审查并应用改动
 
-在 Linux 上，用[项目暂存挂载](../reference/cli.md#container-staged-binds)或 `@host` 运行容器，退出后用 `pvisor ps -a --no-trunc` 查找完整 ID。示例用 `edit` 代指容器。若有多个暂存挂载，每一步都用 `--mount` 指定同一个容器内路径。
+只写回你需要的文件，其余改动留在暂存区。如果上次写回中断，请先[核对原批次](#handoff)。
+在确认哪些文件已进入项目之前，不要重新写回或丢弃暂存区。
 
-先停止其他写入进程，审查清单和差异，接受一批改动，再复查剩余内容，决定保留还是丢弃。每个审查 ID 覆盖**整个暂存区**，不只包含显示的文本或打算接受的路径。
+## 找到要审阅的改动 {#review-source}
+
+以下示例使用[当前构建](../start/installation.md#verify-installation)和已停止的 Linux 容器 `edit`。
+如果还没有待审阅的改动，可以[用 Alpine 创建两个候选文件](../start/first-run.md#docker-stage)。
+
+- **Linux 暂存挂载或 `@host`：** 用 `pvisor ps -a --no-trunc` 找到容器。
+  将下文的 `edit` 换成同一容器名或完整 ID。如果有多个[暂存挂载](../reference/cli.md#container-staged-binds)，
+  每条命令都要用 `--mount` 指定同一个容器内路径。
+- **Mac VM 工作区或原生任务：** 把容器名换成暂存目录路径，例如 [`../stage-vm`](../start/first-run.md#macos-stage)。
+  不要对这个路径执行 `pvisor rm`。
+
+先停止其他写入进程。检查文件清单里有没有删除文件或替换目录的操作，再阅读差异。
+即使差异显示不全，每个审查 ID 仍覆盖**整个暂存区**。
 
 ```bash
+pvisor review edit --files &&
 pvisor review edit --diff
 ```
 
-人工选择可以用 `pvisor apply edit`，确认前核对最终预览和必要依赖。分多条命令操作时，按下文传递审查 ID。不要在已有批准下自动刷新 ID。
+交互式审阅用 `pvisor apply edit --interactive`。选择文件后，按 `d` 预览目标和必要路径，
+按 `y` 确认或 `q` 取消。确认写回后，[复测实际保留的文件](#check-selection)。
+如果审批分多条命令完成，请[分别传递两个 ID](#batch-approval)。
 
-如果使用原生任务，请在项目目录中启动 Agent：
+??? note "可选：为 Linux 原生任务指定暂存目录"
 
-```bash
-task=$(mktemp)
-printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task"
-pvisor run --config "$task" --stage ../stage-001 -- codex
-pvisor review ../stage-001 --diff
-pvisor inspect --files ../stage-001 -- git status --short
-```
+    在可信 Git 项目中，先准备 [Host 暂存环境](../start/installation.md#local-prerequisites)
+    并[配置 Codex](agents/codex.md#run-codex)，再选择一个项目外的新目录。调用可能消耗模型额度。
 
-不传 `--stage` 时，`--safe` 把工作区改动保留在任务存储中；需要指定位置时，用 `--stage PATH`，放在项目外，且每次 Run 使用新目录。
+    ```bash
+    task=$(mktemp) &&
+    printf '[run]\nexecutor = "host"\nprofile = "safe"\n' > "$task" &&
+    pvisor run --config "$task" --stage ../stage-001 -- codex
+    ```
 
-`last` 解析当前工作区最新的任务。使用了 `--stage` 时，用该路径代替 `last`。`review --details` 展示证据和改动，`inspect --files` 在只读视图中执行检查命令。见 [容器与任务的查找和存储](../reference/sessions.md)。
+    确认任务停止后，用 `../stage-001` 替换下文的 `edit`。
+    不指定 `--stage` 时，`--safe` 把改动保留在任务存储中。`last` 指向当前工作区最新的任务，
+    新任务会改变它的指向。详见[查找指定任务](../reference/sessions.md)。
 
-## 分批应用
+<span id="分批应用"></span>
 
-分步审批时先用 `pvisor review edit --details --diff` 核对差异，再在 Bash 中粘贴该次 `apply` 建议命令中的 ID。自动化程序应从已审查的同一份 `review --json` 输出中保留 `review_context.review_id`，缺失时停止。
+## 分批应用 {#batch-approval}
+
+**审查 ID** 标识完整清单，**选区 ID** 标识你准备批准的那次写回。不要在已有批准下自动刷新这两个 ID。
+
+用 `pvisor review edit --details --diff` 核对差异，再在 Bash 中粘贴该次 `apply` 建议命令中的 ID。
+示例选择 `src`，请在两条命令中使用相同的实际路径。自动化程序应从已审查的同一份 `review --json`
+输出中保留 `review_context.review_id`，缺失时停止。
 
 ```bash
 read -r -p 'Review ID: ' REVIEW_ID
@@ -56,6 +79,18 @@ pvisor apply edit --approved "${APPROVAL_ID:?}" --path src --json
 `apply-ledger.json` 持久记录批次进度，用于中断后的恢复。恢复只接受与预期结果一致的已应用内容；目标出现其他变化时仍然报错。重试前先检查冲突并保留外部改动。
 
 `apply --json` 返回 `execution.recovery_required` 时，保留暂存区与 ledger，用 `apply_id` 关联该次操作。已应用数量缺失或 ledger 未确认，表示响应中缺少经验证的写入结果。重试或丢弃暂存区前先核对原批次。
+
+## 复测实际接纳的改动 {#check-selection}
+
+假设工具改了 `src/main.py`、`requirements.txt` 和一个测试，三项一起跑时测试通过。若只接纳 `src/main.py`，项目仍使用原来的依赖和测试。先前通过测试的是另一组文件。
+
+| 时点 | 检查什么 | 检查不通过怎么办 |
+| --- | --- | --- |
+| 确认前 | 核对预览和必要路径。检查代码是否还依赖选区外的依赖清单或数据结构变更。 | 取消并重新选择。文件系统预览无法判断应用依赖。 |
+| 批次确认写回后 | 将实际文件与选区对照。在可信的执行环境中针对目标项目复测，不要挂载剩余暂存内容。 | 保留已写回的文件和剩余候选供排查。`drop` 无法撤销这次写回。 |
+| 清理前 | 核对剩余清单和测试结果，包括跳过的检查。 | 如果还需要其他文件或无法确认写入结果，保留暂存区。 |
+
+`apply` 不会运行测试套件。[交互式 Codex 委派](agents/codex.md#codex-vm)可在**写回后**提供全新 VM 复测。只要副本时，可以[导出](../reference/cli.md#export)选中的产物；单独导出不会重建整个项目，也不代表批准写回。
 
 ## 接手中断的批次 {#handoff}
 

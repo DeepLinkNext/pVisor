@@ -4,6 +4,8 @@ description: "用已登录的 Codex CLI 在 pVisor VM 里修复测试，审查�
 
 # Codex CLI
 
+需要先审阅再写回时，选择[委派](#codex-vm)。要在 VM 里运行客户端本身，选择[原生 Codex](#native-codex)，它能**直接写入项目**。保存的对话说明讨论过什么；核对哪些暂存文件已被接纳，请查[写回历史](../review-apply.md#handoff)。
+
 ## 在镜像中启动原生 Codex {#native-codex}
 
 在可信项目目录中运行以下命令。首次启动会联网构建本地镜像，无需宿主安装 Node.js 或 Codex。

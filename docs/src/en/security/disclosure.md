@@ -2,7 +2,7 @@
 
 ## How to report
 
-**Do not disclose vulnerabilities in public issues.** Submit through GitHub private vulnerability reporting: [Report a vulnerability](https://github.com/DeepLinkNext/pVisor/security/advisories/new) (repository Security → Advisories → Report a vulnerability).
+**Do not disclose vulnerabilities in public issues.** If available, use [GitHub private vulnerability reporting](https://github.com/DeepLinkNext/pVisor/security/advisories/new) (repository Security → Advisories → Report a vulnerability). If that option is missing, keep details private. You may ask for a private contact in [Discussions](https://github.com/DeepLinkNext/pVisor/discussions) without describing the issue or sharing logs.
 
 Include:
 

@@ -4,6 +4,8 @@ description: "Ask a signed-in Codex CLI to fix a test in a pVisor VM, review two
 
 # Codex CLI
 
+Choose [delegation](#codex-vm) to review edits before they reach your project. Choose [native Codex](#native-codex) to run the client itself in a VM with **immediate write access**. A saved conversation tells you what was discussed; use [writeback history](../review-apply.md#handoff) to check which staged files were accepted.
+
 ## Start native Codex in an image {#native-codex}
 
 Run these commands in a trusted project. The first launch builds a local image over the network. No host Node.js or Codex installation is required.

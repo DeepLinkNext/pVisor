@@ -42,6 +42,7 @@ class ReleasePackagingTests(unittest.TestCase):
                 "guest/kernel/vdso/vdso_x86_64.so",
                 "guest/firmware/Makefile",
                 "python/pvisor/__init__.py",
+                "python/README.md",
             }
         )
         with workspace() as (root, _):
@@ -127,6 +128,7 @@ class ReleasePackagingTests(unittest.TestCase):
             ):
                 shutil.copyfile(ROOT / name, root / name)
             (root / "python/pvisor").mkdir(parents=True)
+            shutil.copyfile(ROOT / "python/README.md", root / "python/README.md")
             shutil.copyfile(ROOT / "python/pvisor/__init__.py", root / "python/pvisor/__init__.py")
             vdso = root / "guest/kernel/vdso"
             vdso.mkdir(parents=True)
@@ -159,6 +161,10 @@ class ReleasePackagingTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             (wheel,) = (root / "dist").glob("*.whl")
             with zipfile.ZipFile(wheel) as archive:
+                (metadata,) = (n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
+                description = archive.read(metadata).decode("utf-8")
+                self.assertIn((ROOT / "python/README.md").read_text().strip(), description)
+                self.assertNotIn("deeplink-org.github.io/pvisor", description)
                 (script,) = (
                     name for name in archive.namelist() if name.endswith("/scripts/pvisor")
                 )

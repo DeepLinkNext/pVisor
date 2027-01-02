@@ -738,7 +738,9 @@ PID 1 禁用普通 dump，token 仅存在于 PID 1 内存，不写 launch JSON �
 缺失认证状态的正常停机以 125 失败；宿主 vCPU 异常优先于 guest 成功结果，
 不会通过退出码截断将非法数值转换为成功。真实 HVF/KVM 验收与协议单测分别报告。
 KVM/HVF 在通知控制通道前单独保存每个 vCPU 的退出码，暂停等待者取走通知
-不会改变最终退出结果。暂停或恢复只收到部分确认时，`is_paused()` 返回错误；
+不会改变最终退出结果。停机时其余运行中的 vCPU 共用三秒期限确认暂停或退出；
+未确认的状态和未识别的 KVM 系统事件按异常处理。
+暂停或恢复只收到部分确认时，`is_paused()` 返回错误；
 调用方必须终止该 runner，不能用上一次的状态继续调度。
 
 On x86_64/KVM, only the Rust native profile advertises ISA `pvpanic`. After
@@ -1739,6 +1741,8 @@ snapshot/restore profile；正反调用顺序均拒绝组合，设备 capture/re
 Linux 零 TTL、非 writeback、保留 FLUSH 的直通挂载可协商 FUSE POSIX_LOCKS 和
 FLOCK_LOCKS。POSIX 字节区间锁按挂载、inode 和客户机 lock owner 隔离，用独立
 宿主 open file description 持有，FLUSH 或设备销毁时回收。GETLK 不返回宿主 PID。
+同一 owner 的不同句柄共用锁描述符，每次加锁仍检查请求句柄权限。
+高优先级队列提前送达的中断按请求 ID 暂存，最多保留各队列容量之和。
 普通文件的 flock 按打开句柄持有，与元数据协调锁分离。等待冲突的 SETLKW
 不会占住请求队列。若 guest 不转发 FUSE_INTERRUPT，信号处理可能推迟到锁释放；
 有截止时间的调用方应使用非阻塞锁和有界重试。未协商这些能力的客户机不能依赖跨 VM 锁。

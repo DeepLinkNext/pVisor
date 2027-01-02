@@ -1,12 +1,12 @@
 <section class="pv-demo-section" id="staged-task-demo" aria-labelledby="demo-title">
   <header class="pv-section-heading">
-    <div><p class="pv-kicker">{{ 'Agent 工作流 · 浏览器模拟' if zh else 'AGENT WORKFLOW · SIMULATION' }}</p><h2 id="demo-title">{{ '三个 Agent 并行修复同一个服务' if zh else 'Three agents, one checkout service' }}</h2></div>
+    <h2 id="demo-title">{{ '审阅三个 Agent 的暂存改动' if zh else 'Review three agents’ staged edits' }}</h2>
     <a href="guides/review-apply/">{% if zh %}审查与接收指南 ↗{% else %}Review and apply guide ↗{% endif %}</a>
   </header>
-  <p class="pv-demo-intro">{{ '这个示例用宿主任务演示文件暂存，不启动 VM。三个 Agent 分别修改金额、库存和优惠券逻辑。切换到不同任务，看看你的本地修改为什么会阻止旧方案写回。' if zh else 'This simulation uses staged host tasks, not live VMs. Three agents work on totals, inventory and coupons. Select a task to see how a local edit can block an older proposal.' }}</p>
+  <p class="pv-demo-intro">{{ '三个宿主任务分别修改金额、库存和优惠券逻辑。你也改了金额文件。跳到“遇到冲突”，选择 P1，看看 pVisor 如何保留你的修改。' if zh else 'Three host tasks edit pricing, stock and coupons. You edit the pricing file too. Jump to Conflict and select P1 to see how pVisor protects your edit.' }}</p>
   <div class="pv-demo" data-pv-demo data-locale="{{ 'zh' if zh else 'en' }}">
     <div class="pv-demo-toolbar">
-      <span class="pv-demo-label"><span class="pv-status-dot"></span> checkout / {% if zh %}协作演示{% else %}collaboration demo{% endif %}</span>
+      <span class="pv-demo-label">{{ '浏览器模拟 · 宿主任务，不启动 VM' if zh else 'Browser simulation · Host tasks, no VM' }}</span>
       <div class="pv-demo-controls" hidden>
         <button type="button" data-action="reset" aria-label="{% if zh %}从头重放{% else %}Restart{% endif %}">↺</button>
         <button type="button" data-action="play">{% if zh %}播放{% else %}Play{% endif %}</button>
@@ -19,6 +19,9 @@
       <a href="guides/review-apply/">{% if zh %}查看完整流程{% else %}Read the workflow{% endif %} →</a>
     </div>
     <div class="pv-simulation" hidden>
+      <div class="pv-story-chapters" data-chapters role="group" aria-label="{% if zh %}跳转到情节{% else %}Jump to a chapter{% endif %}"></div>
+      <div class="pv-story-caption"><span data-chapter-number aria-hidden="true">01</span><p data-caption></p></div>
+      <div class="pv-playback-track"><label for="pv-time-range">{% if zh %}演示进度{% else %}Playback{% endif %}</label><input id="pv-time-range" data-time-range type="range" min="0" step="1"><span data-clock></span></div>
       <div class="pv-sim-metrics" data-metrics></div>
       <div class="pv-sim-columns">
         <section class="pv-sim-history" aria-labelledby="history-title">
@@ -32,16 +35,19 @@
           <div class="pv-sim-sessions" data-sessions></div>
           <div class="pv-project-summary" data-project></div>
         </section>
-        <section class="pv-sim-inspector" aria-labelledby="inspector-title">
+        <section class="pv-sim-inspector" id="task-inspector" tabindex="-1" aria-labelledby="inspector-title">
           <div class="pv-pane-heading"><h3 id="inspector-title" data-inspector-title>{% if zh %}协调记录{% else %}Coordination{% endif %}</h3><span data-inspector-code>checkout</span></div>
-          <div data-inspector></div>
+          <div data-inspector>
+            <p class="pv-panel-summary" data-summary></p>
+            <label class="pv-file-picker" hidden><span>{{ '查看文件' if zh else 'Inspect file' }}</span><select data-file></select></label>
+            <div data-diff></div>
+            <div data-activity></div>
+          </div>
+          <a class="pv-back-to-playback" href="#pv-time-range">{{ '返回演示进度' if zh else 'Back to playback' }} ↑</a>
         </section>
       </div>
-      <div class="pv-story-caption"><span data-chapter-number>01</span><p data-caption></p></div>
-      <div class="pv-story-chapters" data-chapters aria-label="{% if zh %}跳转到情节{% else %}Jump to a chapter{% endif %}"></div>
-      <div class="pv-playback-track"><label for="pv-time-range">{% if zh %}演示进度{% else %}Playback{% endif %}</label><input id="pv-time-range" data-time-range type="range" min="0" max="150" value="28" step="1"><output data-clock>0:28 / 2:30</output></div>
       <div class="pv-visually-hidden" data-announcement aria-live="polite"></div>
     </div>
   </div>
-  <p class="pv-demo-footnote">{% if zh %}浏览器内的工作流示意，使用宿主任务 与文件暂存；任务调度和测试输出为示例。分叉从已停止任务的文件检查点开始，接收前先审查，网络访问另受策略约束。{% else %}A browser simulation of host tasks and staged files, with example coordination and test output. File forks start from stopped tasks; acceptance follows review. Network access has separate policy controls.{% endif %} <a href="guides/fork-checkpoint/">{% if zh %}文件分叉的条件 ↗{% else %}File-fork requirements ↗{% endif %}</a></p>
+  <p class="pv-demo-footnote">{{ '调度和测试输出仅为示例。' if zh else 'Coordination and test results are illustrative.' }} <a href="guides/fork-checkpoint/">{{ '文件分叉从已停止的任务开始' if zh else 'File forks start from stopped tasks' }}</a>{{ '。选择写回后，' if zh else '. After applying a selection, ' }}<a href="guides/review-apply/#check-selection">{{ '复测实际接纳的改动' if zh else 'retest the files you kept' }}</a>{{ '。' if zh else '.' }}</p>
 </section>

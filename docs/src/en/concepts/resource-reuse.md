@@ -2,7 +2,14 @@
 
 <span id="state-reuse-and-resource-optimization"></span>
 
-After an Agent has completed part of a task, it may need to preserve progress, try another approach or continue later. pVisor uses checkpoints to save a starting point and branches to isolate subsequent changes, allowing tries to proceed independently, be reviewed separately and retain their provenance.
+Save only the state you need. To try a second fix, start a new command from a workspace checkpoint. To continue an in-flight computation, check whether its VM profile supports an execution checkpoint.
+
+| Question | What to keep | What it cannot do |
+| --- | --- | --- |
+| What happened in this attempt? | [Execution record](../design/records-and-versions.md#ownership) | Restart the process from its last instruction |
+| Which changes reached the project? | [Writeback history](../guides/review-apply.md#handoff) and the target files | Restore the previous target |
+| Can I try another implementation? | Workspace checkpoint and its required base | Restore memory or a model conversation |
+| Can I resume the computation? | Compatible VM execution checkpoint | Rewind an external database or a remote request |
 
 ## Workspace checkpoints: preserve file progress {#state-scope}
 

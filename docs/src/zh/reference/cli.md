@@ -295,14 +295,23 @@ Shell 变量优先级最高。服务级 `env_file` 路径仍相对于 Compose �
 `${COMPOSE_PROJECT_NAME}` 使用实际项目名，包括 `-p` 指定的名称。
 
 部署前用 `pvisor compose config -q --check-runtime` 检查运行时能力。
-普通 `config` 和 `build --check` 检查输入，不保证能执行。运行时检查还会拒绝
-宿主网络、UDP 发布、额外的内核能力、sysctls 和 WasmEdge 等替代运行时。
+普通 `config` 和 `build --check` 检查输入，不保证能执行。运行时检查会拒绝
+宿主网络和 WasmEdge 等替代运行时。
 它不拉取镜像、不启动服务，也不检查服务是否就绪。
+
+在当前源码版中，以下两类服务声明需要调用方显式允许。选项放在 **Compose 子命令前**，
+并在 `config --check-runtime`、`pull`、`build`、`up` 和 `run` 时保持一致。
+
+- `--publish-udp` 允许发布声明过的 IPv4 UDP 端口（`/udp` 或 `protocol: udp`）。
+  仅供本机访问时绑定 `127.0.0.1`。发布端口不会开放通用 UDP 出站访问。
+- `--allow-guest-cap NAME` 允许服务在 `cap_add` 中请求的 Linux 客户机能力。
+  按需重复指定 `NET_ADMIN`、`SYS_NICE` 或 `SYS_TIME`。允许 `NET_ADMIN` 后，
+  `sysctls` 仍只支持 `net.ipv4.conf.all.src_valid_mark`，取值为 `0` 或 `1`。
 
 `config --networks` 列出逻辑网络。单个命名网桥可指定私有 IPv4 `/24` 子网和
 服务静态地址。使用多网络时，每台 VM 共用一块网卡和一个 IP。只有至少共享一个
 逻辑网段的成员才能互相解析名称和收发数据包；此模式不支持逐网络指定 IPAM。
-用 `pvisor compose port web 8080` 或 `compose ps` 查看生效中的 TCP 映射。
+用 `pvisor compose port web 8080` 查看 TCP 映射，用 `pvisor compose port web 5000/udp` 查看 UDP 映射。
 `hostname` 设置 Guest 主机名；`deploy.resources.limits.memory` 设置 Guest 内存，
 支持 `1.5G` 等小数写法。
 

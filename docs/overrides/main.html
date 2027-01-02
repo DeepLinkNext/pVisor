@@ -18,7 +18,9 @@
     {%- set page_title = config.site_name -%}
   {%- endif -%}
   {%- set page_desc = page.meta.description if page.meta and page.meta.description else config.site_description -%}
-  {%- set og_image = config.site_url ~ "assets/logos/pvisor-social.png" -%}
+  {%- set zh = config.theme.language == 'zh' -%}
+  {%- set og_image = config.site_url ~ "assets/logos/pvisor-social" ~ ("-zh" if zh else "") ~ ".png" -%}
+  {%- set image_alt = "pVisor：面向 Agent 时代的容器运行时。蓝色计算单元组成 π。" if zh else "pVisor: a container runtime for the agent era. Blue cells form the π symbol." -%}
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="{{ config.site_name }}">
   <meta property="og:title" content="{{ page_title }}">
@@ -27,12 +29,13 @@
   <meta property="og:image" content="{{ og_image }}">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="{{ config.site_name }}">
+  <meta property="og:image:alt" content="{{ image_alt }}">
   <meta property="og:locale" content="{% if config.theme.language == 'zh' %}zh_CN{% else %}en_US{% endif %}">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="{{ page_title }}">
   <meta name="twitter:description" content="{{ page_desc }}">
   <meta name="twitter:image" content="{{ og_image }}">
+  <meta name="twitter:image:alt" content="{{ image_alt }}">
   {% if is_home %}
   <script type="application/ld+json">
   {
@@ -41,7 +44,7 @@
     "name": {{ config.site_name | tojson }},
     "alternateName": "PolicyVisor",
     "applicationCategory": "DeveloperApplication",
-    "applicationSubCategory": "Container runtime for AI agents and cloud workloads",
+    "applicationSubCategory": "Agent-friendly sandbox and container runtime",
     "operatingSystem": "Linux x86_64, macOS ARM64",
     "url": {{ config.site_url | tojson }},
     "codeRepository": "https://github.com/DeepLinkNext/pVisor",

@@ -1,7 +1,7 @@
 # Native Zensical configuration; no generated configuration or HTML post-processing.
 [project]
 site_name = "pVisor"
-site_description = "面向 AI Agent 和云工作负载的轻量级容器运行时，兼具 Docker 的易用性与虚拟机的隔离能力。"
+site_description = "一款对 AI Agent 友好的沙箱与容器运行时，在兼容 Docker 工作流的基础上，提供虚拟机级隔离、可追溯的执行历史、可审阅的变更以及更高效的资源管理。"
 site_url = "https://deeplinknext.github.io/pVisor/zh/"
 docs_dir = "src/zh"
 watch = ["src/zh/benchmarks"]
@@ -43,7 +43,7 @@ nav = [
       { "加固建议" = "security/hardening.md" },
     ] },
     { "任务操作" = [
-      { "审查并应用改动" = "guides/review-apply.md" },
+      { "审查、写回与复测" = "guides/review-apply.md" },
       { "逻辑检查点与分叉" = "guides/fork-checkpoint.md" },
       { "在 CI 中运行" = "guides/ci.md" },
       { "并行 Agent" = "guides/parallel-agents.md" },
@@ -84,13 +84,13 @@ nav = [
     ] },
   ] },
   { "基本概念" = [
-    { "pVisor 概览" = "why/index.md" },
+    { "为什么选择 pVisor？四大支柱" = "why/index.md" },
     { "容器与暂存改动" = "concepts/sessions.md" },
     { "核心功能" = [
       { "沙箱生命周期管理" = "concepts/lifecycle.md" },
-      { "按需镜像与内存页共享" = "concepts/resource-optimization.md" },
       { "暂存与审查文件改动" = "concepts/staging.md" },
-      { "状态保存与分支复用" = "concepts/resource-reuse.md" },
+      { "历史、检查点与分支" = "concepts/resource-reuse.md" },
+      { "按需镜像与内存页共享" = "concepts/resource-optimization.md" },
     ] },
     { "能力、证据与保证边界" = "concepts/capabilities-and-evidence.md" },
     { "安全" = [
@@ -123,8 +123,8 @@ nav = [
     { "整体架构与执行" = [
       { "架构总览" = "design/index.md" },
       { "核心设计原则" = "design/principles.md" },
-      { "核心架构" = "design/architecture.md" },
-      { "Session、Operation 与 Execution" = "design/execution-model.md" },
+      { "Session、执行与写回" = "design/execution-model.md" },
+      { "后端选择与职责归属" = "design/architecture.md" },
     ] },
     { "VM 与虚拟设备" = [
       { "执行、设备与一致性" = "design/vm-runtime.md" },
@@ -196,6 +196,7 @@ nav = [
     { "开始贡献" = [
       { "社区" = "community/index.md" },
       { "贡献指南" = "community/contributing.md" },
+      { "宣传素材与演示脚本" = "community/media-kit.md" },
     ] },
     { "开发与调试" = [
       { "工程说明" = "community/development.md" },

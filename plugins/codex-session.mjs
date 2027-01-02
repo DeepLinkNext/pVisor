@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { mkdir, realpath, rm, symlink, readlink, readFile, writeFile, rename, readdir } from "node:fs/promises";
+import { mkdir, rmdir, realpath, rm, symlink, readlink, readFile, writeFile, rename, readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { clean } from "./presentation.mjs";
@@ -108,12 +108,16 @@ export class Conversation {
     try { await symlink(String(process.pid), lock); }
     catch (error) {
       if (error.code !== "EEXIST") throw error;
-      const pid = Number(await readlink(lock));
-      if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Invalid conversation owner.");
-      try { process.kill(pid, 0); throw new Error("This conversation is already open."); }
-      catch (owner) { if (owner.code !== "ESRCH") throw owner; }
-      await rm(lock);
-      await symlink(String(process.pid), lock);
+      const guard = path.join(dir, "recovering");
+      await mkdir(guard, { mode: 0o700 });
+      try {
+        const pid = Number(await readlink(lock));
+        if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Invalid conversation owner.");
+        try { process.kill(pid, 0); throw new Error("This conversation is already open."); }
+        catch (owner) { if (owner.code !== "ESRCH") throw owner; }
+        await rm(lock);
+        await symlink(String(process.pid), lock);
+      } finally { await rmdir(guard); }
     }
     this.lock = lock;
     const saved = JSON.parse(await readFile(path.join(dir, "chat.json"), "utf8"));
@@ -316,7 +320,11 @@ export class Conversation {
       const kill = setTimeout(() => this.child.kill("SIGKILL"), 2000);
       try { await closed; } finally { clearTimeout(kill); }
     }
+    const lock = this.lock;
+    if (!lock) return;
+    this.lock = undefined;
+    if (await readlink(lock) !== String(process.pid)) throw new Error("Conversation owner changed.");
     if (this.authLink) await rm(this.authLink, { force: true });
-    if (this.lock) await rm(this.lock, { force: true });
+    await rm(lock);
   }
 }

@@ -302,7 +302,7 @@ networks:
 "#,
     )
     .unwrap();
-    let members = reconcile(&project, &store);
+    let mut members = reconcile(&project, &store);
     assert_eq!(members[0].compose.as_ref().unwrap().service, "api");
     assert_eq!(
         members[0]
@@ -323,6 +323,18 @@ networks:
             .address
             .to_string(),
         "172.25.1.2"
+    );
+    let _catalog = store.lock().unwrap();
+    for member in &mut members {
+        store.transition(member, Transition::Start).unwrap();
+        finish_instance(&store, member, 0, None).unwrap();
+    }
+    let mut api = store.selected_session(&members[0]).unwrap();
+    let profile = api.container_profile_mut().unwrap();
+    store.acquire_network(&members[0].id, profile).unwrap();
+    assert_eq!(
+        profile.config.peers.as_ref().unwrap().address.to_string(),
+        "172.25.1.3"
     );
 }
 

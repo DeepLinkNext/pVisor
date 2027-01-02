@@ -6,9 +6,11 @@ pVisor is an Apache-2.0 open source project.
 
 | Purpose | Channel |
 | --- | --- |
-| Bugs and feature requests | [GitHub Issues](https://github.com/DeepLinkNext/pVisor/issues) |
-| Security vulnerabilities | [Private reporting](https://github.com/DeepLinkNext/pVisor/security/advisories/new); see [Disclosure policy](../security/disclosure.md) |
+| Questions and use cases | [GitHub Discussions](https://github.com/DeepLinkNext/pVisor/discussions), in English or Chinese |
+| Bugs, Docker compatibility, performance and requests | [Choose an issue form](https://github.com/DeepLinkNext/pVisor/issues/new/choose) |
+| Security vulnerabilities | Keep details private; see the [disclosure policy](../security/disclosure.md) |
 | Code contributions | GitHub Pull Requests; see [Contributing](contributing.md) |
+| Present pVisor at a meetup or in an article | [Media kit and demo script](media-kit.md) |
 
 ## Start with a reproducible problem
 
@@ -24,7 +26,7 @@ Human semantic review is separate from tests and PR merging. AI must not approve
 
 ## Discussion norms
 
-Keep discussions about implementation, issue reports, and contribution reviews focused on observable behavior and evidence: include version, platform, and reproduction when reporting a problem; explain impact and acceptable changes when reviewing, without judging a contributor's ability or identity; when disagreeing, first restate the problem each side needs solved, then compare options and verification results. Insults, harassment, discrimination, publishing others' private information, and sustained personal attacks are not acceptable. The project has not yet formally adopted a Contributor Covenant or a private conduct-reporting channel; both will be announced here once established. Report security vulnerabilities through the [disclosure policy](../security/disclosure.md).
+Follow the [pVisor code of conduct](https://github.com/DeepLinkNext/pVisor/blob/main/CODE_OF_CONDUCT.md). Explain what you observed and how to test an alternative. Critique the change, not the contributor. For abusive content use GitHub's reporting tools. There is no dedicated private conduct inbox.
 
 ## Trying it out and sharing a case
 

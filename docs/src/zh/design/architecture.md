@@ -2,11 +2,23 @@
 
 执行节点用 `pvisor run` 启动 OCI 镜像时，客户机内核执行工具，宿主提供镜像数据、内存和虚拟设备。不同容器可以复用只读内容，不必共用内核。使用暂存挂载后，还能单独决定哪些文件改动写回项目。
 
-运行时用 Session 管理执行状态，Operation 描述请求，Run Bundle 记录结果。原生宿主任务不需要客户机内核，也能使用同一套文件审查机制。
+运行时用 Session 管理执行状态，Operation 描述准入后的请求。保留存储的原生任务将 Run Bundle 与完成回执绑定。镜像容器按执行代次记录完成结果。原生宿主任务不需要客户机内核，也能使用同一套文件审查机制。
 
 Core 定义合同。运行时负责准入，并提供查询状态、控制执行和等待完成的句柄。
 
 总体框图与一次任务的端到端走读见[设计与底层原理](index.md)。下列合同覆盖 crate 所有权、API 边界与宿主权限路径。
+
+## 从执行要求到后端选择 {#backend-selection}
+
+原生执行器在准入时声明准备安装的控制。能力计划不能证明安装成功，启动后要核对[观察证据](../concepts/capabilities-and-evidence.md)。镜像内核选择和工作区存储还有各自的检查：
+
+| 决定什么 | 当前实现 | 约束 |
+| --- | --- | --- |
+| 镜像用哪个内核？ | `pvisor/src/docker.rs` → `select_image_kernel` | Linux x86-64 上，兼容构建可以优先使用 Rust 客户机内核（RNGK）。存在实时绑定挂载或托管卷时，自动选择保留 Linux，以便协商远端文件锁。显式指定的内核有各自的限制。 |
+| 暂存时客户机看到什么？ | `pvisor/src/executor/vm/workspace_wal.rs` → `attach` | 符合条件的 RNGK 工作区使用固定的 LSM 基线和私有预写日志（WAL）。导入期间应暂停宿主修改。`PVISOR_STAGE_BACKEND=native` 选择实时读取基础目录的原生暂存路径。 |
+| 所有者能否发布私有修改？ | `workspace_wal.rs` → `finish`，再进入调用方的暂存完成流程 | 只有检查点还不够。需要核对启动基线、最新获确认的版本和客户机退出报告。将改动投影到私有写层不会写入宿主项目。 |
+
+挂载限制见[暂存挂载合同](../reference/cli.md#container-staged-binds)。现有后端检查与统一计划提案的区别见[路线图](../community/roadmap.md#versioned-execution)。
 
 ## 定义与实现
 
