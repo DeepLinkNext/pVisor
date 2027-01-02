@@ -16,48 +16,6 @@ pub(super) mod volumes;
 
 pub use building::BuildSettings;
 
-// Keep the shell snapshot in native form until a Compose expression needs it.
-type Variables = BTreeMap<String, std::ffi::OsString>;
-
-fn variable<'a>(variables: &'a Variables, key: &str) -> anyhow::Result<Option<&'a str>> {
-    variables
-        .get(key)
-        .map(|value| {
-            value
-                .to_str()
-                .ok_or_else(|| crate::env::ReadError::NonUnicode(key.to_owned()).into())
-        })
-        .transpose()
-}
-
-fn resolve_value(
-    variables: &Variables,
-    key: &str,
-    explicit: Option<String>,
-) -> anyhow::Result<Option<String>> {
-    match explicit {
-        Some(value) => Ok(Some(value)),
-        None => Ok(variable(variables, key)?.map(str::to_owned)),
-    }
-}
-
-fn resolve_bind(service: &str, volume: &Volume, path: &Path) -> anyhow::Result<Mount> {
-    let message = || {
-        format!(
-            "service {service}: bind source must be an existing directory or ordinary file: {path:?}"
-        )
-    };
-    let source = path.canonicalize().with_context(message)?;
-    ensure!(source.is_dir() || source.is_file(), "{}", message());
-    Ok(Mount {
-        source,
-        target: volume.target.clone(),
-        read_only: volume.read_only,
-        staged: false,
-        volume: None,
-    })
-}
-
 /// When `up` builds a service's local image.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum BuildPolicy {
@@ -326,27 +284,36 @@ impl Project {
             None => discover_file()?,
         };
         let base = file.parent().context("Compose file has no parent")?;
-        let mut variables: Variables = std::env::vars_os()
-            .filter_map(|(key, value)| Some((key.into_string().ok()?, value)))
-            .collect();
-        let mut defaults = BTreeMap::new();
+        let shell: BTreeMap<String, String> = std::env::vars().collect();
+        let mut variables = BTreeMap::new();
         let dotenv = base.join(".env");
         match fs::read_to_string(&dotenv) {
-            Ok(text) => read_environment(&text, &mut defaults, &variables)?,
+            Ok(text) => read_environment(&text, &mut variables, &shell)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("read Compose .env"),
         }
-        for (key, value) in defaults {
-            variables.entry(key).or_insert_with(|| value.into());
-        }
+        variables.extend(shell.clone());
         let mut value: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&file)?)?;
         value.apply_merge().context("invalid Compose YAML merge")?;
         strip_extensions(&mut value);
         expand_value(&mut value, &variables)?;
-        check_service_syntax(&value)?;
+        if let Some(services) = value
+            .get("services")
+            .and_then(serde_yaml::Value::as_mapping)
+        {
+            for (name, service) in services {
+                ensure!(
+                    service.get("networks").is_none(),
+                    "service {:?}: service-level 'networks' is not supported by the pVisor Compose subset; use the project default network or keep this configuration on Docker Compose",
+                    name.as_str().unwrap_or_default()
+                );
+            }
+        }
         let mut document: Document = serde_yaml::from_value(value)
             .context("unsupported or invalid Compose configuration")?;
-        let explicit = resolve_value(&variables, "COMPOSE_PROJECT_NAME", name.map(str::to_owned))?
+        let explicit = name
+            .map(str::to_owned)
+            .or_else(|| variables.get("COMPOSE_PROJECT_NAME").cloned())
             .or_else(|| document.name.clone());
         let name = if let Some(name) = explicit {
             Self::validate_name(&name)?;
@@ -460,7 +427,7 @@ impl Project {
                     if service.resolved_environment || service.unset_environment.contains(&key) {
                         value
                     } else {
-                        resolve_value(&variables, &key, value)?
+                        value.or_else(|| variables.get(&key).cloned())
                     };
                 environment.insert(key, value);
             }
@@ -502,22 +469,6 @@ impl Project {
     /// Validated project name; projects with this name share lifecycle in one store.
     pub fn name(&self) -> &str {
         &self.name
-    }
-
-    /// Resolve each host bind to its service and canonical mount, in service order.
-    /// Reads host metadata only; missing or special sources fail without opening
-    /// Docker storage. Named volumes and launch permissions are not checked.
-    /// Admission resolves the sources again; this snapshot does not pin files.
-    pub fn check_binds(&self) -> anyhow::Result<Vec<(&str, Mount)>> {
-        let mut binds = Vec::new();
-        for (name, service) in &self.document.services {
-            for volume in &service.volumes {
-                if let Source::Bind(path) = &volume.source {
-                    binds.push((name.as_str(), resolve_bind(name, volume, path)?));
-                }
-            }
-        }
-        Ok(binds)
     }
 
     /// Render YAML with resolved environment, retaining implicit container and
@@ -872,25 +823,29 @@ impl Project {
         let defaults = VmShape::default();
         let mut mounts = vec![];
         for volume in &service.volumes {
-            let mount = match &volume.source {
-                Source::Bind(path) => resolve_bind(name, volume, path)?,
+            let (source, named) = match &volume.source {
+                Source::Bind(path) => (
+                    path.canonicalize().with_context(|| {
+                        format!("service {name}: bind source must be an existing directory or ordinary file: {path:?}")
+                    })?,
+                    None,
+                ),
                 Source::Named(key) => {
                     let name = self.volume_name(key);
-                    let source = store.root.join("volumes").join(name);
-                    ensure!(
-                        source.is_dir(),
-                        "volume must be an existing directory: {name}"
-                    );
-                    Mount {
-                        source,
-                        target: volume.target.clone(),
-                        read_only: volume.read_only,
-                        staged: false,
-                        volume: Some(name.to_owned()),
-                    }
+                    (store.root.join("volumes").join(name), Some(name.to_owned()))
                 }
             };
-            mounts.push(mount);
+            ensure!(
+                source.is_dir() || named.is_none() && source.is_file(),
+                "bind source must be an existing directory or ordinary file"
+            );
+            mounts.push(Mount {
+                source,
+                target: volume.target.clone(),
+                read_only: volume.read_only,
+                staged: false,
+                volume: named,
+            });
         }
         let mut config = Create {
             name: service.container_name.clone(),
@@ -1056,47 +1011,10 @@ fn strip_extensions(document: &mut serde_yaml::Value) {
     }
 }
 
-fn check_service_syntax(document: &serde_yaml::Value) -> anyhow::Result<()> {
-    use serde_yaml::Value;
-    let Some(services) = document.get("services").and_then(Value::as_mapping) else {
-        return Ok(());
-    };
-    let mut issues = Vec::new();
-    for (name, service) in services {
-        let Some(name) = name.as_str() else {
-            continue;
-        };
-        let name = name.escape_debug();
-        if service.get("networks").is_some() {
-            issues.push(format!(
-                "services.{name}.networks: use the project default network or keep this configuration on Docker Compose"
-            ));
-        }
-        for (field, hint) in [
-            (
-                "volumes",
-                "use short syntax such as './data:/data:ro'; writable binds change host files directly",
-            ),
-            ("ports", "use short TCP syntax such as '127.0.0.1:8080:80'"),
-        ] {
-            if let Some(items) = service.get(field).and_then(Value::as_sequence) {
-                for (index, item) in items.iter().enumerate() {
-                    if item.is_mapping() {
-                        issues.push(format!("services.{name}.{field}[{index}]: {hint}"));
-                    }
-                }
-            }
-        }
-    }
-    ensure!(
-        issues.is_empty(),
-        "unsupported by the pVisor Compose subset:\n  {}",
-        issues.join("\n  ")
-    );
-    Ok(())
-}
-
-fn expand_value(value: &mut serde_yaml::Value, variables: &Variables) -> anyhow::Result<()> {
+fn expand_value(
+    value: &mut serde_yaml::Value,
+    variables: &BTreeMap<String, String>,
+) -> anyhow::Result<()> {
     match value {
         serde_yaml::Value::String(text) => *text = interpolate(text, variables)?,
         serde_yaml::Value::Sequence(values) => {
@@ -1133,14 +1051,7 @@ fn escape_config_dollars(value: &mut serde_yaml::Value) {
     }
 }
 
-fn interpolate(text: &str, variables: &Variables) -> anyhow::Result<String> {
-    interpolate_with(text, |key| variable(variables, key))
-}
-
-fn interpolate_with<'a>(
-    text: &str,
-    lookup: impl Fn(&str) -> anyhow::Result<Option<&'a str>>,
-) -> anyhow::Result<String> {
+fn interpolate(text: &str, variables: &BTreeMap<String, String>) -> anyhow::Result<String> {
     let mut output = String::new();
     let mut rest = text;
     while let Some(index) = rest.find('$') {
@@ -1181,13 +1092,18 @@ fn interpolate_with<'a>(
             !operation.contains(['{', '$']),
             "nested Compose interpolation is unsupported"
         );
-        let value = lookup(key)?;
+        let value = variables.get(key);
         match operation {
-            "" => output.push_str(value.unwrap_or("")),
-            op if op.starts_with(":-") => {
-                output.push_str(value.filter(|value| !value.is_empty()).unwrap_or(&op[2..]))
+            "" => output.push_str(value.map(String::as_str).unwrap_or("")),
+            op if op.starts_with(":-") => output.push_str(
+                value
+                    .filter(|value| !value.is_empty())
+                    .map(String::as_str)
+                    .unwrap_or(&op[2..]),
+            ),
+            op if op.starts_with('-') => {
+                output.push_str(value.map(String::as_str).unwrap_or(&op[1..]))
             }
-            op if op.starts_with('-') => output.push_str(value.unwrap_or(&op[1..])),
             op if op.starts_with(":?") || op.starts_with('?') => {
                 ensure!(
                     value.is_some_and(|value| !op.starts_with(':') || !value.is_empty()),
@@ -1206,7 +1122,7 @@ fn interpolate_with<'a>(
 fn read_environment(
     text: &str,
     values: &mut BTreeMap<String, String>,
-    overrides: &Variables,
+    overrides: &BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
     for line in text.lines() {
         let line = line.trim();
@@ -1220,9 +1136,8 @@ fn read_environment(
         let key = key.trim();
         ensure!(variable_name(key), "invalid env file name");
         let value = value.trim();
-        let lookup = |name: &str| {
-            Ok(variable(overrides, name)?.or_else(|| values.get(name).map(String::as_str)))
-        };
+        let mut variables = values.clone();
+        variables.extend(overrides.clone());
         let value = if let Some(single) = value.strip_prefix('\'') {
             single
                 .strip_suffix('\'')
@@ -1231,15 +1146,15 @@ fn read_environment(
         } else if value.starts_with('"') {
             let decoded: String =
                 serde_json::from_str(value).context("invalid double-quoted env value")?;
-            interpolate_with(&decoded, lookup)?
+            interpolate(&decoded, &variables)?
         } else {
-            interpolate_with(
+            interpolate(
                 value
                     .split_once(" #")
                     .map(|(value, _)| value)
                     .unwrap_or(value)
                     .trim_end(),
-                lookup,
+                &variables,
             )?
         };
         ensure!(!value.contains('\0'), "environment contains NUL");

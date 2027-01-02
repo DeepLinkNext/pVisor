@@ -1182,12 +1182,6 @@ interpret MB and GB as decimal units, unlike Docker-style memory options.
 Session per service, with one VM per execution.
 It is a native frontend, not a wrapper around Docker Compose, and requires no
 Docker binary, socket or daemon. Use `pvisor compose`, not `docker compose`.
-When migrating, run `pvisor compose -f compose.yaml config --check-binds` first.
-The loader reports service-level networks and long-form port and volume mappings
-together, with paths such as `services.web.ports[1]` (the second entry).
-Keep Docker Compose if your project requires network separation or options
-that the short syntax cannot express. Other validation errors can still stop
-at the first failure.
 The opt-in [Compose chaos checks](../../tests/COMPOSE_CHAOS.md) exercise seeded
 restart/recreate/failure sequences, frontend SIGKILL recovery, project isolation
 and cleanup against real VMs; they are not a full Compose-spec conformance suite.
@@ -1207,12 +1201,10 @@ services:
 ```
 
 ```bash
-pvisor compose config --check-binds
+pvisor compose config -q
 pvisor compose pull
 pvisor compose up -d
 pvisor compose ps
-pvisor compose port web 8000
-pvisor compose ps --format json
 pvisor compose logs -f web
 pvisor compose exec -T web python -c 'print("hello")'
 pvisor compose stop
@@ -1359,9 +1351,6 @@ cache, context admission and Dockerfile limits. Each build RUN uses 2 vCPUs,
 Build arguments are persisted in local cache records and must not contain secrets.
 
 Shell variables override the file directory's `.env` for interpolation.
-Non-Unicode shell names and unused values do not block configuration.
-If interpolation, project naming, environment forwarding or a build argument
-needs a non-Unicode value, loading fails with the variable name, not its value.
 `cpus` and `healthcheck.retries` accept decimal integer strings after expansion,
 such as `cpus: ${CORES:-2}`. `tty`, `stdin_open`, `healthcheck.disable` and volume
 `external` accept `true` or `false` strings. `config` emits native numbers and
@@ -1385,13 +1374,6 @@ extensions. Output can
 contain secrets; `config -q`
 validates without printing values, and `config --services` lists service keys.
 Configuration validation never opens the Docker store or launches a Session.
-`config --check-binds` also resolves each host bind to an existing directory or
-ordinary file, showing the service, canonical host path, guest path and whether
-writes reach the host directly. Paths may contain sensitive values. Add `-q`
-to print only errors; `--services` is a separate output mode. This snapshot
-does not check named volumes, image availability or mount permissions. `up`
-checks sources again. Use the original Compose file, not exported absolute
-paths, to rebind relative inputs in another checkout.
 
 `up` requires `-d` or `--wait` (which implies detached mode). `--wait` waits for
 selected services to be running/healthy, or required completion jobs to exit 0.
@@ -1408,21 +1390,7 @@ replacement stop grace (default 10 seconds). `--no-deps` omits dependencies.
 guest initialization. A successfully completed task may return `exited` with
 code 0. It does not wait for subsequent workload exits; use `up --wait` for
 readiness rather than treating `start` as a liveness monitor.
-`compose port SERVICE PRIVATE_PORT` prints one `IP:PORT` per active TCP mapping.
-For example, with `ports: ["127.0.0.1:0:8080"]`, use
-`pvisor compose port web 8080` after `up --wait` to discover the assigned
-host port. Query again after replacement or recreation. A missing mapping or
-stopped service returns a nonzero exit code. The address alone does not
-establish application readiness.
-
-`ps -a` includes stopped containers and `-q` prints full IDs. The `PORTS`
-column shows active publications. `compose ps --format json` prints one object
-per container (no rows for an empty project). Use `Publishers` for structured
-`URL`, `TargetPort`, `PublishedPort` and `Protocol` values instead of parsing
-the `Ports` string. Stopped containers have an empty `Publishers` array.
-`--format` and `-q` are mutually exclusive.
-
-`logs -f` follows
+`ps -a` includes stopped containers and `-q` prints full IDs. `logs -f` follows
 selected services concurrently, prefixing output by service; streams are not
 timestamp-merged. `exec` defaults to interactive TTY; use `-T` for scripts and
 `--interactive=false` to close stdin. Guest exec exit status is preserved.

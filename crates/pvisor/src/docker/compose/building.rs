@@ -37,7 +37,11 @@ fn default_context() -> PathBuf {
 }
 
 impl Definition {
-    pub(super) fn resolve(&mut self, base: &Path, variables: &Variables) -> anyhow::Result<()> {
+    pub(super) fn resolve(
+        &mut self,
+        base: &Path,
+        variables: &BTreeMap<String, String>,
+    ) -> anyhow::Result<()> {
         let options = match self {
             Self::Path(path) => Options {
                 context: path.clone(),
@@ -65,7 +69,7 @@ impl Definition {
         let mut resolved = BTreeMap::new();
         for (key, value) in options.args {
             ensure!(variable_name(&key), "invalid build argument name: {key}");
-            if let Some(value) = resolve_value(variables, &key, value)? {
+            if let Some(value) = value.or_else(|| variables.get(&key).cloned()) {
                 ensure!(!value.contains('\0'), "build argument contains NUL");
                 resolved.insert(key, Some(value));
             }

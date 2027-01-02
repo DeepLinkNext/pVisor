@@ -64,18 +64,6 @@ Keep the usual `run`, `ps -a`, `exec`, `logs`, `stop` and `rm` commands.
 pVisor uses its own containers and images, not your Docker daemon. Check
 `pvisor run --help` for supported flags **before** replacing `docker` in a script.
 
-For Compose, start with one file in a trusted project. Run `pvisor compose -f compose.yaml config -q`
-to validate the supported subset without printing the resolved environment.
-If `pvisor compose config --help` lists `--check-binds`, inspect host paths before starting services:
-
-```bash
-pvisor compose -f compose.yaml config --check-binds
-```
-
-Check that each path belongs to this project. Writable binds change host files
-immediately; use `:ro` for inputs. This check doesn't pull images, validate named
-volumes or start VMs. When ready, use `pvisor compose -f compose.yaml up -d`.
-
 ### Try the current source build
 
 If `onboard` is missing from help, [build from source](docs/src/en/start/installation.md#nightly-source) and check `pvisor --help` again in the same terminal.

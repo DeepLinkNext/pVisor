@@ -60,17 +60,6 @@ pvisor run --rm --network none alpine:3.20 echo hello
 pVisor 管理自己的容器和镜像，不连接 Docker 守护进程。替换脚本中的 `docker` 前，先用
 `pvisor run --help` 核对支持的参数。
 
-对于 Compose，先在可信项目中选择一个文件，运行 `pvisor compose -f compose.yaml config -q`，
-检查配置是否符合支持的子集，避免打印解析后的环境变量。如果 `pvisor compose config --help`
-列出了 `--check-binds`，启动前还可以核对宿主路径：
-
-```bash
-pvisor compose -f compose.yaml config --check-binds
-```
-
-确认每条路径都属于当前项目。可写挂载会立即修改宿主文件，输入目录建议加 `:ro`。
-这一步不拉取镜像、不检查命名卷，也不启动虚拟机。准备好后再运行 `pvisor compose -f compose.yaml up -d`。
-
 ### 试用当前源码版
 
 如果帮助中没有 `onboard`，请先[从源码构建](docs/src/zh/start/installation.md#nightly-source)，再在同一终端核对 `pvisor --help`。

@@ -296,32 +296,8 @@ http.server.HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
         native.call(&command, None, expected)
     };
     let response = |instance: &pvisor::docker::Instance| -> serde_json::Value {
-        let endpoint = format!("127.0.0.1:{}", instance.config.ports[0].host);
-        let published = compose(&["port", "app", "8080"], 0);
-        let address = std::str::from_utf8(&published.stdout).unwrap().trim();
-        assert_eq!(address, endpoint);
-        assert_eq!(
-            native
-                .call(&["port", &instance.id, "8080/tcp"], None, 0)
-                .stdout,
-            published.stdout
-        );
-        assert_eq!(
-            native
-                .call(&["container", "port", &instance.name], None, 0)
-                .stdout,
-            format!("8080/tcp -> {endpoint}\n").as_bytes()
-        );
-        let ps = compose(&["ps", "--format", "json", "app"], 0);
-        let row: serde_json::Value = serde_json::from_slice(&ps.stdout).unwrap();
-        assert_eq!(row["ID"], instance.id);
-        assert_eq!(
-            row["Publishers"],
-            serde_json::json!([{
-                "URL":"127.0.0.1", "TargetPort":8080, "PublishedPort":instance.config.ports[0].host, "Protocol":"tcp"
-            }])
-        );
-        let mut connection = std::net::TcpStream::connect(address).unwrap();
+        let mut connection =
+            std::net::TcpStream::connect(("127.0.0.1", instance.config.ports[0].host)).unwrap();
         connection
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();

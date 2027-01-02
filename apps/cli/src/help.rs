@@ -290,12 +290,6 @@ fn decorate(command: Command, aliases: &Aliases) -> Command {
                  A registered container ID keeps container semantics."
             .into();
     }
-    if path == "compose" {
-        extra = "Coming from Docker Compose? Use one file and put -f and -p before the command.\n\
-                 Validate configuration and bind sources with config --check-binds. No pulls or VM startup.\n\
-                 Writable binds change host files immediately. Use :ro for read-only access."
-            .into();
-    }
     if !docker {
         let names = command.get_visible_aliases().collect::<Vec<_>>();
         if !names.is_empty() {
@@ -471,14 +465,13 @@ fn examples(path: &str) -> &'static [&'static str] {
         "build" | "image build" => &["-t myapp:dev .", "-f Dockerfile.prod -t myapp:prod ."],
         "builder" => &["prune --filter until=24h"],
         "builder prune" => &["--filter until=24h", "--keep-storage 2GB"],
-        "compose" => &["-f compose.yaml config --check-binds", "up -d", "ps"],
+        "compose" => &["-f compose.yaml config", "up -d", "ps"],
         "compose build" => &["web", "--no-cache web"],
-        "compose config" => &["--check-binds", "--quiet", "--services"],
+        "compose config" => &["--quiet", "--services"],
         "compose down" => &["", "--remove-orphans"],
         "compose exec" => &["web sh", "-T web printenv PATH"],
         "compose logs" => &["", "-f web"],
-        "compose ps" => &["-a", "-q web", "--format json"],
-        "compose port" => &["web 8080"],
+        "compose ps" => &["-a", "-q web"],
         "compose pull" => &["", "web db"],
         "compose start" => &["", "web"],
         "compose stop" => &["web", "-t 30 web db"],

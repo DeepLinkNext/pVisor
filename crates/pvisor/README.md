@@ -1515,8 +1515,6 @@ effects can remain on error. See the CLI README for bounds and supported syntax.
 
 `docker::compose::Project` owns the bounded, image-based Compose loader and
 project lifecycle. The frontend only parses arguments and renders output.
-The loader snapshots native environment values and decodes only referenced
-ones. Non-Unicode value errors identify the variable without echoing its data.
 Project mutations serialize with a private per-project lease; the normal
 catalog and container generation locks remain authoritative. Membership and
 resolved-configuration hashes are published with container records; ordinary
@@ -1552,8 +1550,6 @@ field validation, retaining explicit-key and merge-sequence precedence.
 of service names, dependencies, labels or named volumes.
 The loader parses mounts, published ports, memory, stop signals and timeouts
 once. Admission resolves current filesystem identities from the typed mounts.
-`Project::check_binds` uses the same host path resolution for a read-only
-preview without opening a store. It does not pin files or validate named volumes.
 Service hashes and config export retain the spelling of these scalars. Interpolated
 CPU counts, retries and boolean fields use the same typed values as YAML literals.
 Compose resolves command/entrypoint null, empty and argument-list overrides

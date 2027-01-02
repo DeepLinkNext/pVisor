@@ -931,7 +931,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "compose",
-            "build config down exec help logs port ps pull start stop up",
+            "build config down exec help logs ps pull start stop up",
         ),
         (
             "container",
@@ -1002,7 +1002,6 @@ fn kernel_help_discovers_commands() {
     );
     assert!(help.contains("pvisor run --rm --network none alpine:3.20 echo hello"));
     assert!(help.contains("pvisor onboard --demo"));
-    assert!(help.contains("pvisor compose config --check-binds"));
     assert!(help.contains("-v, --version") && help.contains("--capabilities"));
     assert_eq!(
         command_names(&help, "Common Commands").join(" "),

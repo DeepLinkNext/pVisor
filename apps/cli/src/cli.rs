@@ -166,8 +166,7 @@ fn root_command_groups(command: &clap::Command) -> String {
     };
     format!(
         "First run: pvisor doctor --check-vm (no image download or guest boot)\n\
-         From Docker: no Docker daemon required. Check supported flags with pvisor COMMAND --help.\n\
-         For Compose, start with pvisor compose config --check-binds before up -d.\n\n\
+         From Docker: no Docker daemon required. Check supported flags with pvisor COMMAND --help.\n\n\
          {groups}\n\n{launch}\nUse ps -a to find a container by name or ID, including after exit.\nBy default, run --config FILE runs on the host and writes directly to the workspace."
     )
 }
