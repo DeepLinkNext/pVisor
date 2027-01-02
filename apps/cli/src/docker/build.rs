@@ -7,7 +7,7 @@ pub(crate) struct Build {
     /// Local directory used as the build context.
     #[arg(value_name = "PATH")]
     context: PathBuf,
-    /// Build definition (default: PATH/Dockerfile, then PATH/Containerfile).
+    /// Dockerfile path, or - for stdin (default: PATH/Dockerfile, then PATH/Containerfile).
     #[arg(short = 'f', long = "file")]
     file: Option<PathBuf>,
     /// Check local inputs and Dockerfile syntax without pulling, running or publishing.
@@ -25,6 +25,12 @@ pub(crate) struct Build {
     /// Explicit build-time variable; NAME forwards only that host variable.
     #[arg(long = "build-arg", value_name = "NAME[=VALUE]")]
     build_args: Vec<String>,
+    /// Override a label on the final image (repeatable).
+    #[arg(long = "label", value_name = "KEY[=VALUE]")]
+    labels: Vec<String>,
+    /// Grant a file to RUN --mount=type=secret (repeatable; never pass secret contents).
+    #[arg(long = "secret", value_name = "id=NAME,src=FILE")]
+    secrets: Vec<String>,
     /// Stop at this stage (name or zero-based index).
     #[arg(long, value_name = "STAGE")]
     target: Option<String>,
@@ -71,8 +77,36 @@ pub(super) fn arguments(values: &[String]) -> anyhow::Result<BTreeMap<String, St
     Ok(args)
 }
 
+fn secret_files(entries: &[String]) -> anyhow::Result<BTreeMap<String, PathBuf>> {
+    let mut files = BTreeMap::new();
+    for entry in entries {
+        let mut id = None;
+        let mut source = None;
+        let mut file = false;
+        for option in entry.split(',') {
+            match option.split_once('=') {
+                Some(("id", name)) if id.is_none() && !name.is_empty() => id = Some(name),
+                Some(("src" | "source", path)) if source.is_none() && !path.is_empty() => {
+                    source = Some(path)
+                }
+                Some(("type", "file")) if !file => file = true,
+                _ => bail!("expected --secret id=NAME,src=FILE (file sources only)"),
+            }
+        }
+        let id = id.context("--secret requires id=NAME")?;
+        let source = source.context("--secret requires src=FILE")?;
+        ensure!(
+            files.insert(id.to_owned(), PathBuf::from(source)).is_none(),
+            "duplicate build secret id"
+        );
+    }
+    Ok(files)
+}
+
 pub(super) fn run(args: Build) -> anyhow::Result<i32> {
     let build_args = arguments(&args.build_args)?;
+    let labels = query::labels(&args.labels)?;
+    let secrets = secret_files(&args.secrets)?;
     let output = args
         .output
         .map(|value| -> anyhow::Result<PathBuf> {
@@ -94,9 +128,14 @@ pub(super) fn run(args: Build) -> anyhow::Result<i32> {
                 .into())
         })
         .transpose()?;
-    let file = args
-        .file
-        .unwrap_or_else(|| build::default_file(&args.context));
+    let (file, inline) = match args.file {
+        Some(file) if file == std::path::Path::new("-") => (
+            PathBuf::from("<stdin>"),
+            Some(build::read_definition(io::stdin().lock()).context("read Dockerfile from stdin")?),
+        ),
+        Some(file) => (file, None),
+        None => (build::default_file(&args.context), None),
+    };
     let options = build::BuildOptions {
         file,
         context: args.context,
@@ -114,7 +153,12 @@ pub(super) fn run(args: Build) -> anyhow::Result<i32> {
         output,
     };
     if args.check {
-        build::check(&options, args.ignorefile.as_deref())?;
+        build::check_with_source(
+            &options,
+            args.ignorefile.as_deref(),
+            inline.as_deref(),
+            &secrets,
+        )?;
         if !args.quiet {
             println!("{}: build check passed", options.file.display());
         }
@@ -124,11 +168,14 @@ pub(super) fn run(args: Build) -> anyhow::Result<i32> {
         "docker" => ImageFormat::Docker,
         _ => ImageFormat::Oci,
     };
-    let image = build::build_with_format(
+    let image = build::build_with_source(
         &Store::discover()?,
         &options,
         format,
         args.ignorefile.as_deref(),
+        inline.as_deref(),
+        &labels,
+        &secrets,
     )?;
     if let Some(path) = args.iidfile {
         std::fs::write(&path, format!("{}\n", image.id))

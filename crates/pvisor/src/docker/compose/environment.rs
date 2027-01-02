@@ -120,7 +120,7 @@ pub(super) fn project(
             .map_or(":", String::as_str);
         ensure!(
             !path.is_empty() && !separator.is_empty() && !path.contains(separator),
-            "COMPOSE_FILE must select exactly one file; Compose file merging is unsupported"
+            "COMPOSE_FILE must select one file; use repeated -f for overrides"
         );
         Path::new(path)
             .canonicalize()

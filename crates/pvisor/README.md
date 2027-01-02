@@ -148,6 +148,13 @@ instruction prefix, in-scope arguments, selected COPY inputs, execution settings
 and preceding RUN output digests. Successful checkpoints are sealed OCI layers;
 metadata-only publication reuses the sealed filesystem. Build-wide shared leases
 and per-key exclusive locks coordinate concurrent builds with `builder prune`.
+Explicit persistent cache mounts use canonical context plus cache ID, sorted
+exclusive locks and the same prune lease. Unnamed mounts remain build-local
+unless shared or locked explicitly. `build::build_with_source` pins granted
+files by inode before snapshotting and excludes those inodes from COPY.
+Only requesting RUNs receive read-only mounts. A granted build suppresses
+guest output and skips persistent cache reads and writes; the Dockerfile must
+still be trusted with the granted data. Keep secrets outside other contexts.
 Pruning takes an exclusive lease, waits for builds, and never removes published
 image pool data. This is not the shared image cache service. See the
 [build command profile](../../apps/cli/README.md#vm-isolated-image-builds-experimental)
@@ -1609,6 +1616,21 @@ same naming rule, without opening storage. `Project::check_build` and
 builds without changing the loaded project. `BuildSettings::run_timeout` sets
 the per-RUN VM budget for explicit builds. `up` uses the project values and
 the default 300-second RUN budget.
+`build.dockerfile_inline` and `build.dockerfile` are mutually exclusive.
+Inline and stdin builds use the same parser, COPY snapshot, RUN cache and
+publication path as file builds. `build.tags` adds aliases to the primary
+service image. `build.labels` overrides output metadata after RUN caching.
+`build.pull` and `build.no_cache` combine with the corresponding invocation
+flags; they do not change the service recreation policy.
+`Project::load_files` merges explicit ordered overrides relative to the first
+directory, then selects profiles before resolving service env files. Named
+targets activate their profiles. Disabled services do not become orphans.
+`Project::profiles` lists all declarations. `Project::quiet_build` suppresses
+build output, and `Project::override_pull_policy` affects service images,
+not Dockerfile base images. The `pull_policy` and profile selection fields
+are not part of the runtime configuration hash. `Project::other_directories`
+uses recorded working-directory labels to warn about same-named projects;
+labels never authorize a lifecycle operation.
 `Project::load_with_env_files` selects ordered project interpolation files
 separately from the service environment. Explicit input paths override
 `COMPOSE_FILE` and `COMPOSE_ENV_FILES`; ambiguous multi-file discovery fails
@@ -1621,7 +1643,11 @@ Long port and mount declarations use the same admission rules as short forms.
 `LoadMode::Plan` validates and retains the Compose model for `config` and
 `build --check`. `Project::check_runtime` also checks launch capabilities
 without storage or image access. `LoadMode::Admission` enforces this before
-resource allocation. A single project bridge can use a private IPv4 /24
+resource allocation. `Project::check_local` separately checks selected local
+build inputs, bind sources and file secret metadata without opening a store.
+Reconciliation checks mount sources before preparing images and reserving
+networks or volumes, except for existing members retained by `--no-recreate`.
+Actual admission still rechecks the sources. A single project bridge can use a private IPv4 /24
 and static endpoints. Multiple logical networks share a project-owned
 packet network with per-endpoint segment membership, not separate NICs.
 DNS, ARP and direct peer IP delivery require a shared segment. `expose`

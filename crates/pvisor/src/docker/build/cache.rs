@@ -49,6 +49,19 @@ impl Cache {
         Ok(file)
     }
 
+    // The caller holds the shared prune lease and acquires mount keys in sorted
+    // order. Only the data directory is guest-writable, never the lock or age.
+    pub(super) fn mount(&self, key: &str) -> anyhow::Result<(File, PathBuf)> {
+        let lock = self.lock_file(&self.root.join("locks").join(format!("mount-{key}")))?;
+        lock.lock_exclusive()?;
+        let entry = self.root.join("entries").join(format!("mount-{key}"));
+        private_directory(&entry)?;
+        let data = entry.join("data");
+        private_directory(&data)?;
+        fs::write(entry.join("last-used"), crate::unix_now_ms().to_string())?;
+        Ok((lock, data))
+    }
+
     pub(super) fn load(&self, key: &str, work: &Path) -> anyhow::Result<Option<Built>> {
         let entry = self.root.join("entries").join(&key[7..]);
         if !entry.exists() {

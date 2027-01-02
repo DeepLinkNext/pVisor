@@ -116,7 +116,7 @@ COPY . /all
 ",
     )
     .unwrap();
-    let inputs = prepare(None, &opts, None).unwrap();
+    let inputs = prepare(None, &opts, None, None).unwrap();
     assert!(inputs.recipe.local_sources.is_empty());
     assert_eq!(inputs.recipe.stages.len(), 2);
     assert_eq!(inputs.recipe.stages[0].base, "scratch");
@@ -192,7 +192,7 @@ COPY --from=2 /data /data
 ",
     )
     .unwrap();
-    let inputs = prepare(None, &opts, None).unwrap();
+    let inputs = prepare(None, &opts, None, None).unwrap();
     let selected: Vec<_> = inputs.recipe.stages.iter().map(|s| s.needed).collect();
     assert_eq!(selected, [false, true, true, true]);
     check(&opts, None).unwrap();
@@ -214,7 +214,7 @@ fn build_check_keeps_heredoc_text_and_validates_cross_target_outputs() {
     opts.platform = Some("wasi/wasm".into());
     let source = "FROM --platform=$BUILDPLATFORM linux AS tools\nRUN <<'END' bash\n  echo \"$NAME\"\n# body\nEND\nFROM scratch\nCOPY --link --from=tools /out /app.wasm\n";
     fs::write(&opts.file, source).unwrap();
-    let recipe = prepare(None, &opts, None).unwrap().recipe;
+    let recipe = prepare(None, &opts, None, None).unwrap().recipe;
     assert_eq!(
         recipe.stages[0].steps[0].value,
         "<<'END' bash\n  echo \"$NAME\"\n# body\nEND"
@@ -279,7 +279,7 @@ COPY --from=another/image / /",
     .unwrap();
     fs::write(dir.path().join("data"), "ok").unwrap();
     opts.target = Some("builder".into());
-    let recipe = prepare(None, &opts, None).unwrap().recipe;
+    let recipe = prepare(None, &opts, None, None).unwrap().recipe;
     assert_eq!(recipe.stages.len(), 2);
     assert_eq!(recipe.local_sources, [(7, "data".into())]);
     for (target, reason) in [

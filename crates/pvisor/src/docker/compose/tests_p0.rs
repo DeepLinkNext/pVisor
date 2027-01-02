@@ -1135,6 +1135,36 @@ fn compose_volume_ownership_rejects_adoption_other_projects_and_missing_external
 }
 
 #[test]
+fn missing_bind_does_not_build_or_reserve_earlier_services() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path());
+    let project = load(
+        dir.path(),
+        r#"
+services:
+  db:
+    build: {context: ./context, dockerfile_inline: "FROM scratch\nCMD [\"/db\"]"}
+    volumes: [data:/data]
+  web:
+    image: fixture:latest
+    depends_on: [db]
+    volumes: ["./absent:/app:ro"]
+volumes: {data: {}}
+"#,
+    )
+    .unwrap();
+    let error = project
+        .reconcile(&store, &[], &UpOptions::default(), &mut |_| {})
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("service web: bind source"));
+    assert!(store.instances(true).unwrap().is_empty());
+    assert!(store.volumes().unwrap().is_empty());
+    assert!(store.local_image("test-db:latest").unwrap().is_none());
+    fs::create_dir(dir.path().join("absent")).unwrap();
+    assert_eq!(reconcile(&project, &store).len(), 2);
+}
+
+#[test]
 fn compose_build_generates_local_tags_and_image_changes_recreate_with_anonymous_data() {
     let directory = tempfile::tempdir().unwrap();
     let store = store(directory.path());

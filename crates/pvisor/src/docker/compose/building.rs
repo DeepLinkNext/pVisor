@@ -1,13 +1,54 @@
 //! Compose local build requests, translated into the existing isolated builder.
 use super::*;
 
-fn build_service(
-    store: &Store,
-    service: &str,
-    options: &build::BuildOptions,
-) -> anyhow::Result<Image> {
-    eprintln!("Building service {service} ({})", options.file.display());
-    build::build(store, options).with_context(|| format!("service {service}: build failed"))
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum PullPolicy {
+    Always,
+    Never,
+    #[serde(alias = "if_not_present")]
+    Missing,
+    Build,
+}
+
+impl PullPolicy {
+    pub(super) fn should_pull(self, image: &str, present: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Missing => !present || normalize_reference(image).ends_with(":latest"),
+            Self::Never | Self::Build => false,
+        }
+    }
+}
+
+struct Request<'a> {
+    service: String,
+    options: build::BuildOptions,
+    inline: Option<&'a str>,
+    labels: &'a BTreeMap<String, String>,
+    secrets: BTreeMap<String, PathBuf>,
+}
+
+impl Request<'_> {
+    fn build(&self, store: &Store) -> anyhow::Result<Image> {
+        if !self.options.quiet {
+            eprintln!(
+                "Building service {} ({})",
+                self.service,
+                self.options.file.display()
+            );
+        }
+        build::build_with_source(
+            store,
+            &self.options,
+            build::ImageFormat::Oci,
+            None,
+            self.inline,
+            self.labels,
+            &self.secrets,
+        )
+        .with_context(|| format!("service {}: build failed", self.service))
+    }
 }
 
 /// Controls explicit `compose build`; defaults reuse RUN cache and local bases.
@@ -28,12 +69,67 @@ pub(super) struct Definition {
     context: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dockerfile: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dockerfile_inline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) secrets: Vec<Grant>,
+    #[serde(
+        default,
+        deserialize_with = "labels",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    labels: BTreeMap<String, String>,
+    #[serde(
+        default,
+        deserialize_with = "values::boolean",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    no_cache: bool,
+    #[serde(
+        default,
+        deserialize_with = "values::boolean",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pull: bool,
     #[serde(default, deserialize_with = "pairs")]
     args: Environment,
     #[serde(default)]
     target: Option<String>,
     #[serde(default)]
     network: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Grant {
+    Name(String),
+    File(FileGrant),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileGrant {
+    source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+}
+
+impl Grant {
+    pub(super) fn source(&self) -> &str {
+        match self {
+            Self::Name(name) => name,
+            Self::File(file) => &file.source,
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Name(name) => name,
+            Self::File(file) => file.target.as_deref().unwrap_or(&file.source),
+        }
+    }
 }
 
 fn default_context() -> PathBuf {
@@ -62,6 +158,7 @@ impl Definition {
         &mut self,
         base: &Path,
         variables: &BTreeMap<String, String>,
+        secrets: &BTreeMap<String, secrets::Definition>,
     ) -> anyhow::Result<()> {
         let context = self.context.to_string_lossy();
         ensure!(
@@ -69,6 +166,26 @@ impl Definition {
             "build.context must be a local directory"
         );
         self.context = base.join(&self.context);
+        ensure!(
+            self.dockerfile.is_none() || self.dockerfile_inline.is_none(),
+            "build.dockerfile and build.dockerfile_inline are mutually exclusive"
+        );
+        for tag in &self.tags {
+            build::validate_tag(tag).context("build.tags")?;
+        }
+        let mut ids = BTreeSet::new();
+        for grant in &self.secrets {
+            ensure!(
+                secrets.contains_key(grant.source()),
+                "undefined build secret: {}",
+                grant.source()
+            );
+            ensure!(
+                valid_name(grant.id()) && ids.insert(grant.id()),
+                "invalid or duplicate build secret id: {}",
+                grant.id()
+            );
+        }
         if let Some(file) = &mut self.dockerfile {
             ensure!(
                 !file.as_os_str().is_empty(),
@@ -94,6 +211,21 @@ impl Definition {
 }
 
 impl Project {
+    /// Override the service pull policy for this invocation. Accepts `always`,
+    /// `missing` and `never`; base image pulls during builds are independent.
+    pub fn override_pull_policy(&mut self, policy: &str) -> anyhow::Result<()> {
+        let policy = match policy {
+            "always" => PullPolicy::Always,
+            "missing" => PullPolicy::Missing,
+            "never" => PullPolicy::Never,
+            _ => bail!("expected pull policy always, missing or never"),
+        };
+        for service in self.document.services.values_mut() {
+            service.pull_policy = Some(policy);
+        }
+        Ok(())
+    }
+
     pub(super) fn image_name(&self, service: &str) -> String {
         self.document.services[service]
             .image
@@ -140,7 +272,7 @@ impl Project {
         let _lease = self.lease(store)?;
         requests
             .into_iter()
-            .map(|(service, options)| build_service(store, &service, &options))
+            .map(|request| request.build(store))
             .collect()
     }
 
@@ -154,10 +286,10 @@ impl Project {
     ) -> anyhow::Result<Vec<String>> {
         self.build_requests(services, &BuildSettings::default(), overrides)?
             .into_iter()
-            .map(|(service, options)| {
-                build::check(&options, None)
-                    .with_context(|| format!("service {service}: build check failed"))?;
-                Ok(service)
+            .map(|request| {
+                build::check_with_source(&request.options, None, request.inline, &request.secrets)
+                    .with_context(|| format!("service {}: build check failed", request.service))?;
+                Ok(request.service)
             })
             .collect()
     }
@@ -167,35 +299,37 @@ impl Project {
         services: &[String],
         settings: &BuildSettings,
         overrides: &BTreeMap<String, String>,
-    ) -> anyhow::Result<Vec<(String, build::BuildOptions)>> {
+    ) -> anyhow::Result<Vec<Request<'_>>> {
         ensure!(
             self.service_env_files_resolved,
             "Compose build requires resolved service env files"
         );
-        let mut requests = vec![];
-        for service in self.order(services, false)? {
-            if let Some(options) = self.build_options(&service, settings, overrides) {
-                requests.push((service, options));
-            }
-        }
-        Ok(requests)
+        Ok(self
+            .order(services, false)?
+            .into_iter()
+            .filter_map(|service| self.build_request(&service, settings, overrides))
+            .collect())
     }
 
-    fn build_options(
+    fn build_request(
         &self,
         service: &str,
         settings: &BuildSettings,
         overrides: &BTreeMap<String, String>,
-    ) -> Option<build::BuildOptions> {
+    ) -> Option<Request<'_>> {
         let definition = &self.document.services[service];
         let options = definition.build.as_ref()?;
-        Some(build::BuildOptions {
+        let file = match (&options.dockerfile, &options.dockerfile_inline) {
+            (Some(path), _) => path.clone(),
+            (_, Some(_)) => "build.dockerfile_inline".into(),
+            _ => build::default_file(&options.context),
+        };
+        let mut tags = vec![self.image_name(service)];
+        tags.extend_from_slice(&options.tags);
+        let request = build::BuildOptions {
             context: options.context.clone(),
-            file: options
-                .dockerfile
-                .clone()
-                .unwrap_or_else(|| build::default_file(&options.context)),
-            tags: vec![self.image_name(service)],
+            file,
+            tags,
             build_args: options
                 .args
                 .iter()
@@ -208,14 +342,30 @@ impl Project {
                 .collect(),
             target: options.target.clone(),
             platform: definition.platform.clone(),
-            pull: settings.pull,
-            no_cache: settings.no_cache,
+            pull: options.pull || settings.pull,
+            no_cache: options.no_cache || settings.no_cache,
             cpus: 2,
             memory_mib: 512,
             network: options.network.as_deref() != Some("none"),
             timeout: settings.run_timeout.unwrap_or(Duration::from_secs(300)),
-            quiet: false,
+            quiet: self.quiet_build,
             output: None,
+        };
+        Some(Request {
+            service: service.to_owned(),
+            options: request,
+            inline: options.dockerfile_inline.as_deref(),
+            labels: &options.labels,
+            secrets: options
+                .secrets
+                .iter()
+                .map(|grant| {
+                    (
+                        grant.id().to_owned(),
+                        self.document.secrets[grant.source()].file.clone(),
+                    )
+                })
+                .collect(),
         })
     }
 
@@ -229,16 +379,26 @@ impl Project {
         let definition = &self.document.services[service];
         let name = self.image_name(service);
         let local = store.local_image(&name)?;
+        let pull = definition.pull_policy;
+        let explicit_pull = definition.image.is_some()
+            && pull.is_some_and(|p| p.should_pull(&name, local.is_some()));
         if (matches!(policy, BuildPolicy::Always)
-            || local.is_none() && matches!(policy, BuildPolicy::Missing))
-            && let Some(options) =
-                self.build_options(service, &BuildSettings::default(), &BTreeMap::new())
+            || matches!(policy, BuildPolicy::Missing)
+                && (pull == Some(PullPolicy::Build) || local.is_none() && !explicit_pull))
+            && let Some(request) =
+                self.build_request(service, &BuildSettings::default(), &BTreeMap::new())
         {
-            return build_service(store, service, &options);
+            return request.build(store);
         }
-        if let Some(image) = local {
+        if let Some(image) = local
+            && !explicit_pull
+        {
             return Ok(image);
         }
+        ensure!(
+            !matches!(pull, Some(PullPolicy::Never | PullPolicy::Build)),
+            "service {service}: image {name} is missing locally and pull_policy prevents pulling it"
+        );
         ensure!(
             definition.image.is_some(),
             "service {service} has no local image; run compose build or use up --build"
@@ -248,5 +408,27 @@ impl Project {
             Some(platform) => store.pull_for_platform_with_progress(&name, platform, progress),
             None => store.pull_with_progress(&name, progress),
         }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::PullPolicy::{self, *};
+
+    #[rstest::rstest]
+    #[case::forced(Always, "demo:1", true, true)]
+    #[case::offline(Never, "demo:1", false, false)]
+    #[case::build(Build, "demo:latest", false, false)]
+    #[case::missing(Missing, "demo:1", false, true)]
+    #[case::implicit_latest(Missing, "registry.example:5000/demo", true, true)]
+    #[case::latest(Missing, "demo:latest", true, true)]
+    #[case::versioned(Missing, "demo:1", true, false)]
+    fn service_pull_decision(
+        #[case] policy: PullPolicy,
+        #[case] image: &str,
+        #[case] present: bool,
+        #[case] pull: bool,
+    ) {
+        assert_eq!(policy.should_pull(image, present), pull);
     }
 }

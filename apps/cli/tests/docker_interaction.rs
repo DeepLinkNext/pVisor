@@ -453,6 +453,62 @@ services:
 }
 
 #[test]
+fn stdin_dockerfile_uses_context_ignores_and_publishes_labels() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let context = root.join("src");
+    fs::create_dir(&context).unwrap();
+    fs::write(context.join("item"), "payload").unwrap();
+    fs::write(context.join("Dockerfile"), "INVALID").unwrap();
+    fs::write(context.join("Dockerfile.dockerignore"), "item\n").unwrap();
+    let run = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pvisor"))
+            .current_dir(root)
+            .env("HOME", root)
+            .env("PVISOR_DOCKER_HOME", root.join("store"))
+            .env("PVISOR_RUN_HOME", root.join("runs"))
+            .env_remove("PVISOR_IMAGE_STORE")
+            .args(["build", "-f", "-"])
+            .args(args)
+            .arg("src")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"FROM scratch\nCOPY item /file\nLABEL source=recipe\n")
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    fs::write(context.join(".dockerignore"), "item\n").unwrap();
+    let error = run(&["--check"]);
+    assert!(!error.status.success());
+    let error = String::from_utf8_lossy(&error.stderr);
+    assert!(
+        error.contains("<stdin>") && error.contains("item"),
+        "{error}"
+    );
+    fs::write(context.join(".dockerignore"), "").unwrap();
+    assert!(run(&["--check"]).status.success());
+    assert!(!root.join("store").exists());
+    let built = run(&["-t", "demo:stdin", "--label", "source=cli"]);
+    assert!(built.status.success(), "{built:?}");
+    let image: Value =
+        serde_json::from_str(&invoke(root, &["image", "inspect", "demo:stdin"], 0)).unwrap();
+    assert_eq!(image[0]["Config"]["Labels"]["source"], "cli");
+    assert_eq!(
+        fs::read_to_string(context.join("Dockerfile")).unwrap(),
+        "INVALID"
+    );
+}
+
+#[test]
 fn compose_build_mapping_reports_the_misspelled_field() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

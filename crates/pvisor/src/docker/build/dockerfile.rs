@@ -425,9 +425,19 @@ fn instructions(text: &str) -> anyhow::Result<Vec<Instruction>> {
     Ok(result)
 }
 
-// Only build-private caches are writable. No option may select a host path.
-pub(super) fn run_arguments(mut value: &str) -> anyhow::Result<(&str, Vec<&Path>)> {
-    let mut targets = Vec::<&Path>::new();
+pub(super) enum RunSource<'a> {
+    Cache { persistent_id: Option<&'a str> },
+    Secret { id: &'a str, required: bool },
+}
+
+pub(super) struct RunMount<'a> {
+    pub target: std::path::PathBuf,
+    pub source: RunSource<'a>,
+}
+
+// A Dockerfile may name a grant, never a host source path.
+pub(super) fn run_arguments(mut value: &str) -> anyhow::Result<(&str, Vec<RunMount<'_>>)> {
+    let mut mounts = Vec::<RunMount>::new();
     while value.starts_with("--") {
         let (flag, command) = value
             .split_once(char::is_whitespace)
@@ -435,35 +445,69 @@ pub(super) fn run_arguments(mut value: &str) -> anyhow::Result<(&str, Vec<&Path>
         let options = flag
             .strip_prefix("--mount=")
             .context("unsupported RUN flag")?;
-        let mut cache = false;
+        let mut kind = None;
+        let mut id = None;
+        let mut required = None;
+        let mut sharing = None;
         let mut target = None;
         for option in options.split(',') {
             match option.split_once('=') {
-                Some(("type", "cache")) if !cache => cache = true,
+                Some(("type", ty)) if kind.is_none() => kind = Some(ty),
+                Some(("id", name)) if id.is_none() && super::valid_name(name) => id = Some(name),
+                Some(("required", "true" | "1")) if required.is_none() => required = Some(true),
+                Some(("required", "false" | "0")) if required.is_none() => required = Some(false),
+                None if option == "required" && required.is_none() => required = Some(true),
+                Some(("sharing", mode @ ("locked" | "shared" | "private")))
+                    if sharing.is_none() =>
+                {
+                    sharing = Some(mode)
+                }
                 Some(("target" | "dst" | "destination", path)) if target.is_none() => {
                     ensure!(
-                        !path.contains(['$', '"', '\'', '\\']),
-                        "RUN cache mount target must be a literal path"
+                        !path.contains(['$', '"', '\'', '\\', '\0']),
+                        "RUN mount target must be a literal path"
                     );
-                    target = Some(Path::new(path));
+                    target = Some(path);
                 }
-                _ => bail!("unsupported RUN mount option; use --mount=type=cache,target=/path"),
+                _ => bail!("unsupported or duplicate RUN mount option"),
             }
         }
-        ensure!(cache, "only RUN cache mounts are supported");
-        let target = target.context("RUN cache mount requires a target")?;
-        super::validate_target(target)?;
+        let (target, source) = match kind {
+            Some("cache") if required.is_none() => {
+                let target = target.context("RUN cache mount requires a target")?;
+                let persistent_id = match sharing {
+                    Some("private") | None if id.is_none() => None,
+                    Some("private") => bail!("private cache mounts cannot specify an id"),
+                    Some(_) => Some(id.unwrap_or(target)),
+                    None => id,
+                };
+                (target.into(), RunSource::Cache { persistent_id })
+            }
+            Some("secret") if sharing.is_none() => {
+                let id = id.context("RUN secret mount requires an id")?;
+                let target = target.map_or_else(|| Path::new("/run/secrets").join(id), Into::into);
+                (
+                    target,
+                    RunSource::Secret {
+                        id,
+                        required: required.unwrap_or(false),
+                    },
+                )
+            }
+            _ => bail!("unsupported RUN mount; expected type=cache or type=secret"),
+        };
+        super::validate_target(&target)?;
         ensure!(
-            !targets
+            !mounts
                 .iter()
-                .any(|other| other.starts_with(target) || target.starts_with(other)),
-            "RUN cache mount targets overlap"
+                .any(|other| other.target.starts_with(&target) || target.starts_with(&other.target)),
+            "RUN mount targets overlap"
         );
-        targets.push(target);
+        mounts.push(RunMount { target, source });
         value = command.trim_start();
     }
     ensure!(!value.is_empty(), "RUN requires a command");
-    Ok((value, targets))
+    Ok((value, mounts))
 }
 
 // Tokenize Dockerfile arguments, not shell commands. RUN shell text stays intact.

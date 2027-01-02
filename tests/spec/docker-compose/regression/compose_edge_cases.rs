@@ -328,6 +328,208 @@ fn compose_native_explicit_run_timeout_is_enforced_per_build() {
 }
 
 #[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh, sleep and cat"]
+fn compose_native_profiles_overrides_and_cross_checkout_warning() {
+    let case = Case::new();
+    let dir = case.root().join("second");
+    fs::create_dir(&dir).unwrap();
+    case.write(serde_json::json!({"services": {
+        "web":{"image":"fixture:latest","pull_policy":"never","command":["sh","-c","exit 23"]},
+        "tool":{"image":"fixture:latest","profiles":["dev"],"command":["sleep","120"],
+                "healthcheck":{"test":["CMD","sh","-c","true"],"interval":"200ms","timeout":"2s"}}
+    }}));
+    let overlay = dir.join("dev.yml");
+    fs::write(&overlay, "services: {web: {command: [sleep, '120']}}").unwrap();
+    let file = overlay.to_str().unwrap();
+    let started = case.call(&["-f", file, "up", "--wait", "--pull", "never"], 0);
+    assert!(String::from_utf8_lossy(&started.stdout).contains("running (no healthcheck)"));
+    assert_eq!(case.store.instances(true).unwrap().len(), 1);
+    let web = case.instance("web");
+    let enabled = case.call(
+        &[
+            "-f",
+            file,
+            "--profile",
+            "dev",
+            "up",
+            "--wait",
+            "--pull",
+            "never",
+        ],
+        0,
+    );
+    assert!(String::from_utf8_lossy(&enabled.stdout).contains("running (healthy)"));
+    assert_eq!(case.instance("web").id, web.id);
+    let foreign = dir.join("compose.yaml");
+    fs::copy(&case.file, &foreign).unwrap();
+    let second = case.native.call(
+        &["compose", "-f", foreign.to_str().unwrap(), "ps", "-q"],
+        None,
+        0,
+    );
+    assert!(String::from_utf8_lossy(&second.stderr).contains("distinct -p NAME"));
+    assert_eq!(String::from_utf8_lossy(&second.stdout).trim(), web.id);
+    case.call(&["down", "-t", "1", "--remove-orphans"], 0);
+    assert_eq!(case.instance("tool").state, "running");
+    case.call(&["--profile", "*", "down", "-t", "1"], 0);
+    assert!(case.store.instances(true).unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh and cat"]
+fn compose_native_build_secret_is_scoped_and_uncached() {
+    let case = Case::new();
+    let context = case.root().join("app");
+    fs::create_dir(&context).unwrap();
+    let secret = context.join("private");
+    fs::write(&secret, "test-only-marker\n").unwrap();
+    fs::hard_link(&secret, context.join("alias")).unwrap();
+    fs::write(context.join("public"), "ok\n").unwrap();
+    fs::write(context.join("Dockerfile"), r#"FROM fixture:latest
+COPY . /context/
+COPY public /existing
+RUN --mount=type=secret,id=token,required=true \
+    --mount=type=secret,id=token,target=/existing \
+    test ! -e /context/private && test ! -e /context/alias && \
+    cat /run/secrets/token && read v </run/secrets/token && read w </existing && test "$v" = "$w" && \
+    ! (echo rejected >/run/secrets/token) && echo ok >/built
+RUN test ! -e /run/secrets/token
+CMD ["sh","-ec","test ! -e /run/secrets/token; cat /built /context/public /existing"]
+"#).unwrap();
+    case.write(serde_json::json!({"services":{"app":{"build":{
+        "context":"./app","network":"none","secrets":[{"source":"auth","target":"token"}]
+    }}},"secrets":{"auth":{"file":"./app/private"}}}));
+    case.call(&["build", "--check"], 0);
+    for _ in 0..2 {
+        let output = case.call(&["build"], 0);
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            assert!(!text.contains("test-only-marker") && !text.contains("Using cache"));
+        }
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "test-only-marker\n");
+    }
+    assert_eq!(
+        case.call(&["run", "--rm", "app"], 0).stdout,
+        b"ok\nok\nok\n"
+    );
+    case.call(&["down"], 0);
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh and cat"]
+fn compose_native_named_cache_survives_builds_but_not_prune_or_context_changes() {
+    let case = Case::new();
+    for dir in ["one", "two"] {
+        let context = case.root().join(dir);
+        fs::create_dir(&context).unwrap();
+        fs::write(context.join("Dockerfile"), r#"FROM fixture:latest
+RUN --mount=type=cache,id=packages,sharing=locked,target=/cache \
+    if test -f /cache/value; then cat /cache/value >/result; else echo cold >/result; fi && echo warm >/cache/value
+CMD ["sh","-ec","test ! -e /cache/value; cat /result"]
+"#).unwrap();
+    }
+    let check = |dir: &str, expected: &[u8]| {
+        case.write(serde_json::json!({"services":{"app":{"build":dir}}}));
+        case.call(&["build", "--no-cache"], 0);
+        assert_eq!(case.call(&["run", "--rm", "app"], 0).stdout, expected);
+    };
+    check("./one", b"cold\n");
+    check("./one", b"warm\n");
+    check("./two", b"cold\n");
+    case.native
+        .call(&["builder", "prune", "--all", "--force"], None, 0);
+    check("./one", b"cold\n");
+    case.call(&["down"], 0);
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh, date and cat"]
+fn compose_native_run_has_wall_time_after_copy() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let case = Case::new();
+    let context = case.root().join("clock");
+    fs::create_dir(&context).unwrap();
+    fs::write(context.join("input"), "payload").unwrap();
+    // COPY populates the upper before boot, excluding the empty-upper WAL path.
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM fixture:latest\nCOPY input /input\nRUN date +%s >/epoch\nCMD [\"cat\", \"/epoch\"]\n",
+    )
+    .unwrap();
+    case.write(serde_json::json!({"services": {"app": {"build": "./clock"}}}));
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let before = now();
+    case.call(&["build", "--no-cache"], 0);
+    let after = now();
+    let result = case.call(&["run", "--rm", "app"], 0);
+    let epoch: u64 = std::str::from_utf8(&result.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        (before.saturating_sub(2)..=after + 2).contains(&epoch),
+        "RUN reported {epoch}, expected near {before}..{after}"
+    );
+    case.call(&["down"], 0);
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh and cat"]
+fn compose_native_inline_build_cache_tags_and_rebuild() {
+    let case = Case::new();
+    let context = case.root().join("inline");
+    fs::create_dir(&context).unwrap();
+    fs::write(context.join("Dockerfile"), "INVALID\n").unwrap();
+    let config = |no_cache| {
+        case.write(serde_json::json!({"services": {"app": {
+            "image": "test-app:current",
+            "build": {
+                "context": "./inline",
+                "dockerfile_inline": "FROM fixture:latest AS src\nARG MSG\nCOPY value /input\nRUN echo \"$$MSG\" > /result && cat /input >> /result\nFROM fixture:latest\nCOPY --from=src /result /result\nCMD [\"cat\", \"/result\"]\n",
+                "args": {"MSG": "default"},
+                "tags": ["test-app:alias"],
+                "network": "none",
+                "no_cache": no_cache
+            }
+        }}}));
+    };
+    fs::write(context.join("value"), "first\n").unwrap();
+    config(false);
+    case.call(&["config", "-q", "--check-runtime", "--check-local"], 0);
+    case.call(&["build", "--check"], 0);
+    let build = ["build", "--build-arg", "MSG=override"];
+    case.call(&build, 0);
+    let cached = case.call(&build, 0);
+    assert!(String::from_utf8_lossy(&cached.stderr).contains("Using cache"));
+    let run = ["run", "--rm", "app"];
+    assert_eq!(case.call(&run, 0).stdout, b"override\nfirst\n");
+    assert_eq!(
+        case.native
+            .call(
+                &["run", "--rm", "--network", "none", "test-app:alias"],
+                None,
+                0
+            )
+            .stdout,
+        b"override\nfirst\n"
+    );
+    config(true);
+    let uncached = case.call(&build, 0);
+    assert!(!String::from_utf8_lossy(&uncached.stderr).contains("Using cache"));
+    fs::write(context.join("value"), "second\n").unwrap();
+    case.call(&["build"], 0);
+    assert_eq!(case.call(&run, 0).stdout, b"default\nsecond\n");
+    case.call(&["down"], 0);
+}
+
+#[test]
 #[ignore = "requires native virtualization, firmware and a fixture image with sh"]
 fn compose_native_heredoc_and_linked_copy_execute_and_invalidate_cache() {
     let case = Case::new();

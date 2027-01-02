@@ -15,7 +15,10 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(super) struct Ignore(Vec<(bool, globset::GlobMatcher)>);
+pub(super) struct Ignore {
+    patterns: Vec<(bool, globset::GlobMatcher)>,
+    pub(super) secrets: std::collections::BTreeSet<(u64, u64)>,
+}
 impl Ignore {
     pub fn new(text: &str) -> anyhow::Result<Self> {
         let mut patterns = Vec::new();
@@ -39,11 +42,14 @@ impl Ignore {
                     .compile_matcher(),
             ));
         }
-        Ok(Self(patterns))
+        Ok(Self {
+            patterns,
+            secrets: Default::default(),
+        })
     }
     fn excluded(&self, path: &Path) -> bool {
         let mut excluded = false;
-        for (include, pattern) in &self.0 {
+        for (include, pattern) in &self.patterns {
             if path.ancestors().any(|p| pattern.is_match(p)) {
                 excluded = !*include;
             }
@@ -55,7 +61,7 @@ impl Ignore {
         // Only an exception rooted under this directory reopens traversal.
         // Wildcard exceptions still apply to files in a reopened directory.
         self.excluded(path)
-            && !self.0.iter().any(|(include, pattern)| {
+            && !self.patterns.iter().any(|(include, pattern)| {
                 *include && Path::new(pattern.glob().glob()).starts_with(path)
             })
     }
@@ -196,6 +202,12 @@ fn walk_context(
                 nonempty = true;
                 visit(&child);
             } else if !ignore.excluded(&child) {
+                if kind == libc::S_IFREG && !ignore.secrets.is_empty() {
+                    let meta = open_at(source, &name, false)?.metadata()?;
+                    if ignore.secrets.contains(&(meta.dev(), meta.ino())) {
+                        continue;
+                    }
+                }
                 ensure!(
                     kind == libc::S_IFREG || kind == libc::S_IFLNK,
                     "unsupported context special file: {}",
@@ -209,6 +221,10 @@ fn walk_context(
                     let before = input.metadata()?;
                     ensure!(before.is_file(), "context source changed type");
                     let key = (before.dev(), before.ino());
+                    ensure!(
+                        !ignore.secrets.contains(&key),
+                        "context changed to a build secret"
+                    );
                     if let Some(previous) = links.get(&key) {
                         fs::hard_link(previous, &target)?;
                         continue;

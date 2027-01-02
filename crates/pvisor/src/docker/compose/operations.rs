@@ -89,9 +89,7 @@ impl Project {
             }
             ensure!(
                 member.state != "exited" || member.exit_code == Some(0),
-                "service {} exited during start with code {:?}; inspect compose logs",
-                member.name,
-                member.exit_code
+                readiness::service_failure(member)
             );
         }
         Ok(instances)
@@ -153,6 +151,7 @@ impl Project {
         if !command.is_empty() {
             definition.command = Some(command.to_vec());
         }
+        self.check_mount_sources(service)?;
         let _lease = self.lease(store)?;
         let image = self.prepare_image(store, service, BuildPolicy::Missing, progress)?;
         require_native_platform(&image.platform)?;

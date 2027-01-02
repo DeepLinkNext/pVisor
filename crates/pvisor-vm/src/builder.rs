@@ -814,9 +814,6 @@ impl<B: Backend> Builder<B> {
             use std::fmt::Write as _;
             let prolog = command.prolog.get_or_insert_with(String::new);
             let (baseline, generation) = wal.stage.session_ids();
-            let epoch = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(io::Error::other)?;
             let role = if self.resources.stage_image.is_some() {
                 "PVISOR_STAGE_WAL"
             } else {
@@ -824,8 +821,7 @@ impl<B: Backend> Builder<B> {
             };
             write!(
                 prolog,
-                " {role}=1 pvisor_wal_window=1 pvisor_wal_stream=1 pvisor_wal_stage={baseline},{generation},checkpoint pvisor_epoch_ns={}",
-                epoch.as_nanos()
+                " {role}=1 pvisor_wal_window=1 pvisor_wal_stream=1 pvisor_wal_stage={baseline},{generation},checkpoint"
             )
             .unwrap();
             if self.resources.snapshot_profile {
@@ -836,8 +832,14 @@ impl<B: Backend> Builder<B> {
             }
         }
         if let Some(policy) = native_policy {
+            use std::fmt::Write as _;
             self.resources.reclaim = policy.reclaim;
             let prolog = command.prolog.get_or_insert_with(String::new);
+            // RNGK has no physical RTC, including on non-WAL Dockerfile RUN boots.
+            let epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io::Error::other)?;
+            write!(prolog, " pvisor_epoch_ns={}", epoch.as_nanos()).unwrap();
             prolog.push_str(" root=/dev/root earlycon");
             if uses_default_cmdline {
                 prolog.push_str(" loglevel=warn");
@@ -850,7 +852,7 @@ impl<B: Backend> Builder<B> {
                 prolog.push_str(" pvisor_syscall_profile=1");
             }
             if let Some(direct) = &self.direct_inet {
-                use std::{fmt::Write as _, net::SocketAddrV4};
+                use std::net::SocketAddrV4;
                 let invalid = || {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
