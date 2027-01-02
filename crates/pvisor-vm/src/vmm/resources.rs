@@ -158,6 +158,8 @@ pub struct VmResources {
     pub(crate) direct_ring: Option<Arc<File>>,
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     pub(crate) root_wal: Option<RootWal>,
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    pub(crate) stage_image: Option<pvisor_overlay_core::backend::MappedImage>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) direct_ring_bells: Option<super::direct_ring_bells::DirectRingBells>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -424,6 +426,8 @@ mod tests {
             direct_ring: None,
             #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
             root_wal: None,
+            #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+            stage_image: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             direct_ring_bells: None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

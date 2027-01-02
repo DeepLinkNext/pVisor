@@ -158,6 +158,21 @@ decoded from the bounded kernel mount table; a failure on one mount does not
 skip tries to drain the others. The host stage must be consumed after this
 completion boundary, rather than after a guest close or a host-queue drain.
 
+## Versioned stage mount
+
+`STAGE_TAG` is reserved in `GuestConfig.mounts` for a fixed RNGK revision.
+Validation requires the exact `STAGE_MOUNTPOINT` (`/pvisor-stage`), read-only
+directory mode, no initialization and no overlapping mount. PID 1 refuses
+symlinks or nonempty mountpoints. It mounts the device before starting any
+workload; the host must independently enforce the read-only object protocol.
+
+`WRITABLE_STAGE_TAG` selects the same pinned lower plus the native private
+WAL upper. PID 1 requires the matching `PVISOR_STAGE_WAL=1` boot input,
+mounts the overlay at `/pvisor-stage` and detaches the two staging mounts
+before spawning helpers. The private WAL descriptor stays with PID 1 through
+the final barrier. Barrier failure makes the exit status 125. Neither mode
+authorizes applying a change to the original workspace.
+
 ## Private temporary filesystem
 
 `GuestConfig.temporary_filesystem` optionally requests a tmpfs before the workload starts. The contract is independent of CPU architecture:

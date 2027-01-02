@@ -81,6 +81,9 @@ fn embed_native_kernel(target: &str) {
     println!("cargo:rustc-check-cfg=cfg(pvisor_embedded_native_kernel)");
     println!("cargo:rustc-check-cfg=cfg(pvisor_root_stage_wal_compatible)");
     println!("cargo:rustc-check-cfg=cfg(pvisor_mapped_image_lower)");
+    println!("cargo:rustc-check-cfg=cfg(pvisor_mapped_stage)");
+    println!("cargo:rustc-check-cfg=cfg(pvisor_stage_wal)");
+    println!("cargo:rustc-check-cfg=cfg(pvisor_stage_inodes)");
     let Some(directory) = env::var_os("PVISOR_BUILD_NATIVE_KERNEL_BUNDLE") else {
         return;
     };
@@ -100,16 +103,30 @@ fn embed_native_kernel(target: &str) {
         println!("cargo:rerun-if-changed={}", directory.join(name).display());
     }
     let architecture = target.split('-').next().unwrap();
-    let (kernel, guest_addr, entry_addr, root_stage_wal, mapped_image_lower) =
-        native_kernel_bundle::load(&directory, architecture)
-            .unwrap_or_else(|error| panic!("invalid embedded Rust native kernel bundle: {error}"));
+    let (kernel, meta) = native_kernel_bundle::load(&directory, architecture)
+        .unwrap_or_else(|error| panic!("invalid embedded Rust native kernel bundle: {error}"));
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
-    write_embedded(&out_dir, "native", &kernel, guest_addr, entry_addr);
-    if mapped_image_lower {
+    write_embedded(
+        &out_dir,
+        "native",
+        &kernel,
+        meta.guest_addr,
+        meta.entry_addr,
+    );
+    if meta.mapped_image_lower {
         println!("cargo:rustc-cfg=pvisor_mapped_image_lower");
     }
-    if native_kernel_bundle::supports_root_stage_wal(root_stage_wal) {
+    if meta.mapped_stage {
+        println!("cargo:rustc-cfg=pvisor_mapped_stage");
+        if meta.stage_inodes {
+            println!("cargo:rustc-cfg=pvisor_stage_inodes");
+        }
+    }
+    if native_kernel_bundle::supports_root_stage_wal(meta.root_stage_wal) {
         println!("cargo:rustc-cfg=pvisor_root_stage_wal_compatible");
+        if meta.mapped_stage && meta.stage_wal {
+            println!("cargo:rustc-cfg=pvisor_stage_wal");
+        }
     }
     println!("cargo:rustc-cfg=pvisor_embedded_native_kernel");
 }

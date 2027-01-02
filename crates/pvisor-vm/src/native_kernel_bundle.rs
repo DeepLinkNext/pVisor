@@ -11,19 +11,25 @@ pub(crate) fn supports_root_stage_wal(version: u32) -> bool {
     ROOT_STAGE_WAL_ABI.trim().parse() == Ok(version)
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Metadata {
+pub(crate) struct Metadata {
     format: u32,
     #[serde(default)]
-    root_stage_wal: u32,
+    pub(crate) root_stage_wal: u32,
     #[serde(default)]
-    mapped_image_lower: bool,
+    pub(crate) mapped_image_lower: bool,
+    #[serde(default)]
+    pub(crate) mapped_stage: bool,
+    #[serde(default)]
+    pub(crate) stage_wal: bool,
+    #[serde(default)]
+    pub(crate) stage_inodes: bool,
     kernel: String,
     architecture: String,
     boot_protocol: String,
-    guest_addr: u64,
-    entry_addr: u64,
+    pub(crate) guest_addr: u64,
+    pub(crate) entry_addr: u64,
     size: u64,
     sha256: String,
 }
@@ -35,10 +41,7 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-pub(crate) fn load(
-    directory: &Path,
-    architecture: &str,
-) -> io::Result<(Vec<u8>, u64, u64, u32, bool)> {
+pub(crate) fn load(directory: &Path, architecture: &str) -> io::Result<(Vec<u8>, Metadata)> {
     use std::io::Read;
 
     let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
@@ -98,13 +101,7 @@ pub(crate) fn load(
             return Err(invalid("invalid ARM64 Linux Image header".into()));
         }
     }
-    Ok((
-        bytes,
-        metadata.guest_addr,
-        metadata.entry_addr,
-        metadata.root_stage_wal,
-        metadata.mapped_image_lower,
-    ))
+    Ok((bytes, metadata))
 }
 
 #[cfg(test)]
@@ -150,13 +147,15 @@ mod tests {
     fn bundle_retains_exact_bytes_and_addresses() {
         let directory = tempfile::tempdir().unwrap();
         bundle(directory.path());
-        let (bytes, guest, entry, wal_version, mapped_image_lower) =
-            load(directory.path(), "x86_64").unwrap();
-        assert_eq!(wal_version, 0);
-        assert!(!mapped_image_lower);
+        let (bytes, meta) = load(directory.path(), "x86_64").unwrap();
+        assert_eq!(meta.root_stage_wal, 0);
+        assert!(!meta.mapped_image_lower);
+        assert!(!meta.mapped_stage);
+        assert!(!meta.stage_wal);
+        assert!(!meta.stage_inodes);
         assert_eq!(bytes, vec![0xab; 8192]);
-        assert_eq!(guest, 0x0020_0000);
-        assert_eq!(entry, 0x0020_1200);
+        assert_eq!(meta.guest_addr, 0x0020_0000);
+        assert_eq!(meta.entry_addr, 0x0020_1200);
     }
 
     #[rstest::rstest]
@@ -186,6 +185,7 @@ mod tests {
                 "architecture": "aarch64",
                 "boot_protocol": "linux-arm64",
                 "mapped_image_lower": true,
+                "mapped_stage": true,
                 "guest_addr": 0x8020_0000u64,
                 "entry_addr": 0x8020_0000u64,
                 "size": bytes.len(),
@@ -196,10 +196,14 @@ mod tests {
         .unwrap();
         let result = load(directory.path(), "aarch64");
         if corrupt.is_none() {
-            let (loaded, guest, entry, _, mapped_image_lower) = result.unwrap();
-            assert!(mapped_image_lower);
+            let (loaded, meta) = result.unwrap();
+            assert!(meta.mapped_image_lower);
+            assert!(meta.mapped_stage);
             assert_eq!(loaded, bytes);
-            assert_eq!((guest, entry), (0x8020_0000, 0x8020_0000));
+            assert_eq!(
+                (meta.guest_addr, meta.entry_addr),
+                (0x8020_0000, 0x8020_0000)
+            );
         } else {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         }

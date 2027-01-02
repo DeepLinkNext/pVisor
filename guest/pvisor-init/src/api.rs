@@ -41,6 +41,13 @@ pub const DEFERRED_ROOT_TAG: &str = "pvisor-rootfs";
 /// Absolute mountpoint supplied by the trusted bootstrap filesystem.
 pub const DEFERRED_ROOT_MOUNTPOINT: &str = "/.pvisor-rootfs";
 
+/// Reserved virtio-fs device for a pinned RNGK workspace revision.
+pub const STAGE_TAG: &str = "pvisor-stage";
+/// Launch-only selector for the mapped stage plus a private RNGK WAL upper.
+pub const WRITABLE_STAGE_TAG: &str = "pvisor-stage-rw";
+/// Single top-level guest directory for the read-only stage mount.
+pub const STAGE_MOUNTPOINT: &str = "/pvisor-stage";
+
 /// A verified OCI layer read through the bootstrap's read-only `pvisor-layers`
 /// share. Paths have Linux syntax and must be immediate SHA-256-named children
 /// of `/.pvisor-layers`. The guest verifies compressed bytes before extraction.

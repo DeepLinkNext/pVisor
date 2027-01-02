@@ -62,7 +62,9 @@ pub(crate) fn wal_stage_config() -> Option<(u64, u64)> {
         .kernel_cmdline
         .split_ascii_whitespace()
         .take_while(|arg| *arg != "--");
-    if !arguments.clone().any(|arg| arg == "PVISOR_ROOT_WAL=1")
+    if !arguments
+        .clone()
+        .any(|arg| matches!(arg, "PVISOR_ROOT_WAL=1" | "PVISOR_STAGE_WAL=1"))
         || !arguments.clone().any(|arg| arg == "pvisor_wal_stream=1")
     {
         return None;

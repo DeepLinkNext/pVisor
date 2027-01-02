@@ -1,12 +1,12 @@
 use crate::{
-    api::{GUEST_INIT_PATH, VmmHandle},
+    api::{VmmHandle, GUEST_INIT_PATH},
     backend::{Architecture, Backend, NativeBackend},
     firmware::KernelOwner,
     polly::event_manager::EventManager,
     vmm::{
         resources::{ReclaimPolicy, TsiFlags, VmResources},
         vmm_config::{
-            kernel_cmdline::{DEFAULT_KERNEL_CMDLINE, KernelCmdlineConfig},
+            kernel_cmdline::{KernelCmdlineConfig, DEFAULT_KERNEL_CMDLINE},
             machine_config::VmConfig,
             vsock::VsockDeviceConfig,
         },
@@ -15,9 +15,9 @@ use crate::{
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use crate::{
     devices::virtio::fs::{
-        OverlayConfig,
         passthrough::PermissionSemantics,
         virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent},
+        OverlayConfig,
     },
     vmm::vmm_config::fs::{FsDeviceConfig, OverlaySource},
 };
@@ -279,21 +279,27 @@ impl<B: Backend> Builder<B> {
         Ok(())
     }
 
-    pub(crate) fn workload_signal_port(&mut self, stream: crate::transport::Stream) -> io::Result<()> {
+    pub(crate) fn workload_signal_port(
+        &mut self,
+        stream: crate::transport::Stream,
+    ) -> io::Result<()> {
         if !cfg!(target_os = "linux") {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, "workload signals require Linux"));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "workload signals require Linux",
+            ));
         }
         if self.resources.workload_signals.is_some() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "workload signal port already attached"));
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "workload signal port already attached",
+            ));
         }
         self.resources.workload_signals = Some(stream);
         Ok(())
     }
 
-    pub(crate) fn on_exit(
-        &mut self,
-        hook: Box<dyn FnOnce() + Send + 'static>,
-    ) -> io::Result<()> {
+    pub(crate) fn on_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
         if self.exit_hook.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -679,7 +685,9 @@ impl<B: Backend> Builder<B> {
             && self.resources.firmware_config.is_none()
             && !cfg!(feature = "efi")
         {
-            self.install_default_kernel(crate::firmware::embedded_kernel(self.resources.rust_native_kernel))?;
+            self.install_default_kernel(crate::firmware::embedded_kernel(
+                self.resources.rust_native_kernel,
+            ))?;
         }
         let native_policy = self
             .resources
@@ -691,6 +699,10 @@ impl<B: Backend> Builder<B> {
             })
             .transpose()?;
         let uses_default_cmdline = self.guest_cmdline.is_none();
+        #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+        if self.resources.stage_image.is_some() {
+            self.check_stage_profile(restoring)?;
+        }
         let mut command = self
             .guest_cmdline
             .take()
@@ -741,9 +753,14 @@ impl<B: Backend> Builder<B> {
             let epoch = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(io::Error::other)?;
+            let role = if self.resources.stage_image.is_some() {
+                "PVISOR_STAGE_WAL"
+            } else {
+                "PVISOR_ROOT_WAL"
+            };
             write!(
                 prolog,
-                " PVISOR_ROOT_WAL=1 pvisor_wal_window=1 pvisor_wal_stream=1 pvisor_wal_stage={baseline},{generation},checkpoint pvisor_epoch_ns={}",
+                " {role}=1 pvisor_wal_window=1 pvisor_wal_stream=1 pvisor_wal_stage={baseline},{generation},checkpoint pvisor_epoch_ns={}",
                 epoch.as_nanos()
             )
             .unwrap();
@@ -948,9 +965,7 @@ impl<B: Backend> Builder<B> {
         if self.guest_idle {
             idle.configure_cpus(self.resources.vcpu_config().vcpu_count);
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            if self.resources.rust_native_kernel
-                && vm.lock().unwrap().supports_native_idle_wake()
-            {
+            if self.resources.rust_native_kernel && vm.lock().unwrap().supports_native_idle_wake() {
                 idle.enable_native_wake();
             }
         }
@@ -990,9 +1005,13 @@ impl<B: Backend> Builder<B> {
 #[cfg(test)]
 pub(crate) fn test_builder() -> Builder<NativeBackend> {
     Builder::new(crate::api::VmConfig {
-        shape: crate::api::VmShape { cpus: 1, memory_mib: 128 },
+        shape: crate::api::VmShape {
+            cpus: 1,
+            memory_mib: 128,
+        },
         kernel: crate::api::GuestKernel::Linux,
-    }).unwrap()
+    })
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -1075,6 +1094,142 @@ mod firmware_tests {
 
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 impl<B: Backend> Builder<B> {
+    fn check_stage_profile(&self, restoring: bool) -> io::Result<()> {
+        if !self.resources.rust_native_kernel
+            || restoring
+            || self.resources.snapshot_profile
+            || self.prefer_root_wal
+            || self.guest_cmdline.is_some()
+            || self.resources.fs.iter().any(|fs| fs.shm_size.is_some())
+            || std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
+        {
+            return Err(io::Error::new(io::ErrorKind::Unsupported,
+                "stage index requires fresh RNGK without root WAL, snapshots, custom commands, DAX or direct ring"));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "efi")))]
+    pub(crate) fn stage_filesystem(
+        &mut self,
+        index: Arc<File>,
+        objects: Arc<dyn pvisor_overlay_core::backend::ImageObjects>,
+        commit: Option<crate::api::StageCommit>,
+    ) -> io::Result<()> {
+        if !cfg!(pvisor_mapped_stage) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "embedded RNGK lacks mapped stage support",
+            ));
+        }
+        let Some(commit) = commit else {
+            return self.install_stage(index, objects);
+        };
+        self.check_stage_profile(self.resources.machine_restore.is_some())?;
+        use crate::vmm::resources::{RootWal, WAL_STAGE_TAG};
+        use rand::TryRngCore;
+        use std::os::unix::fs::FileExt;
+        if !cfg!(pvisor_stage_wal)
+            || self.resources.fs.iter().any(|fs| fs.fs_id == WAL_STAGE_TAG)
+            || std::env::var_os("PVISOR_WAL_HANDOFF").is_some_and(|v| v == "1")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "requires a dedicated compatible RNGK workspace WAL",
+            ));
+        }
+        let scratch = tempfile::Builder::new().prefix("pvisor-stage-").tempdir()?;
+        let seed = scratch.path().canonicalize()?.join("wal");
+        std::fs::create_dir(&seed)?;
+        std::fs::create_dir(seed.join("upper"))?;
+        std::fs::create_dir(seed.join("work"))?;
+        let window = Arc::new(crate::vmm::ram::root_wal_window()?);
+        window.write_all_at(&crate::root_stage::wal_abi_version().to_le_bytes(), 8)?;
+        let mut rng = rand::rngs::OsRng;
+        let mut stage = crate::root_stage::RootStage::new(
+            scratch,
+            seed.clone(),
+            rng.try_next_u64().map_err(io::Error::other)?,
+            rng.try_next_u64().map_err(io::Error::other)?,
+            None,
+            None,
+        );
+        stage.bind_workspace(commit)?;
+        self.install_stage(index, objects)?;
+        if let Err(error) = self.read_only_filesystem(WAL_STAGE_TAG, &seed, true) {
+            self.resources.stage_image = None;
+            self.resources.fs.pop();
+            return Err(error);
+        }
+        self.resources.root_wal = Some(RootWal {
+            window,
+            stage: Arc::new(stage),
+            image: None,
+        });
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "efi")))]
+    fn install_stage(
+        &mut self,
+        index: Arc<File>,
+        objects: Arc<dyn pvisor_overlay_core::backend::ImageObjects>,
+    ) -> io::Result<()> {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        self.check_stage_profile(self.resources.machine_restore.is_some())?;
+        let meta = index.metadata()?;
+        let flags = OFlag::from_bits_retain(fcntl(&*index, FcntlArg::F_GETFL)?);
+        if !meta.is_file()
+            || meta.mode() & 0o222 != 0
+            || flags.intersects(OFlag::O_WRONLY | OFlag::O_RDWR)
+            || !(4096..=64 << 20).contains(&meta.len())
+            || !meta.len().is_multiple_of(4096)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid read-only stage index",
+            ));
+        }
+        let mut header = [0; 16];
+        index.read_exact_at(&mut header, 0)?;
+        let nodes = u32::from_le_bytes(header[8..12].try_into().unwrap()) as u64;
+        let entries = u32::from_le_bytes(header[12..16].try_into().unwrap()) as u64;
+        if &header[..8] == b"PVSTGIM1" && !cfg!(pvisor_stage_inodes) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "embedded RNGK lacks stage inode support",
+            ));
+        }
+        if !matches!(&header[..8], b"PVIOCIM1" | b"PVSTGIM1")
+            || nodes == 0
+            || 16 + nodes * 64 + entries * 12 > meta.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid stage namespace header",
+            ));
+        }
+        self.attach_fs(FsDeviceConfig {
+            fs_id: crate::api::STAGE_TAG.into(),
+            shared_dir: None,
+            semantics: PermissionSemantics::LinuxComplete,
+            shm_size: None,
+            read_only: true,
+            managed: false,
+            keep_file_pages: false,
+            metadata_ttl: Duration::ZERO,
+            overlay: None,
+            virtual_entries: Vec::new(),
+        })?;
+        self.resources.stage_image = Some(pvisor_overlay_core::backend::MappedImage {
+            index,
+            len: meta.len() as usize,
+            objects,
+        });
+        Ok(())
+    }
+
     fn attach_fs(&mut self, mut config: FsDeviceConfig) -> io::Result<()> {
         if config.fs_id.is_empty() || self.resources.fs.iter().any(|fs| fs.fs_id == config.fs_id) {
             return Err(io::Error::new(
@@ -1368,6 +1523,16 @@ impl<B: Backend> Builder<B> {
         mode: u32,
         one_shot: bool,
     ) -> io::Result<()> {
+        if matches!(
+            tag,
+            crate::api::STAGE_TAG | crate::vmm::resources::WAL_STAGE_TAG
+        ) && self.resources.stage_image.is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "stage index owns the complete namespace",
+            ));
+        }
         if self.deferred_root && matches!(tag, "/dev/root" | pvisor_init::api::DEFERRED_ROOT_TAG) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1680,6 +1845,53 @@ mod contract_tests {
     use super::*;
     use crate::api::GuestCommand;
 
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro", feature = "efi"))
+    ))]
+    #[test]
+    fn stage_device_has_no_host_directory_or_mutable_fallback() -> io::Result<()> {
+        use std::{io::Write, os::unix::fs::PermissionsExt};
+        struct Objects;
+        impl pvisor_overlay_core::backend::ImageObjects for Objects {
+            fn read(&self, _: u64, _: u64, _: u32, _: &mut dyn Write) -> io::Result<usize> {
+                panic!("unexpected read")
+            }
+        }
+        let mut builder = test_builder();
+        builder.resources.rust_native_kernel = true;
+        let mut tmp = tempfile::NamedTempFile::new()?;
+        tmp.write_all(b"PVIOCIM1\x01\0\0\0\0\0\0\0")?;
+        tmp.as_file().set_len(4096)?;
+        let open = || File::open(tmp.path()).map(Arc::new);
+        assert!(builder.install_stage(open()?, Arc::new(Objects)).is_err());
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o400))?;
+        assert!(builder
+            .install_stage(Arc::new(tmp.as_file().try_clone()?), Arc::new(Objects))
+            .is_err());
+        assert!(builder.resources.fs.is_empty());
+        builder.install_stage(open()?, Arc::new(Objects))?;
+        assert!(builder.install_stage(open()?, Arc::new(Objects)).is_err());
+        assert!(builder
+            .virtual_file(crate::api::STAGE_TAG, "x", vec![], 0o444, false)
+            .is_err());
+        let [fs] = &builder.resources.fs[..] else {
+            panic!("expected one device")
+        };
+        assert_eq!(fs.fs_id, crate::api::STAGE_TAG);
+        assert!(
+            fs.read_only
+                && fs.shared_dir.is_none()
+                && fs.overlay.is_none()
+                && fs.shm_size.is_none()
+        );
+        builder.resources.snapshot_profile = true;
+        assert!(builder.check_stage_profile(false).is_err());
+        Ok(())
+    }
+
     fn command() -> GuestCommand {
         GuestCommand {
             executable: "/payload".into(),
@@ -1824,13 +2036,11 @@ mod contract_tests {
     #[test]
     fn custom_init_preserves_the_explicit_empty_legacy_command_contract() {
         let result = command_line::<<NativeBackend as Backend>::Arch>(&command()).unwrap();
-        assert!(
-            result
-                .prolog
-                .as_deref()
-                .unwrap()
-                .ends_with(" init=/init.pvisor")
-        );
+        assert!(result
+            .prolog
+            .as_deref()
+            .unwrap()
+            .ends_with(" init=/init.pvisor"));
         assert_eq!(
             result.krun_env.as_deref(),
             Some(" KRUN_INIT=/payload KRUN_WORKDIR=/   ")

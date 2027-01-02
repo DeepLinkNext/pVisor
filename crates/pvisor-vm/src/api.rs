@@ -58,6 +58,66 @@ use std::{
 pub use crate::control_handles::{FrozenMachine, VmmHandle};
 pub use pvisor_core::guest_kernel::{GuestKernel, VmShape};
 
+/// Virtio-fs tag for the single immutable RNGK stage mount.
+pub const STAGE_TAG: &str = pvisor_init::api::STAGE_TAG;
+
+/// Contents of an entry during a serial workspace publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StageContent<'a> {
+    /// Regular bytes or UTF-8 link target, empty for directories and masks.
+    Bytes(&'a [u8]),
+    /// Unchanged regular data from the immediately preceding successful callback.
+    Previous {
+        /// Relative source name in that upper, possibly renamed since.
+        path: &'a Path,
+        /// Exact logical byte count.
+        size: usize,
+    },
+}
+
+/// One name in a validated RNGK private upper. Paths are relative to the
+/// workspace, never host paths. Empty denotes the workspace root.
+pub struct StageNode<'a> {
+    /// Relative path in the pinned guest namespace.
+    pub path: PathBuf,
+    /// Boot-local identity shared by aliases. Never use as a host inode.
+    pub object: u64,
+    /// Logical Unix mode with type bits; zero denotes a subtree whiteout.
+    pub mode: u32,
+    /// Guest owner and group.
+    pub owner: (u32, u32),
+    /// Last explicit modification time or host replay time since Unix epoch.
+    pub mtime: Duration,
+    /// A directory that masks inherited children.
+    pub opaque: bool,
+    /// Complete validated regular-file user attributes by inode at this barrier.
+    /// Absent means no attributes, including after removal on a reused extent.
+    pub xattrs: Option<&'a std::collections::BTreeMap<Vec<u8>, Vec<u8>>>,
+    /// Resolve references before replacing the preceding receipt.
+    pub data: StageContent<'a>,
+}
+
+/// Serialized requests to the owner of a private RNGK workspace.
+pub enum StageRequest<'a> {
+    /// Publish the complete upper against the pinned base. Retain the receipt
+    /// for subsequent restores and acknowledge only after durable publication.
+    Publish(&'a [StageNode<'a>]),
+    /// Return verified regular bytes from an earlier successful publication.
+    /// This must not create a revision or advance the receipt.
+    Restore {
+        /// Zero-based publication index within this attachment.
+        barrier: usize,
+        /// Original upper name in that exact publication.
+        path: &'a Path,
+        /// Replace this empty buffer with the entire file, or return an error.
+        data: &'a mut Vec<u8>,
+    },
+}
+
+/// Called serially on a device worker. Failure poisons this stream.
+/// This callback must not reenter the VM or write guest names to host paths.
+pub type StageCommit = Box<dyn FnMut(StageRequest<'_>) -> io::Result<()> + Send>;
+
 /// Explicit VM inputs. Defaults to Linux with two vCPUs and 512 MiB.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -340,6 +400,29 @@ pub trait VmConfiguration: Sized {
     /// return Unsupported. This does not enable immutable-data caching or add
     /// the DAX profile's snapshot restrictions.
     fn read_only_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()>;
+    /// Attach one authorized immutable namespace as [`STAGE_TAG`]. Without
+    /// `commit`, mount it read-only. With `commit`, select the matching writable
+    /// PID 1 mount and keep the host writer lease until teardown. A dedicated
+    /// RNGK WAL device supplies the private upper, not a writable host share.
+    /// This profile requires the matching workspace WAL ABI, private host
+    /// temporary storage and no WAL handoff. The trusted producer supplies a read-only,
+    /// page-padded PVIOCIM1 or PVSTGIM1 index (no private trailer, at most 64 MiB) and its
+    /// matching object reader. Keep the index and backing immutable through
+    /// teardown. Workers may concurrently call `read(id, offset, size, sink)`;
+    /// reject non-file/unknown IDs, verify data and write at most `size` bytes.
+    /// All objects reachable through the callback must be authorized for this VM.
+    ///
+    /// Requires a fresh Linux x86-64 KVM Rust-native VM with stage support,
+    /// default command line, no snapshot, DAX, direct ring or root WAL. No
+    /// host directory fallback. Unsupported builds return `Unsupported`.
+    /// Rejected attachments leave the builder unchanged. Boot rechecks
+    /// conflicting settings; the VM retains both inputs until teardown.
+    fn stage_filesystem(
+        &mut self,
+        index: Arc<File>,
+        read: impl Fn(u64, u64, u32, &mut dyn io::Write) -> io::Result<usize> + Send + Sync + 'static,
+        commit: Option<StageCommit>,
+    ) -> io::Result<()>;
     /// Attach a caller-owned private directory with persistent guest identities.
     /// The caller retains its root/mount identity, owns every backing inode and
     /// excludes host authority and external writers for the attachment lifetime.
