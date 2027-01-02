@@ -358,6 +358,7 @@ pub struct OverlayCore {
     layout: OverlayLayout,
     content_index: Option<crate::content_index::ContentIndex>,
     immutable_lower_cache: Mutex<HashMap<(usize, PathBuf), CachedLower>>,
+    #[cfg(any(test, feature = "test_utils"))]
     immutable_lower_cache_enabled: bool,
     immutable_lower_negative_cache_enabled: bool,
     exclusive_upper_absence_cache_enabled: bool,
@@ -1245,11 +1246,15 @@ impl OverlayCore {
     ) -> io::Result<Self> {
         // Reject invalid diagnostic settings before creating upper/work/journal
         // directories or publishing any filesystem metadata.
+        #[cfg(any(test, feature = "test_utils"))]
         let immutable_lower_cache_enabled =
             std::env::var("PVISOR_DISABLE_IMMUTABLE_LOWER_CACHE").as_deref() != Ok("1");
         let immutable_lower_negative_cache_enabled = lower_negative_cache_setting(
             std::env::var_os("PVISOR_IMMUTABLE_LOWER_NEGATIVE_CACHE").as_deref(),
-        )? && immutable_lower_cache_enabled;
+        )?;
+        #[cfg(any(test, feature = "test_utils"))]
+        let immutable_lower_negative_cache_enabled =
+            immutable_lower_negative_cache_enabled && immutable_lower_cache_enabled;
         let initialize = !matches!(mode, BuildMode::Existing);
         use crate::stage::{self, StageDurability, StageRecording};
         let upper_was_empty = initialize
@@ -1476,6 +1481,7 @@ impl OverlayCore {
             immutable_lower_cache: Mutex::new(HashMap::new()),
             copy_up_owner: Arc::new(()),
             prepared_copy_ups: Mutex::new(None),
+            #[cfg(any(test, feature = "test_utils"))]
             immutable_lower_cache_enabled,
             immutable_lower_negative_cache_enabled,
             exclusive_upper_absence_cache_enabled: false,
@@ -2267,10 +2273,11 @@ impl OverlayCore {
     ) -> io::Result<LayerMetadata> {
         let root = &self.layout.lowers[index];
         // Bound key and parent-vector storage too; oversized paths stay uncached.
-        let eligible = self.immutable_lower_cache_enabled
-            && self.layout.lower_mutability[index] == LayerMutability::Immutable
+        let eligible = self.layout.lower_mutability[index] == LayerMutability::Immutable
             && root.as_os_str().len() + rel.as_os_str().len() <= 4096
             && rel.components().count() <= 256;
+        #[cfg(any(test, feature = "test_utils"))]
+        let eligible = eligible && self.immutable_lower_cache_enabled;
         if !eligible {
             return layer_metadata_with_parents(
                 root,

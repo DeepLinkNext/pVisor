@@ -1680,13 +1680,13 @@ Apply protection on ordinary directories, OCI or lazy projections does not
 grant this physical ownership.
 
 On Linux x86_64, a fresh native launch with an authenticated prepared rootfs
-automatically requests read-only FLUSH elimination for that native child when
-the host environment omits `PVISOR_VM_FS_READONLY_FLUSH_ELISION`; an explicit
-`0` preserves the original behavior. The guest must negotiate support, and only
+automatically requests read-only FLUSH elimination for that VM. Set
+`preserve_readonly_flush = true` in `[vm]` to keep the original behavior.
+The guest must negotiate support, and only
 eligible local Immutable read-only fds skip backend FLUSH. Older guests and
 ineligible fds retain the original FLUSH. SDK calls without a selected and
 authenticated prepared rootfs (including calls supplying only a `with_rootfs_base`
-owner), and macOS retain their previous behavior when the variable is absent. This
+owner), and macOS retain their previous behavior. This
 FLUSH default does not enable negative caching, WB or DAX.
 
 #### Use a sealed workspace {#prepared-workspace}
@@ -1728,7 +1728,7 @@ backing/control paths. External store edits are unsupported. This entry inherits
 the [scoped prepared-rootfs read-only FLUSH default](#prepared-rootfs).
 Linux-hosted Rust native guests reuse eligible immutable lower file data even
 without sealing the whole workspace. This does not enable negative caching, WB or DAX. Set
-`PVISOR_VM_FS_READONLY_FLUSH_ELISION=0` to preserve the original FLUSH.
+`vm.preserve_readonly_flush = true` to preserve the original FLUSH.
 
 ## Run project discovery {#run-项目发现}
 

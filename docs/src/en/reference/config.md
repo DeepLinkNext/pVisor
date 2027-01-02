@@ -257,12 +257,13 @@ remains live by default. Ordinary paths and OCI/lazy projections retain their ex
 declarations; `rootfs_immutable` still controls only apply restrictions.
 On Linux x86_64, a fresh native launch with an
 authenticated prepared rootfs automatically requests read-only FLUSH elimination
-for that native child when the host environment omits
-`PVISOR_VM_FS_READONLY_FLUSH_ELISION`; explicit `0` preserves the original
-behavior. Older guests and fds that do not meet local Immutable read-only eligibility retain the
+for that VM. Set `preserve_readonly_flush = true` in `[vm]` to keep ordinary
+FLUSH. This per-VM option replaces `PVISOR_VM_FS_READONLY_FLUSH_ELISION=0`;
+the environment variable is no longer read.
+Older guests and fds that do not meet local Immutable read-only eligibility retain the
 original FLUSH. SDK calls without a selected and authenticated prepared rootfs
 (including calls supplying only a `with_rootfs_base` owner), and macOS retain their
-previous FLUSH behavior when the variable is absent. This selector does not enable
+previous FLUSH behavior. This selector does not enable
 negative caching, WB or DAX. Measure preparation separately from
 execution performance.
 
@@ -294,7 +295,7 @@ the [scoped prepared-rootfs read-only FLUSH default](#prepared-rootfs). On Linux
 Rust native guests automatically reuse immutable data for eligible lower files
 without this selector, including in mixed workspaces. This does not enable
 negative caching, WB or DAX, or change live directory visibility. Explicit
-`PVISOR_VM_FS_READONLY_FLUSH_ELISION=0` preserves the original FLUSH. Measure
+`vm.preserve_readonly_flush = true` preserves the original FLUSH. Measure
 preparation costs separately from execution time.
 
 ### Gateway routing
@@ -344,6 +345,7 @@ Field names and types are checked against the Rust serde structures during the d
 | `vm.prepared_rootfs.store` | `PathBuf` | `unset` | Required when selected; private SnapshotStore, resolved from execution caller cwd and persisted canonically; `--rootfs-base-store` |
 | `vm.prepared_rootfs.base` | `BaseReference` | `unset` | Required when selected; base identity durably pinned by the store |
 | `vm.prepared_rootfs.base.id` | `String` | `unset` | Required when selected; 64 lowercase hexadecimal SHA-256 seal identity; `--rootfs-base` |
+| `vm.preserve_readonly_flush` | `bool` | `false` | Keep ordinary FLUSH for read-only handles on a prepared rootfs |
 | `vm.image` | `Option<String>` | `unset` | OCI image instead of a rootfs directory; `--rootfs image=IMAGE` |
 | `vm.image_store` | `Option<PathBuf>` | `unset` | OCI cache path; `--image-store` |
 | `vm.rootfs_immutable` | `bool` | `false` | Reject applying changes into the rootfs lower |

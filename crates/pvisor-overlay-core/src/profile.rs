@@ -4,6 +4,8 @@
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
+    io::{self, Write},
+    os::fd::AsRawFd,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -12,6 +14,50 @@ use std::{
 };
 
 static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+// Virtio console duplicates can put the shared stderr pipe in nonblocking mode.
+// Resume partial writes under the same lock, but never wait indefinitely for a reader.
+fn write_record(output: &mut (impl Write + AsRawFd), mut bytes: &[u8]) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while !bytes.is_empty() {
+        match output.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let mut fd = libc::pollfd {
+                    fd: output.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let timeout = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis();
+                // SAFETY: output owns the descriptor and fd is a live one-element array.
+                let ready = unsafe { libc::poll(&mut fd, 1, timeout as i32) };
+                if ready < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                } else if ready == 0 {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        if !bytes.is_empty() && Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+    }
+    Ok(())
+}
+
+/// Emit a synchronous diagnostic ioctl record. Report incomplete writes to the caller.
+pub fn emit_phase(record: &serde_json::Value) -> io::Result<()> {
+    let line = format!("pvisor-fs-profile-phase {record}\n");
+    write_record(&mut io::stderr().lock(), line.as_bytes())
+}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Measurement {
@@ -79,7 +125,8 @@ impl State {
         let mut report = self.report();
         report.final_record = final_record;
         if let Ok(json) = serde_json::to_string(&report) {
-            eprintln!("pvisor-fs-profile {json}");
+            let line = format!("pvisor-fs-profile {json}\n");
+            let _ = write_record(&mut io::stderr().lock(), line.as_bytes());
         }
     }
 
@@ -90,7 +137,8 @@ impl State {
             "component": self.component,
             "instance": self.instance,
         });
-        eprintln!("pvisor-fs-profile-start {registration}");
+        let line = format!("pvisor-fs-profile-start {registration}\n");
+        let _ = write_record(&mut io::stderr().lock(), line.as_bytes());
     }
 }
 impl Drop for State {
@@ -204,6 +252,41 @@ impl Drop for Span<'_> {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[test]
+    fn stalled_diagnostic_reader_cannot_wedge_a_worker() {
+        let (_reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let block = [0u8; 16384];
+        loop {
+            match writer.write(&block) {
+                Ok(0) => panic!("closed stream"),
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(
+            write_record(&mut writer, b"profile\n").unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn nonblocking_records_resume_without_repeating_a_prefix() {
+        use std::{io::Read, os::unix::net::UnixStream};
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let payload = (0..(1 << 20)).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let drain = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            reader.read_to_end(&mut received).unwrap();
+            received
+        });
+        write_record(&mut writer, &payload).unwrap();
+        drop(writer);
+        assert_eq!(drain.join().unwrap(), payload);
+    }
 
     #[rstest]
     #[case::zero(0, 0)]

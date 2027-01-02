@@ -3,9 +3,128 @@
 use pvisor_vm::api::{self, RestoreState, SnapshotState, VmBuilder, VmConfiguration};
 
 #[test]
+fn writeback_preflight_rejects_invalid_overrides() {
+    use api::{RuntimeSupport, VmPlatform};
+    const CHILD: &str = "PVISOR_TEST_WRITEBACK_PREFLIGHT";
+    if let Ok(expected) = std::env::var(CHILD) {
+        let result = VmPlatform::validate_guest_writeback();
+        if expected == "valid" {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("PVISOR_VM_FS_WRITEBACK"));
+        }
+        return;
+    }
+    for (value, expected) in [
+        (None, "valid"),
+        (Some("false"), "valid"),
+        (Some("on"), "valid"),
+        (Some(""), "invalid"),
+        (Some("invalid"), "invalid"),
+    ] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["--exact", "writeback_preflight_rejects_invalid_overrides"])
+            .env(CHILD, expected)
+            .env_remove("PVISOR_VM_FS_WRITEBACK");
+        if let Some(value) = value {
+            child.env("PVISOR_VM_FS_WRITEBACK", value);
+        }
+        assert!(child.status().unwrap().success(), "{value:?}");
+    }
+}
+
+#[test]
+fn readonly_flush_request_is_scoped_to_linux_firmware() {
+    let mut firmware = VmBuilder::from_config(api::VmConfig::default()).unwrap();
+    let request = firmware.request_readonly_flush_elision();
+    if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(any(feature = "tee", feature = "aws-nitro"))
+    )) {
+        request.unwrap();
+        firmware.request_readonly_flush_elision().unwrap();
+    } else {
+        assert_eq!(request.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    }
+    if let Ok(mut native) = VmBuilder::from_config(api::VmConfig {
+        kernel: api::GuestKernel::RustNative,
+        ..Default::default()
+    }) {
+        assert_eq!(
+            native.request_readonly_flush_elision().unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+    }
+}
+
+#[test]
+fn unstaged_vm_cannot_require_a_root_wal() {
+    let mut vm = VmBuilder::from_config(api::VmConfig::default()).unwrap();
+    assert_eq!(
+        vm.require_root_wal().unwrap_err().kind(),
+        std::io::ErrorKind::Unsupported
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "init-blob",
+    pvisor_root_stage_wal_compatible,
+    not(any(feature = "efi", feature = "tee", feature = "aws-nitro"))
+))]
+#[test]
+fn required_root_wal_rejects_populated_stages_before_guest_entry() {
+    use api::VmRuntime;
+    use std::{fs, io::ErrorKind};
+    let dir = tempfile::tempdir().unwrap();
+    let lower = dir.path().join("lower");
+    let upper = dir.path().join("upper");
+    let work = dir.path().join("work");
+    for path in [&lower, &upper, &work] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(upper.join("existing"), b"keep").unwrap();
+    let mut vm = VmBuilder::from_config(api::VmConfig {
+        kernel: api::GuestKernel::RustNative,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        vm.require_root_wal().unwrap_err().kind(),
+        ErrorKind::Unsupported
+    );
+    vm.stage_rootfs(api::OverlayConfig {
+        lower_dirs: vec![lower],
+        lower_mutability: vec![pvisor_core::overlay::LayerMutability::Immutable],
+        upper_dir: upper.clone(),
+        work_dir: Some(work),
+        preimage_dir: None,
+        apply_target: None,
+        baseline_lower: None,
+        baseline_content_index: None,
+        excluded_paths: vec![],
+        access_policy: Default::default(),
+        semantics: api::PermissionSemantics::LinuxComplete,
+    })
+    .unwrap();
+    vm.require_root_wal().unwrap();
+    vm.require_root_wal().unwrap();
+    let error = vm.run(|_| panic!("unexpected VM entry")).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("root WAL required"), "{error}");
+    assert_eq!(fs::read(upper.join("existing")).unwrap(), b"keep");
+}
+
+#[test]
 fn linux_firmware_rejects_stage_and_releases_its_inputs() {
     use std::sync::Arc;
     let mut vm = VmBuilder::from_config(api::VmConfig::default()).unwrap();
+    assert!(!vm.can_attach_workspace_wal());
     let file = Arc::new(tempfile::tempfile().unwrap());
     let reader = Arc::new(());
     let held = reader.clone();

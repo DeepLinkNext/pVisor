@@ -156,8 +156,7 @@ mod tests {
 
     #[rstest::rstest]
     fn failed_exchange_sync_retries_the_volume_without_republishing() -> io::Result<()> {
-        let (_temp, mut root, mut writer) = super::super::tests::root_fixture(true)?;
-        root.tree_sync = true;
+        let (_temp, root, mut writer) = super::super::tests::root_fixture(true)?;
         writer
             .commit(Operation::Create {
                 directory: 2,

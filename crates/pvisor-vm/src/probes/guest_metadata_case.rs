@@ -29,6 +29,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.to_str().ok_or("mode must be UTF-8"))
         .transpose()?
         .unwrap_or("full");
+    let flush_control = mode == "stage-upper-flush-control";
+    let mode = if flush_control {
+        "stage-upper-flush"
+    } else {
+        mode
+    };
     if !matches!(
         mode,
         "full"
@@ -350,6 +356,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut vm = VmBuilder::new(2, 512)?;
+    if mode == "stage-upper-flush" && !flush_control {
+        vm.request_readonly_flush_elision()?;
+    }
     if args[1] != "-" {
         vm.set_firmware_path(PathBuf::from(&args[1]))?;
     }

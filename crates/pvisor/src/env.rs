@@ -56,9 +56,6 @@ pub(crate) mod cache {
     pub const IMAGE_STORE_ENV: &str = "PVISOR_IMAGE_STORE";
     pub const DOCKER_HOME_ENV: &str = "PVISOR_DOCKER_HOME";
     pub(crate) const BLOB_TARGET_ENV: &str = "PVISOR_IMAGE_BLOB_TARGET_MIB";
-    pub(crate) const REUSE_LAZY_NODES_ENV: &str = "PVISOR_VM_FS_REUSE_LAZY_NODES";
-    pub(crate) const STREAM_LAZY_READS_ENV: &str = "PVISOR_VM_FS_STREAM_LAZY_READS";
-    pub(crate) const DIRECT_LAZY_COPY_ENV: &str = "PVISOR_VM_FS_DIRECT_LAZY_COPY";
 
     pub(crate) const SOURCE_ENV: [&str; 5] = [
         BACKEND_ENV,
@@ -101,7 +98,6 @@ pub(crate) mod runner {
     pub(crate) const NETWORK_FD_ENV: &str = "PVISOR_KRUN_NETWORK_FD";
     pub(crate) const CONTROL_FD_ENV: &str = "PVISOR_KRUN_CONTROL_FD";
     pub(crate) const RAM_FD_ENV: &str = "PVISOR_KRUN_RAM_FD";
-    pub(crate) const READONLY_FLUSH_ENV: &str = "PVISOR_VM_FS_READONLY_FLUSH_ELISION";
     pub(crate) const IDLE_FD_ENV: &str = "PVISOR_KRUN_IDLE_FD";
     pub(crate) const RAW_READY_FD_ENV: &str = "PVISOR_KRUN_RAW_READY_FD";
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -122,6 +118,24 @@ pub(crate) mod runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn experiment_settings_are_strict() {
+        use cache::experiment_setting;
+        use std::ffi::OsStr;
+
+        assert!(!experiment_setting("test", None).unwrap());
+        assert!(!experiment_setting("test", Some(OsStr::new("0"))).unwrap());
+        assert!(experiment_setting("test", Some(OsStr::new("1"))).unwrap());
+        for invalid in ["", "true", "2", " 1"] {
+            assert!(experiment_setting("test", Some(OsStr::new(invalid))).is_err());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(experiment_setting("test", Some(OsStr::from_bytes(&[0xff]))).is_err());
+        }
+    }
 
     #[test]
     fn optional_text_distinguishes_missing_empty_and_non_unicode() {

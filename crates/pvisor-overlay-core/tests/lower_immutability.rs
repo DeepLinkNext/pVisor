@@ -234,14 +234,11 @@ fn frozen_baseline_does_not_infer_physical_immutability() {
 }
 
 #[test]
-fn diagnostic_disable_keeps_immutable_contract_but_performs_fresh_stats() {
+fn diagnostic_disable_only_affects_probe_builds() {
     const CHILD: &str = "PVISOR_LOWER_CACHE_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "diagnostic_disable_keeps_immutable_contract_but_performs_fresh_stats",
-            ])
+            .args(["--exact", "diagnostic_disable_only_affects_probe_builds"])
             .env(CHILD, "1")
             .env("PVISOR_DISABLE_IMMUTABLE_LOWER_CACHE", "1")
             .status()
@@ -261,7 +258,13 @@ fn diagnostic_disable_keeps_immutable_contract_but_performs_fresh_stats() {
     for _ in 0..2 {
         assert_eq!(core.metadata(Path::new("file")).unwrap().len(), 6);
     }
-    assert_eq!(units(&core, "immutable_lower_cache_hits"), 0);
-    assert_eq!(units(&core, "immutable_lower_cache_misses"), 0);
-    assert_eq!(units(&core, "layer_leaf_stats"), 4);
+    if cfg!(feature = "test_utils") {
+        assert_eq!(units(&core, "immutable_lower_cache_hits"), 0);
+        assert_eq!(units(&core, "immutable_lower_cache_misses"), 0);
+        assert_eq!(units(&core, "layer_leaf_stats"), 4);
+    } else {
+        assert_eq!(units(&core, "immutable_lower_cache_hits"), 1);
+        assert_eq!(units(&core, "immutable_lower_cache_misses"), 1);
+        assert_eq!(units(&core, "layer_leaf_stats"), 3);
+    }
 }

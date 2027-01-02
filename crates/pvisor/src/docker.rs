@@ -3331,11 +3331,12 @@ fn private_lower_mutability(
 }
 
 fn image_kernel(config: &Create) -> io::Result<GuestKernel> {
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    use pvisor_vm::api::{RuntimeSupport, VmPlatform};
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    VmPlatform::validate_guest_writeback()?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let available = {
-        use pvisor_vm::api::{RuntimeSupport, VmPlatform};
-        VmPlatform::has_workspace_wal()
-    };
+    let available = VmPlatform::has_workspace_wal();
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let available = false;
     select_image_kernel(
@@ -3715,6 +3716,7 @@ fn run_vm<Backing>(
         },
         boot,
         snapshot: instance.config.branchable,
+        readonly_flush_elision: false,
         guest,
         root,
         filesystems,

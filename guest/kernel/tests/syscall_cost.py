@@ -97,7 +97,7 @@ def summarize(raw):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", required=True, type=Path, help="native vm_api_case")
+    parser.add_argument("--binary", required=True, type=Path, help="native vm_api_case built with --features test_utils")
     parser.add_argument("--bundle", required=True, type=Path, help="in-tree kernel build output")
     parser.add_argument("--output", required=True, type=Path, help="fresh evidence directory")
     args = parser.parse_args()

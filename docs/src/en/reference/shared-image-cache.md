@@ -182,7 +182,7 @@ For shared caching, shorten `XDG_CACHE_HOME` on Linux or configure a shorter
 socket path on both client and server. Explicit cache settings, including a
 token or read-only override, do not permit this fallback.
 
-An explicit `PVISOR_CACHE_SERVER` requires the service. `PVISOR_CACHE_SERVER=off` forces the local Image Pack pool. Explicit rootfs directories are unaffected.
+An explicit `PVISOR_CACHE_SERVER` requires the service. With no backend or location override, `PVISOR_CACHE_SERVER=off` selects the writable local Image Pack pool. In this case `PVISOR_CACHE_READ_ONLY=true` or `1` fails before opening the pool. For read-only access, configure an object repository with `PVISOR_CACHE_LOCATION`. Explicit rootfs directories are unaffected.
 
 VM clients attach an immutable read-only lower directly to the virtio-fs service, retaining their writable upper without an intermediate host FUSE mount. Host tools retain the FUSE adapter over the same backend. Metadata is fetched on demand and cached in memory for the backend lifetime. `metadata_generation` is the revision COMMIT digest. For socket/filesystem/S3 clients, verified attributes and directory pages can persist across runs; rebuilding OCI extraction does not change a published revision.
 

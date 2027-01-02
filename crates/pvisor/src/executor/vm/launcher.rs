@@ -116,6 +116,7 @@ pub(crate) struct LaunchPlan {
     pub config: VmConfig,
     pub boot: Boot,
     pub snapshot: bool,
+    pub readonly_flush_elision: bool,
     pub guest: GuestConfig,
     pub root: OverlayConfig,
     pub filesystems: Vec<(String, Filesystem)>,
@@ -246,6 +247,9 @@ impl LaunchPlan {
             VmPlatform::init_logging(level);
         }
         let mut vm = VmBuilder::from_config(self.config)?;
+        if self.readonly_flush_elision && self.config.kernel == GuestKernel::Linux {
+            vm.request_readonly_flush_elision()?;
+        }
         let live_fork = match self.boot {
             Boot::Fresh(backing) => {
                 if let Some(file) = backing {

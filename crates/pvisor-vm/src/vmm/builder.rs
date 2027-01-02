@@ -2376,7 +2376,11 @@ fn attach_fs_devices(
     }
     let profile = crate::env::fs::FsProfile::from_env(resources.rust_native_kernel)
         .map_err(|error| StartMicrovmError::CreateFsDevice(error.to_string()))?
-        .for_session(resources.snapshot_profile, resources.vm_config().vcpu_count);
+        .for_session(
+            resources.snapshot_profile,
+            resources.vm_config().vcpu_count,
+            resources.readonly_flush_elision,
+        );
     let profile = Arc::new(profile);
     for (i, config) in resources.fs.iter().enumerate() {
         let fs = Arc::new(Mutex::new(

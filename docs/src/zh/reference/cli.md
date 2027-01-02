@@ -1420,12 +1420,12 @@ store 的 pin 跨进程和 GC 保留，当前没有删除 prepared entry 的接�
 workspace 逻辑检查点仍独立。普通目录、OCI 和 lazy
 投影的 apply 保护不自动授予这项物理所有权。
 
-Linux x86_64 上，认证后的 prepared rootfs 在 fresh native 启动时，若宿主环境未设置
-`PVISOR_VM_FS_READONLY_FLUSH_ELISION`，会自动向该 native child 请求只读 FLUSH 消除；
-显式设为 `0` 保留原行为。guest 必须支持协商，且只有合格的本地 Immutable 只读 fd
+Linux x86_64 上，认证后的 prepared rootfs 在 fresh native 启动时，自动为该 VM 请求只读 FLUSH 消除。
+在 `[vm]` 下设置 `preserve_readonly_flush = true` 可保留原行为。
+guest 必须支持协商，且只有合格的本地 Immutable 只读 fd
 才跳过 backend FLUSH；旧 guest 或不合格 fd 仍走原 FLUSH。未选择并认证 prepared
 rootfs 的 SDK 调用（包括仅以 `with_rootfs_base` 提供 owner），以及 macOS，
-在变量缺省时保持原 FLUSH 行为。负项缓存、WB 或 DAX 不因此开启。
+保持原 FLUSH 行为。负项缓存、WB 或 DAX 不因此开启。
 
 #### 使用封存工作区 {#prepared-workspace}
 
@@ -1458,7 +1458,7 @@ compose、工作区逻辑 checkpoint fork/恢复与 execution checkpoint 捕获/
 store。该入口沿用[prepared rootfs 的限定只读 FLUSH 默认](#prepared-rootfs)，
 Linux 上的 Rust native guest 按文件复用不可变 lower 数据页，不要求封存整个工作区。
 负项缓存、WB 或 DAX 不因此开启；可显式设置
-`PVISOR_VM_FS_READONLY_FLUSH_ELISION=0` 保留原 FLUSH。
+`vm.preserve_readonly_flush = true` 保留原 FLUSH。
 
 ## Run 项目发现 {#run-项目发现}
 

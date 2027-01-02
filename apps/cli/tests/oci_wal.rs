@@ -16,8 +16,12 @@ fn configured_rngk_session_uses_workspace_wal_without_an_oci_bind() {
     let image = PathBuf::from(std::env::var_os("PVISOR_DOCKER_TEST_ROOTFS").unwrap())
         .canonicalize()
         .unwrap();
-    for native in [false, true] {
-        let stage = root.join(if native { "native" } else { "default" });
+    for (name, native, ring) in [
+        ("default", false, None),
+        ("orphan-ring", false, Some("0")),
+        ("native", true, None),
+    ] {
+        let stage = root.join(name);
         let invoke = || {
             let mut cmd = Command::new("timeout");
             cmd.args(["60", env!("CARGO_BIN_EXE_pvisor")])
@@ -26,8 +30,12 @@ fn configured_rngk_session_uses_workspace_wal_without_an_oci_bind() {
                 .env("PVISOR_RUN_HOME", root.join("runs"))
                 .env("PVISOR_DOCKER_HOME", root.join("docker"))
                 .env("PVISOR_GUEST_KERNEL", "rust-native")
-                .env_remove("PVISOR_REQUIRE_ROOT_WAL")
+                .env_remove("PVISOR_DIAG_NATIVE_DIRECT_INET")
+                .env_remove("PVISOR_DIAG_NATIVE_DIRECT_RING")
                 .env_remove("PVISOR_STAGE_BACKEND");
+            if let Some(path) = ring {
+                cmd.env("PVISOR_DIAG_NATIVE_DIRECT_RING", path);
+            }
             if native {
                 cmd.env("PVISOR_STAGE_BACKEND", "native");
             }
@@ -89,7 +97,6 @@ fn image_run_selects_workspace_wal_and_preserves_native_escape_hatch() {
             .env("PVISOR_IMAGE_STORE", home.join("images"))
             .env("PVISOR_RUN_HOME", tmp.path().join("runs"))
             .env_remove("PVISOR_GUEST_KERNEL")
-            .env_remove("PVISOR_REQUIRE_ROOT_WAL")
             .env_remove("PVISOR_STAGE_BACKEND");
         if native {
             cmd.env("PVISOR_STAGE_BACKEND", "native");

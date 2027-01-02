@@ -49,7 +49,7 @@ impl io::Write for ImageReplyWriter<'_> {
 }
 
 const TTL: Duration = Duration::from_secs(1);
-use crate::env::fs::{DEFAULT_DIRECTORY_CACHE_CAPACITY, MAX_DIRECTORY_CACHE_CAPACITY};
+const DIRECTORY_CACHE_CAPACITY: usize = 256;
 const MAX_DIRECTORY_NAMES_BYTES: usize = 4 << 20;
 const RENAME_NOREPLACE: u32 = bindings::LINUX_RENAME_NOREPLACE as u32;
 const RENAME_EXCHANGE: u32 = bindings::LINUX_RENAME_EXCHANGE as u32;
@@ -98,29 +98,22 @@ struct NativeOpenReply {
     data_identity: Option<Option<passthrough::LowerDataIdentity>>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn negative_entry_cache_local_roots(roots: &[PathBuf]) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        roots.iter().all(|root| {
-            let Ok(file) = std::fs::File::open(root) else {
-                return false;
-            };
-            let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-            // SAFETY: the opened directory is pinned and output is writable.
-            if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
-                return false;
-            }
-            // SAFETY: successful fstatfs initialized the output structure.
-            let magic = unsafe { stat.assume_init() }.f_type as u64 & 0xffff_ffff;
-            matches!(magic, 0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994)
-        })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = roots;
-        false
-    }
+    use std::os::fd::AsRawFd;
+    roots.iter().all(|root| {
+        let Ok(file) = std::fs::File::open(root) else {
+            return false;
+        };
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: the opened directory is pinned and output is writable.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } < 0 {
+            return false;
+        }
+        // SAFETY: successful fstatfs initialized the output structure.
+        let magic = unsafe { stat.assume_init() }.f_type as u64 & 0xffff_ffff;
+        matches!(magic, 0xef53 | 0x5846_5342 | 0x9123_683e | 0x0102_1994)
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -151,13 +144,6 @@ pub struct Config {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LowerData {
-    Disabled,
-    Physical,
-    Verified,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DirectorySource {
     Live,
     Immutable,
@@ -169,10 +155,8 @@ pub(super) enum DirectorySource {
 pub(super) struct OverlayCache {
     pub directory: DirectorySource,
     pub names: bool,
-    pub lower: LowerData,
-    pub root_data: bool,
+    pub verified_lower: bool,
     pub readonly_flush: bool,
-    pub negative_entries: bool,
 }
 
 impl Config {
@@ -228,10 +212,6 @@ impl Config {
         };
         match profile.cache {
             CachePolicy::Firmware {
-                root_data,
-                physical_data,
-                logical_data,
-                directory_names,
                 logical_directory,
                 readonly_flush,
             } => {
@@ -239,12 +219,11 @@ impl Config {
                 // same READINDEX/data-object path as native guests without
                 // declaring its physical host placeholders immutable.
                 let logical_root = root
-                    && root_data
                     && !immutable
                     && !dax
                     && profile.guest_cache
                     && !profile.host_writeback
-                    && profile.writeback.as_deref().is_none_or(|v| v == "0")
+                    && !profile.writeback.unwrap_or(false)
                     && self.semantics == passthrough::PermissionSemantics::LinuxComplete
                     && self.unjournaled()
                     && self.stable_namespace_available();
@@ -254,17 +233,9 @@ impl Config {
                     } else {
                         directory
                     },
-                    names: directory_names && immutable,
-                    lower: if logical_data || logical_root {
-                        LowerData::Verified
-                    } else if physical_data {
-                        LowerData::Physical
-                    } else {
-                        LowerData::Disabled
-                    },
-                    root_data,
+                    names: false,
+                    verified_lower: logical_root,
                     readonly_flush,
-                    negative_entries: profile.negative_entry_cache,
                 }
             }
             CachePolicy::Native | CachePolicy::NativeSnapshot => {
@@ -274,7 +245,7 @@ impl Config {
                     && profile.guest_cache
                     && !dax
                     && !profile.host_writeback
-                    && profile.writeback.as_deref().is_none_or(|v| v == "0")
+                    && !profile.writeback.unwrap_or(false)
                     && self.semantics == passthrough::PermissionSemantics::LinuxComplete;
                 let lease_directory = eligible
                     && !immutable
@@ -288,14 +259,8 @@ impl Config {
                         directory
                     },
                     names: eligible && immutable,
-                    lower: if eligible {
-                        LowerData::Verified
-                    } else {
-                        LowerData::Disabled
-                    },
-                    root_data: true,
+                    verified_lower: eligible,
                     readonly_flush: false,
-                    negative_entries: fresh && profile.negative_entry_cache,
                 }
             }
         }
@@ -1147,6 +1112,7 @@ struct DirectoryCache {
 struct WriteOperation<'a> {
     _upper_namespace: UpperNamespaceMutation<'a>,
     _operation: std::sync::RwLockWriteGuard<'a, ()>,
+    #[cfg(test)]
     _mutation: Option<std::sync::MutexGuard<'a, ()>>,
 }
 
@@ -1387,7 +1353,9 @@ pub struct OverlayFs {
     // change under the exclusive guard, so a shard key stays stable while its
     // admission is held.
     namespace_shards: Box<[Mutex<()>]>,
+    #[cfg(test)]
     mutation_lock: Mutex<()>,
+    #[cfg(test)]
     prepared_copy_up_enabled: bool,
     logical_directory_cache_enabled: bool,
     stable_namespace_leases: HashMap<usize, backend::StableNamespaceLease>,
@@ -1427,13 +1395,19 @@ pub struct OverlayFs {
     lower_data_cache_active: AtomicBool,
     lower_data_cache_seen: AtomicBool,
     lower_data_objects: Mutex<LowerDataObjects>,
+    #[cfg(test)]
     shared_open_qualification: bool,
+    #[cfg(test)]
     negative_entry_cache: bool,
+    #[cfg(all(test, target_os = "linux"))]
     negative_entry_cache_configured: bool,
     // Standard negative dentries can survive until their TTL after a reply.
     // Never clear this owner-lifetime snapshot fence during DESTROY/INIT.
+    #[cfg(test)]
     negative_entry_cache_seen: AtomicBool,
+    #[cfg(all(test, target_os = "linux"))]
     negative_entry_cache_roots: Vec<PathBuf>,
+    #[cfg(all(test, target_os = "linux"))]
     negative_entry_cache_protected_prefixes: Vec<PathBuf>,
     virtual_metadata: bool,
     #[cfg(target_os = "linux")]
@@ -1444,10 +1418,6 @@ pub struct OverlayFs {
     // Owns one lookup reference per entry, never attributes or policy results.
     // Checked against fresh Core parent identities before every use.
     directory_cache: Mutex<DirectoryCache>,
-    // Runtime preference only: references are discarded before snapshots and
-    // restored owners use their newly configured bound.
-    directory_cache_capacity: usize,
-    directory_cache_configured: bool,
     inode_alloc: Arc<InodeAllocator>,
     nodes: Mutex<Nodes>,
     detached_writeback: Mutex<HashMap<u64, Arc<DetachedWritebackInode>>>,
@@ -1534,7 +1504,8 @@ impl OverlayFs {
         self.write_buffer.read().unwrap().clone()
     }
 
-    pub(super) fn configure_object_read_barriers(&mut self, requested: bool) {
+    #[cfg(all(test, target_os = "linux"))]
+    fn configure_object_read_barriers(&mut self, requested: bool) {
         self.host_writeback_options.object_barriers = requested && self.host_writeback;
         self.profile.add(
             "object_read_barriers_enabled",
@@ -1555,7 +1526,8 @@ impl OverlayFs {
     /// including physical roots/ancestors/mounts and directory permissions.
     /// All mutations use this VM connection; no overlapping backend may be
     /// attached later. Runtime-only: successful negative replies fence snapshots.
-    pub(super) fn configure_negative_entry_cache(
+    #[cfg(all(test, target_os = "linux"))]
+    fn configure_negative_entry_cache(
         &mut self,
         requested: bool,
         guest_cache: bool,
@@ -1569,7 +1541,6 @@ impl OverlayFs {
             ));
         }
         let mut enabled = requested
-            && cfg!(target_os = "linux")
             && guest_cache
             && !dax
             && !self.new_session_writeback
@@ -1620,6 +1591,7 @@ impl OverlayFs {
         Ok(())
     }
 
+    #[cfg(all(test, target_os = "linux"))]
     fn negative_entry_cache_path_eligible(&self, path: &Path) -> bool {
         !self
             .negative_entry_cache_protected_prefixes
@@ -1715,10 +1687,8 @@ impl OverlayFs {
     /// promises stable physical upper roots/ancestors/mounts, in addition to
     /// an exclusively owned upper namespace. Independent of lower mutability
     /// and guest cache negotiation; mutations still use the operation lock.
-    pub(super) fn configure_exclusive_upper_absence_cache(
-        &mut self,
-        requested: bool,
-    ) -> io::Result<()> {
+    #[cfg(test)]
+    fn configure_exclusive_upper_absence_cache(&mut self, requested: bool) -> io::Result<()> {
         let enabled = requested
             && self.snapshot_config.semantics == passthrough::PermissionSemantics::LinuxComplete;
         self.core.configure_exclusive_upper_absence_cache(enabled)?;
@@ -1726,33 +1696,6 @@ impl OverlayFs {
             "exclusive_upper_absence_cache_requested",
             u64::from(requested),
         );
-        Ok(())
-    }
-
-    /// Configure a fresh owner before serving requests or restoring handles.
-    /// This changes only retained native directory references, not metadata,
-    /// authority, invalidation, or the snapshot's filesystem contract.
-    pub(super) fn configure_directory_cache_capacity(&mut self, capacity: usize) -> io::Result<()> {
-        if !(1..=MAX_DIRECTORY_CACHE_CAPACITY).contains(&capacity) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "directory reference cache capacity must be between 1 and 4096",
-            ));
-        }
-        if self.directory_cache_configured
-            || !self.directory_cache.get_mut().unwrap().entries.is_empty()
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "directory reference cache capacity must be configured once before serving requests",
-            ));
-        }
-        self.directory_cache_capacity = capacity;
-        self.directory_cache_configured = true;
-        // FsWorker calls this once per owner. The final per-instance units
-        // value proves the chosen capacity in independent diagnostics.
-        self.profile
-            .add("directory_cache_capacity", capacity as u64);
         Ok(())
     }
 
@@ -1769,18 +1712,17 @@ impl OverlayFs {
     }
 
     fn write_operation(&self) -> io::Result<WriteOperation<'_>> {
-        let mutation = if self.prepared_copy_up_enabled {
-            Some(
-                self.mutation_lock
-                    .lock()
-                    .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?,
-            )
-        } else {
-            None
-        };
-        let mut operation = self.write_namespace_operation()?;
-        operation._mutation = mutation;
-        Ok(operation)
+        #[cfg(test)]
+        if self.prepared_copy_up_enabled {
+            let mutation = self
+                .mutation_lock
+                .lock()
+                .map_err(|_| io::Error::from_raw_os_error(libc::EIO))?;
+            let mut operation = self.write_namespace_operation()?;
+            operation._mutation = Some(mutation);
+            return Ok(operation);
+        }
+        self.write_namespace_operation()
     }
 
     // Caller either holds mutation_lock or has preparation disabled.
@@ -1798,6 +1740,7 @@ impl OverlayFs {
         Ok(WriteOperation {
             _upper_namespace: upper_namespace,
             _operation: operation,
+            #[cfg(test)]
             _mutation: None,
         })
     }
@@ -1807,15 +1750,12 @@ impl OverlayFs {
     // create, snapshot/restore, destroy) keep the exclusive admission and
     // therefore still exclude every sharded admission and every reader.
     fn namespace_sharding_available(&self) -> bool {
-        // Experiments with their own single-lock contracts (prepared copy-up
-        // receipts, the Core absence-cache epoch, logical directory leases)
-        // and the guest-visible negative-entry cache all rely on the
-        // exclusive admission documented in this file and the Core README;
-        // keep that contract verbatim for them.
+        #[cfg(test)]
+        if self.prepared_copy_up_enabled || self.negative_entry_cache {
+            return false;
+        }
         self.image_directory.is_none()
-            && !self.prepared_copy_up_enabled
             && !self.logical_directory_cache_enabled
-            && !self.negative_entry_cache
             && !self.core.exclusive_upper_absence_cache_enabled()
     }
 
@@ -1984,13 +1924,8 @@ impl OverlayFs {
             cfg,
             inode_alloc,
             restoring,
-            profile.writeback.as_deref(),
-            *profile
-                .shared_open
-                .as_ref()
-                .map_err(|error| io::Error::new(error.kind(), error.to_string()))?,
-            (image_root && !restoring && !profile.native() && !profile.host_writeback)
-                .then_some(profile.delta_percent),
+            profile.writeback,
+            (image_root && !restoring && !profile.native() && !profile.host_writeback).then_some(0),
         )
     }
 
@@ -2001,23 +1936,17 @@ impl OverlayFs {
         restoring: bool,
         writeback_setting: Option<&str>,
     ) -> io::Result<Self> {
-        let shared_open_qualification = crate::env::fs::FsProfile::from_env(false)?.shared_open?;
-        Self::build_with_settings(
-            cfg,
-            inode_alloc,
-            restoring,
-            writeback_setting,
-            shared_open_qualification,
-            None,
-        )
+        let writeback = writeback_setting
+            .map(|value| crate::env::fs::guest_writeback(value.as_ref()))
+            .transpose()?;
+        Self::build_with_settings(cfg, inode_alloc, restoring, writeback, None)
     }
 
     fn build_with_settings(
         cfg: Config,
         inode_alloc: Arc<InodeAllocator>,
         restoring: bool,
-        writeback_setting: Option<&str>,
-        shared_open_qualification: bool,
+        writeback_setting: Option<bool>,
         image_percent: Option<u8>,
     ) -> io::Result<Self> {
         if cfg.lower_dirs.is_empty() || (cfg.baseline_lower.is_some() && cfg.apply_target.is_none())
@@ -2052,7 +1981,7 @@ impl OverlayFs {
         } else {
             OverlayCore::new_for_layout_with_compact_preimages
         };
-        let new_session_writeback = writeback_setting.is_some_and(|value| value != "0");
+        let new_session_writeback = writeback_setting.unwrap_or(false);
         let image = image_percent.zip(work.clone()).filter(|_| {
             !private_host_root
                 && cfg.unjournaled()
@@ -2075,10 +2004,8 @@ impl OverlayFs {
         let mut roots = Vec::with_capacity(lowers.len() + 1);
         roots.push(upper);
         roots.extend(lowers);
-        // Unset allows old enabled snapshots to restore, while explicit "0"
-        // retains the existing refusal. Native restore still checks every
-        // saved mode, backing identity and handle before installing the state.
-        let restore_capability = writeback_setting.map_or(restoring, |value| value != "0");
+        // Only an unset preference may inherit writeback from a snapshot.
+        let restore_capability = writeback_setting.unwrap_or(restoring);
         let layers = roots
             .iter()
             .map(|root| {
@@ -2112,16 +2039,17 @@ impl OverlayFs {
             })
         })?;
         let profile = pvisor_overlay_core::profile::Profile::from_env("virtio-fs-overlay");
+        profile.add("directory_cache_capacity", DIRECTORY_CACHE_CAPACITY as u64);
         profile.add("delta_enabled", u64::from(core.image_delta_enabled()));
-        profile.add(
-            "shared_open_qualification_enabled",
-            u64::from(shared_open_qualification),
-        );
         #[cfg(target_os = "linux")]
         for label in passthrough::OPEN_QUALIFICATION_COUNTERS {
             profile.add(label, 0);
         }
         for label in [
+            "shared_open_qualification_enabled",
+            "prepared_copy_up_enabled",
+            "object_read_barriers_enabled",
+            "exclusive_upper_absence_cache_requested",
             "negative_entry_cache_requested",
             "negative_entry_cache_enabled",
             "negative_entry_cache_replies",
@@ -2135,11 +2063,17 @@ impl OverlayFs {
             lower_data_cache_active: AtomicBool::new(false),
             lower_data_cache_seen: AtomicBool::new(false),
             lower_data_objects: Mutex::new(LowerDataObjects::default()),
-            shared_open_qualification,
+            #[cfg(test)]
+            shared_open_qualification: false,
+            #[cfg(test)]
             negative_entry_cache: false,
+            #[cfg(all(test, target_os = "linux"))]
             negative_entry_cache_configured: false,
+            #[cfg(test)]
             negative_entry_cache_seen: AtomicBool::new(false),
+            #[cfg(all(test, target_os = "linux"))]
             negative_entry_cache_roots: Vec::new(),
+            #[cfg(all(test, target_os = "linux"))]
             negative_entry_cache_protected_prefixes: Vec::new(),
             virtual_metadata,
             #[cfg(target_os = "linux")]
@@ -2156,7 +2090,9 @@ impl OverlayFs {
             profile,
             operation_lock: RwLock::new(()),
             namespace_shards: (0..NAMESPACE_SHARDS).map(|_| Mutex::new(())).collect(),
+            #[cfg(test)]
             mutation_lock: Mutex::new(()),
+            #[cfg(test)]
             prepared_copy_up_enabled: false,
             logical_directory_cache_enabled: false,
             stable_namespace_leases: HashMap::new(),
@@ -2184,8 +2120,6 @@ impl OverlayFs {
             roots,
             layers,
             directory_cache: Mutex::new(DirectoryCache::default()),
-            directory_cache_capacity: DEFAULT_DIRECTORY_CACHE_CAPACITY,
-            directory_cache_configured: false,
             inode_alloc,
             nodes: Mutex::new(nodes),
             detached_writeback: Mutex::new(HashMap::new()),
@@ -2548,7 +2482,7 @@ impl OverlayFs {
                     used,
                 },
             );
-            let evicted = if cache.entries.len() > self.directory_cache_capacity {
+            let evicted = if cache.entries.len() > DIRECTORY_CACHE_CAPACITY {
                 let oldest = cache
                     .entries
                     .iter()
@@ -3057,7 +2991,8 @@ impl OverlayFs {
         result
     }
 
-    pub(super) fn configure_prepared_copy_up(&mut self, requested: bool) {
+    #[cfg(test)]
+    fn configure_prepared_copy_up(&mut self, requested: bool) {
         let requested = requested && !self.core.image_delta_enabled();
         self.prepared_copy_up_enabled = requested;
         self.profile
@@ -3762,6 +3697,7 @@ impl OverlayFs {
         let readonly = !writing && !kill_priv;
         // Declaration order keeps admission through receipt cancellation:
         // namespace guard drops first, prepared receipts next, admission last.
+        #[cfg(test)]
         let _mutation = if !readonly && self.prepared_copy_up_enabled {
             Some(
                 self.mutation_lock
@@ -3771,6 +3707,7 @@ impl OverlayFs {
         } else {
             None
         };
+        #[cfg(test)]
         let _prepared = if writing && self.prepared_copy_up_enabled {
             let path = self.path(inode).ok();
             let source = path.as_deref().and_then(|path| {
@@ -3804,10 +3741,8 @@ impl OverlayFs {
         };
         let _write_operation = if readonly {
             None
-        } else if self.prepared_copy_up_enabled {
-            Some(self.write_namespace_operation()?)
         } else {
-            Some(self.write_operation()?)
+            Some(self.write_namespace_operation()?)
         };
         let path = match self.path(inode) {
             Ok(path) => path,
@@ -4203,6 +4138,7 @@ impl FileSystem for OverlayFs {
             ));
         }
         let _operation = self.write_operation().unwrap();
+        #[cfg(test)]
         if self.negative_entry_cache_seen.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -4429,12 +4365,14 @@ impl FileSystem for OverlayFs {
         let mut state = (**state).clone();
         state.refresh_lazy_bindings()?;
         let _operation = self.write_operation().unwrap();
+        #[cfg(test)]
         if self.negative_entry_cache_seen.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "cannot restore an owner after cacheable negative-entry replies",
             ));
         }
+        #[cfg(test)]
         if self.negative_entry_cache
             && state
                 .layers
@@ -4821,6 +4759,12 @@ impl FileSystem for OverlayFs {
         if let Some(entry) = self.listed_image_entry(&path) {
             return Ok(entry);
         }
+        #[cfg(not(all(test, target_os = "linux")))]
+        let backing = self
+            .core
+            .metadata_for_backing_lookup(&path)
+            .map_err(linux_error)?;
+        #[cfg(all(test, target_os = "linux"))]
         let backing = if self.negative_entry_cache && self.negative_entry_cache_path_eligible(&path)
         {
             match self
@@ -5535,13 +5479,11 @@ impl FileSystem for OverlayFs {
         flags: u32,
         request_eligible: bool,
     ) -> io::Result<OpenReply> {
-        let opened = self.open_native_for_reply(
-            ctx,
-            inode,
-            kill_priv,
-            flags,
-            self.shared_open_qualification && request_eligible,
-        )?;
+        #[cfg(test)]
+        let share_data = self.shared_open_qualification && request_eligible;
+        #[cfg(not(test))]
+        let share_data = false;
+        let opened = self.open_native_for_reply(ctx, inode, kill_priv, flags, share_data)?;
         let mut reply = opened.reply;
         #[cfg(target_os = "linux")]
         if let Some(identity) = opened.data_identity {
@@ -6309,7 +6251,6 @@ impl FileSystem for OverlayFs {
 #[cfg(test)]
 mod tests {
     use super::super::filesystem::root_context;
-    use crate::env::fs::shared_open_qualification_enabled;
     include!("overlay_correctness_tests.rs");
     #[rstest::rstest]
     #[case::owner_denied(1, 10, 20, 0o044, false)]
@@ -8809,13 +8750,13 @@ mod tests {
                 .map(|(_, value)| value.into())
         })
         .unwrap()
-        .for_session(snapshot, Some(1));
+        .for_session(snapshot, Some(1), false);
         let mut cfg = parent_cache_config(Path::new("/fixture"));
         cfg.lower_mutability = vec![Immutable];
         let cache = cfg.cache_plan(&profile, dax);
         assert_eq!(cache.names, enabled);
-        assert_eq!(cache.lower == LowerData::Verified, enabled);
-        assert!(!cache.negative_entries && !cache.readonly_flush);
+        assert_eq!(cache.verified_lower, enabled);
+        assert!(!cache.readonly_flush);
         cfg.lower_dirs.push("/fixture/live".into());
         assert_eq!(
             cfg.cache_plan(&profile, dax).directory,
@@ -8828,7 +8769,7 @@ mod tests {
         cfg.preimage_dir = Some("/fixture/journal".into());
         let journal = cfg.cache_plan(&profile, dax);
         assert_eq!(journal.directory, DirectorySource::Live);
-        assert_eq!(journal.lower, mixed.lower);
+        assert_eq!(journal.verified_lower, mixed.verified_lower);
     }
 
     #[test]
@@ -9044,6 +8985,10 @@ mod tests {
         for (setting, capable, expected) in [
             (None, FsOptions::WRITEBACK_CACHE, false),
             (Some("0"), FsOptions::WRITEBACK_CACHE, false),
+            (Some("false"), FsOptions::WRITEBACK_CACHE, false),
+            (Some("off"), FsOptions::WRITEBACK_CACHE, false),
+            (Some("true"), FsOptions::WRITEBACK_CACHE, true),
+            (Some("on"), FsOptions::WRITEBACK_CACHE, true),
             (Some("1"), FsOptions::WRITEBACK_CACHE, true),
             (Some("1"), FsOptions::empty(), false),
         ] {
@@ -9680,13 +9625,12 @@ mod tests {
     }
 
     #[test]
-    fn frozen_profile_restore_preserves_writeback_unset_and_rejects_explicit_zero() {
-        use std::os::unix::ffi::OsStringExt;
+    fn frozen_profile_restore_preserves_writeback_unset_and_rejects_explicit_disable() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("lower")).unwrap();
         let config = parent_cache_fixture(temp.path()).snapshot_config.clone();
         let enabled = crate::env::fs::FsProfile::parse(|key| {
-            (key == crate::env::fs::WRITEBACK).then(|| "arbitrary".into())
+            (key == crate::env::fs::WRITEBACK).then(|| "true".into())
         })
         .unwrap();
         let source = OverlayFs::build_with_profile(
@@ -9701,14 +9645,16 @@ mod tests {
             .unwrap();
         let snapshot = source.capture_state().unwrap();
         drop(source);
-        for value in [
-            None,
-            Some(std::ffi::OsString::from_vec(vec![0xff])),
-            Some("0".into()),
+        for (value, expected) in [
+            (None, true),
+            (Some("1"), true),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("off"), false),
         ] {
             let profile = crate::env::fs::FsProfile::parse(|key| {
                 if key == crate::env::fs::WRITEBACK {
-                    value.clone()
+                    value.map(Into::into)
                 } else {
                     None
                 }
@@ -9723,28 +9669,23 @@ mod tests {
             .unwrap();
             restored.init(FsOptions::empty()).unwrap();
             let result = restored.restore_state(&snapshot);
-            assert_eq!(result.is_ok(), profile.writeback.as_deref() != Some("0"));
+            assert_eq!(result.is_ok(), expected, "{value:?}");
         }
     }
 
     #[test]
-    fn invalid_shared_open_setting_still_rejects_overlay() {
+    fn ordinary_overlay_keeps_separate_open_checks_and_uncached_misses() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("lower")).unwrap();
         let config = parent_cache_fixture(temp.path()).snapshot_config.clone();
-        let profile = crate::env::fs::FsProfile::parse(|key| {
-            (key == crate::env::fs::SHARED_OPEN_QUALIFICATION).then(|| "invalid".into())
-        })
-        .unwrap();
-        let error =
+        let profile = crate::env::fs::FsProfile::parse(|_| None).unwrap();
+        let fs =
             OverlayFs::build_with_profile(config, Arc::new(InodeAllocator::new()), false, &profile)
-                .err()
                 .unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(
-            error.to_string(),
-            "PVISOR_VM_FS_SHARED_OPEN_QUALIFICATION must be 0 or 1"
-        );
+        assert!(!fs.shared_open_qualification);
+        assert!(!fs.negative_entry_cache);
+        assert!(!fs.prepared_copy_up_enabled);
+        assert!(!fs.host_writeback_options.object_barriers);
     }
 
     #[test]
@@ -10876,21 +10817,6 @@ mod tests {
         assert_eq!(negotiated.contains(FsOptions::PVISOR_DATA_OBJECT), data);
         assert_eq!(negotiated.contains(FsOptions::PVISOR_LOCAL_FLUSH), flush);
         fs
-    }
-
-    #[test]
-    fn shared_open_qualification_setting_is_strict_and_defaults_off() {
-        assert!(!shared_open_qualification_enabled(None).unwrap());
-        assert!(!shared_open_qualification_enabled(Some(OsStr::new("0"))).unwrap());
-        assert!(shared_open_qualification_enabled(Some(OsStr::new("1"))).unwrap());
-        for value in [b"".as_slice(), b"true", b"2", b" 1", b"\xff"] {
-            assert_eq!(
-                shared_open_qualification_enabled(Some(OsStr::from_bytes(value)))
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidInput
-            );
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -12473,96 +12399,55 @@ mod tests {
         assert!(fs.lookup(ctx, parent.inode, c"secret").is_err());
     }
 
-    #[test]
-    fn larger_directory_capacity_retains_a_reused_working_set_without_caching_attributes() {
-        // The same 288-parent demand exceeds the default but fits the candidate.
-        // Check actual native-lookup reuse and fresh attributes, rather than just
-        // asserting the configured field or the cache container's length.
-        for capacity in [256, 1024] {
-            let temp = tempfile::tempdir().unwrap();
-            let lower = temp.path().join("lower");
-            let working_set = 288;
-            for index in 0..working_set {
-                let directory = lower.join(format!("d{index}"));
-                std::fs::create_dir_all(&directory).unwrap();
-                std::fs::write(directory.join("file"), b"data").unwrap();
-            }
-            let mut fs = parent_cache_fixture(temp.path());
-            fs.profile = pvisor_overlay_core::profile::Profile::enabled("directory-capacity");
-            fs.configure_directory_cache_capacity(capacity).unwrap();
-            let ctx = root_context();
-            let visit = |fs: &OverlayFs| {
-                for index in 0..working_set {
-                    let path = PathBuf::from(format!("d{index}/file"));
-                    let inode = fs.allocate_inode(path.clone());
-                    assert_eq!(fs.entry(ctx, &path, inode).unwrap().attr.st_size, 4);
-                }
-            };
-            visit(&fs);
-            let before = fs.profile.report().unwrap();
-            visit(&fs);
-            let after = fs.profile.report().unwrap();
-            let units = |report: &pvisor_overlay_core::profile::ProfileReport, label: &str| {
-                report
-                    .measurements
-                    .get(label)
-                    .map_or(0, |value| value.units)
-            };
-            let repeated_misses =
-                units(&after, "directory_cache_misses") - units(&before, "directory_cache_misses");
-            let repeated_evictions = units(&after, "directory_cache_evictions")
-                - units(&before, "directory_cache_evictions");
-            if capacity == 256 {
-                assert!(repeated_misses > 0);
-                assert!(repeated_evictions > 0);
-            } else {
-                assert_eq!(repeated_misses, 0);
-                assert_eq!(repeated_evictions, 0);
-            }
-            assert_eq!(units(&after, "directory_cache_capacity"), capacity as u64);
-            std::fs::write(lower.join("d287/file"), b"updated contents").unwrap();
-            let path = Path::new("d287/file");
-            let inode = fs.allocate_inode(path.to_path_buf());
-            assert_eq!(fs.entry(ctx, path, inode).unwrap().attr.st_size, 16);
-        }
-    }
-
-    #[test]
-    fn directory_capacity_configuration_is_once_per_owner_and_not_snapshot_state() {
+    #[rstest::rstest]
+    #[case::fits(256, false)]
+    #[case::evicts(288, true)]
+    fn directory_references_are_bounded_without_caching_attributes(
+        #[case] working_set: usize,
+        #[case] evicts: bool,
+    ) {
         let temp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(temp.path().join("lower")).unwrap();
-        let mut fs = parent_cache_fixture(temp.path());
-        assert_eq!(
-            fs.directory_cache_capacity,
-            DEFAULT_DIRECTORY_CACHE_CAPACITY
-        );
-        for invalid in [0, MAX_DIRECTORY_CACHE_CAPACITY + 1] {
-            assert_eq!(
-                fs.configure_directory_cache_capacity(invalid)
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::InvalidInput
-            );
+        let lower = temp.path().join("lower");
+        for index in 0..working_set {
+            let directory = lower.join(format!("d{index}"));
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("file"), b"data").unwrap();
         }
-        fs.configure_directory_cache_capacity(1024).unwrap();
-        assert_eq!(
-            fs.configure_directory_cache_capacity(256)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        let snapshot = fs.capture_state().unwrap();
-        let mut restored =
-            OverlayFs::open_existing(fs.snapshot_config.clone(), Arc::new(InodeAllocator::new()))
-                .unwrap();
-        assert_eq!(
-            restored.directory_cache_capacity,
-            DEFAULT_DIRECTORY_CACHE_CAPACITY
-        );
-        restored.configure_directory_cache_capacity(1).unwrap();
-        restored.init(FsOptions::empty()).unwrap();
-        restored.restore_state(&snapshot).unwrap();
-        assert_eq!(restored.directory_cache_capacity, 1);
+        let mut fs = parent_cache_fixture(temp.path());
+        fs.profile = pvisor_overlay_core::profile::Profile::enabled("directory-capacity");
+        let ctx = root_context();
+        let visit = |fs: &OverlayFs| {
+            for index in 0..working_set {
+                let path = PathBuf::from(format!("d{index}/file"));
+                let inode = fs.allocate_inode(path.clone());
+                assert_eq!(fs.entry(ctx, &path, inode).unwrap().attr.st_size, 4);
+            }
+        };
+        visit(&fs);
+        let before = fs.profile.report().unwrap();
+        visit(&fs);
+        let after = fs.profile.report().unwrap();
+        let units = |report: &pvisor_overlay_core::profile::ProfileReport, label: &str| {
+            report
+                .measurements
+                .get(label)
+                .map_or(0, |value| value.units)
+        };
+        let repeated_misses =
+            units(&after, "directory_cache_misses") - units(&before, "directory_cache_misses");
+        let repeated_evictions = units(&after, "directory_cache_evictions")
+            - units(&before, "directory_cache_evictions");
+        if evicts {
+            assert!(repeated_misses > 0);
+            assert!(repeated_evictions > 0);
+        } else {
+            assert_eq!(repeated_misses, 0);
+            assert_eq!(repeated_evictions, 0);
+        }
+        let path = Path::new("d255/file");
+        std::fs::write(lower.join(path), b"updated contents").unwrap();
+        let inode = fs.allocate_inode(path.to_path_buf());
+        assert_eq!(fs.entry(ctx, path, inode).unwrap().attr.st_size, 16);
     }
 
     #[test]
@@ -12572,7 +12457,7 @@ mod tests {
         std::fs::create_dir(&lower).unwrap();
         let fs = parent_cache_fixture(temp.path());
         let ctx = root_context();
-        for i in 0..DEFAULT_DIRECTORY_CACHE_CAPACITY + 4 {
+        for i in 0..DIRECTORY_CACHE_CAPACITY + 4 {
             let name = format!("d{i}");
             std::fs::create_dir(lower.join(&name)).unwrap();
             std::fs::write(lower.join(&name).join("file"), b"data").unwrap();
@@ -12580,9 +12465,7 @@ mod tests {
                 .lookup(ctx, fuse::ROOT_ID, &CString::new(name).unwrap())
                 .unwrap();
             fs.lookup(ctx, parent.inode, c"file").unwrap();
-            assert!(
-                fs.directory_cache.lock().unwrap().entries.len() <= fs.directory_cache_capacity
-            );
+            assert!(fs.directory_cache.lock().unwrap().entries.len() <= DIRECTORY_CACHE_CAPACITY);
         }
         let snapshot = fs.capture_state().unwrap();
         assert!(fs.directory_cache.lock().unwrap().entries.is_empty());
@@ -12591,6 +12474,7 @@ mod tests {
                 .unwrap();
         restored.init(FsOptions::empty()).unwrap();
         restored.restore_state(&snapshot).unwrap();
+        assert!(restored.directory_cache.lock().unwrap().entries.is_empty());
         let parent = restored.lookup(ctx, fuse::ROOT_ID, c"d0").unwrap();
         assert_eq!(
             restored
@@ -13804,9 +13688,20 @@ mod tests {
                 let profile = crate::env::fs::FsProfile::parse_for_guest(true, |_| None).unwrap();
                 let plan = config.cache_plan(&profile, false);
                 assert_eq!(plan.directory == DirectorySource::RequireLeases, !per_layer);
-                assert_eq!(plan.lower, LowerData::Verified);
+                assert!(plan.verified_lower);
                 assert!(!plan.names);
                 assert_eq!(config.stable_namespace_available(), stable && !per_layer);
+
+                let firmware = crate::env::fs::FsProfile::parse(|_| None).unwrap();
+                let root = config.cache_plan_for(&firmware, false, true);
+                assert_eq!(root.verified_lower, stable && !per_layer);
+                assert_eq!(
+                    root.directory == DirectorySource::RequireLeases,
+                    root.verified_lower
+                );
+                assert!(!root.names);
+                assert!(!config.cache_plan_for(&firmware, true, true).verified_lower);
+                assert!(!config.cache_plan(&firmware, false).verified_lower);
             }
             // The same read-only attachment can serve an external volume or the root image.
             {

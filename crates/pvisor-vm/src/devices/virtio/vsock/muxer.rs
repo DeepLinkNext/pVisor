@@ -145,6 +145,7 @@ impl VsockSnapshot {
 }
 
 pub struct VsockMuxer {
+    pub(crate) direct_ring: bool,
     worker_fault: Option<&'static str>,
     stop: Arc<AtomicBool>,
     stopfd: Arc<EventFd>,
@@ -187,6 +188,7 @@ impl VsockMuxer {
             )
             .unwrap();
         VsockMuxer {
+            direct_ring: false,
             worker_fault: None,
             stop: Arc::new(AtomicBool::new(false)),
             stopfd,
@@ -248,6 +250,7 @@ impl VsockMuxer {
                 id as u32,
                 (id >> 32) as u32,
                 None,
+                self.direct_ring,
                 super::proxy::ProxyGuest {
                     cid: self.cid,
                     mem: mem.clone(),
@@ -262,6 +265,7 @@ impl VsockMuxer {
             reaper.reserve(id, remaining);
         }
         let thread = MuxerThread::new(super::muxer_thread::MuxerThreadConfig {
+            direct_ring: self.direct_ring,
             stop: self.stop.clone(),
             stopfd: self.stopfd.clone(),
             cid: self.cid,
@@ -936,6 +940,7 @@ impl VsockMuxer {
                     id,
                     pkt.dst_port(),
                     pkt.src_port(),
+                    self.direct_ring,
                     super::proxy::ProxyGuest {
                         cid: self.cid,
                         mem: mem.clone(),
@@ -1313,7 +1318,7 @@ mod snapshot_channel_tests {
         };
         let id = (1025_u64 << 32) | 4000;
         let (socket, _peer) = UnixStream::pair().unwrap();
-        let mut proxy = UnixProxy::new_reverse(id, 4000, 1025, Some(socket.into()), guest);
+        let mut proxy = UnixProxy::new_reverse(id, 4000, 1025, Some(socket.into()), false, guest);
         proxy.status = ProxyStatus::Connected;
         drop(proxy.release());
         source
@@ -1414,7 +1419,7 @@ mod snapshot_channel_tests {
             queue: Arc::new(Mutex::new(VirtQueue::new(256))),
             rxq: mux.rxq.clone(),
         };
-        let mut proxy = UnixProxy::new(77, 1026, 1025, guest, path).unwrap();
+        let mut proxy = UnixProxy::new(77, 1026, 1025, false, guest, path).unwrap();
         proxy.status = ProxyStatus::Connected;
         mux.proxy_map
             .write()

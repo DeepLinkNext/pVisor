@@ -4,7 +4,7 @@ use crate::image::oci::guest_index;
 use anyhow::{Context, Result, ensure};
 use pvisor_init::api::{GuestConfig, GuestValidation};
 use pvisor_overlay_core::{OverlayCore, stage::lsm::LsmStage, sys};
-use pvisor_vm::api::{RuntimeSupport, VmConfiguration, VmPlatform};
+use pvisor_vm::api::VmConfiguration;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::{ffi::OsStr, fs, io, path::PathBuf};
 
@@ -69,16 +69,13 @@ pub(super) fn attach(
         Some("native") => return Ok(None),
         Some(_) => anyhow::bail!("PVISOR_STAGE_BACKEND must be auto or native"),
     }
-    if !VmPlatform::has_workspace_wal()
+    if !vm.can_attach_workspace_wal()
         || cfg.lower_dirs.len() != 1
         || cfg.apply_target.as_ref() != cfg.lower_dirs.first()
         || cfg.baseline_lower.is_some()
         || cfg.baseline_content_index.is_some()
         || !cfg.excluded_paths.is_empty()
         || !cfg.access_policy.same_rules(&Default::default())
-        || crate::env::os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|v| v == "1")
-        || crate::env::os("PVISOR_WAL_HANDOFF").is_some_and(|v| v == "1")
-        || crate::env::os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
     {
         return Ok(None);
     }

@@ -1,5 +1,8 @@
 use super::*;
-use crate::image::cache::{MAX_READ, backend::tests::fixture};
+use crate::image::cache::{
+    MAX_READ,
+    backend::tests::{fixture, portable_fixture},
+};
 use pvisor_overlay_core::{OverlayCore, backend, service::FilesystemService};
 use std::{fs::File, sync::atomic::Ordering};
 
@@ -96,37 +99,13 @@ fn vm_clones_hold_the_image_projection_until_the_last_owner_drops() {
 }
 
 #[test]
-fn private_experiments_are_strict_without_changing_process_environment() {
-    assert!(!experiment_setting("test", None).unwrap());
-    assert!(!experiment_setting("test", Some(OsStr::new("0"))).unwrap());
-    assert!(experiment_setting("test", Some(OsStr::new("1"))).unwrap());
-    for invalid in ["", "true", "2", " 1"] {
-        assert!(experiment_setting("test", Some(OsStr::new(invalid))).is_err());
-    }
-    assert!(experiment_setting("test", Some(OsStr::from_bytes(&[0xff]))).is_err());
-}
-
-#[test]
 fn resolved_node_reuse_requires_a_completed_projection_and_keeps_traversal_errors() {
-    let (temp, _server, client, digest) = fixture();
-    let source = RemoteFs::new(client, digest, temp.path().join("blocks"), None, false).unwrap();
+    let (temp, _server, client, digest, _) = portable_fixture(false);
+    let source = RemoteFs::new(client, digest, temp.path().join("blocks"), None, true).unwrap();
     let root = temp.path().join("projection");
-    let objects = temp.path().join("objects");
     fs::create_dir(&root).unwrap();
-    fs::create_dir(&objects).unwrap();
-    let projection = Projection {
-        root,
-        objects,
-        reader: source.reader.clone(),
-        source: Mutex::new(source),
-        #[cfg(target_os = "linux")]
-        snapshot_owner: Default::default(),
-        projected: Mutex::default(),
-        complete: Mutex::default(),
-        reuse_resolved_nodes: true,
-        stream_reads: false,
-        direct_copy: false,
-    };
+    let projection = Projection::new(&root, source).unwrap();
+    assert!(projection.stable_namespace);
     let before = projection.project(Path::new("large")).unwrap();
     assert!(
         projection
@@ -227,51 +206,42 @@ fn direct_metadata_and_reads_are_lazy_without_a_host_mount() {
 #[test]
 fn streamed_reads_keep_block_boundaries_eof_and_sink_failure() {
     let (temp, _server, client, digest) = fixture();
-    let mut source =
-        RemoteFs::new(client, digest, temp.path().join("blocks"), None, false).unwrap();
-    let node = source.child(1, OsStr::new("large")).unwrap();
+    let image = image(client, digest, temp.path());
+    let path = image.root().join("large");
+    let size = backend::attributes(&path).unwrap().unwrap().size;
     let mut sink = Vec::new();
     assert_eq!(
-        source
-            .reader
-            .read_into(&node, u64::from(MAX_READ) - 8, 16, &mut sink)
-            .unwrap(),
-        16
+        backend::read_into(&path, u64::from(MAX_READ) - 8, 16, &mut sink).unwrap(),
+        Some(16)
     );
     assert_eq!(sink, vec![42; 16]);
     sink.clear();
     assert_eq!(
-        source
-            .reader
-            .read_into(&node, node.attr.size - 3, 99, &mut sink)
-            .unwrap(),
-        3
+        backend::read_into(&path, size - 3, 99, &mut sink).unwrap(),
+        Some(3)
     );
     assert_eq!(sink, vec![42; 3]);
     assert_eq!(
-        source
-            .reader
-            .read_into(&node, node.attr.size + 1, 99, &mut sink)
-            .unwrap(),
-        0
+        backend::read_into(&path, size + 1, 99, &mut sink).unwrap(),
+        Some(0)
     );
-    struct Broken;
+    struct Broken(Vec<u8>);
     impl io::Write for Broken {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.0.len() + bytes.len() > 8 {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
-    let error = source
-        .reader
-        .read_into(&node, 0, 1, &mut Broken)
-        .unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-        Some(libc::ENOSPC)
-    );
+    let mut broken = Broken(Vec::new());
+    let error = backend::read_into(&path, u64::from(MAX_READ) - 8, 16, &mut broken).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    assert_eq!(broken.0, [42; 8]);
 }
 
 #[test]
@@ -292,7 +262,16 @@ fn copy_up_materializes_bytes_and_preserves_remote_hard_links() {
     .unwrap();
     assert_eq!(core.list_names(Path::new("")).unwrap().len(), 3);
     assert_eq!(server.reads.load(Ordering::Relaxed), 0);
+    assert!(
+        backend::direct_file_source(&image.root().join("large"))
+            .unwrap()
+            .is_none()
+    );
     let first = core.copy_up(Path::new("large")).unwrap();
+    assert_eq!(
+        fs::read(image.root().join("large")).unwrap(),
+        vec![42; 3 * MAX_READ as usize]
+    );
     let second = core.copy_up(Path::new("linked")).unwrap();
     assert_eq!(server.reads.load(Ordering::Relaxed), 3);
     assert_eq!(
@@ -323,23 +302,9 @@ fn image_directory_attributes_stay_lazy_and_yield_to_upper_namespace_changes() {
     fs::write(dir.join("kept"), b"keep").unwrap();
     fs::set_permissions(dir.join("kept"), fs::Permissions::from_mode(0o640)).unwrap();
     let root = temp.path().join("projection");
-    let objects = temp.path().join("objects");
     fs::create_dir(&root).unwrap();
-    fs::create_dir(&objects).unwrap();
     let source = RemoteFs::new(client, digest, temp.path().join("blocks"), None, false).unwrap();
-    let projection = Arc::new(Projection {
-        root: root.clone(),
-        objects,
-        reader: source.reader.clone(),
-        source: Mutex::new(source),
-        #[cfg(target_os = "linux")]
-        snapshot_owner: Default::default(),
-        projected: Mutex::default(),
-        complete: Mutex::default(),
-        reuse_resolved_nodes: false,
-        stream_reads: false,
-        direct_copy: false,
-    });
+    let projection = Arc::new(Projection::new(&root, source).unwrap());
     let owner = BackendAttachment::new_stable_namespace(&root, projection).unwrap();
     let lease = backend::stable_namespace(&root).unwrap().unwrap();
     drop(owner);
@@ -388,29 +353,18 @@ fn image_directory_attributes_stay_lazy_and_yield_to_upper_namespace_changes() {
 #[test]
 fn direct_copy_fills_upper_without_materializing_lower_in_both_copy_paths() {
     for prepared in [false, true] {
-        let (temp, server, client, digest) = fixture();
-        let source =
-            RemoteFs::new(client, digest, temp.path().join("blocks"), None, false).unwrap();
-        let root = temp.path().join("projection");
-        let objects = temp.path().join("objects");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&objects).unwrap();
-        let projection = Arc::new(Projection {
-            root: root.clone(),
-            objects: objects.clone(),
-            reader: source.reader.clone(),
-            source: Mutex::new(source),
-            #[cfg(target_os = "linux")]
-            snapshot_owner: Default::default(),
-            projected: Mutex::default(),
-            complete: Mutex::default(),
-            reuse_resolved_nodes: false,
-            stream_reads: false,
-            direct_copy: true,
-        });
-        projection.project(Path::new("large")).unwrap();
-        let _owner = backend::BackendAttachment::new_stable_namespace(&root, projection).unwrap();
-        let core = OverlayCore::new(vec![root.clone()], temp.path().join("upper"), None).unwrap();
+        let (temp, server, client, handle, _) = portable_fixture(false);
+        let image = image(client, handle, temp.path());
+        let root = image.root();
+        let objects = root.parent().unwrap().join("objects");
+        let core =
+            OverlayCore::new(vec![root.to_owned()], temp.path().join("upper"), None).unwrap();
+        assert!(
+            backend::direct_file_source(&root.join("large"))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(server.reads.load(Ordering::Relaxed), 0);
         let copies = if prepared {
             core.prepare_copy_ups(&["large".into()], false).unwrap()
         } else {
@@ -418,8 +372,14 @@ fn direct_copy_fills_upper_without_materializing_lower_in_both_copy_paths() {
         };
         let _installed = core.use_prepared_copy_ups(copies).unwrap();
         let upper = core.copy_up(Path::new("large")).unwrap();
-        assert_eq!(fs::read(&upper).unwrap(), vec![42; 3 * MAX_READ as usize]);
-        assert_eq!(server.reads.load(Ordering::Relaxed), 3);
+        assert_eq!(fs::read(&upper).unwrap(), vec![42; MAX_READ as usize + 9]);
+        assert_eq!(server.reads.load(Ordering::Relaxed), 2);
+        let alias = core.copy_up(Path::new("linked")).unwrap();
+        assert_eq!(
+            fs::metadata(&upper).unwrap().ino(),
+            fs::metadata(alias).unwrap().ino()
+        );
+        assert_eq!(server.reads.load(Ordering::Relaxed), 2);
         assert!(
             fs::read(root.join("large"))
                 .unwrap()

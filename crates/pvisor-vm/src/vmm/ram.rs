@@ -57,14 +57,11 @@ pub(crate) fn root_wal_window() -> std::io::Result<File> {
     Ok(file)
 }
 
-pub(crate) fn open_direct_ring() -> std::io::Result<Arc<File>> {
+pub(crate) fn open_direct_ring(path: &std::path::Path) -> std::io::Result<Arc<File>> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         use nix::fcntl::{fcntl, FcntlArg, SealFlag};
 
-        let path = std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").ok_or(
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "direct ring missing"),
-        )?;
         let file = File::options().read(true).write(true).open(path)?;
         let required = SealFlag::F_SEAL_GROW | SealFlag::F_SEAL_SHRINK | SealFlag::F_SEAL_SEAL;
         if file.metadata()?.len() != DIRECT_RING_SIZE as u64
@@ -78,7 +75,10 @@ pub(crate) fn open_direct_ring() -> std::io::Result<Arc<File>> {
         Ok(Arc::new(file))
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    Err(std::io::ErrorKind::Unsupported.into())
+    {
+        let _ = path;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 pub(crate) fn map_direct_ring(

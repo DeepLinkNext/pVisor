@@ -483,8 +483,6 @@ impl Stage {
             ("PVISOR_CACHE_TOKEN", self.token.clone()),
             ("PVISOR_STARTUP_TIMING", "0".into()),
             ("PVISOR_FS_PROFILE", "0".into()),
-            ("PVISOR_LAZY_IMAGE_V2", "1".into()),
-            ("PVISOR_LAZY_INDEX_PAGES", "1".into()),
             ("XDG_CACHE_HOME", cache.clone()),
             ("XDG_CONFIG_HOME", format!("{target}/config")),
             ("PVISOR_RUN_HOME", format!("{target}/runs")),

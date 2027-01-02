@@ -92,6 +92,9 @@ impl VmConfiguration for VmBuilder {
     fn read_only_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()> {
         self.inner.filesystem(tag, path, 0, true)
     }
+    fn can_attach_workspace_wal(&self) -> bool {
+        false
+    }
     fn stage_filesystem(
         &mut self,
         index: Arc<File>,
@@ -113,6 +116,12 @@ impl VmConfiguration for VmBuilder {
     }
     fn stage_rootfs(&mut self, overlay: OverlayConfig) -> io::Result<()> {
         self.overlay("/dev/root", overlay, 0)
+    }
+    fn require_root_wal(&mut self) -> io::Result<()> {
+        Err(unsupported("root WAL"))
+    }
+    fn request_readonly_flush_elision(&mut self) -> io::Result<()> {
+        Err(unsupported("read-only FLUSH elision"))
     }
     fn overlay(&mut self, tag: &str, overlay: OverlayConfig, shm_size: usize) -> io::Result<()> {
         Err(unsupported("overlay"))

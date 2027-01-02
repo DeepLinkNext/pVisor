@@ -99,6 +99,7 @@ impl RootStage {
     }
 
     pub(crate) fn read_wal(&self, window: &File, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        #[cfg(test)]
         if let Some(index) = &self.handoff {
             return index.read(
                 window,

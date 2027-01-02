@@ -1792,7 +1792,8 @@ the workload before capture and refresh such application state per child.
 ### Experimental Rust root WAL live fork
 
 Use a CLI built with a compatible native kernel on Linux x86-64 KVM.
-Keep both settings for the parent and the branch command. Use an isolated
+Keep the kernel selection for the parent and the branch command. RNGK
+live fork requires a root WAL and fails if it cannot be installed. Use an isolated
 image with no external mounts. Flush application buffers and pause writers
 until branching completes. The source supervisor calls syncfs on the root
 before capture. A sync error or missing acknowledgement fails the branch.
@@ -1800,7 +1801,7 @@ This publishes pending guest filesystem writes to the host upper. It cannot
 flush userspace buffers or serialize concurrent application writes.
 
 ```sh
-export PVISOR_GUEST_KERNEL=rust-native PVISOR_REQUIRE_ROOT_WAL=1
+export PVISOR_GUEST_KERNEL=rust-native
 pvisor run -d --branchable --network none --cpus 1 --memory 384m --name source IMAGE COMMAND
 # Wait for the application's readiness signal.
 pvisor container branch source --names child1 child2
@@ -1847,11 +1848,11 @@ delta files. Nested branches and durable snapshots are unsupported.
 
 For disposable Linux x86-64 KVM children, create a fresh mode-0700 directory
 owned by the runner on the same ext4 filesystem as the store. Use a canonical
-absolute path outside both the store and the image. Keep the Rust root WAL
-settings above and set these options on the branch command.
+absolute path outside both the store and the image. Keep the Rust kernel
+selection above and set these options on the branch command.
 
 ```sh
-PVISOR_WAL_SYNC=tree PVISOR_EXPERIMENTAL_FORK_REDO_DIR="$store" \
+PVISOR_EXPERIMENTAL_FORK_REDO_DIR="$store" \
 PVISOR_FORK_REDO_TRACE=1 pvisor container branch source --names child1 child2
 ```
 
@@ -2046,43 +2047,36 @@ plans metadata in O(N) memory while staging encoded content on disk and bounding
 upload concurrency. See [the storage design](../../docs/src/en/design/experimental/image-pack/index.md).
 
 Fixed Image Pack direct-image attachments additionally register a stable *logical*
-namespace lease; legacy sources do not. Experimental
-`PVISOR_VM_FS_LOGICAL_DIRECTORY_CACHE=1` lets eligible no-journal VM image views
-use the existing guest directory mirror without declaring their growing physical
-projections Immutable. The default is off. Every lower must be physically
+namespace lease; legacy sources do not. Eligible no-journal VM image views
+automatically use the guest directory mirror without declaring their growing physical
+projections Immutable. Linux firmware limits this to root image projections.
+Every lower must be physically
 Immutable or have an exact-root trusted backend lease; live/native mutable
 directories and staged apply journals never gain eligibility. Native metadata
-caches, DAX and data-object qualification are unchanged by this switch alone. Capture/restore of an
+caches and DAX eligibility are independent. Capture/restore of an
 enabled logical-mirror owner is explicitly unsupported.
 
-Separate `PVISOR_VM_FS_LOGICAL_DATA_CACHE=1` additionally opts eligible Linux
-no-journal Image Pack views into independent guest content-page caching. It uses the
+Eligible Linux Image Pack roots also negotiate independent guest content-page caching. It uses the
 leased logical object/length domain, not native placeholder inode identity.
 Native open-description checks, verified content reads, upper separation and
-capture refusal remain. Guest/host writeback and DAX are outside this experiment;
-the flag defaults off and old peers retain ordinary reads.
+capture refusal remain. Guest/host writeback and DAX are excluded;
+old peers retain ordinary reads.
 
-`PVISOR_VM_FS_REUSE_LAZY_NODES=1` is a default-off direct-image experiment.
-Only fixed Image Pack sources reuse a positive Node after this projection has completed
-its full no-symlink ancestor walk and native publication. Reuse consults the
-existing inode/path tables; no second metadata cache or negative cache is added.
-Unprojected names, legacy sources and traversal failures retain the original
-walk. Values other than `0`/`1` fail attachment before serving requests.
+Direct lazy images select their data path from the pinned image handle.
+Only fixed Image Pack projections reuse positive nodes after a complete
+no-symlink ancestor walk and native publication. A directory listing alone
+does not establish that a path is safe to reuse. Legacy sources still walk
+the path and materialize the lower file before copying its contents.
 
-`PVISOR_VM_FS_STREAM_LAZY_READS=1` streams verified content-cache slices into the
-VM reply sink instead of constructing an intermediate owned payload Vec. It is
-default-off (`0`), rejects other values, retains normal block verification and
-EOF rules, and does not retain guest buffers after the request. A failed request
-may have copied a verified prefix but must publish an error, not a partial success.
-Native FD reads and the host FUSE owned-buffer path are unchanged.
+VM reads stream verified blocks into the borrowed reply sink. EOF may shorten
+a read, but a sink or verification error must not publish a partially filled
+reply as a success. Native FD reads and host FUSE owned-buffer reads are unchanged.
 
-`PVISOR_VM_FS_DIRECT_LAZY_COPY=1` lets fixed Image Pack producers fill Core's
-private upper temporary file from verified blocks, without first materializing
-and syncing a complete native lower copy. It is default-off, rejects other values,
-retains preimage/metadata/source validation and full-length checks, and never
-publishes a partial destination on error. Ordinary and prepared copy-up paths
-use the same capability. Snapshot export and explicit native lower materialization
-retain their existing behavior; this does not implement block/extent COW.
+For fixed Image Pack sources, ordinary and prepared copy-up fill Core's private
+upper temporary file directly from verified blocks. Preimage ordering, metadata,
+source validation and full-length checks still precede publication. A failed
+copy leaves the lower visible. Snapshot export and explicit materialization
+still produce complete native files.
 
 Guest mmap uses the existing ordinary virtio-fs/page-cache path; this change does
 not enable DAX or make the mutable physical projection Immutable. A cold small
@@ -2401,7 +2395,9 @@ default-server probing and local-pool fallback in one private source resolver.
 An implicit default socket that is missing, refuses connections or exceeds
 the platform's Unix socket path limit selects the local pool. Authentication,
 protocol, permission and explicitly configured source failures remain errors.
-`PVISOR_CACHE_SERVER=off` selects local storage.
+Without a backend or location override, `PVISOR_CACHE_SERVER=off`
+selects writable local storage. Read-only requests are rejected before opening
+the pool; use `PVISOR_CACHE_LOCATION` for a read-only object repository.
 Setting a cache token or read-only override also makes discovery
 explicit; a non-Unicode token is an error rather than an ignored credential.
 TCP endpoints require a literal loopback address and `PVISOR_CACHE_TOKEN` of at
@@ -2487,14 +2483,10 @@ counts/timings, not credentials or image paths; read after process teardown.
 Live snapshots are approximate, killed-process gauges may remain nonzero,
 and files are not reboot-durable. The benchmark caller owns file cleanup.
 
-For engineering comparison only, set
-`PVISOR_LAZY_IMAGE_V2=0` before constructing the client and VM runner to disable
-client index pages, metadata prefetch and connection reuse; the wire protocol
-remains V2 in every mode. Set `PVISOR_LAZY_INDEX_PAGES=0` with V2 enabled to retain the previous
-RPC/prefetch path and pooling. These are private
-rollout/benchmark overrides, not a persisted image-format version or CLI feature.
-Both A/B modes retain the shared pagination and correctness fixes. The inherited
-host environment carries the setting through private runner reconstruction.
+Lazy image socket clients use V2 and reuse connections after verified exchanges.
+They read index pages when the server advertises metadata page support.
+Without that capability they use metadata RPCs with bounded directory prefetch.
+An index read failure does not authorize a fallback to RPCs.
 See the [archived same-artifact NumPy A/B](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/lazy_image_v2.py); historical
 Docker measurements are a different cohort. Contract tests cover real portable
 pagination, negative-cache remounts, bounded prefetch, Unix/TCP framing, rejected V1
@@ -2606,13 +2598,11 @@ rootfs selection.
 
 On Linux x86_64, a fresh native launch with an authenticated prepared-rootfs
 selector, its matching retained `SnapshotBase`, and no capture/restore binding
-requests read-only local-FLUSH elision when
-`PVISOR_VM_FS_READONLY_FLUSH_ELISION` is unset. This preference is applied only to
-that native child, without changing the Host environment or generic VM worker
-default. Explicit `0` disables it; explicit `1`, invalid values and non-UTF8
-values pass unchanged to the existing strict worker parser. Other platforms,
-ordinary rootfs/Immutable declarations, and SDK callers using only
-`with_rootfs_base` retain the unset-off behavior and their existing checkpoint
+requests read-only local-FLUSH elision for Linux firmware via the private
+runner specification. Set `vm.preserve_readonly_flush = true` or
+`VmSettings::preserve_readonly_flush` to keep ordinary FLUSH on that VM.
+Other platforms, ordinary rootfs/Immutable declarations, and SDK callers using only
+`with_rootfs_base` retain ordinary FLUSH and their existing checkpoint
 capabilities. SDK callers consuming the authenticated `prepared_rootfs` selector
 share its existing capture-unsupported contract and this scoped Linux default.
 Actual negotiation still requires the guest capability, guest cache, WB0/DAX0
@@ -2714,16 +2704,14 @@ PVisor, managed Session completion, compact journals, Bundle generation and self
 VM isolation, but omits CLI frontend/owner orchestration. Its Ready timings are
 comparable within this four-condition cohort, not to previous CLI Ready measurements.
 
-For same-artifact/same-input A/B keep declarations unchanged and set
-`PVISOR_DISABLE_IMMUTABLE_LOWER_CACHE=1` before constructing the serving host
-process/VM runner for the no-cache control; unset for caching.
+The immutable lower metadata cache follows the physical layer declarations.
+Only `pvisor-overlay-core/test_utils` builds accept a diagnostic disable override.
 `PVISOR_FS_PROFILE=1` reports `overlay-core` hit/miss/eviction `units`; see
 that crate's README for exact names and capacity. This is a metadata/path/parent
 cache only: no directory inventory/content cache or kernel TTL change. Native
 VM root devices now additionally retain guest data pages on read-only regular
 OPENs from explicitly immutable physical lowers; workspace, upper and mutable
-lowers keep their original OPEN behavior. This defaults to the `root-data`
-profile; `PVISOR_VM_CACHE_EXPERIMENT=off` in the serving runner disables it.
+lowers keep their original OPEN behavior. The `root-data` policy is automatic.
 This does not promote any of the mutable sources listed above or use
 `VmSettings.rootfs_immutable`'s apply restriction as a stability proof. See
 the [VM data-cache contract](../pvisor-vm/README.md#rootfs-data-cache-default).
@@ -3396,9 +3384,8 @@ independent. Each child retains its own seal and policy checks.
 The shared tree uses the existing verified filesystem pool and durable references.
 Native restore still sets `protect_target=true`: review is supported, apply to
 this baseline remains rejected. This does not introduce a writable target binding
-or change ordinary Session apply/conflict/ledger semantics. The private engineering
-control `PVISOR_SNAPSHOT_WORKSPACE_SHARING=0` forces the existing copy path; unset
-or `1` allows qualified seeds, and other values fail restore. No offload or RAM
+or change ordinary Session apply/conflict/ledger semantics. Sharing is selected
+automatically for qualified seeds. No offload or RAM
 mapping contract changes. First publication cost remains and is measured separately
 from reuse; no performance gain is established by eligibility tests alone.
 

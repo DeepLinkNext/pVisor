@@ -1693,14 +1693,7 @@ pub(super) mod native {
         // prevents the runner/coordinator from granting it a writable role.
         // Packed/dirty/composed/otherwise unsupported seeds keep the full copy.
         let share = cfg!(target_os = "linux") && published.can_share_layers(&references)?;
-        let seed_sharing = match std::env::var("PVISOR_SNAPSHOT_WORKSPACE_SHARING") {
-            Ok(value) if value == "0" => false,
-            Ok(value) if value == "1" => true,
-            Err(std::env::VarError::NotPresent) => true,
-            _ => anyhow::bail!("PVISOR_SNAPSHOT_WORKSPACE_SHARING must be 0 or 1"),
-        };
         if share
-            && seed_sharing
             && clean_workspace_seed(
                 &saved.root,
                 saved.workspace.as_ref(),

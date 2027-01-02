@@ -189,7 +189,7 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **Motivation：** 频繁创建短任务环境时，用户需要判断本地压缩池的磁盘收益、已有镜像的启动／读取与实例内存成本，及远程按需读取相对完整拉取是否划算，明确服务准备如何摊销。
 - **想要的结论：** 同一固定 linux/amd64 digest、同一负载下（Ubuntu shell、Python 标准库／NumPy 脚本与可选 PyTorch CPU 导入分别成批，不合并），原生 Docker 与 pVisor 的完整本地库存、预准备运行成本、cache-service 客户端冷/热 ready／completion／响应量与首次／重复读取；明确服务端准备与 staging，不解释为纯 VMM 或解压差异。
 - **实验设计：** 开源 Distribution registry 提供固定 OCI 镜像，pvisor daemon start --cache-server 提供同镜像文件索引和内容。两服务均为本机 loopback，无人工延迟时只能解释为本机模拟远程协议，不是 WAN。按独立网络条件分批；配置两核/2 GiB（容器硬限制与 VM guest RAM 不等价，Docker daemon/containerd 未作整机两核约束，必须披露），随机交替每组至少 30 次，冷客户端缓存后紧接热缓存，新 guest/容器与工作区。Ubuntu 负载校验发行版身份和 shell 输出；Python 负载禁用 bytecode 写入，固定单线程，校验 Python/库版本和确定性 NumPy 数组与矩阵运算（可选 PyTorch 还须校验 CPU-only build 和张量运算），ready 为全部校验后的唯一输出。两组均要求成功退出；失败单列，不剔除慢有效样本。预热/预检不纳入正式样本；非分离分布 P50、分离分布各簇比例和中位数、参考 P95、配对 bootstrap 95% CI。镜像服务端拉取/解包/索引时间单独保留，原始日志、源码和制品摘要放 `.data/`。不回答完整 OS 引导、真实 WAN、并发或大型任务性能。
-- **当前实现复测：** 新静态 release 的 Docker/lazy 对照按负载独立成批，显式启用客户端索引页、上游连接池及持久私有桥；私有 namespace 隔离已有 Host listener。可使用校验后的原始压缩 OCI blobs 发布新 registry，并复制支持的 cache store，此时仅报告缓存准备成本，不沿用历史首次拉取耗时；Read Data、Metadata Data 和总响应分别计数。旧批次保留且不与新批次合并或计算实现加速比。
+- **当前实现复测：** 新静态 release 的 Docker/lazy 对照按负载独立成批，使用默认的上游连接池及持久私有桥，客户端按服务能力选择索引页；私有 namespace 隔离已有 Host listener。可使用校验后的原始压缩 OCI blobs 发布新 registry，并复制支持的 cache store，此时仅报告缓存准备成本，不沿用历史首次拉取耗时；Read Data、Metadata Data 和总响应分别计数。旧批次保留且不与新批次合并或计算实现加速比。
 - **TurboOCI 对照协议：** [具体协议](../benchmark/startup/TURBO_OCI.md)回答“相同 OCI 来源与应用下，TurboOCI 和 pVisor 的按需路径分别缩短多少客户端等待，准备和传输成本是多少”。四组为相同 containerd/runc 的 eager OCI 与 TurboOCI，以及相同 pVisor VM 的 eager OCI 与文件索引 lazy；内部比较加载路径，跨运行时仅比较完整产品路径。原四项公开表缺少镜像身份和负载脚本，不称精确复现；先固定 shell 与 NumPy 同类负载。独立服务、namespace 和缓存，禁止调用上游全局清理脚本；Range 206 与 200 的实际字节、元数据与内容分别计数。先预检，再按轮随机交替冷客户端及紧随其后的热客户端，3 次预热、30 个正式样本，正确性与证据门禁同上。独立 OverlayBD/TCMU 后端已部署并通过 TurboOCI shell 功能验证，操作见[部署记录](../benchmark/startup/OVERLAYBD_LAB.md)；正式四组采样/审计尚未接通，不产生或发布新性能结果。
 - **历史入口：** `lazy_startup.py`。
 
@@ -210,6 +210,8 @@ Design: 负载、对照、控制变量与有效样本判据。
 - **相同 stage 执行器的文件加载对照：** `benchmark/startup/stage_lazy_compare.py` 回答“去掉 VM/容器执行边界差异后，同一 pVisor host staged 任务从两种按需镜像文件系统读取同源文件，需要多久、传输多少”。两组分别为公开 cache API 持有的真实 host FUSE lower 与 TurboOCI/OverlayBD ext4 lower；同一宿主工具读取并校验固定 Ubuntu 镜像文件，在独立 stage 中只读校验，不能称镜像内程序启动。完整计时包含客户端打开/拉取和挂载、同一 staged CLI 到正确输出与正常退出；另报已挂载后的 stage 子阶段。固定 CPU 12,13、服务 14,15，保留宿主页缓存，不将其称冷磁盘；每轮新挂载与可写 stage、冷客户端后紧接热客户端，3 次预热与30轮随机配对。先功能预检；冷内容非零、热内容零、来源文件摘要、实际 FUSE/ext4 mount、host Bundle、空 changeset、正常退出与资源清理都必须成立，失败使整批无效。保存原始请求/字节、时钟、制品、后台负载、配对95% CI，分布分离时分簇报告；不合并原 VM/容器成绩，不发布为 OCI rootfs 执行支持。
 
 ### B-LAZY-ENG：小文件 lazy image V2 的工程对照 {#b-lazy-eng}
+
+本节开关仅适用于历史冻结制品，当前产品不再读取这些变量。
 
 - **未准备：** `filesystem/lazy_image.json`。
 
@@ -360,6 +362,7 @@ Design: 负载、对照、控制变量与有效样本判据。
   七项复测及局部 OPEN 退化保留于 `filesystem/MACOS_OPTIMIZATION_REPORT.md`，
   原始批次 `benchmark/.data/macos-*`。这是同二进制开关 A/B，
   不是优化前后默认配置的版本级性能门禁，也不代表组合或完整 Agent 收益。
+- **历史对照范围：** 下列后续实验的环境变量仅适用于当时的冻结制品，不能用当前产品重建这些 A/B 组。
 - **后续1／已解析lazy对象复用：** `logical_directory_ab.py --experiment lazy-nodes`，
   固定逻辑目录镜像和既有名称/prepared-copy-up开启，仅切换
   `PVISOR_VM_FS_REUSE_LAZY_NODES=0/1`。同一release CLI和静态guest、本地V2

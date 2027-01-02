@@ -608,7 +608,8 @@ path exceeds 256 components (bounding parent identity storage too). First misses
 collect complete parent identities; this can cost more than an uncached shallow
 stat. No kernel TTL, KEEP_CACHE or content caching policy changes are made.
 
-For same-artifact/same-input A/B, keep the immutable declarations identical and
+Production builds cache eligible immutable lowers automatically. For same-artifact
+A/B, build with `pvisor-overlay-core/test_utils`, keep the declarations identical and
 set `PVISOR_DISABLE_IMMUTABLE_LOWER_CACHE=1` in the serving host process before
 Core construction for the uncached control. Unset it for caching. This only
 disables optimization, not the caller's contract. `PVISOR_FS_PROFILE=1` emits
@@ -636,6 +637,10 @@ requires final cumulative records for the entire registered set and all expected
 component families. A missing instance is unknown work, never a zero request count.
 Legacy logs without registration remain partial evidence. Disabled profiles and
 explicit in-memory test profiles emit no registration.
+The VM console may share a nonblocking stderr pipe. Profile writes resume
+from the unwritten suffix under backpressure, with a 250 ms retry budget per
+record. An unavailable sink can leave incomplete diagnostics, not a worker
+panic. The synchronous phase ioctl reports a failed write to its caller.
 The [owned-lower host FUSE experiment](https://github.com/DeepLinkNext/pVisor/blob/555e750105e8072e0b85030dfb36226c66dae206/benchmark/pvisor/IMMUTABLE_LOWER_CACHE_REPORT.md)
 records same-contract cache-off/on engineering measurements; it does not establish
 OCI/VM performance or review-journal costs.

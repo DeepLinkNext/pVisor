@@ -31,6 +31,9 @@ struct Args {
     /// Empty fixture directory, disjoint from rootfs; use it for a fresh rootfs stage.
     #[arg(long)]
     stage_workspace: Option<PathBuf>,
+    /// Reject a staged probe if the root WAL cannot be installed.
+    #[arg(long, requires = "stage_workspace")]
+    require_root_wal: bool,
     /// Route stdin, stdout and stderr through the named virtio-serial ports (requires pipes).
     #[arg(long)]
     task_stdio: bool,
@@ -99,6 +102,9 @@ fn run(args: Args) -> anyhow::Result<()> {
             access_policy: Default::default(),
             semantics: PermissionSemantics::LinuxComplete,
         })?;
+        if args.require_root_wal {
+            vm.require_root_wal()?;
+        }
     } else if let Some(ttl_ms) = args.root_metadata_ttl_ms {
         vm.filesystem_with_metadata_ttl(
             "/dev/root",
@@ -177,5 +183,14 @@ mod tests {
             .is_err());
         }
         assert!(Cli::try_parse_from(["vm_api_case", "--rootfs", "root"]).is_err());
+        assert!(Cli::try_parse_from([
+            "vm_api_case",
+            "--rootfs",
+            "root",
+            "--require-root-wal",
+            "--",
+            "/probe"
+        ])
+        .is_err());
     }
 }

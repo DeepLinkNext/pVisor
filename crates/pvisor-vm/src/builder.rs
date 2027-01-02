@@ -1,12 +1,12 @@
 use crate::{
-    api::{VmmHandle, GUEST_INIT_PATH},
+    api::{GUEST_INIT_PATH, VmmHandle},
     backend::{Architecture, Backend, NativeBackend},
     firmware::KernelOwner,
     polly::event_manager::EventManager,
     vmm::{
         resources::{ReclaimPolicy, TsiFlags, VmResources},
         vmm_config::{
-            kernel_cmdline::{KernelCmdlineConfig, DEFAULT_KERNEL_CMDLINE},
+            kernel_cmdline::{DEFAULT_KERNEL_CMDLINE, KernelCmdlineConfig},
             machine_config::VmConfig,
             vsock::VsockDeviceConfig,
         },
@@ -15,9 +15,9 @@ use crate::{
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use crate::{
     devices::virtio::fs::{
+        OverlayConfig,
         passthrough::PermissionSemantics,
         virtual_entry::{VirtualDirEntry, VirtualEntry, VirtualEntryContent},
-        OverlayConfig,
     },
     vmm::vmm_config::fs::{FsDeviceConfig, OverlaySource},
 };
@@ -31,6 +31,28 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootWalPolicy {
+    Disabled,
+    Preferred,
+    Required,
+}
+
+// Resolve both inputs together before choosing which device owns the memory window.
+struct DirectInet {
+    route: std::ffi::OsString,
+    ring: Option<PathBuf>,
+}
+
+impl DirectInet {
+    fn resolve(mut get: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Option<Self> {
+        Some(Self {
+            route: get("PVISOR_DIAG_NATIVE_DIRECT_INET")?,
+            ring: get("PVISOR_DIAG_NATIVE_DIRECT_RING").map(PathBuf::from),
+        })
+    }
+}
+
 /// Single-use, owned configuration. `run` consumes it and keeps firmware and
 /// synthetic file payloads alive through the event loop. One runner owns one VM.
 pub(crate) struct Builder<B: Backend = NativeBackend> {
@@ -39,12 +61,13 @@ pub(crate) struct Builder<B: Backend = NativeBackend> {
     firmware_path: Option<PathBuf>,
     implicit_init: bool,
     deferred_root: bool,
-    prefer_root_wal: bool,
+    root_wal_policy: RootWalPolicy,
     guest_idle: bool,
     disable_proactive_compaction: bool,
     idle_offload_minimum: std::time::Duration,
     guest_cmdline: Option<KernelCmdlineConfig>,
     vsock_ports: HashMap<u32, (PathBuf, bool)>,
+    direct_inet: Option<DirectInet>,
     exit_hook: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
     backend: PhantomData<B>,
 }
@@ -64,12 +87,17 @@ impl<B: Backend> Builder<B> {
             })
             .map_err(io::Error::other)?;
         Ok(Self {
+            direct_inet: if resources.rust_native_kernel {
+                DirectInet::resolve(|key| std::env::var_os(key))
+            } else {
+                None
+            },
             resources,
             kernel: KernelOwner::default(),
             firmware_path: None,
             implicit_init: cfg!(feature = "init-blob"),
             deferred_root: false,
-            prefer_root_wal: false,
+            root_wal_policy: RootWalPolicy::Disabled,
             guest_idle: false,
             disable_proactive_compaction: false,
             idle_offload_minimum: std::time::Duration::from_secs(1),
@@ -299,7 +327,10 @@ impl<B: Backend> Builder<B> {
         Ok(())
     }
 
-    pub(crate) fn on_exit(&mut self, hook: Box<dyn FnOnce(bool) + Send + 'static>) -> io::Result<()> {
+    pub(crate) fn on_exit(
+        &mut self,
+        hook: Box<dyn FnOnce(bool) + Send + 'static>,
+    ) -> io::Result<()> {
         if self.exit_hook.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -364,7 +395,40 @@ impl<B: Backend> Builder<B> {
         )
     ))]
     pub(crate) fn prefer_root_stage(&mut self) {
-        self.prefer_root_wal = true;
+        if self.root_wal_policy == RootWalPolicy::Disabled {
+            self.root_wal_policy = RootWalPolicy::Preferred;
+        }
+    }
+
+    pub(crate) fn request_readonly_flush_elision(&mut self) -> io::Result<()> {
+        if !cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(any(feature = "tee", feature = "aws-nitro"))
+        )) || self.resources.rust_native_kernel
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "read-only FLUSH elision requires Linux x86-64 firmware",
+            ));
+        }
+        self.resources.readonly_flush_elision = true;
+        Ok(())
+    }
+
+    pub(crate) fn require_root_wal(&mut self) -> io::Result<()> {
+        if self.root_wal_policy == RootWalPolicy::Disabled
+            || !self.resources.rust_native_kernel
+            || !self.implicit_init
+            || !cfg!(pvisor_root_stage_wal_compatible)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "root WAL requires a staged RNGK root and compatible kernel",
+            ));
+        }
+        self.root_wal_policy = RootWalPolicy::Required;
+        Ok(())
     }
 
     #[cfg(all(
@@ -385,7 +449,7 @@ impl<B: Backend> Builder<B> {
         let branch = self.resources.snapshot_profile && self.resources.rust_native_kernel;
         let restoring = branch && self.resources.machine_restore.is_some();
         if !cfg!(pvisor_root_stage_wal_compatible)
-            || !self.prefer_root_wal
+            || self.root_wal_policy == RootWalPolicy::Disabled
             || !self.implicit_init
             || !self.resources.rust_native_kernel
             || (!branch
@@ -394,7 +458,7 @@ impl<B: Backend> Builder<B> {
                     || self.resources.ram_backing.is_some()))
             || self.resources.shared_kernel_base.is_some()
             || self.resources.fs.iter().any(|fs| fs.shm_size.is_some())
-            || std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
+            || self.direct_ring_requested()
             || self
                 .resources
                 .fs
@@ -732,7 +796,7 @@ impl<B: Backend> Builder<B> {
         }
         #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
         if ((self.resources.snapshot_profile && self.resources.rust_native_kernel)
-            || std::env::var_os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|value| value == "1"))
+            || self.root_wal_policy == RootWalPolicy::Required)
             && self.resources.root_wal.is_none()
         {
             let reason = if cfg!(pvisor_root_stage_wal_compatible) {
@@ -764,9 +828,6 @@ impl<B: Backend> Builder<B> {
                 epoch.as_nanos()
             )
             .unwrap();
-            if wal.stage.handoff_enabled() {
-                prolog.push_str(" pvisor_wal_handoff=1");
-            }
             if self.resources.snapshot_profile {
                 prolog.push_str(" pvisor_wal_fork=1");
             }
@@ -788,7 +849,7 @@ impl<B: Backend> Builder<B> {
             if std::env::var_os("PVISOR_RNGK_SYSCALL_PROFILE").is_some_and(|v| v == "1") {
                 prolog.push_str(" pvisor_syscall_profile=1");
             }
-            if let Some(value) = std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_INET") {
+            if let Some(direct) = &self.direct_inet {
                 use std::{fmt::Write as _, net::SocketAddrV4};
                 let invalid = || {
                     io::Error::new(
@@ -796,7 +857,7 @@ impl<B: Backend> Builder<B> {
                         "invalid native direct IPv4 route",
                     )
                 };
-                let value = value.to_str().ok_or_else(invalid)?;
+                let value = direct.route.to_str().ok_or_else(invalid)?;
                 let (role, endpoints) = value.split_once(',').ok_or_else(invalid)?;
                 let (local, remote) = endpoints.split_once(',').ok_or_else(invalid)?;
                 let local = local.parse::<SocketAddrV4>().map_err(|_| invalid())?;
@@ -818,7 +879,7 @@ impl<B: Backend> Builder<B> {
                     return Err(invalid());
                 }
                 write!(prolog, " pvisor_direct_inet={role},{local},{remote}").unwrap();
-                if std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some() {
+                if let Some(path) = &direct.ring {
                     if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
                         || self.resources.ram_backing.is_some()
                     {
@@ -827,7 +888,7 @@ impl<B: Backend> Builder<B> {
                             "native direct ring requires Linux x86_64 with private guest RAM",
                         ));
                     }
-                    let ring = crate::vmm::ram::open_direct_ring()?;
+                    let ring = crate::vmm::ram::open_direct_ring(path)?;
                     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                     {
                         if self.resources.split_irqchip
@@ -937,6 +998,7 @@ impl<B: Backend> Builder<B> {
             .map_err(io::Error::other)?;
         self.resources
             .set_vsock_device(VsockDeviceConfig {
+                direct_ring: self.resources.direct_ring.is_some(),
                 vsock_id: "vsock0".into(),
                 guest_cid: 3,
                 host_port_map: None,
@@ -1094,17 +1156,25 @@ mod firmware_tests {
 
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 impl<B: Backend> Builder<B> {
-    fn check_stage_profile(&self, restoring: bool) -> io::Result<()> {
+    fn direct_ring_requested(&self) -> bool {
+        self.direct_inet
+            .as_ref()
+            .is_some_and(|route| route.ring.is_some())
+    }
+
+    pub(crate) fn check_stage_profile(&self, restoring: bool) -> io::Result<()> {
         if !self.resources.rust_native_kernel
             || restoring
             || self.resources.snapshot_profile
-            || self.prefer_root_wal
+            || self.root_wal_policy != RootWalPolicy::Disabled
             || self.guest_cmdline.is_some()
             || self.resources.fs.iter().any(|fs| fs.shm_size.is_some())
-            || std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
+            || self.direct_ring_requested()
         {
-            return Err(io::Error::new(io::ErrorKind::Unsupported,
-                "stage index requires fresh RNGK without root WAL, snapshots, custom commands, DAX or direct ring"));
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "stage index requires fresh RNGK without root WAL, snapshots, custom commands, DAX or direct ring",
+            ));
         }
         Ok(())
     }
@@ -1129,10 +1199,7 @@ impl<B: Backend> Builder<B> {
         use crate::vmm::resources::{RootWal, WAL_STAGE_TAG};
         use rand::TryRngCore;
         use std::os::unix::fs::FileExt;
-        if !cfg!(pvisor_stage_wal)
-            || self.resources.fs.iter().any(|fs| fs.fs_id == WAL_STAGE_TAG)
-            || std::env::var_os("PVISOR_WAL_HANDOFF").is_some_and(|v| v == "1")
-        {
+        if !cfg!(pvisor_stage_wal) || self.resources.fs.iter().any(|fs| fs.fs_id == WAL_STAGE_TAG) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "requires a dedicated compatible RNGK workspace WAL",
@@ -1175,7 +1242,7 @@ impl<B: Backend> Builder<B> {
         index: Arc<File>,
         objects: Arc<dyn pvisor_overlay_core::backend::ImageObjects>,
     ) -> io::Result<()> {
-        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
         use std::os::unix::fs::{FileExt, MetadataExt};
         self.check_stage_profile(self.resources.machine_restore.is_some())?;
         let meta = index.metadata()?;
@@ -1599,6 +1666,10 @@ impl<B: Backend> Builder<B> {
 ))]
 impl<B: crate::backend::SnapshotBackend> Builder<B> {
     pub fn snapshot_profile(&mut self) -> io::Result<()> {
+        self.configure_snapshot_profile(self.resources.machine_restore.is_some())
+    }
+
+    fn configure_snapshot_profile(&mut self, restoring: bool) -> io::Result<()> {
         if self.deferred_root {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1606,13 +1677,16 @@ impl<B: crate::backend::SnapshotBackend> Builder<B> {
             ));
         }
         if self.resources.rust_native_kernel
-            && !(cfg!(all(target_os = "linux", target_arch = "x86_64"))
-                && self.resources.vcpu_config().vcpu_count <= 2
-                && std::env::var_os("PVISOR_REQUIRE_ROOT_WAL").is_some_and(|v| v == "1"))
+            && !(cfg!(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                pvisor_root_stage_wal_compatible
+            )) && self.resources.vcpu_config().vcpu_count <= 2
+                && (restoring || self.resources.ram_backing.is_some()))
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Rust native snapshot requires Linux x86_64 live fork, 1–2 vCPUs and PVISOR_REQUIRE_ROOT_WAL=1",
+                "Rust native snapshot requires Linux x86_64 root WAL, 1–2 vCPUs and live-fork RAM backing or restore",
             ));
         }
         #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -1673,7 +1747,7 @@ impl<B: crate::backend::SnapshotBackend> Builder<B> {
                 "machine restore cannot use writable RAM backing",
             ));
         }
-        self.snapshot_profile()?;
+        self.configure_snapshot_profile(true)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             self.resources.branch_delta = None;
@@ -1731,8 +1805,10 @@ impl NativePolicy {
             }
         };
         // An override can opt out, but never grant an SMP continuation.
-        let syscall = if kvm && single && get("PVISOR_RNGK_VDSO_REDIRECT").is_none_or(|v| v == "1")
-        {
+        let gateway = kvm && single;
+        #[cfg(any(test, feature = "test_utils"))]
+        let gateway = gateway && get("PVISOR_RNGK_VDSO_REDIRECT").is_none_or(|v| v == "1");
+        let syscall = if gateway {
             SyscallPolicy::Gateway
         } else {
             SyscallPolicy::Standard
@@ -1845,6 +1921,32 @@ mod contract_tests {
     use super::*;
     use crate::api::GuestCommand;
 
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    #[rstest::rstest]
+    #[case::ordinary(false, None, false)]
+    #[case::orphan_zero(false, Some("0"), false)]
+    #[case::orphan_path(false, Some("/missing"), false)]
+    #[case::stream_only(true, None, false)]
+    #[case::ring(true, Some("/proc/self/fd/9"), true)]
+    #[case::zero_is_a_path_not_a_switch(true, Some("0"), true)]
+    fn direct_ring_needs_a_route_and_path(
+        #[case] route: bool,
+        #[case] path: Option<&str>,
+        #[case] blocked: bool,
+    ) {
+        let mut vm = test_builder();
+        vm.resources.rust_native_kernel = true;
+        vm.direct_inet = DirectInet::resolve(|key| match key {
+            "PVISOR_DIAG_NATIVE_DIRECT_INET" => {
+                route.then(|| "listen,10.0.0.1:1,10.0.0.2:2".into())
+            }
+            "PVISOR_DIAG_NATIVE_DIRECT_RING" => path.map(Into::into),
+            _ => unreachable!(),
+        });
+        assert_eq!(vm.direct_ring_requested(), blocked);
+        assert_eq!(vm.check_stage_profile(false).is_err(), blocked);
+    }
+
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
@@ -1868,15 +1970,19 @@ mod contract_tests {
         assert!(builder.install_stage(open()?, Arc::new(Objects)).is_err());
         tmp.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o400))?;
-        assert!(builder
-            .install_stage(Arc::new(tmp.as_file().try_clone()?), Arc::new(Objects))
-            .is_err());
+        assert!(
+            builder
+                .install_stage(Arc::new(tmp.as_file().try_clone()?), Arc::new(Objects))
+                .is_err()
+        );
         assert!(builder.resources.fs.is_empty());
         builder.install_stage(open()?, Arc::new(Objects))?;
         assert!(builder.install_stage(open()?, Arc::new(Objects)).is_err());
-        assert!(builder
-            .virtual_file(crate::api::STAGE_TAG, "x", vec![], 0o444, false)
-            .is_err());
+        assert!(
+            builder
+                .virtual_file(crate::api::STAGE_TAG, "x", vec![], 0o444, false)
+                .is_err()
+        );
         let [fs] = &builder.resources.fs[..] else {
             panic!("expected one device")
         };
@@ -2036,11 +2142,13 @@ mod contract_tests {
     #[test]
     fn custom_init_preserves_the_explicit_empty_legacy_command_contract() {
         let result = command_line::<<NativeBackend as Backend>::Arch>(&command()).unwrap();
-        assert!(result
-            .prolog
-            .as_deref()
-            .unwrap()
-            .ends_with(" init=/init.pvisor"));
+        assert!(
+            result
+                .prolog
+                .as_deref()
+                .unwrap()
+                .ends_with(" init=/init.pvisor")
+        );
         assert_eq!(
             result.krun_env.as_deref(),
             Some(" KRUN_INIT=/payload KRUN_WORKDIR=/   ")

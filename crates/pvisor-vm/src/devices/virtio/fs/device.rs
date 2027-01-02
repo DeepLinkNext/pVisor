@@ -19,7 +19,7 @@ use super::ExportTable;
 use super::defs::REQ_INDEX;
 #[cfg(test)]
 use super::overlay::Config as OverlayConfig;
-use super::overlay::{DirectorySource, LowerData};
+use super::overlay::DirectorySource;
 use super::passthrough;
 use super::virtual_entry::VirtualDirEntry;
 use super::worker::{FsWorker, OverlayRole};
@@ -233,7 +233,7 @@ impl Fs {
                 if read_index {
                     avail_features |= READ_INDEX_FEATURE;
                 }
-                if profile.native() && cache.lower != LowerData::Disabled {
+                if profile.native() && cache.verified_lower {
                     avail_features |= DATA_OBJECT_FEATURE;
                 }
             }
@@ -923,7 +923,7 @@ mod tests {
         let mut native = device(profile(true));
         let expected = offered && overlay == Some(true);
         assert_eq!(native.avail_features() & READ_INDEX_FEATURE != 0, expected);
-        let snapshot = device(profile(true).for_session(true, Some(1)));
+        let snapshot = device(profile(true).for_session(true, Some(1), false));
         assert_eq!(snapshot.avail_features() & DATA_OBJECT_FEATURE, 0);
         native.restore_transport(1, 0).unwrap();
         assert_eq!(

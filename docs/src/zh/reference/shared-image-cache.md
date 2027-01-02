@@ -177,7 +177,7 @@ cargo run --locked -p pvisor --example cache_probe -- \
 如需共享缓存，可在 Linux 上缩短 `XDG_CACHE_HOME`，或为客户端和服务端配置相同的较短 socket 路径。
 显式设置缓存参数（包括令牌或只读选项）时，不会因路径过长而回退。
 
-显式设置 `PVISOR_CACHE_SERVER` 时要求该服务可用。设置 `PVISOR_CACHE_SERVER=off` 强制使用本地 Image Pack 池。显式 rootfs 目录不受影响。
+显式设置 `PVISOR_CACHE_SERVER` 时要求该服务可用。未指定后端或仓库位置时，`PVISOR_CACHE_SERVER=off` 选择可写的本地 Image Pack 池。此时设置 `PVISOR_CACHE_READ_ONLY=true` 或 `1` 会在打开池之前报错。需要只读访问时，请通过 `PVISOR_CACHE_LOCATION` 指定对象仓库。显式 rootfs 目录不受影响。
 
 VM 客户端将不可变只读 lower 直接接入 virtio-fs 文件服务，保留现有的可写 upper，不建立中间宿主 FUSE 挂载。host 工具仍通过 FUSE 适配器访问同一后端。元数据按需获取，并在后端使用期间保留在内存中。`metadata_generation` 固定为 revision 的 COMMIT 摘要；socket/文件系统/S3 客户端可持久缓存校验过的属性和目录页，重建 OCI 解包目录不改变已发布 revision。socket/文件系统/S3 客户端将内容以 1 MiB 块缓存到 `<user-cache>/pvisor/blocks/<endpoint-hash>/<read-handle-hash>/`，
 按文件/块为键。macOS 上 `<user-cache>` 为 `~/Library/Caches`；Linux 上为 `$XDG_CACHE_HOME`，通常为 `~/.cache`。此块缓存独立于 `--image-store` 和 `PVISOR_IMAGE_STORE`。小文件占用一个不填充的块；大文件只获取被访问的块。每个后端都会在按文件为键的内存缓存中保留已校验内容，上限 8 MiB 和 4096 块，FIFO 淘汰。热读只复制请求的切片，不重新打开或重新哈希磁盘块。内存未命中时，磁盘块会再次校验；磁盘损坏不会改变已校验并保留在内存中的字节。新块经校验和后原子发布，并通过文件锁在本地进程间共享；损坏的磁盘块会被重新获取。VM 维护私有元数据投影和稀疏占位文件，但 guest READ 使用后端内容，不读取空洞。内核预读可能获取相邻字节，copy-up 和文件摘要需要完整原文件，完整快照或自包含目录导出会补齐全树；普通按需读取不提取完整镜像。

@@ -160,6 +160,11 @@ pub trait RuntimeSupport {
     /// with the current WAL ABI and typed stage inodes. Does not probe KVM
     /// or validate a particular launch.
     fn has_workspace_wal() -> bool;
+    /// Check the current Unix guest writeback override before launching a runner.
+    /// Returns `InvalidInput` for values other than `0/1`, `false/true` or `off/on`.
+    /// Unset is valid. No state is retained; device construction validates again.
+    /// Windows does not use this override and returns success.
+    fn validate_guest_writeback() -> io::Result<()>;
     /// Resolve the platform firmware in an explicit directory, or next to the
     /// current executable when `None`. Returns a canonical absolute regular-file
     /// path. Missing firmware returns `NotFound`; no acquisition, compilation,
@@ -404,6 +409,10 @@ pub trait VmConfiguration: Sized {
     /// return Unsupported. This does not enable immutable-data caching or add
     /// the DAX profile's snapshot restrictions.
     fn read_only_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()>;
+    /// Whether the build and current VM profile permit a workspace WAL.
+    /// Does not reserve resources or validate the index, mount or commit.
+    /// Later configuration can invalidate admission; attachment and boot recheck it.
+    fn can_attach_workspace_wal(&self) -> bool;
     /// Attach one authorized immutable namespace as [`STAGE_TAG`]. Without
     /// `commit`, mount it read-only. With `commit`, select the matching writable
     /// PID 1 mount and keep the host writer lease until teardown. A dedicated
@@ -492,6 +501,19 @@ pub trait VmConfiguration: Sized {
     /// Other profiles and populated stages use the ordinary root overlay. Configuration
     /// validation and errors match `overlay`; failure does not attach a filesystem.
     fn stage_rootfs(&mut self, overlay: OverlayConfig) -> io::Result<()>;
+    /// After `stage_rootfs`, require this VM to use the root WAL instead of
+    /// falling back to an ordinary overlay. Returns `Unsupported` without
+    /// changing the configuration for an unstaged root, non-RNGK guest or
+    /// incompatible build. Remaining device and backing checks occur at `run`;
+    /// an ineligible root then fails before guest entry. This cannot select
+    /// the workspace WAL. Repeated successful requests are idempotent.
+    fn require_root_wal(&mut self) -> io::Result<()>;
+    /// Request local read-only FLUSH negotiation for this VM before `run`.
+    /// Only fresh Linux x86-64 firmware guests can negotiate it. Unsupported
+    /// platforms return `Unsupported` without changing the configuration.
+    /// Snapshot profiles, older guests and ineligible handles keep ordinary
+    /// FLUSH. This request does not grant immutability or change write barriers.
+    fn request_readonly_flush_elision(&mut self) -> io::Result<()>;
     /// Boot with the built-in PID 1 and no overlay layers attached. PID 1 mounts
     /// a second virtio-fs device as the workload root before reading launch JSON.
     /// The first FUSE INIT for that mount calls `prepare` once on a filesystem
@@ -611,6 +633,8 @@ pub trait VmConfiguration: Sized {
     fn vsock_port(&mut self, guest_port: u32, host_path: PathBuf, listen: bool) -> io::Result<()>;
     /// Select snapshot-compatible devices before boot. DAX, nested virtualization
     /// and guest-idle configurations reject the change; no snapshot is captured.
+    /// RNGK live fork requires Linux x86-64, one or two vCPUs, a compatible
+    /// bundle and prior RAM backing or restore. It always requires a root WAL.
     fn snapshot_profile(&mut self) -> io::Result<()>;
     /// Validate and consume restore state for this CPU topology, enabling the
     /// snapshot profile. Writable RAM backing and unsupported device/build profiles
