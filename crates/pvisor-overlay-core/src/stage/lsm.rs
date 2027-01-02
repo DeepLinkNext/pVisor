@@ -197,7 +197,25 @@ enum OpenMode {
     Create,
     Segmented,
     Open(Revision),
+    Published(Revision),
     RecoverTail(Revision),
+}
+
+/// Read-only replay through one externally acknowledged receipt. The owner
+/// must keep published files stable; appending later groups is permitted.
+pub struct PublishedStage(LsmStage);
+
+impl From<LsmStage> for PublishedStage {
+    fn from(store: LsmStage) -> Self {
+        Self(store)
+    }
+}
+
+impl std::ops::Deref for PublishedStage {
+    type Target = LsmStage;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl LsmStage {
@@ -241,6 +259,13 @@ impl LsmStage {
         Self::load(stage, OpenMode::Open(minimum))
     }
 
+    /// Verify exactly the acknowledged prefix of an append-only segmented
+    /// workspace. Does not take the writer lock, recover tails or expose writes.
+    /// The caller must prevent replacement, pruning and truncation during use.
+    pub fn published_view(stage: &Path, tip: Revision) -> io::Result<PublishedStage> {
+        Self::load(stage, OpenMode::Published(tip)).map(PublishedStage)
+    }
+
     /// Explicitly discard an incomplete final append in a segmented store.
     /// Supply the latest externally acknowledged global receipt. Under the
     /// exclusive writer lease, verify every complete group and that floor
@@ -257,7 +282,11 @@ impl LsmStage {
             return Err(invalid("tail recovery requires segmented WAL"));
         }
         let mut store = Self {
-            index: Index::new(stage)?,
+            index: if matches!(mode, OpenMode::Published(_)) {
+                Index::reader()?
+            } else {
+                Index::new(stage)?
+            },
             storage,
             history: vec![Published::genesis(genesis)],
             heads: BTreeMap::from([(0, genesis)]),
@@ -266,14 +295,30 @@ impl LsmStage {
         };
         let starts = store.storage.starts()?;
         let mut verified = std::collections::BTreeSet::new();
-        for &start in &starts {
+        let mut reader = wal::PackReader::default();
+        for (index, &start) in starts.iter().enumerate() {
+            if let OpenMode::Published(tip) = mode
+                && start > tip.number
+            {
+                break;
+            }
             if store.latest().number.checked_add(1) != Some(start) {
                 return Err(invalid("missing or overlapping WAL segment"));
             }
-            for record in store
-                .storage
-                .records(start, Some(&start) == starts.last(), recover)?
-            {
+            let records = if let OpenMode::Published(tip) = mode {
+                let end = starts
+                    .get(index + 1)
+                    .copied()
+                    .map_or(tip.number, |n| tip.number.min(n - 1));
+                (start..=end)
+                    .map(|n| store.storage.published_record(&mut reader, &starts, n))
+                    .collect::<io::Result<Vec<_>>>()?
+            } else {
+                store
+                    .storage
+                    .records(start, Some(&start) == starts.last(), recover)?
+            };
+            for record in records {
                 let (revision, commit, changes) = store.storage.replay(store.latest(), &record)?;
                 let branch = store.validate(&commit, &changes)?;
                 match commit.kind {
@@ -298,6 +343,12 @@ impl LsmStage {
                 }
                 store.install(revision, branch, commit, &changes)?;
             }
+        }
+        if let OpenMode::Published(tip) = mode {
+            if store.latest() != tip {
+                return Err(invalid("published receipt mismatch"));
+            }
+            return Ok(store);
         }
         if let OpenMode::Open(receipt) | OpenMode::RecoverTail(receipt) = mode {
             store.published(receipt)?;
@@ -694,7 +745,9 @@ impl LsmStage {
         } else {
             Self::create(&destination)?
         };
-        child.storage.copy_live(&self.storage, &mut changes)?;
+        child
+            .storage
+            .copy_live(&self.storage, changes.values_mut().flatten())?;
         child.publish(
             changes,
             &[],

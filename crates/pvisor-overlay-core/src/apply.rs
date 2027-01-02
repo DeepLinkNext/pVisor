@@ -3989,6 +3989,47 @@ fn map_guest_owner(source: &Path, uid: &mut u32, gid: &mut u32) -> io::Result<()
     Ok(())
 }
 
+/// Advisory only: compare a staged leaf with its current destination using
+/// publication ownership, content, mode and xattrs. Never authorizes a write.
+/// Tree operations and linked files require a wider comparison and stay pending.
+pub fn proposal_satisfied(record: &OverlayRecord, change: &ChangeEntry) -> io::Result<bool> {
+    let path = change.relative_path();
+    if record.state != OverlayState::Staged
+        || path.as_os_str().is_empty()
+        || !path.components().all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Ok(false);
+    }
+    let target = crate::core::layer_metadata(&record.target, &path)?;
+    if change.kind == ChangeKind::Deleted {
+        return Ok(target.is_none()
+            && matches!(
+                change.old_type,
+                Some(ChangeEntryType::File | ChangeEntryType::Symlink)
+            ));
+    }
+    if !matches!(change.kind, ChangeKind::Added | ChangeKind::Modified) {
+        return Ok(false);
+    }
+    let (Some((_, dst)), Some((_, src))) = (
+        target,
+        crate::core::layer_metadata(record.upper.path(), &path)?,
+    ) else {
+        return Ok(false);
+    };
+    if src.nlink() != 1
+        || dst.nlink() != 1
+        || src.len() != dst.len()
+        || src.file_type() != dst.file_type()
+        || !(src.is_file() || src.is_symlink())
+    {
+        return Ok(false);
+    }
+    let desired = published_fingerprint(record.upper.path(), &path)?;
+    Ok(!matches!(desired, PathFingerprint::Absent)
+        && desired == fingerprint_at(&record.target, &path)?)
+}
+
 fn published_fingerprint(root: &Path, path: &Path) -> io::Result<PathFingerprint> {
     let mut desired = fingerprint_at(root, path)?;
     match &mut desired {

@@ -20,6 +20,42 @@ use std::{
 #[cfg(feature = "lsm-stage")]
 pub mod lsm;
 
+/// Copy the original first observations of a sealed project into a private
+/// branch seed. The caller holds the stopped source lease; never refresh
+/// fingerprints from a host project that may have changed since launch.
+#[cfg(feature = "lsm-stage")]
+pub fn export_observations(journal: &Path, seed: &Path) -> io::Result<()> {
+    let (_, workspace) = check_sealed(journal, None)?;
+    crate::preimage_log::PreimageLog::seed(seed, workspace.into_observations())
+}
+
+/// Freeze first observations under the launch owner's exclusive lease, after
+/// capture and sync but before exposing the immutable lower to a WAL writer.
+/// Not a stage seal or authorization to apply the active proposal.
+#[cfg(feature = "lsm-stage")]
+pub fn freeze_observations(journal: &Path, seed: &Path) -> io::Result<()> {
+    require_persistent(journal)?;
+    crate::preimage_log::PreimageLog::seed(seed, validate_journal(journal, None)?)
+}
+
+/// Populate a fresh compact journal under the new execution's exclusive lease.
+/// On failure the caller must not launch the child or publish its stage.
+#[cfg(feature = "lsm-stage")]
+pub fn inherit_observations(seed: &Path, journal: &Path) -> io::Result<()> {
+    use crate::preimage_log::PreimageLog;
+    if !crate::core::compact_preimages(journal)? || has_seal(journal)? {
+        return Err(invalid("expected a fresh compact branch journal"));
+    }
+    let mut log = PreimageLog::open(&journal.join(crate::core::PREIMAGE_LOG_NAME))?;
+    if !log.observations()?.is_empty() {
+        return Err(invalid("branch journal already contains observations"));
+    }
+    for entry in PreimageLog::read_complete(seed)? {
+        log.publish_observation(&entry.relative_path(), false, entry.state)?;
+    }
+    log.sync_all()
+}
+
 const POLICY: &str = "durability-v1";
 const SNAPSHOT: &str = "workspace-v1";
 const SEAL: &str = "sealed-v1";

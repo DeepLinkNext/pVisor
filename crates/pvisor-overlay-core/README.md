@@ -21,6 +21,21 @@ caller owns the stage lease and must retain the observations from capture.
 New names record absence against that baseline, not the live host. Reject a
 partial projection; only the runtime can seal the result and authorize review.
 The native preimage, seal and Apply protocols are unchanged.
+`apply::proposal_satisfied` is a read-only comparison of individual leaf
+results, not authority to write or skip conflict checks. `project_origin`
+follows verified pack parents to the original full project baseline.
+`LsmStage::published_view` replays only through an acknowledged receipt in
+a segmented WAL. The index lives in private scratch space. The caller must
+keep published files stable; later appends need not pause. It neither obtains
+the writer lease nor recovers an incomplete tail. `stage::freeze_observations`
+copies the synced baseline under exclusive ownership before launch, not from
+a concurrently modified journal.
+`LsmStage::export_workspace` copies a verified packed origin and a selected
+delta chain into independent storage. The owner transfers the sealed first
+observations with `stage::export_observations` and `stage::inherit_observations`.
+`export_workspace_views` copies multiple selected roots over one shared
+baseline, without exporting unrelated intermediate states.
+`project_upper` merges inherited and child deltas in order against that origin.
 Plain `Put` and selected-path `capture` record file contents, not inode
 attributes. `Put` replaces one name rather than writing through a hard link.
 `capture_upper_on` retains native attributes for staged regular files.

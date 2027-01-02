@@ -569,7 +569,7 @@ pub(crate) fn layer_path(root: &Path, rel: &Path) -> io::Result<Option<PathBuf>>
     Ok(layer_metadata(root, rel)?.map(|(path, _)| path))
 }
 
-fn layer_metadata(root: &Path, rel: &Path) -> io::Result<Option<(PathBuf, Metadata)>> {
+pub(crate) fn layer_metadata(root: &Path, rel: &Path) -> io::Result<Option<(PathBuf, Metadata)>> {
     Ok(
         layer_metadata_with_parents(root, rel, None, &crate::profile::Profile::default(), None)?
             .into_entry(),
