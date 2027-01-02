@@ -154,6 +154,10 @@ pub(super) fn definition<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Definition {
+    pub(super) fn context(&self) -> &Path {
+        &self.context
+    }
+
     pub(super) fn resolve(
         &mut self,
         base: &Path,

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 mod cache;
 mod dockerfile;
-mod filesystem;
+pub(super) mod filesystem;
 mod mounts;
 pub(super) fn export_filesystem(core: &OverlayCore, output: &Path) -> anyhow::Result<()> {
     filesystem::export(core, output)

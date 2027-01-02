@@ -1274,6 +1274,48 @@ The opt-in [Compose chaos checks](../../tests/COMPOSE_CHAOS.md) exercise seeded
 restart/recreate/failure sequences, frontend SIGKILL recovery, project isolation
 and cleanup against real VMs; they are not a full Compose-spec conformance suite.
 
+#### Development watch
+
+For a project with a Dockerfile and a `src/` directory, use `develop.watch`
+to refresh files in the guest without granting it write access to your source:
+
+```yaml
+services:
+  app:
+    build: .
+    develop:
+      watch:
+        - action: sync
+          path: ./src
+          target: /app/src
+          initial_sync: true
+          ignore: ["*.tmp", "node_modules/"]
+        - action: rebuild
+          path: ./Dockerfile
+```
+
+`pvisor compose watch app` builds and starts the selection, then watches it.
+Use `watch --no-up app` to attach to a matching running container, or
+`up --build --watch app` instead of following logs. Ctrl+C stops watching,
+not the services. Run `pvisor compose down` separately.
+
+`sync` copies changed regular files; the app must reload its own code.
+`sync+restart` also restarts that service, `restart` only restarts, and
+`rebuild` builds and reconciles just that service. Rebuild requires `build`.
+Changes are grouped by service every 350 ms. A rebuild reapplies sync inputs.
+Only previously synced files are removed when their source disappears.
+No empty-directory replication, symlinks, hard-linked sync inputs, custom
+exec actions, or host commands. Use existing paths under the project directory.
+Watch excludes `.git`, `.env`, `.env.*`, declared secret paths, rule `ignore`
+patterns and the build context's `.dockerignore` inside the project.
+Select narrow source paths; do not keep credentials in watched trees.
+Sync targets must be absolute private guest paths, disjoint from mounts.
+Writable host binds are incompatible with sync. Restart the watcher after
+changing the Compose file, ignore rules, or manually replacing a container.
+Failures stop the watcher and do not undo previous successful actions.
+
+#### Basic service lifecycle
+
 Save this as `compose.yaml`:
 
 ```yaml

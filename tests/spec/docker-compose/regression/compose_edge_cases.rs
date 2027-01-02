@@ -101,6 +101,113 @@ fn write_mode(path: &Path, bytes: &[u8], mode: u32) {
 }
 
 #[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh, cat and sleep"]
+fn compose_native_watch_updates_restarts_and_rebuilds_only_the_selected_member() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    struct Watcher(std::process::Child);
+    impl Drop for Watcher {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let case = Case::new();
+    let context = case.root().join("app");
+    let src = context.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM fixture:latest\nCOPY version /version\nCMD [\"sleep\",\"240\"]\n",
+    )
+    .unwrap();
+    fs::write(context.join("version"), "v1").unwrap();
+    fs::write(context.join("restart"), "1").unwrap();
+    fs::write(context.join(".dockerignore"), "src/omit\n").unwrap();
+    fs::write(src.join("omit"), "private").unwrap();
+    fs::write(src.join("hidden.tmp"), "ignore").unwrap();
+    fs::write(src.join("value"), "one").unwrap();
+    case.write(serde_json::json!({"services":{
+        "app":{"build":"./app","develop":{"watch":[
+            {"action":"sync","path":"./app/src","target":"/app","initial_sync":true,"ignore":["*.tmp"]},
+            {"action":"sync+restart","path":"./app/restart","target":"/restart"},
+            {"action":"rebuild","path":"./app/version"}
+        ]}},
+        "peer":{"image":"fixture:latest","command":["sleep","240"]}
+    }}));
+    case.call(&["up", "--wait"], 0);
+    let peer = case.instance("peer");
+    let original = case.instance("app");
+    let mut watcher = Watcher(
+        Command::new(&case.native.binary)
+            .env("PVISOR_DOCKER_HOME", &case.native.home)
+            .args(case.command(&["watch", "--no-up", "app"]))
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let output = watcher.0.stderr.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            if send.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let wait = |event: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let line = receive
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            eprintln!("{line}");
+            if line == event {
+                break;
+            }
+        }
+    };
+    wait("Watching service app");
+    assert_eq!(
+        case.exec(
+            "app",
+            "test ! -e /app/omit && test ! -e /app/hidden.tmp && cat /app/value",
+            0
+        )
+        .stdout,
+        b"one"
+    );
+    fs::write(src.join("value"), "two").unwrap();
+    wait("Synced app");
+    assert_eq!(case.exec("app", "cat /app/value", 0).stdout, b"two");
+    assert_eq!(case.instance("app").generation, original.generation);
+    fs::write(context.join("restart"), "2").unwrap();
+    wait("Restarted app");
+    let restarted = case.instance("app");
+    assert_eq!(restarted.id, original.id);
+    assert_ne!(restarted.generation, original.generation);
+    assert_eq!(case.exec("app", "cat /restart", 0).stdout, b"2");
+    fs::write(context.join("version"), "v2").unwrap();
+    wait("Rebuilt app");
+    wait("Synced app");
+    assert_ne!(case.instance("app").id, original.id);
+    assert_eq!(
+        case.exec("app", "cat /version /app/value", 0).stdout,
+        b"v2two"
+    );
+    fs::remove_file(src.join("value")).unwrap();
+    wait("Synced app");
+    case.exec("app", "test ! -e /app/value", 0);
+    assert_eq!(case.instance("peer").generation, peer.generation);
+    drop(watcher);
+    reader.join().unwrap();
+    case.call(&["down", "-t", "1"], 0);
+}
+
+#[test]
 #[ignore = "requires native virtualization, firmware and a fixture image with sh"]
 fn compose_native_secret_is_read_only_and_scoped_to_granted_service() {
     let case = Case::new();
