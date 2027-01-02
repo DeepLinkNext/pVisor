@@ -4,6 +4,12 @@ FUSE-neutral overlay mechanics and file-operation service shared by host FUSE
 and VM virtio-fs, plus changeset review, apply, conflict detection and recovery.
 Adapters own protocol inode identifiers, handles and permission translation.
 
+Keep three scopes separate: a storage revision identifies file state within
+its store, a preview describes the selected writes and required paths, and
+the apply ledger tracks a batch against a target. None proves that application
+tests passed on the resulting tree. The runtime owns execution completion;
+callers [check the written project](../../docs/src/en/guides/review-apply.md#check-selection).
+
 Writable callers must exclusively own their upper/work/journal until teardown;
 read-only observers do not acquire write ownership. Backing admission
 canonicalizes upper/work once and validates their separation,

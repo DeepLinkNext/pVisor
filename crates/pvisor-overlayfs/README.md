@@ -134,13 +134,17 @@ kernel cache policies below retain their stronger ownership requirements.
 
 Shared backing isolation and same-filesystem checks belong to overlay-core;
 this adapter additionally validates mountpoint overlap and backend constraints.
-ACCESS and FSYNCDIR use checked Core resolution, preserving policy and I/O
-errors instead of reporting every failed probe as ENOENT.
+OPENDIR pins the checked backing directory. FSYNCDIR validates the handle and
+inode, synchronizes preimages, then syncs the pinned directory. An attached
+lower handle switches to its checked upper on the first sync after copy-up.
+Detached handles retain their last pinned backing, never a reused name.
 
 ## Host request scheduling
 
 The FUSE receive thread serves LOOKUP, GETATTR, ACCESS, STATFS,
-READDIR/READDIRPLUS, FORGET, BATCH_FORGET and atime-only SETATTR through the shared state lock.
+READDIR/READDIRPLUS, FORGET and BATCH_FORGET through the shared state lock.
+Explicit atime-only SETATTR follows the mutation queue and copy-up rules.
+NoAtime suppresses automatic access updates, not explicit timestamp changes.
 BATCH_FORGET applies all lookup count decrements under one lock acquisition.
 If any inodes can be reclaimed, it scans the object-to-inode map once for the batch.
 Directory GETXATTR/LISTXATTR use that path too: directories have no regular-file bytes to hash.

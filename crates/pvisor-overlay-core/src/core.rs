@@ -6036,17 +6036,8 @@ mod tests {
             .is_err()
         );
         assert!(!upper.exists());
-        assert!(
-            super::OverlayCore::new_for_target(
-                vec![base.clone()],
-                base,
-                upper,
-                None,
-                Vec::new(),
-                None
-            )
-            .is_ok()
-        );
+        super::OverlayCore::new_for_target(vec![base.clone()], base, upper, None, Vec::new(), None)
+            .expect("a matching baseline must allow upper creation");
     }
 
     #[test]
