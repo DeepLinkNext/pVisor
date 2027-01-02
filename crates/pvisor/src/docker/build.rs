@@ -1125,7 +1125,7 @@ impl Stage {
         fs::create_dir(&directory)?;
         fs::create_dir_all(directory.join("blobs/sha256"))?;
         let layer = directory.join("layer.tar");
-        if let Some(built) = &self.checkpoint {
+        let layer_digest = if let Some(built) = &self.checkpoint {
             let config: Value = serde_json::from_reader(File::open(
                 built.layout.join("blobs/sha256").join(&built.image.id[7..]),
             )?)?;
@@ -1133,16 +1133,17 @@ impl Stage {
                 .as_str()
                 .context("missing sealed layer")?;
             fs::hard_link(built.layout.join("blobs/sha256").join(&digest[7..]), &layer)?;
+            digest.to_owned()
         } else {
-            let ipc = filesystem::export_stage(&self.core()?, &layer)?;
+            let (digest, ipc) = filesystem::export_stage(&self.core()?, &layer)?;
             if !ipc.is_empty() {
                 let root = directory.join("rootfs");
                 fs::create_dir(&root)?;
                 import_layer(&layer, &root)?;
                 return Ok(Completed::CopyOnly { root, ipc });
             }
-        }
-        let layer_digest = file_digest(&layer)?;
+            digest
+        };
         let size = fs::metadata(&layer)?.len();
         fs::rename(
             &layer,
@@ -1453,9 +1454,13 @@ fn blob(root: &Path, value: &Value, media: &str) -> anyhow::Result<Value> {
 }
 
 fn import_layer(layer: &Path, root: &Path) -> anyhow::Result<()> {
-    crate::image::oci::apply_layer(layer, "application/vnd.oci.image.layer.v1.tar", root)?;
+    // The private build owns this sealed, uncompressed layer. No staging copy
+    // is needed between OCI auditing, extraction and guest metadata restoration.
+    let mut file = File::open(layer)?;
+    crate::image::oci::unpack_layer(file.try_clone()?, root)?;
+    file.rewind()?;
     let mut directories = Vec::new();
-    for entry in tar::Archive::new(File::open(layer)?).entries()? {
+    for entry in tar::Archive::new(file).entries_with_seek()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         let path = root.join(path);

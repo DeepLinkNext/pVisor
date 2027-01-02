@@ -164,7 +164,11 @@ impl Cache {
         for blob in fs::read_dir(built.layout.join("blobs/sha256"))? {
             let blob = blob?;
             let dest = root.join("blobs/sha256").join(blob.file_name());
-            fs::copy(blob.path(), &dest)?;
+            // The private layout is sealed. Share immutable blob inodes, not
+            // writable rootfs trees. A different filesystem still needs a copy.
+            if fs::hard_link(blob.path(), &dest).is_err() {
+                fs::copy(blob.path(), &dest)?;
+            }
             File::open(dest)?.sync_all()?;
         }
         let record = Record {

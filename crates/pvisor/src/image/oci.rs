@@ -1204,6 +1204,7 @@ fn verify_file_digest(expected: &str, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn apply_layer(blob: &Path, media_type: &str, rootfs: &Path) -> anyhow::Result<()> {
     unpack_layer(open_layer(blob, media_type, false)?, rootfs)
 }
@@ -1307,7 +1308,9 @@ fn audit_oci_entry<R: Read>(
     Ok(capability)
 }
 
-fn unpack_layer(file: File, rootfs: &Path) -> anyhow::Result<()> {
+/// Audit and extract an uncompressed tar positioned at its start. The caller
+/// must keep its contents immutable throughout both passes.
+pub(crate) fn unpack_layer(file: File, rootfs: &Path) -> anyhow::Result<()> {
     unpack_observed(file, rootfs, false, |_| {})
 }
 

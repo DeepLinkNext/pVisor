@@ -612,21 +612,59 @@ impl io::Read for ImageReader {
 }
 
 pub(super) fn export(core: &OverlayCore, output: &Path) -> anyhow::Result<()> {
-    let ipc = export_stage(core, output)?;
+    let mut file = File::create(output)?;
+    let ipc = write_archive(core, &mut file)?;
+    file.sync_all()?;
     if let Some(path) = ipc.first() {
         bail!("unsupported image special file: {}", path.display());
     }
     Ok(())
 }
 
-// A nonempty result makes the archive a private COPY source, never an image.
-pub(super) fn export_stage(core: &OverlayCore, output: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let mut archive = tar::Builder::new(File::create(output)?);
+// Hash the exact bytes accepted by the file, including tar padding and EOF.
+struct LayerWriter {
+    file: File,
+    hash: sha2::Sha256,
+}
+
+impl io::Write for LayerWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use sha2::Digest;
+        let written = self.file.write(buf)?;
+        self.hash.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+// A nonempty IPC list makes the archive a private COPY source, never an image.
+pub(super) fn export_stage(
+    core: &OverlayCore,
+    output: &Path,
+) -> anyhow::Result<(String, Vec<PathBuf>)> {
+    use sha2::Digest;
+    let mut writer = LayerWriter {
+        file: File::create(output)?,
+        hash: sha2::Sha256::new(),
+    };
+    let ipc = write_archive(core, &mut writer)?;
+    writer.file.sync_all()?;
+    Ok((
+        format!("sha256:{}", super::hex(&writer.hash.finalize())),
+        ipc,
+    ))
+}
+
+fn write_archive(core: &OverlayCore, writer: &mut dyn io::Write) -> anyhow::Result<Vec<PathBuf>> {
+    let mut archive = tar::Builder::new(writer);
     let mut links = BTreeMap::new();
     let mut ipc = Vec::new();
     fn walk(
         core: &OverlayCore,
-        archive: &mut tar::Builder<File>,
+        archive: &mut tar::Builder<&mut dyn io::Write>,
         rel: &Path,
         links: &mut BTreeMap<(u64, u64), PathBuf>,
         ipc: &mut Vec<PathBuf>,
@@ -711,6 +749,5 @@ pub(super) fn export_stage(core: &OverlayCore, output: &Path) -> anyhow::Result<
     }
     walk(core, &mut archive, Path::new(""), &mut links, &mut ipc)?;
     archive.finish()?;
-    archive.into_inner()?.sync_all()?;
     Ok(ipc)
 }
