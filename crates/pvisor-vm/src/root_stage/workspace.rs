@@ -232,6 +232,40 @@ impl Workspace {
         if self.view.next_object() > MAX_OBJECTS + 1 {
             return Err(invalid("workspace object limit"));
         }
+        if record.result() == Outcome::NoChange {
+            return Ok(());
+        }
+        // Directory IDs are one greater than their object IDs. Apply in WAL
+        // order so a later explicit SetTimes wins over namespace changes.
+        let mut touch = |directory: u64| -> io::Result<()> {
+            self.object(directory - 1)?.mtime = now;
+            Ok(())
+        };
+        match record.operation() {
+            Create { directory, .. }
+            | Mkdir { directory, .. }
+            | Rmdir { directory, .. }
+            | Socket { directory, .. }
+            | Fifo { directory, .. }
+            | Symlink { directory, .. }
+            | Whiteout { directory, .. }
+            | Link { directory, .. }
+            | Unlink { directory, .. } => touch(*directory)?,
+            Rename {
+                from_directory,
+                to_directory,
+                ..
+            }
+            | Exchange {
+                from_directory,
+                to_directory,
+                ..
+            } => {
+                touch(*from_directory)?;
+                touch(*to_directory)?;
+            }
+            _ => {}
+        }
         let node = |mode, owner, data| Node {
             mode,
             owner,

@@ -60,6 +60,7 @@ fn exercise(root: &Path, count: usize, write: bool) -> io::Result<()> {
         fs::write(root.join("version"), b"modified")?;
         fs::remove_file(root.join("cache/new"))?;
         fs::create_dir(&build)?;
+        fs::File::open(&build)?.set_modified(std::time::UNIX_EPOCH)?;
         std::thread::scope(|scope| -> io::Result<()> {
             let mut writers = Vec::new();
             for worker in 0..4 {
@@ -88,6 +89,7 @@ fn exercise(root: &Path, count: usize, write: bool) -> io::Result<()> {
         std::os::unix::fs::symlink("1", build.join("symbolic"))?;
         fs::File::open(build.join("1"))?.sync_all()?;
     }
+    assert!(fs::metadata(&build)?.mtime() > 0);
     assert_eq!(fs::read(root.join("current"))?, b"modified");
     assert!(!root.join("cache/new").try_exists()?);
     assert_eq!(fs::read(root.join("data"))?, vec![42; 8193]);
