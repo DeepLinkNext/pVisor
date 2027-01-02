@@ -27,6 +27,7 @@ def unpack(archive, root):
                 target = root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(source.extractfile(entry).read())
+                target.chmod(0o755 if entry.mode & 0o111 else 0o644)
 
 
 def measure(root, binary, reference):
@@ -68,6 +69,9 @@ def measure(root, binary, reference):
             "services": len(services),
             "requires_build": any(s.get("build") for s in services.values()),
             "config": (error[:400] or f"exit {local.returncode}") if local.returncode else None,
+            "runtime_config": check(
+                cwd, binary, "compose", "-f", path.name, "config", "-q", "--check-runtime"
+            ),
         }
         if not local.returncode:
             resolved = json.loads(local.stdout)
@@ -130,6 +134,7 @@ def main():
         report = measure(root, args.binary.resolve(), args.docker_compose.resolve())
     groups = {
         "config": [item["config"] for item in report["projects"].values()],
+        "runtime_config": [item["runtime_config"] for item in report["projects"].values()],
         "project_preflight": [
             item["config"] or item.get("build") for item in report["projects"].values()
         ],

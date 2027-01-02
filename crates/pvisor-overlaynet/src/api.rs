@@ -199,6 +199,11 @@ pub struct VmNetworkConfig {
     pub metrics: InterceptionMetrics,
     /// Optional private peer membership. Requires unrestricted peer-capable egress; a restricted policy or custom controller is rejected.
     pub peer_network: Option<PeerNetworkConfig>,
+    /// Optional logical segments within that private packet network. DNS and
+    /// frames require at least one common segment. Unsegmented members can
+    /// communicate only with other unsegmented members. At most 16 names,
+    /// each 1–63 ASCII letters, digits, dots, underscores or hyphens.
+    pub peer_segments: Vec<String>,
 }
 
 /// Explicit same-host IPv4 packet membership. The caller allocates the address and must

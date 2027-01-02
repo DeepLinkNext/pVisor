@@ -250,7 +250,7 @@ pvisor compose run --rm web python --version
 pvisor compose restart web
 ```
 
-`logs --tail N` 分别显示每个输出流的最后 N 行。加 `-f` 持续跟随，
+`logs --tail N` 合并计算每个容器两个输出流的最后 N 行。加 `-f` 持续跟随，
 `--tail 0 -f` 只显示新输出。时间戳是宿主观察到输出的 UTC 时间，
 并非 Guest 事件时间。没有时间记录的历史日志显示 `[unknown]`。
 `--tail all` 选择全部历史日志。`logs` 和前台 `up` 都支持 `--no-log-prefix`
@@ -273,17 +273,32 @@ Shell 变量优先级最高。服务级 `env_file` 路径仍相对于 Compose �
 `{path: literal.env, format: raw}` 保留引号和美元符号。服务中的
 `${COMPOSE_PROJECT_NAME}` 使用实际项目名，包括 `-p` 指定的名称。
 
+部署前用 `pvisor compose config -q --check-runtime` 检查运行时能力。
+普通 `config` 和 `build --check` 检查输入，不保证能执行。运行时检查还会拒绝
+宿主网络、UDP 发布、额外的内核能力、sysctls 和 WasmEdge 等替代运行时。
+它不拉取镜像、不启动服务，也不检查服务是否就绪。
+
+`config --networks` 列出逻辑网络。单个命名网桥可指定私有 IPv4 `/24` 子网和
+服务静态地址。使用多网络时，每台 VM 共用一块网卡和一个 IP。只有至少共享一个
+逻辑网段的成员才能互相解析名称和收发数据包；此模式不支持逐网络指定 IPAM。
+用 `pvisor compose port web 8080` 或 `compose ps` 查看生效中的 TCP 映射。
+`hostname` 设置 Guest 主机名；`deploy.resources.limits.memory` 设置 Guest 内存，
+支持 `1.5G` 等小数写法。
+
 `networks: [default]` 使用项目网络。`expose` 声明内部 TCP 端口，不发布到宿主。
 服务的 `secrets: [key]` 将顶层 `secrets: {key: {file: ./input}}` 中的普通文件
 只读挂载到 `/run/secrets/key`。请把文件放在构建上下文之外。文件绑定要求
 与容器存储在同一文件系统，且有创建硬链接的权限。不支持自定义目标、属主或权限。
 
 `pvisor compose config --format json web` 导出解析后的服务、依赖及其使用的命名卷。
-用 `config --volumes` 列出声明的卷键名，或用 `config --networks` 查看默认网络。
+用 `config --volumes` 列出声明的卷键名。
 导出结果采用 pVisor 可重新加载的配置格式。TCP 端口支持数字和长格式映射，
 例如 `{target: 8000, published: 8080, host_ip: 127.0.0.1}`。
-长格式挂载要求指定 `type: bind` 或 `type: volume`、`source` 和 `target`，
-可选 `read_only`。绑定源必须已存在，不支持自动创建宿主路径。
+长格式挂载要求指定 `type: bind` 或 `type: volume` 和 `target`，可选 `read_only`。
+只写 `/data` 或使用不带 `source` 的可写卷会申请匿名卷，重建时按目标路径复用。
+例如同时挂载 `./frontend:/project` 和 `/project/node_modules` 时，pVisor 会先从
+镜像的 `/project/node_modules` 初始化空卷，再挂载宿主源码。已有数据的卷保留原内容。
+绑定源必须已存在；`~/` 指调用者的主目录。不支持自动创建宿主路径。
 
 如果服务声明了 `build: ./web`，路径相对于 Compose 文件所在目录。
 未指定 `build.dockerfile` 时，pVisor 先在构建上下文中查找 `Dockerfile`，
@@ -303,6 +318,10 @@ pvisor compose build --build-arg VERSION=1 web
 可重复传入 `--build-arg NAME[=VALUE]`，覆盖所有选中构建的 `build.args`，同名取最后一个值。
 `NAME=` 设置空值；`NAME` 仅在宿主变量存在时转发。覆盖只对本次构建生效，
 不改变 Compose 插值。用 `compose up -d --no-build` 启动已构建的镜像。
+
+如果下载依赖的步骤超过默认的 300 秒，可以运行 `pvisor compose build --timeout 900 web`。
+超时值是每条 `RUN` 的正整数秒数，包含 VM 启动时间。此选项不能与 `--check` 同用，
+也不改变后续 `compose up --build` 的默认值。
 
 在 `build.args`、`environment` 和 `labels` 映射中，`PORT: 8000` 和
 `DEBUG: false` 会转换为字符串 `8000` 和 `false`。版本号如 `"2.00"` 请加引号，
@@ -421,6 +440,9 @@ pvisor build -f Dockerfile --build-arg VERSION=1 \
 `FROM`、`COPY --from` 依赖。无关阶段不会拉镜像或运行命令。
 如果 `COPY --from` 中含有变量，就保留所有前序阶段。跳过阶段不会改变数字引用的编号。
 跳过的阶段可包含有结束标记的简单 heredoc，构建器只识别其边界，不执行内容。
+选中的阶段支持在 Guest 内执行 `RUN <<END sh` 和 `RUN <<END bash`。
+`COPY --link` 只接受一个源和不存在的新目标，不穿过符号链接，镜像仍为扁平层。
+`--check` 可检查不含 RUN 的 `wasi/wasm` scratch 输出阶段，不代表能发布或运行 WASI 镜像。
 `RUN --mount=type=cache,target=/path` 在一次构建的多个步骤间共享私有目录，
 其中的数据不写入镜像或检查点。不要假设缓存中已有数据。
 
@@ -446,7 +468,7 @@ STOPSIGNAL。COPY 支持 JSON/glob、数字或名称形式的 `--chown` 和八�
 成功的 RUN 会发布本地文件系统和配置检查点。命中缓存时跳过该 RUN 的 VM 启动。
 `--no-cache` 跳过缓存读取，并刷新成功的检查点。使用 `pvisor builder prune` 清理可删除的检查点。
 
-这是 Docker build 子集：拒绝远程/stdin 上下文、ADD、ONBUILD、执行 heredoc、
+这是 Docker build 子集：拒绝远程/stdin 上下文、ADD、ONBUILD、隐式解释器 heredoc、
 非缓存类型的 RUN 挂载、外部镜像 COPY、扩展变量替换、
 异构执行、设备节点和文件 capabilities。COPY 源路径不能穿过符号链接。
 尚不支持推送到 OCI registry、Docker archive 导出或多平台构建。Apple Silicon/HVF 有原生验收覆盖，

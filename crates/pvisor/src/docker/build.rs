@@ -31,7 +31,8 @@ pub struct BuildOptions {
     pub build_args: BTreeMap<String, String>,
     /// Optional completed stage name to publish instead of the final stage.
     pub target: Option<String>,
-    /// Optional native platform assertion; CPU emulation is not implemented.
+    /// Optional native platform assertion. Preflight also accepts `wasi/wasm`
+    /// for a scratch output without RUN. No emulation or WASI publication.
     pub platform: Option<String>,
     /// Refresh registry bases even if a matching local reference exists.
     pub pull: bool,
@@ -146,7 +147,8 @@ fn prepare(
         "build requires at least 16 MiB of memory"
     );
     ensure!(!options.timeout.is_zero(), "build timeout must be positive");
-    if let Some(platform) = &options.platform {
+    let wasi_check = store.is_none() && options.platform.as_deref() == Some("wasi/wasm");
+    if !wasi_check && let Some(platform) = &options.platform {
         require_native_platform(platform)?;
     }
     for tag in &options.tags {
@@ -192,6 +194,13 @@ fn prepare(
     })?;
     let recipe = dockerfile::parse(&text, &options.build_args, options.target.as_deref())
         .map_err(|error| anyhow::anyhow!("{:?}: {error:#}", options.file))?;
+    if wasi_check {
+        let target = recipe.stages.last().context("missing WASI output stage")?;
+        ensure!(
+            target.base == "scratch" && !target.steps.iter().any(|s| s.name == "RUN"),
+            "wasi/wasm preflight requires a scratch output stage without RUN"
+        );
+    }
     let ignore = ignore_rules(&context, &options.file, ignore_file)?;
     Ok(Inputs {
         context,
@@ -208,7 +217,9 @@ fn prepare(
 /// COPY are supported. Successful RUN checkpoints are reused locally and builds
 /// export one flattened filesystem layer. RUN cache mounts share scratch
 /// directories only within this build. Non-local contexts, ADD, ONBUILD,
-/// other RUN mounts, heredoc execution and foreign execution are rejected. The calling binary
+/// other RUN mounts, implicit heredoc interpreters and foreign execution are rejected.
+/// `RUN <<END sh` and `RUN <<END bash` pass the script to the guest shell.
+/// A linked COPY must have one source and a fresh destination. The calling binary
 /// must dispatch [`super::internal_if_requested`] before ordinary startup.
 pub fn build(store: &Store, options: &BuildOptions) -> anyhow::Result<Image> {
     build_with_format(store, options, ImageFormat::Oci, None)
@@ -321,7 +332,7 @@ fn build_stage(
         base(builder.store, &input.base, options.pull).with_context(from_line)?
     };
     let mut chain = digest(&serde_json::to_vec(&json!([
-        "pvisor-build-run-v1",
+        "pvisor-build-run-v2",
         base.image.digest,
         base.config,
         native_platform(),
@@ -341,7 +352,7 @@ fn build_stage(
                 input.name,
                 index + 2,
                 instruction.name,
-                instruction.value
+                instruction.value.lines().next().unwrap_or_default()
             );
         }
         let mut execute = |mut stage: Stage| -> anyhow::Result<Stage> {
@@ -356,7 +367,7 @@ fn build_stage(
                 .transpose()?;
             let inputs = copy
                 .as_ref()
-                .map(|(root, sources, ..)| cache::fingerprint(root, sources))
+                .map(|copy| cache::fingerprint(&copy.root, &copy.selected))
                 .transpose()?;
             chain = digest(&serde_json::to_vec(&json!([
                 chain,
@@ -926,6 +937,10 @@ impl Stage {
         let profile = session.container_profile_mut()?;
         profile.argv = argv;
         profile.env.clone_from(env);
+        profile
+            .env
+            .entry("PATH".into())
+            .or_insert_with(|| DEFAULT_GUEST_PATH.into());
         profile.cwd.clone_from(&self.image.cwd);
         profile.user.clone_from(&self.image.user);
         // The store belongs to this build's TempDir. Mount contents are
@@ -990,11 +1005,38 @@ impl Stage {
     }
     fn copy(&mut self, inputs: CopySources) -> anyhow::Result<()> {
         self.checkpoint = None;
-        let (root, selected, destination, owner, mode) = inputs;
+        let CopySources {
+            root,
+            selected,
+            destination,
+            owner,
+            mode,
+            link,
+        } = inputs;
         let core = self.core()?;
         let owner = owner.resolve(&core)?;
         let target = filesystem::path(&destination, &self.image.cwd)?;
-        let target = filesystem::resolve(&core, &target, true)?;
+        let target = if link {
+            // A flattened image can represent a linked copy into a fresh tree,
+            // but cannot merge it by traversing the previous layer's symlinks.
+            ensure!(
+                selected.len() == 1 && !target.as_os_str().is_empty(),
+                "COPY --link requires one source and a fresh destination"
+            );
+            let mut prefix = PathBuf::new();
+            for part in target.components() {
+                prefix.push(part);
+                if let Some(entry) = core.resolve_checked(&prefix)? {
+                    ensure!(
+                        prefix != target && fs::symlink_metadata(entry.path)?.is_dir(),
+                        "COPY --link requires a fresh destination without symlinks"
+                    );
+                }
+            }
+            target
+        } else {
+            filesystem::resolve(&core, &target, true)?
+        };
         let is_dir = destination.ends_with('/')
             || core
                 .resolve_checked(&target)?
@@ -1093,7 +1135,14 @@ impl Stage {
     }
 }
 
-type CopySources = (PathBuf, Vec<PathBuf>, String, CopyOwner, Option<u32>);
+struct CopySources {
+    root: PathBuf,
+    selected: Vec<PathBuf>,
+    destination: String,
+    owner: CopyOwner,
+    mode: Option<u32>,
+    link: bool,
+}
 
 #[derive(Default)]
 struct CopyOwner {
@@ -1144,6 +1193,7 @@ struct CopyArguments {
     destination: String,
     owner: CopyOwner,
     mode: Option<u32>,
+    link: bool,
 }
 
 // Before the base image is available, check literal flags and operand syntax.
@@ -1156,16 +1206,22 @@ fn copy_arguments(
     let mut from = None;
     let mut owner = CopyOwner::default();
     let mut mode = None;
+    let mut link = false;
     while rest.starts_with("--") {
         let (flag, next) = rest
             .split_once(char::is_whitespace)
             .context("COPY has no source")?;
-        let (key, val) = flag.split_once('=').context("COPY flags require =value")?;
+        let (key, val) = if flag == "--link" {
+            (flag, "true")
+        } else {
+            flag.split_once('=').context("COPY flags require =value")?
+        };
         let val = match env {
             Some(env) => expand(val, env)?,
             None => val.to_owned(),
         };
         match key {
+            "--link" => link = val.parse().context("COPY --link expects true or false")?,
             "--from" => from = Some(val),
             "--chmod" | "--chown" if env.is_none() && val.contains('$') => {}
             "--chmod" => {
@@ -1185,6 +1241,7 @@ fn copy_arguments(
     };
     ensure!(paths.len() >= 2, "COPY requires sources and destination");
     let destination = paths.pop().unwrap();
+    ensure!(!link || paths.len() == 1, "COPY --link requires one source");
     for source in &paths {
         ensure!(
             !Path::new(source)
@@ -1199,6 +1256,7 @@ fn copy_arguments(
         destination,
         owner,
         mode,
+        link,
     })
 }
 
@@ -1225,6 +1283,7 @@ fn copy_sources(
         destination,
         owner,
         mode,
+        link,
     } = copy_arguments(value, Some(env))?;
     let root = if let Some(from) = from {
         stages[stage_index(stages, &from).context("COPY --from must name a completed stage")?]
@@ -1285,7 +1344,14 @@ fn copy_sources(
             format!("COPY source {source:?} is missing or excluded by ignore rules")
         })?;
     }
-    Ok((root, selected, destination, owner, mode))
+    Ok(CopySources {
+        root,
+        selected,
+        destination,
+        owner,
+        mode,
+        link,
+    })
 }
 
 fn digest(bytes: &[u8]) -> String {

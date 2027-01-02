@@ -64,13 +64,6 @@ pub(super) fn validate(
     service: &Service,
     definitions: &BTreeMap<String, Definition>,
 ) -> anyhow::Result<()> {
-    ensure!(
-        !service
-            .labels
-            .keys()
-            .any(|label| label.starts_with(FILE_LABEL)),
-        "file secret labels are reserved"
-    );
     let mut seen = BTreeSet::new();
     for key in &service.secrets {
         ensure!(definitions.contains_key(key), "undefined secret: {key}");

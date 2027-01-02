@@ -19,7 +19,7 @@ impl Project {
             let grace = Duration::from_millis(member.config.stop_timeout_ms);
             store.stop_recorded(&member.id, timeout.unwrap_or(grace), None)?;
         }
-        Self::start_existing(store, members, true)
+        self.start_existing(store, members, true)
     }
 
     pub(super) fn existing_members(
@@ -35,14 +35,57 @@ impl Project {
         Ok(instances)
     }
 
+    pub(super) fn start_member(
+        &self,
+        store: &Store,
+        instance: &Instance,
+    ) -> anyhow::Result<Instance> {
+        self.repair_dynamic_request(store, instance)?;
+        store.start(&instance.id)
+    }
+
+    pub(super) fn repair_dynamic_request(
+        &self,
+        store: &Store,
+        instance: &Instance,
+    ) -> anyhow::Result<()> {
+        // Older promotions persisted an automatic address as a static request.
+        // A changed file (including --no-recreate) cannot tell us the original intent.
+        let Some(member) = &instance.compose else {
+            return Ok(());
+        };
+        if member.project != self.name
+            || member.replaces.is_some()
+            || instance.config.ipv4_address.is_none()
+            || self.document.services[&member.service]
+                .static_ip()
+                .is_some()
+            || member.config_hash != self.config_hash(&member.service)?
+        {
+            return Ok(());
+        }
+        let _guard = store.lock()?;
+        let mut session = store.selected_session(instance)?;
+        if matches!(
+            session.state(),
+            crate::SessionState::Created | crate::SessionState::Terminal
+        ) && !store.active(instance)?
+        {
+            session.container_profile_mut()?.config.ipv4_address = None;
+            session.write()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn start_existing(
+        &self,
         store: &Store,
         mut instances: Vec<Instance>,
         restart: bool,
     ) -> anyhow::Result<Vec<Instance>> {
         for member in &mut instances {
             if restart || member.state != "running" {
-                *member = store.start(&member.id)?;
+                *member = self.start_member(store, member)?;
             }
             ensure!(
                 member.state != "exited" || member.exit_code == Some(0),
@@ -100,6 +143,7 @@ impl Project {
             self.service_env_files_resolved,
             "Compose run requires resolved service env files"
         );
+        self.check_runtime()?;
         let mut definition = self
             .document
             .services
@@ -133,6 +177,7 @@ impl Project {
         self.ensure_volumes(store, &[service.to_owned()])?;
         let mut config = self.service_request(service, &definition, store, &image)?;
         config.name = Some(format!("compose-run-{}", uuid()));
+        config.ipv4_address = None;
         config.ports.clear();
         config.interactive = false;
         config.tty = None;

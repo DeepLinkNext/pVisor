@@ -133,6 +133,151 @@ fn compose_native_secret_is_read_only_and_scoped_to_granted_service() {
 }
 
 #[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh, cat and sleep"]
+fn compose_native_ports_hostname_and_anonymous_volume_survive_recreation() {
+    let case = Case::new();
+    case.write(serde_json::json!({
+        "services": {"web": {
+            "image": "fixture:latest", "command": ["sh", "-c", "echo out; echo err >&2; exec sleep 90"],
+            "hostname": "web-node", "ports": ["127.0.0.1:0:8080"], "volumes": ["/data"]
+        }}
+    }));
+    case.call(&["up", "--wait"], 0);
+    let web = case.instance("web");
+    let binding = case.call(&["port", "web", "8080"], 0);
+    let addr = std::str::from_utf8(&binding.stdout).unwrap().trim();
+    let port = addr.parse::<std::net::SocketAddr>().unwrap();
+    assert!(port.ip().is_loopback() && port.port() != 0);
+    assert_eq!(web.published_ports()[0].host, port.port());
+    let ps = case.call(&["ps"], 0);
+    assert!(String::from_utf8_lossy(&ps.stdout).contains(&format!("{addr}->8080/tcp")));
+    assert_eq!(
+        case.exec(
+            "web",
+            "cat /proc/sys/kernel/hostname; echo saved >/data/value",
+            0
+        )
+        .stdout,
+        b"web-node\n"
+    );
+    case.call(&["stop", "-t", "1", "web"], 0);
+    case.call(&["port", "web", "8080"], 1);
+    let last = case.call(&["logs", "--no-log-prefix", "--tail", "1", "web"], 0);
+    assert_eq!(
+        last.stdout
+            .iter()
+            .chain(&last.stderr)
+            .filter(|&&b| b == b'\n')
+            .count(),
+        1
+    );
+    case.call(&["up", "--force-recreate", "--wait"], 0);
+    assert_ne!(web.id, case.instance("web").id);
+    assert_eq!(case.exec("web", "cat /data/value", 0).stdout, b"saved\n");
+    case.call(&["down", "-v", "-t", "1"], 0);
+    assert!(case.store.volumes().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sleep"]
+fn compose_native_recreated_dynamic_ip_is_released_before_adding_a_dependent() {
+    let case = Case::new();
+    let service = serde_json::json!({"image": "fixture:latest", "command": ["sleep", "90"]});
+    let mut project = serde_json::json!({"services": {"app": service}});
+    case.write(project.clone());
+    case.call(&["up", "-d"], 0);
+    let first = case.instance("app");
+    case.call(&["stop", "-t", "1", "app"], 0);
+    case.call(&["up", "-d", "--force-recreate"], 0);
+    let replacement = case.instance("app");
+    assert_ne!(first.id, replacement.id);
+    let released = replacement.config.peers.unwrap().address;
+    case.call(&["stop", "-t", "1", "app"], 0);
+    project["services"]["worker"] = service;
+    project["services"]["worker"]["depends_on"] = serde_json::json!(["app"]);
+    case.write(project);
+    case.call(&["up", "-d"], 0);
+    let app = case.instance("app");
+    let worker = case.instance("worker");
+    assert_eq!(app.id, replacement.id);
+    assert_eq!(app.state, "running");
+    assert_eq!(worker.state, "running");
+    assert_eq!(worker.config.peers.unwrap().address, released);
+    assert_ne!(app.config.peers.unwrap().address, released);
+    assert_eq!(app.config.ipv4_address, None);
+    case.call(&["down", "-t", "1"], 0);
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh, cat and sleep"]
+fn compose_native_nested_volume_seeds_from_image_not_parent_bind() {
+    let case = Case::new();
+    let context = case.root().join("build-inputs");
+    fs::create_dir(&context).unwrap();
+    fs::write(context.join("value"), "image\n").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM fixture:latest\nCOPY value /app/deps/value\n",
+    )
+    .unwrap();
+    let host = case.root().join("source");
+    fs::create_dir_all(host.join("deps")).unwrap();
+    fs::write(host.join("source-only"), "bind\n").unwrap();
+    fs::write(host.join("deps/value"), "host\n").unwrap();
+    case.write(serde_json::json!({
+        "services": {"web": {
+            "build": "./build-inputs", "command": ["sleep", "90"],
+            "volumes": ["./source:/app", "/app/deps"]
+        }}
+    }));
+    case.call(&["up", "--wait"], 0);
+    let read = "cat /app/source-only /app/deps/value";
+    assert_eq!(case.exec("web", read, 0).stdout, b"bind\nimage\n");
+    case.exec("web", "echo saved >/app/deps/value", 0);
+    case.call(&["up", "--force-recreate", "--wait"], 0);
+    assert_eq!(case.exec("web", read, 0).stdout, b"bind\nsaved\n");
+    case.call(&["down", "-v", "-t", "1"], 0);
+    assert_eq!(fs::read(host.join("deps/value")).unwrap(), b"host\n");
+    assert!(case.store.volumes().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sleep"]
+fn compose_native_explicit_run_timeout_is_enforced_per_build() {
+    let case = Case::new();
+    let context = case.root().join("slow-build");
+    fs::create_dir(&context).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM fixture:latest\nRUN [\"/bin/sleep\", \"3\"]\n",
+    )
+    .unwrap();
+    case.write(serde_json::json!({"services": {"app": {"build": "./slow-build"}}}));
+    let short = case.call(&["build", "--timeout", "1"], 1);
+    assert!(String::from_utf8_lossy(&short.stderr).contains("RUN exceeded its time budget"));
+    case.call(&["build", "--timeout", "30"], 0);
+    case.call(&["down"], 0);
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh"]
+fn compose_native_heredoc_and_linked_copy_execute_and_invalidate_cache() {
+    let case = Case::new();
+    let context = case.root().join("build-inputs");
+    fs::create_dir(&context).unwrap();
+    case.write(serde_json::json!({"services": {"app": {"build": "./build-inputs"}}}));
+    for message in ["first", "changed"] {
+        fs::write(context.join("Dockerfile"), format!(
+            "FROM fixture:latest AS build\nRUN <<'SCRIPT' sh\nset -eu\necho {message} >/value\nSCRIPT\nFROM fixture:latest\nCOPY --link --from=build /value /linked\nCMD [\"sh\", \"-ec\", \"read v </linked; echo $v\"]\n"
+        )).unwrap();
+        case.call(&["build"], 0);
+        let result = case.call(&["run", "--rm", "app"], 0);
+        assert_eq!(result.stdout, format!("{message}\n").as_bytes());
+    }
+    case.call(&["down"], 0);
+}
+
+#[test]
 #[ignore = "requires native virtualization, firmware and a fixture image with sh"]
 fn compose_native_build_cache_mounts_are_shared_only_inside_the_build() {
     let case = Case::new();

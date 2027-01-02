@@ -3,6 +3,64 @@
 这里部署公开发布的应用镜像，不用 sleep 服务或模拟后端替代应用。
 这是独立、显式运行的本地验收，不加入默认 `mise run examples`。
 
+| 入口 | 输入 | 通过说明 |
+| --- | --- | --- |
+| `deploy_awesome.py` | 固定上游归档，原始端口、镜像、Compose 文件和 Dockerfile | 应用响应符合预期，服务仍在运行，项目清理成功 |
+| `check_awesome.py` | 同一归档 | 配置和构建输入预检，不启动 VM |
+| `deploy.py` | 下列十组改编配置 | 业务流程和跨重建持久化，单独计分 |
+
+## 部署原始 Awesome Compose 项目
+
+需要 Linux x86_64/KVM、当前 CLI 和配套固件、Python 3.10+、`ip`、支持
+`--map-current-user --keep-caps` 的 `unshare` 和可用的非特权用户及网络命名空间。
+镜像拉取、VM 构建需要外网；全量构建和缓存需预留数十 GB。使用普通用户在专用
+测试机器运行。归档校验只固定示例源码，不锁定上游可变的镜像标签和依赖服务器。
+
+先按[预检说明](#复测原始-awesome-compose-项目)下载 `target/awesome-compose.tar.gz`。
+从仓库根目录执行：
+
+```bash
+python3 examples/pvisor/08-compose-apps/deploy_awesome.py \
+  --binary target/debug/pvisor --archive target/awesome-compose.tar.gz \
+  --case flask-redis --case nginx-golang-postgres
+
+python3 examples/pvisor/08-compose-apps/deploy_awesome.py \
+  --binary target/debug/pvisor --archive target/awesome-compose.tar.gz \
+  --all --timeout 600 --build-timeout 900
+```
+
+每次建立私有 `.work/awesome-*/`，只在本次运行内共享镜像和构建缓存。先验证归档
+SHA-256，保留可执行位，再逐项目执行 `config --check-runtime`，检查宿主输入
+没有超出该项目目录，然后按需 `pull` 和 `compose build`。不挂载宿主 Docker
+socket（Portainer、Traefik），不代为接受 Minecraft 和 SQL Server 许可。
+这四项记为 `blocked`，其他不支持的配置记为 `fail` / `runtime_config`。
+
+每次 `up --wait --no-build` 和探针都在新的、只有回环接口的网络命名空间里运行。
+不改写上游端口，不能创建命名空间就报错，不回退到宿主网络。应用可通过项目网络
+互连，但运行期间没有外网。`--timeout` 分别给启动和应用探针设置预算（默认各
+180 秒），同时将本次 `up` 的 `PVISOR_OCI_START_DEADLINE_NS` 设为对应的单调时钟
+截止时间。`--build-timeout` 是每条 Dockerfile `RUN` 的秒数（默认 300）；
+构建命令另有 `max(1200, 3 × 每步秒数)` 的总上限。增大预算会改变测试条件，
+不代表使用产品默认值也能通过。
+
+只有以下条件**全部**满足才算成功：
+
+1. 所有服务启动，声明的健康条件通过，`compose ps -q` 返回预期数量的运行实例。
+2. 使用 `compose port` 查询实际端点，运行 [应用探针](awesome_probes.py)。
+   例如连续两次请求验证 Redis 计数递增、通过反向代理读取数据库样例行、
+   安装 WordPress 后读取站点标题。前端检查 HTML、脚本及适用的后端 API，
+   不运行浏览器。Gitea、pgAdmin 的 HTTP 与 PostgreSQL 查询是分开检查的，
+   不证明应用已配置连接该数据库。
+3. 探针后仍是同一组运行实例。执行 `down -v` 后没有 Session 记录、卷目录或
+   非内置网络。启动或业务失败也尝试清理，清理失败则停止后续项目。
+
+查看启动时打印的 `live-report.json`。报告逐项目更新，包含阶段、验收项、镜像
+摘要、超时设置和清理结果。`counts.passed / counts.corpus` 是全量已验证比例，
+分母固定为 39；`--case` 只决定本次选择，不缩小总分母。`not_run` 含未选或因清理
+失败未执行的项目。任何选中项未通过均返回非零，包括 `blocked`，所以目前 `--all`
+会返回非零。原始日志、容器存储和上游输入可能含凭据，**不要共享整个运行目录**。
+本项不证明跨重建持久化、自动重启、浏览器交互或生产可用性。
+
 ## 场景与来源
 
 | 场景 | 上游参考 | 业务验收 |
@@ -91,6 +149,9 @@ jq .counts target/awesome-report.json
 `all_build_projects` 把配置未通过的本地构建项目也算作失败（固定 27 个），
 `compose_build` 只统计能加载配置的构建项目。`standalone_build` 分别检查
 36 个服务，不受 pVisor 是否能解析整个项目影响。双向 JSON 导出只检查能否解析。
+`runtime_config` 单独统计 `config -q --check-runtime`，即 39 个项目中有多少
+没有已知的 VM 配置阻塞项。这个指标不改变 `project_preflight` 的分子或分母。
+例如，能解析并保留 `network_mode: host` 不代表 VM 可以共享宿主网络。
 报告用 `null` 表示通过，字符串记录首个错误；上游清单变化或工具运行异常会中止计分。
 报告中可能包含本地路径。预检通过不代表镜像可构建、外部服务可用或应用部署成功。
 

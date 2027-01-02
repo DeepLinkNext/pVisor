@@ -29,14 +29,24 @@ impl Instruction {
     fn check_syntax(&self) -> anyhow::Result<()> {
         let value = self.value.as_str();
         let literal = !value.contains('$');
-        ensure!(!value.contains("<<"), "unsupported heredoc");
         match self.name.as_str() {
             "RUN" => {
                 let (command, _) = run_arguments(value)?;
+                if command.starts_with("<<") {
+                    let header = command.lines().next().context("missing heredoc header")?;
+                    let mut words = header.split_whitespace();
+                    words.next();
+                    ensure!(
+                        matches!(words.next(), Some("sh" | "bash" | "/bin/sh" | "/bin/bash"))
+                            && words.next().is_none(),
+                        "RUN heredoc requires an explicit sh or bash interpreter"
+                    );
+                }
                 if command.starts_with('[') {
                     ensure!(!words(command)?.is_empty(), "empty command array");
                 }
             }
+            "COPY" if value.contains("<<") => bail!("unsupported COPY heredoc"),
             "ARG" => {
                 let (key, default) = value.split_once('=').unwrap_or((value, ""));
                 ensure!(valid_variable(key), "invalid ARG name");
@@ -281,10 +291,10 @@ pub(super) fn parse(
 
 // Recognize the boundary even in unused stages: the body may contain FROM
 // or COPY text. Execution support is checked only after selecting stages.
-fn skip_heredoc<'a>(
+fn read_heredoc<'a>(
     value: &str,
     lines: &mut impl Iterator<Item = (usize, &'a str)>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<String> {
     let mut rest = value;
     while rest.starts_with("--") {
         rest = rest
@@ -316,14 +326,19 @@ fn skip_heredoc<'a>(
                 .all(|c| c.is_ascii_alphanumeric() || c == b'_'),
         "unsupported heredoc delimiter"
     );
+    // Keep the original redirection for the guest shell, including quoting,
+    // tabs and line continuations. Never lex the body as Dockerfile commands.
+    let mut command = value.to_owned();
     for (_, line) in lines {
+        command.push('\n');
+        command.push_str(line);
         let line = if strip_tabs {
             line.trim_start_matches('\t')
         } else {
             line
         };
         if line == delimiter {
-            return Ok(());
+            return Ok(command);
         }
     }
     bail!("unterminated heredoc {delimiter}")
@@ -382,14 +397,14 @@ fn instructions(text: &str) -> anyhow::Result<Vec<Instruction>> {
             ),
             "Dockerfile line {start}: unsupported instruction {name}"
         );
-        let value = value.trim().to_owned();
+        let mut value = value.trim().to_owned();
         ensure!(!value.is_empty(), "Dockerfile line {start}: empty argument");
         if value.contains("<<") {
             ensure!(
                 matches!(name.as_str(), "RUN" | "COPY"),
                 "Dockerfile line {start}: unsupported heredoc"
             );
-            skip_heredoc(&value, &mut lines)
+            value = read_heredoc(&value, &mut lines)
                 .with_context(|| format!("Dockerfile line {start} ({name})"))?;
         }
         result.push(Instruction {

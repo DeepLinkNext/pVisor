@@ -15,9 +15,10 @@ pub struct Volume {
 pub(super) enum MountSource {
     Bind(PathBuf),
     Named(String),
+    Anonymous,
 }
 
-pub(super) fn split_mount(text: &str) -> anyhow::Result<(Option<MountSource>, &Path, &str)> {
+pub(super) fn split_mount(text: &str) -> anyhow::Result<(MountSource, &Path, &str)> {
     let (source, target, mode) = match text.rsplit_once(':') {
         Some((pair, mode @ ("ro" | "rw" | "stage"))) => {
             let (source, target) = pair
@@ -30,7 +31,7 @@ pub(super) fn split_mount(text: &str) -> anyhow::Result<(Option<MountSource>, &P
     };
     let target = Path::new(target);
     validate_target(target)?;
-    let source = source.map(|name| {
+    let source = source.map_or(MountSource::Anonymous, |name| {
         if name.starts_with(['.', '/']) {
             MountSource::Bind(name.into())
         } else {
@@ -97,18 +98,18 @@ impl Store {
         let (source, target, mode) = split_mount(text)?;
         let staged = mode == "stage";
         ensure!(
-            !staged || matches!(source, Some(MountSource::Bind(_))),
+            !staged || matches!(source, MountSource::Bind(_)),
             "stage requires an explicit bind source, not a named or anonymous volume"
         );
         let (source, volume) = match source {
-            Some(MountSource::Bind(path)) => (
+            MountSource::Bind(path) => (
                 path.canonicalize().with_context(|| {
                     format!("bind source must be an existing directory or ordinary file: {path:?}")
                 })?,
                 None,
             ),
-            Some(MountSource::Named(name)) => (self.volume(&name)?, Some(name)),
-            None => return Ok(Mount::anonymous(target.into())),
+            MountSource::Named(name) => (self.volume(&name)?, Some(name)),
+            MountSource::Anonymous => return Ok(Mount::anonymous(target.into())),
         };
         Ok(Mount {
             source,

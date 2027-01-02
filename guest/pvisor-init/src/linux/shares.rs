@@ -128,6 +128,26 @@ pub(super) fn install(config: &GuestConfig, barrier: &mut Option<fs::File>) -> i
     {
         return Err(io::Error::other("workspace WAL launch mismatch"));
     }
+    // Seed from the image before any parent bind or volume hides a nested destination.
+    for (index, share) in config
+        .mounts
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.initialize)
+    {
+        fs::create_dir_all(&share.target)?;
+        // devtmpfs is outside image destinations, including a volume at /run.
+        let temporary = std::path::PathBuf::from(format!("/dev/pvisor-volume-{index}"));
+        fs::create_dir(&temporary)?;
+        super::mount_with_options(&share.tag, &temporary, "virtiofs", 0, None)?;
+        if fs::read_dir(&temporary)?.next().transpose()?.is_none() {
+            copy_volume(&share.target, &temporary, 0)?;
+        }
+        let path = std::ffi::CString::new(temporary.as_os_str().as_encoded_bytes())?;
+        // SAFETY: path owns the NUL-terminated mountpoint through the call.
+        check(unsafe { libc::umount2(path.as_ptr(), 0) })?;
+        fs::remove_dir(temporary)?;
+    }
     for (index, share) in config.mounts.iter().enumerate() {
         if share.tag == pvisor_init::api::WRITABLE_STAGE_TAG {
             writable_stage(&share.target, barrier)?;
@@ -193,17 +213,6 @@ pub(super) fn install(config: &GuestConfig, barrier: &mut Option<fs::File>) -> i
             continue;
         }
         fs::create_dir_all(&share.target)?;
-        if share.initialize {
-            let temporary = std::path::PathBuf::from(format!("/run/pvisor-volume-{index}"));
-            fs::create_dir_all(&temporary)?;
-            mount(&share.tag, &temporary, "virtiofs", 0)?;
-            if fs::read_dir(&temporary)?.next().is_none() {
-                copy_volume(&share.target, &temporary, 0)?;
-            }
-            let path = std::ffi::CString::new(temporary.as_os_str().as_encoded_bytes())?;
-            check(unsafe { libc::umount2(path.as_ptr(), 0) })?;
-            fs::remove_dir(temporary)?;
-        }
         mount(
             &share.tag,
             &share.target,

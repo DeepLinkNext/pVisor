@@ -12,6 +12,10 @@ pub(crate) const FRAME_LIMIT: usize = 1514;
 pub(crate) const HEADER: usize = 36;
 pub(crate) const MAGIC: &[u8; 4] = b"PVN1";
 
+pub(crate) fn share_segment(left: &[String], right: &[String]) -> bool {
+    (left.is_empty() && right.is_empty()) || left.iter().any(|name| right.contains(name))
+}
+
 pub(crate) fn validate_config(config: &PeerNetworkConfig) -> anyhow::Result<()> {
     anyhow::ensure!(
         member_address(config.address)

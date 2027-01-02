@@ -25,7 +25,7 @@ pub enum LogStart {
     /// All available history.
     #[default]
     All,
-    /// Last N lines in each stream at admission.
+    /// Last N lines across both streams at admission.
     Tail(usize),
     /// Start at the latest indexed launch, or the beginning without an index.
     Current,
@@ -170,8 +170,8 @@ impl<W: Write> Write for Stamped<W> {
 }
 
 impl Store {
-    /// Stream the selected Compose member, optionally tailing and timestamping
-    /// each raw stream. Follows automatic retries, not a new owner epoch.
+    /// Stream the selected Compose member, optionally tailing across both
+    /// channels. Follows automatic retries, not a new owner epoch.
     /// Cancellation stops reading without stopping the service. Errors may
     /// follow partial output. Historical lines without observations are marked.
     pub fn compose_logs(
@@ -191,17 +191,31 @@ impl Store {
         );
         let directory = self.directory(&member.id);
         let mut streams = Streams::image(&directory)?;
-        let index = if options.timestamps || matches!(options.start, LogStart::Current) {
+        let index = if options.timestamps || !matches!(options.start, LogStart::All) {
             open_recording(&directory.join(journal::INDEX))?
         } else {
             None
         };
+        let tail = ContainerLogOptions {
+            tail: match options.start {
+                LogStart::Tail(lines) => Some(lines as u64),
+                _ => None,
+            },
+            timestamps: options.timestamps,
+            follow: options.follow,
+            ..Default::default()
+        };
+        let mut replay = None;
         let mut pos = 0;
         match options.start {
-            LogStart::Tail(lines) => {
-                seek_tail(&mut streams.out, &mut (lines as u64))?;
-                seek_tail(&mut streams.err, &mut (lines as u64))?;
+            LogStart::Tail(_) if index.is_some() => {
+                replay = Some(journal::Replay::open(
+                    &directory,
+                    &tail,
+                    &member.generation,
+                )?);
             }
+            LogStart::Tail(_) => streams.tail(tail.tail)?,
             LogStart::Current => {
                 if let Some(index) = &index {
                     pos = seek_current(index, &mut streams)?;
@@ -215,14 +229,15 @@ impl Store {
             if cancelled() {
                 return Ok(());
             }
-            let active = options.follow
-                && self.active(member)?
+            let active = self.active(member)?
                 && self
                     .observe_instance_by_id(&member.id)?
                     .is_some_and(|i| i.owner_epoch == member.owner_epoch);
             let out_end = streams.out.metadata()?.len();
             let err_end = streams.err.metadata()?.len();
-            if options.timestamps {
+            if let Some(replay) = &mut replay {
+                replay.drain(&mut streams, &mut out.output, &mut err.output, !active)?;
+            } else if options.timestamps {
                 if let Some(index) = &index {
                     let limit = index.metadata()?.len();
                     while pos + journal::SIZE <= limit {
@@ -244,7 +259,7 @@ impl Store {
                 Output::drain(&mut streams.out, out_end, &mut out.output)?;
                 Output::drain(&mut streams.err, err_end, &mut err.output)?;
             }
-            if !active {
+            if !options.follow || !active {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(20));

@@ -101,6 +101,10 @@ pub struct TemporaryFilesystem {
 pub struct GuestConfig {
     /// Nonempty program followed by literal NUL-free arguments; no shell expansion.
     pub argv: Vec<String>,
+    /// Optional guest UTS hostname: one DNS label of 1–63 ASCII bytes.
+    /// Omission preserves a configured name or uses the boot-ID fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
     /// Literal environment; names must be nonempty without equals/NUL, values NUL-free.
     pub env: BTreeMap<String, String>,
     /// Absolute NUL-free Linux guest working directory; existence is checked in the guest.

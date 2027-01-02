@@ -214,6 +214,7 @@ async fn run_backend<T: AsyncRead + AsyncWrite + Unpin>(
     let mut flows = HashMap::<FlowKey, Flow>::new();
     let mut dns = SyntheticDns {
         peers: config.peer_network.clone(),
+        segments: config.peer_segments.clone(),
         ..Default::default()
     };
     let (event_tx, mut event_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
@@ -1205,6 +1206,7 @@ fn service_dns_udp(
 #[derive(Default)]
 struct SyntheticDns {
     peers: Option<PeerNetworkConfig>,
+    segments: Vec<String>,
     by_name: HashMap<String, Ipv4Addr>,
     by_address: HashMap<Ipv4Addr, String>,
 }
@@ -1236,10 +1238,9 @@ impl SyntheticDns {
             Ok(question) if question.opcode != 0 => (Some(question), 4, None),
             Ok(question) if question.class != 1 => (Some(question), 4, None),
             Ok(question) if question.kind == 1 => {
-                let peer = self
-                    .peers
-                    .as_ref()
-                    .and_then(|config| crate::peer::lookup_peer_name(config, &question.name));
+                let peer = self.peers.as_ref().and_then(|config| {
+                    crate::peer::lookup_peer_name(config, &self.segments, &question.name)
+                });
                 let peer_only = self.peers.as_ref().is_some_and(|p| !p.aliases.is_empty())
                     && !question.name.contains('.');
                 let localhost = question
@@ -1767,6 +1768,7 @@ impl VmNetworkConfiguration for VmNetworkConfig {
             max_flows: DEFAULT_MAX_FLOWS,
             metrics: InterceptionMetrics::default(),
             peer_network: None,
+            peer_segments: vec![],
         }
     }
     fn guest_mac(address: Ipv4Addr) -> [u8; 6] {
@@ -1805,6 +1807,18 @@ impl VmNetworkRuntime for VmNetwork {
             config.max_flows > 0,
             "VM network max_flows must be non-zero"
         );
+        anyhow::ensure!(
+            config.peer_segments.is_empty()
+                || (config.peer_network.is_some()
+                    && config.peer_segments.len() <= 16
+                    && config
+                        .peer_segments
+                        .iter()
+                        .all(|s| (1..=63).contains(&s.len())
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))),
+            "invalid logical peer segments or missing peer network"
+        );
         let peer = config
             .peer_network
             .as_ref()
@@ -1813,7 +1827,7 @@ impl VmNetworkRuntime for VmNetwork {
                     config.egress.permits_peer_network(),
                     "peer networking requires EgressRuntime::for_peer_network with unrestricted policy and no bandwidth limits"
                 );
-                BoundPeer::bind(peer, config.context.execution_id.clone())
+                BoundPeer::bind(peer, &config.peer_segments, config.context.execution_id.clone())
             })
             .transpose()?;
         let (shutdown_tx, shutdown_rx) = oneshot::channel();

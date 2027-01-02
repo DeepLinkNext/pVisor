@@ -1309,6 +1309,51 @@ fn peer_guest_address_keeps_the_existing_router_and_dns_path() {
 }
 
 #[rstest::rstest]
+fn logical_segments_gate_dns_arp_and_direct_ip_in_both_directions(
+    #[from(directory)] root: tempfile::TempDir,
+) {
+    let join = |last, name: &str, segments: &[&str]| {
+        let mut cfg = config(root.path(), last);
+        cfg.peer_segments = segments.iter().map(|s| (*s).to_owned()).collect();
+        cfg.peer_network.as_mut().unwrap().aliases.push(name.into());
+        let metrics = cfg.metrics.clone();
+        let (net, stream) = support::start(cfg).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        (net, stream, metrics)
+    };
+    let (_web, mut web, events) = join(11, "web", &["public"]);
+    let (_api, mut api, _) = join(12, "api", &["public", "private"]);
+    let (_db, mut db, db_events) = join(13, "db", &["private"]);
+    let (_other, mut other, other_events) = join(14, "other", &[]);
+    let answer = resolve_name(&mut web, address(11), address(1), "api");
+    assert_eq!(&answer[answer.len() - 4..], &address(12).octets());
+    for name in ["db", "other"] {
+        let answer = resolve_name(&mut web, address(11), address(1), name);
+        assert_eq!(answer[3] & 0x0f, 3);
+    }
+    send(&mut web, &arp(11, 13, false));
+    send(&mut web, &ip_frame(11, 13, IpProtocol::Tcp));
+    send(&mut db, &ip_frame(13, 11, IpProtocol::Udp));
+    send(&mut other, &ip_frame(14, 12, IpProtocol::Icmp));
+    wait_until(|| {
+        events.snapshot().peer_packets_dropped == 2
+            && db_events.snapshot().peer_packets_dropped == 1
+            && other_events.snapshot().peer_packets_dropped == 1
+    });
+    assert_eq!(events.snapshot().tcp_flows_opened, 0);
+    for (source, stream) in [(11, &mut web), (13, &mut db)] {
+        let packet = ip_frame(source, 12, IpProtocol::Tcp);
+        send(stream, &packet);
+        assert_eq!(receive(&mut api), packet);
+        let reply = ip_frame(12, source, IpProtocol::Tcp);
+        send(&mut api, &reply);
+        assert_eq!(receive(stream), reply);
+    }
+}
+
+#[rstest::rstest]
 fn named_network_uses_its_subnet_gateway_and_live_container_dns(
     #[from(directory)] root: tempfile::TempDir,
 ) {

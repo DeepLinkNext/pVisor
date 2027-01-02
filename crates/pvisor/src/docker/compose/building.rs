@@ -17,6 +17,8 @@ pub struct BuildSettings {
     pub no_cache: bool,
     /// Refresh registry base images before building.
     pub pull: bool,
+    /// Positive time budget per RUN VM, including startup. `None` uses 300 seconds.
+    pub run_timeout: Option<Duration>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -211,7 +213,7 @@ impl Project {
             cpus: 2,
             memory_mib: 512,
             network: options.network.as_deref() != Some("none"),
-            timeout: Duration::from_secs(300),
+            timeout: settings.run_timeout.unwrap_or(Duration::from_secs(300)),
             quiet: false,
             output: None,
         })

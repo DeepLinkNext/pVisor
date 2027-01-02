@@ -258,6 +258,14 @@ not TLS termination or guest download execution. Disabled hooks retain forwardin
 
 ## Same-host peer packet networks
 
+`VmNetworkConfig.peer_segments` optionally partitions one packet network.
+Peers must share a segment for name lookup and packet delivery in either
+direction. Empty lists form a separate unsegmented group, not a wildcard.
+Membership is recorded with each endpoint generation and checked before
+caching its address. Up to 16 names (1–63 ASCII letters, digits, dots,
+underscores or hyphens) are accepted. Segments do not add guest interfaces
+or change the host egress policy.
+
 `VmNetwork::start_with_io` runs the existing Ethernet/TCP/DNS data plane on a
 caller-owned asynchronous duplex stream. Its factory runs inside the network
 runtime, so Windows can adopt an IOCP byte pipe without a second packet engine.
