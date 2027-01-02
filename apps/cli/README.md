@@ -798,7 +798,9 @@ Staged safe Host `spawn` tasks register by ID. Their
 `--name` values remain repeatable labels. Direct Host tasks are not promoted.
 
 `exec NAME COMMAND` requires a running image VM or a Host owner with an exec
-broker. `kill` and `stop` target the main Host workload through the Linux
+broker. In contrast, `exec --name retry NAME@2 COMMAND` creates an independent
+offline VM from a stopped, unapplied OCI stage. See [versioned execution](../../docs/src/en/reference/cli.md#version-exec).
+`kill` and `stop` target the main Host workload through the Linux
 PID-namespace broker, or the main guest process group through PID 1 on
 `@root`. The guest signal channel does not provide `exec` or take over stdin.
 Check `Pvisor.SignalSupported` separately from `Pvisor.ExecSupported`.
@@ -1692,6 +1694,49 @@ when eligible. Keep the source quiescent during import. Unlike a live bind,
 the pinned view does not follow later host edits. Apply still checks the
 original project for conflicts. The private version data lives in this
 generation's stage, not in a permanent history archive.
+
+For a stopped, confirmed execution, `pvisor history NAME` lists the pinned
+initial view (`v1`) and subsequent distinct publications, or reports why the
+workspace used native staging. Use the same commands with a VM stage path.
+Use `pvisor history NAME --applied` for writeback batches (`review --history`
+remains compatible). Check the source tree and largest top-level paths with `pvisor doctor --workspace .`;
+exit 1 means it failed. Use `pvisor run --versioned --name edit -v "$PWD:/work:stage"
+-w /work IMAGE COMMAND` to require versioning. This flag applies to a single
+OCI staged bind. Final admission also checks the image and VM before guest execution.
+
+Each guest exec on a versioned mount synchronizes before returning its exit
+code. Wait for the tool to finish writing (`run -d` does not wait for readiness).
+For an agent operating inside a single process, pause writers at each
+tool boundary and call `pvisor history pin edit tested` from the host, or
+run `/dev/pvisor-save tested` in the guest to request `edit@guest-tested`.
+Guest labels are untrusted; the `guest-` prefix is reserved. A save does not stop
+writers or prove tests passed. Identical consecutive views share one version.
+Names start with an ASCII letter, allow letters, digits, `-` and `_` up to
+64 bytes and cannot shadow `vN`, `initial` or `latest`. Names cannot move.
+While a versioned OCI container is running, `status edit`, `history edit` and
+`review edit@tested --diff` see acknowledged publications, not pending writes.
+`pvisor exec edit@tested COMMAND` starts a fresh offline VM from an unapplied
+standalone OCI workspace. It does not restore processes or rootfs edits.
+`pvisor history pin edit@2 stable` pins an existing view without syncing, even
+while running. `edit@latest` uses the last publication. A bare stopped source
+selects its latest view. List host pins with `pvisor history edit --pinned`.
+Full apply and drop retain pinned views and their comparison baseline.
+`pvisor history unpin edit@stable` releases one name. Release all pins before
+removing or restarting the container. Use the full ID if its name is `pin` or `unpin`.
+Use `pvisor apply edit@tested --path app.txt --dry-run --diff` to
+preview before accepting a saved result. Historical writeback has a separate
+ledger and leaves the current proposal intact. Resolve any conflict before
+accepting another proposal. Historical apply is project-only and requires
+that the current proposal has not been applied, even partially.
+An interruption without confirmed completion blocks history, even for named
+publications. Keep the stage for diagnosis. Guest labels do not extend retention.
+
+`pvisor review NAME@2 --diff` compares with the original project, including
+inherited branch changes. To compare only two versions, use `pvisor review NAME@1..2 --diff`.
+If the list includes `v2`,
+read `pvisor inspect --files NAME@2 -- cat app.txt` or save a copy with
+`pvisor export NAME@2 --path app.txt -o NEWDIR`. Export before terminal
+cleanup. See [workspace versions](../../docs/src/en/reference/cli.md#workspace-versions).
 
 Multiple mounts, inherited hard links, special files, nested mountpoints and
 trees exceeding 65,536 entries or 64 MiB of regular files use native staging.

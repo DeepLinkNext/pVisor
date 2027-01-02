@@ -252,17 +252,30 @@ impl SessionDrivers {
     }
 
     #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
-    fn finish_workspace(&self) -> anyhow::Result<()> {
+    fn finish_workspace(&mut self) -> anyhow::Result<()> {
         use crate::execution_inputs::ImageStorage;
         if let Some(file) = self.workspace_receipt.get() {
             match serde_json::from_reader(file)
                 .context("missing or invalid VM workspace receipt")?
             {
-                ImageStorage::Native => {}
+                storage @ (ImageStorage::Native | ImageStorage::NativeReason(_)) => {
+                    super::session_service::versions::native(&mut self.execution_record, &storage);
+                }
                 ImageStorage::WorkspaceWal(base) => {
-                    crate::executor::vm::workspace_wal::finish(&self.execution_record, base)?;
+                    crate::executor::vm::workspace_wal::finish(&mut self.execution_record, base)?;
                 }
             }
+        } else if self.workspace_overlay.is_some()
+            && self
+                .execution_record
+                .executor
+                .as_ref()
+                .is_some_and(|e| e.kind == pvisor_core::ExecutorKind::VirtualMachine)
+        {
+            super::session_service::versions::native(
+                &mut self.execution_record,
+                &ImageStorage::Native,
+            );
         }
         Ok(())
     }

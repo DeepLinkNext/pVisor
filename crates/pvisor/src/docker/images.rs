@@ -681,6 +681,7 @@ mod tests {
             healthcheck: None,
             no_healthcheck: false,
             branchable: false,
+            versioned: false,
         }
     }
 

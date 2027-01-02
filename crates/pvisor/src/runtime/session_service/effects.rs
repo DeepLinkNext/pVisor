@@ -9,6 +9,9 @@ pub struct DropRequest {
 }
 #[derive(Debug, serde::Serialize)]
 pub struct MutationResponse {
+    /// Host pins preserved by this decision.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<String>,
     pub session_id: String,
     pub target: PathBuf,
     pub outcome: MutationOutcome,
@@ -46,6 +49,7 @@ impl SessionService {
         let selected = Self::resolve(context, &request.session)?;
         let _session = lock_selected_session(context, &selected)?;
         let (mut record, _lease) = context.lock_stopped(&selected, StageAccess::Mutate)?;
+        super::versions::check_writebacks(&record)?;
         let overlay = record
             .overlay
             .as_ref()
@@ -87,6 +91,7 @@ impl SessionService {
                 MutationOutcome::Dropped,
             ),
         };
+        let pins = super::versions::pin_names(&record)?;
         let overlay = record.overlay.as_mut().context("missing stage")?;
         discard_overlay(overlay)?;
         overlay.generation = generation;
@@ -95,6 +100,7 @@ impl SessionService {
             .write()
             .context("discard committed; retry drop to publish the Run record")?;
         Ok(MutationResponse {
+            pins,
             session_id: record.session_id,
             target,
             outcome,

@@ -7,6 +7,247 @@ use pvisor_core::overlay::{ApplyRecordState, OverlayState};
 
 const BINDING: &str = "pvisor.docker_staged_bind";
 
+#[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+#[derive(Serialize, Deserialize)]
+struct Seed {
+    scope: crate::session_service::ProjectApplyScope,
+    base: crate::StageRevision,
+    parent: String,
+    parent_name: String,
+    execution: String,
+    version: String,
+}
+
+#[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+impl Store {
+    /// Read only acknowledged publications from this exact running generation.
+    /// A stopped or replaced writer must use the completion-checked path.
+    pub fn live_versions(
+        &self,
+        instance: &Instance,
+    ) -> anyhow::Result<crate::session_service::WorkspaceVersions> {
+        use crate::execution_inputs::ImageStorage;
+        let current = self
+            .observe_instance_by_id(&instance.id)?
+            .context("workspace container no longer exists")?;
+        ensure!(
+            current.id == instance.id
+                && current.generation == instance.generation
+                && current.state == "running"
+                && self.generation_active(&current)?,
+            "workspace is not running"
+        );
+        let [mount] = current.config.mounts.as_slice() else {
+            bail!("history requires a single :stage bind")
+        };
+        ensure!(mount.staged, "history requires a :stage bind");
+        let expected = match read_image_boot(&self.directory(&current.id), &current.generation)? {
+            ImageStorage::WorkspaceWal(base) => base,
+            ImageStorage::NativeReason(reason) => bail!("no saved versions: {reason}"),
+            ImageStorage::Native => bail!("no saved versions: native workspace"),
+        };
+        let record = ExecutionRecord::read(&path(self, &current.id, &current.generation, 0))?;
+        validate_record(&record, &binding(self, &current, 0, mount), None)?;
+        let history = crate::session_service::WorkspaceVersions::live(record, expected)?;
+        ensure!(
+            self.generation_active(&current)?,
+            "workspace stopped during query; retry history"
+        );
+        Ok(history)
+    }
+
+    /// Pin an existing publication, or synchronize first for a bare running
+    /// source. Quiesce writers until return. Unpin never contacts the guest.
+    pub fn change_live_pin(
+        &self,
+        instance: &Instance,
+        version: Option<&str>,
+        name: &str,
+        release: bool,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            crate::session_service::WorkspaceStorage::valid_name(name)
+                && !name.starts_with("guest-"),
+            "invalid workspace name; guest- is reserved for guest publications"
+        );
+        if !release && version.is_none() {
+            let current = self
+                .observe_instance_by_id(&instance.id)?
+                .context("workspace container no longer exists")?;
+            ensure!(
+                current.id == instance.id && current.generation == instance.generation,
+                "workspace changed before pin"
+            );
+            ensure!(
+                matches!(
+                    self.request(&current, &Request::SyncWorkspace {})?,
+                    Reply::Ready
+                ),
+                "workspace publication not acknowledged"
+            );
+        }
+        let history = self.live_versions(instance)?;
+        let _catalog = self.lock()?;
+        ensure!(
+            self.generation_active(instance)?,
+            "workspace stopped during pin; retry"
+        );
+        history.update_pins((!release).then_some(version.unwrap_or("latest")), name)
+    }
+
+    /// Prepare a single-use, offline VM from a stopped, unapplied OCI workspace.
+    /// Reuses the image pin, user, cwd and resource limits, not process state,
+    /// mutable rootfs, runtime credentials, networking or other mounts. Holds
+    /// source leases until the child's independent baseline is published.
+    pub fn create_from_version(
+        &self,
+        selected: &ExecutionRecord,
+        version: &str,
+        name: Option<String>,
+        command: Vec<String>,
+        interactive: bool,
+        tty: Option<[u16; 2]>,
+    ) -> anyhow::Result<Instance> {
+        use crate::session_service::{ServiceContext, SessionSelection, SessionService};
+        ensure!(!command.is_empty(), "historical exec requires a command");
+        let _directory = SessionDirectoryLock::acquire_read(selected)?;
+        let target = selected.into();
+        let context = ServiceContext {
+            expected_target: Some(&target),
+            ..Default::default()
+        };
+        let history = SessionService::workspace_versions(
+            &context,
+            &SessionSelection {
+                selector: Some(selected.stage_dir()),
+                storage: selected.storage.clone(),
+            },
+        )?;
+        self.branch_version(&history, version, name, command, interactive, tty)
+    }
+
+    /// Prepare a fresh offline child from an admitted prefix without borrowing
+    /// its writable upper. The parent must stay in the selected generation.
+    pub fn branch_version(
+        &self,
+        history: &crate::session_service::WorkspaceVersions,
+        version: &str,
+        name: Option<String>,
+        command: Vec<String>,
+        interactive: bool,
+        tty: Option<[u16; 2]>,
+    ) -> anyhow::Result<Instance> {
+        use sha2::{Digest, Sha256};
+        ensure!(!command.is_empty(), "historical exec requires a command");
+        let version = history.resolve(version)?.id.as_str();
+        let source = history.record();
+        let parent = self.version_parent(source)?;
+        let scope = source
+            .project_apply_scope
+            .clone()
+            .context("missing original project identity")?;
+        let mut config = parent.config.clone();
+        config.name =
+            Some(name.unwrap_or_else(|| {
+                format!("{:.96}-{}-{}", parent.name, &version[1..], &uuid()[..8])
+            }));
+        config.command = command;
+        config.entrypoint = Some(String::new());
+        config.env.clear();
+        config.cwd = Some(parent.cwd.clone());
+        config.user = Some(parent.user.clone());
+        config.interactive = interactive;
+        config.tty = tty;
+        config.network = false;
+        config.network_name = Some("none".into());
+        config.ipv4_address = None;
+        config.peers = None;
+        config.ports.clear();
+        config.labels.clear();
+        config.healthcheck = None;
+        config.no_healthcheck = true;
+        config.restart = RestartPolicy::No;
+        config.auto_remove = false;
+        let seed = tempfile::tempdir_in(&self.root)?;
+        let (store, selected) = history.select(version)?;
+        let journal = source.stage_dir().join("preimages");
+        let wal = history.backing()?;
+        let origin = history.origin()?;
+        let (_, base) = store.export_workspace(origin, selected, seed.path())?;
+        if history.is_live() || history.retained_only() {
+            fs::copy(
+                wal.join("launch-observations"),
+                seed.path().join("observations"),
+            )?;
+            ensure!(
+                !history.is_live() || self.generation_active(&parent)?,
+                "parent stopped while preparing branch; retry"
+            );
+        } else {
+            pvisor_overlay_core::stage::export_observations(
+                &journal,
+                &seed.path().join("observations"),
+            )?;
+        }
+        let receipt = Seed {
+            scope,
+            base,
+            parent: parent.id,
+            parent_name: parent.name,
+            execution: parent.generation,
+            version: version.into(),
+        };
+        let bytes = serde_json::to_vec(&receipt)?;
+        pvisor_core::persistence::Persistence::atomic_write(
+            &seed.path().join("seed.json"),
+            &bytes,
+            0o600,
+        )?;
+        let digest = crate::util::encode_hex(&Sha256::digest(&bytes));
+        self.create_with_seed(config, None, |_| Ok(parent.image), Some((seed, digest)))
+    }
+
+    /// Check execution prerequisites for a locked history without creating a VM.
+    /// This does not reserve resources or grant permission to launch.
+    pub fn version_parent(&self, source: &ExecutionRecord) -> anyhow::Result<Instance> {
+        let bound: Binding = serde_json::from_value(source.orchestration.get(BINDING)
+            .context("historical exec requires a staged OCI container with a pinned image; this task cannot safely reconstruct its VM")?.clone())?;
+        ensure!(
+            bound.store == self.root
+                && (runtime::load_apply_records(&source.stage_dir())?.is_empty()
+                    || source
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|o| o.state == OverlayState::Applied)
+                        && source.stage_dir().join("pins.json").is_file()),
+            "historical exec requires an unapplied workspace in this store"
+        );
+        let parent = self
+            .observe_instance_by_id(&bound.instance_id)?
+            .context("workspace parent no longer exists")?;
+        ensure!(
+            parent.generation == bound.generation
+                && parent.config.mounts.len() == 1
+                && parent.compose.is_none()
+                && parent.config.mounts[0].staged,
+            "historical exec requires one staged project and an unchanged standalone image container"
+        );
+        let scope = source
+            .project_apply_scope
+            .clone()
+            .context("missing original project identity")?;
+        scope.validate_target(&bound.source)?;
+        ensure!(
+            image_kernel(&parent.config)? == GuestKernel::RustNative
+                && crate::env::unicode(crate::env::runner::STAGE_BACKEND)?
+                    .as_deref()
+                    .is_none_or(|v| v == "auto"),
+            "historical exec requires RNGK and automatic workspace WAL"
+        );
+        Ok(parent)
+    }
+}
+
 /// An image selector needs an explicit, exact guest mount before stage lookup.
 #[derive(Debug, thiserror::Error)]
 #[error("{reason}; available guest targets: {targets:?}")]
@@ -186,6 +427,10 @@ struct Binding {
 }
 
 pub(super) fn validate_mounts(config: &mut Create) -> anyhow::Result<()> {
+    ensure!(
+        !config.versioned || matches!(config.mounts.as_slice(), [m] if m.staged),
+        "--versioned requires exactly one :stage bind"
+    );
     let staged = config.mounts.iter().any(|m| m.staged);
     if !staged {
         return Ok(());
@@ -374,7 +619,9 @@ impl Store {
         );
         let store = Store::open(bound.store.clone())?;
         let _catalog = store.lock()?;
-        let instance = store.resolve(&bound.instance_id)?;
+        let instance = store
+            .observe_instance_by_id(&bound.instance_id)?
+            .context("bound container no longer exists")?;
         let owner = stopped(&store, &instance)?;
         ensure!(
             instance.generation == bound.generation,
@@ -515,22 +762,65 @@ pub(super) fn prepare(store: &Store, instance: &Instance) -> anyhow::Result<Vec<
             ),
         )?);
     }
+    if let Some(expected) = &instance.workspace_seed {
+        #[cfg(not(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64")))]
+        bail!("workspace seed {expected} requires Linux x86-64 RNGK");
+        #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+        {
+            use sha2::{Digest, Sha256};
+            let [stage] = stages.as_mut_slice() else {
+                bail!("expected exactly one historical stage")
+            };
+            let seed = store.directory(&instance.id).join("workspace-seed");
+            let bytes = runtime::completion::read_file(&seed.join("seed.json"))?;
+            ensure!(
+                crate::util::encode_hex(&Sha256::digest(&bytes)) == *expected,
+                "workspace seed mismatch"
+            );
+            let saved: Seed = serde_json::from_slice(&bytes)?;
+            saved.scope.validate()?;
+            ensure!(
+                stage.record.project_apply_scope.as_ref() == Some(&saved.scope),
+                "original project changed"
+            );
+            let root = stage.record.stage_dir();
+            pvisor_overlay_core::stage::inherit_observations(
+                &seed.join("observations"),
+                &root.join("preimages"),
+            )?;
+            fs::remove_file(seed.join("observations"))?;
+            crate::util::write_private_json(&seed.join("base"), &saved.base)?;
+            fs::rename(seed, root.join("work/workspace-wal"))?;
+            stage.record.orchestration.insert(
+                "pvisor.workspace_origin".into(),
+                serde_json::json!({
+                    "container":saved.parent, "name":saved.parent_name, "execution":saved.execution, "version":saved.version,
+                }),
+            );
+            stage.record.write()?;
+        }
+    }
     Ok(stages)
 }
 
 pub(super) fn finish_storage(
-    _stages: &[Stage],
+    _stages: &mut [Stage],
     storage: crate::execution_inputs::ImageStorage,
 ) -> anyhow::Result<()> {
     use crate::execution_inputs::ImageStorage;
     match storage {
-        ImageStorage::Native => Ok(()),
+        ImageStorage::Native | ImageStorage::NativeReason(_) => {
+            for stage in _stages {
+                crate::session_service::versions::native(&mut stage.record, &storage);
+            }
+            Ok(())
+        }
         #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
         ImageStorage::WorkspaceWal(base) => {
             let [stage] = _stages else {
                 bail!("workspace WAL requires exactly one staged bind");
             };
-            crate::executor::vm::workspace_wal::finish(&stage.record, base)
+            crate::executor::vm::workspace_wal::finish(&mut stage.record, base)
         }
     }
 }
@@ -592,6 +882,11 @@ pub(super) fn require_resolved(
     name: &str,
     mount: Option<&Path>,
 ) -> anyhow::Result<()> {
+    crate::session_service::versions::check_writebacks(record)?;
+    ensure!(
+        !record.stage_dir().join("pins.json").try_exists()?,
+        "pinned workspace versions block removal or restart; inspect pvisor history {id} --pinned and use pvisor history unpin {id}@NAME"
+    );
     let overlay = record.overlay.as_ref().context("missing stage overlay")?;
     let selector = match mount.and_then(Path::to_str) {
         Some(target) if !target.chars().any(char::is_control) => {

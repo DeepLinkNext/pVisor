@@ -586,6 +586,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
             invocation[0] = instances[0].id.clone();
             return super::container::exec(
                 Exec {
+                    name: None,
                     detach_keys: None,
                     interactive,
                     tty: !no_tty,

@@ -56,6 +56,8 @@ pub(crate) enum Command {
     Status(status::StatusCommandArgs),
     /// Review staged changes and execution evidence.
     Review(review::ReviewArgs),
+    /// List, pin or unpin workspace versions; use --applied for writeback batches.
+    History(review::HistoryArgs),
     /// Manage task checkpoints.
     Checkpoint(checkpoint::CheckpointArgs),
     /// Suspend a task or pause a live VM.
@@ -116,7 +118,7 @@ fn root_command_groups(command: &clap::Command) -> String {
     for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
         let group = match sub.get_name() {
             name if COMMON.contains(&name) => continue,
-            "apply" | "drop" | "review" => &mut changes,
+            "apply" | "drop" | "review" | "history" => &mut changes,
             "checkpoint" | "fork" | "resume" | "status" | "suspend" => &mut state,
             "daemon" | "doctor" => &mut infrastructure,
             "onboard" | "agent" => &mut agents,
@@ -340,6 +342,7 @@ struct CliCapabilities {
     run: Vec<String>,
     run_config_only: Vec<String>,
     review: Vec<String>,
+    history: Vec<String>,
     inspect: Vec<String>,
     drop: Vec<String>,
     apply: Vec<String>,
@@ -378,6 +381,7 @@ fn capabilities(core: &clap::Command) -> CliCapabilities {
         run: flags(options("run")),
         run_config_only: flags(options("run").filter(|arg| overrides.contains(&arg.get_id()))),
         review: flags(options("review")),
+        history: flags(options("history")),
         inspect: flags(options("inspect")),
         drop: flags(options("drop")),
         apply: flags(options("apply")),
@@ -523,11 +527,39 @@ fn dispatch(command: Command, startup_entry: Option<std::time::Instant>) -> anyh
         Command::Fork(args) => SessionCommand::Fork(args),
         Command::Drop(args) => SessionCommand::Drop(args),
         Command::Status(args) => SessionCommand::Status(args.args),
-        Command::Review(args) => SessionCommand::Review(args),
+        Command::Review(mut args) => {
+            crate::session::stage_source::take_version(&mut args.selector, &mut args.at)?;
+            anyhow::ensure!(
+                args.at.is_none()
+                    || !(args.history
+                        || args.checkpoint.is_some()
+                        || args.from.is_some()
+                        || args.details),
+                "SOURCE@VERSION conflicts with --history, --checkpoint, --from/--to and --details"
+            );
+            if let Some((from, to)) = args.at.as_deref().and_then(|s| s.split_once("..")) {
+                args.from = Some(from.into());
+                args.to = Some(to.into());
+                args.at = None;
+            }
+            SessionCommand::Review(args)
+        }
+        Command::History(mut args) => {
+            if let Some(action) = args.action.take() {
+                return review::change_pin(action);
+            }
+            SessionCommand::Review(args.into())
+        }
         Command::Checkpoint(args) => SessionCommand::Checkpoint(args),
         Command::Suspend(args) => SessionCommand::Suspend(args.args),
         Command::Resume(args) => SessionCommand::Resume(args.args),
     };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    match &request {
+        SessionCommand::Review(args) if review::live_versions(args)? => return Ok(()),
+        SessionCommand::Status(args) if status::live_image(args)? => return Ok(()),
+        _ => {}
+    }
     finish(Frontend::new()?.call(request)?);
     Ok(())
 }
@@ -598,6 +630,9 @@ mod parser_tests {
             ("drop", "--reviewed"),
             ("run", "--spec"),
             ("run", "--workspace-from"),
+            ("run", "--versioned"),
+            ("history", "--applied"),
+            ("history", "--pinned"),
             ("run", "--overlaynet-deny-all"),
             ("run_config_only", "--overlaynet-deny-all"),
             ("run_config_only", "--rootfs"),

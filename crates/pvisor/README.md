@@ -166,6 +166,8 @@ The detached container owner and VM process load their Session directly by its f
 during startup. Both check the requested execution generation. The owner also checks
 the starting phase under the store lock before supervising the VM. A start selected
 by full ID uses the same direct read; name and prefix selects still scan the catalog.
+Workspace operations recheck already-bound image IDs directly. A missing bound
+ID cannot fall back to a different container with a matching name.
 Container stop-signal names/numbers use `pvisor-init::control::parse_signal`,
 shared with the Windows frontend; host signal numbering does not select the
 Linux guest signal.
@@ -1370,6 +1372,27 @@ selection takes precedence. Branchable, managed memory, memory pool and shared
 kernel profiles retain their previous selection. The owner opens the image and
 starts the VMM with the same kernel choice. Low-level VM defaults are unchanged.
 
+`docker::Create::versioned` requires a single staged bind and rejects a native
+storage decision before starting the workload. `WorkspaceStorage::check_source`
+checks only the source tree. `Store::change_live_pin` requires quiescent writers
+when publishing the current view. An explicit selector never requests a barrier.
+Host pins atomically publish a private archive of the original baseline and
+selected views outside the disposable upper and work directories. Updating
+pins rebuilds that archive; an interrupted update can leave an unreferenced copy.
+Pins do not grant writeback access or override execution completion checks.
+
+`Store::live_versions` checks the active generation and boot baseline around
+read-only replay of the acknowledged prefix. Live branches inherit observations
+frozen before launch, never the active upper. `SessionService::apply_version`
+requires stopped completion and projects a verified pack into a separate
+upper. The approval binds the revision, original project identity, target
+fingerprints and selection. Each write keeps its ledger under `version-writes`;
+pending batches block further writes, discard and container cleanup.
+Single-version review reuses the Apply projection with an isolated comparison
+directory and frozen observations. Explicit ranges still compare two saved
+trees. Matching targets after a committed version writeback are advisory;
+the original inventory, approvals and conflict fences remain authoritative.
+
 Image containers, Dockerfile `RUN` and native VM Sessions share the Unix
 launcher in `src/executor/vm/launcher.rs`. On Linux the VMM must enter private
 user, mount and network namespaces, install Landlock and drop capabilities
@@ -2272,13 +2295,32 @@ an error, not evidence that the runner used native staging.
 Failed recovery or projection blocks completion, never a retry of the command.
 This is not `StageHistory`: terminal stage cleanup removes these revisions.
 
+`SessionService::workspace_versions` locks a stopped execution and checks its
+completion-bound catalog digest against the ordered receipts published at
+reported exit. Delta parents point to the fixed baseline, not the preceding
+save. Only the catalog authorizes reads; raw store positions are not selectors.
+`v1` is the imported project. Subsequent IDs count distinct consecutive
+non-root views, not individual writes or Apply generations. Native runs report
+the storage decision instead. Earlier binaries without a catalog cannot be
+backfilled from a final receipt alone. `SessionService::export_version` copies
+selected historical contents (including unchanged files) to a new directory,
+without issuing a review ID or modifying the current proposal.
+
+`Store::create_from_version` takes a stopped, unapplied standalone OCI bind,
+pins the same image in a new container and copies its original project and
+selected delta under the source lease. The one-shot child runs offline with
+no parent environment overrides. Its launch must admit WAL; no live-lower
+fallback is allowed. The new history begins at the selected version, while
+the final upper and first observations retain the original Apply target.
+
 Multiple mounts, oversized trees (over 64 MiB or 65,536 entries), inherited
 hard links and unsupported mount layouts retain native staging. Set
 `PVISOR_STAGE_BACKEND=native` to require that path instead of `auto`, including
 when a workload needs live lower access or atomic lower directory rename.
 The [workspace limits](#versioned-stage-mount-in-rngk) still apply. For offline
-acceptance, set `PVISOR_DOCKER_TEST_ROOTFS` to a local root containing `/bin/sh`
-and `cat`, embed the compatible kernel and run
+acceptance, set `PVISOR_DOCKER_TEST_ROOTFS` to a local root containing `/bin/sh`,
+`/bin/cat` and `/bin/sync`, enable Linux FUSE for saved-view inspection,
+embed the compatible kernel and run
 `mise run test -- pvisor-cli -- --test oci_wal --run-ignored only`.
 
 Each staged bind gets its own Session stage and completion-bound project scope,
