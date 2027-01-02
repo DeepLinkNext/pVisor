@@ -1737,6 +1737,8 @@ FLOCK_LOCKS。POSIX 字节区间锁按挂载、inode 和客户机 lock owner 隔
 不同 VM 的页缓存不共享，锁也不能使已有 mmap 自动失效。为防止 SQLite WAL
 索引发生分歧，直通挂载对以 `-shm` 结尾的普通文件在打开期间持有排他 flock；
 同一挂载可重复打开，其他挂载打开失败；该文件不再接受 guest flock。
+延迟只读打开可能在第一次读取时才报告冲突。锁冲突保留原始 errno，
+每个挂载首次冲突向 VMM 标准错误写入 `PVFS_WAL_CONFLICT`，不输出宿主路径。
 此约束不是通用 mmap 一致性协议，
 不覆盖宿主绕过该约定访问、替换索引文件或自定义 WAL 文件布局。
 
@@ -2602,6 +2604,9 @@ Plain writable shares map guest-root CREATE and CHOWN requests to the invoking
 host UID/GID when the server cannot switch identities. This permits managed
 volume initialization without host root privileges. Native host ownership remains
 visible; arbitrary unmapped owners still fail rather than silently losing metadata.
+On the first such creation failure per share, the VMM reports
+`PVFS_UNMAPPED_OWNER` and the requested guest UID:GID on stderr. The request
+still returns `EPERM` before any directory entry is created.
 Overlay-backed image files use their separate virtual metadata contract.
 In that mode Linux CHOWN updates the upper inode's virtual identity without
 changing host ownership. Guest root may assign arbitrary virtual owners; other

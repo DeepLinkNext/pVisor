@@ -97,7 +97,7 @@ pub(crate) struct ContainerLaunch {
 
 #[derive(Debug, Args)]
 pub(crate) struct ForegroundOptions {
-    /// Deadline for foreground tasks (e.g. 500ms, 30s, 5m; bare numbers are ms).
+    /// Deadline for @host, @root, --workspace-stage or --config, not plain IMAGE (500ms, 30s, 5m; bare numbers are ms).
     #[arg(long, value_name = "DURATION")]
     timeout: Option<DurationMs>,
     /// Write result JSON to a new host file outside task storage; not staged, never overwritten.
@@ -117,8 +117,12 @@ impl ForegroundOptions {
     }
 
     pub(crate) fn reject_for_image(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.timeout.is_none(),
+            "--timeout requires @host or @root, --workspace-stage or --config; \
+             plain run IMAGE has no execution deadline. --stop-timeout only sets the shutdown grace period."
+        );
         for (flag, given) in [
-            ("--timeout", self.timeout.is_some()),
             ("--result-file", self.result_file.is_some()),
             ("--no-agent-defaults", self.no_agent_defaults),
         ] {

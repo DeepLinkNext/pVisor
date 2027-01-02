@@ -340,7 +340,7 @@ impl CacheClient {
         })
     }
     /// Resolve the configured source or the local pool. Only an absent implicit
-    /// default server (or the legacy explicit `off` switch) selects the pool.
+    /// server, an overlong default socket path or the `off` switch selects the pool.
     /// Configuration, authentication and protocol failures never select it.
     pub(crate) fn resolve_image_source(
         store: &crate::image::store::LocalStore,
@@ -352,11 +352,15 @@ impl CacheClient {
             return Self::local(store);
         }
         let config = CacheConfig::from_env()?;
+        let explicit = crate::env::cache::explicit();
+        if !explicit && config.socket_path_too_long() {
+            return Self::local(store);
+        }
         let client = Self::from_config(config)?;
         if !client.is_socket() {
             return Ok(client);
         }
-        match client.probe_resolved(crate::env::cache::explicit())? {
+        match client.probe_resolved(explicit)? {
             Some(client) => Ok(client),
             None => Self::local(store),
         }
@@ -1484,10 +1488,18 @@ pub(super) mod tests {
             let temp = tempfile::tempdir().unwrap();
             let store = crate::image::store::LocalStore::open(temp.path().join("images")).unwrap();
             let result = CacheClient::resolve_image_source(&store);
-            if case == "off" || case == "off-with-invalid-overrides" {
+            if matches!(
+                case.as_str(),
+                "off" | "off-with-invalid-overrides" | "long-default"
+            ) {
                 assert!(result.unwrap().is_local_pool());
             } else {
                 assert!(result.is_err(), "{case} must not select the local pool");
+                if case.starts_with("long-") {
+                    let reason = format!("{:#}", result.err().unwrap());
+                    assert!(reason.contains("socket path is too long"), "{reason}");
+                    assert!(!reason.contains("start `pvisor daemon"), "{reason}");
+                }
                 assert!(
                     !store.pool().exists(),
                     "failure must not initialize a local pool"
@@ -1507,6 +1519,12 @@ pub(super) mod tests {
             ("token-only", "", "", ""),
             ("non-unicode-token", "", "", ""),
             ("read-only-only", "", "", ""),
+            ("long-default", "", "", ""),
+            ("long-backend", "server", "", ""),
+            ("long-token", "", "", ""),
+            ("long-read-only", "", "", ""),
+            ("long-server", "", "", ""),
+            ("long-location", "", "", ""),
             ("off", "", "", "off"),
             ("off-with-invalid-overrides", "", "", "off"),
         ] {
@@ -1524,6 +1542,18 @@ pub(super) mod tests {
                 child.env_remove(key);
             }
             child.env(CHILD, case);
+            if case.starts_with("long-") {
+                let base = home.path().join("x".repeat(120));
+                child.env("XDG_CACHE_HOME", &base).env("HOME", &base);
+                let endpoint = format!("unix://{}/cache.sock", base.display());
+                match case {
+                    "long-token" => child.env(TOKEN_ENV, "explicit-token"),
+                    "long-read-only" => child.env(super::super::READ_ONLY_ENV, "false"),
+                    "long-server" => child.env(SERVER_ENV, &endpoint),
+                    "long-location" => child.env(super::super::LOCATION_ENV, &endpoint),
+                    _ => &mut child,
+                };
+            }
             if matches!(case, "token-only" | "non-unicode-token" | "read-only-only") {
                 // Select a missing service without making discovery explicit
                 // through BACKEND/LOCATION/SERVER, so TOKEN/READ_ONLY alone

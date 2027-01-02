@@ -193,7 +193,7 @@ These workflows and the [mise task definitions](../tasks/) define the executed s
 | `network` | Same independently named Scrut job | Linux with namespaces, KVM and host rootfs; no FUSE prerequisite |
 | `container` | Same independently named Scrut job | Rejection of retired native OCI options and configurations before launch; no runtime, image, namespaces, KVM or FUSE required |
 | `vm` | Same independently named Scrut job | Linux with namespaces, FUSE, KVM, matching firmware, host rootfs and guest Python/SDK driver |
-| `docker-cli` | `Feature docker-cli / Cargo / <os>`, `test-feature-native docker-cli` | Ubuntu and hosted macOS; conventional non-ignored native tests only |
+| `docker-cli` | `Feature docker-cli / Cargo / <os>`, `test-feature-native docker-cli` | Non-ignored native tests on Ubuntu and hosted macOS; Ubuntu also runs the rootless bind checkpoint and four shared SQLite cases on Linux/KVM with the Linux guest |
 | `docker-compose` | `Feature docker-compose / Cargo / <os>`, `test-feature-native docker-compose` | Ubuntu and hosted macOS; Compose owns embedded `docker_cli` Compose tests as well as `compose_cli` |
 | `docker-cli` | `Feature docker-cli / podman`, `/ bats`, `/ go-0`, `/ go-1`, `test-feature-contracts` | Upstream Podman and separate local regressions against the frozen CLI on Linux/KVM, for both guest kernels |
 | Windows VM/container boundary | `Windows` reusable workflow: `WHP / smoke`, `/ vm-api`, `/ containers` | Native Windows 2025/WHP with its repository-built firmware, guest and root-disk artifacts; VM API probe and product container coverage are qualified separately; not Unix Scrut/Bats acceptance |

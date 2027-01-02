@@ -953,7 +953,7 @@ impl<B: Backend> Builder<B> {
         let (sender, receiver) = crossbeam_channel::unbounded();
         startup = startup.next("vm.build");
         let vm = B::build(&self.resources, &mut events, None, sender).map_err(|e| {
-            io::Error::other(format!("build {} {} VM: {e:?}", B::NAME, B::Arch::NAME))
+            io::Error::other(format!("build {} {} VM: {e}", B::NAME, B::Arch::NAME))
         })?;
         if let Some(hook) = self.exit_hook.take() {
             vm.lock()

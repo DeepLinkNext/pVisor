@@ -26,33 +26,32 @@ Agent 只跑一条测试时，可能用不到镜像里的大部分工具。如�
 
 ## 快速开始
 
-### 运行容器
+<a id="运行容器"></a>
+
+### 用发行版运行容器
 
 请使用支持 **KVM 的 Linux x86_64** 或支持 **Hypervisor.framework 的 Apple Silicon macOS**。
 [安装指南](docs/src/zh/start/installation.md)包含平台检查、Homebrew 和原生包安装步骤。
-如果已有 Python 3.10+，可以在虚拟环境中安装发行版 CLI：
+准备 Python 3.10+，确保能访问 PyPI 和 Docker Hub。要测试当前仓库，请跳过 pip，直接[试用当前源码版](#试用当前源码版)。
 
 ```bash
 python3 -m venv ~/.venvs/pvisor
 source ~/.venvs/pvisor/bin/activate
 python -m pip install pvisor-sandbox
 pvisor --version
-pvisor --help
 ```
 
 pip 安装的是发行版，不是当前仓库的源码。新开终端后需再次运行
 `source ~/.venvs/pvisor/bin/activate`，用 `command -v pvisor` 确认当前使用的安装路径。
 
-如果帮助中列出了 `doctor`，先运行 `pvisor doctor`。如果 `pvisor doctor --help` 列出了
-`--check-vm`，可用 `pvisor doctor --check-vm` 让脚本在无法创建空 VM 或找不到固件时停止。
-旧版请检查 `pvisor doctor --json` 中的 `vm.can_create_vm` 和 `vm.firmware`。
-[解决前置条件问题](docs/src/zh/start/installation.md#docker-prerequisites)后，用 Alpine 验证客户机能否启动：
+直接用 Alpine 验证客户机能否启动，无需 `doctor` 命令：
 
 ```bash
 pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
 你应该能看到 `hello`。`--network none` 只关闭客户机的网络，首次运行时宿主仍要下载 Alpine。命令退出后，`--rm` 删除容器，保留镜像缓存。
+若启动失败，请[检查 VM 前置条件](docs/src/zh/start/installation.md#docker-prerequisites)。
 
 ### 从 Docker 迁移
 
@@ -62,9 +61,14 @@ pVisor 管理自己的容器和镜像，不连接 Docker 守护进程。替换�
 
 ### 试用当前源码版
 
-如果帮助中没有 `onboard`，请先[从源码构建](docs/src/zh/start/installation.md#nightly-source)，再在同一终端核对 `pvisor --help`。
-运行 `pvisor doctor --verbose` 查看平台详情，再用 `pvisor onboard --demo`
-在临时 Alpine 项目中验证隔离和单次写回。在可信项目中，`pvisor onboard` 还可能下载并缓存工具链镜像。
+[从源码构建](docs/src/zh/start/installation.md#nightly-source)后，确认 `command -v pvisor` 输出的路径以 `target/debug/pvisor` 结尾。在同一终端执行：
+
+```bash
+pvisor doctor --check-vm && pvisor onboard --demo
+```
+
+预检确认能创建 VM 且能找到固件。演示在临时 Alpine 项目中验证隔离和单次写回。运行 `pvisor doctor --verbose` 查看平台详情。
+在可信项目中，`pvisor onboard` 还可能下载并缓存工具链镜像。
 
 **需要 VM 内的原生 Codex？** 先用 `pvisor agent --help` 检查安装。两种工作流都需要与 `pvisor` 同目录的 `pvisor-agent`。在可信项目中使用 `pvisor agent codex`，它会直接写入当前目录，使用独立的登录卷。首次使用可运行 `pvisor agent codex -- login --device-auth`。
 

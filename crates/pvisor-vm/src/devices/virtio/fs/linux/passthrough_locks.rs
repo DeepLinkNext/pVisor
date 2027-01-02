@@ -34,7 +34,22 @@ impl PassthroughFs {
             return Ok(Some(pin));
         }
         let pin = Arc::new(self.open_inode(inode, libc::O_RDONLY | libc::O_NONBLOCK)?);
-        flock(&pin, libc::LOCK_EX)?;
+        if let Err(error) = flock(&pin, libc::LOCK_EX) {
+            drop(weak);
+            // Retries must not flood container logs or expose host paths.
+            if error.kind() == io::ErrorKind::WouldBlock
+                && !self.wal_conflict_reported.swap(true, Ordering::Relaxed)
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    io::stderr(),
+                    "pvisor: PVFS_WAL_CONFLICT: another holder locked a shared -shm file. \
+                     SQLite WAL mappings are not coherent across VMs. Close the original \
+                     connections before retrying or use a database service. Do not delete the index."
+                );
+            }
+            return Err(error);
+        }
         *weak = Arc::downgrade(&pin);
         Ok(Some(pin))
     }
@@ -273,6 +288,8 @@ mod tests {
             b.do_open(j, false, flags).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        assert!(b.wal_conflict_reported.load(Ordering::Relaxed));
+        assert!(!a.wal_conflict_reported.load(Ordering::Relaxed));
         assert_eq!(std::fs::read(&path).unwrap(), b"mapped");
         a.do_release(i, second).unwrap();
         b.do_open(j, false, flags).unwrap();

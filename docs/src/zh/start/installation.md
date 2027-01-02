@@ -56,15 +56,17 @@ test -r /dev/kvm && test -w /dev/kvm && echo 'KVM accessible'
 
 Apple Silicon macOS 上，`uname -m` 应输出 `arm64`，使用带 Hypervisor entitlement 的发布包；源码构建需按 [VM 平台说明](../guides/executors/vm.md)签名。VM 工作区直接使用 virtio-fs。
 
-若 `pvisor --help` 列出 `doctor`，检查当前进程能否创建 VM；否则直接进行下方的镜像测试。
+**发行版：** 直接测试安装好的 CLI。首次拉取需要访问 Docker Hub，并留出镜像缓存空间。应看到客户机输出 `hello`。
 
 ```bash
-pvisor doctor --json
+pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
-检查 `vm.can_create_vm` 和 `vm.firmware`。预检只创建空 VM，并单独报告固件发现结果。接下来还需确认 guest 能启动。
+**当前源码版：** [构建 CLI](#nightly-source) 后，可在下载镜像前运行 `pvisor doctor --check-vm`。预检只创建空 VM 并检查能否找到固件。再运行上面的 Alpine 命令验证客户机启动。
 
-首次运行需要访问 Docker Hub，并留出镜像缓存空间。按[Docker 教程](first-run.md#docker-style)启动 VM，确认配置可以正常工作。
+若 `/dev/kvm` 只读或访问被拒绝，在出错的终端检查 `id` 和 `ls -l /dev/kvm`。
+即使宿主账号有权限，沙箱也可能禁止写设备或创建 VM。请管理员检查设备和沙箱策略。
+若报 `unsafe owner executable ancestor`，请核对 CLI 路径和沙箱 UID 映射，不要放宽系统目录权限。
 
 ### Agent 任务：Host 文件暂存 {#local-prerequisites}
 
@@ -114,7 +116,8 @@ unshare --user --map-root-user true
 
 ## 3. 检查安装 {#verify-installation}
 
-在使用当前 CLI 的终端运行 `pvisor doctor`。只看与你的任务对应的一行。
+发行版看到 `hello` 就完成了镜像验证；缺少 `doctor` 不代表 VM 启动失败。
+当前源码版请在同一终端运行 `pvisor doctor`，只看与你的任务对应的一行。
 
 | 想做的事 | 下一步 |
 | --- | --- |
@@ -123,7 +126,7 @@ unshare --user --map-root-user true
 | 在 Linux 容器里审查改动 | 客户机能启动后，按 [暂存挂载示例](first-run.md#docker-stage) 使用 `:stage`，省略 `--rm`。 |
 | 暂存本机工具的写入 | 仅 Linux。看到 `Host checks passed` 后再[试跑本机脚本](first-run.md#agent-style)，无需 VM 固件。 |
 
-如果找不到 `doctor`，或教程里的命令或按键与实际不同，再检查版本和选项。
+使用源码版教程前，请先检查构建和选项。
 
 ```bash
 command -v pvisor

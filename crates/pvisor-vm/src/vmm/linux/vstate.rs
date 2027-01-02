@@ -106,6 +106,8 @@ pub enum Error {
     Irq(kvm_ioctls::Error),
     /// The host kernel reports an invalid KVM API version.
     KvmApiVersion(i32),
+    KvmOpen(kvm_ioctls::Error),
+    KvmCreateVm(kvm_ioctls::Error),
     /// Cannot initialize the KVM context due to missing capabilities.
     KvmCap(kvm_ioctls::Cap),
     #[cfg(feature = "amd-sev")]
@@ -289,6 +291,16 @@ impl Display for Error {
             KvmApiVersion(v) => {
                 write!(f, "The host kernel reports an invalid KVM API version: {v}")
             }
+            KvmOpen(e) => write!(
+                f,
+                "Cannot open /dev/kvm for reading and writing: {e}. Check device access \
+                 for this account and sandbox; run `pvisor doctor --check-vm` in the same environment."
+            ),
+            KvmCreateVm(e) => write!(
+                f,
+                "KVM_CREATE_VM on /dev/kvm failed: {e}. Check virtualization support and \
+                 sandbox ioctl policy; run `pvisor doctor --check-vm` in the same environment."
+            ),
             KvmCap(cap) => write!(f, "Missing KVM capabilities: {cap:?}"),
             #[cfg(feature = "amd-sev")]
             KvmCpuId(e) => write!(f, "Cannot read CPUID entries from KVM: {e}"),
@@ -460,7 +472,7 @@ pub struct KvmContext {
 
 impl KvmContext {
     pub fn new() -> Result<Self> {
-        let kvm = Kvm::new().expect("Error creating the Kvm object");
+        let kvm = Kvm::new().map_err(Error::KvmOpen)?;
 
         // Check that KVM has the correct version.
         if kvm.get_api_version() != KVM_API_VERSION as i32 {
@@ -554,7 +566,7 @@ impl Vm {
     #[cfg(not(feature = "tee"))]
     pub fn new(kvm: &Kvm) -> Result<Self> {
         //create fd for interacting with kvm-vm specific functions
-        let vm_fd = kvm.create_vm().map_err(Error::VmFd)?;
+        let vm_fd = kvm.create_vm().map_err(Error::KvmCreateVm)?;
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let supported_cpuid = kvm

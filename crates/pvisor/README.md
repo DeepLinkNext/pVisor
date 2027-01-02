@@ -2331,9 +2331,10 @@ physical-lower stability declaration retain their contracts.
 
 Image preparation resolves environment/configuration, transport validation,
 default-server probing and local-pool fallback in one private source resolver.
-Only an implicit default server's connection refusal or missing socket permits
-fallback; authentication, protocol and explicitly configured source failures
-remain errors. `PVISOR_CACHE_SERVER=off` selects local storage.
+An implicit default socket that is missing, refuses connections or exceeds
+the platform's Unix socket path limit selects the local pool. Authentication,
+protocol, permission and explicitly configured source failures remain errors.
+`PVISOR_CACHE_SERVER=off` selects local storage.
 Setting a cache token or read-only override also makes discovery
 explicit; a non-Unicode token is an error rather than an ignored credential.
 TCP endpoints require a literal loopback address and `PVISOR_CACHE_TOKEN` of at

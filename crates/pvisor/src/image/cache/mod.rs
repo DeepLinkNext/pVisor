@@ -25,7 +25,9 @@ pub(crate) use config::scrub_guest_environment;
 mod transport;
 
 pub use client::CacheClient;
-pub use config::{BACKEND_ENV, CacheBackend, CacheConfig, LOCATION_ENV, READ_ONLY_ENV};
+pub use config::{
+    BACKEND_ENV, CacheBackend, CacheConfig, LOCATION_ENV, READ_ONLY_ENV, socket_path_warning,
+};
 pub(crate) use metrics::{Metrics, RequestKind};
 pub use progress::ImageTotals;
 use protocol::hash;

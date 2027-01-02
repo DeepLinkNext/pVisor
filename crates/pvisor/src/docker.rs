@@ -1448,7 +1448,8 @@ impl Store {
             );
             None
         };
-        let image = resolve(&config.image)?;
+        let image =
+            resolve(&config.image).context("image preparation failed before container creation")?;
         require_native_platform(&image.platform)?;
         self.check_image_pool(&image)?;
         if membership.is_none() {
@@ -2938,7 +2939,9 @@ fn run_owner_generation(
         let mut image = if directory.join("fork.json").try_exists()? {
             None
         } else {
-            Some(store.open_image(&instance.image)?)
+            Some(store.open_image(&instance.image).context(
+                "prepare container image before VM launch; check image store and sandbox filesystem permissions",
+            )?)
         };
         let (mut network, mut child) = spawn_vm(
             command,
@@ -2946,7 +2949,8 @@ fn run_owner_generation(
             listeners,
             #[cfg(target_os = "linux")]
             image.as_mut(),
-        )?;
+        )
+        .context("launch container VM runner")?;
         spawned = true;
         capture = Some(writer.start(&mut child)?);
         let endpoint = socket(&instance)?;

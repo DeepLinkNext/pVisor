@@ -254,6 +254,21 @@ jobs:
       - uses: ./.github/actions/test-feature-native
         with:
           feature: ${{ matrix.feature }}
+      - uses: ./.github/actions/setup-rootless-kvm
+        if: matrix.feature == 'docker-cli'
+      - name: Verify rootless checkpoints and shared SQLite commits on Linux KVM
+        if: matrix.feature == 'docker-cli'
+        shell: bash
+        env:
+          PVISOR_GUEST_KERNEL: linux
+          PVISOR_DOCKER_TEST_ROOTFS: ${{ runner.temp }}/sqlite-rootfs
+          PVISOR_TEST_LIBRARY_DIR: ${{ github.workspace }}/target/debug
+        run: |
+          unset PVISOR_DOCKER_TEST_IMAGE
+          bash tests/spec/docker-cli/regression/python-rootfs.sh "$PVISOR_DOCKER_TEST_ROOTFS"
+          mise run test -- pvisor-cli -- --test docker_cli --run-ignored only \
+            -E 'test(docker_native_shared_database) | test(docker_native_rootless_bind_checkpoint)' \
+            --no-tests fail --test-threads 2
 
   windows:
     if: contains(fromJSON(inputs.plan).product, 'windows')

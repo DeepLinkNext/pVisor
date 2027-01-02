@@ -16,6 +16,18 @@ pub fn default_endpoint() -> anyhow::Result<String> {
     ))
 }
 
+pub(super) const SHORTER_SOCKET: &str = "Unix image cache socket path is too long; use a shorter unix:// path in PVISOR_CACHE_SERVER or PVISOR_CACHE_LOCATION";
+
+pub(super) fn socket_path_too_long(address: &str) -> bool {
+    // SAFETY: sockaddr_un contains only integers and byte arrays. Reserve the trailing NUL.
+    const CAPACITY: usize = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }
+        .sun_path
+        .len();
+    address
+        .strip_prefix("unix://")
+        .is_some_and(|path| path.len() >= CAPACITY)
+}
+
 pub(super) enum Endpoint {
     Unix(PathBuf),
     Tcp(SocketAddr),
@@ -27,6 +39,7 @@ pub(super) fn endpoint(value: &str) -> anyhow::Result<Endpoint> {
             Path::new(path).is_absolute(),
             "Unix socket path must be absolute"
         );
+        ensure!(!socket_path_too_long(value), SHORTER_SOCKET);
         return Ok(Endpoint::Unix(path.into()));
     }
     if let Some(address) = value.strip_prefix("tcp://") {
@@ -105,6 +118,20 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::fits(107, true)]
+    #[case::no_room_for_nul(108, false)]
+    fn unix_socket_limit_counts_path_bytes_only(#[case] bytes: usize, #[case] fits: bool) {
+        let path = format!("/目录/{}", "x".repeat(bytes - "/目录/".len()));
+        let address = format!("unix://{path}");
+        assert_eq!(
+            std::os::unix::net::SocketAddr::from_pathname(&path).is_ok(),
+            fits
+        );
+        assert_eq!(endpoint(&address).is_ok(), fits);
+    }
 
     #[test]
     fn timeout_update_after_disconnect_preserves_buffered_bytes_and_eof() {

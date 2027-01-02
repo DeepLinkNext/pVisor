@@ -41,6 +41,21 @@ pub struct CacheConfig {
     pub image_store: Option<PathBuf>,
 }
 
+/// Report an overlong Unix image cache path without probing the server, opening
+/// storage or disclosing the configured address. This does not validate other settings.
+pub fn socket_path_warning() -> Option<&'static str> {
+    let config = CacheConfig::from_env().ok()?;
+    if !config.socket_path_too_long() {
+        return None;
+    }
+    Some(if env::cache::explicit() {
+        super::transport::SHORTER_SOCKET
+    } else {
+        "Default image cache socket path is too long; using the local Image Pack pool. \
+         For shared caching, shorten XDG_CACHE_HOME on Linux or configure a shorter PVISOR_CACHE_SERVER."
+    })
+}
+
 /// Validated host-side capability; never serialized in runner descriptors.
 pub(super) enum ResolvedSource {
     Pool(PathBuf),
@@ -91,6 +106,11 @@ impl ResolvedSource {
 }
 
 impl CacheConfig {
+    pub(super) fn socket_path_too_long(&self) -> bool {
+        self.backend == CacheBackend::Server
+            && super::transport::socket_path_too_long(&self.location)
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         Self::from_options(None, None, None, None)
     }

@@ -117,6 +117,27 @@ pvisor rm redis
 两者都不能绕过审查。停机期间 `inspect` 显示 `stopping`。手动发送 TERM、KILL
 或配置的停止信号会抑制自动重启，并为本次执行设置 `State.StoppedByUser`。
 `run --memory=0 IMAGE` 选择默认 VM 内存大小，不代表内存无限制。
+`run --timeout` 可为 `@host`、`@root`、`--workspace-stage` 或 `--config` 任务设置执行时限，
+不适用于普通镜像容器。`--stop-timeout` 只设置停止时的宽限期。
+
+**在无特权 Linux 上保存检查点。** 普通绑定挂载保留宿主文件属主。若服务进程无法切换到客户机账号，
+该账号可能可以覆盖已有的可写文件，却无法创建原子替换所需的临时文件。
+请在标准错误或 `pvisor logs NAME` 中查找 `PVFS_UNMAPPED_OWNER`。修改目录权限不能映射 UID 或 GID。
+
+如果镜像允许任意数字身份，可在当前 Unix CLI 的 `run`、`exec` 或 `compose exec` 中显式指定
+`--user @host`。它在 **VM 内**使用调用者的有效 UID:GID，不会切换到 `run @host` 执行器。
+它会替换镜像用户，不导入附加组，也不授予额外写权限。重启容器时仍使用创建时的数字身份。
+请使用新输出目录：
+
+```bash
+mkdir checkpoints && pvisor run --rm --network none --user @host \
+  -v "$PWD/checkpoints:/out:rw" alpine:3.20 \
+  sh -ec 'umask 077; echo epoch=5 > /out/state.tmp; mv /out/state.tmp /out/state'
+cat checkpoints/state
+```
+
+应输出 `epoch=5`。若镜像要求固定 UID，请改用托管卷，并在卷内准备属于该客户机账号的子目录。
+`@host` 仅用于 CLI 参数，不要填入 Dockerfile 或 Compose 的 `user:` 字段。
 
 `tag IMAGE NAME...` 增加本地名称。新增的短名称使用 `localhost/` 前缀。
 `untag IMAGE [NAME...]` 移除指定名称，省略名称时移除全部名称，仍可通过 ID 使用镜像。

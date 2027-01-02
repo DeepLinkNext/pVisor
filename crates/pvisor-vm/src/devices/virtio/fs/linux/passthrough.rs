@@ -608,6 +608,8 @@ pub struct PassthroughFs {
     next_handle: AtomicU64,
     // An owner spans guest opens, not guest processes sharing a host PID.
     lock_owners: Mutex<BTreeMap<(Inode, u64), File>>,
+    wal_conflict_reported: AtomicBool,
+    unmapped_owner_reported: AtomicBool,
 
     // Retain /proc/self/fd to reopen inode descriptors even when the served tree lacks procfs.
     proc_self_fd: File,
@@ -1192,6 +1194,8 @@ impl PassthroughFs {
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
             lock_owners: Mutex::default(),
+            wal_conflict_reported: AtomicBool::new(false),
+            unmapped_owner_reported: AtomicBool::new(false),
 
             proc_self_fd,
 
@@ -1640,16 +1644,27 @@ impl PassthroughFs {
         if self.cfg.managed {
             return Ok((None, None));
         }
+        if (gid != 0 && self.my_gid.is_some_and(|host| gid != host))
+            || (uid != 0 && self.my_uid.is_some_and(|host| uid != host))
+        {
+            if !self.unmapped_owner_reported.swap(true, Ordering::Relaxed) {
+                use std::io::Write;
+                let _ = writeln!(
+                    io::stderr(),
+                    "pvisor: PVFS_UNMAPPED_OWNER: cannot create entries as guest {uid}:{gid} \
+                     on this rootless share. Directory permissions cannot map an identity. \
+                     For image containers use --user @host if supported by the image, \
+                     or a managed volume writable by the guest user."
+                );
+            }
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
         // Change the gid first, since once we change the uid we lose the capability to change the gid.
         let scoped_gid = if gid == 0 || self.my_gid == Some(gid) {
             // Always allow "root" accesses even if we don't have root powers.
             // This means guest processes running as root can use /tmp (though
             // the files will not be actually owned by root), which is desirable.
             None
-        } else if self.my_gid.is_some() {
-            // Reject writes as any other gid if we do not have setgid
-            // privileges.
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
         } else {
             ScopedGid::new(gid)?
         };
@@ -1657,8 +1672,6 @@ impl PassthroughFs {
         // Same logic as above, for uid.
         let scoped_uid = if uid == 0 || self.my_uid == Some(uid) {
             None
-        } else if self.my_uid.is_some() {
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
         } else {
             ScopedUid::new(uid)?
         };
@@ -3243,6 +3256,43 @@ mod managed_regressions;
 mod tests {
     use super::super::super::filesystem::root_context;
     use super::*;
+
+    #[rstest::rstest]
+    #[case::root(0, 0, true)]
+    #[case::matching(1000, 1001, true)]
+    #[case::other_uid(65534, 1001, false)]
+    #[case::other_gid(1000, 65534, false)]
+    fn rootless_creation_keeps_identity_boundary(
+        #[case] uid: u32,
+        #[case] gid: u32,
+        #[case] allowed: bool,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let mut fs = PassthroughFs::new(
+            Config {
+                root_dir: root.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        fs.my_uid = Some(1000);
+        fs.my_gid = Some(1001);
+        fs.init(FsOptions::empty()).unwrap();
+        let ctx = Context {
+            uid,
+            gid,
+            ..root_context()
+        };
+        let result = fs.mkdir(ctx, fuse::ROOT_ID, c"out", 0o700, 0, Default::default());
+        if allowed {
+            result.unwrap();
+        } else {
+            assert_eq!(result.err().unwrap().raw_os_error(), Some(libc::EPERM));
+        }
+        assert_eq!(root.path().join("out").exists(), allowed);
+        assert_eq!(fs.unmapped_owner_reported.load(Ordering::Relaxed), !allowed);
+    }
 
     #[test]
     fn unmanaged_whiteout_mknod_falls_back_to_a_projected_placeholder() {
