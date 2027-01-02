@@ -785,6 +785,7 @@ impl Stage {
             name: format!("build_{}", uuid()),
             image: base.image.clone(),
             config,
+            network_id: None,
             published_ports: Vec::new(),
             argv: vec![],
             env: BTreeMap::new(),

@@ -23,19 +23,11 @@ pub(super) fn guest_port(text: &str) -> Result<NonZeroU16, String> {
 pub(super) fn run(args: PortArgs) -> anyhow::Result<i32> {
     let container = Store::discover()?.resolve_container(&args.container)?;
     let ports = match &container {
-        docker::Container::Image(instance) => published(instance),
+        docker::Container::Image(instance) => instance.published_ports(),
         docker::Container::Staged(_) => &[],
     };
     write_ports(io::stdout().lock(), ports, args.port)?;
     Ok(0)
-}
-
-pub(super) fn published(instance: &docker::Instance) -> &[docker::Port] {
-    if instance.state == "running" {
-        &instance.config.ports
-    } else {
-        &[]
-    }
 }
 
 pub(super) fn display(ports: &[docker::Port]) -> String {

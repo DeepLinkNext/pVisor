@@ -687,7 +687,7 @@ pub(super) struct List {
     /// Omit column names from table output.
     #[arg(long)]
     noheading: bool,
-    /// Filter results by KEY=VALUE.
+    /// Filter by KEY=VALUE, e.g. publish=8080/tcp or network=dev.
     #[arg(short = 'f', long = "filter")]
     filters: Vec<String>,
     /// Format each row as json or with a template.

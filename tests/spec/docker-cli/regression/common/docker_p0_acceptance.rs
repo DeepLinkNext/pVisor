@@ -19,6 +19,123 @@ fn observe(
 
 #[test]
 #[ignore = "requires Linux/KVM or Apple Silicon/HVF, firmware and a native Alpine fixture"]
+fn docker_native_p0_port_queries_follow_the_running_execution() {
+    let native = Native::new();
+    let output = |args: &[&str]| String::from_utf8(native.call(args, None, 0).stdout).unwrap();
+    let id = output(&[
+        "network",
+        "create",
+        "--subnet",
+        "172.29.149.0/24",
+        "test-dev",
+    ]);
+    output(&[
+        "run",
+        "-d",
+        "--name",
+        "native-test",
+        "--network",
+        "test-dev",
+        "--ip",
+        "172.29.149.19",
+        "-p",
+        "127.0.0.1::8000",
+        "fixture:latest",
+        "/bin/sh",
+        "-c",
+        "sleep 60",
+    ]);
+    let lookup = r#"{{(index (index .NetworkSettings.Ports "8000/tcp") 0).HostPort}}"#;
+    let address = output(&["port", "native-test", "8000/tcp"]);
+    let port = address.trim().strip_prefix("127.0.0.1:").unwrap();
+    assert_ne!(port.parse::<u16>().unwrap(), 0);
+    let filter = format!("publish={port}/tcp");
+    let network = format!("network={}", &id[..12]);
+    for running in [true, false] {
+        if !running {
+            output(&["stop", "-t", "1", "native-test"]);
+        }
+        let inspect = |fmt: &str| output(&["inspect", "--format", fmt, "native-test"]);
+        let expected_ip = if running { "172.29.149.19\n" } else { "\n" };
+        assert_eq!(
+            inspect("{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"),
+            expected_ip
+        );
+        assert_eq!(
+            inspect(r#"{{(index .NetworkSettings.Networks "test-dev").IPAddress}}"#),
+            expected_ip
+        );
+        assert_eq!(
+            inspect(r#"{{(index .HostConfig.PortBindings "8000/tcp" 0).HostPort}}"#),
+            "\n"
+        );
+        assert_eq!(
+            output(&["ps", "-a", "-f", &network, "--format", "{{.Names}}"]),
+            "native-test\n"
+        );
+        let names = output(&[
+            "ps",
+            "-a",
+            "-f",
+            &filter,
+            "-f",
+            "network=test-dev",
+            "--format",
+            "{{.Names}}",
+        ]);
+        let ports = output(&["ps", "-a", "--format", "{{.Ports}}"]);
+        let net: serde_json::Value =
+            serde_json::from_str(&output(&["network", "inspect", "test-dev"])).unwrap();
+        assert_eq!(
+            net[0]["Containers"].as_object().unwrap().len(),
+            usize::from(running)
+        );
+        if running {
+            assert_eq!(names, "native-test\n");
+            assert_eq!(ports, format!("127.0.0.1:{port}->8000/tcp\n"));
+            assert_eq!(inspect(lookup).trim(), port);
+            let removal = native.call(&["network", "rm", "-f", "test-dev"], None, 1);
+            assert!(
+                String::from_utf8_lossy(&removal.stderr)
+                    .contains(&format!("ps -a --filter network={}", id.trim()))
+            );
+        } else {
+            assert!(names.is_empty());
+            assert_eq!(ports, "\n");
+            assert!(output(&["port", "native-test"]).is_empty());
+            assert_eq!(inspect("{{json .NetworkSettings.Ports}}"), "{}\n");
+            native.call(&["inspect", "--format", lookup, "native-test"], None, 1);
+            output(&["network", "rm", "test-dev"]);
+            let replacement = output(&[
+                "network",
+                "create",
+                "--subnet",
+                "172.29.149.0/24",
+                "test-dev",
+            ]);
+            assert_ne!(replacement, id);
+            let failure = native.call(&["start", "native-test"], None, 1);
+            assert!(String::from_utf8_lossy(&failure.stderr).contains(id.trim()));
+            assert_eq!(
+                output(&["ps", "-a", "-f", &network, "--format", "{{.Names}}"]),
+                "native-test\n"
+            );
+            assert!(
+                output(&[
+                    "ps",
+                    "-aq",
+                    "-f",
+                    &format!("network={}", replacement.trim())
+                ])
+                .is_empty()
+            );
+            output(&["network", "rm", "test-dev"]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Linux/KVM or Apple Silicon/HVF, firmware and a native Alpine fixture"]
 fn docker_native_p0_on_failure_bounds_restarts_and_wait_returns_exit_as_data() {
     let native = Native::new();
     native.call(&["run","-d","--name","native-test","--cpus","1","-m","64m",

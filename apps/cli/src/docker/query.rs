@@ -20,9 +20,18 @@ pub(super) fn labels(entries: &[String]) -> anyhow::Result<BTreeMap<String, Stri
 
 pub(super) struct Filters {
     fields: BTreeMap<String, Vec<String>>,
+    published: Option<Vec<std::ops::RangeInclusive<u16>>>,
     pub(super) references: globset::GlobSet,
 }
 impl Filters {
+    fn matches_ports(&self, ports: &[docker::Port]) -> bool {
+        self.published.as_ref().is_none_or(|ranges| {
+            ports
+                .iter()
+                .any(|port| ranges.iter().any(|range| range.contains(&port.host)))
+        })
+    }
+
     fn resolve_ancestors(&mut self, store: &Store) -> anyhow::Result<()> {
         if let Some(values) = self.fields.get_mut("ancestor") {
             let mut resolved = Vec::new();
@@ -50,6 +59,7 @@ impl Filters {
 
     pub(super) fn parse(values: &[String], image: bool) -> anyhow::Result<Self> {
         let mut result = BTreeMap::<String, Vec<String>>::new();
+        let mut published = None;
         let mut references = globset::GlobSetBuilder::new();
         for value in values {
             let (key, value) = value.split_once('=').context("filter requires KEY=VALUE")?;
@@ -57,7 +67,8 @@ impl Filters {
                 ["label", "reference", "dangling"].contains(&key)
             } else {
                 [
-                    "id", "name", "status", "label", "ancestor", "exited", "health",
+                    "id", "name", "status", "label", "ancestor", "exited", "health", "publish",
+                    "network",
                 ]
                 .contains(&key)
             };
@@ -66,6 +77,25 @@ impl Filters {
                 "unsupported or empty filter: {key}"
             );
             match key {
+                "publish" => {
+                    ensure!(
+                        !value.contains(':'),
+                        "publish matches a host port, not a port mapping"
+                    );
+                    let (range, protocol) = value.split_once('/').unwrap_or((value, "tcp"));
+                    let (start, end) = range.split_once('-').unwrap_or((range, range));
+                    let start = start
+                        .parse::<u16>()
+                        .context("invalid publish filter port")?;
+                    let end = end.parse::<u16>().context("invalid publish filter port")?;
+                    ensure!(start <= end, "invalid publish filter range: {range}");
+                    // A non-TCP selector is valid but cannot match a TCP publication.
+                    let ports = published.get_or_insert_with(Vec::new);
+                    if protocol.eq_ignore_ascii_case("tcp") {
+                        ports.push(start..=end);
+                    }
+                    continue;
+                }
                 "exited" => {
                     value.parse::<i32>().context("invalid exit-code filter")?;
                 }
@@ -90,6 +120,7 @@ impl Filters {
         }
         Ok(Self {
             fields: result,
+            published,
             references: references.build()?,
         })
     }
@@ -109,6 +140,16 @@ impl Filters {
                     "id" => metadata["Id"].as_str().unwrap_or("").starts_with(value),
                     "name" => metadata["Name"].as_str().unwrap_or("").contains(value),
                     "status" => metadata["State"]["Status"] == *value,
+                    "network" => metadata["NetworkSettings"]["Networks"]
+                        .as_object()
+                        .is_some_and(|networks| {
+                            networks.iter().any(|(name, settings)| {
+                                name == value
+                                    || settings["NetworkID"]
+                                        .as_str()
+                                        .is_some_and(|id| id.starts_with(value))
+                            })
+                        }),
                     "exited" => {
                         metadata["State"]["Status"] == "exited"
                             && metadata["State"]["ExitCode"].as_i64() == value.parse::<i64>().ok()
@@ -322,16 +363,22 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
     }
     entries.sort_by_key(|(created, ..)| std::cmp::Reverse(*created));
     for (created_ms, container, listing) in entries {
-        let staged = match &listing {
-            Listing::Image(i) => i.config.mounts.iter().any(|mount| mount.staged),
-            Listing::Staged(_) => true,
+        let (staged, published) = match &listing {
+            Listing::Image(i) => (
+                i.config.mounts.iter().any(|mount| mount.staged),
+                i.published_ports(),
+            ),
+            Listing::Staged(_) => (true, &[][..]),
         };
+        if !filters.matches_ports(published) {
+            continue;
+        }
         let metadata = if format.is_some()
-            || !args.filters.is_empty()
+            || !filters.fields.is_empty()
             || (table.is_some() && args.all && staged)
         {
             match &listing {
-                Listing::Image(_) if format.is_none() && args.filters.is_empty() => {
+                Listing::Image(_) if format.is_none() && filters.fields.is_empty() => {
                     store.container_metadata(container).unwrap_or(Value::Null)
                 }
                 Listing::Image(_) => store.container_metadata(container)?,
@@ -348,7 +395,7 @@ pub(super) fn containers(args: List) -> anyhow::Result<i32> {
         let ports;
         let (row, started_ms, config) = match &listing {
             Listing::Image(i) => {
-                ports = port::display(&i.config.ports);
+                ports = port::display(published);
                 (
                     PsRow {
                         id,
@@ -469,6 +516,28 @@ mod tests {
             assert_eq!(elapsed(1_000 + age_ms, 1_000), expected);
         }
         assert_eq!(elapsed(1_000, 2_000), "0 seconds");
+    }
+
+    #[test]
+    fn publish_filters_match_only_active_host_ports() {
+        let ports = [docker::parse_port_mapping("127.0.0.1:41002:8000").unwrap()];
+        for (value, expected) in [
+            ("41002", true),
+            ("41002/TCP", true),
+            ("41002/udp", false),
+            ("41001-41002/tcp", true),
+            ("41003-41004", false),
+            ("8000", false),
+        ] {
+            let filters = Filters::parse(&[format!("publish={value}")], false).unwrap();
+            assert_eq!(filters.matches_ports(&ports), expected, "{value}");
+            assert!(!filters.matches_ports(&[]));
+        }
+        let filters = Filters::parse(&["publish=1".into(), "publish=41002".into()], false).unwrap();
+        assert!(filters.matches_ports(&ports));
+        for bad in ["8000:80", "65536", "12-2", "abc", "12-"] {
+            assert!(Filters::parse(&[format!("publish={bad}")], false).is_err());
+        }
     }
 
     #[test]

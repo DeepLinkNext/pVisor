@@ -2,6 +2,24 @@
 use super::*;
 use serde_json::{Value, json};
 
+fn port_map(ports: &[Port]) -> BTreeMap<String, Vec<Value>> {
+    let mut bindings = BTreeMap::<String, Vec<Value>>::new();
+    for port in ports {
+        let host = if port.host == 0 {
+            String::new()
+        } else {
+            port.host.to_string()
+        };
+        bindings
+            .entry(format!("{}/tcp", port.guest))
+            .or_default()
+            .push(json!({
+                "HostIp": port.address.to_string(), "HostPort": host
+            }));
+    }
+    bindings
+}
+
 pub(super) fn timestamp(ms: u64) -> String {
     chrono::DateTime::from_timestamp_millis(ms.min(i64::MAX as u64) as i64)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
@@ -120,21 +138,20 @@ impl Store {
             "Destination": mount.target, "RW": !mount.read_only,
             "Mode": if mount.staged { "stage" } else if mount.read_only { "ro" } else { "rw" }
         })).collect();
-        let mut ports = serde_json::Map::new();
-        for port in &instance.config.ports {
-            ports
-                .entry(format!("{}/tcp", port.guest))
-                .or_insert(json!([]))
-                .as_array_mut()
-                .unwrap()
-                .push(json!({
-                    "HostIp": port.address.to_string(), "HostPort": port.host.to_string()
-                }));
-        }
+        let ports = port_map(instance.published_ports());
         let mut networks = serde_json::Map::new();
         if let Some(name) = &instance.config.network_name {
+            let endpoint = instance
+                .config
+                .peers
+                .as_ref()
+                .filter(|_| instance.has_active_endpoint());
             networks.insert(name.clone(), json!({
-                "IPAddress": instance.config.peers.as_ref().map(|p| p.address.to_string()).unwrap_or_default(),
+                "NetworkID": instance.network_id.as_deref().unwrap_or_default(),
+                "IPAMConfig": instance.config.ipv4_address.map(|ip| json!({"IPv4Address": ip})),
+                "IPAddress": endpoint.map(|p| p.address.to_string()).unwrap_or_default(),
+                "Gateway": endpoint.map(|p| p.gateway.to_string()).unwrap_or_default(),
+                "IPPrefixLen": if endpoint.is_some() {24} else {0},
                 "Aliases": instance.config.peers.as_ref().map(|p| p.aliases.clone()).unwrap_or_default()
             }));
         }
@@ -176,6 +193,7 @@ impl Store {
                 ,"Healthcheck":health_config
             },
             "HostConfig": {
+                "PortBindings": port_map(instance.port_bindings()),
                 "Memory": u64::from(instance.config.memory_mib) * 1024 * 1024,
                 "AutoRemove": instance.config.auto_remove,
                 "RestartPolicy": {"Name": policy, "MaximumRetryCount": retries}

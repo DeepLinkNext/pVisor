@@ -358,8 +358,8 @@ pub struct Create {
     /// the CLI selects bridge by default. Resolved to an exact name at creation.
     #[serde(default)]
     pub network_name: Option<String>,
-    /// Requested static IPv4; supported only on user-defined networks. Automatic
-    /// allocation is retained in peers until container removal, including stops.
+    /// Requested static IPv4 on a user-defined network. Without a request,
+    /// admission chooses an available address for each new owner.
     #[serde(default)]
     pub ipv4_address: Option<std::net::Ipv4Addr>,
     /// Optional same-host packet network. Requires network=true; all members
@@ -408,6 +408,12 @@ pub struct Instance<Backing = CachedImage> {
     pub image: Image<Backing>,
     /// Effective launch options.
     pub config: Create,
+    /// Immutable catalog identity, retained even if the named network is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
+    // The running compatibility view substitutes bound ports in config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_ports: Option<Vec<Port>>,
     /// Effective argv after entrypoint/CMD resolution.
     pub argv: Vec<String>,
     /// Effective launch environment.
@@ -438,6 +444,28 @@ pub struct Instance<Backing = CachedImage> {
     /// Automatic restarts since the last explicit start; manual restart resets it.
     #[serde(default)]
     pub restart_count: u32,
+}
+
+impl<B> Instance<B> {
+    /// TCP endpoints bound at observation time, excluding pending port requests.
+    pub fn published_ports(&self) -> &[Port] {
+        if self.has_active_endpoint() && self.requested_ports.is_some() {
+            &self.config.ports
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether this snapshot should report live network settings.
+    pub fn has_active_endpoint(&self) -> bool {
+        self.state == "running"
+    }
+
+    fn port_bindings(&self) -> &[Port] {
+        self.requested_ports
+            .as_deref()
+            .unwrap_or(&self.config.ports)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1399,15 +1427,19 @@ impl Store {
         if let Some(name) = &config.name {
             check_new_container_name(name)?;
         }
-        if let Some(selector) = &config.network_name {
+        let network_id = if let Some(selector) = &config.network_name {
             ensure!(config.peers.is_none(), "conflicting network settings");
-            self.inspect_network(selector)?;
+            let id = self.inspect_network(selector)?.id;
+            // Image preparation may outlive the network selected by name.
+            config.network_name = Some(id.clone());
+            Some(id)
         } else {
             ensure!(
                 config.ipv4_address.is_none(),
                 "--ip requires a user-defined network"
             );
-        }
+            None
+        };
         let image = resolve(&config.image)?;
         require_native_platform(&image.platform)?;
         self.check_image_pool(&image)?;
@@ -1584,6 +1616,7 @@ impl Store {
             name,
             image,
             config,
+            network_id,
             published_ports: Vec::new(),
             argv,
             env,
@@ -1677,7 +1710,6 @@ impl Store {
                 .mounts
                 .clone_from(&session.profile().config.mounts);
             require_native_platform(&instance.image.platform)?;
-            self.validate_network_attachment(&instance)?;
             let active = self.active(&instance)?;
             let starting = session.state() == crate::SessionState::Starting
                 && (active || !session.requires_live_owner());
@@ -4700,35 +4732,78 @@ mod tests {
     #[test]
     fn docker_dynamic_publication_keeps_the_requested_port_across_starts() {
         let (_directory, store, _) = fixture();
+        store
+            .create_network(NetworkCreate {
+                name: "dev".into(),
+                subnet: Some("172.22.0.0/24".into()),
+                gateway: None,
+            })
+            .unwrap();
         let mut config = request();
         config.network = true;
+        config.network_name = Some("dev".into());
+        config.ipv4_address = Some("172.22.0.19".parse().unwrap());
         config
             .ports
             .push(parse_port_mapping("127.0.0.1::8000").unwrap());
+        config
+            .ports
+            .push(parse_port_mapping("127.0.0.1:45678:8000").unwrap());
         let instance = store.create(config).unwrap();
         let mut session = store.selected_session(&instance).unwrap();
+        let inspect = |session: &ContainerSession| {
+            let instance = session.clone().into_instance().unwrap();
+            let row = store
+                .container_metadata(&Container::Image(Box::new(instance)))
+                .unwrap();
+            assert_eq!(
+                row["HostConfig"]["PortBindings"]["8000/tcp"],
+                serde_json::json!([
+                    {"HostIp":"127.0.0.1","HostPort":""},
+                    {"HostIp":"127.0.0.1","HostPort":"45678"}
+                ])
+            );
+            let network = &row["NetworkSettings"]["Networks"]["dev"];
+            assert_eq!(network["IPAMConfig"]["IPv4Address"], "172.22.0.19");
+            if session.state() != crate::SessionState::Running {
+                assert_eq!(row["NetworkSettings"]["Ports"], serde_json::json!({}));
+                assert_eq!(network["IPAddress"], "");
+                assert_eq!(network["Gateway"], "");
+            }
+            row
+        };
+        inspect(&session);
         for assigned in [41001, 41002] {
             session = session.transition(Transition::Start).unwrap();
+            inspect(&session);
             assert_eq!(
                 session.clone().into_instance().unwrap().config.ports[0].host,
                 0
             );
             let profile = session.container_profile_mut().unwrap();
             assert!(profile.published_ports.is_empty());
-            let mut port = profile.config.ports[0].clone();
-            port.host = assigned;
-            profile.published_ports.push(port);
+            profile.published_ports.clone_from(&profile.config.ports);
+            profile.published_ports[0].host = assigned;
             session = session.transition(Transition::Ready).unwrap();
+            let row = inspect(&session);
+            let ports = &row["NetworkSettings"]["Ports"]["8000/tcp"];
+            assert_eq!(ports[0]["HostPort"], assigned.to_string());
+            assert_eq!(ports[1]["HostPort"], "45678");
+            assert_eq!(
+                row["NetworkSettings"]["Networks"]["dev"]["IPAddress"],
+                "172.22.0.19"
+            );
             assert_eq!(
                 session.clone().into_instance().unwrap().config.ports[0].host,
                 assigned
             );
             session = session.transition(Transition::Exit(0)).unwrap();
+            inspect(&session);
         }
     }
 
     #[test]
-    fn docker_network_addresses_are_reserved_across_stops_and_released_on_removal() {
+    fn docker_network_addresses_are_exclusive_during_start_and_released_on_exit() {
         let (_directory, store, _) = fixture();
         let net = store
             .create_network(NetworkCreate {
@@ -4745,7 +4820,7 @@ mod tests {
             cfg.ipv4_address = ip.map(|ip| ip.parse().unwrap());
             cfg
         };
-        let a = store.create(config("web", None)).unwrap();
+        let mut a = store.create(config("web", None)).unwrap();
         assert!(store.create(config("WEB", None)).is_err());
         let b = store.create(config("client", None)).unwrap();
         assert_eq!(
@@ -4756,6 +4831,7 @@ mod tests {
             a.config.peers.as_ref().unwrap().address,
             b.config.peers.as_ref().unwrap().address
         );
+        store.transition(&mut a, Transition::Start).unwrap();
         assert!(
             store
                 .create(config("duplicate", Some("172.22.0.2")))
@@ -4765,15 +4841,85 @@ mod tests {
         assert!(store.create(config("router", Some("172.22.0.1"))).is_err());
         assert!(store.remove_network("dev", true).is_err());
         assert_eq!(store.network_instances(&net.id).unwrap().len(), 2);
-        store.remove(&a.id, false).unwrap();
+        store.transition(&mut a, Transition::Exit(0)).unwrap();
         let c = store.create(config("replacement", None)).unwrap();
         assert_eq!(
             c.config.peers.as_ref().unwrap().address,
             "172.22.0.2".parse::<std::net::Ipv4Addr>().unwrap()
         );
-        store.remove(&b.id, false).unwrap();
-        store.remove(&c.id, false).unwrap();
         store.remove_network("dev", false).unwrap();
+        assert!(
+            store
+                .start(&a.id)
+                .unwrap_err()
+                .to_string()
+                .contains(&net.id)
+        );
+        for instance in [a, b, c] {
+            store.remove(&instance.id, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn docker_network_static_address_has_one_owner_across_retries() -> anyhow::Result<()> {
+        let (_dir, store, _) = fixture();
+        let net = store.create_network(NetworkCreate {
+            name: "dev".into(),
+            subnet: Some("172.22.0.0/24".into()),
+            gateway: None,
+        })?;
+        let create = |name: &str| {
+            let mut cfg = request();
+            cfg.name = Some(name.into());
+            cfg.network = true;
+            cfg.network_name = Some(net.id.clone());
+            cfg.ipv4_address = Some("172.22.0.20".parse().unwrap());
+            cfg.restart = RestartPolicy::OnFailure { max_retries: 1 };
+            store.create(cfg)
+        };
+        let a = create("one")?;
+        let b = create("two")?;
+        let admit = |instance: &Instance, lease: &File| {
+            let _guard = store.lock()?;
+            store
+                .selected_session(instance)?
+                .admit_generation(&store, Admission::NewOwner(lease, Default::default()))
+        };
+        let lease = acquire_lease(&store.directory(&a.id).join("owner.lock"))?;
+        let mut session = admit(&a, &lease)?;
+        let conflict = || -> anyhow::Result<()> {
+            let second = acquire_lease(&store.directory(&b.id).join("owner.lock"))?;
+            let error = admit(&b, &second)
+                .err()
+                .context("duplicate start succeeded")?;
+            assert!(error.to_string().contains("172.22.0.20"));
+            assert_eq!(store.resolve(&b.id)?.state, "created");
+            assert!(store.remove_network("dev", true).is_err());
+            Ok(())
+        };
+        conflict()?;
+        store.advance_session(&mut session, Transition::Ready)?;
+        conflict()?;
+        session = finish_session(&store, session, 7, None)?;
+        conflict()?;
+        store.advance_session(&mut session, Transition::Backoff)?;
+        conflict()?;
+        {
+            let _guard = store.lock()?;
+            session = session.admit_generation(&store, Admission::AutomaticRetry)?;
+        }
+        conflict()?;
+        finish_session(&store, session, 0, None)?;
+        drop(lease);
+        let second = acquire_lease(&store.directory(&b.id).join("owner.lock"))?;
+        let next = admit(&b, &second)?;
+        assert_eq!(
+            next.profile().config.peers.as_ref().unwrap().address,
+            b.config.ipv4_address.unwrap()
+        );
+        store.remove(&a.id, false)?;
+        assert!(store.remove_network("dev", false).is_err());
+        Ok(())
     }
 
     #[test]

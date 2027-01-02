@@ -62,6 +62,15 @@ fn p0_help_and_invalid_arguments_do_not_create_storage() {
     }
     for args in [
         vec!["ps", "--filter", "unknown=x"],
+        vec!["ps", "--filter", "publish=99999"],
+        vec!["ps", "--filter", "publish=8001-8000"],
+        vec!["ps", "--filter", "network="],
+        vec![
+            "inspect",
+            "--format",
+            "{{range .NetworkSettings.Networks}}",
+            "fixture",
+        ],
         vec!["rm", "-t0", "fixture"],
         vec!["rm", "-f", "--time=-1", "fixture"],
         vec!["rm", "-f", "--time=86401", "fixture"],

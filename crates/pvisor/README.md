@@ -2135,6 +2135,10 @@ socket or loopback. The client source inside the VM is the virtual gateway.
 Client reset cancels the flow; orderly write-half close permits a response.
 Session configuration retains the requested port (zero for automatic allocation).
 Only the running view substitutes this Execution's actual published endpoints.
+`Instance::published_ports()` is the snapshot's active-only view for `ps`,
+`port` and `NetworkSettings.Ports`. `HostConfig.PortBindings` retains the
+requested bindings, including dynamic allocation. Inactive endpoints retain
+their network identity and static IP request, not an active address lease.
 Publication bind failures identify the host address/port and guest port while
 retaining the underlying I/O error. Address conflicts use the stable diagnostic
 `address already in use`, independently of platform/toolchain error wording.
@@ -2903,8 +2907,14 @@ the network ID. Full 64-hex IDs never fall back to names. Short selectors
 must match just one network across names and ID prefixes, including for
 forced removal. Config names may contain dots and up to 128 bytes; they never
 become filesystem path components. Subnets are RFC1918 or 192.0.2.0/24, /24 only.
-Catalog serialization reserves unique addresses across concurrent creations and
-stops until container removal; network removal refuses any remaining attachments.
+Standalone creation records a provisional address. Under the catalog lock,
+owner admission checks the original network identity, chooses a free address
+or validates the explicit request, and publishes it with `Starting`. Automatic
+retries keep the same owner lease, including the gap before backoff. After
+teardown the recorded address no longer blocks another start or network removal.
+`network_instances` includes inactive references; CLI `network inspect` lists
+only active endpoints. A new network with the same name cannot adopt a stale
+reference. Project networks retain their separate membership protections.
 User-defined networks publish live container names in DNS with zero TTL; missing
 bare member names return NXDOMAIN and never become host egress grants. Default
 bridge permits IP connectivity without member-name DNS. Different stores have

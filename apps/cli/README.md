@@ -1158,9 +1158,17 @@ secrets. It omits host PID/cgroup quota claims and private VM/control/pool backi
 Labels inherit image defaults; explicit repeated keys use their last value.
 Compose-generated labels remain metadata, not ownership authority.
 
+`HostConfig.PortBindings` preserves requested host ports (`""` for dynamic
+allocation). `NetworkSettings.Ports`, `ps` and `port` report only active
+publications. After stop, `NetworkSettings.Ports` is `{}` and the per-network
+`IPAddress` and `Gateway` are empty. A static IP request remains under
+`IPAMConfig.IPv4Address`.
+
 Container filters: `id` prefix, literal `name` substring, `status`, `label=KEY`
-or `label=KEY=VALUE`, `exited=CODE`, `health`, and `ancestor` (local aliases resolve
-to an immutable image ID; no parent-image graph). Image filters: `label`,
+or `label=KEY=VALUE`, `exited=CODE`, `health`, `ancestor` (local aliases resolve
+to an immutable image ID; no parent-image graph), `publish` (active host TCP
+port or inclusive range, e.g. `8080` or `8000-8090/tcp`) and `network` (exact
+name or ID prefix, including stopped members with `-a`). Image filters: `label`,
 glob `reference`, and `dangling=true|false` for ID-only entries. `untag` keeps
 the image by ID even when the last tag is dropped. New short tag targets use
 `localhost/`; existing catalog names take precedence on lookup.
@@ -1178,6 +1186,17 @@ running time, when known. Redirected default output retains the original TSV
 columns, without relative times.
 This is not the complete Go-template function language; unsupported expressions
 fail, and unknown fields fail when rendered.
+
+`index` accepts quoted map keys and zero-based array positions. Parenthesized
+lookups can be followed by more fields. A single-level `range` iterates arrays
+or map values in key order. For example:
+
+```bash
+pvisor ps -a --filter network=dev --filter publish=8080/tcp
+pvisor inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' web
+pvisor inspect -f '{{(index .NetworkSettings.Networks "test-dev").IPAddress}}' web
+pvisor inspect -f '{{(index (index .NetworkSettings.Ports "8000/tcp") 0).HostPort}}' web
+```
 
 `cp` streams through native guest file operations when running and reopens the
 merged OverlayCore under a lifecycle fence when stopped; it never starts a workload
@@ -2086,19 +2105,25 @@ Only canonical IPv4 /24 subnets in RFC1918 or `192.0.2.0/24` are supported.
 Omitting the subnet allocates a free /24 from `172.18.0.0`–`172.31.255.0`.
 Gateway defaults to the first host. Existing networks in this store cannot overlap.
 `run --ip` requires a user-defined network and a non-gateway host address in its
-subnet. Without it, an address is allocated under the catalog lock. Addresses
-remain reserved across stop/start and are released by container removal.
+subnet. Stopping a standalone container releases its address after teardown.
+`start` must reacquire an explicit `--ip` or fail without disturbing the new
+holder. Without `--ip`, `start` chooses a free address, which can change.
+Use the container name for service discovery on user-defined networks.
+An automatic restart retains the address through the owner's retry backoff.
 Network names follow container-name syntax (1–128 ASCII letters/digits and
 `_`, `.`, `-`, starting with a letter/digit). Container DNS labels are at most
 63 bytes and must be unique on a network ignoring case. Network definitions and reservations are scoped to
 `PVISOR_DOCKER_HOME`, persisted in that store and survive CLI restarts.
 
 `network ls` supports `-q/--quiet`, `--no-trunc` and alias `list`.
-`network inspect NAME...` emits Docker-style JSON including IPAM and attached
-container addresses. This is a supported CLI subset, not Docker Engine API
-compatibility. `network rm NAME...` (alias `remove`) refuses built-ins and any
-container attachments, including stopped containers. Its `-f/--force` only
-ignores missing networks and never disconnects containers.
+`network inspect NAME...` emits Docker-style JSON including IPAM and active
+endpoints. `network rm NAME...` (alias `remove`) refuses built-ins, live
+endpoints, pending starts and project networks with retained members.
+`-f/--force` only ignores missing networks and never disconnects containers.
+Removing a network with stopped standalone containers leaves their original
+network ID in `inspect`. Recreating the same name does not reconnect them:
+recreate those containers to select the new network. Use `ps -a --filter
+network=ID` to find references to a specific network, even after removal.
 
 Each logical bridge uses direct Unix sockets with independent peer send budgets;
 no host bridge or packet broker is created. The catalog lock is used only for
