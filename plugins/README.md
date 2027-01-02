@@ -7,6 +7,11 @@ for the host's built-in filesystem, terminal, or background-job tools. Each
 Put dependent edits and tests in one `argv`, or explicitly fork a stopped
 retained file candidate into a new Session for the next attempt.
 
+Keep the task result, approved file selection and tests of the written project
+separate. A tool may have tested code together with a dependency change that
+the reviewer excluded. [Check the accepted files](../docs/src/en/guides/review-apply.md#check-selection)
+before discarding the rest. A conversation revision cannot confirm writeback.
+
 Use plugin version 0.1.1 or newer for a separately installed runtime.
 Remote marketplace tags and npm packages are published separately.
 See [the changelog](CHANGELOG.md) for version-specific features and acceptance scope.

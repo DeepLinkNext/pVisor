@@ -119,6 +119,17 @@ test("saving a conversation is project scoped and does not follow redirected dir
   } finally { await conversation.close(); }
   try { await assert.rejects(rival.acquire(), /changed/); }
   finally { await rival.close(); }
+  await symlink("2147483647", path.join(root, id, "active"));
+  const kill = process.kill;
+  t.mock.method(process, "kill", (pid, signal) => {
+    if (pid === 2147483647 && signal === 0) throw Object.assign(new Error("dead owner"), { code: "ESRCH" });
+    return kill(pid, signal);
+  });
+  const contenders = [1, 2].map(() => new Conversation(backend, undefined, conversation.chat));
+  try {
+    const results = await Promise.allSettled(contenders.map(c => c.acquire()));
+    assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  } finally { await Promise.all(contenders.map(c => c.close())); }
 });
 
 test("repair context bounds captured data and starts from the written project", () => {

@@ -81,6 +81,8 @@ async function run(image, task, warm) {
   child.on("error", (error) => { failure = error; });
   const closed = new Promise((resolve) => child.once("close", resolve));
   const stages = new Map();
+  // A later proposal can supersede files, never an uncertain execution.
+  const unconfirmed = new Set();
   const started = Date.now();
   let phase = "Waiting for Codex";
   const ticker = setInterval(() => console.error(`  ${phase} · ${Math.floor((Date.now() - started) / 1000)}s elapsed`), 10000);
@@ -103,19 +105,22 @@ async function run(image, task, warm) {
     if (event.type === "item.completed") phase = "Waiting for Codex";
     const result = launchedTask(event);
     if (result) {
-      if (result.output_status === "complete") stages.clear();
+      if (result.output_status === "complete" && result.task_exit_code != null) stages.clear();
+      else unconfirmed.add(result.selector);
       stages.set(result.selector, result);
       if (failed(result)) console.error(clean(`  VM: ${result.task_state ?? "unknown"}, exit ${result.task_exit_code ?? "unknown"}`));
       if (result.output_status === "unavailable") {
         console.error(clean(result.cli?.stderr?.trim().split("\n").at(-1) || result.output_error));
       }
-    } else if (event.type === "item.completed" && (item.error || item.status === "failed")) {
+    } else if (event.type === "item.completed" && (item.tool === "pvisor_run" || item.error || item.status === "failed")) {
+      if (item.tool === "pvisor_run") unconfirmed.add("no task receipt");
       console.error(clean(item.error?.message ?? `${item.tool} failed`));
     }
   }
   const code = await closed;
   if (failure) throw failure;
-  let complete = true, changes = false;
+  for (const selector of unconfirmed) console.error(clean(`Unconfirmed VM task: ${selector}`));
+  let complete = !unconfirmed.size, changes = false;
   for (const [selector, task] of stages) {
     const review = await backend.operate("review", { selector, include_diff: false });
     if (review.review_status !== "complete") {
@@ -409,6 +414,8 @@ async function work(backend, binary, image, task, current, chat, resumeChat = fa
       const count = writeCount(outcome.written.length - (previous?.written?.length ?? 0),
         outcome.directories.length - (previous?.directories?.length ?? 0));
       console.log(`Written to project: ${count}. Remaining: ${remaining}.`);
+      // A partial apply changes the test inputs. Check the written project
+      // in a fresh VM without carrying over the unaccepted edits.
       const plan = verificationPlan(projectDefaults(readdirSync(review.project)).test,
         uniquePaths(outcomes, "testCandidates"), conversation.nodeTests);
       outcome.checks = plan.map(argv => ({ argv, result: "not run" }));
