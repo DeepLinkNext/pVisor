@@ -55,6 +55,74 @@ fn pinned_stage_is_an_exclusive_read_only_directory() {
     }
 }
 
+#[rstest::rstest]
+#[case::work("/work")]
+#[case::workspace("/workspace")]
+fn writable_stage_reserves_its_actual_destination(#[case] target: &str) {
+    use pvisor_init::api::{Mount, STAGE_TAG, WRITABLE_STAGE_TAG};
+    let mut guest = launch();
+    guest.mounts.push(Mount {
+        tag: WRITABLE_STAGE_TAG.into(),
+        target: target.into(),
+        read_only: false,
+        initialize: false,
+        source_file: false,
+    });
+    guest.validate().unwrap();
+    for name in [target, "/.pvisor-lower", "/.pvisor-wal"] {
+        let mut other = guest.mounts[0].clone();
+        other.tag = "other".into();
+        other.target = format!("{name}/nested").into();
+        guest.mounts.push(other);
+        assert!(guest.validate().is_err());
+        guest.mounts.pop();
+    }
+    guest.mounts[0].tag = STAGE_TAG.into();
+    guest.mounts[0].read_only = true;
+    assert!(guest.validate().is_err());
+}
+
+#[rstest::rstest]
+#[case::nested("/home/dev/project", true)]
+#[case::temporary_project("/tmp/example", true)]
+#[case::special("/proc/work", false)]
+#[case::wal("/.pvisor-wal/upper", false)]
+#[case::alias("/dev/../work", false)]
+#[case::empty_component("/home//work", false)]
+fn session_stage_must_match_the_workspace(#[case] path: &str, #[case] valid: bool) {
+    let mut guest = launch();
+    guest.workspace = Some(path.into());
+    guest.mounts.push(pvisor_init::api::Mount {
+        tag: pvisor_init::api::WRITABLE_STAGE_TAG.into(),
+        target: path.into(),
+        read_only: false,
+        initialize: false,
+        source_file: false,
+    });
+    assert_eq!(guest.validate().is_ok(), valid);
+    guest.workspace = Some("/other".into());
+    assert!(guest.validate().is_err());
+}
+
+#[rstest::rstest]
+#[case::internal("/.pvisor-wal")]
+#[case::lower("/.pvisor-lower")]
+#[case::device("/dev")]
+#[case::escape("/work/../etc")]
+#[case::nested("/work/subdir")]
+#[case::alias("//work")]
+fn writable_stage_rejects_unsafe_mountpoints(#[case] path: &str) {
+    let mut guest = launch();
+    guest.mounts.push(pvisor_init::api::Mount {
+        tag: pvisor_init::api::WRITABLE_STAGE_TAG.into(),
+        target: path.into(),
+        read_only: false,
+        initialize: false,
+        source_file: false,
+    });
+    assert!(guest.validate().is_err());
+}
+
 #[test]
 fn whole_launch_validation_is_read_only_and_checks_every_sidecar_before_effects() {
     assert_eq!(

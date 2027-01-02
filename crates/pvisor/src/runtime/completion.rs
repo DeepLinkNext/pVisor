@@ -113,7 +113,7 @@ impl Completion {
 
     /// When returning a Bundle to a caller, verify those exact bytes rather
     /// than reopening a potentially replaced file.
-    pub(super) fn load_with_bundle(
+    pub(crate) fn load_with_bundle(
         record: &ExecutionRecord,
         bytes_to_verify: Option<&[u8]>,
     ) -> anyhow::Result<Option<(Self, super::bundle::ExecutionBundle)>> {

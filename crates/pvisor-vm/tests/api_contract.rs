@@ -576,4 +576,17 @@ fn exit_callback_registration_is_single_and_does_not_replace() {
         builder.on_exit(Box::new(|| {})).unwrap_err().kind(),
         ErrorKind::AlreadyExists
     );
+    assert_eq!(
+        builder
+            .on_reported_exit(Box::new(|| {}))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    let mut other = VmBuilder::new(1, 128).unwrap();
+    other.on_reported_exit(Box::new(|| {})).unwrap();
+    assert_eq!(
+        other.on_exit(Box::new(|| {})).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
 }

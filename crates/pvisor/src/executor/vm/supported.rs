@@ -29,7 +29,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-const WORKSPACE_TAG: &str = "pvisor-workspace";
+pub(super) const WORKSPACE_TAG: &str = "pvisor-workspace";
 const NETWORK_CHILD_FD: RawFd = 198;
 const CONTROL_CHILD_FD: RawFd = 199;
 const RAM_CHILD_FD: RawFd = 200;
@@ -292,6 +292,8 @@ pub(super) struct RunnerSpec {
     #[serde(rename = "run_id")]
     pub(super) session_id: String,
     pub(super) setup_attestation: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_receipt: Option<PathBuf>,
     pub(super) root: OverlayDeviceSpec,
     pub(super) workspace: Option<OverlayDeviceSpec>,
     pub(super) workspace_target: Option<PathBuf>,
@@ -1428,6 +1430,7 @@ impl VmExecutor {
             cpu_group: cpu_group.as_ref().map(|group| group.binding()),
             session_id: spec.session_id.to_string(),
             setup_attestation: attestation.path().to_path_buf(),
+            workspace_receipt: None,
             root: root_overlay,
             workspace,
             workspace_target: workspace_target.map(Path::to_owned),
@@ -1445,6 +1448,19 @@ impl VmExecutor {
             restore: None,
         };
         self.finalize_devices(context, &mut runner, &mut authority_paths, root)?;
+        #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+        if let (Some(drivers), Some(workspace)) = (&context.drivers, &runner.workspace)
+            && runner.checkpoint.is_none()
+            && runner.restore.is_none()
+            && !runner.guest_idle
+            && !runner.ram_pager.requested()
+            && runner.firmware_path.is_none()
+            && workspace.work.is_some()
+            && pvisor_vm::api::VmPlatform::has_workspace_wal()
+            && pvisor_vm::api::GuestKernel::selected()? == pvisor_vm::api::GuestKernel::RustNative
+        {
+            runner.workspace_receipt = drivers.prepare_workspace_receipt(temporary.path())?;
+        }
         Ok(PreparedRunner {
             runner,
             executable,
@@ -1775,6 +1791,11 @@ impl VmExecutor {
         drop(ipc_span);
         let mut command_span = crate::startup_profile::Span::start("vm.runner_command");
         let mut command = Command::new(executable);
+        if runner.workspace_receipt.is_some()
+            && let Some(work) = runner.workspace.as_ref().and_then(|w| w.work.as_ref())
+        {
+            command.env("TMPDIR", work);
+        }
         command
             .env(RUNNER_SPEC_ENV, runner_path)
             .stdin(stdio(invocation.stdin))
@@ -2563,6 +2584,11 @@ fn run_linked_krun(
 ) -> anyhow::Result<()> {
     use std::io::Write;
     let mut guest = spec.guest.clone();
+    let workspace_receipt = spec
+        .workspace_receipt
+        .as_ref()
+        .map(|path| std::fs::OpenOptions::new().write(true).open(path))
+        .transpose()?;
     // Host profiling also instruments PID 1 when ordinary environment projection
     // omits host variables. This diagnostic bit carries no guest authority.
     if std::env::var("PVISOR_STARTUP_PROFILE").as_deref() == Ok("1") {
@@ -2644,7 +2670,7 @@ fn run_linked_krun(
             )
         })
         .collect();
-    let vm = LaunchPlan {
+    let (vm, storage) = LaunchPlan {
         config: pvisor_vm::api::VmConfig {
             kernel: pvisor_core::guest_kernel::GuestKernel::selected()?,
             shape: pvisor_vm::api::VmShape {
@@ -2670,7 +2696,11 @@ fn run_linked_krun(
             .then_some((spec.disable_proactive_compaction, spec.idle_offload_minimum)),
         root_mode,
         spec.control_ready.clone(),
+        workspace_receipt.is_some(),
     )?;
+    if let Some(file) = workspace_receipt {
+        serde_json::to_writer(file, &storage)?;
+    }
 
     crate::util::startup_mark_session("runner.devices_configured", &spec.session_id);
     // Private parent/runner IPC: write visibility is sufficient. The parent

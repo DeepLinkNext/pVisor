@@ -1,5 +1,6 @@
 //! Device assembly and confinement in the single-threaded VMM subprocess.
 use crate::env::{self, runner::NETWORK_FD_ENV};
+use crate::execution_inputs::ImageStorage;
 use anyhow::Context;
 use pvisor_init::api::GuestConfig;
 use pvisor_overlaynet::api::VmNetworkConfiguration;
@@ -202,8 +203,18 @@ pub(crate) fn test_builder() -> impl VmConfiguration {
 }
 
 impl LaunchPlan {
-    pub(crate) fn image(self, shared_kernel_base: Option<PathBuf>) -> anyhow::Result<Machine> {
-        self.assemble("debug", |vm| configure_image(vm, shared_kernel_base))
+    pub(crate) fn image(
+        self,
+        shared_kernel_base: Option<PathBuf>,
+    ) -> anyhow::Result<(Machine, ImageStorage)> {
+        #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+        let fresh = self.config.kernel == GuestKernel::RustNative
+            && matches!(self.boot, Boot::Fresh(None))
+            && !self.snapshot
+            && shared_kernel_base.is_none();
+        #[cfg(not(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64")))]
+        let fresh = false;
+        self.assemble("debug", fresh, |vm| configure_image(vm, shared_kernel_base))
     }
 
     pub(super) fn workspace(
@@ -213,9 +224,10 @@ impl LaunchPlan {
         idle: Option<(bool, Duration)>,
         root: Root,
         control_ready: Option<PathBuf>,
-    ) -> anyhow::Result<Machine> {
+        workspace_receipt: bool,
+    ) -> anyhow::Result<(Machine, ImageStorage)> {
         let kernel = self.config.kernel;
-        self.assemble("trace", |vm| {
+        self.assemble("trace", workspace_receipt, |vm| {
             configure_workspace(vm, firmware, kernel, signal, idle, control_ready)?;
             Ok(root)
         })
@@ -224,8 +236,9 @@ impl LaunchPlan {
     fn assemble(
         self,
         level: &str,
+        _allow_workspace_wal: bool,
         configure: impl FnOnce(&mut VmBuilder) -> anyhow::Result<Root>,
-    ) -> anyhow::Result<Machine> {
+    ) -> anyhow::Result<(Machine, ImageStorage)> {
         #[cfg(target_os = "linux")]
         self.access
             .install(&self.root, &self.filesystems, &self.vsock_ports)?;
@@ -255,14 +268,37 @@ impl LaunchPlan {
             }
         };
         let root_mode = configure(&mut vm)?;
+        let (guest, filesystems) = (self.guest, self.filesystems);
+        #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+        let (root_mode, guest, filesystems, profile) = {
+            let mut guest = guest;
+            if _allow_workspace_wal
+                && self.config.kernel == GuestKernel::RustNative
+                && !self.snapshot
+                && !matches!(root_mode, Root::Deferred(_))
+                && let Some(base) =
+                    super::workspace_wal::attach(&mut vm, &self.root, &mut guest, &filesystems)?
+            {
+                (
+                    Root::Overlay,
+                    guest,
+                    Vec::new(),
+                    ImageStorage::WorkspaceWal(base),
+                )
+            } else {
+                (root_mode, guest, filesystems, ImageStorage::Native)
+            }
+        };
+        #[cfg(not(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64")))]
+        let profile = ImageStorage::Native;
         if self.snapshot {
             vm.snapshot_profile()?;
         }
-        let network = inherited_network(&self.guest)?;
+        let network = inherited_network(&guest)?;
         if let Root::Deferred(assign) = root_mode {
             let mut root = DeferredRoot {
                 overlay: self.root,
-                guest: self.guest,
+                guest,
             };
             vm.deferred_root(move || {
                 assign(&mut root).map_err(io::Error::other)?;
@@ -277,12 +313,12 @@ impl LaunchPlan {
             vm.virtual_file(
                 "/dev/root",
                 pvisor_init::api::CONFIG_PATH,
-                serde_json::to_vec(&self.guest)?,
+                serde_json::to_vec(&guest)?,
                 0o400,
                 true,
             )?;
         }
-        for (tag, device) in self.filesystems {
+        for (tag, device) in filesystems {
             match device {
                 Filesystem::Overlay(overlay) => vm.overlay(&tag, *overlay, 0)?,
                 Filesystem::Share {
@@ -306,7 +342,7 @@ impl LaunchPlan {
         for (port, path) in self.vsock_ports {
             vm.vsock_port(port, path, true)?;
         }
-        Ok(Machine { vm, live_fork })
+        Ok((Machine { vm, live_fork }, profile))
     }
 }
 

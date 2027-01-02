@@ -32,6 +32,16 @@ impl RuntimeSupport for VmPlatform {
             GuestKernel::RustNative => cfg!(pvisor_embedded_native_kernel),
         }
     }
+    fn has_workspace_wal() -> bool {
+        cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "init-blob",
+            pvisor_stage_wal,
+            pvisor_stage_inodes,
+            not(any(feature = "tee", feature = "efi", feature = "aws-nitro"))
+        ))
+    }
     fn resolve_firmware_path(directory: Option<&Path>) -> io::Result<PathBuf> {
         crate::firmware_store::resolve(directory)
     }

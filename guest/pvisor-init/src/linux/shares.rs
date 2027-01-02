@@ -76,6 +76,18 @@ fn writable_stage(target: &std::path::Path, barrier: &mut Option<fs::File>) -> i
     };
     let lower = Path::new("/.pvisor-lower");
     let wal = Path::new("/.pvisor-wal");
+    // Session mountpoints can be nested. Never traverse an image symlink.
+    let mut parent = std::path::PathBuf::from("/");
+    for part in target
+        .parent()
+        .ok_or_else(|| io::Error::other("missing workspace parent"))?
+        .components()
+    {
+        parent.push(part);
+        if !fs::symlink_metadata(&parent)?.is_dir() {
+            return Err(io::Error::other("invalid workspace ancestor"));
+        }
+    }
     for path in [target, lower, wal] {
         prepare_file_mountpoint(path)?;
     }

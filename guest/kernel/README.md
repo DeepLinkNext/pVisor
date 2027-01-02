@@ -4,7 +4,9 @@ An experimental second guest kernel alongside the Linux firmware in `../fw`.
 The selected kernel is compiled directly from the trimmed source in this
 directory. No kernel repository is cloned or downloaded during a build.
 The pVisor VMM, virtio-MMIO devices, virtio-fs root filesystem and guest
-supervisor remain the execution architecture. Linux remains the default.
+supervisor remain the execution architecture. Linux remains the low-level VM
+default. Ordinary Linux x86-64 image containers prefer RNGK when the binary
+includes the typed workspace WAL profile.
 
 The [rootfs WAL roadmap](WAL-ROADMAP.md) covers correctness, data ownership,
 publication and recovery in four phases.
@@ -65,7 +67,7 @@ lock and artifact hashes. Compilation is independent of the main Rust workspace.
 ## Experimental selection
 
 Linux x86_64/aarch64 and Apple Silicon macOS product builds (CLI, daemon and wheels) compile
-and embed this payload alongside the default Linux firmware. Both use the
+and embed this payload alongside Linux firmware. Both use the
 existing compressed in-executable kernel storage. No separate kernel files
 are installed or needed at runtime.
 
@@ -74,7 +76,9 @@ export PVISOR_GUEST_KERNEL=rust-native
 ```
 
 Selection applies to the existing Docker-compatible and Agent VM workflows,
-not a separate public execution command.
+not a separate public execution command. `PVISOR_GUEST_KERNEL=linux` selects
+the compatibility path explicitly. See [staged container binds](../../apps/cli/README.md#staged-container-binds-linux-only)
+for the automatic workspace selection and its limitations.
 
 Thread creation accepts `CLONE_SYSVSEM` for libc compatibility. No semaphore
 undo state is shared: operations that request `SEM_UNDO` fail with `EINVAL`.
@@ -353,8 +357,8 @@ PSS drop on the single-vCPU fixture with THP disabled for that child via
 huge-page residency are not a guaranteed discard quota.
 
 Selection never downloads, compiles or reads an external kernel at runtime.
-Unset `PVISOR_GUEST_KERNEL` to return to Linux. If a standalone Cargo
-build did not embed this payload, selection fails rather than reading a bundle
+Set `PVISOR_GUEST_KERNEL=linux` to return to Linux. If a standalone Cargo
+build did not embed this payload, explicit Rust selection fails rather than reading a bundle
 or falling back to Linux.
 
 The build script validates the metadata, boot addresses, size and SHA-256

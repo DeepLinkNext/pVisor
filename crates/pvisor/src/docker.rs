@@ -2922,6 +2922,8 @@ fn run_owner_generation(
         let writer = logs::Capture::open(&directory, &instance.generation)?;
         let stderr_offset = writer.stderr_offset();
         let mut command = Command::new(std::env::current_exe()?);
+        let kernel = image_kernel(&instance.config)?;
+        command.env(GuestKernel::SELECTOR, kernel.as_env());
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let ram = live_fork::inherited_ram(&directory)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -2938,8 +2940,20 @@ fn run_owner_generation(
         let mut image = if directory.join("fork.json").try_exists()? {
             None
         } else {
-            Some(store.open_image(&instance.image)?)
+            Some(store.open_image_for_kernel(&instance.image, kernel)?)
         };
+        #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+        if kernel == GuestKernel::RustNative
+            && let [stage] = stages.as_slice()
+        {
+            // Allocate the VMM's WAL scratch inside the existing Landlock grant.
+            let overlay = stage
+                .record
+                .overlay
+                .as_ref()
+                .context("missing bind stage")?;
+            command.env("TMPDIR", &overlay.upper.work_dir);
+        }
         let (mut network, mut child) = spawn_vm(
             command,
             &instance,
@@ -2970,14 +2984,17 @@ fn run_owner_generation(
             }
             if let Some(status) = child.try_wait()? {
                 logs::finish_capture(&mut capture)?;
-                ensure!(
-                    fs::read(directory.join(format!("boot-{}", instance.generation)))
-                        .is_ok_and(|bytes| bytes == b"ready"),
-                    "VM failed to start: {}",
-                    generation_stderr(&directory.join("stderr.log"), stderr_offset)
-                        .unwrap_or_default()
-                );
-                return runner_exit(status);
+                let storage =
+                    read_image_boot(&directory, &instance.generation).with_context(|| {
+                        format!(
+                            "VM failed to start: {}",
+                            generation_stderr(&directory.join("stderr.log"), stderr_offset)
+                                .unwrap_or_default()
+                        )
+                    })?;
+                let code = runner_exit(status)?;
+                staging::finish_storage(&stages, storage)?;
+                return Ok(code);
             }
             if let Some(health) = &mut health {
                 health::Monitor::check(health)?;
@@ -3035,6 +3052,12 @@ fn run_owner_generation(
                 child.kill()?;
                 let _ = child.wait()?;
                 reaped_owner = Some(owner);
+                if !stages.is_empty() {
+                    staging::finish_storage(
+                        &stages,
+                        read_image_boot(&directory, &instance.generation)?,
+                    )?;
+                }
                 return Ok(137);
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -3057,6 +3080,16 @@ fn run_owner_generation(
         reaped_owner,
     )?;
     Ok(running_since.map(|time| time.elapsed()).unwrap_or_default())
+}
+
+fn read_image_boot(
+    directory: &Path,
+    generation: &str,
+) -> anyhow::Result<crate::execution_inputs::ImageStorage> {
+    let bytes = fs::read(directory.join(format!("boot-{generation}")))?;
+    let (boot_generation, storage): (String, _) = serde_json::from_slice(&bytes)?;
+    ensure!(boot_generation == generation, "stale VM boot receipt");
+    Ok(storage)
 }
 
 fn settle_owner_generation(
@@ -3277,6 +3310,38 @@ fn private_lower_mutability(
     } else {
         Mutable
     }
+}
+
+fn image_kernel(config: &Create) -> io::Result<GuestKernel> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let available = {
+        use pvisor_vm::api::{RuntimeSupport, VmPlatform};
+        VmPlatform::has_workspace_wal()
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let available = false;
+    select_image_kernel(
+        config,
+        crate::env::os(GuestKernel::SELECTOR).as_deref(),
+        available,
+    )
+}
+
+fn select_image_kernel(
+    config: &Create,
+    selected: Option<&std::ffi::OsStr>,
+    available: bool,
+) -> io::Result<GuestKernel> {
+    if selected.is_none()
+        && available
+        && !config.branchable
+        && !config.managed_memory
+        && config.memory_pool.is_none()
+        && config.shared_kernel_base.is_none()
+    {
+        return Ok(GuestKernel::RustNative);
+    }
+    GuestKernel::parse(selected)
 }
 
 // Network workers need the host namespace. The runner receives only their NIC
@@ -3614,7 +3679,7 @@ fn run_vm<Backing>(
         // WAL publication atomically exchanges the upper in its parent.
         access.read_write.push(directory.clone());
     }
-    let vm = LaunchPlan {
+    let (vm, storage) = LaunchPlan {
         config: VmConfig {
             kernel,
             shape: pvisor_vm::api::VmShape {
@@ -3632,6 +3697,7 @@ fn run_vm<Backing>(
         access,
     }
     .image(instance.config.shared_kernel_base)?;
+    let boot_receipt = serde_json::to_vec(&(&instance.generation, storage))?;
     // Namespace setup must precede the lifetime reader and all VMM threads.
     std::thread::spawn(|| {
         let mut byte = [0; 1];
@@ -3677,7 +3743,7 @@ fn run_vm<Backing>(
                 .start(std::sync::Arc::new(handle))
                 .map_err(io::Error::other)?;
         }
-        ready.write_all(b"ready")
+        ready.write_all(&boot_receipt)
     };
     vm.run(on_ready)?;
     Ok(())
@@ -3736,6 +3802,27 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::eligible(None, true, false, GuestKernel::RustNative)]
+    #[case::compatibility(Some("linux"), true, false, GuestKernel::Linux)]
+    #[case::unbundled(None, false, false, GuestKernel::Linux)]
+    #[case::fork(None, true, true, GuestKernel::Linux)]
+    #[case::explicit_fork(Some("rust-native"), true, true, GuestKernel::RustNative)]
+    fn image_kernel_policy(
+        #[case] selector: Option<&str>,
+        #[case] available: bool,
+        #[case] branchable: bool,
+        #[case] expected: GuestKernel,
+    ) {
+        let mut config = request();
+        config.branchable = branchable;
+        assert_eq!(
+            select_image_kernel(&config, selector.map(AsRef::as_ref), available).unwrap(),
+            expected
+        );
+        assert!(select_image_kernel(&config, Some("".as_ref()), available).is_err());
+    }
 
     #[rstest::rstest]
     #[case::reaped(Reply::Value { value: "workload_reaped".into() }, true)]
@@ -4115,6 +4202,72 @@ mod tests {
     }
 
     #[test]
+    fn boot_receipt_cannot_be_reused_by_another_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes =
+            serde_json::to_vec(&("previous", crate::execution_inputs::ImageStorage::Native))
+                .unwrap();
+        fs::write(dir.path().join("boot-current"), bytes).unwrap();
+        assert!(read_image_boot(dir.path(), "current").is_err());
+    }
+
+    #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+    #[rstest::rstest]
+    #[case::lost_store("lost")]
+    #[case::missing("missing")]
+    #[case::corrupt("corrupt")]
+    #[case::foreign("foreign")]
+    #[case::checkpoint_without_final_barrier("unconfirmed")]
+    fn workspace_wal_failure_never_seals_an_empty_native_stage(#[case] fault: &str) {
+        use pvisor_overlay_core::stage::lsm::LsmStage;
+        let (_tmp, store, instance, _source) = staged_fixture();
+        let mut stages = staging::prepare(&store, &instance).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let base = LsmStage::create(dir.path()).unwrap().head();
+        let record = &stages[0].record;
+        let root = record.stage_dir();
+        let wal = record
+            .overlay
+            .as_ref()
+            .unwrap()
+            .upper
+            .work_dir
+            .join("workspace-wal");
+        if fault != "lost" {
+            fs::create_dir(&wal).unwrap();
+            if fault == "corrupt" {
+                fs::write(wal.join("receipt"), b"not a receipt").unwrap();
+            } else if fault == "unconfirmed" {
+                fs::write(
+                    wal.join("receipt"),
+                    serde_json::to_vec(&(base, base)).unwrap(),
+                )
+                .unwrap();
+            } else if fault == "foreign" {
+                let other = LsmStage::create(&wal).unwrap().head();
+                fs::write(
+                    wal.join("receipt"),
+                    serde_json::to_vec(&(other, other)).unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let storage = crate::execution_inputs::ImageStorage::WorkspaceWal(base);
+        let result = staging::finish_storage(&stages, storage)
+            .and_then(|()| staging::complete(&mut stages, 0));
+        let error = result.unwrap_err();
+        if fault == "foreign" {
+            assert!(error.to_string().contains("baseline differs"), "{error:#}");
+        } else if fault == "unconfirmed" {
+            assert!(
+                error.to_string().contains("writeback was not confirmed"),
+                "{error:#}"
+            );
+        }
+        assert!(!root.join("completion.json").exists());
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn docker_staged_failed_prepare_and_selfexec_admission_can_retry_or_remove() {
         for partial in [false, true] {
@@ -4224,6 +4377,56 @@ mod tests {
         assert_eq!(store.resolve(&instance.id).unwrap().state, "exited");
         assert_eq!(session.profile().exit_code, Some(125));
         assert!(store.remove(&instance.id, false).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn docker_staged_owner_error_cannot_authorize_a_completed_bind() {
+        let (_tmp, store, mut instance, _source) = staged_fixture();
+        let mut stages = staging::prepare(&store, &instance).unwrap();
+        staging::complete(&mut stages, 125).unwrap();
+        let stage = stages[0].record.stage_dir();
+        drop(stages);
+        finish_instance(
+            &store,
+            &mut instance,
+            125,
+            Some("owner finalization failed".into()),
+        )
+        .unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
+        assert!(Store::check_bound_staged_record(&record).is_err());
+        assert!(store.staged_mount_stage(&instance.id, None).is_err());
+        assert!(staging::lock_previous(&store, &instance).is_err());
+        assert_eq!(
+            store.inspect_container(&instance.id).unwrap()["Pvisor"]["Changes"]["State"],
+            "unknown"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::matching_failure(7, 7, true)]
+    #[case::owner_disagrees(7, 0, false)]
+    #[case::stage_disagrees(0, 7, false)]
+    fn docker_staged_results_must_agree(
+        #[case] stage_code: i32,
+        #[case] owner_code: i32,
+        #[case] confirmed: bool,
+    ) {
+        let (_tmp, store, mut instance, _source) = staged_fixture();
+        let mut stages = staging::prepare(&store, &instance).unwrap();
+        staging::complete(&mut stages, stage_code).unwrap();
+        let stage = stages[0].record.stage_dir();
+        drop(stages);
+        finish_instance(&store, &mut instance, owner_code, None).unwrap();
+        let record = crate::ExecutionRecord::read(&stage).unwrap();
+        assert_eq!(Store::check_bound_staged_record(&record).is_ok(), confirmed);
+        assert_eq!(
+            store.staged_mount_stage(&instance.id, None).is_ok(),
+            confirmed
+        );
+        assert_eq!(staging::lock_previous(&store, &instance).is_ok(), confirmed);
     }
 
     #[test]

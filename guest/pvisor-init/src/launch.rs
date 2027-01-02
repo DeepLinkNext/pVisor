@@ -184,9 +184,27 @@ impl GuestValidation for GuestConfig {
         let stage_tag =
             |tag: &str| matches!(tag, crate::api::STAGE_TAG | crate::api::WRITABLE_STAGE_TAG);
         if let Some(stage) = self.mounts.iter().position(|m| stage_tag(&m.tag)) {
-            let target = Path::new(crate::api::STAGE_MOUNTPOINT);
             let mount = &self.mounts[stage];
             let writable = mount.tag == crate::api::WRITABLE_STAGE_TAG;
+            let target = mount.target.as_path();
+            let session = writable
+                && self
+                    .workspace
+                    .as_deref()
+                    .is_some_and(|p| p.as_os_str() == target.as_os_str());
+            let supported = target.as_os_str() == crate::api::STAGE_MOUNTPOINT
+                || (writable
+                    && target
+                        .to_str()
+                        .and_then(|p| p.strip_prefix('/'))
+                        .is_some_and(|path| {
+                            let top = path.split('/').next().unwrap_or_default();
+                            (session || !path.contains('/'))
+                                && !top.starts_with('.')
+                                && !matches!(top, "dev" | "proc" | "sys" | "run")
+                                && path != "tmp"
+                                && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                        }));
             let overlaps = |p: &Path| {
                 [
                     target,
@@ -198,7 +216,7 @@ impl GuestValidation for GuestConfig {
                     guest_path_starts_with(p, reserved) || guest_path_starts_with(reserved, p)
                 })
             };
-            if mount.target.as_os_str() != target.as_os_str()
+            if !supported
                 || mount.read_only == writable
                 || mount.source_file
                 || mount.initialize
@@ -213,6 +231,7 @@ impl GuestValidation for GuestConfig {
                 || self
                     .workspace
                     .iter()
+                    .filter(|_| !session)
                     .chain(&self.payloads_dir)
                     .any(|p| overlaps(p))
                 || self

@@ -74,18 +74,22 @@ impl<'a> Changes<'a> {
     }
 
     pub(super) fn image(store: &Store, instance: &'a Instance) -> Self {
-        let confirmed = instance.generation.len() == 32
+        let completion = (instance.generation.len() == 32
             && instance.generation.bytes().all(|c| c.is_ascii_hexdigit())
-            && instance.config.mounts.iter().any(|mount| mount.staged)
-            && stopped(store, instance).is_ok();
+            && instance.config.mounts.iter().any(|mount| mount.staged))
+        .then(|| stopped(store, instance).ok())
+        .flatten();
         Self::from_mounts(&instance.config.mounts, |index, mount| {
-            if !confirmed {
+            let Some(owner) = completion.as_ref() else {
                 return ChangeState::Unknown;
-            }
+            };
             let stage = path(store, &instance.id, &instance.generation, index);
             ExecutionRecord::read(&stage)
                 .and_then(|record| {
-                    observe_changes(&record, Some(&binding(store, instance, index, mount)))
+                    observe_changes(
+                        &record,
+                        Some((&binding(store, instance, index, mount), owner)),
+                    )
                 })
                 .unwrap_or(ChangeState::Unknown)
         })
@@ -119,7 +123,7 @@ impl<'a> Changes<'a> {
 
 fn observe_changes(
     selected: &ExecutionRecord,
-    bound: Option<&Binding>,
+    bound: Option<(&Binding, &Completion)>,
 ) -> anyhow::Result<ChangeState> {
     let stage = observe_stage(selected, bound)?;
     let overlay = stage
@@ -339,7 +343,7 @@ impl Store {
             !instance.generation.is_empty(),
             "container has no staged generation; start it first"
         );
-        stopped(self, &instance)?;
+        let owner = stopped(self, &instance)?;
         if failed_before_launch(self, &instance)? {
             anyhow::bail!(
                 "container failed before VM launch; no workload to review. Retry with pvisor start {} or request cleanup with pvisor rm {}",
@@ -351,7 +355,7 @@ impl Store {
         let selected_record = ExecutionRecord::read(&stage)?;
         observe_stage(
             &selected_record,
-            Some(&binding(self, &instance, index, selected)),
+            Some((&binding(self, &instance, index, selected), &owner)),
         )?;
         Ok(stage)
     }
@@ -371,7 +375,7 @@ impl Store {
         let store = Store::open(bound.store.clone())?;
         let _catalog = store.lock()?;
         let instance = store.resolve(&bound.instance_id)?;
-        stopped(&store, &instance)?;
+        let owner = stopped(&store, &instance)?;
         ensure!(
             instance.generation == bound.generation,
             "stale container generation stage"
@@ -385,20 +389,28 @@ impl Store {
             mount.staged && binding(&store, &instance, bound.mount_index, mount) == bound,
             "container staged mount binding changed"
         );
-        validate_record(record, &bound)
+        validate_record(record, &bound, Some(&owner))
     }
 }
-fn stopped(store: &Store, instance: &Instance) -> anyhow::Result<()> {
+fn stopped(store: &Store, instance: &Instance) -> anyhow::Result<Completion> {
     ensure!(
         !store.active(instance)? && instance.state == "exited",
         "container owner is active or generation has no confirmed exit"
     );
-    store
+    let owner = store
         .completion(instance)?
         .context("container generation completion missing or stale")?;
-    Ok(())
+    ensure!(
+        instance.exit_code.is_none_or(|code| code == owner.code),
+        "container generation exit contradicts completion"
+    );
+    Ok(owner)
 }
-fn validate_record(record: &ExecutionRecord, bound: &Binding) -> anyhow::Result<()> {
+fn validate_record(
+    record: &ExecutionRecord,
+    bound: &Binding,
+    owner: Option<&Completion>,
+) -> anyhow::Result<()> {
     ensure!(bound.version == 1, "unsupported staged bind contract");
     ensure!(
         record.stage_dir()
@@ -443,21 +455,34 @@ fn validate_record(record: &ExecutionRecord, bound: &Binding) -> anyhow::Result<
             && record.execution_id.as_deref() == Some(bound.generation.as_str()),
         "container stage owner or execution mismatch"
     );
-    if runtime::completion::Completion::load(record)?.is_some() {
-        let bundle = runtime::bundle::ExecutionBundle::read(&record.stage_dir())?;
+    if let Some(owner) = owner {
+        let (receipt, bundle) = runtime::completion::Completion::load_with_bundle(record, None)?
+            .context("staged bind completion missing")?;
+        ensure!(
+            owner.error.is_none() && receipt.result.exit_code == Some(owner.code),
+            "container generation did not confirm staged bind completion"
+        );
         ensure!(
             bundle.orchestration == record.orchestration
                 && bundle.project_apply_scope == record.project_apply_scope,
             "container binding contradicts committed Bundle"
         );
+    } else {
+        ensure!(
+            runtime::completion::Completion::load(record)?.is_none(),
+            "unexpected completion before staged bind launch"
+        );
     }
     Ok(())
 }
 
-fn observe_stage(selected: &ExecutionRecord, bound: Option<&Binding>) -> anyhow::Result<Stage> {
+fn observe_stage(
+    selected: &ExecutionRecord,
+    bound: Option<(&Binding, &Completion)>,
+) -> anyhow::Result<Stage> {
     let stage = Stage::observe(selected)?;
-    if let Some(bound) = bound {
-        validate_record(&stage.record, bound)?;
+    if let Some((bound, owner)) = bound {
+        validate_record(&stage.record, bound, Some(owner))?;
     }
     Ok(stage)
 }
@@ -491,6 +516,23 @@ pub(super) fn prepare(store: &Store, instance: &Instance) -> anyhow::Result<Vec<
         )?);
     }
     Ok(stages)
+}
+
+pub(super) fn finish_storage(
+    _stages: &[Stage],
+    storage: crate::execution_inputs::ImageStorage,
+) -> anyhow::Result<()> {
+    use crate::execution_inputs::ImageStorage;
+    match storage {
+        ImageStorage::Native => Ok(()),
+        #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+        ImageStorage::WorkspaceWal(base) => {
+            let [stage] = _stages else {
+                bail!("workspace WAL requires exactly one staged bind");
+            };
+            crate::executor::vm::workspace_wal::finish(&stage.record, base)
+        }
+    }
 }
 
 pub(super) fn complete(stages: &mut [Stage], code: i32) -> anyhow::Result<()> {
@@ -614,9 +656,11 @@ pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Resul
         return Ok(previous);
     }
     let failed = failed_before_launch(store, instance)?;
-    if failed {
-        stopped(store, instance)?;
-    }
+    let owner = if failed || instance.config.mounts.iter().any(|m| m.staged) {
+        Some(stopped(store, instance)?)
+    } else {
+        None
+    };
     for (index, mount) in instance
         .config
         .mounts
@@ -668,7 +712,11 @@ pub(super) fn lock_previous(store: &Store, instance: &Instance) -> anyhow::Resul
         let selected = ExecutionRecord::read(&stage)?;
         let directory = SessionDirectoryLock::acquire(&selected, "docker-generation-transition")?;
         let (record, lease) = selected.lock_current()?;
-        validate_record(&record, &binding(store, instance, index, mount))?;
+        validate_record(
+            &record,
+            &binding(store, instance, index, mount),
+            owner.as_ref().filter(|_| !failed),
+        )?;
         if !failed {
             record.require_stopped()?;
         }
@@ -709,6 +757,7 @@ pub(super) fn overlay(
             guest_target: mount.target.clone(),
             source: mount.source.clone(),
         },
+        None,
     )?;
     record
         .project_apply_scope

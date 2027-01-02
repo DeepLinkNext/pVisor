@@ -168,10 +168,17 @@ workload; the host must independently enforce the read-only object protocol.
 
 `WRITABLE_STAGE_TAG` selects the same pinned lower plus the native private
 WAL upper. PID 1 requires the matching `PVISOR_STAGE_WAL=1` boot input,
-mounts the overlay at `/pvisor-stage` and detaches the two staging mounts
+mounts the overlay at a single top-level directory such as `/work` and detaches the two staging mounts
 before spawning helpers. The private WAL descriptor stays with PID 1 through
-the final barrier. Barrier failure makes the exit status 125. Neither mode
+the final barrier. On workspace writeback failure PID 1 withholds the exit
+report; normal VMM shutdown without a report returns 125. A workload that
+itself exits 125 still reports normally after successful writeback. Neither mode
 authorizes applying a change to the original workspace.
+Hidden names, `/dev`, `/proc`, `/sys`, `/run` and `/tmp` cannot host a writable stage.
+A Session may instead use its exact configured `workspace` path as the
+writable stage mount. Nested paths such as `/home/dev/project` and
+`/tmp/project` are allowed only for that binding. PID 1 rejects symlink
+ancestors and mounts the workspace once, before starting helpers.
 
 ## Private temporary filesystem
 

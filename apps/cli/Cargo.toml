@@ -50,6 +50,9 @@ uuid = { workspace = true, features = ["v4", "serde"] }
 [target.'cfg(all(unix, not(all(target_os = "macos", target_arch = "x86_64"))))'.dependencies]
 pvisor-vm = { workspace = true, features = ["net"] }
 
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+pvisor = { path = "../../crates/pvisor", default-features = false, features = ["lsm-stage"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }
 pvisor-vm.workspace = true

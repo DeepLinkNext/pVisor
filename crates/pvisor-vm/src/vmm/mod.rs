@@ -301,7 +301,7 @@ pub struct Vmm {
 
     exit_evt: EventFd,
     exit_observers: Vec<Arc<Mutex<dyn VmmExitObserver>>>,
-    exit_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
+    exit_hook: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
     exit_code: Arc<AtomicI32>,
     control: CpuControl,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -891,12 +891,12 @@ impl Vmm {
             .map_err(Error::I8042Error)
     }
 
-    pub(crate) fn set_exit_hook(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) {
+    pub(crate) fn set_exit_hook(&mut self, hook: Box<dyn FnOnce(bool) + Send + 'static>) {
         self.exit_hook = Some(hook);
     }
 
     /// Waits for all vCPUs to exit and terminates the Firecracker process.
-    pub fn stop(&mut self, exit_code: i32) {
+    fn stop(&mut self, exit_code: i32, reported: bool) {
         info!("Vmm is stopping.");
 
         for observer in &self.exit_observers {
@@ -906,7 +906,7 @@ impl Vmm {
                 .on_vmm_exit();
         }
         if let Some(hook) = self.exit_hook.take() {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)).is_err() {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook(reported))).is_err() {
                 error!("VM exit callback panicked");
             }
         }
@@ -959,9 +959,9 @@ impl Subscriber for Vmm {
             if vmm_exit_code == i32::MAX {
                 error!("VM shutdown without workload status: vcpu_exit={vcpu_exit_code:?}");
             }
-            let exit_code =
-                shutdown_exit_code(vmm_exit_code, vcpu_exit_code.unwrap_or(FC_EXIT_CODE_OK));
-            self.stop(exit_code);
+            let vcpu = vcpu_exit_code.unwrap_or(FC_EXIT_CODE_OK);
+            let reported = has_guest_report(vmm_exit_code, vcpu);
+            self.stop(shutdown_exit_code(vmm_exit_code, vcpu), reported);
         } else {
             error!("Spurious EventManager event for handler: Vmm");
         }
@@ -1016,11 +1016,15 @@ fn prepare_ram_pause(handles: &[VcpuHandle], timeout: Duration) -> Result<bool> 
 }
 
 // Only a normal VMM shutdown can use an authenticated guest workload status.
+fn has_guest_report(guest: i32, vcpu: u8) -> bool {
+    vcpu == FC_EXIT_CODE_OK && (0..=255).contains(&guest)
+}
+
 fn shutdown_exit_code(guest: i32, vcpu: u8) -> i32 {
-    if vcpu != FC_EXIT_CODE_OK {
-        vcpu as i32
-    } else if (0..=255).contains(&guest) {
+    if has_guest_report(guest, vcpu) {
         guest
+    } else if vcpu != FC_EXIT_CODE_OK {
+        vcpu as i32
     } else {
         125
     }
@@ -1104,6 +1108,9 @@ mod guest_exit_tests {
 
     #[test]
     fn shutdown_requires_workload_status_to_report_success() {
+        assert!(has_guest_report(125, 0));
+        assert!(!has_guest_report(i32::MAX, 0));
+        assert!(!has_guest_report(125, 1));
         assert_eq!(super::shutdown_exit_code(0, 1), 1);
         assert_eq!(super::shutdown_exit_code(7, 1), 1);
         assert_eq!(super::shutdown_exit_code(0, 0), 0);
