@@ -127,7 +127,7 @@ pub fn check(options: &BuildOptions, ignore_file: Option<&Path>) -> anyhow::Resu
         .min_by_key(|(line, _)| *line)
     {
         bail!(
-            "{:?} line {line}: COPY source {source:?} is missing or excluded by ignore rules in {context:?}",
+            "{:?} line {line} (COPY): source {source:?} is missing or excluded by ignore rules in {context:?}",
             options.file
         );
     }
@@ -164,7 +164,7 @@ fn prepare(
         .with_context(|| format!("cannot open local build context {:?}", options.context))?;
     ensure!(
         context.is_dir(),
-        "build context {context:?} is not a directory"
+        "build context is not a directory: {context:?}"
     );
     if let Some(store) = store {
         for authority in [
@@ -179,8 +179,16 @@ fn prepare(
             );
         }
     }
-    let text = read_text(&options.file)
-        .with_context(|| format!("cannot read build definition {:?}", options.file))?;
+    let text = read_text(&options.file).with_context(|| {
+        if options.file == options.context.join("Containerfile") {
+            format!(
+                "cannot read Dockerfile or Containerfile at {:?}",
+                options.file
+            )
+        } else {
+            format!("cannot read Dockerfile at {:?}", options.file)
+        }
+    })?;
     let instructions = dockerfile::parse(&text)
         .with_context(|| format!("invalid build definition {:?}", options.file))?;
     let recipe = dockerfile::plan(instructions, &options.build_args, options.target.as_deref())
@@ -301,7 +309,7 @@ fn build_stage(
     }
     let from_line = || {
         format!(
-            "{:?} line {} (FROM, stage {})",
+            "{:?} line {} (FROM) in stage {}",
             options.file, input.from.line, input.name
         )
     };
@@ -473,7 +481,7 @@ fn build_stage(
         };
         stage = execute(stage).with_context(|| {
             format!(
-                "{:?} line {} ({}, stage {})",
+                "{:?} line {} ({}) in stage {}",
                 options.file, instruction.line, instruction.name, input.name
             )
         })?;
