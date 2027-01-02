@@ -115,10 +115,10 @@ impl StageHistory {
     /// Uncatalogued commits from interrupted captures remain invisible.
     pub fn open(directory: &Path) -> Result<Self> {
         let metadata = fs::symlink_metadata(directory)?;
+        // SAFETY: geteuid takes no arguments and has no caller preconditions.
+        let uid = unsafe { libc::geteuid() };
         ensure!(
-            metadata.is_dir()
-                && metadata.mode() & 0o077 == 0
-                && metadata.uid() == unsafe { libc::geteuid() },
+            metadata.is_dir() && metadata.mode() & 0o077 == 0 && metadata.uid() == uid,
             "expected private owned stage history"
         );
         let root = directory.canonicalize()?;

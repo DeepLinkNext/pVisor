@@ -97,6 +97,7 @@ fn writable_stage(target: &std::path::Path, barrier: &mut Option<fs::File>) -> i
     )?;
     // Only the merged view and PID 1's private sync descriptor survive.
     for name in [c"/.pvisor-lower", c"/.pvisor-wal"] {
+        // SAFETY: each static C string is NUL-terminated and valid throughout umount2.
         check(unsafe { libc::umount2(name.as_ptr(), libc::MNT_DETACH) })?;
     }
     *barrier = Some(root);

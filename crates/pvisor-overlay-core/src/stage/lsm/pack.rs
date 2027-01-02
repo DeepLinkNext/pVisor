@@ -131,6 +131,7 @@ struct Mapping {
 // SAFETY: the mapping is read-only, has no thread affinity and remains
 // owned until the last borrow ends. Published pack inodes are never rewritten.
 unsafe impl Send for Mapping {}
+// SAFETY: concurrent readers only borrow immutable bytes; unmapping requires exclusive ownership.
 unsafe impl Sync for Mapping {}
 
 impl Mapping {
