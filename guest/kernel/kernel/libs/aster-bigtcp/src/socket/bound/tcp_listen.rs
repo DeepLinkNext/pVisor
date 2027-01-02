@@ -76,12 +76,18 @@ impl<E: Ext> TcpListener<E> {
     ) -> Result<Self, (BoundTcpPort<E>, ListenError)> {
         let local_endpoint = bound.endpoint();
 
-        let iface = bound.iface().clone();
-        let mut sockets = iface.common().sockets();
+        let ifaces: Vec<_> = bound.ifaces().cloned().collect();
+        let mut tables: Vec<_> = ifaces
+            .iter()
+            .map(|iface| iface.common().sockets())
+            .collect();
 
         let listener_key = ListenerKey::new(local_endpoint.addr, local_endpoint.port);
 
-        if sockets.listeners_conflict(&listener_key, bound.reuse_port()) {
+        if tables
+            .iter()
+            .any(|table| table.listeners_conflict(&listener_key, bound.reuse_port()))
+        {
             return Err((bound, ListenError::AddressInUse));
         }
 
@@ -116,8 +122,10 @@ impl<E: Ext> TcpListener<E> {
 
         let listener = Self::new(bound, inner);
         listener.init_observer(observer);
-        let res = sockets.insert_listener(listener.inner().clone());
-        debug_assert!(res.is_ok());
+        for table in &mut tables {
+            let res = table.insert_listener(listener.inner().clone());
+            debug_assert!(res.is_ok());
+        }
 
         Ok(listener)
     }
@@ -161,7 +169,9 @@ impl<E: Ext> TcpListener<E> {
     /// leakage.
     pub fn close(&self) {
         // A TCP listener can be removed immediately.
-        self.0.bound.iface().common().remove_tcp_listener(&self.0);
+        for iface in self.0.bound.ifaces() {
+            iface.common().remove_tcp_listener(&self.0);
+        }
 
         let (connecting, connected) = {
             let mut socket = self.0.inner.backlog.lock();
@@ -206,6 +216,7 @@ impl<E: Ext> TcpListenerBg<E> {
     /// Tries to process an incoming packet and returns whether the packet is processed.
     pub(crate) fn process(
         self: &Arc<Self>,
+        index: u32,
         iface: &mut PollableIfaceMut<E>,
         ip_repr: &IpRepr,
         tcp_repr: &TcpRepr,
@@ -248,9 +259,10 @@ impl<E: Ext> TcpListenerBg<E> {
         RawTcpOption::inherit(&backlog.socket, &mut new_socket);
         new_socket.listen(backlog.socket.listen_endpoint()).unwrap();
 
+        // The accepted socket and its timers belong to the ingress interface.
+        let ingress = self.bound.ifaces().find(|i| i.index() == index).unwrap();
         let conn = TcpConnection::new_cyclic(
-            self.bound
-                .iface()
+            ingress
                 .bind_tcp(BindPortConfig::new_backlog(
                     backlog.socket.local_endpoint().unwrap(),
                     self.bound.can_reuse(),

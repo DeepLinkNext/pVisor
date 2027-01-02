@@ -6,6 +6,11 @@ use std::os::unix::fs::OpenOptionsExt;
 pub(super) fn register(s: &mut Suite) {
     s.contract("syscall/pipe2/nonblock-capacity", Scope::Portable, pipe);
     s.contract("syscall/pipe2/last-writer", Scope::Portable, last_writer);
+    s.contract(
+        "syscall/pipe2/reopen-as-owner",
+        Scope::Portable,
+        reopen_pipe,
+    );
     s.contract("syscall/lseek/sparse-extents", Scope::Portable, sparse);
     s.contract(
         "syscall/recvmmsg/batch-timeout-truncate",
@@ -86,6 +91,25 @@ fn pipe() -> Result<()> {
         ensure!(libc::fcntl(r, libc::F_GETPIPE_SZ) == size);
         ok(libc::close(r))?;
     }
+    Ok(())
+}
+
+fn reopen_pipe() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let path = |fd: i32| format!("/proc/self/fd/{fd}");
+    let (inherited, _writer) = io::pipe()?;
+    nobody()?;
+    let (reader, mut writer) = io::pipe()?;
+    writer.write_all(b"pipe")?;
+    let mut reopened = File::open(path(reader.as_raw_fd()))?;
+    let metadata = reopened.metadata()?;
+    ensure!((metadata.uid(), metadata.gid()) == (65534, 65534));
+    let mut bytes = [0; 4];
+    reopened.read_exact(&mut bytes)?;
+    ensure!(&bytes == b"pipe");
+    let error = File::open(path(inherited.as_raw_fd())).unwrap_err();
+    ensure!(error.raw_os_error() == Some(libc::EACCES));
     Ok(())
 }
 

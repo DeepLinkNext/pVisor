@@ -18,6 +18,7 @@ use crate::{
     thread::Thread,
 };
 
+mod coredump_filter;
 mod task;
 pub(super) use task::TidDirOps;
 
@@ -45,6 +46,11 @@ impl PidDirOps {
     }
 
     const STATIC_ENTRIES: &[StaticEntryWithOps<PidDirOps>] = &[
+        (
+            "coredump_filter",
+            InodeType::File,
+            coredump_filter::CoreDumpFilter::new_inode,
+        ),
         ("task", InodeType::Dir, TaskDirOps::new_inode),
         (
             "stat",

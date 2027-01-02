@@ -25,6 +25,10 @@ name. Success returns one little-endian u64: a post-unlink link count or
 unavailable observation must never cause a retry of the mutation.
 Standard `UNLINK` remains header-only on success.
 
+`FUSE_FALLOCATE` sends the open handle, offset, length, mode and zero
+padding. The client requests allocation with mode 0 or KEEP_SIZE (1);
+success has no reply payload.
+
 ## Scope
 
 This crate only describes the FUSE protocol. It does not choose a transport,

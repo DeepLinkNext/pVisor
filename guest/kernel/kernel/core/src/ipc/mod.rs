@@ -8,6 +8,7 @@ use crate::{
 mod ipc_ids;
 mod ipc_ns;
 pub(crate) mod semaphore;
+pub(crate) mod shm;
 
 pub(crate) use ipc_ids::IpcId;
 pub(crate) use ipc_ns::IpcNamespace;

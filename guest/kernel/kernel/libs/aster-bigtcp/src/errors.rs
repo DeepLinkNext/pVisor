@@ -124,6 +124,15 @@ pub mod tcp {
 pub mod udp {
     pub use smoltcp::socket::udp::RecvError;
 
+    /// An error returned by [`crate::socket::UdpSocket::new_bind`].
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum BindError {
+        /// The packet queues could not be allocated.
+        NoBuffers,
+        /// The socket rejected the reserved endpoint.
+        InvalidEndpoint,
+    }
+
     /// An error returned by [`UdpSocket::send`].
     ///
     /// [`UdpSocket::send`]: crate::socket::UdpSocket::send

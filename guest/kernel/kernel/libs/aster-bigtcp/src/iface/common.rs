@@ -85,11 +85,7 @@ pub(super) trait PollPhy {
 /// to their IPv4 counterparts for binding purposes. This ensures that binding
 /// to `192.0.2.1:80` and `::ffff:192.0.2.1:80` are treated as the same.
 //
-// TODO: This type currently only handles port binding conflict detection. Full
-// dual-stack support is not yet implemented, including:
-// - Accepting IPv4 connections on IPv6 wildcard socket (binding to `::`).
-// - Returning IPv4-mapped addresses in `accept()` for IPv4 clients.
-// - Proper handling of `IPV6_V6ONLY` socket option.
+// The socket layer selects the transport before reserving ports.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct NormalizedAddress(Ipv6Address);
 
@@ -196,7 +192,7 @@ impl<E: Ext> IfaceCommon<E> {
             }
         }
         self.bind(iface, config, PortProtocol::Tcp)
-            .map(BoundTcpPort)
+            .map(|port| BoundTcpPort(port, Vec::new()))
     }
 
     pub(super) fn bind_udp(
@@ -272,7 +268,12 @@ impl<E: Ext> IfaceCommon<E> {
         let mut sockets = self.sockets.lock();
         let mut socket_actions = Vec::new();
 
-        let mut context = PollContext::new(interface.as_mut(), &sockets, &mut socket_actions);
+        let mut context = PollContext::new(
+            self.index,
+            interface.as_mut(),
+            &sockets,
+            &mut socket_actions,
+        );
         context.poll_ingress(device, phy);
         context.poll_egress(device, phy);
 
@@ -359,7 +360,103 @@ impl<E: Ext> BoundPort<E> {
     }
 }
 
+// A wildcard uses the same port on every interface. No socket is published
+// until all reservations succeed. Dropping a partial set rolls back a conflict.
+fn bind_wildcard<E: Ext, P: Deref<Target = BoundPort<E>>>(
+    ifaces: &[Arc<dyn Iface<E>>],
+    config: BindPortConfig,
+    bind: impl Fn(&Arc<dyn Iface<E>>, BindPortConfig) -> Result<P, BindError>,
+) -> Result<Vec<P>, BindError> {
+    let (first, rest) = ifaces.split_first().ok_or(BindError::Exhausted)?;
+    let addr = config.addr();
+    let reuse = config.can_reuse();
+    let reuse_port = config.reuse_port();
+    let requested = config.port().unwrap_or(0);
+    let mut ports = Vec::with_capacity(ifaces.len());
+    let mut start = None;
+    'candidate: for _ in IP_LOCAL_PORT_START..=IP_LOCAL_PORT_END {
+        let primary = bind(
+            first,
+            BindPortConfig::with_reuse_port(IpEndpoint::new(addr, requested), reuse, reuse_port),
+        )?;
+        let endpoint = primary.endpoint();
+        if start == Some(endpoint.port) {
+            break;
+        }
+        start.get_or_insert(endpoint.port);
+        ports.push(primary);
+        for iface in rest {
+            let config = BindPortConfig::with_reuse_port(endpoint, reuse, reuse_port);
+            match bind(iface, config) {
+                Ok(port) => ports.push(port),
+                Err(BindError::InUse) if requested == 0 => {
+                    ports.clear();
+                    continue 'candidate;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        return Ok(ports);
+    }
+    Err(BindError::Exhausted)
+}
+
+impl<E: Ext> BoundUdpPort<E> {
+    /// Reserve one IPv4 wildcard port across the supplied interfaces.
+    /// Returns one port per interface in input order, or releases all reservations.
+    pub fn bind_wildcard(
+        ifaces: &[Arc<dyn Iface<E>>],
+        config: BindPortConfig,
+    ) -> Result<Vec<Self>, BindError> {
+        bind_wildcard(ifaces, config, |iface, config| iface.bind_udp(config))
+    }
+}
+
 impl<E: Ext> BoundTcpPort<E> {
+    /// Reserve one wildcard port for a shared listener. Interfaces must be in
+    /// increasing index order, which is also the socket table lock order.
+    pub fn bind_wildcard(
+        ifaces: &[Arc<dyn Iface<E>>],
+        config: BindPortConfig,
+    ) -> Result<Self, BindError> {
+        assert!(
+            ifaces
+                .windows(2)
+                .all(|pair| pair[0].index() < pair[1].index())
+        );
+        let mut ports =
+            bind_wildcard(ifaces, config, |iface, config| iface.bind_tcp(config))?.into_iter();
+        let mut primary = ports.next().unwrap();
+        primary.1 = ports.map(|port| port.0).collect();
+        Ok(primary)
+    }
+
+    /// Interfaces covered by this reservation, in lock order.
+    pub fn ifaces(&self) -> impl Iterator<Item = &Arc<dyn Iface<E>>> {
+        core::iter::once(self.iface()).chain(self.1.iter().map(BoundPort::iface))
+    }
+
+    /// Narrow an outbound wildcard bind to a reserved interface. On a route
+    /// mismatch, return false without releasing any reservations.
+    pub fn select_iface(&mut self, iface: &Arc<dyn Iface<E>>) -> bool {
+        if !Arc::ptr_eq(self.iface(), iface) {
+            let Some(selected) = self.1.iter_mut().find(|p| Arc::ptr_eq(p.iface(), iface)) else {
+                return false;
+            };
+            core::mem::swap(&mut self.0, selected);
+        }
+        self.1.clear();
+        true
+    }
+
+    /// Apply address reuse to all reservations held by a wildcard listener.
+    pub fn set_can_reuse(&self, can_reuse: bool) {
+        self.0.set_can_reuse(can_reuse);
+        for port in &self.1 {
+            port.set_can_reuse(can_reuse);
+        }
+    }
+
     /// Ensures that the bound address is a unicast address.
     ///
     /// The bound address will be converted to a unicast address belonging to the local interface if
@@ -400,8 +497,8 @@ impl<E: Ext> Drop for BoundPort<E> {
     }
 }
 
-/// A TCP port bound to an iface.
-pub struct BoundTcpPort<E: Ext>(BoundPort<E>);
+/// A TCP port and any additional reservations for a wildcard listener.
+pub struct BoundTcpPort<E: Ext>(BoundPort<E>, Vec<BoundPort<E>>);
 /// A UDP port bound to an iface.
 pub struct BoundUdpPort<E: Ext>(BoundPort<E>);
 

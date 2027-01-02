@@ -5,6 +5,22 @@ use socket2::{Domain, Socket};
 use std::{os::unix::net::UnixStream, thread, time::Duration};
 
 pub(super) fn register(s: &mut Suite) {
+    s.contract("syscall/bind/unix-dgram-path", Scope::Portable, || {
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = tempfile::tempdir_in("/work")?;
+        let path = dir.path().join("receiver");
+        let receiver = UnixDatagram::bind(&path)?;
+        ensure!(UnixDatagram::bind(&path).unwrap_err().raw_os_error() == Some(libc::EADDRINUSE));
+        let sender = UnixDatagram::unbound()?;
+        ensure!(sender.send_to(b"ping", &path)? == 4);
+        let mut bytes = [0; 4];
+        receiver.set_nonblocking(true)?;
+        ensure!(receiver.recv(&mut bytes)? == 4 && &bytes == b"ping");
+        drop(receiver);
+        fs::remove_file(&path)?;
+        Ok(())
+    });
     for (name, kind) in [
         ("stream", SOCK_STREAM),
         ("dgram", SOCK_DGRAM),

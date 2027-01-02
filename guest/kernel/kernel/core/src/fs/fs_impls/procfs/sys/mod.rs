@@ -21,6 +21,7 @@ use crate::{
 
 mod fs;
 mod kernel;
+mod net;
 mod vm;
 
 /// Represents the inode at `/proc/sys`.
@@ -31,12 +32,13 @@ impl SysDirOps {
         // Reference:
         // <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/proc_sysctl.c#L1566>
         // <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/generic.c#L488-L489>
-        ProcDir::new(Self, parent, mkmod!(a+rx))
+        ProcDir::new(Self, parent, mkmod!(a + rx))
     }
 
     const STATIC_ENTRIES: &'static [StaticEntry] = &[
         ("fs", InodeType::Dir, FsDirOps::new_inode),
         ("kernel", InodeType::Dir, KernelDirOps::new_inode),
+        ("net", InodeType::Dir, net::NetDirOps::new_inode),
         ("vm", InodeType::Dir, VmDirOps::new_inode),
     ];
 }

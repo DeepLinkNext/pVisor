@@ -31,6 +31,7 @@ use crate::{
 };
 
 pub(super) struct PollContext<'a, E: Ext> {
+    index: u32,
     iface: PollableIfaceMut<'a, E>,
     sockets: &'a SocketTable<E>,
     actions: &'a mut Vec<SocketTableAction<E>>,
@@ -47,11 +48,13 @@ pub(super) enum SocketTableAction<E: Ext> {
 
 impl<'a, E: Ext> PollContext<'a, E> {
     pub(super) fn new(
+        index: u32,
         iface: PollableIfaceMut<'a, E>,
         sockets: &'a SocketTable<E>,
         actions: &'a mut Vec<SocketTableAction<E>>,
     ) -> Self {
         Self {
+            index,
             iface,
             sockets,
             actions,
@@ -240,8 +243,13 @@ impl<E: Ext> PollContext<'_, E> {
                 .sockets
                 .lookup_listener_for(&listener_key, u32::from(tcp_repr.src_port));
             if let Some(listener) = listener {
-                let (processed, new_tcp_conn) =
-                    listener.process(&mut self.iface, ip_repr, tcp_repr, payload.clone());
+                let (processed, new_tcp_conn) = listener.process(
+                    self.index,
+                    &mut self.iface,
+                    ip_repr,
+                    tcp_repr,
+                    payload.clone(),
+                );
 
                 if let Some(tcp_conn) = new_tcp_conn {
                     self.actions.push(SocketTableAction::AddTcpConn(tcp_conn));
@@ -506,7 +514,7 @@ impl<E: Ext> PollContext<'_, E> {
 
             let (reply, became_dead) =
                 TcpConnectionBg::dispatch(&socket, &mut self.iface, |iface, ip_repr, tcp_repr| {
-                    let mut this = PollContext::new(iface, self.sockets, self.actions);
+                    let mut this = PollContext::new(self.index, iface, self.sockets, self.actions);
 
                     if !this.iface.context().is_unicast_local(ip_repr.dst_addr()) {
                         tx_packet = this.emit_tcp(phy, ip_repr, tcp_repr);
@@ -593,7 +601,7 @@ impl<E: Ext> PollContext<'_, E> {
             let (cx, pending) = self.iface.inner_mut();
             socket.dispatch(cx, |cx, ip_repr, udp_repr, udp_payload| {
                 let iface = PollableIfaceMut::new(cx, pending);
-                let mut this = PollContext::new(iface, self.sockets, &mut actions);
+                let mut this = PollContext::new(self.index, iface, self.sockets, &mut actions);
 
                 let is_broadcast = this.iface.context().is_broadcast(&ip_repr.dst_addr());
                 if is_broadcast || !this.iface.context().is_unicast_local(ip_repr.dst_addr()) {

@@ -15,7 +15,7 @@ mod init_stack;
 use core::ops::Range;
 #[cfg(any(target_arch = "riscv64", target_arch = "aarch64"))]
 use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use ostd::task::disable_preempt;
 
@@ -71,6 +71,8 @@ pub(crate) struct ProcessVm {
     /// The initial portion of the main stack of a process.
     init_stack: InitStack,
     dumpable: AtomicBool,
+    coredump_filter: AtomicU32,
+    pub(crate) private_expedited: AtomicBool,
     #[cfg(target_arch = "aarch64")]
     default_pkey: AtomicBool,
     /// The user heap
@@ -92,6 +94,8 @@ impl ProcessVm {
         Self {
             init_stack: InitStack::new(),
             dumpable: AtomicBool::new(true),
+            coredump_filter: AtomicU32::new(0x33),
+            private_expedited: AtomicBool::new(false),
             #[cfg(target_arch = "aarch64")]
             default_pkey: AtomicBool::new(true),
             heap: Heap::new_uninitialized(),
@@ -108,6 +112,10 @@ impl ProcessVm {
         Self {
             init_stack: process_vm.init_stack.clone(),
             dumpable: AtomicBool::new(process_vm.dumpable()),
+            coredump_filter: AtomicU32::new(process_vm.coredump_filter()),
+            private_expedited: AtomicBool::new(
+                process_vm.private_expedited.load(Ordering::Acquire),
+            ),
             #[cfg(target_arch = "aarch64")]
             default_pkey: AtomicBool::new(process_vm.has_default_pkey()),
             heap: Heap::fork_from(heap_guard),
@@ -127,6 +135,14 @@ impl ProcessVm {
     #[cfg(target_arch = "aarch64")]
     pub(crate) fn free_default_pkey(&self) -> bool {
         self.default_pkey.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn coredump_filter(&self) -> u32 {
+        self.coredump_filter.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_coredump_filter(&self, mask: u32) {
+        self.coredump_filter.store(mask & 0x1ff, Ordering::Relaxed);
     }
 
     pub(crate) fn dumpable(&self) -> bool {

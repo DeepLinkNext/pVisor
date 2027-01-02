@@ -10,7 +10,10 @@ use crate::{
         vfs::inode::Inode,
     },
     prelude::*,
-    process::posix_thread::{AsPosixThread, SleepingState},
+    process::{
+        posix_thread::{AsPosixThread, SleepingState},
+        signal::{sig_action::SigAction, sig_mask::SigSet},
+    },
     thread::Thread,
     vm::vmar::RssType,
 };
@@ -66,7 +69,7 @@ pub(super) struct StatusFileOps(TidDirOps);
 impl StatusFileOps {
     pub(super) fn new_inode(dir: &TidDirOps, parent: Weak<dyn Inode>) -> Arc<dyn Inode> {
         // Reference: <https://elixir.bootlin.com/linux/v6.16.5/source/fs/proc/base.c#L3326>
-        ProcFile::new(Self(dir.clone()), parent, mkmod!(a+r))
+        ProcFile::new(Self(dir.clone()), parent, mkmod!(a + r))
     }
 }
 
@@ -172,6 +175,22 @@ impl ProcFileOps for StatusFileOps {
             process.tasks().lock().as_slice().len()
         )?;
 
+        let mut ignored = SigSet::new_empty();
+        let mut caught = SigSet::new_empty();
+        {
+            let dispositions = process.sig_dispositions().lock();
+            for (signal, action) in dispositions.lock().iter() {
+                match action {
+                    SigAction::Ign => ignored |= signal,
+                    SigAction::User { .. } => caught |= signal,
+                    SigAction::Dfl => (),
+                }
+            }
+        }
+        writeln!(printer, "SigBlk:\t{:016x}", posix_thread.sig_mask())?;
+        writeln!(printer, "SigIgn:\t{ignored:016x}")?;
+        writeln!(printer, "SigCgt:\t{caught:016x}")?;
+
         writeln!(
             printer,
             "CapInh:\t{:016x}",
@@ -196,6 +215,17 @@ impl ProcFileOps for StatusFileOps {
             printer,
             "CapAmb:\t{:016x}",
             credentials.ambient_capset().bits()
+        )?;
+        writeln!(
+            printer,
+            "NoNewPrivs:\t{}",
+            u8::from(credentials.no_new_privs())
+        )?;
+        writeln!(printer, "Seccomp:\t{}", posix_thread.seccomp.mode())?;
+        writeln!(
+            printer,
+            "Seccomp_filters:\t{}",
+            posix_thread.seccomp.count()
         )?;
 
         Ok(printer.bytes_written())

@@ -593,16 +593,15 @@ impl FileLike for InodeHandle {
                 "the flags do not work on the append-only file"
             );
         }
-        if status_flags.contains(StatusFlags::O_DIRECT)
-            || status_flags.contains(StatusFlags::O_PATH)
-        {
-            return_errno_with_message!(
-                Errno::EBADF,
-                "currently fallocate file with O_DIRECT or O_PATH is not supported"
-            );
-        }
-
+        // O_DIRECT controls data I/O, not allocation. Let the filesystem report
+        // unsupported modes so callers can fall back to explicit writes.
         clear_file_priv(dentry)?;
+        if matches!(mode, FallocMode::Allocate | FallocMode::AllocateKeepSize)
+            && let Some(file) = &self.open_file
+            && let Some(result) = file.allocate(offset, len, mode == FallocMode::AllocateKeepSize)
+        {
+            return result;
+        }
         inode.fallocate(mode, offset, len)
     }
 
@@ -681,6 +680,11 @@ pub(crate) enum SeekFrom {
 /// operations that are not purely inode-backed, such as state and operations for
 /// devices, pipes, namespace files, and procfs files.
 pub trait PerOpenFileOps: Pollable + FileOps + Any + Send + Sync + 'static {
+    /// Reserve storage through the open handle. None delegates to the inode.
+    fn allocate(&self, _offset: usize, _len: usize, _keep_size: bool) -> Option<Result<()>> {
+        None
+    }
+
     /// Checks whether the `seek()` operation should fail.
     fn check_seekable(&self) -> Result<()>;
 

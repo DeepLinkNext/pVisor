@@ -5,15 +5,16 @@
 //! [`init`] creates the sysfs roots, and [`get`] provides access to them through [`Registry`].
 //! The registry also keeps registered buses and classes alive.
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use core::fmt::Write;
 
-use aster_systree::SysObj;
+use aster_systree::{SysObj, SysPerms};
 use ostd::sync::Mutex;
 use spin::Once;
 
 use crate::common::{
     DevKind, Result, SysStr,
-    node::{Dir, GlueDirs, SysTreeEdit},
+    node::{Dir, DirAttrOps, GlueDirs, SysTreeEdit},
     subsystem::SubsystemOps,
 };
 
@@ -87,6 +88,14 @@ impl Registry {
 
     fn new() -> Result<Self> {
         let devices = Dir::new(SysStr::from("devices"));
+        let system = Dir::new(SysStr::from("system"));
+        let cpu = Dir::with_attrs(
+            SysStr::from("cpu"),
+            &["possible", "present", "online"].map(|name| (name, SysPerms::DEFAULT_RO_ATTR_PERMS)),
+        )?;
+        cpu.set_ops(Box::new(CpuLists));
+        system.attach_child(cpu)?;
+        devices.attach_child(system)?;
         let virtual_dir = Dir::new(SysStr::from("virtual"));
         let bus = Dir::new(SysStr::from("bus"));
         let class = Dir::new(SysStr::from("class"));
@@ -117,3 +126,18 @@ impl Registry {
 }
 
 static REGISTRY: Once<Registry> = Once::new();
+
+// The VM has a contiguous, fixed vCPU set without hotplug.
+struct CpuLists;
+
+impl DirAttrOps for CpuLists {
+    fn show(&self, _name: &str, w: &mut dyn Write) -> Result<()> {
+        let last = ostd::cpu::num_cpus() - 1;
+        if last == 0 {
+            writeln!(w, "0")?;
+        } else {
+            writeln!(w, "0-{last}")?;
+        }
+        Ok(())
+    }
+}

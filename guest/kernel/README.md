@@ -185,7 +185,8 @@ and TSC. Both realtime bases include the full fractional boot epoch, just
 like the kernel clocks used for file timestamps. Monotonic bases exclude it.
 Non-null pointers keep kernel copyout and `EFAULT`. The prototype requires
 long-mode SAHF, a low canonical continuation and a clean return context.
-Traced callers and pending signals use normal dispatch. VMAR
+Traced callers and pending signals use normal dispatch. Seccomp filters
+run before redirection; filtered threads cannot use the repeat gateway. VMAR
 changes to the vDSO range revoke redirection until exec. As with direct
 vDSO calls, do not concurrently replace mappings while a continuation is
 in flight. Signals and sampling can observe an intermediate user PC.
@@ -437,20 +438,30 @@ require `CAP_NET_ADMIN`; arbitrary route entries and device selection via
 `/proc/net/tcp` exposes IPv4 listeners; it does not enumerate established
 connections or provide real queue and timer statistics.
 
-In a loopback-only guest (`--network none`), IPv4 TCP and UDP sockets can
-bind `0.0.0.0`. Calling `listen` on an unbound TCP socket reserves a wildcard
-ephemeral port. TCP listeners and unconnected UDP sockets report the wildcard
-address; accepted streams report the destination address. Port reservations
-and listener tables are per interface. IPv4 wildcard binds with multiple
-interfaces return `EADDRNOTAVAIL`. IPv6 UDP wildcard binds are unsupported. IPv6
-wildcard TCP binds are normalized to IPv4 loopback so pvisor's guest relays
-and management paths can dial `127.0.0.1`.
-An unbound IPv6 TCP client connecting to an IPv4-mapped loopback destination
-uses IPv4 routing and port reservations. `getsockname` and `getpeername` on
-the client return mapped IPv6 addresses; the IPv4 server sees IPv4 addresses.
-This does not enable mapped destinations outside loopback.
+IPv4 TCP and UDP wildcard binds reserve the same port on loopback and
+the optional virtio NIC. A conflict releases all partial reservations.
+Calling `listen` without `bind` reserves a wildcard ephemeral port. A single
+TCP backlog accepts both interfaces; each connection uses its ingress NIC
+and reports the destination address. UDP queues are per interface, share
+readiness notifications and use the route to the peer for replies.
+Run `tests/inet_wildcard.py <guest-ipv4>` inside a bridged Python guest
+to exercise both interfaces, conflicts, rollback and mapped TCP clients.
+If a UDP packet queue cannot be allocated, bind (including an implicit
+bind on connect or send) returns `ENOBUFS` and releases the port on all
+interfaces. Run `python tests/udp_pressure.py` inside a disposable 64 MiB
+RNGK guest to exhaust the queues, retry the same bind and exchange a datagram.
+
+TCP `IPV6_V6ONLY` must be set before binding. An IPv6-only wildcard
+listens on `::1`, the sole IPv6 interface address, independently of IPv4.
+Without that option, `::` provides an IPv4 wildcard listener, not a
+simultaneous native IPv6 listener. IPv4-mapped TCP destinations use IPv4
+routing and port reservations; the IPv6 caller sees mapped addresses.
+IPv6 UDP wildcard binds remain unsupported.
 A zero-length write to an open TCP stream returns zero even in nonblocking
 mode. Socket errors such as `EPIPE` after write shutdown still take precedence.
+`FIONREAD` returns the unread TCP payload length without consuming it,
+including on mapped connections. Listeners return `EINVAL`; experimental
+direct vsock/ring streams do not implement this ioctl.
 TCP connections inherit `SO_REUSEADDR` when they enter the listener backlog.
 After the listener closes, a new reusable bind can coexist with reusable
 accepted connections, including those in TIME_WAIT. Address reuse does not
@@ -459,7 +470,10 @@ An empty UDP datagram is a queued packet even when no payload bytes are
 pending. It is readable without a subsequent send. See the
 [socket lifecycle probes](../../crates/pvisor-linux-compat/src/linux/syscall/socket/lifecycle.rs).
 TCP and UDP port zero request an ephemeral port without requiring
-`CAP_NET_BIND_SERVICE`. Explicit privileged ports still require it.
+`CAP_NET_BIND_SERVICE`. The IP privilege threshold defaults to 1024.
+Guest administrators can set `/proc/sys/net/ipv4/ip_unprivileged_port_start`
+between 0 and 32768. The Docker runtime sets it to 0 for named networks;
+this does not change vsock or host port permissions.
 If local unicast delivery finds no receiver for a connected UDP peer, the
 send succeeds and `poll` reports `POLLERR`. The next `SO_ERROR`, receive
 or send consumes `ECONNREFUSED`. This lets resolvers fail promptly when
@@ -560,6 +574,13 @@ PVISOR_CASE_IDLE_GUEST="$PWD/target/pvisor-native-idle-guest" \
 ```
 
 ### Filesystem transport
+
+On writable passthrough volumes `fallocate` with mode 0 or `KEEP_SIZE`
+uses the open FUSE handle, including for `O_DIRECT`. Allocation does not
+overwrite existing bytes. A server without this operation or a staged WAL
+file returns `EOPNOTSUPP`; the guest does not simulate allocation with
+`truncate`. Run `tests/volume_allocate.py /data` inside a disposable Python
+guest with a writable managed volume at `/data`.
 
 Each VirtioFS instance holds its anonymous device ID until the filesystem
 is dropped. This keeps WAL upper files distinct from lower files even when
@@ -1005,8 +1026,48 @@ reclaimable memory from the total allocated page count.
 `syscall/execve` checks the shared `RLIMIT_STACK`-derived argument
 and environment budget, individual string and vector boundaries, and the
 ELF `AT_EXECFN` string. It retains the original invocation path across
-shebang handling, independent of `argv[0]`. Descriptor-relative `execveat`
+shebang handling, independent of `argv[0]`. `/proc/self/exe` names the
+loaded interpreter. Descriptor-relative `execveat`
 uses `/dev/fd/N` with the relative path appended when nonempty.
+
+`syscall/pipe2/reopen-as-owner` checks that anonymous pipes use the
+creator's filesystem IDs. Reopening through `/proc/self/fd` still checks
+permissions after a change of credentials.
+
+`syscall/bind/unix-dgram-path` checks pathname binding and delivery. Run it
+with `--staged` too: creating a socket in a filesystem-backed directory
+can sleep during lookup, unlike binding an abstract name.
+
+`syscall/membarrier/private` checks the private expedited barrier and its
+registration. Registration belongs to the address space and resets on exec.
+On SMP the caller waits for a full barrier on every guest CPU. No global,
+sync-core or rseq barrier commands are advertised.
+
+`syscall/seccomp` checks filter installation through `seccomp` and `prctl`,
+argument matching, denial, termination, stacking, thread synchronization
+and inheritance across clone, fork and exec. Installation requires
+`no_new_privs` or `CAP_SYS_ADMIN` in the caller's user namespace. `TSYNC`
+rejects divergent filter chains without changing any thread. The classic
+BPF subset accepts aligned absolute word loads from `seccomp_data`, immediate
+AND, forward jumps (JA, JEQ, JGT, JGE, JSET) and constant returns for ALLOW,
+ERRNO, KILL_THREAD and KILL_PROCESS. Unsupported programs and flags fail
+installation; strict mode, tracing and user notifications are not supported.
+
+`/proc/<pid>/status` includes blocked, ignored and caught signal masks,
+`NoNewPrivs`, `Seccomp` and `Seccomp_filters`. `/proc/<pid>/coredump_filter`
+stores the address space's nine-bit dump selection, inherited across fork
+and exec. This does not enable core file generation.
+
+`syscall/shmget`, `syscall/shmat` and `syscall/shmdt` exercise System V
+shared memory in the IPC namespace. The guest supports private or keyed
+segments, `IPC_CREAT | IPC_EXCL`, `IPC_STAT`, `IPC_RMID`, read-only or
+writable attachment, fork inheritance and detach after partial unmap.
+Removal releases the key immediately; mappings keep pages alive until the
+last unmap. The limit is 4096 segments per namespace. `IPC_SET`, huge pages,
+locking, `SHM_RND`, `SHM_REMAP` and executable attachment are not implemented.
+
+`sysfs/cpu/masks` checks `possible`, `online` and `present` against the
+guest's fixed vCPU set; CPU hotplug is not supported.
 
 On Linux x86_64/KVM `vm_api_case` runs the guest supervisor and a static
 workload on a writable virtio-fs root. The workload checks the boot ID, reads

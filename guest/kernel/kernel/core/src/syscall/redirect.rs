@@ -49,6 +49,7 @@ pub(super) fn selector(number: u64) -> u8 {
 pub(crate) fn repeat(ctx: &Context) -> Option<ostd::user::SyscallRedirect> {
     if !crate::vdso::redirect::enabled()
         || super::fs_trace::enabled()
+        || ctx.posix_thread.seccomp.enabled()
         || ostd::log_enabled!(ostd::log::Level::Info)
     {
         return None;

@@ -18,7 +18,7 @@ pub(in crate::net) fn init_in_first_kthread() {
     }
 }
 
-pub(super) fn poll_ifaces() {
+pub(in crate::net) fn poll_ifaces() {
     for iface in iter_all_ifaces() {
         iface.poll();
     }

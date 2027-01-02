@@ -14,15 +14,12 @@ use super::{connecting::ConnectingStream, listen::ListenStream, observer::Stream
 use crate::{
     events::IoEvents,
     net::{
-        iface::BoundTcpPort,
-        route::is_broadcast_endpoint,
+        iface::{BoundTcpPort, iter_all_ifaces},
+        route::{self, is_broadcast_endpoint},
         socket::{
             ip::{
                 addr::IpAddressFamily,
-                common::{
-                    get_ephemeral_endpoint, map_unspecified_to_localhost,
-                    resolve_bind_iface_and_config,
-                },
+                common::{bind_config, get_ephemeral_endpoint, map_unspecified_to_localhost},
             },
             util::SocketAddr,
         },
@@ -91,8 +88,6 @@ impl InitStream {
             return_errno_with_message!(Errno::EINVAL, "the socket is already bound to an address");
         }
 
-        // When we support `IPV6_V6ONLY` and if it is set, we should also reject IPv4-mapped
-        // IPv6 addresses.
         if IpAddressFamily::from(endpoint.addr) != family {
             return_errno_with_message!(
                 Errno::EAFNOSUPPORT,
@@ -127,8 +122,6 @@ impl InitStream {
             "`finish_last_connect()` should be called before calling `connect()`"
         );
 
-        // When we support `IPV6_V6ONLY` and if it is set, we should also reject IPv4-mapped
-        // IPv6 addresses.
         if IpAddressFamily::from(remote_endpoint.addr) != family {
             return Err((
                 Error::with_message(
@@ -143,7 +136,6 @@ impl InitStream {
         let mut remote_endpoint = *remote_endpoint;
         if let IpAddress::Ipv6(address) = remote_endpoint.addr
             && let Some(mapped) = address.to_ipv4_mapped()
-            && (mapped.is_loopback() || mapped.is_unspecified())
         {
             remote_endpoint.addr = IpAddress::Ipv4(mapped);
         }
@@ -157,11 +149,20 @@ impl InitStream {
                 self,
             ));
         }
-        let bound_port = if let Some(bound_port) = self.bound_port {
+        let bound_port = if let Some(mut bound_port) = self.bound_port {
             if IpAddressFamily::from(bound_port.endpoint().addr)
                 != IpAddressFamily::from(remote_endpoint.addr)
             {
                 return Err((Errno::ENETUNREACH.into(), Self::new_bound(bound_port)));
+            }
+            if bound_port.addr().is_unspecified() {
+                let iface = match route::lookup_iface(remote_endpoint.addr) {
+                    Ok(iface) => iface,
+                    Err(err) => return Err((err, Self::new_bound(bound_port))),
+                };
+                if !bound_port.select_iface(&iface) {
+                    return Err((Errno::ENETUNREACH.into(), Self::new_bound(bound_port)));
+                }
             }
             bound_port
         } else {
@@ -301,14 +302,15 @@ impl InitStream {
 }
 
 fn bind_port(endpoint: &IpEndpoint, can_reuse: bool, reuse_port: bool) -> Result<BoundTcpPort> {
-    // RNGK has no IPv6 wildcard listener table; map IPv6 wildcard TCP binds to
-    // the IPv4 loopback that pvisor's guest relays and management paths dial.
-    let endpoint = match endpoint.addr {
-        IpAddress::Ipv6(address) if address.is_unspecified() => {
-            IpEndpoint::new(IpAddress::Ipv4(Ipv4Addr::LOCALHOST), endpoint.port)
-        }
-        _ => *endpoint,
-    };
-    let (iface, config) = resolve_bind_iface_and_config(&endpoint, can_reuse, reuse_port)?;
-    Ok(iface.bind_tcp(config)?)
+    // Both 0.0.0.0 and the IPv4 side of a dual-stack listener cover all NICs.
+    if endpoint.addr.is_unspecified() {
+        let any = IpEndpoint::new(IpAddress::Ipv4(Ipv4Addr::UNSPECIFIED), endpoint.port);
+        let config = bind_config(&any, can_reuse, reuse_port)?;
+        return Ok(BoundTcpPort::bind_wildcard(
+            iter_all_ifaces().as_slice(),
+            config,
+        )?);
+    }
+    let config = bind_config(endpoint, can_reuse, reuse_port)?;
+    Ok(route::lookup_local_iface(endpoint.addr)?.bind_tcp(config)?)
 }

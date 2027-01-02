@@ -3,8 +3,7 @@
 //! Defines the IPC namespace abstraction.
 //!
 //! An IPC namespace isolates System V IPC resources from other namespaces.
-//! It currently manages semaphore sets only, while message queues and shared
-//! memory remain to be added.
+//! Semaphore sets and shared memory are scoped to the namespace.
 //!
 //! Each namespace stores its semaphore sets in a per-namespace map keyed by
 //! IPC key and uses a dedicated ID allocator to assign semaphore identifiers.
@@ -41,8 +40,9 @@ use crate::{
 pub(crate) struct IpcNamespace {
     /// Semaphore sets within this namespace.
     sem_ids: IpcIds<SemaphoreSet>,
+    pub(super) shm: Mutex<super::shm::Segments>,
     /// Owner user namespace.
-    owner: Arc<UserNamespace>,
+    pub(super) owner: Arc<UserNamespace>,
     /// Stashed dentry for nsfs.
     stashed_dentry: StashedDentry,
 }
@@ -69,6 +69,7 @@ impl IpcNamespace {
 
         Arc::new(Self {
             sem_ids,
+            shm: Mutex::new(super::shm::Segments::default()),
             owner,
             stashed_dentry,
         })

@@ -225,6 +225,13 @@ impl FileOps for VirtioFsFile {
 }
 
 impl PerOpenFileOps for VirtioFsFile {
+    fn allocate(&self, offset: usize, len: usize, keep_size: bool) -> Option<Result<()>> {
+        Some(
+            self.inode
+                .allocate(self.open_handle.fh(), offset, len, keep_size),
+        )
+    }
+
     fn mappable(&self, request: FileMmapRequest) -> Result<MappableObject<'_>> {
         let fs = self.inode.fs_ref();
         if let Some(stage) = fs.wal_stage() {

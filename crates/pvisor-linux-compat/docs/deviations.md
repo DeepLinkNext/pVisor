@@ -5,8 +5,8 @@ run. An excluded target has no verdict, not even a verified refusal.
 
 ## Firmware and native guest limits
 
-- **IPv6 (NET-004):** x86-64 Linux FW disables `CONFIG_IPV6`. The mapped
-  TCP checks compare RNGK with stock Linux; IPv4 still runs on all three.
+- **IPv6 (NET-004):** mapped TCP checks require Linux FW built with
+  `CONFIG_IPV6`. They test guest-local sockets, not IPv6 egress.
 - **Process creation (TASK-003):** RNGK returns `ENOSYS` for the tested
   `rseq` requests and `EOPNOTSUPP` for explicit `clone3` TID selection
   and `CLONE_INTO_CGROUP`. The latter must not leave a waitable child.

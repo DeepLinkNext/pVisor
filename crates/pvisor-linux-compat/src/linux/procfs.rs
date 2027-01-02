@@ -9,6 +9,50 @@ use std::{
 };
 
 pub(super) fn register(s: &mut Suite) {
+    s.contract(
+        "procfs/coredump_filter/inheritance",
+        Scope::Portable,
+        || {
+            use std::os::unix::process::CommandExt;
+            const PATH: &str = "/proc/self/coredump_filter";
+
+            nobody()?;
+            // Restore the normal post-exec dumpable state after the UID change.
+            ok(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) })?;
+            for (value, mask) in [
+                ("010", "00000008\n"),
+                ("17", "00000011\n"),
+                ("0x17\n", "00000017\n"),
+            ] {
+                fs::write(PATH, value)?;
+                ensure!(fs::read_to_string(PATH)? == mask);
+            }
+            ensure!(fs::write(PATH, "invalid").unwrap_err().raw_os_error() == Some(libc::EINVAL));
+            let pid = child(|| {
+                ensure!(fs::read_to_string(PATH)? == "00000017\n");
+                fs::write(PATH, "0x13")?;
+                Err(Command::new("/probe")
+                    .arg0("compat-coredump-filter")
+                    .exec()
+                    .into())
+            })?;
+            ensure!(wait(pid, 0)? == 0);
+            ensure!(fs::read_to_string(PATH)? == "00000017\n");
+            Ok(())
+        },
+    );
+    s.contract("procfs/exe/canonical-path", Scope::Portable, || {
+        for directory in ["/proc", "/proc/self/fd"] {
+            ensure!(fs::read_link(directory).unwrap_err().raw_os_error() == Some(libc::EINVAL));
+        }
+        // The reference runs /init, a hard link to /probe.
+        let resolved = fs::canonicalize("/proc/self/exe")?;
+        ensure!(resolved == fs::read_link("/proc/self/exe")?);
+        let exe = fs::metadata(resolved)?;
+        let probe = fs::metadata("/probe")?;
+        ensure!((exe.dev(), exe.ino()) == (probe.dev(), probe.ino()));
+        Ok(())
+    });
     s.contract("procfs/task/live-thread-links", Scope::Portable, || {
         use std::{sync::mpsc, thread, time::Instant};
         let path = "/proc/self/task";

@@ -27,6 +27,8 @@ mise run test -- pvisor-linux-compat
 mise run linux-compat -- list
 mise run linux-compat -- check --cpus 2 --report target/compat.json
 mise run linux-compat -- check --filter procfs
+mise run linux-compat -- check --filter syscall/seccomp
+mise run linux-compat -- check --filter syscall/membarrier --cpus 2
 mise run linux-compat -- check --filter syscall/openat2
 mise run linux-compat -- check --filter syscall/openat2/short-how
 mise run linux-compat -- check --staged --filter vfs

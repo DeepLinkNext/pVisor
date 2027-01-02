@@ -24,7 +24,7 @@ use util::{Retrans, TcpOptionSet};
 use super::{
     addr::IpAddressFamily,
     ioctl::ipv4_ioctl,
-    options::{IpOptionSet, SetIpLevelOption},
+    options::{IpOptionSet, SetIpLevelOption, V6Only},
 };
 use crate::{
     events::IoEvents,
@@ -49,7 +49,11 @@ use crate::{
     },
     prelude::*,
     process::signal::{PollHandle, Pollable, Pollee},
-    util::{MultiRead, MultiWrite, ioctl::RawIoctl, net::SockType},
+    util::{
+        MultiRead, MultiWrite,
+        ioctl::{RawIoctl, common_defs::GetNumBytesToRead},
+        net::SockType,
+    },
     vm::{perms::VmPerms, vmar::PageFaultInfo},
 };
 
@@ -121,6 +125,8 @@ struct OptionSet {
     socket: SocketOptionSet,
     ip: IpOptionSet,
     tcp: TcpOptionSet,
+    v6_only: bool,
+    v6_wildcard: bool,
 }
 
 impl OptionSet {
@@ -128,7 +134,41 @@ impl OptionSet {
         let socket = SocketOptionSet::new_tcp();
         let ip = IpOptionSet::new_tcp();
         let tcp = TcpOptionSet::new();
-        OptionSet { socket, ip, tcp }
+        OptionSet {
+            socket,
+            ip,
+            tcp,
+            v6_only: false,
+            v6_wildcard: false,
+        }
+    }
+
+    fn bind(
+        &mut self,
+        stream: &mut InitStream,
+        family: IpAddressFamily,
+        mut endpoint: IpEndpoint,
+    ) -> Result<()> {
+        let wildcard = self.v6_only && endpoint.addr.is_unspecified();
+        if self.v6_only
+            && let IpAddress::Ipv6(ip) = endpoint.addr
+        {
+            if ip.to_ipv4_mapped().is_some() {
+                return_errno!(Errno::EINVAL);
+            }
+            // Loopback is the only IPv6 address on this guest.
+            if wildcard {
+                endpoint.addr = IpAddress::Ipv6(core::net::Ipv6Addr::LOCALHOST);
+            }
+        }
+        stream.bind(
+            &endpoint,
+            family,
+            self.socket.reuse_addr(),
+            self.socket.reuse_port(),
+        )?;
+        self.v6_wildcard = wildcard;
+        Ok(())
     }
 
     fn raw(&self) -> RawTcpOption {
@@ -145,6 +185,9 @@ impl StreamSocket {
     fn socket_addr(&self, endpoint: IpEndpoint) -> SocketAddr {
         // A mapped connection uses IPv4 on the wire but sockaddr_in6 at the ABI.
         match (self.family, endpoint.addr) {
+            (IpAddressFamily::IPv6, IpAddress::Ipv4(addr)) if addr.is_unspecified() => {
+                SocketAddr::IPv6(core::net::Ipv6Addr::UNSPECIFIED, endpoint.port)
+            }
             (IpAddressFamily::IPv6, IpAddress::Ipv4(addr)) => {
                 SocketAddr::IPv6(addr.to_ipv6_mapped(), endpoint.port)
             }
@@ -173,6 +216,7 @@ impl StreamSocket {
     ) -> Arc<Self> {
         let options = connected_stream.raw_with(|raw_tcp_socket| {
             let mut options = OptionSet::new();
+            options.v6_only = listener_options.v6_only;
 
             // Inherit socket options from `raw_tcp_socket` first, then fall
             // back to `listener_options` for options the raw socket cannot
@@ -299,6 +343,11 @@ impl StreamSocket {
         let mut state = self.write_updated_state();
 
         let options = self.options.read();
+        if options.v6_only
+            && matches!(remote_endpoint.addr, IpAddress::Ipv6(ip) if ip.to_ipv4_mapped().is_some())
+        {
+            return Some(Err(Errno::ENETUNREACH.into()));
+        }
         let raw_option = options.raw();
 
         let (result_or_block, iface_to_poll) = state.borrow_result(|mut owned_state| {
@@ -476,7 +525,9 @@ impl StreamSocket {
             self.pollee.invalidate();
             return Ok((socket, route.remote.into()));
         }
+        let mut iface_to_poll = listen_stream.iface().clone();
         let accepted = listen_stream.try_accept().map(|connected_stream| {
+            iface_to_poll = connected_stream.iface().clone();
             let remote_endpoint = connected_stream.remote_endpoint();
             let listener_options = self.options.read();
             let accepted_socket = Self::new_accepted(
@@ -488,8 +539,6 @@ impl StreamSocket {
             );
             (accepted_socket as _, self.socket_addr(remote_endpoint))
         });
-        let iface_to_poll = listen_stream.iface().clone();
-
         drop(state);
         self.pollee.invalidate();
         iface_to_poll.poll();
@@ -627,16 +676,23 @@ impl SocketPrivate for StreamSocket {
     }
 
     fn protocol_ioctl(&self, raw_ioctl: RawIoctl) -> Result<i32> {
-        // Handle common IPv4/IPv6 ioctl commands.
+        if let Some(cmd) = GetNumBytesToRead::try_from_raw(raw_ioctl) {
+            let available = match self.read_updated_state().as_ref() {
+                State::Init(_) | State::Connecting(_) | State::ConnectingDirect(..) => 0,
+                State::Listen(_) => return_errno!(Errno::EINVAL),
+                State::Connected(stream) => stream.raw_with(|socket| socket.recv_queue() as i32),
+                State::Direct(_) => return_errno!(Errno::ENOTTY),
+            };
+            cmd.write(&available)?;
+            return Ok(0);
+        }
+
         match self.family {
             IpAddressFamily::IPv4 => ipv4_ioctl(raw_ioctl),
             IpAddressFamily::IPv6 => {
-                // TODO: Add support for IPv6 ioctl commands.
                 return_errno_with_message!(Errno::ENOTTY, "the socket ioctl command is unknown")
             }
         }
-
-        // Handle ioctl commands that require TCP-specific handling.
     }
 }
 
@@ -649,10 +705,9 @@ impl Socket for StreamSocket {
             return_errno_with_message!(Errno::EINVAL, "the socket is already bound to an address");
         };
 
-        let options = self.options.read();
-        let can_reuse = options.socket.reuse_addr();
-        let reuse_port = options.socket.reuse_port();
-        init_stream.bind(&endpoint, self.family, can_reuse, reuse_port)
+        self.options
+            .write()
+            .bind(init_stream, self.family, endpoint)
     }
 
     fn connect(&self, socket_addr: SocketAddr) -> Result<()> {
@@ -675,11 +730,11 @@ impl Socket for StreamSocket {
     fn listen(&self, backlog: usize) -> Result<()> {
         let mut state = self.write_updated_state();
 
-        let options = self.options.read();
+        let mut options = self.options.write();
         let raw_option = options.raw();
 
         state.borrow_result(|owned_state| {
-            let init_stream = match owned_state {
+            let mut init_stream = match owned_state {
                 State::Init(init_stream) => init_stream,
                 State::Listen(listen_stream) => {
                     return (State::Listen(listen_stream), Ok(()));
@@ -698,6 +753,16 @@ impl Socket for StreamSocket {
                 }
             };
 
+            if options.v6_only
+                && init_stream.bound_port().is_none()
+                && let Err(err) = options.bind(
+                    &mut init_stream,
+                    self.family,
+                    self.family.unspecified_endpoint(),
+                )
+            {
+                return (State::Init(init_stream), Err(err));
+            }
             let listen_stream = match init_stream.listen(
                 backlog,
                 self.family,
@@ -761,6 +826,14 @@ impl Socket for StreamSocket {
             State::ConnectingDirect(route, ..) => route.local,
             State::Direct(stream) => stream.route.local,
         };
+        if matches!(state.as_ref(), State::Init(_) | State::Listen(_))
+            && self.options.read().v6_wildcard
+        {
+            return Ok(SocketAddr::IPv6(
+                core::net::Ipv6Addr::UNSPECIFIED,
+                local_endpoint.port,
+            ));
+        }
         Ok(self.socket_addr(local_endpoint))
     }
 
@@ -856,6 +929,13 @@ impl Socket for StreamSocket {
 
     fn get_option(&self, option: &mut dyn SocketOption) -> Result<()> {
         sock_option_mut!(match option {
+            v6_only @ V6Only => {
+                if self.family != IpAddressFamily::IPv6 {
+                    return_errno!(Errno::ENOPROTOOPT);
+                }
+                v6_only.set(self.options.read().v6_only);
+                return Ok(());
+            }
             socket_errors @ SocketError => {
                 socket_errors.set(self.test_and_clear_error());
                 return Ok(());
@@ -953,6 +1033,19 @@ impl Socket for StreamSocket {
     fn set_option(&self, option: &dyn SocketOption) -> Result<()> {
         let mut state = self.write_updated_state();
         let mut options = self.options.write();
+        sock_option_ref!(match option {
+            v6_only @ V6Only => {
+                if self.family != IpAddressFamily::IPv6 {
+                    return_errno!(Errno::ENOPROTOOPT);
+                }
+                if !matches!(state.as_ref(), State::Init(init) if init.bound_port().is_none()) {
+                    return_errno!(Errno::EINVAL);
+                }
+                options.v6_only = *v6_only.get().unwrap();
+                return Ok(());
+            }
+            _ => (),
+        });
 
         // Deal with socket-level options
         let socket_option_result = {
@@ -1215,7 +1308,9 @@ impl Drop for StreamSocket {
             State::Listen(listen_stream) => {
                 let listener = listen_stream.into_listener();
                 listener.close();
-                listener.iface().poll();
+                for iface in listener.bound_port().ifaces() {
+                    iface.poll();
+                }
                 return;
             }
         };

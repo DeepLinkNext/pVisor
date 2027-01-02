@@ -30,6 +30,11 @@ pub(crate) struct RmapEntry {
 }
 
 impl Rmap {
+    /// Live shared VMAs, including mappings inherited at fork.
+    pub(crate) fn mapping_count(&self) -> usize {
+        self.entries.values().map(Vec::len).sum()
+    }
+
     pub(in crate::vm) const fn new() -> Self {
         Self {
             entries: BTreeMap::new(),

@@ -11,7 +11,7 @@ cover what pVisor does with an execution and its effects.
 | Scope | Stock Linux | Linux FW | RNGK | Purpose |
 | --- | --- | --- | --- | --- |
 | `Portable` | yes | yes | yes | Shared Linux expectations |
-| `Ipv6` | yes | no | yes | Mapped IPv4 TCP on IPv6 sockets |
+| `Ipv6` | yes | yes | yes | Mapped IPv4 TCP on IPv6 sockets |
 | `GuestPair` | no | yes | yes | Additional guest guarantees |
 | `Staged` | no | yes | yes | Guest filesystem checks requiring `--staged` |
 | `Rngk` | no | no | yes | Native guest limits and implementation-specific checks |
@@ -34,7 +34,7 @@ do not extend it for new probes.
 | File I/O and processes | [syscalls](../src/linux/syscall.rs), [resources](../src/linux/resources.rs) |
 | Devices and terminals | [devfs](../src/linux/devfs.rs), [TTY](../src/linux/tty.rs) |
 | Signals and scheduling | [signals](../src/linux/signal.rs), [scheduler](../src/linux/scheduler.rs) |
-| Networking and IPC | [sockets](../src/linux/syscall/socket.rs) |
+| Networking and IPC | [sockets](../src/linux/syscall/socket.rs), [System V shared memory](../src/linux/syscall/shm.rs) |
 | System views | [procfs](../src/linux/procfs.rs), [sysfs](../src/linux/sysfs.rs) |
 
 See [differences and limits](deviations.md) for exclusions and

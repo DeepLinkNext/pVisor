@@ -127,13 +127,17 @@ impl DatagramSocket {
             },
             |bound_datagram, remote_endpoint| {
                 let sent_bytes = bound_datagram.try_send(reader, remote_endpoint, flags)?;
-                let iface_to_poll = bound_datagram.iface().clone();
+                let iface_to_poll = bound_datagram.single_iface().cloned();
                 Ok((sent_bytes, iface_to_poll))
             },
         )?;
 
         self.pollee.invalidate();
-        iface_to_poll.poll();
+        if let Some(iface) = iface_to_poll {
+            iface.poll();
+        } else {
+            crate::net::iface::poll_ifaces();
+        }
 
         Ok(sent_bytes)
     }
@@ -308,18 +312,11 @@ impl Socket for DatagramSocket {
             Ok(need_iface_poll) => need_iface_poll,
         };
 
-        let iface_to_poll = need_iface_poll
-            .then(|| match &*inner {
-                Inner::Unbound(_) => None,
-                Inner::Bound(bound_datagram) => Some(bound_datagram.iface().clone()),
-            })
-            .flatten();
-
         drop(inner);
         drop(options);
 
-        if let Some(iface) = iface_to_poll {
-            iface.poll();
+        if *need_iface_poll {
+            crate::net::iface::poll_ifaces();
         }
 
         Ok(())
@@ -350,7 +347,7 @@ impl SetSocketLevelOption for (&Inner<UnboundDatagram, BoundDatagram>, &SocketTi
             return;
         };
 
-        bound.bound_port().set_can_reuse(reuse_addr);
+        bound.set_can_reuse(reuse_addr);
     }
 
     fn socket_timeouts(&self) -> Option<&SocketTimeouts> {

@@ -13,9 +13,12 @@ mod exec;
 mod fd;
 mod files;
 mod futex;
+mod membarrier;
 mod namespace;
 mod openat2;
 mod process;
+mod seccomp;
+mod shm;
 mod socket;
 mod vectored;
 
@@ -24,11 +27,14 @@ pub(super) use exec::exec_child;
 pub(super) fn register(s: &mut Suite) {
     exec::register(s);
     futex::register(s);
+    membarrier::register(s);
     namespace::register(s);
     fd::register(s);
     files::register(s);
     openat2::register(s);
     process::register(s);
+    seccomp::register(s);
+    shm::register(s);
     socket::register(s);
     vectored::register(s);
     for flags in [0, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC] {

@@ -461,16 +461,19 @@ fn clone_child_task(
     };
 
     clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
-    process
-        .tasks()
-        .lock()
-        .insert(child_task.clone())
-        .map_err(|_| {
-            Error::with_message(
-                Errno::EINTR,
-                "the process has exited or has already executed a new program",
-            )
-        })?;
+    // Serialize inheritance with TSYNC, including a clone already in progress.
+    let mut tasks = process.tasks().lock();
+    child_task
+        .as_posix_thread()
+        .unwrap()
+        .inherit_seccomp(posix_thread);
+    tasks.insert(child_task.clone()).map_err(|_| {
+        Error::with_message(
+            Errno::EINTR,
+            "the process has exited or has already executed a new program",
+        )
+    })?;
+    drop(tasks);
 
     let child_thread = child_task.as_thread().unwrap();
     pid_table::pid_table_mut().insert_thread(child_tid, child_thread);
@@ -605,6 +608,14 @@ fn clone_child_process(
         )?
     };
 
+    {
+        let _tasks = process.tasks().lock();
+        child
+            .main_thread()
+            .as_posix_thread()
+            .unwrap()
+            .inherit_seccomp(posix_thread);
+    }
     let pidfd = reserve_pidfd(ctx, &child, clone_flags, clone_args.pidfd)?;
     clone_parent_settid(child_tid, clone_args.parent_tid, clone_flags)?;
 
