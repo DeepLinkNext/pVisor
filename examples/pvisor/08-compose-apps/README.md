@@ -91,6 +91,9 @@ jq .counts target/awesome-report.json
 `all_build_projects` 把配置未通过的本地构建项目也算作失败（固定 27 个），
 `compose_build` 只统计能加载配置的构建项目。`standalone_build` 分别检查
 36 个服务，不受 pVisor 是否能解析整个项目影响。双向 JSON 导出只检查能否解析。
+`runtime_config` 单独统计 `config -q --check-runtime`，即 39 个项目中有多少
+没有已知的 VM 配置阻塞项。这个指标不改变 `project_preflight` 的分子或分母。
+例如，能解析并保留 `network_mode: host` 不代表 VM 可以共享宿主网络。
 报告用 `null` 表示通过，字符串记录首个错误；上游清单变化或工具运行异常会中止计分。
 报告中可能包含本地路径。预检通过不代表镜像可构建、外部服务可用或应用部署成功。
 
