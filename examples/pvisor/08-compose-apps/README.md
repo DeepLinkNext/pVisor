@@ -17,6 +17,39 @@
 镜像拉取、VM 构建需要外网；全量构建和缓存需预留数十 GB。使用普通用户在专用
 测试机器运行。归档校验只固定示例源码，不锁定上游可变的镜像标签和依赖服务器。
 
+### 源码构建回归
+
+[Nightly Build](../../../.github/workflows/nightly.yml) 使用同一提交的已校验 Linux
+KVM 制品，按 UTC 星期轮换，每天 3–4 个独立 runner 任务，每周覆盖 23 个项目。
+在 `main` 手动启动 Nightly Build 并选中 `all_compose_sources` 可一次运行全部
+23 项。该操作也会触发已有的夜间任务和发布流程，不是单独的测试入口。
+只验证某个应用时请用下面的本地命令。
+
+```bash
+cd examples/pvisor/08-compose-apps
+python3 source_matrix.py plan           # 全部项目
+python3 source_matrix.py plan --day 1   # 周一
+python3 source_matrix.py run --project flask-redis \
+  --archive ../../../target/awesome-compose.tar.gz \
+  --binary ../../../target/product/release/pvisor \
+  --output ../../../target/flask-redis.json
+```
+
+固定的 39 项中有 27 项声明本地构建。排除需要许可的 `aspnet-mssql`、
+需要宿主 Docker socket 的 `traefik-golang` 和两项需要 WasmEdge 的项目。
+其余 23 项执行原始配置、强制源码构建、隔离启动、应用探针及清理。
+`--from-source` 使 `deploy_awesome.py` 对所有声明 `build` 的服务执行
+`compose build --no-cache`，即使本地已有同名标签；没有构建服务的项目不通过。
+上游基础镜像和构建时软件包仍从公网获取，网络故障与限流也会导致失败。
+
+每个 `source_matrix.py run` 使用新的临时存储、RNGK、每服务默认 2048 MiB、
+每条 `RUN` 900 秒、启动和探针各 600 秒；`spring-postgres` 先等数据库。
+上传的 JSON 含源码版本、二进制摘要、构建服务、镜像摘要、阶段和验收结果；
+不上传原始日志、配置、卷或私有存储。报告路径必须是新文件。轮换覆盖不等于
+同一提交全量通过；只有同一轮中实际执行的项目才计入该轮结果。
+
+### 选择本地部署项目
+
 先按[预检说明](#复测原始-awesome-compose-项目)下载 `target/awesome-compose.tar.gz`。
 从仓库根目录执行：
 

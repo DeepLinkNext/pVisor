@@ -6,6 +6,10 @@ on:
     - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
+      all_compose_sources:
+        description: Rebuild all eligible Awesome Compose sources instead of today's shard
+        type: boolean
+        default: false
       chaos_minutes:
         description: RNGK stress budget in minutes (1–300)
         type: number
@@ -101,6 +105,64 @@ jobs:
           path: ${{ runner.temp }}/runtime.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+  compose-plan:
+    if: github.repository == 'DeepLinkNext/pVisor' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      projects: ${{ steps.matrix.outputs.projects }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: matrix
+        env:
+          ALL: ${{ inputs.all_compose_sources }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$ALL" != true ]]; then args=(--day "$(date -u +%u)"); fi
+          projects=$(python3 examples/pvisor/08-compose-apps/source_matrix.py plan "${args[@]}")
+          echo "projects=$projects" >> "$GITHUB_OUTPUT"
+
+  compose-source:
+    name: Compose from source / Linux KVM / ${{ matrix.project }}
+    needs: [regression-runtime, compose-plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        project: ${{ fromJSON(needs.compose-plan.outputs.projects) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/nightly-kvm
+      - name: Rebuild, deploy, probe and tear down
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: |
+          set -euo pipefail
+          umask 077
+          cd examples/pvisor/08-compose-apps
+          revision=$(python3 -c 'from check_awesome import REVISION; print(REVISION)')
+          curl -fsSL --retry 3 --max-time 120 \
+            "https://codeload.github.com/docker/awesome-compose/tar.gz/$revision" \
+            -o "$RUNNER_TEMP/awesome-compose.tar.gz"
+          python3 source_matrix.py run --project "$PROJECT" \
+            --archive "$RUNNER_TEMP/awesome-compose.tar.gz" \
+            --binary "$RUNNER_TEMP/trajectory-runtime/bin/pvisor" \
+            --output "$RUNNER_TEMP/compose-source.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compose-source-${{ matrix.project }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compose-source.json
+          if-no-files-found: error
+          retention-days: 14
 
   trajectory-replay:
     name: Terminal-Bench tool-call replay / Linux KVM / shard ${{ matrix.shard }}
