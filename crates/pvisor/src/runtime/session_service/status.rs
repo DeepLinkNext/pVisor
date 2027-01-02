@@ -52,6 +52,9 @@ pub struct StatusRequest {
 /// Current workspace counts, with at most five bounded path samples.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FilesystemSummary {
+    /// Previously accepted paths still matching their proposal, included in raw counts.
+    #[serde(default)]
+    pub satisfied: usize,
     /// Changed-path count for the selected workspace view.
     pub changed_files: usize,
     /// Deletion-marker count for the selected workspace view.
@@ -65,6 +68,9 @@ pub struct FilesystemSummary {
 /// Display-only workspace identity; never accepted as writeback authority.
 #[derive(Serialize, Deserialize)]
 pub struct StatusOverlay {
+    /// Recorded storage decision when supplied by the VM owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<super::WorkspaceStorage>,
     /// Current state of the containing summary; only authoritative operations may mutate runtime state.
     pub state: crate::runtime::OverlayState,
     /// Recorded workspace generation; not mutation authorization.
@@ -544,10 +550,11 @@ impl SessionService {
         };
         let workspace_checkpoint_count =
             crate::runtime::checkpoint::list_checkpoints(&record)?.len();
-        let ledger = load_apply_records(&record.stage_dir())?;
+        let mut ledger = super::versions::writebacks(&record)?;
+        let historical = ledger.len();
+        ledger.extend(load_apply_records(&record.stage_dir())?);
         let apply_batch_count = ledger.len();
         let apply_summary = Some(ApplySummary::from_ledger(&ledger));
-        drop(ledger);
         let filesystem = record
             .overlay
             .as_ref()
@@ -562,6 +569,19 @@ impl SessionService {
                 } else {
                     overlay_status(overlay)?
                 };
+                let satisfied = if historical != 0
+                    && !live
+                    && overlay.state == pvisor_core::overlay::OverlayState::Staged
+                    && apply_summary.as_ref().is_some_and(|s| s.pending == 0)
+                {
+                    let changes = crate::runtime::overlay_changes(
+                        overlay,
+                        super::apply_command::inventory_lowers(&record, overlay),
+                    )?;
+                    super::versions::satisfied(&record, &changes, &ledger[..historical]).len()
+                } else {
+                    0
+                };
                 let samples = status.sample_paths;
                 let mut samples_truncated = samples.len() > MAX_SAMPLES;
                 let sample_paths = samples
@@ -574,6 +594,7 @@ impl SessionService {
                     })
                     .collect();
                 Ok::<_, anyhow::Error>(FilesystemSummary {
+                    satisfied,
                     changed_files: status.changed_files,
                     whiteouts: status.whiteouts,
                     sample_paths,
@@ -645,6 +666,7 @@ impl SessionService {
 }
 
 fn status_record(record: super::ExecutionRecord) -> StatusTask {
+    let storage = super::WorkspaceStorage::for_record(&record);
     let mut command_truncated = record.command.len() > 32;
     let command = record
         .command
@@ -677,6 +699,7 @@ fn status_record(record: super::ExecutionRecord) -> StatusTask {
             .map(|v| excerpt(v, 64).0)
             .unwrap_or_else(|| "unspecified".into()),
         overlay: record.overlay.map(|overlay| StatusOverlay {
+            storage,
             state: overlay.state,
             generation: overlay.generation,
             target: overlay.target,

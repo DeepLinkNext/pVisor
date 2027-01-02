@@ -207,11 +207,18 @@ pub(super) fn inspect(mut args: Inspect, forced: Option<&str>) -> anyhow::Result
             forced.is_none() && args.selectors.len() <= 1,
             "use pvisor inspect --files [SOURCE] [-- COMMAND] for a read-only file view"
         );
+        let mut selector = args.selectors.first().map(PathBuf::from);
+        crate::session::stage_source::take_version(&mut selector, &mut args.at)?;
+        ensure!(
+            args.at.is_none() || args.checkpoint.is_none(),
+            "a workspace version conflicts with --checkpoint"
+        );
         return Frontend::new()?.call(SessionCommand::Inspect(
             crate::session::status::InspectArgs {
-                selector: args.selectors.first().map(PathBuf::from),
+                selector,
                 output_dir: args.output_dir,
                 checkpoint: args.checkpoint,
+                at: args.at,
                 command: args.after_separator,
             },
         ));

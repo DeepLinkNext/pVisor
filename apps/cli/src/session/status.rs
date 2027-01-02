@@ -19,6 +19,9 @@ pub(crate) struct StatusCommandArgs {
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StatusArgs {
+    #[arg(skip)]
+    #[serde(skip)]
+    pub container: Option<super::stage_source::ContainerHint>,
     /// Container name/ID, task ID, stage directory, upper directory or workspace path.
     pub selector: Option<PathBuf>,
     #[arg(long = "store", short = 'o', value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true)]
@@ -62,6 +65,9 @@ pub(crate) struct InspectArgs {
     /// Inspect the saved workspace of an immutable checkpoint.
     #[arg(long)]
     pub checkpoint: Option<String>,
+    /// Select a saved workspace version.
+    #[arg(long, conflicts_with = "checkpoint")]
+    pub at: Option<String>,
     /// Command to run in the read-only view; defaults to $SHELL or /bin/bash.
     #[arg(last = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
@@ -100,6 +106,79 @@ pub(crate) struct SelectArgs {
     #[arg(long = "store", short = 'o', value_name = "DIR", default_value_os_t = pvisor::default_session_home(), hide_default_value = true)]
     pub output_dir: PathBuf,
 }
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn live_image(args: &StatusArgs) -> anyhow::Result<bool> {
+    if args.lifecycle || args.review || args.diff {
+        return Ok(false);
+    }
+    let Some(selector) = &args.selector else {
+        return Ok(false);
+    };
+    let Some(instance) = super::stage_source::image(selector, &args.output_dir)? else {
+        return Ok(false);
+    };
+    if !matches!(
+        instance.state.as_str(),
+        "running" | "starting" | "restarting"
+    ) {
+        return Ok(false);
+    }
+    let name = crate::terminal::shell::quote_path(selector);
+    let store = pvisor::docker::Store::discover()?;
+    let history = store.live_versions(&instance);
+    let network = if instance.config.network {
+        "enabled"
+    } else {
+        "off"
+    };
+    let mounts: Vec<_> = instance
+        .config
+        .mounts
+        .iter()
+        .filter(|m| m.staged)
+        .map(|m| &m.target)
+        .collect();
+    if args.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema_version":1, "live":true, "state":instance.state, "name":instance.name,
+                "container_id":instance.id, "network":network, "workspaces":mounts,
+                "versions":history.as_ref().ok().map(|h| h.entries()),
+                "versions_unavailable":history.as_ref().err().map(ToString::to_string),
+            })
+        );
+        return Ok(true);
+    }
+    println!(
+        "task: {name}\nstate: {}\nnetwork: {network}",
+        instance.state
+    );
+    for path in mounts {
+        println!("workspace: {}", path.display());
+    }
+    match history {
+        Ok(history) => {
+            println!(
+                "Saved versions: {} (pending writes excluded)",
+                history.entries().len()
+            );
+            for (index, entry) in history.entries().iter().enumerate() {
+                if !entry.names.is_empty() {
+                    println!("  {name}@{}: {}", index + 1, entry.names.join(", "));
+                }
+            }
+            println!(
+                "  pvisor history {name}\n  pvisor history pin {name} NAME\n  pvisor review {name}@latest --diff"
+            );
+            super::review::print_version_exec(history.record(), &name, "latest");
+            println!("Apply: after confirmed exit");
+        }
+        Err(e) => println!("Versions unavailable: {e}"),
+    }
+    Ok(true)
+}
+
 pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::Result<()> {
     if args.review || args.diff {
         return crate::session::review::review(
@@ -118,13 +197,14 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
                 history: false,
                 details: !args.json,
                 files: false,
+                ..Default::default()
             },
         );
     }
     let request = pvisor::session_service::StatusRequest {
         session: pvisor::session_service::SessionSelection {
             selector: args.selector,
-            storage: args.output_dir,
+            storage: args.output_dir.clone(),
         },
     };
     if args.lifecycle {
@@ -133,13 +213,37 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
         return Ok(());
     }
     let response = pvisor::session_service::SessionService::status(context, request)?;
+    let record = &response.record;
+    let image = args.container.as_ref().and_then(|_| {
+        let store = pvisor::docker::Store::discover().ok()?;
+        let instance = store.resolve(&record.owner_session_id).ok()?;
+        if record.execution_id.as_deref() != Some(&instance.generation) {
+            return None;
+        }
+        let stopped = store.requested_stop(&instance).ok()?;
+        Some((instance, stopped))
+    });
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&status_json(&response))?);
+        let mut json = status_json(&response);
+        if let Some((instance, stopped)) = &image {
+            json["stop_requested"] = (*stopped).into();
+            json["exit_code"] = instance.exit_code.into();
+        }
+        println!("{}", serde_json::to_string_pretty(&json)?);
         return Ok(());
     }
-    let record = &response.record;
-    println!("id: {}", record.session_id);
-    println!("state: {}", response.state.as_str());
+    if let Some(c) = &args.container {
+        println!("task: {}", c.argument);
+    } else {
+        println!("id: {}", record.session_id);
+    }
+    if let Some((instance, true)) = &image
+        && let Some(code) = instance.exit_code
+    {
+        println!("state: stopped (exit {code}; stop requested)");
+    } else {
+        println!("state: {}", response.state.as_str());
+    }
     if let Some(execution) = &response.live_execution {
         println!("execution: {:?}", execution.state);
     }
@@ -152,7 +256,9 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
             " (offline)"
         }
     );
-    println!("agent: {}", record.agent);
+    if args.container.is_none() {
+        println!("agent: {}", record.agent);
+    }
     println!(
         "command: {}{}",
         shell_join(&record.command),
@@ -162,14 +268,35 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
             ""
         }
     );
-    println!("stage: {}", record.stage.display());
-    println!(
-        "checkpoints: {} workspace",
-        response.workspace_checkpoint_count
-    );
-    if let Some(blocker) = &response.execution_blocker {
+    if args.container.is_none() {
+        println!("stage: {}", record.stage.display());
+    }
+    if let Some(storage) = record.overlay.as_ref().and_then(|o| o.storage.as_ref()) {
+        let source = args
+            .container
+            .as_ref()
+            .map(|c| c.argument.clone())
+            .unwrap_or_else(|| crate::terminal::shell::quote_path(&record.stage));
+        super::review::print_storage(storage, &source);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if storage.available {
+            match selected(context, Some(&record.stage), &args.output_dir) {
+                Ok(selected) => super::review::print_version_exec(&selected, &source, "latest"),
+                Err(error) => println!("Historical exec unverified: {error}"),
+            }
+        }
+    }
+    if response.workspace_checkpoint_count > 0 {
+        println!(
+            "checkpoints: {} workspace",
+            response.workspace_checkpoint_count
+        );
+    }
+    if args.container.is_none()
+        && let Some(blocker) = &response.execution_blocker
+    {
         println!("execution checkpoint: unsupported ({blocker})");
-    } else {
+    } else if response.execution_blocker.is_none() {
         println!("execution checkpoint: supported");
     }
     if let Some(session) = &response.execution {
@@ -189,18 +316,33 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
                 summary.committed, summary.pending
             );
             if summary.pending > 0 {
+                let source = args
+                    .container
+                    .as_ref()
+                    .map(|c| c.argument.clone())
+                    .unwrap_or_else(|| crate::terminal::shell::quote_path(&record.stage));
                 println!(
-                    "RECOVERY REQUIRED: do not retry, drop or remove. Inspect: pvisor review {} --history",
-                    crate::terminal::shell::quote_path(&record.stage)
+                    "RECOVERY REQUIRED: do not retry, drop or remove. Inspect: pvisor history {source} --applied"
                 );
             }
         }
     }
-    println!("net: {}", record.network);
-    println!(
-        "overlaynet: {}",
-        record.overlaynet_listen.as_deref().unwrap_or("disabled")
-    );
+    if let Some((instance, _)) = &image {
+        println!(
+            "network: {}",
+            if instance.config.network {
+                "enabled"
+            } else {
+                "off"
+            }
+        );
+    } else {
+        println!("net: {}", record.network);
+        println!(
+            "overlaynet: {}",
+            record.overlaynet_listen.as_deref().unwrap_or("disabled")
+        );
+    }
     if let Some(observed) = &response.filesystem_observation {
         println!(
             "file accesses observed: {} operations, {} denied across {} paths ({} omitted)",
@@ -253,11 +395,21 @@ pub(crate) fn status(context: &ServiceContext<'_>, args: StatusArgs) -> anyhow::
             .context("OverlayFS status missing")?;
         println!("fs: {:?} (read-only inspect available)", overlay.state);
         println!("target: {}", overlay.target.display());
-        println!("upper: {}", overlay.upper.display());
-        println!(
-            "changes: {} paths, {} whiteouts",
-            fs.changed_files, fs.whiteouts
-        );
+        if args.container.is_none() {
+            println!("upper: {}", overlay.upper.display());
+        }
+        if fs.satisfied > 0 {
+            println!(
+                "changes: {} pending, {} already satisfied on host",
+                (fs.changed_files + fs.whiteouts).saturating_sub(fs.satisfied),
+                fs.satisfied
+            );
+        } else {
+            println!(
+                "changes: {} paths, {} deletions",
+                fs.changed_files, fs.whiteouts
+            );
+        }
     } else {
         println!("fs: host view (no OverlayFS workspace)");
     }
@@ -352,7 +504,44 @@ pub(crate) fn inspect(context: &ServiceContext<'_>, args: InspectArgs) -> anyhow
     let mut record = selected.clone();
     // Declared before the mount so early-return cleanup retains the leases.
     let mut _leases = None;
-    let mount = if let Some(endpoint) = endpoint {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let _version;
+    let mount = if let Some(at) = &args.at {
+        anyhow::ensure!(
+            endpoint.is_none() && args.checkpoint.is_none(),
+            "saved versions require a stopped task without --checkpoint"
+        );
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        anyhow::bail!("workspace version {at} requires Linux x86-64 RNGK");
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let session = lock_selected_session(context, &selected)?;
+            let history = pvisor::session_service::SessionService::workspace_versions(
+                context,
+                &pvisor::session_service::SessionSelection {
+                    selector: args.selector,
+                    storage: args.output_dir,
+                },
+            )?;
+            record = history.record().clone();
+            let lower = history.checkout(at)?;
+            let scratch = tempfile::tempdir_in(record.stage_dir())?;
+            let mut view = record.overlay.clone().context("missing workspace")?;
+            view.stage_dir = scratch.path().to_owned();
+            view.upper.upper_dir = scratch.path().join("upper");
+            view.upper.work_dir = scratch.path().join("work");
+            view.target = lower.path().to_owned();
+            std::fs::create_dir(&view.upper.upper_dir)?;
+            std::fs::create_dir(&view.upper.work_dir)?;
+            let mount = InspectMount::local(
+                &record.stage_dir(),
+                &view,
+                std::slice::from_ref(&view.target),
+            )?;
+            _version = (session, history, lower, scratch);
+            mount
+        }
+    } else if let Some(endpoint) = endpoint {
         let execution = selected
             .execution_id
             .clone()
@@ -400,27 +589,7 @@ pub(crate) fn inspect(context: &ServiceContext<'_>, args: InspectArgs) -> anyhow
         } else {
             record.overlay_lowers.clone()
         };
-        let inspect_root = overlay.stage_dir.join("inspect").join(format!(
-            "{}-{}",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        std::fs::create_dir_all(
-            inspect_root
-                .parent()
-                .context("inspect root has no parent")?,
-        )?;
-        std::fs::create_dir(&inspect_root)?;
-        let inspect_root = InspectRoot(inspect_root);
-        let session =
-            mount_overlay_record_read_only(overlay, &lowers, &inspect_root.0.join("merged"))?;
-        InspectMount {
-            mountpoint: session.mountpoint().to_owned(),
-            cleanup: InspectCleanup(Some(InspectCleanupKind::Local {
-                inspect_root,
-                session,
-            })),
-        }
+        InspectMount::local(&overlay.stage_dir, overlay, &lowers)?
     };
     let overlay = record
         .overlay
@@ -487,6 +656,27 @@ struct InspectMount {
 }
 
 impl InspectMount {
+    fn local(
+        stage: &Path,
+        overlay: &pvisor_core::overlay::OverlayRecord,
+        lowers: &[PathBuf],
+    ) -> anyhow::Result<Self> {
+        let parent = stage.join("inspect");
+        std::fs::create_dir_all(&parent)?;
+        let root = parent.join(format!("{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let inspect_root = InspectRoot(root);
+        let session =
+            mount_overlay_record_read_only(overlay, lowers, &inspect_root.0.join("merged"))?;
+        Ok(Self {
+            mountpoint: session.mountpoint().to_owned(),
+            cleanup: InspectCleanup(Some(InspectCleanupKind::Local {
+                inspect_root,
+                session,
+            })),
+        })
+    }
+
     fn mountpoint(&self) -> &Path {
         &self.mountpoint
     }
@@ -611,19 +801,30 @@ fn render_drop(
         println!("Remaining proposals discarded. Applied files are unchanged.");
         return;
     }
+    let display = container.map_or(response.session_id.as_str(), |hint| &hint.argument);
     match response.outcome {
-        MutationOutcome::AlreadyDropped => println!(
-            "remaining staged changes already dropped for {}",
-            response.session_id
-        ),
+        MutationOutcome::AlreadyDropped => {
+            println!("remaining staged changes already dropped for {}", display)
+        }
         MutationOutcome::Dropped => {
-            println!(
-                "dropped remaining staged changes for {}",
-                response.session_id
-            )
+            println!("dropped remaining staged changes for {}", display)
         }
     }
-    if let Some(hint) = container.filter(|hint| !hint.mounted) {
+    if !response.pins.is_empty() {
+        let source = container
+            .filter(|c| !c.mounted)
+            .map(|c| c.argument.clone())
+            .unwrap_or_else(|| crate::terminal::shell::quote_path(selector));
+        println!(
+            "Already applied files remain. Preserved host pins: {}",
+            response.pins.join(", ")
+        );
+        println!("  pvisor history {source} --pinned");
+        println!("Only to release retained versions before removal:");
+        for pin in &response.pins {
+            println!("  pvisor history unpin {source}@{pin}");
+        }
+    } else if let Some(hint) = container.filter(|hint| !hint.mounted) {
         println!(
             "Already applied files remain. To release the name: pvisor rm {}",
             hint.argument

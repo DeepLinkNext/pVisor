@@ -53,8 +53,6 @@ def profiled_probe(binary, root, log, *args, stage=None, cpus=2, settings=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PVISOR_VM_", "PVISOR_FS_"))}
     env.update(PVISOR_GUEST_KERNEL="rust-native", PVISOR_FS_PROFILE="1")
     env.update(settings or {})
-    if stage is not None:
-        env["PVISOR_REQUIRE_ROOT_WAL"] = "1"
     command = [
         binary,
         "--rootfs",
@@ -64,7 +62,7 @@ def profiled_probe(binary, root, log, *args, stage=None, cpus=2, settings=None):
         "--memory",
         "128",
         "--task-stdio",
-        *(["--stage-workspace", stage] if stage is not None else []),
+        *(["--stage-workspace", stage, "--require-root-wal"] if stage is not None else []),
         "--",
         "/probe",
         *args,

@@ -146,7 +146,6 @@ def pipeline(root, binary):
             os.environ,
             LD_PRELOAD=str(shim),
             PVISOR_GUEST_KERNEL="rust-native",
-            PVISOR_REQUIRE_ROOT_WAL="1",
             PVISOR_VM_FS_WORKERS="2",
             TEST_WAL_APPEND_FAULT=str(fault),
             TEST_WAL_STAGE=str(stage),
@@ -157,6 +156,7 @@ def pipeline(root, binary):
             tree,
             "--stage-workspace",
             stage,
+            "--require-root-wal",
             "--readonly",
             control,
             "--cpus",
@@ -370,7 +370,6 @@ def docker(root, binary):
             "wal:local",
             "wal-layout",
             PVISOR_FS_PROFILE="1",
-            PVISOR_REQUIRE_ROOT_WAL="1",
         )
         assert "LAYOUT_COMMIT_OK" in output.stdout, ram
         wal_measurements(output.stderr)

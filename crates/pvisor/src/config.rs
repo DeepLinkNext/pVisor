@@ -256,6 +256,10 @@ pub struct VmSettings {
     /// Omitted legacy configurations retain ordinary mutable rootfs semantics.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepared_rootfs: Option<PreparedBase>,
+    /// Keep ordinary read-only FLUSH on authenticated prepared rootfs launches.
+    /// The default permits negotiation only on eligible fresh Linux x86-64 VMs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_readonly_flush: bool,
     /// Explicit OCI image used instead of the host root filesystem.
     pub image: Option<String>,
     /// Content-addressed OCI cache. The platform cache directory is used when omitted.
@@ -323,6 +327,7 @@ impl Default for VmSettings {
             node_socket: None,
             rootfs: None,
             prepared_rootfs: None,
+            preserve_readonly_flush: false,
             image: None,
             image_store: None,
             rootfs_immutable: false,
@@ -940,6 +945,31 @@ mod tests {
             let source = format!("[gateway]\nmode = 'route'\n{setting}");
             assert!(toml::from_str::<SessionConfig>(&source).is_err());
         }
+    }
+
+    #[test]
+    fn prepared_rootfs_flush_opt_out_preserves_legacy_settings() {
+        let defaults: SessionConfig = toml::from_str("[vm]").unwrap();
+        assert!(!defaults.vm.preserve_readonly_flush);
+        assert!(
+            serde_json::to_value(&defaults.vm)
+                .unwrap()
+                .get("preserve_readonly_flush")
+                .is_none()
+        );
+        let settings: SessionConfig =
+            toml::from_str("[vm]\npreserve_readonly_flush = true").unwrap();
+        assert!(settings.vm.preserve_readonly_flush);
+        let saved = toml::to_string(&settings).unwrap();
+        assert!(
+            toml::from_str::<SessionConfig>(&saved)
+                .unwrap()
+                .vm
+                .preserve_readonly_flush
+        );
+        assert!(
+            toml::from_str::<SessionConfig>("[vm]\npreserve_readonly_flush = 'false'").is_err()
+        );
     }
 
     #[test]

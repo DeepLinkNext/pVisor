@@ -254,6 +254,21 @@ jobs:
       - uses: ./.github/actions/test-feature-native
         with:
           feature: ${{ matrix.feature }}
+      - uses: ./.github/actions/setup-rootless-kvm
+        if: matrix.feature == 'docker-cli'
+      - name: Verify rootless checkpoints and shared SQLite commits on Linux KVM
+        if: matrix.feature == 'docker-cli'
+        shell: bash
+        env:
+          PVISOR_GUEST_KERNEL: linux
+          PVISOR_DOCKER_TEST_ROOTFS: ${{ runner.temp }}/sqlite-rootfs
+          PVISOR_TEST_LIBRARY_DIR: ${{ github.workspace }}/target/debug
+        run: |
+          unset PVISOR_DOCKER_TEST_IMAGE
+          bash tests/spec/docker-cli/regression/python-rootfs.sh "$PVISOR_DOCKER_TEST_ROOTFS"
+          mise run test -- pvisor-cli -- --test docker_cli --run-ignored only \
+            -E 'test(docker_native_shared_database) | test(docker_native_rootless_bind_checkpoint)' \
+            --no-tests fail --test-threads 2
 
   windows:
     if: contains(fromJSON(inputs.plan).product, 'windows')
@@ -436,7 +451,6 @@ jobs:
         env:
           PVISOR_GUEST_KERNEL: rust-native
           PVISOR_RNGK_SYSCALL_PROFILE: "1"
-          PVISOR_RNGK_VDSO_REDIRECT: "1"
         shell: bash
         run: |
           root="$(mktemp -d "$RUNNER_TEMP/gateway.XXXXXX")"
@@ -467,8 +481,10 @@ jobs:
       - name: Rust guest shared reads and acknowledged writes / KVM
         env:
           PVISOR_GUEST_KERNEL: rust-native
+          PVISOR_BUILD_NATIVE_KERNEL_BUNDLE: ${{ steps.native-stdio.outputs.bundle }}
         shell: bash
         run: |
+          mise exec -- cargo build --locked -p pvisor-vm --features test_utils --example vm_api_case
           vm=target/debug/examples/vm_api_case
           cc -static -O2 -Wall -Wextra -Werror guest/kernel/tests/readv.c -o "$RUNNER_TEMP/readv"
           mise exec -- rustc --edition=2021 --target x86_64-unknown-linux-musl -C linker=rust-lld \

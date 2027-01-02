@@ -8,6 +8,8 @@ use crate::{Session, SessionKind, SessionState};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContainerProfile<Backing = CachedImage> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) workspace_seed: Option<String>,
     pub(super) name: String,
     pub(super) image: Image<Backing>,
     pub(super) config: Create,
@@ -95,6 +97,7 @@ impl<B> Session<ContainerProfile<B>> {
             other => bail!("unsupported container Session phase: {other}"),
         };
         Ok(Instance {
+            workspace_seed: profile.workspace_seed,
             schema: 1,
             id: lifecycle.id,
             generation,
@@ -263,6 +266,7 @@ impl Store {
             _ => bail!("invalid container Session phase"),
         };
         let profile = ContainerProfile {
+            workspace_seed: instance.workspace_seed.clone(),
             name: instance.name.clone(),
             image: instance.image.clone(),
             config: instance.config.clone(),

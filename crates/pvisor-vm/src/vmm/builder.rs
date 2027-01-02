@@ -305,7 +305,7 @@ impl Display for StartMicrovmError {
                 "Cannot load initrd due to an invalid memory configuration."
             ),
             InitrdRead(ref err) => write!(f, "Cannot load initrd due to an invalid image: {err}"),
-            Internal(ref err) => write!(f, "Internal error while starting microVM: {err:?}"),
+            Internal(ref err) => write!(f, "Internal error while starting microVM: {err}"),
             InvalidKernelBundle(ref err) => {
                 let mut err_msg = format!("{err}");
                 err_msg = err_msg.replace('\"', "");
@@ -2385,7 +2385,11 @@ fn attach_fs_devices(
     }
     let profile = crate::env::fs::FsProfile::from_env(resources.rust_native_kernel)
         .map_err(|error| StartMicrovmError::CreateFsDevice(error.to_string()))?
-        .for_session(resources.snapshot_profile, resources.vm_config().vcpu_count);
+        .for_session(
+            resources.snapshot_profile,
+            resources.vm_config().vcpu_count,
+            resources.readonly_flush_elision,
+        );
     let profile = Arc::new(profile);
     for (i, config) in resources.fs.iter().enumerate() {
         let fs = Arc::new(Mutex::new(
@@ -2857,6 +2861,25 @@ fn attach_rng_device(
 pub mod tests {
     use super::*;
     use crate::vmm::vmm_config::kernel_bundle::KernelBundle;
+
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::open(
+        Error::KvmContext(crate::vmm::vstate::Error::KvmOpen(kvm_ioctls::Error::new(
+            libc::EROFS
+        ))),
+        "Cannot open"
+    )]
+    #[case::create(
+        Error::Vm(crate::vmm::vstate::Error::KvmCreateVm(kvm_ioctls::Error::new(libc::EPERM))),
+        "KVM_CREATE_VM"
+    )]
+    fn kvm_start_failure_identifies_operation(#[case] error: Error, #[case] operation: &str) {
+        let message = StartMicrovmError::Internal(error).to_string();
+        for part in [operation, "/dev/kvm", "pvisor doctor --check-vm"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
 
     #[test]
     fn workload_signal_console_restores_with_a_new_peer_not_an_old_descriptor() {

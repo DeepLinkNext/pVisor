@@ -110,10 +110,6 @@ def trial(arm, image, docker_id, meta, steps, env, dest, pvisor, runtime):
             PVISOR_GUEST_KERNEL="rust-native" if arm == "rngk" else "linux",
             PVISOR_OCI_EPHEMERAL="1",
         )
-        host.pop("PVISOR_REQUIRE_ROOT_WAL", None)
-        host.pop("PVISOR_WAL_SYNC", None)
-        if arm == "rngk":
-            host.update(PVISOR_REQUIRE_ROOT_WAL="1", PVISOR_WAL_SYNC="tree")
 
     def cli(args, seconds=120):
         return invoke([pvisor if vm else "docker", *args], host, seconds)

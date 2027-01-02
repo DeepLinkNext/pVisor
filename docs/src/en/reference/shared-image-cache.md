@@ -175,7 +175,14 @@ Use `--cache-image-store DIR` or `PVISOR_IMAGE_STORE` to select the server’s l
 
 When no filesystem/S3 backend is selected and `pvisor run --config vm.toml --rootfs image=IMAGE -- COMMAND` prepares an OCI image, it probes the default socket with a two-second `ping` handshake. A compatible server enables lazy loading automatically. Missing/refused sockets (including stale sockets) prepare and read through the same local Image Pack pool. Authentication, protocol and timeout errors are reported rather than bypassed silently.
 
-An explicit `PVISOR_CACHE_SERVER` requires the service. `PVISOR_CACHE_SERVER=off` forces the local Image Pack pool. Explicit rootfs directories are unaffected.
+If the default Unix socket path is too long (over 107 bytes on Linux, excluding
+`unix://`), automatic discovery uses the local Image Pack pool without starting
+a daemon. `pvisor doctor` explains this in `cache_warning` in JSON output.
+For shared caching, shorten `XDG_CACHE_HOME` on Linux or configure a shorter
+socket path on both client and server. Explicit cache settings, including a
+token or read-only override, do not permit this fallback.
+
+An explicit `PVISOR_CACHE_SERVER` requires the service. With no backend or location override, `PVISOR_CACHE_SERVER=off` selects the writable local Image Pack pool. In this case `PVISOR_CACHE_READ_ONLY=true` or `1` fails before opening the pool. For read-only access, configure an object repository with `PVISOR_CACHE_LOCATION`. Explicit rootfs directories are unaffected.
 
 VM clients attach an immutable read-only lower directly to the virtio-fs service, retaining their writable upper without an intermediate host FUSE mount. Host tools retain the FUSE adapter over the same backend. Metadata is fetched on demand and cached in memory for the backend lifetime. `metadata_generation` is the revision COMMIT digest. For socket/filesystem/S3 clients, verified attributes and directory pages can persist across runs; rebuilding OCI extraction does not change a published revision.
 

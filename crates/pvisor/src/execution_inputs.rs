@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Serialize, Deserialize)]
 pub(crate) enum ImageStorage {
     Native,
+    NativeReason(String),
     #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
     WorkspaceWal(crate::StageRevision),
 }

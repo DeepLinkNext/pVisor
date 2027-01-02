@@ -61,6 +61,33 @@ previews and approves only the fix, discards the log with a fresh review ID,
 removes the container and reruns the unchanged Python checks on the host.
 The guest needs no Python interpreter or model account.
 
+## Shared database and rootless bind regressions on Linux/KVM
+
+Use a dedicated Linux rootfs with `/usr/bin/python3` (3.11 or later), `fcntl`
+and `sqlite3`. Supply matching firmware as above. The fixture exercises both
+named volumes and directory binds, including an idle WAL connection, writer
+contention, the WAL conflict diagnostic and reopening the database in a fresh
+VM to verify committed rows. A separate rootless case checks rejection of
+unmapped owners and restores a private checkpoint with `--user @host` after
+exit 42. Run as a non-root user with a guest root traversable by non-root
+accounts. The Linux `feature-native` Docker CLI job runs all five cases.
+On a Linux runner with GNU tools and system Python, prepare a
+new directory using the same fixture as CI:
+
+```sh
+export PVISOR_DOCKER_TEST_ROOTFS="$(mktemp -d)/rootfs"
+bash tests/spec/docker-cli/regression/python-rootfs.sh "$PVISOR_DOCKER_TEST_ROOTFS"
+```
+
+Run from the repository root with that fixture or your own Python rootfs:
+
+```sh
+unset PVISOR_DOCKER_TEST_IMAGE
+PVISOR_GUEST_KERNEL=linux mise run test -- pvisor-cli -- --test docker_cli \
+  --run-ignored only -E 'test(docker_native_shared_database) | test(docker_native_rootless_bind_checkpoint)' \
+  --no-tests fail --test-threads 2
+```
+
 ## Coverage limits
 
 Ignored hardware cases are not passing coverage.

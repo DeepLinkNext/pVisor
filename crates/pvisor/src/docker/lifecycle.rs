@@ -193,6 +193,12 @@ pub(super) fn supervise(
 }
 
 impl Store {
+    /// Whether a stop or terminating signal was requested for this generation.
+    /// Intent alone does not prove delivery or successful exit.
+    pub fn requested_stop(&self, instance: &Instance) -> anyhow::Result<bool> {
+        stop_requested(&self.directory(&instance.id), &instance.generation)
+    }
+
     pub(super) fn completion(&self, instance: &Instance) -> anyhow::Result<Option<Completion>> {
         self.completion_for(&instance.id, &instance.generation)
     }

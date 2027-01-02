@@ -193,7 +193,7 @@ These workflows and the [mise task definitions](../tasks/) define the executed s
 | `network` | Same independently named Scrut job | Linux with namespaces, KVM and host rootfs; no FUSE prerequisite |
 | `container` | Same independently named Scrut job | Rejection of retired native OCI options and configurations before launch; no runtime, image, namespaces, KVM or FUSE required |
 | `vm` | Same independently named Scrut job | Linux with namespaces, FUSE, KVM, matching firmware, host rootfs and guest Python/SDK driver |
-| `docker-cli` | `Feature docker-cli / Cargo / <os>`, `test-feature-native docker-cli` | Ubuntu and hosted macOS; conventional non-ignored native tests only |
+| `docker-cli` | `Feature docker-cli / Cargo / <os>`, `test-feature-native docker-cli` | Non-ignored native tests on Ubuntu and hosted macOS; Ubuntu also runs the rootless bind checkpoint and four shared SQLite cases on Linux/KVM with the Linux guest |
 | `docker-compose` | `Feature docker-compose / Cargo / <os>`, `test-feature-native docker-compose` | Ubuntu and hosted macOS; Compose owns embedded `docker_cli` Compose tests as well as `compose_cli` |
 | `docker-cli` | `Feature docker-cli / podman`, `/ bats`, `/ go-0`, `/ go-1`, `test-feature-contracts` | Upstream Podman and separate local regressions against the frozen CLI on Linux/KVM, for both guest kernels |
 | Windows VM/container boundary | `Windows` reusable workflow: `WHP / smoke`, `/ vm-api`, `/ containers` | Native Windows 2025/WHP with its repository-built firmware, guest and root-disk artifacts; VM API probe and product container coverage are qualified separately; not Unix Scrut/Bats acceptance |
@@ -359,15 +359,14 @@ pool slot. Leave the leaves and pool alive until the test exits.
 
 To exercise the relocated WAL window during capture and restore, add
 `--memory 8g --cpus 2 --children 2` to the runner. The default is 384 MiB.
-On ext4, repeat with `PVISOR_WAL_SYNC=tree` to cover incremental sync.
+Run on ext4 to cover automatic incremental tree sync.
 
 Each run uses an isolated scratch image, a 24 MiB file and a 2 MiB unlinked
 open file. The default `--sync-case pending` closes a new file without
 syncing it. Use `--sync-case clean` to sync it first, or `--sync-case tmpfs`
 to also create and delete a temporary file in the guest's `/dev/shm`.
 The probe checks host visibility before capture and records the source
-sync interval and total branch time separately. Set `PVISOR_WAL_SYNC=tree`
-on the host to exercise the optional root WAL barrier on ext4. XFS uses
+sync interval and total branch time separately. XFS uses
 the volume barrier.
 
 For workloads that respect `TMPDIR`, use `pvisor exec -e TMPDIR=/dev/shm parent ...`

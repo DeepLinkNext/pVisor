@@ -44,6 +44,11 @@ fn invalid() -> io::Error {
 }
 
 impl Catalog {
+    // Guest flock owns regular files; metadata coordination must not wait on it.
+    pub(super) fn lock_root(&self) -> io::Result<File> {
+        super::managed::lock(&self.root)
+    }
+
     pub(in crate::devices::virtio::fs) fn new(
         root: &Path,
         name: &'static CStr,

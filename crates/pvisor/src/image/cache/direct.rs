@@ -4,12 +4,6 @@ use super::{
     backend::{ContentReader, Node, RemoteFs},
     client::ClientBinding,
 };
-use crate::env::{
-    self,
-    cache::{
-        DIRECT_LAZY_COPY_ENV, REUSE_LAZY_NODES_ENV, STREAM_LAZY_READS_ENV, experiment_setting,
-    },
-};
 use anyhow::{Context, ensure};
 use fs2::FileExt;
 use pvisor_core::persistence::Persistence;
@@ -66,9 +60,7 @@ struct Projection {
     reader: Arc<ContentReader>,
     projected: Mutex<HashSet<PathBuf>>,
     complete: Mutex<HashSet<u64>>,
-    reuse_resolved_nodes: bool,
-    stream_reads: bool,
-    direct_copy: bool,
+    stable_namespace: bool,
     #[cfg(target_os = "linux")]
     snapshot_owner: SnapshotOwner,
 }
@@ -84,6 +76,25 @@ fn io_error(error: anyhow::Error) -> io::Error {
 }
 
 impl Projection {
+    fn new(root: &Path, source: RemoteFs) -> anyhow::Result<Self> {
+        let objects = root
+            .parent()
+            .context("direct lower has no owner")?
+            .join("objects");
+        fs::create_dir_all(&objects)?;
+        Ok(Self {
+            root: root.to_owned(),
+            objects,
+            stable_namespace: super::portable::immutable_handle(&source.digest),
+            reader: source.reader.clone(),
+            source: Mutex::new(source),
+            projected: Mutex::default(),
+            complete: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            snapshot_owner: Default::default(),
+        })
+    }
+
     fn source(&self) -> io::Result<std::sync::MutexGuard<'_, RemoteFs>> {
         self.source
             .lock()
@@ -94,13 +105,12 @@ impl Projection {
         // `projected` is populated only after a successful full no-symlink
         // walk and native publication. Never reuse speculative/listed paths or
         // negative results as traversal/permission proof.
-        let already_validated =
-            self.reuse_resolved_nodes && self.projected.lock().unwrap().contains(relative);
-        if already_validated && let Some(node) = self.source()?.cached_node(relative) {
+        let projected = self.stable_namespace && self.projected.lock().unwrap().contains(relative);
+        let mut source = self.source()?;
+        if projected && let Some(node) = source.cached_node(relative) {
             return Ok(node.clone());
         }
         // Resolve through parent names so a remote symlink is never an ancestor.
-        let mut source = self.source()?;
         let mut node = source.node(1).map_err(io_error)?.clone();
         for component in relative.components() {
             node = source
@@ -295,19 +305,16 @@ impl ReadOnlyBackend for Projection {
         sink: &mut dyn io::Write,
     ) -> io::Result<usize> {
         let node = self.node(relative)?;
-        if self.stream_reads {
-            self.reader
-                .read_into(&node, offset, size, sink)
-                .map_err(io_error)
-        } else {
-            let bytes = self.read_node(&node, offset, size)?;
-            sink.write_all(&bytes)?;
-            Ok(bytes.len())
-        }
+        self.reader
+            .read_into(&node, offset, size, sink)
+            .map_err(io_error)
     }
     fn delta_revision(&self) -> io::Result<Option<String>> {
-        let source = self.source()?;
-        Ok(super::portable::immutable_handle(&source.digest).then(|| source.digest.clone()))
+        Ok(if self.stable_namespace {
+            Some(self.source()?.digest.clone())
+        } else {
+            None
+        })
     }
     fn immutable_file_object(&self, relative: &Path) -> io::Result<Option<(u64, u64)>> {
         let node = self.node(relative)?;
@@ -380,10 +387,10 @@ impl ReadOnlyBackend for Projection {
         Ok(())
     }
     fn supports_direct_copy(&self) -> bool {
-        self.direct_copy
+        self.stable_namespace
     }
     fn copy_file_direct(&self, relative: &Path, destination: &fs::File) -> io::Result<u64> {
-        if !self.direct_copy {
+        if !self.stable_namespace {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
         let node = self.node(relative)?;
@@ -670,41 +677,11 @@ struct AttachedLower {
 }
 
 fn attach(root: &Path, source: RemoteFs) -> anyhow::Result<AttachedLower> {
-    let stable_namespace = super::portable::immutable_handle(&source.digest);
-    let reuse_resolved_nodes = experiment_setting(
-        REUSE_LAZY_NODES_ENV,
-        env::os(REUSE_LAZY_NODES_ENV).as_deref(),
-    )? && stable_namespace;
-    let stream_reads = experiment_setting(
-        STREAM_LAZY_READS_ENV,
-        env::os(STREAM_LAZY_READS_ENV).as_deref(),
-    )?;
-    let direct_copy = experiment_setting(
-        DIRECT_LAZY_COPY_ENV,
-        env::os(DIRECT_LAZY_COPY_ENV).as_deref(),
-    )? && stable_namespace;
-    let objects = root
-        .parent()
-        .context("direct lower has no owner")?
-        .join("objects");
-    fs::create_dir_all(&objects)?;
+    let projection = Arc::new(Projection::new(root, source)?);
     #[cfg(target_os = "linux")]
-    let snapshot_owner = Arc::new(Mutex::new(None));
-    let projection = Arc::new(Projection {
-        root: root.to_owned(),
-        objects,
-        reader: source.reader.clone(),
-        source: Mutex::new(source),
-        projected: Mutex::default(),
-        complete: Mutex::default(),
-        reuse_resolved_nodes,
-        stream_reads,
-        direct_copy,
-        #[cfg(target_os = "linux")]
-        snapshot_owner: snapshot_owner.clone(),
-    });
+    let snapshot_owner = projection.snapshot_owner.clone();
     projection.prepare_metadata(Path::new(""))?;
-    let attachment = if stable_namespace {
+    let attachment = if projection.stable_namespace {
         BackendAttachment::new_stable_namespace(root, projection)?
     } else {
         BackendAttachment::new(root, projection)?

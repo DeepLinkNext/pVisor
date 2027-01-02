@@ -97,6 +97,7 @@ impl UnixProxy {
         id: u64,
         local_port: u32,
         control_port: u32,
+        direct_ring: bool,
         guest: super::proxy::ProxyGuest,
         path: PathBuf,
     ) -> Result<Self, ProxyError> {
@@ -131,7 +132,7 @@ impl UnixProxy {
             guest_read_closed: false,
             peer_eof: false,
             awaiting_direct_ack: local_port == defs::DIRECT_INET_PORT,
-            direct_control_only: local_port == defs::DIRECT_INET_PORT && direct_ring_configured(),
+            direct_control_only: local_port == defs::DIRECT_INET_PORT && direct_ring,
         })
     }
 
@@ -140,6 +141,7 @@ impl UnixProxy {
         local_port: u32,
         peer_port: u32,
         fd: Option<OwnedFd>,
+        direct_ring: bool,
         guest: super::proxy::ProxyGuest,
     ) -> Self {
         let super::proxy::ProxyGuest {
@@ -176,7 +178,7 @@ impl UnixProxy {
             guest_read_closed: false,
             peer_eof: false,
             awaiting_direct_ack: false,
-            direct_control_only: peer_port == defs::DIRECT_INET_PORT && direct_ring_configured(),
+            direct_control_only: peer_port == defs::DIRECT_INET_PORT && direct_ring,
         }
     }
 
@@ -430,11 +432,6 @@ impl UnixProxy {
             .set_buf_alloc(defs::CONN_TX_BUF_SIZE as u32)
             .set_fwd_cnt(self.tx_cnt.0);
     }
-}
-
-fn direct_ring_configured() -> bool {
-    std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_RING").is_some()
-        && std::env::var_os("PVISOR_DIAG_NATIVE_DIRECT_INET").is_some()
 }
 
 fn send_nonblocking(fd: RawFd, bytes: &[u8]) -> nix::Result<usize> {
@@ -928,7 +925,7 @@ mod tests {
             queue: Arc::new(Mutex::new(VirtQueue::new(256))),
             rxq: Arc::new(Mutex::new(MuxerRxQ::new())),
         };
-        let mut proxy = UnixProxy::new_reverse(1, 1026, 1025, Some(host.into()), guest);
+        let mut proxy = UnixProxy::new_reverse(1, 1026, 1025, Some(host.into()), false, guest);
         proxy.status = ProxyStatus::Connected;
         proxy
     }
@@ -1112,7 +1109,7 @@ mod tests {
             queue: Arc::new(Mutex::new(VirtQueue::new(256))),
             rxq: Arc::new(Mutex::new(MuxerRxQ::new())),
         };
-        let mut proxy = UnixProxy::new_reverse(1, 1026, 1025, Some(host.into()), guest);
+        let mut proxy = UnixProxy::new_reverse(1, 1026, 1025, Some(host.into()), false, guest);
         proxy.rx_cnt = Wrapping(10);
         proxy.status = ProxyStatus::WaitingCreditUpdate;
         assert_eq!(proxy.update_peer_credit(&header).polling.is_some(), resumes);
@@ -1130,7 +1127,7 @@ mod tests {
             queue: Arc::new(Mutex::new(VirtQueue::new(256))),
             rxq: Arc::new(Mutex::new(MuxerRxQ::new())),
         };
-        let mut proxy = UnixProxy::new_reverse(1, 1026, 1025, Some(host.into()), guest);
+        let mut proxy = UnixProxy::new_reverse(1, 1026, 1025, Some(host.into()), false, guest);
         proxy.status = ProxyStatus::Connected;
         let update = proxy.release();
         assert!(matches!(update.remove_proxy, ProxyRemoval::Deferred));

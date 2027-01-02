@@ -147,7 +147,7 @@ for attempt in 1 2 3; do
 done
 build_env=()
 if "$prepare_tools"; then
-    build_env=(env -u PVISOR_REQUIRE_ROOT_WAL PVISOR_GUEST_KERNEL=linux)
+    build_env=(env PVISOR_GUEST_KERNEL=linux)
 fi
 if ! "${build_env[@]}" timeout --kill-after=15s 15m "$pvisor" image build --platform linux/amd64 \
     --memory "$memory" --timeout 600 --tag "$prepared" "$context" >"$record/build.log" 2>&1; then

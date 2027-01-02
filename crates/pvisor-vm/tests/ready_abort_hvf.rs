@@ -57,11 +57,11 @@ fn ready_abort_releases_hvf_owners_before_same_process_retry() {
             vm.filesystem("/dev/root", root.path(), 0).unwrap();
             vm.ram_backing(backing.try_clone().unwrap()).unwrap();
             vm.network(network, [2, 0, 0, 0, 0, 44]).unwrap();
-            const CACHE_SETTING: &str = "PVISOR_VM_CACHE_EXPERIMENT";
-            let previous = std::env::var_os(CACHE_SETTING);
+            const DEVICE_SETTING: &str = "PVISOR_VM_FS_HOST_WRITEBACK";
+            let previous = std::env::var_os(DEVICE_SETTING);
             if cycle == 0 {
                 // Device setup happens after native VM creation, before CPU threads.
-                std::env::set_var(CACHE_SETTING, "invalid-cleanup-regression");
+                std::env::set_var(DEVICE_SETTING, "invalid-cleanup-regression");
             }
             let error = vm
                 .run(|handle| {
@@ -81,8 +81,8 @@ fn ready_abort_releases_hvf_owners_before_same_process_retry() {
                 .unwrap_err();
             if cycle == 0 {
                 match previous {
-                    Some(value) => std::env::set_var(CACHE_SETTING, value),
-                    None => std::env::remove_var(CACHE_SETTING),
+                    Some(value) => std::env::set_var(DEVICE_SETTING, value),
+                    None => std::env::remove_var(DEVICE_SETTING),
                 }
                 assert!(error.to_string().contains("CreateFsDevice"), "{error}");
             } else {

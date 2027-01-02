@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 
 #[path = "checkpoint.rs"]
 mod checkpoint;
+#[cfg(test)]
 #[path = "handoff.rs"]
 pub(super) mod handoff;
 #[path = "shared_checkpoint.rs"]

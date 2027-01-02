@@ -27,6 +27,9 @@ pub struct ApplyHistory {
 /// Historical batch projection without private preimages.
 #[derive(serde::Serialize)]
 pub struct ApplyBatch {
+    /// Canonical version for historical writebacks only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_version: Option<String>,
     /// Stable ledger identifier.
     pub apply_id: String,
     /// Stage generation at admission.
@@ -43,6 +46,15 @@ pub struct ReviewRequest {
 }
 #[derive(Debug, serde::Serialize)]
 pub struct ReviewContext {
+    /// Matched against the host for display, not excluded from review authorization.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub satisfied: std::collections::BTreeSet<std::path::PathBuf>,
+    /// Retained host labels, independent of the current proposal.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<String>,
+    /// Original workspace backend, independent of the writeback ledger.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<super::WorkspaceStorage>,
     pub session_id: String,
     pub execution_id: Option<String>,
     pub checkpoint_id: Option<String>,
@@ -99,8 +111,11 @@ impl SessionService {
         let selected = Self::resolve(context, session)?;
         let (record, _lease) = context.lock_stopped(&selected, StageAccess::Observe)?;
         let overlay = record.overlay.as_ref().context("no retained stage")?;
-        let ledger = crate::runtime::load_apply_records(&overlay.stage_dir)
-            .context("writeback history unavailable; preserve the stage, ledger and target; do not retry or discard")?;
+        let (versions, mut ledger): (Vec<_>, Vec<_>) = super::versions::version_batches(&record)?
+            .into_iter()
+            .unzip();
+        ledger.extend(crate::runtime::load_apply_records(&overlay.stage_dir)
+            .context("writeback history unavailable; preserve the stage, ledger and target; do not retry or discard")?);
         anyhow::ensure!(
             ledger
                 .iter()
@@ -116,7 +131,9 @@ impl SessionService {
             summary: ApplySummary::from_ledger(&ledger),
             batches: ledger
                 .into_iter()
-                .map(|r| ApplyBatch {
+                .enumerate()
+                .map(|(index, r)| ApplyBatch {
+                    workspace_version: versions.get(index).cloned(),
                     apply_id: r.apply_id,
                     generation: r.overlay_generation,
                     phase: r.state,
@@ -155,6 +172,7 @@ impl SessionService {
         let mut review_id = None;
         let mut unavailable_reason = Some("no_retained_stage");
         let mut apply_summary = None;
+        let mut satisfied = std::collections::BTreeSet::new();
         let mut file_view = "staged_upper_with_external_lowers";
         if let Some(overlay) = &record.overlay {
             let filesystem = bundle
@@ -196,7 +214,17 @@ impl SessionService {
                 match ledger {
                     Err(_) => Some("ledger_unreadable"),
                     Ok(ledger) => {
-                        let summary = ApplySummary::from_ledger(&ledger);
+                        let mut all = super::versions::writebacks(&record)?;
+                        if !unavailable
+                            && ledger
+                                .iter()
+                                .all(|b| b.state == ApplyRecordState::Committed)
+                        {
+                            satisfied =
+                                super::versions::satisfied(&record, &filesystem.changes, &all);
+                        }
+                        all.extend_from_slice(&ledger);
+                        let summary = ApplySummary::from_ledger(&all);
                         let pending = summary.pending > 0;
                         apply_summary = Some(summary);
                         if pending {
@@ -224,6 +252,9 @@ impl SessionService {
             }
         }
         let review_context = ReviewContext {
+            satisfied,
+            pins: super::versions::pin_names(&record)?,
+            storage: super::WorkspaceStorage::for_record(&record),
             review_id,
             unavailable_reason,
             apply_summary,

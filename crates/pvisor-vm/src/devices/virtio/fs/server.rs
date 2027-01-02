@@ -178,6 +178,9 @@ impl WalSpool {
     }
 
     fn read(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        #[cfg(not(test))]
+        let pos = offset;
+        #[cfg(test)]
         let pos = if self.stage.handoff_enabled() {
             offset & !crate::root_stage::WAL_CHECKPOINT_READ
         } else {
@@ -484,9 +487,12 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Readdir as u32 => self.readdir(in_header, r, w),
             x if x == Opcode::Releasedir as u32 => self.releasedir(in_header, r, w),
             x if x == Opcode::Fsyncdir as u32 => self.fsyncdir(in_header, r, w),
-            x if x == Opcode::Getlk as u32 => self.getlk(in_header, r, w),
-            x if x == Opcode::Setlk as u32 => self.setlk(in_header, r, w),
-            x if x == Opcode::Setlkw as u32 => self.setlkw(in_header, r, w),
+            x if x == Opcode::Getlk as u32
+                || x == Opcode::Setlk as u32
+                || x == Opcode::Setlkw as u32 =>
+            {
+                self.file_lock(in_header, r, w)
+            }
             x if x == Opcode::Access as u32 => self.access(in_header, r, w),
             x if x == Opcode::Create as u32 => self.create(in_header, r, w),
             x if x == Opcode::Interrupt as u32 => self.interrupt(in_header),
@@ -569,6 +575,7 @@ impl<F: FileSystem + Sync> Server<F> {
         let mut buf = vec![0; size as usize];
         if append {
             r.read_exact(&mut buf).map_err(Error::DecodeMessage)?;
+            #[cfg(test)]
             if offset == crate::root_stage::WAL_HANDOFF {
                 return match spool.stage.handoff(&spool.file, &buf) {
                     Ok(()) => reply_ok(Some(WriteOut { size, padding: 0 }), None, header.unique, w),
@@ -1987,28 +1994,28 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn getlk(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
-        if let Err(e) = self.fs.getlk() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
+    fn file_lock(&self, header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
+        let request = r.read_obj().map_err(Error::DecodeMessage)?;
+        match self.try_lock(header, request) {
+            Ok(out) => reply_ok(out, None, header.unique, w),
+            Err(error) => reply_error(error, header.unique, w),
         }
     }
 
-    fn setlk(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
-        if let Err(e) = self.fs.setlk() {
-            reply_error(e, in_header.unique, w)
+    pub(super) fn try_lock(&self, header: InHeader, request: LkIn) -> io::Result<Option<LkOut>> {
+        let capability = if request.lk_flags == LK_FLOCK {
+            FsOptions::FLOCK_LOCKS
         } else {
-            Ok(0)
+            FsOptions::POSIX_LOCKS
+        };
+        if self.options.load(Ordering::Relaxed) & capability.bits() == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
         }
-    }
-
-    fn setlkw(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
-        if let Err(e) = self.fs.setlkw() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
+        self.fs.file_lock(
+            header.nodeid.into(),
+            request,
+            header.opcode == Opcode::Getlk as u32,
+        )
     }
 
     fn access(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
@@ -2194,7 +2201,9 @@ impl<F: FileSystem + Sync> Server<F> {
             let mut bytes = [0u8; 8];
             r.read_exact(&mut bytes).map_err(Error::DecodeMessage)?;
             if let Some(record) = self.phase_profiles(u64::from_le_bytes(bytes)) {
-                eprintln!("pvisor-fs-profile-phase {record}");
+                if let Err(error) = pvisor_overlay_core::profile::emit_phase(&record) {
+                    return reply_error(error, in_header.unique, w);
+                }
             }
             return reply_ok(Some(IoctlOut::default()), None, in_header.unique, w);
         }

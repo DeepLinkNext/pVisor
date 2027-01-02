@@ -343,6 +343,10 @@ pub const CONTROL_PORT: u32 = 1025;
 /// Guest-to-host vsock port for a connection-only command-adapter wakeup.
 pub const CONTROL_READY_PORT: u32 = 1026;
 
+/// Guest to host, versioned workspace only. After syncfs, send one length byte
+/// and 1–58 ASCII label bytes. A single byte 1 confirms a guest-prefixed name.
+pub const WORKSPACE_SAVE_PORT: u32 = 1027;
+
 /// Named duplex console port for noninteractive command requests.
 pub const SERIAL_COMMAND_PORT: &str = "pvisor-command";
 
@@ -368,6 +372,9 @@ pub enum Request {
     /// Publish pending root filesystem changes before a quiescent WAL fork.
     /// Returns Ready only after syncfs succeeds. Writers must stay idle until capture.
     SyncRoot {},
+    /// Publish the writable workspace, not the root mount. Keep writers idle
+    /// until Ready and host receipt capture. Failure does not confirm a version.
+    SyncWorkspace {},
     /// Mix the following 32-byte host entropy frame into a restored Linux guest.
     /// Returns Ready only after the kernel has reseeded its generator.
     ReseedLinux {},

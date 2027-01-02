@@ -120,6 +120,9 @@ return `1`, invalid operands `2` and unknown options `125`.
 - `vm` contains the preflight report below. On Windows the empty VM probe is
   unsupported; this leaves WHP access unknown. Firmware discovery does not
   verify guest boot.
+- Optional `cache_warning` describes an overlong Unix image cache socket path.
+  This local check never contacts a server or changes `--check-vm` status.
+  Only implicit discovery can fall back to the local pool for an overlong path.
 - `next_steps` gives guidance for `host` (`@host`), `root` (`@root`),
   `image` (`run IMAGE`), `staged_bind` (`:stage`) and `onboard` (VM workspace).
   The demo checks Session owner trust, VM creation and firmware discovery before
@@ -570,8 +573,10 @@ the cooperative proxy can use `run --config host.toml --safe` with `run.executor
 `@host` detaches terminal stdin without changing redirected files or pipes. Other container
 options, including bind mounts, detached operation and guest limits, are rejected.
 Both `@host` and `@root` accept `--timeout`, `--result-file` and
-`--no-agent-defaults` through the native task launch path. Image targets
-reject these flags before image lookup. No VM failure selects `@host`.
+`--no-agent-defaults` through the native task launch path. Plain `run IMAGE`
+rejects these flags before image lookup. An offline `--workspace-stage` task
+can use `--timeout`; `--stop-timeout` is a shutdown grace period, not a runtime
+limit. No VM failure selects `@host`.
 
 On macOS, Host writes are direct; `--filesystem sandbox` can restrict writes
 with Seatbelt but does not stage them. Use a VM image or prepared Linux rootfs
@@ -793,7 +798,9 @@ Staged safe Host `spawn` tasks register by ID. Their
 `--name` values remain repeatable labels. Direct Host tasks are not promoted.
 
 `exec NAME COMMAND` requires a running image VM or a Host owner with an exec
-broker. `kill` and `stop` target the main Host workload through the Linux
+broker. In contrast, `exec --name retry NAME@2 COMMAND` creates an independent
+offline VM from a stopped, unapplied OCI stage. See [versioned execution](../../docs/src/en/reference/cli.md#version-exec).
+`kill` and `stop` target the main Host workload through the Linux
 PID-namespace broker, or the main guest process group through PID 1 on
 `@root`. The guest signal channel does not provide `exec` or take over stdin.
 Check `Pvisor.SignalSupported` separately from `Pvisor.ExecSupported`.
@@ -1046,7 +1053,17 @@ addresses bind `0.0.0.0`; use `-p 127.0.0.1::8000` for a host-local port
 allocated afresh at each start, then query `pvisor port NAME 8000`.
 An exposed image port does not publish itself.
 
-Directory bind mounts require an existing source. Named and anonymous volumes
+Directory bind mounts require an existing source. On Unix, `run`, `exec` and
+`compose exec` expand an explicit `--user @host` to the CLI's effective numeric
+UID:GID, without importing host groups, credentials or environment. `run`
+stores the resolved pair for restarts. This replaces the image's default user;
+it does not reinterpret image or Compose metadata. On rootless Linux a guest
+identity the server cannot assume can modify an existing writable file yet
+fail to create its replacement. `PVFS_UNMAPPED_OWNER` reports this once per
+share. Match the host IDs if the image permits, or prepare a writable directory
+in a managed volume for a fixed guest account.
+
+Named and anonymous volumes
 are managed separately from instance uppers; empty managed volumes are
 initialized from the image destination. Special-file initialization is
 unsupported. An empty managed volume must first be initialized through a
@@ -1065,6 +1082,23 @@ ID and refuses active instance directories. An already-absent full ID succeeds.
 Compose-owned directory identity and reconciles its ownership record after deletion.
 It never removes host binds; there is no force bypass, volume prune or nonlocal driver.
 `volume inspect` reports name/driver, not a host Mountpoint for bypassing guest metadata.
+
+**Sharing databases:** use one VM for a SQLite WAL database and access it over
+a service API from other VMs. Linux guests on Linux hosts negotiate host-backed
+POSIX record locks and `flock` on ordinary live directory binds and named volumes.
+This does not make `MAP_SHARED` coherent between guest kernels. A regular file
+whose name ends in `-shm` (SQLite's WAL index) is therefore exclusive to one
+attachment while open, including read-only opens; guest `flock` on that file
+is unsupported. A second attachment may see
+`SQLITE_IOERR_LOCK` or `SQLITE_IOERR_SHMOPEN` (`disk I/O error`). Look for
+`PVFS_WAL_CONFLICT` on stderr or in `pvisor logs NAME` (once per mount).
+This also applies to non-database files ending in `-shm`; a deferred read-only
+open can fail on first read. Close the original connections, even idle ones,
+before handing off the database. Do not delete the index to bypass
+the lock. For concurrent access use a database service, not shared mappings.
+Do not rely on cross-VM locks with a guest that does not negotiate remote locks
+(including Rust-native), a macOS host, or independent host access to the WAL.
+
 There is not yet an image-blob garbage collector;
 `rmi` removes local references while retaining shared pool objects and legacy OCI data.
 
@@ -1702,6 +1736,49 @@ when eligible. Keep the source quiescent during import. Unlike a live bind,
 the pinned view does not follow later host edits. Apply still checks the
 original project for conflicts. The private version data lives in this
 generation's stage, not in a permanent history archive.
+
+For a stopped, confirmed execution, `pvisor history NAME` lists the pinned
+initial view (`v1`) and subsequent distinct publications, or reports why the
+workspace used native staging. Use the same commands with a VM stage path.
+Use `pvisor history NAME --applied` for writeback batches (`review --history`
+remains compatible). Check the source tree and largest top-level paths with `pvisor doctor --workspace .`;
+exit 1 means it failed. Use `pvisor run --versioned --name edit -v "$PWD:/work:stage"
+-w /work IMAGE COMMAND` to require versioning. This flag applies to a single
+OCI staged bind. Final admission also checks the image and VM before guest execution.
+
+Each guest exec on a versioned mount synchronizes before returning its exit
+code. Wait for the tool to finish writing (`run -d` does not wait for readiness).
+For an agent operating inside a single process, pause writers at each
+tool boundary and call `pvisor history pin edit tested` from the host, or
+run `/dev/pvisor-save tested` in the guest to request `edit@guest-tested`.
+Guest labels are untrusted; the `guest-` prefix is reserved. A save does not stop
+writers or prove tests passed. Identical consecutive views share one version.
+Names start with an ASCII letter, allow letters, digits, `-` and `_` up to
+64 bytes and cannot shadow `vN`, `initial` or `latest`. Names cannot move.
+While a versioned OCI container is running, `status edit`, `history edit` and
+`review edit@tested --diff` see acknowledged publications, not pending writes.
+`pvisor exec edit@tested COMMAND` starts a fresh offline VM from an unapplied
+standalone OCI workspace. It does not restore processes or rootfs edits.
+`pvisor history pin edit@2 stable` pins an existing view without syncing, even
+while running. `edit@latest` uses the last publication. A bare stopped source
+selects its latest view. List host pins with `pvisor history edit --pinned`.
+Full apply and drop retain pinned views and their comparison baseline.
+`pvisor history unpin edit@stable` releases one name. Release all pins before
+removing or restarting the container. Use the full ID if its name is `pin` or `unpin`.
+Use `pvisor apply edit@tested --path app.txt --dry-run --diff` to
+preview before accepting a saved result. Historical writeback has a separate
+ledger and leaves the current proposal intact. Resolve any conflict before
+accepting another proposal. Historical apply is project-only and requires
+that the current proposal has not been applied, even partially.
+An interruption without confirmed completion blocks history, even for named
+publications. Keep the stage for diagnosis. Guest labels do not extend retention.
+
+`pvisor review NAME@2 --diff` compares with the original project, including
+inherited branch changes. To compare only two versions, use `pvisor review NAME@1..2 --diff`.
+If the list includes `v2`,
+read `pvisor inspect --files NAME@2 -- cat app.txt` or save a copy with
+`pvisor export NAME@2 --path app.txt -o NEWDIR`. Export before terminal
+cleanup. See [workspace versions](../../docs/src/en/reference/cli.md#workspace-versions).
 
 Multiple mounts, inherited hard links, special files, nested mountpoints and
 trees exceeding 65,536 entries or 64 MiB of regular files use native staging.

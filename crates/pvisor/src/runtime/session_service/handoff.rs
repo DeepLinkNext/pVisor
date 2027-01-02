@@ -27,6 +27,9 @@ pub struct ExportRequest {
 /// are copied. This is neither a merged snapshot nor an applicable patch.
 #[derive(Debug, serde::Serialize)]
 pub struct ExportResponse {
+    /// Saved workspace selector for a historical copy, never a writeback receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_version: Option<String>,
     /// Artifact manifest schema version; currently always 1.
     pub schema_version: u32,
     /// Execution identity from the validated historical Bundle, or None if absent.
@@ -54,6 +57,23 @@ pub struct ExportResponse {
 }
 
 impl SessionService {
+    /// Copy selected regular files from a confirmed saved workspace, including
+    /// unchanged baseline files. Uses the same output fences as project export.
+    /// Missing selections and unsupported types fail without publishing anything.
+    pub fn export_version(
+        context: &ServiceContext<'_>,
+        request: ExportRequest,
+        version: &str,
+    ) -> anyhow::Result<ExportResponse> {
+        #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+        return linux::export_version(context, request, version);
+        #[cfg(not(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = (context, request, version);
+            anyhow::bail!("workspace versions require Linux x86-64 RNGK");
+        }
+    }
+
     /// Export selected artifacts without consuming the stage or modifying the project.
     ///
     /// Requires exactly one of `all` or nonempty project-relative `paths`, a completed/sealed stage
@@ -293,6 +313,120 @@ mod linux {
             "export parent changed"
         );
         Ok(())
+    }
+
+    #[cfg(all(feature = "lsm-stage", target_arch = "x86_64"))]
+    pub(super) fn export_version(
+        context: &ServiceContext<'_>,
+        request: ExportRequest,
+        version: &str,
+    ) -> anyhow::Result<ExportResponse> {
+        ensure!(
+            request.all == request.paths.is_empty(),
+            "select --all or one or more --path values"
+        );
+        for path in &request.paths {
+            validate_relative(path)?;
+        }
+        let selected = SessionService::resolve(context, &request.session)?;
+        let _directory = crate::runtime::registry::SessionDirectoryLock::acquire_read(&selected)?;
+        let _session = super::super::lock_selected_session(context, &selected)?;
+        let history = SessionService::workspace_versions(context, &request.session)?;
+        let version = history.resolve(version)?.id.as_str();
+        let record = history.record();
+        super::super::check_selected_record(&selected, record)?;
+        let project = record.workspace.as_ref().context("missing workspace")?;
+        validate_absolute(project)?;
+        let original = absolute_dir(project)?;
+        let output_name = request
+            .output
+            .file_name()
+            .context("missing output directory name")?;
+        let parent_path = request
+            .output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        let destination = parent_path.join(output_name);
+        for protected in [
+            project.clone(),
+            record.stage_dir().canonicalize()?,
+            record.storage.canonicalize()?,
+            crate::host_transport::host_authority_root()?,
+        ] {
+            disjoint(&destination, &protected)?;
+        }
+        let mut entries = history.changes(None, version)?;
+        for path in &request.paths {
+            ensure!(
+                entries.iter().any(|e| e.relative_path() == *path),
+                "path {path:?} not present in {version}"
+            );
+        }
+        entries.retain(|e| {
+            request.all
+                || request
+                    .paths
+                    .iter()
+                    .any(|p| e.relative_path().starts_with(p))
+        });
+        ensure!(
+            !entries.is_empty(),
+            "no files in selected workspace version"
+        );
+        let pending = Pending::new(absolute_dir(&parent_path)?)?;
+        let files = pending.mkdir(&pending.root, OsStr::new("files"))?;
+        for entry in &entries {
+            let path = entry.relative_path();
+            validate_relative(&path)?;
+            let parent = pending.ancestors(&files, &path)?;
+            match entry.new_type {
+                Some(ChangeEntryType::File) => {
+                    use std::io::Write;
+                    let data = history
+                        .read(version, &path, u64::MAX)?
+                        .context("missing version file")?;
+                    open_at(&parent, path.file_name().unwrap(), false, true)?.write_all(&data)?;
+                }
+                Some(ChangeEntryType::Directory) => {
+                    pending.mkdir(&parent, path.file_name().unwrap())?;
+                }
+                _ => {
+                    return Err(unsupported(
+                        "historical export refuses symlinks and special files",
+                    ));
+                }
+            }
+        }
+        let run = &history
+            .bundle
+            .as_ref()
+            .context("export requires confirmed exit")?
+            .execution;
+        let response = ExportResponse {
+            workspace_version: Some(version.to_owned()),
+            schema_version: 1,
+            execution_id: record.execution_id.clone(),
+            state: run.state,
+            exit_code: run.exit_code,
+            partial_results: run.state != pvisor_core::ExecutionState::Completed
+                || run.exit_code.is_some_and(|code| code != 0),
+            session_id: record.session_id.clone(),
+            destination,
+            project_root: project.clone(),
+            entries,
+            deletions: vec![],
+        };
+        pending.finish(
+            context,
+            record,
+            &response,
+            &original,
+            &parent_path,
+            output_name,
+        )?;
+        Ok(response)
     }
 
     pub(super) fn export(
@@ -543,6 +677,7 @@ mod linux {
         );
         let run = &review.bundle.execution;
         let response = ExportResponse {
+            workspace_version: None,
             schema_version: 1,
             execution_id: (!run.execution_id.is_empty()).then(|| run.execution_id.clone()),
             state: run.state,
@@ -561,25 +696,51 @@ mod linux {
         let pending = Pending::new(parent)?;
         let files = pending.mkdir(&pending.root, OsStr::new("files"))?;
         for (path, mut source) in sources {
-            let mut directory = files.try_clone()?;
-            for c in path.parent().unwrap_or(Path::new("")).components() {
-                let std::path::Component::Normal(c) = c else {
-                    unreachable!()
-                };
-                directory = pending.mkdir(&directory, c)?;
-            }
+            let directory = pending.ancestors(&files, &path)?;
             let mut output = open_at(&directory, path.file_name().unwrap(), false, true)?;
             io::copy(&mut source, &mut output)?;
             output.set_permissions(Permissions::from_mode(0o600))?;
         }
-        let manifest = open_at(&pending.root, OsStr::new("manifest.json"), false, true)?;
-        serde_json::to_writer_pretty(manifest, &response)?;
-        context.check(record)?;
-        // Recheck the lexical workspace after callbacks; this compares identities
-        // only within this call, not against an unavailable historical identity.
-        same_directory(&_project, &project)?;
-        same_directory(&pending.parent, &parent_path)?;
-        pending.publish(output_name).map_err(|error| {
+        pending.finish(
+            context,
+            record,
+            &response,
+            &_project,
+            &parent_path,
+            output_name,
+        )?;
+        Ok(response)
+    }
+
+    impl Pending {
+        fn ancestors(&self, files: &File, path: &Path) -> anyhow::Result<File> {
+            let mut directory = files.try_clone()?;
+            for c in path.parent().unwrap_or(Path::new("")).components() {
+                let std::path::Component::Normal(c) = c else {
+                    anyhow::bail!("invalid export ancestor")
+                };
+                directory = self.mkdir(&directory, c)?;
+            }
+            Ok(directory)
+        }
+
+        fn finish(
+            self,
+            context: &ServiceContext<'_>,
+            record: &crate::ExecutionRecord,
+            response: &ExportResponse,
+            project: &File,
+            parent_path: &Path,
+            output_name: &OsStr,
+        ) -> anyhow::Result<()> {
+            let manifest = open_at(&self.root, OsStr::new("manifest.json"), false, true)?;
+            serde_json::to_writer_pretty(manifest, response)?;
+            context.check(record)?;
+            // Recheck the lexical workspace after callbacks; this compares identities
+            // only within this call, not against an unavailable historical identity.
+            same_directory(project, &response.project_root)?;
+            same_directory(&self.parent, parent_path)?;
+            self.publish(output_name).map_err(|error| {
             if error.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists) {
                 error.context(format!(
                     "export destination {:?} already exists; nothing was replaced. Choose a new directory with --output",
@@ -588,8 +749,8 @@ mod linux {
             } else {
                 error
             }
-        })?;
-        Ok(response)
+        })
+        }
     }
 
     struct Pending {

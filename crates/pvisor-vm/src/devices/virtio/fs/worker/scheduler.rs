@@ -1,5 +1,7 @@
 //! Queue-local execution with stealing directly from a blocked owner's ring.
 //! Backend I/O runs outside the ring mutex.
+use super::super::fuse::{InterruptIn, LkIn};
+use super::super::wire::reply_ok;
 use super::*;
 use crate::env::fs::QueueHandoff;
 use std::sync::atomic::AtomicU64;
@@ -98,6 +100,7 @@ impl Rescue {
 }
 
 struct Runtime {
+    waiting_locks: Mutex<std::collections::BTreeSet<u64>>,
     rescue: Option<Rescue>,
     lanes: Vec<Lane>,
     epoch: Instant,
@@ -372,6 +375,50 @@ impl Runtime {
         None
     }
 
+    fn body<T: ByteValued>(&self, request: &Request) -> Option<T> {
+        request
+            .buffers
+            .reader_writer_after(&self.execution.mem, std::mem::size_of::<InHeader>())
+            .ok()?
+            .0
+            .read_obj()
+            .ok()
+    }
+
+    // Return None only while the guest is entitled to wait. Keep the captured
+    // request and its descriptor lease on this lane, but continue servicing
+    // other requests, including the unlock, even with a single request queue.
+    fn lock_reply(&self, request: &Request, arg: LkIn, cancel: bool) -> Option<usize> {
+        let header = request.header;
+        let _session = self
+            .execution
+            .session
+            .read()
+            .expect("FUSE session poisoned");
+        let result = if cancel {
+            Err(io::Error::from_raw_os_error(libc::EINTR))
+        } else {
+            match &self.execution.server {
+                FsServer::ReadWrite(s) => s.try_lock(header, arg),
+                FsServer::ReadOnly(s) => s.try_lock(header, arg),
+                _ => Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP)),
+            }
+        };
+        if matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+            return None;
+        }
+        let Ok((_, writer)) = request.buffers.reader_writer_after(&self.execution.mem, 0) else {
+            return Some(0);
+        };
+        Some(
+            match result {
+                Ok(_) => reply_ok(None::<u8>, None, header.unique, writer),
+                Err(e) => reply_error(e, header.unique, writer),
+            }
+            .unwrap_or(0),
+        )
+    }
+
     fn run(&self, owner: usize, kick: &EventFd) {
         // Queue ownership includes waiting for the guest kick. There is no
         // coordinator-to-owner handoff in the ordinary request path.
@@ -388,7 +435,24 @@ impl Runtime {
         let mut events: [EpollEvent; 2] =
             std::array::from_fn(|_| EpollEvent::new(EventSet::empty(), 0));
         let mut cursor = owner;
+        let mut waiting: Vec<(Request, LkIn)> = Vec::new();
+        let mut retry = Instant::now();
         while !self.stopped.load(Ordering::Acquire) {
+            if !waiting.is_empty() && Instant::now() >= retry {
+                let mut i = 0;
+                while i < waiting.len() {
+                    let (request, arg) = &waiting[i];
+                    let id = request.header.unique;
+                    let cancelled = !self.waiting_locks.lock().unwrap().contains(&id);
+                    if let Some(len) = self.lock_reply(request, *arg, cancelled) {
+                        self.waiting_locks.lock().unwrap().remove(&id);
+                        self.publish(waiting.swap_remove(i).0, len);
+                    } else {
+                        i += 1;
+                    }
+                }
+                retry = Instant::now() + Duration::from_millis(10);
+            }
             if let Some(request) = self.next(owner, &mut cursor) {
                 self.profile.add(
                     if owner == HPQ_INDEX {
@@ -398,7 +462,27 @@ impl Runtime {
                     },
                     1,
                 );
-                let len = self.execute(&request, false);
+                if request.header.opcode == Opcode::Interrupt as u32 {
+                    if let Some(arg) = self.body::<InterruptIn>(&request) {
+                        self.waiting_locks.lock().unwrap().remove(&arg.unique);
+                    }
+                }
+                let lock = (request.header.opcode == Opcode::Setlkw as u32)
+                    .then(|| self.body::<LkIn>(&request))
+                    .flatten();
+                let len = if let Some(arg) = lock {
+                    let id = request.header.unique;
+                    self.waiting_locks.lock().unwrap().insert(id);
+                    let Some(len) = self.lock_reply(&request, arg, false) else {
+                        waiting.push((request, arg));
+                        self.lanes[owner].busy.store(false, Ordering::Release);
+                        continue;
+                    };
+                    self.waiting_locks.lock().unwrap().remove(&id);
+                    len
+                } else {
+                    self.execute(&request, false)
+                };
                 self.lanes[owner].started.store(0, Ordering::Release);
                 if request.header.opcode == Opcode::Read as u32 {
                     let _span = self.profile.span("read_publish");
@@ -413,7 +497,8 @@ impl Runtime {
             if self.stopped.load(Ordering::Acquire) {
                 break;
             }
-            match epoll.wait(events.len(), -1, &mut events) {
+            let timeout = if waiting.is_empty() { -1 } else { 10 };
+            match epoll.wait(events.len(), timeout, &mut events) {
                 Ok(count) => {
                     for event in &events[..count] {
                         if event.fd() == kick.as_raw_fd() {
@@ -425,6 +510,10 @@ impl Runtime {
                 }
                 Err(error) => debug!("filesystem lane epoll wait: {error}"),
             }
+        }
+        for (request, arg) in waiting {
+            let len = self.lock_reply(&request, arg, true).unwrap();
+            self.publish(request, len);
         }
     }
 
@@ -503,6 +592,7 @@ pub(super) fn serve(
         }
     }
     let runtime = Arc::new(Runtime {
+        waiting_locks: Mutex::default(),
         rescue: Rescue::for_queues(&queues),
         epoch: Instant::now(),
         lanes: queues
@@ -683,6 +773,7 @@ mod tests {
     fn runtime(mem: GuestMemoryMmap, queues: Vec<Queue>) -> Runtime {
         let worker = super::super::tests::queue_worker(mem, queues);
         Runtime {
+            waiting_locks: Mutex::default(),
             rescue: Rescue::for_queues(&worker.queues),
             epoch: Instant::now(),
             lanes: worker

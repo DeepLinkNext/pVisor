@@ -13,6 +13,12 @@ PVISOR_RUN_HOME="$HOME/.pvisor/runs" pvisor run --config "$task" \
 
 ## 常用宿主设置
 
+`PVISOR_GUEST_KERNEL=linux` 选择 Linux 固件，`rust-native` 选择 RNGK。
+Linux x86-64 的普通镜像运行优先使用兼容的内嵌 RNGK；配置文件启动的 VM Session 默认使用 Linux。
+`PVISOR_STAGE_BACKEND=auto`（默认）为符合条件的 RNGK 工作区选择 WAL + LSM。
+需要实时读取宿主 lower 时设置为 `native`。使用封存 rootfs 时，
+[单 VM 的 FLUSH 配置](config.md#prepared-rootfs)替代原来的进程级覆盖。
+
 | 变量 | 当前行为 |
 | --- | --- |
 | `PVISOR_RUN_HOME` | 默认任务存储根目录；未设置用 `~/.pvisor/runs`，无 HOME 时用系统临时目录 |
@@ -21,6 +27,7 @@ PVISOR_RUN_HOME="$HOME/.pvisor/runs" pvisor run --config "$task" \
 | `PVISOR_GCS_ENDPOINT` | OpenDAL 的 GCS API 宿主端点覆盖；非 loopback 必须用 HTTPS。仓库仍通过 `gs://BUCKET/PREFIX` 指定 |
 | `PVISOR_OCI_INSECURE_BLOB_HOSTS` | 允许 OCI blob 使用明文 HTTP 重定向的 `host[:port]` 逗号列表；为空时拒绝所有明文重定向。HTTPS 重定向无需列出 |
 | `PVISOR_CACHE_SERVER` | 共享镜像缓存端点；`off` 使用本地 Image Pack 池，未设置时探测按用户的 Unix socket，缺失则使用本地池 |
+| `PVISOR_CACHE_READ_ONLY` | 对象仓库只读模式（`true`/`1` 或 `false`/`0`）。未配置仓库时，`PVISOR_CACHE_SERVER=off` 选择可写本地池，不能同时启用只读模式。 |
 | `PVISOR_CACHE_TOKEN` | TCP 缓存端点的共享密钥，至少 16 字节；不要通过 `--pass-env` 交给 Agent |
 | `PVISOR_BIN` | 已废弃的 Python 启动器覆盖；安装的原生脚本不读取它。直接调用二进制路径或通过 `PATH` 选择 |
 | `XDG_CONFIG_HOME` | 用户策略根；未设置用 `~/.config` |
@@ -55,7 +62,7 @@ PVISOR_RUN_HOME="$HOME/.pvisor/runs" pvisor run --config "$task" \
 | `PVISOR_DIAG_WATCHDOG_IDLE_DEFER` | `1` | `pvisor_watchdog_defer=0` 或 `1` |
 | `PVISOR_DIAG_GUEST_PSI` | 不覆盖，沿用内核默认值 | 设置时追加 `psi=0` 或 `1` |
 
-`PVISOR_VM_FS_WRITEBACK` 控制 guest 写回：新建 staged VM 会话默认关闭，`1` 显式请求，`0` 关闭；未覆盖的恢复会话保留原协商模式，显式 `0` 拒绝已开启写回的快照。它与下方 host 写缓存互斥。验证范围为 Linux x86_64/KVM，不能据此外推 macOS。
+`PVISOR_VM_FS_WRITEBACK` 控制 guest 写回。未设置时，新建 staged VM 会话默认关闭，恢复会话保留原协商模式。`1`、`true` 或 `on` 请求开启，`0`、`false` 或 `off` 显式关闭。显式关闭时拒绝恢复已开启写回的快照。取值区分大小写，空值、非 UTF-8 和其他非法值现在会导致配置失败。guest 写回与 host 写缓存互斥。验证范围为 Linux x86_64/KVM，不能据此外推 macOS。
 
 固件协商 bit 42，按实际脏页与临时 FUSE WRITE 页施加背压，不累计 write 字节。每连接/BDI 的软压力目标是内核实际 RAM 的1/8，截在16–256 MiB，最多保留256个句柄 lease；提交与完成使用独立队列。干净页缓存不计入目标，rootfs/workspace独立BDI可各有一份，Linux全局dirty/回收规则继续约束总量。原生BDI另尽力申请16 MiB最低份额，失败有警告，不是固定字节保证。
 
@@ -67,7 +74,7 @@ PVISOR_RUN_HOME="$HOME/.pvisor/runs" pvisor run --config "$task" \
 
 `PVISOR_VM_FS_HOST_WRITEBACK` 是默认关闭的实验性 host 写缓存：未设置或 `0` 关闭，`1` 启用，其他值拒绝。当前只支持 Linux staged virtio-fs、guest writeback 关闭和 DAX 关闭；每连接 64 MiB payload、1024 个在途项，相邻连续写按最多 1 MiB 或 10 ms 聚合。显式同步与退出仍观察后台错误；完整 Agent IOCP 和自动卸载尚未接通。范围与同步合同见 [EXP-003](../design/experimental/agent-io-completion/index.md#host-write-buffer)。
 
-`PVISOR_VM_FS_HOST_WRITEBACK_CONFIG` 是私有工程调参 JSON，接受五个字段：`capacity_mib` 为 4–256、`sessions` 为 1–4096、`batch_kib` 为 4–4096 且不超过容量、`chunks` 为 1–64、`delay_us` 为 0–50000。未设置沿用上述默认参数；未知、重复字段、错误类型和越界值拒绝。前台资格检查不获取 native 写 I/O 锁，后台重检资格，同步屏障报告错误。这些不是稳定产品设置。曲线和适用范围见[文件系统 I/O 实验](../lab-notes/filesystem-io-performance-analysis.md)。
+`PVISOR_VM_FS_HOST_WRITEBACK_CONFIG` 是私有工程调参 JSON，接受五个字段：`capacity_mib` 为 4–256、`tasks` 为 1–4096、`batch_kib` 为 4–4096 且不超过容量、`chunks` 为 1–64、`delay_us` 为 0–50000。未设置沿用上述默认参数；未知、重复字段、错误类型和越界值拒绝。前台资格检查不获取 native 写 I/O 锁，后台重检资格，同步屏障报告错误。这些不是稳定产品设置。曲线和适用范围见[文件系统 I/O 实验](../lab-notes/filesystem-io-performance-analysis.md)。
 
 下面两个变量影响 Linux x86_64 musl 与 macOS ARM64 产品**构建时**嵌入的 guest 内核：
 

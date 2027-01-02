@@ -147,6 +147,7 @@ pub(crate) enum ReclaimPolicy {
 #[derive(Default)]
 pub struct VmResources {
     pub(crate) rust_native_kernel: bool,
+    pub(crate) readonly_flush_elision: bool,
     pub(crate) reclaim: ReclaimPolicy,
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
@@ -420,6 +421,7 @@ mod tests {
     fn default_vm_resources() -> VmResources {
         VmResources {
             rust_native_kernel: false,
+            readonly_flush_elision: false,
             reclaim: ReclaimPolicy::Disabled,
             shared_kernel_base: None,
             ram_backing: None,

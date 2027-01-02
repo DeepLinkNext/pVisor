@@ -227,7 +227,7 @@ jobs:
             fi
             # Keep each revision's probe adapter: the candidate routes staged
             # file workloads through rootfs WAL; the base lacks that API.
-            PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --locked --release -p pvisor-vm --example vm_api_case
+            PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$native" cargo build --locked --release -p pvisor-vm --features test_utils --example vm_api_case
             mkdir "$artifact/vm"
             cp "$fw" "$artifact/vm/libkrunfw.so.5"
             cp "$build/release/examples/vm_api_case" "$product/libkrunfw.SOURCE" "$artifact/vm/"

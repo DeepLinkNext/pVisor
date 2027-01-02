@@ -290,6 +290,9 @@ fn decorate(command: Command, aliases: &Aliases) -> Command {
                  A registered container ID keeps container semantics."
             .into();
     }
+    if matches!(path, "exec" | "container exec") {
+        extra.push_str("\nNAME@VERSION starts an independent offline VM from an unapplied OCI stage.\nUse pvisor history NAME first. Only the saved workspace is restored.");
+    }
     if !docker {
         let names = command.get_visible_aliases().collect::<Vec<_>>();
         if !names.is_empty() {
@@ -324,6 +327,7 @@ fn decorate(command: Command, aliases: &Aliases) -> Command {
                     id,
                     "workspace_stage"
                         | "workspace_from"
+                        | "versioned"
                         | "managed_memory"
                         | "memory_pool"
                         | "vm_shared_memory_pool"
@@ -349,6 +353,7 @@ fn decorate(command: Command, aliases: &Aliases) -> Command {
                     arg.get_id().as_str(),
                     "files"
                         | "checkpoint"
+                        | "at"
                         | "output_dir"
                         | "after_separator"
                         | "kind"
@@ -500,11 +505,15 @@ fn examples(path: &str) -> &'static [&'static str] {
             "web:/reports -",
         ],
         "attach" | "container attach" => &["dev", "--no-stdin web"],
-        "exec" | "container exec" => &["-it web sh", "web printenv PATH"],
+        "exec" | "container exec" => &[
+            "-it web sh",
+            "web printenv PATH",
+            "--name retry edit@2 sh test.sh",
+        ],
         "export" => &["-o web.tar web", "last --output ./results --path src"],
         "container export" => &["-o web.tar web"],
         "onboard" => &["--demo", ""],
-        "doctor" => &["", "--check-vm", "--json"],
+        "doctor" => &["", "--check-vm", "--workspace .", "--json"],
         "image df" | "image verify" => &["", "--json"],
         "image owners" => &[
             "",
@@ -567,6 +576,7 @@ fn examples(path: &str) -> &'static [&'static str] {
         "wait" | "container wait" => &["web", "web db"],
         "apply" => &[
             "edit --interactive",
+            "edit@stable --dry-run --diff --all",
             "edit --reviewed REVIEW_ID --path src --dry-run --diff --json",
             "edit --approved APPROVAL_ID --path src --json",
         ],
@@ -582,9 +592,19 @@ fn examples(path: &str) -> &'static [&'static str] {
             "edit --reviewed REMAINING_REVIEW_ID --json",
         ],
         "fork" => &["last --name experiment -- sh"],
+        "history" => &[
+            "edit",
+            "pin edit@3 stable",
+            "edit --pinned",
+            "unpin edit@stable",
+            "edit --applied",
+        ],
+        "history pin" => &["edit stable", "edit@3 tested", "edit@latest candidate"],
+        "history unpin" => &["edit@stable"],
         "resume" | "suspend" => &["last"],
         "review" => &[
             "edit --diff",
+            "edit@1..2 --diff",
             "edit --files",
             "edit --details",
             "edit --history",

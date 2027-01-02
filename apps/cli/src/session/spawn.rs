@@ -398,6 +398,13 @@ fn report_result(
             }
         } else {
             run_log!("Review: pvisor review {stage_argument} --diff");
+            if bundle
+                .orchestration
+                .get("pvisor.workspace_storage")
+                .is_some_and(|s| s["available"] == true)
+            {
+                run_log!("Saved versions until stage cleanup: pvisor history {stage_argument}");
+            }
             if bundle.safety.filesystem_changes_staged {
                 if super::review::stage_is_empty(filesystem) {
                     run_log!("No pending changes in this stage.");

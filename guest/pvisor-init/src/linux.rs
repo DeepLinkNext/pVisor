@@ -833,6 +833,13 @@ fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
         .transpose()?;
     // Finish the workspace mount before starting helpers that may access it.
     shares::install(&config, wal_root)?;
+    if config
+        .mounts
+        .iter()
+        .any(|m| m.tag == pvisor_init::api::WRITABLE_STAGE_TAG)
+    {
+        std::os::unix::fs::symlink("/proc/1/exe", "/dev/pvisor-save")?;
+    }
     if let Some(argv) = &config.agent {
         let program = argv
             .first()
@@ -1061,6 +1068,25 @@ fn vsock_listen(port: u32) -> io::Result<std::os::fd::OwnedFd> {
 
 pub fn main() {
     if unsafe { libc::getpid() } != 1 {
+        if std::env::args_os()
+            .next()
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name())
+            == Some("pvisor-save".as_ref())
+        {
+            let args: Vec<_> = std::env::args_os().skip(1).collect();
+            if let [name] = args.as_slice()
+                && let Some(name) = name.to_str()
+            {
+                match control::save(name) {
+                    Ok(()) => return,
+                    Err(error) => eprintln!("pvisor-save: {error}"),
+                }
+            } else {
+                eprintln!("usage: /dev/pvisor-save NAME");
+            }
+            std::process::exit(1);
+        }
         eprintln!("pvisor-init must run as PID 1");
         std::process::exit(125);
     }

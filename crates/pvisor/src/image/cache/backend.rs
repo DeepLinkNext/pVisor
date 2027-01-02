@@ -83,14 +83,6 @@ struct DirectoryPage {
     children: HashMap<Vec<u8>, Response>,
 }
 
-fn lazy_image_v2(value: Option<&OsStr>) -> bool {
-    value != Some(OsStr::new("0"))
-}
-
-fn index_pages_enabled(socket: bool, capability: bool, v2: bool, value: Option<&OsStr>) -> bool {
-    socket && capability && v2 && lazy_image_v2(value)
-}
-
 pub(super) struct RemoteFs {
     pub(super) downloads: Arc<Mutex<super::progress::Downloads>>,
     pub(super) reader: Arc<ContentReader>,
@@ -124,39 +116,17 @@ impl RemoteFs {
         metadata_cache: Option<PathBuf>,
         metadata_pages: bool,
     ) -> anyhow::Result<Self> {
-        Self::new_with_overrides(
-            client,
-            digest,
-            cache,
-            metadata_cache,
-            metadata_pages,
-            std::env::var_os("PVISOR_LAZY_IMAGE_V2").as_deref(),
-            std::env::var_os("PVISOR_LAZY_INDEX_PAGES").as_deref(),
-        )
-    }
-
-    fn new_with_overrides(
-        client: CacheClient,
-        digest: String,
-        cache: PathBuf,
-        metadata_cache: Option<PathBuf>,
-        metadata_pages: bool,
-        v2_override: Option<&OsStr>,
-        pages_override: Option<&OsStr>,
-    ) -> anyhow::Result<Self> {
-        let v2 = lazy_image_v2(v2_override);
         let client = Arc::new(client);
-        let metadata_reader =
-            if index_pages_enabled(client.is_socket(), metadata_pages, v2, pages_override) {
-                Some(super::portable::MetadataReader::new(
-                    client.clone(),
-                    digest.clone(),
-                    metadata_cache.as_ref().map(|cache| cache.join("binary")),
-                )?)
-            } else {
-                None
-            };
-        let prefetch_enabled = v2 && metadata_reader.is_none();
+        let metadata_reader = if client.is_socket() && metadata_pages {
+            Some(super::portable::MetadataReader::new(
+                client.clone(),
+                digest.clone(),
+                metadata_cache.as_ref().map(|cache| cache.join("binary")),
+            )?)
+        } else {
+            None
+        };
+        let prefetch_enabled = metadata_reader.is_none();
         let downloads = Arc::new(Mutex::new(super::progress::Downloads::default()));
         let reader = Arc::new(ContentReader {
             client: client.clone(),

@@ -116,6 +116,7 @@ pub(crate) struct LaunchPlan {
     pub config: VmConfig,
     pub boot: Boot,
     pub snapshot: bool,
+    pub readonly_flush_elision: bool,
     pub guest: GuestConfig,
     pub root: OverlayConfig,
     pub filesystems: Vec<(String, Filesystem)>,
@@ -206,6 +207,7 @@ impl LaunchPlan {
     pub(crate) fn image(
         self,
         shared_kernel_base: Option<PathBuf>,
+        seeded: bool,
     ) -> anyhow::Result<(Machine, ImageStorage)> {
         #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
         let fresh = self.config.kernel == GuestKernel::RustNative
@@ -214,7 +216,9 @@ impl LaunchPlan {
             && shared_kernel_base.is_none();
         #[cfg(not(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64")))]
         let fresh = false;
-        self.assemble("debug", fresh, |vm| configure_image(vm, shared_kernel_base))
+        self.assemble("debug", fresh, seeded, |vm| {
+            configure_image(vm, shared_kernel_base)
+        })
     }
 
     pub(super) fn workspace(
@@ -227,7 +231,7 @@ impl LaunchPlan {
         workspace_receipt: bool,
     ) -> anyhow::Result<(Machine, ImageStorage)> {
         let kernel = self.config.kernel;
-        self.assemble("trace", workspace_receipt, |vm| {
+        self.assemble("trace", workspace_receipt, false, |vm| {
             configure_workspace(vm, firmware, kernel, signal, idle, control_ready)?;
             Ok(root)
         })
@@ -237,6 +241,7 @@ impl LaunchPlan {
         self,
         level: &str,
         _allow_workspace_wal: bool,
+        seeded: bool,
         configure: impl FnOnce(&mut VmBuilder) -> anyhow::Result<Root>,
     ) -> anyhow::Result<(Machine, ImageStorage)> {
         #[cfg(target_os = "linux")]
@@ -246,6 +251,9 @@ impl LaunchPlan {
             VmPlatform::init_logging(level);
         }
         let mut vm = VmBuilder::from_config(self.config)?;
+        if self.readonly_flush_elision && self.config.kernel == GuestKernel::Linux {
+            vm.request_readonly_flush_elision()?;
+        }
         let live_fork = match self.boot {
             Boot::Fresh(backing) => {
                 if let Some(file) = backing {
@@ -272,25 +280,42 @@ impl LaunchPlan {
         #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
         let (root_mode, guest, filesystems, profile) = {
             let mut guest = guest;
-            if _allow_workspace_wal
+            let profile = if _allow_workspace_wal
                 && self.config.kernel == GuestKernel::RustNative
                 && !self.snapshot
                 && !matches!(root_mode, Root::Deferred(_))
-                && let Some(base) =
-                    super::workspace_wal::attach(&mut vm, &self.root, &mut guest, &filesystems)?
             {
-                (
-                    Root::Overlay,
-                    guest,
-                    Vec::new(),
-                    ImageStorage::WorkspaceWal(base),
-                )
+                super::workspace_wal::attach(&mut vm, &self.root, &mut guest, &filesystems, seeded)?
             } else {
-                (root_mode, guest, filesystems, ImageStorage::Native)
+                ImageStorage::NativeReason(
+                    if self.config.kernel != GuestKernel::RustNative {
+                        "Linux firmware does not support workspace WAL"
+                    } else {
+                        "workspace WAL requires a fresh VM without snapshot or shared backing"
+                    }
+                    .into(),
+                )
+            };
+            if matches!(profile, ImageStorage::WorkspaceWal(_)) {
+                (Root::Overlay, guest, Vec::new(), profile)
+            } else {
+                (root_mode, guest, filesystems, profile)
             }
         };
         #[cfg(not(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64")))]
         let profile = ImageStorage::Native;
+        if seeded {
+            match &profile {
+                ImageStorage::NativeReason(reason) => {
+                    anyhow::bail!("saved workspace requires WAL: {reason}")
+                }
+                ImageStorage::Native => {
+                    anyhow::bail!("saved workspace requires a WAL-enabled build")
+                }
+                #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+                ImageStorage::WorkspaceWal(_) => {}
+            }
+        }
         if self.snapshot {
             vm.snapshot_profile()?;
         }

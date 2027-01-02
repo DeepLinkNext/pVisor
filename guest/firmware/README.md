@@ -144,6 +144,12 @@ path and `PVISOR_TEST_DAMON_IMAGE` to a local image with `/bin/sh`, `cat`
 and `sleep`, then run `mise run fw -- test`. The test uses a disposable
 guest and checks startup, reclaim attempts and shutdown.
 
+The repeated-lookup comparison needs a CLI built with
+`cargo build --locked -p pvisor-cli -p pvisor-vm --features pvisor-vm/test_utils --bin pvisor`.
+Set `PVISOR_TEST_CLI` to that binary and `PVISOR_PREFETCH_TEST_IMAGE` to the
+local Python image. Production builds negotiate guest caching automatically
+and do not support the probe's cache overrides.
+
 ### Linux virtio-fs notifications
 
 New Linux x86_64/KVM VMs offer the `pVis` MMIO transport automatically.

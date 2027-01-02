@@ -126,7 +126,39 @@ The final list should no longer contain `pvisor-demo`. If it already stopped, sk
 | Image architecture mismatch | Use a native-architecture image; CPU emulation is not provided. |
 | Name in use or `exec` cannot find the container | Check `pvisor ps -a` and the sleep deadline. Remove only containers you recognize. |
 
-### Try `:stage` with the same image on Linux {#docker-stage}
+### Preview a local website {#preview-site}
+
+Use a fresh directory, an unused `preview` name and curl 7.71 or newer.
+Publish only on the host loopback interface. `run -d` returns an ID, not
+proof that HTTP is ready. The first request can get an empty reply.
+
+```bash
+mkdir site && echo first > site/index.html
+pvisor run -d --name preview -p 127.0.0.1::8000 -v "$PWD/site:/site:ro" \
+  python:3.12-slim python -u -m http.server 8000 --directory /site
+```
+
+If image preparation fails, check host DNS, proxy and TLS trust and retry
+`pvisor pull python:3.12-slim` before starting again. No new container exists
+at that point. Once you have an ID, check the response:
+
+```bash
+address=$(pvisor port preview 8000) &&
+curl --noproxy '*' -fsS --retry 5 --retry-all-errors --retry-delay 1 --max-time 3 "http://$address/"
+```
+
+Expect `first`. If retries run out, inspect `pvisor ps -a` and `pvisor logs preview`
+before trying `exec`. After success, change the host file and check for `second`
+without restarting the service. Then stop and remove it:
+
+```bash
+echo second > site/index.html
+curl --noproxy '*' -fsS --max-time 3 "http://$address/"
+pvisor stop -t 2 preview
+pvisor rm preview
+```
+
+### Try `:stage` with Alpine on Linux {#docker-stage}
 
 Use a [current CLI](installation.md#verify-installation) with `:stage`, `review --files` and `drop -i`. Choose a fresh directory and unused name. Run each block separately in an interactive terminal and stop on unexpected results.
 

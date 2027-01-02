@@ -29,7 +29,7 @@ impl Barrier {
             .ok_or_else(|| invalid("missing WAL target parent"))?;
         let target = File::open(parent)?;
         if root.template.fork_root.is_some() {
-            if root.tree_sync && incremental {
+            if incremental {
                 if let Some(slot) = tree_sync::prepare(replica)? {
                     return Ok(Self::ForkTree { slot, target });
                 }

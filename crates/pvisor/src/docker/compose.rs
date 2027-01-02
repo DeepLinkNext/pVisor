@@ -1229,6 +1229,7 @@ impl Project {
             healthcheck: None,
             no_healthcheck: false,
             branchable: false,
+            versioned: false,
         };
         self.apply_network(service, &mut config);
         for key in &service.secrets {

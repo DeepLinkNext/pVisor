@@ -129,7 +129,7 @@ the second clock data block; RNGK uses the same cycle conversion as monotonic.
 ### Experimental x86-64 vDSO redirection
 
 The pVisor launcher enables redirection by default for fresh x86-64
-Rust native guests with one vCPU. Set `PVISOR_RNGK_VDSO_REDIRECT=0` to
+Rust native guests with one vCPU. Only `test_utils` builds accept `PVISOR_RNGK_VDSO_REDIRECT=0` to
 disable it. SMP uses ordinary entry even with `PVISOR_RNGK_VDSO_REDIRECT=1`. Other explicit
 values disable redirection. Ordinary libc vDSO calls are unchanged. Eligible
 raw `getpid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid` and
@@ -195,7 +195,8 @@ With syscall profiling enabled, `REDIRECT_*` counts are subsets of their
 corresponding `SYS_*` entries, not additional syscalls. `GATEWAY_HITS`
 counts the subset completed without a full frame. Counts are folded into
 the profile on the next full trap, before syscall dispatch. In a fresh
-disposable root containing `/etc/hosts`, install the following probe:
+disposable root containing `/etc/hosts`, install the following probe. Build
+`vm_api_case` with `--features test_utils` for the off/on comparison:
 
 ```sh
 cc -static -pthread -O2 -mno-red-zone -Wall -Wextra -Werror \
@@ -605,7 +606,7 @@ optimizations. Neither changes queue topology, mutation ordering requirements
 or the caller's metadata TTL. Managed filesystems, shared memory windows,
 read-only attachments, OverlayFS and WAL retain their existing paths.
 
-- `PVISOR_VM_FS_ADAPTIVE_METADATA=1` opts into LOOKUP routing (device bit 9).
+- Only `test_utils` builds accept `PVISOR_VM_FS_ADAPTIVE_METADATA=1` for LOOKUP routing (device bit 9).
   A path walk across parents prefers the submitting TID's lane. Repeated
   lookups in one parent prefer its inode lane. The last parent is a lane
   hint, not an identity check. At most four queues are probed without
@@ -635,8 +636,9 @@ On eligible Linux x86_64/KVM shares it defaults on for single-vCPU guests
 or a single ordinary queue. On SMP, bit 25 enables synchronous foreground
 `GETATTR`; bit 26 also enables `LOOKUP`. Other operations keep parallel workers.
 
-On eligible mutable passthrough roots, `PVISOR_VM_FS_QUEUE_HANDOFF` defaults
-to `1` (bounded polling) on both single-vCPU and SMP boots. SMP snapshot
+Eligible mutable passthrough roots use bounded polling on both single-vCPU
+and SMP boots. Only `test_utils` builds read `PVISOR_VM_FS_QUEUE_HANDOFF`
+for the comparisons below. SMP snapshot
 profiles retain ordinary notifications. The queue lock serializes admission,
 polling and interrupt rearming. A busy queue, hiprio request or `FSYNC` keeps
 the interrupt path. The host must have at least two distinct physical cores
@@ -725,7 +727,7 @@ directory, credential context and request generation. Guest requests that
 may change names or attributes invalidate that generation. Directory search
 permissions still run through VFS; unimported names, negative lookups and
 userspace enumeration use ordinary FUSE. Imported attributes do not extend
-ordinary inode TTLs. `PVISOR_VM_GUEST_CACHE=0` disables the protocol.
+ordinary inode TTLs. Test builds with `test_utils` can disable the protocol with `PVISOR_VM_GUEST_CACHE=0`.
 Rust native virtio-fs selects the existing READINDEX (24) and immutable lazy
 OPEN (27) wire bits in its device allowlist, not as generic legacy features.
 
@@ -835,7 +837,7 @@ the guest memory size rather than a fixed byte ceiling.
 Empty caches and objects larger than the budget in resident bytes are not
 retained. Reopening an evicted object refetches bytes through the new handle.
 This is a bound on **idle data pages per mount**, not on active mappings or
-total VM memory. `PVISOR_VM_GUEST_CACHE=0` disables the guest data protocol.
+total VM memory. Only `test_utils` builds accept `PVISOR_VM_GUEST_CACHE=0` to disable the guest data protocol.
 Plain mutable passthrough and unqualified bind mounts are unchanged.
 
 ### Wall-clock deadline diagnostic
@@ -1332,8 +1334,8 @@ endpoint; only the socket inode and guest metadata are published. Unlinking
 the path permits a new bind without disconnecting existing peers. To check
 this, build `tests/socket_path.rs` like `tests/guest.rs` and run the static
 probe under a 30-second deadline in a fresh image with writable `/tmp` and
-`/app`. Set `PVISOR_GUEST_KERNEL=rust-native` and `PVISOR_REQUIRE_ROOT_WAL=1`
-on the host. Expect `SOCKET_PATH_OK` and exit zero.
+`/app`. Set `PVISOR_GUEST_KERNEL=rust-native` and use the `vm_api_case` probe
+with `--stage-workspace DIR --require-root-wal`. Expect `SOCKET_PATH_OK` and exit zero.
 
 The window reserves bytes 16 through 47 for a private restore seed.
 The root mask length starts at byte 48. On x86-64 WAL fork boots,
@@ -1345,8 +1347,8 @@ Whiteouts use `.wh.` on the host: hiding a lower name longer than 251 bytes
 fails with `ENAMETOOLONG` before promotion. Literal `.wh.*` names are reserved.
 The guest and host must agree on the WAL ABI before enabling the path.
 An incompatible embedded bundle uses the ordinary root rather than attempting
-WAL replay. Set `PVISOR_REQUIRE_ROOT_WAL=1` to fail startup instead of falling
-back when the WAL root is unavailable.
+WAL replay. An RNGK live fork or a builder with `require_root_wal()` rejects
+an unavailable WAL root instead of falling back.
 The guest uses at most 64 KiB per transfer and at most 2 MiB of outstanding
 payload. If a transfer buffer cannot grow, the guest can seal its existing
 bytes and start a smaller segment after reserving the complete next frame.

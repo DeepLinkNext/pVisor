@@ -34,18 +34,17 @@ doesn't change your shell configuration.
 No installation message? Check access to GitHub or see the
 [installation options](installation.md#installation-options).
 
-## 2. Check that pVisor can create a VM {#check-vm}
+## 2. Verify the installed CLI {#check-vm}
 
-Already ran `hello`? Go straight to [choosing files to keep](first-run.md). If an older CLI reports an unknown `doctor` command, use the platform checks above and try the image. [Check your build](installation.md#verify-installation) before reviewing edits.
+Use the installed path so an older copy on `PATH` cannot take precedence.
 
 ```sh
-"$HOME/.local/share/pvisor/cli/current/bin/pvisor" doctor --json
+"$HOME/.local/share/pvisor/cli/current/bin/pvisor" --version
 ```
 
-Look for `vm.can_create_vm` set to `true` and `vm.firmware` set to `embedded`
-or `bundled_unloaded`. The check creates an empty VM without booting a guest.
-
-If either value differs, check the [VM prerequisites](installation.md#docker-prerequisites).
+Expect a pVisor version. If the executable is missing, check the
+[installation path](installation.md#shell-installer). The stable example
+tests VM startup directly and does not require `doctor`.
 
 ## 3. Run Alpine and see `hello` {#run-container}
 

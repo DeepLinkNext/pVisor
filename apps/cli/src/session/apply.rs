@@ -15,6 +15,9 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Clone, Args, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApplyArgs {
+    #[arg(skip)]
+    #[serde(skip)]
+    version: Option<String>,
     #[arg(long, hide = true)]
     #[serde(default)]
     pub(crate) no_hints: bool,
@@ -134,6 +137,14 @@ pub(crate) fn run(mut args: ApplyArgs) -> i32 {
         return 2;
     }
     let result = (|| {
+        if let Some((source, version)) = super::stage_source::split_version(&args.selector)? {
+            anyhow::ensure!(
+                !version.contains("..") && !args.rootfs && args.mount.is_none(),
+                "apply a single project version without --rootfs or --mount"
+            );
+            args.selector = source;
+            args.version = Some(version);
+        }
         let source = crate::session::stage_source::resolve(
             Some(&args.selector),
             &args.store,
@@ -199,7 +210,11 @@ fn request(
     dry_run: bool,
     expected_plan: Option<String>,
 ) -> anyhow::Result<ApplyCommandResponse> {
-    SessionService::apply_command(&args.context(), apply_request(args, dry_run, expected_plan))
+    let request = apply_request(args, dry_run, expected_plan);
+    if let Some(version) = &args.version {
+        return SessionService::apply_version(&args.context(), request, version, |_, _| Ok(()));
+    }
+    SessionService::apply_command(&args.context(), request)
 }
 
 fn apply_request(
@@ -257,11 +272,15 @@ fn preview_diff(
 ) -> anyhow::Result<ApplyCommandResponse> {
     let mut text = String::new();
     let mut summary = DiffSummary::default();
-    let response = SessionService::observe_apply_preview(
-        &args.context(),
-        apply_request(args, true, expected_plan),
-        |record, preview| collect_diff(record, preview, &mut text, &mut summary),
-    )?;
+    let request = apply_request(args, true, expected_plan);
+    let observe = |record: &ExecutionRecord, preview: &ApplyCommandResponse| {
+        collect_diff(record, preview, &mut text, &mut summary)
+    };
+    let response = if let Some(version) = &args.version {
+        SessionService::apply_version(&args.context(), request, version, observe)?
+    } else {
+        SessionService::observe_apply_preview(&args.context(), request, observe)?
+    };
     let response = check_selection(args, response);
     if args.json && matches!(response.status.as_str(), "ready" | "no_changes") {
         #[derive(serde::Serialize)]
@@ -296,6 +315,19 @@ fn preview_diff(
     Ok(response)
 }
 
+fn display_source(response: &ApplyCommandResponse, args: &ApplyArgs) -> String {
+    let mut source = args
+        .container
+        .as_ref()
+        .map(|hint| hint.argument.clone())
+        .unwrap_or_else(|| crate::terminal::shell::quote_path(&response.source.stage));
+    if let Some(version) = &args.version {
+        source.push('@');
+        source.push_str(version);
+    }
+    source
+}
+
 fn print_approved_command(response: &ApplyCommandResponse, args: &ApplyArgs) {
     use crate::terminal::shell::quote_path;
     let Some(id) = &response.approval_id else {
@@ -309,7 +341,10 @@ fn print_approved_command(response: &ApplyCommandResponse, args: &ApplyArgs) {
     if stage.to_str().is_none() || args.paths.iter().any(|p| p.to_str().is_none()) {
         return;
     }
-    let mut command = format!("pvisor apply {} --approved {id}", quote_path(stage));
+    let mut command = format!(
+        "pvisor apply {} --approved {id}",
+        display_source(response, args)
+    );
     if args.require_changes {
         command.push_str(" --require-changes");
     }
@@ -361,7 +396,9 @@ fn render(response: &ApplyCommandResponse, args: &ApplyArgs) -> anyhow::Result<(
         return Ok(());
     }
     println!("apply: {}", response.status);
-    if !args.interactive {
+    if args.container.is_some() || args.version.is_some() {
+        println!("Source: {}", display_source(response, args));
+    } else if !args.interactive {
         println!("Source: {}", response.source.session_id);
         println!("Stage: {}", response.source.stage.display());
     }
@@ -389,7 +426,8 @@ fn render(response: &ApplyCommandResponse, args: &ApplyArgs) -> anyhow::Result<(
         eprintln!("blocker: {blocker}");
     }
     if let Some(execution) = &response.execution {
-        if args.interactive
+        if args.version.is_none()
+            && args.interactive
             && response.status == "applied"
             && execution.ledger_confirmed
             && !execution.recovery_required
@@ -434,7 +472,23 @@ fn render(response: &ApplyCommandResponse, args: &ApplyArgs) -> anyhow::Result<(
             eprintln!("{error}");
         }
     }
-    println!("{}", outcome(response));
+    if args.version.is_some() && response.status == "blocked" {
+        let parent = args
+            .container
+            .as_ref()
+            .map(|hint| hint.argument.clone())
+            .unwrap_or_else(|| crate::terminal::shell::quote_path(&response.source.stage));
+        println!(
+            "No target changes were made. Check pvisor history {parent} --applied and pvisor review {} --diff",
+            display_source(response, args)
+        );
+    } else if args.version.is_some() && response.status == "applied" {
+        println!(
+            "Saved selection applied. The current proposal and its versions were not consumed. Verify the target separately."
+        );
+    } else {
+        println!("{}", outcome_for(response, &display_source(response, args)));
+    }
     if !args.diff {
         print_approved_command(response, args);
     }
@@ -445,8 +499,15 @@ fn count(value: Option<usize>) -> String {
     value.map_or_else(|| "unknown".into(), |n| n.to_string())
 }
 
+#[cfg(test)]
 fn outcome(response: &ApplyCommandResponse) -> String {
-    let stage = crate::terminal::shell::quote_path(&response.source.stage);
+    outcome_for(
+        response,
+        &crate::terminal::shell::quote_path(&response.source.stage),
+    )
+}
+
+fn outcome_for(response: &ApplyCommandResponse, stage: &str) -> String {
     let execution = response.execution.as_ref();
     if execution.is_some_and(|e| e.recovery_required) {
         return format!(
@@ -944,6 +1005,7 @@ mod tests {
             mode: "execute".into(),
             status: "applied".into(),
             source: ApplyCommandSource {
+                workspace_version: None,
                 session_id: "edit".into(),
                 stage: "/stage with spaces".into(),
                 execution_id: None,

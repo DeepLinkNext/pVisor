@@ -907,8 +907,10 @@ impl Stage {
             healthcheck: None,
             no_healthcheck: false,
             branchable: false,
+            versioned: false,
         };
         let profile = ContainerProfile {
+            workspace_seed: None,
             name: format!("build_{}", uuid()),
             image: base.image.clone(),
             config,

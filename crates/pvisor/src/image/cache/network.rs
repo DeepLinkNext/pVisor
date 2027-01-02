@@ -1100,10 +1100,10 @@ mod v2_tests {
                 let _ = self.0.wait();
             }
         }
-        let (temp, server, client, handle, _) =
-            super::super::backend::tests::portable_fixture(false);
-        for upstream in ["0", "1"] {
-            for bridge in ["0", "1"] {
+        for tcp in [false, true] {
+            let (temp, server, client, handle, _) =
+                super::super::backend::tests::portable_fixture(tcp);
+            for unsupported_version in [1, 3] {
                 let directory = tempfile::tempdir_in(temp.path()).unwrap();
                 fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
                 let socket = directory.path().join("bridge.sock");
@@ -1128,8 +1128,6 @@ mod v2_tests {
                         // "test NAME ... " without a newline.
                         .args(["--exact", &test, "--ignored", "--nocapture", "--quiet"])
                         .env(INTERNAL_ENV, descriptor.path())
-                        .env("PVISOR_LAZY_BRIDGE_V2", bridge)
-                        .env("PVISOR_LAZY_IMAGE_V2", upstream)
                         .env(METRICS_ENV, directory.path())
                         .env_remove(crate::env::runner::RUNNER_SPEC_ENV)
                         .stdin(Stdio::null())
@@ -1176,7 +1174,7 @@ mod v2_tests {
                     .unwrap();
                 send(
                     &mut guest,
-                    1,
+                    unsupported_version,
                     Request::Read {
                         digest: handle.clone(),
                         path: b"large".to_vec(),
@@ -1232,8 +1230,8 @@ mod v2_tests {
                 assert_eq!(words[6], 1);
                 assert!(words[9] > 0);
             }
+            assert_eq!(server.reads.load(Ordering::Relaxed), 2);
         }
-        assert_eq!(server.reads.load(Ordering::Relaxed), 4);
     }
 
     #[test]

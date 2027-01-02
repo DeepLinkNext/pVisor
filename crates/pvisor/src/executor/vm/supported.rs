@@ -7,7 +7,7 @@ use crate::env::{
     ram::POOL_ENV,
     runner::{
         CONTROL_FD_ENV, IDLE_FD_ENV, LOADER_ENV, NETWORK_FD_ENV, RAM_FD_ENV, RAW_READY_FD_ENV,
-        READONLY_FLUSH_ENV, RUNNER_SPEC_ENV,
+        RUNNER_SPEC_ENV,
     },
 };
 use crate::executor::{ExecutionContext, Executor, ExecutorOutput, SessionEnd as End};
@@ -302,6 +302,8 @@ pub(super) struct RunnerSpec {
     warm_root: bool,
     #[serde(default)]
     immutable_root_stage: bool,
+    #[serde(default)]
+    readonly_flush_elision: bool,
     pub(super) cpus: u8,
     pub(super) memory_mib: u32,
     #[serde(default)]
@@ -721,6 +723,7 @@ impl VmExecutor {
         super::checkpoint::compatibility(firmware.as_deref())
     }
     pub fn new(mut settings: VmSettings) -> anyhow::Result<Self> {
+        pvisor_vm::api::VmPlatform::validate_guest_writeback()?;
         anyhow::ensure!(
             !settings.observe_vcpu_waits
                 || cfg!(any(
@@ -1145,38 +1148,26 @@ fn scrub_runner_loader_environment(command: &mut Command) {
     }
 }
 
-// Keep the generic VM worker's unset default unchanged. Only an authenticated
-// prepared selector already rejects execution capture/restore; an SDK owner or
-// Immutable declaration alone does not establish that lifecycle contract.
-fn configure_prepared_rootfs_flush_environment(
-    command: &mut Command,
-    executor: &VmExecutor,
-    runner: &RunnerSpec,
-    setting: Option<&std::ffi::OsStr>,
-) {
-    if let Some(setting) = setting {
-        // Preserve explicit 0/1 and invalid/non-UTF8 values byte-for-byte. The
-        // filesystem worker still owns strict parsing and error reporting.
-        command.env(READONLY_FLUSH_ENV, setting);
-        return;
-    }
+// An SDK owner or Immutable declaration alone does not exclude snapshot capture.
+fn prepared_rootfs_flush_elision(executor: &VmExecutor, runner: &RunnerSpec) -> bool {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        || executor.settings.preserve_readonly_flush
         || runner.checkpoint.is_some()
         || runner.restore.is_some()
     {
-        return;
+        return false;
     }
     let (Some(selected), Some(owner)) = (
         executor.settings.prepared_rootfs.as_ref(),
         executor.rootfs_base.as_ref(),
     ) else {
-        return;
+        return false;
     };
     let root = owner.0.root();
-    if selected.base != *owner.0.reference()
-        || executor.settings.rootfs.as_deref() != Some(root.as_path())
-        || runner.root.lowers.len() != runner.root.lower_mutability.len()
-        || !runner
+    selected.base == *owner.0.reference()
+        && executor.settings.rootfs.as_deref() == Some(root.as_path())
+        && runner.root.lowers.len() == runner.root.lower_mutability.len()
+        && runner
             .root
             .lowers
             .iter()
@@ -1184,12 +1175,6 @@ fn configure_prepared_rootfs_flush_environment(
             .any(|(lower, mutability)| {
                 lower == &root && *mutability == pvisor_overlay_core::LayerMutability::Immutable
             })
-    {
-        return;
-    }
-    // This preference affects only this native child. INIT and each successful
-    // OPEN retain the existing platform, peer, filesystem and handle checks.
-    command.env(READONLY_FLUSH_ENV, "1");
 }
 
 // Reserved runner status, accepted only alongside a verified suspend receipt.
@@ -1438,6 +1423,7 @@ impl VmExecutor {
             warm_root: root_gate.is_some(),
             immutable_root_stage: (self.settings.image.is_some() || self.rootfs_base.is_some())
                 && root_is_image,
+            readonly_flush_elision: false,
             cpus: self.settings.cpus as u8,
             memory_mib,
             ram_dedup: self.settings.ram_dedup,
@@ -1448,6 +1434,7 @@ impl VmExecutor {
             restore: None,
         };
         self.finalize_devices(context, &mut runner, &mut authority_paths, root)?;
+        runner.readonly_flush_elision = prepared_rootfs_flush_elision(self, &runner);
         #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
         if let (Some(drivers), Some(workspace)) = (&context.drivers, &runner.workspace)
             && runner.checkpoint.is_none()
@@ -1803,12 +1790,6 @@ impl VmExecutor {
             .stderr(stdio(invocation.stderr))
             .kill_on_drop(true)
             .process_group(0);
-        configure_prepared_rootfs_flush_environment(
-            &mut command,
-            self,
-            &runner,
-            env::os(READONLY_FLUSH_ENV).as_deref(),
-        );
         // Policy is carried in RunnerSpec, never inherited as an alias.
         command.env_remove(POOL_ENV);
         let diagnostic_runner =
@@ -2680,6 +2661,7 @@ fn run_linked_krun(
         },
         boot,
         snapshot: spec.checkpoint.is_some(),
+        readonly_flush_elision: spec.readonly_flush_elision,
         guest,
         root: spec
             .root
@@ -3832,34 +3814,18 @@ mod tests {
         (directory, executor, runner)
     }
 
-    fn prepared_rootfs_flush_command_setting(
-        executor: &VmExecutor,
-        runner: &RunnerSpec,
-        setting: Option<&std::ffi::OsStr>,
-    ) -> Option<std::ffi::OsString> {
-        let mut command = Command::new("unused-runner");
-        configure_prepared_rootfs_flush_environment(&mut command, executor, runner, setting);
-        command
-            .as_std()
-            .get_envs()
-            .find(|(key, _)| *key == std::ffi::OsStr::new(READONLY_FLUSH_ENV))
-            .and_then(|(_, value)| value.map(std::ffi::OsStr::to_owned))
-    }
-
     #[test]
     fn prepared_rootfs_flush_default_requires_matching_owner_and_final_lower() {
         let (_directory, executor, mut runner) = prepared_rootfs_flush_fixture();
-        let expected = cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            .then(|| std::ffi::OsString::from("1"));
         assert_eq!(
-            prepared_rootfs_flush_command_setting(&executor, &runner, None),
-            expected
+            prepared_rootfs_flush_elision(&executor, &runner),
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
         );
         assert!(!executor.descriptor().supports_checkpoint);
 
         let mut missing_owner = executor.clone();
         missing_owner.rootfs_base = None;
-        assert!(prepared_rootfs_flush_command_setting(&missing_owner, &runner, None).is_none());
+        assert!(!prepared_rootfs_flush_elision(&missing_owner, &runner));
         let mut wrong_generation = executor.clone();
         wrong_generation
             .settings
@@ -3869,37 +3835,34 @@ mod tests {
             .base
             .id
             .push('x');
-        assert!(prepared_rootfs_flush_command_setting(&wrong_generation, &runner, None).is_none());
+        assert!(!prepared_rootfs_flush_elision(&wrong_generation, &runner));
         let mut wrong_root = executor.clone();
         wrong_root.settings.rootfs = Some(PathBuf::from("/different-root"));
-        assert!(prepared_rootfs_flush_command_setting(&wrong_root, &runner, None).is_none());
+        assert!(!prepared_rootfs_flush_elision(&wrong_root, &runner));
 
         let root = runner.root.lowers[0].clone();
         runner.root.lowers[0] = PathBuf::from("/different-lower");
-        assert!(prepared_rootfs_flush_command_setting(&executor, &runner, None).is_none());
+        assert!(!prepared_rootfs_flush_elision(&executor, &runner));
         runner.root.lowers[0] = root;
         runner.root.lower_mutability[0] = pvisor_overlay_core::LayerMutability::Mutable;
-        assert!(prepared_rootfs_flush_command_setting(&executor, &runner, None).is_none());
+        assert!(!prepared_rootfs_flush_elision(&executor, &runner));
         runner.root.lower_mutability.clear();
-        assert!(prepared_rootfs_flush_command_setting(&executor, &runner, None).is_none());
+        assert!(!prepared_rootfs_flush_elision(&executor, &runner));
     }
 
     #[test]
-    fn prepared_rootfs_flush_explicit_values_preserve_strict_worker_input() {
-        use std::os::unix::ffi::OsStringExt;
-        let (_directory, executor, runner) = prepared_rootfs_flush_fixture();
-        for value in [
-            std::ffi::OsString::from("0"),
-            std::ffi::OsString::from("1"),
-            std::ffi::OsString::from("invalid"),
-            std::ffi::OsString::from(""),
-            std::ffi::OsString::from_vec(vec![0xff]),
-        ] {
-            assert_eq!(
-                prepared_rootfs_flush_command_setting(&executor, &runner, Some(&value)),
-                Some(value)
-            );
-        }
+    fn prepared_rootfs_flush_opt_out_is_per_vm() {
+        let (_directory, executor, mut runner) = prepared_rootfs_flush_fixture();
+        let mut opted_out = executor.clone();
+        opted_out.settings.preserve_readonly_flush = true;
+        assert!(!prepared_rootfs_flush_elision(&opted_out, &runner));
+        runner.readonly_flush_elision = prepared_rootfs_flush_elision(&executor, &runner);
+        let wire = serde_json::to_vec(&runner).unwrap();
+        let child: RunnerSpec = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(
+            child.readonly_flush_elision,
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        );
     }
 
     #[test]
@@ -3912,7 +3875,7 @@ mod tests {
         assert!(settings.rootfs_immutable);
         let ordinary = VmExecutor::new(settings).unwrap();
         assert!(ordinary.descriptor().supports_checkpoint);
-        assert!(prepared_rootfs_flush_command_setting(&ordinary, &runner, None).is_none());
+        assert!(!prepared_rootfs_flush_elision(&ordinary, &runner));
         let owned_only = ordinary
             .with_rootfs_base(
                 executor
@@ -3925,15 +3888,7 @@ mod tests {
             )
             .unwrap();
         assert!(owned_only.descriptor().supports_checkpoint);
-        assert!(prepared_rootfs_flush_command_setting(&owned_only, &runner, None).is_none());
-        assert_eq!(
-            prepared_rootfs_flush_command_setting(
-                &owned_only,
-                &runner,
-                Some(std::ffi::OsStr::new("0"))
-            ),
-            Some(std::ffi::OsString::from("0"))
-        );
+        assert!(!prepared_rootfs_flush_elision(&owned_only, &runner));
     }
 
     #[test]
@@ -3953,7 +3908,7 @@ mod tests {
             session_id: "run".into(),
             execution_id: "execution".into(),
         });
-        assert!(prepared_rootfs_flush_command_setting(&executor, &runner, None).is_none());
+        assert!(!prepared_rootfs_flush_elision(&executor, &runner));
         runner.checkpoint = None;
         runner.restore = Some(super::super::checkpoint::RestoreLaunch {
             ram_extents: Vec::new(),
@@ -3961,7 +3916,7 @@ mod tests {
             copies: vec![],
             shared_readonly_lowers: vec![],
         });
-        assert!(prepared_rootfs_flush_command_setting(&executor, &runner, None).is_none());
+        assert!(!prepared_rootfs_flush_elision(&executor, &runner));
     }
 
     #[test]

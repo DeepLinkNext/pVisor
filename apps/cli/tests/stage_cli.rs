@@ -185,6 +185,9 @@ fn run_help_describes_root_without_requiring_an_image() {
         "--memory",
         "--cpus",
         "--network",
+        "not plain IMAGE",
+        "--workspace-stage",
+        "numeric UID:GID",
         "@root",
         "Linux",
     ] {
@@ -216,6 +219,10 @@ fn foreground_only_options_fail_before_image_lookup() {
             assert_eq!(output.status.code(), Some(125), "{output:?}");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains("requires @host or @root"), "{stderr}");
+            if option.starts_with("--timeout") {
+                assert!(stderr.contains("plain run IMAGE has no execution deadline"));
+                assert!(stderr.contains("--workspace-stage"));
+            }
             fixture.assert_inert();
         }
     }

@@ -140,18 +140,27 @@ impl Storage {
         }
         let lease = open(&format, false)?;
         check_file(&lease)?;
-        fs2::FileExt::try_lock_exclusive(&lease)?;
+        let published = matches!(mode, super::OpenMode::Published(_));
+        if !published {
+            fs2::FileExt::try_lock_exclusive(&lease)?;
+        }
         let (digest, segmented) = identity(&lease)?;
+        if published && !segmented {
+            return Err(invalid("published view requires segmented WAL"));
+        }
         let genesis = Revision { number: 0, digest };
         let data = OpenOptions::new()
             .read(true)
-            .append(true)
+            .append(!published)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(root.join("1.seg"))?;
         check_file(&data)?;
         // A previous writer may have lost the final directory sync acknowledgement.
-        open(&wal, true)?.sync_all()?;
-        workspace.sync_all()?;
+        let logs = open(&wal, true)?;
+        if !published {
+            logs.sync_all()?;
+            workspace.sync_all()?;
+        }
         Ok((
             Self {
                 wal,
@@ -167,6 +176,15 @@ impl Storage {
 
     pub(super) fn segmented(&self) -> bool {
         self.segments.is_some()
+    }
+
+    pub(super) fn published_record(
+        &self,
+        reader: &mut wal::PackReader,
+        starts: &[u64],
+        number: u64,
+    ) -> io::Result<Vec<u8>> {
+        reader.record(&self.wal, starts, number)
     }
 
     pub(super) fn starts(&self) -> io::Result<Vec<u64>> {
@@ -291,9 +309,13 @@ impl Storage {
         Ok(data)
     }
 
-    pub(super) fn copy_live(&mut self, source: &Self, changes: &mut Changes) -> io::Result<()> {
+    pub(super) fn copy_live<'a>(
+        &mut self,
+        source: &Self,
+        entries: impl Iterator<Item = &'a mut Extent>,
+    ) -> io::Result<()> {
         let mut copied = BTreeMap::new();
-        for extent in changes.values_mut().flatten() {
+        for extent in entries {
             let key = (extent.offset, extent.length, extent.digest);
             if let Some(offset) = copied.get(&key) {
                 extent.offset = *offset;

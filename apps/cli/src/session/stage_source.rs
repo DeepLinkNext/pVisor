@@ -3,6 +3,49 @@ use anyhow::{Context, ensure};
 use pvisor::docker::{Container, Store};
 use std::path::{Path, PathBuf};
 
+/// Split only the target argument. Never reinterpret an existing path as
+/// permission to launch a different workspace.
+pub(crate) fn split_version(selector: &Path) -> anyhow::Result<Option<(PathBuf, String)>> {
+    let Some((source, suffix)) = selector.to_str().and_then(|s| s.rsplit_once('@')) else {
+        return Ok(None);
+    };
+    if source.is_empty() || suffix.contains('/') {
+        return Ok(None);
+    }
+    let valid = |value: &str| {
+        let number = value.strip_prefix('v').unwrap_or(value);
+        matches!(value, "initial" | "latest")
+            || pvisor::session_service::WorkspaceStorage::valid_name(value)
+            || (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !valid(suffix)
+        && !suffix
+            .split_once("..")
+            .is_some_and(|(a, b)| valid(a) && valid(b))
+    {
+        return Ok(None);
+    }
+    ensure!(
+        !present(selector)?,
+        "ambiguous version selector {selector:?}: a local path exists; use the full container ID or an explicit --at option"
+    );
+    Ok(Some((source.into(), suffix.into())))
+}
+
+pub(crate) fn take_version(
+    selector: &mut Option<PathBuf>,
+    at: &mut Option<String>,
+) -> anyhow::Result<()> {
+    if let Some(path) = selector
+        && let Some((source, version)) = split_version(path)?
+    {
+        ensure!(at.is_none(), "use either SOURCE@VERSION or --at, not both");
+        *path = source;
+        *at = Some(version);
+    }
+    Ok(())
+}
+
 /// Prefer the catalog name only when it cannot select a workspace or task.
 pub(crate) fn container_argument<'a>(name: &'a str, id: &'a str) -> &'a str {
     if name != "last"
@@ -93,12 +136,18 @@ pub(crate) fn resolve(
         .context("container selector must be UTF-8")?;
     let stage = Store::discover()?.staged_mount_stage(name, mount).map_err(|error| {
         let Some(info) = error.downcast_ref::<pvisor::docker::MountSelectionError>() else {
+            if matches!(hint, MountHint::Review(args) if args.versions || args.at.is_some() || args.from.is_some()) {
+                return error.context("history unavailable: versions require a stopped run with confirmed completion. After an interruption preserve the workspace; a publication alone is not a completed run");
+            }
             return error;
         };
         let Some(option) = info.targets.iter().find_map(|path| mount_option(path)) else {
             return error;
         };
         let suggestion = match hint {
+            MountHint::Review(args) if args.versions => {
+                format!("Example: pvisor history {} {option}", info.id)
+            }
             MountHint::Review(args) => {
                 let mut example = format!("Example: pvisor review {} {option}", info.id);
                 for (enabled, flag) in [
@@ -144,6 +193,27 @@ pub(crate) fn resolve(
 /// for apply's separate checks on internal stage paths and symlink aliases.
 pub(crate) fn session_source(selector: &Path, storage: &Path) -> anyhow::Result<Option<Source>> {
     find_session_source(selector, storage, Lookup::Stage)
+}
+
+/// Never let live image routing take precedence over a path or Session.
+pub(crate) fn image(
+    selector: &Path,
+    storage: &Path,
+) -> anyhow::Result<Option<Box<pvisor::docker::Instance>>> {
+    if selector.file_name() != Some(selector.as_os_str())
+        || selector == Path::new("last")
+        || present(selector)?
+        || pvisor::lookup_session_id(selector, storage)?.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(name) = selector.to_str() else {
+        return Ok(None);
+    };
+    match Store::find_existing_container(name)? {
+        Some(Container::Image(instance)) => Ok(Some(instance)),
+        _ => Ok(None),
+    }
 }
 
 /// For exec and kill, only explicit paths may select a local workspace.
@@ -251,5 +321,36 @@ fn present(path: &Path) -> std::io::Result<bool> {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_suffix_selects_a_version() {
+        let temp = tempfile::tempdir().unwrap();
+        for suffix in [
+            "1",
+            "v2",
+            "latest",
+            "initial",
+            "2..3",
+            "tag",
+            "stable..latest",
+        ] {
+            let source = temp.path().join("work@tree");
+            let target = temp.path().join(format!("work@tree@{suffix}"));
+            assert_eq!(
+                split_version(&target).unwrap(),
+                Some((source, suffix.to_string()))
+            );
+            std::fs::create_dir(&target).unwrap();
+            assert!(split_version(&target).is_err());
+        }
+        for path in ["@root", "@host", "name@bad.tag", "a@1/b", "plain"] {
+            assert!(split_version(Path::new(path)).unwrap().is_none());
+        }
     }
 }

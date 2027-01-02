@@ -7,7 +7,8 @@
 ## 当前边界
 
 Guest 和 Host 必须匹配 [WAL ABI](kernel/core/src/fs/fs_impls/virtiofs/wal_abi_version)
-（当前为 10）。不匹配时回退到普通根；`PVISOR_REQUIRE_ROOT_WAL=1` 要求启动失败。
+（当前为 10）。不匹配时普通启动回退到普通根；RNGK Live Fork 或显式调用
+`require_root_wal()` 的 VM 必须拒绝启动。
 协议、对象类型与限制见 [Guest 契约](README.md#tests-and-hardware-acceptance)
 和 [Host 实现](../../crates/pvisor-vm/src/root_stage.rs)。
 
@@ -18,7 +19,7 @@ Guest 和 Host 必须匹配 [WAL ABI](kernel/core/src/fs/fs_impls/virtiofs/wal_a
   已确认前缀可归还预算，逻辑偏移不回绕。分别观察存活数据、spool 已分配块、
   恢复副本和文件缓存，不能用日志逻辑长度代表物理占用。
 - **回收有两条路径。** Guest 可提示释放已同步且无引用的完整 64 KiB 块，排除映射前缀。
-  独立 Linux x86_64 根可显式启用[实验性 checkpoint 读回](../../crates/pvisor-vm/README.md#guest-checkpoint-handoff-experimental)：
+  [实验性 checkpoint 读回](../../crates/pvisor-vm/README.md#guest-checkpoint-handoff-experimental)仅在内部测试中启用：
   Host 校验并固定存活区间，Guest 只切换已确认的块。它不适用于 fork 根，
   也不提供掉电恢复或净内存收益保证。
 

@@ -154,6 +154,9 @@ pub struct ApplyCommandRequest {
 /// Pinned source identity; stage is never re-resolved from `last` during execution.
 #[derive(Debug, Clone, Serialize)]
 pub struct ApplyCommandSource {
+    /// Canonical version selected for historical writeback, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_version: Option<String>,
     pub session_id: String,
     pub stage: PathBuf,
     pub execution_id: Option<String>,
@@ -231,7 +234,7 @@ impl SessionService {
         context: &ServiceContext<'_>,
         request: ApplyCommandRequest,
     ) -> anyhow::Result<ApplyCommandResponse> {
-        Self::apply_with_observer(context, request, |_, _| Ok(()))
+        Self::apply_with_observer(context, request, None, |_, _| Ok(()))
     }
 
     /// Collect additional preview evidence while the selected stage is locked.
@@ -245,12 +248,26 @@ impl SessionService {
         observe: impl FnOnce(&ExecutionRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
     ) -> anyhow::Result<ApplyCommandResponse> {
         ensure!(request.dry_run, "preview observation requires a dry run");
-        Self::apply_with_observer(context, request, observe)
+        Self::apply_with_observer(context, request, None, observe)
+    }
+
+    /// Preview or accept one stopped workspace version using the original
+    /// project scope. The observer runs only during a locked preview. A write
+    /// has its own ledger and never consumes the current proposal.
+    pub fn apply_version(
+        context: &ServiceContext<'_>,
+        request: ApplyCommandRequest,
+        version: &str,
+        observe: impl FnOnce(&ExecutionRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
+    ) -> anyhow::Result<ApplyCommandResponse> {
+        ensure!(!request.rootfs, "historical apply is project-only");
+        Self::apply_with_observer(context, request, Some(version), observe)
     }
 
     fn apply_with_observer(
         context: &ServiceContext<'_>,
         request: ApplyCommandRequest,
+        version: Option<&str>,
         observe: impl FnOnce(&ExecutionRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
     ) -> anyhow::Result<ApplyCommandResponse> {
         let selected = Self::resolve(&ServiceContext::default(), &request.session)?;
@@ -265,6 +282,7 @@ impl SessionService {
             .into(),
             status: "blocked".into(),
             source: ApplyCommandSource {
+                workspace_version: None,
                 session_id: selected.session_id.clone(),
                 stage: selected.stage_dir(),
                 execution_id: selected.execution_id.clone(),
@@ -284,7 +302,14 @@ impl SessionService {
             approval_id: None,
             picker: None,
         };
-        if let Err(error) = command(context, &selected, &request, &mut response, observe) {
+        if let Err(error) = command(
+            context,
+            &selected,
+            &request,
+            version,
+            &mut response,
+            observe,
+        ) {
             response.approval_id = None;
             let error = format!("{error:#}");
             response.blockers.push(error.clone());
@@ -302,6 +327,7 @@ fn command(
     context: &ServiceContext<'_>,
     selected: &ExecutionRecord,
     request: &ApplyCommandRequest,
+    version: Option<&str>,
     response: &mut ApplyCommandResponse,
     observe: impl FnOnce(&ExecutionRecord, &ApplyCommandResponse) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -319,12 +345,53 @@ fn command(
         }
     };
     let _session = super::lock_selected_session_mode(context, selected, access)?;
-    let (mut record, _lease) = context.lock_stopped(selected, access)?;
     validate_selection(request)?;
-    let mut overlay = record
-        .overlay
-        .clone()
-        .context("this Session has no OverlayFS workspace")?;
+    let mut projection: Option<tempfile::TempDir> = None;
+    let revision: Option<String>;
+    let _lease;
+    #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+    let history;
+    let mut record;
+    let mut overlay;
+    if let Some(version) = version {
+        #[cfg(not(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64")))]
+        anyhow::bail!("applying version {version} requires Linux x86-64 with lsm-stage");
+        #[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+        {
+            history = SessionService::workspace_versions(context, &request.session)?;
+            record = history.record().clone();
+            check_selected_record(selected, &record)?;
+            super::versions::check_writebacks(&record)?;
+            let root = if request.dry_run {
+                record.stage_dir()
+            } else {
+                let root = record.stage_dir().join("version-writes");
+                std::fs::create_dir_all(&root)?;
+                ensure!(
+                    root.canonicalize()? == root,
+                    "invalid version writeback root"
+                );
+                root
+            };
+            let id = history.resolve(version)?.id.clone();
+            response.source.workspace_version = Some(id.clone());
+            let dir = tempfile::Builder::new()
+                .prefix(&format!("{}-{id}-", crate::unix_now_ms()))
+                .tempdir_in(root)?;
+            let (view, key) = history.project(&id, dir.path())?;
+            overlay = view;
+            projection = Some(dir);
+            revision = Some(key);
+        }
+    } else {
+        revision = None;
+        (record, _lease) = context.lock_stopped(selected, access)?;
+        super::versions::check_writebacks(&record)?;
+        overlay = record
+            .overlay
+            .clone()
+            .context("this Session has no OverlayFS workspace")?;
+    }
     let rootstage = overlay.target == Path::new("/");
     check_comparison_roots(&record, &overlay)?;
     let target_scope = record.project_apply_scope.as_ref().filter(|_| !rootstage);
@@ -379,6 +446,7 @@ fn command(
         changes,
         boundary.as_ref(),
         &core::load_apply_records(&overlay.stage_dir)?,
+        revision.as_deref(),
     )?);
     let (approval, review) = match request.expected_plan.as_deref() {
         Some(id) if id.starts_with("selection-v1:") => (Some(id), None),
@@ -491,7 +559,9 @@ fn command(
     if request.dry_run {
         response.status = "ready".into();
         if !response.selected.is_empty() || !response.required.is_empty() {
-            observe(&record, response)?;
+            let mut view = record.clone();
+            view.overlay = Some(overlay.clone());
+            observe(&view, response)?;
         }
         return Ok(());
     }
@@ -521,6 +591,11 @@ fn command(
         .checked_add(1)
         .context("workspace generation exhausted")?;
     let before = core::load_apply_records(&overlay.stage_dir)?;
+    if let Some(dir) = projection.take() {
+        // Recovery must retain the independent ledger even on a partial write.
+        File::open(dir.path().parent().context("missing ledger root")?)?.sync_all()?;
+        let _ = dir.keep();
+    }
     response.remaining = ApplyCommandRemaining::default();
     let result = if let Some(boundary) = &boundary {
         core::apply_overlay_selected_scoped(&mut overlay, &lowers, &mapped, boundary)
@@ -539,6 +614,14 @@ fn command(
     let outcome = result?;
     ledger.context("cannot confirm apply ledger after execution")?;
     set_remaining(response, &outcome.remaining, prefix);
+    if revision.is_some() {
+        if overlay.state == OverlayState::Staged {
+            core::discard_overlay(&mut overlay)
+                .context("writeback committed but private projection cleanup failed")?;
+        }
+        response.status = "applied".into();
+        return Ok(());
+    }
     overlay.generation = generation;
     record.overlay = Some(overlay);
     record.overlay_lowers = lowers;
@@ -830,7 +913,7 @@ pub(super) fn review_plan_with_ledger(
     } else {
         None
     };
-    plan_token(record, overlay, changes, boundary.as_ref(), ledger)
+    plan_token(record, overlay, changes, boundary.as_ref(), ledger, None)
 }
 
 fn plan_token(
@@ -839,6 +922,7 @@ fn plan_token(
     changes: &[ChangeEntry],
     boundary: Option<&core::ProjectApplyBoundary>,
     ledger: &[core::ApplyRecord],
+    revision: Option<&str>,
 ) -> anyhow::Result<String> {
     // A partial apply can commit before run.json publishes its new generation.
     ensure!(
@@ -849,12 +933,24 @@ fn plan_token(
     );
     let target = boundary.map_or(&overlay.target, |b| &b.target);
     let mut hash = blake3::Hasher::new();
+    // Historical previews rebuild private uppers. Bind their authenticated
+    // receipt and original stage, not the temporary path or inode numbers.
+    let identity = if let Some(revision) = revision {
+        hash.update(revision.as_bytes());
+        hash.update(&serde_json::to_vec(&super::versions::writebacks(record)?)?);
+        record
+            .overlay
+            .as_ref()
+            .context("missing original workspace")?
+    } else {
+        overlay
+    };
     hash.update(&serde_json::to_vec(&(
         &record.owner_session_id,
         &record.session_id,
         &record.execution_id,
         record.stage_dir(),
-        overlay,
+        identity,
         &record.overlay_lowers,
         &record.project_apply_scope,
         ledger.last().map(|entry| &entry.apply_id),
@@ -887,16 +983,25 @@ fn plan_token(
         let path = overlay.upper.path().join(change.relative_path());
         match std::fs::symlink_metadata(&path) {
             Ok(metadata) => {
-                hash.update(&serde_json::to_vec(&(
-                    metadata.dev(),
-                    metadata.ino(),
-                    metadata.mode(),
-                    metadata.len(),
-                    metadata.mtime(),
-                    metadata.mtime_nsec(),
-                    metadata.ctime(),
-                    metadata.ctime_nsec(),
-                ))?);
+                if revision.is_none() {
+                    hash.update(&serde_json::to_vec(&(
+                        metadata.dev(),
+                        metadata.ino(),
+                        metadata.mode(),
+                        metadata.len(),
+                        metadata.mtime(),
+                        metadata.mtime_nsec(),
+                        metadata.ctime(),
+                        metadata.ctime_nsec(),
+                    ))?);
+                } else {
+                    hash.update(&serde_json::to_vec(&(
+                        metadata.mode(),
+                        metadata.len(),
+                        metadata.uid(),
+                        metadata.gid(),
+                    ))?);
+                }
                 if metadata.is_file() {
                     use std::os::unix::fs::OpenOptionsExt;
                     let mut file = std::fs::OpenOptions::new()

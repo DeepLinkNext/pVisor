@@ -44,7 +44,7 @@ pub(super) fn restore(dir: &Path, destination: &Path, minimum: u64) -> io::Resul
     lock.try_lock().map_err(io::Error::from)?;
     let hash = Sha256::digest(m.checkpoint).into();
     let checkpoint = batch::Checkpoint::open(dir, m.through, Sha256::new(), hash, None)?;
-    let mut root = RootStage::new(
+    let root = RootStage::new(
         tempfile::tempdir_in(parent)?,
         destination.to_owned(),
         m.ids.0,
@@ -52,7 +52,6 @@ pub(super) fn restore(dir: &Path, destination: &Path, minimum: u64) -> io::Resul
         None,
         None,
     );
-    root.tree_sync = false;
     root.template
         .checkpoint
         .set(checkpoint)

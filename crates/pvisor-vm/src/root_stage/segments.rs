@@ -78,8 +78,6 @@ impl RootStage {
             };
         };
         if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            || !self.tree_sync
-            || self.handoff_enabled()
             || self.target != dir.join("upper")
             || self.template.fork_root.as_ref() != Some(&dir.join("work/branch-wal"))
             || !dir.join("fork.json").symlink_metadata()?.is_file()

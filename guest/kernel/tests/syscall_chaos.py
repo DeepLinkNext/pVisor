@@ -104,9 +104,7 @@ def schedule(seed, rounds, selected):
 def run_vm(runner, probe, kernel, batch, timeout):
     env = {k: v for k, v in os.environ.items() if not k.startswith("PVISOR_")}
     env["PVISOR_GUEST_KERNEL"] = kernel
-    if kernel == "rust-native":
-        env["PVISOR_REQUIRE_ROOT_WAL"] = "1"
-    else:
+    if kernel != "rust-native":
         env["PVISOR_VM_FS_WRITEBACK"] = "1"
     with tempfile.TemporaryDirectory() as directory:
         root, stage = Path(directory) / "root", Path(directory) / "stage"
@@ -120,6 +118,7 @@ def run_vm(runner, probe, kernel, batch, timeout):
             root,
             "--stage-workspace",
             stage,
+            *(["--require-root-wal"] if kernel == "rust-native" else []),
             "--cpus",
             "1",
             "--memory",

@@ -35,6 +35,17 @@ mod system;
 mod transfer;
 mod volume;
 
+fn image_user(value: &str) -> Result<String, String> {
+    if value == "@host" {
+        // Resolve only an explicit CLI override, never an image's USER or a Compose file.
+        // SAFETY: Both getters take no arguments and only read the process credentials.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        Ok(format!("{uid}:{gid}"))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
 impl DockerCommand {
     pub(super) fn failure_exit_code(&self) -> i32 {
         match self {
@@ -278,6 +289,9 @@ impl DockerCommand {
   and a deletion manifest. System apply requires a root-owned stage and
   effective root and is not an atomic upgrade.")]
 pub(super) struct ContainerArgs {
+    /// Require saved workspace versions for one OCI :stage bind; never fall back to native staging.
+    #[arg(long, conflicts_with = "workspace_stage")]
+    versioned: bool,
     #[command(flatten)]
     foreground: crate::session::args::ForegroundOptions,
     #[command(flatten)]
@@ -297,7 +311,7 @@ pub(super) struct ContainerArgs {
     /// Assign a name to the container.
     #[arg(long)]
     name: Option<String>,
-    /// Run in the background and print the container ID.
+    /// Print the container ID without waiting for service readiness. Check ps -a and logs.
     #[arg(short, long)]
     detach: bool,
     #[command(flatten)]
@@ -320,8 +334,8 @@ pub(super) struct ContainerArgs {
     /// Set the working directory.
     #[arg(short = 'w', long = "workdir")]
     cwd: Option<PathBuf>,
-    /// Run as USER or USER:GROUP.
-    #[arg(short = 'u', long)]
+    /// Run as USER or USER:GROUP. @host uses the caller's numeric UID:GID for writable binds.
+    #[arg(short = 'u', long, value_parser = image_user)]
     user: Option<String>,
     /// Override the image entrypoint.
     #[arg(long)]
@@ -765,6 +779,9 @@ pub(super) struct Inspect {
     /// Open the filesystem at a task checkpoint.
     #[arg(long, requires = "files")]
     checkpoint: Option<String>,
+    /// Inspect a saved workspace version from pvisor history.
+    #[arg(long, requires = "files", conflicts_with = "checkpoint")]
+    at: Option<String>,
     /// Look up tasks in this directory.
     #[arg(
         long = "store",
@@ -839,9 +856,12 @@ pub(super) struct Attach {
     container: String,
 }
 
-/// Run a command in a container or a live Linux Host sandbox.
+/// Run a command in a live container or sandbox, or start a fresh offline VM from NAME@VERSION.
 #[derive(Debug, Args)]
 pub(super) struct Exec {
+    /// Name the independent child created by NAME@VERSION.
+    #[arg(long)]
+    name: Option<String>,
     /// Override the terminal escape sequence (default: ctrl-p,ctrl-q).
     #[arg(long)]
     detach_keys: Option<detach::Keys>,
@@ -860,8 +880,8 @@ pub(super) struct Exec {
     /// Set the working directory.
     #[arg(short = 'w', long = "workdir")]
     cwd: Option<PathBuf>,
-    /// Run as USER or USER:GROUP.
-    #[arg(short = 'u', long)]
+    /// Run as USER or USER:GROUP. @host uses the caller's numeric UID:GID.
+    #[arg(short = 'u', long, value_parser = image_user)]
     user: Option<String>,
     /// Target, executable and literal arguments.
     #[arg(required = true, num_args = 2.., trailing_var_arg = true, value_names = ["TARGET", "COMMAND"])]
@@ -993,6 +1013,31 @@ mod tests {
     struct Cli {
         #[command(subcommand)]
         command: DockerCommand,
+    }
+
+    #[rstest::rstest]
+    #[case::host("@host")]
+    #[case::named("nobody")]
+    #[case::numeric("65534:65534")]
+    fn explicit_user_is_resolved_only_before_the_target(#[case] user: &str) {
+        let expected = match user {
+            "@host" => unsafe { format!("{}:{}", libc::geteuid(), libc::getegid()) },
+            other => other.to_owned(),
+        };
+        for action in ["run", "exec"] {
+            let command = Cli::try_parse_from([
+                "pvisor", action, "-u", user, "target", "echo", "--user", "@host",
+            ])
+            .unwrap()
+            .command;
+            let (actual, invocation) = match command {
+                DockerCommand::Run(args) => (args.user, args.invocation),
+                DockerCommand::Exec(args) => (args.user, args.invocation),
+                _ => panic!("expected run or exec"),
+            };
+            assert_eq!(actual.as_ref(), Some(&expected));
+            assert_eq!(invocation, ["target", "echo", "--user", "@host"]);
+        }
     }
 
     #[test]

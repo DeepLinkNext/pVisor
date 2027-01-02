@@ -39,6 +39,14 @@ fn check_name(name: Option<&str>) -> anyhow::Result<()> {
 }
 
 pub(super) fn start(args: ContainerArgs) -> anyhow::Result<i32> {
+    ensure!(
+        !args.versioned
+            || !matches!(
+                args.invocation.first().map(String::as_str),
+                Some(HOST_PROCESS_SELECTOR | HOST_ROOT_SELECTOR)
+            ),
+        "--versioned requires an OCI image and one :stage bind"
+    );
     if let Some(stage) = args.workspace_stage.as_ref() {
         args.validate_session_options()?;
         ensure!(
@@ -174,7 +182,16 @@ fn start_image(mut args: ContainerArgs) -> anyhow::Result<i32> {
         healthcheck: None,
         no_healthcheck: args.no_healthcheck,
         branchable: args.branchable,
+        versioned: args.versioned,
     };
+    if config.versioned {
+        ensure!(
+            matches!(config.mounts.as_slice(), [m] if m.staged),
+            "--versioned requires exactly one :stage bind"
+        );
+        pvisor::session_service::WorkspaceStorage::check_source(&config.mounts[0].source)
+            .context("--versioned source check failed")?;
+    }
     let instance = {
         let mut display = progress::PullDisplay::new(&config.image);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -183,17 +200,29 @@ fn start_image(mut args: ContainerArgs) -> anyhow::Result<i32> {
         let create = Store::create_with_progress;
         create(&store, config, &mut |event| display.update(event))?
     };
+    launch(store, instance, args.detach, args.connection)
+}
+
+pub(super) fn launch(
+    store: Store,
+    instance: docker::Instance,
+    detach: bool,
+    connection: Connection,
+) -> anyhow::Result<i32> {
     let output = store.output(&instance)?;
     let started = store.start(&instance.id)?;
-    if args.detach {
+    if detach {
         println!("{}", instance.id);
     } else {
-        let input = args.interactive.then_some(if args.tty {
-            GuestRequest::AttachInput {}
-        } else {
-            GuestRequest::Input {}
-        });
-        let Some(code) = follow(store, &started, output, input, args.connection)? else {
+        let input = instance
+            .config
+            .interactive
+            .then_some(if instance.config.tty.is_some() {
+                GuestRequest::AttachInput {}
+            } else {
+                GuestRequest::Input {}
+            });
+        let Some(code) = follow(store, &started, output, input, connection)? else {
             return Ok(0);
         };
         use std::io::IsTerminal;
@@ -204,6 +233,11 @@ fn start_image(mut args: ContainerArgs) -> anyhow::Result<i32> {
                 "Review staged changes:\n  {}",
                 container::review_commands(selector, &started.config.mounts)
             );
+            if started.config.mounts.len() == 1 {
+                eprintln!(
+                    "Check workspace versions before apply/drop:\n  pvisor history {selector}"
+                );
+            }
         }
         return Ok(code);
     }

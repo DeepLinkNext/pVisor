@@ -241,6 +241,16 @@ impl LsmStage {
         self.publish_layer(base, None, delta, &payload, patch)
     }
 
+    /// Resolve the shared original project of a packed workspace. Full roots
+    /// are their own baseline. Reject foreign or non-packed receipts.
+    pub fn project_origin(&self, mut root: Revision) -> io::Result<Revision> {
+        self.require_pack(root)?;
+        while let Some(base) = self.index.pack(root.number)?.base {
+            root = base;
+        }
+        Ok(root)
+    }
+
     pub(super) fn require_pack(&self, base: Revision) -> io::Result<()> {
         if !matches!(
             self.published(base)?.commit.kind,
@@ -274,6 +284,47 @@ impl LsmStage {
             self.storage.read(value)?;
         }
         self.publish_delta(base, Some(tip), delta, &[])
+    }
+
+    /// Copy a packed project baseline and the selected upper into an independent
+    /// store. Returns the new (project, execution) roots. Both endpoints must be
+    /// authorized and held under the source lease. The destination must be a
+    /// private, empty directory outside the store; discard it on failure.
+    pub fn export_workspace(
+        &self,
+        origin: Revision,
+        selected: Revision,
+        destination: &Path,
+    ) -> io::Result<(Revision, Revision)> {
+        let (base, copies) = self.export_workspace_views(origin, &[selected], destination)?;
+        Ok((base, copies[0]))
+    }
+
+    /// Copy only the authorized views and their shared project baseline to a
+    /// private empty destination. Returns the new baseline and roots in input
+    /// order. Keep source files stable; discard the destination on failure.
+    pub fn export_workspace_views(
+        &self,
+        origin: Revision,
+        selected: &[Revision],
+        destination: &Path,
+    ) -> io::Result<(Revision, Vec<Revision>)> {
+        self.require_pack(origin)?;
+        let mut child = self.export(origin, destination)?;
+        let base = child.compact_range(child.revision(0)?, child.head())?;
+        let mut copies = Vec::with_capacity(selected.len());
+        for &view in selected {
+            if view == origin {
+                copies.push(base);
+                continue;
+            }
+            let mut delta = self.merge_delta(origin, view)?;
+            child
+                .storage
+                .copy_live(&self.storage, delta.entries.values_mut())?;
+            copies.push(child.publish_delta(base, None, delta, &[])?);
+        }
+        Ok((base, copies))
     }
 
     fn merge_delta(&self, base: Revision, mut tip: Revision) -> io::Result<Delta> {

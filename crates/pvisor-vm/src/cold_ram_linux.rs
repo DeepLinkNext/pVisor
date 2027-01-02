@@ -318,6 +318,7 @@ impl<O> Pages<O> {
         }
     }
 }
+#[cfg(any(test, feature = "test_utils"))]
 fn file_hint_setting(value: Option<std::ffi::OsString>) -> io::Result<bool> {
     match value {
         None => Ok(true),
@@ -1322,14 +1323,10 @@ pub(crate) fn start<S: ColdRamStore + 'static>(
             "Linux cold RAM unavailable with unguarded devices or confidential RAM",
         ));
     }
-    // Validate the host-only experiment override before reserving the pager.
-    let read_hints = if options.share_resident
-        && file_hint_setting(std::env::var_os("PVISOR_MEMORY_FILE_HINTS"))?
-    {
-        Some(Arc::new(ReadHints::default()))
-    } else {
-        None
-    };
+    let hints = options.share_resident;
+    #[cfg(any(test, feature = "test_utils"))]
+    let hints = hints && file_hint_setting(std::env::var_os("PVISOR_MEMORY_FILE_HINTS"))?;
+    let read_hints = hints.then(|| Arc::new(ReadHints::default()));
     let (memory, mappings, kernel, branch) = {
         let _transition = handle
             .transition

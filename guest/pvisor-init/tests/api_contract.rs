@@ -308,6 +308,7 @@ fn control_and_serial_records_keep_their_wire_shapes_and_credit_identities() {
         bytes.len() - 4
     );
     roundtrip(Request::SyncRoot {});
+    roundtrip(Request::SyncWorkspace {});
     roundtrip(Request::AttachInput {});
     roundtrip(Request::ReseedLinux {});
     let resize = StdinFrame::Resize {

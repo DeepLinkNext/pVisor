@@ -11,7 +11,7 @@ default-run = "pvisor-benchmarks"
 [features]
 default = ["storage-tls"]
 storage-tls = ["dep:openssl"]
-vm-probes = ["dep:pvisor", "dep:pvisor-vm"]
+vm-probes = ["dep:pvisor", "dep:pvisor-vm", "pvisor-vm/test_utils"]
 
 [dependencies]
 anyhow = "1"

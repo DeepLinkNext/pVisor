@@ -190,8 +190,8 @@ enum ComposeCommand {
         /// Set the working directory.
         #[arg(short = 'w', long = "workdir")]
         cwd: Option<PathBuf>,
-        /// Run as USER or USER:GROUP.
-        #[arg(short = 'u', long)]
+        /// Run as USER or USER:GROUP. @host uses the caller's numeric UID:GID.
+        #[arg(short = 'u', long, value_parser = image_user)]
         user: Option<String>,
         #[arg(required = true, num_args = 2.., trailing_var_arg = true, value_names = ["SERVICE", "COMMAND"])]
         invocation: Vec<String>,
@@ -625,6 +625,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
             invocation[0] = instances[0].id.clone();
             return super::container::exec(
                 Exec {
+                    name: None,
                     detach_keys: None,
                     interactive,
                     tty: !no_tty,

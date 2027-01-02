@@ -194,7 +194,8 @@ class DocsTests(unittest.TestCase):
 
     def test_config_reference_covers_serialized_fields(self):
         fields = reference["inventory"]()
-        self.assertEqual(reference["check"](), 95)
+        self.assertEqual(reference["check"](), 96)
+        self.assertEqual(fields["vm.preserve_readonly_flush"], "bool")
         self.assertEqual(fields["run.executor"], "TaskExecutorKind")
         self.assertEqual(fields["vm.image"], "Option<String>")
         self.assertFalse(any(key.split(".")[0] == "container" for key in fields))
