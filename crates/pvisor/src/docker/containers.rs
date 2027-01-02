@@ -749,7 +749,7 @@ mod tests {
         let (mut stdout, mut stderr) = (vec![], vec![]);
         assert_eq!(
             binding
-                .logs(true, &mut stdout, &mut stderr, &|| false)
+                .logs(true, None, &mut stdout, &mut stderr, &|| false)
                 .unwrap(),
             7
         );
@@ -759,7 +759,7 @@ mod tests {
         std::os::unix::fs::symlink(stage.join(err), stage.join(out)).unwrap();
         assert!(
             binding
-                .logs(false, &mut stdout, &mut stderr, &|| false)
+                .logs(false, None, &mut stdout, &mut stderr, &|| false)
                 .is_err()
         );
         assert_eq!(stdout, b"out\0");

@@ -973,12 +973,12 @@ escalation. Values below `-1` are rejected before contacting a container.
 | `start` | Multiple container names/IDs, or `-a/--attach` with exactly one inactive container |
 | `stop` | Multiple names/IDs, `-t/--timeout/--time`, `-s/--signal` |
 | `rm` | Multiple names/IDs, `-f`, `-v`; `-t/--time/--timeout` with `-f` sets graceful seconds (0–86400, default 0) |
-| `logs` | One container, `-f` |
+| `logs` | One container, `-f`, `-n/--tail N` or `--tail all`, `-t/--timestamps`, `--since`, `--until`, `--details`, `--latest-run` |
 | `network` | `create --driver bridge --subnet --gateway`, `ls -q --no-trunc`, `inspect`, `rm -f` |
 | `volume` | `create [-d local] [NAME]`, `ls [-q] [--format]`, `inspect [-f/--format] NAME...`, `rm NAME...` |
 | `container inspect`, `image inspect` | Multiple selectors, `-f/--format`; default JSON array |
 | `restart`, `wait` | Multiple container selectors; restart has `-t/--timeout` |
-| `cp` | `HOST_PATH CONTAINER:PATH` or the reverse; files/directories in live or stopped containers, bounded below |
+| `cp` | `HOST_PATH CONTAINER:PATH` or the reverse; `CONTAINER:PATH -` for tar output; files/directories in live or stopped containers, bounded below |
 
 `images REPOSITORY` lists all tags, including Docker Hub aliases and the local
 short-name fallback. A tag or a `RepoDigests` entry from `image inspect` selects
@@ -1123,7 +1123,29 @@ Foreground `run` returns the initial generation's exit status and output.
 `start -a CONTAINER` starts a stopped container, forwards signals and streams
 only that generation's stdout and stderr. It returns the workload's exit status,
 does not attach stdin, and rejects a running or already-starting container.
-`logs` continues to show accumulated output across generations. Use `-d` for
+`logs` continues to show accumulated output across generations. On Unix,
+`logs --tail 100 NAME` limits the initial replay to 100 lines in total;
+`logs -n 0 -f NAME` follows only new bytes. The default is `--tail all`;
+negative or non-integer counts also select all lines, as in Docker.
+Image executions replay stdout and stderr in the order the owner read
+them, preserving each channel. This is not a guarantee of guest syscall order.
+Use the pVisor extension `logs --latest-run worker` to exclude previous attempts, including
+automatic retries. This pins the execution selected at lookup, even with `-f`.
+
+`pvisor logs -t --since 10m --tail 50 worker` takes the last 50 lines, then
+shows those from the past ten minutes with UTC capture timestamps. Both
+time bounds are inclusive. They accept RFC3339, local dates or date-times,
+Unix seconds with optional fractions, and durations such as `1h20m` or
+`1.5s`. `--until` also bounds following. `--details` includes the empty
+attribute field; no log driver labels or environment values are attached.
+Lines captured together may share a timestamp. A line spanning reads keeps
+the timestamp of its first byte.
+
+Image logs require the capture index. Unindexed image logs are not migrated
+or replayed; a container with such output cannot append another run. Staged
+captures already name one execution and have no timestamps or details.
+
+Use `-d` for
 services whose owner should continue retries independently of the frontend.
 Created/unstarted containers return zero because they are not running; this
 does not certify that a command ran. Per-generation private completion
@@ -1169,10 +1191,18 @@ guest files are root-owned and host files use the invoking UID. Copies are neith
 snapshots nor transactions; errors may follow partial output. Each file is spooled
 privately on disk before destination writes. Trees are bounded to 100000 entries,
 depth 128, and 1024 entries per live guest directory. Symlink/special-file endpoints,
-host hard-linked destinations, archive stdin/stdout, `-a`/`-L`, ownership/xattr/time
+host hard-linked destinations, archive stdin, `-a`/`-L`, ownership/xattr/time
 preservation and staged containers are unsupported. Stopped copies cannot cross
 mount targets or guest symlink ancestors; use live file operations for supported
 mounts. Read-only live shares still enforce write rejection.
+
+For batch jobs, omit `--rm` until you have collected the report. On Unix,
+`pvisor cp job:/reports/result.json - | tar -xO` reads a single file.
+`pvisor container cp job:/reports - > reports.tar` includes the directory;
+`job:/reports/.` selects only its contents. Stdout contains uncompressed tar,
+not the raw file. The store needs temporary disk space for the archive plus
+the largest file. Source errors produce no archive bytes; check the pipeline
+status before removing the container.
 
 `run --memory`, `build --memory` and Compose `mem_limit` accept integer bytes
 or binary units such as `512m`, `512MB` and `512MiB` (case-insensitive).
@@ -1586,9 +1616,19 @@ On Unix, foreground `run -it` and `exec -it` forward the initial terminal
 size and subsequent nonzero changes, even while input is idle. Each attachment
 resizes its own guest PTY. Ctrl+C is sent as input to the guest terminal;
 the frontend restores the host terminal when it returns. `-t` without input
-only sets the initial size. Detach key sequences are not implemented.
-Without a PTY, stdout/stderr retain separate log streams
-without a merged timestamp ordering or `--since`/`--tail` filtering. Current
+only sets the initial size. For image containers, press Ctrl+P then Ctrl+Q
+to leave `run -it`, `attach` or `exec -it` without stopping the process.
+Override the sequence with `--detach-keys=ctrl-b,ctrl-d`. Pipes pass bytes unchanged.
+`pvisor attach NAME` (also `container attach`) follows new output and connects
+to the original main process, not a detached exec. Multiple writers share
+the main PTY and its size. Use `--no-stdin --sig-proxy=false` to observe
+without writing input or forwarding host signals. Use `logs` for history.
+EOF on `attach` releases its input writer; a background `run -di` can
+accept another writer. Foreground `run -i` still closes its pipe on EOF.
+Signal proxying covers INT, TERM, HUP, QUIT, USR1 and USR2.
+As with Docker CLI 29.10.2, keyboard detach returns 0 from `run` and
+1 (`read escape sequence`) from `attach` and `exec`, not a workload status.
+Without a PTY, stdout/stderr retain separate log streams. Current
 human-readable list output is a pVisor rendering; scripts should use the
 implemented quiet or explicit format options. Read the supported profile rather than assuming
 that every flag of a registered Docker command is available.

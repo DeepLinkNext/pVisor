@@ -425,7 +425,7 @@ fn usage(command: Command, name: &str) -> Command {
             "[OPTIONS] CONTAINER [CONTAINER...]"
         }
         "wait" | "container wait" => "CONTAINER [CONTAINER...]",
-        "logs" | "container logs" => "[OPTIONS] CONTAINER",
+        "attach" | "container attach" | "logs" | "container logs" => "[OPTIONS] CONTAINER",
         "port" | "container port" => "CONTAINER [PRIVATE_PORT[/tcp]]",
         "container export" => "[OPTIONS] CONTAINER",
         "images" | "image ls" => "[OPTIONS] [REPOSITORY[:TAG]]",
@@ -446,6 +446,7 @@ fn usage(command: Command, name: &str) -> Command {
 fn examples(path: &str) -> &'static [&'static str] {
     #[cfg(windows)]
     match path {
+        "logs" | "container logs" => return &["web", "-f web"],
         "pull" | "image pull" => return &["alpine:3.20"],
         "images" | "image ls" => return &["", "-q"],
         "image" => return &["ls", "pull alpine:3.20"],
@@ -480,7 +481,12 @@ fn examples(path: &str) -> &'static [&'static str] {
         "container branch" => &["base --names worker1 worker2"],
         "container exists" => &["web"],
         "container offload" | "container resume" => &["worker1"],
-        "cp" | "container cp" => &["web:/etc/hosts ./hosts", "./app.conf web:/tmp/app.conf"],
+        "cp" | "container cp" => &[
+            "web:/etc/hosts ./hosts",
+            "./app.conf web:/tmp/app.conf",
+            "web:/reports -",
+        ],
+        "attach" | "container attach" => &["dev", "--no-stdin web"],
         "exec" | "container exec" => &["-it web sh", "web printenv PATH"],
         "export" => &["-o web.tar web", "last --output ./results --path src"],
         "container export" => &["-o web.tar web"],
@@ -504,7 +510,13 @@ fn examples(path: &str) -> &'static [&'static str] {
         "container inspect" => &["web", "--format json web"],
         "kill" => &["-s TERM web", "last"],
         "container kill" => &["-s TERM web"],
-        "logs" | "container logs" => &["web", "-f web"],
+        "logs" | "container logs" => &[
+            "web",
+            "--tail 100 web",
+            "-n 0 -f web",
+            "--since 10m -t web",
+            "--latest-run web",
+        ],
         "port" | "container port" => &["web", "web 8080/tcp"],
         "network" => &["ls", "inspect dev"],
         "network create" => &["dev", "--subnet 192.168.50.0/24 dev"],

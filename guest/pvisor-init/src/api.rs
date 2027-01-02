@@ -347,6 +347,9 @@ pub enum Request {
     ReseedLinux {},
     /// Attach framed input to the main process; explicit EOF closes its stdin.
     Input {},
+    /// Borrow a vsock main stdin writer. EOF releases only this connection;
+    /// the supervisor keeps stdin open for future attachments.
+    AttachInput {},
     /// Signal the main process only. The command adapter resolves its PID;
     /// the process can finish waiting for a child before running its handler.
     SignalMain {
@@ -546,6 +549,9 @@ pub enum StdinFrame {
         /// Nonzero terminal width in character cells.
         columns: u16,
     },
+    /// Release an untracked interactive vsock exec PTY without killing it.
+    /// Ready confirms detachment. Subsequent output is drained and discarded.
+    Detach {},
     /// Close process stdin while retaining the duplex control connection.
     Eof {},
 }

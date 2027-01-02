@@ -46,6 +46,7 @@ mod lifecycle;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod live_fork;
 mod logs;
+pub use logs::LogOptions;
 mod metadata;
 mod session;
 pub use session::ContainerProfile;
@@ -471,13 +472,29 @@ impl Output {
     /// A committed result survives owner exit; incomplete removal reports the
     /// container ID after thirty seconds.
     pub fn follow(
-        mut self,
+        self,
         generation: &str,
         stdout: &mut impl Write,
         stderr: &mut impl Write,
     ) -> anyhow::Result<i32> {
+        self.follow_until(generation, stdout, stderr, &|| false)?
+            .context("unexpected detach")
+    }
+
+    /// Like `follow`, but check for detachment before each drain. Detachment
+    /// returns `None` without waiting for exit or changing container lifetime.
+    pub fn follow_until(
+        mut self,
+        generation: &str,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+        detached: &dyn Fn() -> bool,
+    ) -> anyhow::Result<Option<i32>> {
         let mut completed = None;
         loop {
+            if detached() {
+                return Ok(None);
+            }
             // Sample lengths before checking the generation. A successor publishes
             // its own generation before appending to the shared logs.
             let active = lease_active(&self.directory.join("owner.lock"))?
@@ -507,7 +524,7 @@ impl Output {
                         !active,
                         "container execution changed without a completion receipt"
                     );
-                    return Ok(137);
+                    return Ok(Some(137));
                 }
             };
             Self::drain(&mut self.stdout, limit.stdout, stdout)?;
@@ -518,7 +535,7 @@ impl Output {
                     && !catalogued
                     && self.store.retired_directory(&self.id).try_exists()?;
                 if !catalogued && !retired {
-                    return Ok(code);
+                    return Ok(Some(code));
                 }
                 if observed.elapsed() >= Duration::from_secs(30) {
                     if retired {
@@ -533,7 +550,7 @@ impl Output {
                     );
                 }
             } else if !active {
-                return Ok(137);
+                return Ok(Some(137));
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -2840,6 +2857,7 @@ fn run_owner_generation(
     let mut spawned = false;
     let mut reaped_owner = None;
     let mut running_since = None;
+    let mut capture = None;
     let result = (|| -> anyhow::Result<i32> {
         stages = staging::prepare(store, &instance)?;
         let mut listeners = Vec::new();
@@ -2862,17 +2880,8 @@ fn run_owner_generation(
             current.write()?;
             *session = current;
         }
-        let stdout = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(directory.join("stdout.log"))?;
-        let stderr = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(directory.join("stderr.log"))?;
-        let stderr_offset = stderr.metadata()?.len();
+        let writer = logs::Capture::open(&directory, &instance.generation)?;
+        let stderr_offset = writer.stderr_offset();
         let mut command = Command::new(std::env::current_exe()?);
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let ram = live_fork::inherited_ram(&directory)?;
@@ -2884,8 +2893,8 @@ fn run_owner_generation(
             .arg(&instance.id)
             .arg(&instance.generation)
             .stdin(Stdio::piped())
-            .stdout(stdout)
-            .stderr(stderr);
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(target_os = "linux")]
         let mut image = if directory.join("fork.json").try_exists()? {
             None
@@ -2900,6 +2909,7 @@ fn run_owner_generation(
             image.as_mut(),
         )?;
         spawned = true;
+        capture = Some(writer.start(&mut child)?);
         let endpoint = socket(&instance)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let mut prepared_running = if ram.is_some() {
@@ -2913,7 +2923,14 @@ fn run_owner_generation(
             if let Some(network) = &mut network {
                 network.check()?;
             }
+            if capture
+                .as_ref()
+                .is_some_and(std::thread::JoinHandle::is_finished)
+            {
+                logs::finish_capture(&mut capture)?;
+            }
             if let Some(status) = child.try_wait()? {
+                logs::finish_capture(&mut capture)?;
                 ensure!(
                     fs::read(directory.join(format!("boot-{}", instance.generation)))
                         .is_ok_and(|bytes| bytes == b"ready"),
@@ -2988,12 +3005,15 @@ fn run_owner_generation(
             std::thread::sleep(readiness_interval(restoring, started.elapsed()));
         }
     })();
+    // ChildGuard has closed the VM's pipe writers. Commit the final log offsets
+    // only after draining the pipes, including force-stop and error paths.
+    let drained = logs::finish_capture(&mut capture);
     settle_owner_generation(
         store,
         session,
         &instance,
         &mut stages,
-        result,
+        result.and_then(|code| drained.map(|()| code)),
         spawned,
         reaped_owner,
     )?;

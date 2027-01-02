@@ -72,15 +72,21 @@ fn notify_host_ready() -> io::Result<()> {
     })
 }
 
-fn pump(mut reader: impl Read, writer: Arc<Mutex<UnixStream>>, stream: u8) -> io::Result<()> {
+type ExecOutput = Arc<Mutex<Option<UnixStream>>>;
+
+fn pump(mut reader: impl Read, writer: ExecOutput, stream: u8) -> io::Result<()> {
     let mut buffer = [0; 16 * 1024];
     loop {
         let size = read_chunk(&mut reader, &mut buffer)?;
         if size == 0 {
             return Ok(());
         }
+        let mut guard = writer.lock().unwrap();
+        let Some(writer) = guard.as_mut() else {
+            continue;
+        };
         GuestFrameWrite::write_frame(
-            &mut *writer.lock().unwrap(),
+            writer,
             &Reply::Output {
                 stream,
                 bytes: buffer[..size].to_vec(),
@@ -89,7 +95,11 @@ fn pump(mut reader: impl Read, writer: Arc<Mutex<UnixStream>>, stream: u8) -> io
     }
 }
 
-fn consume_input(stream: &mut UnixStream, output: &mut (impl Write + AsRawFd)) -> io::Result<()> {
+fn consume_input(
+    stream: &mut UnixStream,
+    output: &mut (impl Write + AsRawFd),
+    detachable: Option<&ExecOutput>,
+) -> io::Result<()> {
     loop {
         match GuestFrameRead::read_frame::<StdinFrame>(stream)? {
             StdinFrame::Data { bytes } => {
@@ -97,6 +107,13 @@ fn consume_input(stream: &mut UnixStream, output: &mut (impl Write + AsRawFd)) -
                 output.flush()?;
             }
             StdinFrame::Resize { rows, columns } => resize_terminal(output, rows, columns)?,
+            StdinFrame::Detach {} => {
+                let writer = detachable.ok_or_else(|| io::Error::other("not a detachable exec"))?;
+                let mut guard = writer.lock().unwrap();
+                GuestFrameWrite::write_frame(stream, &Reply::Ready)?;
+                guard.take();
+                return Ok(());
+            }
             StdinFrame::Eof {} => return Ok(()),
         }
     }
@@ -241,14 +258,18 @@ fn serve(
             GuestFrameWrite::write_frame(&mut stream, &Reply::Ready)
         }
         Request::Start { .. } => unreachable!("normalized above"),
-        Request::Input {} => {
-            let mut input = input
-                .lock()
-                .unwrap()
-                .take()
-                .ok_or_else(|| io::Error::other("stdin is closed or already attached"))?;
+        Request::Input {} | Request::AttachInput {} => {
+            let mut input = {
+                let mut slot = input.lock().unwrap();
+                if matches!(request, Request::AttachInput {}) {
+                    slot.as_ref().map(std::fs::File::try_clone).transpose()?
+                } else {
+                    slot.take()
+                }
+            }
+            .ok_or_else(|| io::Error::other("stdin is closed or already attached"))?;
             GuestFrameWrite::write_frame(&mut stream, &Reply::Ready)?;
-            consume_input(&mut stream, &mut input)?;
+            consume_input(&mut stream, &mut input, None)?;
             drop(input);
             GuestFrameWrite::write_frame(&mut stream, &Reply::Ready)
         }
@@ -287,6 +308,7 @@ fn serve(
             // Transport/root construction belongs to PID 1's initial boot, not
             // to a subsequent process launch. Exec receives its own explicit
             // stdin/PTY ownership rather than inheriting the main attachment.
+            let detachable = !tracked && !config.serial_control && tty.is_some();
             config.serial_control = false;
             config.root_disk = None;
             config.argv = argv;
@@ -358,12 +380,13 @@ fn serve(
             let mut input = stream.try_clone()?;
             let exec_pid = process.id();
             let processes = processes.clone();
+            let output = Arc::new(Mutex::new(Some(stream)));
+            let detach = detachable.then(|| output.clone());
             std::thread::spawn(move || {
-                if consume_input(&mut input, &mut stdin).is_err() {
+                if consume_input(&mut input, &mut stdin, detach.as_ref()).is_err() {
                     let _ = processes.signal_tracked(exec_pid, exec_generation, libc::SIGKILL);
                 }
             });
-            let output = Arc::new(Mutex::new(stream.try_clone()?));
             let pumps: Vec<_> = outputs
                 .into_iter()
                 .map(|(reader, channel)| {
@@ -380,16 +403,20 @@ fn serve(
                     drained = false;
                 }
             }
+            let mut guard = output.lock().unwrap();
+            let Some(output) = guard.as_mut() else {
+                return Ok(());
+            };
             if !drained {
                 let _ = GuestFrameWrite::write_frame(
-                    &mut *output.lock().unwrap(),
+                    output,
                     &Reply::Failure {
                         errno: libc::EIO,
                         message: "exec output could not be delivered".to_string(),
                     },
                 );
             }
-            GuestFrameWrite::write_frame(&mut *output.lock().unwrap(), &Reply::Exit { code })?;
+            GuestFrameWrite::write_frame(output, &Reply::Exit { code })?;
             Ok(())
         }
     }
@@ -400,7 +427,7 @@ fn forward_tcp(mut stream: UnixStream, mut tcp: std::net::TcpStream) -> io::Resu
     let mut input = stream.try_clone()?;
     let mut output = tcp.try_clone()?;
     let upstream = std::thread::spawn(move || {
-        if consume_input(&mut input, &mut output).is_ok() {
+        if consume_input(&mut input, &mut output, None).is_ok() {
             // Explicit EOF is a half-close: the TCP peer may still reply.
             let _ = output.shutdown(std::net::Shutdown::Write);
         } else {
@@ -871,6 +898,34 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    #[test]
+    fn borrowed_stdin_survives_eof_and_disconnect_until_owner_closes_it() {
+        let input = Arc::new(Mutex::new(Some(tempfile::tempfile().unwrap())));
+        for (request, eof, retained) in [
+            (Request::AttachInput {}, true, true),
+            (Request::AttachInput {}, false, true),
+            (Request::Input {}, true, false),
+        ] {
+            let (mut host, guest) = UnixStream::pair().unwrap();
+            host.write_frame(&request).unwrap();
+            host.write_frame(&StdinFrame::Data { bytes: vec![42] })
+                .unwrap();
+            if eof {
+                host.write_frame(&StdinFrame::Eof {}).unwrap();
+            }
+            host.shutdown(std::net::Shutdown::Write).unwrap();
+            let result = serve(
+                guest,
+                &GuestConfig::default(),
+                &Processes::default(),
+                1,
+                &input,
+            );
+            assert_eq!(result.is_ok(), eof);
+            assert_eq!(input.lock().unwrap().is_some(), retained);
+        }
+    }
+
     #[rstest::rstest]
     #[case::zero_height(0, 80, io::ErrorKind::InvalidInput)]
     #[case::zero_width(24, 0, io::ErrorKind::InvalidInput)]
@@ -888,7 +943,9 @@ mod tests {
             .unwrap();
         host.write_frame(&StdinFrame::Eof {}).unwrap();
         assert_eq!(
-            consume_input(&mut guest, &mut file).unwrap_err().kind(),
+            consume_input(&mut guest, &mut file, None)
+                .unwrap_err()
+                .kind(),
             expected
         );
         assert_eq!(file.metadata().unwrap().len(), 0);

@@ -935,7 +935,7 @@ fn command_groups_have_sorted_descriptions_and_matching_help_routes() {
         ),
         (
             "container",
-            "branch cp exec exists export help inspect kill logs ls offload port restart resume rm run start stop wait",
+            "attach branch cp exec exists export help inspect kill logs ls offload port restart resume rm run start stop wait",
         ),
         (
             "image",
@@ -1013,7 +1013,7 @@ fn kernel_help_discovers_commands() {
     );
     assert_eq!(
         command_names(&help, "Commands").join(" "),
-        "cp export help inspect kill logs port push restart rm rmi start stop tag untag wait"
+        "attach cp export help inspect kill logs port push restart rm rmi start stop tag untag wait"
     );
     assert_eq!(command_names(&help, "Coding agents"), ["onboard"]);
     assert_eq!(

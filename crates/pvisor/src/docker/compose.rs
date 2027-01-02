@@ -1643,7 +1643,10 @@ services:
                 .to_string()
                 .contains("DNS name already allocated")
         );
-        fs::write(store.directory(&instance.id).join("stdout.log"), b"ready\n").unwrap();
+        logs::Capture::open(&store.directory(&instance.id), &uuid())
+            .unwrap()
+            .append(0, b"ready\n", 1)
+            .unwrap();
         let mut output = Vec::new();
         store
             .logs_until(&instance.id, true, &mut output, &mut Vec::new(), &|| true)

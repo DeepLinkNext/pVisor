@@ -56,6 +56,70 @@ fn docker_native_p0_on_failure_bounds_restarts_and_wait_returns_exit_as_data() {
         native.call(&["logs", "native-test"], None, 0).stdout,
         b"1\n2\n3\n"
     );
+    for count in ["-1", "all", "many", "18446744073709551616"] {
+        assert_eq!(
+            native
+                .call(&["logs", "--tail", count, "native-test"], None, 0)
+                .stdout,
+            b"1\n2\n3\n"
+        );
+    }
+    assert!(
+        native
+            .call(&["logs", "--tail=0", "native-test"], None, 0)
+            .stdout
+            .is_empty()
+    );
+    assert_eq!(
+        native
+            .call(&["logs", "--latest-run", "native-test"], None, 0)
+            .stdout,
+        b"3\n"
+    );
+    let timed = native.call(
+        &["container", "logs", "-t", "-n", "2", "native-test"],
+        None,
+        0,
+    );
+    let text = String::from_utf8(timed.stdout).unwrap();
+    let lines: Vec<_> = text
+        .lines()
+        .map(|line| line.split_once(' ').unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!((lines[0].1, lines[1].1), ("2", "3"));
+    assert_eq!(
+        native
+            .call(
+                &["logs", "--details", "--since", "1h20m", "native-test"],
+                None,
+                0
+            )
+            .stdout,
+        b" 1\n 2\n 3\n"
+    );
+    assert!(
+        native
+            .call(
+                &["logs", "--until", lines[0].0, "--tail", "1", "native-test"],
+                None,
+                0
+            )
+            .stdout
+            .is_empty()
+    );
+    assert_eq!(
+        native
+            .call(&["logs", "--since", lines[1].0, "native-test"], None, 0)
+            .stdout,
+        b"3\n"
+    );
+    assert_eq!(
+        native
+            .call(&["logs", "--until", lines[0].0, "native-test"], None, 0)
+            .stdout,
+        b"1\n2\n"
+    );
 }
 
 #[test]

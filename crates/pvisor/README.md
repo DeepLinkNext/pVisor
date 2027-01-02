@@ -1388,6 +1388,15 @@ Within `src/docker/`, `containers.rs` owns discovery and staged observations,
 `metadata.rs` projects selected records, `lifecycle.rs` coordinates control and
 completion, and `logs.rs` reads live and retained streams. CLI rendering does
 not resolve a selected name again to fetch health from a later generation.
+`Store::output` starts at the current stream ends. `Output::follow_until`
+can release a live viewer without stopping the selected generation.
+`Store::logs_with_options` uses the owner’s `log-index-v1` for image logs.
+The owner drains both VM pipes before publishing completion offsets. The
+index references the append-only raw streams by byte range, execution UUID
+and UTC capture time. Replay follows observation order, not guest syscall
+order. Tail selection scans the index backwards before applying the time
+window. Missing indexes for recorded image output are errors, not a request
+to reconstruct stream order. Staged captures remain independent and bounded.
 
 `inspect_container` and `wait_each` cover both profiles. `instances` and
 `resolve` remain image-specific. Staged liveness comes from the owner, completion
@@ -1509,7 +1518,9 @@ and discards its inherited bytes without filling them. Unrelated deltas stay
 sparse. Native rootfs export still requires a complete upper.
 Host traversal uses pinned parent descriptors and no-follow opens; stopped
 mount-target traversal, staged containers, symlink/special-file endpoints,
-archive streams and ownership/xattr/time preservation are explicitly unsupported.
+archive input and ownership/xattr/time preservation are explicitly unsupported.
+`Store::copy_archive` uses the same traversal and file reads to spool a relative
+tar privately before writing to the caller, outside the stopped-container fence.
 Each file is privately disk-spooled before destination mutation; partial tree
 effects can remain on error. See the CLI README for bounds and supported syntax.
 

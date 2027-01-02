@@ -15,6 +15,10 @@ fn exec_staged(
             && args.user.is_none(),
         "Session exec inherits cwd, environment and identity; overrides are unsupported"
     );
+    ensure!(
+        args.detach_keys.is_none(),
+        "--detach-keys requires an image container"
+    );
     let _terminal = Terminal::new(args.tty, args.interactive)?;
     session_exec::run(select, &args.invocation[1..], args.interactive, args.tty)
 }
@@ -65,7 +69,10 @@ pub(super) fn exec(args: Exec, grouped: bool) -> anyhow::Result<i32> {
     if args.interactive {
         let mut input = stream.try_clone()?;
         std::thread::spawn(move || {
-            let _ = run::send_stdin(&mut input, tty);
+            if let Ok(true) = run::send_stdin(&mut input, tty, args.detach_keys.unwrap_or_default())
+            {
+                let _ = GuestFrameWrite::write_frame(&mut input, &GuestStdin::Detach {});
+            }
         });
     } else {
         GuestFrameWrite::write_frame(&mut stream, &GuestStdin::Eof {})?;
@@ -80,6 +87,7 @@ pub(super) fn exec(args: Exec, grouped: bool) -> anyhow::Result<i32> {
                 io::stderr().write_all(&bytes)?;
                 io::stderr().flush()?;
             }
+            GuestReply::Ready => bail!("read escape sequence"),
             GuestReply::Exit { code } => return Ok(code),
             GuestReply::Error { message } => bail!("{message}"),
             _ => bail!("invalid guest output channel"),
@@ -229,18 +237,23 @@ fn copy_endpoint(value: &str) -> anyhow::Result<Option<(&str, PathBuf)>> {
         );
         return Ok(Some((container, Path::new("/").join(path))));
     }
-    ensure!(value != "-", "cp archive stdin/stdout is unsupported");
     Ok(None)
 }
 
 pub(super) fn cp(args: Copy) -> anyhow::Result<i32> {
+    ensure!(args.source != "-", "cp archive stdin is unsupported");
     match (
         copy_endpoint(&args.source)?,
         copy_endpoint(&args.destination)?,
     ) {
         (Some((container, path)), None) => {
             let store = Store::discover()?;
-            if let Err(error) = store.copy_from(container, &path, Path::new(&args.destination)) {
+            let result = if args.destination == "-" {
+                store.copy_archive(container, &path, &mut io::stdout().lock())
+            } else {
+                store.copy_from(container, &path, Path::new(&args.destination))
+            };
+            if let Err(error) = result {
                 if let Ok(selected) = store.resolve_container(container)
                     && let Some(hint) = staged_copy_hint(&selected, &path)
                 {
@@ -396,9 +409,22 @@ pub(super) fn rm(store: Store, args: Remove) -> anyhow::Result<i32> {
 }
 
 pub(super) fn logs(store: Store, args: Logs) -> anyhow::Result<i32> {
-    store.logs(
+    store.logs_with_options(
         &args.container,
-        args.follow,
+        &docker::LogOptions {
+            follow: args.follow,
+            // Docker treats negative and non-integer tail counts as "all".
+            tail: args
+                .tail
+                .parse::<i64>()
+                .ok()
+                .and_then(|n| n.try_into().ok()),
+            timestamps: args.timestamps,
+            details: args.details,
+            since: args.since.filter(|t| *t != chrono::DateTime::UNIX_EPOCH),
+            until: args.until.filter(|t| *t != chrono::DateTime::UNIX_EPOCH),
+            latest_run: args.latest_run,
+        },
         &mut io::stdout(),
         &mut io::stderr(),
     )?;

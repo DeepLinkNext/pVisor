@@ -156,6 +156,7 @@ fn control_and_serial_records_keep_their_wire_shapes_and_credit_identities() {
         bytes.len() - 4
     );
     roundtrip(Request::SyncRoot {});
+    roundtrip(Request::AttachInput {});
     roundtrip(Request::ReseedLinux {});
     let resize = StdinFrame::Resize {
         rows: 33,
@@ -166,6 +167,7 @@ fn control_and_serial_records_keep_their_wire_shapes_and_credit_identities() {
         r#"{"input":"Resize","rows":33,"columns":99}"#
     );
     roundtrip(resize);
+    roundtrip(StdinFrame::Detach {});
     assert_eq!(SERIAL_MAX_REQUESTS, 32);
     for frame in [
         SerialHostFrame::Request(SerialRequest {

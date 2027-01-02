@@ -1,5 +1,9 @@
 use super::*;
 use crate::host::{SessionCommand, frontend::Frontend};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 // An exact match can save a pull or owner launch. The locked reservation
 // still decides admission, including concurrent requests and lookup errors.
@@ -106,7 +110,7 @@ fn start_image(mut args: ContainerArgs) -> anyhow::Result<i32> {
     );
     ensure!(
         !(args.tty && args.interactive && !args.detach) || unsafe { libc::isatty(0) } == 1,
-        "the input device is not a TTY"
+        "the input device is not a TTY; for piped input use -i instead of -it"
     );
     let network = args.network.as_deref().unwrap_or("bridge");
     ensure!(
@@ -180,19 +184,17 @@ fn start_image(mut args: ContainerArgs) -> anyhow::Result<i32> {
     };
     let output = store.output(&instance)?;
     let started = store.start(&instance.id)?;
-    let _terminal = Terminal::new(args.tty && !args.detach, args.interactive)?;
-    let _signals = if args.detach {
-        None
-    } else {
-        Some(Signals::forward(store.clone(), started.clone())?)
-    };
-    if args.interactive && !args.detach && started.state != "exited" {
-        forward_guest_stdin(&store, &started)?;
-    }
     if args.detach {
         println!("{}", instance.id);
     } else {
-        let code = output.follow(&started.generation, &mut io::stdout(), &mut io::stderr())?;
+        let input = args.interactive.then_some(if args.tty {
+            GuestRequest::AttachInput {}
+        } else {
+            GuestRequest::Input {}
+        });
+        let Some(code) = follow(store, &started, output, input, args.connection)? else {
+            return Ok(0);
+        };
         use std::io::IsTerminal;
         if io::stderr().is_terminal() && instance.config.mounts.iter().any(|m| m.staged) {
             let selector =
@@ -206,6 +208,56 @@ fn start_image(mut args: ContainerArgs) -> anyhow::Result<i32> {
     }
     Ok(0)
 }
+
+pub(super) fn attach(args: Attach) -> anyhow::Result<i32> {
+    let store = Store::discover()?;
+    let instance = store.resolve(&args.container)?;
+    ensure!(
+        instance.state == "running",
+        "cannot attach to a stopped container, start it first"
+    );
+    let output = store.output(&instance)?;
+    follow(
+        store,
+        &instance,
+        output,
+        (!args.no_stdin && instance.config.interactive).then_some(GuestRequest::AttachInput {}),
+        args.connection,
+    )?
+    .context("read escape sequence")
+}
+
+fn follow(
+    store: Store,
+    started: &docker::Instance,
+    output: docker::Output,
+    input: Option<GuestRequest>,
+    connection: Connection,
+) -> anyhow::Result<Option<i32>> {
+    let _signals = connection
+        .sig_proxy
+        .then(|| Signals::forward(store.clone(), started.clone()))
+        .transpose()?;
+    let _terminal = Terminal::new(started.config.tty.is_some(), input.is_some())?;
+    let detached = Arc::new(AtomicBool::new(false));
+    if let Some(request) = input
+        && started.state != "exited"
+    {
+        forward_guest_stdin(
+            &store,
+            started,
+            request,
+            connection.detach_keys.unwrap_or_default(),
+            detached.clone(),
+        )?;
+    }
+    output.follow_until(
+        &started.generation,
+        &mut io::stdout(),
+        &mut io::stderr(),
+        &|| detached.load(Ordering::Acquire),
+    )
+}
 pub(super) struct Signals(libc::sigset_t);
 impl Signals {
     pub(super) fn forward(store: Store, instance: docker::Instance) -> anyhow::Result<Self> {
@@ -213,7 +265,14 @@ impl Signals {
         let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
         unsafe {
             libc::sigemptyset(&mut signals);
-            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            for signal in [
+                libc::SIGINT,
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGQUIT,
+                libc::SIGUSR1,
+                libc::SIGUSR2,
+            ] {
                 libc::sigaddset(&mut signals, signal);
             }
             let error = libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut previous);
@@ -229,7 +288,16 @@ impl Signals {
                 }
                 let result = (|| -> anyhow::Result<()> {
                     let mut stream = store.connect(&instance)?;
-                    GuestFrameWrite::write_frame(&mut stream, &GuestRequest::Stop { signal })?;
+                    // The guest uses Linux signal numbers even on macOS.
+                    let signal = match signal {
+                        libc::SIGUSR1 => 10,
+                        libc::SIGUSR2 => 12,
+                        other => other,
+                    };
+                    GuestFrameWrite::write_frame(
+                        &mut stream,
+                        &GuestRequest::SignalMain { signal },
+                    )?;
                     ensure!(
                         matches!(
                             GuestFrameRead::read_frame::<GuestReply>(&mut stream)?,
@@ -255,10 +323,16 @@ impl Drop for Signals {
     }
 }
 
-fn forward_guest_stdin(store: &Store, started: &docker::Instance) -> anyhow::Result<()> {
+fn forward_guest_stdin(
+    store: &Store,
+    started: &docker::Instance,
+    request: GuestRequest,
+    keys: detach::Keys,
+    detached: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
     let attach = || -> anyhow::Result<_> {
         let mut input = store.connect(started)?;
-        GuestFrameWrite::write_frame(&mut input, &GuestRequest::Input {})?;
+        GuestFrameWrite::write_frame(&mut input, &request)?;
         match GuestFrameRead::read_frame::<GuestReply>(&mut input)? {
             GuestReply::Ready => {}
             GuestReply::Error { message } | GuestReply::Failure { message, .. } => {
@@ -296,10 +370,13 @@ fn forward_guest_stdin(store: &Store, started: &docker::Instance) -> anyhow::Res
             return Err(error);
         }
     };
-    let tty = started.config.tty;
-    std::thread::spawn(move || {
-        let _ = send_stdin(&mut input, tty);
-        let _ = GuestFrameRead::read_frame::<GuestReply>(&mut input);
+    let tty = started.config.tty.map(|_| [0, 0]);
+    std::thread::spawn(move || match send_stdin(&mut input, tty, keys) {
+        Ok(true) => detached.store(true, Ordering::Release),
+        Ok(false) => {
+            let _ = GuestFrameRead::read_frame::<GuestReply>(&mut input);
+        }
+        Err(error) => eprintln!("container stdin: {error}"),
     });
     Ok(())
 }
@@ -307,8 +384,10 @@ fn forward_guest_stdin(store: &Store, started: &docker::Instance) -> anyhow::Res
 pub(super) fn send_stdin(
     stream: &mut std::os::unix::net::UnixStream,
     mut tty: Option<[u16; 2]>,
-) -> anyhow::Result<()> {
+    keys: detach::Keys,
+) -> anyhow::Result<bool> {
     let mut buffer = [0; 16384];
+    let mut pending = Vec::new();
     loop {
         if let Some(previous) = &mut tty {
             // Keep resize and keystrokes ordered on the attachment's single writer.
@@ -336,15 +415,21 @@ pub(super) fn send_stdin(
             }
         }
         let size = io::stdin().read(&mut buffer)?;
+        let (bytes, detached) = if tty.is_some() {
+            pending.extend_from_slice(&buffer[..size]);
+            keys.split(&mut pending, size == 0)
+        } else {
+            (buffer[..size].to_vec(), false)
+        };
+        if !bytes.is_empty() {
+            GuestFrameWrite::write_frame(stream, &GuestStdin::Data { bytes })?;
+        }
+        if detached {
+            return Ok(true);
+        }
         if size == 0 {
             GuestFrameWrite::write_frame(stream, &GuestStdin::Eof {})?;
-            return Ok(());
+            return Ok(false);
         }
-        GuestFrameWrite::write_frame(
-            stream,
-            &GuestStdin::Data {
-                bytes: buffer[..size].to_vec(),
-            },
-        )?;
     }
 }

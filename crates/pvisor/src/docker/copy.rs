@@ -587,10 +587,19 @@ fn transfer(
             .is_some_and(|entry| entry.directory),
         "cp destination parent must already exist"
     );
+    Destination::Tree(destination).walk(source, from, &target, scratch, 0, &mut 100_000)
+}
+
+enum Destination<'a> {
+    Tree(&'a dyn Tree),
+    Tar(&'a mut tar::Builder<File>),
+}
+
+impl Destination<'_> {
     fn walk(
+        &mut self,
         source: &dyn Tree,
         from: &Path,
-        destination: &dyn Tree,
         to: &Path,
         scratch: &Path,
         depth: u32,
@@ -604,37 +613,11 @@ fn transfer(
         let attr = source
             .stat(from)?
             .context("copy source does not exist or disappeared")?;
-        let existing = destination.stat(to)?;
-        if attr.directory {
-            ensure!(
-                existing.as_ref().is_none_or(|entry| entry.directory),
-                "cannot copy a directory over a file"
-            );
-            let created = existing.is_none();
-            if created {
-                destination.mkdir(to)?;
-            }
-            for name in source.names(from)? {
-                ensure!(
-                    Path::new(&name).components().count() == 1
-                        && normal(Path::new(&name))? == Path::new(&name),
-                    "invalid copy entry name"
-                );
-                let child = from.join(&name);
-                walk(
-                    source,
-                    &child,
-                    destination,
-                    &to.join(name),
-                    scratch,
-                    depth + 1,
-                    budget,
-                )?;
-            }
-            if created {
-                destination.chmod(to, attr.mode)?;
-            }
-        } else {
+        let existing = match self {
+            Self::Tree(tree) => tree.stat(to)?,
+            Self::Tar(_) => None,
+        };
+        if !attr.directory {
             ensure!(
                 existing.is_none_or(|entry| !entry.directory),
                 "cannot copy a file over a directory"
@@ -642,11 +625,54 @@ fn transfer(
             let mut file = tempfile::tempfile_in(scratch)?;
             source.read(from, &mut file)?;
             file.rewind()?;
-            destination.write(to, &mut file, attr.mode)?;
+            match self {
+                Self::Tree(tree) => tree.write(to, &mut file, attr.mode)?,
+                Self::Tar(archive) => {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_mode(attr.mode);
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_size(file.metadata()?.len());
+                    archive.append_data(&mut header, to, file)?;
+                }
+            }
+            return Ok(());
+        }
+        ensure!(
+            existing.as_ref().is_none_or(|entry| entry.directory),
+            "cannot copy a directory over a file"
+        );
+        match self {
+            Self::Tree(tree) if existing.is_none() => tree.mkdir(to)?,
+            Self::Tar(archive) if !to.as_os_str().is_empty() => {
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(attr.mode);
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_size(0);
+                archive.append_data(&mut header, to, io::empty())?;
+            }
+            _ => {}
+        }
+        for name in source.names(from)? {
+            ensure!(
+                Path::new(&name).file_name() == Some(name.as_os_str()),
+                "invalid copy entry name"
+            );
+            self.walk(
+                source,
+                &from.join(&name),
+                &to.join(name),
+                scratch,
+                depth + 1,
+                budget,
+            )?;
+        }
+        if existing.is_none()
+            && let Self::Tree(tree) = self
+        {
+            tree.chmod(to, attr.mode)?;
         }
         Ok(())
     }
-    walk(source, from, destination, &target, scratch, 0, &mut 100_000)
 }
 
 impl Store {
@@ -688,7 +714,7 @@ impl Store {
     /// Guest paths are root-relative, never host paths. Uses native guest file
     /// streams when live, or the merged OverlayCore under the catalog fence when
     /// stopped; never starts a workload. Host owners remain the invoking UID.
-    /// Symlinks/special files, archive streams, ownership preservation, staged
+    /// Symlinks/special files, ownership preservation, staged
     /// containers and stopped mount-target traversal are explicitly unsupported.
     /// Copies are not snapshots or transactions; failure can leave partial output.
     /// Each file is spooled privately before destination mutation. Directory
@@ -708,6 +734,47 @@ impl Store {
         })
     }
 
+    /// Write a tar of a guest file or directory using the same source restrictions
+    /// and traversal limits as [`Self::copy_from`]. Names are relative to the
+    /// source parent; a trailing `/.` selects only the directory contents.
+    /// Spool privately before releasing the copy fence so a slow output cannot
+    /// block lifecycle operations. Only output errors can leave partial output.
+    pub fn copy_archive(
+        &self,
+        selector: &str,
+        source: &Path,
+        output: &mut impl Write,
+    ) -> anyhow::Result<()> {
+        let contents = source.as_os_str().as_bytes().ends_with(b"/.");
+        let source = normal(source)?;
+        let mut file = self.with_copy_tree(selector, &source, |tree| {
+            let entry = tree.stat(&source)?.context("cp source does not exist")?;
+            ensure!(
+                !contents || entry.directory,
+                "source /. requires a directory"
+            );
+            let name = if contents {
+                Path::new("")
+            } else {
+                Path::new(source.file_name().unwrap_or_default())
+            };
+            let mut archive = tar::Builder::new(tempfile::tempfile_in(&self.root)?);
+            Destination::Tar(&mut archive).walk(
+                tree,
+                &source,
+                name,
+                &self.root,
+                0,
+                &mut 100_000,
+            )?;
+            Ok(archive.into_inner()?)
+        })?;
+        file.rewind()?;
+        io::copy(&mut file, output)?;
+        output.flush()?;
+        Ok(())
+    }
+
     /// Copy ordinary host files/directories into a container, with the same
     /// fencing, bounds and unsupported cases as [`Self::copy_from`]. New guest
     /// files use root ownership; basic permission bits are retained, not
@@ -722,12 +789,12 @@ impl Store {
         })
     }
 
-    fn with_copy_tree(
+    fn with_copy_tree<T>(
         &self,
         selector: &str,
         guest_path: &Path,
-        copy: impl FnOnce(&dyn Tree) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
+        copy: impl FnOnce(&dyn Tree) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         let guard = self.lock()?;
         let instance = self.resolve(selector)?;
         ensure!(
