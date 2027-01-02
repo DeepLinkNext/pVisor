@@ -1,0 +1,15 @@
+id,collection,instance,actions,cwd
+brane-claude-sympy-20590,agentbrane-swebench-lite,sympy__sympy-20590,5,/testbed
+brane-codex-sympy-15345,agentbrane-swebench-lite,sympy__sympy-15345,4,/testbed
+brane-pi-django-11815,agentbrane-swebench-lite,django__django-11815,3,/testbed
+rebench-claude-qwenpaw-3278,swe-rebench-leaderboard,agentscope-ai__qwenpaw-3278,11,/QwenPaw
+rebench-codex-anyio-1134,swe-rebench-leaderboard,agronholm__anyio-1134,15,/testbed
+rebench-swelike-vera-662,swe-rebench-leaderboard,aallan__vera-662_interface,20,/vera
+rebench-go-gentle-ai-595,swe-rebench-leaderboard,Gentleman-Programming__gentle-ai-595,21,/gentle-ai
+rebench-java-arcadedb-4281,swe-rebench-leaderboard,ArcadeData__arcadedb-4281,15,/arcadedb
+rebench-python-nanobot-4048,swe-rebench-leaderboard,HKUDS__nanobot-4048,27,/nanobot
+openswe-claude-h5netcdf-218,open-swe-traces,h5netcdf_h5netcdf_pr218,15,/testbed
+openswe-opencode-odxtools-50,open-swe-traces,mercedes-benz_odxtools_pr50,15,/testbed
+openswe-openhands-tappy-69,open-swe-traces,python-tap_tappy_pr69,14,/workspace/python-tap__tappy__1.0
+openswe-sweagent-pyjwt-875,open-swe-traces,jpadilla_pyjwt_pr875,19,/testbed
+openswe-miniswe-pyjwt-552,open-swe-traces,jpadilla_pyjwt_pr552,15,/testbed

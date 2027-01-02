@@ -1,0 +1,153 @@
+{
+  "id": "rebench-python-nanobot-4048",
+  "collection": "swe-rebench-leaderboard",
+  "image": "swerebenchv2/hkuds__nanobot-4048:v0.3.2",
+  "cwd": "/nanobot",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "1",
+      "kind": "bash",
+      "command": "grep -n \"class LLMResponse\\|error\" /nanobot/nanobot/providers/base.py | head -50"
+    },
+    {
+      "id": "3",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    },
+    {
+      "id": "5",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "7",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "10",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    },
+    {
+      "id": "12",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "14",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "16",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "18",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "20",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    },
+    {
+      "id": "22",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "24",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "26",
+      "kind": "bash",
+      "command": "grep -n \"def test\\|_NON_RETRYABLE\\|insufficient_quota\" /nanobot/tests/providers/test_provider_retry.py | head -40"
+    },
+    {
+      "id": "28",
+      "kind": "edit",
+      "path": "/nanobot/nanobot/providers/base.py",
+      "old": "    @classmethod\n    def _is_retryable_429_response(cls, response: LLMResponse) -> bool:",
+      "new": "    @classmethod\n    def is_arrearage_response(cls, response: LLMResponse) -> bool:\n        \"\"\"Detect API-key arrearage / quota / billing errors that won't clear on retry.\n\n        Returns True for HTTP 402 status, billing semantic tokens\n        (e.g. ``insufficient_quota``, ``payment_required``), or unambiguous\n        billing text markers in the response content.  Plain rate limits\n        (429 ``rate_limit_exceeded``), timeouts, connection failures, and\n        server errors are *not* arrearage.\n        \"\"\"\n        if response.finish_reason != \"error\":\n            return False\n\n        if response.error_status_code is not None and int(response.error_status_code) == 402:\n            return True\n\n        content_type, content_code = cls._extract_error_type_code(response.content)\n        semantic_tokens = {\n            token for token in (\n                cls._normalize_error_token(response.error_type),\n                cls._normalize_error_token(response.error_code),\n                content_type,\n                content_code,\n            )\n            if token is not None\n        }\n        if semantic_tokens & cls._NON_RETRYABLE_429_ERROR_TOKENS:\n            return True\n\n        content = (response.content or \"\").lower()\n        if not content:\n            return False\n        if any(token in content for token in cls._NON_RETRYABLE_429_ERROR_TOKENS):\n            return True\n        return any(marker in content for marker in cls._NON_RETRYABLE_429_TEXT_MARKERS)\n\n    @classmethod\n    def _is_retryable_429_response(cls, response: LLMResponse) -> bool:",
+      "replace_all": false
+    },
+    {
+      "id": "31",
+      "kind": "edit",
+      "path": "/nanobot/nanobot/agent/runner.py",
+      "old": "_DEFAULT_ERROR_MESSAGE = \"Sorry, I encountered an error calling the AI model.\"",
+      "new": "_DEFAULT_ERROR_MESSAGE = \"Sorry, I encountered an error calling the AI model.\"\n_ARREARAGE_ERROR_MESSAGE = (\n    \"⚠️ The AI provider rejected the request due to a billing or quota issue \"\n    \"(e.g. insufficient balance, exceeded quota, or payment required). \"\n    \"Retrying will not help — please check the API key's billing status \"\n    \"and top up or renew the account.\"\n)",
+      "replace_all": false
+    },
+    {
+      "id": "33",
+      "kind": "edit",
+      "path": "/nanobot/nanobot/agent/runner.py",
+      "old": "            if response.finish_reason == \"error\":\n                final_content = clean or spec.error_message or _DEFAULT_ERROR_MESSAGE\n                stop_reason = \"error\"",
+      "new": "            if response.finish_reason == \"error\":\n                if LLMProvider.is_arrearage_response(response):\n                    # Billing/quota (arrearage) errors won't clear on retry;\n                    # surface an explicit warning instead of the raw provider\n                    # error or the generic configured message.\n                    logger.error(\n                        \"LLM API key arrearage/billing error for {}: {}\",\n                        spec.session_key or \"default\",\n                        (response.content or \"\")[:200],\n                    )\n                    final_content = _ARREARAGE_ERROR_MESSAGE\n                else:\n                    final_content = clean or spec.error_message or _DEFAULT_ERROR_MESSAGE\n                stop_reason = \"error\"",
+      "replace_all": false
+    },
+    {
+      "id": "36",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "38",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    },
+    {
+      "id": "40",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "42",
+      "kind": "bash",
+      "command": "tail -30 /nanobot/tests/providers/test_provider_retry.py"
+    },
+    {
+      "id": "44",
+      "kind": "bash",
+      "command": "cat >> /nanobot/tests/providers/test_provider_retry.py << 'EOF'\n\n\n# --- API-key arrearage / billing error detection -----------------------------\n\n\n@pytest.mark.parametrize(\n    \"response\",\n    [\n        # HTTP 402 payment required.\n        LLMResponse(content=\"Error calling LLM: payment needed\", finish_reason=\"error\",\n                    error_status_code=402),\n        # Structured billing semantic tokens.\n        LLMResponse(content=\"Error calling LLM\", finish_reason=\"error\",\n                    error_status_code=429, error_type=\"insufficient_quota\"),\n        LLMResponse(content=\"Error calling LLM\", finish_reason=\"error\",\n                    error_code=\"quota_exceeded\"),\n        LLMResponse(content=\"Error calling LLM\", finish_reason=\"error\",\n                    error_code=\"quota_exhausted\"),\n        LLMResponse(content=\"Error calling LLM\", finish_reason=\"error\",\n                    error_type=\"billing_hard_limit_reached\"),\n        LLMResponse(content=\"Error calling LLM\", finish_reason=\"error\",\n                    error_code=\"payment_required\"),\n        # JSON error payload embedded in content.\n        LLMResponse(content='{\"error\":{\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}',\n                    finish_reason=\"error\"),\n        # Unambiguous billing text markers.\n        LLMResponse(content=\"Error code: 429 - You exceeded your current quota, \"\n                            \"please check your plan and billing details.\",\n                    finish_reason=\"error\"),\n        LLMResponse(content=\"Error calling LLM: insufficient balance in account\",\n                    finish_reason=\"error\"),\n        LLMResponse(content=\"Error calling LLM: 402 Payment Required\",\n                    finish_reason=\"error\"),\n    ],\n)\ndef test_is_arrearage_response_detects_billing_errors(response: LLMResponse) -> None:\n    assert LLMProvider.is_arrearage_response(response) is True\n\n\n@pytest.mark.parametrize(\n    \"response\",\n    [\n        # Plain rate limit is transient, not arrearage.\n        LLMResponse(content=\"429 rate limit exceeded\", finish_reason=\"error\",\n                    error_status_code=429, error_code=\"rate_limit_exceeded\"),\n        LLMResponse(content=\"Error calling LLM: 429 Too Many Requests\",\n                    finish_reason=\"error\"),\n        # Timeouts / connection issues.\n        LLMResponse(content=\"Error calling LLM: request timed out\", finish_reason=\"error\",\n                    error_kind=\"timeout\"),\n        LLMResponse(content=\"Error calling LLM: connection reset\", finish_reason=\"error\",\n                    error_kind=\"connection\"),\n        # Server errors.\n        LLMResponse(content=\"503 server error\", finish_reason=\"error\",\n                    error_status_code=503),\n        # Successful responses are never arrearage, even when they mention billing.\n        LLMResponse(content=\"ok\"),\n        LLMResponse(content=\"Your plan quota resets monthly; insufficient balance \"\n                            \"warnings appear in the dashboard.\"),\n        # Ordinary error text that merely mentions a quota.\n        LLMResponse(content=\"Error calling LLM: invalid quota configuration parameter\",\n                    finish_reason=\"error\"),\n        # Empty error content with no structured metadata.\n        LLMResponse(content=None, finish_reason=\"error\"),\n    ],\n)\ndef test_is_arrearage_response_ignores_non_billing_errors(response: LLMResponse) -> None:\n    assert LLMProvider.is_arrearage_response(response) is False\nEOF"
+    },
+    {
+      "id": "47",
+      "kind": "bash",
+      "command": "cat >> /nanobot/tests/agent/test_runner_errors.py << 'EOF'\n\n\n@pytest.mark.asyncio\nasync def test_llm_arrearage_error_surfaces_billing_warning():\n    \"\"\"A billing/quota (arrearage) error must surface an explicit billing\n    warning instead of the raw provider dump or the generic error message,\n    while session history only gets the model-error placeholder.\"\"\"\n    from nanobot.agent.runner import (\n        AgentRunSpec,\n        AgentRunner,\n        _ARREARAGE_ERROR_MESSAGE,\n        _PERSISTED_MODEL_ERROR_PLACEHOLDER,\n    )\n\n    raw_error = (\n        \"Error calling LLM: Error code: 429 - {'error': {'message': 'You exceeded \"\n        \"your current quota, please check your plan and billing details.', \"\n        \"'type': 'insufficient_quota', 'code': 'insufficient_quota'}}\"\n    )\n    provider = MagicMock(spec=LLMProvider)\n    provider.chat_with_retry = AsyncMock(return_value=LLMResponse(\n        content=raw_error,\n        finish_reason=\"error\",\n        error_status_code=429,\n        error_type=\"insufficient_quota\",\n        error_code=\"insufficient_quota\",\n    ))\n    tools = MagicMock()\n    tools.get_definitions.return_value = []\n\n    runner = AgentRunner(provider)\n    result = await runner.run(AgentRunSpec(\n        initial_messages=[{\"role\": \"user\", \"content\": \"hello\"}],\n        tools=tools,\n        model=\"test-model\",\n        max_iterations=5,\n        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,\n        error_message=\"Sorry, I encountered an error calling the AI model.\",\n    ))\n\n    assert result.stop_reason == \"error\"\n    # Billing-specific warning, not the raw dump and not the generic message.\n    assert result.final_content == _ARREARAGE_ERROR_MESSAGE\n    assert result.final_content\n    assert \"exceeded your current quota\" not in result.final_content\n    assert result.final_content != \"Sorry, I encountered an error calling the AI model.\"\n    # Session history only persists the placeholder.\n    assistant_msgs = [m for m in result.messages if m.get(\"role\") == \"assistant\"]\n    assert assistant_msgs[-1][\"content\"] == _PERSISTED_MODEL_ERROR_PLACEHOLDER\n    assert all(\"quota\" not in (m.get(\"content\") or \"\") for m in assistant_msgs)\n\n\n@pytest.mark.asyncio\nasync def test_llm_402_error_surfaces_billing_warning():\n    \"\"\"HTTP 402 (payment required) is treated as arrearage.\"\"\"\n    from nanobot.agent.runner import (\n        AgentRunSpec,\n        AgentRunner,\n        _ARREARAGE_ERROR_MESSAGE,\n    )\n\n    provider = MagicMock(spec=LLMProvider)\n    provider.chat_with_retry = AsyncMock(return_value=LLMResponse(\n        content=\"Error calling LLM: 402 insufficient balance\",\n        finish_reason=\"error\",\n        error_status_code=402,\n    ))\n    tools = MagicMock()\n    tools.get_definitions.return_value = []\n\n    runner = AgentRunner(provider)\n    result = await runner.run(AgentRunSpec(\n        initial_messages=[{\"role\": \"user\", \"content\": \"hello\"}],\n        tools=tools,\n        model=\"test-model\",\n        max_iterations=5,\n        max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,\n    ))\n\n    assert result.stop_reason == \"error\"\n    assert result.final_content == _ARREARAGE_ERROR_MESSAGE\nEOF"
+    },
+    {
+      "id": "50",
+      "kind": "bash",
+      "command": "python -m pytest tests/providers/test_provider_retry.py tests/agent/test_runner_errors.py -q 2>&1 | tail -15"
+    },
+    {
+      "id": "52",
+      "kind": "bash",
+      "command": "ruff check nanobot/providers/base.py nanobot/agent/runner.py tests/providers/test_provider_retry.py tests/agent/test_runner_errors.py && python -m pytest tests/agent -q 2>&1 | tail -5"
+    },
+    {
+      "id": "54",
+      "kind": "bash",
+      "command": "ruff check --fix tests/agent/test_runner_errors.py && ruff check nanobot/providers/base.py nanobot/agent/runner.py tests/providers/test_provider_retry.py tests/agent/test_runner_errors.py && python -m pytest tests/agent tests/providers -q 2>&1 | tail -5"
+    },
+    {
+      "id": "57",
+      "kind": "bash",
+      "command": "python -m pytest tests/ -q -p no:cacheprovider 2>&1 | tail -3"
+    },
+    {
+      "id": "59",
+      "kind": "bash",
+      "command": "git -C /nanobot stash -q && python -m pytest tests/webui/test_mcp_presets_api.py::test_test_mcp_preset_connects_and_reports_tools -q -p no:cacheprovider 2>&1 | tail -3; git -C /nanobot stash pop -q"
+    }
+  ]
+}

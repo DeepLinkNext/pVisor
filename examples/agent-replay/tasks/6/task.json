@@ -1,0 +1,12 @@
+{
+  "number": 6,
+  "id": "rebench-swelike-vera-662",
+  "collection": "swe-rebench-leaderboard",
+  "instance": "aallan__vera-662_interface",
+  "image": "docker.io/swerebench/sweb.eval.x86_64.aallan_1776_vera-662_interface@sha256:df4186e7c28e56430996dd8a591560aee41f732092daa3d5804e8b9d7dc8b367",
+  "cwd": "/vera",
+  "actions": 20,
+  "source": "source.json",
+  "replay_sha256": "e941736c2e948589191ecf9d82bfd66a698070fc412290bd04ac3e8a53d041be",
+  "source_sha256": "122c4e90c6d11442a3d3c36a02d6d4e107f2da15f88cf62b8b0115261bd9ce7d"
+}

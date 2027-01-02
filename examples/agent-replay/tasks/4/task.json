@@ -1,0 +1,12 @@
+{
+  "number": 4,
+  "id": "rebench-claude-qwenpaw-3278",
+  "collection": "swe-rebench-leaderboard",
+  "instance": "agentscope-ai__qwenpaw-3278",
+  "image": "docker.io/swerebench/sweb.eval.x86_64.agentscope-ai_1776_qwenpaw-3278@sha256:e6935dfe3819e0083542e7a2c9009d2276cf426fb0fe9966569335a93ba25d78",
+  "cwd": "/QwenPaw",
+  "actions": 11,
+  "source": "source.json",
+  "replay_sha256": "b57b83824fb670490c777b8749502b5f089fb83dbf0a9274709ffb772109d665",
+  "source_sha256": "aab3ca0563bf1591d724da579ff39d56b2eaf6a6bd95d8abc262aef21b49403d"
+}

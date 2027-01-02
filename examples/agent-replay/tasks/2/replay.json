@@ -1,0 +1,29 @@
+{
+  "id": "brane-codex-sympy-15345",
+  "collection": "agentbrane-swebench-lite",
+  "image": "swebench/sweb.eval.x86_64.sympy_1776_sympy-15345",
+  "cwd": "/testbed",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "item_1",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"grep -n \\\"Max\\\\|Min\\\" /testbed/sympy/printing/mathematica.py; sed -n 1,120p /testbed/sympy/printing/mathematica.py\""
+    },
+    {
+      "id": "item_2",
+      "kind": "skip",
+      "reason": "codex-file-change-without-patch"
+    },
+    {
+      "id": "item_3",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"cd /testbed && python -c \\\"\nfrom sympy import symbols, Max, Min, mathematica_code\nx = symbols('x')\nprint(mathematica_code(Max(x,2)))\nprint(mathematica_code(Min(x,2)))\n\\\" && python -m pytest sympy/printing/tests/test_mathematica.py -q 2>&1 | tail -3\""
+    },
+    {
+      "id": "item_4",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"cd /testbed && python -c \\\"\nimport sympy.printing.tests.test_mathematica as t\nfor name in dir(t):\n    if name.startswith('test_'):\n        getattr(t, name)()\nprint('all tests passed')\n\\\"\""
+    }
+  ]
+}

@@ -1,0 +1,87 @@
+{
+  "id": "openswe-claude-h5netcdf-218",
+  "collection": "open-swe-traces",
+  "image": "aweaiteam/scaleswe:h5netcdf_h5netcdf_pr218",
+  "cwd": "/testbed",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "chatcmpl-tool-9324dd0fa63a3f26",
+      "kind": "bash",
+      "command": "grep -rn \"np\\.product\\|numpy\\.product\\|product(\" --include=\"*.py\" --include=\"*.rst\" --include=\"*.txt\" --include=\"*.cfg\" --include=\"*.toml\" . | head -50"
+    },
+    {
+      "id": "chatcmpl-tool-a87275fa92a919fd",
+      "kind": "bash",
+      "command": "ls -la && git log --oneline -3"
+    },
+    {
+      "id": "chatcmpl-tool-89115ec0b32ee521",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "chatcmpl-tool-922153813145ece8",
+      "kind": "bash",
+      "command": "python - <<'EOF'\nimport re\np = \"h5netcdf/core.py\"\ns = open(p).read()\nn = s.count(\"np.product(\")\ns = s.replace(\"np.product(\", \"np.prod(\")\nopen(p, \"w\").write(s)\nprint(\"replaced\", n)\nEOF\ngrep -n \"np\\.prod\\|np\\.product\" h5netcdf/core.py"
+    },
+    {
+      "id": "chatcmpl-tool-b9ac96719fe7e2b3",
+      "kind": "bash",
+      "command": "head -40 CHANGELOG.rst && python -c \"import numpy; print(numpy.__version__)\""
+    },
+    {
+      "id": "chatcmpl-tool-b7c654777f6bfbf1",
+      "kind": "bash",
+      "command": "python -W error::DeprecationWarning -c \"\nimport numpy as np, h5netcdf, tempfile, os\nprint(h5netcdf.__version__)\nwith tempfile.TemporaryDirectory() as d:\n    fn = os.path.join(d, 'test.nc')\n    with h5netcdf.File(fn, 'w') as f:\n        f.dimensions = {'x': 0, 'y': 10, 'z': 20}\n        v = f.create_variable('v', ('x','y','z'), 'f8')\n        print(v.chunks)\n        v2 = f.create_variable('v2', ('y',), 'i4')\n        print(v2.chunks)\n        v3 = f.create_variable('v3', ('x',), 'i8')\n        print(v3.chunks)\nprint('OK')\n\""
+    },
+    {
+      "id": "chatcmpl-tool-815a33684537ae73",
+      "kind": "bash",
+      "command": "grep -rn \"_get_default_chunksizes\\|chunks\" h5netcdf/tests/test_h5netcdf.py | head -40"
+    },
+    {
+      "id": "chatcmpl-tool-b89e87200afcb94d",
+      "kind": "bash",
+      "command": "python -m pytest h5netcdf/tests/test_h5netcdf.py -k \"chunk or chunksize\" -q 2>&1 | tail -20"
+    },
+    {
+      "id": "chatcmpl-tool-9bc687edb0d0718c",
+      "kind": "bash",
+      "command": "python - <<'EOF'\nimport itertools, numpy as np\nfrom h5netcdf.core import _get_default_chunksizes as new\n\ndef old(dimsizes, dtype):\n    CHUNK_BASE = 16*1024; CHUNK_MIN = 8*1024; CHUNK_MAX = 1024*1024\n    type_size = np.dtype(dtype).itemsize\n    is_unlimited = np.array([x == 0 for x in dimsizes])\n    chunks = np.array([x if x != 0 else 1024 for x in dimsizes], dtype=\"=f8\")\n    ndims = len(dimsizes)\n    dset_size = np.product(chunks[~is_unlimited]) * type_size\n    target_size = CHUNK_BASE * (2 ** np.log10(dset_size / (1024*1024)))\n    target_size = min(max(target_size, CHUNK_MIN), CHUNK_MAX)\n    i = 0\n    while True:\n        idx = i % ndims\n        chunk_bytes = np.product(chunks) * type_size\n        done = (chunk_bytes < target_size or abs(chunk_bytes-target_size)/target_size < 0.5) and chunk_bytes < CHUNK_MAX\n        if done: break\n        if np.product(chunks) == 1: break\n        nelem_unlim = np.product(chunks[is_unlimited])\n        if nelem_unlim == 1 or is_unlimited[idx]:\n            chunks[idx] = np.ceil(chunks[idx]/2.0)\n        i += 1\n    return tuple(int(x) for x in chunks)\n\ndtypes = ['i1','i2','i4','i8','f4','f8','S1','?']\nsizes = [0, 1, 2, 3, 10, 100, 1024, 10000]\nmismatch = 0; count = 0\nfor dt in dtypes:\n    for nd in range(1, 5):\n        for combo in itertools.product(sizes, repeat=nd):\n            count += 1\n            try:\n                a = old(list(combo), dt)\n            except Exception as e:\n                a = ('err', type(e).__name__)\n            try:\n                b = new(list(combo), dt)\n            except Exception as e:\n                b = ('err', type(e).__name__)\n            if a != b:\n                mismatch += 1\n                print(\"MISMATCH\", combo, dt, a, b)\nprint(\"checked\", count, \"mismatches\", mismatch)\nEOF"
+    },
+    {
+      "id": "chatcmpl-tool-80065a2dcd4db041",
+      "kind": "bash",
+      "command": "grep -rn \"np\\.\\(alltrue\\|sometrue\\|cumproduct\\|product\\|round_\\|float_\\|unicode_\\|string_\\|object_\\|int0\\|bool8\\|NaN\\|Inf\\|in1d\\|trapz\\|row_stack\\|msort\\|set_string_function\\|find_common_type\\)\" --include=\"*.py\" . ; echo \"---done---\""
+    },
+    {
+      "id": "chatcmpl-tool-9c7e91a1d586fe58",
+      "kind": "bash",
+      "command": "python -m pytest h5netcdf/tests/test_h5netcdf.py -q -x -p no:randomly 2>&1 | tail -15"
+    },
+    {
+      "id": "chatcmpl-tool-bfb764b1b11bfc3d",
+      "kind": "edit",
+      "path": "/testbed/CHANGELOG.rst",
+      "old": "Change Log\n----------\n\nVersion 1.2.0 (June 2nd, 2023):",
+      "new": "Change Log\n----------\n\nVersion 1.2.1 (unreleased):\n\n- Replace deprecated ``np.product`` with ``np.prod`` to avoid\n  ``DeprecationWarning`` with numpy 1.25 and breakage with numpy 2.0.\n\nVersion 1.2.0 (June 2nd, 2023):",
+      "replace_all": false
+    },
+    {
+      "id": "chatcmpl-tool-9769967f021fed59",
+      "kind": "bash",
+      "command": "git diff && git status --porcelain"
+    },
+    {
+      "id": "chatcmpl-tool-9da34b947fd3847b",
+      "kind": "bash",
+      "command": "(ruff check h5netcdf/ 2>&1 || python -m ruff check h5netcdf/ 2>&1 || echo \"ruff not installed\") | tail -5"
+    },
+    {
+      "id": "chatcmpl-tool-a2a6f4484261403d",
+      "kind": "bash",
+      "command": "grep -rn \"np\\.product\\|numpy\\.product\" . --exclude-dir=.git --exclude-dir=.pytest_cache 2>/dev/null; echo \"exit=$?\"; python -m pytest h5netcdf/tests/test_h5netcdf.py -q 2>&1 | tail -3"
+    }
+  ]
+}

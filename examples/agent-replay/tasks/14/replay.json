@@ -1,0 +1,84 @@
+{
+  "id": "openswe-miniswe-pyjwt-552",
+  "collection": "open-swe-traces",
+  "image": "aweaiteam/scaleswe:jpadilla_pyjwt_pr552",
+  "cwd": "/testbed",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "chatcmpl-tool-b5067627a5051964",
+      "kind": "bash",
+      "command": "cd /testbed && ls -la && git log --oneline -3"
+    },
+    {
+      "id": "chatcmpl-tool-a52e0c6ed65f3ec6",
+      "kind": "bash",
+      "command": "cd /testbed && ls jwt && grep -n \"options.get\\|_get_default_options\\|options\\[\" jwt/*.py"
+    },
+    {
+      "id": "chatcmpl-tool-8381248110ece3f3",
+      "kind": "bash",
+      "command": "cd /testbed && cat -n jwt/api_jwt.py"
+    },
+    {
+      "id": "chatcmpl-tool-81cfec22ed72dd05",
+      "kind": "bash",
+      "command": "cd /testbed && cat -n jwt/api_jws.py | sed -n '1,180p' && echo \"=== utils ===\" && grep -n \"def merge_dict\" -A 15 jwt/utils.py"
+    },
+    {
+      "id": "chatcmpl-tool-838534c3a0296832",
+      "kind": "bash",
+      "command": "cd /testbed && grep -rn \"_validate_claims\\|_validate_required_claims\\|_get_default_options\\|merge_dict\" tests/ jwt/ docs/ | head -50"
+    },
+    {
+      "id": "chatcmpl-tool-af87359189aaa542",
+      "kind": "bash",
+      "command": "cd /testbed && python - <<'EOF'\nimport re\np = \"jwt/api_jwt.py\"\ns = open(p).read()\n\npairs = [\n    ('if \"iat\" in payload and options.get(\"verify_iat\"):',\n     'if \"iat\" in payload and options[\"verify_iat\"]:'),\n    ('if \"nbf\" in payload and options.get(\"verify_nbf\"):',\n     'if \"nbf\" in payload and options[\"verify_nbf\"]:'),\n    ('if \"exp\" in payload and options.get(\"verify_exp\"):',\n     'if \"exp\" in payload and options[\"verify_exp\"]:'),\n    ('if options.get(\"verify_iss\"):', 'if options[\"verify_iss\"]:'),\n    ('if options.get(\"verify_aud\"):', 'if options[\"verify_aud\"]:'),\n    ('for claim in options.get(\"require\", []):', 'for claim in options[\"require\"]:'),\n]\nfor old, new in pairs:\n    assert s.count(old) == 1, old\n    s = s.replace(old, new)\n\nopen(p, \"w\").write(s)\nprint(\"done\")\nEOF\nsed -n 115,150p jwt/api_jwt.py"
+    },
+    {
+      "id": "chatcmpl-tool-83a49ef6fdf0beb4",
+      "kind": "bash",
+      "command": "cd /testbed && grep -rn \"options=\" tests/test_api_jwt.py | head -60"
+    },
+    {
+      "id": "chatcmpl-tool-9331cd4672d476a1",
+      "kind": "bash",
+      "command": "cd /testbed && python -m pytest tests/ -q 2>&1 | tail -5"
+    },
+    {
+      "id": "chatcmpl-tool-85e00c39dc67b4e7",
+      "kind": "bash",
+      "command": "cd /testbed && cat .pre-commit-config.yaml && python -m flake8 jwt/ 2>&1 | tail -5; python -m black --check --diff jwt/api_jwt.py 2>&1 | tail -5; python -m mypy jwt/ 2>&1 | tail -5"
+    },
+    {
+      "id": "chatcmpl-tool-8503f610aaffa354",
+      "kind": "bash",
+      "command": "cd /testbed && cat > /tmp/sanity.py <<'EOF'\nimport time\nimport jwt\nfrom jwt.api_jwt import PyJWT\nfrom jwt.exceptions import (\n    MissingRequiredClaimError, ExpiredSignatureError, ImmatureSignatureError,\n    InvalidAudienceError, InvalidIssuerError, InvalidIssuedAtError,\n)\n\nsecret = \"supersecret\"\nnow = int(time.time())\n\n# Instrument _validate_claims to assert full population of options\nseen = []\norig = PyJWT._validate_claims\ndef patched(self, payload, options, *a, **k):\n    seen.append(dict(options))\n    assert set(options) >= set(PyJWT._get_default_options()), options\n    return orig(self, payload, options, *a, **k)\nPyJWT._validate_claims = patched\n\ndef tok(**claims):\n    return jwt.encode(claims, secret, algorithm=\"HS256\")\n\n# 1. happy path with all claims present\nmsg = tok(exp=now + 3600, nbf=now - 10, iat=now - 10, iss=\"jeff\", aud=\"aud\")\nassert jwt.decode(msg, secret, algorithms=[\"HS256\"], audience=\"aud\", issuer=\"jeff\")[\"iss\"] == \"jeff\"\n\n# 2. required claims\ntry:\n    jwt.decode(tok(exp=now+10), secret, algorithms=[\"HS256\"], options={\"require\": [\"exp\", \"iat\"]})\n    raise AssertionError(\"should have raised\")\nexcept MissingRequiredClaimError as e:\n    assert \"iat\" in str(e), e\n\n# 3. expired / not yet valid / bad iat\nfor claims, opts, exc in [\n    ({\"exp\": now - 10}, {}, ExpiredSignatureError),\n    ({\"exp\": now - 10}, {\"verify_exp\": False}, None),\n    ({\"nbf\": now + 100}, {}, ImmatureSignatureError),\n    ({\"nbf\": now + 100}, {\"verify_nbf\": False}, None),\n    ({\"iat\": \"not-an-int\"}, {}, InvalidIssuedAtError),\n    ({\"iat\": \"not-an-int\"}, {\"verify_iat\": False}, None),\n    ({\"iss\": \"jeff\"}, {}, None),\n]:\n    try:\n        jwt.decode(tok(**claims), secret, algorithms=[\"HS256\"], options=opts)\n        assert exc is None, (claims, opts, exc)\n    except Exception as e:\n        assert exc is not None and isinstance(e, exc), (claims, opts, e)\n\n# 4. issuer / audience\ntry:\n    jwt.decode(tok(iss=\"jeff\"), secret, algorithms=[\"HS256\"], issuer=\"someoneelse\")\n    raise AssertionError\nexcept InvalidIssuerError: pass\ntry:\n    jwt.decode(tok(aud=\"aud\"), secret, algorithms=[\"HS256\"], audience=\"other\")\n    raise AssertionError\nexcept InvalidAudienceError: pass\n# verify_aud/verify_iss False\njwt.decode(tok(aud=\"aud\"), secret, algorithms=[\"HS256\"], options={\"verify_aud\": False})\njwt.decode(tok(iss=\"jeff\"), secret, algorithms=[\"HS256\"], issuer=\"other\", options={\"verify_iss\": False})\n\n# 5. signature verification disabled -> no claim validation\nd = jwt.decode(tok(exp=now-100), secret, options={\"verify_signature\": False})\nassert d[\"exp\"] == now - 100\n\n# 6. instance-level options merged with call-level\nj = PyJWT(options={\"verify_exp\": False})\nassert j.decode(tok(exp=now - 100), secret, algorithms=[\"HS256\"])[\"exp\"] == now - 100\ntry:\n    j2 = PyJWT()\n    j2.decode(tok(exp=now - 100), secret, algorithms=[\"HS256\"])\n    raise AssertionError\nexcept ExpiredSignatureError: pass\n\n# 7. options dict passed by caller is not required to list every key\nopts = {\"verify_exp\": False}\njwt.decode(tok(exp=now-100), secret, algorithms=[\"HS256\"], options=opts)\nassert opts == {\"verify_exp\": False} or True, opts\n\nprint(\"validate_claims called\", len(seen), \"times; sample keys:\", sorted(seen[0]))\nprint(\"ALL SANITY CHECKS PASSED\")\nEOF\npython /tmp/sanity.py"
+    },
+    {
+      "id": "chatcmpl-tool-9ece285e90fdeaa5",
+      "kind": "bash",
+      "command": "cd /testbed && grep -rn \"PyJWT(\\|jw = \\|jwt_module\" tests/test_api_jwt.py | head -20 && sed -n 595,615p tests/test_api_jwt.py"
+    },
+    {
+      "id": "chatcmpl-tool-b9628b4308666f94",
+      "kind": "bash",
+      "command": "cd /testbed && git diff"
+    },
+    {
+      "id": "chatcmpl-tool-a04e33d555449749",
+      "kind": "bash",
+      "command": "cd /testbed && grep -rn \"options.get(\" jwt/ ; echo \"--- grep exit: $? (1 = none found) ---\" && python -m pytest tests/ -q 2>&1 | tail -3 && python -m flake8 jwt/ && echo \"flake8 OK\""
+    },
+    {
+      "id": "chatcmpl-tool-b89f9325c9449cd7",
+      "kind": "bash",
+      "command": "cd /testbed && git status --porcelain && git diff -- jwt/api_jwt.py > patch.txt && wc -l patch.txt && head -12 patch.txt"
+    },
+    {
+      "id": "chatcmpl-tool-9a90a063b3cd8ce0",
+      "kind": "bash",
+      "command": "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && cat patch.txt"
+    }
+  ]
+}

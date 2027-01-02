@@ -1,0 +1,109 @@
+{
+  "id": "rebench-swelike-vera-662",
+  "collection": "swe-rebench-leaderboard",
+  "image": "swerebench/sweb.eval.x86_64.aallan_1776_vera-662_interface",
+  "cwd": "/vera",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "2",
+      "kind": "bash",
+      "command": "ls -la && find . -maxdepth 2 -type f | sed 's#^./##' | sort | head -200"
+    },
+    {
+      "id": "5",
+      "kind": "bash",
+      "command": "find vera -maxdepth 3 -type f | sort | sed 's#^#/#' | grep -E 'codegen|compile|emit|backend|js|python|runtime|warning|error|transform' && grep -R \"E602\\|unsupported expressions\\|was skipped\\|array indexing\\|index\" -n vera tests | head -200"
+    },
+    {
+      "id": "8",
+      "kind": "bash",
+      "command": "sed -n '1230,1315p' vera/wasm/inference.py && printf '\\n---\\n' && sed -n '737,810p' vera/wasm/data.py && printf '\\n---TESTS---\\n' && grep -R \"alias\\|NonEmptyArray\\|\\[0\\]\" -n tests/test_codegen.py tests/test_codegen_contracts.py tests/test_wasm.py tests/test_cli.py | head -200"
+    },
+    {
+      "id": "11",
+      "kind": "bash",
+      "command": "sed -n '4880,4995p' tests/test_codegen.py && printf '\\n---\\n' && sed -n '8310,8425p' tests/test_codegen.py && printf '\\n---\\n' && sed -n '16090,16195p' tests/test_codegen.py"
+    },
+    {
+      "id": "14",
+      "kind": "bash",
+      "command": "grep -R \"type .*Array<.*|.*array_length\\|NonEmpty.*Array\\|refinement over .*Array\" -n tests vera examples | head -200"
+    },
+    {
+      "id": "17",
+      "kind": "bash",
+      "command": "sed -n '1,120p' examples/refinement_types.vera && printf '\\n---RUN---\\n' && python -m vera.cli run examples/refinement_types.vera --fn test_refine"
+    },
+    {
+      "id": "20",
+      "kind": "bash",
+      "command": "cat > /tmp/nonempty_head.vera <<'EOF'\ntype NonEmptyArray = { @Array<Int> | array_length(@Array<Int>.0) > 0 };\n\nprivate fn head(@NonEmptyArray -> @Int)\n  requires(true)\n  ensures(true)\n  effects(pure)\n{\n  @NonEmptyArray.0[0]\n}\n\npublic fn main(@Unit -> @Int)\n  requires(true)\n  ensures(true)\n  effects(pure)\n{\n  head([1, 2, 3])\n}\nEOF\npython -m vera.cli check /tmp/nonempty_head.vera --json && printf '\\n---RUN---\\n' && python -m vera.cli run /tmp/nonempty_head.vera --fn main"
+    },
+    {
+      "id": "23",
+      "kind": "bash",
+      "command": "sed -n '1,240p' vera/codegen/compilability.py && printf '\\n---functions.py---\\n' && sed -n '1,420p' vera/codegen/functions.py && printf '\\n---registration.py---\\n' && sed -n '1,260p' vera/codegen/registration.py && printf '\\n---wasm context comments around array/refinement---\\n' && sed -n '145,190p' vera/wasm/context.py"
+    },
+    {
+      "id": "26",
+      "kind": "bash",
+      "command": "sed -n '1315,1415p' vera/wasm/inference.py && printf '\\n---\\n' && grep -R \"def _canonical_named_type\\|def _type_expr_to_wasm_type\\|def _resolve_base_type_name\\|def _type_expr_to_slot_name\\|def _resolve_i32_pair_ret_te\" -n vera | sed -n '1,120p' && printf '\\n---core type funcs---\\n' && sed -n '1040,1205p' vera/codegen/core.py && printf '\\n---more core---\\n' && sed -n '1205,1345p' vera/codegen/core.py"
+    },
+    {
+      "id": "29",
+      "kind": "bash",
+      "command": "sed -n '660,780p' vera/codegen/core.py && printf '\\n---\\n' && sed -n '540,620p' vera/wasm/inference.py && printf '\\n---\\n' && sed -n '1520,1575p' vera/wasm/inference.py"
+    },
+    {
+      "id": "32",
+      "kind": "bash",
+      "command": "sed -n '620,720p' vera/wasm/inference.py"
+    },
+    {
+      "id": "35",
+      "kind": "bash",
+      "command": "grep -R \"_alias_array_element(\" -n vera | cat"
+    },
+    {
+      "id": "38",
+      "kind": "bash",
+      "command": "grep -n \"class NamedType\" -n vera/ast.py && sed -n '250,330p' vera/ast.py && open vera/wasm/inference.py 1307"
+    },
+    {
+      "id": "41",
+      "kind": "bash",
+      "command": "replace --file vera/wasm/inference.py << 'EOF'\n>>> SEARCH\n    def _alias_array_element(\n        self,\n        type_name: str,\n        type_args: tuple[ast.TypeExpr, ...] | None,\n    ) -> ast.NamedType | None:\n        \"\"\"If (type_name, type_args) names an Array<T> (possibly via alias),\n        return T as a NamedType.  Returns None otherwise.\n        \"\"\"\n        # Direct Array<T>\n        if type_name == \"Array\" and type_args:\n            ta = type_args[0]\n            if isinstance(ta, ast.NamedType):\n                return ta\n            return None\n        # Type alias — follow to its target.  Only handles the common case\n        # of a non-generic alias pointing at a concrete Array<T>; generic\n        # aliases (`type Box<T> = Array<T>`) would need substitution,\n        # which we don't attempt here.\n        if type_name in self._type_aliases:\n            target = self._type_aliases[type_name]\n            if isinstance(target, ast.NamedType):\n                return self._alias_array_element(target.name, target.type_args)\n        return None\n>>> REPLACE\n    def _alias_array_element(\n        self,\n        type_name: str,\n        type_args: tuple[ast.TypeExpr, ...] | None,\n    ) -> ast.NamedType | None:\n        \"\"\"If (type_name, type_args) canonicalises to Array<T>, return T.\n\n        This treats type aliases over ``Array<T>`` the same whether the\n        alias body is a bare ``NamedType(\"Array\", ...)`` or wrapped in one\n        or more ``RefinementType`` layers.  The canonicalisation step also\n        substitutes parameterised-alias type arguments before inspecting the\n        terminal ``NamedType``.\n        \"\"\"\n        canonical = self._canonical_named_type(\n            ast.NamedType(name=type_name, type_args=type_args),\n        )\n        if canonical is None or canonical.name != \"Array\" or not canonical.type_args:\n            return None\n        ta = canonical.type_args[0]\n        if isinstance(ta, ast.NamedType):\n            return ta\n        return None\nEOF"
+    },
+    {
+      "id": "44",
+      "kind": "bash",
+      "command": "python -m vera.cli check /tmp/nonempty_head.vera --json; printf '\\n---RUN---\\n'; python -m vera.cli run /tmp/nonempty_head.vera --fn main"
+    },
+    {
+      "id": "47",
+      "kind": "bash",
+      "command": "python -m pytest -q tests/test_codegen.py -k \"TestRefinementTypeAlias or chained_array_index or interpolation and (inline_refinement_string_in_interpolation or nested_refinement_string_in_interpolation)\""
+    },
+    {
+      "id": "50",
+      "kind": "bash",
+      "command": "grep -n \"#583\\|aliased slot\\|Array<T>\\|IndexExpr\" tests/test_codegen.py | head -80 && python - <<'PY'\nfrom pathlib import Path\nimport re\ntext = Path('tests/test_codegen.py').read_text()\nfor m in re.finditer(r'^\\s*def (test_[^(]+)\\(', text, re.M):\n    name = m.group(1)\n    if any(k in name for k in ['alias', 'index', 'refined_type', 'refinement']):\n        print(name)\nPY"
+    },
+    {
+      "id": "53",
+      "kind": "bash",
+      "command": "python -m pytest -q tests/test_codegen.py -k \"inline_refinement_array_in_indexed_interpolation or parameterised_alias_substitutes_type_args or array_returning_fncall_indexed_inside_interpolation\""
+    },
+    {
+      "id": "56",
+      "kind": "bash",
+      "command": "git diff -- vera/wasm/inference.py && git status --short"
+    },
+    {
+      "id": "59",
+      "kind": "bash",
+      "command": "submit"
+    }
+  ]
+}

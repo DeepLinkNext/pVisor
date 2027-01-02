@@ -1,0 +1,12 @@
+{
+  "number": 5,
+  "id": "rebench-codex-anyio-1134",
+  "collection": "swe-rebench-leaderboard",
+  "instance": "agronholm__anyio-1134",
+  "image": "docker.io/swerebench/sweb.eval.x86_64.agronholm_1776_anyio-1134@sha256:d7997027864d2bfb32d649e7e544381f5d1b161df8f1682c719d222d66489dc0",
+  "cwd": "/testbed",
+  "actions": 15,
+  "source": "source.json",
+  "replay_sha256": "7c162b4f5a720629ad70a10080c44370a42ce900a175182429ab264b753527e8",
+  "source_sha256": "8406755a0912ea00ceec54dcd6aed8b10a38148b23a7fbf1ef59cd01efe580b6"
+}

@@ -1,0 +1,27 @@
+{
+  "id": "brane-pi-django-11815",
+  "collection": "agentbrane-swebench-lite",
+  "image": "swebench/sweb.eval.x86_64.django_1776_django-11815",
+  "cwd": "/testbed",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "toolu_vrtx_01R17wRnNwmHu3ymggDhdXZX",
+      "kind": "bash",
+      "command": "grep -n \"Enum\" /testbed/django/db/migrations/serializer.py"
+    },
+    {
+      "id": "toolu_vrtx_01UADbdnFGUN3Yz4ZWJuG9ZP",
+      "kind": "skip",
+      "reason": "tool-read"
+    },
+    {
+      "id": "toolu_vrtx_01FsMHzry4bvef6is6jQvDCj",
+      "kind": "edit",
+      "path": "/testbed/django/db/migrations/serializer.py",
+      "old": "        enum_class = self.value.__class__\n        module = enum_class.__module__\n        v_string, v_imports = serializer_factory(self.value.value).serialize()\n        imports = {'import %s' % module, *v_imports}\n        return \"%s.%s(%s)\" % (module, enum_class.__name__, v_string), imports",
+      "new": "        enum_class = self.value.__class__\n        module = enum_class.__module__\n        return (\n            '%s.%s[%r]' % (module, enum_class.__name__, self.value.name),\n            {'import %s' % module},\n        )",
+      "replace_all": false
+    }
+  ]
+}

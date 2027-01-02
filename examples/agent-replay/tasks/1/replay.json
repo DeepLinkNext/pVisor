@@ -1,0 +1,37 @@
+{
+  "id": "brane-claude-sympy-20590",
+  "collection": "agentbrane-swebench-lite",
+  "image": "swebench/sweb.eval.x86_64.sympy_1776_sympy-20590",
+  "cwd": "/testbed",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "toolu_vrtx_016fjtDF2VCvTecMC43Y4tuj",
+      "kind": "bash",
+      "command": "python -c \"\nimport sympy\ns = sympy.Symbol('s')\nprint('has __dict__:', hasattr(s, '__dict__'))\nprint('MRO:')\nfor cls in type(s).__mro__:\n    print('  ', cls, 'slots=', cls.__dict__.get('__slots__', 'NO __slots__'))\n\""
+    },
+    {
+      "id": "toolu_vrtx_01AwkadivUDzFQL3BbTSfrD5",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "toolu_vrtx_01NpuYhuECh5Z96DpMqfgjsi",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "toolu_vrtx_01XXLmZrgYThjSGNqEsA7RM6",
+      "kind": "edit",
+      "path": "/testbed/sympy/core/_print_helpers.py",
+      "old": "    This also adds support for LaTeX printing in jupyter notebooks.\n    \"\"\"\n\n    # Note, we always use the default ordering (lex) in __str__ and __repr__,",
+      "new": "    This also adds support for LaTeX printing in jupyter notebooks.\n    \"\"\"\n\n    # Since this class is used as a mixin we set empty slots. That means that\n    # instances of any subclasses that use slots will not have a __dict__.\n    __slots__ = ()\n\n    # Note, we always use the default ordering (lex) in __str__ and __repr__,",
+      "replace_all": false
+    },
+    {
+      "id": "toolu_vrtx_01QB5kUB1AFEJdTtZ2iudabX",
+      "kind": "bash",
+      "command": "python -c \"\nimport sympy\ns = sympy.Symbol('s')\nprint('has __dict__:', hasattr(s, '__dict__'))\nprint('__slots__:', s.__slots__)\n\""
+    }
+  ]
+}

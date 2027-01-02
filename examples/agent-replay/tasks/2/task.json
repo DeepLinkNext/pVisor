@@ -1,0 +1,12 @@
+{
+  "number": 2,
+  "id": "brane-codex-sympy-15345",
+  "collection": "agentbrane-swebench-lite",
+  "instance": "sympy__sympy-15345",
+  "image": "docker.io/swebench/sweb.eval.x86_64.sympy_1776_sympy-15345@sha256:49fa46483cdfdc4d806eadfb39f7cb50ef608fb5037ccb6d38687984f3e9fa34",
+  "cwd": "/testbed",
+  "actions": 4,
+  "source": "source.jsonl",
+  "replay_sha256": "e2dc6af5729cffc85b62bf5851a4b3aec0bd3e2d341f5baf5968c0d24fe7d2c9",
+  "source_sha256": "9791eea51d128f697637ad756ba0bdfad54f300dfe0a0ac42078029b4df20642"
+}

@@ -1,0 +1,84 @@
+{
+  "id": "rebench-codex-anyio-1134",
+  "collection": "swe-rebench-leaderboard",
+  "image": "swerebench/sweb.eval.x86_64.agronholm_1776_anyio-1134",
+  "cwd": "/testbed",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "2",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"sed -n '1,320p' src/anyio/to_process.py && rg -n \\\"to_process|run_sync|__main__|process\\\" tests src/anyio -g '*.py'\""
+    },
+    {
+      "id": "5",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"find . -name AGENTS.md -print && grep -RIn \\\"to_process\\\\|run_sync\\\\|__main__\\\\|process_worker\\\" tests src/anyio --include='*.py' | head -300 && grep -n \\\"requires-python\\\\|pytest\\\\|ruff\\\" pyproject.toml\""
+    },
+    {
+      "id": "7",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"sed -n '1,220p' tests/test_to_process.py && sed -n '1,180p' pyproject.toml\""
+    },
+    {
+      "id": "10",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"python - <<'PY'\nfrom pathlib import Path\nfrom tempfile import TemporaryDirectory\nimport importlib.util, runpy, sys\nwith TemporaryDirectory() as td:\n    p = Path(td)/'entry'\n    p.write_text('x=1\\\\n')\n    print(importlib.util.spec_from_file_location('__mp_main__', p))\n    d = runpy.run_path(str(p), run_name='__mp_main__')\n    print(d['x'], d['__name__'], d.get('__spec__'))\nPY\""
+    },
+    {
+      "id": "12",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"python - <<'PY'\nimport inspect, multiprocessing.spawn\nprint(inspect.getsource(multiprocessing.spawn._fixup_main_from_path))\nPY\""
+    },
+    {
+      "id": "15",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"sed -n '1,120p' docs/versionhistory.rst\""
+    },
+    {
+      "id": "21",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"sed -n '1,40p' src/anyio/to_process.py && pytest -q tests/test_to_process.py -q\""
+    },
+    {
+      "id": "24",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: src/anyio/to_process.py\n@@\n import pickle\n import runpy\n import subprocess\n import sys\n-from types import ModuleType\n from collections import deque\n from collections.abc import Callable\n+from types import ModuleType\n from typing import TypeVar, cast\n*** End Patch\nPATCH\ncommand -v uv || true\ncommand -v pip || true\npython - <<'PY'\ntry:\n    import pytest\nexcept ModuleNotFoundError:\n    print('pytest missing')\nelse:\n    print('pytest available')\nPY\""
+    },
+    {
+      "id": "27",
+      "kind": "bash",
+      "command": "/bin/bash -lc 'type apply_patch || command -v apply_patch || find / -name apply_patch -type f 2>/dev/null | head -20'"
+    },
+    {
+      "id": "30",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"python - <<'PY'\nfrom pathlib import Path\npath = Path('src/anyio/to_process.py')\ntext = path.read_text()\nold = 'import subprocess\\\\nimport sys\\\\nfrom types import ModuleType\\\\nfrom collections import deque\\\\nfrom collections.abc import Callable\\\\n'\nnew = 'import subprocess\\\\nimport sys\\\\nfrom collections import deque\\\\nfrom collections.abc import Callable\\\\nfrom types import ModuleType\\\\n'\nif old not in text:\n    raise SystemExit('target text not found')\npath.write_text(text.replace(old, new, 1))\nPY\nsed -n '1,24p' src/anyio/to_process.py\""
+    },
+    {
+      "id": "33",
+      "kind": "bash",
+      "command": "/bin/bash -lc 'pip install --group test -e .'"
+    },
+    {
+      "id": "36",
+      "kind": "bash",
+      "command": "/bin/bash -lc 'pytest -q tests/test_to_process.py'"
+    },
+    {
+      "id": "39",
+      "kind": "bash",
+      "command": "/bin/bash -lc \"python - <<'PY'\nfrom pathlib import Path\npath = Path('docs/versionhistory.rst')\ntext = path.read_text()\nneedle = \\\"- Fixed cancellation exception escaping a cancel scope when triggered via\\\\n  \"'``check_cancelled()`` in a worker thread'\"\\\\n  (\"'`#1113 <https://github.com/agronholm/anyio/issues/1113>`_)'\"\\\\n\\\"\ninsert = needle + \\\"- Fixed worker process initialization from entry point scripts whose paths don't\\\\n  end in \"'``.py`` or ``.pyc``'\"\\\\n\\\"\nif needle not in text:\n    raise SystemExit('target changelog block not found')\npath.write_text(text.replace(needle, insert, 1))\nPY\nsed -n '1,48p' docs/versionhistory.rst\""
+    },
+    {
+      "id": "42",
+      "kind": "bash",
+      "command": "/bin/bash -lc 'python -m py_compile src/anyio/to_process.py tests/test_to_process.py && git diff -- src/anyio/to_process.py tests/test_to_process.py docs/versionhistory.rst'"
+    },
+    {
+      "id": "45",
+      "kind": "bash",
+      "command": "/bin/bash -lc 'command -v pre-commit || true\ncommand -v ruff || true\ngit status --short'"
+    }
+  ]
+}

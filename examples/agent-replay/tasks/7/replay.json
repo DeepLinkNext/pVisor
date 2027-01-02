@@ -1,0 +1,126 @@
+{
+  "id": "rebench-go-gentle-ai-595",
+  "collection": "swe-rebench-leaderboard",
+  "image": "swerebenchv2/gentleman-programming__gentle-ai-595:v0.3.2",
+  "cwd": "/gentle-ai",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "1",
+      "kind": "bash",
+      "command": "ls /gentle-ai"
+    },
+    {
+      "id": "3",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    },
+    {
+      "id": "5",
+      "kind": "bash",
+      "command": "ls /gentle-ai/internal/tui /gentle-ai/internal/tui/screens"
+    },
+    {
+      "id": "7",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "9",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "11",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    },
+    {
+      "id": "13",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "15",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "17",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "19",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "21",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "24",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    },
+    {
+      "id": "26",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "28",
+      "kind": "edit",
+      "path": "/gentle-ai/internal/tui/model.go",
+      "old": "\t\t// NOTE: Back logic also in goBack() — keep in sync.\n\t\tif m.shouldShowStrictTDDScreen() {\n\t\t\t// StrictTDD screen is between ModelPicker/SDDMode and DependencyTree.\n\t\t\tm.setScreen(ScreenStrictTDD)\n\t\t} else if m.shouldShowSDDModeScreen() {",
+      "new": "\t\t// NOTE: Back logic also in goBack() — keep in sync.\n\t\tif isPiOnlyAgents(m.Selection.Agents) {\n\t\t\t// Pi-only flow skips Persona/Preset — DependencyTree is reached\n\t\t\t// directly from the agent selection, so Back returns there.\n\t\t\tm.setScreen(ScreenAgents)\n\t\t} else if m.shouldShowStrictTDDScreen() {\n\t\t\t// StrictTDD screen is between ModelPicker/SDDMode and DependencyTree.\n\t\t\tm.setScreen(ScreenStrictTDD)\n\t\t} else if m.shouldShowSDDModeScreen() {",
+      "replace_all": false
+    },
+    {
+      "id": "30",
+      "kind": "edit",
+      "path": "/gentle-ai/internal/tui/model.go",
+      "old": "\t// If going back from DependencyTree and the SDDMode/ClaudeModelPicker/StrictTDD\n\t// screens were shown BEFORE it (non-custom presets only), navigate to them.\n\t// In custom mode these screens appear AFTER the dependency tree, so\n\t// going back should return to the preset screen (handled by linearRoutes).\n\t// NOTE: DependencyTree back logic also in confirmSelection() — keep in sync.\n\tif m.Screen == ScreenDependencyTree && m.Selection.Preset != model.PresetCustom {\n\t\tif m.shouldShowOpenCodePluginsScreen() {",
+      "new": "\t// Pi-only flow skips Persona/Preset — DependencyTree is reached directly\n\t// from the agent selection, so Back returns there instead of the preset\n\t// screen (which belongs to the full Gentle AI configuration flow).\n\t// NOTE: DependencyTree back logic also in confirmSelection() — keep in sync.\n\tif m.Screen == ScreenDependencyTree && isPiOnlyAgents(m.Selection.Agents) {\n\t\tm.setScreen(ScreenAgents)\n\t\treturn m\n\t}\n\n\t// If going back from DependencyTree and the SDDMode/ClaudeModelPicker/StrictTDD\n\t// screens were shown BEFORE it (non-custom presets only), navigate to them.\n\t// In custom mode these screens appear AFTER the dependency tree, so\n\t// going back should return to the preset screen (handled by linearRoutes).\n\t// NOTE: DependencyTree back logic also in confirmSelection() — keep in sync.\n\tif m.Screen == ScreenDependencyTree && m.Selection.Preset != model.PresetCustom {\n\t\tif m.shouldShowOpenCodePluginsScreen() {",
+      "replace_all": false
+    },
+    {
+      "id": "32",
+      "kind": "edit",
+      "path": "/gentle-ai/internal/tui/model.go",
+      "old": "\t\t\tif isPiOnlyAgents(m.Selection.Agents) {\n\t\t\t\tm.Selection.Components = piOnlyComponents()\n\t\t\t\tm.buildDependencyPlan()\n\t\t\t\tm.setScreen(ScreenDependencyTree)\n\t\t\t\treturn m, nil\n\t\t\t}",
+      "new": "\t\t\tif isPiOnlyAgents(m.Selection.Agents) {\n\t\t\t\t// Reset any preset chosen in a previous pass through the flow:\n\t\t\t\t// the Pi-only path skips the preset screen entirely, and a stale\n\t\t\t\t// custom preset would turn DependencyTree into the component\n\t\t\t\t// selector for the full Gentle AI flow.\n\t\t\t\tm.Selection.Preset = model.PresetFullGentleman\n\t\t\t\tm.Selection.Components = piOnlyComponents()\n\t\t\t\tm.buildDependencyPlan()\n\t\t\t\tm.setScreen(ScreenDependencyTree)\n\t\t\t\treturn m, nil\n\t\t\t}",
+      "replace_all": false
+    },
+    {
+      "id": "35",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "38",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "40",
+      "kind": "edit",
+      "path": "/gentle-ai/internal/tui/model_test.go",
+      "old": "func TestNewModelPiOnlyDetectionDefaultsToEngramOnly(t *testing.T) {",
+      "new": "// Issue: Back from the Pi-only install plan must return to the agent\n// selection screen, not the unrelated Gentle AI preset/configuration flow.\nfunc TestPiOnlyDependencyTreeBackRowReturnsToAgents(t *testing.T) {\n\tm := NewModel(system.DetectionResult{}, \"dev\")\n\tm.Screen = ScreenAgents\n\tm.Selection.Agents = []model.AgentID{model.AgentPi}\n\tm.Cursor = len(screensAgentOptions())\n\n\tupdated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})\n\tstate := updated.(Model)\n\tif state.Screen != ScreenDependencyTree {\n\t\tt.Fatalf(\"screen = %v, want %v\", state.Screen, ScreenDependencyTree)\n\t}\n\n\t// Select the \"Back\" row (Continue=0, Back=1 in the preset plan view).\n\tstate.Cursor = 1\n\tupdated, _ = state.Update(tea.KeyMsg{Type: tea.KeyEnter})\n\tstate = updated.(Model)\n\n\tif state.Screen != ScreenAgents {\n\t\tt.Fatalf(\"screen = %v, want %v\", state.Screen, ScreenAgents)\n\t}\n}\n\nfunc TestPiOnlyDependencyTreeEscReturnsToAgents(t *testing.T) {\n\tm := NewModel(system.DetectionResult{}, \"dev\")\n\tm.Screen = ScreenAgents\n\tm.Selection.Agents = []model.AgentID{model.AgentPi}\n\tm.Cursor = len(screensAgentOptions())\n\n\tupdated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})\n\tstate := updated.(Model)\n\tif state.Screen != ScreenDependencyTree {\n\t\tt.Fatalf(\"screen = %v, want %v\", state.Screen, ScreenDependencyTree)\n\t}\n\n\tupdated, _ = state.Update(tea.KeyMsg{Type: tea.KeyEsc})\n\tstate = updated.(Model)\n\n\tif state.Screen != ScreenAgents {\n\t\tt.Fatalf(\"screen = %v, want %v\", state.Screen, ScreenAgents)\n\t}\n}\n\n// A custom preset chosen in a previous pass through the flow must not leak\n// into the Pi-only path: Pi-only skips the preset screen entirely, and a\n// stale custom preset would turn DependencyTree into the component selector.\nfunc TestPiOnlyContinueResetsStaleCustomPreset(t *testing.T) {\n\tm := NewModel(system.DetectionResult{}, \"dev\")\n\tm.Screen = ScreenAgents\n\tm.Selection.Agents = []model.AgentID{model.AgentPi}\n\tm.Selection.Preset = model.PresetCustom\n\tm.Cursor = len(screensAgentOptions())\n\n\tupdated, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})\n\tstate := updated.(Model)\n\n\tif state.Screen != ScreenDependencyTree {\n\t\tt.Fatalf(\"screen = %v, want %v\", state.Screen, ScreenDependencyTree)\n\t}\n\tif state.Selection.Preset != model.PresetFullGentleman {\n\t\tt.Fatalf(\"preset = %v, want %v\", state.Selection.Preset, model.PresetFullGentleman)\n\t}\n}\n\nfunc TestNewModelPiOnlyDetectionDefaultsToEngramOnly(t *testing.T) {",
+      "replace_all": false
+    },
+    {
+      "id": "42",
+      "kind": "bash",
+      "command": "go test ./internal/tui/... 2>&1 | tail -20"
+    },
+    {
+      "id": "45",
+      "kind": "bash",
+      "command": "go build ./... && go vet ./internal/tui/... && go test ./... 2>&1 | grep -v \"^ok\\|no test files\" | head -30"
+    }
+  ]
+}

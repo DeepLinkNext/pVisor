@@ -1,0 +1,12 @@
+{
+  "number": 1,
+  "id": "brane-claude-sympy-20590",
+  "collection": "agentbrane-swebench-lite",
+  "instance": "sympy__sympy-20590",
+  "image": "docker.io/swebench/sweb.eval.x86_64.sympy_1776_sympy-20590@sha256:3a282752833ce34730ee0621e22033501c993f45742775ca57f04c9ff27178a0",
+  "cwd": "/testbed",
+  "actions": 5,
+  "source": "source.jsonl",
+  "replay_sha256": "929baf549cb30941e1913b1f1016c60afad17e560481b94f16efa5f1b6f508c9",
+  "source_sha256": "fc57f6e10527857b74551a7fe415a02c2d460f56f5fbba977428ee6b77dc93ce"
+}

@@ -1,0 +1,91 @@
+{
+  "id": "rebench-java-arcadedb-4281",
+  "collection": "swe-rebench-leaderboard",
+  "image": "swerebenchv2/arcadedata__arcadedb-4281:v0.3.2",
+  "cwd": "/arcadedb",
+  "timeout": 90,
+  "actions": [
+    {
+      "id": "1",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    },
+    {
+      "id": "3",
+      "kind": "bash",
+      "command": "ls /arcadedb/engine/src/main/java/com/arcadedb/log/ /arcadedb/server/src/main/java/com/arcadedb/server/log 2>/dev/null"
+    },
+    {
+      "id": "5",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "7",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "9",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    },
+    {
+      "id": "11",
+      "kind": "skip",
+      "reason": "tool-Glob"
+    },
+    {
+      "id": "13",
+      "kind": "skip",
+      "reason": "tool-Read"
+    },
+    {
+      "id": "15",
+      "kind": "write",
+      "path": "/arcadedb/engine/src/test/java/com/arcadedb/log/LogFormatterTest.java",
+      "content": "/*\n * Copyright © 2021-present Arcade Data Ltd ([REDACTED_EMAIL_ADDRESS])\n *\n * Licensed under the Apache License, Version 2.0 (the \"License\");\n * you may not use this file except in compliance with the License.\n * You may obtain a copy of the License at\n *\n *     http://www.apache.org/licenses/LICENSE-2.0\n *\n * Unless required by applicable law or agreed to in writing, software\n * distributed under the License is distributed on an \"AS IS\" BASIS,\n * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.\n * See the License for the specific language governing permissions and\n * limitations under the License.\n *\n * SPDX-FileCopyrightText: 2021-present Arcade Data Ltd ([REDACTED_EMAIL_ADDRESS])\n * SPDX-License-Identifier: Apache-2.0\n */\npackage com.arcadedb.log;\n\nimport com.arcadedb.utility.AnsiLogFormatter;\n\nimport org.junit.jupiter.api.Test;\n\nimport java.util.logging.Level;\nimport java.util.logging.LogRecord;\n\nimport static org.assertj.core.api.Assertions.assertThat;\n\n/**\n * Tests for {@link LogFormatter} and {@link AnsiLogFormatter}, in particular the substitution of\n * JUL {@link java.text.MessageFormat}-style parameters ({0}, {1}) used by third-party libraries\n * such as gRPC's ManagedChannelImpl (issue: unsubstituted placeholders in server logs).\n */\npublic class LogFormatterTest {\n\n  @Test\n  public void messageFormatStylePlaceholdersAreSubstituted() {\n    // SAME SHAPE AS gRPC's ManagedChannelImpl WARNING\n    final LogRecord record = new LogRecord(Level.WARNING, \"[{0}] Failed to resolve name. status={1}\");\n    record.setLoggerName(\"io.grpc.internal.ManagedChannelImpl\");\n    record.setParameters(new Object[] { \"channel-7\", \"UNAVAILABLE: Unable to resolve host vcc-superx-arcadedb-2\" });\n\n    final String formatted = new LogFormatter().format(record);\n\n    assertThat(formatted).contains(\"[channel-7] Failed to resolve name. status=UNAVAILABLE: Unable to resolve host vcc-superx-arcadedb-2\");\n    assertThat(formatted).doesNotContain(\"{0}\");\n    assertThat(formatted).doesNotContain(\"{1}\");\n  }\n\n  @Test\n  public void messageFormatStylePlaceholdersAreSubstitutedByAnsiFormatter() {\n    final LogRecord record = new LogRecord(Level.WARNING, \"[{0}] Failed to resolve name. status={1}\");\n    record.setLoggerName(\"io.grpc.internal.ManagedChannelImpl\");\n    record.setParameters(new Object[] { \"channel-7\", \"UNAVAILABLE\" });\n\n    final String formatted = new AnsiLogFormatter().format(record);\n\n    assertThat(formatted).contains(\"[channel-7] Failed to resolve name. status=UNAVAILABLE\");\n    assertThat(formatted).doesNotContain(\"{0}\");\n    assertThat(formatted).doesNotContain(\"{1}\");\n  }\n\n  @Test\n  public void stringFormatStylePlaceholdersAreStillSubstituted() {\n    final LogRecord record = new LogRecord(Level.INFO, \"Database '%s' created with %d buckets\");\n    record.setLoggerName(\"com.arcadedb.database.LocalDatabase\");\n    record.setParameters(new Object[] { \"mydb\", 8 });\n\n    final String formatted = new LogFormatter().format(record);\n\n    assertThat(formatted).contains(\"Database 'mydb' created with 8 buckets\");\n  }\n\n  @Test\n  public void messageWithoutParametersIsUnchanged() {\n    final LogRecord record = new LogRecord(Level.INFO, \"Server started\");\n    record.setLoggerName(\"com.arcadedb.server.ArcadeDBServer\");\n\n    final String formatted = new LogFormatter().format(record);\n\n    assertThat(formatted).contains(\"Server started\");\n  }\n\n  @Test\n  public void messageWithCurlyBracesButNoParametersIsUnchanged() {\n    // A MESSAGE THAT LOOKS LIKE A TEMPLATE BUT HAS NO PARAMETERS MUST BE PRINTED AS-IS\n    final LogRecord record = new LogRecord(Level.INFO, \"returning JSON {0}\");\n    record.setLoggerName(\"com.arcadedb.server\");\n\n    final String formatted = new LogFormatter().format(record);\n\n    assertThat(formatted).contains(\"returning JSON {0}\");\n  }\n\n  @Test\n  public void malformedPatternFallsBackToRawMessage() {\n    // UNBALANCED BRACE: MessageFormat WOULD THROW, THE FORMATTER MUST NOT\n    final LogRecord record = new LogRecord(Level.WARNING, \"broken {0 pattern with {1}\");\n    record.setLoggerName(\"io.grpc.SomeLogger\");\n    record.setParameters(new Object[] { \"a\", \"b\" });\n\n    final String formatted = new LogFormatter().format(record);\n\n    assertThat(formatted).contains(\"broken {0 pattern with {1}\");\n  }\n\n  @Test\n  public void exceptionStackTraceIsAppended() {\n    final LogRecord record = new LogRecord(Level.SEVERE, \"[{0}] boom\");\n    record.setLoggerName(\"io.grpc.SomeLogger\");\n    record.setParameters(new Object[] { \"channel-1\" });\n    record.setThrown(new IllegalStateException(\"test failure\"));\n\n    final String formatted = new LogFormatter().format(record);\n\n    assertThat(formatted).contains(\"[channel-1] boom\");\n    assertThat(formatted).contains(\"IllegalStateException\");\n    assertThat(formatted).contains(\"test failure\");\n  }\n}\n"
+    },
+    {
+      "id": "17",
+      "kind": "edit",
+      "path": "/arcadedb/engine/src/main/java/com/arcadedb/log/LogFormatter.java",
+      "old": "    // FORMAT THE MESSAGE\n    try {\n      if (additionalArgs != null)\n        buffer.append(message.formatted(additionalArgs));\n      else\n        buffer.append(message);\n    } catch (final IllegalFormatException ignore) {\n      buffer.append(message);\n    }\n\n    return AnsiCode.format(buffer.toString(), false);\n  }",
+      "new": "    // FORMAT THE MESSAGE\n    buffer.append(formatRecordMessage(message, additionalArgs));\n\n    return AnsiCode.format(buffer.toString(), false);\n  }\n\n  /**\n   * Substitutes the {@link LogRecord} parameters into the message. Supports both the\n   * {@link java.util.Formatter} style (%s, %d) used by ArcadeDB's own {@link DefaultLogger} and the\n   * {@link MessageFormat} style ({0}, {1}) used by third-party JUL loggers such as gRPC's\n   * ManagedChannelImpl. The detection heuristic ({0}..{3} present in the template) is the same used\n   * by {@link java.util.logging.Formatter#formatMessage(LogRecord)}. Never throws: on any\n   * formatting error the raw message is returned.\n   */\n  protected String formatRecordMessage(final String message, final Object[] additionalArgs) {\n    if (additionalArgs == null || additionalArgs.length == 0)\n      return message;\n\n    if (message.contains(\"{0\") || message.contains(\"{1\") || message.contains(\"{2\") || message.contains(\"{3\")) {\n      // JUL MessageFormat STYLE (E.G. gRPC INTERNAL LOGGERS)\n      try {\n        return MessageFormat.format(message, additionalArgs);\n      } catch (final IllegalArgumentException ignore) {\n        return message;\n      }\n    }\n\n    try {\n      return message.formatted(additionalArgs);\n    } catch (final IllegalFormatException ignore) {\n      return message;\n    }\n  }",
+      "replace_all": false
+    },
+    {
+      "id": "19",
+      "kind": "edit",
+      "path": "/arcadedb/engine/src/main/java/com/arcadedb/utility/AnsiLogFormatter.java",
+      "old": "    // FORMAT THE MESSAGE\n    try {\n      if (additionalArgs != null)\n        buffer.append(message.formatted(additionalArgs));\n      else\n        buffer.append(message);\n    } catch (final IllegalFormatException ignore) {\n      buffer.append(message);\n    }\n\n    return AnsiCode.format(buffer.toString());",
+      "new": "    // FORMAT THE MESSAGE\n    buffer.append(formatRecordMessage(message, additionalArgs));\n\n    return AnsiCode.format(buffer.toString());",
+      "replace_all": false
+    },
+    {
+      "id": "22",
+      "kind": "bash",
+      "command": "cd /arcadedb/engine && mvn test -Dtest=LogFormatterTest -q 2>&1 | tail -30"
+    },
+    {
+      "id": "24",
+      "kind": "bash",
+      "command": "mvn test -Dtest=LogFormatterTest 2>&1 | grep -E \"Tests run|BUILD|ERROR|FAIL\" | head -20"
+    },
+    {
+      "id": "27",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    },
+    {
+      "id": "29",
+      "kind": "bash",
+      "command": "mvn test -Dtest=\"LoggerTest,LocalSchemaOrphanIndexLoadTest\" 2>&1 | grep -E \"Tests run|BUILD|ERROR\" | head -20"
+    },
+    {
+      "id": "31",
+      "kind": "skip",
+      "reason": "tool-Grep"
+    }
+  ]
+}
