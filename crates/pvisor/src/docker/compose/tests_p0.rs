@@ -147,12 +147,63 @@ networks:
         .unwrap()
         .remove(0);
     assert_ne!(first.id, next.id);
+    project.repair_dynamic_request(&store, &next).unwrap();
+    assert_eq!(
+        store.resolve(&next.id).unwrap().config.ipv4_address,
+        Some("172.24.9.17".parse().unwrap())
+    );
     let peer = next.config.peers.unwrap();
     assert_eq!(peer.address.to_string(), "172.24.9.17");
     assert_eq!(peer.gateway.to_string(), "172.24.9.5");
     project.down(&store, Duration::ZERO, false, true).unwrap();
     assert!(store.inspect_network("test_work").is_err());
     assert!(store.inspect_network("bridge").is_ok());
+}
+
+#[test]
+fn compose_replacement_keeps_dynamic_ip_out_of_the_persisted_request() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let project = load(root.path(), "services: {app: {image: 'fixture:latest'}}").unwrap();
+    let first = reconcile(&project, &store).remove(0);
+    let options = UpOptions {
+        recreate: RecreatePolicy::Always,
+        ..Default::default()
+    };
+    let next = project
+        .reconcile(&store, &[], &options, &mut |_| {})
+        .unwrap()
+        .remove(0);
+    assert_ne!(first.id, next.id);
+    let persisted = store.resolve(&next.id).unwrap();
+    assert_eq!(persisted.config.ipv4_address, None);
+    let peer = persisted.config.peers.unwrap();
+    assert_eq!(peer.address, next.config.peers.unwrap().address);
+    assert_eq!(peer.aliases, [persisted.name, "app".into()]);
+}
+
+#[test]
+fn compose_repairs_only_a_matching_legacy_dynamic_request() {
+    let root = tempfile::tempdir().unwrap();
+    let store = store(root.path());
+    let app = "services: {app: {image: 'fixture:latest'}}";
+    let project = load(root.path(), app).unwrap();
+    let mut legacy = reconcile(&project, &store).remove(0);
+    let address = legacy.config.peers.as_ref().unwrap().address;
+    legacy.config.ipv4_address = Some(address);
+    store.save(&legacy).unwrap();
+
+    let changed = load(root.path(), &app.replace("fixture:latest", "other:latest")).unwrap();
+    changed.repair_dynamic_request(&store, &legacy).unwrap();
+    assert_eq!(
+        store.resolve(&legacy.id).unwrap().config.ipv4_address,
+        Some(address)
+    );
+
+    project.repair_dynamic_request(&store, &legacy).unwrap();
+    let repaired = store.resolve(&legacy.id).unwrap();
+    assert_eq!(repaired.config.ipv4_address, None);
+    assert_eq!(repaired.config.peers.unwrap().address, address);
 }
 
 #[test]

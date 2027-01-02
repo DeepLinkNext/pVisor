@@ -943,7 +943,7 @@ impl Project {
             if instance.state == "running" || completed_job {
                 started.push(instance);
             } else {
-                started.push(store.start(&instance.id)?);
+                started.push(self.start_member(store, &instance)?);
             }
         }
         if options.wait {
@@ -962,7 +962,7 @@ impl Project {
     pub fn start(&self, store: &Store, services: &[String]) -> anyhow::Result<Vec<Instance>> {
         let _lease = self.lease(store)?;
         let members = self.existing_members(store, services)?;
-        Self::start_existing(store, members, false)
+        self.start_existing(store, members, false)
     }
 
     /// Stop selected recorded members in reverse dependency order, retaining

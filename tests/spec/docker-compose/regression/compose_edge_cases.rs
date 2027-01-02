@@ -179,6 +179,36 @@ fn compose_native_ports_hostname_and_anonymous_volume_survive_recreation() {
 }
 
 #[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sleep"]
+fn compose_native_recreated_dynamic_ip_is_released_before_adding_a_dependent() {
+    let case = Case::new();
+    let service = serde_json::json!({"image": "fixture:latest", "command": ["sleep", "90"]});
+    let mut project = serde_json::json!({"services": {"app": service}});
+    case.write(project.clone());
+    case.call(&["up", "-d"], 0);
+    let first = case.instance("app");
+    case.call(&["stop", "-t", "1", "app"], 0);
+    case.call(&["up", "-d", "--force-recreate"], 0);
+    let replacement = case.instance("app");
+    assert_ne!(first.id, replacement.id);
+    let released = replacement.config.peers.unwrap().address;
+    case.call(&["stop", "-t", "1", "app"], 0);
+    project["services"]["worker"] = service;
+    project["services"]["worker"]["depends_on"] = serde_json::json!(["app"]);
+    case.write(project);
+    case.call(&["up", "-d"], 0);
+    let app = case.instance("app");
+    let worker = case.instance("worker");
+    assert_eq!(app.id, replacement.id);
+    assert_eq!(app.state, "running");
+    assert_eq!(worker.state, "running");
+    assert_eq!(worker.config.peers.unwrap().address, released);
+    assert_ne!(app.config.peers.unwrap().address, released);
+    assert_eq!(app.config.ipv4_address, None);
+    case.call(&["down", "-t", "1"], 0);
+}
+
+#[test]
 #[ignore = "requires native virtualization, firmware and a fixture image with sh, cat and sleep"]
 fn compose_native_nested_volume_seeds_from_image_not_parent_bind() {
     let case = Case::new();

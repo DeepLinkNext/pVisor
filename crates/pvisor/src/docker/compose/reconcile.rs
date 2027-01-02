@@ -321,17 +321,15 @@ impl Project {
         }
         // Keep the admitted candidate's IP while assigning final DNS names.
         let mut config = candidate.config.clone();
-        let requested = config.ipv4_address;
-        config.ipv4_address = config.peers.as_ref().map(|peer| peer.address);
-        config.peers = None;
+        let reservation = config.peers.take().map(|peer| peer.address);
         config.name = Some(name.clone());
         store.assign_network_excluding(
             &mut config,
             name,
             Some(service),
             &[previous_id, &candidate.id],
+            reservation,
         )?;
-        config.ipv4_address = requested;
         let mut session = store.selected_session(&candidate)?;
         ensure!(
             session.state() == crate::SessionState::Created,

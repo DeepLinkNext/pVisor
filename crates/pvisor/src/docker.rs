@@ -1593,7 +1593,7 @@ impl Store {
         if let Some(previous) = membership.as_ref().and_then(|m| m.replaces.as_deref()) {
             // Pending replacements cannot start. They may reserve their own
             // predecessor's static IP until promotion, never a third party's.
-            self.assign_network_excluding(&mut config, &name, None, &[previous])?;
+            self.assign_network_excluding(&mut config, &name, None, &[previous], None)?;
         } else {
             self.assign_network(
                 &mut config,

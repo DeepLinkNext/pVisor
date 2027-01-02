@@ -2963,6 +2963,10 @@ teardown the recorded address no longer blocks another start or network removal.
 `network_instances` includes inactive references; CLI `network inspect` lists
 only active endpoints. A new network with the same name cannot adopt a stale
 reference. Project networks retain their separate membership protections.
+Compose promotion retains the candidate's address for DNS assignment without
+turning it into a static request. Before starting an inactive member, Compose
+clears an older accidental pin only if the recorded service hash matches the
+resolved definition and that definition requests no static address.
 User-defined networks publish live container names in DNS with zero TTL; missing
 bare member names return NXDOMAIN and never become host egress grants. Default
 bridge permits IP connectivity without member-name DNS. Different stores have

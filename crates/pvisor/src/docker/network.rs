@@ -419,7 +419,7 @@ impl Store {
         name: &str,
         service: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.assign_network_excluding(config, name, service, &[])
+        self.assign_network_excluding(config, name, service, &[], None)
     }
 
     pub(super) fn assign_network_excluding(
@@ -428,6 +428,7 @@ impl Store {
         name: &str,
         service: Option<&str>,
         excluded: &[&str],
+        reservation: Option<Ipv4Addr>,
     ) -> anyhow::Result<()> {
         let Some(selector) = config.network_name.as_deref() else {
             return Ok(());
@@ -471,7 +472,9 @@ impl Store {
                             .any(|new| alias.eq_ignore_ascii_case(new)))),
             "container DNS name already allocated on network"
         );
-        let address = self.select_address(&network, config.ipv4_address, &existing)?;
+        // A pending replacement's reservation applies only to this assignment.
+        let address =
+            self.select_address(&network, config.ipv4_address.or(reservation), &existing)?;
         let peers = crate::PeerNetworkSettings {
             network: key(&network).into(),
             address,
