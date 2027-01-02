@@ -187,7 +187,10 @@ impl PackReader {
             self.segment = Some((start, open(&path(dir, start), false)?));
             self.frames.clear();
         }
-        let (_, file) = self.segment.as_ref().unwrap();
+        let (_, file) = self
+            .segment
+            .as_ref()
+            .ok_or_else(|| invalid("missing WAL segment"))?;
         let (records, _) = scan(file, start, Some(number), false, &mut self.frames)?;
         records
             .into_iter()
