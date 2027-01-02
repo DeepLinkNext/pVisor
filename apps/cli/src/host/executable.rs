@@ -136,8 +136,9 @@ fn validate_executable(executable: &Executable) -> anyhow::Result<()> {
             m.is_dir() && [0, uid()].contains(&m.uid()) && (m.mode() & 0o022 == 0 || sticky_root),
             "unsafe owner executable ancestor {} (owner uid {}, mode {:04o}) for {}. \
              Expected a directory owned by uid {} or root, not writable by group/others \
-             except for root-owned sticky directories. Check the installation path and \
-             sandbox UID mapping; do not loosen system directory permissions.",
+             except for root-owned sticky directories. Check `command -v pvisor` and \
+             `id -u`. If root appears as uid 65534, check the sandbox UID mapping. \
+             Use a trusted installation path; do not loosen system directory permissions.",
             parent.display(),
             m.uid(),
             m.mode() & 0o7777,

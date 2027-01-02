@@ -35,7 +35,8 @@ fn supported_options(flags: u64) -> FsOptions {
         | FsOptions::HAS_INODE_DAX.bits()
         | FsOptions::CREATE_SUPP_GROUP.bits()
         | FsOptions::ALLOW_IDMAP.bits();
-    FsOptions::from_bits_truncate(flags & mask) - FsOptions::MAP_ALIGNMENT
+    FsOptions::from_bits_truncate(flags & mask)
+        - (FsOptions::MAP_ALIGNMENT | FsOptions::POSIX_LOCKS | FsOptions::FLOCK_LOCKS)
 }
 
 fn supported_open_flags(options: OpenOptions) -> u32 {
@@ -147,9 +148,6 @@ impl<F: FileSystem + Sync> Server<F> {
             x if x == Opcode::Readdir as u32 => self.readdir(in_header, r, w),
             x if x == Opcode::Releasedir as u32 => self.releasedir(in_header, r, w),
             x if x == Opcode::Fsyncdir as u32 => self.fsyncdir(in_header, r, w),
-            x if x == Opcode::Getlk as u32 => self.getlk(in_header, r, w),
-            x if x == Opcode::Setlk as u32 => self.setlk(in_header, r, w),
-            x if x == Opcode::Setlkw as u32 => self.setlkw(in_header, r, w),
             x if x == Opcode::Access as u32 => self.access(in_header, r, w),
             x if x == Opcode::Create as u32 => self.create(in_header, r, w),
             x if x == Opcode::Interrupt as u32 => self.interrupt(in_header),
@@ -1056,30 +1054,6 @@ impl<F: FileSystem + Sync> Server<F> {
         }
     }
 
-    fn getlk(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
-        if let Err(e) = self.fs.getlk() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
-    }
-
-    fn setlk(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
-        if let Err(e) = self.fs.setlk() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
-    }
-
-    fn setlkw(&self, in_header: InHeader, mut _r: Reader, w: Writer) -> Result<usize> {
-        if let Err(e) = self.fs.setlkw() {
-            reply_error(e, in_header.unique, w)
-        } else {
-            Ok(0)
-        }
-    }
-
     fn access(&self, in_header: InHeader, mut r: Reader, w: Writer) -> Result<usize> {
         let AccessIn { mask, .. } = r.read_obj().map_err(Error::DecodeMessage)?;
 
@@ -1508,6 +1482,7 @@ mod tests {
         let options = supported_options(u64::MAX);
         assert!(options.contains(FsOptions::ALLOW_IDMAP | FsOptions::SECURITY_CTX));
         assert!(!options.contains(FsOptions::MAP_ALIGNMENT));
+        assert!(!options.intersects(FsOptions::POSIX_LOCKS | FsOptions::FLOCK_LOCKS));
         assert_eq!(options.bits() >> 41, 0);
         assert_eq!(supported_open_flags(OpenOptions::all()), 0xf);
     }

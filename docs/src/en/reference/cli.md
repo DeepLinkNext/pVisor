@@ -127,6 +127,32 @@ before escalation. Neither bypasses review. `inspect` reports `stopping`
 during shutdown. Manual TERM, KILL or the configured stop signal suppresses
 automatic restart and sets `State.StoppedByUser` for that execution.
 `run --memory=0 IMAGE` selects the default VM size, not unlimited RAM.
+`run --timeout` sets a deadline for `@host`, `@root`, `--workspace-stage`
+or a `--config` task, not a plain image container. `--stop-timeout` only
+sets the shutdown grace period.
+
+**Writing checkpoints on rootless Linux.** A plain bind preserves host
+ownership. A guest account the server cannot assume may overwrite an existing
+writable file but fail to create a temporary file for atomic replacement.
+Look for `PVFS_UNMAPPED_OWNER` on stderr or in `pvisor logs NAME`. Changing
+directory permissions cannot map a UID or GID.
+
+If the image supports arbitrary numeric users, use a current Unix CLI with
+`--user @host` in `run`, `exec` or `compose exec`. This selects the caller's
+effective UID:GID **inside the VM**, not the `run @host` executor. It replaces
+the image user; it does not import supplementary groups or grant write access.
+The numeric pair persists across container restarts. Use a fresh output directory:
+
+```bash
+mkdir checkpoints && pvisor run --rm --network none --user @host \
+  -v "$PWD/checkpoints:/out:rw" alpine:3.20 \
+  sh -ec 'umask 077; echo epoch=5 > /out/state.tmp; mv /out/state.tmp /out/state'
+cat checkpoints/state
+```
+
+Expect `epoch=5`. If the image requires a fixed UID, use a managed volume
+with a subdirectory owned by that guest account instead. `@host` is a CLI
+override, not a value to put in a Dockerfile or Compose `user:` field.
 
 `tag IMAGE NAME...` adds local names. New short names use `localhost/`.
 `untag IMAGE [NAME...]` drops the specified names or all names, retaining the

@@ -1,6 +1,237 @@
 //! Real guest acceptance of restart ownership, generation waits and file streams.
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires rootless Linux/KVM and a Linux guest with /usr/bin/python3"]
+fn docker_native_rootless_bind_checkpoint() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let native = Native::new();
+    let data = tempfile::tempdir().unwrap();
+    let output = data.path().join("out");
+    fs::create_dir(&output).unwrap();
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o777)).unwrap();
+    let mount = format!("{}:/out:rw", output.display());
+    let run = |user: &str, code: &str, exit: i32| {
+        native.call(
+            &[
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "-u",
+                user,
+                "-v",
+                &mount,
+                "fixture:latest",
+                "/usr/bin/python3",
+                "-c",
+                code,
+            ],
+            None,
+            exit,
+        )
+    };
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    assert_ne!(uid, 0, "requires a rootless runner");
+    let other = if uid == 65534 {
+        "10001:10001"
+    } else {
+        "65534:65534"
+    };
+    let denied = run(
+        other,
+        r#"
+import errno
+for name in ('checkpoint.tmp', 'retry.tmp'):
+    try:
+        open('/out/' + name, 'wb')
+    except OSError as e:
+        assert e.errno == errno.EPERM, e
+    else:
+        raise AssertionError('unmapped user created a file')
+"#,
+        0,
+    );
+    let stderr = String::from_utf8_lossy(&denied.stderr);
+    assert_eq!(stderr.matches("PVFS_UNMAPPED_OWNER").count(), 1, "{stderr}");
+    assert!(stderr.contains("--user @host"));
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+    let saved = run(
+        "@host",
+        r#"
+import os, sys
+os.umask(0o077)
+with open('/out/checkpoint.tmp', 'w') as f:
+    f.write('epoch=5')
+    f.flush()
+    os.fsync(f.fileno())
+os.replace('/out/checkpoint.tmp', '/out/checkpoint')
+print(os.getuid(), os.getgid())
+sys.exit(42)
+"#,
+        42,
+    );
+    assert_eq!(saved.stdout, format!("{uid} {gid}\n").as_bytes());
+    let checkpoint = output.join("checkpoint");
+    let file = fs::metadata(&checkpoint).unwrap();
+    assert_eq!((file.uid(), file.gid()), (uid, gid));
+    assert_eq!(file.mode() & 0o777, 0o600);
+    assert_eq!(fs::read(&checkpoint).unwrap(), b"epoch=5");
+    run(
+        "@host",
+        "assert open('/out/checkpoint').read() == 'epoch=5'; open('/out/final', 'w').write('epoch=40')",
+        0,
+    );
+    assert_eq!(fs::read(output.join("final")).unwrap(), b"epoch=40");
+}
+
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::named_wal("WAL", false)]
+#[case::bind_wal("WAL", true)]
+#[case::named_rollback("DELETE", false)]
+#[case::bind_rollback("DELETE", true)]
+#[ignore = "requires Linux/KVM, Linux guest and /usr/bin/python3 with sqlite3"]
+fn docker_native_shared_database_preserves_acknowledged_commits(
+    #[case] mode: &str,
+    #[case] bind: bool,
+) {
+    let native = Native::new();
+    let control = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let source = if bind {
+        data.path().to_str().unwrap()
+    } else {
+        "ledger"
+    };
+    let mount = format!("{source}:/data");
+    let sync = format!("{}:/sync", control.path().display());
+    let run = |options: &[&str], code: &str| {
+        let mut args = vec!["run", "--network", "none", "-v", &mount, "-v", &sync];
+        args.extend_from_slice(options);
+        args.extend(["fixture:latest", "/usr/bin/python3", "-c", code, mode]);
+        native.call(&args, None, 0)
+    };
+    run(
+        &["-d", "--name", "native-test"],
+        r#"
+import fcntl, pathlib, sqlite3, sys, time
+db = sqlite3.connect('/data/bank')
+assert db.execute('pragma journal_mode=' + sys.argv[1]).fetchone()[0].upper() == sys.argv[1]
+db.execute('create table ops(id text primary key)')
+locks = [open('/data/' + f.__name__, 'a+') for f in (fcntl.lockf, fcntl.flock)]
+for f, fd in zip((fcntl.lockf, fcntl.flock), locks):
+    f(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+db.execute('begin immediate')
+db.execute("insert into ops values ('A')")
+pathlib.Path('/sync/ready').touch()
+for _ in range(600):
+    if pathlib.Path('/sync/go').exists():
+        break
+    time.sleep(.05)
+else:
+    raise TimeoutError()
+db.commit()
+if sys.argv[1] == 'WAL':
+    pathlib.Path('/sync/idle').touch()
+    for _ in range(600):
+        if pathlib.Path('/sync/close').exists():
+            break
+        time.sleep(.05)
+    else:
+        raise TimeoutError()
+db.close()
+print('ACK A')
+"#,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !control.path().join("ready").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "writer did not enter its transaction"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let contender = r#"
+import fcntl, sqlite3, sys
+for f in (fcntl.lockf, fcntl.flock):
+    with open('/data/' + f.__name__, 'a+') as fd:
+        try:
+            f(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            continue
+        raise AssertionError(f.__name__)
+if sys.argv[1] == 'WAL':
+    try:
+        open('/data/bank-shm', 'r+b')
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError('second guest admitted to a mapped WAL index')
+db = sqlite3.connect('/data/bank', timeout=.2)
+try:
+    db.execute('begin immediate')
+except sqlite3.OperationalError as e:
+    if sys.argv[1] == 'WAL':
+        assert e.sqlite_errorname in ('SQLITE_IOERR_LOCK', 'SQLITE_IOERR_SHMOPEN'), e.sqlite_errorname
+    else:
+        assert e.sqlite_errorname == 'SQLITE_BUSY', e.sqlite_errorname
+else:
+    raise AssertionError('second writer admitted')
+"#;
+    let check_contention = || {
+        let output = run(&["--rm"], contender);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("PVFS_WAL_CONFLICT").count(),
+            usize::from(mode == "WAL"),
+            "{stderr}"
+        );
+    };
+    check_contention();
+    fs::write(control.path().join("go"), []).unwrap();
+    if mode == "WAL" {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !control.path().join("idle").exists() {
+            assert!(Instant::now() < deadline, "writer did not commit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        check_contention();
+        fs::write(control.path().join("close"), []).unwrap();
+    }
+    assert_eq!(
+        native.call(&["wait", "native-test"], None, 0).stdout,
+        b"0\n"
+    );
+    assert_eq!(
+        native.call(&["logs", "native-test"], None, 0).stdout,
+        b"ACK A\n"
+    );
+    let result = run(
+        &["--rm"],
+        r#"
+import sqlite3
+db = sqlite3.connect('/data/bank')
+db.execute("insert into ops values ('B')")
+db.commit()
+db.close()
+print('ACK B')
+"#,
+    );
+    assert_eq!(result.stdout, b"ACK B\n");
+    run(
+        &["--rm"],
+        r#"
+import sqlite3
+db = sqlite3.connect('/data/bank')
+assert db.execute('pragma integrity_check').fetchall() == [('ok',)]
+assert db.execute('select id from ops order by id').fetchall() == [('A',), ('B',)]
+"#,
+    );
+}
+
 fn observe(
     native: &Native,
     predicate: impl Fn(&pvisor::docker::Instance) -> bool,

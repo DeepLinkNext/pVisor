@@ -169,7 +169,7 @@ impl Display for Error {
             #[cfg(target_arch = "x86_64")]
             I8042Error(e) => write!(f, "I8042 error: {e}"),
             KernelFile(e) => write!(f, "Cannot access kernel file: {e}"),
-            KvmContext(e) => write!(f, "Failed to validate KVM support: {e:?}"),
+            KvmContext(e) => write!(f, "Failed to validate KVM support: {e}"),
             #[cfg(target_arch = "x86_64")]
             LegacyIOBus(e) => write!(f, "Cannot add devices to the legacy I/O Bus. {e}"),
             LoadCommandline(e) => write!(f, "Cannot load command line: {e}"),

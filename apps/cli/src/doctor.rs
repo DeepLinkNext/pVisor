@@ -150,6 +150,10 @@ pub(crate) fn print(args: Args) -> anyhow::Result<i32> {
     let owner_available = owner.status == "available";
     let [fuse, filesystem, network] = host_checks(owner_available);
     let vm = vm_check::report();
+    #[cfg(unix)]
+    let cache_warning = pvisor::cache::socket_path_warning();
+    #[cfg(not(unix))]
+    let cache_warning: Option<&str> = None;
     let ready = vm_ready(&vm);
     let exit = i32::from(args.check_vm && !ready);
     let host_checks_passed = [&owner, &fuse, &filesystem, &network, &scratch]
@@ -212,12 +216,15 @@ pub(crate) fn print(args: Args) -> anyhow::Result<i32> {
     let mut out = std::io::stdout().lock();
     if args.json {
         use std::collections::BTreeMap;
-        let report = serde_json::json!({
+        let mut report = serde_json::json!({
             "schema_version": 1, "operation": "doctor",
             "cli_version": env!("CARGO_PKG_VERSION"), "host_checks_passed": host_checks_passed,
             "platform": consts::OS, "architecture": consts::ARCH, "scope": scope,
             "checks": BTreeMap::from(checks), "vm": vm, "next_steps": BTreeMap::from(steps),
         });
+        if let Some(warning) = cache_warning {
+            report["cache_warning"] = warning.into();
+        }
         writeln!(out, "{report}")?;
     } else {
         writeln!(
@@ -237,6 +244,9 @@ pub(crate) fn print(args: Args) -> anyhow::Result<i32> {
             vm.backend, vm.reason, vm.firmware
         )?;
         writeln!(out, "Run IMAGE: {image}")?;
+        if let Some(warning) = cache_warning {
+            writeln!(out, "Image cache: {warning}")?;
+        }
         if ready || (!brief && !owner_available) {
             if let Some(reason) = &blocker {
                 writeln!(out, "Workspace demo blocked: {reason}")?;
@@ -339,7 +349,7 @@ pub(crate) fn onboard(demo: bool) -> anyhow::Result<()> {
     let image = profile.as_ref().map_or("alpine:3.20", |p| p.image.as_str());
     let image_command = || {
         let mut cmd = Command::new(&exe);
-        cmd.current_dir(&project);
+        cmd.current_dir(&project).stdin(std::process::Stdio::null());
         if let Some(store) = profile.as_ref().and_then(|p| p.store.as_ref()) {
             cmd.env("PVISOR_IMAGE_STORE", store.join("images"))
                 .env("PVISOR_DOCKER_HOME", store.join("catalog"))

@@ -120,6 +120,9 @@ return `1`, invalid operands `2` and unknown options `125`.
 - `vm` contains the preflight report below. On Windows the empty VM probe is
   unsupported; this leaves WHP access unknown. Firmware discovery does not
   verify guest boot.
+- Optional `cache_warning` describes an overlong Unix image cache socket path.
+  This local check never contacts a server or changes `--check-vm` status.
+  Only implicit discovery can fall back to the local pool for an overlong path.
 - `next_steps` gives guidance for `host` (`@host`), `root` (`@root`),
   `image` (`run IMAGE`), `staged_bind` (`:stage`) and `onboard` (VM workspace).
   The demo checks Session owner trust, VM creation and firmware discovery before
@@ -570,8 +573,10 @@ the cooperative proxy can use `run --config host.toml --safe` with `run.executor
 `@host` detaches terminal stdin without changing redirected files or pipes. Other container
 options, including bind mounts, detached operation and guest limits, are rejected.
 Both `@host` and `@root` accept `--timeout`, `--result-file` and
-`--no-agent-defaults` through the native task launch path. Image targets
-reject these flags before image lookup. No VM failure selects `@host`.
+`--no-agent-defaults` through the native task launch path. Plain `run IMAGE`
+rejects these flags before image lookup. An offline `--workspace-stage` task
+can use `--timeout`; `--stop-timeout` is a shutdown grace period, not a runtime
+limit. No VM failure selects `@host`.
 
 On macOS, Host writes are direct; `--filesystem sandbox` can restrict writes
 with Seatbelt but does not stage them. Use a VM image or prepared Linux rootfs
@@ -1045,7 +1050,17 @@ addresses bind `0.0.0.0`; use `-p 127.0.0.1::8000` for a host-local port
 allocated afresh at each start, then query `pvisor port NAME 8000`.
 An exposed image port does not publish itself.
 
-Directory bind mounts require an existing source. Named and anonymous volumes
+Directory bind mounts require an existing source. On Unix, `run`, `exec` and
+`compose exec` expand an explicit `--user @host` to the CLI's effective numeric
+UID:GID, without importing host groups, credentials or environment. `run`
+stores the resolved pair for restarts. This replaces the image's default user;
+it does not reinterpret image or Compose metadata. On rootless Linux a guest
+identity the server cannot assume can modify an existing writable file yet
+fail to create its replacement. `PVFS_UNMAPPED_OWNER` reports this once per
+share. Match the host IDs if the image permits, or prepare a writable directory
+in a managed volume for a fixed guest account.
+
+Named and anonymous volumes
 are managed separately from instance uppers; empty managed volumes are
 initialized from the image destination. Special-file initialization is
 unsupported. An empty managed volume must first be initialized through a
@@ -1064,6 +1079,23 @@ ID and refuses active instance directories. An already-absent full ID succeeds.
 Compose-owned directory identity and reconciles its ownership record after deletion.
 It never removes host binds; there is no force bypass, volume prune or nonlocal driver.
 `volume inspect` reports name/driver, not a host Mountpoint for bypassing guest metadata.
+
+**Sharing databases:** use one VM for a SQLite WAL database and access it over
+a service API from other VMs. Linux guests on Linux hosts negotiate host-backed
+POSIX record locks and `flock` on ordinary live directory binds and named volumes.
+This does not make `MAP_SHARED` coherent between guest kernels. A regular file
+whose name ends in `-shm` (SQLite's WAL index) is therefore exclusive to one
+attachment while open, including read-only opens; guest `flock` on that file
+is unsupported. A second attachment may see
+`SQLITE_IOERR_LOCK` or `SQLITE_IOERR_SHMOPEN` (`disk I/O error`). Look for
+`PVFS_WAL_CONFLICT` on stderr or in `pvisor logs NAME` (once per mount).
+This also applies to non-database files ending in `-shm`; a deferred read-only
+open can fail on first read. Close the original connections, even idle ones,
+before handing off the database. Do not delete the index to bypass
+the lock. For concurrent access use a database service, not shared mappings.
+Do not rely on cross-VM locks with a guest that does not negotiate remote locks
+(including Rust-native), a macOS host, or independent host access to the WAL.
+
 There is not yet an image-blob garbage collector;
 `rmi` removes local references while retaining shared pool objects and legacy OCI data.
 

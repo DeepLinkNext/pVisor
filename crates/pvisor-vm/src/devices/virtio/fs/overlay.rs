@@ -4699,7 +4699,7 @@ impl FileSystem for OverlayFs {
         let mut capable = capable;
         // Exposing a native layer's submount would give the guest a new st_dev
         // when an ancestor copies up. OverlayFs owns one stable merged mount.
-        capable.remove(FsOptions::SUBMOUNTS);
+        capable.remove(FsOptions::SUBMOUNTS | FsOptions::POSIX_LOCKS | FsOptions::FLOCK_LOCKS);
         if !self.new_session_writeback {
             capable.remove(FsOptions::WRITEBACK_CACHE);
         }

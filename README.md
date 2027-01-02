@@ -28,35 +28,33 @@ You choose which project directories to mount. On Linux, use `:stage` to let the
 
 ## Quick start
 
-### Run a container
+<a id="run-a-container"></a>
+
+### Run a container with the released CLI
 
 Use **Linux x86_64 with KVM** or **Apple Silicon macOS with Hypervisor.framework**.
 See [installation and VM prerequisites](docs/src/en/start/installation.md) for platform checks, Homebrew and native packages.
-With Python 3.10+ you can install the released CLI in a virtual environment:
+Use Python 3.10+ and allow access to PyPI and Docker Hub. To test this checkout instead, skip pip and [build from source](#try-the-current-source-build).
 
 ```bash
 python3 -m venv ~/.venvs/pvisor
 source ~/.venvs/pvisor/bin/activate
 python -m pip install pvisor-sandbox
 pvisor --version
-pvisor --help
 ```
 
 Pip installs the released CLI, not this checkout. In a new terminal, run
 `source ~/.venvs/pvisor/bin/activate` again. Use `command -v pvisor` to check
 which installation you're testing.
 
-If help lists `doctor`, run `pvisor doctor`. If `pvisor doctor --help` lists
-`--check-vm`, use `pvisor doctor --check-vm` to stop a script on a failed VM
-probe or missing firmware. Otherwise check `vm.can_create_vm` and `vm.firmware`
-in `pvisor doctor --json`. [Fix missing prerequisites](docs/src/en/start/installation.md#docker-prerequisites)
-before testing guest boot with Alpine:
+Test guest boot directly with Alpine. No `doctor` command is required:
 
 ```bash
 pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
 You should see `hello`. On the first run, the host downloads Alpine even though `--network none` keeps the guest offline. When the command exits, `--rm` removes the container but keeps the cached image.
+If boot fails, [check the VM prerequisites](docs/src/en/start/installation.md#docker-prerequisites).
 
 ### Coming from Docker?
 
@@ -66,9 +64,15 @@ pVisor uses its own containers and images, not your Docker daemon. Check
 
 ### Try the current source build
 
-If `onboard` is missing from help, [build from source](docs/src/en/start/installation.md#nightly-source) and check `pvisor --help` again in the same terminal.
-Run `pvisor doctor --verbose` for platform details, then `pvisor onboard --demo`
-to verify isolation and a single writeback in a disposable Alpine project.
+[Build from source](docs/src/en/start/installation.md#nightly-source) and confirm
+`command -v pvisor` ends in `target/debug/pvisor`. In that same terminal:
+
+```bash
+pvisor doctor --check-vm && pvisor onboard --demo
+```
+
+The probe checks VM creation and firmware discovery. The demo verifies isolation
+and a single writeback in a disposable Alpine project. For details, run `pvisor doctor --verbose`.
 In a trusted project, `pvisor onboard` can also download and cache a toolchain image.
 
 **Start native Codex in a VM** from a trusted project with `pvisor agent codex`.

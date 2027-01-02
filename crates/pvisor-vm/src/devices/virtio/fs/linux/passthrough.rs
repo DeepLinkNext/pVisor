@@ -32,6 +32,9 @@ use super::super::fuse;
 use super::super::inode_alloc::InodeAllocator;
 use super::super::multikey::MultikeyBTreeMap;
 
+#[path = "passthrough_locks.rs"]
+mod locks;
+
 const CURRENT_DIR_CSTR: &[u8] = b".\0";
 const PARENT_DIR_CSTR: &[u8] = b"..\0";
 const EMPTY_CSTR: &[u8] = b"\0";
@@ -88,9 +91,12 @@ struct InodeData {
     dev: u64,
     mnt_id: u64,
     refcount: AtomicU64,
+    wal_index: std::sync::OnceLock<Mutex<std::sync::Weak<File>>>,
 }
 
 struct HandleData {
+    wal_lease: Option<Arc<File>>,
+    flocked: AtomicBool,
     directory_snapshot: Option<Vec<super::super::snapshot::DirectoryEntrySnapshot>>,
     inode: Inode,
     // Non-owning alias of file's descriptor, captured before the handle is
@@ -600,6 +606,10 @@ pub struct PassthroughFs {
     // used for reading and writing data.
     handles: RwLock<BTreeMap<Handle, Arc<HandleData>>>,
     next_handle: AtomicU64,
+    // An owner spans guest opens, not guest processes sharing a host PID.
+    lock_owners: Mutex<BTreeMap<(Inode, u64), File>>,
+    wal_conflict_reported: AtomicBool,
+    unmapped_owner_reported: AtomicBool,
 
     // Retain /proc/self/fd to reopen inode descriptors even when the served tree lacks procfs.
     proc_self_fd: File,
@@ -1047,7 +1057,7 @@ impl PassthroughFs {
         #[allow(clippy::readonly_write_lock)]
         let file = lease.0.file.write().unwrap();
         if self.cfg.managed && kill_priv {
-            managed::kill_priv(&file)?;
+            managed::kill_priv(&file, self.symlinks.as_ref().unwrap())?;
         }
         let positional = positional_writeback_file(&self.proc_self_fd, &file, delayed_write)?;
         reader.read_to(positional.as_ref().unwrap_or(&file), size as usize, offset)
@@ -1098,7 +1108,7 @@ impl PassthroughFs {
         #[allow(clippy::readonly_write_lock)]
         let file = lease.0.file.write().unwrap();
         if self.cfg.managed && kill_priv {
-            managed::kill_priv(&file)?;
+            managed::kill_priv(&file, self.symlinks.as_ref().unwrap())?;
         }
         if !buffered_write_file_eligible(&file, lease.0.exported.load(Ordering::Relaxed))? {
             return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
@@ -1183,6 +1193,9 @@ impl PassthroughFs {
 
             handles: RwLock::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
+            lock_owners: Mutex::default(),
+            wal_conflict_reported: AtomicBool::new(false),
+            unmapped_owner_reported: AtomicBool::new(false),
 
             proc_self_fd,
 
@@ -1432,6 +1445,7 @@ impl PassthroughFs {
         mut flags: u32,
     ) -> io::Result<(Option<Handle>, OpenOptions)> {
         debug!("do_open: {inode:?}");
+        let wal_lease = self.wal_lease(inode)?;
         if !self.cap_fowner {
             // Without CAP_FOWNER, clear O_NOATIME to permit opens of files owned by other users.
             flags &= !(libc::O_NOATIME as u32);
@@ -1445,7 +1459,7 @@ impl PassthroughFs {
             };
             let file = self.open_inode(inode, flags as i32)?;
             if self.cfg.managed && (kill_priv || flags & libc::O_TRUNC as u32 != 0) {
-                managed::kill_priv(&file)?;
+                managed::kill_priv(&file, self.symlinks.as_ref().unwrap())?;
             }
             file
         };
@@ -1453,6 +1467,8 @@ impl PassthroughFs {
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode,
+            wal_lease,
+            flocked: AtomicBool::new(false),
             qualification_fd: file.as_raw_fd(),
             file: RwLock::new(file),
             exported: Default::default(),
@@ -1576,7 +1592,7 @@ impl PassthroughFs {
                     Ok(())
                 })?;
         } else {
-            let _guard = managed::lock(&data.file)?;
+            let _guard = self.symlinks.as_ref().unwrap().lock_root()?;
             managed::store(&data.file, &attr)?;
         }
         entry.attr = attr;
@@ -1628,16 +1644,27 @@ impl PassthroughFs {
         if self.cfg.managed {
             return Ok((None, None));
         }
+        if (gid != 0 && self.my_gid.is_some_and(|host| gid != host))
+            || (uid != 0 && self.my_uid.is_some_and(|host| uid != host))
+        {
+            if !self.unmapped_owner_reported.swap(true, Ordering::Relaxed) {
+                use std::io::Write;
+                let _ = writeln!(
+                    io::stderr(),
+                    "pvisor: PVFS_UNMAPPED_OWNER: cannot create entries as guest {uid}:{gid} \
+                     on this rootless share. Directory permissions cannot map an identity. \
+                     For image containers use --user @host if supported by the image, \
+                     or a managed volume writable by the guest user."
+                );
+            }
+            return Err(io::Error::from_raw_os_error(libc::EPERM));
+        }
         // Change the gid first, since once we change the uid we lose the capability to change the gid.
         let scoped_gid = if gid == 0 || self.my_gid == Some(gid) {
             // Always allow "root" accesses even if we don't have root powers.
             // This means guest processes running as root can use /tmp (though
             // the files will not be actually owned by root), which is desirable.
             None
-        } else if self.my_gid.is_some() {
-            // Reject writes as any other gid if we do not have setgid
-            // privileges.
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
         } else {
             ScopedGid::new(gid)?
         };
@@ -1645,8 +1672,6 @@ impl PassthroughFs {
         // Same logic as above, for uid.
         let scoped_uid = if uid == 0 || self.my_uid == Some(uid) {
             None
-        } else if self.my_uid.is_some() {
-            return Err(io::Error::from_raw_os_error(libc::EPERM));
         } else {
             ScopedUid::new(uid)?
         };
@@ -1689,6 +1714,16 @@ fn forget_one(
 mod snapshot_state;
 impl FileSystem for PassthroughFs {
     fn capture_state(&self) -> io::Result<super::super::snapshot::FsSnapshot> {
+        if !self.lock_owners.lock().unwrap().is_empty()
+            || self
+                .handles
+                .read()
+                .unwrap()
+                .values()
+                .any(|h| h.wal_lease.is_some() || h.flocked.load(Ordering::Relaxed))
+        {
+            return Err(io::Error::other("cannot snapshot live file lock owners"));
+        }
         if self.cfg.managed {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1754,6 +1789,7 @@ impl FileSystem for PassthroughFs {
             },
             Arc::new(InodeData {
                 inode: fuse::ROOT_ID,
+                wal_index: Default::default(),
                 file: f,
                 dev: st.st_dev,
                 mnt_id,
@@ -1762,6 +1798,9 @@ impl FileSystem for PassthroughFs {
         );
 
         let mut opts = FsOptions::DO_READDIRPLUS | FsOptions::READDIRPLUS_AUTO;
+        if self.shared_mount() {
+            opts |= capable & (FsOptions::POSIX_LOCKS | FsOptions::FLOCK_LOCKS);
+        }
         let writeback = self.cfg.writeback && capable.contains(FsOptions::WRITEBACK_CACHE);
         self.writeback.store(writeback, Ordering::Relaxed);
         if writeback {
@@ -1777,6 +1816,7 @@ impl FileSystem for PassthroughFs {
     }
 
     fn destroy(&self) {
+        self.lock_owners.lock().unwrap().clear();
         self.handles.write().unwrap().clear();
         self.inodes.write().unwrap().clear();
     }
@@ -1865,6 +1905,7 @@ impl FileSystem for PassthroughFs {
             let inode = self.inode_alloc.next();
             let data = Arc::new(InodeData {
                 inode,
+                wal_index: Default::default(),
                 file: f,
                 dev: st.st_dev,
                 mnt_id,
@@ -1873,6 +1914,12 @@ impl FileSystem for PassthroughFs {
             inodes.insert(inode, altkey, data.clone());
             data
         };
+        if self.shared_mount()
+            && st.st_mode & libc::S_IFMT == libc::S_IFREG
+            && name.to_bytes().ends_with(b"-shm")
+        {
+            data.wal_index.get_or_init(Default::default);
+        }
         drop(inodes);
 
         if !self.cfg.managed {
@@ -2031,11 +2078,15 @@ impl FileSystem for PassthroughFs {
         inode: Inode,
         _flags: u32,
         handle: Handle,
-        _flush: bool,
+        flush: bool,
         _flock_release: bool,
-        _lock_owner: Option<u64>,
+        lock_owner: Option<u64>,
     ) -> io::Result<()> {
-        self.do_release(inode, handle)
+        self.do_release(inode, handle)?;
+        if let Some(owner) = lock_owner.filter(|_| flush) {
+            self.lock_owners.lock().unwrap().remove(&(inode, owner));
+        }
+        Ok(())
     }
 
     fn create(
@@ -2069,15 +2120,21 @@ impl FileSystem for PassthroughFs {
             .cloned()
             .ok_or_else(ebadf)?;
 
-        // Safe because this doesn't modify any memory and we check the return value. We don't
-        // really check `flags` because if the kernel can't handle poorly specified flags then we
-        // have much bigger problems.
         let mut created = true;
+        let defer_truncate = self.shared_mount()
+            && name.to_bytes().ends_with(b"-shm")
+            && flags & libc::O_TRUNC as u32 != 0;
+        let open_flags = if defer_truncate {
+            flags as i32 & !libc::O_TRUNC
+        } else {
+            flags as i32
+        };
+        // SAFETY: `data` pins the directory fd, `name` is a live CStr, and O_CREAT gets a mode.
         let mut fd = unsafe {
             libc::openat(
                 data.file.as_raw_fd(),
                 name.as_ptr(),
-                flags as i32
+                open_flags
                     | libc::O_CREAT
                     | libc::O_CLOEXEC
                     | libc::O_NOFOLLOW
@@ -2095,13 +2152,15 @@ impl FileSystem for PassthroughFs {
             && io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST)
         {
             created = false;
+            // SAFETY: The fd and CStr remain live. Pass a mode even if O_TMPFILE survives the retry.
             fd = unsafe {
                 libc::openat(
                     data.file.as_raw_fd(),
                     name.as_ptr(),
-                    (flags as i32 & !(libc::O_CREAT | libc::O_EXCL))
+                    (open_flags & !(libc::O_CREAT | libc::O_EXCL))
                         | libc::O_CLOEXEC
                         | libc::O_NOFOLLOW,
+                    0o600 as libc::mode_t,
                 )
             };
         }
@@ -2114,24 +2173,29 @@ impl FileSystem for PassthroughFs {
 
         let mut entry = self.lookup(ctx, parent, name)?;
         let metadata_result = (|| {
+            let wal_lease = self.wal_lease(entry.inode)?;
+            if defer_truncate {
+                file.set_len(0)?;
+            }
             if created {
                 self.managed_created(ctx, parent, &mut entry, mode & !(umask & 0o777))?;
             }
             if self.cfg.managed && (kill_priv || flags & libc::O_TRUNC as u32 != 0) {
-                managed::kill_priv(&file)?;
+                managed::kill_priv(&file, self.symlinks.as_ref().unwrap())?;
                 entry.attr = self.do_getattr(entry.inode)?.0;
             }
-            Ok::<_, io::Error>(())
+            Ok::<_, io::Error>(wal_lease)
         })();
-        if let Err(error) = metadata_result {
+        let wal_lease = metadata_result.inspect_err(|_| {
             // No entry reached the guest, so it cannot send our matching FORGET.
             self.forget(ctx, entry.inode, 1);
-            return Err(error);
-        }
+        })?;
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = HandleData {
             inode: entry.inode,
+            wal_lease,
+            flocked: AtomicBool::new(false),
             qualification_fd: file.as_raw_fd(),
             file: RwLock::new(file),
             exported: Default::default(),
@@ -2263,6 +2327,11 @@ impl FileSystem for PassthroughFs {
                 valid.remove(SetattrValid::UID | SetattrValid::GID);
             }
         }
+        // WRITE holds the handle before taking the volume metadata lock.
+        // Pin its stable FD without taking the handle lock in the reverse order.
+        let pinned_handle = handle
+            .map(|handle| self.lease_handle(inode, handle))
+            .transpose()?;
         let metadata = if self.cfg.managed
             && valid.intersects(
                 SetattrValid::MODE | SetattrValid::UID | SetattrValid::GID | SetattrValid::SIZE,
@@ -2271,7 +2340,7 @@ impl FileSystem for PassthroughFs {
             if !matches!(native.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR) {
                 return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
             }
-            let guard = managed::lock(&inode_data.file)?;
+            let guard = self.symlinks.as_ref().unwrap().lock_root()?;
             let mut previous = managed::attributes(&inode_data.file, native)?;
             let authorized = ctx.uid == 0 || (ctx.uid == u32::MAX && ctx.gid == u32::MAX);
             if valid.intersects(SetattrValid::UID | SetattrValid::GID)
@@ -2306,17 +2375,6 @@ impl FileSystem for PassthroughFs {
         } else {
             None
         };
-        let pinned_handle = handle
-            .map(|handle| {
-                self.handles
-                    .read()
-                    .unwrap()
-                    .get(&handle)
-                    .filter(|hd| hd.inode == inode)
-                    .cloned()
-                    .ok_or_else(ebadf)
-            })
-            .transpose()?;
         enum Data {
             Handle(RawFd),
             ProcPath(CString),
@@ -2324,8 +2382,7 @@ impl FileSystem for PassthroughFs {
 
         // If we have a handle then use it otherwise get a new fd from the inode.
         let data = if let Some(hd) = &pinned_handle {
-            let fd = hd.file.write().unwrap().as_raw_fd();
-            Data::Handle(fd)
+            Data::Handle(hd.0.qualification_fd)
         } else {
             let pathname = CString::new(format!("{}", inode_data.file.as_raw_fd()))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -2690,12 +2747,21 @@ impl FileSystem for PassthroughFs {
         Ok(buf)
     }
 
+    fn file_lock(
+        &self,
+        inode: Inode,
+        request: fuse::LkIn,
+        query: bool,
+    ) -> io::Result<Option<fuse::LkOut>> {
+        self.apply_lock(inode, request, query)
+    }
+
     fn flush(
         &self,
         _ctx: Context,
         inode: Inode,
         handle: Handle,
-        _lock_owner: u64,
+        lock_owner: u64,
     ) -> io::Result<()> {
         // The guest retries no FLUSH after ENOSYS and still performs its
         // writeback wait and mapping-error check before this request. Guest
@@ -2704,6 +2770,10 @@ impl FileSystem for PassthroughFs {
             return Err(io::Error::from_raw_os_error(libc::ENOSYS));
         }
         let lease = self.lease_handle(inode, handle)?;
+        self.lock_owners
+            .lock()
+            .unwrap()
+            .remove(&(inode, lock_owner));
         self.flush_leased(&lease)
     }
 
@@ -3187,6 +3257,43 @@ mod tests {
     use super::super::super::filesystem::root_context;
     use super::*;
 
+    #[rstest::rstest]
+    #[case::root(0, 0, true)]
+    #[case::matching(1000, 1001, true)]
+    #[case::other_uid(65534, 1001, false)]
+    #[case::other_gid(1000, 65534, false)]
+    fn rootless_creation_keeps_identity_boundary(
+        #[case] uid: u32,
+        #[case] gid: u32,
+        #[case] allowed: bool,
+    ) {
+        let root = tempfile::tempdir().unwrap();
+        let mut fs = PassthroughFs::new(
+            Config {
+                root_dir: root.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Arc::new(InodeAllocator::new()),
+        )
+        .unwrap();
+        fs.my_uid = Some(1000);
+        fs.my_gid = Some(1001);
+        fs.init(FsOptions::empty()).unwrap();
+        let ctx = Context {
+            uid,
+            gid,
+            ..root_context()
+        };
+        let result = fs.mkdir(ctx, fuse::ROOT_ID, c"out", 0o700, 0, Default::default());
+        if allowed {
+            result.unwrap();
+        } else {
+            assert_eq!(result.err().unwrap().raw_os_error(), Some(libc::EPERM));
+        }
+        assert_eq!(root.path().join("out").exists(), allowed);
+        assert_eq!(fs.unmapped_owner_reported.load(Ordering::Relaxed), !allowed);
+    }
+
     #[test]
     fn unmanaged_whiteout_mknod_falls_back_to_a_projected_placeholder() {
         let root = tempfile::tempdir().unwrap();
@@ -3628,6 +3735,8 @@ mod tests {
             .open(root.path().join("file"))
             .unwrap();
         let lease = HandleLease(Arc::new(HandleData {
+            wal_lease: None,
+            flocked: AtomicBool::new(false),
             directory_snapshot: None,
             inode: 1,
             qualification_fd: file.as_raw_fd(),
@@ -3776,6 +3885,8 @@ mod tests {
         assert!(!fs.buffered_write_eligible(&lease).unwrap());
         let file = File::open(root.path()).unwrap();
         let directory = HandleLease(Arc::new(HandleData {
+            wal_lease: None,
+            flocked: AtomicBool::new(false),
             directory_snapshot: None,
             inode: 1,
             qualification_fd: file.as_raw_fd(),

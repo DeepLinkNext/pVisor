@@ -35,6 +35,17 @@ mod system;
 mod transfer;
 mod volume;
 
+fn image_user(value: &str) -> Result<String, String> {
+    if value == "@host" {
+        // Resolve only an explicit CLI override, never an image's USER or a Compose file.
+        // SAFETY: Both getters take no arguments and only read the process credentials.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        Ok(format!("{uid}:{gid}"))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
 impl DockerCommand {
     pub(super) fn failure_exit_code(&self) -> i32 {
         match self {
@@ -297,7 +308,7 @@ pub(super) struct ContainerArgs {
     /// Assign a name to the container.
     #[arg(long)]
     name: Option<String>,
-    /// Run in the background and print the container ID.
+    /// Print the container ID without waiting for service readiness. Check ps -a and logs.
     #[arg(short, long)]
     detach: bool,
     #[command(flatten)]
@@ -320,8 +331,8 @@ pub(super) struct ContainerArgs {
     /// Set the working directory.
     #[arg(short = 'w', long = "workdir")]
     cwd: Option<PathBuf>,
-    /// Run as USER or USER:GROUP.
-    #[arg(short = 'u', long)]
+    /// Run as USER or USER:GROUP. @host uses the caller's numeric UID:GID for writable binds.
+    #[arg(short = 'u', long, value_parser = image_user)]
     user: Option<String>,
     /// Override the image entrypoint.
     #[arg(long)]
@@ -860,8 +871,8 @@ pub(super) struct Exec {
     /// Set the working directory.
     #[arg(short = 'w', long = "workdir")]
     cwd: Option<PathBuf>,
-    /// Run as USER or USER:GROUP.
-    #[arg(short = 'u', long)]
+    /// Run as USER or USER:GROUP. @host uses the caller's numeric UID:GID.
+    #[arg(short = 'u', long, value_parser = image_user)]
     user: Option<String>,
     /// Target, executable and literal arguments.
     #[arg(required = true, num_args = 2.., trailing_var_arg = true, value_names = ["TARGET", "COMMAND"])]
@@ -993,6 +1004,31 @@ mod tests {
     struct Cli {
         #[command(subcommand)]
         command: DockerCommand,
+    }
+
+    #[rstest::rstest]
+    #[case::host("@host")]
+    #[case::named("nobody")]
+    #[case::numeric("65534:65534")]
+    fn explicit_user_is_resolved_only_before_the_target(#[case] user: &str) {
+        let expected = match user {
+            "@host" => unsafe { format!("{}:{}", libc::geteuid(), libc::getegid()) },
+            other => other.to_owned(),
+        };
+        for action in ["run", "exec"] {
+            let command = Cli::try_parse_from([
+                "pvisor", action, "-u", user, "target", "echo", "--user", "@host",
+            ])
+            .unwrap()
+            .command;
+            let (actual, invocation) = match command {
+                DockerCommand::Run(args) => (args.user, args.invocation),
+                DockerCommand::Exec(args) => (args.user, args.invocation),
+                _ => panic!("expected run or exec"),
+            };
+            assert_eq!(actual.as_ref(), Some(&expected));
+            assert_eq!(invocation, ["target", "echo", "--user", "@host"]);
+        }
     }
 
     #[test]

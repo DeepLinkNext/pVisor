@@ -31,18 +31,16 @@ curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/in
 
 如果没看到安装成功提示，先检查能否访问 GitHub，或改用[其他安装方式](installation.md#installation-options)。
 
-## 2. 确认 pVisor 能创建 VM {#check-vm}
+## 2. 检查已安装的 CLI {#check-vm}
 
-如果你已经运行过 `hello`，可以直接[挑选要写回的文件](first-run.md)。旧版 CLI 若提示没有 `doctor`，可按上面的平台检查继续试跑镜像。审查改动前请[核对构建](installation.md#verify-installation)。
+使用安装路径，避免误用 `PATH` 中的旧版本。
 
 ```sh
-"$HOME/.local/share/pvisor/cli/current/bin/pvisor" doctor --json
+"$HOME/.local/share/pvisor/cli/current/bin/pvisor" --version
 ```
 
-预期 `vm.can_create_vm` 为 `true`，`vm.firmware` 为 `embedded` 或 `bundled_unloaded`。
-此时只创建了空 VM，还没有启动客户机。
-
-如果任一值不符，请检查 [VM 前置条件](installation.md#docker-prerequisites)。
+应输出 pVisor 版本号。若找不到可执行文件，请检查[安装路径](installation.md#shell-installer)。
+稳定版示例直接验证 VM 启动，无需 `doctor` 命令。
 
 ## 3. 运行 Alpine 并看到 `hello` {#run-container}
 

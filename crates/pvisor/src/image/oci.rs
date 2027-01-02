@@ -890,6 +890,27 @@ fn retry_throttled_registry_get(
     }
 }
 
+fn send_registry_get(request: reqwest::blocking::RequestBuilder) -> anyhow::Result<Response> {
+    request.send().map_err(|error| {
+        // Redirects and token endpoints can carry signed query parameters.
+        let host = error
+            .url()
+            .and_then(|url| url.host_str())
+            .unwrap_or("registry");
+        let hint = if error.is_timeout() {
+            format!("OCI request to {host} timed out; check host connectivity and retry the pull")
+        } else if error.is_connect() {
+            format!(
+                "Cannot connect to OCI endpoint {host}; check host DNS, proxy and TLS trust, \
+                 then retry the pull"
+            )
+        } else {
+            format!("OCI request to {host} failed")
+        };
+        anyhow::Error::new(error.without_url()).context(hint)
+    })
+}
+
 struct RegistryClient<'a> {
     client: &'a Client,
     blobs: &'a Client,
@@ -949,7 +970,7 @@ impl<'a> RegistryClient<'a> {
             if let Some(token) = token {
                 request = request.header(AUTHORIZATION, format!("Bearer {token}"));
             }
-            request.send()
+            send_registry_get(request)
         };
         let response = retry_throttled_registry_get(
             || {
@@ -976,12 +997,7 @@ impl<'a> RegistryClient<'a> {
     fn fetch_token(&self, challenge: &str) -> anyhow::Result<String> {
         let request = self.token_request(challenge)?;
         let response = retry_throttled_registry_get(
-            || {
-                Ok(request
-                    .try_clone()
-                    .context("clone registry token GET")?
-                    .send()?)
-            },
+            || send_registry_get(request.try_clone().context("clone registry token GET")?),
             std::thread::sleep,
         )?;
         let response: TokenResponse = response.error_for_status()?.json()?;
@@ -1557,6 +1573,24 @@ fn clear_relative_directory(root: &Path, relative: &Path) -> anyhow::Result<()> 
 
 #[cfg(test)]
 mod tests {
+    #[rstest::rstest]
+    fn registry_connect_failure_preserves_retry_signal_without_signed_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let error = send_registry_get(client.get(format!("https://{address}/token?scope=private")))
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("127.0.0.1"), "{message}");
+        assert!(message.contains("proxy and TLS trust"), "{message}");
+        assert!(!message.contains("scope=private"), "{message}");
+        assert!(transient_transfer_error(&error));
+    }
 
     fn registry_response(status: u16, retry_after: Option<&str>) -> Response {
         let mut response = axum::http::Response::builder().status(status);

@@ -1,6 +1,44 @@
 //! First-party discovery is inert; dispatch preserves argv and exit.
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::implicit(None, "local Image Pack pool")]
+#[case::explicit(Some("server"), "PVISOR_CACHE_SERVER")]
+fn doctor_explains_long_cache_paths_without_opening_storage(
+    #[case] backend: Option<&str>,
+    #[case] expected: &str,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("c".repeat(120));
+    for json in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pvisor"));
+        cmd.arg("doctor")
+            .env_clear()
+            .env("HOME", root.path())
+            .env("XDG_CACHE_HOME", &cache);
+        if let Some(value) = backend {
+            cmd.env("PVISOR_CACHE_BACKEND", value);
+        }
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let report = if json {
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["cache_warning"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        } else {
+            text
+        };
+        assert!(report.contains(expected), "{report}");
+        assert!(!cache.exists());
+    }
+}
+
 #[test]
 fn doctor_reports_local_evidence_without_creating_a_store_or_task() {
     let temp = tempfile::tempdir().unwrap();

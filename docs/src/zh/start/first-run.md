@@ -126,7 +126,36 @@ pvisor ps -a
 | 镜像架构不匹配 | 使用宿主原生架构镜像；当前不提供 CPU 模拟。 |
 | 名称已占用或 `exec` 找不到容器 | 用 `pvisor ps -a` 检查名称和状态，确认是否超过 `sleep` 时限。只清理你认识的容器。 |
 
-### 在 Linux 上用同一个镜像试用 `:stage` {#docker-stage}
+### 预览本地网站 {#preview-site}
+
+使用新目录、未占用的容器名 `preview` 和 curl 7.71 或更新版本。
+只向宿主回环地址发布端口。`run -d` 返回容器 ID 不代表 HTTP 已就绪，首次请求可能收到空响应。
+
+```bash
+mkdir site && echo first > site/index.html
+pvisor run -d --name preview -p 127.0.0.1::8000 -v "$PWD/site:/site:ro" \
+  python:3.12-slim python -u -m http.server 8000 --directory /site
+```
+
+若镜像准备失败，此时尚未创建新容器。检查宿主 DNS、代理和 TLS 证书信任配置，
+先重试 `pvisor pull python:3.12-slim`，再重新启动。拿到容器 ID 后，检查 HTTP 响应：
+
+```bash
+address=$(pvisor port preview 8000) &&
+curl --noproxy '*' -fsS --retry 5 --retry-all-errors --retry-delay 1 --max-time 3 "http://$address/"
+```
+
+应输出 `first`。若重试后仍失败，在尝试 `exec` 前先查看 `pvisor ps -a` 和 `pvisor logs preview`。
+成功后修改宿主文件，无需重启服务，确认输出变为 `second`，再停止并删除容器：
+
+```bash
+echo second > site/index.html
+curl --noproxy '*' -fsS --max-time 3 "http://$address/"
+pvisor stop -t 2 preview
+pvisor rm preview
+```
+
+### 在 Linux 上用 Alpine 试用 `:stage` {#docker-stage}
 
 使用支持 `:stage`、`review --files` 和 `drop -i` 的[当前构建](installation.md#verify-installation)。选择新目录和未占用的名称，在交互终端分段执行，遇到意外结果就停止。
 

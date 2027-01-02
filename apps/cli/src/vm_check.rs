@@ -71,6 +71,28 @@ fn check_api_version(device: &std::fs::File) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn kvm_failure(error: &anyhow::Error) -> String {
+    let hint = match error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::raw_os_error)
+    {
+        Some(libc::ENOENT | libc::ENODEV | libc::ENXIO) => {
+            "Check that KVM is enabled and /dev/kvm is exposed here. A VM host may need nested virtualization."
+        }
+        Some(libc::EROFS) => {
+            "The device is read-only here. Ask the sandbox or container administrator to allow read/write access to /dev/kvm."
+        }
+        Some(libc::EACCES | libc::EPERM) => {
+            "Check `id` and `ls -l /dev/kvm`, device permissions and sandbox ioctl policy. Restart the Agent host after changing permissions."
+        }
+        _ => "Check host virtualization support and the KVM API available to this process.",
+    };
+    format!(
+        "KVM unavailable to this process: {error:#}. {hint} Retry `pvisor doctor --check-vm` in the same environment"
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn platform() -> (&'static str, bool, String) {
     use anyhow::Context;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -90,13 +112,7 @@ fn platform() -> (&'static str, bool, String) {
             true,
             "KVM_CREATE_VM succeeded for this process".into(),
         ),
-        Err(error) => (
-            "kvm",
-            false,
-            format!(
-                "KVM unavailable to this process: {error:#}; check virtualization and /dev/kvm access, then restart the Agent host"
-            ),
-        ),
+        Err(error) => ("kvm", false, kvm_failure(&error)),
     }
 }
 
@@ -138,6 +154,28 @@ fn platform() -> (&'static str, bool, String) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[rstest::rstest]
+    #[case::missing(libc::ENOENT, "nested virtualization")]
+    #[case::sandbox(libc::EROFS, "read-only")]
+    #[case::permissions(libc::EACCES, "ls -l /dev/kvm")]
+    #[case::blocked_ioctl(libc::EPERM, "ioctl policy")]
+    #[case::other(libc::EIO, "KVM API")]
+    fn kvm_recovery_preserves_cause(#[case] errno: i32, #[case] hint: &str) {
+        let cause = std::io::Error::from_raw_os_error(errno);
+        let original = cause.to_string();
+        let error = anyhow::Error::new(cause).context("probe /dev/kvm");
+        let message = super::kvm_failure(&error);
+        for part in [
+            "probe /dev/kvm",
+            &original,
+            hint,
+            "pvisor doctor --check-vm",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[rstest::rstest]
     fn failed_version_query_preserves_errno() {

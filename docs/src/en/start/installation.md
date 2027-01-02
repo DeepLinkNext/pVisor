@@ -57,16 +57,22 @@ Expect `x86_64` and `KVM accessible`. If the device is missing or inaccessible, 
 
 On Apple Silicon macOS, `uname -m` should print `arm64`. Use a release package with the Hypervisor entitlement; source builds need signing as described in [VM platform setup](../guides/executors/vm.md). VM workspaces use virtio-fs directly.
 
-If `pvisor --help` lists `doctor`, check whether the current process can
-create a VM. Otherwise proceed to the image test below.
+**Released CLI:** test the installed package directly. The first pull needs
+Docker Hub access and image-cache space. Expect `hello` from the guest.
 
 ```bash
-pvisor doctor --json
+pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
-Inspect `vm.can_create_vm` and `vm.firmware`. This probe creates an empty VM and reports firmware discovery separately. Booting a guest is the next check.
+**Current source build:** after [building the CLI](#nightly-source), use
+`pvisor doctor --check-vm` before downloading an image. The probe creates
+an empty VM and checks firmware discovery. Run Alpine above to verify boot.
 
-First use needs Docker Hub access and image-cache space. Start a VM with the [Docker tutorial](first-run.md#docker-style) to confirm that the setup works.
+If `/dev/kvm` is read-only or access is denied, check `id` and `ls -l /dev/kvm`
+in the failing terminal. A sandbox can deny device writes or VM creation even
+when the host account has access. Ask the administrator to check the device
+and sandbox policy. For `unsafe owner executable ancestor`, verify the CLI
+path and sandbox UID mapping rather than loosening system directory permissions.
 
 ### Agent tasks: Host file staging {#local-prerequisites}
 
@@ -117,7 +123,8 @@ Use a [VM workspace](first-run.md#macos-stage) to stage changes. Host staging is
 
 ## 3. Check the installation {#verify-installation}
 
-Run `pvisor doctor` in the terminal where you use this CLI. Check the row for your task.
+For a release, `hello` completes the image check; missing `doctor` is not a boot failure.
+For the current source build, run `pvisor doctor` in the same terminal and check the row for your task.
 
 | Goal | Next step |
 | --- | --- |
@@ -126,7 +133,7 @@ Run `pvisor doctor` in the terminal where you use this CLI. Check the row for yo
 | Review edits in a Linux container | Once the guest boots, follow the [staged bind example](first-run.md#docker-stage) with `:stage` and omit `--rm`. |
 | Stage writes from local tools | Linux only. Look for `Host checks passed` before [trying a local script](first-run.md#agent-style). No VM firmware is needed. |
 
-If `doctor` is missing or commands or keys differ from the tutorial, check the build and its options.
+Before using the source tutorials, check the build and its options.
 
 ```bash
 command -v pvisor

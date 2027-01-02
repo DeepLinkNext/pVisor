@@ -14,6 +14,34 @@ def dependencies(job):
 
 
 class CiWorkflowTests(unittest.TestCase):
+    def test_shared_database_runs_on_linux_docker_cli_with_kvm(self):
+        path = ROOT / ".github/workflows/ci-product.yml"
+        job = yaml.safe_load(path.read_text())["jobs"]["feature-native"]
+        self.assertIn("docker-cli", job["strategy"]["matrix"]["feature"])
+        steps = [
+            step for step in job["steps"] if step.get("if") == "matrix.feature == 'docker-cli'"
+        ]
+        setup = next(
+            i
+            for i, step in enumerate(steps)
+            if step.get("uses") == "./.github/actions/setup-rootless-kvm"
+        )
+        gate = next(
+            step
+            for step in steps[setup + 1 :]
+            if "docker_native_shared_database" in step.get("run", "")
+        )
+        self.assertFalse(gate.get("continue-on-error"))
+        self.assertEqual(gate["env"]["PVISOR_GUEST_KERNEL"], "linux")
+        for required in [
+            "python-rootfs.sh",
+            "docker_native_rootless_bind_checkpoint",
+            "--test docker_cli",
+            "--run-ignored only",
+            "--no-tests fail",
+        ]:
+            self.assertIn(required, gate["run"])
+
     def test_image_vm_jobs_require_rootless_kvm_before_launch(self):
         for workflow, job, launch in [
             ("ci-product", "podman-contracts", "test-feature-contracts"),

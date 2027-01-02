@@ -172,6 +172,11 @@ cargo run --locked -p pvisor --example cache_probe -- \
 
 未选择文件系统或 S3 后端时，当 `pvisor run --config vm.toml --rootfs image=IMAGE -- COMMAND` 准备 OCI 镜像时，它用一个两秒的 `ping` 握手探测默认 socket。有兼容的服务端在线时自动选择懒加载；socket 缺失或连接被拒（陈旧 socket）时使用同一个本地 Image Pack 池准备并按需读取。认证、协议和超时错误会被报告，而不是静默绕过。
 
+默认 Unix socket 路径过长时（Linux 上超过 107 字节，不含 `unix://`），自动探测会改用本地 Image Pack 池，无需启动守护进程。
+`pvisor doctor` 会说明原因，JSON 输出对应 `cache_warning` 字段。
+如需共享缓存，可在 Linux 上缩短 `XDG_CACHE_HOME`，或为客户端和服务端配置相同的较短 socket 路径。
+显式设置缓存参数（包括令牌或只读选项）时，不会因路径过长而回退。
+
 显式设置 `PVISOR_CACHE_SERVER` 时要求该服务可用。设置 `PVISOR_CACHE_SERVER=off` 强制使用本地 Image Pack 池。显式 rootfs 目录不受影响。
 
 VM 客户端将不可变只读 lower 直接接入 virtio-fs 文件服务，保留现有的可写 upper，不建立中间宿主 FUSE 挂载。host 工具仍通过 FUSE 适配器访问同一后端。元数据按需获取，并在后端使用期间保留在内存中。`metadata_generation` 固定为 revision 的 COMMIT 摘要；socket/文件系统/S3 客户端可持久缓存校验过的属性和目录页，重建 OCI 解包目录不改变已发布 revision。socket/文件系统/S3 客户端将内容以 1 MiB 块缓存到 `<user-cache>/pvisor/blocks/<endpoint-hash>/<read-handle-hash>/`，
