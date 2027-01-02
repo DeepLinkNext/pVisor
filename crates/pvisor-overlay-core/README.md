@@ -12,6 +12,243 @@ backing validates work but does not enumerate or recover its temporary entries.
 Read-only adapters open existing upper backing with no work or preimage journal;
 they must reject view mutations themselves and do not promise fresh observations.
 
+## Experimental LSM stage
+
+The opt-in `lsm-stage` feature exposes `stage::lsm::{LsmStage, Edit, Revision, StagePack, StageMetadata}`.
+The default runtime, native upper, preimages, seal and Apply protocol are unchanged.
+Plain `Put` and selected-path `capture` record file contents, not inode
+attributes. `Put` replaces one name rather than writing through a hard link.
+`capture_upper_on` retains native attributes for staged regular files.
+Only use a private, stable stage outside the project. The caller holds the stage
+lease and enforces authorization; a receipt is not an access capability.
+
+1. Call `LsmStage::create(stage)` once. Keep the initial `head()` receipt and
+   persist `latest()` outside this store before acknowledging each publication.
+   `head()` follows only the main branch. `latest()` covers all branches.
+2. `commit` groups ordered puts, file renames and removals. `capture` imports
+   only explicitly selected paths from a quiescent, authorized native OverlayCore;
+   missing paths remove previous values. Validate the caller's file permissions
+   before capture. Include both names for a move. The stage starts empty.
+3. `history`, `paths`, `read` and `diff` query immutable revisions. `restore`
+   appends a main-branch revision. `fork(revision)` publishes an empty child
+   delta in the same store. `commit_on(expected_head, edits)` updates only that
+   branch and rejects stale heads. `branch_head` finds its current tip.
+   Use `export(revision, destination)` for the former copying operation.
+   `source` records the original receipt. `checkout` returns a private
+   temporary tree for use as an immutable lower; keep its owner alive and
+   exclude writers. No operation writes back to the source workspace.
+4. Drop the writer, then `LsmStage::open(stage, minimum)` with a trusted
+   serialized receipt. An older minimum detects rollback only through that cut.
+   A failed publication may have committed: reopen and inspect `latest()` before
+   retrying. A second owner cannot acquire the `FORMAT` lock.
+
+`workspace/FORMAT` holds magic and a random identity. Payloads append to
+`workspace/1.seg`; by default a data sync precedes atomic publication of one checksummed
+`workspace/wal/<revision>.log` per commit. `PVREDO02` binds the previous
+global receipt, logical parent number, host timestamp, operation tag, optional
+source and sorted final extent references or whiteouts. Previous `PVREDO01`
+records remain readable as linear history with no timestamp. New owners
+validate the chain and payloads, then rebuild a fresh `index-*` directory.
+Physical LSM sequence numbers are never durable revision identifiers.
+
+### Segmented WAL and explicit group commit
+
+`LsmStage::create_segmented(stage)` opts a new store into `PVSTOR02`.
+`create` and the runtime archive still use `PVSTOR01`. `open` detects both;
+there is no in-place conversion and older readers reject the new format.
+`export` keeps the source layout but creates a fresh identity.
+
+`wal/<first-revision>.wal` contains up to 256 revisions and at most
+32 MiB + 92 bytes. Each `PVWAL001` frame checksums its header (global
+start, body length and count) and body (length-prefixed redo records).
+The first frame is published by atomic replacement and directory sync.
+Later frames append to the active file and sync before index installation.
+Groups never straddle segments. Direct pack reads locate the segment by
+revision, check preceding frame headers and read only the selected frame.
+
+`commit_group_on(expected, batches)` accepts 1–256 ordered transactions
+on one current branch. Each sees earlier edits, has a separate receipt and
+can be read after reopen. Validation precedes all writes. Combined limits:
+65,536 edits, 64 MiB new data and 32 MiB redo plus four bytes for the first
+length field. The caller supplies the group; separate `commit_on` calls do
+not wait for one another. A nonempty payload has one data sync per group,
+then the whole frame shares one WAL file sync. Save the last receipt before
+acknowledging the group. On uncertain failure, reopen before retrying.
+
+Normal `open` never truncates a torn frame. Only after an interrupted append,
+`recover_tail(stage, latest_acknowledged)` can discard an incomplete final
+frame following a valid frame in the last segment. It checks every complete
+record, referenced payload and the trusted floor before shortening the WAL.
+Never supply a stale floor: the store cannot infer lost acknowledgements.
+Bad checksums, missing interior segments and truncated first frames fail
+closed. Orphan data bytes are not reclaimed.
+
+### Explicit native tree capture
+
+`capture_tree(&core)` replaces the main view with the visible namespace of
+a quiescent **native** OverlayCore, including unchanged lowers. Authorize
+all visible data and keep upper, lowers, aliases and backing paths stable.
+This can record read observations in a journal; do not use a sealed writer.
+The runtime's automatic proposal archive does **not** opt into this traversal.
+Unsupported special files, image deltas, remote attributes and read errors
+fail the capture. This is a snapshot, not a change ledger or host writeback.
+
+`metadata(revision, path)` and `StagePack::metadata(path)` report no-follow
+logical mode, UID, GID, mtime, size, allocated blocks, non-control xattrs,
+regular-file alias groups, sparse data runs and raw symlink targets. The
+empty path identifies the explicit root. Reads reject directories and
+symlinks. RNGK upper publications can also retain FIFO and Unix socket
+metadata, never endpoint state. File reads and native checkout reject these
+nodes with `ENXIO`. On Linux and macOS, holes reported by `SEEK_DATA`/`SEEK_HOLE`
+consume no payload bytes. Filesystems can conservatively report dense files.
+Private checkout preserves empty directories, hard links and reported holes,
+but refuses symlinks and does not install stored permissions, owners or xattrs.
+It is not a complete POSIX restore. Directory renames are unsupported.
+
+One tree holds all deltas keyed by big-endian branch birth number and raw
+path. Lookups follow fixed parent cuts only on misses. An empty index value
+is a whiteout; even a zero-byte regular file has an extent. Branch creation
+does not scan files, copy payloads or clone the index. `at_time(tip, ms)`
+searches only that ancestry, resolves ties by global commit order and rejects
+clock reversal. Use `revision(number)` for exact lookup. A child survives
+loss of its parent's handle, not deletion of the shared store.
+
+`compact_range(base, tip)` replaces the logical steps `(base, tip]` with
+one new writable branch root. `base` must be a strict ancestor of `tip`;
+interleaved commits on other branches do not participate. The root's logical
+parent is `base`, its source is `tip`, and `baseline_range` recovers both.
+It contains all live path-to-extent mappings visible at `tip`, including
+unchanged inherited files. Lookups stop there, so deleted ancestors cannot
+reappear. Continue with `commit_on(root, edits)` or fork it.
+
+### Pinned delta packs
+
+`capture_delta(base, &core)` publishes a new writable branch over a full
+or delta pack receipt, not a moving head. Supply a quiescent native upper
+relative to that exact base. The caller must verify this correspondence and
+authorize the entire base and upper. The store authenticates the receipt,
+not the relationship between a host directory and that receipt. It does not
+enumerate the lower or inherit visibility policy from the current host view.
+Do not use an upper containing changes from a different baseline.
+
+`PVSTDL01` binds the base number and digest, sorted subtree masks and typed
+upper entries. Redo tag 4 references the immutable pack. A `.wh.name` masks
+the inherited name and its descendants, not names sharing a byte prefix.
+Opaque directories mask inherited children but retain their own entries.
+Files mask inherited subtrees too. Root attributes stay pinned unless the
+upper has an explicit root metadata marker. The ordinary `StagePack` reader
+follows authenticated pack receipts to the full base. `delta_base()` returns
+the immediate dependency. Listing merges sorted cursors; counting a delta
+also traverses the visible namespace.
+
+`compact_delta(base, tip)` combines consecutive packed overlays without
+enumerating `base` or copying data. The result still needs `base`. Use
+`compact_range` for a full snapshot or a range including ordinary commits
+and forks. Neither operation deletes the original history. As with other
+publications, failures may leave unreferenced data or packs; reopen after
+an uncertain publication before retrying.
+
+`publish_upper(base, previous, entries)` publishes a validated in-memory
+upper without creating a native upper tree. Include the empty root and all
+parent directories; use a missing metadata value for a whiteout. Each sync
+publishes a complete overlay relative to the pinned `base`. `previous`
+allows reuse of already stored bytes but does not change inheritance.
+Consequently barriers in one VM produce sibling revisions, not a deep
+chain. A later VM can select any one of those revisions as its new base.
+
+`publish_upper_reusing` accepts a previous upper path alongside each entry
+whose dense file data is unchanged. Supply no inline bytes for a reference.
+The source must exist in that exact upper, not its lower. The writer copies
+the extent and digest without rehashing the payload; reads and recovery
+still verify the bytes. The logical upper remains complete.
+
+`PVSTDL02` physically retains unchanged, same-name single-link regular
+rows with a bitmap over the preceding pack's sorted logical rows. The
+preceding digest and bitmap follow the pinned base receipt. Each retained
+row masks its inherited subtree. Omitted rows do not survive implicitly.
+Changed rows, hardlink groups, directories and whiteouts are explicit.
+Opening verifies the chain and flattens row references for lookup. After
+12 patches the writer emits a self-contained `PVSTDL01` upper. Keep all
+referenced packs; old readers cannot open histories containing `PVSTDL02`.
+
+### Opt-in automatic delta compaction (Linux)
+
+`AutoCompact::start(store, tip, CompactPolicy::default())` takes exclusive
+ownership of the writer and tracks one packed cursor. Keep the stage lease
+until shutdown. The cursor is not the main head or a durable Session pointer.
+The runtime proposal archive does not start this worker.
+
+1. Call `pause()` before pinning the cursor for a long execution. Get
+   `(tip, latest, status)` from `snapshot()` and use `StagePack::open` to
+   read `tip`. Report shorter foreground activity with `touch()`; independent
+   readers do not automatically reset the timer.
+2. Use `capture_delta(tip, &core)` under the same authorization and stability
+   rules as above. A stale `tip` is rejected. `resume()` restarts the idle
+   timer. Pausing stops maintenance, not foreground captures.
+3. Persist the cursor and latest receipt together outside the store before
+   acknowledging a publication. `snapshot()` does not count as activity.
+   `stop()` joins the worker and returns the writer and final cursor. Drop
+   joins and closes the store. On `Failed` or uncertain publication, close
+   and reopen from the last trusted receipt; inspect `latest()` before retry.
+
+Defaults: at least 16 consecutive deltas, 30 seconds idle, at most one
+automatic merge per process. Before preparation and publication, check
+one-minute host load against half the online CPU count, Linux `MemAvailable`
+against a 1 GiB reserve plus estimated working space, and the store filesystem
+against 2 GiB plus estimated output. Pressure defers work for 15 seconds.
+Input over 4 MiB, verification over 32 MiB or preparation over 250 ms skips
+the job until new activity or resume. These are cooperative admission budgets,
+not cgroup limits. An individual pack, file or sync may exceed the deadline.
+The worker merges and verifies outside the writer lock. Foreground changes
+invalidate preparation; final publication holds the lock through WAL sync.
+Old receipts stay valid and no history is reclaimed.
+
+### Read-only Stage Packs
+
+New full baselines use redo operation tag 3 (edit 0, fork 1, legacy inline
+baseline 2). Creation verifies live payloads without copying them, writes
+`workspace/packs/<sha256>.pack` without replacing an existing file, syncs
+the directory and only then atomically publishes a 170-byte redo reference.
+Identical maps in one store share the same file. An orphan pack alone cannot
+publish a revision. Missing, corrupt or writable referenced packs block open.
+Never mutate or truncate mapped files or reuse referenced segment ranges.
+
+The private `PVSTPK01` format uses a 48-byte header (magic, 32-byte store
+identity, u64 count), sorted 56-byte rows (u64 exclusive end within the
+path table and a 48-byte extent), then concatenated raw path bytes. Integers
+are little endian. Each pack is limited to 1 GiB; the WAL size limit applies
+only to its reference. Building the pack still collects the visible map in RAM.
+
+Typed packs use `PVSTPK02` with the same header and sorted pairs of u64
+exclusive path and value ends relative to the variable record area. Each
+record contains raw path bytes followed by an extent and optional serialized
+`StageMetadata`. Redo value tags 0/1 remain whiteout/content-only; tag 2 adds
+a u32 length and a typed value. The encoded value limit is 1 MiB. Sparse
+extents hash concatenated data runs; the authenticated record binds their
+logical offsets. Each file is limited to 64 MiB logical size.
+
+`StagePack::open(stage, baseline)` uses a trusted packed-root receipt, its
+matching WAL record, FORMAT, the pack and `1.seg`. It maps metadata read-only,
+checks its full digest and structure, binary-searches paths and verifies payloads
+on read. It does not lock a writer, initialize LSM, replay older history or
+authorize guest access. Writable reopen still verifies every log and checks
+each pack against the source view. New edits and whiteouts live in the LSM;
+misses consult the pack directly. `compact()` only compacts the LSM index.
+
+Flush and compaction use eviction threshold zero. Every revision stays pinned;
+there is no quota, pruning, data GC or checkpoint acceleration. Plan disk
+space for the full history, unpublished tail bytes and indexes left behind by
+abnormal termination. Do not remove them while an owner is active.
+
+Bounds: 65,536 edits and 64 MiB new payload per commit, 32 MiB encoded redo
+per revision (also for restore and export), 4,096 bytes per path and 255 per
+component. The private format is experimental and differs from the benchmark.
+
+```sh
+mise run test -- pvisor-overlay-core -- --features lsm-stage -E 'test(stage::lsm) | binary(lsm_stage)'
+mise exec -- cargo test --locked --doc -p pvisor-overlay-core --features lsm-stage stage::lsm
+```
+
 ## Validation
 
 Non-test code denies Clippy's `unwrap_used` and `expect_used` lints at the crate

@@ -6,6 +6,9 @@ authors.workspace = true
 license.workspace = true
 description = "FUSE-neutral portable overlay filesystem core for pVisor"
 
+[features]
+lsm-stage = ["dep:lsm-tree", "dep:tempfile"]
+
 [dependencies]
 fs2.workspace = true
 globset.workspace = true
@@ -14,6 +17,8 @@ thiserror.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 libc.workspace = true
 log.workspace = true
+lsm-tree = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 pvisor-core.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
