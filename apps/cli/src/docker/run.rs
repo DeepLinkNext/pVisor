@@ -263,6 +263,8 @@ impl Signals {
     pub(super) fn forward(store: Store, instance: docker::Instance) -> anyhow::Result<Self> {
         let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
         let mut previous: libc::sigset_t = unsafe { std::mem::zeroed() };
+        // SAFETY: sigemptyset initializes the set before adding valid signals.
+        // Both masks are live, non-overlapping locals throughout pthread_sigmask.
         unsafe {
             libc::sigemptyset(&mut signals);
             for signal in [
