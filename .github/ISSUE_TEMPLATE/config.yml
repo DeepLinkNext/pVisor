@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security reports / 安全报告
+    url: https://github.com/DeepLinkNext/pVisor/security/policy
+    about: Read the private disclosure instructions. Never post vulnerability details publicly. / 请按安全政策私下报告。
+  - name: Questions and use cases / 使用问题与案例
+    url: https://github.com/DeepLinkNext/pVisor/discussions
+    about: Ask for help, compare workflows or share a sanitized example. / 提问、交流工作流或分享脱敏案例。
+  - name: First contribution / 首次贡献
+    url: https://github.com/DeepLinkNext/pVisor/blob/main/CONTRIBUTING.md
+    about: Choose a small task and find the right checks. / 选择入门任务并了解验证方法。

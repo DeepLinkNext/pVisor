@@ -1,0 +1,27 @@
+name: Feature or documentation request / 功能或文档建议
+description: Explain a missing workflow, example or capability. / 说明需要补齐的工作流、示例或能力。
+title: "[Request] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Questions belong in [Discussions](https://github.com/DeepLinkNext/pVisor/discussions). Do not share private project data. Follow [SECURITY.md](https://github.com/DeepLinkNext/pVisor/security/policy) for vulnerabilities.
+        欢迎中文或英文提案。请勿公开敏感信息或漏洞细节。
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do? / 想完成什么任务？
+      description: Describe the current workflow, where it stops and any workaround. For docs, link the relevant page.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would success look like? / 怎样验收？
+      description: Give an example command, expected result or documentation change. Mention compatibility or permission changes.
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Alternatives and trade-offs / 替代方案与取舍
