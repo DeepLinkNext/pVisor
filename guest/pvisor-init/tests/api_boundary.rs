@@ -116,6 +116,7 @@ fn public_behavior_has_one_canonical_surface() {
             "BRIDGE_READY_BYTE",
             "CONTROL_PORT",
             "CONTROL_READY_PORT",
+            "WORKSPACE_SAVE_PORT",
             "SERIAL_COMMAND_PORT",
             "SERIAL_SIGNAL_PORT",
             "WORKLOAD_SIGNAL_PORT",
