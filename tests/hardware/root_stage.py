@@ -319,7 +319,8 @@ def docker(root, binary):
         result.check_returncode()
         return result
 
-    env = docker_env(root)
+    # The root and workspace cannot both own the WAL device.
+    env = dict(docker_env(root), PVISOR_STAGE_BACKEND="native")
     with (root / "context/tree/copy-interrupt").open("wb") as stream:
         for index in range(48):
             stream.write(bytes([index]) * (1 << 20))
@@ -670,7 +671,8 @@ def executor(root, binary):
         (root / "context/tree" / ("界" * 83 + "x" * (size - 249))).write_bytes(b"lower")
     tmp = root / "tmp"
     tmp.mkdir(mode=0o700)
-    env = dict(os.environ, TMPDIR=str(tmp))
+    # Reserve the WAL device for the root; /work carries live checkpoint signals.
+    env = dict(os.environ, TMPDIR=str(tmp), PVISOR_STAGE_BACKEND="native")
     (root / "repo/observe").touch()
     with subprocess.Popen([binary, root], env=env) as proc:
         try:
