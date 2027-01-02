@@ -14,6 +14,31 @@ def dependencies(job):
 
 
 class CiWorkflowTests(unittest.TestCase):
+    def test_compose_source_matrix_uses_verified_nightly_runtime_and_only_uploads_report(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/nightly.yml").read_text())
+        jobs = workflow["jobs"]
+        job = jobs["compose-source"]
+        self.assertEqual(dependencies(job), {"regression-runtime", "compose-plan"})
+        self.assertFalse(job["strategy"]["fail-fast"])
+        self.assertIn("needs.compose-plan.outputs.projects", job["strategy"]["matrix"]["project"])
+        self.assertNotIn("continue-on-error", job)
+        steps = job["steps"]
+        prepare = next(
+            i for i, step in enumerate(steps) if step.get("uses") == "./.github/actions/nightly-kvm"
+        )
+        launch = next(
+            i for i, step in enumerate(steps) if "source_matrix.py run" in step.get("run", "")
+        )
+        self.assertLess(prepare, launch)
+        self.assertNotIn("continue-on-error", steps[launch])
+        self.assertNotIn("secrets.", str(job))
+        uploads = [
+            step["with"]["path"]
+            for step in steps
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        ]
+        self.assertEqual(uploads, ["${{ runner.temp }}/compose-source.json"])
+
     def test_shared_database_runs_on_linux_docker_cli_with_kvm(self):
         path = ROOT / ".github/workflows/ci-product.yml"
         job = yaml.safe_load(path.read_text())["jobs"]["feature-native"]

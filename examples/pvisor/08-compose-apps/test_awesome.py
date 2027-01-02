@@ -16,6 +16,7 @@ import awesome_probes
 import check_awesome
 import deploy_awesome as live
 import deploy_network_apps as network
+import source_matrix
 
 
 class DeploymentTests(unittest.TestCase):
@@ -287,6 +288,100 @@ class DeploymentTests(unittest.TestCase):
         (self.root / "store/volumes/orphan").mkdir(parents=True)
         self.run_worker(subprocess.CompletedProcess([], 0, "running\nresponse\n", ""), "residual")
         self.assertEqual(self.trial.result["cleanup"], "fail")
+
+    def test_source_mode_rebuilds_every_local_service_even_with_existing_tags(self):
+        services = {
+            "web": {"build": {"context": str(self.project)}},
+            "api": {"build": {"context": str(self.project)}},
+            "db": {"image": "redis"},
+        }
+
+        def response(*args, **kwargs):
+            if args[0] == "config":
+                return {
+                    "--format": json.dumps({"services": services}),
+                    "--check-runtime": None,
+                    "--images": "web:local\napi:local\nredis\n",
+                    "--services": "web\napi\ndb\n",
+                }[args[1]]
+            self.assertIn(args[0], {"build", "down"})
+
+        with (
+            patch.object(self.trial, "compose", side_effect=response) as compose,
+            patch.object(
+                live,
+                "catalog",
+                return_value={"web:local": "w", "api:local": "a", "redis:latest": "d"},
+            ),
+            patch.object(
+                live.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "running\nresponse\n", ""),
+            ),
+        ):
+            self.trial.deploy(10, 20, from_source=True)
+        builds = [c.args for c in compose.call_args_list if c.args[0] == "build"]
+        self.assertEqual(builds, [("build", "--no-cache", "--timeout", "20", "web", "api")])
+        self.assertEqual(self.trial.result["cleanup"], "pass")
+
+    def test_source_mode_rejects_image_only_projects_before_pull(self):
+        responses = ['{"services":{"web":{"image":"remote"}}}', None, "remote\n", "web\n"]
+        with (
+            patch.object(self.trial, "compose", side_effect=responses),
+            self.assertRaisesRegex(RuntimeError, "requires a local build"),
+        ):
+            self.trial.deploy(10, 10, from_source=True)
+
+    def test_source_matrix_has_seven_disjoint_shards_and_no_forbidden_projects(self):
+        self.assertEqual(len(source_matrix.WEEK), 7)
+        self.assertEqual(len(source_matrix.PROJECTS), 23)
+        self.assertEqual(len(set(source_matrix.PROJECTS)), 23)
+        self.assertEqual(set(source_matrix.PROJECTS), set(source_matrix.BUILD_SERVICES))
+        self.assertEqual(sum(map(len, source_matrix.BUILD_SERVICES.values())), 32)
+        self.assertFalse(set(source_matrix.PROJECTS).intersection(live.BLOCKED))
+        self.assertTrue(set(source_matrix.PROJECTS).issubset(live.PORTS))
+
+    def test_source_matrix_requires_complete_evidence(self):
+        result = dict(
+            outcome="pass",
+            phase="complete",
+            cleanup="pass",
+            services=["web"],
+            build=["web"],
+            check="response",
+        )
+        report = dict(
+            selected=["flask"],
+            revision=live.REVISION,
+            guest_kernel="rust-native",
+            from_source=True,
+            counts={"passed": 1},
+            projects={"flask": result},
+        )
+        source_matrix.verify(report, "flask")
+        with self.assertRaises(ValueError):
+            source_matrix.verify(
+                {
+                    **report,
+                    "selected": ["nginx-nodejs-redis"],
+                    "projects": {
+                        "nginx-nodejs-redis": {
+                            **result,
+                            "services": ["web1", "web2"],
+                            "build": ["web1"],
+                        }
+                    },
+                },
+                "nginx-nodejs-redis",
+            )
+        for change in [{"build": []}, {"build": ["unknown"]}, {"cleanup": "fail"}, {"check": ""}]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                source_matrix.verify(
+                    {**report, "projects": {"flask": {**result, **change}}}, "flask"
+                )
+        for change in [{"guest_kernel": "linux"}, {"from_source": False}, {"selected": ["other"]}]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                source_matrix.verify({**report, **change}, "flask")
 
     def test_failed_worker_still_tears_down_without_copying_logs_to_report(self):
         worker = subprocess.CompletedProcess([], 1, "running\n", "sensitive diagnostic")

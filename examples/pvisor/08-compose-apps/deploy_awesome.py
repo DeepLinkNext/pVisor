@@ -276,7 +276,7 @@ class Trial:
             raise RuntimeError("service membership changed during the probe")
         print(assertion, flush=True)
 
-    def deploy(self, budget, build_timeout):
+    def deploy(self, budget, build_timeout, *, from_source=False):
         result = self.result
         if self.name in BLOCKED:
             result.update(outcome="blocked", reason=BLOCKED[self.name])
@@ -298,9 +298,13 @@ class Trial:
         pulls, builds = [], []
         for service, definition in model["services"].items():
             tag = tags[service]
-            if tag not in available and f"{tag}:latest" not in available:
+            if from_source and "build" in definition:
+                builds.append(service)
+            elif tag not in available and f"{tag}:latest" not in available:
                 (builds if "build" in definition else pulls).append(service)
         result.update(pull=pulls, build=builds)
+        if from_source and not builds:
+            raise RuntimeError("source regression requires a local build")
         if pulls:
             result["phase"] = "pull"
             self.compose("pull", *pulls, timeout=900)
@@ -308,6 +312,7 @@ class Trial:
             result["phase"] = "build"
             self.compose(
                 "build",
+                *(["--no-cache"] if from_source else []),
                 "--timeout",
                 str(build_timeout),
                 *builds,
@@ -400,6 +405,8 @@ def run_suite(
     publish_udp=False,
     elk_search_first=False,
     guest_kernel=None,
+    *,
+    from_source=False,
 ):
     files = {p.parent.name: p for p in sorted((root / "samples").glob("*/compose.y*ml"))}
     if len(files) != 39 or not cleaned(root):
@@ -415,6 +422,7 @@ def run_suite(
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "runtime": "linux-kvm-loopback-netns",
         "guest_kernel": guest_kernel or "auto",
+        "from_source": from_source,
         "timeout_seconds": budget,
         "build_run_timeout_seconds": build_timeout,
         "default_memory_mib_override": default_memory_mib,
@@ -441,7 +449,7 @@ def run_suite(
         started = time.monotonic()
         print(f"[{name}] starting", flush=True)
         try:
-            trial.deploy(budget, build_timeout)
+            trial.deploy(budget, build_timeout, from_source=from_source)
         except Exception as exc:
             result["outcome"] = "fail"
             if result["cleanup"] == "fail":
@@ -466,6 +474,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument(
+        "--from-source",
+        action="store_true",
+        help="require local build services and rebuild each without RUN cache reads",
+    )
     parser.add_argument(
         "--guest-kernel",
         choices=["linux", "rust-native"],
@@ -518,6 +531,7 @@ def main():
         args.publish_udp,
         args.elk_search_first,
         guest_kernel=args.guest_kernel,
+        from_source=args.from_source,
     )
 
 
