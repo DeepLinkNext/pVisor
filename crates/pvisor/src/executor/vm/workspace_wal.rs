@@ -1,4 +1,5 @@
-//! Generation-private WAL storage. Only the owner projects a stopped writer's receipt.
+//! Generation-private WAL storage. Baseline and tip identify the guest delta,
+//! not a user approval. Only the owner projects it into a private upper.
 use super::launcher::Filesystem;
 use crate::execution_inputs::ImageStorage;
 use crate::image::oci::guest_index;
@@ -268,8 +269,8 @@ pub(super) fn attach(
         Ok(())
     })?;
     guest_index::install_stage(vm, pack, work, Some(commit))?;
-    // A receipt is only a checkpoint. Require independent evidence that PID 1
-    // drained the workspace before treating the latest checkpoint as final.
+    // A checkpoint can precede the last write. Require the VMM's confirmed
+    // guest report independently of the workload's numeric exit code.
     let reported = directory.join("reported");
     vm.on_reported_exit(Box::new(move || {
         if let Err(error) = pvisor_core::persistence::Persistence::atomic_write(

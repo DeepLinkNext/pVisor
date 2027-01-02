@@ -386,7 +386,11 @@ impl Store {
             };
             if self.holds_address(instance)? {
                 taken.insert(peer.address);
-            } else if instance.state == "created" {
+            } else if instance.state == "created"
+                || (instance.compose.is_some() && instance.config.ipv4_address.is_some())
+            {
+                // Prefer leaving stopped Compose members' static IPs free for
+                // dependency-ordered starts, without retaining a lease.
                 provisional.insert(peer.address);
             }
         }

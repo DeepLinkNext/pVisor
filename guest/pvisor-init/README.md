@@ -193,6 +193,11 @@ decoded from the bounded kernel mount table; a failure on one mount does not
 skip tries to drain the others. The host stage must be consumed after this
 completion boundary, rather than after a guest close or a host-queue drain.
 
+Managed volume seeding reserves `.pvisor-volume-initializing` at the volume
+root. A failed copy leaves the marker and blocks reuse. Inspect and back up
+the volume before restoring it or selecting a new empty volume. PID 1 never
+clears partial data automatically.
+
 ## Versioned stage mount
 
 `STAGE_TAG` is reserved in `GuestConfig.mounts` for a fixed RNGK revision.

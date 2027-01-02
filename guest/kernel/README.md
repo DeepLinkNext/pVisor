@@ -5,8 +5,10 @@ The selected kernel is compiled directly from the trimmed source in this
 directory. No kernel repository is cloned or downloaded during a build.
 The pVisor VMM, virtio-MMIO devices, virtio-fs root filesystem and guest
 supervisor remain the execution architecture. Linux remains the low-level VM
-default. Ordinary Linux x86-64 image containers prefer RNGK when the binary
-includes the typed workspace WAL profile.
+default. Eligible Linux x86-64 image containers prefer RNGK when the binary
+includes the typed workspace WAL profile. Automatic selection keeps live binds
+and managed volumes on Linux for remote file lock negotiation. See the
+[image and storage selection rules](../../apps/cli/README.md#staged-container-binds-linux-only).
 
 The [rootfs WAL roadmap](WAL-ROADMAP.md) covers correctness, data ownership,
 publication and recovery in four phases.
