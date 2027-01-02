@@ -345,7 +345,7 @@ Field names and types are checked against the Rust serde structures during the d
 | `vm.prepared_rootfs.store` | `PathBuf` | `unset` | Required when selected; private SnapshotStore, resolved from execution caller cwd and persisted canonically; `--rootfs-base-store` |
 | `vm.prepared_rootfs.base` | `BaseReference` | `unset` | Required when selected; base identity durably pinned by the store |
 | `vm.prepared_rootfs.base.id` | `String` | `unset` | Required when selected; 64 lowercase hexadecimal SHA-256 seal identity; `--rootfs-base` |
-| `vm.preserve_readonly_flush` | `bool` | `false` | Keep ordinary FLUSH for read-only handles on a prepared rootfs |
+| `vm.preserve_readonly_flush` | `bool` | `unset` | Defaults to `false` when omitted. Set to `true` to keep ordinary FLUSH for read-only handles on a prepared rootfs |
 | `vm.image` | `Option<String>` | `unset` | OCI image instead of a rootfs directory; `--rootfs image=IMAGE` |
 | `vm.image_store` | `Option<PathBuf>` | `unset` | OCI cache path; `--image-store` |
 | `vm.rootfs_immutable` | `bool` | `false` | Reject applying changes into the rootfs lower |

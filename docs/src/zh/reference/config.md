@@ -319,7 +319,7 @@ backing/control 路径。首次准备复制并完整校验，后续认证小记�
 | `vm.prepared_rootfs.store` | `PathBuf` | `未设置` | 选择时必填；私有 SnapshotStore，执行调用者 cwd 下解析并持久化 canonical 路径；`--rootfs-base-store` |
 | `vm.prepared_rootfs.base` | `BaseReference` | `未设置` | 选择时必填；已由 store 持久 pin 的基底标识 |
 | `vm.prepared_rootfs.base.id` | `String` | `未设置` | 选择时必填；64 位小写十六进制 seal SHA-256；`--rootfs-base` |
-| `vm.preserve_readonly_flush` | `bool` | `false` | 为封存 rootfs 的只读句柄保留普通 FLUSH |
+| `vm.preserve_readonly_flush` | `bool` | `未设置` | 省略时默认为 `false`。设为 `true` 可为封存 rootfs 的只读句柄保留普通 FLUSH |
 | `vm.image` | `Option<String>` | `未设置` | OCI 镜像，替代 rootfs 目录；`--rootfs image=IMAGE` |
 | `vm.image_store` | `Option<PathBuf>` | `未设置` | OCI 缓存路径；`--image-store` |
 | `vm.rootfs_immutable` | `bool` | `false` | 拒绝将变更 apply 到 rootfs lower |
