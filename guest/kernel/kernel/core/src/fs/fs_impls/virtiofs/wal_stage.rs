@@ -89,6 +89,7 @@ pub(super) struct WalStage {
     readdir_hint: Option<ReaddirHint>,
     objects: BTreeMap<u64, Arc<dyn Inode>>,
     mapped: BTreeSet<u64>,
+    workspace_times: Option<BTreeSet<u64>>,
     pub(super) idle_pages: IdlePages,
     baseline_objects: BTreeMap<u64, u64>,
     directories: BTreeMap<u64, Directory>,
@@ -784,6 +785,12 @@ impl WalStage {
             readdir_hint: None,
             objects,
             mapped: BTreeSet::new(),
+            workspace_times: ostd::boot::boot_info()
+                .kernel_cmdline
+                .split_ascii_whitespace()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "PVISOR_STAGE_WAL=1")
+                .then(BTreeSet::new),
             idle_pages: Arc::new_cyclic(|weak: &Weak<WalCache>| WalCache {
                 trimming: AtomicBool::new(false),
                 trim_timer: {
@@ -948,7 +955,11 @@ impl WalStage {
             .writer
             .view()
             .lookup(directory, name.as_bytes())
-            .map_err(|_| Error::new(Errno::EINVAL))?
+            .map_err(|error| match error {
+                // An open directory can outlive its last name after rmdir or rename.
+                NamespaceError::UnknownDirectory => Error::new(Errno::ENOENT),
+                _ => Error::new(Errno::EINVAL),
+            })?
             .ok_or_else(|| Error::new(Errno::ENOENT))?;
         Ok(self.objects[&object].clone())
     }
@@ -977,6 +988,32 @@ impl WalStage {
         if self.objects.contains_key(&object) {
             self.mapped.insert(object);
         }
+    }
+
+    // Replay time is not the timestamp observed by the guest. Coalesce implicit
+    // updates per inode until sync, without adding frames to the root WAL.
+    fn mark_modified(&mut self, ino: u64) {
+        if let Some(times) = &mut self.workspace_times {
+            times.insert(ino);
+        }
+    }
+
+    pub(super) fn flush_workspace_times(&mut self) -> Result<()> {
+        while let Some(ino) = self
+            .workspace_times
+            .as_ref()
+            .and_then(|set| set.first().copied())
+        {
+            if let Some(attrs) = self.metadata.get(&ino) {
+                self.commit(Operation::SetTimes {
+                    object: self.object_id(ino)?,
+                    atime: attrs.last_access_at,
+                    mtime: attrs.last_modify_at,
+                })?;
+            }
+            self.workspace_times.as_mut().unwrap().remove(&ino);
+        }
+        Ok(())
     }
 
     pub(super) fn flush_mappings(stage: &Mutex<Self>) -> Result<()> {
@@ -1194,6 +1231,9 @@ impl WalStage {
         attrs.gid = group;
         self.metadata.insert(inode.ino(), attrs);
         self.objects.insert(object, inode.clone());
+        if attrs.type_ != InodeType::CharDevice {
+            self.mark_modified(ino);
+        }
         self.touch_directory(parent);
         inode
     }
@@ -1386,6 +1426,7 @@ impl WalStage {
     }
 
     fn update_size(&mut self, ino: u64, size: usize, allocated_pages: usize) {
+        self.mark_modified(ino);
         let now = RealTimeCoarseClock::get().read_time();
         let sectors = if ino & LOCAL_INO != 0 {
             allocated_pages * (PAGE_SIZE / 512)
@@ -1508,6 +1549,7 @@ impl WalStage {
     }
 
     fn touch_directory(&mut self, ino: u64) {
+        self.mark_modified(ino);
         let now = RealTimeCoarseClock::get().read_time();
         let attrs = self.metadata.get_mut(&ino).unwrap();
         attrs.last_modify_at = now;

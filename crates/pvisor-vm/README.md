@@ -425,6 +425,44 @@ copy-up traffic and sync latency. With `PVISOR_EXPERIMENTAL_MEMORY_METRICS=1`
 the host reports transferred bytes and the first tagged read. These counters
 do not measure net memory savings.
 
+### RNGK 版本化工作区
+
+`VmConfiguration::stage_filesystem` 在 Linux x86-64/KVM 的全新 RNGK 虚拟机上
+安装一个 `pvisor-stage` 设备。输入是授权后的无私有尾部 `PVIOCIM1` 或
+`PVSTGIM1` 索引和
+固定版本对象读取器。索引仅映射到 KVM 只读槽，不加入 virtio DMA 地址空间。
+设备没有宿主目录或可写 Overlay 后端。读取器必须只接受该视图授权的对象 ID。
+调用方保持存储与索引不可变，直到 VM 完全退出。
+
+`commit: None` 只读。传入 `StageCommit` 时，内核包还须声明 `stage_wal`
+并匹配 WAL ABI。VMM 为此连接生成独立的基线号和写入代次，创建仅含空
+`upper` 与 `work` 的种子目录。Guest OverlayFS 在本地处理可写视图。
+每次收到新的同步前缀，Host 使用共享的 WAL 解码器验证代次、序号、
+命名空间转换和操作结果，按对象号更新私有状态。只将 `upper` 下可见
+的条目和遮蔽标记交给回调。`StageNode.data` 是 `StageContent`：
+`Bytes` 提供新内容；`Previous` 引用上次成功发布中的普通文件路径和长度，
+即使该对象已经改名也按旧路径取内容。回调必须在内容、日志和外部回执全部持久化后
+才返回成功。失败会锁定该连接的错误状态，不重试未知结果。
+
+`StageCommit` 串行接收 `StageRequest::Publish` 和 `StageRequest::Restore`。
+成功发布后 VMM 释放普通文件的内容缓冲区，记录发布序号和当时的路径，
+不再保留 Replay 临时副本。回调须按从零开始的发布序号保存回执，恢复时
+从指定版本读取并校验整个文件，不产生新版本。截断到零不读取旧内容。
+
+单次启动限制为 64 MiB WAL、131,072 条记录、16,384 个对象、32 MiB
+累计文件高水位与链接目标、4 MiB 路径和 256 MiB 累计发布预算（每个
+名字按 512 字节加路径、编码后的 xattr 和内联内容计费，复用上次发布的文件
+只计引用路径而不重复计算文件内容）。不回收本次启动中删除文件的额度。
+`StageNode.xattrs` 给出普通文件当前的用户属性，包括内容复用时的属性变化。
+FIFO 和 Unix 套接字只保留节点元数据，不保存连接或管道数据。含这些节点或文件
+属性的 `PVSTGIM1` 视图要求内核包声明 `stage_inodes`。不支持 WAL handoff。
+
+内核包必须声明 `mapped_stage`。此配置占用原有索引窗口，不能与 root WAL、
+DAX、direct ring、自定义内核命令行、快照或恢复共用。Linux 固件和不支持的
+构建显式拒绝配置。使用 `pvisor::attach_stage_pack` 或 `attach_writable_stage`
+同步设置 PID 1 的挂载。
+端到端示例见 `crates/pvisor/examples/rngk_stage.rs`。
+
 ## 设备支持范围
 
 产品构建选择默认 `init-blob` 和可选 `net`，使用 KVM/HVF/WHP、

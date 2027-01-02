@@ -122,10 +122,36 @@ fn owned_error(header: InHeader, errno: i32) -> Vec<u8> {
     .to_vec()
 }
 
+// No directory backend: even a raw FUSE request can only fetch pinned objects.
+struct StageObjects(Arc<dyn pvisor_overlay_core::backend::ImageObjects>);
+
+impl super::filesystem::FileSystem for StageObjects {
+    type Inode = u64;
+    type Handle = u64;
+
+    fn read<W: io::Write + super::filesystem::ZeroCopyWriter>(
+        &self,
+        _ctx: super::filesystem::Context,
+        inode: u64,
+        handle: u64,
+        mut sink: W,
+        size: u32,
+        offset: u64,
+        lock_owner: Option<u64>,
+        flags: u32,
+    ) -> io::Result<usize> {
+        if inode <= 1 || handle != u64::MAX || flags != 0 || lock_owner.is_some() {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        self.0.read(inode, offset, size, &mut sink)
+    }
+}
+
 enum FsServer {
     ReadWrite(Server<AugmentFs<PassthroughFs>>),
     ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
     Null(Server<AugmentFs<NullFs>>),
+    Stage(Server<StageObjects>),
     Overlay(Box<OverlayServer>),
     Deferred(Box<DeferredServer>),
 }
@@ -136,6 +162,7 @@ impl FsServer {
             Self::ReadWrite(server) => server.configure_profile_scope(scope),
             Self::ReadOnly(server) => server.configure_profile_scope(scope),
             Self::Null(server) => server.configure_profile_scope(scope),
+            Self::Stage(server) => server.configure_profile_scope(scope),
             Self::Overlay(server) => server.configure_profile_scope(scope),
             Self::Deferred(_) => {}
         }
@@ -146,6 +173,7 @@ impl FsServer {
             Self::ReadWrite(server) => server.dispatch_profile(),
             Self::ReadOnly(server) => server.dispatch_profile(),
             Self::Null(server) => server.dispatch_profile(),
+            Self::Stage(server) => server.dispatch_profile(),
             Self::Overlay(server) => server.dispatch_profile(),
             Self::Deferred(server) => server.dispatch_profile.clone(),
         }
@@ -156,6 +184,7 @@ impl FsServer {
             Self::ReadWrite(s) => s.owned_open(header, arg),
             Self::ReadOnly(s) => s.owned_open(header, arg),
             Self::Null(s) => s.owned_open(header, arg),
+            Self::Stage(_) => owned_error(header, libc::EROFS),
             Self::Overlay(s) => s.owned_open(header, arg),
             Self::Deferred(s) => s.server().map_or_else(
                 |errno| owned_error(header, errno),
@@ -168,6 +197,7 @@ impl FsServer {
             Self::ReadWrite(s) => s.owned_read(header, arg),
             Self::ReadOnly(s) => s.owned_read(header, arg),
             Self::Null(s) => s.owned_read(header, arg),
+            Self::Stage(s) => s.owned_read(header, arg),
             Self::Overlay(s) => s.owned_read(header, arg),
             Self::Deferred(s) => s.server().map_or_else(
                 |errno| owned_error(header, errno),
@@ -212,6 +242,32 @@ impl FsServer {
                 #[cfg(target_os = "macos")]
                 map_sender,
             ),
+            FsServer::Stage(s) => {
+                // O_TRUNC may send SETATTR before OPEN. Never delegate a
+                // mutation to a default FUSE method returning ENOSYS.
+                if ![
+                    Opcode::Init,
+                    Opcode::Read,
+                    Opcode::Forget,
+                    Opcode::BatchForget,
+                    Opcode::Interrupt,
+                    Opcode::Destroy,
+                ]
+                .iter()
+                .any(|&op| op as u32 == r.0.opcode)
+                {
+                    return reply_error(io::Error::from_raw_os_error(libc::EROFS), r.0.unique, w);
+                }
+                s.handle_message(
+                    r,
+                    w,
+                    allow_idmap,
+                    shm_region,
+                    exit_code,
+                    #[cfg(target_os = "macos")]
+                    map_sender,
+                )
+            }
             FsServer::Overlay(s) => s.handle_message(
                 r,
                 w,
@@ -854,10 +910,18 @@ impl FsWorker {
                     .with_negative_entry_ttl(negative_entry_ttl),
                 )
             }
-            (None, None) => FsServer::Null(Server::new(
-                AugmentFs::new(NullFs, &inode_alloc, virtual_entries),
-                guest_cache,
-            )),
+            (None, None) => match overlay_role {
+                OverlayRole::MappedImageLower(objects) => {
+                    if fs_tag != crate::api::STAGE_TAG || !read_only || !virtual_entries.is_empty() || restoring || shm_region.is_some() {
+                        return Err(io::Error::other("invalid stage object device"));
+                    }
+                    FsServer::Stage(Server::new(StageObjects(objects), guest_cache))
+                }
+                _ => FsServer::Null(Server::new(
+                    AugmentFs::new(NullFs, &inode_alloc, virtual_entries),
+                    guest_cache,
+                )),
+            },
         };
         if let FsServer::ReadWrite(server) = &mut server {
             server.metadata_ops = metadata_ops;
@@ -897,6 +961,7 @@ impl FsWorker {
             FsServer::ReadWrite(s) => s.capture_state(next),
             FsServer::ReadOnly(s) => s.capture_state(next),
             FsServer::Null(s) => s.capture_state(next),
+            FsServer::Stage(_) => Err(io::ErrorKind::Unsupported.into()),
             FsServer::Overlay(s) => s.capture_state(next),
             FsServer::Deferred(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -921,6 +986,7 @@ impl FsWorker {
             FsServer::ReadWrite(s) => s.restore_state(state),
             FsServer::ReadOnly(s) => s.restore_state(state),
             FsServer::Null(s) => s.restore_state(state),
+            FsServer::Stage(_) => Err(io::ErrorKind::Unsupported.into()),
             FsServer::Overlay(s) => s.restore_state(state),
             FsServer::Deferred(_) => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1137,6 +1203,58 @@ mod tests {
     use crate::env::fs as env;
     use std::time::Duration;
     use vm_memory::GuestAddress;
+
+    #[test]
+    fn stage_device_accepts_only_object_reads() {
+        struct Reader;
+        impl pvisor_overlay_core::backend::ImageObjects for Reader {
+            fn read(
+                &self,
+                id: u64,
+                offset: u64,
+                size: u32,
+                sink: &mut dyn io::Write,
+            ) -> io::Result<usize> {
+                assert_eq!((id, offset, size), (2, 3, 2));
+                sink.write_all(b"ok")?;
+                Ok(2)
+            }
+        }
+        let server = FsServer::Stage(Server::new(StageObjects(Arc::new(Reader)), false));
+        let header = InHeader {
+            nodeid: 2,
+            unique: 17,
+            ..Default::default()
+        };
+        let arg = ReadIn {
+            fh: u64::MAX,
+            offset: 3,
+            size: 2,
+            ..Default::default()
+        };
+        let response = server.owned_read(header, arg);
+        assert_eq!(&response[std::mem::size_of::<OutHeader>()..], b"ok");
+        for bad in [ReadIn { fh: 0, ..arg }, ReadIn { flags: 1, ..arg }] {
+            assert_eq!(
+                server.owned_read(header, bad),
+                owned_error(header, libc::EINVAL)
+            );
+        }
+        assert_eq!(
+            server.owned_read(
+                InHeader {
+                    nodeid: 1,
+                    ..header
+                },
+                arg
+            ),
+            owned_error(header, libc::EINVAL)
+        );
+        assert_eq!(
+            server.owned_open(header, OpenIn::default()),
+            owned_error(header, libc::EROFS)
+        );
+    }
 
     #[test]
     fn profile_preserves_defaults_validation_and_writeback_tristate() {

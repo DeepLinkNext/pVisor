@@ -1988,6 +1988,15 @@ impl OverlayCore {
         &self.upper
     }
 
+    #[cfg(feature = "lsm-stage")]
+    pub(crate) fn capture_roots(&self) -> impl Iterator<Item = &Path> {
+        self.layout
+            .lowers()
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(std::iter::once(self.upper()))
+    }
+
     fn is_excluded(&self, rel: &Path) -> bool {
         self.access.denied(rel) || self.has_excluded_prefix(rel)
     }

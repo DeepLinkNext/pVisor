@@ -91,7 +91,13 @@ pub(super) fn register(s: &mut Suite) {
     });
     s.contract("vfs/fifo/unlink-and-reuse", Scope::Portable, fifo);
     s.contract("vfs/rename/open-alias", Scope::Portable, open_alias);
+    s.contract("vfs/rename/shared-mapping", Scope::Portable, shared_mapping);
     s.contract("vfs/rename/moved-dirfd", Scope::Portable, moved_dirfd);
+    s.contract(
+        "vfs/rename/replaced-directory",
+        Scope::Portable,
+        replaced_directory,
+    );
     for (name, src, dst, errno) in [
         ("file-over-dir", "file", "empty", libc::EISDIR),
         ("dir-over-file", "empty", "file", libc::ENOTDIR),
@@ -155,6 +161,37 @@ fn open_alias() -> Result<()> {
     Ok(())
 }
 
+fn shared_mapping() -> Result<()> {
+    let dir = tempfile::tempdir_in("/work")?;
+    let target = dir.path().join("target");
+    let incoming = dir.path().join("incoming");
+    let old = File::create_new(&target)?;
+    old.write_all_at(b"old", 0)?;
+    fs::write(&incoming, b"new")?;
+    // SAFETY: the original inode stays open and three bytes long until munmap.
+    unsafe {
+        let map = libc::mmap(
+            ptr::null_mut(),
+            3,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            old.as_raw_fd(),
+            0,
+        );
+        ensure!(map != libc::MAP_FAILED);
+        let first = map.cast::<u8>();
+        ensure!(first.read_volatile() == b'o');
+        fs::rename(&incoming, &target)?;
+        first.write_volatile(b'O');
+        ok(libc::msync(map, 3, libc::MS_SYNC))?;
+        ok(libc::munmap(map, 3))?;
+    }
+    ensure!(old.metadata()?.nlink() == 0);
+    ensure!(read_once(&old, 4)? == b"Old");
+    ensure!(fs::read(target)? == b"new");
+    Ok(())
+}
+
 fn moved_dirfd() -> Result<()> {
     let dir = tempfile::tempdir_in("/work")?;
     let original = dir.path().join("original");
@@ -181,6 +218,23 @@ fn moved_dirfd() -> Result<()> {
     }
     ensure!(!moved.join("child").try_exists()?);
     ensure!(fs::read(original.join("child"))? == b"replacement");
+    Ok(())
+}
+
+fn replaced_directory() -> Result<()> {
+    let dir = tempfile::tempdir_in("/work")?;
+    let source = dir.path().join("a/src");
+    let destination = dir.path().join("b/dst");
+    fs::create_dir_all(&source)?;
+    fs::create_dir_all(&destination)?;
+    let old = File::open(&destination)?;
+    fs::rename(&source, &destination)?;
+    ensure!(old.metadata()?.nlink() == 0);
+    // SAFETY: old owns the descriptor and the name is a static C string.
+    let result = unsafe { rc(libc::mkdirat(old.as_raw_fd(), c"new".as_ptr(), 0o700).into()) };
+    ensure!(result == -i64::from(libc::ENOENT), "mkdirat={result}");
+    ensure!(!destination.join("new").try_exists()?);
+    fs::create_dir(destination.join("new"))?;
     Ok(())
 }
 

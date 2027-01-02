@@ -612,8 +612,14 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     let wal_gpa = crate::vmm::ram::wal_gpa(&arch_memory_info);
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
-    if vm_resources.root_wal.is_some() && wal_gpa != crate::vmm::ram::DEFAULT_WAL_GPA {
+    if (vm_resources.root_wal.is_some() || vm_resources.stage_image.is_some())
+        && wal_gpa != crate::vmm::ram::DEFAULT_WAL_GPA
+    {
         kernel_cmdline.insert("pvisor_wal_base", &wal_gpa.to_string())?;
+    }
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    if let Some(stage) = &vm_resources.stage_image {
+        kernel_cmdline.insert("pvisor_stage_index", &stage.len.to_string())?;
     }
 
     if let Some(cmdline) = &vm_resources.kernel_cmdline.krun_env {
@@ -663,6 +669,7 @@ pub fn build_microvm_for_arch<A: crate::backend::Architecture>(
         .root_wal
         .as_ref()
         .and_then(|wal| wal.image.as_ref())
+        .or(vm_resources.stage_image.as_ref())
     {
         let address = wal_gpa
             .checked_add(crate::vmm::ram::IMAGE_INDEX_OFFSET)
@@ -2382,6 +2389,11 @@ fn attach_fs_devices(
         ));
 
         fs.lock().unwrap().set_managed(config.managed);
+        if config.fs_id == crate::api::STAGE_TAG {
+            if let Some(image) = &resources.stage_image {
+                fs.lock().unwrap().set_image_objects(image.objects.clone());
+            }
+        }
         if let Some(wal) = &resources.root_wal {
             match config.fs_id.as_str() {
                 super::resources::WAL_LOWER_TAG => {

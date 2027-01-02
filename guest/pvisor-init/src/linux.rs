@@ -827,7 +827,7 @@ fn run(wal_root: &mut Option<File>) -> io::Result<i32> {
     }
     // Fatal guest setup finishes before any advisory process spawns: a
     // failed mount must abort the launch without leaking sidecars.
-    shares::install(&config)?;
+    shares::install(&config, wal_root)?;
     for (sidecar_index, sidecar) in config.sidecars.iter().enumerate() {
         // Advisory daemons: a spawn or log failure is reported on the
         // console and never aborts the workload. stderr (and stdout) append

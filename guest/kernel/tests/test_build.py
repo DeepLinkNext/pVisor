@@ -145,6 +145,9 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(
                 json.loads((directory / "kernel.json").read_text())["root_stage_wal"], 42
             )
+            self.assertTrue(json.loads((directory / "kernel.json").read_text())["mapped_stage"])
+            self.assertTrue(json.loads((directory / "kernel.json").read_text())["stage_wal"])
+            self.assertTrue(json.loads((directory / "kernel.json").read_text())["stage_inodes"])
             self.assertEqual(commands.call_count, 3)
             redirect.assert_called_once()
             self.assertEqual(redirect.call_args.args[1]["RUSTC"], str(nightly_bin / "rustc"))

@@ -74,6 +74,7 @@ pub(super) struct VirtioFsInode {
     lookup_count: LookupCount,
     public_image_file: bool,
     packed: Option<Box<PackedDescriptor>>,
+    pipe: Option<Box<crate::fs::pipe::Pipe>>,
     image_vmo: spin::Once<Weak<Vmo>>,
     /// The size of this inode.
     ///
@@ -195,6 +196,8 @@ impl VirtioFsInode {
             lookup_count: LookupCount::initial(),
             public_image_file,
             packed,
+            pipe: (metadata.type_ == InodeType::NamedPipe)
+                .then(|| Box::new(crate::fs::pipe::Pipe::new())),
             image_vmo: spin::Once::new(),
             size: AtomicUsize::new(metadata.size),
             inner: RwMutex::new(InodeInner {
@@ -453,6 +456,9 @@ impl Inode for VirtioFsInode {
 
     fn get_xattr(&self, name: XattrName, out: &mut VmWriter) -> Result<usize> {
         let fs = self.fs_ref();
+        if let Some(image) = fs.image() {
+            return image.read_xattr(self.ino(), Some(name.full_name()), out);
+        }
         let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
         stage.lock().get_xattr(self.ino(), name.full_name(), out)
     }
@@ -462,6 +468,9 @@ impl Inode for VirtioFsInode {
         out: &mut VmWriter,
     ) -> Result<usize> {
         let fs = self.fs_ref();
+        if let Some(image) = fs.image() {
+            return image.read_xattr(self.ino(), None, out);
+        }
         let stage = fs.wal_stage().ok_or(Errno::EOPNOTSUPP)?;
         stage.lock().list_xattr(self.ino(), out)
     }
@@ -649,6 +658,12 @@ impl Inode for VirtioFsInode {
     ) -> Option<Result<Box<dyn PerOpenFileOps>>> {
         let fs = self.fs_ref();
         if fs.image().is_some() {
+            if let Some(pipe) = &self.pipe {
+                return Some(pipe.open_named(access_mode, status_flags));
+            }
+            if self.type_ == InodeType::Socket {
+                return Some(Err(Errno::ENXIO.into()));
+            }
             return access_mode.is_writable().then(|| Err(Errno::EROFS.into()));
         }
         if let Some(stage) = fs.wal_stage() {

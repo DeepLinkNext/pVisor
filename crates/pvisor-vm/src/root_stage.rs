@@ -10,6 +10,8 @@ mod batch;
 use barrier::Barrier;
 #[path = "root_stage/segments.rs"]
 mod segments;
+#[path = "root_stage/workspace.rs"]
+mod workspace;
 #[path = "root_stage/tree_sync.rs"]
 mod tree_sync;
 use batch::{Replica, Versions};
@@ -139,6 +141,7 @@ struct ReplicaTemplate {
 }
 
 pub(crate) struct RootStage {
+    workspace: Option<std::sync::Mutex<workspace::Workspace>>,
     handoff: Option<batch::handoff::Index>,
     tree_sync: bool,
     segmented: std::sync::OnceLock<segments::Branch>,
@@ -167,6 +170,7 @@ impl RootStage {
             && fork_root.is_none()
             && std::env::var_os("PVISOR_WAL_HANDOFF").is_some_and(|v| v == "1");
         Self {
+            workspace: None,
             handoff: handoff.then(batch::handoff::Index::default),
             tree_sync: cfg!(target_os = "linux")
                 && fork_root.is_some()
@@ -248,6 +252,14 @@ impl RootStage {
     }
 
     pub(crate) fn commit_batch(&self, window: &Arc<File>, staged_end: u64) -> io::Result<()> {
+        if let Some(workspace) = &self.workspace {
+            let mut state = workspace
+                .lock()
+                .map_err(|_| invalid("workspace WAL poisoned"))?;
+            let end = state.commit(window, staged_end)?;
+            self.synced.store(end, std::sync::atomic::Ordering::Release);
+            return Ok(());
+        }
         if let Some(branch) = self.segmented.get() {
             return branch.commit(self, window, staged_end);
         }
@@ -284,6 +296,10 @@ impl RootStage {
     }
 
     pub(crate) fn reclaim(&self, window: &File, hints: &[u8]) -> io::Result<u64> {
+        if self.workspace.is_some() {
+            release_ranges(hints, self.synced() as usize)?;
+            return Ok(0);
+        }
         if let Some(branch) = self.segmented.get() {
             return branch.release(hints);
         }

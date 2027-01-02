@@ -3,6 +3,28 @@
 use pvisor_vm::api::{self, RestoreState, SnapshotState, VmBuilder, VmConfiguration};
 
 #[test]
+fn linux_firmware_rejects_stage_and_releases_its_inputs() {
+    use std::sync::Arc;
+    let mut vm = VmBuilder::from_config(api::VmConfig::default()).unwrap();
+    let file = Arc::new(tempfile::tempfile().unwrap());
+    let reader = Arc::new(());
+    let held = reader.clone();
+    let error = vm
+        .stage_filesystem(
+            file.clone(),
+            move |_, _, _, _| {
+                let _ = &held;
+                panic!("attachment must not request data")
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(Arc::strong_count(&reader), 1);
+    assert_eq!(Arc::strong_count(&file), 1);
+}
+
+#[test]
 fn workload_signal_port_is_owned_once_and_independent_of_task_stdio() {
     use std::os::unix::net::UnixStream;
     let mut vm = VmBuilder::new(1, 128).unwrap();

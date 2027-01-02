@@ -69,8 +69,81 @@ fn prepare_file_mountpoint(path: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn install(config: &GuestConfig) -> io::Result<()> {
+fn writable_stage(target: &std::path::Path, barrier: &mut Option<fs::File>) -> io::Result<()> {
+    use std::{
+        os::unix::fs::{MetadataExt, fchown},
+        path::Path,
+    };
+    let lower = Path::new("/.pvisor-lower");
+    let wal = Path::new("/.pvisor-wal");
+    for path in [target, lower, wal] {
+        prepare_file_mountpoint(path)?;
+    }
+    super::mount_with_options(
+        pvisor_init::api::STAGE_TAG,
+        lower,
+        "virtiofs",
+        libc::MS_RDONLY,
+        None,
+    )?;
+    super::mount_with_options("pvisor-wal-stage", wal, "virtiofs", 0, None)?;
+    let root = fs::File::open(wal)?;
+    root.sync_all()?;
+    let attrs = fs::metadata(lower)?;
+    let upper = fs::File::open(wal.join("upper"))?;
+    let old = upper.metadata()?;
+    if (old.uid(), old.gid()) != (attrs.uid(), attrs.gid()) {
+        fchown(&upper, Some(attrs.uid()), Some(attrs.gid()))?;
+    }
+    if upper.metadata()?.mode() != attrs.mode() {
+        upper.set_permissions(attrs.permissions())?;
+    }
+    super::mount_with_options(
+        "overlay",
+        target,
+        "overlay",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some(
+            "lowerdir=/.pvisor-lower,upperdir=/.pvisor-wal/upper,workdir=/.pvisor-wal/work,userxattr",
+        ),
+    )?;
+    // Mount probes create and remove temporary names. Do not expose their mtime.
+    fs::File::open(target)?.set_modified(attrs.modified()?)?;
+    // Only the merged view and PID 1's private sync descriptor survive.
+    for name in [c"/.pvisor-lower", c"/.pvisor-wal"] {
+        // SAFETY: each static C string is NUL-terminated and valid throughout umount2.
+        check(unsafe { libc::umount2(name.as_ptr(), libc::MNT_DETACH) })?;
+    }
+    *barrier = Some(root);
+    Ok(())
+}
+
+pub(super) fn install(config: &GuestConfig, barrier: &mut Option<fs::File>) -> io::Result<()> {
+    let writable = config
+        .mounts
+        .iter()
+        .any(|s| s.tag == pvisor_init::api::WRITABLE_STAGE_TAG);
+    if writable != (std::env::var("PVISOR_STAGE_WAL").as_deref() == Ok("1"))
+        || (writable && barrier.is_some())
+    {
+        return Err(io::Error::other("workspace WAL launch mismatch"));
+    }
     for (index, share) in config.mounts.iter().enumerate() {
+        if share.tag == pvisor_init::api::WRITABLE_STAGE_TAG {
+            writable_stage(&share.target, barrier)?;
+            continue;
+        }
+        if share.tag == pvisor_init::api::STAGE_TAG {
+            prepare_file_mountpoint(&share.target)?;
+            super::mount_with_options(
+                &share.tag,
+                &share.target,
+                "virtiofs",
+                libc::MS_RDONLY,
+                None,
+            )?;
+            continue;
+        }
         if share.source_file {
             let temporary = std::path::PathBuf::from(format!("/run/pvisor-file-{index}"));
             prepare_file_mountpoint(&temporary)?;

@@ -22,6 +22,7 @@ use ostd::{
 };
 
 pub(super) const TAG: &str = "pvisor-root-lower";
+const STAGE_TAG: &str = "pvisor-stage";
 pub(super) const OBJECT_READ_HANDLE: u64 = u64::MAX;
 
 const IMAGE_INDEX_OFFSET: usize = 2 << 20;
@@ -38,6 +39,7 @@ const ZSTD_FRAME: u32 = 1 << 31;
 pub(super) struct ImageIndex {
     memory: IoMem,
     unpacked_oci: bool,
+    stage_inodes: bool,
     nodes: usize,
     dirents: usize,
     strings: usize,
@@ -154,6 +156,7 @@ fn resize_buffer(buffer: &mut Vec<u8>, length: usize) -> Result<()> {
 
 struct Record {
     bytes: [u8; RECORD_BYTES],
+    stage_inodes: bool,
 }
 
 impl Record {
@@ -167,6 +170,8 @@ impl Record {
 
     fn type_(&self) -> Result<InodeType> {
         match self.word(20) & 0o170000 {
+            0o010000 if self.stage_inodes => Ok(InodeType::NamedPipe),
+            0o140000 if self.stage_inodes => Ok(InodeType::Socket),
             0o040000 => Ok(InodeType::Dir),
             0o100000 => Ok(InodeType::File),
             0o120000 => Ok(InodeType::SymLink),
@@ -232,14 +237,19 @@ fn zstd_window_size(encoded: &[u8]) -> Result<usize> {
 
 impl ImageIndex {
     pub(super) fn mount(tag: &str) -> Result<Option<Self>> {
-        if tag != TAG {
+        if tag != TAG && tag != STAGE_TAG {
             return Ok(None);
         }
         let mut args = ostd::boot::boot_info()
             .kernel_cmdline
             .split_ascii_whitespace()
             .take_while(|arg| *arg != "--");
-        let Some(len) = args.find_map(|arg| arg.strip_prefix("pvisor_image_index=")) else {
+        let key = if tag == STAGE_TAG {
+            "pvisor_stage_index="
+        } else {
+            "pvisor_image_index="
+        };
+        let Some(len) = args.find_map(|arg| arg.strip_prefix(key)) else {
             return Ok(None);
         };
         let len = len.parse::<usize>().map_err(|_| Errno::EINVAL)?;
@@ -251,7 +261,8 @@ impl ImageIndex {
         let mut header = [0u8; 16];
         memory.read_bytes(0, &mut header)?;
         let unpacked_oci = match &header[..8] {
-            b"PVIMETA1" => false,
+            b"PVSTGIM1" if tag == STAGE_TAG => true,
+            b"PVIMETA1" if tag == TAG => false,
             b"PVIOCIM1" => true,
             _ => return_errno!(Errno::EIO),
         };
@@ -268,6 +279,7 @@ impl ImageIndex {
         let image = Self {
             memory,
             unpacked_oci,
+            stage_inodes: &header[..8] == b"PVSTGIM1",
             nodes,
             dirents,
             strings,
@@ -426,7 +438,79 @@ impl ImageIndex {
         let mut bytes = [0u8; RECORD_BYTES];
         self.memory
             .read_bytes(16 + (id as usize - 1) * RECORD_BYTES, &mut bytes)?;
-        Ok(Record { bytes })
+        Ok(Record {
+            bytes,
+            stage_inodes: self.stage_inodes,
+        })
+    }
+
+    // PVSTGIM1 regular files use the symlink string slot for length-prefixed attributes.
+    pub(super) fn read_xattr(
+        &self,
+        id: u64,
+        name: Option<&str>,
+        out: &mut VmWriter,
+    ) -> Result<usize> {
+        use super::wal_namespace::{FILE_XATTR_MAX, Namespace};
+        if !self.stage_inodes {
+            return_errno!(Errno::EOPNOTSUPP);
+        }
+        let record = self.record(id)?;
+        let mut len = 0;
+        let copy = out.avail() != 0;
+        if record.type_()? == InodeType::File {
+            let mut pos = record.word(48);
+            let end = pos.checked_add(record.word(52)).ok_or(Errno::EIO)?;
+            if end as usize > self.len - self.strings {
+                return_errno!(Errno::EIO);
+            }
+            while pos < end {
+                let mut header = [0; 4];
+                if end - pos < 4 {
+                    return_errno!(Errno::EIO);
+                }
+                self.string(pos, &mut header)?;
+                pos += 4;
+                let key_len = u16::from_le_bytes([header[0], header[1]]) as usize;
+                let size = u16::from_le_bytes([header[2], header[3]]) as usize;
+                if key_len > 255 || size > FILE_XATTR_MAX || key_len + size > (end - pos) as usize {
+                    return_errno!(Errno::EIO);
+                }
+                let mut key = [0; 256];
+                self.string(pos, &mut key[..key_len])?;
+                pos += key_len as u32;
+                if !Namespace::supported_file_xattr(&key[..key_len]) {
+                    return_errno!(Errno::EIO);
+                }
+                if let Some(name) = name {
+                    if name.as_bytes() == &key[..key_len] {
+                        if out.avail() != 0 {
+                            if out.avail() < size {
+                                return_errno!(Errno::ERANGE);
+                            }
+                            let mut value = Vec::new();
+                            resize_buffer(&mut value, size)?;
+                            self.string(pos, &mut value)?;
+                            out.write_fallible(&mut VmReader::from(value.as_slice()))?;
+                        }
+                        return Ok(size);
+                    }
+                } else {
+                    len += key_len + 1;
+                    if copy {
+                        if out.avail() < key_len + 1 {
+                            return_errno!(Errno::ERANGE);
+                        }
+                        out.write_fallible(&mut VmReader::from(&key[..=key_len]))?;
+                    }
+                }
+                pos += size as u32;
+            }
+        }
+        if name.is_some() {
+            return_errno!(Errno::ENODATA);
+        }
+        Ok(len)
     }
 
     fn directory(&self, id: u64) -> Result<Record> {

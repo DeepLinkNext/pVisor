@@ -92,6 +92,14 @@ impl VmConfiguration for VmBuilder {
     fn read_only_filesystem(&mut self, tag: &str, path: &Path) -> io::Result<()> {
         self.inner.filesystem(tag, path, 0, true)
     }
+    fn stage_filesystem(
+        &mut self,
+        index: Arc<File>,
+        read: impl Fn(u64, u64, u32, &mut dyn io::Write) -> io::Result<usize> + Send + Sync + 'static,
+        commit: Option<StageCommit>,
+    ) -> io::Result<()> {
+        Err(unsupported("stage_filesystem"))
+    }
     fn managed_filesystem(&mut self, tag: &str, path: &Path, read_only: bool) -> io::Result<()> {
         Err(unsupported("managed_filesystem"))
     }

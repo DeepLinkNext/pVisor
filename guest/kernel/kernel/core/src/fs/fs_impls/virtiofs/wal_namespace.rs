@@ -29,9 +29,9 @@ pub(crate) const WAL_RELEASE: u64 = u64::MAX;
 // The budget counts the suffix after the last successful host barrier.
 pub(super) const ROOT_WAL_MAX_BYTES: usize = 256 * 1024 * 1024;
 
-pub(super) const CHUNK_BYTES: usize = 16 * 1024;
-// Leave room for a full-length name in one bounded WAL frame.
-pub(super) const FILE_XATTR_MAX: usize = CHUNK_BYTES - 255;
+#[path = "wal_attrs.rs"]
+mod attrs;
+pub(super) use attrs::{CHUNK_BYTES, FILE_XATTR_MAX};
 pub(super) type FileXattrs = BTreeMap<Vec<u8>, Vec<u8>>;
 pub(super) const MAX_FILE_BYTES: u64 = i64::MAX as u64;
 
@@ -409,14 +409,7 @@ impl Namespace {
     }
 
     pub(super) fn supported_file_xattr(name: &[u8]) -> bool {
-        name.len() > 5
-            && name.len() <= 255
-            && name.starts_with(b"user.")
-            && !name.contains(&0)
-            && !name.starts_with(b"user.pvisor.")
-            && !name.starts_with(b"user.overlay.")
-            && !name.starts_with(b"user.fuseoverlayfs.")
-            && name != b"user.containers.override_stat"
+        attrs::supported_file_xattr(name)
     }
 
     pub(super) fn supported_directory_xattr(name: &[u8]) -> bool {

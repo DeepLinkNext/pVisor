@@ -181,6 +181,50 @@ impl GuestValidation for GuestConfig {
         {
             return Err(invalid("invalid root disk or OCI layer"));
         }
+        let stage_tag =
+            |tag: &str| matches!(tag, crate::api::STAGE_TAG | crate::api::WRITABLE_STAGE_TAG);
+        if let Some(stage) = self.mounts.iter().position(|m| stage_tag(&m.tag)) {
+            let target = Path::new(crate::api::STAGE_MOUNTPOINT);
+            let mount = &self.mounts[stage];
+            let writable = mount.tag == crate::api::WRITABLE_STAGE_TAG;
+            let overlaps = |p: &Path| {
+                [
+                    target,
+                    Path::new("/.pvisor-lower"),
+                    Path::new("/.pvisor-wal"),
+                ]
+                .into_iter()
+                .any(|reserved| {
+                    guest_path_starts_with(p, reserved) || guest_path_starts_with(reserved, p)
+                })
+            };
+            if mount.target.as_os_str() != target.as_os_str()
+                || mount.read_only == writable
+                || mount.source_file
+                || mount.initialize
+                || self.mounts.iter().enumerate().any(|(i, m)| {
+                    i != stage
+                        && (stage_tag(&m.tag) || m.tag == "pvisor-wal-stage" || overlaps(&m.target))
+                })
+                || self
+                    .shares
+                    .iter()
+                    .any(|s| stage_tag(&s.tag) || s.tag == "pvisor-wal-stage" || overlaps(&s.path))
+                || self
+                    .workspace
+                    .iter()
+                    .chain(&self.payloads_dir)
+                    .any(|p| overlaps(p))
+                || self
+                    .temporary_filesystem
+                    .as_ref()
+                    .is_some_and(|s| overlaps(&s.path))
+            {
+                return Err(invalid(
+                    "stage requires an exclusive mountpoint and matching access mode",
+                ));
+            }
+        }
         for mount in &self.mounts {
             if mount.source_file && mount.initialize {
                 return Err(invalid("file shares cannot initialize managed volumes"));

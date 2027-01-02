@@ -760,6 +760,29 @@ the mount remembers the last such directory in its request scope and avoids
 opening a new `READINDEX` window there. Wider scans and unscanned directories
 retain demand-based admission. This hint neither caches names nor changes TTLs.
 
+### Versioned workspace
+
+`mapped_stage` advertises support for the `pvisor-stage` virtio-fs tag
+and the `pvisor_stage_index` length parameter. The device uses the existing
+read-only index slot instead of a root WAL image. Ordinary views use `PVIOCIM1`.
+`stage_inodes` adds `PVSTGIM1` for FIFO and socket nodes and regular-file
+user attributes. Only the stage tag accepts it. Regular records use bytes
+48–55 for a string-relative offset and length. Each attribute contains two
+little-endian u16 lengths followed by the name and binary value. FIFO buffers
+and socket connections are not part of the index.
+A pinned view uses local metadata, directory, negative lookup
+and symlink operations. Object reads use the reserved read handle. No guest
+operation selects a host path or a different revision. See the `rngk_stage`
+probe in `crates/pvisor/README.md` for the guest acceptance workflow.
+
+`stage_wal` also permits `PVISOR_STAGE_WAL=1` with the same versioned
+WAL ABI. A fresh guest can mount the pinned view under a private OverlayFS
+upper without entering a new root. The guest's WAL stream and host-side
+durable store are separate: a local write is not a durable acknowledgement.
+`tests/stage_stress.py` checks fresh writer, reader and original view VMs
+in sequence. It bounds runtime, checks host memory, disk, load and PSI, and
+stops on the first failure. It does not measure steady-state device IOPS.
+
 ### Immutable lower data in the Rust guest
 
 Linux-hosted Rust guests automatically use the

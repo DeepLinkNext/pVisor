@@ -23,6 +23,8 @@ mod proxy;
 mod registry;
 pub use execution::session_execution;
 pub mod session_service;
+#[cfg(feature = "lsm-stage")]
+pub(crate) mod stage_history;
 mod supervisor;
 #[cfg(feature = "gateway")]
 mod wait_coordinator;

@@ -155,7 +155,9 @@ impl WalSpool {
             .filter(|n| *n <= i64::MAX as u64 - (crate::vmm::ram::WAL_WINDOW_SIZE as u64 - start))
             .ok_or_else(einval)?;
         let synced = self.stage.synced();
-        if next.saturating_sub(synced) > crate::root_stage::WAL_MAX_BYTES {
+        if next > self.stage.stream_limit()
+            || next.saturating_sub(synced) > crate::root_stage::WAL_MAX_BYTES
+        {
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
         if offset == *end {

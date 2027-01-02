@@ -59,6 +59,7 @@ libloading = "0.8"
 object = { version = "0.39", default-features = false, features = ["read_core", "elf", "unaligned"] }
 pvisor-vm = { path = "crates/pvisor-vm" }
 log = "0.4"
+lsm-tree = "=3.1.10"
 pvisor-init = { path = "guest/pvisor-init" }
 pvisor-core = { path = "crates/pvisor-core" }
 pvisor-containers = { path = "crates/pvisor-containers" }

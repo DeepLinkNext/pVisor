@@ -1088,6 +1088,9 @@ struct DirectoryReference {
 // Immutable lower objects retain only their guest metadata view: writeback of
 // unlink/rename timestamps must never modify the physical immutable lower.
 enum DetachedWritebackInode {
+    // A removed directory remains stat-able through an open guest dirfd.
+    // Never resolve its old path or expose a writable backing object.
+    Directory(Mutex<bindings::stat64>),
     Upper {
         _delta: Option<Arc<DeltaFile>>,
         reference: DirectoryReference,
@@ -2358,12 +2361,17 @@ impl OverlayFs {
             fs: self.layers[layer.0].clone(),
             inode: entry.inode,
         };
-        if entry.attr.st_mode & libc::S_IFMT != libc::S_IFREG {
+        let kind = entry.attr.st_mode & libc::S_IFMT;
+        if !matches!(kind, libc::S_IFREG | libc::S_IFDIR) {
             return Ok(None);
         }
         let mut projected = entry.attr;
         self.backing_attributes(&self.roots[layer.0].join(path), &mut projected)?;
-        let object = if layer.0 == 0 {
+        let object = if kind == libc::S_IFDIR {
+            projected.st_ino = inode as _;
+            projected.st_nlink = 0;
+            DetachedWritebackInode::Directory(Mutex::new(projected))
+        } else if layer.0 == 0 {
             self.layers[0].preserve_inode(entry.inode)?;
             DetachedWritebackInode::Upper {
                 _delta: self.path_delta(path)?,
@@ -2429,7 +2437,8 @@ impl OverlayFs {
                 attr.st_rdev = projected.st_rdev;
                 (attr, timeout)
             }
-            DetachedWritebackInode::Lower { attr, .. } => (*attr.lock().unwrap(), TTL),
+            DetachedWritebackInode::Lower { attr, .. }
+            | DetachedWritebackInode::Directory(attr) => (*attr.lock().unwrap(), TTL),
         };
         attr.st_ino = inode as _;
         Ok(Some((attr, timeout)))
@@ -2733,6 +2742,9 @@ impl OverlayFs {
                     .cloned()
                     .ok_or(error)?;
                 let reference = match object.as_ref() {
+                    DetachedWritebackInode::Directory(_) => {
+                        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                    }
                     DetachedWritebackInode::Upper { reference, .. }
                     | DetachedWritebackInode::Lower { reference, .. } => reference,
                 };
@@ -4981,7 +4993,8 @@ impl FileSystem for OverlayFs {
                                 updated.st_rdev = projected.st_rdev;
                                 (updated, timeout)
                             }
-                            DetachedWritebackInode::Lower { attr: view, .. } => {
+                            DetachedWritebackInode::Lower { attr: view, .. }
+                            | DetachedWritebackInode::Directory(view) => {
                                 let mut view = view.lock().unwrap();
                                 if valid.contains(SetattrValid::MTIME) {
                                     view.st_mtime = attr.st_mtime;
@@ -5357,8 +5370,10 @@ impl FileSystem for OverlayFs {
         let _operation = self.write_operation()?;
         let path = self.child(parent, name)?;
         let _io = self.fence_paths(&[&path]);
+        let retired = self.prepare_detached_writeback(_ctx, &path)?;
         self.core.remove(&path, true).map_err(linux_error)?;
         self.remove_path(&path);
+        self.commit_detached_writeback(retired);
         Ok(())
     }
 
@@ -9605,6 +9620,7 @@ mod tests {
             .unwrap()
             .inode;
         fs.rmdir(ctx, fuse::ROOT_ID, c"dir").unwrap();
+        assert_eq!(fs.getattr(ctx, inode, None).unwrap().0.st_nlink, 0);
         assert_eq!(
             fs.capture_state().unwrap_err().kind(),
             io::ErrorKind::Unsupported

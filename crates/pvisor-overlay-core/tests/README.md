@@ -16,6 +16,7 @@ exports and private temporary backing, without FUSE mounts or VMs.
 | Backing and caching | `private_backing.rs`, `lower_immutability.rs`, `stable_namespace.rs` | Logical/native metadata, explicit leases and fresh observations |
 | Attachment routing | `backend_routing.rs` | Explicit root/relative-path bytes, generated paths, rejection without dispatch and bounded in-flight ownership handoff |
 | Stage completion | `seal_publication.rs`, `unrecorded_stage.rs`, `preimage_file_types.rs` | Lifecycle admission, publication failure and bounded process checks |
+| Opt-in LSM stage | `lsm_stage.rs` | Independent revision model, exclusive ownership, historical overlay projections, native metadata, links, sparse ranges, fork, restore, receipt validation, pinned delta masks, managed cursor lifecycle, mapped baselines, segmented WAL rotation, group visibility and torn-tail recovery |
 | Recording admission | `recording_admission.rs` | Constructor/mode equivalence, exact policy bytes, first baselines and unchanged metadata on rejection |
 
 `namespace_recovery.rs` owns traces and generators; `namespace_recovery/model.rs`
@@ -48,6 +49,7 @@ mise run test -- pvisor-overlay-core -- --test selective_lifecycle
 mise run test -- pvisor-overlay-core -- --test content_receipts
 mise run test -- pvisor-overlay-core -- --test backend_routing
 mise run test -- pvisor-overlay-core -- --test recording_admission
+mise run test -- pvisor-overlay-core -- --features lsm-stage -E 'test(stage::lsm) | binary(lsm_stage)'
 PROPTEST_CASES=1024 PROPTEST_RNG_SEED=42 mise run test -- pvisor-overlay-core -- \
   --test namespace_recovery --test selective_lifecycle --test content_receipts
 ```

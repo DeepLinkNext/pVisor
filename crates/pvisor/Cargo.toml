@@ -10,6 +10,7 @@ readme = "README.md"
 [features]
 default = []
 gateway = ["dep:pvisor-gateway"]
+lsm-stage = ["pvisor-overlay-core/lsm-stage"]
 
 [dependencies]
 axum = { workspace = true, features = ["http1", "http2", "tokio"] }

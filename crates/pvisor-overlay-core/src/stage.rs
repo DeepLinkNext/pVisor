@@ -17,6 +17,9 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+#[cfg(feature = "lsm-stage")]
+pub mod lsm;
+
 const POLICY: &str = "durability-v1";
 const SNAPSHOT: &str = "workspace-v1";
 const SEAL: &str = "sealed-v1";

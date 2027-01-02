@@ -20,6 +20,42 @@ fn launch() -> GuestConfig {
 }
 
 #[test]
+fn pinned_stage_is_an_exclusive_read_only_directory() {
+    use pvisor_init::api::{Mount, STAGE_MOUNTPOINT, STAGE_TAG};
+    let mut guest = launch();
+    guest.mounts.push(Mount {
+        tag: STAGE_TAG.into(),
+        target: STAGE_MOUNTPOINT.into(),
+        read_only: true,
+        initialize: false,
+        source_file: false,
+    });
+    guest.validate().unwrap();
+    let mut writable = guest.clone();
+    writable.mounts[0].tag = pvisor_init::api::WRITABLE_STAGE_TAG.into();
+    assert!(writable.validate().is_err());
+    writable.mounts[0].read_only = false;
+    writable.validate().unwrap();
+    writable.mounts.push(guest.mounts[0].clone());
+    assert!(writable.validate().is_err());
+    for change in [
+        |g: &mut GuestConfig| g.mounts[0].read_only = false,
+        |g: &mut GuestConfig| g.mounts[0].initialize = true,
+        |g: &mut GuestConfig| g.mounts[0].source_file = true,
+        |g: &mut GuestConfig| g.mounts[0].target = "/dev".into(),
+        |g: &mut GuestConfig| g.mounts.push(g.mounts[0].clone()),
+        |g: &mut GuestConfig| g.workspace = Some("/pvisor-stage/nested".into()),
+    ] {
+        let mut invalid = guest.clone();
+        change(&mut invalid);
+        assert_eq!(
+            invalid.validate().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[test]
 fn whole_launch_validation_is_read_only_and_checks_every_sidecar_before_effects() {
     assert_eq!(
         GuestConfig::default().validate().unwrap_err().kind(),

@@ -329,6 +329,46 @@ impl VmConfiguration for VmBuilder {
             Err(unsupported("read-only virtio-fs"))
         }
     }
+    fn stage_filesystem(
+        &mut self,
+        index: Arc<File>,
+        read: impl Fn(u64, u64, u32, &mut dyn io::Write) -> io::Result<usize> + Send + Sync + 'static,
+        commit: Option<StageCommit>,
+    ) -> io::Result<()> {
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(any(feature = "tee", feature = "aws-nitro", feature = "efi"))
+        ))]
+        {
+            struct Reader<F>(F);
+            impl<F> pvisor_overlay_core::backend::ImageObjects for Reader<F>
+            where
+                F: Fn(u64, u64, u32, &mut dyn io::Write) -> io::Result<usize> + Send + Sync,
+            {
+                fn read(
+                    &self,
+                    id: u64,
+                    offset: u64,
+                    size: u32,
+                    sink: &mut dyn io::Write,
+                ) -> io::Result<usize> {
+                    (self.0)(id, offset, size, sink)
+                }
+            }
+            self.inner
+                .stage_filesystem(index, Arc::new(Reader(read)), commit)
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            not(any(feature = "tee", feature = "aws-nitro", feature = "efi"))
+        )))]
+        {
+            let _ = (index, read, commit);
+            Err(unsupported("RNGK stage filesystem"))
+        }
+    }
     fn managed_filesystem(&mut self, tag: &str, path: &Path, read_only: bool) -> io::Result<()> {
         #[cfg(all(target_os = "linux", not(any(feature = "tee", feature = "aws-nitro"))))]
         {

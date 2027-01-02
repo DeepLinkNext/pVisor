@@ -33,6 +33,8 @@ use std::sync::Arc;
 
 /// Live controls for one Execution: network drivers and optional overlay mount.
 pub(crate) struct SessionDrivers {
+    #[cfg(feature = "lsm-stage")]
+    stage_history: Option<Arc<crate::StageHistory>>,
     workspace_overlay: Option<crate::GuestOverlay>,
     proxy: Option<super::proxy::Proxy>,
     stage_size_bytes: Option<u64>,
@@ -74,6 +76,8 @@ impl SessionDrivers {
             None => (None, None),
         };
         let session = Self {
+            #[cfg(feature = "lsm-stage")]
+            stage_history: preparation.stage_history.clone(),
             workspace_overlay: workspace_attachment(
                 preparation,
                 &overlay.hint,
@@ -295,6 +299,10 @@ impl SessionDrivers {
         }
         self.execution_record.finished_at_unix_ms = Some(crate::util::unix_now_ms());
         ExecutionTeardown {
+            #[cfg(feature = "lsm-stage")]
+            stage_history: self
+                .stage_history
+                .filter(|_| allow_apply && errors.is_empty()),
             execution_record: self.execution_record,
             stage_size_bytes: self.stage_size_bytes,
             errors,
@@ -377,6 +385,8 @@ fn finalize_overlay(
 }
 
 pub(crate) struct ExecutionTeardown {
+    #[cfg(feature = "lsm-stage")]
+    stage_history: Option<Arc<crate::StageHistory>>,
     execution_record: ExecutionRecord,
     stage_size_bytes: Option<u64>,
     errors: Vec<String>,
@@ -449,7 +459,17 @@ impl ExecutionTeardown {
         self.commit_state(result.state)
             .map_err(|error| failure(CompletionPhase::ExecutionProjection, error))?;
         super::completion::Completion::commit(self.execution_record(), result)
-            .map_err(|error| failure(CompletionPhase::Receipt, error))
+            .map_err(|error| failure(CompletionPhase::Receipt, error))?;
+        #[cfg(feature = "lsm-stage")]
+        if let Some(history) = &self.stage_history
+            && let Err(error) = history.record(self.execution_record())
+        {
+            log::warn!(
+                "stage history unavailable for {}: {error:#}",
+                result.execution_id
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn commit_state(&mut self, state: ExecutionState) -> anyhow::Result<()> {
@@ -1126,6 +1146,12 @@ fn open_overlay(
     );
     match resolve_overlay_workspace(overlay_cfg, storage, root_session)? {
         Some(mut record) => {
+            #[cfg(feature = "lsm-stage")]
+            if let Some(history) = &preparation.stage_history {
+                let mut resolved = hint_from_record(&record, vec![record.target.clone()]);
+                resolved.durability = Some(overlay_cfg.durability);
+                history.validate(&resolved, Some(storage))?;
+            }
             if let Some(owner) = workspace_base {
                 anyhow::ensure!(
                     mountless && execution_snapshot.is_none(),
@@ -1499,6 +1525,192 @@ mod tests {
             super::validated_lower_mutability(&hint, &[b, a]).unwrap(),
             [Mutable, Mutable]
         );
+    }
+
+    #[cfg(feature = "lsm-stage")]
+    #[test]
+    fn stage_history_follows_confirmed_execution_and_never_changes_completion() -> anyhow::Result<()>
+    {
+        use pvisor_overlay_core::{OverlayCore, stage};
+        use std::{fs, io::Write, path::Path, sync::Arc};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let target = root.join("project");
+        let archive = root.join("archive");
+        fs::create_dir(&target)?;
+        let history = Arc::new(crate::StageHistory::create(&archive, &target)?);
+        for (i, files) in [
+            vec![("a", "one"), ("b", "kept")],
+            vec![("a", "two")],
+            vec![],
+            vec![("lost", "no receipt")],
+            vec![("broken", "changed after seal")],
+            vec![("separate", "other workspace proposal")],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let storage = root.join(format!("run-{i}"));
+            let owner = if i == 5 { "other" } else { "history" };
+            let mut spec = pvisor_core::SessionSpec::process(owner, "test", "true");
+            let preparation = crate::PVisor::builder()
+                .stage_history(history.clone())
+                .overlay(crate::OverlayHint {
+                    lower_dirs: vec![target.clone()],
+                    stage_dir: Some(storage.clone()),
+                    ..Default::default()
+                })
+                .build()
+                .resolve_session(spec.clone())?
+                .preparation;
+            let execution = pvisor_core::ExecutionId::new(format!("exec-{i}"));
+            let mut session = super::prepare_local_execution(
+                &mut spec,
+                &preparation,
+                &storage,
+                &execution,
+                None,
+                super::LocalNetwork::None,
+            )?;
+            let record = crate::runtime::new_stage_record(owner, target.clone(), storage.clone());
+            let journal = storage.join("preimages");
+            stage::begin(&journal, stage::StageDurability::Checkpoint)?;
+            fs::create_dir(journal.join("entries"))?;
+            fs::write(
+                journal.join("complete-v1"),
+                b"pvisor-overlay-preimage-journal-v1\n",
+            )?;
+            fs::create_dir(record.upper.path())?;
+            let core = OverlayCore::open_existing(
+                vec![target.clone()],
+                record.upper.path().to_owned(),
+                None,
+                vec![],
+                Some(journal),
+            )?
+            .with_compact_preimages()?;
+            for (name, data) in files {
+                core.create_file(Path::new(name), 0o600, libc::O_WRONLY)?
+                    .write_all(data.as_bytes())?;
+            }
+            drop(core);
+            session.execution_record.project_apply_scope =
+                Some(crate::session_service::ProjectApplyScope::capture(&target)?);
+            session.execution_record.overlay_lowers = vec![target.clone()];
+            session.execution_record.overlay = Some(record);
+            let mut teardown = session.teardown(true, false);
+            assert_eq!(teardown.error_message(), None);
+            let mut result: pvisor_core::ExecutionResult =
+                serde_json::from_value(serde_json::json!({
+                    "run_id":spec.session_id, "execution_id":execution, "state":"completed",
+                    "started_at_unix_ms":teardown.execution_record().started_at_unix_ms,
+                    "finished_at_unix_ms":pvisor_core::unix_now_ms(), "exit_code":0
+                }))?;
+            teardown.persist(&mut result, false)?;
+            if i == 3 {
+                fs::create_dir(storage.join("completion.json"))?;
+                assert!(teardown.complete(&result).is_err());
+            } else {
+                if i == 4 {
+                    fs::write(storage.join("upper/broken"), b"tampered")?;
+                }
+                teardown.complete(&result)?;
+                teardown.complete(&result)?;
+                assert!(
+                    crate::runtime::completion::Completion::load(teardown.execution_record())?
+                        .is_some()
+                );
+            }
+            assert_eq!(
+                history.entries()?.len(),
+                (i + 1).min(3) + usize::from(i == 5)
+            );
+        }
+        drop(history);
+        let reopened = crate::StageHistory::open(&archive)?;
+        let entries = reopened.entries()?;
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].execution_id, "exec-0");
+        assert_eq!(entries[1].session_id, "history");
+        let [one, two, three] = [
+            entries[0].revision,
+            entries[1].revision,
+            entries[2].revision,
+        ];
+        assert_eq!(reopened.read(one, Path::new("a"))?, Some(b"one".to_vec()));
+        assert_eq!(reopened.read(two, Path::new("a"))?, Some(b"two".to_vec()));
+        assert_eq!(reopened.diff(one, two)?, [Path::new("a"), Path::new("b")]);
+        assert_eq!(reopened.diff(two, three)?, [Path::new("a")]);
+        assert_eq!(reopened.paths(two)?, [Path::new("a")]);
+        assert!(reopened.paths(three)?.is_empty());
+        let views = root.join("views");
+        fs::create_dir(&views)?;
+        let view = reopened.checkout(one, &views)?;
+        assert_eq!(fs::read(view.path().join("b"))?, b"kept");
+        assert_eq!(reopened.resolve("history")?.revision, three);
+        assert_eq!(reopened.resolve("history@1")?.revision, one);
+        assert!(reopened.resolve("other@1").is_err());
+        let other = reopened.resolve("other")?.revision;
+        assert_eq!(reopened.paths(other)?, [Path::new("separate")]);
+        assert!(reopened.resume_branch(other).is_err());
+        assert!(
+            reopened
+                .resolve(&format!("history@{}", other.number()))
+                .is_err()
+        );
+        assert!(reopened.resolve("history@0").is_err());
+        assert!(reopened.resolve("history@").is_err());
+        assert!(reopened.resolve("history@1970-01-01T00:00:00Z").is_err());
+        let time = reopened.committed_at(three)?.unwrap();
+        let instant = chrono::DateTime::from_timestamp_millis(time as i64)
+            .unwrap()
+            .to_rfc3339();
+        assert_eq!(
+            reopened.resolve(&format!("history@{instant}"))?.revision,
+            three
+        );
+        assert!(reopened.compact_range("history@1", "other").is_err());
+        assert!(reopened.compact_range("history@2", "history@1").is_err());
+        let baseline = {
+            let mut flat = reopened.compact_range("history@1", "history@2")?;
+            let pack = flat.pack()?;
+            assert_eq!(flat.paths()?, [Path::new("a")]);
+            assert_eq!(flat.read(Path::new("a"))?, Some(b"two".to_vec()));
+            flat.commit(&[crate::StageEdit::Put(Path::new("a"), b"squashed")])?;
+            assert!(flat.pack().is_err());
+            assert_eq!(pack.read(Path::new("a"))?, Some(b"two".to_vec()));
+            flat.compact()?.head()
+        };
+        let nested_tip = {
+            let mut branch = reopened.fork("history@1")?;
+            let mut stale = reopened.resume_branch(branch.head())?;
+            let revision = branch.commit(&[crate::StageEdit::Remove(Path::new("b"))])?;
+            assert!(
+                stale
+                    .commit(&[crate::StageEdit::Remove(Path::new("a"))])
+                    .is_err()
+            );
+            assert!(
+                reopened
+                    .resolve(&format!("history@{}", revision.number()))
+                    .is_err()
+            );
+            let mut nested = branch.fork()?;
+            nested.commit(&[crate::StageEdit::Put(Path::new("a"), b"private")])?
+        };
+        drop(reopened);
+        let reopened = crate::StageHistory::open(&archive)?;
+        let nested = reopened.resume_branch(nested_tip)?;
+        let flat = reopened.resume_branch(baseline)?;
+        assert_eq!(flat.read(Path::new("a"))?, Some(b"squashed".to_vec()));
+        assert_eq!(reopened.resolve("history")?.revision, three);
+        assert_eq!(nested.paths()?, [Path::new("a")]);
+        assert_eq!(nested.read(Path::new("a"))?, Some(b"private".to_vec()));
+        assert_eq!(reopened.entries()?, entries);
+        assert_eq!(reopened.read(one, Path::new("b"))?, Some(b"kept".to_vec()));
+        assert!(fs::read_dir(&target)?.next().is_none());
+        Ok(())
     }
 
     #[rstest::rstest]
