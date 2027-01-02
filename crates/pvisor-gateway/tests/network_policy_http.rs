@@ -115,6 +115,18 @@ impl ControlController for DenyModelController {
 
 async fn spawn_mock_http() -> (u16, oneshot::Sender<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_mock_http(listener)
+}
+
+async fn spawn_localhost_mock() -> (u16, oneshot::Sender<()>) {
+    // Match the first usable localhost address, including IPv6-first hosts.
+    let listener = tokio::net::TcpListener::bind(("localhost", 0))
+        .await
+        .unwrap();
+    serve_mock_http(listener)
+}
+
+fn serve_mock_http(listener: tokio::net::TcpListener) -> (u16, oneshot::Sender<()>) {
     let port = listener.local_addr().unwrap().port();
     let redirect_target = format!("http://127.0.0.1:{port}/");
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -158,7 +170,6 @@ async fn spawn_mock_http() -> (u16, oneshot::Sender<()>) {
             .await
             .ok();
     });
-    tokio::task::yield_now().await;
     (port, stop_tx)
 }
 
@@ -1146,7 +1157,7 @@ upstream = "http://127.0.0.1:9/v1"
 
 #[tokio::test]
 async fn e2e_hostname_rule_can_explicitly_allow_private_dns_results() {
-    let (mock_port, mock_stop) = spawn_mock_http().await;
+    let (mock_port, mock_stop) = spawn_localhost_mock().await;
     let toml = format!(
         r#"
 listen = "{{{{LISTEN}}}}"
@@ -1187,7 +1198,7 @@ upstream = "http://127.0.0.1:9/v1"
 
 #[tokio::test]
 async fn e2e_cross_host_redirect_returns_through_policy_gate() {
-    let (mock_port, mock_stop) = spawn_mock_http().await;
+    let (mock_port, mock_stop) = spawn_localhost_mock().await;
     let toml = format!(
         r#"
 listen = "{{{{LISTEN}}}}"
@@ -1220,8 +1231,12 @@ upstream = "http://127.0.0.1:9/v1"
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert!(response.text().await.unwrap().contains("127.0.0.1"));
+    let status = response.status();
+    let url = response.url().clone();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{url}: {body}");
+    assert_eq!(url.as_str(), format!("http://127.0.0.1:{mock_port}/"));
+    assert!(body.contains("127.0.0.1"), "{url}: {body}");
     let _ = stop.send(());
     let _ = mock_stop.send(());
 }
