@@ -1,8 +1,8 @@
 # Machine-readable output
 
-Use JSON to connect tasks to scripts: check the outcome, inspect the actual boundaries, then choose which files to accept. The queries below provide a starting point for CI decisions.
+Read the result for the exact attempt before deciding whether to accept any files. For image containers, [inspect the generation's exit and mount states](#container-changes). For native tasks, retain the task ID or stage path rather than looking up the most recent task.
 
-`status --json` is useful for task status; `review --json` returns the full review Run Bundle. Use the Bundle to review completed execution and check the [evidence fields](run-bundle.md).
+For native tasks, `status --json` reports task state and `review --json` includes the review Run Bundle. Check the [evidence fields](run-bundle.md). For interrupted writes, correlate `execution.apply_id` with [writeback history](../guides/review-apply.md#handoff). A missing result or count must not become success or zero in a script.
 
 The downloadable JSON samples are historical Linux captures. They predate Session control v3 and Operation v2. Use them to test the filters below. New output omits the guest cooperation snapshot and uses `session.execute` for launch.
 

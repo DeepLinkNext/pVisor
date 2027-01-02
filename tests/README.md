@@ -131,6 +131,14 @@ mise run test-py-unit -- -k packaging -v
 mise run test-py -- tests.unit.test_vm_api_contract tests.regression.test_vm_api_contract
 ```
 
+For the optional homepage browser regression, start both [native previews](../docs/README.md)
+on their default ports, English first. With Chrome and `playwright-core` installed,
+run `node --test tests/home_browser.cjs`. If the package is outside the checkout,
+point `NODE_PATH` at its `node_modules` directory. This checks the reading order,
+the README demo fragment with JavaScript disabled, copy targets, keyboard and
+touch selection, playback and the inspector without executing the displayed
+commands. `mise run test-home-demo` needs only Node.
+
 Use direct `cargo test` for doctests or a documented special runner. Self-exec
 Rust fixtures use an ignored child probe invoked by its parent. Select owning
 tests explicitly; broad `--run-ignored all` can select subprocess-only helpers.

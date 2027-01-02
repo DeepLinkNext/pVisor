@@ -2,6 +2,8 @@
 
 For a disposable test job, [run an OCI image in a dedicated VM](../start/first-run.md#docker-run). If the job proposes code changes, use a [staged bind on Linux](../start/first-run.md#docker-stage) and keep the container for review. A successful test run is not permission to merge.
 
+Keep three results separate in CI: the command's outcome, the approved writeback batch, and the tests on the resulting project. [Retest a partial selection](review-apply.md#check-selection) before promoting it. If the runner lost a response, preserve the original target and [reconcile the batch](review-apply.md#handoff) rather than launching the agent again.
+
 The receipt and approval examples below use `@host` on a Linux runner with local tools. They share the host kernel and do not require a VM.
 
 ## Rehearse the approval handoff offline {#approval}

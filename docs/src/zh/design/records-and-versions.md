@@ -10,7 +10,8 @@
 | `session.json` / `run.json` | 当前 Execution、生命周期、head 与请求归属是什么？ | 所有外部效果都成功，或所有记录共同原子提交 |
 | Bundle / `completion.json` | 哪个执行结果与这份观察记录绑定？ | 文件已接受，或外部请求只发生一次 |
 | Replay 轨迹 | 写入方观察到哪些回放步骤？ | 工作负载已完成，或记录了所有外部副作用 |
-| stage / preimage / apply ledger | 候选文件基于什么，哪些目标更新已执行？ | 多文件更新对外部读者原子可见 |
+| stage / preimage | 提出了哪些文件改动，哪些原始状态必须仍然匹配？ | 已批准写入或已通过测试 |
+| apply ledger | 哪个批次待处理或已提交？ | 目标当前的内容，或多文件更新对外部读者原子可见 |
 | checkpoint / snapshot manifest | 哪些文件或机器状态可以按指定 profile 恢复？ | 可跨任意宿主、binary 或架构恢复 |
 | Session 控制 | 谁可以控制某次执行？ | 仅凭 ID 获取控制权限 |
 

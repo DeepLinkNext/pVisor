@@ -1,12 +1,34 @@
 ---
-description: pVisor 如何在独立 VM 中运行 OCI 镜像，为新节点按需提供镜像数据，并为相似负载共享内存。
+description: 根据实际负载评估 Docker 兼容范围、虚拟机隔离、变更控制与资源效率。
 ---
 
 # 为什么选择 pVisor？ {#overview}
 
 <span id="policyvisor"></span>
 
-一个测试失败了，Agent 提出了两种修复方案。你可以在同一台 CI 节点上用同一个 Python 镜像跑两次 `pvisor run IMAGE`。每次都会启动一台有[独立内核](../security/executor-boundaries.md)的虚拟机。给两次测试分别挂载工作目录，否则它们仍可能改到同一批宿主文件。
+两个 Agent 同时修复一个失败的测试。你想在同一台 CI 节点上试跑两份补丁，又不希望任何一方覆盖原项目。
+pVisor 让每个镜像容器在独立的 VM 中运行。给两份方案分别配置暂存工作区，就可以比较差异，再决定保留哪些文件。
+
+**在哪里运行、何时写回，是两个独立的选择。** 数据库可以实时写入持久卷，编程 Agent 则可以先测试待审阅的改动。
+没有模型账号，也可以<a href="../#staged-task-demo">在浏览器里观察一次写回冲突</a>，或[在本机练习选择文件](../start/first-run.md)。
+
+## 兼容：能沿用已有工作流吗？ {#compatibility}
+
+先[运行一个 OCI 镜像](../start/container-quickstart.md)，再对照 [Docker 命令子集](../reference/cli.md#container-commands)检查脚本参数。多服务测试还要核对[实验性 Compose 支持范围](../reference/cli.md#compose)，尤其是挂载和网络。依赖 Docker Engine Socket 的工具不能只换命令名，pVisor 不提供该 API。
+
+命令能用后，还要验证应用行为。例如，给数据库写一条记录，停止并重启服务，通过服务名重新连接，再读回这条记录。首次启动只验证了第一步。
+
+## 隔离：两次运行共享什么？ {#isolation}
+
+执行两次 `pvisor run IMAGE`，每个容器都有[独立的虚拟机和客户机内核](../security/executor-boundaries.md)。在同一个容器里执行两次 `exec` 则会共用运行环境。即使分开了虚拟机，同一个可写挂载仍会让双方改到同一批文件。请分别准备工作区，并单独限制[凭据](../guides/policies/credentials.md)和[网络访问](../guides/policies/network.md)。
+
+## 可控：哪些改动会进入项目？ {#control}
+
+在 Linux 上，为两种方案分别创建带暂存挂载的具名容器。比较两份差异。如果选中的方案同时修改了代码和依赖，而你只保留代码，请[复测写回后的项目](../guides/review-apply.md#check-selection)。要继续接纳另一份改动，先以更新后的项目为准重新检查。
+
+写回中断时，核对[写回历史](../guides/review-apply.md#handoff)。测试通过不代表写回完成。原生任务可通过 [Run Bundle](../reference/run-bundle.md)查看执行记录。这两类记录都不能撤销外部 API 调用。
+
+## 高效：哪项成本最重要？ {#efficiency}
 
 如果节点已经缓存了镜像，或者镜像很小，普通拉取就够了。如果每次都在新节点上跑测试，又只用到大型镜像里的一小部分文件，可以[发布 Image Pack](../reference/shared-image-cache.md#publish-a-local-image)，让节点按需下载。[冷缓存和热缓存的实测结果](../benchmarks/lazy-image-startup.md)差别很大。
 
@@ -18,13 +40,13 @@ description: pVisor 如何在独立 VM 中运行 OCI 镜像，为新节点按需
 
 | 工作流 | 操作入口 | 隔离与结果管理 |
 | --- | --- | --- |
-| 镜像容器 | `pvisor run IMAGE`、`exec`、`stop`、`rm` | 使用独立 Linux VM。Linux 上用 `:stage` 暂存挂载改动，用 `:rw` 直接写入。 |
+| 镜像容器 | `pvisor run IMAGE`、`exec`、`stop`、`rm` | 使用独立 VM。Linux 上用 `:stage` 暂存挂载改动，用 `:rw` 直接写入。 |
+| Apple Silicon 工作区 | `pvisor run --workspace-stage DIR`，后接镜像和命令 | 在离线 VM 里执行，[按暂存目录审阅](../start/first-run.md#macos-stage)，不用容器名。 |
 | Linux 本机工具 | `pvisor run --name edit @host COMMAND` | 使用宿主内核，不启动 VM，自动暂存工作区改动。 |
-| 选择保留的文件 | `pvisor review edit --diff`、`apply`、`drop` | 始终使用同一容器名。先处理待接受的改动，再 `rm`。 |
+| 审阅具名容器 | `pvisor review edit --diff`、`apply`、`drop` | 始终使用同一容器名或 ID。先处理待审阅的改动，再 `rm`。 |
 
-CLI 支持 [Docker 命令子集](../reference/cli.md#container-commands)和实验性的 [Compose 项目](../reference/cli.md#compose)，不提供 Docker Engine API。先[运行一个镜像容器](../start/container-quickstart.md)，再[接入 Agent](../guides/agents/index.md)。
-
-运行时还管理 VM 生命周期、镜像和内存资源，可接入推理、评测与 RL 后训练流程。具体能力取决于接口、执行器和平台；容量收益以对应工作负载的测量为准。
+尝试进阶示例前，请先[核对 CLI](../start/installation.md#verify-installation)。
+稳定版 `0.4.0` 没有 `run @host` 和 `--workspace-stage`。
 
 <span id="_3"></span>
 
@@ -40,22 +62,20 @@ Agent 决定下一步调用哪个工具。使用 VM 执行器时，工具在虚�
 <span id="_1"></span>
 ## 入口与范围 {#interfaces}
 
-需要自定义宿主、OCI 或 VM 配置时，用 `spawn` 启动原生任务。普通宿主任务默认直写工作区。daemon 为已测试的 OpenSandbox/E2B 协议子集提供本机 VM 生命周期、命令和文件接口。
+运行 OCI 镜像用 `pvisor run IMAGE`。在 Unix 上配置原生 Host 或 VM 任务，用
+[`pvisor run --config FILE`](../reference/cli.md#run-task)。普通 Host 任务默认直写工作区。
+旧的[原生 OCI 执行器](../guides/executors/container.md)已退役，不能再用它启动镜像。
 
-daemon 沙箱 ID 不能用作容器名或任务 ID。选择入口和平台见[CLI](../reference/cli.md)与[平台矩阵](../reference/platforms.md)。跨节点放置、业务重试和工作流由外部编排器负责。
+[单机 Daemon](../guides/daemon/index.md) 支持部分 OpenSandbox 和 E2B API。
+它的沙箱 ID 不能用作容器名或任务 ID。选定接口前，请核对[平台支持范围](../reference/platforms.md)。
 
 <span id="task-flow"></span>
 <span id="when-to-use"></span>
 
 ## 使用场景 {#workflows}
 
-**本地 Agent 工作流**
-
-当你希望限制 Agent 对工作区的影响，并在执行后审查和接受文件改动时，从[第一次运行](../start/first-run.md)开始，完成一次执行、审查与合入。
-
-**Agent 执行基础设施**
-
-当你需要为推理、评测或后训练管理多个执行环境，并降低模型等待与分支探索中的资源占用时，从[基础设施总览](../guides/infrastructure/index.md)开始，选择接入方式与运行配置。
+- **编程 Agent：** [委派一次测试修复](../guides/agents/codex.md#codex-vm)，只写回代码，再复测项目。
+- **CI 与评测：** [选择接入方式](../guides/infrastructure/index.md)，再对比[固定预算下完成的任务数](../benchmarks/density.md)。
 
 ## 哪些操作可以自动化？ {#trust-ladder}
 

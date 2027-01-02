@@ -10,7 +10,8 @@ Identify the file before choosing a reader. A version-4 Session can point to a s
 | `session.json` / `run.json` | Which Execution, lifecycle, head and request ownership are current? | Successful external effects or atomic commit across all records |
 | Bundle / `completion.json` | Which result is bound to these observations? | Successful file acceptance or exactly-once external requests |
 | Replay trace | Which replay steps did the writer observe? | Workload completion or a complete history of external effects |
-| Stage / preimage / apply ledger | What are candidate files based on, and which target updates occurred? | Atomic multi-file visibility to external readers |
+| Stage / preimage | What files are proposed and which original state must still match? | Approval to write or successful tests |
+| Apply ledger | Which batch is pending or committed? | Current target contents or atomic multi-file visibility to external readers |
 | Checkpoint / snapshot manifest | Which file or machine state can be restored under a profile? | Restoration across arbitrary hosts, binaries or architectures |
 | Session control | Who may control an Execution? | Authority derived from an ID alone |
 

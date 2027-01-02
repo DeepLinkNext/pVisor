@@ -4,7 +4,9 @@ description: Choose a VM for agent tools, delegate individual commands or run a 
 
 # Connect your agent
 
-An agent can stay in your IDE while its tests run in a separate VM. Decide which process needs isolation before passing credentials to it:
+Decide which process needs isolation and who can change the project before sharing credentials. For example, [native Codex](codex.md#native-codex) runs in a VM and writes directly to the project. With [host Codex delegation](codex.md#codex-vm), only delegated commands run in the offline VM and their edits wait for review.
+
+Choose a workflow:
 
 - **Tools in an OCI image:** [run the test command inside a container](../../start/first-run.md#docker-style). Mount only its inputs. On Linux, [use `:stage`](../../start/first-run.md#docker-stage) when a tool should edit files without writing directly to the project. For parallel jobs, [give each attempt its own workspace](../parallel-agents.md).
 

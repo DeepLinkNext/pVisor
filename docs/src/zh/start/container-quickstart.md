@@ -4,48 +4,49 @@ description: 在 Linux 或 Apple Silicon macOS 上安装 pVisor，在独立虚�
 
 # 运行你的第一个容器 {#container-quickstart}
 
-用 `run --rm` 启动 Alpine。容器会在自己的虚拟机里输出 `hello`，退出后自动删除。
-你不需要安装 Docker 守护进程，也不用准备模型账号或 API 密钥。
+在独立虚拟机里运行 Alpine，让它在终端输出 `hello`。
+无需 Docker 守护进程、模型账号或 API 密钥。
 
 ## 开始前 {#prerequisites}
 
 - **Linux x86_64：** `uname -sm` 输出 `Linux x86_64`。运行
   `test -r /dev/kvm && test -w /dev/kvm && echo 'KVM accessible'` 检查访问权限。
-  云主机上若没有输出，请先[检查嵌套虚拟化](installation.md#docker-prerequisites)。
+  如果没有输出，请先[检查 KVM 权限](installation.md#docker-prerequisites)。在虚拟机内运行还需要开启嵌套虚拟化。
 - **Apple Silicon Mac：** `uname -sm` 输出 `Darwin arm64`，且
   `sysctl -n kern.hv_support` 输出 `1`。
-- **下载工具：** 需要 `curl`、`tar`，以及 `sha256sum` 或 `shasum`。若缺少工具，
-  请参阅[其他安装方式](installation.md#installation-options)。
+- **工具：** 准备 `sh`、`curl`、`tar` 和 `sha256sum` 或 `shasum`，安装时用 `flock` 或 Perl 加锁。
+  其他方式见[安装指南](installation.md#install-cli)。
 - **网络：** 安装脚本需要访问 GitHub；首次运行会从 Docker Hub 拉取
   `alpine:3.20`，需要留出镜像缓存空间。
 
 ## 1. 安装稳定版 CLI {#install-cli}
 
-这条命令会执行项目的 Shell 安装脚本。如需先审阅脚本，可以去掉管道，下载后再执行。
+在普通用户终端执行以下命令。它会运行项目的 [Shell 安装脚本](https://github.com/DeepLinkNext/pVisor/blob/main/scripts/install.sh)。
+如果想先查看脚本内容，去掉末尾的 `| sh`。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh
 ```
 
-预期看到以 `Installed pVisor` 开头的一行。脚本安装到你的主目录，不修改 Shell 配置。
-
-如果没看到安装成功提示，先检查能否访问 GitHub，或改用[其他安装方式](installation.md#installation-options)。
+等到终端显示 `Installed pVisor`、版本号和安装目录。如果没看到这行提示，先停下来检查能否访问 GitHub。
 
 ## 2. 检查已安装的 CLI {#check-vm}
 
-使用安装路径，避免误用 `PATH` 中的旧版本。
+在当前终端选用刚安装的稳定版。安装脚本不修改 Shell 启动文件，新开终端后请重复这一步。
 
 ```sh
-"$HOME/.local/share/pvisor/cli/current/bin/pvisor" --version
+export PATH="$HOME/.local/share/pvisor/cli/current/bin:$PATH"
+command -v pvisor
+pvisor --version
 ```
 
-应输出 pVisor 版本号。若找不到可执行文件，请检查[安装路径](installation.md#shell-installer)。
-稳定版示例直接验证 VM 启动，无需 `doctor` 命令。
+第一行路径应以 `cli/current/bin/pvisor` 结尾，第二行显示刚安装的版本。
+如果不符，请先[核对安装路径](installation.md#shell-installer)。这个示例无需 `doctor` 命令。
 
 ## 3. 运行 Alpine 并看到 `hello` {#run-container}
 
 ```sh
-"$HOME/.local/share/pvisor/cli/current/bin/pvisor" run --rm --network none alpine:3.20 echo hello
+pvisor run --rm --network none alpine:3.20 echo hello
 ```
 
 如果终端先显示镜像下载日志，等它结束，随后应看到：
@@ -55,20 +56,15 @@ hello
 ```
 
 这行输出来自容器。`--rm` 会在退出后删除容器，已下载的镜像仍保留在缓存中。
-镜像由宿主拉取，guest 启动后不联网。
+镜像由宿主拉取，客户机启动后不联网。
 
-拉取失败时检查 Docker Hub 连通性与磁盘空间；拉取成功但 VM 无法启动时，
-查阅 [VM 排查说明](../guides/executors/vm.md)。
+拉取失败时检查 Docker Hub 连通性与磁盘空间。如果 `Pull complete` 之后出现 `VM failed to start`，
+请在当前终端[检查虚拟化权限](installation.md#docker-prerequisites)，再查阅 [VM 排查说明](../guides/executors/vm.md)。
 
 ## 下一步 {#next-steps}
 
-后续示例直接使用 `pvisor`，请先[把已安装的 CLI 加入 `PATH`](installation.md#shell-installer)。
+看到 `hello` 说明客户机已启动，还没有验证应用的挂载、网络或性能。
 
-已登录 Codex？用当前源码[让 Codex 在 VM 里修复测试](../guides/agents/codex.md#codex-vm)，审查代码和更新说明，只把代码写回。
-
-没有模型账号也可以用刚才的 Alpine 和 Shell 练习选择文件。
-
-- [Apple Silicon Mac：用 VM 工作区挑选文件](first-run.md#macos-stage)
-- [在 Linux 上用暂存挂载审查 Agent 的改动](first-run.md#docker-stage)。
-- [在同一台 VM 里执行多条命令](first-run.md#docker-exec)。
-- [为并行任务选择镜像与内存策略](../concepts/resource-optimization.md)。
+- **继续用稳定版：** [在同一台 VM 里执行两条命令](first-run.md#docker-exec)。
+- **换成自己的镜像：** 核对[支持的参数](../reference/cli.md#container-commands)和[客户机能访问的资源](../security/executor-boundaries.md)。
+- **审阅改动：** 先看<a href="../#staged-task-demo">浏览器模拟</a>。要在本机走完审阅流程，请先[核对 CLI 选项](installation.md#verify-installation)。稳定版 `0.4.0` 缺少 `review --files` 和 `drop -i`。

@@ -33,11 +33,11 @@ export const SESSIONS = [
 ];
 export const CHAPTERS = [
   { t: 0, title: pair('开始', 'Start'), note: pair('订单服务有三个问题。分别开任务，读现有项目，修改先留在各自的暂存区。', 'Three issues in the order service. Start separate tasks against the existing project; retain their edits in private stages.') },
-  { t: 18, title: pair('并行尝试', 'Explore'), note: pair('金额、库存、优惠券同时推进。Agent 在各自的文件视图里修改和测试，原项目继续可用。', 'Money, stock, and coupons progress together. Each agent edits and tests its own file view while the original project stays available.') },
+  { t: 18, title: pair('并行尝试', 'Explore'), note: pair('各个 Agent 在自己的暂存区修改文件并测试。你仍可编辑原项目。', 'Each agent edits and tests a private copy. You can still work on the original project.') },
   { t: 44, title: pair('遇到冲突', 'Conflict'), note: pair('你补了金额单位说明。旧修复基于更早的文件，接收时被拒绝；候选仍留着，可以检查或重试。', 'You added a currency note. The old fix used an earlier file, so apply refuses to overwrite it. The proposal remains available for review or retry.') },
   { t: 64, title: pair('选择接收', 'Select'), note: pair('先接收库存和优惠券的源码与测试。实验笔记留在暂存区，金额修复从你的新版本重新开始。', 'Accept stock and coupon source and tests. Leave experiment notes staged while the money fix starts again from your edit.') },
   { t: 96, title: pair('一起验证', 'Integrate'), note: pair('单独的修复都通过了示例测试。放在一起，折扣却破坏了满额包邮规则，还需要一次修复。', 'The individual fixes pass the example tests. Together, discounts break the free-shipping rule. One more fix is needed.') },
-  { t: 138, title: pair('完成交付', 'Deliver'), note: pair('接收运费修复与说明，再验证最终项目。用户的修改和 README 草稿都保留，剩余候选随后清理。', 'Accept the shipping fix and notes, then verify the final project. Your edit and README draft remain; discard leftover proposals afterward.') },
+  { t: 140, title: pair('完成交付', 'Deliver'), note: pair('写回后的项目通过了全部 20 项示例测试。你的金额说明和 README 草稿都保留了。', 'All 20 example tests pass in the updated project. Your currency note and README draft are intact.') },
 ];
 
 const events = [];

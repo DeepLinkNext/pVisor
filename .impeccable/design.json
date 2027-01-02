@@ -1,0 +1,398 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2027-01-02T16:50:02Z",
+  "title": "Design System: pVisor",
+  "extensions": {
+    "colorMeta": {
+      "accent": {
+        "role": "primary",
+        "displayName": "Ice Blue",
+        "canonical": "#a8cefa",
+        "tonalRamp": [
+          "#040c16",
+          "#11253b",
+          "#274464",
+          "#44668c",
+          "#6689b1",
+          "#8eaed2",
+          "#bcd4ef",
+          "#e4f0fe"
+        ]
+      },
+      "accent-light": {
+        "role": "primary",
+        "displayName": "Guide Ice",
+        "canonical": "#c8e0fc",
+        "tonalRamp": [
+          "#060c12",
+          "#192533",
+          "#324458",
+          "#50657d",
+          "#7388a1",
+          "#99adc4",
+          "#c4d3e4",
+          "#e7effa"
+        ]
+      },
+      "accent-dark": {
+        "role": "primary",
+        "displayName": "Deep Ice",
+        "canonical": "#4998f4",
+        "tonalRamp": [
+          "#010b1d",
+          "#01244a",
+          "#04427f",
+          "#0762b9",
+          "#3a87e0",
+          "#6caefe",
+          "#b2d4fe",
+          "#e4f0fe"
+        ]
+      },
+      "panel": {
+        "role": "neutral",
+        "displayName": "Slate Panel",
+        "canonical": "#102138",
+        "tonalRamp": [
+          "#070b13",
+          "#192534",
+          "#33435a",
+          "#51657f",
+          "#7388a4",
+          "#9aacc6",
+          "#c4d2e5",
+          "#e7effb"
+        ]
+      },
+      "code": {
+        "role": "neutral",
+        "displayName": "Code Navy",
+        "canonical": "#0d1b2e",
+        "tonalRamp": [
+          "#070b12",
+          "#1b2532",
+          "#354356",
+          "#54647b",
+          "#76889f",
+          "#9cacc2",
+          "#c6d2e2",
+          "#e8eff9"
+        ]
+      },
+      "line": {
+        "role": "neutral",
+        "displayName": "Panel Divider",
+        "canonical": "#304964",
+        "tonalRamp": [
+          "#050c13",
+          "#162535",
+          "#2e445c",
+          "#4c6682",
+          "#6e89a6",
+          "#95aec8",
+          "#c1d3e7",
+          "#e5f0fc"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted Steel",
+        "canonical": "#aebed2",
+        "tonalRamp": [
+          "#080b10",
+          "#1d252f",
+          "#384352",
+          "#566576",
+          "#79889a",
+          "#9facbd",
+          "#c8d2df",
+          "#e9eff7"
+        ]
+      },
+      "flow": {
+        "role": "secondary",
+        "displayName": "Flow Mint",
+        "canonical": "#8adbc5",
+        "tonalRamp": [
+          "#010f0a",
+          "#012b23",
+          "#044e40",
+          "#1c7360",
+          "#489783",
+          "#78baa8",
+          "#aeddcf",
+          "#daf6ed"
+        ]
+      },
+      "checkpoint": {
+        "role": "tertiary",
+        "displayName": "Checkpoint Amber",
+        "canonical": "#f0c17e",
+        "tonalRamp": [
+          "#120900",
+          "#322002",
+          "#593c08",
+          "#835a10",
+          "#a87d3c",
+          "#caa36c",
+          "#e9cca4",
+          "#fdecd4"
+        ]
+      },
+      "conflict": {
+        "role": "tertiary",
+        "displayName": "Conflict Coral",
+        "canonical": "#ffaba5",
+        "tonalRamp": [
+          "#180505",
+          "#3e1414",
+          "#6a2c2b",
+          "#934a47",
+          "#ba6e69",
+          "#dc9691",
+          "#f7c2be",
+          "#fee9e7"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "English display",
+        "purpose": "Balanced masthead title, up to 9.8em wide. The token is the desktop ceiling."
+      },
+      "display-zh": {
+        "displayName": "中文主标题",
+        "purpose": "Chinese masthead, up to 8.2em wide. Allow the extra leading for Han characters."
+      },
+      "headline": {
+        "displayName": "Section heading",
+        "purpose": "Homepage section headings at their maximum size."
+      },
+      "guide-title": {
+        "displayName": "Guide title",
+        "purpose": "Task-oriented guide heading above the first paragraph."
+      },
+      "body": {
+        "displayName": "Article body",
+        "purpose": "Zensical reading text, relative to its responsive root size."
+      },
+      "action": {
+        "displayName": "Masthead action",
+        "purpose": "Shared label style for starting a container and watching the film."
+      },
+      "command": {
+        "displayName": "Install command",
+        "purpose": "Selectable shell command with preserved spacing."
+      },
+      "playback": {
+        "displayName": "Playback control",
+        "purpose": "Compact transport and speed controls in the simulation."
+      },
+      "mechanism": {
+        "displayName": "Mechanism title",
+        "purpose": "Short heading above the main explanatory diagram."
+      },
+      "comparison": {
+        "displayName": "Comparison value",
+        "purpose": "Right-aligned tabular numbers with attached units, 14px on compact screens."
+      }
+    },
+    "shadows": [
+      {
+        "name": "language-menu",
+        "value": "0 0.2rem 0.5rem #00000040, 0 0 0.05rem #ffffff59",
+        "purpose": "Zensical slate menu above the navigation tabs."
+      },
+      {
+        "name": "selected-task",
+        "value": "inset 2px 0 var(--session-color)",
+        "purpose": "Match the selected task to its branch in the history graph."
+      }
+    ],
+    "motion": [
+      {
+        "name": "field-entry",
+        "value": "800ms cubic-bezier(.16, 1, .3, 1)",
+        "purpose": "Settle the field once without delaying reading or moving the actions. Skip for reduced motion."
+      },
+      {
+        "name": "home-link",
+        "value": "color 160ms ease",
+        "purpose": "Homepage links."
+      },
+      {
+        "name": "mechanism-hover",
+        "value": "border-color .18s, background .18s",
+        "purpose": "Highlight the whole mechanism link unless motion is reduced."
+      },
+      {
+        "name": "task-progress",
+        "value": "width .6s",
+        "purpose": "Update a task's progress while the simulation is playing."
+      },
+      {
+        "name": "flow",
+        "value": "5s",
+        "purpose": "Animate reads and network paths while visible."
+      },
+      {
+        "name": "state-change",
+        "value": "9s",
+        "purpose": "Show staged copies, private pages and offload. Pause offscreen or on request."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "desktop-nav-min",
+        "value": "76.25em"
+      },
+      {
+        "name": "inspector-below-and-mechanism-rows-max",
+        "value": "1100px"
+      },
+      {
+        "name": "stack-pairs-max",
+        "value": "980px"
+      },
+      {
+        "name": "three-chapters-max",
+        "value": "800px"
+      },
+      {
+        "name": "field-below-max",
+        "value": "760px"
+      },
+      {
+        "name": "compact-max",
+        "value": "600px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Start a container",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary masthead action on white.",
+      "html": "<button type=\"button\" class=\"ds-start\">Run your first container<svg aria-hidden=\"true\" width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"><path d=\"M2 8h12m-5-5 5 5-5 5\"/></svg></button>",
+      "css": ".ds-start{display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:46px;padding:0 18px;background:#145bcd;color:#fff;border:1px solid #145bcd;border-radius:8px;font:650 14px/1.2 Inter,ui-sans-serif,system-ui,sans-serif;cursor:pointer}.ds-start:hover,.ds-start:active{background:#0e439a}.ds-start:focus-visible{outline:2px solid #145bcd;outline-offset:4px}"
+    },
+    {
+      "name": "Watch film",
+      "kind": "button",
+      "refersTo": "button-film",
+      "description": "Secondary masthead action with a play mark and duration.",
+      "html": "<button class=\"ds-film\" type=\"button\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 16 16\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M3 1.5v13l11-6.5z\"/></svg>Watch film<span>0:40</span></button>",
+      "css": ".ds-film{display:inline-flex;align-items:center;gap:10px;min-height:46px;padding:0 18px;border-radius:8px;border:1px solid #c2d1e5;color:#092957;background:white;font:650 14px/1.2 Inter,ui-sans-serif,system-ui,sans-serif;cursor:pointer}.ds-film span{color:#4b627e;font-size:12px;font-variant-numeric:tabular-nums}.ds-film:hover,.ds-film:active{background:#eaf3ff;color:#0a4498}.ds-film:focus-visible{outline:2px solid #145bcd;outline-offset:4px}@media(max-width:600px){.ds-film span{display:none}}"
+    },
+    {
+      "name": "Documentation tabs",
+      "kind": "nav",
+      "refersTo": "navigation-tab",
+      "description": "Native section links keep the active underline when another tab is hovered.",
+      "html": "<nav class=\"ds-tabs\" aria-label=\"Documentation\"><a href=\"#home\" aria-current=\"page\">Home</a><a href=\"#quick-start\">Quick start</a><a href=\"#guides\">User guide</a></nav>",
+      "css": ".ds-tabs{display:flex;overflow:auto;white-space:nowrap;background:#102138;color:rgba(239,245,252,.9);font:400 .7rem/1.3 var(--md-text-font,Inter),Arial,sans-serif}.ds-tabs a{padding:.8rem .6rem 0;box-sizing:border-box;height:2.4rem;color:inherit;text-decoration:none;opacity:.7;transition:opacity .25s}.ds-tabs a[aria-current]{font-weight:500;border-bottom:.05rem solid currentColor}.ds-tabs a[aria-current],.ds-tabs a:hover,.ds-tabs a:active,.ds-tabs a:focus-visible{opacity:1}.ds-tabs a:focus-visible{outline:2px solid var(--md-accent-fg-color,#a8cefa);outline-offset:-2px}"
+    },
+    {
+      "name": "Command switch",
+      "kind": "input",
+      "refersTo": "command-switch",
+      "description": "Radio selection identifies the visible command example.",
+      "html": "<div class=\"ds-switch\" role=\"group\" aria-label=\"Command examples\"><label><input type=\"radio\" name=\"ds-command\" checked><span>Container commands</span></label><label><input type=\"radio\" name=\"ds-command\"><span>Review agent edits</span></label></div>",
+      "css": ".ds-switch{display:flex;flex-wrap:wrap;gap:12px;padding:12px;background:#0d1b30;font:14px/1.4 Inter,system-ui,sans-serif}.ds-switch input{position:absolute;width:1px;height:1px;opacity:0}.ds-switch span{display:block;cursor:pointer;padding:10px 14px;border-radius:8px;color:#c1cfe2}.ds-switch label:hover span,.ds-switch label:active span{cursor:pointer}.ds-switch input:checked+span{background:#142840;color:white}.ds-switch input:focus-visible+span{outline:2px solid var(--md-accent-fg-color,#a8cefa);outline-offset:3px}"
+    },
+    {
+      "name": "Install command",
+      "kind": "custom",
+      "refersTo": "install-command",
+      "description": "One selectable command. Lines wrap on narrow screens without changing copied text.",
+      "html": "<pre class=\"ds-install\" tabindex=\"0\"><code>python -m pip install pvisor-sandbox</code></pre>",
+      "css": ".ds-install{box-sizing:border-box;max-width:100%;margin:0;padding:20px;border-radius:16px;background:#0d1b30;color:#e8eef8;font:15px/1.75 var(--md-code-font,'JetBrains Mono'),ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}.ds-install code{font:inherit;color:inherit}.ds-install:focus-visible{outline:2px solid var(--md-accent-fg-color,#a8cefa);outline-offset:3px}@media(max-width:600px){.ds-install{font-size:13px;padding:16px}}"
+    },
+    {
+      "name": "Playback speed",
+      "kind": "input",
+      "refersTo": "playback-speed",
+      "description": "Native speed selector in the simulation toolbar.",
+      "html": "<select class=\"ds-speed\" aria-label=\"Playback speed\"><option>1×</option><option>2×</option><option>5×</option></select>",
+      "css": ".ds-speed{color-scheme:dark;min-height:36px;padding:4px 10px;color:#dae7f7;background:#192e48;border:1px solid #587696;border-radius:4px;font:13px/1.4 ui-monospace,monospace;cursor:pointer}.ds-speed:hover,.ds-speed:active{background:#274566}.ds-speed:focus-visible{outline:2px solid var(--md-accent-fg-color,#a8cefa);outline-offset:3px}@media(pointer:coarse),(max-width:1100px){.ds-speed{min-height:44px}}"
+    },
+    {
+      "name": "Selected task",
+      "kind": "card",
+      "refersTo": "task-selected",
+      "description": "A blue selection stripe can coexist with a coral conflict label.",
+      "html": "<button type=\"button\" class=\"ds-task\" aria-pressed=\"true\" data-state=\"conflict\"><span class=\"ds-identity\"><svg width=\"24\" height=\"21\" viewBox=\"0 0 28 24\" fill=\"currentColor\" aria-hidden=\"true\" shape-rendering=\"crispEdges\"><path d=\"M8 0h4v4H8zm8 0h4v4h-4zM4 4h20v4H4zM0 8h4v4H0zm8 0h12v4H8zm16 0h4v4h-4zM0 12h28v4H0zm4 4h20v4H4zm4 4h4v4H8zm8 0h4v4h-4z\"/></svg>P1</span><span class=\"ds-name\">Money precision</span><span class=\"ds-state\">conflict</span></button>",
+      "css": ".ds-task{--session-color:#81b8ff;display:flex;flex-direction:column;gap:5px;min-height:108px;padding:10px;border:1px solid #344f6b;border-radius:4px;background:#13263c;color:#dae7f7;text-align:left;font:13px/1.4 ui-monospace,monospace;cursor:pointer}.ds-task[aria-pressed=true]{border-color:var(--session-color);box-shadow:inset 2px 0 var(--session-color);background:#1a334e}.ds-task:hover:not(:disabled),.ds-task:active:not(:disabled){background:#274566}.ds-task:focus-visible{outline:2px solid var(--md-accent-fg-color,#a8cefa);outline-offset:3px}.ds-task:disabled{opacity:.4;cursor:default}.ds-identity{display:flex;align-items:center;gap:7px;color:var(--session-color);font-weight:600}.ds-name{font:14px/1.5 ui-sans-serif,system-ui,sans-serif;color:#e0e9f7}.ds-state{font-size:12px;color:#aebed2}.ds-task[data-state=conflict] .ds-state,.ds-task[data-state=failed] .ds-state{color:#ffaba5}.ds-task[data-state=applied] .ds-state{color:#80dac0}"
+    },
+    {
+      "name": "Pinned workspace version",
+      "kind": "custom",
+      "refersTo": "workspace-pin",
+      "description": "A square marks the pinned files. The offline test branches from v2 while the original workspace reaches v3.",
+      "html": "<svg class=\"ds-branch\" viewBox=\"0 0 360 176\" role=\"img\" aria-label=\"The original container advances to v3 while an offline VM retests v2\"><path stroke=\"#7ca9d7\" d=\"M50 50H308\"/><path stroke=\"#f0c17e\" d=\"M170 50C261 50 204 132 271 132H308\"/><circle cx=\"50\" cy=\"50\" r=\"6\"/><rect class=\"ds-pin\" x=\"162\" y=\"42\" width=\"16\" height=\"16\" rx=\"3\"/><circle cx=\"308\" cy=\"50\" r=\"6\"/><circle class=\"ds-pin\" cx=\"308\" cy=\"132\" r=\"6\"/><text x=\"50\" y=\"25\">Import</text><text x=\"170\" y=\"25\">Pricing fix</text><text x=\"308\" y=\"25\">Shipping</text><text x=\"50\" y=\"80\">v1</text><text class=\"ds-pin\" x=\"164\" y=\"80\">v2 · pinned</text><text x=\"308\" y=\"80\">v3</text><text class=\"ds-pin\" x=\"303\" y=\"112\">Offline VM</text><text x=\"303\" y=\"162\">Retest v2</text></svg>",
+      "css": ".ds-branch{display:block;width:100%;max-width:540px;background:#0d1b30;fill:#a8cefa}.ds-branch path{fill:none;stroke-width:1.5}.ds-branch circle,.ds-branch rect{stroke:#0d1b30;stroke-width:2}.ds-branch text{fill:#e9eef8;text-anchor:middle;font:15px Inter,system-ui,sans-serif}.ds-branch .ds-pin{fill:#f0c17e;font-weight:600}"
+    },
+    {
+      "name": "Measured trade-off",
+      "kind": "custom",
+      "refersTo": "comparison-value",
+      "description": "A common baseline keeps the memory reduction and the readback cost visible together.",
+      "html": "<table class=\"ds-comparison\"><caption>pVisor 0.4.0 · Four Linux VMs · one run per setting</caption><thead><tr><th scope=\"col\">Page sharing</th><th scope=\"col\">Group PSS</th><th scope=\"col\">Full readback</th></tr></thead><tbody><tr><th scope=\"row\">Off</th><td>475 MiB</td><td>244 ms</td></tr><tr><th scope=\"row\">On</th><td>281 MiB</td><td>471 ms</td></tr></tbody></table>",
+      "css": ".ds-comparison{width:100%;border-collapse:collapse;font:15px/1.8 Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums;text-align:right}.ds-comparison,.ds-comparison caption{color:#e9eef8;background:#0d1b30}.ds-comparison caption,.ds-comparison th:first-child{text-align:left}.ds-comparison th,.ds-comparison td{padding:12px 4px;border-bottom:1px solid #304964}.ds-comparison th{font-weight:500;text-align:inherit}.ds-comparison td{white-space:nowrap;font-weight:600;color:#fff}@media(max-width:600px){.ds-comparison{font-size:14px}}"
+    },
+    {
+      "name": "Image Pack mechanism",
+      "kind": "card",
+      "refersTo": "mechanism-card",
+      "description": "A single link connects the illustrated mechanism to its cost boundary.",
+      "html": "<a class=\"ds-mechanism\" href=\"#image-pack\"><strong>Fetch only what tools read</strong><span>A fresh worker can run a shell without first downloading every tool in the image.</span><svg viewBox=\"0 0 300 210\" role=\"img\" aria-label=\"Two of five Image Pack blocks enter the local cache\"><text x=\"150\" y=\"26\">Image Pack</text><g fill=\"#142840\" stroke=\"#537598\"><rect x=\"24\" y=\"40\" width=\"44\" height=\"38\" rx=\"5\"/><rect x=\"76\" y=\"40\" width=\"44\" height=\"38\" rx=\"5\"/><rect x=\"128\" y=\"40\" width=\"44\" height=\"38\" rx=\"5\"/><rect x=\"180\" y=\"40\" width=\"44\" height=\"38\" rx=\"5\"/><rect x=\"232\" y=\"40\" width=\"44\" height=\"38\" rx=\"5\"/></g><path stroke=\"#7ca9d7\" stroke-width=\"1.5\" d=\"M46 78V142M202 78V142\"/><text x=\"124\" y=\"112\">read on demand</text><g fill=\"#234770\" stroke=\"#6a9bc9\"><rect x=\"24\" y=\"142\" width=\"44\" height=\"38\" rx=\"5\"/><rect x=\"180\" y=\"142\" width=\"44\" height=\"38\" rx=\"5\"/></g><text x=\"150\" y=\"201\">Local cache</text></svg><small>Import metadata from a published Image Pack and fetch chunks on access. Scanning the entire image reduces the benefit.</small></a>",
+      "css": ".ds-mechanism{display:flex;flex-direction:column;padding:20px;background:#102138;color:#e9eef8;text-decoration:none;border:1px solid #304964;border-radius:7px;font:15px/1.6 Inter,system-ui,sans-serif;transition:border-color .18s,background .18s}.ds-mechanism:hover,.ds-mechanism:active{border-color:#7db4f8;background:#142840}.ds-mechanism:focus-visible{outline:2px solid var(--md-accent-fg-color,#a8cefa);outline-offset:4px}.ds-mechanism strong{color:#f0f4fb;font-size:16px;font-weight:600;line-height:1.25;letter-spacing:-.025em}.ds-mechanism span{margin:8px 0 16px;color:#d1ddeb}.ds-mechanism svg{box-sizing:border-box;width:100%;aspect-ratio:10/7;background:#0d1b30;border-radius:4px}.ds-mechanism text{fill:#e9eef8;text-anchor:middle;font:12px ui-monospace,monospace}.ds-mechanism small{margin-top:14px;color:#aebed2;font-size:14px;line-height:1.65}@media(prefers-reduced-motion:reduce){.ds-mechanism{transition:none}}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The π Field / 计算矩阵",
+    "overview": "Seen up close, the field is made of independent cells. At a distance, the raised blue cells form the π from the original wordmark. The illustration carries the identity while the title, version and actions stay readable as text.\n\nThe white masthead gives way to a dark work surface. On that surface, a reader can follow a command, trace a task across the timeline or compare measurements. Use alignment and labels to connect related evidence, and reserve motion for changes the reader can follow.",
+    "keyCharacteristics": [
+      "A white field for the mark and a blue grid for technical content.",
+      "Short, strong headings in both languages; fixed-width text for commands and traces.",
+      "Selection, execution and acceptance have distinct visual cues.",
+      "Labeled branches for alternatives and aligned values for comparisons."
+    ],
+    "rules": [
+      {
+        "name": "The Surface Rule",
+        "body": "Choose the focus color from the surface beneath the control: action blue on white, ice blue on dark panels.",
+        "section": "colors"
+      },
+      {
+        "name": "The Evidence Rule",
+        "body": "Keep each value and its unit together. Align comparable results in one column and name the baseline in the same view.",
+        "section": "typography"
+      },
+      {
+        "name": "The Selection Rule",
+        "body": "A selected task gains a matching border and a 2px inset stripe in its branch color. Its status label still says what happened.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do use the supplied π artwork and keep the localized title selectable.",
+      "Do keep focus visible on both surfaces and retain keyboard access to the timeline.",
+      "Do pause offscreen motion, honor reduced motion and preserve a manual pause.",
+      "Do keep a measurement's unit, baseline and limitations with the result.",
+      "Do label the file state a test covered, even when the diagram is static."
+    ],
+    "donts": [
+      "Don't redraw the wordmark or use the number of cells as a capacity claim.",
+      "Don't turn a tutorial or a simulated test result into the product identity.",
+      "Don't use a branch color alone to signal acceptance, failure or conflict.",
+      "Don't copy the masthead treatment into every guide or replace the native documentation navigation."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "55fe8af08ffa6e98f286480ea4b7a62015a61d40e8df45ce6f1b6ea1ada6dfd8"
+  }
+}

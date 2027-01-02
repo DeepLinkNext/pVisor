@@ -6,9 +6,11 @@ pVisor 是 Apache-2.0 开源项目。
 
 | 用途 | 渠道 |
 | --- | --- |
-| 报告 bug、提需求 | [GitHub Issues](https://github.com/DeepLinkNext/pVisor/issues) |
-| 安全漏洞 | [私密漏洞报告](https://github.com/DeepLinkNext/pVisor/security/advisories/new)，见[漏洞披露政策](../security/disclosure.md) |
+| 提问和分享案例 | [GitHub Discussions](https://github.com/DeepLinkNext/pVisor/discussions)，中文、英文均可 |
+| 缺陷、Docker 兼容性、性能和新需求 | [选择 Issue 表单](https://github.com/DeepLinkNext/pVisor/issues/new/choose) |
+| 安全漏洞 | 请按[漏洞披露政策](../security/disclosure.md)私下报告 |
 | 代码贡献 | GitHub Pull Request，见[贡献指南](contributing.md) |
+| 写文章或做技术分享 | [宣传素材与演示脚本](media-kit.md) |
 
 ## 从一个可复现问题开始
 
@@ -24,7 +26,7 @@ pVisor 是 Apache-2.0 开源项目。
 
 ## 讨论约定
 
-讨论实现、报告问题和评审贡献时，把注意力放在可观察的行为与证据上：指出问题时附上版本、平台与复现方式；评审时解释影响与可接受的修改，不评价贡献者的能力或身份；出现分歧时先复述双方需要解决的问题，再比较方案和验收结果。侮辱、骚扰、歧视、公开他人私人信息以及持续针对个人的攻击不被接受。项目尚未正式公布 Contributor Covenant 的采用记录与行为事件私密联络渠道，设立后将在此公布；安全漏洞按[披露政策](../security/disclosure.md)提交。
+请遵守 [pVisor 行为准则](https://github.com/DeepLinkNext/pVisor/blob/main/CODE_OF_CONDUCT.md)。说清观察到的行为和替代方案的验证方法，讨论改动本身，不评价贡献者。遇到不当内容请使用 GitHub 的举报工具。项目暂未设专用的私密行为投诉邮箱。
 
 ## 试用与案例
 

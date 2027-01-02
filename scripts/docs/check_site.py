@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import re
 import sys
 from html.parser import HTMLParser
@@ -17,10 +18,10 @@ FENCES = re.compile(r"(?m)^([ \t]*)(`{3,}|~{3,})([^\n]*)\n((?s:.*?))^\1\2[ \t]*$
 
 def check_build_resources(docs=ROOT.parent):
     """Check native Linux watches before a build removes the existing site."""
-    if sys.platform != "linux":
+    # Zensical selects its polling backend by presence, not by the variable's value.
+    if sys.platform != "linux" or "ZENSICAL_POLL_WATCHER" in os.environ:
         return
     import ctypes
-    import os
 
     libc = ctypes.CDLL(None, use_errno=True)
     libc.inotify_init1.argtypes = [ctypes.c_int]
@@ -35,8 +36,8 @@ def check_build_resources(docs=ROOT.parent):
                 if libc.inotify_add_watch(fd, os.fsencode(directory), 0x100) < 0:
                     raise SystemExit(
                         f"Cannot watch documentation: {os.strerror(ctypes.get_errno())}. "
-                        "Existing site preserved. Free editor watches or increase "
-                        "fs.inotify.max_user_watches; see docs/README.md."
+                        "Existing site preserved. Set ZENSICAL_POLL_WATCHER=1 or "
+                        "free native watches; see docs/README.md."
                     )
     finally:
         os.close(fd)

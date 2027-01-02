@@ -1,12 +1,15 @@
 # Image and memory optimization
 
-Image loading changes how long a new worker waits. Memory sharing changes how much RAM a group of running VMs needs. You can use either independently.
+Choose the isolation and file semantics first. Then compare how many jobs finish correctly with the same host budget. Count failed and unconfirmed attempts separately. For a coding task, time the checks on the final project as well as startup.
 
 | Observation | Try | Check the trade-off |
 | --- | --- | --- |
 | A short command waits for a large image | Import a [published Image Pack](../reference/shared-image-cache.md#publish-a-local-image) with `pvisor image pull --from`. | A full scan still reads the whole image. Compare [cold and cached runs](../benchmarks/lazy-image-startup.md). |
 | Several VMs load the same libraries | Opt into the shared pool with `pvisor run -M` on supported hosts. | Writes separate shared pages. Compare [group PSS and readback time](../benchmarks/vm-memory/index.md), and assess cross-workload sharing risks. |
 | A VM waits for the next model response | Consider [idle memory offload](lifecycle.md) where supported. | Measure how long it takes to resume useful work. |
+| Many branches read the same source tree | Compare [workspace checkpoints](resource-reuse.md) with fresh workspaces. | Include creation, [file access](../benchmarks/filesystem.md), review and cleanup. A shared base must remain available. |
+
+At the VM level, measure idle CPU and time to resume together before trying [experimental vCPU offload](../design/experimental/vcpu-idle-offload/index.md). At the node level, [count completed jobs](../benchmarks/density.md) under load. The number of idle VMs that fit in memory cannot predict that count.
 
 ## The Host manages content; the guest executes tasks {#resource-layers}
 

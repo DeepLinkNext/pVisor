@@ -1,12 +1,38 @@
 ---
-description: How pVisor runs OCI images in separate VMs, delivers image data to cold workers and shares memory across similar workloads.
+description: Evaluate Docker compatibility, VM isolation, control over changes and resource efficiency for your workload.
 ---
 
 # Why pVisor? {#overview}
 
 <span id="what-is-policyvisor"></span>
 
-An agent suggests two fixes for a failing test. You can try both on one CI worker by calling `pvisor run IMAGE` twice with the same Python image. Each call starts a VM with a [dedicated kernel](../security/executor-boundaries.md). Give each test its own working directory, or both could still edit the same host files.
+Two agents propose different fixes for a failing test. You want to run both
+on one CI worker without letting either overwrite your checkout.
+pVisor runs each image container in its own VM. With separate staged workspaces,
+you can compare the two diffs and choose which files to keep.
+
+**Choose the execution boundary and the write policy separately.** A database
+can write straight to a volume. A coding agent can test changes that are still
+pending review. <a href="../#staged-task-demo">See a conflict in the browser</a>
+or [try the file exercise](../start/first-run.md) without a model account.
+
+## Compatibility: can I keep my workflow? {#compatibility}
+
+Start with [one OCI image](../start/container-quickstart.md). Check the flags your scripts use against the [Docker CLI subset](../reference/cli.md#container-commands). For a multi-service test, check the [experimental Compose profile](../reference/cli.md#compose), including mounts and networks. If a tool connects to the Docker Engine socket, changing the command name won't work: pVisor doesn't provide that API.
+
+Test the application as well as the commands. For a database, write a record, stop and restart the service, reconnect by its service name and read the record back. A successful first boot only checks the first step.
+
+## Isolation: what do the two runs share? {#isolation}
+
+Use `pvisor run IMAGE` twice. Each container gets [a separate VM and guest kernel](../security/executor-boundaries.md). Two `exec` calls in one container would share the running environment. Two VMs with the same writable bind can still change the same files. Give each run a separate workspace and limit [credentials](../guides/policies/credentials.md) and [network access](../guides/policies/network.md) independently.
+
+## Control: which changes reach my project? {#control}
+
+On Linux, give each proposal a named container with a staged bind. Compare both diffs. If the winning fix changes code and dependencies but you only keep the code, [retest the written project](../guides/review-apply.md#check-selection). Review the second proposal against the updated project before accepting anything else.
+
+Check [writeback history](../guides/review-apply.md#handoff) if an apply was interrupted. A successful test is not a writeback receipt. For native tasks, a [Run Bundle](../reference/run-bundle.md) records execution observations. Neither record can undo an external API call.
+
+## Efficiency: which cost matters? {#efficiency}
 
 A regular pull works well for a small image or a warm cache. If each test starts on a fresh worker and reads only a fraction of a large image, [publish an Image Pack](../reference/shared-image-cache.md#publish-a-local-image) so workers can fetch data on demand. Compare [cold and warm runs](../benchmarks/lazy-image-startup.md) before choosing.
 
@@ -18,13 +44,13 @@ On Linux, mount a project with `:stage` to review changes after the container ex
 
 | Workflow | Entry points | Isolation and result management |
 | --- | --- | --- |
-| Image container | `pvisor run IMAGE`, `exec`, `stop`, `rm` | A dedicated Linux VM. On Linux, use `:stage` for reviewable edits and `:rw` for direct writes. |
+| Image container | `pvisor run IMAGE`, `exec`, `stop`, `rm` | A dedicated VM. On Linux, use `:stage` for reviewable edits and `:rw` for direct writes. |
+| Apple Silicon workspace | `pvisor run --workspace-stage DIR` with an image and command | An offline VM. [Review by stage path](../start/first-run.md#macos-stage), not container name. |
 | Local Linux tools | `pvisor run --name edit @host COMMAND` | Uses the host kernel, without a VM. Workspace changes are staged automatically. |
-| Decide what to keep | `pvisor review edit --diff`, `apply`, `drop` | Use the same container name throughout. Resolve pending edits before `rm`. |
+| Review a named container | `pvisor review edit --diff`, `apply`, `drop` | Use the same name or ID throughout. Resolve pending edits before `rm`. |
 
-The CLI supports a [subset of Docker commands](../reference/cli.md#container-commands) and experimental [Compose projects](../reference/cli.md#compose), not the Docker Engine API. Start with [one image container](../start/container-quickstart.md), then [connect an agent](../guides/agents/index.md).
-
-The runtime also manages VM lifecycles, images, and memory for inference, evaluation, and RL post-training integrations. Capabilities depend on the interface, executor, and platform; capacity benefits require workload-specific measurements.
+[Check your CLI](../start/installation.md#verify-installation) before using the advanced examples.
+Stable `0.4.0` lacks `run @host` and `--workspace-stage`.
 
 <span id="responsibilities-of-the-execution-layer"></span>
 
@@ -40,22 +66,22 @@ The virtual machine monitor (VMM) runs the VM and its devices. When the runtime 
 <span id="reduce-intervention-during-execution"></span>
 ## Entry points and scope {#interfaces}
 
-Use `spawn` for native tasks that need custom host, OCI or VM settings. Ordinary host tasks write directly by default. The daemon provides local VM lifecycle, command and file interfaces for tested OpenSandbox/E2B protocol subsets.
+Use `pvisor run IMAGE` for OCI images. For a native Host or VM task on Unix,
+use [`pvisor run --config FILE`](../reference/cli.md#run-task). Plain Host tasks
+write directly by default. The [retired native OCI executor](../guides/executors/container.md)
+is not a substitute for an image container.
 
-Daemon sandbox IDs cannot be used as container names or task IDs. Choose an interface and platform using the [CLI](../reference/cli.md) and [platform matrix](../reference/platforms.md). External orchestrators own cross-node placement, business retries and workflows.
+The [single-node daemon](../guides/daemon/index.md) supports a subset of the
+OpenSandbox and E2B APIs. Its sandbox IDs are separate from container and task IDs.
+Check the [platform matrix](../reference/platforms.md) before choosing an interface.
 
 <span id="task-flow"></span>
 <span id="when-to-use"></span>
 
 ## Use cases {#workflows}
 
-**Local agent workflows**
-
-To limit an agent's impact on your workspace and review and accept file changes after execution, start with [your first run](../start/first-run.md) and work through execution, review, and apply.
-
-**Agent execution infrastructure**
-
-To manage multiple execution environments for inference, evaluation, or post-training and reduce resource use during model waits and branching exploration, start with the [infrastructure overview](../guides/infrastructure/index.md) to choose an integration interface and runtime configuration.
+- **Coding agents:** [delegate a test fix](../guides/agents/codex.md#codex-vm) and retest the project after accepting only the code.
+- **CI and evaluation:** [choose an interface](../guides/infrastructure/index.md), then compare [completed jobs under a fixed budget](../benchmarks/density.md).
 
 ## What can you automate? {#trust-ladder}
 

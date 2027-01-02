@@ -2,11 +2,23 @@
 
 When a worker starts an OCI image with `pvisor run`, the guest kernel executes the tool while the host supplies image data, memory and virtual devices. Separate containers can reuse read-only content without sharing their kernels. A staged bind adds a separate decision about which file changes reach the project.
 
-Sessions organize execution state. Operations describe requests; the Run Bundle records the result. Native host tasks can use the same review machinery without a guest kernel.
+Sessions organize execution state. Operations describe admitted requests. A retained native task binds its Run Bundle to its completion receipt. An image container records completion per generation. Native host tasks can use the same review machinery without a guest kernel.
 
 Core defines the contracts. The runtime admits requests and provides a handle for status, control and completion.
 
 For the overall diagram and an end-to-end task walkthrough see [Design and internals](index.md). The contracts below cover crate ownership, API boundaries and the host authority path.
+
+## From requirements to backend choices {#backend-selection}
+
+The native executor declares intended controls during admission. A capability plan cannot prove that installation succeeded. Check [observations](../concepts/capabilities-and-evidence.md) after launch. Image guest selection and workspace storage have additional checks:
+
+| Decision | Current implementation | Constraint |
+| --- | --- | --- |
+| Which guest runs an image? | `pvisor/src/docker.rs` → `select_image_kernel` | On Linux x86-64 a compatible build can prefer the Rust guest (RNGK). Live binds and managed volumes keep automatic selection on Linux for remote file lock negotiation. An explicit kernel selection has its own limits. |
+| Which view does a staged guest read? | `pvisor/src/executor/vm/workspace_wal.rs` → `attach` | Eligible RNGK workspaces use a pinned LSM baseline and private write-ahead log (WAL). Keep the source quiet during import. `PVISOR_STAGE_BACKEND=native` selects native staging with live lower access. |
+| Can the owner publish the private changes? | `workspace_wal.rs` → `finish`, then the caller's stage completion path | A checkpoint alone is insufficient. Require the boot baseline, the latest acknowledged revision and a confirmed guest exit report. Projection into a private upper does not write the host project. |
+
+Use [the staged bind contract](../reference/cli.md#container-staged-binds) for mount restrictions. The [roadmap](../community/roadmap.md#versioned-execution) distinguishes today's backend checks from the proposed unified plan.
 
 ## Definitions and implementation
 

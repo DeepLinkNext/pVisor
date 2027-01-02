@@ -4,9 +4,22 @@ This is the full guide. The repository-root [`CONTRIBUTING.md`](https://github.c
 
 ## Where to start
 
-- **Report a bug or request a feature** through GitHub Issues. Do not report security issues publicly; follow the [Disclosure policy](../security/disclosure.md).
+- **Ask a question** in [Discussions](https://github.com/DeepLinkNext/pVisor/discussions) or [choose an issue form](https://github.com/DeepLinkNext/pVisor/issues/new/choose) for bugs, Docker compatibility, performance or feature requests. Do not report security issues publicly; follow the [disclosure policy](../security/disclosure.md).
 - **Discuss substantial changes** in an issue before implementation.
 - **Improve documentation:** correct examples, add common questions, or clarify behavior. Engineering follow-ups live in `docs/README.md`; update both languages together.
+
+## First contribution {#first-contribution}
+
+Check [starter issues](https://github.com/DeepLinkNext/pVisor/labels/good%20first%20issue) and related PRs. If none fit, propose a confusing instruction to fix, a small regression case or a reproducible compatibility report. Share your approach in the issue before a larger change. Ask to collaborate on active work and leave a handoff note if you need to stop. Follow the [code of conduct](https://github.com/DeepLinkNext/pVisor/blob/main/CODE_OF_CONDUCT.md). Contributions are licensed under [Apache-2.0](https://github.com/DeepLinkNext/pVisor/blob/main/LICENSE).
+
+With Node.js 22.19+ in a checkout, run `node --test tests/home_demo.test.mjs` at the root. It checks the homepage simulation, including partial apply and conflicts, without KVM or a model account.
+
+For site changes, [prepare the tools](development.md) and review the matching articles under `docs/src/en/` and `docs/src/zh/` before recording translations:
+
+```bash
+python3 scripts/docs/check_site.py --record-translations
+mise run ci-docs
+```
 
 ## Development loop
 
@@ -36,5 +49,3 @@ Passing tests is separate from human approval:
 - Focus each PR on one change; explain behavior and validation;
 - Run `mise run ci -- "fmt-rust --check" "fmt-py --check"`, `mise run lint` and relevant `mise run test` checks;
 - Update the authoritative page for the behavior, following `docs/README.md`: one authoritative article per subject, with concise links elsewhere.
-
-Contributions are licensed under [Apache License 2.0](https://github.com/DeepLinkNext/pVisor/blob/main/LICENSE).

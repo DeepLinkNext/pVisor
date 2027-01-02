@@ -4,11 +4,9 @@ description: Install the pVisor CLI on Linux or Apple Silicon macOS and check VM
 
 # Installation
 
-To run an OCI image in its own VM, [install the CLI](#install-cli) and [check virtualization](#docker-prerequisites). The host downloads the image on first use. You don't need Docker or a model account.
-
-For Linux agent edits, [mount the project with `:stage`](first-run.md#docker-stage) inside that VM. If you need tools already installed on Linux and can share the host kernel, [check your build](#verify-installation) and prepare [Host staging](#local-prerequisites) instead.
-
-Release packages support Linux x86_64 and Apple Silicon macOS. Python installation needs 3.10+; no Rust toolchain or Docker Daemon is needed.
+For a first install, [run Alpine with the stable CLI](container-quickstart.md).
+Use this guide to choose an installation method, check your host or switch builds.
+Release packages support Linux x86_64 and Apple Silicon macOS.
 
 Windows x86_64 users can build the experimental WHP container CLI from source. See the [Windows profile](../reference/platforms.md#windows-startup) for firmware and host prerequisites.
 
@@ -16,11 +14,17 @@ Windows x86_64 users can build the experimental WHP container CLI from source. S
 
 ## 1. Install the CLI {#install-cli}
 
-Use pip for the released CLI and the image example. The `v0.4.0` source tag
-has `spawn --safe` and interactive apply, but no `run @host`. Installing
-`pvisor-sandbox` does not build the checkout you are reading.
+Choose **one** method. The command is `pvisor` regardless of how you install it.
 
-Use a regular user terminal. Check Python first:
+| If you need… | Use |
+| --- | --- |
+| A stable CLI without Python | [Shell installer](#shell-installer) or [Homebrew / native archive](#native-downloads) |
+| An isolated Python installation | [pip in a virtual environment](#pip-install) |
+| A feature missing from your release | [Nightly or a source build](#nightly-source), then [check the required options](#verify-installation) |
+
+### Install with pip {#pip-install}
+
+The `pvisor-sandbox` wheel installs the released CLI, not your checkout. Check Python first:
 
 ```bash
 python3 --version
@@ -29,14 +33,14 @@ python3 --version
 Expect 3.10 or newer. Create a dedicated virtual environment and install:
 
 ```bash
-python3 -m venv ~/.venvs/pvisor
-source ~/.venvs/pvisor/bin/activate
+python3 -m venv ~/.venvs/pvisor &&
+source ~/.venvs/pvisor/bin/activate &&
 python -m pip install pvisor-sandbox
 ```
 
 The installed command is `pvisor`; the Python distribution is `pvisor-sandbox`. In a new terminal, run `source ~/.venvs/pvisor/bin/activate` before using the CLI. If `venv` is unavailable, install your operating system's Python venv support first.
 
-You can also install into an existing project virtual environment. For installation without Python, use the [shell installer](#shell-installer), [Homebrew or native packages](#native-downloads) below.
+`command -v pvisor` should point to `$HOME/.venvs/pvisor/bin/pvisor` in this environment.
 
 <a id="2-check-platform-prerequisites"></a>
 
@@ -123,8 +127,10 @@ Use a [VM workspace](first-run.md#macos-stage) to stage changes. Host staging is
 
 ## 3. Check the installation {#verify-installation}
 
-For a release, `hello` completes the image check; missing `doctor` is not a boot failure.
-For the current source build, run `pvisor doctor` in the same terminal and check the row for your task.
+If the stable CLI printed `hello`, the VM booted. Stable `0.4.0` supports
+Linux `:stage` binds and `review --diff`, but lacks `doctor`, `review --files`,
+`drop -i` and `run --workspace-stage`. The full staging walkthrough needs a newer build.
+On a current source build, run `pvisor doctor` and check the row for your task.
 
 | Goal | Next step |
 | --- | --- |
@@ -164,7 +170,8 @@ on the host, while newer builds may start a VM.
 | `pvisor` is missing | Reactivate the virtual environment; native-package users should add the package's `bin` to `PATH`. |
 | pip reports a system-managed Python environment | Install in the virtual environment above. |
 | No package matches the platform | Check Python version and system architecture; see the [platform matrix](../reference/platforms.md). |
-| CLI works but task startup fails | Check [Linux FUSE and user namespaces](#local-prerequisites). On macOS use a VM for staged changes. |
+| An image downloads but the VM fails to start | Check [KVM or Hypervisor.framework](#docker-prerequisites) in the terminal running the command. |
+| A Linux `@host` task fails to start | Check [FUSE and user namespaces](#local-prerequisites). On macOS use a [VM workspace](first-run.md#macos-stage). |
 
 ## 4. Complete your first task {#next-steps}
 
@@ -178,11 +185,16 @@ on the host, while newer builds may start a VM.
 
 ### Upgrade and uninstall {#upgrade-and-uninstall}
 
-Run these commands in the Python environment where pVisor is installed:
+To **upgrade** the wheel, activate the Python environment you installed it in:
 
 ```bash
 python -m pip install --upgrade pvisor-sandbox
-# Uninstall when needed:
+```
+
+Check `pvisor --version`. To **uninstall** the wheel instead, confirm the
+environment with `python -m pip show pvisor-sandbox` before removing it:
+
+```bash
 python -m pip uninstall pvisor-sandbox
 ```
 
@@ -191,7 +203,8 @@ Uninstalling leaves task state and user caches in place.
 ### Install with `sh` {#shell-installer}
 
 On Linux x86_64 or Apple Silicon macOS, use `sh`, `curl`, `tar` and either
-`sha256sum` or `shasum`. Both commands run the installer from the project
+`sha256sum` or `shasum`. Keep `flock` or Perl available for installation locking.
+Both commands run the installer from the project
 repository. It downloads the native archive for the chosen channel from
 GitHub Releases and checks its SHA-256 before installing. It does not need
 Python, Cargo or `sudo`. To review the script first, download it without
@@ -203,23 +216,30 @@ Install the latest stable release:
 curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh
 ```
 
-Install the latest nightly build from `main`:
+After `Installed pVisor`, use the stable CLI in this terminal:
+
+```sh
+export PATH="$HOME/.local/share/pvisor/cli/current/bin:$PATH"
+command -v pvisor
+pvisor --version
+```
+
+The path should end in `cli/current/bin/pvisor`. For a **nightly** build
+from `main`, use this installer instead:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/DeepLinkNext/pVisor/main/scripts/install.sh | sh -s -- --nightly
 ```
 
-Verify the installed version without changing `PATH`:
+Check the nightly binary without switching the active CLI:
 
 ```sh
-"$HOME/.local/share/pvisor/cli/current/bin/pvisor" --version
 "$HOME/.local/share/pvisor/cli-nightly/current/bin/pvisor" --version
 ```
 
-Check only the channel you installed. Nightly versions include the build
-suffix `+g<run-number>.<commit>`. The channels have separate install directories
-by default; add the desired `current/bin` to `PATH`. The script does not
-edit shell startup files or start services.
+Nightly versions include the suffix `+g<run-number>.<commit>`. To switch this
+terminal to nightly, use `cli-nightly/current/bin` instead of `cli/current/bin`
+in the `export` above. The installer does not edit shell startup files or start services.
 
 Rerun a channel's command to upgrade it. Pass `--version 0.4.0` to `sh -s --`
 to pin or roll back stable. Nightly always installs from the rolling nightly
@@ -236,7 +256,7 @@ user caches stay in place.
 Install from the [project Homebrew tap](https://github.com/DeepLink-org/Formula):
 
 ```bash
-brew tap DeepLink-org/formula https://github.com/DeepLink-org/Formula.git
+brew tap DeepLink-org/formula https://github.com/DeepLink-org/Formula.git &&
 brew install DeepLink-org/formula/pvisor
 ```
 
@@ -279,7 +299,7 @@ The installer checks the downloaded wheel against `SHA256SUMS` from the same
 release before passing the local file to pip. If verification fails, it stops
 without changing the Python environment.
 
-For the staged demo, use a `devel` revision with the required options.
+For the staged demo, choose a source revision with the required options.
 Follow the [development instructions](../community/development.md) to prepare the
 toolchain. From the repository root with the default target directory:
 

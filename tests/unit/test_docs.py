@@ -1,5 +1,6 @@
 """Bilingual docs cannot silently lose a page or drift in examples/revisions."""
 
+import os
 import runpy
 import unittest
 from unittest import mock
@@ -149,12 +150,24 @@ def _make_generated_site(tmp_path, resources):
 
 
 class DocsTests(unittest.TestCase):
+    def test_polling_watcher_needs_no_inotify_quota(self):
+        probe = runpy.run_path(str(SITE_CHECK))["check_build_resources"]
+        with (
+            mock.patch("sys.platform", "linux"),
+            mock.patch.dict(os.environ, {"ZENSICAL_POLL_WATCHER": "1"}),
+            mock.patch("ctypes.CDLL") as libc,
+        ):
+            probe()
+            libc.assert_not_called()
+
     def test_exhausted_watches_stop_before_touching_site_and_close_probe(self):
         import ctypes
         import errno
 
         probe = runpy.run_path(str(SITE_CHECK))["check_build_resources"]
         with workspace() as (tmp_path, resources):
+            resources.enter_context(mock.patch.dict(os.environ))
+            os.environ.pop("ZENSICAL_POLL_WATCHER", None)
             (tmp_path / "src/zh").mkdir(parents=True)
             (tmp_path / "site").mkdir()
             page = tmp_path / "site/index.html"

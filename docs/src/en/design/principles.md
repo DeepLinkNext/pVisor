@@ -1,6 +1,6 @@
 # Core design principles
 
-Operation describes the request. pVisor owns execution and publishes status and results.
+An execution result answers what ran. A review identifies pending changes. An apply record identifies a writeback batch. A test result covers the file view and environment the test actually used. Keep those facts separate when adding a backend or frontend.
 
 ![Requests, effective decisions, installed controls and observations retain separate authority](assets/evidence-flow.svg)
 
@@ -26,7 +26,11 @@ Actual interception mechanisms provide file and network controls. Guarantees mus
 
 ## Review files before applying them
 
-With staging enabled, workspace changes stay in the Overlay; explicit review and apply change the target. Failed execution can still leave reviewable changes. See [Capabilities and evidence](../concepts/capabilities-and-evidence.md) for recovery scopes and irreversible external effects.
+Keep direct mounts live. For staged writes, review reads the proposal; only apply writes selected changes to the target. A confirmed nonzero exit can leave a useful proposal. A missing completion receipt requires [reconciliation](failure-semantics.md#reconciliation). Check the [execution and acceptance boundaries](../security/index.md#boundaries) separately.
+
+## Optimize within the requested guarantees {#optimization}
+
+When comparing backends, hold the required isolation, sharing semantics and recovery scope constant. A pinned lower cannot replace a live directory if the program must observe later edits. Decide before dispatch: a publication error after execution may follow an irreversible external effect. Never replay the workload to try a different storage backend.
 
 ## Records reconstruct facts
 
