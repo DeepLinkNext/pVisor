@@ -1,4 +1,4 @@
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 use pvisor_overlay_core::{OverlayCore, sys};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -539,6 +539,57 @@ struct ImageReader {
     file: File,
     offset: u64,
 }
+
+impl ImageReader {
+    fn open(path: PathBuf) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            file,
+            offset: 0,
+        })
+    }
+}
+
+// COPY ownership is resolved against the destination stage, never host NSS.
+pub(super) fn account_id(core: &OverlayCore, file: &str, name: &str) -> anyhow::Result<u32> {
+    use std::io::Read;
+    if let Ok(id) = name.parse() {
+        return Ok(id);
+    }
+    let path = resolve(core, Path::new(file), true)?;
+    let entry = core
+        .resolve_checked(&path)?
+        .with_context(|| format!("COPY --chown: missing image /{file}"))?;
+    let metadata = fs::symlink_metadata(&entry.path)?;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    ensure!(
+        metadata.is_file() && metadata.len() <= LIMIT,
+        "COPY --chown: invalid image /{file}"
+    );
+    let mut body = Vec::new();
+    ImageReader::open(entry.path)?
+        .take(LIMIT + 1)
+        .read_to_end(&mut body)?;
+    ensure!(
+        body.len() as u64 <= LIMIT,
+        "COPY --chown: oversized image /{file}"
+    );
+    for line in body.split(|&byte| byte == b'\n') {
+        let mut fields = line.split(|&byte| byte == b':');
+        if fields.next() == Some(name.as_bytes()) {
+            let id = fields.nth(1).context("missing account ID")?;
+            return std::str::from_utf8(id)?
+                .parse()
+                .context("invalid image account ID");
+        }
+    }
+    bail!("COPY --chown: {name:?} not found in image /{file}")
+}
+
 impl io::Read for ImageReader {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() {
@@ -632,18 +683,7 @@ pub(super) fn export(core: &OverlayCore, output: &Path) -> anyhow::Result<()> {
                 header.set_size(m.len());
                 header.set_entry_type(tar::EntryType::Regular);
                 header.set_cksum();
-                archive.append_data(
-                    &mut header,
-                    name,
-                    ImageReader {
-                        path: backing.clone(),
-                        offset: 0,
-                        file: OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                            .open(&backing)?,
-                    },
-                )?;
+                archive.append_data(&mut header, name, ImageReader::open(backing.clone())?)?;
             }
         } else {
             bail!("cannot export special image file: {}", rel.display());

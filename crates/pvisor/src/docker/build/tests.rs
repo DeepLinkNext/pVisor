@@ -65,6 +65,21 @@ fn options(context: &Path) -> BuildOptions {
 #[case::bad_volume("FROM scratch\nVOLUME relative", "VOLUME")]
 #[case::bad_health("FROM scratch\nHEALTHCHECK --retries=0 CMD true", "retries")]
 #[case::bad_copy("FROM scratch\nCOPY --chmod=xyz file /file", "--chmod")]
+#[case::bad_owner("FROM scratch\nCOPY --chown=name: file /file", "--chown")]
+#[case::bad_cache(
+    "FROM scratch\nRUN --mount=type=cache,target=../work true",
+    "destination"
+)]
+#[case::cache_source(
+    "FROM scratch\nRUN --mount=type=cache,target=/a,source=/tmp true",
+    "mount"
+)]
+#[case::overlap(
+    "FROM scratch\nRUN --mount=type=cache,target=/a --mount=type=cache,target=/a/b true",
+    "overlap"
+)]
+#[case::bind("FROM scratch\nRUN --mount=type=bind,target=/a true", "mount")]
+#[case::bad_cache_command("FROM scratch\nRUN --mount=type=cache,target=/a [invalid]", "JSON")]
 #[case::missing_stage("FROM scratch\nCOPY --from=typo /a /a", "typo")]
 #[case::forward_stage("FROM scratch\nCOPY --from=1 /a /a\nFROM scratch", "completed stage")]
 #[case::traversal("FROM scratch\nCOPY ../private /private", "escapes context")]
@@ -111,6 +126,51 @@ COPY . /all
 }
 
 #[test]
+fn build_copy_named_ownership_uses_only_destination_image_accounts() {
+    let root = tempfile::tempdir().unwrap();
+    let context = root.path().join("context");
+    fs::create_dir(&context).unwrap();
+    let opts = options(&context);
+    fs::write(context.join("passwd"), "worker:x:701:702::/:/bin/false\n").unwrap();
+    fs::write(context.join("group"), "staff:x:707:\n").unwrap();
+    fs::write(context.join("payload"), "text").unwrap();
+    fs::write(
+        &opts.file,
+        "\
+FROM scratch AS data
+COPY payload /payload
+FROM scratch
+COPY passwd /etc/passwd
+COPY group /etc/group
+COPY --from=data --chown=worker:staff /payload /result
+COPY --chown=worker payload /result2
+",
+    )
+    .unwrap();
+    let store = Store::open(root.path().join("store")).unwrap();
+    let image = build(&store, &opts).unwrap();
+    let opened = store.open_image(&image).unwrap();
+    pvisor_overlay_core::backend::materialize_tree(opened.rootfs()).unwrap();
+    for (path, group) in [("result", 707), ("result2", 701)] {
+        let path = opened.rootfs().join(path);
+        let (uid, gid, _) =
+            filesystem::identity(&path, &fs::symlink_metadata(&path).unwrap()).unwrap();
+        assert_eq!((uid, gid), (701, group));
+    }
+    fs::write(
+        &opts.file,
+        "FROM scratch\nCOPY --chown=root:root payload /file",
+    )
+    .unwrap();
+    let error = format!("{:#}", build(&store, &opts).unwrap_err());
+    assert!(error.contains("missing image /etc/passwd"), "{error}");
+    assert_eq!(
+        store.local_image("example:test").unwrap().unwrap().id,
+        image.id
+    );
+}
+
+#[test]
 fn build_skips_unrelated_stages_without_renumbering_copy_dependencies() {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("src");
@@ -145,6 +205,68 @@ COPY --from=2 /data /data
             .unwrap(),
         b"kept"
     );
+}
+
+#[test]
+fn build_check_delimits_unused_heredocs_without_discovering_fake_stages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path());
+    fs::write(
+        &opts.file,
+        "\
+FROM scratch AS tools
+RUN <<-'BODY'
+FROM scratch AS fake
+COPY missing /fake
+\tBODY
+FROM scratch AS builder
+COPY data /data
+FROM builder AS dev-envs
+RUN <<EOF
+exit 3
+EOF
+COPY --from=another/image / /",
+    )
+    .unwrap();
+    fs::write(dir.path().join("data"), "ok").unwrap();
+    opts.target = Some("builder".into());
+    let recipe = prepare(None, &opts, None).unwrap().recipe;
+    assert_eq!(recipe.stages.len(), 2);
+    assert_eq!(recipe.local_sources, [(7, "data".into())]);
+    for (target, reason) in [
+        ("fake", "unknown target"),
+        ("tools", "heredoc"),
+        ("dev-envs", "heredoc"),
+    ] {
+        opts.target = Some(target.into());
+        let error = format!("{:#}", check(&opts, None).unwrap_err());
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[rstest::rstest]
+#[case::unterminated(
+    "FROM scratch AS ok\nFROM ok\nRUN <<EOF\nFROM scratch",
+    "unterminated heredoc"
+)]
+#[case::base(
+    "FROM scratch AS base\nRUN <<EOF\ntrue\nEOF\nFROM base AS ok",
+    "heredoc"
+)]
+#[case::copy(
+    "FROM scratch AS base\nRUN --mount=type=secret true\nFROM scratch AS ok\nCOPY --from=0 /a /b",
+    "mount"
+)]
+fn build_check_rejects_malformed_or_required_unsupported_steps(
+    #[case] text: &str,
+    #[case] reason: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path());
+    opts.target = Some("ok".into());
+    fs::write(&opts.file, text).unwrap();
+    let error = format!("{:#}", check(&opts, None).unwrap_err());
+    assert!(error.contains(reason), "{error}");
 }
 
 #[test]

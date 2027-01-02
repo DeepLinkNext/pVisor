@@ -1,6 +1,7 @@
 use anyhow::{Context, bail, ensure};
 use pvisor_init::api::GuestSignal;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub(super) struct Instruction {
@@ -22,26 +23,30 @@ pub(super) struct Stage {
     pub steps: Vec<Instruction>,
     pub needed: bool,
     platform: Option<String>,
-    dependencies: Vec<usize>,
-    dynamic_source: bool,
-    local_sources: Vec<(usize, String)>,
 }
 
 impl Instruction {
     fn check_syntax(&self) -> anyhow::Result<()> {
         let value = self.value.as_str();
         let literal = !value.contains('$');
+        ensure!(!value.contains("<<"), "unsupported heredoc");
         match self.name.as_str() {
+            "RUN" => {
+                let (command, _) = run_arguments(value)?;
+                if command.starts_with('[') {
+                    ensure!(!words(command)?.is_empty(), "empty command array");
+                }
+            }
             "ARG" => {
                 let (key, default) = value.split_once('=').unwrap_or((value, ""));
                 ensure!(valid_variable(key), "invalid ARG name");
                 expanded_words(default, &BTreeMap::new())?;
             }
             "SHELL" if !value.starts_with('[') => bail!("SHELL requires a JSON string array"),
-            "RUN" | "CMD" | "ENTRYPOINT" | "SHELL" if value.starts_with('[') => {
+            "CMD" | "ENTRYPOINT" | "SHELL" if value.starts_with('[') => {
                 let argv = words(value)?;
                 ensure!(
-                    !matches!(self.name.as_str(), "SHELL" | "RUN") || !argv.is_empty(),
+                    self.name != "SHELL" || !argv.is_empty(),
                     "empty command array"
                 );
             }
@@ -114,8 +119,8 @@ pub(super) fn stage_index<'a>(
 }
 
 // Stage-local ARGs never affect FROM. Stop resolving bases at the requested target.
-pub(super) fn plan(
-    instructions: Vec<Instruction>,
+pub(super) fn parse(
+    text: &str,
     supplied: &BTreeMap<String, String>,
     target: Option<&str>,
 ) -> anyhow::Result<Recipe> {
@@ -131,14 +136,11 @@ pub(super) fn plan(
     ]);
     let mut stages = Vec::<Stage>::new();
     let mut selected = false;
-    for instruction in instructions {
+    for instruction in instructions(text)? {
         let line = instruction.line;
         if selected && instruction.name == "FROM" {
             break;
         }
-        instruction
-            .check_syntax()
-            .with_context(|| format!("Dockerfile line {line} ({})", instruction.name))?;
         if instruction.name == "FROM" {
             let mut from = words(&expand(&instruction.value, &globals)?)
                 .with_context(|| format!("Dockerfile line {line} (FROM)"))?;
@@ -170,38 +172,15 @@ pub(super) fn plan(
                 name.eq_ignore_ascii_case(target)
                     || target.parse::<usize>().ok() == Some(stages.len())
             });
-            let base = from.remove(0);
-            let parent = stage_index(stages.iter().map(|s| s.name.as_str()), &base);
             stages.push(Stage {
                 from: instruction,
-                base,
+                base: from.remove(0),
                 name,
                 steps: vec![],
                 needed: false,
                 platform,
-                dependencies: parent.into_iter().collect(),
-                dynamic_source: false,
-                local_sources: vec![],
             });
-        } else if let Some((stage, completed)) = stages.split_last_mut() {
-            if instruction.name == "COPY" {
-                let copy = super::copy_arguments(&instruction.value, None)
-                    .with_context(|| format!("Dockerfile line {line} (COPY)"))?;
-                if let Some(from) = copy.from {
-                    if from.contains('$') {
-                        // An image ENV or a preceding ARG may choose any completed stage.
-                        stage.dynamic_source = true;
-                    } else {
-                        let index = stage_index(completed.iter().map(|s| s.name.as_str()), &from)
-                            .with_context(|| format!("Dockerfile line {line}: COPY --from={from} must name a completed stage"))?;
-                        stage.dependencies.push(index);
-                    }
-                } else {
-                    stage
-                        .local_sources
-                        .extend(copy.paths.into_iter().map(|path| (line, path)));
-                }
-            }
+        } else if let Some(stage) = stages.last_mut() {
             stage.steps.push(instruction);
         } else {
             ensure!(
@@ -209,8 +188,76 @@ pub(super) fn plan(
                 "Dockerfile line {line}: only ARG may precede FROM"
             );
             instruction
+                .check_syntax()
+                .with_context(|| format!("Dockerfile line {line} (ARG)"))?;
+            instruction
                 .apply_arg(&mut globals, supplied, &BTreeMap::new())
                 .with_context(|| format!("Dockerfile line {line} (ARG)"))?;
+        }
+    }
+    // All edges point backwards. Preserve original positions for numeric references.
+    stages
+        .last_mut()
+        .context("Dockerfile requires FROM")?
+        .needed = target.is_none() || selected;
+    let mut local_sources = Vec::new();
+    for index in (0..stages.len()).rev() {
+        let (earlier, current) = stages.split_at_mut(index);
+        let stage = &current[0];
+        if stage.needed {
+            if let Some(platform) = &stage.platform {
+                super::require_native_platform(platform)
+                    .with_context(|| format!("Dockerfile line {} (FROM)", stage.from.line))?;
+            }
+            if let Some(parent) = stage_index(earlier.iter().map(|s| s.name.as_str()), &stage.base)
+            {
+                earlier[parent].needed = true;
+            }
+        }
+        for step in &stage.steps {
+            let line = step.line;
+            let context = || {
+                format!(
+                    "Dockerfile line {line} ({}) in stage {}",
+                    step.name, stage.name
+                )
+            };
+            if stage.needed {
+                step.check_syntax().with_context(context)?;
+            }
+            // COPY operands and forward references are structural even for skipped stages.
+            if step.name != "COPY" || step.value.contains("<<") {
+                continue;
+            }
+            let copy = super::copy_arguments(&step.value, None).with_context(context)?;
+            match copy.from {
+                // An image ENV or a preceding ARG may select any earlier stage.
+                Some(from) if from.contains('$') => {
+                    if stage.needed {
+                        for dependency in earlier.iter_mut() {
+                            dependency.needed = true;
+                        }
+                    }
+                }
+                Some(from) => {
+                    if let Some(dependency) =
+                        stage_index(earlier.iter().map(|s| s.name.as_str()), &from)
+                    {
+                        earlier[dependency].needed |= stage.needed;
+                    } else if stage.needed
+                        || from.parse::<usize>().is_ok()
+                        || current.iter().any(|s| s.name.eq_ignore_ascii_case(&from))
+                    {
+                        bail!(
+                            "Dockerfile line {line}: COPY --from={from} must name a completed stage"
+                        );
+                    }
+                }
+                None if stage.needed => {
+                    local_sources.extend(copy.paths.into_iter().map(|path| (line, path)))
+                }
+                None => {}
+            }
         }
     }
     if let Some(target) = target
@@ -225,35 +272,6 @@ pub(super) fn plan(
                 .join(", ")
         );
     }
-    // All edges point backwards. Preserve original positions for numeric references.
-    stages
-        .last_mut()
-        .context("Dockerfile requires FROM")?
-        .needed = true;
-    for index in (0..stages.len()).rev() {
-        let (earlier, current) = stages.split_at_mut(index);
-        let stage = &current[0];
-        if stage.needed {
-            if let Some(platform) = &stage.platform {
-                super::require_native_platform(platform)
-                    .with_context(|| format!("Dockerfile line {} (FROM)", stage.from.line))?;
-            }
-            if stage.dynamic_source {
-                for dependency in earlier {
-                    dependency.needed = true;
-                }
-            } else {
-                for &dependency in &stage.dependencies {
-                    earlier[dependency].needed = true;
-                }
-            }
-        }
-    }
-    let local_sources = stages
-        .iter_mut()
-        .filter(|stage| stage.needed)
-        .flat_map(|stage| std::mem::take(&mut stage.local_sources))
-        .collect();
     Ok(Recipe {
         globals,
         stages,
@@ -261,12 +279,63 @@ pub(super) fn plan(
     })
 }
 
-pub(super) fn parse(text: &str) -> anyhow::Result<Vec<Instruction>> {
+// Recognize the boundary even in unused stages: the body may contain FROM
+// or COPY text. Execution support is checked only after selecting stages.
+fn skip_heredoc<'a>(
+    value: &str,
+    lines: &mut impl Iterator<Item = (usize, &'a str)>,
+) -> anyhow::Result<()> {
+    let mut rest = value;
+    while rest.starts_with("--") {
+        rest = rest
+            .split_once(char::is_whitespace)
+            .context("expected heredoc")?
+            .1
+            .trim_start();
+    }
+    let spec = rest
+        .strip_prefix("<<")
+        .context("unsupported heredoc syntax")?;
+    let strip_tabs = spec.starts_with('-');
+    let spec = spec.strip_prefix('-').unwrap_or(spec);
+    let token = spec
+        .split_whitespace()
+        .next()
+        .context("missing heredoc delimiter")?;
+    let delimiter = token
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| token.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(token);
+    ensure!(
+        !spec.starts_with(char::is_whitespace)
+            && !spec.contains("<<")
+            && !delimiter.is_empty()
+            && delimiter
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+        "unsupported heredoc delimiter"
+    );
+    for (_, line) in lines {
+        let line = if strip_tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if line == delimiter {
+            return Ok(());
+        }
+    }
+    bail!("unterminated heredoc {delimiter}")
+}
+
+fn instructions(text: &str) -> anyhow::Result<Vec<Instruction>> {
     ensure!(!text.contains('\0'), "Dockerfile contains NUL");
     let mut result = Vec::new();
     let mut pending = String::new();
     let mut start = 0;
-    for (index, line) in text.lines().enumerate() {
+    let mut lines = text.lines().enumerate();
+    while let Some((index, line)) = lines.next() {
         let line = line.trim();
         if line.starts_with('#') || line.is_empty() {
             ensure!(
@@ -314,14 +383,15 @@ pub(super) fn parse(text: &str) -> anyhow::Result<Vec<Instruction>> {
             "Dockerfile line {start}: unsupported instruction {name}"
         );
         let value = value.trim().to_owned();
-        ensure!(
-            !value.is_empty() && !value.contains("<<"),
-            "Dockerfile line {start}: empty argument or unsupported heredoc"
-        );
-        ensure!(
-            name != "RUN" || !value.starts_with("--"),
-            "Dockerfile line {start}: RUN flags/mounts are not supported"
-        );
+        ensure!(!value.is_empty(), "Dockerfile line {start}: empty argument");
+        if value.contains("<<") {
+            ensure!(
+                matches!(name.as_str(), "RUN" | "COPY"),
+                "Dockerfile line {start}: unsupported heredoc"
+            );
+            skip_heredoc(&value, &mut lines)
+                .with_context(|| format!("Dockerfile line {start} ({name})"))?;
+        }
         result.push(Instruction {
             line: start,
             name,
@@ -338,6 +408,47 @@ pub(super) fn parse(text: &str) -> anyhow::Result<Vec<Instruction>> {
         "Dockerfile requires FROM"
     );
     Ok(result)
+}
+
+// Only build-private caches are writable. No option may select a host path.
+pub(super) fn run_arguments(mut value: &str) -> anyhow::Result<(&str, Vec<&Path>)> {
+    let mut targets = Vec::<&Path>::new();
+    while value.starts_with("--") {
+        let (flag, command) = value
+            .split_once(char::is_whitespace)
+            .context("RUN requires a command after flags")?;
+        let options = flag
+            .strip_prefix("--mount=")
+            .context("unsupported RUN flag")?;
+        let mut cache = false;
+        let mut target = None;
+        for option in options.split(',') {
+            match option.split_once('=') {
+                Some(("type", "cache")) if !cache => cache = true,
+                Some(("target" | "dst" | "destination", path)) if target.is_none() => {
+                    ensure!(
+                        !path.contains(['$', '"', '\'', '\\']),
+                        "RUN cache mount target must be a literal path"
+                    );
+                    target = Some(Path::new(path));
+                }
+                _ => bail!("unsupported RUN mount option; use --mount=type=cache,target=/path"),
+            }
+        }
+        ensure!(cache, "only RUN cache mounts are supported");
+        let target = target.context("RUN cache mount requires a target")?;
+        super::validate_target(target)?;
+        ensure!(
+            !targets
+                .iter()
+                .any(|other| other.starts_with(target) || target.starts_with(other)),
+            "RUN cache mount targets overlap"
+        );
+        targets.push(target);
+        value = command.trim_start();
+    }
+    ensure!(!value.is_empty(), "RUN requires a command");
+    Ok((value, targets))
 }
 
 // Tokenize Dockerfile arguments, not shell commands. RUN shell text stays intact.
@@ -514,10 +625,17 @@ mod tests {
     use super::*;
     #[test]
     fn parses_continuations_and_literal_json_without_shell_execution() {
-        let p=parse("ARG BASE=alpine\nFROM $BASE AS build\nRUN echo x \\\n&& echo y\nCOPY [\"a b\",\"/out/\"]\n").unwrap();
+        let p=instructions("ARG BASE=alpine\nFROM $BASE AS build\nRUN echo x \\\n&& echo y\nCOPY [\"a b\",\"/out/\"]\n").unwrap();
         assert_eq!(p[2].value, "echo x  && echo y");
         assert_eq!(words(&p[3].value).unwrap(), ["a b", "/out/"]);
-        assert!(parse("FROM scratch\nRUN --mount=type=secret x").is_err());
+        assert!(
+            parse(
+                "FROM scratch\nRUN --mount=type=secret x",
+                &BTreeMap::new(),
+                None
+            )
+            .is_err()
+        );
         assert!(words("\"unterminated").is_err());
         assert!(expand("${X:-fallback}", &BTreeMap::new()).is_err());
         assert_eq!(

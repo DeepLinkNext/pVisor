@@ -1,5 +1,6 @@
 //! Sequential Dockerfile builds. Each RUN self-executes a fresh native VM;
-//! only its private overlay is writable. No Docker daemon or host shell is used.
+//! only its private overlay and build-scoped caches are writable.
+//! No Docker daemon or host shell is used.
 #![deny(missing_docs)]
 use super::*;
 use pvisor_core::persistence::Persistence;
@@ -80,8 +81,8 @@ struct Inputs {
 
 /// Check local inputs, instruction syntax, stages and visible literal COPY sources.
 /// Reads directory entries, not COPY payloads. Does not open storage, pull images,
-/// run commands or write outputs. Store overlap, dynamic paths and the contents
-/// of previous stages require a real build.
+/// run commands or write outputs. Store overlap, dynamic paths, named owner
+/// lookup and the contents of previous stages require a real build.
 pub fn check(options: &BuildOptions, ignore_file: Option<&Path>) -> anyhow::Result<()> {
     let Inputs {
         context,
@@ -189,9 +190,7 @@ fn prepare(
             format!("cannot read Dockerfile at {:?}", options.file)
         }
     })?;
-    let instructions = dockerfile::parse(&text)
-        .with_context(|| format!("invalid build definition {:?}", options.file))?;
-    let recipe = dockerfile::plan(instructions, &options.build_args, options.target.as_deref())
+    let recipe = dockerfile::parse(&text, &options.build_args, options.target.as_deref())
         .map_err(|error| anyhow::anyhow!("{:?}: {error:#}", options.file))?;
     let ignore = ignore_rules(&context, &options.file, ignore_file)?;
     Ok(Inputs {
@@ -207,8 +206,9 @@ fn prepare(
 /// Failure keeps prior tags unchanged; successful registry pulls may be retained.
 /// Scratch and multi-stage builds, common configuration instructions and local
 /// COPY are supported. Successful RUN checkpoints are reused locally and builds
-/// export one flattened filesystem layer. Non-local contexts, ADD, ONBUILD,
-/// RUN mounts/heredocs and foreign execution are rejected. The calling binary
+/// export one flattened filesystem layer. RUN cache mounts share scratch
+/// directories only within this build. Non-local contexts, ADD, ONBUILD,
+/// other RUN mounts, heredoc execution and foreign execution are rejected. The calling binary
 /// must dispatch [`super::internal_if_requested`] before ordinary startup.
 pub fn build(store: &Store, options: &BuildOptions) -> anyhow::Result<Image> {
     build_with_format(store, options, ImageFormat::Oci, None)
@@ -381,14 +381,15 @@ fn build_stage(
                         stage.cmd_set = cmd_set;
                         return Ok(stage);
                     }
-                    let argv = if instruction.value.starts_with('[') {
-                        words(&instruction.value)?
+                    let (command, targets) = dockerfile::run_arguments(&instruction.value)?;
+                    let argv = if command.starts_with('[') {
+                        words(command)?
                     } else {
                         let mut a = stage.shell()?;
-                        a.push(instruction.value.clone());
+                        a.push(command.to_owned());
                         a
                     };
-                    stage.run(argv, &env, options)?;
+                    stage.run(argv, &env, options, targets)?;
                     let name = stage.name.clone();
                     let cmd_set = stage.cmd_set;
                     let built = stage.finish(builder.work, args.clone())?;
@@ -915,6 +916,7 @@ impl Stage {
         argv: Vec<String>,
         env: &BTreeMap<String, String>,
         options: &BuildOptions,
+        targets: Vec<&Path>,
     ) -> anyhow::Result<()> {
         self.checkpoint = None;
         ensure!(!argv.is_empty(), "RUN has no command");
@@ -924,6 +926,20 @@ impl Stage {
         profile.env.clone_from(env);
         profile.cwd.clone_from(&self.image.cwd);
         profile.user.clone_from(&self.image.user);
+        // The store belongs to this build's TempDir. Mount contents are
+        // shared between RUNs, never part of the overlay or its checkpoints.
+        for target in targets {
+            let key = digest(target.as_os_str().as_encoded_bytes());
+            let source = self.store.root.join(format!("cache-{}", &key[7..]));
+            private_directory(&source)?;
+            profile.config.mounts.push(Mount {
+                source,
+                target: target.into(),
+                read_only: false,
+                staged: false,
+                volume: None,
+            });
+        }
         self.instance = session.transition(Transition::Start)?.publish()?;
         let mut command = Command::new(std::env::current_exe()?);
         command
@@ -973,6 +989,7 @@ impl Stage {
         self.checkpoint = None;
         let (root, selected, destination, owner, mode) = inputs;
         let core = self.core()?;
+        let owner = owner.resolve(&core)?;
         let target = filesystem::path(&destination, &self.image.cwd)?;
         let target = filesystem::resolve(&core, &target, true)?;
         let is_dir = destination.ends_with('/')
@@ -1073,13 +1090,56 @@ impl Stage {
     }
 }
 
-type CopySources = (PathBuf, Vec<PathBuf>, String, (u32, u32), Option<u32>);
+type CopySources = (PathBuf, Vec<PathBuf>, String, CopyOwner, Option<u32>);
+
+#[derive(Default)]
+struct CopyOwner {
+    user: String,
+    group: Option<String>,
+}
+
+impl CopyOwner {
+    fn parse(value: &str) -> anyhow::Result<Self> {
+        let (user, group) = value
+            .split_once(':')
+            .map_or((value, None), |(u, g)| (u, Some(g)));
+        for part in std::iter::once(user).chain(group) {
+            ensure!(
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)),
+                "invalid COPY --chown user or group"
+            );
+            if part.bytes().all(|c| c.is_ascii_digit()) {
+                part.parse::<u32>()
+                    .context("invalid COPY --chown numeric ID")?;
+            }
+        }
+        Ok(Self {
+            user: user.into(),
+            group: group.map(str::to_owned),
+        })
+    }
+
+    fn resolve(self, core: &OverlayCore) -> anyhow::Result<(u32, u32)> {
+        if self.user.is_empty() {
+            return Ok((0, 0));
+        }
+        let uid = filesystem::account_id(core, "etc/passwd", &self.user)?;
+        let gid = match self.group {
+            Some(group) => filesystem::account_id(core, "etc/group", &group)?,
+            None => uid,
+        };
+        Ok((uid, gid))
+    }
+}
 
 struct CopyArguments {
     from: Option<String>,
     paths: Vec<String>,
     destination: String,
-    owner: (u32, u32),
+    owner: CopyOwner,
     mode: Option<u32>,
 }
 
@@ -1091,7 +1151,7 @@ fn copy_arguments(
 ) -> anyhow::Result<CopyArguments> {
     let mut rest = value;
     let mut from = None;
-    let mut owner = (0, 0);
+    let mut owner = CopyOwner::default();
     let mut mode = None;
     while rest.starts_with("--") {
         let (flag, next) = rest
@@ -1111,15 +1171,7 @@ fn copy_arguments(
                 ensure!(parsed <= 0o7777, "invalid COPY mode");
                 mode = Some(parsed);
             }
-            "--chown" => {
-                let (a, b) = val.split_once(':').unwrap_or((&val, &val));
-                owner = (
-                    a.parse()
-                        .context("COPY --chown currently requires numeric UID:GID")?,
-                    b.parse()
-                        .context("COPY --chown currently requires numeric UID:GID")?,
-                );
-            }
+            "--chown" => owner = CopyOwner::parse(&val)?,
             _ => bail!("unsupported COPY flag {key}"),
         }
         rest = next.trim_start();
