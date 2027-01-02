@@ -332,3 +332,104 @@ fn compose_env_files_resolve_from_config_directory_and_failure_preserves_inputs(
         assert!(!root.join("sessions").exists());
     }
 }
+
+#[test]
+fn compose_config_project_variables_and_service_selection_match_compose() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("defaultname");
+    fs::create_dir(&project).unwrap();
+    let services = r#"
+services:
+  api:
+    image: "${COMPOSE_PROJECT_NAME}/api:dev"
+    depends_on: [db, cache]
+  db: {image: postgres:16, volumes: ["data:/data"]}
+  cache: {image: redis:7}
+  worker: {image: busybox, depends_on: [cache], volumes: ["jobs:/queue"]}
+volumes: {data: {}, jobs: {}}
+"#;
+    for (name, flags, expected) in [
+        ("", &[][..], "defaultname"),
+        ("name: ${PVISOR_COMPOSE_TEST_TAG:-shop}", &[], "shop"),
+        ("name: shop", &["-p", "selected"], "selected"),
+    ] {
+        fs::write(project.join("compose.yaml"), format!("{name}\n{services}")).unwrap();
+        let mut args = vec!["compose"];
+        args.extend_from_slice(flags);
+        args.extend(["config", "--format", "json", "api"]);
+        let result = call(&project, &args);
+        assert!(result.status.success(), "{result:?}");
+        let config: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(config["name"], expected);
+        let selected = &config["services"];
+        assert_eq!(selected["api"]["image"], format!("{expected}/api:dev"));
+        assert!(selected.get("db").is_some() && selected.get("cache").is_some());
+        assert!(selected.get("worker").is_none());
+        assert_eq!(
+            config["volumes"],
+            serde_json::json!({"data":{"external":false,"driver":null}})
+        );
+        fs::write(project.join("export.json"), &result.stdout).unwrap();
+        let reload = call(
+            &project,
+            &["compose", "-f", "export.json", "config", "--format", "json"],
+        );
+        assert_eq!(reload.stdout, result.stdout, "{reload:?}");
+    }
+    assert_eq!(
+        call(&project, &["compose", "config", "--volumes"]).stdout,
+        b"data\njobs\n"
+    );
+    assert_eq!(
+        call(&project, &["compose", "config", "--networks"]).stdout,
+        b"default\n"
+    );
+    let unknown = call(&project, &["compose", "config", "missing"]);
+    assert!(!unknown.status.success() && unknown.stdout.is_empty());
+    assert!(!project.join("store").exists());
+    assert!(!project.join("sessions").exists());
+}
+
+#[test]
+fn compose_optional_and_raw_environment_files_preserve_literals() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(
+        dir.join("compose.yaml"),
+        r#"
+name: shop
+services:
+  app:
+    image: busybox
+    env_file:
+      - base.env
+      - {path: optional.env, required: false}
+      - {path: raw.env, format: raw}
+    environment: {OVERRIDE: explicit}
+"#,
+    )
+    .unwrap();
+    fs::write(dir.join("base.env"), "A='one # two' # comment\nB=\"$COMPOSE_PROJECT_NAME\" # comment\nC='can\\'t'\nOVERRIDE=base\n").unwrap();
+    fs::write(
+        dir.join("raw.env"),
+        "RAW='example $HOME' # literal\nOVERRIDE=file\n",
+    )
+    .unwrap();
+    let result = call(dir, &["compose", "config", "--format", "json"]);
+    assert!(result.status.success(), "{result:?}");
+    let config: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        config["services"]["app"]["environment"],
+        serde_json::json!({
+            "A": "one # two", "B": "shop", "C": "can't",
+            "RAW": "'example $$HOME' # literal", "OVERRIDE": "explicit"
+        })
+    );
+    fs::write(dir.join("optional.env"), "INVALID='unterminated\n").unwrap();
+    let bad = call(dir, &["compose", "config", "-q"]);
+    assert!(
+        !bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("optional.env"),
+        "{bad:?}"
+    );
+    assert!(!dir.join("store").exists());
+}

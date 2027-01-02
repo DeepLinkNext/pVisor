@@ -3,12 +3,14 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod building;
+mod environment;
 mod operations;
 mod readiness;
 pub(super) use readiness::milliseconds;
 mod reconcile;
 mod values;
 use super::volumes::MountSource as Source;
+use environment::{Files, read_environment};
 use pvisor_core::guest_kernel::VmShape;
 use values::{Parsed, Volume};
 #[cfg(test)]
@@ -16,6 +18,15 @@ mod tests_p0;
 pub(super) mod volumes;
 
 pub use building::BuildSettings;
+
+/// Serialization of a resolved, reloadable pVisor Compose project.
+#[derive(Clone, Copy)]
+pub enum ConfigFormat {
+    /// Compose YAML.
+    Yaml,
+    /// JSON with the same fields and interpolation escaping as YAML.
+    Json,
+}
 
 /// Whether to resolve service environment files or use persisted containers.
 #[derive(Clone, Copy)]
@@ -207,13 +218,6 @@ impl Service {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-enum Files {
-    One(PathBuf),
-    Many(Vec<PathBuf>),
-}
-
 type Environment = BTreeMap<String, Option<String>>;
 
 fn labels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
@@ -348,25 +352,15 @@ impl Project {
         let mut value: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(&file)?)?;
         value.apply_merge().context("invalid Compose YAML merge")?;
         strip_extensions(&mut value);
-        expand_value(&mut value, &variables)?;
-        if let Some(services) = value
-            .get("services")
-            .and_then(serde_yaml::Value::as_mapping)
-        {
-            for (name, service) in services {
-                ensure!(
-                    service.get("networks").is_none(),
-                    "service {:?}: service-level 'networks' is not supported by the pVisor Compose subset; use the project default network or keep this configuration on Docker Compose",
-                    name.as_str().unwrap_or_default()
-                );
-            }
-        }
-        let mut document: Document = serde_yaml::from_value(value)
-            .context("unsupported or invalid Compose configuration")?;
+        let declared = value
+            .get("name")
+            .and_then(serde_yaml::Value::as_str)
+            .map(|text| interpolate(text, &variables))
+            .transpose()?;
         let explicit = name
             .map(str::to_owned)
             .or_else(|| variables.get("COMPOSE_PROJECT_NAME").cloned())
-            .or_else(|| document.name.clone());
+            .or(declared);
         let name = if let Some(name) = explicit {
             Self::validate_name(&name)?;
             name
@@ -385,6 +379,22 @@ impl Project {
             );
             derived
         };
+        variables.insert("COMPOSE_PROJECT_NAME".into(), name.clone());
+        expand_value(&mut value, &variables)?;
+        if let Some(services) = value
+            .get("services")
+            .and_then(serde_yaml::Value::as_mapping)
+        {
+            for (name, service) in services {
+                ensure!(
+                    service.get("networks").is_none(),
+                    "service {:?}: service-level 'networks' is not supported by the pVisor Compose subset; use the project default network or keep this configuration on Docker Compose",
+                    name.as_str().unwrap_or_default()
+                );
+            }
+        }
+        let mut document: Document = serde_yaml::from_value(value)
+            .context("unsupported or invalid Compose configuration")?;
         ensure!(
             !document.services.is_empty(),
             "Compose services must not be empty"
@@ -454,16 +464,12 @@ impl Project {
                 ensure!(cwd.is_absolute(), "working_dir must be absolute");
             }
             let mut values = BTreeMap::new();
-            let files = match service.env_file.take() {
-                Some(Files::One(file)) => vec![file],
-                Some(Files::Many(files)) => files,
-                None => vec![],
-            };
-            for file in files.into_iter().filter(|_| for_admission) {
-                let path = base.join(file);
-                let text = fs::read_to_string(&path)
-                    .with_context(|| format!("service {key}: read env_file {path:?}"))?;
-                read_environment(&text, &mut values, &variables)?;
+            if let Some(files) = service.env_file.take()
+                && for_admission
+            {
+                files
+                    .resolve(base, &mut values, &variables)
+                    .with_context(|| format!("service {key}: env_file"))?;
             }
             let mut environment: Environment = values
                 .into_iter()
@@ -532,12 +538,30 @@ impl Project {
     /// output does not interpret already-resolved values as new substitutions.
     /// No Docker storage or VM is touched; callers must protect secret output.
     pub fn config(&self) -> anyhow::Result<String> {
+        self.config_for(&[], ConfigFormat::Yaml)
+    }
+
+    /// Render the selected services, their transitive dependencies and their
+    /// named volume definitions. An empty selection retains the whole project.
+    /// Unknown services fail. The same disclosure and reload rules as
+    /// [`Self::config`] apply in either format.
+    pub fn config_for(&self, services: &[String], format: ConfigFormat) -> anyhow::Result<String> {
         ensure!(
             self.service_env_files_resolved,
             "Compose config requires resolved service env files"
         );
+        let selected: BTreeSet<_> = self.order(services, true)?.into_iter().collect();
+        let mut used = BTreeSet::new();
         let mut value = serde_yaml::to_value(&self.document)?;
         for (name, service) in &self.document.services {
+            if !selected.contains(name) {
+                value["services"]
+                    .as_mapping_mut()
+                    .context("invalid services")?
+                    .remove(name.as_str());
+                continue;
+            }
+            used.extend(service.volumes.iter().filter_map(Volume::named));
             let output = &mut value["services"][name.as_str()];
             if service.generated_container_name {
                 output
@@ -555,6 +579,13 @@ impl Project {
             }
         }
         for (name, volume) in &self.document.volumes {
+            if !services.is_empty() && !used.contains(name.as_str()) {
+                value["volumes"]
+                    .as_mapping_mut()
+                    .context("invalid volumes")?
+                    .remove(name.as_str());
+                continue;
+            }
             if volume.as_ref().is_some_and(|v| v.generated_name) {
                 value["volumes"][name.as_str()]
                     .as_mapping_mut()
@@ -562,8 +593,27 @@ impl Project {
                     .remove("name");
             }
         }
+        if value
+            .get("volumes")
+            .and_then(serde_yaml::Value::as_mapping)
+            .is_some_and(|map| map.is_empty())
+        {
+            value
+                .as_mapping_mut()
+                .context("invalid project")?
+                .remove("volumes");
+        }
         escape_config_dollars(&mut value);
-        Ok(serde_yaml::to_string(&value)?)
+        Ok(match format {
+            ConfigFormat::Yaml => serde_yaml::to_string(&value)?,
+            ConfigFormat::Json => format!("{}\n", serde_json::to_string_pretty(&value)?),
+        })
+    }
+
+    /// Declared Compose volume keys in lexical order, independent of generated
+    /// names and without creating or inspecting volume storage.
+    pub fn volume_keys(&self) -> impl Iterator<Item = &str> {
+        self.document.volumes.keys().map(String::as_str)
     }
 
     /// Select services in dependency order, optionally including dependencies.
@@ -1189,50 +1239,6 @@ fn interpolate(text: &str, variables: &BTreeMap<String, String>) -> anyhow::Resu
     }
     output.push_str(rest);
     Ok(output)
-}
-
-fn read_environment(
-    text: &str,
-    values: &mut BTreeMap<String, String>,
-    overrides: &BTreeMap<String, String>,
-) -> anyhow::Result<()> {
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let (key, value) = line
-            .split_once('=')
-            .context("env file entries must be NAME=VALUE")?;
-        let key = key.trim();
-        ensure!(variable_name(key), "invalid env file name");
-        let value = value.trim();
-        let mut variables = values.clone();
-        variables.extend(overrides.clone());
-        let value = if let Some(single) = value.strip_prefix('\'') {
-            single
-                .strip_suffix('\'')
-                .context("invalid single-quoted env value")?
-                .to_owned()
-        } else if value.starts_with('"') {
-            let decoded: String =
-                serde_json::from_str(value).context("invalid double-quoted env value")?;
-            interpolate(&decoded, &variables)?
-        } else {
-            interpolate(
-                value
-                    .split_once(" #")
-                    .map(|(value, _)| value)
-                    .unwrap_or(value)
-                    .trim_end(),
-                &variables,
-            )?
-        };
-        ensure!(!value.contains('\0'), "environment contains NUL");
-        values.insert(key.into(), value);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

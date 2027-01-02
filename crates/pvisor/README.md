@@ -1536,7 +1536,12 @@ same naming rule, without opening storage. `Project::check_build` and
 `Project::build_with_args` apply invocation-only overrides to the selected
 builds without changing the loaded project. `up` uses the project values.
 `Project::load_with_env_files` selects ordered project interpolation files
-separately from the service environment. `Project::restart` operates on
+separately from the service environment. The effective project name is
+available to service interpolation. Optional service env files skip only
+missing paths; raw files preserve literal values. `Project::config_for`
+exports YAML or JSON for a service dependency closure without opening a store.
+Long port and mount declarations use the same admission rules as short forms.
+`Project::restart` operates on
 recorded containers. `Project::run_once` attaches a disposable, non-member
 job to the project network without claiming the service alias or ports.
 `Project::up_until` and `stop_attached` fence frontend interruption by owner

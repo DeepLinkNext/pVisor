@@ -141,6 +141,11 @@ fn compose_native_foreground_restart_and_disposable_jobs() {
         case.call(&["logs", "report"], 0).stdout,
         b"report | done\nreport | done\n"
     );
+    assert_eq!(
+        case.call(&["logs", "--tail", "all", "--no-log-prefix", "report"], 0)
+            .stdout,
+        b"done\ndone\n"
+    );
     let tail = case.call(&["logs", "--tail", "1", "--timestamps", "report"], 0);
     let line = std::str::from_utf8(&tail.stdout).unwrap();
     let stamp = line

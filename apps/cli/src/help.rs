@@ -474,7 +474,7 @@ fn examples(path: &str) -> &'static [&'static str] {
             "--with-dependencies --build-arg VERSION=1 web",
             "--no-cache web",
         ],
-        "compose config" => &["--quiet", "--services", "--images"],
+        "compose config" => &["--quiet", "--services", "--images", "--format json web"],
         "compose down" => &["", "--remove-orphans"],
         "compose exec" => &["web sh", "-T web printenv PATH"],
         "compose logs" => &["", "--tail 50 --timestamps -f web"],

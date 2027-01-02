@@ -99,11 +99,12 @@ impl Project {
             .unwrap_or_else(|| format!("{}-{service}:latest", self.name))
     }
 
-    /// Effective image reference for each service in dependency order, including
-    /// generated tags. Does not read the image store or require a local context.
-    pub fn image_names(&self) -> anyhow::Result<Vec<String>> {
+    /// Effective image references for the selected services and dependencies
+    /// in dependency order. An empty list selects all services. Includes
+    /// generated tags without reading the store or requiring a local context.
+    pub fn image_names(&self, services: &[String]) -> anyhow::Result<Vec<String>> {
         Ok(self
-            .order(&[], false)?
+            .order(services, true)?
             .iter()
             .map(|name| self.image_name(name))
             .collect())

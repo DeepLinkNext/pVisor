@@ -1424,6 +1424,77 @@ fn equal_launch_values_keep_distinct_config_identity(
 }
 
 #[test]
+fn compose_long_ports_and_mounts_use_the_same_admission_as_short_forms() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("src")).unwrap();
+    let project = load(dir.path(), r#"
+services:
+  api:
+    image: fixture:latest
+    ports: [8080, {target: "${APP_PORT:-8000}", published: 18000, host_ip: 127.0.0.1, protocol: tcp}]
+    volumes:
+      - {type: bind, source: ./src, target: /app, read_only: true, bind: {create_host_path: false}}
+      - {type: volume, source: db, target: /var/data}
+volumes: {db: {}}
+"#).unwrap();
+    let compact = load(
+        dir.path(),
+        r#"
+services:
+  api:
+    image: fixture:latest
+    ports: ["8080", "127.0.0.1:18000:8000"]
+    volumes: ["./src:/app:ro", "db:/var/data"]
+volumes: {db: {}}
+"#,
+    )
+    .unwrap();
+    assert_eq!(project.config().unwrap(), compact.config().unwrap());
+    assert_eq!(
+        project.config_hash("api").unwrap(),
+        compact.config_hash("api").unwrap()
+    );
+    let store = store(dir.path());
+    let instance = reconcile(&project, &store).remove(0);
+    assert_eq!(instance.config.ports[0].guest, 8080);
+    let forwarded = &instance.config.ports[1];
+    assert_eq!((forwarded.host, forwarded.guest), (18000, 8000));
+    assert!(forwarded.address.is_loopback());
+    assert!(
+        instance
+            .config
+            .mounts
+            .iter()
+            .any(|m| m.target == Path::new("/app") && m.read_only)
+    );
+    assert!(
+        instance
+            .config
+            .mounts
+            .iter()
+            .any(|m| m.volume.as_deref() == Some("test_db"))
+    );
+}
+
+#[rstest::rstest]
+#[case::udp("ports: [{target: 80, protocol: udp}]")]
+#[case::port_range("ports: [{target: 80, published: '8000-9000'}]")]
+#[case::invalid_port("ports: [65536]")]
+#[case::port_injection("ports: [{target: '80:90'}]")]
+#[case::unsupported_option("ports: [{target: 80, typo: true}]")]
+#[case::reserved("volumes: [{type: bind, source: ./data, target: /proc/x}]")]
+#[case::create(
+    "volumes: [{type: bind, source: ./data, target: /data, bind: {create_host_path: true}}]"
+)]
+#[case::bad_driver("volumes: [{type: tmpfs, source: ./data, target: /data}]")]
+fn compose_long_syntax_rejects_unsupported_values(#[case] field: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let yaml = format!("services: {{api: {{image: alpine, {field}}}}}");
+    assert!(load(dir.path(), &yaml).is_err(), "{field}");
+    assert!(!dir.path().join("data").exists());
+}
+
+#[test]
 fn compose_pairs_reject_non_scalar_values_and_non_string_list_entries() {
     let dir = tempfile::tempdir().unwrap();
     for field in [

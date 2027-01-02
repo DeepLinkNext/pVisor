@@ -290,6 +290,8 @@ pvisor compose restart web
 `logs --tail N` selects N lines per stream. Add `-f` to keep following;
 `--tail 0 -f` shows only new output. Timestamps are UTC observations by the
 host, not guest event times. Unindexed history shows `[unknown]`.
+`--tail all` selects the full history. Both `logs` and foreground `up`
+accept `--no-log-prefix` and `--timestamps`.
 `run --rm` starts a noninteractive, disposable container with the service
 entrypoint, environment and mounts, without publishing its ports. It returns
 the command's exit code. Dependencies stay up; use `--no-deps` to skip them.
@@ -300,6 +302,18 @@ the command's exit code. Dependencies stay up; use `--no-deps` to skip them.
 directory instead of the project's optional `.env`. Repeat `--env-file` to
 layer files in order. Later files override earlier ones, and the shell wins.
 Service `env_file` paths still resolve from the Compose file directory.
+In a service's `env_file` list, `{path: local.env, required: false}` skips
+a missing file, and `{path: literal.env, format: raw}` preserves quotes and
+dollar signs. `${COMPOSE_PROJECT_NAME}` in a service uses the selected project
+name, including a `-p` override.
+
+`pvisor compose config --format json web` exports the resolved service, its
+dependencies and their named volumes. Use `config --volumes` to list declared
+volume keys or `config --networks` to see the default network. Exports use
+pVisor's reloadable model. TCP ports accept numbers and long mappings such as
+`{target: 8000, published: 8080, host_ip: 127.0.0.1}`. Long mounts require
+`type: bind` or `type: volume`, `source` and `target`; `read_only` is optional.
+Bind sources must exist. Automatic host path creation is unsupported.
 
 For a service with `build: ./web`, paths start at the Compose file directory.
 Without `build.dockerfile`, pVisor looks for `Dockerfile`, then `Containerfile`

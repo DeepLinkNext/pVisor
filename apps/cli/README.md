@@ -1251,7 +1251,10 @@ Supported service fields:
 - `environment` as a map or `NAME=VALUE` list; bare names/null forward project
   environment values or explicitly unset the image variable when absent.
   Empty strings remain empty. `environment` overrides service `env_file`
-  entries; `env_file` accepts one path or a list. Each service reads files
+  entries; `env_file` accepts one path or a list of paths or mappings with
+  `path`, `required` (default true) and optional `format: raw`. A missing
+  optional file is skipped; read and syntax errors still fail. Raw values
+  retain quotes, dollar signs and inline comments. Each service reads files
   in order. Later entries can interpolate previous files' values, with shell
   and project variables taking precedence during interpolation.
   Operations on existing containers use their saved environment and can
@@ -1262,7 +1265,12 @@ Supported service fields:
   project after its deployment file is gone. This mode uses the explicit
   project name and preserves volumes. It removes the project's owned
   default network subject to the normal attachment check.
-- Short TCP `ports` and existing directory/ordinary-file binds
+- TCP `ports` as integers, short mappings or long mappings with `target`,
+  `published`, `host_ip`, `protocol: tcp` and `mode: ingress`. Host IPs must
+  be IPv4. Long `volumes` support `type: bind` or `type: volume`, explicit
+  `source` and `target`, and `read_only`. Binds require existing sources;
+  `bind.create_host_path: true` is rejected.
+- Existing directory/ordinary-file binds
   `./source:/guest/path[:ro|rw]` or `/absolute/source:/guest/path[:ro|rw]`.
   Bind paths and service env files are relative to the Compose file directory.
   A bind source can contain colons. The final field after stripping an
@@ -1357,6 +1365,8 @@ cache, context admission and Dockerfile limits. Each build RUN uses 2 vCPUs,
 Build arguments are persisted in local cache records and must not contain secrets.
 
 Shell variables override the file directory's `.env` for interpolation.
+`${COMPOSE_PROJECT_NAME}` exposes the effective project name, including
+an explicit `-p` override, in service values.
 `compose --env-file base.env --env-file dev.env config` replaces that optional
 file with required files relative to the invoking directory. Later files win;
 shell variables still take precedence. Service `env_file` remains relative to
@@ -1373,8 +1383,9 @@ Supported expressions are `$NAME`, `${NAME}`, `${NAME:-default}`,
 literal dollar sign. Missing plain variables become empty. Nested/alternative
 expressions are rejected. Env files use one `NAME=VALUE` per line, optional
 `export`, single-quoted literals, JSON-style double-quoted escapes, or unquoted
-values with optional ` # comment`; multiline values and quoted trailing comments
-are unsupported. Dollars not beginning a variable, such as `$5`, `$!` or a
+values. Quoted and unquoted values accept trailing ` # comment`; multiline
+values are unsupported. Bare names use an available value if present.
+Dollars not beginning a variable, such as `$5`, `$!` or a
 trailing `$`, remain literal. Resolved `config` output escapes literal dollars
 as `$$` in all string values, including commands, environment, build arguments
 and paths, so exporting and reloading does not expand them again. Generated
@@ -1386,6 +1397,10 @@ behavior until re-exported. Other Compose implementations may ignore these
 extensions. Output can
 contain secrets; `config -q`
 validates without printing values, and `config --services` lists service keys.
+`config --format json api` exports `api`, its dependencies and their used
+volumes. YAML is the default. `config --volumes` lists declared keys and
+`config --networks` prints `default`. Output uses the reloadable pVisor model,
+including short-form ports and mounts, rather than the Docker Engine schema.
 Configuration validation never opens the Docker store or launches a Session.
 
 `up` follows service output in a terminal. Use `--foreground` to attach when
@@ -1418,7 +1433,9 @@ job and returns its exit code, leaving dependencies and named volumes intact.
 `ps -a` includes stopped containers and `-q` prints full IDs. `logs -f` follows
 selected services concurrently, prefixing output by service; streams are not
 timestamp-merged. `--tail N` selects the last N lines of each output stream;
-`--tail 0 -f` follows new bytes. `--timestamps` shows the UTC host observation
+`--tail 0 -f` follows new bytes and `--tail all` selects the full history.
+`logs` and foreground `up` accept `--no-log-prefix` and `--timestamps`.
+`--timestamps` shows the UTC host observation
 time for each line's first bytes, shared within an observed batch, or
 `[unknown]` for unindexed history. `exec` defaults to interactive TTY; use `-T` for scripts and
 `--interactive=false` to close stdin. Guest exec exit status is preserved.
@@ -1459,7 +1476,7 @@ in merge sequences earlier mappings win over later ones. Merges are shallow
 multiple-file Compose merging, `extends`, or support for custom YAML tags.
 Explicit anonymous mount syntax,
 remote/inline build contexts, build secrets/SSH/cache mounts, nonlocal volume
-drivers/options, custom/external/multiple networks, long-form ports/mounts,
+drivers/options, custom/external/multiple networks, UDP and port ranges,
 dependency `restart`/`required` options, profiles, scaling, multiple-file merging,
 secrets/config objects and staged binds are not implemented.
 VM/platform and networking limits are the same as `run`.
@@ -1504,8 +1521,8 @@ Additional native edge cases live in
 | Case | Assertions |
 | --- | --- |
 | [`compose_native_foreground_restart_and_disposable_jobs`](../../tests/spec/docker-compose/regression/compose_edge_cases.rs#L105) | Job exit and removal, restart identity, current foreground output and timestamped log history |
-| [`compose_native_gnu_atomic_replacement_preserves_virtual_permissions`](../../tests/spec/docker-compose/regression/compose_edge_cases.rs#L159) | Linux real GNU sed/cp preserve guest UID/GID/mode across atomic replacement on rootfs and managed volume; `PVISOR_COMPOSE_TEST_GNU` selects a GNU-tool image (default Debian bookworm-slim) |
-| [`compose_native_rootfs_symlink_ownership_survives_restart_without_changing_target`](../../tests/spec/docker-compose/regression/compose_edge_cases.rs#L191) | Linux rootfs lower/upper symlink `lchown`, unchanged managed-volume target ownership, and retained link identity/data across same-container restart |
+| [`compose_native_gnu_atomic_replacement_preserves_virtual_permissions`](../../tests/spec/docker-compose/regression/compose_edge_cases.rs#L164) | Linux real GNU sed/cp preserve guest UID/GID/mode across atomic replacement on rootfs and managed volume; `PVISOR_COMPOSE_TEST_GNU` selects a GNU-tool image (default Debian bookworm-slim) |
+| [`compose_native_rootfs_symlink_ownership_survives_restart_without_changing_target`](../../tests/spec/docker-compose/regression/compose_edge_cases.rs#L196) | Linux rootfs lower/upper symlink `lchown`, unchanged managed-volume target ownership, and retained link identity/data across same-container restart |
 | `compose_native_nonroot_unix_socket_and_boot_hostname_survive_restart` | Rootfs AF_UNIX bind/health as UID 65534, socket identity/umask and cross-user denial, unique non-loopback boot hostname, generated-hosts refresh across restart |
 | `compose_native_nonroot_atomic_file_replacement_and_missing_source_recovery` | UID 65534 health/exec identity, cwd/env, ro/rw authority, old inode after atomic host replacement, new inode on restart, deleted-source failure and retry without replacing the container |
 | `compose_native_failed_completion_job_recovers_without_rerunning_success` | Exit 17 blocks the dependent, fixing input retries the same job container, successful jobs are reused across repeated up and dependent restart |

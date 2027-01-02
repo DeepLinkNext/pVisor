@@ -16,7 +16,7 @@ pub struct LogOptions {
 }
 
 /// Initial position in a container's append-only stdout and stderr.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum LogStart {
     /// All available history.
     #[default]

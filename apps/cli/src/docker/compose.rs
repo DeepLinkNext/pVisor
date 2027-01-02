@@ -2,7 +2,7 @@
 use super::*;
 use crate::host::frontend::Frontend;
 use pvisor::docker::compose::{
-    BuildPolicy, BuildSettings, LoadMode, Project, RecreatePolicy, UpOptions,
+    BuildPolicy, BuildSettings, ConfigFormat, LoadMode, Project, RecreatePolicy, UpOptions,
 };
 use std::io::IsTerminal;
 
@@ -34,11 +34,23 @@ enum ComposeCommand {
         #[arg(short, long)]
         quiet: bool,
         /// Print only service names.
-        #[arg(long, conflicts_with = "images")]
+        #[arg(long, group = "config_list")]
         services: bool,
         /// Print one image reference per service, including generated build tags.
-        #[arg(long, conflicts_with = "quiet")]
+        #[arg(long, group = "config_list", conflicts_with = "quiet")]
         images: bool,
+        /// Print declared volume keys.
+        #[arg(long, group = "config_list")]
+        volumes: bool,
+        /// Print the project's default network key.
+        #[arg(long, group = "config_list")]
+        networks: bool,
+        /// Serialize the resolved project as YAML or JSON.
+        #[arg(long, default_value = "yaml", value_parser = ["yaml", "json"])]
+        format: String,
+        /// Select services and their dependencies for export (default: all).
+        #[arg(value_name = "SERVICE")]
+        selected: Vec<String>,
     },
     /// Pull service images without creating containers.
     Pull(Services),
@@ -71,6 +83,12 @@ enum ComposeCommand {
         /// Follow service logs even when redirected. Ctrl+C stops attached services.
         #[arg(long, conflicts_with_all = ["detach", "wait"])]
         foreground: bool,
+        /// Omit the service name when streaming foreground logs.
+        #[arg(long, conflicts_with_all = ["detach", "wait"])]
+        no_log_prefix: bool,
+        /// Show UTC host observation times in foreground logs.
+        #[arg(long, conflicts_with_all = ["detach", "wait"])]
+        timestamps: bool,
         /// Wait for health checks, or just process startup if none is defined.
         #[arg(long)]
         wait: bool,
@@ -114,9 +132,12 @@ enum ComposeCommand {
         /// Follow log output.
         #[arg(short, long)]
         follow: bool,
-        /// Show the last N lines per output stream before following.
-        #[arg(short = 'n', long, value_name = "N")]
-        tail: Option<usize>,
+        /// Show the last N lines per output stream, or all available lines.
+        #[arg(short = 'n', long, value_name = "N|all", value_parser = tail, default_value = "all")]
+        tail: docker::LogStart,
+        /// Omit the service name prefix.
+        #[arg(long)]
+        no_log_prefix: bool,
         /// Show UTC host observation times; older unindexed lines show [unknown].
         #[arg(short = 't', long)]
         timestamps: bool,
@@ -192,6 +213,16 @@ struct Services {
     services: Vec<String>,
 }
 
+fn tail(value: &str) -> Result<docker::LogStart, String> {
+    if value == "all" {
+        return Ok(docker::LogStart::All);
+    }
+    value
+        .parse()
+        .map(docker::LogStart::Tail)
+        .map_err(|_| "expected a nonnegative line count or 'all'".into())
+}
+
 pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
     if let ComposeCommand::Down {
         project_only: true,
@@ -249,19 +280,35 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         quiet,
         services,
         images,
+        volumes,
+        networks,
+        format,
+        selected,
     } = args.command
     {
+        let order = project.order(&selected, true)?;
         if !quiet {
             if services {
-                for service in project.order(&[], false)? {
+                for service in order {
                     println!("{service}");
                 }
             } else if images {
-                for image in project.image_names()? {
+                for image in project.image_names(&selected)? {
                     println!("{image}");
                 }
+            } else if volumes {
+                for key in project.volume_keys() {
+                    println!("{key}");
+                }
+            } else if networks {
+                println!("default");
             } else {
-                print!("{}", project.config()?);
+                let format = if format == "json" {
+                    ConfigFormat::Json
+                } else {
+                    ConfigFormat::Yaml
+                };
+                print!("{}", project.config_for(&selected, format)?);
             }
         }
         return Ok(0);
@@ -315,6 +362,8 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         ComposeCommand::Up {
             services,
             detach,
+            no_log_prefix,
+            timestamps,
             build,
             no_build,
             force_recreate,
@@ -361,8 +410,9 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                     docker::LogOptions {
                         follow: true,
                         start: docker::LogStart::Current,
-                        ..Default::default()
+                        timestamps,
                     },
+                    no_log_prefix,
                     Some(frontend),
                 );
                 if frontend.interruption().is_some() || result.is_err() {
@@ -464,6 +514,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
             follow,
             services,
             tail,
+            no_log_prefix,
             timestamps,
         } => {
             let instances = project.instances(&store, &services)?;
@@ -472,9 +523,10 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 &instances,
                 docker::LogOptions {
                     follow,
-                    start: tail.map_or(docker::LogStart::All, docker::LogStart::Tail),
+                    start: tail,
                     timestamps,
                 },
+                no_log_prefix,
                 None,
             )?;
         }
@@ -513,6 +565,7 @@ fn logs(
     store: &Store,
     instances: &[docker::Instance],
     options: docker::LogOptions,
+    no_log_prefix: bool,
     frontend: Option<&Frontend>,
 ) -> anyhow::Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -527,11 +580,12 @@ fn logs(
                     .as_ref()
                     .context("container has no Compose metadata")?
                     .service;
+                let prefix = (!no_log_prefix).then_some(service.as_str());
                 let result = store.compose_logs(
                     instance,
                     options,
-                    &mut Prefix::new(service, io::stdout()),
-                    &mut Prefix::new(service, io::stderr()),
+                    &mut Prefix::new(prefix, io::stdout()),
+                    &mut Prefix::new(prefix, io::stderr()),
                     &|| {
                         cancelled.load(Ordering::Relaxed)
                             || frontend.and_then(Frontend::interruption).is_some()
@@ -557,9 +611,11 @@ struct Prefix<W> {
     writer: W,
 }
 impl<W> Prefix<W> {
-    fn new(service: &str, writer: W) -> Self {
+    fn new(service: Option<&str>, writer: W) -> Self {
         Self {
-            prefix: format!("{service} | ").into_bytes(),
+            prefix: service
+                .map(|name| format!("{name} | ").into_bytes())
+                .unwrap_or_default(),
             line_start: true,
             writer,
         }
@@ -567,6 +623,9 @@ impl<W> Prefix<W> {
 }
 impl<W: Write> Write for Prefix<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.prefix.is_empty() {
+            return self.writer.write(bytes);
+        }
         let mut output = Vec::new();
         for part in bytes.split_inclusive(|byte| *byte == b'\n') {
             if self.line_start {
@@ -589,7 +648,7 @@ mod tests {
 
     #[test]
     fn compose_log_prefix_preserves_binary_and_fragmented_lines() {
-        let mut output = Prefix::new("web", Vec::new());
+        let mut output = Prefix::new(Some("web"), Vec::new());
         output.write_all(b"fir").unwrap();
         output.write_all(b"st\nsecond\n\xff").unwrap();
         output.write_all(b"\n").unwrap();

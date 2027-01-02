@@ -253,6 +253,8 @@ pvisor compose restart web
 `logs --tail N` 分别显示每个输出流的最后 N 行。加 `-f` 持续跟随，
 `--tail 0 -f` 只显示新输出。时间戳是宿主观察到输出的 UTC 时间，
 并非 Guest 事件时间。没有时间记录的历史日志显示 `[unknown]`。
+`--tail all` 选择全部历史日志。`logs` 和前台 `up` 都支持 `--no-log-prefix`
+和 `--timestamps`。
 `run --rm` 启动非交互临时容器，沿用服务入口、环境和挂载，不发布服务端口，
 退出时删除临时容器并返回命令退出码。依赖服务会保留，用 `--no-deps` 可跳过依赖。
 `restart` 复用原容器和已记录的配置。要应用新镜像或配置，请用 `up`。
@@ -260,6 +262,16 @@ pvisor compose restart web
 `pvisor compose --env-file dev.env config` 使用调用目录下的 `dev.env`，
 替代项目可选的 `.env`。可以重复传入 `--env-file`，后面的文件覆盖前面的文件，
 Shell 变量优先级最高。服务级 `env_file` 路径仍相对于 Compose 文件所在目录。
+服务的 `env_file` 列表中，`{path: local.env, required: false}` 允许文件缺失，
+`{path: literal.env, format: raw}` 保留引号和美元符号。服务中的
+`${COMPOSE_PROJECT_NAME}` 使用实际项目名，包括 `-p` 指定的名称。
+
+`pvisor compose config --format json web` 导出解析后的服务、依赖及其使用的命名卷。
+用 `config --volumes` 列出声明的卷键名，或用 `config --networks` 查看默认网络。
+导出结果采用 pVisor 可重新加载的配置格式。TCP 端口支持数字和长格式映射，
+例如 `{target: 8000, published: 8080, host_ip: 127.0.0.1}`。
+长格式挂载要求指定 `type: bind` 或 `type: volume`、`source` 和 `target`，
+可选 `read_only`。绑定源必须已存在，不支持自动创建宿主路径。
 
 如果服务声明了 `build: ./web`，路径相对于 Compose 文件所在目录。
 未指定 `build.dockerfile` 时，pVisor 先在构建上下文中查找 `Dockerfile`，
