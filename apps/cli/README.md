@@ -1037,8 +1037,12 @@ RAM. `run --memory=0 IMAGE` selects the default VM size, not unlimited memory.
 Public IPv4 TCP/DNS egress uses existing OverlayNet policy; general UDP,
 IPv6 and host networking are not implemented. Cross-container networking is
 available on the default shared `bridge` and user-defined networks below.
-Default bridge has no container-name DNS; user-defined networks do. `-p` publishes TCP through the owning VM's guest control
-transport; omitted host addresses bind `0.0.0.0`, matching Docker syntax.
+Default bridge has no container-name DNS; user-defined networks do. `-p`
+publishes TCP to the VM's network address through OverlayNet. Bind the service
+to that address or `0.0.0.0`, not guest `127.0.0.1`. The application sees
+the virtual gateway as the source, not the original client. Omitted host
+addresses bind `0.0.0.0`; use `-p 127.0.0.1::8000` for a host-local port
+allocated afresh at each start, then query `pvisor port NAME 8000`.
 An exposed image port does not publish itself.
 
 Directory bind mounts require an existing source. Named and anonymous volumes

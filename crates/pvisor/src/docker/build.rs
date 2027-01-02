@@ -785,6 +785,7 @@ impl Stage {
             name: format!("build_{}", uuid()),
             image: base.image.clone(),
             config,
+            published_ports: Vec::new(),
             argv: vec![],
             env: BTreeMap::new(),
             cwd: base.image.cwd.clone(),
@@ -873,6 +874,7 @@ impl Stage {
         let (_network, mut child) = spawn_vm(
             command,
             &self.instance,
+            Vec::new(),
             #[cfg(target_os = "linux")]
             Some(&mut self.lower),
         )?;

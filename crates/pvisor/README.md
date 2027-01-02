@@ -2118,19 +2118,19 @@ queue lock lets one waiter check all four slots every 10 ms under contention.
 It releases the queue lock before deletion. A failed deletion can be retried
 with `pvisor rm --retired ID` after the original remover exits.
 
-Published TCP relays cancel the guest tunnel on client reset or failed input
-writes, releasing the bounded connection slot without waiting for the guest
-application to time out. Orderly client write-half close still forwards EOF and
-allows the complete guest response. Completion cancels blocked companion pumps
-before joining them; cloned descriptors must not retain finished tunnels.
+The owner transfers bound IPv4 TCP listeners directly to OverlayNet. A
+publication reaches the guest NIC through virtio-net, never the guest control
+socket or loopback. The client source inside the VM is the virtual gateway.
+Client reset cancels the flow; orderly write-half close permits a response.
+Session configuration retains the requested port (zero for automatic allocation).
+Only the running view substitutes this Execution's actual published endpoints.
 Publication bind failures identify the host address/port and guest port while
 retaining the underlying I/O error. Address conflicts use the stable diagnostic
 `address already in use`, independently of platform/toolchain error wording.
-Published listener workers are cancelled and joined before completion and owner
+The network worker is cancelled and joined before completion and owner
 lease release, so a successful stop cannot leave the old listener bound while
 the owner finishes its remaining teardown.
-Readiness polling wakes immediately for new connections while retaining a
-bounded cancellation check. Listener failures terminate the generation with a
+Listener failures terminate the generation with a
 diagnostic instead of silently leaving a live VM with an unavailable endpoint.
 
 The host translates Docker defaults into generic guest process/mount options,

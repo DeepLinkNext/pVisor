@@ -538,6 +538,81 @@ mod tcp_guests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::reset(true)]
+    #[case::half_close(false)]
+    fn published_tcp_reaches_only_the_guest_nic(#[case] reset: bool) {
+        let root = directory();
+        let cfg = config(root.path(), 11);
+        let metrics = cfg.metrics.clone();
+        let (transport, link) = UnixStream::pair().unwrap();
+        transport.set_nonblocking(true).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = listener.local_addr().unwrap();
+        let network = VmNetwork::start_with_tcp(cfg, vec![(listener, 9000)], move || {
+            tokio::net::UnixStream::from_std(transport)
+        })
+        .unwrap();
+        let mut guest = Guest::new(link, 11);
+        guest.socket().listen((address(11), 9000)).unwrap();
+        let mut client = std::net::TcpStream::connect(host).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.write_all(b"ping").unwrap();
+        if !reset {
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        let start = Instant::now();
+        let tick = |guest: &mut Guest| {
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "{:?}",
+                guest.socket().state()
+            );
+            guest.poll(SmolInstant::from_millis(start.elapsed().as_millis() as i64));
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        while guest.socket().recv_queue() < 4 {
+            tick(&mut guest);
+        }
+        assert_eq!(
+            guest.socket().remote_endpoint().unwrap().addr,
+            IpAddress::Ipv4(address(1))
+        );
+        let mut request = [0; 4];
+        guest.socket().recv_slice(&mut request).unwrap();
+        assert_eq!(&request, b"ping");
+        if reset {
+            socket2::SockRef::from(&client)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(client);
+            while guest.socket().is_open() || metrics.snapshot().active_tcp_flows != 0 {
+                tick(&mut guest);
+            }
+        } else {
+            while guest.socket().may_recv() {
+                tick(&mut guest);
+            }
+            guest.socket().send_slice(b"pong").unwrap();
+            guest.socket().close();
+            while guest.socket().is_open() {
+                tick(&mut guest);
+            }
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, b"pong");
+            // TIME_WAIT protects the tuple but must not pin an active flow slot.
+            while metrics.snapshot().active_tcp_flows != 0 {
+                tick(&mut guest);
+            }
+        }
+        assert!(std::net::TcpListener::bind(host).is_err());
+        network.shutdown().unwrap();
+        std::net::TcpListener::bind(host).unwrap();
+    }
+
     // The two guests only exchange frames with each other. Count complete
     // frames on the wire, after the sender has injected loss and duplicates.
     fn drained(sender: &Guest, receiver: &Guest) -> bool {

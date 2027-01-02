@@ -15,6 +15,7 @@ use std::thread;
 use std::time::Duration as StdDuration;
 
 use anyhow::Context as _;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use pvisor_core::NetworkTransport;
 use smoltcp::iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -112,6 +113,7 @@ struct FlowKey {
 
 #[derive(Debug, Clone)]
 enum FlowDestination {
+    Published,
     Egress { host: String, port: u16 },
     Gateway(SocketAddr),
     Dns,
@@ -176,6 +178,7 @@ enum FlowEvent {
 async fn run_backend<T: AsyncRead + AsyncWrite + Unpin>(
     stream: T,
     config: VmNetworkConfig,
+    listeners: Vec<(std::net::TcpListener, u16)>,
     metrics: InterceptionMetrics,
     mut shutdown: oneshot::Receiver<()>,
     mut peer: Option<PeerNetwork>,
@@ -214,6 +217,22 @@ async fn run_backend<T: AsyncRead + AsyncWrite + Unpin>(
         ..Default::default()
     };
     let (event_tx, mut event_rx) = mpsc::channel(TCP_CHANNEL_DEPTH);
+    let mut accepts = FuturesUnordered::new();
+    for (listener, port) in listeners {
+        listener.set_nonblocking(true)?;
+        accepts.push(accept_published(
+            tokio::net::TcpListener::from_std(listener)?,
+            port,
+        ));
+    }
+    let mut ingress = TcpIngress {
+        guest_address,
+        router,
+        next_port: FIRST_SOURCE_PORT,
+        retired: HashMap::new(),
+        events: event_tx.clone(),
+        config: &config,
+    };
     let mut poll_delay = Box::pin(tokio::time::sleep(StdDuration::ZERO));
     started
         .send(Ok(()))
@@ -225,6 +244,12 @@ async fn run_backend<T: AsyncRead + AsyncWrite + Unpin>(
         let mut service_stack = false;
         tokio::select! {
             _ = &mut shutdown => break,
+            Some(accepted) = accepts.next(), if !accepts.is_empty() => {
+                let (listener, guest_port, client) = accepted.context("published TCP listener failed")?;
+                accepts.push(accept_published(listener, guest_port));
+                ingress.open(client, guest_port, &mut interface, &mut sockets, &mut flows, smol_now(clock))?;
+                service_stack = true;
+            }
             event = event_rx.recv() => {
                 if let Some(event) = event {
                     apply_flow_event(event, &mut flows, &mut sockets, &metrics);
@@ -308,7 +333,13 @@ async fn run_backend<T: AsyncRead + AsyncWrite + Unpin>(
                 &metrics,
             );
             let _ = interface.poll(now, &mut frame_device, &mut sockets);
-            reap_closed_flows(&mut sockets, &mut flows, &metrics, now);
+            reap_closed_flows(
+                &mut sockets,
+                &mut flows,
+                &metrics,
+                now,
+                &mut ingress.retired,
+            );
             let delay = interface
                 .poll_delay(smol_now(clock), &sockets)
                 .map(|delay| StdDuration::from_micros(delay.total_micros()))
@@ -337,6 +368,147 @@ async fn run_backend<T: AsyncRead + AsyncWrite + Unpin>(
         metrics.tcp_flow_closed();
     }
     Ok(())
+}
+
+async fn accept_published(
+    listener: tokio::net::TcpListener,
+    port: u16,
+) -> io::Result<(tokio::net::TcpListener, u16, TcpStream)> {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                // A short response tail must not wait for the client's delayed ACK.
+                if let Err(error) = stream.set_nodelay(true) {
+                    tracing::warn!(%error, port, "failed to configure published TCP connection");
+                    continue;
+                }
+                return Ok((listener, port, stream));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+const FIRST_SOURCE_PORT: u16 = 32768;
+
+struct TcpIngress<'a> {
+    guest_address: Ipv4Addr,
+    router: Ipv4Addr,
+    next_port: u16,
+    retired: HashMap<u16, Instant>,
+    events: mpsc::Sender<FlowEvent>,
+    config: &'a VmNetworkConfig,
+}
+
+impl TcpIngress<'_> {
+    // Flow keys describe the guest-to-router direction, including replies to active opens.
+    fn allocate(
+        &mut self,
+        guest_port: u16,
+        flows: &HashMap<FlowKey, Flow>,
+        now: Instant,
+    ) -> Option<FlowKey> {
+        for _ in FIRST_SOURCE_PORT..=u16::MAX {
+            let port = self.next_port;
+            self.next_port = port.checked_add(1).unwrap_or(FIRST_SOURCE_PORT);
+            let key = FlowKey {
+                guest_port,
+                destination_addr: self.router,
+                destination_port: port,
+            };
+            if !flows.contains_key(&key)
+                && self.config.gateway.is_none_or(|g| g.guest_port != port)
+                && self.retired.get(&port).is_none_or(|until| now >= *until)
+            {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    fn open(
+        &mut self,
+        client: TcpStream,
+        guest_port: u16,
+        interface: &mut Interface,
+        sockets: &mut SocketSet<'static>,
+        flows: &mut HashMap<FlowKey, Flow>,
+        now: Instant,
+    ) -> anyhow::Result<()> {
+        let max = self.config.max_flows;
+        let limit = max - max / 4;
+        let metrics = &self.config.metrics;
+        if flows.len() >= max
+            || (flows.len() >= limit
+                && flows
+                    .values()
+                    .filter(|f| matches!(f.destination, FlowDestination::Published))
+                    .count()
+                    >= limit)
+        {
+            metrics.tcp_flow_denied();
+            warn_flow_table_full(flows.len(), limit);
+            return Ok(());
+        }
+        let Some((key, generation)) = self
+            .allocate(guest_port, flows, now)
+            .zip(next_flow_generation())
+        else {
+            metrics.tcp_flow_denied();
+            return Ok(());
+        };
+        let mut socket = tcp_socket();
+        let remote = IpEndpoint::new(IpAddress::Ipv4(self.guest_address), guest_port);
+        socket
+            .connect(interface.context(), remote, key.destination_port)
+            .context("connect published TCP port to VM NIC")?;
+        let (sender, receiver) = mpsc::channel(FLOW_BUFFER_CHUNKS);
+        let task = tokio::spawn(bridge_upstream(
+            key,
+            generation,
+            client,
+            receiver,
+            Default::default(),
+            self.events.clone(),
+        ));
+        flows.insert(
+            key,
+            Flow {
+                generation,
+                handle: sockets.add(socket),
+                destination: FlowDestination::Published,
+                phase: FlowPhase::Connected,
+                created_at: now,
+                upstream: Some(sender),
+                upstream_task: Some(task),
+                inbound: VecDeque::new(),
+                inbound_offset: 0,
+                dns_input: Vec::new(),
+                remote_eof: false,
+            },
+        );
+        metrics.tcp_flow_opened();
+        Ok(())
+    }
+}
+
+fn tcp_socket() -> tcp::Socket<'static> {
+    let mut socket = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; TCP_BUFFER_BYTES]),
+        tcp::SocketBuffer::new(vec![0; TCP_BUFFER_BYTES]),
+    );
+    socket.set_timeout(Some(TCP_IDLE_TIMEOUT));
+    socket
 }
 
 async fn receive_peer(peer: &mut Option<PeerNetwork>) -> io::Result<Option<Vec<u8>>> {
@@ -463,11 +635,7 @@ fn ensure_listener(
         return;
     };
 
-    let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; TCP_BUFFER_BYTES]),
-        tcp::SocketBuffer::new(vec![0; TCP_BUFFER_BYTES]),
-    );
-    socket.set_timeout(Some(TCP_IDLE_TIMEOUT));
+    let mut socket = tcp_socket();
     let local = IpEndpoint::new(IpAddress::Ipv4(key.destination_addr), key.destination_port);
     if socket.listen(local).is_err() {
         metrics.tcp_flow_denied();
@@ -507,11 +675,7 @@ fn drive_flows(
     event_tx: &mpsc::Sender<FlowEvent>,
     metrics: &InterceptionMetrics,
 ) {
-    let keys = flows.keys().copied().collect::<Vec<_>>();
-    for key in keys {
-        let Some(flow) = flows.get_mut(&key) else {
-            continue;
-        };
+    for (&key, flow) in flows.iter_mut() {
         let socket = sockets.get_mut::<tcp::Socket>(flow.handle);
 
         if flow.phase == FlowPhase::WaitingForSyn && socket.state() == tcp::State::SynReceived {
@@ -532,7 +696,7 @@ fn drive_flows(
         }
 
         if flow.phase == FlowPhase::Connected {
-            // `may_recv()` is false until the guest ACK; SynReceived is not guest EOF.
+            // Neither active nor passive handshakes are guest EOF.
             if guest_handshake_pending(socket.state()) {
                 continue;
             }
@@ -560,7 +724,7 @@ fn drive_flows(
 }
 
 fn guest_handshake_pending(state: tcp::State) -> bool {
-    state == tcp::State::SynReceived
+    matches!(state, tcp::State::SynReceived | tcp::State::SynSent)
 }
 
 fn drive_dns_tcp(
@@ -652,7 +816,7 @@ async fn connect_and_bridge(
                 }),
             }
         }
-        FlowDestination::Dns => return,
+        FlowDestination::Dns | FlowDestination::Published => return,
     };
     let (stream, bandwidth, policy_authorized) = match result {
         Ok(connection) => connection,
@@ -898,14 +1062,28 @@ fn reap_closed_flows(
     flows: &mut HashMap<FlowKey, Flow>,
     metrics: &InterceptionMetrics,
     now: Instant,
+    retired: &mut HashMap<u16, Instant>,
 ) {
     let mut closed = Vec::new();
     let mut expired = Vec::new();
     for (key, flow) in flows.iter() {
-        if sockets.get::<tcp::Socket>(flow.handle).state() == tcp::State::Closed {
+        let socket = sockets.get::<tcp::Socket>(flow.handle);
+        if socket.state() == tcp::State::TimeWait
+            && matches!(flow.destination, FlowDestination::Published)
+            && !socket.can_recv()
+            && flow
+                .upstream_task
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished)
+        {
+            // Keep smoltcp's ten-second reuse delay without retaining two 64 KiB
+            // buffers and an active slot after both sides have drained.
+            retired.insert(key.destination_port, now + Duration::from_secs(10));
+            closed.push(*key);
+        } else if socket.state() == tcp::State::Closed {
             closed.push(*key);
         } else if (matches!(flow.phase, FlowPhase::WaitingForSyn | FlowPhase::Connecting)
-            || guest_handshake_pending(sockets.get::<tcp::Socket>(flow.handle).state()))
+            || guest_handshake_pending(socket.state()))
             && now - flow.created_at >= TCP_HANDSHAKE_TIMEOUT
         {
             expired.push(*key);
@@ -1522,6 +1700,7 @@ mod transport_tests {
             run_backend(
                 host,
                 config(),
+                vec![],
                 InterceptionMetrics::default(),
                 shutdown_rx,
                 None,
@@ -1605,6 +1784,23 @@ impl VmNetworkRuntime for VmNetwork {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: FnOnce() -> io::Result<T> + Send + 'static,
     {
+        Self::start_with_tcp(config, Vec::new(), make_stream)
+    }
+    fn start_with_tcp<T, F>(
+        config: VmNetworkConfig,
+        listeners: Vec<(std::net::TcpListener, u16)>,
+        make_stream: F,
+    ) -> anyhow::Result<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static,
+    {
+        for (listener, port) in &listeners {
+            anyhow::ensure!(
+                *port != 0 && listener.local_addr()?.is_ipv4(),
+                "expected an IPv4 listener and nonzero guest port"
+            );
+        }
         anyhow::ensure!(
             config.max_flows > 0,
             "VM network max_flows must be non-zero"
@@ -1635,8 +1831,16 @@ impl VmNetworkRuntime for VmNetwork {
                     runtime.block_on(async {
                         let stream = make_stream().context("adopt VM network transport")?;
                         let peer = peer.map(|p| p.adopt(thread_metrics.clone())).transpose()?;
-                        run_backend(stream, config, thread_metrics, shutdown_rx, peer, &started)
-                            .await
+                        run_backend(
+                            stream,
+                            config,
+                            listeners,
+                            thread_metrics,
+                            shutdown_rx,
+                            peer,
+                            &started,
+                        )
+                        .await
                     })
                 })();
                 if let Err(error) = &result {
@@ -1658,6 +1862,19 @@ impl VmNetworkRuntime for VmNetwork {
             }
         }
     }
+    fn check(&mut self) -> anyhow::Result<()> {
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(thread::JoinHandle::is_finished)
+            && let Some(thread) = self.thread.take()
+        {
+            thread
+                .join()
+                .map_err(|_| anyhow::anyhow!("VM network backend panicked"))??;
+        }
+        Ok(())
+    }
     fn shutdown(mut self) -> anyhow::Result<InterceptionSnapshot> {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
@@ -1673,6 +1890,46 @@ impl VmNetworkRuntime for VmNetwork {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn published_listener_disables_nagle_on_each_accepted_stream() {
+        tokio::time::timeout(StdDuration::from_secs(2), async {
+            let mut listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            for _ in 0..2 {
+                let _client = TcpStream::connect(address).await.unwrap();
+                let (next, port, stream) = accept_published(listener, 8080).await.unwrap();
+                assert_eq!(port, 8080);
+                assert!(stream.nodelay().unwrap());
+                listener = next;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[rstest::rstest]
+    fn network_check_retains_worker_io_error() {
+        let mut network = VmNetwork {
+            shutdown: None,
+            thread: Some(thread::spawn(|| {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied).into())
+            })),
+            metrics: InterceptionMetrics::default(),
+        };
+        let deadline = std::time::Instant::now() + StdDuration::from_secs(2);
+        let error = loop {
+            if let Err(error) = network.check() {
+                break error;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        };
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[rstest::rstest]
     fn dns_tcp_stops_processing_queries_when_responses_are_full() {
@@ -1934,6 +2191,7 @@ mod tests {
             &mut flows,
             &metrics,
             Instant::ZERO + Duration::from_secs(5),
+            &mut HashMap::new(),
         );
         assert!(flows.contains_key(&key));
         // Past the deadline the socket is aborted (its upstream task with
@@ -1943,6 +2201,7 @@ mod tests {
             &mut flows,
             &metrics,
             Instant::ZERO + Duration::from_secs(31),
+            &mut HashMap::new(),
         );
         tokio::task::yield_now().await;
         assert!(probe.is_finished());
@@ -1951,6 +2210,7 @@ mod tests {
             &mut flows,
             &metrics,
             Instant::ZERO + Duration::from_secs(32),
+            &mut HashMap::new(),
         );
         assert!(flows.is_empty());
     }
@@ -2043,6 +2303,7 @@ mod tests {
             &mut flows,
             &metrics,
             Instant::ZERO + Duration::from_secs(29),
+            &mut HashMap::new(),
         );
         assert_eq!(
             sockets.get::<tcp::Socket>(handle).state(),
@@ -2053,12 +2314,14 @@ mod tests {
             &mut flows,
             &metrics,
             Instant::ZERO + Duration::from_secs(31),
+            &mut HashMap::new(),
         );
         reap_closed_flows(
             &mut sockets,
             &mut flows,
             &metrics,
             Instant::ZERO + Duration::from_secs(32),
+            &mut HashMap::new(),
         );
         assert!(flows.is_empty());
     }
@@ -2262,7 +2525,13 @@ mod flow_lifecycle_regressions {
         }
         // The production guest RST path moves this socket to Closed, then calls reap.
         sockets.get_mut::<tcp::Socket>(old_handle).abort();
-        reap_closed_flows(&mut sockets, &mut flows, &metrics, Instant::ZERO);
+        reap_closed_flows(
+            &mut sockets,
+            &mut flows,
+            &metrics,
+            Instant::ZERO,
+            &mut HashMap::new(),
+        );
         assert!(flows.is_empty());
         // A new SYN can be selected from the input before queued async events drain.
         ensure_listener(

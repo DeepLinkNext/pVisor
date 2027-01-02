@@ -63,6 +63,16 @@ its static IPv4 address and route directly, without waiting for DHCP. Gateway is
 the guest's virtual router; Gateway and ordinary VM egress share the Execution
 controller, metrics, and bandwidth buckets.
 
+`VmNetwork::start_with_tcp` additionally takes ownership of pre-bound IPv4
+listeners paired with nonzero guest ports. Each accepted host stream drives
+an active TCP open from the virtual gateway to this VM's NIC through virtio-net.
+Accepted host sockets use `TCP_NODELAY` so short response tails do not wait
+for a delayed ACK. A socket configuration failure drops only that connection.
+It never dials guest loopback. Applications see the gateway, not the original
+client address. Listener adoption precedes startup acknowledgement; `check`
+surfaces worker failures. Shutdown joins the driver and releases the listeners.
+No listener is created by `start_with_io` or by a guest request.
+
 The driver tracks at most `max_flows` concurrent TCP flows (default 1024;
 each flow owns two 64 KiB socket buffers, bounding that socket-buffer
 sub-budget to 128 MiB at the default limit). Flow data credits, reader buffers,
@@ -79,6 +89,12 @@ queued events from a reclaimed tuple cannot affect its replacement, and dropped
 data events release their buffer credits. An upstream I/O error cancels the
 companion copy and aborts the guest flow promptly. Normal EOF remains a half-close
 and allows the opposite direction to drain.
+
+Published TCP may use at most `max_flows - max_flows / 4` active slots
+(768 by default); remaining capacity is reserved for guest traffic. Drained
+active closes retain a short source-port reuse deadline rather than a full
+socket and bridge task. Accepted streams share the bounded byte queues,
+generation fencing and TCP counters; they do not authorize new egress.
 
 Stack address, route and UDP binding failures return errors before startup acknowledges readiness.
 Generation allocation never wraps: exhaustion rejects new flows before allocating
@@ -110,7 +126,7 @@ The explicit-proxy profile is `cooperative`: clients can bypass it with direct s
 `no-network` and `allowlist` mean "for traffic that reached this proxy";
 direct sockets and clients that remove proxy variables remain ambient.
 `InterceptionProfile::vm_smoltcp()` records the VM's implemented non-bypassable
-TCP/DNS surface. General UDP, IPv6, ICMP, QUIC, inbound forwarding, link-local,
+TCP/DNS surface. General UDP, IPv6, ICMP, QUIC, unrequested inbound forwarding, link-local,
 and other reserved destinations fail closed. Linux-host netns and seccomp
 drivers are not implemented.
 

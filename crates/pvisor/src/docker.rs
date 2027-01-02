@@ -1567,6 +1567,7 @@ impl Store {
             name,
             image,
             config,
+            published_ports: Vec::new(),
             argv,
             env,
             cwd,
@@ -2777,91 +2778,6 @@ fn bind_published_port(port: &Port) -> anyhow::Result<std::net::TcpListener> {
     })
 }
 
-#[derive(Default)]
-struct PublishedListeners {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    workers: Vec<std::thread::JoinHandle<io::Result<()>>>,
-}
-
-impl PublishedListeners {
-    fn start(
-        listeners: Vec<(std::net::TcpListener, u16)>,
-        endpoint: &Path,
-    ) -> anyhow::Result<Self> {
-        let mut publications = Self::default();
-        let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        for (listener, port) in listeners {
-            listener.set_nonblocking(true)?;
-            let endpoint = endpoint.to_owned();
-            let connections = connections.clone();
-            let stop = publications.stop.clone();
-            publications
-                .workers
-                .push(std::thread::Builder::new().spawn(move || {
-                    use std::os::fd::AsRawFd;
-                    use std::sync::atomic::Ordering;
-                    while !stop.load(Ordering::Acquire) {
-                        let (client, _) = match listener.accept() {
-                            Ok(client) => client,
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                let mut event = libc::pollfd {
-                                    fd: listener.as_raw_fd(),
-                                    events: libc::POLLIN,
-                                    revents: 0,
-                                };
-                                if unsafe { libc::poll(&mut event, 1, 20) } < 0 {
-                                    let error = io::Error::last_os_error();
-                                    if error.kind() != io::ErrorKind::Interrupted {
-                                        return Err(error);
-                                    }
-                                }
-                                continue;
-                            }
-                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(error) => return Err(error),
-                        };
-                        // Accepted-socket inheritance differs across Unix platforms.
-                        if client.set_nonblocking(false).is_err() {
-                            continue;
-                        }
-                        if connections.fetch_add(1, Ordering::AcqRel) >= 32 {
-                            connections.fetch_sub(1, Ordering::AcqRel);
-                            continue;
-                        }
-                        let endpoint = endpoint.clone();
-                        let connections = connections.clone();
-                        std::thread::spawn(move || {
-                            let _ = forward(client, &endpoint, port);
-                            connections.fetch_sub(1, Ordering::AcqRel);
-                        });
-                    }
-                    Ok(())
-                })?);
-        }
-        Ok(publications)
-    }
-    fn check(&mut self) -> anyhow::Result<()> {
-        if let Some(index) = self.workers.iter().position(|worker| worker.is_finished()) {
-            self.workers
-                .swap_remove(index)
-                .join()
-                .map_err(|_| anyhow::anyhow!("published TCP listener panicked"))?
-                .context("published TCP listener failed")?;
-            bail!("published TCP listener exited unexpectedly");
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PublishedListeners {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
-}
-
 // Bound the extra polls to the initial fork restore window. Ordinary
 // starts and slow restores retain the existing 20 ms cadence.
 fn readiness_interval(fork: bool, elapsed: Duration) -> Duration {
@@ -2941,8 +2857,7 @@ fn run_owner_generation(
             );
             current
                 .container_profile_mut()?
-                .config
-                .ports
+                .published_ports
                 .clone_from(&instance.config.ports);
             current.write()?;
             *session = current;
@@ -2977,17 +2892,15 @@ fn run_owner_generation(
         } else {
             Some(store.open_image(&instance.image)?)
         };
-        let (_network, mut child) = spawn_vm(
+        let (mut network, mut child) = spawn_vm(
             command,
             &instance,
+            listeners,
             #[cfg(target_os = "linux")]
             image.as_mut(),
         )?;
         spawned = true;
         let endpoint = socket(&instance)?;
-        // Close and join listeners before committing completion/releasing the
-        // owner lease. Stop must not acknowledge while a listener is still live.
-        let mut publications = PublishedListeners::start(listeners, &endpoint)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let mut prepared_running = if ram.is_some() {
             Some(live_fork::RunningRecord::prepare(store, session)?)
@@ -2997,7 +2910,9 @@ fn run_owner_generation(
         let started = Instant::now();
         let mut health = None;
         loop {
-            publications.check()?;
+            if let Some(network) = &mut network {
+                network.check()?;
+            }
             if let Some(status) = child.try_wait()? {
                 ensure!(
                     fs::read(directory.join(format!("boot-{}", instance.generation)))
@@ -3230,59 +3145,6 @@ fn validate_owner_lease(file: &File, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn forward(mut client: std::net::TcpStream, endpoint: &Path, port: u16) -> anyhow::Result<()> {
-    let mut stream = UnixStream::connect(endpoint)?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    GuestFrameWrite::write_frame(&mut stream, &Request::Connect { port })?;
-    ensure!(
-        matches!(
-            GuestFrameRead::read_frame::<Reply>(&mut stream)?,
-            Reply::Ready
-        ),
-        "guest connection refused"
-    );
-    stream.set_read_timeout(None)?;
-    let mut input = client.try_clone()?;
-    let mut writer = stream.try_clone()?;
-    let upstream = std::thread::spawn(move || -> io::Result<()> {
-        let result = (|| {
-            let mut bytes = [0; 16384];
-            loop {
-                let size = input.read(&mut bytes)?;
-                if size == 0 {
-                    // An orderly half-close still allows the guest's reply.
-                    return GuestFrameWrite::write_frame(&mut writer, &control::StdinFrame::Eof {});
-                }
-                GuestFrameWrite::write_frame(
-                    &mut writer,
-                    &control::StdinFrame::Data {
-                        bytes: bytes[..size].to_vec(),
-                    },
-                )?;
-            }
-        })();
-        if result.is_err() {
-            // RST and failed input writes must wake the downstream reader now,
-            // rather than occupying a publication slot until the guest times out.
-            let _ = writer.shutdown(std::net::Shutdown::Both);
-        }
-        result
-    });
-    let result = (|| -> anyhow::Result<()> {
-        loop {
-            match GuestFrameRead::read_frame::<Reply>(&mut stream)? {
-                Reply::Output { stream: 1, bytes } => client.write_all(&bytes)?,
-                Reply::Exit { .. } => return Ok(()),
-                _ => bail!("invalid guest TCP tunnel response"),
-            }
-        }
-    })();
-    let _ = client.shutdown(std::net::Shutdown::Both);
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-    let _ = upstream.join();
-    result
-}
-
 fn prepare_resolver(
     rootfs: &Path,
     resolver: &Path,
@@ -3363,6 +3225,7 @@ fn private_lower_mutability(
 fn spawn_vm<Backing>(
     mut command: Command,
     instance: &Instance<Backing>,
+    listeners: Vec<(std::net::TcpListener, u16)>,
     #[cfg(target_os = "linux")] image: Option<&mut ImageRoot>,
 ) -> anyhow::Result<(Option<VmNetwork>, ChildGuard)> {
     use crate::env::runner::NETWORK_FD_ENV;
@@ -3398,7 +3261,7 @@ fn spawn_vm<Backing>(
             .transpose()?;
         let (transport, stream) = UnixStream::pair()?;
         transport.set_nonblocking(true)?;
-        network = Some(VmNetwork::start_with_io(config, move || {
+        network = Some(VmNetwork::start_with_tcp(config, listeners, move || {
             tokio::net::UnixStream::from_std(transport)
         })?);
         command.env(NETWORK_FD_ENV, stream.as_raw_fd().to_string());
@@ -3904,35 +3767,6 @@ mod tests {
     }
 
     #[test]
-    fn docker_publication_teardown_closes_listener_before_returning() {
-        let directory = tempfile::tempdir().unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let publications =
-            PublishedListeners::start(vec![(listener, 8080)], &directory.path().join("guest.sock"))
-                .unwrap();
-        assert!(std::net::TcpListener::bind(address).is_err());
-        drop(publications);
-        let rebound = std::net::TcpListener::bind(address).unwrap();
-        assert_eq!(rebound.local_addr().unwrap(), address);
-    }
-    #[test]
-    fn docker_publication_worker_failure_retains_its_io_cause() {
-        let worker = std::thread::spawn(|| Err(io::Error::from(io::ErrorKind::PermissionDenied)));
-        while !worker.is_finished() {
-            std::thread::yield_now();
-        }
-        let mut publications = PublishedListeners::default();
-        publications.workers.push(worker);
-        let error = publications.check().unwrap_err();
-        assert!(error.to_string().contains("published TCP listener failed"));
-        assert_eq!(
-            error.downcast_ref::<io::Error>().unwrap().kind(),
-            io::ErrorKind::PermissionDenied
-        );
-    }
-
-    #[test]
     fn docker_published_port_conflict_identifies_endpoint_and_retains_io_error() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -3949,67 +3783,6 @@ mod tests {
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::AddrInUse
-        );
-    }
-
-    #[test]
-    fn docker_published_tcp_reset_cancels_the_guest_tunnel() {
-        use std::os::fd::AsRawFd;
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("guest.sock");
-        let guest = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (accepted, _) = listener.accept().unwrap();
-        let (sent, received) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = guest.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            assert!(matches!(
-                GuestFrameRead::read_frame::<Request>(&mut stream).unwrap(),
-                Request::Connect { port: 8080 }
-            ));
-            GuestFrameWrite::write_frame(&mut stream, &Reply::Ready).unwrap();
-            assert!(matches!(
-                GuestFrameRead::read_frame::<control::StdinFrame>(&mut stream).unwrap(),
-                control::StdinFrame::Data { .. }
-            ));
-            sent.send(()).unwrap();
-            let error = GuestFrameRead::read_frame::<control::StdinFrame>(&mut stream).unwrap_err();
-            // Release a broken implementation's downstream reader before asserting.
-            let _ = GuestFrameWrite::write_frame(&mut stream, &Reply::Exit { code: 0 });
-            error.kind()
-        });
-        let forwarding = std::thread::spawn(move || forward(accepted, &path, 8080));
-        client.write_all(b"GET /unfinished HTTP/1.1\r\n").unwrap();
-        received.recv_timeout(Duration::from_secs(2)).unwrap();
-        let linger = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        assert_eq!(
-            unsafe {
-                libc::setsockopt(
-                    client.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    (&linger as *const libc::linger).cast(),
-                    std::mem::size_of_val(&linger) as _,
-                )
-            },
-            0
-        );
-        drop(client);
-        let kind = server.join().unwrap();
-        let _ = forwarding.join().unwrap();
-        assert!(
-            matches!(
-                kind,
-                io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
-            ),
-            "reset did not cancel tunnel: {kind:?}"
         );
     }
 
@@ -4904,6 +4677,36 @@ mod tests {
             branchable: false,
         }
     }
+    #[test]
+    fn docker_dynamic_publication_keeps_the_requested_port_across_starts() {
+        let (_directory, store, _) = fixture();
+        let mut config = request();
+        config.network = true;
+        config
+            .ports
+            .push(parse_port_mapping("127.0.0.1::8000").unwrap());
+        let instance = store.create(config).unwrap();
+        let mut session = store.selected_session(&instance).unwrap();
+        for assigned in [41001, 41002] {
+            session = session.transition(Transition::Start).unwrap();
+            assert_eq!(
+                session.clone().into_instance().unwrap().config.ports[0].host,
+                0
+            );
+            let profile = session.container_profile_mut().unwrap();
+            assert!(profile.published_ports.is_empty());
+            let mut port = profile.config.ports[0].clone();
+            port.host = assigned;
+            profile.published_ports.push(port);
+            session = session.transition(Transition::Ready).unwrap();
+            assert_eq!(
+                session.clone().into_instance().unwrap().config.ports[0].host,
+                assigned
+            );
+            session = session.transition(Transition::Exit(0)).unwrap();
+        }
+    }
+
     #[test]
     fn docker_network_addresses_are_reserved_across_stops_and_released_on_removal() {
         let (_directory, store, _) = fixture();

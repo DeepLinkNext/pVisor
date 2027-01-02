@@ -3,7 +3,8 @@
 //! Import policy definitions from `pvisor_core::network`.
 //! Proxy interception is cooperative; VM IPv4 TCP/DNS egress
 //! is non-bypassable only when installed as the workload's network path. General
-//! UDP/IPv6/ICMP egress, QUIC and inbound forwarding are unsupported and fail closed.
+//! UDP/IPv6/ICMP egress, QUIC and unsolicited inbound traffic fail closed.
+//! Only explicitly transferred TCP listeners publish a guest service.
 //! Explicit private peer links separately support IPv4 TCP/UDP/ICMP and targeted ARP.
 //! Owners retain private state. Cloneable handles share accounting or policy;
 //! owned snapshots/configurations are values, not installation or completion proofs.
@@ -367,7 +368,8 @@ pub trait VmNetworkConfiguration: Sized {
 /// );
 /// assert!(failure.err().unwrap().to_string().contains("max_flows"));
 /// let (host, mut guest) = tokio::io::duplex(4096);
-/// let network = VmNetwork::start_with_io(config, move || Ok(host))?;
+/// let mut network = VmNetwork::start_with_io(config, move || Ok(host))?;
+/// network.check()?;
 /// assert_eq!(network.shutdown()?, InterceptionSnapshot::default());
 /// let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 /// runtime.block_on(async {
@@ -399,6 +401,23 @@ pub trait VmNetworkRuntime: Sized {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: FnOnce() -> io::Result<T> + Send + 'static;
+    /// Like `start_with_io`, taking exclusive ownership of already bound IPv4
+    /// TCP listeners paired with nonzero guest ports. Each listener authorizes
+    /// only its port on this VM's configured NIC. The guest sees its virtual
+    /// router as the source. The caller must not retain listener clones.
+    /// Startup failure, shutdown and drop release the listeners. Inbound flows
+    /// share `max_flows` and leave a quarter of the table for guest traffic.
+    fn start_with_tcp<T, F>(
+        config: VmNetworkConfig,
+        listeners: Vec<(std::net::TcpListener, u16)>,
+        make_stream: F,
+    ) -> anyhow::Result<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnOnce() -> io::Result<T> + Send + 'static;
+    /// Check for a worker failure without waiting for a live worker. A finished
+    /// worker is joined once; normal guest transport EOF is not an error.
+    fn check(&mut self) -> anyhow::Result<()>;
     /// Consume the owner, cancel and join its worker, then return an owned snapshot.
     /// Worker failures/panics return errors. Drop also cancels/joins but cannot report
     /// driver errors; explicit shutdown is required to observe completion failures.

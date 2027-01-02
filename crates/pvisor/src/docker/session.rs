@@ -11,6 +11,8 @@ pub struct ContainerProfile<Backing = CachedImage> {
     pub(super) name: String,
     pub(super) image: Image<Backing>,
     pub(super) config: Create,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) published_ports: Vec<Port>,
     pub(super) argv: Vec<String>,
     pub(super) env: BTreeMap<String, String>,
     pub(super) cwd: PathBuf,
@@ -62,6 +64,7 @@ impl<B> Session<ContainerProfile<B>> {
         let profile = self.transition_container(change)?;
         match change {
             Start | ReplaceAbandoned | Retry => {
+                profile.published_ports.clear();
                 if matches!(change, Retry) {
                     profile.restart_count = profile.restart_count.saturating_add(1);
                 } else {
@@ -77,7 +80,10 @@ impl<B> Session<ContainerProfile<B>> {
     }
 
     pub(super) fn into_instance(self) -> anyhow::Result<Instance<B>> {
-        let (lifecycle, generation, owner_epoch, profile) = self.into_container_parts();
+        let (lifecycle, generation, owner_epoch, mut profile) = self.into_container_parts();
+        if lifecycle.state == SessionState::Running && !profile.published_ports.is_empty() {
+            profile.config.ports = profile.published_ports;
+        }
         let state = match lifecycle.state {
             SessionState::Created => "created",
             SessionState::Starting => "starting",
@@ -256,6 +262,7 @@ impl Store {
             name: instance.name.clone(),
             image: instance.image.clone(),
             config: instance.config.clone(),
+            published_ports: Vec::new(),
             argv: instance.argv.clone(),
             env: instance.env.clone(),
             cwd: instance.cwd.clone(),

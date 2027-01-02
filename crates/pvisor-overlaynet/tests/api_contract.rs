@@ -42,6 +42,28 @@ fn config() -> VmNetworkConfig {
 }
 
 #[rstest::rstest]
+fn invalid_publication_releases_all_listeners_before_adoption(config: VmNetworkConfig) {
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addresses = [first.local_addr().unwrap(), second.local_addr().unwrap()];
+    let called = Arc::new(AtomicBool::new(false));
+    let probe = called.clone();
+    let result = VmNetwork::start_with_tcp::<tokio::io::DuplexStream, _>(
+        config,
+        vec![(first, 8000), (second, 0)],
+        move || {
+            probe.store(true, Ordering::Release);
+            Err(io::Error::other("unexpected transport adoption"))
+        },
+    );
+    assert!(result.is_err());
+    assert!(!called.load(Ordering::Acquire));
+    for address in addresses {
+        std::net::TcpListener::bind(address).unwrap();
+    }
+}
+
+#[rstest::rstest]
 fn configuration_keeps_default_resources_and_attribution(config: VmNetworkConfig) {
     assert_eq!(config.max_flows, 1024);
     assert!(config.gateway.is_none() && config.peer_network.is_none());
