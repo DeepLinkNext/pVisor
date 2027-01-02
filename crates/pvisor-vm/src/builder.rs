@@ -45,7 +45,7 @@ pub(crate) struct Builder<B: Backend = NativeBackend> {
     idle_offload_minimum: std::time::Duration,
     guest_cmdline: Option<KernelCmdlineConfig>,
     vsock_ports: HashMap<u32, (PathBuf, bool)>,
-    exit_hook: Option<Box<dyn FnOnce() + Send + 'static>>,
+    exit_hook: Option<Box<dyn FnOnce(bool) + Send + 'static>>,
     backend: PhantomData<B>,
 }
 impl<B: Backend> Builder<B> {
@@ -299,7 +299,7 @@ impl<B: Backend> Builder<B> {
         Ok(())
     }
 
-    pub(crate) fn on_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    pub(crate) fn on_exit(&mut self, hook: Box<dyn FnOnce(bool) + Send + 'static>) -> io::Result<()> {
         if self.exit_hook.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,

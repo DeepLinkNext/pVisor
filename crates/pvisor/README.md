@@ -528,6 +528,26 @@ remain persisted descriptions, not runtime capability checks.
 VM container execution uses the native platform; selecting an image platform
 does not enable cross-platform emulation.
 
+### RNGK workspace storage
+
+With the default `lsm-stage` feature and a compatible Linux x86-64 RNGK
+bundle, `VmExecutor` uses the same WAL + LSM selection as image containers
+for fresh, separately mounted workspaces. Kernel selection is independent:
+use `PVISOR_GUEST_KERNEL=rust-native` for a configured VM Session. No stage
+backend selector is required. `PVISOR_STAGE_BACKEND=native` opts out.
+
+The project must be quiescent during import. The guest sees a pinned lower
+and a private upper, not a live host directory. The [staged bind limits](#generation-scoped-staged-binds-linux-only)
+apply. A nonempty upper, non-default access rules, protected paths,
+non-checkpoint durability, multiple or prepared lowers, execution snapshot
+bindings, restore, guest-idle and cold RAM profiles retain the native path.
+Whole-root overlays are not separate workspaces.
+
+The parent retains the runner's private storage-selection receipt until
+teardown. WAL publication requires the final PID 1 report and matching
+baseline and latest receipts before sealing or automatic writeback.
+Missing confirmation cannot authorize an empty native stage or completion.
+
 ## Native VM wait observation
 
 Set `vm.observe_vcpu_waits` in Run TOML to enable EXP-001 M0:
@@ -1343,6 +1363,12 @@ OpenSandbox/E2B core flows; see its README for exact coverage. Full SDK conforma
 and production density remain unvalidated.
 
 ## Independent container VM lifecycle
+
+For `docker::Store` image launches on Linux x86-64 the owner selects RNGK when
+the embedded guest supports typed workspace WAL. Explicit `PVISOR_GUEST_KERNEL`
+selection takes precedence. Branchable, managed memory, memory pool and shared
+kernel profiles retain their previous selection. The owner opens the image and
+starts the VMM with the same kernel choice. Low-level VM defaults are unchanged.
 
 Image containers, Dockerfile `RUN` and native VM Sessions share the Unix
 launcher in `src/executor/vm/launcher.rs`. On Linux the VMM must enter private
@@ -2235,6 +2261,32 @@ directory independently of the container image rootfs. `docker::Mount.staged`
 selects this path; ordinary `ro`/`rw` binds and named/anonymous volumes keep their
 existing behavior. Managed volumes cannot opt into `stage`.
 
+The default `lsm-stage` feature enables a generation-private workspace for
+eligible Linux x86-64 RNGK containers. One staged bind at a free, ordinary
+top-level mountpoint can replace the native volume. The confined runner
+captures a quiescent project through the observation journal, compacts a
+baseline and publishes WAL receipts under the leased work directory. This
+pins the lower at launch. The VM root uses a separate ordinary overlay;
+the stage WAL and root WAL are mutually exclusive. The private boot receipt
+binds the generation to its backend and, for WAL, the original baseline.
+After VMM exit the owner requires the `reported` marker from a normal shutdown
+with a PID 1 exit report. Without it an earlier checkpoint cannot authorize
+review or Apply, even if its receipt matches the store. The owner checks the
+latest receipt against the boot baseline and projects its sparse upper before
+sealing. A missing WAL directory is
+an error, not evidence that the runner used native staging.
+Failed recovery or projection blocks completion, never a retry of the command.
+This is not `StageHistory`: terminal stage cleanup removes these revisions.
+
+Multiple mounts, oversized trees (over 64 MiB or 65,536 entries), inherited
+hard links and unsupported mount layouts retain native staging. Set
+`PVISOR_STAGE_BACKEND=native` to require that path instead of `auto`, including
+when a workload needs live lower access or atomic lower directory rename.
+The [workspace limits](#versioned-stage-mount-in-rngk) still apply. For offline
+acceptance, set `PVISOR_DOCKER_TEST_ROOTFS` to a local root containing `/bin/sh`
+and `cat`, embed the compatible kernel and run
+`mise run test -- pvisor-cli -- --test oci_wal --run-ignored only`.
+
 Each staged bind gets its own Session stage and completion-bound project scope,
 not a second workload Execution. New stages use the owning container generation
 as their Execution ID and a distinct stage ID in the compatibility execution record.
@@ -2253,6 +2305,10 @@ For ambiguous or unmatched staged binds, `MountSelectionError` supplies the
 resolved ID and guest targets for command-specific frontend guidance.
 Resolution and shared Session operations recheck the generation binding, leases and
 completion evidence; a live instance refuses review/apply/drop.
+For a completed bind, the owner must have reported no finalization error.
+The generation result and the verified bind receipt must agree on the exit
+code, including nonzero workload exits. A valid per-bind receipt alone does
+not authorize writeback when its container generation failed to finish.
 
 For image containers with staged binds, `Store::inspect_container` lists them
 in configuration order under `Pvisor.Changes.Mounts`. Each entry contains only

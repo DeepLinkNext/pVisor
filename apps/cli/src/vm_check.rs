@@ -18,7 +18,9 @@ pub(super) fn report() -> Report {
     #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
     let firmware = {
         use pvisor_vm::api::{GuestKernel, RuntimeSupport, VmPlatform};
-        if GuestKernel::selected().is_ok_and(VmPlatform::has_embedded_kernel) {
+        if (std::env::var_os(GuestKernel::SELECTOR).is_none() && VmPlatform::has_workspace_wal())
+            || GuestKernel::selected().is_ok_and(VmPlatform::has_embedded_kernel)
+        {
             "embedded"
         } else if VmPlatform::resolve_firmware_path(None).is_ok() {
             "bundled_unloaded"

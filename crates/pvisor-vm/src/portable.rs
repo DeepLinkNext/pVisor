@@ -271,7 +271,14 @@ impl VmConfiguration for VmBuilder {
         self.inner.workload_signal_port(stream.into().inner)
     }
     fn on_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
-        self.inner.on_exit(hook)
+        self.inner.on_exit(Box::new(move |_| hook()))
+    }
+    fn on_reported_exit(&mut self, hook: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+        self.inner.on_exit(Box::new(move |reported| {
+            if reported {
+                hook();
+            }
+        }))
     }
     fn network_with_options(
         &mut self,

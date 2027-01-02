@@ -17,6 +17,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(target_os = "linux")]
+mod projection;
+
 const LEGACY: &[u8; 8] = b"PVSTPK01";
 const MAGIC: &[u8; 8] = b"PVSTPK02";
 const DELTA: &[u8; 8] = b"PVSTDL01";

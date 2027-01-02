@@ -1685,6 +1685,29 @@ It does not stage the image rootfs. Existing `:ro`, `:rw`, named-volume and
 anonymous-volume behavior remains unchanged; `stage` cannot be used on managed
 volumes or combined with `ro`/`rw`. `spawn` is unchanged.
 
+On Linux x86-64 with a compatible embedded RNGK, ordinary image runs
+default to the Rust guest. A single staged directory at an empty top-level
+guest path such as `/work` uses a pinned LSM view and a private guest WAL
+when eligible. Keep the source quiescent during import. Unlike a live bind,
+the pinned view does not follow later host edits. Apply still checks the
+original project for conflicts. The private version data lives in this
+generation's stage, not in a permanent history archive.
+
+Multiple mounts, inherited hard links, special files, nested mountpoints and
+trees exceeding 65,536 entries or 64 MiB of regular files use native staging.
+Use `PVISOR_STAGE_BACKEND=native` for live lower access or if a program
+requires atomic rename of inherited directories. The WAL overlay can return
+`EXDEV` for those moves. Stage selection happens before execution; failed
+publication never triggers a second run. `PVISOR_GUEST_KERNEL=linux`
+selects Linux firmware and native staging.
+
+Selecting `PVISOR_GUEST_KERNEL=rust-native` for `run --config` also defaults
+eligible fresh VM workspaces to WAL + LSM. The guest keeps its configured
+workspace path, including nested project paths. Sessions with file access
+rules (including `--workspace-stage` safe defaults), exclusions, or an
+execution checkpoint binding keep native staging. See
+[RNGK workspace storage](../../crates/pvisor/README.md#rngk-workspace-storage).
+
 For an existing `./project`, run to completion, preview, keep one subtree and
 then discard the rest:
 
@@ -2349,11 +2372,11 @@ for Agent Sessions on supported platforms. Virtualization is an execution backen
 not a separate public execution command. These workflows retain their existing
 ownership, resource, output and lifecycle contracts.
 
-`PVISOR_GUEST_KERNEL=rust-native` selects the experimental embedded Rust native payload
-within the same VM configuration path; it does not select another CLI workflow.
-The current kernel lacks named task stdio and therefore rejects ordinary captured
-container/Session execution. It never substitutes Linux or bypasses those
-contracts; see [`pvisor-kernel`](../../guest/kernel/README.md).
+`PVISOR_GUEST_KERNEL=rust-native` explicitly selects the embedded Rust kernel.
+The automatic preference for RNGK applies only to ordinary Linux x86-64
+image containers with a compatible bundle, not `--config` VM Sessions,
+Dockerfile builds, live forks or managed/shared memory profiles. Other
+platforms keep their existing defaults. See [staged container binds](#staged-container-binds-linux-only).
 
 Direct rootfs execution is confined to the `pvisor-vm` example `vm_api_case` and
 the hardware test driver. Neither is installed as a product command. Windows

@@ -36,6 +36,16 @@ pub(super) enum WalNode {
     Symlink(String),
 }
 
+impl WalNode {
+    pub(super) fn special(kind: MknodType, mode: InodeMode) -> Result<Self> {
+        match kind {
+            MknodType::CharDevice(0) if mode.is_empty() => Ok(Self::Whiteout),
+            MknodType::NamedPipe if mode.bits() & !0o777 == 0 => Ok(Self::Fifo(Pipe::new())),
+            _ => return_errno!(Errno::EOPNOTSUPP),
+        }
+    }
+}
+
 pub(super) struct WalInode {
     fs: Weak<VirtioFs>,
     object: u64,
@@ -326,11 +336,7 @@ impl Inode for WalInode {
         if !matches!(self.node, WalNode::Directory) {
             return_errno!(Errno::ENOTDIR);
         }
-        let node = match kind {
-            MknodType::CharDevice(0) if mode.is_empty() => WalNode::Whiteout,
-            MknodType::NamedPipe if mode.bits() & !0o777 == 0 => WalNode::Fifo(Pipe::new()),
-            _ => return_errno!(Errno::EOPNOTSUPP),
-        };
+        let node = WalNode::special(kind, mode)?;
         let fs = self.fs_ref();
         fs.wal_stage()
             .unwrap()

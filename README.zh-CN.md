@@ -110,6 +110,8 @@ pVisor 支持[一部分 Docker CLI 命令](apps/cli/README.md#docker-command-pro
 | `./project:/work:rw` | 改动立即写入宿主目录。 |
 | `./project:/work:stage` | 改动先暂存，确认接收后才写回。仅限 Linux。 |
 
+在 Linux x86-64 上，普通镜像容器优先使用内嵌的 Rust 客户机内核（RNGK）。RNGK 对符合条件的[暂存挂载](apps/cli/README.md#staged-container-binds-linux-only)和 [VM Session 工作区](crates/pvisor/README.md#rngk-workspace-storage)默认使用 WAL + LSM：将项目导入 LSM 快照，用 WAL 记录客户机写入。导入期间请暂停宿主侧修改。需要实时读取宿主目录时可设 `PVISOR_STAGE_BACKEND=native`，需要 Linux 客户机时可设 `PVISOR_GUEST_KERNEL=linux`。
+
 在 Apple Silicon Mac 上，[用断网的镜像 VM 暂存当前目录](docs/src/zh/start/first-run.md#macos-stage)。用 `--workspace-stage` 指定项目外的暂存区，再用同一路径执行 `review`、`apply -i` 和 `drop -i`。
 
 <a id="linux-预览宿主工具与容器暂存挂载"></a>
@@ -226,7 +228,7 @@ python3 examples/pvisor/02-changeset-management/approval.py target/debug/pvisor
 
 ## 基准测试
 
-在[一组 Linux/KVM 实验](docs/src/zh/benchmarks/lazy-image-startup.md)中，Docker 完整拉取 OCI 镜像，pVisor 使用默认的 Linux 客户机，按需读取 Image Pack。两者都从空缓存开始，访问同一台本地 HTTPS 服务器。计时前已完成 Image Pack 的发布。
+在[一组 Linux/KVM 实验](docs/src/zh/benchmarks/lazy-image-startup.md)中，Docker 完整拉取 OCI 镜像，pVisor 使用 Linux 客户机，按需读取 Image Pack。两者都从空缓存开始，访问同一台本地 HTTPS 服务器。计时前已完成 Image Pack 的发布。
 
 | Python 3.12 slim 中的任务 | Docker：传输量 / 首次输出 | pVisor：传输量 / 首次输出 |
 | --- | ---: | ---: |
