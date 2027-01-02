@@ -410,6 +410,42 @@ fn checkpoint_fixture() -> (tempfile::TempDir, Store, Built) {
 }
 
 #[test]
+fn sealed_checkpoint_blobs_survive_layout_retirement_and_manifest_conversion() {
+    let (work, store, mut built) = checkpoint_fixture();
+    let key = digest(b"shared");
+    let cache = cache::Cache::open(&store).unwrap();
+    let _lease = cache.lease(false).unwrap();
+    let _key = cache.key_lock(&key).unwrap();
+    let original = built.image.digest.clone();
+    cache.save(&key, &built).unwrap();
+    let cached = store.root.join("build-cache-v1/entries").join(&key[7..]);
+    for entry in fs::read_dir(cached.join("blobs/sha256")).unwrap() {
+        let entry = entry.unwrap();
+        assert_eq!(
+            file_digest(&entry.path()).unwrap(),
+            format!("sha256:{}", entry.file_name().to_str().unwrap())
+        );
+    }
+    built.docker_manifest().unwrap();
+    assert_ne!(built.image.digest, original);
+    fs::remove_dir_all(built.layout).unwrap();
+    let restored = cache.load(&key, work.path()).unwrap().unwrap();
+    assert_eq!(restored.image.digest, original);
+    assert_eq!(
+        fs::read(
+            restored
+                .image
+                .cache
+                .temporary_root()
+                .unwrap()
+                .join("payload")
+        )
+        .unwrap(),
+        b"cache contents"
+    );
+}
+
+#[test]
 fn run_checkpoint_survives_reopen_and_corruption_is_a_miss() {
     let (work, store, built) = checkpoint_fixture();
     let key = digest(b"checkpoint");
@@ -886,7 +922,12 @@ fn flatten_export_applies_whiteouts_and_preserves_hardlinks_and_guest_identity()
     )
     .unwrap();
     let layer = work.path().join("layer");
-    filesystem::export(&core, &layer).unwrap();
+    let (streamed, ipc) = filesystem::export_stage(&core, &layer).unwrap();
+    assert!(ipc.is_empty());
+    assert_eq!(streamed, file_digest(&layer).unwrap());
+    let plain = work.path().join("plain.tar");
+    filesystem::export(&core, &plain).unwrap();
+    assert_eq!(fs::read(plain).unwrap(), fs::read(&layer).unwrap());
     let mut count = 0;
     let mut hardlinks = 0;
     for entry in tar::Archive::new(File::open(&layer).unwrap())

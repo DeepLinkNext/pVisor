@@ -146,7 +146,11 @@ Dockerfile builds have a separate, user-private RUN checkpoint cache under
 `PVISOR_DOCKER_HOME/build-cache-v1`. Its identity includes the native base digest,
 instruction prefix, in-scope arguments, selected COPY inputs, execution settings,
 and preceding RUN output digests. Successful checkpoints are sealed OCI layers;
-metadata-only publication reuses the sealed filesystem. Build-wide shared leases
+the writer hashes the tar during export and metadata-only publication reuses
+the sealed filesystem and layer digest. Private raw layers are unpacked directly
+with OCI entry checks intact. Cache publication hard-links immutable blobs
+when possible, never the writable tree. Cache hits still verify every blob.
+Build-wide shared leases
 and per-key exclusive locks coordinate concurrent builds with `builder prune`.
 Pruning takes an exclusive lease, waits for builds, and never removes published
 image pool data. This is not the shared image cache service. See the
