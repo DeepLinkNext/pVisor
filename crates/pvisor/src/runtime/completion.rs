@@ -20,7 +20,7 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) struct Completion {
     version: u16,
     pub(crate) result: ExecutionResult,
-    bundle_blake3: String,
+    pub(super) bundle_blake3: String,
 }
 
 /// Evidence for one record read. Never carry it across a lease acquisition.

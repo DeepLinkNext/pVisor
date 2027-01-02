@@ -195,6 +195,16 @@ impl PVisorBuilder {
         self
     }
 
+    /// Archive the staged regular-file proposal after each invoked Execution
+    /// commits its completion receipt. Requires a retained manual project
+    /// stage. Keep the archive private and outside all workload grants.
+    /// Capture is best effort; check [`crate::StageHistory::entries`] after wait.
+    #[cfg(feature = "lsm-stage")]
+    pub fn stage_history(mut self, history: Arc<crate::StageHistory>) -> Self {
+        self.runtime.stage_history = Some(history);
+        self
+    }
+
     pub fn control_controller(mut self, controller: Arc<dyn ControlController>) -> Self {
         self.runtime.controller = Some(controller);
         self
@@ -274,6 +284,8 @@ pub(crate) struct ExecutionPreparation {
     pub lineage: Option<crate::runtime::SessionLineage>,
     pub environment: crate::runtime::EnvironmentProjection,
     pub stage_size_bytes: Option<u64>,
+    #[cfg(feature = "lsm-stage")]
+    pub stage_history: Option<Arc<crate::StageHistory>>,
     pub workspace: Option<std::path::PathBuf>,
     pub guest_workspace_overlay: bool,
     pub network: pvisor_core::NetworkConfig,
@@ -312,6 +324,8 @@ impl ExecutionPreparation {
             lineage,
             environment,
             stage_size_bytes: None,
+            #[cfg(feature = "lsm-stage")]
+            stage_history: None,
             workspace,
             guest_workspace_overlay,
             network,
@@ -425,6 +439,13 @@ impl PVisor {
         .map_err(PVisorError::Prepare)?;
         preparation.workspace_base = self.workspace_base.clone();
         preparation.stage_size_bytes = overlay.stage_size_bytes;
+        #[cfg(feature = "lsm-stage")]
+        if let Some(history) = &self.runtime.stage_history {
+            history
+                .validate(overlay, self.runtime.storage.as_deref())
+                .map_err(PVisorError::Prepare)?;
+            preparation.stage_history = Some(history.clone());
+        }
         preparation.output_observer = self.output_observer.clone();
         Ok(AdmittedExecution {
             preparation,

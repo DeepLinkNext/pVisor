@@ -71,6 +71,8 @@ pub use executor::vm::run_internal_if_requested as run_krun_internal_if_requeste
 pub use executor::vm::sample_supervisor_memory;
 pub use executor::vm::{VmExecutor, WarmRootAssignment};
 pub use executor::{Executor, ExecutorOutput};
+#[cfg(all(feature = "lsm-stage", target_os = "linux", target_arch = "x86_64"))]
+pub use image::oci::guest_index::{attach_stage_pack, attach_writable_stage, mapped_stage_pack};
 pub use pvisor_core::host_protocol::{
     HostExecutionResult, HostVmCommand, SESSION_CONTROL_MAX_FRAME_BYTES, SESSION_CONTROL_VERSION,
     SessionControlError, SessionControlErrorCode, SessionControlRequest, SessionControlResponse,
@@ -103,6 +105,11 @@ pub use runtime::host_transport;
 #[cfg(unix)]
 pub use runtime::instance_control::exchange as host_vm_exchange;
 pub use runtime::session_service;
+#[cfg(feature = "lsm-stage")]
+pub use runtime::stage_history::{
+    ExecutionRevision, StageBranch, StageEdit, StageHistory, StageMetadata, StagePack,
+    StageRevision,
+};
 pub use runtime::{
     ChangeEntry, ChangeEntryType, ChangeKind, ExecutionOverlayHint, ImplantPlan, OverlayHint,
     SessionLineage,

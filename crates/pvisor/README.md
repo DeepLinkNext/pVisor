@@ -2943,6 +2943,201 @@ and generation, so later parent decisions cannot hide checkpoint entries.
 External lowers retain their declared mutability. The caller holds the parent
 lease or checkpoint pin until export completes.
 
+### Opt-in history of staged file proposals
+
+With the `pvisor/lsm-stage` Cargo feature, an embedded task owner can share
+one `Arc<StageHistory>` across executions for one canonical non-root project.
+Use separate private directories for the archive and each execution. Keep
+the archive outside the project, mounts, storage, writable grants and other
+workload-visible trees. It retains file contents after Apply and Drop; use
+only when this extra retention is intended. No CLI or daemon switch is added.
+
+```rust,ignore
+let history = std::sync::Arc::new(pvisor::StageHistory::create(&archive, &project)?);
+let runtime = pvisor::PVisor::builder()
+    .storage(&stage)
+    .overlay(pvisor::OverlayHint {
+        lower_dirs: vec![project.clone()],
+        stage_dir: Some(stage.clone()),
+        ..Default::default()
+    })
+    .stage_history(history.clone())
+    .build();
+let result = runtime.start_session(spec).await?.wait().await?;
+let revisions = history.entries()?;
+let entry = revisions.iter().find(|r| r.session_id == result.session_id.as_str()
+    && r.execution_id == result.execution_id.as_str());
+```
+
+This example assumes an admitted Host overlay workload with FUSE and an
+existing canonical project. Supply an unused archive path under an existing
+trusted parent, or use `StageHistory::open` after dropping the previous
+owners. Explicit absolute staging and manual decisions are required. Root
+overlays, composite lowers, execution snapshot restores, ephemeral stages,
+automatic apply and automatic discard are not supported.
+
+After executor invocation and clean teardown, while retaining the Execution
+lease, the owner checks the committed receipt, Bundle and sealed proposal.
+Each capture represents **only the currently staged regular files**. It does
+not carry forward unrelated candidates from earlier executions. Missing
+entries in this projection are not evidence of a deletion in the merged
+project. Use the original Bundle for whiteouts, links and metadata. Failed
+workloads may have history; check the recorded outcome. `read`, `diff` and
+`checkout` only inspect archived contents and never authorize writeback.
+
+Capture is synchronous and best effort. A missing receipt, failed teardown
+or invalid proposal cannot create an entry. An archive error is logged and
+does not change the completion result; check for the exact entry after wait.
+An interruption between completion and catalog publication can leave a gap.
+Reopen validates catalogued revisions and ignores unbound LSM commits for
+queries. The private `history.json` catalog is limited to 64 MiB. The
+[LSM backend limits](../pvisor-overlay-core/README.md#experimental-lsm-stage)
+also apply, including 64 MiB of regular-file contents per capture. Neither
+the catalog nor the file history is automatically pruned.
+
+`history.resolve("worker@42")` selects a published proposal for Session ID
+`worker` by store-wide revision number. `worker@2026-01-15T08:30:00Z`
+selects by host commit time (RFC 3339), and `worker` selects its most recent
+published proposal. These are Rust history selectors, not container names
+or CLI syntax. Legacy untimed records require exact numbers. An unbound
+commit cannot substitute for a published result.
+
+```rust,ignore
+let mut attempt = history.fork("worker@42")?;
+let tip = attempt.commit(&[pvisor::StageEdit::Put(
+    std::path::Path::new("src/main.rs"), b"fn main() {}",
+)])?;
+let sibling = history.fork("worker@42")?;
+let nested = attempt.fork()?;
+```
+
+Each new Session gets a separate proposal timeline. A fork pins the selected
+revision in that store, not the current project or a moving Session head.
+Private edits are not published as execution results. Keep the latest branch
+receipt to call `history.resume_branch(tip)` after reopen. Stale writers fail.
+No process is launched and no copy of the missing lower is inferred.
+
+`history.compact_range("worker@12", "worker@42")` creates a private writable
+baseline with the staged contents at 42 and logical parent 12. Both endpoints
+must resolve to the same Session on one ancestry. `attempt.compact()` flattens
+the private branch from its original parent to the handle's cut. Keep the
+returned handle or persist its `head()` for `resume_branch`. Existing timelines
+and published execution records remain unchanged. Neither operation prunes data.
+
+Call `flat.pack()` on the returned compacted branch before further edits to
+hold a read-only `StagePack`. Save its **baseline** receipt separately from
+later branch tips. `pvisor::StagePack::open(&archive, baseline)` opens the
+same verified file index without rebuilding the writable archive. The reader
+needs the original store and segment, not an exported directory. Its contents
+remain fixed across later edits. Never modify or truncate its backing files.
+This is host metadata, not a guest mapping or a standalone recovery checkpoint.
+
+On Linux x86-64, `pvisor::mapped_stage_pack(pack, scratch)` converts a
+fully authorized native tree capture to the same `PVIOCIM1` namespace and
+`ImageObjects` interface as the OCI guest index. Only padded metadata is
+in the read-only descriptor; file IDs resolve through the pinned pack on
+the host. Each read verifies the file before emitting the requested range.
+The caller must authorize the whole tree, retain its storage and supply
+private scratch. Incomplete inode attributes (including content-only edits),
+unrepresentable names, set-ID modes and unsupported xattrs are rejected.
+FIFO and Unix socket nodes and regular-file user attributes select `PVSTGIM1`,
+which requires an RNGK bundle advertising `stage_inodes`. This API neither
+installs a VM mapping nor makes an automatic proposal archive executable.
+
+### Versioned Stage mount in RNGK
+
+For a fresh Linux x86-64 KVM runner, call
+`pvisor::attach_stage_pack(&mut vm, &mut guest, pack, scratch)` after preparing
+the command and before serializing `guest` to `CONFIG_PATH`. Use a normal
+`/dev/root` attachment, not `stage_rootfs`. PID 1 mounts the revision at
+`/pvisor-stage` read-only. The directory must be absent or empty and must not
+overlap another mount. The builder rejects Linux firmware, older RNGK bundles,
+snapshots, restore, DAX, direct rings and root WAL for this profile.
+
+Use a typed full pack or a chain of deltas over one. The host resolves
+whiteouts and opaque directories before exposing only the visible names
+and object IDs. RNGK performs lookup, stat, directory enumeration and
+readlink locally. Content travels via object reads, not a directory share.
+This is a fixed view, not an automatic Session binding.
+Keep the source store leased; no checkout of the file tree is required.
+
+For a writable mount, use `pvisor::attach_writable_stage` instead. Pass the
+private store directory, trusted global recovery floor, chosen pack receipt,
+private scratch and a synchronous durable receipt callback. The runner
+holds the exclusive store lease. Each successful barrier creates an immutable
+upper over the original base, not a mutation of the base or an Apply request.
+Unmodified file contents reuse extents from the last acknowledged upper by
+object identity, including after rename. Replay reads earlier receipts for
+partial overwrites instead of writing a second copy of the data. Each barrier
+still visits the visible upper, but unchanged single-link files can share
+metadata rows with a preceding pack. Upgrade readers before writing these
+`PVSTDL02` packs.
+The callback must persist the receipt before returning. A failed callback
+can leave an unacknowledged revision: reopen and reconcile before retrying.
+Do not equate a receipt with workload success. This experimental profile
+has bounded memory and WAL budgets. It retains FIFO and pathname socket
+metadata, not open connections or queued bytes. User attributes follow the
+regular inode through renames, hard links and content reuse;
+see `crates/pvisor-vm/README.md` for limits. It requires the `stage_wal`
+kernel capability and does not support WAL handoff or root WAL.
+
+The disposable probe needs the x86-64 musl Rust target, the kernel build
+toolchain and KVM. It uses a private empty root, one vCPU and 256 MiB RAM.
+Run in a trusted development environment; it does not install a runner sandbox.
+
+```sh
+export PVISOR_BUILD_NATIVE_KERNEL_BUNDLE="$(mise run kernel -- build -j1)"
+mise exec -- rustc --edition 2024 -C linker=rust-lld --target x86_64-unknown-linux-musl \
+  guest/kernel/tests/stage_mount.rs -o target/stage_mount
+mise exec -- cargo build --locked -p pvisor --features lsm-stage --example rngk_stage
+target/debug/examples/rngk_stage target/stage_mount --check
+timeout 30s target/debug/examples/rngk_stage target/stage_mount </dev/null
+timeout 30s target/debug/examples/rngk_stage target/stage_mount --fail-save 16
+python3 guest/kernel/tests/stage_stress.py target/debug/examples/rngk_stage target/stage_mount
+```
+
+`--check` stops after attachment. The VM run must print `rngk-stage-ok`
+and exit successfully. The probe removes its source directories before
+opening the two-delta chain and checks links, inherited and replaced content,
+masked names, directory enumeration and write denial inside the guest.
+`--fail-save` injects a receipt failure and checks that the VM fails closed.
+`--stress N` uses four guest writers, 4 KiB files, renames, deletes, links
+and syncs. Two fresh VMs validate the saved receipt and the original view.
+The Python driver runs 128, 512 and 2,048 files, three rounds by default.
+It reports whole VM wall times, not individual filesystem syscall latency.
+
+For repeated partial overwrites, truncate/extend, hard links and metadata
+patch rollover, run the replay payload against the same runner. The minimum
+revision count checks that the syncs actually reached the store.
+
+```sh
+mise exec -- rustc --edition 2024 -C linker=rust-lld --target x86_64-unknown-linux-musl \
+  -O guest/kernel/tests/stage_replay.rs -o target/stage_replay
+python3 guest/kernel/tests/stage_stress.py target/debug/examples/rngk_stage target/stage_replay --min-revisions 29
+```
+
+To run the RNGK side of the Linux compatibility inventory with a writable
+LSM workspace, build the static kit and pass it to the guarded driver:
+
+```sh
+mise exec -- cargo rustc --locked -p pvisor-linux-compat --target x86_64-unknown-linux-musl \
+  --bin pvisor-linux-compat -- -C linker=rust-lld
+python3 guest/kernel/tests/stage_compat.py target/debug/examples/rngk_stage \
+  target/x86_64-unknown-linux-musl/debug/pvisor-linux-compat
+```
+
+The driver checks every applicable case at one and four vCPUs. It runs
+filesystem cases in separate VMs so an unsupported WAL operation cannot
+invalidate subsequent tests. `--compat 1 vfs/fifo/unlink-and-reuse` after
+the kit argument to `rngk_stage` selects one case; omit the filter for a
+single fail-fast VM. Use an external deadline for direct runs. Guest
+`/work`, `/image-tmp` and `/copy-up-source` point into `/pvisor-stage`;
+`/tmp`, `/dev/shm`, `/readonly` and the boot root are separate. A pass
+requires both the kit's guest assertions and host receipt recovery.
+The replay payload also checks FIFO I/O, socket names and binary user
+attributes in a new VM after the writer exits.
+This is not a comparison against stock Linux or Linux firmware.
+
 ## Optional ephemeral stage completion
 
 `OverlayHint.durability = Some(StageDurability::Ephemeral)` opts a fresh stage

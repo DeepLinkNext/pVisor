@@ -1,4 +1,4 @@
-//! Opt-in, import-scoped PVIOCIM1 for branchable ephemeral OCI roots.
+//! PVIOCIM1 for branchable OCI roots and pinned, read-only Stage views.
 //! Only trusted importer paths enter the host table. A guest supplies an ID,
 //! never a path. The complete file (including that table) is fork-bound.
 use super::{Change, Whiteout, prefix};
@@ -30,6 +30,9 @@ const MAX: usize = 64 << 20;
 const MAX_PATHS: usize = 500_000;
 const ROW: usize = 48;
 const ALIGN: usize = 16 << 10;
+#[cfg(feature = "lsm-stage")]
+#[path = "../../../../../guest/kernel/kernel/core/src/fs/fs_impls/virtiofs/wal_attrs.rs"]
+mod wal_attrs;
 type Identity = (u64, u64);
 
 fn directory(path: &Path) -> Result<Identity> {
@@ -433,6 +436,46 @@ struct Node<'a> {
 }
 
 fn encode(tree: &Tree, binding: &mut Binding) -> Result<Vec<u8>> {
+    let (mut data, nodes) = encode_namespace(tree, &HashMap::new())?;
+    binding.count = nodes.len();
+    binding.mapped = data.len();
+    let mut objects = Vec::new();
+    let mut paths = Vec::new();
+    for node in nodes {
+        let e = node.entry;
+        if e.kind() == libc::S_IFREG {
+            let path = node.path.as_os_str().as_bytes();
+            for value in [e.ino, e.size, e.ctime as u64, e.ctime_ns as u64] {
+                objects.extend_from_slice(&value.to_le_bytes());
+            }
+            put(
+                &mut objects,
+                &[
+                    paths.len().try_into()?,
+                    path.len().try_into()?,
+                    u32::from(e.upper),
+                    0,
+                ],
+            );
+            paths.extend_from_slice(path);
+            ensure!(paths.len() <= MAX, "OCI index budget");
+        } else {
+            objects.resize(objects.len() + ROW, 0);
+        }
+    }
+    data.extend(objects);
+    data.extend(paths);
+    let trailer = serde_json::to_vec(binding)?;
+    data.extend(&trailer);
+    put(&mut data, &[trailer.len().try_into()?]);
+    Ok(data)
+}
+
+// Only these bytes are guest-visible. Each producer binds object IDs separately.
+fn encode_namespace<'a>(
+    tree: &'a Tree,
+    attrs: &HashMap<u64, Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<Node<'a>>)> {
     let mut nodes: Vec<Node<'_>> = Vec::new();
     let mut aliases = HashMap::new();
     let mut directories = HashMap::new();
@@ -483,36 +526,22 @@ fn encode(tree: &Tree, binding: &mut Binding) -> Result<Vec<u8>> {
         }
     }
     ensure!(!nodes.is_empty(), "empty image");
-    let mut data = b"PVIOCIM1".to_vec();
-    binding.count = nodes.len();
+    let extended = !attrs.is_empty()
+        || nodes
+            .iter()
+            .any(|n| matches!(n.entry.kind(), libc::S_IFIFO | libc::S_IFSOCK));
+    let mut data = if extended { b"PVSTGIM1" } else { b"PVIOCIM1" }.to_vec();
     put(
         &mut data,
         &[nodes.len().try_into()?, (tree.len() - 1).try_into()?],
     );
     let mut dirents = Vec::new();
     let mut strings = Vec::new();
-    let mut objects = Vec::new();
-    let mut paths = Vec::new();
-    for mut node in nodes {
+    for node in &mut nodes {
         let e = node.entry;
+        let extra = attrs.get(&e.ino).map_or(e.target.as_bytes(), Vec::as_slice);
         if e.kind() == libc::S_IFREG {
             ensure!(node.links == e.links, "incomplete hardlink group");
-            let path = node.path.as_os_str().as_bytes();
-            for value in [e.ino, e.size, e.ctime as u64, e.ctime_ns as u64] {
-                objects.extend_from_slice(&value.to_le_bytes());
-            }
-            put(
-                &mut objects,
-                &[
-                    paths.len().try_into()?,
-                    path.len().try_into()?,
-                    u32::from(e.upper),
-                    0,
-                ],
-            );
-            paths.extend_from_slice(path);
-        } else {
-            objects.resize(objects.len() + ROW, 0);
         }
         data.extend_from_slice(&e.size.to_le_bytes());
         data.extend_from_slice(&e.mtime.to_le_bytes());
@@ -528,14 +557,14 @@ fn encode(tree: &Tree, binding: &mut Binding) -> Result<Vec<u8>> {
                 (dirents.len() / 12).try_into()?,
                 node.children.len().try_into()?,
                 strings.len().try_into()?,
-                e.target.len().try_into()?,
+                extra.len().try_into()?,
                 e.sectors,
                 0,
             ],
         );
-        strings.extend_from_slice(e.target.as_bytes());
+        strings.extend_from_slice(extra);
         node.children.sort_unstable_by_key(|&(name, _)| name);
-        for (name, id) in node.children {
+        for (name, id) in std::mem::take(&mut node.children) {
             put(
                 &mut dirents,
                 &[id, strings.len().try_into()?, name.len().try_into()?],
@@ -543,20 +572,293 @@ fn encode(tree: &Tree, binding: &mut Binding) -> Result<Vec<u8>> {
             strings.extend_from_slice(name.as_bytes());
         }
         ensure!(
-            data.len() + dirents.len() + strings.len() <= MAX && paths.len() <= MAX,
+            data.len() + dirents.len() + strings.len() <= MAX,
             "OCI index budget"
         );
     }
     data.extend(dirents);
     data.extend(strings);
-    binding.mapped = data.len().next_multiple_of(ALIGN);
-    data.resize(binding.mapped, 0);
-    data.extend(objects);
-    data.extend(paths);
-    let trailer = serde_json::to_vec(binding)?;
-    data.extend(&trailer);
-    put(&mut data, &[trailer.len().try_into()?]);
-    Ok(data)
+    data.resize(data.len().next_multiple_of(ALIGN), 0);
+    Ok((data, nodes))
+}
+
+#[cfg(feature = "lsm-stage")]
+struct StageObjects {
+    pack: crate::StagePack,
+    files: Vec<Option<PathBuf>>,
+}
+
+#[cfg(feature = "lsm-stage")]
+impl ImageObjects for StageObjects {
+    fn read(&self, object: u64, offset: u64, size: u32, sink: &mut dyn Write) -> io::Result<usize> {
+        let path = usize::try_from(object)
+            .ok()
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|index| self.files.get(index))
+            .and_then(Option::as_ref)
+            .ok_or_else(invalid)?;
+        let data = self.pack.read(path)?.ok_or_else(invalid)?;
+        let start = offset.min(data.len() as u64) as usize;
+        let count = (data.len() - start).min(size as usize);
+        sink.write_all(&data[start..start + count])?;
+        Ok(count)
+    }
+}
+
+/// Build a `PVIOCIM1` (or `PVSTGIM1` for endpoints and file xattrs) index for a fully authorized, typed
+/// Stage Pack. The caller must grant access to the entire namespace and keep
+/// backing storage immutable for the returned object's lifetime. Requires a
+/// private host scratch directory. No VM is launched or mapping installed.
+/// Rejects incomplete metadata, non-UTF-8 names or targets, unsupported
+/// xattrs, set-ID files, and timestamps or sizes outside the guest format.
+#[cfg(feature = "lsm-stage")]
+pub fn mapped_stage_pack(pack: crate::StagePack, scratch: &Path) -> Result<MappedImage> {
+    ensure!(
+        pack.len() <= MAX_PATHS,
+        "stage namespace exceeds guest limit"
+    );
+    let mut tree = Tree::new();
+    let mut groups = HashMap::new();
+    let mut attrs = HashMap::new();
+    let mut total = 0;
+    for path in pack.paths() {
+        total += path.as_os_str().len();
+        ensure!(
+            total <= MAX
+                && path.to_str().is_some()
+                && path.as_os_str().len() < 4096
+                && path.components().count() <= 128,
+            "unsupported stage path"
+        );
+        let metadata = pack
+            .metadata(path)?
+            .context("stage path has no inode attributes")?;
+        ensure!(
+            metadata.mode & 0o6000 == 0,
+            "stage attributes cannot be represented safely"
+        );
+        let target = String::from_utf8(metadata.target.unwrap_or_default())?;
+        ensure!(target.len() <= 16384, "stage symlink target too long");
+        let mut ino = (tree.len() + 1) as u64;
+        if let Some(group) = metadata.link_group {
+            let (first, count) = groups.entry(group).or_insert((ino, 0u32));
+            ino = *first;
+            *count += 1;
+        }
+        if !metadata.xattrs.is_empty() {
+            ensure!(
+                metadata.mode & libc::S_IFMT == libc::S_IFREG,
+                "expected regular file xattrs"
+            );
+            let mut encoded = Vec::new();
+            for (name, value) in metadata.xattrs {
+                ensure!(
+                    wal_attrs::supported_file_xattr(&name)
+                        && std::str::from_utf8(&name).is_ok()
+                        && value.len() <= wal_attrs::FILE_XATTR_MAX,
+                    "unsupported stage file xattr"
+                );
+                total += 4 + name.len() + value.len();
+                ensure!(total <= MAX, "stage attribute budget");
+                encoded.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                encoded.extend_from_slice(&(value.len() as u16).to_le_bytes());
+                encoded.extend(name);
+                encoded.extend(value);
+            }
+            attrs.insert(ino, encoded);
+        }
+        tree.insert(
+            path.to_owned(),
+            Entry {
+                upper: false,
+                ino,
+                size: metadata.size,
+                sectors: metadata.blocks.try_into()?,
+                mtime: metadata.mtime.try_into()?,
+                nanos: metadata.nanos,
+                ctime: 0,
+                ctime_ns: 0,
+                uid: metadata.uid,
+                gid: metadata.gid,
+                mode: metadata.mode,
+                links: 1,
+                target,
+            },
+        );
+    }
+    let links: HashMap<_, _> = groups.into_values().collect();
+    for entry in tree.values_mut() {
+        if let Some(&count) = links.get(&entry.ino) {
+            entry.links = count;
+        }
+    }
+    let (bytes, nodes) = encode_namespace(&tree, &attrs)?;
+    let files = nodes
+        .into_iter()
+        .map(|node| (node.entry.kind() == libc::S_IFREG).then(|| node.path.to_owned()))
+        .collect();
+    let mut file = tempfile::NamedTempFile::new_in(scratch)?;
+    file.write_all(&bytes)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o400))?;
+    let index = private_file(file.path())?;
+    ensure!(
+        index.metadata()?.ino() == file.as_file().metadata()?.ino(),
+        "stage index rebound"
+    );
+    file.close()?;
+    Ok(MappedImage {
+        index: Arc::new(index),
+        len: bytes.len(),
+        objects: Arc::new(StageObjects { pack, files }),
+    })
+}
+
+/// Bind an authorized historical tree to `/pvisor-stage` in a fresh Linux
+/// x86-64 RNGK VM. Call in the runner after preparing the guest command and
+/// before serializing `guest`. Use an ordinary root without root WAL, DAX,
+/// snapshots or the direct ring. The guest mountpoint must be absent or
+/// an empty nonsymlink directory. Keep the store immutable and leased through
+/// teardown; `scratch` must be private. No checkout or writable stage is created.
+/// Errors consume the pack but leave the builder and launch message unchanged.
+#[cfg(feature = "lsm-stage")]
+pub fn attach_stage_pack(
+    vm: &mut impl pvisor_vm::api::VmConfiguration,
+    guest: &mut pvisor_init::api::GuestConfig,
+    pack: crate::StagePack,
+    scratch: &Path,
+) -> Result<()> {
+    attach_stage(vm, guest, pack, scratch, None)
+}
+
+/// Attach a pinned lower and private writable RNGK overlay. The runner takes
+/// the exclusive writer lease. Authorize the complete `base`, keep `directory`
+/// private and stable, and supply the last trusted global `minimum`. `save`
+/// must durably record each new receipt before returning; barriers run serially
+/// on a device worker. Each receipt is a complete upper against `base`, not a
+/// host writeback or proof of execution success. On failure inspect the store
+/// before retrying. The same launch constraints as `attach_stage_pack` apply.
+#[cfg(feature = "lsm-stage")]
+pub fn attach_writable_stage(
+    vm: &mut impl pvisor_vm::api::VmConfiguration,
+    guest: &mut pvisor_init::api::GuestConfig,
+    directory: &Path,
+    minimum: crate::StageRevision,
+    base: crate::StageRevision,
+    scratch: &Path,
+    mut save: impl FnMut(crate::StageRevision) -> io::Result<()> + Send + 'static,
+) -> Result<()> {
+    use pvisor_overlay_core::stage::lsm::{LsmStage, UpperEntry};
+    use pvisor_vm::api::{StageContent, StageRequest};
+    let mut store = LsmStage::open(directory, minimum)?;
+    ensure!(
+        store.revision(base.number())? == base,
+        "foreign workspace base"
+    );
+    let pack = crate::StagePack::open(directory, base)?;
+    let mut receipts = Vec::new();
+    let commit: pvisor_vm::api::StageCommit = Box::new(move |request| {
+        let nodes = match request {
+            StageRequest::Publish(nodes) => nodes,
+            StageRequest::Restore {
+                barrier,
+                path,
+                data,
+            } => {
+                let receipt = *receipts.get(barrier).ok_or_else(invalid)?;
+                *data = store.read(receipt, path)?.ok_or_else(invalid)?;
+                return Ok(());
+            }
+        };
+        let previous = receipts.last().copied().unwrap_or(base);
+        let mut links = HashMap::new();
+        for n in nodes {
+            *links.entry(n.object).or_insert(0usize) += 1;
+        }
+        let mut entries = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            let kind = n.mode & libc::S_IFMT;
+            if n.mode & 0o6000 != 0
+                || n.path.to_str().is_none()
+                || n.path.components().count() > 128
+            {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            let regular = kind == libc::S_IFREG;
+            let (data, size, source) = match n.data {
+                StageContent::Bytes(bytes) => (bytes, bytes.len(), None),
+                StageContent::Previous { path, size } => (&[][..], size, Some(path)),
+            };
+            let metadata = (n.mode != 0).then(|| crate::StageMetadata {
+                mode: n.mode,
+                uid: n.owner.0,
+                gid: n.owner.1,
+                size: size as u64,
+                blocks: (size as u64).div_ceil(512),
+                data_runs: None,
+                mtime: n.mtime.as_secs() as i64,
+                nanos: n.mtime.subsec_nanos(),
+                target: (kind == libc::S_IFLNK).then(|| data.to_vec()),
+                link_group: (regular && links[&n.object] > 1)
+                    .then(|| Sha256::digest(n.object.to_le_bytes()).into()),
+                xattrs: n
+                    .xattrs
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            });
+            entries.push((
+                UpperEntry {
+                    path: &n.path,
+                    metadata,
+                    data: if regular { data } else { &[] },
+                    opaque: n.opaque,
+                },
+                source,
+            ));
+        }
+        let receipt = store.publish_upper_reusing(base, previous, entries)?;
+        save(receipt)?;
+        receipts.push(receipt);
+        Ok(())
+    });
+    attach_stage(vm, guest, pack, scratch, Some(commit))
+}
+
+#[cfg(feature = "lsm-stage")]
+fn attach_stage(
+    vm: &mut impl pvisor_vm::api::VmConfiguration,
+    guest: &mut pvisor_init::api::GuestConfig,
+    pack: crate::StagePack,
+    scratch: &Path,
+    commit: Option<pvisor_vm::api::StageCommit>,
+) -> Result<()> {
+    use pvisor_init::api::{
+        GuestValidation, Mount, STAGE_MOUNTPOINT, STAGE_TAG, WRITABLE_STAGE_TAG,
+    };
+    let mut next = guest.clone();
+    next.mounts.push(Mount {
+        tag: if commit.is_some() {
+            WRITABLE_STAGE_TAG
+        } else {
+            STAGE_TAG
+        }
+        .into(),
+        target: STAGE_MOUNTPOINT.into(),
+        read_only: commit.is_none(),
+        initialize: false,
+        source_file: false,
+    });
+    next.validate()?;
+    let MappedImage { index, objects, .. } = mapped_stage_pack(pack, scratch)?;
+    vm.stage_filesystem(
+        index,
+        move |id, offset, size, sink| objects.read(id, offset, size, sink),
+        commit,
+    )?;
+    *guest = next;
+    Ok(())
 }
 
 struct Reader {
@@ -770,6 +1072,180 @@ mod tests {
 
     fn enabled() -> Import {
         Import(Some(Plan::default()))
+    }
+
+    #[test]
+    fn guest_index_keeps_the_oci_object_table_outside_the_mapped_namespace() -> Result<()> {
+        let entry = |mode, ino, size| Entry {
+            upper: false,
+            ino,
+            size,
+            sectors: 0,
+            mtime: 1,
+            nanos: 2,
+            ctime: 3,
+            ctime_ns: 4,
+            uid: 5,
+            gid: 6,
+            mode,
+            links: 1,
+            target: String::new(),
+        };
+        let tree = Tree::from([
+            (PathBuf::new(), entry(libc::S_IFDIR | 0o755, 7, 0)),
+            (PathBuf::from("file"), entry(libc::S_IFREG | 0o644, 8, 9)),
+        ]);
+        let mut binding = Binding {
+            manifest: "fixture".into(),
+            roots: vec![],
+            split: None,
+            mapped: 0,
+            count: 0,
+        };
+        let encoded = encode(&tree, &mut binding)?;
+        assert_eq!(binding.count, 2);
+        assert_eq!(binding.mapped, ALIGN);
+        assert_eq!(&encoded[..16], b"PVIOCIM1\x02\0\0\0\x01\0\0\0");
+        assert_eq!(&encoded[144..160], b"\x02\0\0\0\0\0\0\0\x04\0\0\0file");
+        assert!(encoded[160..ALIGN + ROW].iter().all(|&byte| byte == 0));
+        assert_eq!(&encoded[ALIGN + ROW..ALIGN + ROW + 8], &8u64.to_le_bytes());
+        assert_eq!(&encoded[ALIGN + 2 * ROW..ALIGN + 2 * ROW + 4], b"file");
+        Ok(())
+    }
+
+    #[cfg(feature = "lsm-stage")]
+    #[test]
+    fn stage_pack_guest_index_rejects_partial_and_non_utf8_namespaces() -> Result<()> {
+        use pvisor_overlay_core::{
+            OverlayCore,
+            stage::lsm::{Edit, LsmStage},
+        };
+        let dir = tempfile::tempdir()?;
+        let mut store = LsmStage::create(dir.path())?;
+        let base = store.head();
+        let plain = store.commit(&[Edit::Put(Path::new("file"), b"data")])?;
+        let flat = store.compact_range(base, plain)?;
+        assert!(mapped_stage_pack(crate::StagePack::open(dir.path(), flat)?, dir.path()).is_err());
+        let lower = dir.path().join("lower");
+        let upper = dir.path().join("upper");
+        fs::create_dir(&lower)?;
+        fs::create_dir(&upper)?;
+        fs::write(lower.join(OsStr::from_bytes(b"bad-\xff")), b"data")?;
+        let core = OverlayCore::open_existing(vec![lower], upper, None, vec![], None)?;
+        let captured = store.capture_tree(&core)?;
+        let flat = store.compact_range(base, captured)?;
+        assert!(mapped_stage_pack(crate::StagePack::open(dir.path(), flat)?, dir.path()).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "lsm-stage")]
+    #[test]
+    fn stage_mount_projects_only_visible_delta_objects_and_keeps_launch_atomic() -> Result<()> {
+        use pvisor_overlay_core::{OverlayCore, stage::lsm::LsmStage};
+        use pvisor_vm::api::{VmBuilder, VmConfig, VmConfiguration};
+        let owner = tempfile::tempdir()?;
+        let root = owner.path();
+        let lower = root.join("lower");
+        let upper = root.join("upper");
+        fs::create_dir_all(lower.join("cache"))?;
+        fs::create_dir(&upper)?;
+        fs::write(lower.join("cache/invisible"), b"masked")?;
+        fs::write(lower.join("removed"), b"old")?;
+        fs::write(lower.join("keep"), b"base")?;
+        let core =
+            OverlayCore::open_existing(vec![lower.clone()], upper.clone(), None, vec![], None)?;
+        let mut store = LsmStage::create_segmented(root)?;
+        let genesis = store.head();
+        let captured = store.capture_tree(&core)?;
+        let base = store.compact_range(genesis, captured)?;
+        fs::write(upper.join(".wh.removed"), b"")?;
+        let first = store.capture_delta(base, &core)?;
+        let second = root.join("second");
+        fs::create_dir_all(second.join("cache"))?;
+        fs::write(second.join("cache/.wh..wh..opq"), b"")?;
+        fs::write(second.join("cache/new"), b"fresh")?;
+        let next = OverlayCore::open_existing(vec![lower], second, None, vec![], None)?;
+        let tip = store.capture_delta(first, &next)?;
+        drop(store);
+        let pack = || crate::StagePack::open(root, tip);
+        let image = mapped_stage_pack(pack()?, root)?;
+        let mut bytes = vec![0; image.len];
+        image.index.read_exact_at(&mut bytes, 0)?;
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into()?), 4);
+        for hidden in ["invisible", "removed", "workspace/1.seg"] {
+            assert!(!bytes.windows(hidden.len()).any(|w| w == hidden.as_bytes()));
+        }
+        let mut payload = Vec::new();
+        for id in [3, 4] {
+            image.objects.read(id, 0, 20, &mut payload)?;
+        }
+        assert_eq!(payload, b"freshbase");
+        assert!(image.objects.read(5, 0, 20, &mut payload).is_err());
+        let mut guest = pvisor_init::api::GuestConfig {
+            argv: vec!["/probe".into()],
+            cwd: "/".into(),
+            ..Default::default()
+        };
+        let mut vm = VmBuilder::from_config(VmConfig::default())?;
+        assert!(attach_stage_pack(&mut vm, &mut guest, pack()?, root).is_err());
+        assert!(guest.mounts.is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "lsm-stage")]
+    #[test]
+    fn stage_pack_guest_index_has_only_authorized_nodes_and_verified_reads() -> Result<()> {
+        use pvisor_overlay_core::{OverlayCore, stage::lsm::LsmStage};
+        use std::io::Read;
+        let dir = tempfile::tempdir()?;
+        let lower = dir.path().join("lower");
+        let upper = dir.path().join("upper");
+        fs::create_dir_all(lower.join("empty"))?;
+        fs::create_dir(&upper)?;
+        fs::write(lower.join("a"), b"secret payload")?;
+        fs::hard_link(lower.join("a"), lower.join("b"))?;
+        symlink("a", lower.join("link"))?;
+        let core = OverlayCore::open_existing(vec![lower.clone()], upper, None, vec![], None)?;
+        let mut store = LsmStage::create(dir.path())?;
+        let base = store.head();
+        let state = store.capture_tree(&core)?;
+        let flat = store.compact_range(base, state)?;
+        let pack = crate::StagePack::open(dir.path(), flat)?;
+        let image = crate::mapped_stage_pack(pack, dir.path())?;
+        drop(store);
+        fs::remove_dir_all(lower)?;
+        let mut raw = Vec::new();
+        (&*image.index).read_to_end(&mut raw)?;
+        let word = |off: usize| u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+        assert_eq!(raw.len(), image.len);
+        assert_eq!(raw.len(), ALIGN);
+        assert_eq!(&raw[..8], b"PVIOCIM1");
+        assert_eq!((word(8), word(12)), (4, 4));
+        let dents = 16 + 4 * 64;
+        assert_eq!(
+            (
+                word(dents),
+                word(dents + 12),
+                word(dents + 24),
+                word(dents + 36)
+            ),
+            (2, 2, 3, 4)
+        );
+        assert_eq!(word(16 + 64 + 32), 2);
+        assert_eq!(word(16 + 2 * 64 + 20) & libc::S_IFMT, libc::S_IFDIR);
+        assert_eq!(word(16 + 3 * 64 + 20) & libc::S_IFMT, libc::S_IFLNK);
+        assert!(!raw.windows(14).any(|w| w == b"secret payload"));
+        let mut bytes = Vec::new();
+        assert_eq!(image.objects.read(2, 1, 3, &mut bytes)?, 3);
+        assert_eq!(bytes, b"ecr");
+        assert_eq!(image.objects.read(2, u64::MAX, u32::MAX, &mut bytes)?, 0);
+        for id in [0, 1, 3, 4, 5, u64::MAX] {
+            assert!(image.objects.read(id, 0, 3, &mut bytes).is_err());
+        }
+        fs::write(dir.path().join("workspace/1.seg"), b"broken payload")?;
+        assert!(image.objects.read(2, 0, 3, &mut bytes).is_err());
+        assert_eq!(bytes, b"ecr");
+        Ok(())
     }
 
     #[rstest]

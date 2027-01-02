@@ -69,6 +69,8 @@ pub(crate) struct RuntimeSupervisor {
     #[cfg(feature = "gateway")]
     bound_model_wait: Option<Arc<dyn pvisor_gateway::model_wait::ModelWaitLifecycle>>,
     pub(super) storage: Option<PathBuf>,
+    #[cfg(feature = "lsm-stage")]
+    pub(super) stage_history: Option<Arc<crate::StageHistory>>,
     pub(super) overlay: OverlayHint,
     pub(super) controller: Option<Arc<dyn ControlController>>,
     pub(super) network: Option<NetworkDriverConfig>,
