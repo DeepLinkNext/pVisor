@@ -255,6 +255,9 @@ loader paths, apply defaults, overlay explicit env, then remove the names in
 `SessionSpec.vm_inputs.env_unset`. Removed PATH/HOME/TMPDIR are not recreated by stage launch.
 `GuestConfig.mounts` declares additional shares, optionally populating an empty
 share from its image destination. Shares carry VMM tags, never host source paths.
+PID 1 initializes empty volumes before installing any of these shares. A nested
+volume therefore receives the image's files even under a parent bind mount;
+an existing nonempty volume keeps its own data.
 `source_file: true` instead binds the share's fixed ordinary `file` entry onto
 a regular guest target, creating a missing target but refusing symlink/directory
 targets. It cannot initialize a managed volume. The host must expose only the

@@ -296,6 +296,8 @@ Shell 变量优先级最高。服务级 `env_file` 路径仍相对于 Compose �
 例如 `{target: 8000, published: 8080, host_ip: 127.0.0.1}`。
 长格式挂载要求指定 `type: bind` 或 `type: volume` 和 `target`，可选 `read_only`。
 只写 `/data` 或使用不带 `source` 的可写卷会申请匿名卷，重建时按目标路径复用。
+例如同时挂载 `./frontend:/project` 和 `/project/node_modules` 时，pVisor 会先从
+镜像的 `/project/node_modules` 初始化空卷，再挂载宿主源码。已有数据的卷保留原内容。
 绑定源必须已存在；`~/` 指调用者的主目录。不支持自动创建宿主路径。
 
 如果服务声明了 `build: ./web`，路径相对于 Compose 文件所在目录。
@@ -316,6 +318,10 @@ pvisor compose build --build-arg VERSION=1 web
 可重复传入 `--build-arg NAME[=VALUE]`，覆盖所有选中构建的 `build.args`，同名取最后一个值。
 `NAME=` 设置空值；`NAME` 仅在宿主变量存在时转发。覆盖只对本次构建生效，
 不改变 Compose 插值。用 `compose up -d --no-build` 启动已构建的镜像。
+
+如果下载依赖的步骤超过默认的 300 秒，可以运行 `pvisor compose build --timeout 900 web`。
+超时值是每条 `RUN` 的正整数秒数，包含 VM 启动时间。此选项不能与 `--check` 同用，
+也不改变后续 `compose up --build` 的默认值。
 
 在 `build.args`、`environment` 和 `labels` 映射中，`PORT: 8000` 和
 `DEBUG: false` 会转换为字符串 `8000` 和 `false`。版本号如 `"2.00"` 请加引号，

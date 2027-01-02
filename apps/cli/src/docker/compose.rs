@@ -71,6 +71,9 @@ enum ComposeCommand {
         /// Pull base images before building.
         #[arg(long)]
         pull: bool,
+        /// Maximum seconds per RUN including VM startup (default: 300).
+        #[arg(long, conflicts_with = "check", value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
         /// Also build services required by depends_on, transitively.
         #[arg(long)]
         with_dependencies: bool,
@@ -336,6 +339,7 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
         check,
         no_cache,
         pull,
+        timeout,
         services,
         with_dependencies,
     } = args.command
@@ -352,7 +356,11 @@ pub(super) fn run(args: ComposeArgs) -> anyhow::Result<i32> {
                 println!("{service}: build check passed");
             }
         } else {
-            let settings = BuildSettings { no_cache, pull };
+            let settings = BuildSettings {
+                no_cache,
+                pull,
+                run_timeout: timeout.map(Duration::from_secs),
+            };
             for image in
                 project.build_with_args(&Store::discover()?, &selected, &settings, &overrides)?
             {

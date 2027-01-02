@@ -301,6 +301,13 @@ volumes:
     .unwrap();
     let config = call(directory.path(), &["compose", "config", "-q"]);
     assert!(config.status.success(), "{config:?}");
+    for args in [
+        &["compose", "build", "--timeout", "0"][..],
+        &["compose", "build", "--timeout", "60", "--check"],
+    ] {
+        let output = call(directory.path(), args);
+        assert!(!output.status.success(), "{output:?}");
+    }
     assert!(!directory.path().join("store").exists());
     let no_build = call(directory.path(), &["compose", "up", "-d", "--no-build"]);
     assert!(!no_build.status.success(), "{no_build:?}");

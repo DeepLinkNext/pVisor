@@ -1552,7 +1552,9 @@ atomically. Local Compose build definitions feed the existing isolated builder;
 build-only services use project/service tags. `Project::image_names` uses the
 same naming rule, without opening storage. `Project::check_build` and
 `Project::build_with_args` apply invocation-only overrides to the selected
-builds without changing the loaded project. `up` uses the project values.
+builds without changing the loaded project. `BuildSettings::run_timeout` sets
+the per-RUN VM budget for explicit builds. `up` uses the project values and
+the default 300-second RUN budget.
 `Project::load_with_env_files` selects ordered project interpolation files
 separately from the service environment. Explicit input paths override
 `COMPOSE_FILE` and `COMPOSE_ENV_FILES`; ambiguous multi-file discovery fails

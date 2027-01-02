@@ -179,6 +179,57 @@ fn compose_native_ports_hostname_and_anonymous_volume_survive_recreation() {
 }
 
 #[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sh, cat and sleep"]
+fn compose_native_nested_volume_seeds_from_image_not_parent_bind() {
+    let case = Case::new();
+    let context = case.root().join("build-inputs");
+    fs::create_dir(&context).unwrap();
+    fs::write(context.join("value"), "image\n").unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM fixture:latest\nCOPY value /app/deps/value\n",
+    )
+    .unwrap();
+    let host = case.root().join("source");
+    fs::create_dir_all(host.join("deps")).unwrap();
+    fs::write(host.join("source-only"), "bind\n").unwrap();
+    fs::write(host.join("deps/value"), "host\n").unwrap();
+    case.write(serde_json::json!({
+        "services": {"web": {
+            "build": "./build-inputs", "command": ["sleep", "90"],
+            "volumes": ["./source:/app", "/app/deps"]
+        }}
+    }));
+    case.call(&["up", "--wait"], 0);
+    let read = "cat /app/source-only /app/deps/value";
+    assert_eq!(case.exec("web", read, 0).stdout, b"bind\nimage\n");
+    case.exec("web", "echo saved >/app/deps/value", 0);
+    case.call(&["up", "--force-recreate", "--wait"], 0);
+    assert_eq!(case.exec("web", read, 0).stdout, b"bind\nsaved\n");
+    case.call(&["down", "-v", "-t", "1"], 0);
+    assert_eq!(fs::read(host.join("deps/value")).unwrap(), b"host\n");
+    assert!(case.store.volumes().unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "requires native virtualization, firmware and a fixture image with sleep"]
+fn compose_native_explicit_run_timeout_is_enforced_per_build() {
+    let case = Case::new();
+    let context = case.root().join("slow-build");
+    fs::create_dir(&context).unwrap();
+    fs::write(
+        context.join("Dockerfile"),
+        "FROM fixture:latest\nRUN [\"/bin/sleep\", \"3\"]\n",
+    )
+    .unwrap();
+    case.write(serde_json::json!({"services": {"app": {"build": "./slow-build"}}}));
+    let short = case.call(&["build", "--timeout", "1"], 1);
+    assert!(String::from_utf8_lossy(&short.stderr).contains("RUN exceeded its time budget"));
+    case.call(&["build", "--timeout", "30"], 0);
+    case.call(&["down"], 0);
+}
+
+#[test]
 #[ignore = "requires native virtualization, firmware and a fixture image with sh"]
 fn compose_native_heredoc_and_linked_copy_execute_and_invalidate_cache() {
     let case = Case::new();

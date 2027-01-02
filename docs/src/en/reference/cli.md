@@ -344,7 +344,10 @@ pVisor's reloadable model. TCP ports accept numbers and long mappings such as
 `{target: 8000, published: 8080, host_ip: 127.0.0.1}`. Long mounts require
 `type: bind` or `type: volume` and `target`; `read_only` is optional.
 `/data` or a writable volume without `source` requests an anonymous volume,
-reused by target during recreation. Bind sources must exist; `~/` uses the
+reused by target during recreation. For example, with both `./frontend:/project`
+and `/project/node_modules`, pVisor seeds the empty volume from the image's
+`/project/node_modules` before mounting the host source. Nonempty volumes
+keep their contents. Bind sources must exist; `~/` uses the
 invoking user's home. Automatic host path creation is unsupported.
 
 For a service with `build: ./web`, paths start at the Compose file directory.
@@ -367,6 +370,11 @@ Repeat `--build-arg NAME[=VALUE]` to override `build.args` for every selected
 build. The last value wins. `NAME=` sets an empty value; `NAME` forwards
 that host variable if set. Overrides do not change Compose interpolation or
 persist for future builds. Run `compose up -d --no-build` to use the built images.
+
+If a dependency download exceeds the default 300 seconds, run
+`pvisor compose build --timeout 900 web`. The positive integer timeout applies
+to each `RUN` in seconds, including VM startup. It conflicts with `--check`
+and does not change the default for later `compose up --build` calls.
 
 In `build.args`, `environment` and `labels` mappings, `PORT: 8000` and
 `DEBUG: false` become the strings `8000` and `false`. Quote version numbers

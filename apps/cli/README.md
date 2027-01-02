@@ -1452,6 +1452,8 @@ Changing source files alone does not refresh a cached service image: use
 `compose build` or `up --build`. RUNs retain the existing VM-isolated builder,
 cache, context admission and Dockerfile limits. Each build RUN uses 2 vCPUs,
 512 MiB and a 300-second timeout, independently of service VM budgets.
+`compose build --timeout SECONDS` sets a positive per-RUN budget for that
+invocation only. It conflicts with `--check` and does not change `up --build`.
 Build arguments are persisted in local cache records and must not contain secrets.
 
 Without `-f`, the invoking directory's `.env` can select `COMPOSE_FILE` and
