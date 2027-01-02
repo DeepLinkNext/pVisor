@@ -3039,7 +3039,8 @@ in the read-only descriptor; file IDs resolve through the pinned pack on
 the host. Each read verifies the file before emitting the requested range.
 The caller must authorize the whole tree, retain its storage and supply
 private scratch. Incomplete inode attributes (including content-only edits),
-unrepresentable names, set-ID modes and unsupported xattrs are rejected.
+unrepresentable names, set-ID files and unsupported xattrs are rejected.
+Directories preserve the set-group-ID bit for group inheritance.
 FIFO and Unix socket nodes and regular-file user attributes select `PVSTGIM1`,
 which requires an RNGK bundle advertising `stage_inodes`. This API neither
 installs a VM mapping nor makes an automatic proposal archive executable.

@@ -6,7 +6,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
-            fs::{FileExt, FileTypeExt, MetadataExt},
+            fs::{FileExt, FileTypeExt, MetadataExt, PermissionsExt},
             net::UnixListener,
         },
     },
@@ -88,6 +88,8 @@ fn main() -> io::Result<()> {
     let mut expected = vec![0x5a; 16385];
     let writer = if mode == "write" {
         fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o2775))?;
+        fs::create_dir(dir.join("objects"))?;
         fs::remove_file(root.join("cache/new"))?;
         for i in 0..count {
             fs::write(dir.join(i.to_string()), i.to_le_bytes())?;
@@ -101,6 +103,8 @@ fn main() -> io::Result<()> {
         None
     };
     check_inodes(&dir, writer.as_ref())?;
+    assert_eq!(fs::metadata(&dir)?.mode() & 0o7777, 0o2775);
+    assert_eq!(fs::metadata(dir.join("objects"))?.mode() & 0o2000, 0o2000);
     for step in 0..28 {
         let offset = (step * 1009 + 4093) % 16376;
         let bytes = (step as u64 + 1).to_be_bytes();

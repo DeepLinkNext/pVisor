@@ -605,6 +605,12 @@ impl ImageObjects for StageObjects {
     }
 }
 
+#[cfg(feature = "lsm-stage")]
+fn stage_mode_supported(mode: u32) -> bool {
+    // On directories SGID controls group inheritance, not execution privileges.
+    mode & 0o4000 == 0 && (mode & 0o2000 == 0 || mode & libc::S_IFMT == libc::S_IFDIR)
+}
+
 /// Build a `PVIOCIM1` (or `PVSTGIM1` for endpoints and file xattrs) index for a fully authorized, typed
 /// Stage Pack. The caller must grant access to the entire namespace and keep
 /// backing storage immutable for the returned object's lifetime. Requires a
@@ -634,7 +640,7 @@ pub fn mapped_stage_pack(pack: crate::StagePack, scratch: &Path) -> Result<Mappe
             .metadata(path)?
             .context("stage path has no inode attributes")?;
         ensure!(
-            metadata.mode & 0o6000 == 0,
+            stage_mode_supported(metadata.mode),
             "stage attributes cannot be represented safely"
         );
         let target = String::from_utf8(metadata.target.unwrap_or_default())?;
@@ -778,7 +784,7 @@ pub fn attach_writable_stage(
         let mut entries = Vec::with_capacity(nodes.len());
         for n in nodes {
             let kind = n.mode & libc::S_IFMT;
-            if n.mode & 0o6000 != 0
+            if !stage_mode_supported(n.mode)
                 || n.path.to_str().is_none()
                 || n.path.components().count() > 128
             {
@@ -1072,6 +1078,20 @@ mod tests {
 
     fn enabled() -> Import {
         Import(Some(Plan::default()))
+    }
+
+    #[cfg(feature = "lsm-stage")]
+    #[rstest]
+    #[case(0o042775, true)]
+    #[case(0o043770, true)]
+    #[case(0o044755, false)]
+    #[case(0o102755, false)]
+    #[case(0o104755, false)]
+    fn stage_pack_allows_group_inheritance_only_on_directories(
+        #[case] mode: u32,
+        #[case] supported: bool,
+    ) {
+        assert_eq!(stage_mode_supported(mode), supported);
     }
 
     #[test]
