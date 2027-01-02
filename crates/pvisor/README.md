@@ -3060,9 +3060,9 @@ Compose promotion retains the candidate's address for DNS assignment without
 turning it into a static request. Before starting an inactive member, Compose
 clears an older accidental pin only if the recorded service hash matches the
 resolved definition and that definition requests no static address.
-Linux guests on a Docker catalog network allow non-root listeners on low
-guest ports. Host publication permissions, offline guests, builder RUN VMs
-and the experimental Rust kernel retain their existing policies.
+On named Docker networks, Linux FW and RNGK allow non-root listeners on low
+guest ports. Host publication permissions, offline guests and builder RUN VMs
+retain their existing policies.
 `compose::Project::set_default_memory` fills only missing service limits.
 The resolved `mem_limit` participates in config export and reconciliation;
 it never changes the separate build VM budget.
